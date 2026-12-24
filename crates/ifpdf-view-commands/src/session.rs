@@ -27,6 +27,7 @@ use ifpdf_view_drawing::{
 use ifpdf_view_host::disk::DiskHost;
 use ifpdf_view_host::{Documents, Handle, HostError, InkDefinition, Resources, Stop};
 
+use crate::Error;
 use crate::around::{Around, RestOrder};
 use crate::arrangement::Arrangement;
 use crate::display::Display;
@@ -38,13 +39,13 @@ use crate::jobs::{Job, JobError, JobHandle, JobResult, JobStop, Jobs, Wake, pani
 use crate::methods::{MethodName, Methods};
 use crate::navigator::NAVIGATOR;
 use crate::prepare::{Ended, PREPARE_CALLS, PREPARE_MARK, PREPARE_SIDE, Prepare};
+use crate::remarks::Remark;
 use crate::split::{CallRule, Estimate, Marks};
 use crate::units::Units;
 use crate::view::{
     DocumentId, DrawState, Ground, Held, Keep, Need, Orientation, Overview, View, Zoom, asked,
     contains,
 };
-use crate::{Error, Text};
 
 /// The commands the registry refuses while their window waits for its level, beside the
 /// view's own changes (zoom, pan, page, turn) the session refuses itself: the layers and inks
@@ -200,8 +201,8 @@ struct Open {
     path: Option<PathBuf>,
     /// The file no save replaces: the disk host's, whether a path or a handle opened it.
     file: Option<PathBuf>,
-    /// What the maker of a made PDF says of it, the first [`ifpdf_view_extension::REMARKS_MAX`].
-    remarks: Vec<Text>,
+    /// What the maker of a made PDF says of it, errors first ([`crate::remarks`]).
+    remarks: Vec<Remark>,
     /// The ring's calls' growth of the kept store, summed since the opening.
     around_grown: u64,
     /// The bytes of the ring's tiles queued to disk since the opening.
@@ -248,8 +249,8 @@ pub(crate) struct Opened {
     pub handle: Handle,
     pub document: Document,
     pub kept: Kept,
-    /// What the maker of a made PDF says of it.
-    pub remarks: Vec<Text>,
+    /// What the maker of a made PDF says of it, errors first ([`crate::remarks`]).
+    pub remarks: Vec<Remark>,
 }
 
 /// What an opening job gives in place of [`Opened`] where a PDF is to be made of the file: what the
@@ -2964,9 +2965,9 @@ impl Session {
         }
     }
 
-    /// What the maker of the PDF `window` shows says of it, first to last; nothing of a file that is
-    /// one itself.
-    pub(crate) fn remarks(&self, window: WindowId) -> &[Text] {
+    /// What the maker of the PDF `window` shows says of it: errors, warnings, notes, each in the
+    /// order given; nothing of a file that is one itself.
+    pub(crate) fn remarks(&self, window: WindowId) -> &[Remark] {
         let id = self.views.get(&window).and_then(|view| view.document);
         id.and_then(|id| self.documents.get(&id))
             .map_or(&[], |open| &open.remarks)
@@ -3966,7 +3967,7 @@ fn open_job(
 fn opened(
     (name, handle): (String, Handle),
     document: Document,
-    remarks: Vec<Text>,
+    remarks: Vec<Remark>,
     limit: u64,
     stop: &JobStop,
 ) -> JobResult {

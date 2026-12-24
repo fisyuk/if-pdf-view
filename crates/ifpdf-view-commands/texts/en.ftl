@@ -494,6 +494,16 @@ status-omitted = Drawn with omissions ({ $number ->
        *[other] { $number } objects
     }): see Messages
 status-omitted-some = Drawn with omissions: see Messages
+status-remark-errors = Errors about this file ({ $errors }): see Messages
+status-remark-warnings = Warnings about this file ({ $warnings }): see Messages
+status-remark-both = Errors ({ $errors }) and warnings ({ $warnings }) about this file: see Messages
+remarks-title = About This File
+remark-error = Error
+remark-warning = Warning
+remarks-mark = File with errors
+remarks-mark-tip = This file has errors: they are in Messages.
+remarks-warning-mark = File with warnings
+remarks-warning-mark-tip = This file has warnings: they are in Messages.
 omitted-title = Not Drawn
 omitted-count = { $number ->
         [one] 1 object

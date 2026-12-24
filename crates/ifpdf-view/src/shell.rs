@@ -17,7 +17,7 @@ use ifpdf_view_commands::{
     DocumentId, Error, HAND, Icon, Invocation, Key, KeyEvent, Language, MAX_LEVEL, MIN_LEVEL,
     MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD, PagePoint, PanelPlace,
     PanelView, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply, RunContext,
-    SMOOTHING, Session, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey, Texts, Tool,
+    SMOOTHING, Session, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey, Texts, Tool,
     ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER, WindowId,
     WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom, path_refused,
     visible_drawers, visible_sections,
@@ -218,9 +218,8 @@ pub(crate) struct Shown {
     /// The boxes beside what the active tool found: the same `Arc` while
     /// nothing in them changes.
     pub tags: Option<Arc<[Tag]>>,
-    /// The boxes of the signs at the page that stand, the triangle's and the wrench's, in the area:
-    /// left, top, right, bottom.
-    pub signs: [Option<[f64; 4]>; 2],
+    /// The signs at the page that stand, the triangle and the wrench.
+    pub signs: [Option<Sign>; 2],
     /// The deeper zoom beside the pointer, while it is open.
     pub deeper: Option<DeeperShown>,
     /// The pointer's look over the surface.
@@ -2574,6 +2573,11 @@ impl Shell {
                     ("pages", view.pages().to_string()),
                 ],
             ));
+            // The errors and the warnings about the file, before what stands after them: a narrow
+            // window cuts the line from its end.
+            if let Some(part) = self.session.remarks_status(window) {
+                status.push(crate::content::text_in(texts, &language, &part));
+            }
             // What the engine left out of the page, pointing to Messages.
             if let Some(part) = self.session.omitted_status(window) {
                 status.push(crate::content::text_in(texts, &language, &part));
@@ -2650,8 +2654,8 @@ impl Shell {
         let tool = self.tools.get(&window);
         let tool_view = ToolView::new(&self.session, window);
         let mut overlay = ifpdf_view_commands::Overlay::default();
-        // The page's triangle of omissions and its wrench of repairs, whatever tool is on.
-        //
+        // The page's triangle, of errors in the file and of omissions, and its wrench of repairs,
+        // whatever tool is on.
         self.session.omitted_overlay(window, &mut overlay);
         if let Some(check) = self.session.check(window) {
             check.overlay(&PanelView::new(&self.session, window), &mut overlay);
@@ -2682,7 +2686,7 @@ impl Shell {
             overlay: overlay.marks,
             popup,
             tags,
-            signs: self.session.omitted_boxes(window),
+            signs: self.session.signs(window),
             // The box stays clear of the pointer's own place, not of the one brought.
             deeper: self.session.deeper(window).map(|mut deeper| {
                 if let Some(brought) = self.lent.get(&window).and_then(|lent| lent.brought) {

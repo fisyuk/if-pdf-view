@@ -15,6 +15,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 use ifpdf_view_drawing::Overlay;
+use ifpdf_view_extension::Level;
 use serde_json::json;
 
 use super::{AppWindow, RunContext, Session, WindowId, WindowRequest};
@@ -1232,7 +1233,17 @@ impl Session {
         };
         let dimmed = !matches!(switch, RowSwitch::At(_));
         vec![
-            tab_row(vec![Content::Mark { icon, label: name }, named], dimmed),
+            tab_row(
+                vec![
+                    Content::Mark {
+                        icon,
+                        label: name,
+                        level: Level::Note,
+                    },
+                    named,
+                ],
+                dimmed,
+            ),
             tab_row(vec![blank_mark(), Content::Label(line)], false),
         ]
     }
@@ -1269,6 +1280,7 @@ fn blank_mark() -> Content {
     Content::Mark {
         icon: Icon::NONE,
         label: Text::Plain(String::new()),
+        level: Level::Note,
     }
 }
 

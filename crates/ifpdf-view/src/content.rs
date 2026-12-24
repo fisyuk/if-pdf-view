@@ -34,6 +34,7 @@ use ifpdf_view_commands::{
     Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NOTE_FIELD, PAGE_GO, PickOption, Takes,
     Text, TextKey, Texts, TreeNode, Units, ZOOM_IN, ZOOM_OUT,
 };
+use ifpdf_view_extension::Level;
 use masonry::TextAlign;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
@@ -56,6 +57,7 @@ use crate::widgets::choice::Choice;
 use crate::widgets::detail::{Detail, Lines};
 use crate::widgets::elided::Elided;
 use crate::widgets::graph::GraphView;
+use crate::widgets::icon::INK;
 use crate::widgets::icon::IconButton;
 use crate::widgets::ink_row::{Cells, FactRow, Facts, InkRow, Meter, Rule};
 use crate::widgets::link::Link;
@@ -602,6 +604,15 @@ const WRONG: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(255, 110
 /// A warned name or value of a block of facts:
 /// `#f0c04a`, the picture's.
 const WARNING: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(0xf0, 0xc0, 0x4a);
+
+/// The color of a mark of `level` in a panel.
+pub(crate) const fn level_color(level: Level) -> masonry::peniko::Color {
+    match level {
+        Level::Error => WRONG,
+        Level::Warning => WARNING,
+        Level::Note => INK,
+    }
+}
 
 /// The secondary text's color.
 pub(crate) const SECONDARY: masonry::peniko::Color =
@@ -1331,8 +1342,9 @@ pub(crate) fn build(
             };
             NewWidget::new(line).with_props(Gap::ZERO).erased()
         }
-        Content::Mark { icon, label } => {
-            NewWidget::new(IconMark::new(*icon, text(texts, label))).erased()
+        Content::Mark { icon, label, level } => {
+            let mark = IconMark::new(*icon, text(texts, label), level_color(*level));
+            NewWidget::new(mark).erased()
         }
         Content::Meter { text: shown, area } => {
             let area = area.as_ref().map(|area| text(texts, area));
@@ -1384,7 +1396,7 @@ pub(crate) fn build(
                 .with_fixed_spacer(8.0.px())
                 .with(NewWidget::new(Rule), 1.0);
             if let Some((icon, tip)) = mark {
-                let mark = NewWidget::new(IconMark::new(*icon, text(texts, tip)));
+                let mark = NewWidget::new(IconMark::new(*icon, text(texts, tip), INK));
                 line = line.with_fixed_spacer(4.0.px()).with_fixed(mark);
             }
             NewWidget::new(line).erased()
@@ -1454,6 +1466,7 @@ pub(crate) fn build(
             bound.push((label.id(), Bound::Note));
             label.erased()
         }
+        Content::Whole(shown) => wrapped(texts, shown, masonry::theme::TEXT_COLOR).erased(),
         // Across the width it is offered, a flex row asking for all of it: the text cut before
         // the slot at the right end, which is there in every state.
         Content::Tipped { label, tip, remove } => {

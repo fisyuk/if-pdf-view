@@ -106,6 +106,9 @@ const FIELDS: &[(&str, &[&str])] = &[
             "made",
             "made_bytes",
             "make_ms",
+            "remark_errors",
+            "remark_warnings",
+            "remark_notes",
         ],
     ),
     (

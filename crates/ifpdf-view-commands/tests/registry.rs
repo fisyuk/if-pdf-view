@@ -1081,6 +1081,17 @@ fn every_text_is_in_english_and_russian() {
         "repaired-mark-tip",
         "omitted-repaired-mark-tip",
         "repaired-unplaced",
+        // What the maker of a made PDF says of it.
+        "status-remark-errors",
+        "status-remark-warnings",
+        "status-remark-both",
+        "remarks-title",
+        "remark-error",
+        "remark-warning",
+        "remarks-mark",
+        "remarks-mark-tip",
+        "remarks-warning-mark",
+        "remarks-warning-mark-tip",
     ] {
         keys.push(TextKey::message(message));
     }

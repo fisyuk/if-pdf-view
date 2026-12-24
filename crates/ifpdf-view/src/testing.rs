@@ -165,6 +165,11 @@ impl frame::Focus for TestHarness<SettingsRoot> {
     }
 }
 
+/// The toy of a format that gives a PDF, with remarks about it.
+#[cfg(test)]
+#[path = "../../ifpdf-view-commands/tests/wrapped/mod.rs"]
+pub(crate) mod wrapped;
+
 /// A document window with no display. It stands for a program: an [`App`], registered as the
 /// program registers it. The frame is made as on Linux, so its pictures are the same everywhere.
 ///

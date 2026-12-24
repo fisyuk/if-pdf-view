@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
     Around, Content, DrawState, Error, FrameState, GuestMaker, Language, Live, Origin, PagePoint,
-    PanelView, Pressure, Registrar, RunContext, Session, Text, ViewExtension, WindowId, Zoom,
+    PanelView, Pressure, Registrar, RunContext, Session, Sign, Text, ViewExtension, WindowId, Zoom,
 };
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{ROUGH_K, Tile};
@@ -1244,16 +1244,47 @@ fn a_reader_at_rest_is_let_go_in_time() {
 
 /// what names the file goes by the file's own SHA-256, not by the key of its tiles,
 /// which has its reader in it. A report takes the file and finds it the one opened; an own frame
-/// is kept for the file. So of a file a PDF was made of, whose log has the length of both.
+/// is kept for the file. So of a file a PDF was made of, whose log has the length of both and the
+/// numbers of its remarks by level, with no text of theirs.
 #[test]
 fn a_file_is_told_by_its_own_hash() {
     let make = counted(&Arc::default(), &Arc::default());
     told_by_its_own_hash(Bench::new("told", make), "Sheet", &sheet_file(), None);
-    let (pdf, bench) = (pdf_file(), Bench::wrapped("told-made", &Arc::default()));
-    told_by_its_own_hash(bench, "Wrapped", &wrapped::wrap(&pdf), Some(pdf.len()));
+    let (pdf, switches) = (pdf_file(), Arc::<wrapped::Switches>::default());
+    let (given, bench) = (pdf.clone(), Bench::wrapped("told-made", &switches));
+    switches.makes(move |reach| {
+        let of = |level| wire::Remark {
+            level,
+            text: wire::Text::Plain(A_NAME.to_string()),
+        };
+        let levels = [
+            wire::Level::Note,
+            wire::Level::Error,
+            wire::Level::Warning,
+            wire::Level::Note,
+            wire::Level::Note,
+            wire::Level::Warning,
+        ];
+        wrapped::give(reach, &given, levels.map(of).to_vec())
+    });
+    let numbers = [
+        ("made_bytes", pdf.len()),
+        ("remark_errors", 1),
+        ("remark_warnings", 2),
+        ("remark_notes", 3),
+    ];
+    told_by_its_own_hash(bench, "Wrapped", &wrapped::wrap(&pdf), Some(numbers));
 }
 
-fn told_by_its_own_hash(mut first: Bench, extension: &str, bytes: &[u8], made: Option<usize>) {
+/// A name out of the file, in the text of its remarks.
+const A_NAME: &str = "Holm Grotesk Nine";
+
+fn told_by_its_own_hash(
+    mut first: Bench,
+    extension: &str,
+    bytes: &[u8],
+    made: Option<[(&str, usize); 4]>,
+) {
     let w = first.window;
     first.open(w, &format!("a.{extension}"), bytes);
     first.settle();
@@ -1279,7 +1310,18 @@ fn told_by_its_own_hash(mut first: Bench, extension: &str, bytes: &[u8], made: O
         .find(|line| line["event"] == "document")
         .expect("its document line");
     assert_eq!(line["bytes"], bytes.len(), "{line}");
-    assert_eq!(line.get("made_bytes"), made.map(|n| json!(n)).as_ref());
+    let logged = [
+        "made_bytes",
+        "remark_errors",
+        "remark_warnings",
+        "remark_notes",
+    ];
+    for name in logged {
+        let number = made.and_then(|made| made.into_iter().find(|(field, _)| *field == name));
+        let number = number.map(|(_, number)| json!(number));
+        assert_eq!(line.get(name), number.as_ref(), "{name}: {line}");
+    }
+    assert!(!log.contains(A_NAME), "a remark's text is in the log");
 
     let rect = json!({ "page": 1, "left": 10, "bottom": 10, "right": 100, "top": 100 });
     first.run(w, "repeat.own", json!({ "rect": rect }));
@@ -1485,7 +1527,7 @@ fn what_is_given_is_checked() {
     let given = |bytes: Vec<u8>| {
         let reason = ifpdf_view_document::Document::open(bytes.clone()).err();
         let reason = reason.expect("no PDF to the engine").to_string();
-        let gives = making(move |reach| give(reach, &bytes, 0));
+        let gives = making(move |reach| give(reach, &bytes, Vec::new()));
         (gives, "format.pdf", reason)
     };
     let torn = |name: &'static str| {
@@ -1541,7 +1583,7 @@ fn what_is_given_is_checked() {
             (
                 making(move |reach| {
                     breaks.breaks.store(true, Ordering::SeqCst);
-                    give(reach, &ends, 0)
+                    give(reach, &ends, Vec::new())
                 }),
                 "format.failed",
                 "the maker's end breaks".to_string(),
@@ -1570,8 +1612,8 @@ fn what_is_given_is_checked() {
             "a remark, an argument nobody named",
             (
                 making(move |reach| {
-                    give(reach, &whole, 0)?;
-                    let remarks = vec![remark("nobody_named", 1)];
+                    give(reach, &whole, Vec::new())?;
+                    let remarks = vec![remark("nobody_named", 1).into()];
                     Ok(wire::Response::Made { remarks })
                 }),
                 "format.failed",
@@ -1643,7 +1685,7 @@ fn a_stop_reaches_a_making_that_computes() {
             while !may_return.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            wrapped::give(reach, &given, 0)
+            wrapped::give(reach, &given, Vec::new())
         });
         bench.open(w, "a.wrapped", &wrapped::wrap(&pdf));
         let began = Arc::clone(&switches);
@@ -1712,7 +1754,7 @@ fn makings_leave_the_drawing_free() {
         while !may_return.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        wrapped::give(reach, &given, 0)
+        wrapped::give(reach, &given, Vec::new())
     });
     let mut bench = Bench::wrapped("free", &switches);
     let makings = [bench.window, bench.window()];
@@ -1748,7 +1790,7 @@ fn no_save_replaces_the_source_of_a_made_pdf() {
         while !may_return.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        wrapped::give(reach, &given, 0)
+        wrapped::give(reach, &given, Vec::new())
     });
     let mut bench = Bench::wrapped("save", &switches);
     let (w, source) = (bench.window, wrapped::wrap(&pdf));
@@ -1772,8 +1814,154 @@ fn no_save_replaces_the_source_of_a_made_pdf() {
     assert!(std::fs::read(&file).expect("the source") == source);
 }
 
-/// the first hundred remarks of a making stand in Messages in their order, before what the
-/// engine left out of the page, and go with the document.
+/// What `rows` of a section say, each by its form.
+fn rows_of(content: Content) -> Vec<String> {
+    match content {
+        Content::List(rows) => rows.iter().map(|row| format!("{row:?}")).collect(),
+        content => panic!("{content:?}"),
+    }
+}
+
+/// Messages has the remarks of a making by level, errors first, each level in the order
+/// given; of more than the hundred shown the notes go first, then the warnings. A name out of the
+/// file neither turns nor breaks the line of its text.
+#[test]
+fn remarks_stand_by_level_and_no_error_is_dropped() {
+    use wire::Level::{Error, Note, Warning};
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let mut bench = Bench::wrapped("levels", &switches);
+    let (w, pdf) = (bench.window, pdf_file());
+    let mut shown = |levels: Vec<wire::Level>, name: &str| -> Vec<(wire::Level, usize)> {
+        let (given, of) = (pdf.clone(), levels.clone());
+        let mut remarks: Vec<_> = (1..)
+            .zip(of)
+            .map(|(n, level)| wrapped::told(level, n))
+            .collect();
+        let first = remarks.iter_mut().find(|remark| remark.level == Error);
+        if let Some(wire::Text::Message { args, .. }) = first.map(|remark| &mut remark.text) {
+            args[0].1 = "7\n\u{202e}8".to_string();
+        }
+        switches.makes(move |reach| wrapped::give(reach, &given, remarks.clone()));
+        bench.open(w, name, &wrapped::wrap(&pdf));
+        bench.settle();
+        assert_eq!(bench.message(), None);
+        let rows = rows_of(bench.section(w, "view.messages"));
+        let mut level = Note;
+        let mut found = Vec::new();
+        for row in &rows {
+            if row.contains("\"remark-error\"") {
+                level = Error;
+            } else if row.contains("\"remark-warning\"") {
+                level = Warning;
+            } else if row.contains("sample-remark") {
+                let number = row.split("(\"n\", \"").nth(1).expect("its number");
+                let number = number.split('"').next().expect("its end");
+                let first = levels.iter().position(|level| *level == Error);
+                let number = match number {
+                    // The first error's own argument, a space for the two characters.
+                    "7 8" => first.expect("an error") + 1,
+                    number => number.parse().expect("a number"),
+                };
+                found.push((std::mem::replace(&mut level, Note), number));
+            }
+        }
+        found
+    };
+    let of = |levels: &[wire::Level], level: wire::Level| -> Vec<(wire::Level, usize)> {
+        ((1..).zip(levels))
+            .filter(|(_, of)| **of == level)
+            .map(|(n, _)| (level, n))
+            .collect()
+    };
+    let by_level = |levels: &[wire::Level]| -> Vec<(wire::Level, usize)> {
+        let all = [Error, Warning, Note]
+            .map(|level| of(levels, level))
+            .concat();
+        all.into_iter().take(wire::REMARKS_MAX).collect()
+    };
+
+    let mut mixed: Vec<_> = (0..wire::REMARKS_MAX)
+        .map(|n| if n % 3 == 1 { Warning } else { Note })
+        .collect();
+    mixed.push(Error);
+    let told = shown(mixed.clone(), "mixed.wrapped");
+    assert_eq!(told, by_level(&mixed));
+    assert_eq!(told[0], (Error, wire::REMARKS_MAX + 1));
+
+    let many = [vec![Warning; 90], vec![Error; 20]].concat();
+    let told = shown(many.clone(), "many.wrapped");
+    assert_eq!(told, by_level(&many));
+    assert_eq!(told[19..=20], [(Error, 110), (Warning, 1)]);
+}
+
+/// a warning and an error are seen with the panels closed, by the status line, and have in
+/// Messages the triangle in the color of their level and its word; notes stand there by their text
+/// alone.
+#[test]
+fn an_error_and_a_warning_are_told_apart() {
+    use wire::Level::{Error, Warning};
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let mut bench = Bench::wrapped("signs", &switches);
+    let (w, pdf) = (bench.window, pdf_file());
+    let status = |key: &str, args: Vec<(&'static str, &str)>| Text::Message {
+        key: ifpdf_view_commands::TextKey::message(key),
+        args: (args.into_iter())
+            .map(|(name, number)| (name, number.to_string()))
+            .collect(),
+    };
+    let note = || wire::Remark::from(wrapped::remark("n", 9));
+    let told = wrapped::told;
+    let cases = [
+        (
+            "errors and warnings",
+            vec![note(), told(Warning, 1), told(Error, 2), told(Error, 3)],
+            Some(status(
+                "status-remark-both",
+                vec![("errors", "2"), ("warnings", "1")],
+            )),
+            ["error", "text", "error", "text", "warning", "text", "text"].as_slice(),
+        ),
+        (
+            "errors",
+            vec![told(Error, 1), note()],
+            Some(status("status-remark-errors", vec![("errors", "1")])),
+            &["error", "text", "text"],
+        ),
+        (
+            "warnings",
+            vec![told(Warning, 1), told(Warning, 2)],
+            Some(status("status-remark-warnings", vec![("warnings", "2")])),
+            &["warning", "text", "warning", "text"],
+        ),
+        ("notes", vec![note(), note()], None, &["text", "text"]),
+        ("nothing", Vec::new(), None, &[]),
+    ];
+    for (what, remarks, line, kinds) in cases {
+        let given = pdf.clone();
+        switches.makes(move |reach| wrapped::give(reach, &given, remarks.clone()));
+        bench.open(w, "a.wrapped", &wrapped::wrap(&pdf));
+        bench.settle();
+        assert_eq!(bench.session.remarks_status(w), line, "{what}");
+        let rows = rows_of(bench.section(w, "view.messages"));
+        let headed = rows[0].contains("\"remarks-title\"");
+        assert_eq!(headed, !kinds.is_empty(), "{what}: {rows:?}");
+        let found: Vec<_> = (rows.iter().skip(usize::from(headed)))
+            .take_while(|row| !row.contains("\"omitted-title\""))
+            .map(|row| match row {
+                row if row.starts_with("Whole(") => "text",
+                row if row.contains("\"remark-error\"") && row.contains("level: Error") => "error",
+                row if row.contains("\"remark-warning\"") && row.contains("level: Warning") => {
+                    "warning"
+                }
+                row => panic!("{what}: {row}"),
+            })
+            .collect();
+        assert_eq!(found, kinds, "{what}");
+    }
+}
+
+/// the remarks of a making stand in Messages before what the engine left out of the page,
+/// and go with the document.
 #[test]
 fn remarks_stand_in_messages() {
     let switches: Arc<wrapped::Switches> = Arc::default();
@@ -1781,28 +1969,19 @@ fn remarks_stand_in_messages() {
     let (w, plain) = (bench.window, bench.window());
     let pdf = ifpdf_view_document::testing::omissions_pdf();
     let given = pdf.clone();
-    switches.makes(move |reach| wrapped::give(reach, &given, wire::REMARKS_MAX + 1));
+    let remarks = vec![
+        wrapped::remark("n", 1).into(),
+        wrapped::remark("n", 2).into(),
+    ];
+    switches.makes(move |reach| wrapped::give(reach, &given, remarks.clone()));
     bench.open(w, "a.wrapped", &wrapped::wrap(&pdf));
     bench.open(plain, "a.pdf", &pdf);
     bench.settle();
-    let rows = |bench: &Bench, window| match bench.section(window, "view.messages") {
-        Content::List(rows) => rows
-            .iter()
-            .map(|row| format!("{row:?}"))
-            .collect::<Vec<_>>(),
-        content => panic!("{content:?}"),
-    };
+    let rows = |bench: &Bench, window| rows_of(bench.section(window, "view.messages"));
     let (told, left_out) = (rows(&bench, w), rows(&bench, plain));
     assert!(!left_out.is_empty());
-    let (remarks, rest) = told.split_at(wire::REMARKS_MAX);
-    for (n, row) in (1..).zip(remarks) {
-        let of = format!("\"{n}\"");
-        assert!(
-            row.contains("sample-remark") && row.contains(&of),
-            "{n}: {row}"
-        );
-    }
-    assert_eq!(rest, left_out);
+    // The heading and the two texts.
+    assert_eq!(told[3..], left_out);
     bench.open(w, "b.pdf", &pdf);
     bench.settle();
     assert_eq!(rows(&bench, w), left_out);
@@ -1915,4 +2094,272 @@ fn a_pdf_is_asked_about_by_its_declared_name() {
         assert_eq!(told, row.made.then_some(settings), "{what}");
         assert_eq!(bench.tiles(w), bench.tiles(plain), "{what}");
     }
+}
+
+/// Four pages of 100 × 100 points: a clean one, one with a fill the engine draws with a repair (a
+/// real has no exponent, ISO 32000-2, 7.3.3), one with an image it leaves out (its color space is
+/// `/Pattern`, not allowed by Table 87 there), and one with both.
+fn faults_pdf() -> Vec<u8> {
+    let mended = "10 40 .2e2 20 re f ";
+    let missing = "q 20 0 0 20 60 10 cm BI /W 1 /H 1 /CS /Pattern /BPC 8 ID 0 EI Q ";
+    let page = |faults: &str| {
+        let content = format!("0 0 0 1 k 10 80 80 12 re f {faults}");
+        ("<< >>".to_string(), content.into_bytes())
+    };
+    let pages = [
+        page(""),
+        page(mended),
+        page(missing),
+        page(&[missing, mended].concat()),
+    ];
+    pages_pdf(100.0, 100.0, &pages)
+}
+
+fn key(id: &str) -> Text {
+    Text::Key(ifpdf_view_commands::TextKey::message(id))
+}
+
+/// The tooltip of `sentences`, joined by a space.
+fn tip(sentences: &[&str]) -> Text {
+    if let [one] = sentences {
+        return key(one);
+    }
+    let mut parts = Vec::new();
+    for sentence in sentences {
+        parts.extend((!parts.is_empty()).then(|| Text::Plain(" ".to_string())));
+        parts.push(key(sentence));
+    }
+    Text::Join(parts)
+}
+
+/// The signs Pages shows at the page shown: their names and levels, and the tooltip of all.
+fn in_pages(bench: &Bench, window: WindowId) -> Option<(Vec<(Text, wire::Level)>, Text)> {
+    let content = bench.section(window, ifpdf_view_commands::PAGES);
+    let all = match content {
+        Content::List(items) => items,
+        content => vec![content],
+    };
+    let signs = all.into_iter().find_map(|item| match item {
+        Content::Thumbnails(pages) => Some(pages.signs),
+        _ => None,
+    });
+    let signs = signs.expect("the pages in small")?;
+    let marks = signs.marks.into_iter();
+    Some((
+        marks.map(|(_, name, level)| (name, level)).collect(),
+        signs.tip,
+    ))
+}
+
+/// The middle of a sign's box.
+fn middle(sign: &Sign) -> [f64; 2] {
+    let [left, top, right, bottom] = sign.at;
+    [(left + right) / 2.0, (top + bottom) / 2.0]
+}
+
+/// one triangle for an error or a warning about the file and an
+/// object not drawn, in the color of the worst, which its name and its press go by, its tooltip a
+/// sentence for each; the wrench yellow beside it; the same in Pages, one tooltip for both signs;
+/// the rows of Messages in the same colors.
+#[test]
+fn a_sign_has_the_color_and_the_heading_of_the_worst() {
+    use wire::Level::{Error, Note, Warning};
+    type Says = (
+        wire::Level,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+    );
+    let missing: Says = (
+        Error,
+        "omitted-mark",
+        "omitted-title",
+        &["omitted-mark-tip"],
+    );
+    // What is said about the file, the triangle of a page drawn whole, and of one with an object
+    // not drawn.
+    let cases: [(Option<wire::Level>, Option<Says>, Says); 4] = [
+        (None, None, missing),
+        (Some(Note), None, missing),
+        (
+            Some(Warning),
+            Some((
+                Warning,
+                "remarks-warning-mark",
+                "remarks-title",
+                &["remarks-warning-mark-tip"],
+            )),
+            (
+                Error,
+                "omitted-mark",
+                "omitted-title",
+                &["omitted-mark-tip", "remarks-warning-mark-tip"],
+            ),
+        ),
+        (
+            Some(Error),
+            Some((
+                Error,
+                "remarks-mark",
+                "remarks-title",
+                &["remarks-mark-tip"],
+            )),
+            (
+                Error,
+                "remarks-mark",
+                "remarks-title",
+                &["remarks-mark-tip", "omitted-mark-tip"],
+            ),
+        ),
+    ];
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let mut bench = Bench::wrapped("worst", &switches);
+    let (w, pdf) = (bench.window, faults_pdf());
+    for (file, whole, lacking) in cases {
+        let given = pdf.clone();
+        switches.makes(move |reach| {
+            let remarks = file.map(|level| wrapped::told(level, 1));
+            wrapped::give(reach, &given, remarks.into_iter().collect())
+        });
+        bench.open(w, "a.wrapped", &wrapped::wrap(&pdf));
+        bench.settle();
+        let pages = [
+            (1, whole, false),
+            (2, whole, true),
+            (3, Some(lacking), false),
+            (4, Some(lacking), true),
+        ];
+        for (page, triangle, mended) in pages {
+            let what = format!("{file:?}, page {page}");
+            bench.run(w, "view.page.go", json!({ "page": page }));
+            bench.settle();
+            let wrench: Option<Says> = mended.then_some((
+                Warning,
+                "repaired-mark",
+                "repaired-title",
+                &["repaired-mark-tip"],
+            ));
+            let signs = bench.session.signs(w);
+            for (sign, says) in signs.iter().zip([triangle, wrench]) {
+                let found = sign.as_ref().map(|sign| {
+                    let press = bench.session.omitted_press(w, middle(sign));
+                    assert_eq!(press, Some(sign.heading), "{what}");
+                    (
+                        sign.level,
+                        sign.name.clone(),
+                        sign.heading,
+                        sign.tip.clone(),
+                    )
+                });
+                let says =
+                    says.map(|(level, name, heading, tips)| (level, key(name), heading, tip(tips)));
+                assert_eq!(found, says, "{what}");
+            }
+
+            let mut overlay = ifpdf_view_commands::Overlay::default();
+            bench.session.omitted_overlay(w, &mut overlay);
+            let filled: Vec<_> = (overlay.marks.iter())
+                .filter(|mark| matches!(mark.shape, ifpdf_view_commands::Shape::Polygon(_)))
+                .map(|mark| mark.style)
+                .collect();
+            let all = || triangle.iter().chain(&wrench);
+            let colors: Vec<_> = all()
+                .map(|(level, ..)| ifpdf_view_commands::Style::Sign(*level))
+                .collect();
+            assert_eq!(filled, colors, "{what}");
+
+            let marks: Vec<_> = all().map(|(level, name, ..)| (key(name), *level)).collect();
+            let sentences: Vec<_> = all().flat_map(|(.., tips)| tips.iter().copied()).collect();
+            let both = matches!(file, None | Some(Note)) && page == 4;
+            let says = match both {
+                true => key("omitted-repaired-mark-tip"),
+                false => tip(&sentences),
+            };
+            let expected = (!marks.is_empty()).then_some((marks, says));
+            assert_eq!(in_pages(&bench, w), expected, "{what}, in Pages");
+
+            let rows = rows_of(bench.section(w, "view.messages"));
+            for (heading, level, stands) in [
+                ("omitted-title", Error, page > 2),
+                ("repaired-title", Warning, mended),
+            ] {
+                let marks: Vec<_> = (rows.iter())
+                    .filter(|row| {
+                        row.contains(&format!("label: {:?}", key(heading)))
+                            && row.starts_with("Row")
+                    })
+                    .collect();
+                assert_eq!(!marks.is_empty(), stands, "{what}: {rows:?}");
+                let colored = |row: &&String| row.contains(&format!("level: {level:?}"));
+                assert!(marks.iter().all(colored), "{what}: {marks:?}");
+            }
+        }
+    }
+}
+
+/// the sign of an error in the file stands from the opening on, before
+/// a page is drawn, in every window, on every page, at any zoom, and in Pages, with every panel
+/// closed, till the file is opened without the error.
+#[test]
+fn an_error_stays_at_the_page() {
+    use wire::Level::{Error, Note, Warning};
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let mut bench = Bench::wrapped("stays", &switches);
+    let (w, second) = (bench.window, bench.window());
+    let pdf = pdf_file();
+    let make = |remarks: Vec<wire::Remark>| {
+        let given = pdf.clone();
+        switches.makes(move |reach| wrapped::give(reach, &given, remarks.clone()));
+    };
+    let stands = |bench: &Bench, window: WindowId| -> [f64; 4] {
+        let drawer = bench.session.arrangement(window).expect("a window");
+        assert_eq!(drawer.drawer, None, "every panel closed");
+        let [triangle, wrench] = bench.session.signs(window);
+        assert_eq!(wrench, None);
+        let triangle = triangle.expect("the triangle");
+        assert_eq!(triangle.level, Error);
+        let pages = in_pages(bench, window);
+        assert_eq!(
+            pages,
+            Some((vec![(key("remarks-mark"), Error)], key("remarks-mark-tip")))
+        );
+        triangle.at
+    };
+    assert_eq!(bench.session.signs(w), [None, None], "the empty view");
+
+    make(vec![wrapped::told(Error, 1)]);
+    for window in [w, second] {
+        bench.open(window, "a.wrapped", &wrapped::wrap(&pdf));
+        bench.until("the document opens", |session| {
+            (session.view(window)).is_some_and(|view| view.document().is_some())
+        });
+        let view = bench.session.view(window).expect("the window");
+        assert!(view.shown().is_none(), "nothing is drawn yet");
+        stands(&bench, window);
+        bench.settle();
+        stands(&bench, window);
+    }
+    for page in [2, 1] {
+        bench.run(w, "view.page.go", json!({ "page": page }));
+        stands(&bench, w);
+        bench.settle();
+        stands(&bench, w);
+    }
+    // The page past the area: the sign at the area's own corner, 8 inside it.
+    bench.run(w, "view.zoom.set", json!({ "scale": 32 }));
+    bench.settle();
+    assert_eq!(stands(&bench, w), [776.0, 8.0, 792.0, 24.0]);
+
+    make(vec![wrapped::told(Warning, 1)]);
+    bench.open(w, "b.wrapped", &wrapped::wrap(&pdf));
+    bench.settle();
+    let [triangle, _] = bench.session.signs(w);
+    assert_eq!(triangle.map(|sign| sign.level), Some(Warning));
+    for remarks in [vec![wrapped::told(Note, 1)], Vec::new()] {
+        make(remarks);
+        bench.open(w, "b.wrapped", &wrapped::wrap(&pdf));
+        bench.settle();
+        assert_eq!(bench.session.signs(w), [None, None]);
+    }
+    stands(&bench, second);
 }

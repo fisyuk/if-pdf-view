@@ -16,6 +16,7 @@ use std::sync::{Arc, Barrier, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ifpdf_view_drawing::{Drawn, ImageFilter, KeptCounts, Region};
+use ifpdf_view_extension::Level;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -1974,6 +1975,13 @@ impl Session {
                     .with("made", Value::Text(made.id.clone()))
                     .with("made_bytes", bytes)
                     .with("make_ms", made.time);
+                for (field, level) in [
+                    ("remark_errors", Level::Error),
+                    ("remark_warnings", Level::Warning),
+                    ("remark_notes", Level::Note),
+                ] {
+                    event = event.with(field, crate::remarks::count(&open.remarks, level));
+                }
             }
         }
         self.timing.push(event);

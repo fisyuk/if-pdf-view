@@ -28,6 +28,6 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - A plus after a row's number says that there may be more objects, whose places are unknown.
 - While the drawer is open, the objects of a "Repaired" row are outlined with a dashed line. Where there are more than 25 of them, or not all their places are known, they are outlined only after a click on the row.
 - An object that is not drawn at all is listed under "Not Drawn" alone.
-- A warning triangle at the page's corner stands for what is not drawn, a wrench for what is repaired. Rest the pointer on a sign to read what it says; a screen reader finds the two as buttons.
+- A red warning triangle at the page's corner stands for what is not drawn, wholly or in part, a yellow wrench for what is drawn with a repair. Rest the pointer on a sign to read what it says; a screen reader finds the two as buttons.
 - A click on the triangle opens {panel:view.messages} at "Not Drawn", one on the wrench at "Repaired", also when the drawer is open and scrolled elsewhere.
-- The same signs mark the page in {panel:view.pages}, and the status line counts the repairs by defect.
+- The same signs, as red and yellow outlines, mark the page in {panel:view.pages} and stand at the rows of the drawer, and the status line counts the repairs by defect.

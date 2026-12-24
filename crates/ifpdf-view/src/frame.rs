@@ -2091,22 +2091,25 @@ const NOTE_UNDER: f64 = 18.0;
 const NOTE_OVER: f64 = 24.0;
 
 /// How much nearer than the list's gap the item at `at` of a drawer stands to the one above it:
-/// notes one after another under a row are one text, line under line. A note after a tree is of the
-/// whole tree and not of its last row, so it keeps the list's gap.
+/// notes one after another under a row are one text, line under line. A text shown whole right under
+/// a row is its note too, but the next one is a text of its own and keeps the list's gap.
+/// A note after a tree is of the whole tree and not of its last row, so it keeps the gap as well.
 fn nearer(items: &[Content], at: usize) -> f64 {
     let note = |item: &&Content| matches!(item, Content::Note(_));
     let before = items.get(..at).unwrap_or_default();
     let notes = before.iter().rev().take_while(note).count();
+    let whole = matches!(before.last(), Some(Content::Whole(_)));
+    let under = notes + usize::from(whole);
     if !matches!(
-        before.iter().rev().nth(notes),
+        before.iter().rev().nth(under),
         Some(Content::Row { tree: None, .. })
     ) {
         return 0.0;
     }
     let gap = DEFAULT_GAP.get();
-    match (items.get(at), notes) {
-        (Some(Content::Note(_)), 0) => (ROW + LINE) / 2.0 + gap - NOTE_UNDER,
-        (Some(Content::Note(_)), _) => gap,
+    match (items.get(at), under) {
+        (Some(Content::Note(_) | Content::Whole(_)), 0) => (ROW + LINE) / 2.0 + gap - NOTE_UNDER,
+        (Some(Content::Note(_)), _) if !whole => gap,
         (Some(Content::Row { .. }), 1..) => (LINE + ROW) / 2.0 + gap - NOTE_OVER,
         (Some(Content::Heading { .. }), 1..) => LINE + gap - NOTE_OVER,
         _ => 0.0,
@@ -4473,7 +4476,7 @@ pub(crate) mod tests {
             shown.overlay.iter().any(|mark| {
                 matches!(mark.shape, ifpdf_view_commands::Shape::Polygon(_))
                     && mark.space == ifpdf_view_commands::Space::Surface
-                    && mark.style == ifpdf_view_commands::Style::Warning
+                    && matches!(mark.style, ifpdf_view_commands::Style::Sign(_))
             })
         };
         let status = data(&bench).status;
@@ -4494,7 +4497,7 @@ pub(crate) mod tests {
         let shown = bench.shell.shown(bench.window);
         let left = shown.overlay.iter().find_map(|mark| match &mark.shape {
             ifpdf_view_commands::Shape::Polygon(points)
-                if mark.style == ifpdf_view_commands::Style::Warning =>
+                if matches!(mark.style, ifpdf_view_commands::Style::Sign(_)) =>
             {
                 points.iter().map(|point| point[0]).reduce(f64::min)
             }
@@ -4511,7 +4514,7 @@ pub(crate) mod tests {
         let shown = bench.shell.shown(bench.window);
         let triangle_at = shown.overlay.iter().find_map(|mark| match &mark.shape {
             ifpdf_view_commands::Shape::Polygon(points)
-                if mark.style == ifpdf_view_commands::Style::Warning =>
+                if matches!(mark.style, ifpdf_view_commands::Style::Sign(_)) =>
             {
                 let xs = points.iter().map(|point| point[0]);
                 let ys = points.iter().map(|point| point[1]);
@@ -4662,6 +4665,172 @@ pub(crate) mod tests {
         assert_render_snapshot!(bench.harness, "repaired_1_beside_missing");
     }
 
+    /// The toy of a format that gives a PDF, registered as a module is.
+    struct Wraps(Arc<testing::wrapped::Switches>);
+
+    impl Extension for Wraps {
+        fn name(&self) -> &'static str {
+            "test.wraps"
+        }
+
+        fn register(
+            &self,
+            r: &mut ifpdf_view_commands::Registrar,
+        ) -> Result<(), ifpdf_view_commands::Error> {
+            let maker = testing::wrapped::maker(&self.0);
+            r.guest_made(ifpdf_view_commands::Origin::Module, maker)
+        }
+    }
+
+    /// A window showing the PDF `pdf` the toy makes of a file, with `remarks` about it.
+    fn told_of(
+        render: Arc<dyn Render>,
+        (size, scale): ((u32, u32), f64),
+        pdf: Vec<u8>,
+        remarks: Vec<ifpdf_view_extension::Remark>,
+    ) -> Bench {
+        use testing::wrapped::{Switches, give, wrap};
+        static FILES: AtomicUsize = AtomicUsize::new(0);
+        let file = FILES.fetch_add(1, Ordering::Relaxed);
+        let name = format!("ifpdf-view-remarks-{}-{file}.wrapped", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, wrap(&pdf)).expect("the file is written");
+        let switches: Arc<Switches> = Arc::default();
+        switches.makes(move |reach| give(reach, &pdf, remarks.clone()));
+        let mut bench = bench_at(render, size, scale, &[&Wraps(switches)]);
+        let open = Invocation::open_path(path.to_str().expect("a Unicode path"));
+        bench.shell.run(bench.window, open);
+        pump(&mut bench);
+        std::fs::remove_file(&path).expect("the file goes");
+        bench
+    }
+
+    fn about(level: ifpdf_view_extension::Level, text: &str) -> ifpdf_view_extension::Remark {
+        ifpdf_view_extension::Remark {
+            level,
+            text: ifpdf_view_extension::Text::Plain(text.to_string()),
+        }
+    }
+
+    /// what the triangle says changes where its box does not: a warning about the
+    /// file, then on another page an object not drawn too. Its name, its tooltip and the heading
+    /// its press opens Messages at are the new ones. Defect: the texts of the page before.
+    #[test]
+    fn a_sign_says_what_it_stands_for_where_its_box_stays() {
+        use crate::widgets::page_sign::PageSign;
+        use ifpdf_view_extension::Level;
+
+        let pdf = ifpdf_view_document::testing::info_pdf();
+        let remarks = vec![testing::wrapped::told(Level::Warning, 1)];
+        let render = Arc::new(Omits(&[]));
+        let mut bench = told_of(render, ((1200, 750), 1.0), pdf, remarks);
+        run(&mut bench, "view.zoom.set", json!({ "scale": 8.0 }));
+        let mut says = |page: usize| {
+            run(&mut bench, PAGE_GO.as_str(), json!({ "page": page }));
+            pump(&mut bench);
+            let surface = bench.harness.get_widget(crate::view::SURFACE);
+            let children = surface.children();
+            let sign = (children.iter())
+                .find_map(|child| child.downcast::<PageSign>())
+                .expect("the triangle");
+            let says = sign.inner().says().clone();
+            (rect(&bench, sign.id()), says)
+        };
+        let (at, warned) = says(2);
+        assert_eq!(
+            (warned.name.as_str(), warned.tip.as_str(), warned.heading),
+            (
+                "File with warnings",
+                "This file has warnings: they are in Messages.",
+                "remarks-title"
+            )
+        );
+        let (still, both) = says(1);
+        assert_eq!(still, at, "the box stays");
+        assert_eq!(
+            (both.name.as_str(), both.tip.as_str(), both.heading),
+            (
+                "Drawn with omissions",
+                "Drawn with omissions: the objects are in Messages. \
+                 This file has warnings: they are in Messages.",
+                "omitted-title"
+            )
+        );
+    }
+
+    /// Messages with three errors, a warning and a note about the file over an object not
+    /// drawn, the triangle at the page and those of the rows red, the warning's yellow, each text
+    /// whole. Defects: a text cut or run out of the drawer, a sign's color of the wrong level.
+    #[test]
+    fn the_remarks_about_a_file_in_the_window() {
+        use ifpdf_view_extension::{Level, Remark, Text};
+
+        let remarks = vec![
+            Remark::from(Text::Plain("Made from 2 pages.".to_string())),
+            about(
+                Level::Warning,
+                "The font HolmGrotesk-Medium is taken from the system: its letters may differ.",
+            ),
+            about(
+                Level::Error,
+                "The font AldermoorCondensed-ExtraBoldItalicDisplay is not on this computer: the \
+                 text in it is set in another font, and its lines may break elsewhere.",
+            ),
+            about(
+                Level::Error,
+                "The font Quillon-Book is not on this computer.",
+            ),
+            about(Level::Error, "The picture back.tif was not found."),
+        ];
+        let pdf = ifpdf_view_document::testing::unmodeled_pdf();
+        let mut bench = told_of(Arc::new(EngineRender), ((1200, 750), 1.0), pdf, remarks);
+        let messages = json!({ "id": ifpdf_view_commands::MESSAGES, "open": true });
+        run(&mut bench, "window.drawer", messages);
+        pump(&mut bench);
+        assert_render_snapshot!(bench.harness, "remarks_1_messages");
+    }
+
+    /// with every panel closed, a warning about the file and an object drawn with a repair:
+    /// the yellow triangle and the yellow wrench, and the status line. While the window waits for
+    /// its level, the veil dims the page round the triangle and not the triangle. Defect: a sign that
+    /// needs a panel, a warning in red, a sign under the veil.
+    #[test]
+    fn a_warning_about_a_file_with_every_panel_closed() {
+        use ifpdf_view_extension::Level;
+
+        // A real has no exponent (ISO 32000-2, 7.3.3): the engine reads it another way.
+        let content = b"0 0.8 0.6 0 k 10 80 80 12 re f 10 40 .2e2 20 re f".to_vec();
+        let page = [("<< >>".to_string(), content)];
+        let pdf = ifpdf_view_document::testing::pages_pdf(100.0, 100.0, &page);
+        let remarks = vec![about(Level::Warning, "A warning")];
+        let mut bench = told_of(Arc::new(EngineRender), ((900, 600), 1.0), pdf, remarks);
+        run(&mut bench, "window.side", json!({ "shown": false }));
+        run(&mut bench, "view.zoom.set", json!({ "scale": 4.0 }));
+        pump(&mut bench);
+        assert_render_snapshot!(bench.harness, "remarks_2_warning");
+
+        let surface = bench.harness.get_widget(crate::view::SURFACE);
+        let sign = (surface.children().iter())
+            .find_map(|child| child.downcast::<crate::widgets::page_sign::PageSign>())
+            .expect("the triangle")
+            .id();
+        let at = rect(&bench, sign);
+        let clear = bench.harness.render();
+        let mut shown = bench.shell.shown(bench.window);
+        shown.preparing = Some(0.43);
+        let texts = bench.shell.texts();
+        view::refresh(&mut bench.harness, &shown, texts);
+        let veiled = bench.harness.render();
+        let spots = (at.y0 as u32..at.y1 as u32)
+            .flat_map(|y| (at.x0 as u32..at.x1 as u32).map(move |x| (x, y)));
+        let (filled, round): (Vec<_>, Vec<_>) =
+            spots.partition(|(x, y)| clear.get_pixel(*x, *y).0[..3] == [255, 200, 0]);
+        let same = |(x, y): &(u32, u32)| clear.get_pixel(*x, *y) == veiled.get_pixel(*x, *y);
+        assert!(!filled.is_empty(), "the yellow triangle");
+        assert!(!round.iter().all(same), "the veil is over the page");
+        assert!(filled.iter().all(same), "the veil is not over the sign");
+    }
+
     /// [`OwnPage`] with thirty fills left out and one repair, two repairs once the flag is on.
     ///
     struct Faulty(Arc<std::sync::atomic::AtomicBool>);
@@ -4780,8 +4949,10 @@ pub(crate) mod tests {
             [rect(bench, item).y0 - shown.y0, column.y1 - shown.y1]
         };
         let sign = |bench: &mut Bench, which: usize| {
-            let boxes = bench.shell.session().omitted_boxes(bench.window);
-            let [left, top, right, bottom] = boxes[which].expect("the sign");
+            let [left, top, right, bottom] = {
+                let signs = bench.shell.session().signs(bench.window);
+                signs[which].as_ref().expect("the sign").at
+            };
             let surface = rect(bench, bench.harness.get_widget(crate::view::SURFACE).id());
             let middle = Vec2::new((left + right) / 2.0, (top + bottom) / 2.0);
             bench.harness.mouse_move(surface.origin() + middle);

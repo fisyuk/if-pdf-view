@@ -81,8 +81,24 @@
 //! | Over 2 GiB, nothing given, no PDF, cut off, encrypted | the PDF made of the file cannot be opened, with the reason |
 //!
 //! Any of these ends the opening of that file alone. What the person should know of a PDF that was
-//! made goes back as the remarks of [`Response::Made`]: the section Messages shows the first
-//! [`REMARKS_MAX`] as long as the document is open.
+//! made goes back as the remarks of [`Response::Made`], each a [`Remark`] of a [`Level`]. The
+//! document opens whatever they say: a file that must not open is a failure.
+//!
+//! | Level | Where the person sees it, as long as the document is open |
+//! |---|---|
+//! | [`Level::Note`] | the section Messages |
+//! | [`Level::Warning`] | Messages, the status line, and a yellow triangle at the page |
+//! | [`Level::Error`] | Messages, the status line, and a red triangle at the page |
+//!
+//! The triangle stands on every page, at every zoom, with every panel closed, and nothing hides it;
+//! a press on it opens Messages. Where something of the page is not drawn it is red too: it has the
+//! color of the worst.
+//!
+//! Messages shows errors first, then warnings, then notes, each in the order given, at most
+//! [`REMARKS_MAX`]: what goes over it goes from the notes first, then from the warnings, so an error
+//! is never dropped for a note. Put the main thing first in a text: Messages is a narrow column, where a
+//! text wraps and is never cut. Each run of characters in an argument or a [`Text::Plain`] that disturb a
+//! text ([`disturbs`]) becomes one space.
 //!
 //! ## An example
 //!
@@ -121,7 +137,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 12);
+pub const INTERFACE: (u16, u16) = (0, 13);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1774,11 +1790,45 @@ pub enum Response {
     /// Of [`Request::TakesPdf`]. `true`: View asks for [`Request::Make`]. `false`: View opens the file
     /// as the PDF it is.
     TakesPdf(bool),
-    /// Of [`Request::Make`]: the PDF is given whole. What the person should know of it, at most
-    /// [`REMARKS_MAX`], in the order shown.
+    /// Of [`Request::Make`]: the PDF is given whole. What the person should know of it, shown by
+    /// level, each level in the order given ([`Level`]).
     Made {
-        remarks: Vec<Text>,
+        remarks: Vec<Remark>,
     },
+}
+
+/// How much a remark matters to the person.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// Good to know: in Messages alone.
+    #[default]
+    Note,
+    /// Something to check: a yellow triangle at the page and a word in the status line.
+    Warning,
+    /// What is shown is wrong or may print wrong: a red triangle at the page and a word in the
+    /// status line, as long as the document is open.
+    Error,
+}
+
+/// What the person should know of a made PDF ([`Response::Made`]). An error is no failure: the
+/// document opens.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remark {
+    #[serde(default)]
+    pub level: Level,
+    pub text: Text,
+}
+
+/// A note.
+impl From<Text> for Remark {
+    fn from(text: Text) -> Remark {
+        Remark {
+            level: Level::default(),
+            text,
+        }
+    }
 }
 
 /// What a command asks View to do once it has run, in the window it ran in.
@@ -3252,7 +3302,8 @@ pub enum Described {
 /// The most pages and inks of a file ([`Sheets`]).
 pub const PAGES_MAX: usize = 10_000;
 pub const INKS_MAX: usize = 64;
-/// The most remarks of a made PDF View shows ([`Response::Made`]).
+/// The most remarks of a made PDF View shows ([`Response::Made`]); what goes over it goes from the
+/// notes first, then from the warnings.
 pub const REMARKS_MAX: usize = 100;
 /// The longest name of a page, an ink or a format, bytes of UTF-8.
 pub const NAME_MAX: usize = 255;

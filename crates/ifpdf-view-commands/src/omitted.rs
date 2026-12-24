@@ -3,7 +3,8 @@
 //! the lists under the window's last message in
 //! Messages, a row per object left out and a row per defect repaired; the frames of the rows shown
 //! while Messages is open; the marks "Drawn with omissions" and "Drawn with repairs" of the page
-//! shown, its triangle and its wrench; and the commands `omitted.show`, `omitted.list`,
+//! shown, its triangle, which stands for the errors and warnings about the file too, and
+//! its wrench; and the commands `omitted.show`, `omitted.list`,
 //! `omitted.others`, `omitted.rows`, `repaired.show` and `repaired.list`.
 //!
 //! The sets are the cache's, by the window's document and its `Drawn::options()`
@@ -22,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ifpdf_view_drawing::{Kind, Omission, PageNotes, Reason, Repair, RepairReason};
+use ifpdf_view_extension::Level;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,6 +32,7 @@ use super::{Session, WindowId};
 use crate::arrangement::PAGE_GO;
 use crate::panels::{MESSAGES, WRONG_ICON};
 use crate::registry::{Command, CommandId, NoOutput, Spec};
+use crate::remarks::{self, REMARKS_TITLE};
 use crate::session::thumbnails::Signs;
 use crate::view::{DrawState, View, apply, invert};
 use crate::{
@@ -103,6 +106,80 @@ const WRENCH: [[f64; 2]; 21] = [
     [8.7, 3.6],
 ];
 
+/// A sign at the page: its box in the area, left, top, right and
+/// bottom, how bad what it stands for is, and what it says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sign {
+    pub at: [f64; 4],
+    /// Its color: red for an error, yellow for a warning.
+    pub level: Level,
+    pub name: Text,
+    pub tip: Text,
+    /// The text key of the heading its press opens Messages at.
+    pub heading: &'static str,
+}
+
+/// What a sign may stand for: how bad it is, the sign's name, a sentence of its tooltip, and the
+/// heading in Messages.
+struct Cause {
+    level: Level,
+    name: &'static str,
+    tip: &'static str,
+    heading: &'static str,
+}
+
+const FILE_ERRORS: Cause = Cause {
+    level: Level::Error,
+    name: "remarks-mark",
+    tip: "remarks-mark-tip",
+    heading: REMARKS_TITLE,
+};
+const MISSING: Cause = Cause {
+    level: Level::Error,
+    name: "omitted-mark",
+    tip: "omitted-mark-tip",
+    heading: OMITTED_TITLE,
+};
+const FILE_WARNINGS: Cause = Cause {
+    level: Level::Warning,
+    name: "remarks-warning-mark",
+    tip: "remarks-warning-mark-tip",
+    heading: REMARKS_TITLE,
+};
+/// The wrench's one cause.
+const MENDED: Cause = Cause {
+    level: Level::Warning,
+    name: "repaired-mark",
+    tip: "repaired-mark-tip",
+    heading: REPAIRED_TITLE,
+};
+
+/// What the triangle stands for, the worst first, whose color, name and heading it has: the worst
+/// remark about the file is of the level `file`, and an object of the page is `missing`.
+fn causes(file: Level, missing: bool) -> Vec<&'static Cause> {
+    let causes = [
+        (file == Level::Error).then_some(&FILE_ERRORS),
+        missing.then_some(&MISSING),
+        (file == Level::Warning).then_some(&FILE_WARNINGS),
+    ];
+    causes.into_iter().flatten().collect()
+}
+
+/// A tooltip of a sentence for each cause.
+fn sentences(causes: &[&Cause]) -> Text {
+    if let [one] = causes {
+        return key(one.tip);
+    }
+    let mut parts = Vec::new();
+    for cause in causes {
+        if !parts.is_empty() {
+            parts.push(Text::Plain(" ".to_string()));
+        }
+        parts.push(key(cause.tip));
+    }
+    Text::Join(parts)
+}
+
 /// The open row of the lists in Messages: one of either, by its index from 0 in the page's list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Opened {
@@ -169,12 +246,6 @@ impl Omitted {
     fn number(&self) -> Option<String> {
         let count = self.met.len() + self.inks.len();
         (count > 0).then(|| at_least(count, self.more()))
-    }
-
-    /// Whether Pages marks `page`: the page shown, when its notice has anything, exactly when the
-    /// triangle stands.
-    fn marked(&self, page: usize) -> bool {
-        page == self.page && self.any()
     }
 
     /// The object rows of Messages in order: the records that meet in the engine's order, each
@@ -498,15 +569,17 @@ impl Session {
         })
     }
 
-    /// The top left corners in the area of the signs at the page: the triangle's, when the window's
-    /// notice has anything, and the wrench's, when "Repaired" has a row. The
-    /// wrench alone stands in the triangle's place, which never depends on it; with the triangle,
-    /// right of it, or left of it where it would cross the area's right edge. A sign's box,
-    /// [`SIGN`] on a side, is the overlay's, the press's and the pointer's.
-    fn signs(&self, window: WindowId) -> [Option<[f64; 2]>; 2] {
+    /// The signs at the page that stand, the triangle and the wrench: the triangle, when the
+    /// window's notice has anything or the file has errors or warnings, which are known before
+    /// the page is drawn, and the wrench, when "Repaired" has a row.
+    /// The wrench alone stands in the triangle's place, which never depends on it; with the
+    /// triangle, right of it, or left of it where it would cross the area's right edge. A sign's
+    /// box, [`SIGN`] on a side, is the overlay's, the press's, the pointer's and that of its texts.
+    pub fn signs(&self, window: WindowId) -> [Option<Sign>; 2] {
         let missing = (self.omitted(window)).is_some_and(|omitted| omitted.any());
+        let causes = causes(remarks::worst(self.remarks(window)), missing);
         let mended = (self.repaired(window)).is_some_and(|repaired| !repaired.rows.is_empty());
-        let place = (missing || mended).then(|| self.sign_place(window));
+        let place = (!causes.is_empty() || mended).then(|| self.sign_place(window));
         let Some(([left, top], width)) = place.flatten() else {
             return [None, None];
         };
@@ -515,18 +588,19 @@ impl Session {
         } else {
             left - SIGN - BETWEEN
         };
-        let wrench = if missing { beside } else { left };
-        [
-            missing.then_some([left, top]),
-            mended.then_some([wrench, top]),
-        ]
-    }
-
-    /// The boxes in the area of the signs at the page that stand, the triangle's and the wrench's:
-    /// left, top, right, bottom.
-    pub fn omitted_boxes(&self, window: WindowId) -> [Option<[f64; 4]>; 2] {
-        (self.signs(window))
-            .map(|sign| sign.map(|[left, top]| [left, top, left + SIGN, top + SIGN]))
+        let wrench = if causes.is_empty() { left } else { beside };
+        let sign = |left: f64, causes: &[&Cause]| {
+            let worst = causes.first()?;
+            Some(Sign {
+                at: [left, top, left + SIGN, top + SIGN],
+                level: worst.level,
+                name: key(worst.name),
+                tip: sentences(causes),
+                heading: worst.heading,
+            })
+        };
+        let mended = if mended { &[&MENDED][..] } else { &[] };
+        [sign(left, &causes), sign(wrench, mended)]
     }
 
     /// The top left corner of the first sign at the page, and the area's width: 6 outside the shown
@@ -554,12 +628,10 @@ impl Session {
     /// text key of its heading in Messages: a primary press there is the sign's, ahead of the
     /// current tool.
     pub fn omitted_press(&self, window: WindowId, at: [f64; 2]) -> Option<&'static str> {
-        let headings = [OMITTED_TITLE, REPAIRED_TITLE];
-        (self.signs(window).into_iter().zip(headings)).find_map(|(sign, heading)| {
-            let [left, top] = sign?;
-            let inside =
-                (left..=left + SIGN).contains(&at[0]) && (top..=top + SIGN).contains(&at[1]);
-            inside.then_some(heading)
+        self.signs(window).into_iter().flatten().find_map(|sign| {
+            let [left, top, right, bottom] = sign.at;
+            let inside = (left..=right).contains(&at[0]) && (top..=bottom).contains(&at[1]);
+            inside.then_some(sign.heading)
         })
     }
 
@@ -573,14 +645,14 @@ impl Session {
     }
 
     /// What the engine left out of the part of the page shown the window shows, on it: the
-    /// triangle when the window's notice has anything, 16 logical pixels in
-    /// [`Style::Warning`], and in the same size and style the wrench when the window has a repair
-    /// ([`Session::signs`]); and while Messages is the window's open drawer, the frames of the
+    /// signs at the page ([`Session::signs`]), the triangle and the wrench, 16 logical pixels in
+    /// [`Style::Sign`] of their level; and while Messages is the window's open drawer, the frames of the
     /// repairs ([`Repaired::frames`]) and over them a frame of each object row Messages shows that
     /// has bounds, strong for the window's open one, whatever tool is current.
     pub fn omitted_overlay(&self, window: WindowId, overlay: &mut Overlay) {
         let [triangle, wrench] = self.signs(window);
-        if let Some([left, top]) = triangle {
+        if let Some(Sign { at, level, .. }) = triangle {
+            let [left, top, ..] = at;
             let middle = left + SIGN / 2.0;
             let shapes = [
                 Shape::Polygon(vec![
@@ -588,22 +660,23 @@ impl Session {
                     [left + SIGN, top + SIGN],
                     [left, top + SIGN],
                 ]),
-                Shape::Line([middle, top + 6.0], [middle, top + 10.5]),
-                Shape::Line([middle, top + 12.5], [middle, top + 13.0]),
+                Shape::Line([middle, top + 6.0], [middle, top + 11.0]),
+                Shape::Line([middle, top + 12.0], [middle, top + 14.0]),
             ];
             for shape in shapes {
                 overlay.push(Mark {
                     space: Space::Surface,
                     shape,
-                    style: Style::Warning,
+                    style: Style::Sign(level),
                 });
             }
         }
-        if let Some([left, top]) = wrench {
+        if let Some(Sign { at, level, .. }) = wrench {
+            let [left, top, ..] = at;
             overlay.push(Mark {
                 space: Space::Surface,
                 shape: Shape::Polygon(WRENCH.map(|[x, y]| [left + x, top + y]).to_vec()),
-                style: Style::Warning,
+                style: Style::Sign(level),
             });
         }
         let drawer =
@@ -804,6 +877,7 @@ fn triangle() -> Content {
     Content::Mark {
         icon: WRONG_ICON,
         label: key("omitted-title"),
+        level: MISSING.level,
     }
 }
 
@@ -811,6 +885,7 @@ fn wrench() -> Content {
     Content::Mark {
         icon: REPAIRED_ICON,
         label: key("repaired-title"),
+        level: MENDED.level,
     }
 }
 
@@ -1118,29 +1193,33 @@ pub(crate) fn messages(omitted: &Omitted, repaired: Option<&Repaired>) -> Vec<Co
     out
 }
 
-/// The signs of `page` in Pages, which stand at the page shown alone: the triangle, the wrench or
-/// both, and the tooltip that says which. `None` for a page with neither.
+/// The signs of the page shown in Pages, the ones at the page: the triangle, the wrench or both,
+/// and one tooltip for both, a sentence for each cause; an omission and a repair with nothing said
+/// about the file have a sentence of their own. `None` with neither sign.
 pub(crate) fn marked_page(
+    file: Level,
     omitted: &Omitted,
     repaired: Option<&Repaired>,
-    page: usize,
 ) -> Option<Signs> {
-    let missing = omitted.marked(page);
-    let mended = page == omitted.page && repaired.is_some_and(|repaired| !repaired.rows.is_empty());
-    let tip = match (missing, mended) {
-        (true, true) => "omitted-repaired-mark-tip",
-        (true, false) => "omitted-mark-tip",
-        (false, true) => "repaired-mark-tip",
-        (false, false) => return None,
-    };
-    let mark = |stands: bool, icon, label| stands.then(|| (icon, key(label)));
+    let missing = omitted.any();
+    let mended = repaired.is_some_and(|repaired| !repaired.rows.is_empty());
+    let mut all = causes(file, missing);
+    let triangle = all.first().copied();
+    all.extend(mended.then_some(&MENDED));
+    if all.is_empty() {
+        return None;
+    }
+    let mark = |cause: &Cause, icon| (icon, key(cause.name), cause.level);
     let marks = [
-        mark(missing, WRONG_ICON, "omitted-mark"),
-        mark(mended, REPAIRED_ICON, "repaired-mark"),
+        triangle.map(|cause| mark(cause, WRONG_ICON)),
+        mended.then(|| mark(&MENDED, REPAIRED_ICON)),
     ];
     Some(Signs {
         marks: marks.into_iter().flatten().collect(),
-        tip: key(tip),
+        tip: match (file, missing && mended) {
+            (Level::Note, true) => key("omitted-repaired-mark-tip"),
+            _ => sentences(&all),
+        },
     })
 }
 

@@ -21,12 +21,14 @@ use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, BezPath, Point, Rect, RoundedRect, Size, Stroke, Vec2};
 use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::parley::Layout as TextLayout;
+use masonry::peniko::Color;
 use masonry::theme::FOCUS_COLOR;
 use tracing::{Span, trace_span};
 
 use super::elided::lay_text;
 use super::icon::{CURRENT, HOVER, INK, path_of};
 use super::tip;
+use crate::content::level_color;
 use crate::frame::HAIRLINE;
 use crate::surface::{PAPER, Piece, piece_rect, pieces};
 
@@ -433,9 +435,9 @@ pub(crate) struct Cell {
     /// The width asked for a picture.
     size: f64,
     current: bool,
-    /// The signs at it: what their tooltip says, their icons.
+    /// The signs at it: what their tooltip says, their icons in their colors.
     tip: Option<String>,
-    paths: Vec<BezPath>,
+    paths: Vec<(BezPath, Color)>,
     picture: Option<(Arc<ViewImage>, Vec<Piece>)>,
     number: Option<TextLayout<BrushIndex>>,
 }
@@ -480,7 +482,10 @@ impl Cell {
         }
         if self.tip.as_ref() != tip {
             let marks = (shown.signs.iter().filter(|_| current)).flat_map(|signs| &signs.marks);
-            self.paths = marks.filter_map(|(icon, _)| path_of(*icon)).collect();
+            // A sentence of the tooltip for each cause: with the same one the colors are the same.
+            self.paths = marks
+                .filter_map(|(icon, _, level)| Some((path_of(*icon)?, level_color(*level))))
+                .collect();
             self.tip = tip.cloned();
         }
         (self.size, self.current) = (shown.size, current);
@@ -684,10 +689,10 @@ impl Widget for Cell {
             let at = Vec2::new(left, sheet.y1 + NUMBER - baseline);
             render_text(painter, Affine::translate(at), number, &[INK.into()], true);
             let mut x = left + f64::from(number.width());
-            for path in &self.paths {
+            for (path, color) in &self.paths {
                 let at = Affine::translate((x + GAP, sheet.y1 + NUMBER - 12.0));
                 let icon = at * Affine::scale(SIGN / 24.0) * path.clone();
-                painter.stroke(icon, &Stroke::new(1.5), INK).draw();
+                painter.stroke(icon, &Stroke::new(1.5), *color).draw();
                 x += GAP + SIGN;
             }
         }

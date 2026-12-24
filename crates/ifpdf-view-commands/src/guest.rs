@@ -913,6 +913,7 @@ impl Hosted {
             W::Mark { icon: mark, label } => Content::Mark {
                 icon: self.icon(mark),
                 label: text(label)?,
+                level: wire::Level::Note,
             },
             W::Meter {
                 text: reading,

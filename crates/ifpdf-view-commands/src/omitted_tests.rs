@@ -299,7 +299,7 @@ fn signs(marks: &[Mark]) -> Vec<&[[f64; 2]]> {
     (marks.iter())
         .filter_map(|mark| match &mark.shape {
             Shape::Polygon(points)
-                if mark.space == Space::Surface && mark.style == Style::Warning =>
+                if mark.space == Space::Surface && matches!(mark.style, Style::Sign(_)) =>
             {
                 Some(points.as_slice())
             }
@@ -1402,7 +1402,7 @@ fn the_wrench_stands_where_repaired_has_a_row() {
             Content::Thumbnails(pages) => {
                 let signs = pages.signs.as_ref()?;
                 let marks: Vec<&str> = (signs.marks.iter())
-                    .filter_map(|(icon, _)| match *icon {
+                    .filter_map(|(icon, _, _)| match *icon {
                         WRONG_ICON => Some("!"),
                         REPAIRED_ICON => Some("~"),
                         _ => None,

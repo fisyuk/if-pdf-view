@@ -18,13 +18,14 @@ use ifpdf_view_document::{
 };
 use ifpdf_view_drawing::canceled;
 use ifpdf_view_extension as wire;
-use ifpdf_view_extension::{Gives, Guest, INKS_MAX, NAME_MAX, PAGES_MAX, REMARKS_MAX, Reach};
+use ifpdf_view_extension::{Gives, Guest, INKS_MAX, NAME_MAX, PAGES_MAX, Reach};
 use serde_json::Value;
 
 use super::readers::{Place, Readers, Share};
 use super::{GuestMaker, Hosted, Origin};
+use crate::Error;
 use crate::jobs::{JobError, JobStop, STACK, panic_message};
-use crate::{Error, Text};
+use crate::remarks::{self, Remark};
 
 /// The most bytes a call of `read` gives the reader of a document, and a call of `give` takes.
 const READ_MAX: u32 = 16 << 20;
@@ -413,7 +414,8 @@ impl Format {
         }
     }
 
-    /// The PDF the extension makes of the file `name` of `bytes`, opened, with its remarks:
+    /// The PDF the extension makes of the file `name` of `bytes`, opened, with its remarks in the
+    /// order every reader has them ([`remarks::kept`]):
     /// an instance of its own, told `Make`, `settings` its
     /// extension's as the opening began. Refused with the extension off or stopped.
     pub(crate) fn make(
@@ -422,7 +424,7 @@ impl Format {
         bytes: Arc<Vec<u8>>,
         settings: &Value,
         stop: &JobStop,
-    ) -> Result<(Document, Vec<Text>), JobError> {
+    ) -> Result<(Document, Vec<Remark>), JobError> {
         if let Some(error) = self.hosted.refusal() {
             return Err(JobError::Failed(error));
         }
@@ -458,13 +460,19 @@ impl Format {
             }
             Ok(Ok(_)) => return Err(failed("an answer out of place to `make`")),
         };
-        let dropped = remarks.len().saturating_sub(REMARKS_MAX);
+        let (remarks, dropped) = remarks::kept(remarks);
         if dropped > 0 {
             tracing::warn!(format = %self.decl.id, dropped, "more remarks than are shown");
         }
-        let remarks = (remarks.into_iter().take(REMARKS_MAX))
-            .map(|remark| self.hosted.text(remark))
-            .collect::<Result<Vec<_>, _>>()
+        let remarks = (remarks.into_iter())
+            .map(|remark| {
+                let text = self.hosted.text(remarks::clean(remark.text))?;
+                Ok(Remark {
+                    level: remark.level,
+                    text,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()
             .map_err(|reason| failed(&reason))?;
         let time = started.elapsed();
         let started = Instant::now();

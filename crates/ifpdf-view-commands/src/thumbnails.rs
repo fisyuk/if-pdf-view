@@ -13,6 +13,7 @@ use ifpdf_view_drawing::{
     CUT_PAGE_BYTES, Drawn, Field, InkKind, Kept, Overlay, PlatesRequest, Render, ShownInk,
     ShownInks, Tile, ViewImage,
 };
+use ifpdf_view_extension::Level;
 
 use super::schedule::{compose_tile, plates_request, refused_tile};
 use super::timing::JobLog;
@@ -41,11 +42,11 @@ const PLAIN: [f64; 2] = [595.0, 842.0];
 #[derive(Debug, PartialEq)]
 pub struct Shapes(pub Vec<[f64; 2]>);
 
-/// The signs at a page: the icons with their names, and the tooltip that
-/// says which stand there.
+/// The signs at a page: the icons with their names and how bad what they
+/// stand for is, their color, and the tooltip that says which stand there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Signs {
-    pub marks: Vec<(Icon, Text)>,
+    pub marks: Vec<(Icon, Text, Level)>,
     pub tip: Text,
 }
 
@@ -113,7 +114,8 @@ impl Session {
         let document = view.document()?;
         let signs = self.omitted(window).and_then(|omitted| {
             let repaired = self.repaired(window);
-            omitted::marked_page(&omitted, repaired.as_deref(), view.page())
+            let file = crate::remarks::worst(self.remarks(window));
+            omitted::marked_page(file, &omitted, repaired.as_deref())
         });
         Some(Thumbnails {
             document,

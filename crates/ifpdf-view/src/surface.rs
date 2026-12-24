@@ -23,12 +23,13 @@ use ifpdf_view_commands::timing::Paint;
 use ifpdf_view_commands::units::in_unit;
 use ifpdf_view_commands::{
     BOX_COLORS, Button, Content, DEEPER_SIDE, DeeperShown, Icon, Mark, Mods, Orientation,
-    PointerKind, Popup, Reticle, Shape, Space, Style, SurfacePoint, Tag, Text, Texts, Units,
+    PointerKind, Popup, Reticle, Shape, Sign, Space, Style, SurfacePoint, Tag, Text, Texts, Units,
     box_sizes,
 };
 use ifpdf_view_drawing::{
     PageBoxes, Region, ShownRect, TILE_SIDE, ViewImage, tile_cells, tile_region,
 };
+use ifpdf_view_extension::Level;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ActionCtx, ChildrenIds, CollectionWidget, ComposeCtx, CursorIcon, ErasedAction,
@@ -245,9 +246,10 @@ pub(crate) struct Surface {
     tag_marks: Vec<TagMark>,
     tag_hovers: Vec<WidgetPod<Inert>>,
     hover: Option<usize>,
-    /// The signs at the page that stand, the triangle and the wrench, each with its box, and the
-    /// language of their texts.
+    /// The signs at the page that stand, the triangle and the wrench, each with its box, what they
+    /// were made of and the language of their texts.
     signs: [Option<(Rect, WidgetPod<PageSign>)>; 2],
+    signs_shown: [Option<Sign>; 2],
     signs_language: String,
     /// The buttons seen pressed and not yet released, and the pointer's last point.
     held: Vec<PointerButton>,
@@ -314,6 +316,7 @@ impl Default for Surface {
             mark_bound: Vec::new(),
             hover: None,
             signs: [None, None],
+            signs_shown: [None, None],
             signs_language: String::new(),
             size_labels: Vec::new(),
             box_lines: Vec::new(),
@@ -534,41 +537,38 @@ impl Surface {
         this.ctx.request_layout();
     }
 
-    /// The signs at the page at their `boxes`: made, moved and removed as those change, their texts
-    /// taken again in another language.
+    /// The signs at the page, `shown`: made, moved and removed as their boxes change, what they say
+    /// taken again as it changes or in another language.
     fn set_signs(
         this: &mut WidgetMut<'_, Self>,
-        boxes: [Option<[f64; 4]>; 2],
+        shown: &[Option<Sign>; 2],
         language: &str,
         texts: &Texts,
     ) {
-        let boxes = boxes.map(|sign| sign.map(|[l, t, r, b]| Rect::new(l, t, r, b)));
-        let stood = this.widget.signs.each_ref().map(|sign| {
-            let (at, _) = sign.as_ref()?;
-            Some(*at)
-        });
-        if stood == boxes && (boxes == [None, None] || this.widget.signs_language == language) {
+        let same_words = *shown == [None, None] || this.widget.signs_language == language;
+        if this.widget.signs_shown == *shown && same_words {
             return;
         }
-        let group = (boxes.iter().flatten().copied()).reduce(|all, one| all.union(one));
+        let place = |sign: &Sign| {
+            let [left, top, right, bottom] = sign.at;
+            Rect::new(left, top, right, bottom)
+        };
+        let group = (shown.iter().flatten().map(place)).reduce(|all, one| all.union(one));
         let (surface, look) = (this.ctx.widget_id(), this.widget.look);
-        let names = [
-            (["omitted-mark", "omitted-mark-tip"], "omitted-title"),
-            (["repaired-mark", "repaired-mark-tip"], "repaired-title"),
-        ];
         let mut signs = std::mem::take(&mut this.widget.signs);
-        for ((sign, at), (names, heading)) in signs.iter_mut().zip(boxes).zip(names) {
-            let Some(at) = at else {
+        for (sign, shown) in signs.iter_mut().zip(shown) {
+            let Some(shown) = shown else {
                 if let Some((_, pod)) = sign.take() {
                     this.ctx.remove_child(pod);
                 }
                 continue;
             };
-            let [name, tip] = names.map(|name| {
-                let key = Text::Key(ifpdf_view_commands::TextKey::message(name));
-                crate::content::text(texts, &key)
-            });
-            let says = Says { name, tip, heading };
+            let at = place(shown);
+            let says = Says {
+                name: crate::content::text(texts, &shown.name),
+                tip: crate::content::text(texts, &shown.tip),
+                heading: shown.heading,
+            };
             let group = group.unwrap_or(at) - at.origin().to_vec2();
             match sign {
                 Some((was, pod)) => {
@@ -582,6 +582,7 @@ impl Surface {
             }
         }
         this.widget.signs = signs;
+        this.widget.signs_shown = shown.clone();
         this.widget.signs_language = language.to_string();
         this.ctx.children_changed();
         this.ctx.request_layout();
@@ -844,7 +845,7 @@ impl Surface {
         // The boxes beside what the tool found, built again when they or the language change.
         let language = crate::content::language().tag().to_string();
         Surface::set_mark(this, shown.preparing, &language, texts);
-        Surface::set_signs(this, shown.signs, &language, texts);
+        Surface::set_signs(this, &shown.signs, &language, texts);
         let same_tags = match (&this.widget.tags, &shown.tags) {
             (Some(was), Some(now)) => Arc::ptr_eq(was, now),
             (was, now) => was.is_none() && now.is_none(),
@@ -1311,10 +1312,14 @@ enum Framed {
 }
 
 /// Corners as a closed line.
-fn closed([first, rest @ ..]: [Point; 4]) -> BezPath {
+fn closed(corners: impl IntoIterator<Item = Point>) -> BezPath {
     let mut path = BezPath::new();
-    path.move_to(first);
-    rest.into_iter().for_each(|corner| path.line_to(corner));
+    for (at, corner) in corners.into_iter().enumerate() {
+        match at {
+            0 => path.move_to(corner),
+            _ => path.line_to(corner),
+        }
+    }
     path.close_path();
     path
 }
@@ -1883,7 +1888,8 @@ pub(crate) fn mark_strokes(
     map: Option<Affine>,
     area: Rect,
 ) -> Vec<Line> {
-    let colored = |mark: &&Mark| selection(mark).is_some() || square(mark).is_some();
+    let colored =
+        |mark: &&Mark| selection(mark).is_some() || square(mark).is_some() || sign(mark).is_some();
     let marks = marks.iter().filter(|mark| !colored(mark));
     marks
         .flat_map(|mark| outline(mark, page, device, map, area))
@@ -1917,6 +1923,43 @@ fn square(mark: &Mark) -> Option<(Color, bool)> {
             Some((Color::from_rgb8(r, g, b), true))
         }
         _ => None,
+    }
+}
+
+/// A mark of a sign at the page: its own color, and that of its edge and of
+/// the mark on it, which differ in lightness from it: the page and the ground have any color.
+fn sign(mark: &Mark) -> Option<(Color, Color)> {
+    let Style::Sign(level) = mark.style else {
+        return None;
+    };
+    Some(match level {
+        Level::Error => (Color::from_rgb8(220, 0, 0), Color::WHITE),
+        Level::Warning | Level::Note => (
+            Color::from_rgb8(255, 200, 0),
+            Color::from_rgb8(0x20, 0x20, 0x20),
+        ),
+    })
+}
+
+/// Draws the signs at the page: a filled outline with an edge of 1 inside it, so that a sign keeps
+/// to its box, and the lines on it, 2 wide.
+fn draw_signs(painter: &mut Painter<'_>, marks: &[Mark]) {
+    for (mark, (color, edge)) in marks.iter().filter_map(|mark| Some((mark, sign(mark)?))) {
+        match &mark.shape {
+            Shape::Polygon(points) => {
+                let line = closed(points.iter().map(|[x, y]| Point::new(*x, *y)));
+                painter.fill(&line, color).draw();
+                painter.push_fill_clip(&line);
+                painter.stroke(&line, &Stroke::new(2.0), edge).draw();
+                painter.pop_clip();
+            }
+            Shape::Line(from, to) => {
+                let line = Line::new(Point::from((from[0], from[1])), (to[0], to[1]));
+                let stroke = Stroke::new(2.0).with_caps(Cap::Butt);
+                painter.stroke(line, &stroke, edge).draw();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -3518,6 +3561,7 @@ impl Widget for Surface {
             for mark in self.tag_marks.iter().filter(|mark| near.contains(mark.at)) {
                 draw_tag_mark(painter, mark);
             }
+            draw_signs(painter, &self.painted.marks);
             painter.pop_clip();
         }
         // Over the marks, as the page's signs are, and under the deeper zoom.
@@ -3526,6 +3570,7 @@ impl Widget for Surface {
         // The veil over the page while the window waits for its level, the mark over it.
         if self.mark.is_some() {
             painter.fill(area, VEIL).draw();
+            draw_signs(painter, &self.painted.marks);
         }
         for rect in [self.label_rect, self.popup_rect].into_iter().flatten() {
             painter.fill(rect, BESIDE_BACK).draw();

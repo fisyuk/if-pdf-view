@@ -61,6 +61,7 @@ mod prepare;
 pub mod problem;
 pub mod recent;
 mod registry;
+mod remarks;
 pub mod reopen;
 mod session;
 mod split;
@@ -156,7 +157,7 @@ pub use session::meter::{
 pub use session::misregistration::{MISREGISTRATION, MISREGISTRATION_AGAIN, MISREGISTRATION_APART};
 pub use session::modes::{Mode, PREVIEW, WIREFRAME};
 pub use session::omitted::{
-    OMITTED_LIST, OMITTED_OTHERS, OMITTED_ROWS, OMITTED_SHOW, REPAIRED_LIST, REPAIRED_SHOW,
+    OMITTED_LIST, OMITTED_OTHERS, OMITTED_ROWS, OMITTED_SHOW, REPAIRED_LIST, REPAIRED_SHOW, Sign,
 };
 pub use session::open_files::OpenFiles;
 pub use session::overlaps::OVERLAP;

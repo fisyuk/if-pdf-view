@@ -3,6 +3,8 @@
 //! never one of another format. A second format, `.asked`, is asked about a PDF's file and gives that
 //! file back. A test says by [`Switches`] what the making does in place of that.
 
+#![allow(dead_code, reason = "each crate that takes it in uses a part of it")]
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -48,17 +50,23 @@ impl Switches {
     }
 }
 
-/// `pdf` given in parts, `remarks` remarks numbered from one.
-pub fn give(reach: &mut dyn wire::Reach, pdf: &[u8], remarks: usize) -> Answer {
+/// `pdf` given in parts, with `remarks`.
+pub fn give(reach: &mut dyn wire::Reach, pdf: &[u8], remarks: Vec<wire::Remark>) -> Answer {
     for part in pdf.chunks(PART) {
         reach.give(part)?;
     }
-    Ok(wire::Response::Made {
-        remarks: (1..=remarks).map(|n| remark("n", n)).collect(),
-    })
+    Ok(wire::Response::Made { remarks })
 }
 
-/// A remark of the toy's own words with the argument `name`.
+/// A remark of `level`: the toy's own words with the number `n`.
+pub fn told(level: wire::Level, n: usize) -> wire::Remark {
+    wire::Remark {
+        level,
+        text: remark("n", n),
+    }
+}
+
+/// A remark's text, the toy's own words with the argument `name`.
 pub fn remark(name: &str, n: usize) -> wire::Text {
     wire::Text::Message {
         key: "sample-remark".to_string(),
@@ -156,7 +164,7 @@ impl wire::Guest for Toy {
                     bytes.drain(..START.len());
                     bytes.iter_mut().for_each(|byte| *byte = !*byte);
                 }
-                give(reach, &bytes, 0)
+                give(reach, &bytes, Vec::new())
             }
             _ => Ok(wire::Response::Done),
         }

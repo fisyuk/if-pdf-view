@@ -14,6 +14,7 @@ use ifpdf_view_document::{
     Applied, Dot, FileInfo, Layers, Node, Origin, Reading, ScreenLabel, info,
 };
 use ifpdf_view_drawing::{CHECKER_CELL, PageBoxes, ShownBox, SubstrateKind};
+use ifpdf_view_extension::Level;
 
 use crate::Error;
 use crate::WindowId;
@@ -789,6 +790,7 @@ fn empty() -> Content {
     Content::Mark {
         icon: Icon::NONE,
         label: plain(""),
+        level: Level::Note,
     }
 }
 
@@ -847,6 +849,7 @@ fn printed_row(layers: &Layers, state: &ViewLayers, differs: &[usize]) -> Conten
         Content::Mark {
             icon: DIFFERS_ICON,
             label: text.clone(),
+            level: Level::Note,
         }
     };
     Content::Row {
@@ -855,6 +858,7 @@ fn printed_row(layers: &Layers, state: &ViewLayers, differs: &[usize]) -> Conten
             Content::Mark {
                 icon: PRINTER_ICON,
                 label: key("layers-prints"),
+                level: Level::Note,
             },
             Content::Label(key("layers-printed")),
             mark,
@@ -980,6 +984,7 @@ fn layer_row(
         } else {
             "layers-not-printed"
         }),
+        level: Level::Note,
     };
     let others: Vec<String> = layers
         .sets_of(item)
@@ -993,10 +998,12 @@ fn layer_row(
         (_, true) => Content::Mark {
             icon: LOCK_ICON,
             label: key("layers-locked"),
+            level: Level::Note,
         },
         (Some(set), false) => Content::Mark {
             icon: RING_ICON,
             label: set.clone(),
+            level: Level::Note,
         },
         (None, false) => empty(),
     };
@@ -1430,8 +1437,7 @@ fn messages(cx: &PanelView<'_>) -> Content {
             args: error.args.clone(),
         }));
     }
-    let remarks = cx.session().remarks(cx.window()).iter();
-    rows.extend(remarks.cloned().map(Content::Label));
+    rows.extend(crate::remarks::messages(cx.session().remarks(cx.window())));
     match cx.session().omitted(cx.window()) {
         Some(omitted) => {
             let repaired = cx.session().repaired(cx.window());
@@ -2094,7 +2100,7 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 };
                 out.push(format!("{pad}{}{mark}", "  ".repeat(*depth as usize)));
             }
-            Content::Mark { icon, label } => {
+            Content::Mark { icon, label, .. } => {
                 if *icon != Icon::NONE {
                     out.push(format!("{pad}[{}]", text(texts, label)));
                 }
@@ -2184,7 +2190,9 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 let buttons: Vec<String> = buttons.collect();
                 out.push(format!("{pad}{indent}{}", buttons.join(" ")));
             }
-            Content::Note(note) => out.push(format!("{pad}{}", text(texts, note))),
+            Content::Note(note) | Content::Whole(note) => {
+                out.push(format!("{pad}{}", text(texts, note)));
+            }
             Content::Warning(note) => out.push(format!("{pad}! {}", text(texts, note))),
             Content::KindMark { tooltip, .. } => {
                 out.push(format!("{pad}~ {}", text(texts, tooltip)));

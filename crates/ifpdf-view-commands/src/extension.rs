@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 pub use ifpdf_view_extension::Lines;
-use ifpdf_view_extension::{Place, PlacePoint};
+use ifpdf_view_extension::{Level, Place, PlacePoint};
 use serde_json::Value;
 
 use crate::Error;
@@ -415,6 +415,10 @@ pub enum Style {
     /// [`Shape::Frame`], its dash going on round the corners.
     ///
     Dashed([u8; 3]),
+    /// A sign of View's own at the page, in [`Space::Surface`]: a
+    /// [`Shape::Polygon`] filled, its edge inside its outline, a [`Shape::Line`] a part of the mark
+    /// on it; red and white of an error, yellow and dark of a warning. Not of the interface.
+    Sign(Level),
 }
 
 /// The shape of a mark, in the coordinates of its space.
@@ -708,10 +712,13 @@ pub enum Content {
     },
     /// A 16 × 16 icon of ours with an accessible name; [`Icon::NONE`] an empty slot.
     /// In a row, a first `Mark` of [`Icon::NONE`] stands for a missing eye (24 wide), and a last
-    /// `Mark` keeps 8 to the row's right edge.
+    /// `Mark` keeps 8 to the row's right edge. `level` is its color, of the panel's own: of an
+    /// error red, of a warning yellow, else that of the text.
+    ///
     Mark {
         icon: Icon,
         label: Text,
+        level: Level,
     },
     /// A swatch's square cut into quadrants of up to four colors, then the label.
     Swatches {
@@ -752,6 +759,9 @@ pub enum Content {
     /// A line of the panel's secondary text, wrapping at the panel's width; the
     /// first and the last lines of the ink meter's pop-up.
     Note(Text),
+    /// A text in the primary color, wrapped at the panel's width, a word wider than it broken inside,
+    /// and never cut.
+    Whole(Text),
     /// A [`Content::Note`] in the warning yellow.
     ///
     Warning(Text),

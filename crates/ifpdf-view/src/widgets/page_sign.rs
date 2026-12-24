@@ -1,5 +1,5 @@
-//! A sign at the page, the triangle of what is not drawn or the wrench of what is repaired:
-//! a transparent child of the document surface that stands
+//! A sign at the page, the triangle of what is wrong with the file or not drawn or the wrench of
+//! what is repaired: a transparent child of the document surface that stands
 //! at the sign's box and says what the sign is, by the tooltip and to a screen reader. The surface's
 //! overlay paints the sign and the surface takes its press: the child handles no pointer event.
 //! It is no focus stop: Pages and the strip have the keyboard's way to Messages.
@@ -54,6 +54,11 @@ impl PageSign {
             this.ctx.request_accessibility_update();
         }
         this.widget.group = group;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn says(&self) -> &Says {
+        &self.says
     }
 
     /// The pointer's look over the surface, the sign's too.
