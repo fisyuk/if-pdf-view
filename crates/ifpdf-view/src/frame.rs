@@ -2515,7 +2515,8 @@ pub(crate) fn typed_run(bound: Bound, text: &str, left: bool) -> Option<Invocati
             key,
             decimals,
             length,
-        } => content::amount(run, key, (decimals, length), text),
+            range,
+        } => content::amount(run, key, (decimals, length), range, text),
         Bound::Count { run, key, given } => content::count(run, key, &given, text),
         Bound::Entry {
             run,
@@ -2545,7 +2546,7 @@ pub(crate) fn takes_key(
         return step.filter(|_| state.picker_percent.get());
     }
     state.field.get()?;
-    if let Some(step) = stepped(state, event) {
+    if let Some(step) = stepped(field_bound(state), event) {
         return Some(step);
     }
     if let Some(taken) = crate::keys::of(event).filter(|(chord, _)| opens_list(*chord)) {
@@ -2583,12 +2584,22 @@ fn list_field(state: &FrameState) -> Option<WidgetId> {
     (id == state.zoom || state.bound.iter().any(entry)).then_some(id)
 }
 
-/// Up or Down, with Shift or not, in a field of `Content::Stepped`: taken
-/// before the text area moves its caret, so [`run_taken`] steps the value in effect.
-fn stepped(state: &FrameState, event: &KeyboardEvent) -> Option<(Chord, KeyEvent)> {
-    let id = state.field.get()?;
-    let steps =
-        (state.bound.iter()).any(|(_, b, bound)| *b == id && matches!(bound, Bound::Stepped(..)));
+/// The bindings of the field in use.
+fn field_bound(state: &FrameState) -> impl Iterator<Item = &Bound> {
+    let field = state.field.get();
+    (state.bound.iter())
+        .filter(move |(_, id, _)| Some(*id) == field)
+        .map(|(_, _, bound)| bound)
+}
+
+/// Up or Down, with Shift or not, in the field in use of any window, bound by `field`, where it is
+/// one of `Content::Stepped`: taken before the text area moves its caret, so
+/// the value in effect is stepped ([`step_run`]).
+pub(crate) fn stepped<'a>(
+    mut field: impl Iterator<Item = &'a Bound>,
+    event: &KeyboardEvent,
+) -> Option<(Chord, KeyEvent)> {
+    let steps = field.any(|bound| matches!(bound, Bound::Stepped(..)));
     let (chord, key) = crate::keys::of(event)?;
     (steps && step_chord(chord)).then_some((chord, key))
 }
@@ -2600,25 +2611,34 @@ fn step_chord(chord: Chord) -> bool {
     arrow && !mods.primary && !mods.alt && !mods.control
 }
 
-/// The value in effect of a stepped field moved by one step: Up adds,
-/// Down takes away, the first step, with Shift the second; none for another chord or binding.
-fn step_input(state: &FrameState, id: WidgetId, chord: Chord) -> Option<Input> {
-    let mut bound = (state.bound.iter()).filter(|(_, b, _)| *b == id);
-    let (value, [small, large]) = bound.clone().find_map(|(_, _, bound)| match bound {
-        Bound::Stepped(value, step) => Some((*value, *step)),
-        _ => None,
-    })?;
-    let (run, key) = bound.find_map(|(_, _, bound)| match bound {
-        Bound::Amount { run, key, .. } => Some((run, key)),
-        _ => None,
-    })?;
+/// What the value in effect of a stepped field, bound by `field`, moved by one step runs:
+/// Up adds, Down takes away, the first step, with Shift the second, no
+/// further than the end of the field's range; nothing where that is the same value. None for another
+/// chord or field.
+pub(crate) fn step_run<'a>(
+    field: impl Iterator<Item = &'a Bound>,
+    chord: Chord,
+) -> Option<Option<Invocation>> {
+    let (mut steps, mut amount) = (None, None);
+    for bound in field {
+        match bound {
+            Bound::Stepped(value, step) => steps = Some((*value, *step)),
+            Bound::Amount {
+                run, key, range, ..
+            } => amount = Some((run, key, *range)),
+            _ => {}
+        }
+    }
+    let ((value, [small, large]), (run, key, range)) = steps.zip(amount)?;
     let by = if chord.mods.shift { large } else { small };
     let by = match chord.key {
         Key::Up => by,
         Key::Down => -by,
         _ => return None,
     };
-    content::with_number(run.clone(), key.clone(), value + by).map(Input::Run)
+    let to = range.map_or(value + by, |[least, most]| (value + by).clamp(least, most));
+    let run = (to != value).then(|| content::with_number(run.clone(), key.clone(), to));
+    Some(run.flatten())
 }
 
 /// Whether the registry or a tool binds a chord, its extension on.
@@ -2663,11 +2683,13 @@ pub(crate) fn run_taken(
             .find(|(_, b, _)| *b == id)
             .map(|(_, _, bound)| bound.clone());
         let toolbar = id == state.zoom || id == state.page;
-        if let Some(input) = step_input(state, id, chord) {
+        if let Some(run) = step_run(field_bound(state), chord) {
             // The edit dropped, the value in effect stepped; the focus stays in the field.
             take_edit(tree, id, bound.as_ref());
-            state.typed.set(true);
-            shell.input(window, input);
+            if let Some(run) = run {
+                state.typed.set(true);
+                shell.input(window, Input::Run(run));
+            }
             return;
         }
         let text = take_edit(tree, id, bound.as_ref());
@@ -2955,20 +2977,20 @@ pub(crate) fn blank(item: &Content) -> Content {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+pub(crate) mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use ifpdf_view_commands::ShownKind;
     use ifpdf_view_commands::{
         BREAK, BREAK_COLOR, CHECK_PICK, COVERAGE, Check, CheckGroup, CheckSpec, Chord, Command,
-        CommandId, Content, DisplayColor, Error, Extension, FLEXO, Icon, Invocation, Key, Language,
-        MARK_PICKER, MESSAGES, MISREGISTRATION, MenuId, Mods, NoOutput, NoSettings, OVERLAP,
-        PAGE_GO, PanSettings, Panel, PanelContext, PanelSpec, PanelView, PickOption, PieceSize,
-        PointerEvent, PointerKind, QUALITY, Registrar, Reply, RunContext, SECTION_FULL,
-        SettingsTab, Spec, THUMBNAILS_SIZE, TOOL_PICK, Text, Tool, ToolContext, ToolSpec, ToolView,
-        ToolbarPlace, TreeItem, TreeNode, ViewExtension, WINDOW_DRAWER, WINDOW_SECTION,
-        WINDOW_WIDTH,
+        CommandId, Content, DisplayColor, Error, Extension, FLEXO, GuestMaker, Icon, Invocation,
+        KeptMethod, Key, Language, MARK_PICKER, MESSAGES, MISREGISTRATION, MenuId, MethodKind,
+        Mods, NoOutput, NoSettings, OVERLAP, PAGE_GO, PanSettings, Panel, PanelContext, PanelSpec,
+        PanelView, PickOption, PieceSize, PointerEvent, PointerKind, QUALITY, Registrar, Reply,
+        RunContext, SECTION_FULL, SettingsTab, Spec, THUMBNAILS_SIZE, TOOL_PICK, Text, Tool,
+        ToolContext, ToolSpec, ToolView, ToolbarPlace, TreeItem, TreeNode, ViewExtension,
+        WINDOW_DRAWER, WINDOW_SECTION, WINDOW_WIDTH,
     };
     use ifpdf_view_commands::{
         CLOSE_WINDOW, INK_ALL, INK_ALONE, INK_ALONE_NEXT, MIRROR, PAGE_NEXT, PAGE_PREVIOUS,
@@ -12727,6 +12749,27 @@ mod tests {
         in_picker(bench, x, y);
     }
 
+    /// Puts methods into the settings: each its name, its kind and its percent.
+    pub(crate) fn kept_methods(
+        shell: &mut crate::shell::Shell,
+        methods: &[(&str, MethodKind, Option<u8>)],
+    ) {
+        let mut start = shell.session().start_arrangement().clone();
+        let kept = |&(name, kind, percent): &(&str, _, _)| KeptMethod {
+            name: name.to_string(),
+            kind,
+            percent,
+        };
+        start.methods = methods.iter().map(kept).collect();
+        shell.set_start_arrangement(start);
+    }
+
+    /// [`kept_methods`] of the bench's shell, and a round of it.
+    fn keep_methods(bench: &mut Bench, methods: &[(&str, MethodKind, Option<u8>)]) {
+        kept_methods(&mut bench.shell, methods);
+        pump(bench);
+    }
+
     /// the table of the picker's Printing method row: the Kind and
     /// its source before OK, then what OK runs. The library: Screen Printing Opaque, Flexo
     /// Normal, the rest Not Set.
@@ -12734,10 +12777,11 @@ mod tests {
     fn the_picked_method() {
         let p485 = "PANTONE 485 C";
         let library = |bench: &mut Bench| {
-            for (method, kind) in [("screen", "opaque"), ("flexo", "normal")] {
-                let settings = json!({ "method": method, "kind": kind });
-                run(bench, "app.method.kind", settings);
-            }
+            let kept = [
+                ("screen", MethodKind::Opaque),
+                ("flexo", MethodKind::Normal),
+            ];
+            keep_methods(bench, &kept.map(|(name, kind)| (name, kind, None)));
         };
         // The file silent on every spot ink and no method in it.
         let silent = || {
@@ -12879,8 +12923,7 @@ mod tests {
         let (mut bench, _file) = white(Applied::Absent, "ScreenPrinting");
         let settings = json!({ "ink": "White", "kind": "opaque" });
         run(&mut bench, "ink.kind", settings);
-        let screen = |kind: &str| json!({ "method": "screen", "kind": kind });
-        run(&mut bench, "app.method.kind", screen("opaque"));
+        keep_methods(&mut bench, &[("screen", MethodKind::Opaque, None)]);
         picker(&mut bench, "White");
         in_picker(&mut bench, RESET.0, RESET.1);
         assert_eq!(shown(&bench), by_method(ShownKind::Opaque), "row 8");
@@ -12888,7 +12931,7 @@ mod tests {
         assert_eq!(runs.first(), Some(&kind_of("White", "opaque")), "row 8");
         let ids: Vec<&str> = runs.iter().map(|run| run.id.as_str()).collect();
         assert_eq!(ids, ["ink.kind", "ink.color.rgb"], "row 8");
-        run(&mut bench, "app.method.kind", screen("not-set"));
+        keep_methods(&mut bench, &[]);
         picker(&mut bench, "White");
         let default = (ShownKind::Normal, "default".to_string());
         assert_eq!(shown(&bench), default, "row 8, the method at Not Set");
@@ -12912,8 +12955,7 @@ mod tests {
         let is = |number: Option<u8>, source: &str| (number, source.to_string());
 
         let (mut bench, _file) = white(153);
-        let opaque = json!({ "method": "screen", "kind": "opaque" });
-        run(&mut bench, "app.method.kind", opaque);
+        keep_methods(&mut bench, &[("screen", MethodKind::Opaque, None)]);
         picker(&mut bench);
         assert_eq!(row(&bench), is(Some(60), "from the file"));
         pick_kind(&mut bench, "normal");
@@ -13132,16 +13174,27 @@ mod tests {
 
 
 
-    struct Dye {
+    pub(crate) struct Dye {
         /// The inks it was asked a field of.
-        asked: Arc<std::sync::Mutex<Vec<String>>>,
+        asked: Arc<Mutex<Vec<String>>>,
         /// It answers with a command that is not its own, which stops it.
-        wrong: Arc<std::sync::atomic::AtomicBool>,
+        wrong: Arc<AtomicBool>,
     }
 
     impl Dye {
         const BARE: &str = "Magenta";
-        const SET: &str = "dye.set";
+        pub(crate) const SET: &str = "dye.set";
+
+        /// What makes it, with what its instances share: the inks asked of and whether it strays.
+        pub(crate) fn made() -> (GuestMaker, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>) {
+            let (asked, wrong) = (Arc::default(), Arc::default());
+            let told = (Arc::clone(&asked), Arc::clone(&wrong));
+            let make = move || -> Box<dyn ifpdf_view_extension::Guest> {
+                let (asked, wrong) = told.clone();
+                Box::new(Dye { asked, wrong })
+            };
+            (Arc::new(make), asked, wrong)
+        }
     }
 
     impl ifpdf_view_extension::Guest for Dye {
@@ -13158,7 +13211,7 @@ mod tests {
                     id: Dye::SET.to_string(),
                     settings: json!({
                         "type": "object",
-                        "properties": { "ink": {}, "percent": {} },
+                        "properties": { "ink": {}, "method": {}, "percent": {} },
                     }),
                     output: json!({ "type": "object" }),
                     ..Default::default()
@@ -13179,15 +13232,34 @@ mod tests {
         ) -> Result<ifpdf_view_extension::Response, ifpdf_view_extension::Failure> {
             use ifpdf_view_extension as wire;
             Ok(match request {
-                wire::Request::Run { settings, .. } => wire::Response::Ran {
-                    output: json!({}),
-                    effects: vec![wire::Effect::Opacity {
-                        ink: settings["ink"].as_str().unwrap_or_default().to_string(),
-                        percent: settings["percent"].as_u64().map(|percent| percent as u8),
-                    }],
-                },
-                wire::Request::InkOpacity { ink, percent, .. } => {
-                    self.asked.lock().unwrap().push(ink.clone());
+                wire::Request::Run { settings, .. } => {
+                    let percent = settings["percent"].as_u64().map(|percent| percent as u8);
+                    let effect = match settings["method"].as_str() {
+                        Some(method) => wire::Effect::MethodOpacity {
+                            method: method.to_string(),
+                            percent: percent.unwrap_or_default(),
+                        },
+                        None => wire::Effect::Opacity {
+                            ink: settings["ink"].as_str().unwrap_or_default().to_string(),
+                            percent,
+                        },
+                    };
+                    wire::Response::Ran {
+                        output: json!({}),
+                        effects: vec![effect],
+                    }
+                }
+                wire::Request::InkOpacity { .. } | wire::Request::MethodOpacity { .. } => {
+                    let (of, name, percent) = match request {
+                        wire::Request::MethodOpacity { method, percent } => {
+                            ("method", method, percent)
+                        }
+                        wire::Request::InkOpacity { ink, percent, .. } => {
+                            self.asked.lock().unwrap().push(ink.clone());
+                            ("ink", ink, percent)
+                        }
+                        _ => return Ok(wire::Response::Done),
+                    };
                     let wrong = self.wrong.load(std::sync::atomic::Ordering::Relaxed);
                     let amount = wire::Content::Amount {
                         label: wire::Text::Plain(String::new()),
@@ -13197,14 +13269,14 @@ mod tests {
                         tip: Some(wire::Text::Key("command-dye-set".to_string())),
                         run: wire::Invocation {
                             id: if wrong { "ink.kind" } else { Dye::SET }.to_string(),
-                            settings: json!({ "ink": ink }),
+                            settings: json!({ of: name }),
                         },
                         key: "percent".to_string(),
                         enabled: true,
                         length: None,
                         check: None,
                     };
-                    wire::Response::Content((ink != Dye::BARE).then(|| wire::Content::Stepped {
+                    wire::Response::Content((name != Dye::BARE).then(|| wire::Content::Stepped {
                         amount: Box::new(amount),
                         step: [1.0, 10.0],
                     }))
@@ -13214,12 +13286,22 @@ mod tests {
         }
     }
 
+    /// A bench of `render` with [`Dye`], and what the extension shares.
+    fn dyed_bench(render: Arc<dyn Render>) -> (Bench, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>) {
+        let (dye, asked, wrong) = Dye::made();
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View's extension");
+        registrar.guest_module(dye).expect("the dye");
+        let bench = testing::bench_at("ifPDF View", registrar, render, (1200, 750), 1.0, None);
+        (bench, asked, wrong)
+    }
+
     /// A bench of the inks sample with [`Dye`].
     struct Dyed {
         bench: Bench,
         _file: File,
-        asked: Arc<std::sync::Mutex<Vec<String>>>,
-        wrong: Arc<std::sync::atomic::AtomicBool>,
+        asked: Arc<Mutex<Vec<String>>>,
+        wrong: Arc<AtomicBool>,
     }
 
     impl Dyed {
@@ -13233,18 +13315,7 @@ mod tests {
                 cyan: None,
                 white: Some((value, "Letterpress")),
             };
-            let (asked, wrong) = (Arc::default(), Arc::default());
-            let told = (Arc::clone(&asked), Arc::clone(&wrong));
-            let dye = move || -> Box<dyn ifpdf_view_extension::Guest> {
-                let (asked, wrong) = told.clone();
-                Box::new(Dye { asked, wrong })
-            };
-            let mut registrar = Registrar::new();
-            registrar.add(&ViewExtension).expect("View's extension");
-            registrar.guest_module(Arc::new(dye)).expect("the dye");
-            let size = (1200, 750);
-            let stub = Arc::new(stub);
-            let mut bench = testing::bench_at("ifPDF View", registrar, stub, size, 1.0, None);
+            let (mut bench, asked, wrong) = dyed_bench(Arc::new(stub));
             open(&mut bench, &file);
             Dyed {
                 bench,
@@ -13456,6 +13527,69 @@ mod tests {
         let shown = data(&dyed.bench).picker.expect("open");
         assert_eq!((shown.kind, dyed.offers()), (ShownKind::Normal, false));
         assert_eq!(dyed.ok().first(), Some(&kind("normal")));
+
+        // a method that brings a percent goes over one's own 60 % and over a number
+        // typed before it; one that brings a kind or nothing leaves one's own percent.
+        #[derive(Debug)]
+        enum Step {
+            Method(&'static str),
+            Semi,
+            Typed(&'static str),
+        }
+        use Step::{Method, Semi, Typed};
+        let method = |id: &str| invocation("ink.method", json!({ "ink": "White", "method": id }));
+        let semi = || kind("semi-opaque");
+        let by_method = "by the method";
+        for (inputs, row, sent) in [
+            (
+                vec![Method("Screen Printing")],
+                field(30, by_method),
+                vec![method("screen"), semi()],
+            ),
+            (
+                vec![Typed("70"), Method("Screen Printing")],
+                field(30, by_method),
+                vec![method("screen"), semi()],
+            ),
+            (
+                vec![Method("Screen Printing"), Semi],
+                field(30, by_method),
+                vec![method("screen"), semi()],
+            ),
+            (
+                vec![Method("Screen Printing"), Typed("70")],
+                field(70, changed),
+                vec![method("screen"), set(70)],
+            ),
+            (
+                vec![Method("Flexo"), Semi],
+                field(60, changed),
+                vec![method("flexo")],
+            ),
+            (
+                vec![Method("Offset")],
+                field(60, changed),
+                vec![method("offset")],
+            ),
+        ] {
+            let mut dyed = Dyed::new(None);
+            let kept = [
+                ("screen", MethodKind::NotSet, Some(30)),
+                ("flexo", MethodKind::Opaque, None),
+            ];
+            keep_methods(&mut dyed.bench, &kept);
+            dyed.own(60);
+            dyed.open();
+            for input in &inputs {
+                match input {
+                    Method(name) => pick_method(&mut dyed.bench, name),
+                    Semi => pick_kind(&mut dyed.bench, "semi-opaque"),
+                    Typed(text) => dyed.applied(text),
+                }
+            }
+            assert_eq!(dyed.row(), row, "{inputs:?}");
+            assert_eq!(dyed.ok(), sent, "{inputs:?}");
+        }
     }
 
     /// a number typed and applied is tried on the page, and Cancel gives the picture
@@ -13639,7 +13773,9 @@ mod tests {
         assert_eq!(after, ["ink.color.rgb"], "the color's command alone");
 
         // A method at Not Set pending, then its kind and one more method from elsewhere.
-        let (mut bench, _file) = inks_bench(1200, 750);
+        let (mut bench, ..) = dyed_bench(Arc::new(Stub));
+        let file = File::new("inks", &ifpdf_view_document::testing::inks_pdf());
+        open(&mut bench, &file);
         let swatch = swatch_of(&bench, p485);
         click(&mut bench, swatch);
         pick_method(&mut bench, "Offset");
@@ -13652,6 +13788,23 @@ mod tests {
         assert_eq!(sources(&bench)[0], "by the method");
         let rows = methods(&bench).1;
         assert!(rows.iter().any(|row| row == "Stamp"), "{rows:?}");
+
+        // The method picked is removed: the ink's own is pending again.
+        in_picker(&mut bench, CANCEL.0, CANCEL.1);
+        click(&mut bench, swatch);
+        let own = methods(&bench).0;
+        pick_method(&mut bench, "Thermal Transfer");
+        named(&mut bench, NamedKey::ArrowDown);
+        assert_eq!(methods(&bench).0, "Stamp", "past the rows shown");
+        run(
+            &mut bench,
+            "app.method.remove",
+            json!({ "method": "Stamp" }),
+        );
+        assert_eq!(methods(&bench).0, own);
+        ran(&mut bench);
+        in_picker(&mut bench, OK.0, OK.1);
+        assert_eq!(ran(&mut bench), vec![]);
     }
 
     /// A bench at Fit (157 %) with the frame tests' three pages, `three.pdf` in a folder

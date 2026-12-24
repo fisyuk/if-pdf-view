@@ -300,6 +300,17 @@ impl Amount {
         edit
     }
 
+    /// Replaces the value in effect, as shown, and shows it, the field as wide as it needs; a text
+    /// being typed stays, as in [`Typed::set_given`].
+    pub(crate) fn set_given(this: &mut WidgetMut<'_, Self>, given: &str) {
+        this.widget.given = given.to_string();
+        this.widget.wants = None;
+        this.ctx.request_layout();
+        if !this.widget.typing() {
+            Self::restore(this);
+        }
+    }
+
     /// Shows the value in effect again: an edit is dropped.
     pub(crate) fn restore(this: &mut WidgetMut<'_, Self>) {
         this.widget.edit = None;

@@ -36,7 +36,7 @@ use masonry::widgets::{Checkbox, Flex, Label};
 use tracing::{Span, trace_span};
 
 use crate::content::{self, Bound};
-use crate::frame::{Focus, areas, closing_run, field_chord, typed_run};
+use crate::frame::{Focus, areas, closing_run, field_chord, step_run, stepped, typed_run};
 use crate::view::Tree;
 use crate::widgets::amount::{Amount, AmountAct, Typed};
 use crate::widgets::choice::Choice;
@@ -902,7 +902,8 @@ pub(crate) fn takes_key(state: &State, chord: Chord) -> Option<WidgetId> {
 }
 
 /// A key the window's field in use gives away before the window's widgets see it: the one that opens
-/// its list ([`takes_key`]), and a chord by the document window's rule ([`field_chord`]).
+/// its list ([`takes_key`]), a step of its number ([`step`]), and a chord by the document window's
+/// rule ([`field_chord`]).
 pub(crate) fn gives_key(
     state: &State,
     event: &KeyboardEvent,
@@ -910,7 +911,29 @@ pub(crate) fn gives_key(
 ) -> Option<(Chord, KeyEvent)> {
     state.field?;
     (crate::keys::of(event).filter(|(chord, _)| takes_key(state, *chord).is_some()))
+        .or_else(|| stepped(field_bound(state), event))
         .or_else(|| field_chord(event, bound))
+}
+
+/// The bindings of the field in use.
+fn field_bound(state: &State) -> impl Iterator<Item = &Bound> {
+    (state.bound.iter())
+        .filter(|(id, _)| Some(*id) == state.field)
+        .map(|(_, bound)| bound)
+}
+
+/// What a step of the number of the field in use runs ([`step_run`]), a text typed in it dropped;
+/// the focus stays in the field. None where `chord` is no step of it.
+pub(crate) fn step(
+    tree: &mut impl Tree,
+    state: &State,
+    chord: Chord,
+) -> Option<Option<Invocation>> {
+    let run = step_run(field_bound(state), chord)?;
+    tree.edit_id(state.field?, |mut field| {
+        Amount::restore(&mut field.downcast::<Amount>());
+    });
+    Some(run)
 }
 
 /// The field that took the focus scrolled into view: the toolkit asks the
@@ -947,6 +970,8 @@ enum Slot {
     Entry(String, Bound, bool),
     /// What an amount's number runs, at which key, read how.
     Amount(Bound),
+    /// The number of a stepped field, as shown, with its steps.
+    Stepped(String, Bound),
     /// A tip's (i).
     Tip,
     /// What a row runs, after its items' own.
@@ -961,7 +986,10 @@ impl Slot {
             Slot::Run(run) | Slot::Toggle(_, run) => Bound::Run(run),
             Slot::Field(_, run, key) => Bound::Field { run, key },
             Slot::Note(_) => Bound::Note,
-            Slot::Entry(_, bound, _) | Slot::Amount(bound) | Slot::Row(bound) => bound,
+            Slot::Entry(_, bound, _)
+            | Slot::Amount(bound)
+            | Slot::Stepped(_, bound)
+            | Slot::Row(bound) => bound,
             Slot::Tip => Bound::Tip,
         }
     }
@@ -1049,7 +1077,25 @@ fn slots(texts: &Texts, item: &Content, out: &mut Vec<Slot>) {
                 key: key.clone(),
                 decimals: *decimals,
                 length: (length.clone()).map(|field| (field, content::unit_words(texts))),
+                range: None,
             }));
+        }
+        Content::Stepped {
+            amount,
+            step,
+            range: limits,
+        } => {
+            slots(texts, amount, out);
+            if let Content::Amount {
+                value, decimals, ..
+            } = amount.as_ref()
+            {
+                if let Some(Slot::Amount(Bound::Amount { range, .. })) = out.last_mut() {
+                    *range = *limits;
+                }
+                let shown = crate::widgets::amount::shown(*value, *decimals);
+                out.push(Slot::Stepped(shown, Bound::Stepped(*value, *step)));
+            }
         }
         _ => {}
     }
@@ -1073,7 +1119,20 @@ fn blank(item: &Content) -> Content {
             }
         }
         Content::Choice { chosen, .. } => *chosen = None,
-        Content::Pick { chosen, .. } => *chosen = 0,
+        Content::Pick {
+            options, chosen, ..
+        } => {
+            *chosen = 0;
+            for option in options {
+                option.run.settings = serde_json::Value::Null;
+            }
+        }
+        Content::Stepped { amount, .. } => {
+            if let Content::Amount { value, run, .. } = amount.as_mut() {
+                *value = 0.0;
+                run.settings = serde_json::Value::Null;
+            }
+        }
         Content::Toggle { on, run, .. } => {
             *on = false;
             run.settings = serde_json::Value::Null;
@@ -1140,6 +1199,11 @@ fn set_in_place(
                         ZoomField::set_given(&mut widget.downcast::<ZoomField>(), text);
                     });
                 }
+                Slot::Stepped(text, _) => {
+                    tree.edit_id(id, |mut widget| {
+                        Amount::set_given(&mut widget.downcast::<Amount>(), text);
+                    });
+                }
                 Slot::Note(text) => {
                     tree.edit_id(id, |mut widget| {
                         Label::set_text(&mut widget.downcast::<Label>(), text.clone());
@@ -1160,8 +1224,8 @@ mod tests {
 
     use ifpdf_view_commands::log_rows::EVERY;
     use ifpdf_view_commands::{
-        AbsentRow, Action, Availability, Display, GuestMaker, Invocation, Origin, Refused,
-        Registrar, SettingsTab, Text, Unavailable, ViewExtension, WindowId,
+        AbsentRow, Action, Availability, Display, GuestMaker, Invocation, MethodKind, Origin,
+        Refused, Registrar, SettingsTab, Text, Unavailable, ViewExtension, WindowId,
     };
     use ifpdf_view_extension as wire;
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
@@ -1179,6 +1243,7 @@ mod tests {
         repaint, root, set_display, wake,
     };
     use crate::content::Bound;
+    use crate::frame::tests::{Dye, kept_methods};
     use crate::shell::Shell;
     use crate::view::tests::{File, Stub};
     use crate::widgets::amount::{Amount, Typed};
@@ -1233,6 +1298,16 @@ mod tests {
         };
         round(&mut bench);
         bench
+    }
+
+    /// [`bench`] with an extension that opens the library of printing methods.
+    fn methods_bench() -> Bench {
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        (registrar.guest_module(Dye::made().0)).expect("the dye");
+        bench_of(registrar, None)
     }
 
     /// The driver's round for the window: each widget's action mapped (a tab shown, an
@@ -1874,7 +1949,7 @@ mod tests {
             assert_eq!(closes(&mut bench), None, "{text}: Escape");
         }
 
-        let mut bench = bench();
+        let mut bench = methods_bench();
         let widget = tab(&bench, SettingsTab::Methods);
         click(&mut bench, widget);
         let field = method_field(&bench);
@@ -2301,11 +2376,11 @@ mod tests {
     }
 
     /// on Printing Methods a name typed and Enter gives its row under the
-    /// field, the field empty again; a name typed and left by a click on a choice adds nothing;
+    /// field, the field empty again; a name typed and left by a click on a button adds nothing;
     /// an own name of 64 wide letters wraps inside the label column.
     #[test]
     fn a_method_is_added_by_enter_alone() {
-        let mut bench = bench();
+        let mut bench = methods_bench();
         let widget = tab(&bench, SettingsTab::Methods);
         click(&mut bench, widget);
         let field = method_field(&bench);
@@ -2333,7 +2408,7 @@ mod tests {
         assert_eq!(shown, "");
 
         typed_open(&mut bench, field, "Other");
-        let widget = option(&bench, "Opaque");
+        let widget = removes(&bench);
         click(&mut bench, widget);
         assert_eq!(label_box(&bench, "Other:"), None, "a name not entered");
 
@@ -2352,35 +2427,155 @@ mod tests {
         assert!(long.height() > 2.0 * offset.height(), "{long:?} {offset:?}");
     }
 
-    /// the Printing Methods tab with the user's own method, a name of an open
-    /// document no entry has, and a built-in at Opaque.
-    #[test]
-    fn the_methods_tab_pictured() {
-        let mut bench = bench();
+    /// The button that removes the first of the user's own methods.
+    fn removes(bench: &Bench) -> WidgetId {
+        let button =
+            bench.state.bound.iter().find(
+                |(_, bound)| matches!(bound, Bound::Run(run) if run.id == "app.method.remove"),
+            );
+        button.expect("a button").0
+    }
+
+    /// The Printing Methods tab with the user's own method at 60 %, one kept at 35 %, a name of an
+    /// open document no entry has, and a built-in at Opaque.
+    fn shown_methods(bench: &mut Bench) -> File {
+        let kept = [
+            ("Stamp", MethodKind::NotSet, Some(60)),
+            ("flexo", MethodKind::NotSet, Some(35)),
+            ("screen", MethodKind::Opaque, None),
+        ];
+        kept_methods(&mut bench.shell, &kept);
         let file = File::new("methods", &ifpdf_view_document::testing::methods_pdf(true));
         let path = file.path().to_str().expect("a Unicode path");
         bench.shell.run(bench.window, Invocation::open_path(path));
-        for settings in [
-            run(
-                "app.method.add",
-                json!({ "name": "Stamp", "entered": true }),
-            ),
-            run(
-                "app.method.kind",
-                json!({ "method": "screen", "kind": "opaque" }),
-            ),
-        ] {
-            bench.shell.try_run(bench.window, settings).expect("done");
-        }
-        let widget = tab(&bench, SettingsTab::Methods);
-        click(&mut bench, widget);
-        let own = label_box(&bench, "Stamp:").expect("the user's own");
-        let remove = label_box(&bench, "Remove").expect("its button");
+        let widget = tab(bench, SettingsTab::Methods);
+        click(bench, widget);
+        assert!(label_box(bench, "HotStamp:").is_some(), "of the document");
+        file
+    }
+
+    /// the Printing Methods tab as it is read, and with an extension that
+    /// opens the library, where the line of the user's own, the longest, ends within the body at the
+    /// window's least width in both languages.
+    #[test]
+    fn the_methods_tab_pictured() {
         // The feet of two lines of one height, the room over the name in its box.
-        let off = own.y1 - remove.y1;
-        assert!(off.abs() < 1.0, "the name {off} off its button's");
-        assert!(label_box(&bench, "HotStamp:").is_some(), "of the document");
-        assert_render_snapshot!(bench.harness, "settings_9_methods");
+        let level = |bench: &Bench| {
+            let own = label_box(bench, "Stamp:").expect("the user's own");
+            let remove = label_box(bench, "Remove").expect("its button");
+            let off = own.y1 - remove.y1;
+            assert!(off.abs() < 1.0, "the name {off} off its button's");
+        };
+        let mut read = bench();
+        let _file = shown_methods(&mut read);
+        level(&read);
+        assert_render_snapshot!(read.harness, "settings_9_methods");
+
+        let mut open = methods_bench();
+        let _file = shown_methods(&mut open);
+        level(&open);
+        let within = |bench: &Bench| {
+            // What its padding leaves of it.
+            let body = bench.harness.get_widget(super::BODY);
+            let body =
+                (body.ctx().window_transform()).transform_rect_bbox(body.ctx().content_box());
+            let button = placed(bench, removes(bench));
+            assert!(button.x1 <= body.x1, "{button:?} {body:?}");
+            assert!(body.x1 <= super::MIN_SIZE.0, "{body:?}");
+        };
+        within(&open);
+        assert_render_snapshot!(open.harness, "settings_10_methods_open");
+        let russian = run("app.language", json!({ "language": "ru" }));
+        open.shell.run(open.window, russian);
+        round(&mut open);
+        assert!(label_box(&open, "Remove").is_none(), "in Russian");
+        within(&open);
+    }
+
+    /// Semi-opaque of a method and its number, by the keys' road: each step runs from
+    /// the value in effect, stops at the end of the range and changes the number in place, the
+    /// focus in the same field; a number outside runs nothing; one typed and not entered goes with
+    /// a step and is taken as the window closes.
+    #[test]
+    fn a_methods_percent_is_stepped() {
+        use ifpdf_view_commands::Key;
+
+        use crate::testing::acme::primary;
+        use crate::testing::{Found, SettingsBench, bench_at};
+
+        const SET: &str = Dye::SET;
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View registers");
+        (registrar.guest_module(Dye::made().0)).expect("the dye");
+        let mut bench = bench_at("View", registrar, Arc::new(Stub), (900, 600), 1.0, None);
+        bench.run("app.settings", json!({ "tab": "methods" }));
+        bench.ran();
+        let brings = |percent: u8| json!({ "method": "flexo", "percent": percent });
+        let number = |settings: &SettingsBench<'_>| -> Vec<Found> {
+            settings.find(SET, &json!({ "method": "flexo" }))
+        };
+        // The number in the row and whether its field has the focus.
+        fn shows(settings: &mut SettingsBench<'_>, field: Found) -> (String, bool) {
+            let (harness, _) = settings.parts();
+            let area = harness.get_widget_with_id(field.widget());
+            let focused = area.ctx().is_focus_target();
+            let area = area.downcast::<masonry::widgets::TextArea<true>>();
+            let area = area.expect("a text area").inner();
+            (area.text().into_iter().collect(), focused)
+        }
+        let pick = |settings: &mut SettingsBench<'_>, percent: u8| {
+            let list = settings.with_list(SET, &brings(percent))[0];
+            settings.open_list(list);
+            let row = settings.find(SET, &brings(percent))[0];
+            settings.click(row);
+        };
+
+        let mut settings = bench.settings().expect("it is open");
+        assert!(number(&settings).is_empty(), "no number at Not Set");
+        pick(&mut settings, 50);
+        let field = number(&settings)[0];
+        assert_eq!(shows(&mut settings, field), ("50".to_string(), false));
+        settings.click(field);
+        settings.key(Key::Up);
+        assert_eq!(shows(&mut settings, field), ("51".to_string(), true));
+        assert_eq!(bench.ran(), [run(SET, brings(50)), run(SET, brings(51))]);
+
+        let mut settings = bench.settings().expect("it is open");
+        pick(&mut settings, 51);
+        assert_eq!(number(&settings)[0].widget(), field.widget(), "the same");
+        settings.click(field);
+        settings.type_text("70");
+        assert_eq!(shows(&mut settings, field).0, "70");
+        settings.key(Key::Up);
+        assert_eq!(shows(&mut settings, field), ("52".to_string(), true));
+        assert_eq!(bench.ran(), [run(SET, brings(51)), run(SET, brings(52))]);
+
+        let mut settings = bench.settings().expect("it is open");
+        for _ in 0..5 {
+            settings.key_by(Key::Up, true);
+        }
+        settings.key(Key::Up);
+        assert_eq!(shows(&mut settings, field), ("99".to_string(), true));
+        settings.key(Key::Escape);
+        let steps = [62, 72, 82, 92, 99].map(|percent| run(SET, brings(percent)));
+        assert_eq!(bench.ran(), steps);
+
+        for outside in ["0", "100"] {
+            let mut settings = bench.settings().expect("it is open");
+            settings.click(field);
+            settings.type_text(outside);
+            settings.key(Key::Enter);
+            let shown = shows(&mut settings, field).0;
+            assert_eq!(shown, "99", "{outside}");
+            assert_eq!(bench.ran(), [], "{outside}");
+        }
+
+        let mut settings = bench.settings().expect("it is open");
+        settings.click(field);
+        settings.type_text("35");
+        settings.key_event(primary(Code::KeyW, "w"));
+        assert!(bench.settings().is_none(), "closed");
+        assert_eq!(bench.ran(), [run(SET, brings(35))]);
     }
 
     /// The tabs of extensions: two of the tests' own, `first` and `second`, what each keeps
@@ -2404,7 +2599,7 @@ mod tests {
 
         /// Its commands put their settings into what it keeps, and its tab shows that: a field beside
         /// a button, a choice from a list, a toggle; at will a text said, a line, another choice
-        /// above them and another field.
+        /// above them, a text with a stepped number and another field.
         struct Shelf(&'static str, Kept);
 
         /// The commands of an extension: its field's, its button's, its list's, its toggle's, the
@@ -2468,6 +2663,25 @@ mod tests {
                 };
                 let line = C::List(vec![entry("name", "text"), find]);
                 rows.push(setting("named", line, None));
+                if is("stepped") {
+                    let led = C::Label(words("size"));
+                    let stepped = C::Stepped {
+                        amount: Box::new(C::Amount {
+                            label: wire::Text::Plain("Angle".to_string()),
+                            value: 45.0,
+                            decimals: 0,
+                            unit: wire::Text::Plain("°".to_string()),
+                            tip: None,
+                            run: run("other", json!({})),
+                            key: "angle".to_string(),
+                            enabled: true,
+                            length: None,
+                            check: None,
+                        }),
+                        step: [1.0, 10.0],
+                    };
+                    rows.push(setting("other", C::List(vec![led, stepped]), None));
+                }
                 if is("fields") {
                     rows.push(setting("other", entry("other", "more"), None));
                 } else if is("opens") {
@@ -2761,6 +2975,14 @@ mod tests {
                 texts(&bench).iter().any(|text| text == "Units:"),
                 "View's rows"
             );
+        }
+
+        /// a stepped number in a setting's line that a text leads shows its name.
+        #[test]
+        fn a_stepped_number_after_a_text_is_named() {
+            let bench = shelves(json!({ "stepped": true }));
+            let [led, name] = ["Size:", "Angle"].map(|text| placed(&bench, labeled(&bench, text)));
+            assert!(name.width() > 20.0 && name.x0 >= led.x1, "{led:?} {name:?}");
         }
 
         /// A native command that starts a job, which waits at a gate and then says "done".

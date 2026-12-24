@@ -3,7 +3,7 @@
 
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::info::HintFrom;
@@ -15,13 +15,14 @@ use ifpdf_view_drawing::{
     Composite, DrawError, EngineRender, InkKind, Overlay, PlatesRequest, Render, ShownInks, Tile,
     ViewImage, blend,
 };
+use ifpdf_view_extension as wire;
 use ifpdf_view_host::{Handle, HostError, InkClass, InkDefinition, Resources};
 use serde_json::json;
 
 use super::breaks::settle;
 use super::{Bench, Folder, Kind, Stub, to_corner};
-use crate::inks::DisplayColor;
-use crate::{Language, TextKey};
+use crate::inks::{DisplayColor, ShownKind};
+use crate::{KeptMethod, Language, MethodKind, TextKey};
 
 pub(super) const PANTONE: &str = "PANTONE 485 C";
 /// The centers of the stub's squares on page 1, raster pixels: Black's, "PANTONE 485 C"'s and
@@ -1927,7 +1928,8 @@ fn the_file_lines_in_ink_details() {
     );
     let white = facts(&bench, "White");
     assert_eq!(white[1], "Printing method: Offset", "{white:?}");
-    // The user's own after it, a name no entry has as written.
+    // The user's own after it, a name of his own as written.
+    keep_methods(&mut bench, &[("Stamp", MethodKind::NotSet, None)]);
     for (method, line) in [
         (
             json!("screen"),
@@ -2688,6 +2690,17 @@ fn file_ink(kind: Applied<(FileKind, u8)>, said: bool, method: Option<&str>) -> 
     }
 }
 
+/// Puts methods into the settings: each its name, its kind and its percent.
+fn keep_methods(bench: &mut Bench, methods: &[(&str, MethodKind, Option<u8>)]) {
+    let kept = |&(name, kind, percent): &(&str, _, _)| KeptMethod {
+        name: name.to_string(),
+        kind,
+        percent,
+    };
+    let kept: Vec<KeptMethod> = methods.iter().map(kept).collect();
+    (bench.session).set_application(|arrangement| arrangement.methods = kept.clone());
+}
+
 /// A bench whose file says `file` of `ink` and whose host defines `host`, its information held
 /// by `gate`; the library's screen printing is Opaque and its flexo Normal.
 fn method_bench(
@@ -2712,9 +2725,11 @@ fn method_bench(
     };
     answering.gate.open();
     let mut bench = sourced_bench(render, Some(Arc::new(answering)), folder);
-    for (method, kind) in [("screen", "opaque"), ("flexo", "normal")] {
-        bench.run("app.method.kind", json!({ "method": method, "kind": kind }));
-    }
+    let kept = [
+        ("screen", MethodKind::Opaque),
+        ("flexo", MethodKind::Normal),
+    ];
+    keep_methods(&mut bench, &kept.map(|(name, kind)| (name, kind, None)));
     (bench, stub)
 }
 
@@ -2996,6 +3011,7 @@ fn a_change_of_the_library() {
     let folder = Folder::new("17-t-m4");
     let file = file_ink(Applied::Absent, false, Some("Flexography"));
     let (mut bench, stub) = method_bench(PANTONE, file, None, None, &folder);
+    open_methods(&mut bench);
     bench.run(
         "app.method.kind",
         json!({ "method": "flexo", "kind": "not-set" }),
@@ -3123,6 +3139,228 @@ fn a_change_of_the_library() {
     assert!(!line.contains("printing method"), "{line}");
 }
 
+/// An extension that opens the library of printing methods ([`wire::Declaration::opacity`]): its
+/// command [`BRINGS`] lets a method bring a percent, by a field for each but offset and [`BARE`].
+struct Opener;
+
+const OPENER: &str = "opener";
+const BRINGS: &str = "opener.method";
+const BARE: &str = "Bare";
+
+impl wire::Guest for Opener {
+    fn declare(&self) -> wire::Declaration {
+        wire::Declaration {
+            about: wire::About {
+                id: OPENER.to_string(),
+                version: "1.0".to_string(),
+                author: "Opener".to_string(),
+                name: "opener-name".to_string(),
+                about: "opener-name".to_string(),
+            },
+            opacity: true,
+            commands: vec![wire::CommandDecl {
+                id: BRINGS.to_string(),
+                settings: json!({
+                    "type": "object",
+                    "properties": { "method": {}, "percent": {} },
+                }),
+                output: json!({ "type": "object" }),
+                ..Default::default()
+            }],
+            texts: vec![wire::TextTable {
+                language: "en".to_string(),
+                ftl: "opener-name = Opener\ncommand-opener-method = Bring\n".to_string(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        _: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        Ok(match request {
+            wire::Request::Run { settings, .. } => wire::Response::Ran {
+                output: json!({}),
+                effects: vec![wire::Effect::MethodOpacity {
+                    method: settings["method"].as_str().unwrap_or_default().to_string(),
+                    percent: settings["percent"].as_u64().unwrap_or_default() as u8,
+                }],
+            },
+            // Of the two it has no field for, one answer is none and the other a field not enabled.
+            wire::Request::MethodOpacity { method, percent } => {
+                let enabled = method != "offset";
+                let given = method != BARE;
+                let amount = wire::Content::Amount {
+                    label: wire::Text::Plain(String::new()),
+                    value: f64::from(percent),
+                    decimals: 0,
+                    unit: wire::Text::Plain(String::new()),
+                    tip: None,
+                    run: wire::Invocation {
+                        id: BRINGS.to_string(),
+                        settings: json!({ "method": method }),
+                    },
+                    key: "percent".to_string(),
+                    enabled,
+                    length: None,
+                    check: None,
+                };
+                wire::Response::Content(given.then(|| wire::Content::Stepped {
+                    amount: Box::new(amount),
+                    step: [1.0, 5.0],
+                }))
+            }
+            _ => wire::Response::Done,
+        })
+    }
+}
+
+/// The attendant of [`Opener`]: its turn panics once it is told to, which stops the extension.
+struct Falls(Arc<AtomicBool>);
+
+impl crate::Attendant for Falls {
+    fn turn(&mut self, _: &mut crate::Attending<'_>) -> crate::Turn {
+        assert!(!self.0.load(Ordering::SeqCst), "told to");
+        crate::Turn::default()
+    }
+}
+
+/// Registers [`Opener`] with the bench's session; what is given tells its attendant to panic.
+fn open_methods(bench: &mut Bench) -> Arc<AtomicBool> {
+    let falls = Arc::new(AtomicBool::new(false));
+    let told = Arc::clone(&falls);
+    let own = Box::new(move |r: &mut crate::Registrar| r.attendant(Box::new(Falls(told))));
+    (bench
+        .registrar
+        .guest_module_with(Arc::new(|| Box::new(Opener)), own))
+    .expect("it registers");
+    points(bench);
+    falls
+}
+
+/// where no extension opens the library, the commands undo what was set and no more,
+/// and an ink takes a method its window lists.
+#[test]
+fn the_commands_of_a_closed_library() {
+    let folder = Folder::new("closed-library");
+    let file = file_ink(Applied::Absent, false, Some("HotStamp"));
+    let (mut bench, stub) = method_bench(PANTONE, file, None, None, &folder);
+    bench.drain(&stub);
+    let given = [
+        ("flexo", MethodKind::NotSet, Some(60)),
+        ("screen", MethodKind::Opaque, None),
+        ("Stamp", MethodKind::Normal, None),
+    ];
+    let kept = |bench: &Bench| -> Vec<(String, MethodKind, Option<u8>)> {
+        let methods = bench.session.start.methods.iter();
+        methods
+            .map(|one| (one.name.clone(), one.kind, one.percent))
+            .collect()
+    };
+    let as_given = |at: &[usize]| -> Vec<(String, MethodKind, Option<u8>)> {
+        let of = |&at: &usize| (given[at].0.to_string(), given[at].1, given[at].2);
+        at.iter().map(of).collect()
+    };
+    let code = |ran: Result<serde_json::Value, crate::Error>| ran.err().map(|error| error.code);
+    let refused = Some("method.refused");
+    let add = |name: &str, entered: bool| json!({ "name": name, "entered": entered });
+    let set = |method: &str, kind: &str| json!({ "method": method, "kind": kind });
+    for (id, settings, ends, left) in [
+        ("app.method.add", add("Foil", true), refused, &[0, 1, 2][..]),
+        ("app.method.add", add("Foil", false), None, &[0, 1, 2]),
+        (
+            "app.method.kind",
+            set("offset", "normal"),
+            refused,
+            &[0, 1, 2],
+        ),
+        (
+            "app.method.kind",
+            set("Foil", "opaque"),
+            refused,
+            &[0, 1, 2],
+        ),
+        ("app.method.kind", set("Foil", "not-set"), None, &[0, 1, 2]),
+        ("app.method.kind", set("flexo", "not-set"), None, &[0, 1, 2]),
+        ("app.method.kind", set("screen", "not-set"), None, &[0, 2]),
+        (
+            "app.method.remove",
+            json!({ "method": "Stamp" }),
+            None,
+            &[0, 1],
+        ),
+    ] {
+        keep_methods(&mut bench, &given);
+        let ran = bench.try_run(id, settings.clone());
+        assert_eq!(code(ran), ends, "{id} {settings}");
+        assert_eq!(kept(&bench), as_given(left), "{id} {settings}");
+    }
+
+    keep_methods(&mut bench, &given);
+    let give = |bench: &mut Bench, method: Option<&str>| {
+        let settings = json!({ "ink": "White", "method": method });
+        code(bench.try_run("ink.method", settings))
+    };
+    for method in [Some("offset"), Some("hotstamp"), None, Some("Stamp")] {
+        assert_eq!(give(&mut bench, method), None, "{method:?}");
+    }
+    bench.run("app.method.remove", json!({ "method": "Stamp" }));
+    assert_eq!(give(&mut bench, Some("Stamp")), None, "the ink's own");
+    assert_eq!(give(&mut bench, Some("Foil")), Some("method.unknown"));
+    assert_eq!(method_id(&bench, "White"), Some("Stamp".to_string()));
+    open_methods(&mut bench);
+    assert_eq!(give(&mut bench, Some("Foil")), None, "the library open");
+}
+
+/// a method's percent is Semi-opaque in Simulation and one half or the other in
+/// Simple; it acts while an extension opens the library and is kept either way.
+#[test]
+fn a_method_brings_a_percent() {
+    use crate::ValueSource::{Default as Plain, Method};
+    use ShownKind::{Normal, Opaque, SemiOpaque};
+    let folder = Folder::new("method-percent");
+    let file = file_ink(Applied::Absent, false, Some("Flexography"));
+    let (mut bench, stub) = method_bench(PANTONE, file, None, None, &folder);
+    let falls = open_methods(&mut bench);
+    bench.drain(&stub);
+    let has = |bench: &Bench| {
+        let inks = bench.view().inks();
+        let value = (inks.shown_kind(PANTONE), inks.opacity(PANTONE));
+        (value, inks.source_of_kind(PANTONE))
+    };
+    let mode = |bench: &mut Bench, mode: &str| {
+        bench.run("app.overlay", json!({ "mode": mode }));
+    };
+
+    for (percent, simple) in [(40, (Normal, 0)), (60, (Opaque, 100))] {
+        bench.run(BRINGS, json!({ "method": "flexo", "percent": percent }));
+        mode(&mut bench, "simple");
+        assert_eq!(has(&bench).0, simple, "{percent} in Simple");
+        mode(&mut bench, "simulation");
+        assert_eq!(has(&bench), ((SemiOpaque, percent), Method));
+    }
+    bench.drain(&stub);
+    let kept = bench.session.start.methods.clone();
+    let brought = ((SemiOpaque, 60), Method);
+    let window = bench.window;
+
+    for (on, then) in [(false, ((Normal, 0), Plain)), (true, brought)] {
+        bench.run("app.extension", json!({ "id": OPENER, "on": on }));
+        assert_eq!(has(&bench), then, "switched {on}");
+        assert!(composes(&mut bench, window), "switched {on}");
+        assert_eq!(bench.session.start.methods, kept, "switched {on}");
+        bench.drain(&stub);
+    }
+
+    // Stopped within a poll, at its attendant's turn: the same poll closes the library.
+    falls.store(true, Ordering::SeqCst);
+    assert!(composes(&mut bench, window), "stopped");
+    assert_eq!(has(&bench), ((Normal, 0), Plain), "stopped");
+    assert_eq!(bench.session.start.methods, kept, "stopped");
+}
+
 fn english(bench: &Bench, text: &crate::Text) -> String {
     let texts = bench.registrar.text_tables();
     let get = |key, args: &[_]| texts.get(&Language::ENGLISH, key, args).expect("a text");
@@ -3134,9 +3372,12 @@ fn english(bench: &Bench, text: &crate::Text) -> String {
     }
 }
 
-/// The rows of the Printing Methods tab under its note and its field: the label in English,
-/// whether there is a note and whether there is Remove, and the choices.
-fn method_rows(bench: &Bench) -> Vec<(String, bool, bool, Vec<crate::Invocation>)> {
+/// A row of the Printing Methods tab in English: its label, its note and each part of its line, with
+/// everything the part runs.
+type MethodRow = (String, Option<String>, Vec<String>);
+
+/// The rows of the Printing Methods tab under its note.
+fn method_rows(bench: &Bench) -> Vec<MethodRow> {
     use crate::Content;
     let content = bench
         .session
@@ -3145,12 +3386,49 @@ fn method_rows(bench: &Bench) -> Vec<(String, bool, bool, Vec<crate::Invocation>
         panic!("{content:?}")
     };
     assert!(matches!(rows[0], Content::Note(_)), "{:?}", rows[0]);
-    assert!(
-        matches!(&rows[1], Content::Setting { control, .. }
-            if matches!(control.as_ref(), Content::Entry { .. })),
-        "{:?}",
-        rows[1]
-    );
+    let said = |text: &crate::Text| english(bench, text);
+    let part = |part: &Content| match part {
+        Content::Label(text) => said(text),
+        Content::Button { label, run, .. } => format!("[{}] {}", said(label), runs(run)),
+        Content::Entry { run, .. } => format!("a field, {}", run.id),
+        Content::Pick {
+            options, chosen, ..
+        } => {
+            let option = |(at, one): (usize, &crate::PickOption)| {
+                let mark = if at == *chosen { "> " } else { "" };
+                let run = if one.enabled {
+                    runs(&one.run)
+                } else {
+                    "gray".to_string()
+                };
+                format!("{mark}{}: {run}", said(&one.name))
+            };
+            let options: Vec<_> = options.iter().enumerate().map(option).collect();
+            options.join("; ")
+        }
+        Content::Stepped {
+            amount,
+            step,
+            range,
+        } => {
+            let Content::Amount {
+                value,
+                unit,
+                run,
+                key,
+                ..
+            } = amount.as_ref()
+            else {
+                panic!("{amount:?}")
+            };
+            let unit = said(unit);
+            format!(
+                "{value} {unit} at {key}, {step:?} in {range:?}: {}",
+                runs(run)
+            )
+        }
+        other => panic!("{other:?}"),
+    };
     let row = |row: &Content| {
         let Content::Setting {
             label,
@@ -3160,21 +3438,132 @@ fn method_rows(bench: &Bench) -> Vec<(String, bool, bool, Vec<crate::Invocation>
         else {
             panic!("{row:?}")
         };
-        let (choice, removable) = match control.as_ref() {
-            Content::List(parts) => (
-                &parts[0],
-                matches!(parts.last(), Some(Content::Button { run, .. })
-                    if run.id == "app.method.remove"),
-            ),
-            control => (control, false),
+        let parts = match control.as_ref() {
+            Content::List(parts) => parts.iter().map(part).collect(),
+            control => vec![part(control)],
         };
-        let Content::Choice { options, .. } = choice else {
-            panic!("{choice:?}")
-        };
-        let runs = options.iter().map(|(_, run)| run.clone()).collect();
-        (english(bench, label), note.is_some(), removable, runs)
+        (said(label), note.as_ref().map(said), parts)
     };
-    rows[2..].iter().map(row).collect()
+    rows[1..].iter().map(row).collect()
+}
+
+/// What an invocation runs, in a [`MethodRow`].
+fn runs(run: &crate::Invocation) -> String {
+    format!("{} {}", run.id, run.settings)
+}
+
+/// what the tab shows of each method and all that it runs, in both states of the
+/// library; an extension's field for the percent, and a method it gives none for ([`Opener`]).
+#[test]
+fn the_methods_open_and_closed() {
+    let folder = Folder::new("methods-tab");
+    let file = file_ink(Applied::Absent, false, Some("HotStamp"));
+    let (mut bench, stub) = method_bench(PANTONE, file, None, None, &folder);
+    bench.drain(&stub);
+    let kept = [
+        ("offset", MethodKind::NotSet, Some(60)),
+        ("gravure", MethodKind::NotSet, Some(60)),
+        ("Stamp", MethodKind::Opaque, None),
+        ("Foil", MethodKind::NotSet, Some(60)),
+        (BARE, MethodKind::NotSet, None),
+    ];
+    keep_methods(&mut bench, &kept);
+
+    let kind = |method: &str, kind: &str| {
+        format!(
+            "app.method.kind {}",
+            json!({ "method": method, "kind": kind })
+        )
+    };
+    let remove = |method: &str| {
+        let run = json!({ "method": method });
+        format!("[Remove] app.method.remove {run}")
+    };
+    let reset = |method: &str| format!("[Reset] {}", kind(method, "not-set"));
+    let not_set = || "Not Set".to_string();
+    // The built-ins but the first two as the library sets none of them.
+    let rest: Vec<_> = (crate::methods::built_in_methods().skip(2))
+        .map(|id| {
+            let name = crate::methods::MethodName::BuiltIn(id).text();
+            (id, format!("{}:", english(&bench, &name)))
+        })
+        .collect();
+    let row =
+        |name: &str, line: &[String]| -> MethodRow { (name.to_string(), None, line.to_vec()) };
+
+    let mut closed = vec![
+        row(
+            "Stamp:",
+            &["Opaque".to_string(), reset("Stamp"), remove("Stamp")],
+        ),
+        row("Foil:", &[not_set(), remove("Foil")]),
+        row("Bare:", &[not_set(), remove(BARE)]),
+        row("HotStamp:", &[not_set()]),
+        row("Offset:", &[not_set()]),
+        row("Gravure:", &[not_set()]),
+    ];
+    closed[3].1 = Some("Named in an open document.".to_string());
+    closed.extend(rest.iter().map(|(_, name)| row(name, &[not_set()])));
+    assert_eq!(method_rows(&bench), closed);
+
+    open_methods(&mut bench);
+    // The kinds of `method`, the one chosen marked; the fourth runs `semi` where there is one.
+    let kinds = |method: &str, chosen: usize, semi: Option<String>| {
+        let kinds = [
+            ("Not Set", "not-set"),
+            ("Normal", "normal"),
+            ("Opaque", "opaque"),
+        ];
+        let all = (kinds.iter())
+            .map(|(name, id)| format!("{name}: {}", kind(method, id)))
+            .chain(semi.map(|run| format!("Semi-opaque: {run}")));
+        let all: Vec<_> = (all.enumerate())
+            .map(|(at, one)| format!("{}{one}", if at == chosen { "> " } else { "" }))
+            .collect();
+        all.join("; ")
+    };
+    let brings = |method: &str, percent: u8| {
+        let run = json!({ "method": method, "percent": percent });
+        Some(format!("{BRINGS} {run}"))
+    };
+    let number = |method: &str| {
+        let run = json!({ "method": method });
+        format!("60 % at percent, [1.0, 5.0] in Some([1.0, 99.0]): {BRINGS} {run}")
+    };
+    let gray = Some("gray".to_string());
+    let mut open = vec![
+        row("Add Method:", &["a field, app.method.add".to_string()]),
+        row(
+            "Stamp:",
+            &[kinds("Stamp", 2, brings("Stamp", 50)), remove("Stamp")],
+        ),
+        row(
+            "Foil:",
+            &[
+                kinds("Foil", 3, brings("Foil", 60)),
+                number("Foil"),
+                remove("Foil"),
+            ],
+        ),
+        row("Bare:", &[kinds(BARE, 0, None), remove(BARE)]),
+        row("HotStamp:", &[kinds("HotStamp", 0, brings("HotStamp", 50))]),
+        row("Offset:", &[kinds("offset", 3, gray), "60 %".to_string()]),
+        row(
+            "Gravure:",
+            &[
+                kinds("gravure", 3, brings("gravure", 60)),
+                number("gravure"),
+            ],
+        ),
+    ];
+    let named = "Named in an open document. Kept once you choose what it brings.";
+    open[4].1 = Some(named.to_string());
+    open.extend((rest.iter()).map(|(id, name)| row(name, &[kinds(id, 0, brings(id, 50))])));
+    let shown = method_rows(&bench);
+    for (shown, expected) in shown.iter().zip(&open) {
+        assert_eq!(shown, expected);
+    }
+    assert_eq!(shown.len(), open.len());
 }
 
 
@@ -3185,6 +3574,7 @@ fn the_library_on_its_tab() {
     let folder = Folder::new("17-t-m5");
     let file = file_ink(Applied::Absent, false, Some("HotStamp"));
     let (mut bench, stub) = method_bench(PANTONE, file, None, None, &folder);
+    open_methods(&mut bench);
     bench.drain(&stub);
     bench.run(
         "app.method.add",
@@ -3192,9 +3582,13 @@ fn the_library_on_its_tab() {
     );
     let kept = bench.session.start.methods.clone();
     let rows = |bench: &Bench| -> Vec<(String, bool, bool)> {
-        let rows = method_rows(bench).into_iter();
-        rows.map(|(name, noted, removable, _)| (name, noted, removable))
-            .collect()
+        // Under the field that adds a method.
+        let rows = method_rows(bench).into_iter().skip(1);
+        rows.map(|(name, note, line)| {
+            let last = line.last().expect("a part");
+            (name, note.is_some(), last.starts_with("[Remove]"))
+        })
+        .collect()
     };
     let row = |name: &str, noted, removable| (format!("{name}:"), noted, removable);
     let built_in: Vec<_> = crate::methods::built_in_methods()
@@ -3220,8 +3614,8 @@ fn the_library_on_its_tab() {
     assert_eq!(rows(&bench), open);
     assert_eq!(bench.session.start.methods, kept);
 
-    let (.., choices) = method_rows(&bench).swap_remove(1);
-    bench.run(&choices[2].id, choices[2].settings.clone());
+    let opaque = json!({ "method": "HotStamp", "kind": "opaque" });
+    bench.run("app.method.kind", opaque);
     assert_eq!(
         rows(&bench)[..2],
         [row("Stamp", false, true), row("HotStamp", false, true)]

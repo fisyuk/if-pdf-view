@@ -613,10 +613,13 @@ pub enum Content {
     },
     /// An [`Content::Amount`] whose field steps the value in effect: with
     /// the focus in it, Up and Down by `step[0]`, with Shift by `step[1]`, each running the
-    /// field's command; everything else is the field's own.
+    /// field's command; everything else is the field's own. Of a `range`, from its least to its
+    /// most, a step stops at the end and runs nothing from there, and a number typed outside runs
+    /// nothing.
     Stepped {
         amount: Box<Content>,
         step: [f64; 2],
+        range: Option<[f64; 2]>,
     },
     /// The zoom under the navigator: minus, a slider with its knob at `at`, 0 to 1, plus,
     /// then the zoom as a text; set in place.

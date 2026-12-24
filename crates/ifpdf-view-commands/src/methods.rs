@@ -1,7 +1,7 @@
 //! View's library of printing methods: the built-in entries
-//! with the names a file may bring, what each entry brings to the inks printed by it (a kind),
-//! and the list the application keeps (`Arrangement::methods`). A printing method belongs to an
-//! ink; "process" is only the word of the process inks.
+//! with the names a file may bring, what each entry brings to the inks printed by it (a kind, or
+//! Semi-opaque with its percent), and the list the application keeps (`Arrangement::methods`). A
+//! printing method belongs to an ink; "process" is only the word of the process inks.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::extension::Text;
+use crate::inks::opacity_at;
 use crate::texts::{Language, TextKey, Texts};
 use crate::{ENGLISH_TEXTS, RUSSIAN_TEXTS};
 
@@ -70,7 +71,7 @@ const ENTRIES: [Entry; 10] = [
     },
 ];
 
-/// What an entry brings to the inks printed by its method.
+/// The kind an entry brings to the inks printed by its method.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum MethodKind {
@@ -94,13 +95,42 @@ impl MethodKind {
             MethodKind::Opaque => "kind-opaque",
         }
     }
+}
 
-    /// The kind the entry brings, if it brings one.
-    pub(crate) fn brings(self) -> Option<InkKind> {
-        match self {
-            MethodKind::NotSet => None,
-            MethodKind::Normal => Some(InkKind::Normal),
-            MethodKind::Opaque => Some(InkKind::Opaque),
+/// What an entry of the library is set to: a kind, or Semi-opaque with its percent, which no
+/// command of View's sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Brought {
+    Kind(MethodKind),
+    /// 1 to 99.
+    Percent(u8),
+}
+
+impl Default for Brought {
+    fn default() -> Self {
+        Brought::Kind(MethodKind::NotSet)
+    }
+}
+
+impl Brought {
+    /// A percent counts beside Not Set alone.
+    fn of(kept: &KeptMethod) -> Brought {
+        match (kept.kind, kept.percent) {
+            (MethodKind::NotSet, Some(percent)) => Brought::Percent(percent),
+            (kind, _) => Brought::Kind(kind),
+        }
+    }
+
+    /// The entry as it is kept, under `name`.
+    fn kept(self, name: String) -> KeptMethod {
+        let (kind, percent) = match self {
+            Brought::Kind(kind) => (kind, None),
+            Brought::Percent(percent) => (MethodKind::NotSet, Some(percent)),
+        };
+        KeptMethod {
+            name,
+            kind,
+            percent,
         }
     }
 }
@@ -192,12 +222,29 @@ static NAMES: LazyLock<BTreeMap<String, &'static str>> = LazyLock::new(|| {
     names
 });
 
-/// A method as the application's settings keep it: a built-in under its id while its kind is set,
-/// the user's own always.
+/// A method as the application's settings keep it: a built-in under its id while it brings
+/// something, the user's own always.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptMethod {
     pub name: String,
     pub kind: MethodKind,
+    /// The percent of Semi-opaque, 1 to 99, beside [`MethodKind::NotSet`]: a build that does not
+    /// know it reads Not Set.
+    #[serde(
+        default,
+        deserialize_with = "read_percent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub percent: Option<u8>,
+}
+
+/// A kept percent; none for anything but a whole number from 1 to 99.
+fn read_percent<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u8>, D::Error> {
+    let stored = serde_json::Value::deserialize(from)?;
+    let whole = stored
+        .as_u64()
+        .and_then(|percent| u8::try_from(percent).ok());
+    Ok(whole.filter(|percent| (1..=99).contains(percent)))
 }
 
 /// The kept methods of a stored form, each read alone: an entry that is not one is dropped, the
@@ -209,12 +256,14 @@ pub(crate) fn read_kept<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<KeptMe
     Ok(kept.collect())
 }
 
-/// The library: the kinds the built-in entries bring and the user's own with theirs, in the order
-/// they were added.
+/// The library: what the built-in entries bring and the user's own with theirs, in the order they
+/// were added.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Methods {
-    built_in: BTreeMap<&'static str, MethodKind>,
-    own: Vec<(String, MethodKind)>,
+    /// Whether an entry's percent acts ([`crate::Session::methods_open`]); it is kept either way.
+    pub open: bool,
+    built_in: BTreeMap<&'static str, Brought>,
+    own: Vec<(String, Brought)>,
 }
 
 impl Methods {
@@ -225,10 +274,10 @@ impl Methods {
         for one in kept {
             match methods.named(&one.name) {
                 Some(MethodName::BuiltIn(id)) => {
-                    methods.built_in.entry(id).or_insert(one.kind);
+                    methods.built_in.entry(id).or_insert(Brought::of(one));
                 }
                 Some(MethodName::Own(name)) if methods.own_at(&name).is_none() => {
-                    methods.own.push((name, one.kind));
+                    methods.own.push((name, Brought::of(one)));
                 }
                 _ => {}
             }
@@ -247,8 +296,9 @@ impl Methods {
         Some(MethodName::Own(spelled.map_or(name, |one| one.0.clone())))
     }
 
-    /// What the method brings; [`MethodKind::NotSet`] for a name no entry has.
-    pub fn kind(&self, method: &MethodName) -> MethodKind {
+    /// What the method is set to, also a percent that does not act now; Not Set for a name no entry
+    /// has.
+    pub fn brought(&self, method: &MethodName) -> Brought {
         let found = match method {
             MethodName::BuiltIn(id) => self.built_in.get(id).copied(),
             MethodName::Own(name) => (self.own_at(name))
@@ -256,6 +306,16 @@ impl Methods {
                 .map(|one| one.1),
         };
         found.unwrap_or_default()
+    }
+
+    /// The kind the method brings its inks, with its opacity (0–255); none where it brings nothing.
+    pub fn value(&self, method: &MethodName) -> Option<(InkKind, u8)> {
+        match self.brought(method) {
+            Brought::Kind(MethodKind::NotSet) => None,
+            Brought::Kind(MethodKind::Normal) => Some((InkKind::Normal, 0)),
+            Brought::Kind(MethodKind::Opaque) => Some((InkKind::Opaque, 255)),
+            Brought::Percent(percent) => self.open.then(|| (InkKind::Opaque, opacity_at(percent))),
+        }
     }
 
     /// The user's own methods, in the order they were added.
@@ -273,15 +333,23 @@ impl Methods {
     }
 
     /// Sets what `method` brings; a name no entry has becomes the user's own.
-    pub(crate) fn set(&mut self, method: &MethodName, kind: MethodKind) {
+    pub(crate) fn set(&mut self, method: &MethodName, to: Brought) {
         match method {
             MethodName::BuiltIn(id) => {
-                self.built_in.insert(id, kind);
+                self.built_in.insert(id, to);
             }
             MethodName::Own(name) => match self.own_at(name).and_then(|at| self.own.get_mut(at)) {
-                Some(one) => one.1 = kind,
-                None => self.own.push((name.clone(), kind)),
+                Some(one) => one.1 = to,
+                None => self.own.push((name.clone(), to)),
             },
+        }
+    }
+
+    /// Puts a Normal or an Opaque that `method` brings back to Not Set, and does nothing else: a
+    /// percent stays, and no entry is made.
+    pub(crate) fn put_back(&mut self, method: &MethodName) {
+        if let Brought::Kind(MethodKind::Normal | MethodKind::Opaque) = self.brought(method) {
+            self.set(method, Brought::default());
         }
     }
 
@@ -291,7 +359,7 @@ impl Methods {
         if let Some(MethodName::Own(name)) = self.named(given)
             && self.own_at(&name).is_none()
         {
-            self.own.push((name, MethodKind::NotSet));
+            self.own.push((name, Brought::default()));
         }
     }
 
@@ -304,20 +372,14 @@ impl Methods {
         }
     }
 
-    /// What the settings keep: the built-ins whose kind is set, in their order, then the user's
+    /// What the settings keep: the built-ins that bring something, in their order, then the user's
     /// own.
     pub(crate) fn kept(&self) -> Vec<KeptMethod> {
         let built_in = built_in_methods().filter_map(|id| {
-            let kind = self.built_in.get(id).copied().unwrap_or_default();
-            (kind != MethodKind::NotSet).then(|| KeptMethod {
-                name: id.to_string(),
-                kind,
-            })
+            let brought = self.built_in.get(id).copied().unwrap_or_default();
+            (brought != Brought::default()).then(|| brought.kept(id.to_string()))
         });
-        let own = self.own.iter().map(|(name, kind)| KeptMethod {
-            name: name.clone(),
-            kind: *kind,
-        });
+        let own = (self.own.iter()).map(|(name, brought)| brought.kept(name.clone()));
         built_in.chain(own).collect()
     }
 }

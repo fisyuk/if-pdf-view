@@ -109,8 +109,8 @@ pub(crate) enum PickerInput {
     KindStep(bool),
     /// A press on the Printing method button: its list opened, or closed when open.
     MethodList,
-    /// A row of the open method list pressed, from the top: Not Set, the methods, then "Manage
-    /// Printing Methods…"; the list closed.
+    /// A row of the open method list pressed, from the top: Not Set, the methods, then
+    /// "Printing Methods…"; the list closed.
     Method(usize),
     /// Up (`false`) or Down (`true`) on the focused method button: the pending method stepped.
     MethodStep(bool),
@@ -170,7 +170,7 @@ pub(crate) struct PickerShown {
     /// The pending method's name, or "Not Set"; empty but in an ink's picker, as are
     /// `methods` and `marked`.
     pub method: Text,
-    /// The method list's rows: Not Set, the methods, then "Manage Printing Methods…".
+    /// The method list's rows: Not Set, the methods, then "Printing Methods…".
     pub methods: Vec<Text>,
     /// The pending method's row in the list; `None` where it has none.
     pub marked: Option<usize>,
@@ -418,6 +418,13 @@ impl PickerState {
             self.number.field = session.opacity_field(window, &self.shown.ink);
         }
         let choices = session.method_choices(window);
+        // One's own method may be removed while the picker is open.
+        if let Some(MethodPick::Named(Some(method))) = &self.picked_method
+            && !choices.contains(method)
+        {
+            self.picked_method = None;
+            self.method_last = false;
+        }
         let ink = &self.shown.ink;
         let list = inks.list();
         let at = list.iter().position(|listed| listed.name == *ink);
@@ -520,16 +527,19 @@ impl PickerState {
     }
 
     /// The percent pending of a Semi-opaque kind, the first that
-    /// applies: the one typed; the user's own in force, unless Reset was pressed; the sources'
-    /// under the pending method; a half.
+    /// applies: the one typed; what the method picked here brings; the user's own in force, unless
+    /// Reset was pressed; the sources' under the pending method; a half.
     fn pending_percent(&self, inks: &Inks) -> u8 {
         let ink = &self.shown.ink;
         let method = self.pending_method(inks);
         let semi = ShownKind::SemiOpaque;
-        let own = (!self.reset && inks.user_kind(ink) == Some(semi))
+        let (under, source) = inks.shown_kind_under(ink, method.as_ref());
+        let brought =
+            self.picked_method.is_some() && source == ValueSource::Method && under == semi;
+        let own = (!self.reset && !brought && inks.user_kind(ink) == Some(semi))
             .then(|| inks.user_value(ink))
             .flatten();
-        let has = own.is_some() || inks.shown_kind_under(ink, method.as_ref()).0 == semi;
+        let has = own.is_some() || under == semi;
         let below = || has.then(|| inks.value_after(ink, method.as_ref(), own).0);
         self.number.typed.or_else(below).unwrap_or(HALF)
     }
@@ -902,7 +912,7 @@ impl PickerState {
                 });
             }
             PickerInput::Method(row) => {
-                self.pick_method(row);
+                self.pick_method(session, window, row);
                 self.shown.method_listing = false;
             }
             PickerInput::MethodStep(later) => {
@@ -913,7 +923,7 @@ impl PickerState {
                     at.saturating_sub(1)
                 };
                 if Some(to) != self.shown.marked {
-                    self.pick_method(to);
+                    self.pick_method(session, window, to);
                 }
             }
             PickerInput::OpacityStep { up, greater, text } => {
@@ -975,8 +985,9 @@ impl PickerState {
         self.method_last = false;
     }
 
-    /// The method of a list row picked: 0 is Not Set, then the methods.
-    fn pick_method(&mut self, row: usize) {
+    /// The method of a list row picked: 0 is Not Set, then the methods. What it brings goes over a
+    /// percent typed before it.
+    fn pick_method(&mut self, session: &Session, window: WindowId, row: usize) {
         let method = match row.checked_sub(1) {
             None => None,
             Some(at) => match self.choices.get(at) {
@@ -984,6 +995,13 @@ impl PickerState {
                 None => return,
             },
         };
+        let brings = session.view(window).is_some_and(|view| {
+            let (_, source) = (view.inks()).shown_kind_under(&self.shown.ink, method.as_ref());
+            source == ValueSource::Method
+        });
+        if brings {
+            self.number.forget();
+        }
         self.picked_method = Some(MethodPick::Named(method));
         self.method_last = true;
     }

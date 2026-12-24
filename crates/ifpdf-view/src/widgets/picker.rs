@@ -38,7 +38,7 @@
 //! x 128–256 and the sources at x 264–372. Between Kind and Print order (y 332–356, the buttons at
 //! y 364–392) the "Printing method" row (y 304–328): a button with the pending method's name cut
 //! with "…", reached by Tab after Kind, Up and Down stepping the method; its list (x 128–372,
-//! opening upward from y 304) has at most eleven rows of 24, the last "Manage Printing Methods…",
+//! opening upward from y 304) has at most eleven rows of 24, the last "Printing Methods…",
 //! and the wheel goes through the rest. In a window too low for the box above the side panel's
 //! bottom it ends 8 above the window's bottom.
 //!

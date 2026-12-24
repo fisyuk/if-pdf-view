@@ -1840,6 +1840,16 @@ impl Driver {
         }
     }
 
+    /// What a step of the number of the settings window's field in use runs, if `chord` is one.
+    fn step_of(
+        &self,
+        id: WindowId,
+        chord: Chord,
+        ctx: &mut DriverCtx<'_>,
+    ) -> Option<Option<Invocation>> {
+        crate::settings_window::step(ctx.render_root(id), self.settings.get(&id)?, chord)
+    }
+
     /// The signal of a key the window's field in use gives away before Masonry sees it, if it does.
     fn takes_key(
         &self,
@@ -3089,6 +3099,8 @@ impl AppDriver for Driver {
                     Fields::Panel | Fields::Settings => {
                         if let Some(field) = self.list_of(id, chord) {
                             ctx.render_root(id).open_list(field);
+                        } else if let Some(run) = self.step_of(id, chord, ctx) {
+                            self.run_asked(id, run, ctx);
                         } else {
                             // The edit first, as the document window's field.
                             self.take_typed(id, ctx);

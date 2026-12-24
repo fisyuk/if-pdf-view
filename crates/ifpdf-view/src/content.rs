@@ -137,12 +137,14 @@ pub(crate) enum Bound {
     /// times the last runs `run` with it at `key`.
     Slide(Invocation, String, f64),
     /// A number field of a tool's settings: Enter runs `run` with the typed number, at
-    /// most `decimals` after its point, at `key`; a `length` as [`Bound::Entry`]'s.
+    /// most `decimals` after its point, at `key`; a `length` as [`Bound::Entry`]'s. A number
+    /// outside a `range` runs nothing ([`Content::Stepped`]).
     Amount {
         run: Invocation,
         key: String,
         decimals: u8,
         length: Option<(LengthField, [String; 3])>,
+        range: Option<[f64; 2]>,
     },
     /// The steps of the [`Bound::Amount`] bound before it to the same field, a field of
     /// [`Content::Stepped`]: Up and Down step the value in effect by the
@@ -281,11 +283,16 @@ pub(crate) fn amount(
     run: Invocation,
     key: String,
     (decimals, length): (u8, Option<(LengthField, [String; 3])>),
+    range: Option<[f64; 2]>,
     text: &str,
 ) -> Option<Invocation> {
     match length {
         Some(length) => with_length(run, key, &length, text),
-        None => with_number(run, key, number(text, decimals)?),
+        None => {
+            let number = number(text, decimals)?;
+            let within = range.is_none_or(|[least, most]| (least..=most).contains(&number));
+            within.then(|| with_number(run, key, number)).flatten()
+        }
     }
 }
 
@@ -512,9 +519,32 @@ fn amount_line(
         key,
         decimals,
         length,
+        range: None,
     };
     bound.push((line.id(), bind));
     Some(line.erased())
+}
+
+/// The line of a [`Content::Stepped`]'s `amount`, as [`amount_line`], its field bound to its steps
+/// and its `range` too.
+fn stepped_line(
+    texts: &Texts,
+    amount: &Content,
+    (step, range): ([f64; 2], Option<[f64; 2]>),
+    bare: bool,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let line = amount_line(texts, amount, bare, bound);
+    let line = line.unwrap_or_else(|| build(texts, amount, false, bound));
+    let field = bound.iter_mut().rev().find_map(|(id, bind)| match bind {
+        Bound::Amount { range, .. } => Some((*id, range)),
+        _ => None,
+    });
+    if let (Content::Amount { value, .. }, Some((field, limits))) = (amount, field) {
+        *limits = range;
+        bound.push((field, Bound::Stepped(*value, step)));
+    }
+    line
 }
 
 /// The interface's words for the units, in the order of [`Units::ALL`].
@@ -852,18 +882,45 @@ pub(crate) fn build(
                 Content::Label(said) => NewWidget::new(Label::new(text(texts, said)))
                     .with_props(LineBreaking::WordWrap)
                     .erased(),
-                // A line led by an amount of the setting's own name says the name once, in the
-                // label column.
-                Content::List(items) if matches!(items.first(), Some(Content::Amount { label: own, .. }) if own == label) =>
+                // A line led by an amount or a choice of the setting's own name says the name once,
+                // in the label column;
+                // one led by a text says it whole.
+                Content::List(items)
+                    if matches!(items.first(), Some(Content::Amount { label: own, .. } | Content::Pick { label: own, .. }) if own == label)
+                        || matches!(items.first(), Some(Content::Label(_))) =>
                 {
+                    // A choice, a number and a button together leave less between them, and the
+                    // choice says what the number is.
+                    let picks = matches!(items.first(), Some(Content::Pick { .. }));
+                    let apart = if picks { 4.0 } else { 12.0 };
                     let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
                     for (at, item) in items.iter().enumerate() {
-                        let bare = match at {
-                            0 => amount_line(texts, item, true, bound),
+                        let built = match item {
+                            Content::Amount { .. } if at == 0 => {
+                                amount_line(texts, item, true, bound)
+                            }
+                            Content::Pick {
+                                label,
+                                options,
+                                chosen,
+                            } if at == 0 => {
+                                Some(setting_pick(texts, label, (options, *chosen), bound))
+                            }
+                            Content::Stepped {
+                                amount,
+                                step,
+                                range,
+                            } => {
+                                let steps = (*step, *range);
+                                Some(stepped_line(texts, amount, steps, picks, bound))
+                            }
+                            Content::Label(said) => {
+                                Some(NewWidget::new(Label::new(text(texts, said))).erased())
+                            }
                             _ => None,
                         };
-                        let built = bare.unwrap_or_else(|| build(texts, item, false, bound));
-                        line = line.with_fixed(built).with_fixed_spacer(12.0.px());
+                        let built = built.unwrap_or_else(|| build(texts, item, false, bound));
+                        line = line.with_fixed(built).with_fixed_spacer(apart.px());
                     }
                     NewWidget::new(line).erased()
                 }
@@ -872,13 +929,7 @@ pub(crate) fn build(
                     label,
                     options,
                     chosen,
-                } => {
-                    let (given, rows) = picked(texts, options, *chosen);
-                    let field = ZoomField::pick(&text(texts, label), given, rows).setting();
-                    let field = NewWidget::new(field);
-                    bound.push((field.id(), Bound::Pick));
-                    field.erased()
-                }
+                } => setting_pick(texts, label, (options, *chosen), bound),
                 _ => build(texts, control, row, bound),
             };
             let mut right = Flex::column()
@@ -1048,17 +1099,11 @@ pub(crate) fn build(
             bound.push((slider.id(), Bound::Rail(run.clone(), key.clone(), *range)));
             NewWidget::new(SizedBox::new(slider).width(RAIL.px())).erased()
         }
-        Content::Stepped { amount, step } => {
-            let built = build(texts, amount, row, bound);
-            let field = bound.iter().rev().find_map(|(id, bind)| match bind {
-                Bound::Amount { .. } => Some(*id),
-                _ => None,
-            });
-            if let (Content::Amount { value, .. }, Some(field)) = (amount.as_ref(), field) {
-                bound.push((field, Bound::Stepped(*value, *step)));
-            }
-            built
-        }
+        Content::Stepped {
+            amount,
+            step,
+            range,
+        } => stepped_line(texts, amount, (*step, *range), false, bound),
         Content::Link { label, tip, run } => {
             let link = NewWidget::new(Link::new(text(texts, label), text(texts, tip)));
             bound.push((link.id(), Bound::Run(run.clone())));
@@ -1771,6 +1816,19 @@ fn pick_field(
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
     let field = NewWidget::new(ZoomField::pick(name, given, rows));
+    bound.push((field.id(), Bound::Pick));
+    field.erased()
+}
+
+/// The same in the look of a setting's, which the label column names.
+fn setting_pick(
+    texts: &Texts,
+    label: &Text,
+    (options, chosen): (&[PickOption], usize),
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let (given, rows) = picked(texts, options, chosen);
+    let field = NewWidget::new(ZoomField::pick(&text(texts, label), given, rows).setting());
     bound.push((field.id(), Bound::Pick));
     field.erased()
 }

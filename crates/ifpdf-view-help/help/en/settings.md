@@ -32,16 +32,18 @@ The Settings window holds the application's settings in tabs: View, Log, Languag
 | Memory Cache | How much memory drawn pieces may take: a page seen before comes back from there at once. Unlimited is up to half of this computer's memory; the line under it says how much that is. When the system runs short of memory, View gives back all but 1 GB at first, then what no window shows. | 512 MB, 1, 2, 4 GB; 8 and 16 GB where that is under half of the memory; Unlimited on a computer with more than 8 GB, and there at first, else 1 GB at first |
 | Disk Cache | How much disk space drawn pieces may take: a file opened again is drawn from there. Clear drops the pieces no window shows, in memory and on the disk. | 1, 4, 16, 64 GB; 4 GB at first |
 | On Close | What a closed document leaves in the memory cache: {cmd:app.cache.free} returns the memory of its drawn pieces to the system; switched off, they stay, so that the file opened again shows at once; switched on again, it also frees the pieces of the documents closed in the meantime. The document itself is freed either way. | on, off; on at first |
-| Printing Methods | What each printing method gives its spot inks on the screen; see below. | Not Set, Normal, Opaque; Not Set at first |
+| Printing Methods | What each printing method gives its spot inks on the screen; see below. | Not Set, Normal, Opaque, Semi-opaque with 1 to 99 %; Not Set at first |
 | Extensions | Which tools, checks, viewing modes and panels are in the windows: a switch in each row. | on, off; on at first |
 
 ## Printing Methods
 
-The Printing Methods tab lists View's methods — Offset, Gravure, Flexo, Letterpress, Screen Printing, Inkjet, UV Inkjet, Toner, Liquid Toner and Thermal Transfer — and your own. When a method's kind counts is told on the page {page:inks}.
+The Printing Methods tab lists View's methods — Offset, Gravure, Flexo, Letterpress, Screen Printing, Inkjet, UV Inkjet, Toner, Liquid Toner and Thermal Transfer — and your own, with the kind each one gives its spot inks. When a method's kind counts is told on the page {page:inks}.
 
-- Each method starts at Not Set, so no picture changes until you choose Normal or Opaque.
-- To add your own method, type its name into Add Method and press {key:Enter}; Remove takes it out again.
-- A method that an open document names and the list lacks has a row too; it is kept once you choose what it brings.
+- Each method starts at Not Set, so no picture changes until a kind is set for it.
+- What was set stays in force. To take a method's kind off, pick Not Set from the list in its row or, where the row has no list, press Reset. Remove takes out a method of your own.
+- Methods are added, and their kinds chosen, when an extension lets you. Then type the name of your own method into Add Method and press {key:Enter}, and choose what a method brings from the list in its row: Not Set, Normal, Opaque or Semi-opaque.
+- Semi-opaque starts at 50 %; type another percentage, from 1 to 99, into the field beside the list. The percentage is kept, and counts as Not Set while no extension lets you set it.
+- A method that an open document names and the list lacks has a row too. Where kinds can be chosen, it is kept once you choose what it brings.
 - The list is kept for the next launch, and {cmd:window.arrangement.reset} leaves it as it is.
 
 ## Extensions
@@ -73,5 +75,5 @@ Some rows have one switch for two functions: {check:view.barcodes} with its fram
 
 ## Good to know
 
-- A number or a length typed in a field is applied when the window closes, as when you leave the field; a text that is no value of the field is dropped. A name typed into Add Method is added only by {key:Enter}.
+- A number or a length typed in a field is applied when the window closes, as when you leave the field; a text that is no value of the field is dropped. A name typed into Add Method, where the tab has that field, is added only by {key:Enter}.
 - {cmd:window.close} and most other hot keys with Cmd or Ctrl work with the cursor in a field; copy, cut, paste and select all stay with the field.

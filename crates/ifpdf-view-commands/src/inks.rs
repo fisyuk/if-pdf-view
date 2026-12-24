@@ -21,7 +21,7 @@ use serde_json::json;
 use crate::Error;
 use crate::extension::Registrar;
 use crate::keys::{Chord, Key, Mods};
-use crate::methods::{MethodName, Methods};
+use crate::methods::{MethodName, Methods, built_in_methods};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, Spec};
 use crate::session::{RunContext, WindowId};
 
@@ -384,6 +384,22 @@ impl Inks {
         self.methods.named(named)
     }
 
+    /// The methods an ink of these can be given ([`crate::Session::method_choices`]).
+    pub(crate) fn method_choices(&self) -> Vec<MethodName> {
+        let own = (self.methods.own()).map(|name| MethodName::Own(name.to_string()));
+        let library = built_in_methods().map(MethodName::BuiltIn).chain(own);
+        let mut choices: Vec<MethodName> = library.collect();
+        for listed in &self.list {
+            let named = [self.file_method(&listed.name), self.method(&listed.name)];
+            for method in named.into_iter().flatten() {
+                if !choices.contains(&method) {
+                    choices.push(method);
+                }
+            }
+        }
+        choices
+    }
+
     /// The user's own kind as the mode in force reads his value, also one that equals its source's
     /// and reads as that.
     pub fn user_kind(&self, ink: &str) -> Option<ShownKind> {
@@ -416,9 +432,9 @@ impl Inks {
         let given = self.given.get(ink).copied();
         let brought = method
             .filter(|_| self.list.iter().any(|one| one.name == ink && one.spot))
-            .and_then(|method| self.methods.kind(method).brings());
+            .and_then(|method| self.methods.value(method));
         let kept = matches!(given, Some((InkKind::Technical | InkKind::Varnish, ..)));
-        if let Some(kind) = brought
+        if let Some((kind, opacity)) = brought
             && !kept
         {
             let chosen = method != self.file_method(ink).as_ref();
@@ -428,7 +444,6 @@ impl Inks {
                 Some(_) => false,
             };
             if chosen || silent {
-                let opacity = if kind == InkKind::Opaque { 255 } else { 0 };
                 return (kind, opacity, ValueSource::Method);
             }
         }
@@ -1426,10 +1441,17 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     })?;
     r.command(OnInks::<MethodSettings> {
         spec: Spec::new(INK_METHOD),
-        act: |_, _, inks, s| {
+        act: |cx, _, inks, s| {
             inks.known(&s.ink)?;
             let method = s.method.as_deref();
             let choice = method.and_then(|name| inks.methods.named(name));
+            // A name of the user's own comes by the library, which an extension opens.
+            if let Some(name) = &choice
+                && !cx.session().methods_open()
+                && !inks.method_choices().contains(name)
+            {
+                return Err(Error::new("method.unknown").arg("method", name.id()));
+            }
             // The file's choice is no change; while the file is being read it names none.
             if choice == inks.file_method(&s.ink) {
                 inks.chosen.remove(&s.ink);

@@ -22,9 +22,9 @@ use crate::arrangement::{Arrangement, NO_TILE_MEMORY, TILE_DISK_GIB, TILE_MEMORY
 use crate::availability::Lacking;
 use crate::display::{Display, Measure};
 use crate::extension::{LengthField, PickOption, Takes};
-use crate::guest::{Hosted, Origin};
+use crate::guest::{Hosted, OpacityField, Origin};
 use crate::info::UNITS;
-use crate::methods::{MethodKind, MethodName, Methods, built_in_methods};
+use crate::methods::{Brought, MethodKind, MethodName, Methods, built_in_methods};
 use crate::registry::{Command, CommandId, Icon, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
 use crate::split::CallRule;
 use crate::texts::{Language, TextKey};
@@ -461,6 +461,15 @@ impl Session {
         if changed {
             self.remake_methods();
         }
+    }
+
+    /// Changes the library of printing methods by `change` in the application settings.
+    pub(crate) fn change_methods(&mut self, change: impl Fn(&mut Methods)) {
+        self.set_application(|arrangement| {
+            let mut methods = Methods::of(&arrangement.methods);
+            change(&mut methods);
+            arrangement.methods = methods.kept();
+        });
     }
 
     /// What the mouse wheel does with `held`, the stored setting's.
@@ -1422,16 +1431,8 @@ impl Command for Wheel {
     }
 }
 
-/// Changes the library of printing methods by `change` in the application settings.
-fn change_methods(session: &mut Session, change: impl Fn(&mut Methods)) {
-    session.set_application(|arrangement| {
-        let mut methods = Methods::of(&arrangement.methods);
-        change(&mut methods);
-        arrangement.methods = methods.kept();
-    });
-}
-
-/// `app.method.add`.
+/// `app.method.add`: refused where no extension opens the library ([`Session::methods_open`]); a
+/// name not entered is none either way.
 struct AddMethod;
 
 impl Command for AddMethod {
@@ -1444,13 +1445,18 @@ impl Command for AddMethod {
 
     fn run(&self, cx: &mut RunContext<'_>, settings: AddMethodSettings) -> Result<NoOutput, Error> {
         if settings.entered {
-            change_methods(cx.session(), |methods| methods.add(&settings.name));
+            if !cx.session().methods_open() {
+                return Err(Error::new("method.refused"));
+            }
+            cx.session()
+                .change_methods(|methods| methods.add(&settings.name));
         }
         Ok(NoOutput {})
     }
 }
 
-/// `app.method.kind`.
+/// `app.method.kind`: where no extension opens the library ([`Session::methods_open`]), what is set
+/// is put back to Not Set and no more.
 struct SetMethodKind;
 
 impl Command for SetMethodKind {
@@ -1466,9 +1472,16 @@ impl Command for SetMethodKind {
         cx: &mut RunContext<'_>,
         settings: MethodKindSettings,
     ) -> Result<NoOutput, Error> {
-        change_methods(cx.session(), |methods| {
+        let open = cx.session().methods_open();
+        if !open && settings.kind != MethodKind::NotSet {
+            return Err(Error::new("method.refused"));
+        }
+        cx.session().change_methods(|methods| {
             if let Some(method) = methods.named(&settings.method) {
-                methods.set(&method, settings.kind);
+                match open {
+                    true => methods.set(&method, Brought::Kind(settings.kind)),
+                    false => methods.put_back(&method),
+                }
             }
         });
         Ok(NoOutput {})
@@ -1491,7 +1504,7 @@ impl Command for RemoveMethod {
         cx: &mut RunContext<'_>,
         settings: RemoveMethodSettings,
     ) -> Result<NoOutput, Error> {
-        change_methods(cx.session(), |methods| {
+        cx.session().change_methods(|methods| {
             if let Some(method) = methods.named(&settings.method) {
                 methods.remove(&method);
             }
@@ -1627,6 +1640,104 @@ fn setting(label: &str, control: Content, note: Option<Text>) -> Content {
         control: Box::new(control),
         note,
     }
+}
+
+/// The percent Semi-opaque begins with where a method brings none, as in the ink's window.
+const SEMI_OPAQUE: u8 = 50;
+
+/// `app.method.kind` of `method`.
+fn method_kind(method: &MethodName, kind: MethodKind) -> Invocation {
+    invocation(
+        APP_METHOD_KIND,
+        json!({ "method": method.id(), "kind": kind }),
+    )
+}
+
+/// What `method` brings in a library that is open: the list of its kinds, named `label` as its
+/// setting is, and for Semi-opaque the number. Without a `field` for the number the list offers no
+/// Semi-opaque, but shows the one set, and the number is read.
+fn method_choice(
+    method: &MethodName,
+    label: &Text,
+    brought: Brought,
+    field: Option<OpacityField>,
+) -> Vec<Content> {
+    let option = |name, enabled, run| PickOption {
+        name: key(name),
+        note: Text::Plain(String::new()),
+        enabled,
+        run,
+    };
+    let mut options: Vec<_> = (MethodKind::ALL.iter())
+        .map(|&kind| option(kind.text_key(), true, method_kind(method, kind)))
+        .collect();
+    let percent = match brought {
+        Brought::Percent(percent) => Some(percent),
+        Brought::Kind(_) => None,
+    };
+    let chosen = (MethodKind::ALL.iter()).position(|kind| Brought::Kind(*kind) == brought);
+    let chosen = chosen.unwrap_or(options.len());
+    if let Some(field) = &field {
+        let mut run = field.run.clone();
+        if let Some(settings) = run.settings.as_object_mut() {
+            settings.insert(field.key.clone(), json!(percent.unwrap_or(SEMI_OPAQUE)));
+        }
+        options.push(option("kind-semi-opaque", true, run));
+    } else if percent.is_some() {
+        // A line not enabled runs nothing.
+        let run = method_kind(method, MethodKind::NotSet);
+        options.push(option("kind-semi-opaque", false, run));
+    }
+    let kinds = Content::Pick {
+        label: label.clone(),
+        options,
+        chosen,
+    };
+    let number = percent.map(|percent| match field {
+        Some(field) => Content::Stepped {
+            amount: Box::new(Content::Amount {
+                label: Text::Join(vec![
+                    label.clone(),
+                    Text::Plain(" ".to_string()),
+                    key("picker-opacity"),
+                ]),
+                value: f64::from(percent),
+                decimals: 0,
+                unit: Text::Plain("%".to_string()),
+                tip: None,
+                run: field.run,
+                key: field.key,
+                enabled: true,
+                length: None,
+                check: None,
+            }),
+            step: field.step,
+            range: Some([1.0, 99.0]),
+        },
+        None => Content::Label(Text::Message {
+            key: TextKey::message("picker-opacity-value"),
+            args: vec![("percent", percent.to_string())],
+        }),
+    });
+    [kinds].into_iter().chain(number).collect()
+}
+
+/// What `method` brings in a library that is only read, where a percent counts as Not Set; a kind
+/// set can be put back.
+fn method_read(method: &MethodName, brought: Brought) -> Vec<Content> {
+    let kind = match brought {
+        Brought::Kind(kind) => kind,
+        Brought::Percent(_) => MethodKind::NotSet,
+    };
+    let reset = (kind != MethodKind::NotSet).then(|| Content::Button {
+        label: key("picker-reset"),
+        run: method_kind(method, MethodKind::NotSet),
+        enabled: true,
+    });
+    [Content::Label(key(kind.text_key()))]
+        .into_iter()
+        .chain(reset)
+        .collect()
 }
 
 /// A choice of `options`, each its text and its invocation, `chosen` by its place.
@@ -2035,59 +2146,75 @@ impl Session {
     }
 
     /// The rows of the Printing Methods tab: the note, the field that adds a method,
-    /// the user's own, the names of open documents no entry has, then the built-ins.
+    /// the user's own, the names of open documents no entry has, then the built-ins. Where no
+    /// extension opens the library ([`Session::methods_open`]), it is read: what was set can be
+    /// undone, and there is no field.
     fn methods_content(&self) -> Vec<Content> {
         let library = self.library();
-        let add = Content::Entry {
-            label: key("settings-add-method-hint"),
-            list: key("settings-add-method-hint"),
-            value: Text::Plain(String::new()),
-            takes: Takes::Words,
-            rows: Vec::new(),
-            tabs: None,
-            run: invocation(APP_METHOD_ADD, json!({})),
-            key: "name".to_string(),
-            wide: true,
-            entered: Some("entered".to_string()),
-            focus: false,
-        };
-        let mut rows = vec![
-            Content::Note(key("settings-note-methods")),
-            setting("settings-add-method", add, None),
-        ];
-        let row = |method: &MethodName, removable: bool, note: Option<Text>| {
-            let brought = library.kind(method);
-            let options = MethodKind::ALL.map(|kind| {
-                let run = json!({ "method": method.id(), "kind": kind });
-                (key(kind.text_key()), invocation(APP_METHOD_KIND, run))
-            });
-            let chosen = MethodKind::ALL.iter().position(|kind| *kind == brought);
-            let mut control = Content::Choice {
-                label: method.text(),
-                options: options.to_vec(),
-                chosen,
+        let own = library.own().map(|name| MethodName::Own(name.to_string()));
+        let named = self.named_in_documents();
+        let listed: Vec<_> = (own.map(|method| (method, true, false)))
+            .chain(named.into_iter().map(|method| (method, false, true)))
+            .chain(built_in_methods().map(|id| (MethodName::BuiltIn(id), false, false)))
+            .map(|(method, removable, noted)| {
+                let brought = library.brought(&method);
+                let percent = match brought {
+                    Brought::Percent(percent) => percent,
+                    Brought::Kind(_) => SEMI_OPAQUE,
+                };
+                let field = self.method_opacity(method.id(), percent);
+                (method, removable, noted, brought, field)
+            })
+            .collect();
+        // After the fields were asked: an answer out of place stops the extension.
+        let open = self.methods_open();
+        let mut rows = vec![Content::Note(key("settings-note-methods"))];
+        if open {
+            let add = Content::Entry {
+                label: key("settings-add-method-hint"),
+                list: key("settings-add-method-hint"),
+                value: Text::Plain(String::new()),
+                takes: Takes::Words,
+                rows: Vec::new(),
+                tabs: None,
+                run: invocation(APP_METHOD_ADD, json!({})),
+                key: "name".to_string(),
+                wide: true,
+                entered: Some("entered".to_string()),
+                focus: false,
+            };
+            rows.push(setting("settings-add-method", add, None));
+        }
+        let row = |(method, removable, noted, brought, field): (MethodName, bool, bool, _, _)| {
+            let label = Text::Join(vec![method.text(), Text::Plain(":".to_string())]);
+            let mut line = if open {
+                method_choice(&method, &label, brought, field)
+            } else {
+                method_read(&method, brought)
             };
             if removable {
-                let remove = Content::Button {
+                line.push(Content::Button {
                     label: key("settings-method-remove"),
                     run: invocation(APP_METHOD_REMOVE, json!({ "method": method.id() })),
                     enabled: true,
-                };
-                control = Content::List(vec![control, remove]);
+                });
             }
+            let control = match line.len() {
+                1 => line.remove(0),
+                _ => Content::List(line),
+            };
+            let note = if open {
+                "settings-note-method-named"
+            } else {
+                "settings-note-method-shown"
+            };
             Content::Setting {
-                label: Text::Join(vec![method.text(), Text::Plain(":".to_string())]),
+                label,
                 control: Box::new(control),
-                note,
+                note: noted.then(|| key(note)),
             }
         };
-        let own = library.own().map(|name| MethodName::Own(name.to_string()));
-        rows.extend(own.map(|method| row(&method, true, None)));
-        rows.extend((self.named_in_documents().iter()).map(|method| {
-            let note = key("settings-note-method-named");
-            row(method, false, Some(note))
-        }));
-        rows.extend(built_in_methods().map(|id| row(&MethodName::BuiltIn(id), false, None)));
+        rows.extend(listed.into_iter().map(row));
         rows
     }
 }

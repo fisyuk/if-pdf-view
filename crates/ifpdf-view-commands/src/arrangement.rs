@@ -2049,12 +2049,39 @@ mod tests {
         let method = |name: &str, kind| KeptMethod {
             name: name.into(),
             kind,
+            percent: None,
         };
         let read = [
             method("flexo", MethodKind::Opaque),
             method("Stamp", MethodKind::Normal),
         ];
         assert_eq!(odd.methods, read, "each read alone");
+        // a percent counts beside Not Set alone, a whole number from 1 to 99; an entry
+        // with another is there without it. What is written is what a build without it reads.
+        for (kind, percent, read) in [
+            ("not-set", json!(60), Some(60)),
+            ("not-set", json!(0), None),
+            ("not-set", json!(300), None),
+            ("not-set", json!("60"), None),
+            ("opaque", json!(60), None),
+        ] {
+            let entry = |name| json!({ "name": name, "kind": kind, "percent": percent });
+            let mut chosen = stored.clone();
+            chosen["methods"] = json!([entry("Stamp"), entry("flexo")]);
+            let chosen = Arrangement::from_json(&chosen.to_string()).unwrap();
+            let written = |name| match read {
+                Some(read) => json!({ "name": name, "kind": kind, "percent": read }),
+                None => json!({ "name": name, "kind": kind }),
+            };
+            // A built-in that brings nothing is not kept.
+            let brings = read.is_some() || kind != "not-set";
+            let mut library = vec![written("Stamp")];
+            if brings {
+                library.insert(0, written("flexo"));
+            }
+            let kept = serde_json::to_value(Methods::of(&chosen.methods).kept()).unwrap();
+            assert_eq!(kept, json!(library), "{kind} with {percent}");
+        }
         assert_eq!(odd.units, "mm", "an unknown word");
         assert_eq!(wheel(&odd), first_wheel, "a word of a later build");
         assert_eq!(

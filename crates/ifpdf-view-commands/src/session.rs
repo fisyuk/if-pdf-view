@@ -35,7 +35,7 @@ use crate::history::Spot;
 use crate::info::InfoState;
 use crate::inks::Inks;
 use crate::jobs::{Job, JobError, JobHandle, JobResult, JobStop, Jobs, Wake, panic_message};
-use crate::methods::{MethodName, Methods, built_in_methods};
+use crate::methods::{MethodName, Methods};
 use crate::navigator::NAVIGATOR;
 use crate::prepare::{Ended, PREPARE_CALLS, PREPARE_MARK, PREPARE_SIDE, Prepare};
 use crate::split::{CallRule, Estimate, Marks};
@@ -2589,6 +2589,12 @@ impl Session {
         changed |= self.poll_reopening();
         changed |= self.poll_curve();
         changed |= self.attend(jobs);
+        // After the attendants, which may stop or end the one that opens it, and before the
+        // pictures start: no later poll is sure to come.
+        if self.methods.open != self.methods_open() {
+            self.remake_methods();
+            changed = true;
+        }
         let applied = std::time::Instant::now();
         self.stamp_moves(applied);
         // Before the treatments are made: no later poll is sure to come.
@@ -2757,26 +2763,8 @@ impl Session {
     /// user's own, then the names its document gives, or an ink of it has, that no entry has.
     /// "Not Set" is not among them.
     pub fn method_choices(&self, window: WindowId) -> Vec<MethodName> {
-        let mut choices: Vec<MethodName> = built_in_methods()
-            .map(MethodName::BuiltIn)
-            .chain(
-                self.methods
-                    .own()
-                    .map(|name| MethodName::Own(name.to_string())),
-            )
-            .collect();
-        if let Some(view) = self.views.get(&window) {
-            for listed in view.inks.list() {
-                let inks = &view.inks;
-                let named = [inks.file_method(&listed.name), inks.method(&listed.name)];
-                for method in named.into_iter().flatten() {
-                    if !choices.contains(&method) {
-                        choices.push(method);
-                    }
-                }
-            }
-        }
-        choices
+        let none = || Inks::of(Arc::clone(&self.methods), self.overlay()).method_choices();
+        (self.views.get(&window)).map_or_else(none, |view| view.inks.method_choices())
     }
 
     /// The methods an ink of an open window has and no entry does, each once, in the order of the
@@ -2802,7 +2790,9 @@ impl Session {
     /// Makes the library of printing methods again from the application settings; every window's
     /// inks are worked out by it, and a window whose inks shown change composes again.
     pub(crate) fn remake_methods(&mut self) {
-        let methods = Arc::new(Methods::of(&self.start.methods));
+        let mut methods = Methods::of(&self.start.methods);
+        methods.open = self.methods_open();
+        let methods = Arc::new(methods);
         if methods == self.methods {
             return;
         }

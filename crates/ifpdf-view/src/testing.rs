@@ -845,6 +845,12 @@ impl SettingsBench<'_> {
             own.harness.process_access_event(frame::expand(field));
             return self.settle();
         }
+        if let Some(run) = settings_window::step(&mut own.harness, &own.state, chord) {
+            if let Some(run) = run {
+                shell.run(self.bench.window, run);
+            }
+            return self.settle();
+        }
         let typed = settings_window::closing(&mut own.harness, &own.state);
         if self.bench.app_chord(typed, chord, &key) {
             SettingsBench { bench: self.bench }.close();

@@ -106,7 +106,8 @@ pub(crate) fn view_names() -> BTreeSet<&'static str> {
     names
 }
 
-/// The field an extension gives for an ink's opacity ([`wire::Request::InkOpacity`]).
+/// The field an extension gives for an opacity, an ink's ([`wire::Request::InkOpacity`]) or the one a
+/// printing method brings ([`wire::Request::MethodOpacity`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpacityField {
     /// What sets the number, put at `key`.
@@ -149,7 +150,7 @@ pub struct Hosted {
     marks: bool,
     /// It gives the Size Gauge sizes ([`wire::Declaration::sizes`]).
     sizes: bool,
-    /// It lets an ink's opacity be set ([`wire::Declaration::opacity`]).
+    /// It lets an opacity be set, an ink's and a printing method's ([`wire::Declaration::opacity`]).
     opacity: bool,
     /// The ids of its commands.
     commands: Vec<String>,
@@ -297,8 +298,8 @@ impl Hosted {
     /// window the command ran in; so is running a command of View's, one [`runnable`]; the
     /// clipboard and a place shown are a native guest's alone, a place of a page the document
     /// has, its tool the guest's own; a check put on is a native guest's alone, its own; an
-    /// ink's opacity is of the guest that declared it, 1 to 99 percent. A refused effect stops
-    /// the guest; an ink not listed stops nothing.
+    /// ink's opacity and a printing method's are of the guest that declared them, 1 to 99 percent.
+    /// A refused effect stops the guest; an ink not listed stops nothing.
     fn effects(
         &self,
         cx: &mut RunContext<'_>,
@@ -313,6 +314,7 @@ impl Hosted {
         let mut checked = Vec::new();
         let mut taken = Vec::new();
         let mut opacities = Vec::new();
+        let mut brought = Vec::new();
         for effect in effects {
             let refused = match (&effect, self.origin) {
                 (wire::Effect::Copy { .. }, Origin::Outside) => {
@@ -412,6 +414,20 @@ impl Hosted {
                     }
                     opacities.push((window, ink, percent));
                 }
+                wire::Effect::MethodOpacity { method, percent } => {
+                    let refused = if !self.opacity {
+                        Some("a printing method's opacity, which it does not declare")
+                    } else if !(1..=99).contains(&percent) {
+                        Some("an opacity of a printing method outside 1 to 99 percent")
+                    } else {
+                        None
+                    };
+                    if let Some(refused) = refused {
+                        self.stop(refused.to_string());
+                        return Err(self.stopped_error());
+                    }
+                    brought.push((method, percent));
+                }
                 wire::Effect::Browse { address } => {
                     let refused = match (self.origin, browsable(&address, Browses::Guest)) {
                         (Origin::Outside, _) => "an outside extension asks to browse",
@@ -452,32 +468,36 @@ impl Hosted {
                 cx.session().put_inks(window, inks, changed);
             }
         }
+        for (method, percent) in brought {
+            cx.session().change_methods(|methods| {
+                if let Some(method) = methods.named(&method) {
+                    methods.set(&method, crate::methods::Brought::Percent(percent));
+                }
+            });
+        }
         Ok(())
     }
 
-    /// The field it gives for the opacity of `ink`, which has `percent`
-    /// ([`wire::Request::InkOpacity`]); none where it gives none or its call fails. An answer out of
-    /// place, a command it does not declare or a text not its own stop it.
-    fn opacity_field(
-        &self,
-        session: &Session,
-        window: WindowId,
-        ink: &str,
-        percent: u8,
-    ) -> Option<OpacityField> {
+    /// The field it gives for the opacity `request` asks about ([`wire::Request::InkOpacity`],
+    /// [`wire::Request::MethodOpacity`]); none where it gives none or its call fails. An answer out
+    /// of place, a command it does not declare or a text not its own stop it; [`wire::Response::Done`]
+    /// to the second is of an extension that does not know it, and gives none.
+    fn opacity_field(&self, session: &Session, request: wire::Request) -> Option<OpacityField> {
         let mut reach = Look {
             id: self.id,
             session,
         };
-        let request = wire::Request::InkOpacity {
-            window: window.0,
-            ink: ink.to_string(),
-            percent,
+        let of_method = matches!(request, wire::Request::MethodOpacity { .. });
+        let name = if of_method {
+            "method_opacity"
+        } else {
+            "ink_opacity"
         };
         let content = match self.call(&mut reach, request) {
             Ok(wire::Response::Content(content)) => content?,
+            Ok(wire::Response::Done) if of_method => return None,
             Ok(_) => {
-                self.wrong("ink_opacity");
+                self.wrong(name);
                 return None;
             }
             Err(error) => {
@@ -485,7 +505,7 @@ impl Hosted {
                 return None;
             }
         };
-        match self.opacity_of(content) {
+        match self.opacity_of(content, name) {
             Ok(field) => field,
             Err(reason) => {
                 self.stop(reason);
@@ -494,9 +514,14 @@ impl Hosted {
         }
     }
 
-    /// What View takes of a field for an ink's opacity: none of an amount not enabled.
-    fn opacity_of(&self, content: wire::Content) -> Result<Option<OpacityField>, String> {
-        let wrong = || "an answer out of place to `ink_opacity`".to_string();
+    /// What View takes of a field for an opacity, the answer to `request`: none of an amount not
+    /// enabled.
+    fn opacity_of(
+        &self,
+        content: wire::Content,
+        request: &str,
+    ) -> Result<Option<OpacityField>, String> {
+        let wrong = || format!("an answer out of place to `{request}`");
         let wire::Content::Stepped { amount, step } = content else {
             return Err(wrong());
         };
@@ -521,7 +546,7 @@ impl Hosted {
         // Not by [`Hosted::invocation`], which lets a native guest run anything.
         if !self.commands.contains(&run.id) {
             return Err(format!(
-                "`{}`, no command it declares, for an ink's opacity",
+                "`{}`, no command it declares, in its answer to `{request}`",
                 run.id
             ));
         }
@@ -788,6 +813,7 @@ impl Hosted {
             W::Stepped { amount, step } => Content::Stepped {
                 amount: boxed(amount)?,
                 step,
+                range: None,
             },
             W::ZoomRow { at, text: label } => Content::ZoomRow {
                 at,
@@ -3382,10 +3408,20 @@ impl Session {
     fn opacity_guest(&self, window: WindowId) -> Option<&Arc<Hosted>> {
         let simulation =
             self.view(window)?.inks().overlay() == ifpdf_view_drawing::Overlay::Simulation;
+        self.opacity_opener().filter(|_| simulation)
+    }
+
+    /// The extension that declared [`wire::Declaration::opacity`], while it is on and not stopped.
+    fn opacity_opener(&self) -> Option<&Arc<Hosted>> {
         (self.listing.guests.iter())
             .find(|hosted| hosted.opacity)
-            .filter(|hosted| simulation && hosted.stopped().is_none())
-            .filter(|hosted| self.extension_on(hosted.id))
+            .filter(|hosted| hosted.stopped().is_none() && self.extension_on(hosted.id))
+    }
+
+    /// Whether printing methods may be added to the library and their kinds chosen, and an entry's
+    /// percent acts: an extension opens it, whatever mode a window's inks are read in.
+    pub(crate) fn methods_open(&self) -> bool {
+        self.opacity_opener().is_some()
     }
 
     /// The field for the opacity of `ink`, asked of [`Session::opacity_by`]; none where there is
@@ -3393,7 +3429,22 @@ impl Session {
     pub fn opacity_field(&self, window: WindowId, ink: &str) -> Option<OpacityField> {
         let hosted = self.opacity_guest(window)?;
         let percent = self.view(window)?.inks().opacity(ink);
-        hosted.opacity_field(self, window, ink, percent)
+        let request = wire::Request::InkOpacity {
+            window: window.0,
+            ink: ink.to_string(),
+            percent,
+        };
+        hosted.opacity_field(self, request)
+    }
+
+    /// The field for the opacity `method`, by its id, brings: `percent`, or what Semi-opaque begins
+    /// with; none where no extension opens the library or it gives none.
+    pub(crate) fn method_opacity(&self, method: &str, percent: u8) -> Option<OpacityField> {
+        let request = wire::Request::MethodOpacity {
+            method: method.to_string(),
+            percent,
+        };
+        self.opacity_opener()?.opacity_field(self, request)
     }
 
     /// Tells the session's guests a window's news: a new

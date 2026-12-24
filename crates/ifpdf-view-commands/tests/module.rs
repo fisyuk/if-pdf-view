@@ -1577,13 +1577,13 @@ fn a_program_asks_before_it_writes_over_an_open_file() {
     assert_eq!(asked.join().expect("it answers"), [Err(refused), Ok(())]);
 }
 
-/// An extension that lets an ink's opacity be set: a field for every ink but [`BARE`], its command
-/// with the effect.
+/// An extension that lets an opacity be set: a field for every ink but [`BARE`], its command with
+/// the effect on an ink or, where its settings name one, on a printing method.
 struct Tint {
     declaration: wire::Declaration,
     /// The command of the field it answers with.
     runs: &'static str,
-    /// The inks it was asked of, each with the percent told.
+    /// The inks and the printing methods it was asked of, each with the percent told.
     asked: Asked,
 }
 
@@ -1605,16 +1605,31 @@ impl wire::Guest for Tint {
     ) -> Result<wire::Response, wire::Failure> {
         use wire::{Request, Response};
         Ok(match request {
-            Request::Run { settings, .. } => Response::Ran {
-                output: json!({}),
-                effects: vec![wire::Effect::Opacity {
-                    ink: settings["ink"].as_str().unwrap_or_default().to_string(),
-                    percent: settings["percent"].as_u64().map(|percent| percent as u8),
-                }],
-            },
-            Request::InkOpacity { ink, percent, .. } => {
+            Request::Run { settings, .. } => {
+                let percent = settings["percent"].as_u64().map(|percent| percent as u8);
+                let effect = match settings["method"].as_str() {
+                    Some(method) => wire::Effect::MethodOpacity {
+                        method: method.to_string(),
+                        percent: percent.unwrap_or_default(),
+                    },
+                    None => wire::Effect::Opacity {
+                        ink: settings["ink"].as_str().unwrap_or_default().to_string(),
+                        percent,
+                    },
+                };
+                Response::Ran {
+                    output: json!({}),
+                    effects: vec![effect],
+                }
+            }
+            Request::InkOpacity { .. } | Request::MethodOpacity { .. } => {
+                let (of, name, percent) = match request {
+                    Request::MethodOpacity { method, percent } => ("method", method, percent),
+                    Request::InkOpacity { ink, percent, .. } => ("ink", ink, percent),
+                    _ => return Ok(Response::Done),
+                };
                 let mut asked = self.asked.lock().unwrap();
-                asked.push((ink.clone(), percent));
+                asked.push((name.clone(), percent));
                 let amount = wire::Content::Amount {
                     label: wire::Text::Plain(String::new()),
                     value: f64::from(percent),
@@ -1623,14 +1638,14 @@ impl wire::Guest for Tint {
                     tip: Some(wire::Text::Key("shop-name".to_string())),
                     run: wire::Invocation {
                         id: self.runs.to_string(),
-                        settings: json!({ "ink": ink }),
+                        settings: json!({ of: name }),
                     },
                     key: "percent".to_string(),
                     enabled: true,
                     length: None,
                     check: None,
                 };
-                Response::Content((ink != BARE).then(|| wire::Content::Stepped {
+                Response::Content((name != BARE).then(|| wire::Content::Stepped {
                     amount: Box::new(amount),
                     step: [1.0, 5.0],
                 }))
@@ -1651,7 +1666,7 @@ fn tint(opens: bool, runs: &'static str) -> (GuestMaker, Asked) {
                 commands: vec![wire::CommandDecl {
                     settings: json!({
                         "type": "object",
-                        "properties": { "ink": {}, "percent": {} },
+                        "properties": { "ink": {}, "method": {}, "percent": {} },
                     }),
                     ..command(TINT)
                 }],
@@ -1746,4 +1761,79 @@ fn an_extension_sets_an_inks_opacity() {
     assert_eq!(field(&bench, INK), None);
     let why = bench.stopped("shop.tint").expect("stopped");
     assert!(why.contains("ink.kind"), "{why}");
+}
+
+/// the opacity a printing method brings, from the extension's side: what its effect
+/// keeps and what it is asked of the tab's rows, and what an answer or an effect out of place does.
+#[test]
+fn an_extension_sets_a_methods_opacity() {
+    let with = |made: GuestMaker| {
+        let mut bench = bench(&[], &[]);
+        bench.r.guest_module(made).expect("the module registers");
+        (bench.r.give_points(&mut bench.session)).expect("the points hold");
+        bench
+    };
+    let made = |opens| with(tint(opens, TINT).0);
+    // The Printing Methods tab, asked of the session as the window asks it.
+    let tab = |bench: &Bench| {
+        let content = (bench.session).settings_content(SettingsTab::Methods, None);
+        format!("{content:?}")
+    };
+    let set = |bench: &mut Bench, method: &str, percent: u8| {
+        bench.run(TINT, json!({ "method": method, "percent": percent }))
+    };
+    let kept = |bench: &Bench| {
+        let methods = &bench.session.start_arrangement().methods;
+        serde_json::to_value(methods).expect("they are written")
+    };
+
+    let mut bench = made(true);
+    for (method, percent) in [("", 60), ("flexo", 60), ("Stamp", 40)] {
+        set(&mut bench, method, percent).expect(method);
+    }
+    let methods = json!([
+        { "name": "flexo", "kind": "not-set", "percent": 60 },
+        { "name": "Stamp", "kind": "not-set", "percent": 40 },
+    ]);
+    assert_eq!(kept(&bench), methods);
+    assert_eq!(bench.stopped("shop.tint"), None);
+
+    for (opens, percent) in [(true, 0), (true, 100), (false, 60)] {
+        let mut bench = made(opens);
+        set(&mut bench, "flexo", percent).expect_err("refused");
+        assert!(bench.stopped("shop.tint").is_some(), "{opens} {percent}");
+        assert_eq!(kept(&bench), json!([]), "{opens} {percent}");
+    }
+
+    let (tinted, asked) = tint(true, TINT);
+    let mut bench = with(tinted);
+    for percent in [50, 60] {
+        asked.lock().unwrap().clear();
+        tab(&bench);
+        let of_flexo = (asked.lock().unwrap().iter())
+            .filter(|(method, _)| method == "flexo")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(of_flexo, [("flexo".to_string(), percent)]);
+        set(&mut bench, "flexo", 60).expect("set");
+    }
+
+    // Stopped by its answer, and the same call gives the tab without its door.
+    let bench = with(tint(true, "ink.kind").0);
+    let shown = tab(&bench);
+    let why = bench.stopped("shop.tint").expect("stopped");
+    assert!(why.contains("ink.kind"), "{why}");
+    assert!(!shown.contains("app.method.add"), "{shown}");
+
+    // One that does not know the request goes on; the tab is open, with no Semi-opaque.
+    let bench = with(Arc::new(|| {
+        Box::new(Shop(wire::Declaration {
+            opacity: true,
+            ..shop("shop.other")
+        }))
+    }));
+    let shown = tab(&bench);
+    assert_eq!(bench.stopped("shop.other"), None);
+    assert!(shown.contains("app.method.add"), "{shown}");
+    assert!(!shown.contains("kind-semi-opaque"), "{shown}");
 }

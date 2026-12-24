@@ -121,7 +121,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 11);
+pub const INTERFACE: (u16, u16) = (0, 12);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -345,9 +345,12 @@ pub struct Declaration {
     /// extension.
     #[serde(default)]
     pub sizes: bool,
-    /// It lets an ink's opacity be set: the field for the number stands in the ink's window
-    /// ([`Request::InkOpacity`]), and its commands may set it ([`Effect::Opacity`]). Refused of an
-    /// outside extension, and of the second one that declares it.
+    /// It lets an opacity be set, an ink's own and the one a printing method brings: the fields for
+    /// the numbers stand in the ink's window ([`Request::InkOpacity`]) and in the list of printing
+    /// methods in Settings ([`Request::MethodOpacity`]), and its commands may set them
+    /// ([`Effect::Opacity`], [`Effect::MethodOpacity`]). While it is on, methods may be added to that
+    /// list and their kinds chosen. Refused of an outside extension, and of the second one that
+    /// declares it.
     #[serde(default)]
     pub opacity: bool,
     /// Its tabs of the Settings window ([`Request::SettingsTab`]), behind View's own and those of
@@ -1577,16 +1580,16 @@ pub enum Request {
     /// while the tab shows, the end of a job a command of its own started among them.
     ///
     /// The kinds for a tab, which the window acts on: `Setting`, `Label`, `Note`, `Warning`,
-    /// `List`, `Part`, `Rule`, `Choice`, `Pick`, `Toggle`, `Button`, `Amount`, `Entry`, and a `Row`
-    /// of them with no run of its own. No other kind is for a tab, though one may be drawn. An
-    /// `Entry` here has no `tabs`: a change of its rows waits until its list closes, and a press on
-    /// one of them leaves it open.
+    /// `List`, `Part`, `Rule`, `Choice`, `Pick`, `Toggle`, `Button`, `Amount`, `Stepped`, `Entry`,
+    /// and a `Row` of them with no run of its own. No other kind is for a tab, though one may be
+    /// drawn. An `Entry` here has no `tabs`: a change of its rows waits until its list closes, and a
+    /// press on one of them leaves it open.
     ///
-    /// The values of `Choice`, `Pick`, `Toggle`, `Entry`, `Note` and `Warning` change in place; any
-    /// other change builds the tab anew, once nothing of it is pressed, open or half typed. So a
-    /// button stays enabled and its command refuses: one disabled at the press takes no click. And
-    /// a button's settings carry no value of a field, since they may be those from before the
-    /// field's command: the button's own command reads the state that one left.
+    /// The values of `Choice`, `Pick`, `Toggle`, `Stepped`, `Entry`, `Note` and `Warning` change in
+    /// place; any other change builds the tab anew, once nothing of it is pressed, open or half
+    /// typed. So a button stays enabled and its command refuses: one disabled at the press takes no
+    /// click. And a button's settings carry no value of a field, since they may be those from before
+    /// the field's command: the button's own command reads the state that one left.
     SettingsTab { tab: String },
     /// What View's color picker shows for `command` with `settings` but the color: answered by
     /// [`Response::Reply`] with [`Reply::Pick`], or with [`Reply::Ignored`] where the command
@@ -1662,6 +1665,16 @@ pub enum Request {
         ink: String,
         percent: u8,
     },
+    /// The field for the opacity `method` brings its inks ([`Declaration::opacity`]), in its row of
+    /// the list of printing methods in Settings; `method` as View's commands take it, the id of a
+    /// method of View's (`flexo`) or the name of another. `percent` is what it brings, or 50, which
+    /// Semi-opaque begins with: 1 to 99. Answered as [`Request::InkOpacity`] is, and what is out of
+    /// place there is here, but for [`Response::Done`]: it means no field, so an extension that does
+    /// not know this request goes on. View takes the amount's `run`, its `key` and the steps, not its
+    /// `tip`: choosing Semi-opaque runs `run` with `percent` at `key`, a number typed or stepped to
+    /// runs it with that number, always 1 to 99. Asked for every row each time the tab is made, as
+    /// [`Request::SettingsTab`] is, so answer at once.
+    MethodOpacity { method: String, percent: u8 },
     /// What the file of `length` bytes holds, `format` one the extension declared
     /// ([`Declaration::formats`]): the first request to an instance made for one open file, once,
     /// its bytes by [`Reach::read`]; answered by [`Response::Described`].
@@ -1804,6 +1817,13 @@ pub enum Effect {
     /// another extension asking, stops the one that asks. An ink the window does not list is the
     /// failure `ink.unknown`.
     Opacity { ink: String, percent: Option<u8> },
+    /// Let `method`, named as in [`Request::MethodOpacity`], bring its inks the opacity `percent`,
+    /// 1 to 99, in the application's settings: for every window, and after the next start. Of the
+    /// extension that declared [`Declaration::opacity`] alone; another number, or another extension
+    /// asking, stops the one that asks. A name the list does not have becomes a method of the user's
+    /// own; an empty name and `Unknown` change nothing. Another kind takes the percent away
+    /// (`app.method.kind`, View's own command); no effect does.
+    MethodOpacity { method: String, percent: u8 },
 }
 
 /// The guest to View, during a call.
