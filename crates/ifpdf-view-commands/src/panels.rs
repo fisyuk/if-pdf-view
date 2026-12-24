@@ -13,7 +13,7 @@ use serde_json::json;
 use ifpdf_view_document::{
     Applied, Dot, FileInfo, Layers, Node, Origin, Reading, ScreenLabel, info,
 };
-use ifpdf_view_drawing::{CHECKER_CELL, InkKind, PageBoxes, SubstrateKind};
+use ifpdf_view_drawing::{CHECKER_CELL, PageBoxes, SubstrateKind};
 
 use crate::Error;
 use crate::WindowId;
@@ -22,7 +22,7 @@ use crate::extension::{
     Content, Fact, Hover, Invocation, Lead, Panel, PanelSpec, PanelView, Registrar, Text, TreeItem,
 };
 use crate::info::{BOXES, InfoState, UNITS};
-use crate::inks::{Inks, PLACE_KEYS, ValueSource, percent};
+use crate::inks::{Inks, PLACE_KEYS, ShownKind, ValueSource, percent};
 use crate::layers::{
     LAYER_ALL, LAYER_ALONE, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE, ViewLayers, name, path_text,
 };
@@ -173,17 +173,17 @@ fn inks(cx: &PanelView<'_>) -> Content {
         let color = inks.color(&name).map(|color| color.rgb());
         let color = color.or(inks.own_color(&name).0);
         let eye = if shown { "inks-hide" } else { "inks-show" };
-        let kind = inks.kind(&name);
+        let kind = inks.shown_kind(&name);
         let covers = percent(inks.value(&name, inks.overlay()).1);
         let mark = match kind {
-            InkKind::Normal => None,
-            InkKind::Opaque if covers < 100 => Some(message(
-                "inks-opaque-tip-percent",
+            ShownKind::Normal => None,
+            ShownKind::SemiOpaque => Some(message(
+                "inks-semi-opaque-tip",
                 vec![("percent", covers.to_string())],
             )),
-            InkKind::Opaque => Some(key("inks-opaque-tip")),
-            InkKind::Technical => Some(key("inks-technical-tip")),
-            InkKind::Varnish => Some(key("inks-varnish-tip")),
+            ShownKind::Opaque => Some(key("inks-opaque-tip")),
+            ShownKind::Technical => Some(key("inks-technical-tip")),
+            ShownKind::Varnish => Some(key("inks-varnish-tip")),
         };
         // The rule, then the kind's source.
         let (source, opacity) = inks.kind_source(&name);
@@ -354,11 +354,12 @@ fn ink_details(cx: &PanelView<'_>) -> Content {
         let name = &ink.name;
         let mut lines = vec![line(
             key("picker-kind"),
-            key(match inks.kind(name) {
-                InkKind::Normal => "kind-normal",
-                InkKind::Opaque => "kind-opaque",
-                InkKind::Technical => "kind-technical",
-                InkKind::Varnish => "kind-varnish",
+            key(match inks.shown_kind(name) {
+                ShownKind::Normal => "kind-normal",
+                ShownKind::Opaque => "kind-opaque",
+                ShownKind::SemiOpaque => "kind-semi-opaque",
+                ShownKind::Technical => "kind-technical",
+                ShownKind::Varnish => "kind-varnish",
             }),
         )];
         // The ink's processing step goes here, after Kind, once the engine reads it.

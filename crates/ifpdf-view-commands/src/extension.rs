@@ -6,12 +6,12 @@
 use std::fmt;
 use std::sync::Arc;
 
-use ifpdf_view_drawing::InkKind;
 pub use ifpdf_view_extension::Lines;
 use ifpdf_view_extension::{Place, PlacePoint};
 use serde_json::Value;
 
 use crate::Error;
+use crate::inks::ShownKind;
 use crate::keys::{Chord, Key, Mods};
 use crate::registry::{
     APPLICATION, Checker, Command, Icon, Registry, Runner, Spec, ToolbarPlace, is_id,
@@ -741,7 +741,7 @@ pub enum Content {
     /// The 16 × 16 mark of an ink's kind right of its name,
     /// `tooltip` its rule; Normal has none.
     KindMark {
-        kind: InkKind,
+        kind: ShownKind,
         tooltip: Text,
     },
     /// The substrate's row: an ink row with no eye, its

@@ -113,7 +113,7 @@ pub use info::{BOXES, INFO_WHOLE, InfoList, InfoState, UNITS};
 pub use inks::{
     DisplayColor, INK_ALL, INK_ALONE, INK_ALONE_NEXT, INK_ALONE_PREVIOUS, INK_BLACK, INK_COLOR_LAB,
     INK_COLOR_RESET, INK_COLOR_RGB, INK_KIND, INK_METHOD, INK_ORDER_MOVE, INK_ORDER_RESET,
-    INK_VISIBLE, Inks, ListedInk, ValueSource, host_places,
+    INK_VISIBLE, Inks, ListedInk, ShownKind, ValueSource, host_places,
 };
 pub use keys::{Chord, Key, Mods, Platform, chord_text, key_text, primary_name};
 pub use layers::{

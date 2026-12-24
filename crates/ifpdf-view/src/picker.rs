@@ -17,10 +17,10 @@
 use ifpdf_view_commands::{
     APP_SETTINGS, DisplayColor, INK_COLOR_LAB, INK_COLOR_RGB, INK_KIND, INK_METHOD, INK_ORDER_MOVE,
     Inks, Invocation, MARK_PICKER, MarkColor, MarkPick, MethodName, SUBSTRATE_COLOR_LAB,
-    SUBSTRATE_COLOR_RGB, SUBSTRATE_KIND, SUBSTRATE_RESET, Session, Text, TextKey, ValueSource,
-    ViewSubstrate, WindowId, source_words,
+    SUBSTRATE_COLOR_RGB, SUBSTRATE_KIND, SUBSTRATE_RESET, Session, ShownKind, Text, TextKey,
+    ValueSource, ViewSubstrate, WindowId, source_words,
 };
-use ifpdf_view_drawing::{InkKind, Overlay, SubstrateKind};
+use ifpdf_view_drawing::{Overlay, SubstrateKind};
 use serde_json::json;
 
 /// The color field's sides and the hue strip's height, logical pixels.
@@ -92,7 +92,7 @@ pub(crate) enum PickerInput {
     /// A press on the Kind button: the list opened, or closed when open.
     KindList,
     /// A kind of the open list pressed: the pending kind, the list closed.
-    Kind(InkKind),
+    Kind(ShownKind),
     /// A substrate kind of the open list pressed: the pending kind, the list closed.
     SubstrateKind(SubstrateKind),
     /// Up (`false`) or Down (`true`) on the focused Kind button: the pending kind stepped.
@@ -132,10 +132,12 @@ pub(crate) struct PickerShown {
     /// Fields whose text is not a number in range: outlined red, OK does nothing.
     pub invalid: [bool; 3],
     /// The pending kind.
-    pub kind: InkKind,
-    /// The opacity in percent OK would leave, of an ink's picker in the Simulation mode; its row's
-    /// source is the kind's.
-    pub opacity: Option<u8>,
+    pub kind: ShownKind,
+    /// The rows of the Kind list, of an ink's picker; empty in the others.
+    pub kinds: Vec<ShownKind>,
+    /// Of an ink's picker in the Simulation mode, the Opacity row: the percent OK would leave of
+    /// a Semi-opaque kind, else no number; its source is the kind's.
+    pub opacity: Option<Option<u8>>,
     /// Whether the Kind list is open.
     pub listing: bool,
     /// The pending place in the print order, 1-based, of `count` listed inks.
@@ -173,6 +175,11 @@ fn no_sources() -> [Text; 3] {
     std::array::from_fn(|_| no_text())
 }
 
+/// The user's own kind of `ink` as the screen names it: the kind by hand at its own opacity.
+fn own_kind(inks: &Inks, ink: &str) -> Option<ShownKind> {
+    (inks.user_kind(ink)).map(|kind| ShownKind::of(kind, kind.opacity()))
+}
+
 /// The empty text.
 fn no_text() -> Text {
     Text::Plain(String::new())
@@ -208,7 +215,7 @@ pub(crate) struct PickerState {
     changed: bool,
     /// The ink's picker keeps only what was picked in it: the rest is
     /// read from the view's inks in every round.
-    picked_kind: Option<InkKind>,
+    picked_kind: Option<ShownKind>,
     picked_place: Option<usize>,
     picked_method: Option<MethodPick>,
     /// Reset was pressed: the file's method, and no kind of the user's own.
@@ -277,7 +284,7 @@ impl PickerState {
         let display = inks.color(ink);
         // The display color when changed, else the own color: the shade near the substrate.
         let current = display.map(DisplayColor::rgb).or(inks.own_color(ink).0);
-        let kind = inks.kind(ink);
+        let kind = inks.shown_kind(ink);
         let list = inks.list();
         let place = list.iter().position(|listed| listed.name == ink)? + 1;
         let new = current.unwrap_or([255, 255, 255]);
@@ -298,6 +305,7 @@ impl PickerState {
                 fields: Default::default(),
                 invalid: [false; 3],
                 kind,
+                kinds: Vec::new(),
                 opacity: None,
                 listing: false,
                 place,
@@ -349,12 +357,14 @@ impl PickerState {
             self.shown.place = self.picked_place.unwrap_or(at + 1).min(count);
         }
         self.shown.kind = kind;
+        self.shown.kinds = inks.kind_choices(ink, pending.as_ref());
         // The value OK would leave: by the command it sends, else the one the ink has.
         let sent = self.sent_kind(inks);
         let ink = &self.shown.ink;
         let (percent, source, opacity) = inks.value_after(ink, pending.as_ref(), sent);
         let of_kind = source_words(source, opacity);
-        self.shown.opacity = (inks.overlay() == Overlay::Simulation).then_some(percent);
+        let number = (kind == ShownKind::SemiOpaque).then_some(percent);
+        self.shown.opacity = (inks.overlay() == Overlay::Simulation).then_some(number);
         let file = inks.file_method(ink);
         let of_method = match (pending == file, &file) {
             (true, Some(_)) => ValueSource::File,
@@ -396,17 +406,20 @@ impl PickerState {
     /// unless the method picked after it brings one; what the method picked here brings, never
     /// over a Technical or Varnish by hand; the user's own kind, unless Reset was pressed; what
     /// the sources give under the pending method.
-    fn pending_kind(&self, inks: &Inks) -> InkKind {
+    fn pending_kind(&self, inks: &Inks) -> ShownKind {
         let ink = &self.shown.ink;
-        let own = (!self.reset).then(|| inks.user_kind(ink)).flatten();
+        let own = (!self.reset).then(|| own_kind(inks, ink)).flatten();
         let hand = self.picked_kind.or(own);
         let pending = self.pending_method(inks);
-        let (under, _, source) = inks.kind_under(ink, pending.as_ref());
+        let (under, source) = inks.shown_kind_under(ink, pending.as_ref());
         let brought = (self.picked_method.is_some()
             && source == ValueSource::Method
-            && !matches!(hand, Some(InkKind::Technical | InkKind::Varnish)))
+            && !matches!(hand, Some(ShownKind::Technical | ShownKind::Varnish)))
         .then_some(under);
-        match self.picked_kind {
+        // Semi-opaque is the source's alone: a pick stands while the source still gives it.
+        let picked = (self.picked_kind)
+            .filter(|&kind| kind != ShownKind::SemiOpaque || under == ShownKind::SemiOpaque);
+        match picked {
             Some(picked) if !(self.method_last && brought.is_some()) => picked,
             _ => brought.or(own).unwrap_or(under),
         }
@@ -414,11 +427,14 @@ impl PickerState {
 
     /// The kind OK sends by `ink.kind`: the pending one, where it is not the one the ink then has,
     /// or where Reset finds a kind of the user's own, one hidden under an equal source too.
-    fn sent_kind(&self, inks: &Inks) -> Option<InkKind> {
+    fn sent_kind(&self, inks: &Inks) -> Option<ShownKind> {
         let ink = &self.shown.ink;
-        let own = inks.user_kind(ink);
+        let own = own_kind(inks, ink);
         // Where OK sends no `ink.method`, the pending method is the ink's.
-        let under = || inks.kind_under(ink, self.pending_method(inks).as_ref()).0;
+        let under = || {
+            inks.shown_kind_under(ink, self.pending_method(inks).as_ref())
+                .0
+        };
         let kind = self.pending_kind(inks);
         let has = own.unwrap_or_else(under);
         (kind != has || (self.reset && own.is_some())).then_some(kind)
@@ -452,7 +468,8 @@ impl PickerState {
                 model,
                 fields: Default::default(),
                 invalid: [false; 3],
-                kind: InkKind::Normal,
+                kind: ShownKind::Normal,
+                kinds: Vec::new(),
                 opacity: None,
                 listing: false,
                 place: 0,
@@ -504,7 +521,8 @@ impl PickerState {
                 model: Model::Rgb,
                 fields: Default::default(),
                 invalid: [false; 3],
-                kind: InkKind::Normal,
+                kind: ShownKind::Normal,
+                kinds: Vec::new(),
                 opacity: None,
                 listing: false,
                 place: 0,
@@ -711,7 +729,9 @@ impl PickerState {
                     return Step::Stay;
                 };
                 let kind = self.pending_kind(inks);
-                let Some((own, lab)) = inks.find(&self.shown.ink).map(|listed| listed.own(kind))
+                let Some((own, lab)) = inks
+                    .find(&self.shown.ink)
+                    .map(|listed| listed.own(kind.ink_kind()))
                 else {
                     return Step::Stay;
                 };
@@ -785,15 +805,14 @@ impl PickerState {
                 self.pick_substrate(session, window, kind);
             }
             PickerInput::KindStep(later) => {
-                let at = InkKind::ALL
-                    .iter()
-                    .position(|&kind| kind == self.shown.kind);
+                let kinds = &self.shown.kinds;
+                let at = kinds.iter().position(|&kind| kind == self.shown.kind);
                 let at = match (at, later) {
-                    (Some(at), true) => (at + 1).min(InkKind::ALL.len() - 1),
+                    (Some(at), true) => (at + 1).min(kinds.len().saturating_sub(1)),
                     (Some(at), false) => at.saturating_sub(1),
                     (None, _) => 0,
                 };
-                let kind = InkKind::ALL.get(at).copied().unwrap_or_default();
+                let kind = kinds.get(at).copied().unwrap_or_default();
                 if kind != self.shown.kind {
                     self.pick_kind(kind);
                 }
@@ -809,7 +828,7 @@ impl PickerState {
     }
 
     /// A kind picked: it goes over what a method picked before it brings.
-    fn pick_kind(&mut self, kind: InkKind) {
+    fn pick_kind(&mut self, kind: ShownKind) {
         self.picked_kind = Some(kind);
         self.method_last = false;
     }
@@ -905,10 +924,11 @@ impl PickerState {
         }
         if let Some(kind) = self.sent_kind(inks) {
             let kind = match kind {
-                InkKind::Normal => "normal",
-                InkKind::Opaque => "opaque",
-                InkKind::Technical => "technical",
-                InkKind::Varnish => "varnish",
+                ShownKind::Normal => "normal",
+                ShownKind::Opaque => "opaque",
+                ShownKind::SemiOpaque => "semi-opaque",
+                ShownKind::Technical => "technical",
+                ShownKind::Varnish => "varnish",
             };
             runs.push(Invocation {
                 id: INK_KIND.as_str().to_string(),
@@ -1024,7 +1044,7 @@ impl PickerState {
 
 #[cfg(test)]
 mod tests {
-    use ifpdf_view_drawing::InkKind;
+    use ifpdf_view_commands::ShownKind;
 
     use super::{Form, Model, PickerShown, PickerState, no_sources, no_text};
 
@@ -1042,7 +1062,8 @@ mod tests {
                 model: Model::Lab,
                 fields: fields.map(str::to_string),
                 invalid: [false; 3],
-                kind: InkKind::Normal,
+                kind: ShownKind::Normal,
+                kinds: Vec::new(),
                 opacity: None,
                 listing: false,
                 place: 1,

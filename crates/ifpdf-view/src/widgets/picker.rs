@@ -45,11 +45,16 @@
 //! in the Simulation mode an ink's picker is 28 taller,
 //! 384 × 428: under Kind (y 304–328) the "Opacity" row, the opacity OK would leave as plain text and
 //! the source of the value, Kind's own; the rows and the buttons under it are 28 lower.
+//!
+//! the Kind list has Semi-opaque after Opaque where the
+//! ink's sources give 1–99 %, five rows then; the Opacity row has a number for Semi-opaque alone,
+//! else it keeps its place with its name dimmed, an en dash and no source.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use ifpdf_view_drawing::{InkKind, SubstrateKind};
+use ifpdf_view_commands::ShownKind;
+use ifpdf_view_drawing::SubstrateKind;
 use masonry::TextAlign;
 use masonry::accesskit::{Node, Role};
 use masonry::core::keyboard::{Key, KeyState, NamedKey};
@@ -325,14 +330,41 @@ pub(crate) struct PickerLive {
     pub opacity: String,
 }
 
-/// The index of the pending kind in the list.
+/// The index of the pending kind among the kinds' names.
 fn index(shown: &PickerShown) -> usize {
     match shown.form {
         Form::Substrate(kind) => SubstrateKind::ALL.iter().position(|&k| k == kind),
-        Form::Ink => InkKind::ALL.iter().position(|&k| k == shown.kind),
+        Form::Ink => ShownKind::ALL.iter().position(|&k| k == shown.kind),
         Form::Mark(_) => None,
     }
     .unwrap_or(0)
+}
+
+/// The names the Kind list shows, by their place among all the names: an ink's rows,
+/// the substrate's three.
+fn list_rows(shown: &PickerShown) -> Vec<usize> {
+    match shown.form {
+        Form::Substrate(_) => (0..SubstrateKind::ALL.len()).collect(),
+        Form::Ink => (shown.kinds.iter())
+            .filter_map(|kind| ShownKind::ALL.iter().position(|k| k == kind))
+            .collect(),
+        Form::Mark(_) => Vec::new(),
+    }
+}
+
+/// The pending kind's row in the list.
+fn marked(shown: &PickerShown) -> usize {
+    let at = index(shown);
+    list_rows(shown)
+        .iter()
+        .position(|&name| name == at)
+        .unwrap_or(0)
+}
+
+/// An ink's Kind list: its rows open upward from the button.
+fn ink_list(shown: &PickerShown) -> Rect {
+    let height = LIST_ROW * shown.kinds.len() as f64;
+    Rect::new(LIST.x0, KIND.y0 - height, LIST.x1, KIND.y0)
 }
 
 /// The geometry of the picker shown.
@@ -342,18 +374,25 @@ fn geometry(shown: &PickerShown) -> Geometry {
             size: Size::new(BOX.width, BOX.height + OPACITY_ROOM),
             buttons: (BUTTON_ROW.0 + OPACITY_ROOM, BUTTON_ROW.1 + OPACITY_ROOM),
             lower: OPACITY_ROOM,
+            list: ink_list(shown),
             ..FOR_INK
         },
-        Form::Ink => FOR_INK,
+        Form::Ink => Geometry {
+            list: ink_list(shown),
+            ..FOR_INK
+        },
         Form::Substrate(_) => FOR_SUBSTRATE,
         Form::Mark(_) => FOR_MARK,
     }
 }
 
-/// The Kind list, open: the four kinds in rows of 24, the pending one marked, on the
-/// dropdowns' background and border. It answers no event: a press goes on to the picker.
+/// The Kind list, open: an ink's four or five kinds in rows of 24, the pending one
+/// marked, on the dropdowns' background and border. It answers no event: a press goes on
+/// to the picker.
 struct KindList {
+    /// Every kind's name; `rows` says which show, in their order.
     labels: Vec<WidgetPod<Label>>,
+    rows: Vec<usize>,
     marked: usize,
     size: Size,
 }
@@ -382,9 +421,13 @@ impl Widget for KindList {
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, _size: Size) {
-        for (row, label) in self.labels.iter_mut().enumerate() {
-            ctx.run_layout(label, Size::new(self.size.width - 16.0, 16.0));
-            ctx.place_child(label, Point::new(8.0, LIST_ROW * row as f64 + 4.0));
+        for (name, label) in self.labels.iter_mut().enumerate() {
+            let row = self.rows.iter().position(|&shown| shown == name);
+            ctx.set_stashed(label, row.is_none());
+            if let Some(row) = row {
+                ctx.run_layout(label, Size::new(self.size.width - 16.0, 16.0));
+                ctx.place_child(label, Point::new(8.0, LIST_ROW * row as f64 + 4.0));
+            }
         }
     }
 
@@ -679,14 +722,23 @@ impl Picker {
             Label::new(texts.live.opacity),
         ]
         .into_iter()
-        .map(|label| NewWidget::new(label).to_pod())
+        .enumerate()
+        .map(|(at, label)| {
+            let label = NewWidget::new(label);
+            // The Opacity row with no number is dimmed.
+            match shown.opacity {
+                Some(None) if at >= 5 => label.with_props(ContentColor::new(DISABLED)).to_pod(),
+                _ => label.to_pod(),
+            }
+        })
         .collect();
         let list = KindList {
             labels: kinds
                 .iter()
                 .map(|name| NewWidget::new(Label::new(name.clone())).to_pod())
                 .collect(),
-            marked: index(&shown),
+            rows: list_rows(&shown),
+            marked: marked(&shown),
             size: geometry(&shown).list.size(),
         };
         let mut labels: Vec<WidgetPod<Label>> = [new, current, rgb, lab]
@@ -777,6 +829,14 @@ impl Picker {
             if let Some(pod) = this.widget.rows.get_mut(6) {
                 Label::set_text(&mut this.ctx.get_mut(pod), live.opacity);
             }
+            let ink = if shown.opacity == Some(None) {
+                DISABLED
+            } else {
+                INK
+            };
+            for pod in this.widget.rows.iter_mut().skip(5) {
+                this.ctx.get_mut(pod).insert_prop(ContentColor::new(ink));
+            }
             // The mode may have changed, and the row come or gone with it.
             this.ctx.request_layout();
         }
@@ -804,7 +864,13 @@ impl Picker {
             } else if let Some(pod) = this.widget.rows.get_mut(2) {
                 Label::set_text(&mut this.ctx.get_mut(pod), name);
             }
-            this.ctx.get_mut(&mut this.widget.list).widget.marked = index(&shown);
+        }
+        if old.kind != shown.kind || old.form != shown.form || old.kinds != shown.kinds {
+            let mut list = this.ctx.get_mut(&mut this.widget.list);
+            list.widget.rows = list_rows(&shown);
+            list.widget.marked = marked(&shown);
+            list.widget.size = geometry(&shown).list.size();
+            list.ctx.request_layout();
         }
         if old.place != shown.place {
             let place = shown.place.checked_sub(1);
@@ -899,8 +965,8 @@ impl Picker {
                         let kind = SubstrateKind::ALL.get(row).copied();
                         PickerInput::SubstrateKind(kind.unwrap_or(SubstrateKind::Metallized))
                     } else {
-                        let kind = InkKind::ALL.get(row).copied();
-                        PickerInput::Kind(kind.unwrap_or(InkKind::Varnish))
+                        let kind = self.shown.kinds.get(row).copied();
+                        PickerInput::Kind(kind.unwrap_or(ShownKind::Varnish))
                     }
                 } else {
                     PickerInput::CloseList
@@ -1293,7 +1359,7 @@ impl Widget for Picker {
             Some(source(KIND_ROW)),
             Some(geometry.lowered(source(ORDER_ROW))),
             Some(geometry.lowered(source(METHOD_ROW))),
-            self.shown.opacity.map(|_| source(OPACITY_ROW)),
+            self.shown.opacity.flatten().map(|_| source(OPACITY_ROW)),
         ];
         for (source, rect) in self.sources.iter_mut().zip(rows) {
             let rect = rect.filter(|_| ink);

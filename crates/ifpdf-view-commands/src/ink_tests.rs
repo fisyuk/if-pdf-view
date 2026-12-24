@@ -1985,7 +1985,7 @@ fn the_value_lines() {
     for (mode, partial) in [
         (
             "simulation",
-            "~ Opaque, 70 %: covers the inks printed before it by 70 % (from the file)",
+            "~ Semi-opaque, 70 %: covers the inks printed before it by 70 % (from the file)",
         ),
         (
             "simple",
@@ -2004,6 +2004,38 @@ fn the_value_lines() {
                 "{mode}, {mark}: {lines:#?}"
             );
         }
+    }
+}
+
+/// Semi-opaque is the sources' alone: a row and `ink.kind` for an ink a source gives
+/// 1–99 %, refused for one none does, changing nothing; no row in Simple.
+#[test]
+fn semi_opaque_is_the_sources_alone() {
+    let folder = Folder::new("ink-semi-opaque");
+    let (mut bench, _stub) = opacities(1.0, 0.3, &folder);
+    let has_row = |bench: &Bench, ink: &str| {
+        let inks = bench.view().inks();
+        let choices = inks.kind_choices(ink, inks.method(ink).as_ref());
+        choices.contains(&crate::ShownKind::SemiOpaque)
+    };
+    let kind = |kind: &str, ink: &str| json!({ "ink": ink, "kind": kind });
+    assert!(has_row(&bench, PANTONE));
+    for ink in ["White", "Cyan"] {
+        assert!(!has_row(&bench, ink), "{ink}");
+        let before = bench.view().inks().clone();
+        let refused = bench
+            .try_run("ink.kind", kind("semi-opaque", ink))
+            .unwrap_err();
+        assert_eq!(refused.code, "ink.semi.refused", "{ink}");
+        assert_eq!(bench.view().inks(), &before, "{ink}");
+    }
+    bench.run("ink.kind", kind("opaque", PANTONE));
+    assert!(bench.view().inks().user_kind(PANTONE).is_some());
+    bench.run("ink.kind", kind("semi-opaque", PANTONE));
+    assert_eq!(bench.view().inks().user_kind(PANTONE), None);
+    bench.run("app.overlay", json!({ "mode": "simple" }));
+    for ink in [PANTONE, "White", "Cyan"] {
+        assert!(!has_row(&bench, ink), "{ink}");
     }
 }
 
@@ -2088,7 +2120,7 @@ fn a_partial_opacity_in_both_modes() {
     mode(&mut bench, "simulation");
     assert_eq!(value(&bench, PANTONE), (Opaque, 255));
     assert_eq!(changed(&bench), (true, true));
-    kind(&mut bench, "opaque");
+    kind(&mut bench, "semi-opaque");
     assert_eq!(value(&bench, PANTONE), (Opaque, 77), "the host's again");
     assert_eq!(changed(&bench), (false, false));
 
@@ -2099,7 +2131,7 @@ fn a_partial_opacity_in_both_modes() {
     assert_eq!(changed(&bench), (false, true));
     mode(&mut bench, "simulation");
     assert_eq!(value(&bench, PANTONE), (Normal, 0));
-    kind(&mut bench, "opaque");
+    kind(&mut bench, "semi-opaque");
     assert_eq!(value(&bench, PANTONE), (Opaque, 77));
 
     // An ink without a method: Simple reads both as Normal, and a turned page drops nothing.

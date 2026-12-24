@@ -21,7 +21,8 @@ The {panel:view.inks} section lists the document's inks in print order and sets 
 | Kind | What the screen shows |
 |---|---|
 | Normal | The ink multiplied over the inks printed before it. |
-| Opaque | The ink hides the inks printed before it, as a white or a metallic, by as much as its opacity. |
+| Opaque | The ink hides the inks printed before it, as a white or a metallic. |
+| Semi-opaque | The ink covers the inks printed before it in part, by its opacity of 1 to 99 %, as a weak white. |
 | Technical | Not printed: drawn over all inks, as a die line. |
 | Varnish | Drawn over all inks at half strength. |
 
@@ -29,15 +30,16 @@ The {panel:view.inks} section lists the document's inks in print order and sets 
 
 Some inks cover only in part: a weak white lets the picture under it show through. The Ink Opacity setting, on the View tab of {page:settings}, says how every window shows such an ink:
 
-- Simulation, the choice at first: an ink covers by its opacity, and the inks mix as light. An ink of 1 % or more is Opaque at its percent.
-- Simple: an ink covers fully or not at all. It is Opaque from 50 % up and Normal below.
+- Simulation, the choice at first: an ink covers by its opacity, and the inks mix as light. An ink is Semi-opaque from 1 % to 99 %, Opaque at 100 % and Normal under 1 %.
+- Simple: an ink covers fully or not at all. It is Opaque from 50 % up and Normal below; no ink is Semi-opaque.
 
-In Simulation the picker of an ink has the row Opacity: the percent and where it comes from.
+In Simulation the picker of an ink has the row Opacity. For a Semi-opaque ink it shows the percent and where it comes from; for any other kind it shows a dash.
 
 - A spot ink takes its opacity from the solidity the file gives, or from the host.
-- A kind you pick yourself brings its own: 0 % for Normal and Varnish, 100 % for Opaque and Technical. Reset brings back the number of the file or the host.
-- An opaque ink under 100 % keeps its mark in the list; point at the mark to read the number.
-- In Simulation the tints and edges of an opaque ink are mixed as light too, at 100 % as well, so a tint of white over a dark color looks lighter than in Simple.
+- The Kind list has Semi-opaque only for an ink that the file or the host gives 1 to 99 %.
+- Opaque picked for such an ink covers fully, at 100 %. Semi-opaque picked again, or Reset, brings back the percent of the file or the host.
+- A Semi-opaque ink has a mark of its own in the list; point at the mark to read the percent.
+- In Simulation the tints and edges of an Opaque or Semi-opaque ink are mixed as light too, at 100 % as well, so a tint of white over a dark color looks lighter than in Simple.
 - A white on white paper is drawn in light gray, so that you see it: the lower the opacity, the paler the gray.
 - {check:view.barcodes} reads the inks as in Simple, whatever the setting.
 

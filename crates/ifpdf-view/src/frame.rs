@@ -1467,12 +1467,15 @@ fn picker_live(texts: &Texts, shown: &PickerShown) -> PickerLive {
         sources: shown.sources.each_ref().map(text),
         method: text(&shown.method),
         methods: shown.methods.iter().map(text).collect(),
-        opacity: (shown.opacity).map_or_else(String::new, |percent| {
-            text(&ifpdf_view_commands::Text::Message {
+        opacity: match shown.opacity {
+            Some(Some(percent)) => text(&ifpdf_view_commands::Text::Message {
                 key: key("picker-opacity-value"),
                 args: vec![("percent", percent.to_string())],
-            })
-        }),
+            }),
+            // The row stays where it has no number.
+            Some(None) => "–".to_string(),
+            None => String::new(),
+        },
     }
 }
 
@@ -1491,7 +1494,7 @@ fn refresh_picker(
             let text = |id: &str| content::text(texts, &ifpdf_view_commands::Text::Key(key(id)));
             let words = ["new", "current", "reset", "cancel", "ok", "rgb", "lab"]
                 .map(|word| text(&format!("picker-{word}")));
-            // An ink's four kinds, or the substrate's three.
+            // An ink's five kinds, or the substrate's three.
             let (title, kinds) = match &new.form {
                 Form::Mark(pick) => (content::text(texts, &pick.title), Vec::new()),
                 Form::Substrate(_) => (
@@ -1502,7 +1505,7 @@ fn refresh_picker(
                 ),
                 Form::Ink => (
                     new.ink.clone(),
-                    ["normal", "opaque", "technical", "varnish"]
+                    ["normal", "opaque", "semi-opaque", "technical", "varnish"]
                         .map(|kind| text(&format!("kind-{kind}")))
                         .to_vec(),
                 ),
@@ -2838,6 +2841,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use ifpdf_view_commands::ShownKind;
     use ifpdf_view_commands::{
         BREAK, BREAK_COLOR, CHECK_PICK, COVERAGE, Check, CheckGroup, CheckSpec, Chord, Command,
         CommandId, Content, DisplayColor, Error, Extension, FLEXO, Icon, Invocation, Key, Language,
@@ -11464,24 +11468,24 @@ mod tests {
         assert_eq!(at.y1, 480.0 - 8.0, "{at:?} 8 above the window's bottom");
     }
 
-    /// The picker's Kind button, its list's rows by kind, ▲ and ▼, in its coordinates.
+    /// The picker's Kind button, ▲ and ▼, in its coordinates.
     const KIND_BUTTON: (f64, f64) = (184.0, 288.0);
-    const KIND_ROWS: [(&str, (f64, f64)); 4] = [
-        ("normal", (184.0, 192.0)),
-        ("opaque", (184.0, 216.0)),
-        ("technical", (184.0, 240.0)),
-        ("varnish", (184.0, 264.0)),
-    ];
     const EARLIER: (f64, f64) = (140.0, 372.0);
     const LATER: (f64, f64) = (244.0, 372.0);
 
     /// A point of the Kind list's row of `kind`.
-    fn kind_row(kind: &str) -> (f64, f64) {
-        KIND_ROWS
-            .iter()
-            .find(|(name, _)| *name == kind)
-            .map(|(_, at)| *at)
-            .expect("a kind")
+    fn kind_row(bench: &Bench, kind: &str) -> (f64, f64) {
+        let name = |kind: &ShownKind| match kind {
+            ShownKind::Normal => "normal",
+            ShownKind::Opaque => "opaque",
+            ShownKind::SemiOpaque => "semi-opaque",
+            ShownKind::Technical => "technical",
+            ShownKind::Varnish => "varnish",
+        };
+        let kinds = data(bench).picker.expect("the picker is open").kinds;
+        let at = kinds.iter().position(|row| name(row) == kind);
+        let at = at.unwrap_or_else(|| panic!("a row of {kind} in {kinds:?}"));
+        (184.0, 276.0 - 24.0 * (kinds.len() - at) as f64 + 12.0)
     }
 
     /// A primary press at `from`, moves to `to`, then the release unless `release` is false; the
@@ -11537,7 +11541,7 @@ mod tests {
         assert_eq!(shown.current, Some([232, 232, 232]), "Current: the shade");
         assert_eq!(
             (shown.kind, shown.place, shown.count),
-            (InkKind::Opaque, 7, 7)
+            (ShownKind::Opaque, 7, 7)
         );
         assert_render_snapshot!(bench.harness, "inks_6_kinds");
         in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
@@ -11667,14 +11671,11 @@ mod tests {
             .map(|source| crate::content::text(bench.shell.registrar().text_tables(), &source))
     }
 
-    /// The number in the open picker's Opacity row; `None` without the row.
-    fn opacity(bench: &Bench) -> Option<u8> {
+    /// The number in the open picker's Opacity row, none in a row without one; `None` without the
+    /// row.
+    fn opacity(bench: &Bench) -> Option<Option<u8>> {
         data(bench).picker.expect("the picker is open").opacity
     }
-
-    /// The Kind list's rows, in the picker's coordinates.
-    const NORMAL_ROW: (f64, f64) = (184.0, 192.0);
-    const OPAQUE_ROW: (f64, f64) = (184.0, 216.0);
 
     /// The labels of the drawer whose text `pick` takes, with their places.
     fn drawer_labels(bench: &Bench, pick: &dyn Fn(&str) -> bool) -> Vec<(String, Rect)> {
@@ -11728,6 +11729,7 @@ mod tests {
         };
         beside(&bench, "Printing method", "Offset");
         beside(&bench, "Kind", "Opaque");
+        beside(&bench, "Kind", "Semi-opaque");
         run(
             &mut bench,
             "ink.kind",
@@ -11820,10 +11822,10 @@ mod tests {
         let swatch = swatch_of(&bench, "White");
         click(&mut bench, swatch);
         let shown = data(&bench).picker.expect("the picker is open");
-        assert_eq!((shown.kind, shown.place), (InkKind::Opaque, 7));
+        assert_eq!((shown.kind, shown.place), (ShownKind::Opaque, 7));
         let all = ["from the file", "from the file", "default"];
         assert_eq!(sources(&bench), all);
-        assert_eq!(opacity(&bench), Some(100));
+        assert_eq!(opacity(&bench), Some(None));
         assert_render_snapshot!(bench.harness, "inks_12_sources");
         // The longest words of its rows.
         run(&mut bench, "app.language", json!({ "language": "ru" }));
@@ -11834,11 +11836,18 @@ mod tests {
         click(&mut bench, swatch);
         let all = ["from the file"; 3];
         assert_eq!(sources(&bench), all);
-        assert_eq!(opacity(&bench), Some(70), "the number in its row alone");
+        assert_eq!(
+            opacity(&bench),
+            Some(Some(70)),
+            "the number in its row alone"
+        );
+        assert_eq!(
+            data(&bench).picker.map(|shown| shown.kind),
+            Some(ShownKind::SemiOpaque)
+        );
         assert_eq!(data(&bench).picker.map(|shown| shown.place), Some(5));
         assert_render_snapshot!(bench.harness, "inks_13_source_file");
-        in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
-        in_picker(&mut bench, NORMAL_ROW.0, NORMAL_ROW.1);
+        pick_kind(&mut bench, "normal");
         assert_eq!(sources(&bench)[0], "changed");
         assert_render_snapshot!(bench.harness, "inks_13_source_changed");
     }
@@ -11857,14 +11866,12 @@ mod tests {
         };
         let swatch = swatch_of(&bench, "PANTONE 485 C");
         click(&mut bench, swatch);
-        in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
-        in_picker(&mut bench, NORMAL_ROW.0, NORMAL_ROW.1);
+        pick_kind(&mut bench, "normal");
         assert_eq!(sources(&bench)[0], "changed", "before OK");
-        assert_eq!(opacity(&bench), Some(0));
-        in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
-        in_picker(&mut bench, OPAQUE_ROW.0, OPAQUE_ROW.1);
+        assert_eq!(opacity(&bench), Some(None));
+        pick_kind(&mut bench, "semi-opaque");
         assert_eq!(sources(&bench)[0], "from the file");
-        assert_eq!(opacity(&bench), Some(70));
+        assert_eq!(opacity(&bench), Some(Some(70)));
         ran(&mut bench);
         in_picker(&mut bench, OK.0, OK.1);
         assert!(data(&bench).picker.is_none());
@@ -11882,16 +11889,16 @@ mod tests {
         ran(&mut bench);
         in_picker(&mut bench, RESET.0, RESET.1);
         in_picker(&mut bench, OK.0, OK.1);
-        // Reset, then OK: `ink.kind` opaque, then the color command with the kind's own color,
+        // Reset, then OK: `ink.kind` semi-opaque, then the color command with the kind's own color,
         // which clears a color change.
         let after_reset = ran(&mut bench);
         assert_eq!(
             after_reset.first(),
             Some(&invocation(
                 "ink.kind",
-                json!({ "ink": "PANTONE 485 C", "kind": "opaque" })
+                json!({ "ink": "PANTONE 485 C", "kind": "semi-opaque" })
             )),
-            "Reset, then OK: ink.kind opaque first"
+            "Reset, then OK: ink.kind semi-opaque first"
         );
         assert_eq!(after_reset.len(), 2, "then the own color only");
         assert_eq!(after_reset[1].id, "ink.color.rgb", "the own color");
@@ -12247,7 +12254,7 @@ mod tests {
         ran(&mut bench);
         // The Kind button, "Opaque", Enter.
         in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
-        let (x, y) = kind_row("opaque");
+        let (x, y) = kind_row(&bench, "opaque");
         in_picker(&mut bench, x, y);
         assert_eq!(ran(&mut bench), vec![], "nothing before OK");
         named(&mut bench, NamedKey::Enter);
@@ -12268,7 +12275,7 @@ mod tests {
         picker(&mut bench, p485);
         for kind in ["opaque", "normal"] {
             in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
-            let (x, y) = kind_row(kind);
+            let (x, y) = kind_row(&bench, kind);
             in_picker(&mut bench, x, y);
         }
         in_picker(&mut bench, OK.0, OK.1);
@@ -12303,7 +12310,7 @@ mod tests {
         // A change, then Cancel: none.
         picker(&mut bench, p485);
         in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
-        let (x, y) = kind_row("technical");
+        let (x, y) = kind_row(&bench, "technical");
         in_picker(&mut bench, x, y);
         in_picker(&mut bench, EARLIER.0, EARLIER.1);
         in_picker(&mut bench, CANCEL.0, CANCEL.1);
@@ -12343,7 +12350,7 @@ mod tests {
     /// Picks `kind` in the open picker's Kind list.
     fn pick_kind(bench: &mut Bench, kind: &str) {
         in_picker(bench, KIND_BUTTON.0, KIND_BUTTON.1);
-        let (x, y) = kind_row(kind);
+        let (x, y) = kind_row(bench, kind);
         in_picker(bench, x, y);
     }
 
@@ -12411,18 +12418,18 @@ mod tests {
         let (mut bench, _file) = silent();
         picker(&mut bench, p485);
         pick_method(&mut bench, "Screen Printing");
-        assert_eq!(shown(&bench), by_method(InkKind::Opaque), "row 1");
+        assert_eq!(shown(&bench), by_method(ShownKind::Opaque), "row 1");
         assert_eq!(ok(&mut bench), [method_of(p485, "screen")], "row 1");
 
         // 2: the file says Normal; the same, then a method at Not Set: the file's again.
         let (mut bench, _file) = normal();
         picker(&mut bench, "White");
         pick_method(&mut bench, "Screen Printing");
-        assert_eq!(shown(&bench), by_method(InkKind::Opaque), "row 2");
+        assert_eq!(shown(&bench), by_method(ShownKind::Opaque), "row 2");
         assert_eq!(ok(&mut bench), [method_of("White", "screen")], "row 2");
         picker(&mut bench, "White");
         pick_method(&mut bench, "Offset");
-        let from_file = (InkKind::Normal, "from the file".to_string());
+        let from_file = (ShownKind::Normal, "from the file".to_string());
         assert_eq!(shown(&bench), from_file, "row 2, Not Set");
         assert_eq!(ok(&mut bench), [method_of("White", "offset")], "row 2");
         assert_eq!(applies(&bench, "White"), InkKind::Normal, "row 2");
@@ -12432,7 +12439,7 @@ mod tests {
         picker(&mut bench, "White");
         pick_method(&mut bench, "Screen Printing");
         pick_kind(&mut bench, "normal");
-        assert_eq!(shown(&bench), changed(InkKind::Normal), "row 3");
+        assert_eq!(shown(&bench), changed(ShownKind::Normal), "row 3");
         let runs = [method_of("White", "screen"), kind_of("White", "normal")];
         assert_eq!(ok(&mut bench), runs, "row 3");
         assert_eq!(applies(&bench, "White"), InkKind::Normal, "row 3");
@@ -12448,24 +12455,24 @@ mod tests {
             (bench, file)
         };
         let (mut bench, _file) = by_hand();
-        assert_eq!(shown(&bench), by_method(InkKind::Normal), "row 4");
+        assert_eq!(shown(&bench), by_method(ShownKind::Normal), "row 4");
         let runs = [method_of(p485, "flexo"), kind_of(p485, "normal")];
         assert_eq!(ok(&mut bench), runs, "row 4");
         let (mut bench, _file) = by_hand();
         pick_method(&mut bench, "Offset");
-        assert_eq!(shown(&bench), changed(InkKind::Opaque), "row 5");
+        assert_eq!(shown(&bench), changed(ShownKind::Opaque), "row 5");
         assert_eq!(ok(&mut bench), [method_of(p485, "offset")], "row 5");
 
         // 6: a process ink; a Technical or Varnish kind picked before the method: neither moves.
         let (mut bench, _file) = silent();
         picker(&mut bench, "Cyan");
         pick_method(&mut bench, "Screen Printing");
-        let default = (InkKind::Normal, "default".to_string());
+        let default = (ShownKind::Normal, "default".to_string());
         assert_eq!(shown(&bench), default, "row 6, Cyan");
         assert_eq!(ok(&mut bench), [method_of("Cyan", "screen")], "row 6");
         for (name, kind) in [
-            ("technical", InkKind::Technical),
-            ("varnish", InkKind::Varnish),
+            ("technical", ShownKind::Technical),
+            ("varnish", ShownKind::Varnish),
         ] {
             let (mut bench, _file) = silent();
             picker(&mut bench, p485);
@@ -12503,14 +12510,14 @@ mod tests {
         run(&mut bench, "app.method.kind", screen("opaque"));
         picker(&mut bench, "White");
         in_picker(&mut bench, RESET.0, RESET.1);
-        assert_eq!(shown(&bench), by_method(InkKind::Opaque), "row 8");
+        assert_eq!(shown(&bench), by_method(ShownKind::Opaque), "row 8");
         let runs = ok(&mut bench);
         assert_eq!(runs.first(), Some(&kind_of("White", "opaque")), "row 8");
         let ids: Vec<&str> = runs.iter().map(|run| run.id.as_str()).collect();
         assert_eq!(ids, ["ink.kind", "ink.color.rgb"], "row 8");
         run(&mut bench, "app.method.kind", screen("not-set"));
         picker(&mut bench, "White");
-        let default = (InkKind::Normal, "default".to_string());
+        let default = (ShownKind::Normal, "default".to_string());
         assert_eq!(shown(&bench), default, "row 8, the method at Not Set");
     }
 
@@ -12519,23 +12526,7 @@ mod tests {
     /// Reset asks for the source's though the kinds are equal. In Simple the window is as before.
     #[test]
     fn the_opacity_row() {
-        // White of an opacity by the file, of 255.
-        let white = |opacity: u8| {
-            let file = File::new("inks", &ifpdf_view_document::testing::inks_pdf());
-            // The kind as the simple mode reads it, the file's gatherer gives.
-            let kind = match opacity {
-                128.. => FileKind::Opaque,
-                _ => FileKind::Normal,
-            };
-            let value = Applied::Applied((kind, opacity));
-            let stub = SourcedStub {
-                cyan: None,
-                white: Some((value, "Letterpress")),
-            };
-            let mut bench = bench(Arc::new(stub), 1200, 750);
-            open(&mut bench, &file);
-            (bench, file)
-        };
+        let white = white_bench;
         let picker = |bench: &mut Bench| {
             let swatch = swatch_of(bench, "White");
             click(bench, swatch);
@@ -12545,19 +12536,21 @@ mod tests {
             let number = opacity(bench).expect("the row");
             (number, sources(bench)[0].clone())
         };
-        let is = |number: u8, source: &str| (number, source.to_string());
+        let is = |number: Option<u8>, source: &str| (number, source.to_string());
 
         let (mut bench, _file) = white(153);
         let opaque = json!({ "method": "screen", "kind": "opaque" });
         run(&mut bench, "app.method.kind", opaque);
         picker(&mut bench);
-        assert_eq!(row(&bench), is(60, "from the file"));
+        assert_eq!(row(&bench), is(Some(60), "from the file"));
         pick_kind(&mut bench, "normal");
-        assert_eq!(row(&bench), is(0, "changed"));
+        assert_eq!(row(&bench), is(None, "changed"));
         pick_kind(&mut bench, "opaque");
-        assert_eq!(row(&bench), is(60, "from the file"));
+        assert_eq!(row(&bench), is(None, "changed"));
+        pick_kind(&mut bench, "semi-opaque");
+        assert_eq!(row(&bench), is(Some(60), "from the file"));
         pick_method(&mut bench, "Screen Printing");
-        assert_eq!(row(&bench), is(100, "by the method"));
+        assert_eq!(row(&bench), is(None, "by the method"));
         in_picker(&mut bench, CANCEL.0, CANCEL.1);
 
         // Opaque by hand where 30 % reads as Normal.
@@ -12567,27 +12560,201 @@ mod tests {
         run(&mut bench, "ink.kind", kind("opaque"));
         run(&mut bench, "app.overlay", json!({ "mode": "simulation" }));
         picker(&mut bench);
-        assert_eq!(row(&bench), is(100, "changed"));
+        assert_eq!(row(&bench), is(None, "changed"));
         pick_kind(&mut bench, "normal");
-        assert_eq!(row(&bench), is(0, "changed"));
+        assert_eq!(row(&bench), is(None, "changed"));
         pick_kind(&mut bench, "opaque");
-        assert_eq!(row(&bench), is(100, "changed"));
+        assert_eq!(row(&bench), is(None, "changed"));
         in_picker(&mut bench, OK.0, OK.1);
         assert_eq!(ran(&mut bench), vec![], "OK sends nothing");
         picker(&mut bench);
         in_picker(&mut bench, RESET.0, RESET.1);
-        assert_eq!(row(&bench), is(30, "from the file"));
+        assert_eq!(row(&bench), is(Some(30), "from the file"));
         in_picker(&mut bench, OK.0, OK.1);
-        let sent = invocation("ink.kind", kind("opaque"));
+        let sent = invocation("ink.kind", kind("semi-opaque"));
         assert_eq!(ran(&mut bench).first(), Some(&sent));
         picker(&mut bench);
-        assert_eq!(row(&bench), is(30, "from the file"), "what OK left");
+        assert_eq!(row(&bench), is(Some(30), "from the file"), "what OK left");
 
         // The mode changed while it is open.
         run(&mut bench, "app.overlay", json!({ "mode": "simple" }));
         assert_eq!(opacity(&bench), None);
         assert_eq!(picker_box(&bench).size(), BOX, "as before");
         assert_eq!(sources(&bench)[0], "from the file, 0.3");
+    }
+
+    /// The inks sample with White of an opacity by the file, of 255.
+    fn white_bench(opacity: u8) -> (Bench, File) {
+        let file = File::new("inks", &ifpdf_view_document::testing::inks_pdf());
+        // The kind as the simple mode reads it, the file's gatherer gives.
+        let kind = match opacity {
+            128.. => FileKind::Opaque,
+            _ => FileKind::Normal,
+        };
+        let value = Applied::Applied((kind, opacity));
+        let stub = SourcedStub {
+            cyan: None,
+            white: Some((value, "Letterpress")),
+        };
+        let mut bench = bench(Arc::new(stub), 1200, 750);
+        open(&mut bench, &file);
+        (bench, file)
+    }
+
+    /// Opens the picker of `ink`, forgetting what ran before.
+    fn open_picker_of(bench: &mut Bench, ink: &str) {
+        let swatch = swatch_of(bench, ink);
+        click(bench, swatch);
+        ran(bench);
+    }
+
+    /// The description of the kind mark in `ink`'s row; `None` without a mark.
+    fn mark_of(bench: &mut Bench, ink: &str) -> Option<String> {
+        use masonry::accesskit::{NodeId, TreeId};
+        fn walk(widget: masonry::core::WidgetRef<'_, dyn Widget>) -> Option<WidgetId> {
+            if widget.short_type_name() == "KindMark" {
+                return Some(widget.id());
+            }
+            widget.children().into_iter().find_map(walk)
+        }
+        let row = row_of(bench, ink);
+        let mark = walk(bench.harness.get_widget_with_id(row))?;
+        let _ = bench.harness.render();
+        let tree = bench.harness.access_tree();
+        let node = (tree.state()).node_by_tree_local_id(NodeId::from(mark), TreeId::ROOT);
+        node.expect("an accessibility node").description()
+    }
+
+    /// The kind and the opacity White is drawn with.
+    fn white_drawn(bench: &Bench) -> (InkKind, u8) {
+        let view = bench.shell.session().view(bench.window).expect("a view");
+        let shown = view.shown_inks();
+        let white = shown.inks.iter().find(|ink| ink.name == "White");
+        white.map(|ink| (ink.kind, ink.opacity)).expect("White")
+    }
+
+    /// what an ink of each solidity shows, in both modes: its kind, the number in the
+    /// picker's Opacity row, and its mark's tip.
+    #[test]
+    fn semi_opaque_by_solidity() {
+        use ShownKind::{Normal, Opaque, SemiOpaque};
+        let semi = |percent: u8| {
+            format!(
+                "Semi-opaque, {percent} %: covers the inks printed before it by {percent} % \
+                 (from the file)"
+            )
+        };
+        let hides = "Opaque: hides the inks printed before it (from the file)";
+        // Solidity, 0–255: 0, 0.003, 0.01, 0.3, 0.6, 0.99, 0.997, 1.
+        let table = [
+            (0, Normal, None, None),
+            (1, Normal, None, None),
+            (3, SemiOpaque, Some(1), Some(semi(1))),
+            (77, SemiOpaque, Some(30), Some(semi(30))),
+            (153, SemiOpaque, Some(60), Some(semi(60))),
+            (252, SemiOpaque, Some(99), Some(semi(99))),
+            (254, Opaque, None, Some(hides.to_string())),
+            (255, Opaque, None, Some(hides.to_string())),
+        ];
+        for (opacity_of_255, kind, number, mark) in table {
+            let (mut bench, _file) = white_bench(opacity_of_255);
+            let simulation = (kind, Some(number), mark);
+            let at_half = opacity_of_255 >= 128;
+            let simple_kind = if at_half { Opaque } else { Normal };
+            for (mode, (kind, row, mark)) in [
+                ("simulation", simulation),
+                ("simple", (simple_kind, None, None)),
+            ] {
+                run(&mut bench, "app.overlay", json!({ "mode": mode }));
+                open_picker_of(&mut bench, "White");
+                let shown = data(&bench).picker.expect("the picker is open");
+                assert_eq!(
+                    (shown.kind, shown.opacity),
+                    (kind, row),
+                    "{opacity_of_255}, {mode}"
+                );
+                in_picker(&mut bench, CANCEL.0, CANCEL.1);
+                let tip = mark_of(&mut bench, "White");
+                match mode {
+                    // Simple's tip keeps the source's solidity in its words.
+                    "simple" => assert_eq!(
+                        tip.map(|tip| tip.starts_with("Opaque: hides")),
+                        at_half.then_some(true),
+                        "{opacity_of_255}, {mode}"
+                    ),
+                    _ => assert_eq!(tip, mark, "{opacity_of_255}, {mode}"),
+                }
+            }
+        }
+    }
+
+    /// the picker of a 30 % ink: Semi-opaque with its number; Opaque picked is 100 %, a
+    /// change OK sends; Semi-opaque picked again brings the source's back.
+    #[test]
+    fn semi_opaque_in_the_picker() {
+        let (mut bench, _file) = white_bench(77);
+        let state = |bench: &Bench| {
+            let shown = data(bench).picker.expect("the picker is open");
+            (shown.kind, shown.opacity, sources(bench)[0].clone())
+        };
+        let own = |bench: &Bench| {
+            let view = bench.shell.session().view(bench.window).expect("a view");
+            view.inks().user_kind("White")
+        };
+        let kind = |kind: &str| invocation("ink.kind", json!({ "ink": "White", "kind": kind }));
+        let semi = (
+            ShownKind::SemiOpaque,
+            Some(Some(30)),
+            "from the file".to_string(),
+        );
+        open_picker_of(&mut bench, "White");
+        assert_eq!(state(&bench), semi);
+        in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
+        assert_render_snapshot!(bench.harness, "inks_15_semi_opaque_list");
+        in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
+        pick_kind(&mut bench, "opaque");
+        let opaque = (ShownKind::Opaque, Some(None), "changed".to_string());
+        assert_eq!(state(&bench), opaque);
+        in_picker(&mut bench, OK.0, OK.1);
+        assert_eq!(ran(&mut bench), [kind("opaque")]);
+        let (full, _other) = white_bench(255);
+        assert_eq!(white_drawn(&bench), white_drawn(&full), "as at 100 %");
+
+        open_picker_of(&mut bench, "White");
+        pick_kind(&mut bench, "semi-opaque");
+        assert_eq!(state(&bench), semi);
+        in_picker(&mut bench, OK.0, OK.1);
+        assert_eq!(ran(&mut bench), [kind("semi-opaque")]);
+        assert_eq!(own(&bench), None, "no kind of one's own");
+        assert_eq!(white_drawn(&bench), (InkKind::Opaque, 77));
+    }
+
+    /// the up and down keys on Kind step over the list's rows, Semi-opaque among them
+    /// only for an ink that has it.
+    #[test]
+    fn the_keys_step_over_semi_opaque() {
+        use ShownKind::{Normal, Opaque, SemiOpaque, Technical};
+        let steps = |bench: &mut Bench, keys: &[NamedKey]| {
+            for _ in 0..3 {
+                named(bench, NamedKey::Tab);
+            }
+            let mut kinds = Vec::new();
+            for &key in keys {
+                named(bench, key);
+                kinds.push(data(bench).picker.expect("open").kind);
+            }
+            kinds
+        };
+        let (down, up) = (NamedKey::ArrowDown, NamedKey::ArrowUp);
+        let (mut bench, _file) = white_bench(77);
+        open_picker_of(&mut bench, "White");
+        let kinds = steps(&mut bench, &[up, down, down, up, up]);
+        assert_eq!(kinds, [Opaque, SemiOpaque, Technical, SemiOpaque, Opaque]);
+        let (mut bench, _file) = inks_bench(1200, 750);
+        open_picker_of(&mut bench, "PANTONE 485 C");
+        assert_eq!(data(&bench).picker.expect("open").kind, Normal);
+        let kinds = steps(&mut bench, &[down, down, up]);
+        assert_eq!(kinds, [Opaque, Technical, Opaque]);
     }
 
     /// the method list: the wheel reaches its last row, which opens the Printing Methods
@@ -12629,7 +12796,7 @@ mod tests {
         assert_eq!(asked, (1, Some(SettingsTab::Methods)));
         let shown = data(&bench).picker.expect("the picker stays");
         assert!(!shown.method_listing, "the list closed");
-        assert_eq!(shown.kind, InkKind::Opaque, "what is pending stays");
+        assert_eq!(shown.kind, ShownKind::Opaque, "what is pending stays");
 
         in_picker(&mut bench, METHOD_BUTTON.0, METHOD_BUTTON.1);
         named(&mut bench, NamedKey::Escape);
@@ -12646,7 +12813,7 @@ mod tests {
             named(&mut bench, NamedKey::Tab);
         }
         named(&mut bench, NamedKey::ArrowDown);
-        assert_eq!(kind(&bench), InkKind::Opaque, "after the fields, Kind");
+        assert_eq!(kind(&bench), ShownKind::Opaque, "after the fields, Kind");
         named(&mut bench, NamedKey::Tab);
         named(&mut bench, NamedKey::ArrowDown);
         assert_eq!(methods(&bench).0, "Offset", "then the method");
@@ -12668,7 +12835,7 @@ mod tests {
             "ink.kind",
             json!({ "ink": p485, "kind": "opaque" }),
         );
-        assert_eq!(picker(&bench).kind, InkKind::Opaque);
+        assert_eq!(picker(&bench).kind, ShownKind::Opaque);
         assert_eq!(sources(&bench)[0], "changed");
         run(
             &mut bench,
@@ -12695,12 +12862,12 @@ mod tests {
         let swatch = swatch_of(&bench, p485);
         click(&mut bench, swatch);
         pick_method(&mut bench, "Offset");
-        assert_eq!(picker(&bench).kind, InkKind::Normal);
+        assert_eq!(picker(&bench).kind, ShownKind::Normal);
         let opaque = json!({ "method": "offset", "kind": "opaque" });
         run(&mut bench, "app.method.kind", opaque);
         let add = json!({ "name": "Stamp", "entered": true });
         run(&mut bench, "app.method.add", add);
-        assert_eq!(picker(&bench).kind, InkKind::Opaque);
+        assert_eq!(picker(&bench).kind, ShownKind::Opaque);
         assert_eq!(sources(&bench)[0], "by the method");
         let rows = methods(&bench).1;
         assert!(rows.iter().any(|row| row == "Stamp"), "{rows:?}");

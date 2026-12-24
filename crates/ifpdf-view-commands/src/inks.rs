@@ -144,6 +144,51 @@ fn read((kind, opacity): Pair, overlay: Overlay) -> Pair {
     }
 }
 
+/// The kind of an ink as the screen names it: Semi-opaque is our own, a way an Opaque
+/// pair reads, not a kind that a file carries; in the order of the Kind list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShownKind {
+    #[default]
+    Normal,
+    Opaque,
+    SemiOpaque,
+    Technical,
+    Varnish,
+}
+
+impl ShownKind {
+    pub const ALL: [ShownKind; 5] = [
+        ShownKind::Normal,
+        ShownKind::Opaque,
+        ShownKind::SemiOpaque,
+        ShownKind::Technical,
+        ShownKind::Varnish,
+    ];
+
+    /// The one rule: an Opaque pair whose opacity rounds to 1–99 % is Semi-opaque.
+    /// The pair is one as a mode reads it, so the Simple mode, which reads Opaque at 100 %,
+    /// has none.
+    pub fn of(kind: InkKind, opacity: u8) -> ShownKind {
+        match kind {
+            InkKind::Normal => ShownKind::Normal,
+            InkKind::Opaque if (1..100).contains(&percent(opacity)) => ShownKind::SemiOpaque,
+            InkKind::Opaque => ShownKind::Opaque,
+            InkKind::Technical => ShownKind::Technical,
+            InkKind::Varnish => ShownKind::Varnish,
+        }
+    }
+
+    /// The kind the composite knows: Semi-opaque is Opaque there.
+    pub fn ink_kind(self) -> InkKind {
+        match self {
+            ShownKind::Normal => InkKind::Normal,
+            ShownKind::Opaque | ShownKind::SemiOpaque => InkKind::Opaque,
+            ShownKind::Technical => InkKind::Technical,
+            ShownKind::Varnish => InkKind::Varnish,
+        }
+    }
+}
+
 /// An opacity (0–255) in percent, rounded.
 pub(crate) fn percent(opacity: u8) -> u8 {
     ((u32::from(opacity) * 100 + 127) / 255) as u8
@@ -330,17 +375,11 @@ impl Inks {
         self.kinds.get(ink).copied()
     }
 
-    /// The kind read in the mode in force, its opacity as the source gives it and its source, with
-    /// `method` as the ink's (`None`: Not Set), the
-    /// user's own kind left out: a method that is not the file's counts as chosen. The first
-    /// that speaks: a chosen method's kind, the host's, the file's, the file's method's, else
-    /// Normal. A method's kind goes to a spot ink alone and never over Technical or Varnish.
-    pub fn kind_under(&self, ink: &str, method: Option<&MethodName>) -> (InkKind, u8, ValueSource) {
-        let (kind, opacity, source) = self.value_under(ink, method);
-        (read((kind, opacity), self.overlay).0, opacity, source)
-    }
-
-    /// [`Inks::kind_under`], the kind as the source gives it.
+    /// The kind and the opacity as the source gives them, and the source, with `method` as the
+    /// ink's (`None`: Not Set), the user's own kind left out: a method that is not the file's
+    /// counts as chosen. The first that speaks: a chosen method's kind, the host's, the file's,
+    /// the file's method's, else Normal. A method's kind goes to a spot ink alone and never over
+    /// Technical or Varnish.
     fn value_under(&self, ink: &str, method: Option<&MethodName>) -> Sourced {
         let given = self.given.get(ink).copied();
         let brought = method
@@ -394,6 +433,33 @@ impl Inks {
         sourced.map_or((InkKind::Normal, 0), |(kind, opacity, _)| (*kind, *opacity))
     }
 
+    /// The kind of `ink` that applies as the screen names it, in the mode in force.
+    pub fn shown_kind(&self, ink: &str) -> ShownKind {
+        let (kind, opacity) = self.value(ink, self.overlay);
+        ShownKind::of(kind, opacity)
+    }
+
+    /// The kind the sources give `ink` with `method` as its own (`None`: Not Set), the user's
+    /// kind left out, as the screen names it in the mode in force, and its source.
+    pub fn shown_kind_under(
+        &self,
+        ink: &str,
+        method: Option<&MethodName>,
+    ) -> (ShownKind, ValueSource) {
+        let (kind, opacity, source) = self.value_under(ink, method);
+        let (kind, opacity) = read((kind, opacity), self.overlay);
+        (ShownKind::of(kind, opacity), source)
+    }
+
+    /// The rows of the Kind list with `method` as the ink's own (`None`: Not Set): Semi-opaque
+    /// only where the sources give the ink 1–99 % and the mode reads it so.
+    pub fn kind_choices(&self, ink: &str, method: Option<&MethodName>) -> Vec<ShownKind> {
+        let semi = self.shown_kind_under(ink, method).0 == ShownKind::SemiOpaque;
+        (ShownKind::ALL.into_iter())
+            .filter(|&kind| semi || kind != ShownKind::SemiOpaque)
+            .collect()
+    }
+
     /// Whether the user's value of `ink` is other than its source's as both are read in `overlay`.
     /// In Simulation the reading is the value itself, by kind and percent.
     fn differs(&self, ink: &str, overlay: Overlay) -> bool {
@@ -408,10 +474,16 @@ impl Inks {
             .count()
     }
 
-    /// The kind the sources give `ink`, its method among them: [`Inks::kind_under`] of the method
-    /// that applies, so a chosen method's kind can go over the host's.
-    pub fn source_kind(&self, ink: &str) -> InkKind {
-        read(self.given_value(ink), self.overlay).0
+    /// The kind the sources give `ink`, its method among them: [`Inks::shown_kind_under`] of the
+    /// method that applies, so a chosen method's kind can go over the host's.
+    pub fn source_kind(&self, ink: &str) -> ShownKind {
+        self.source_kind_in(ink, self.overlay)
+    }
+
+    /// [`Inks::source_kind`] read in `overlay`.
+    fn source_kind_in(&self, ink: &str, overlay: Overlay) -> ShownKind {
+        let (kind, opacity) = read(self.given_value(ink), overlay);
+        ShownKind::of(kind, opacity)
     }
 
     /// The opacity (0–255) the sources keep for `ink`, `None` where no source gives a kind.
@@ -461,12 +533,15 @@ impl Inks {
         &self,
         ink: &str,
         method: Option<&MethodName>,
-        kind: Option<InkKind>,
+        kind: Option<ShownKind>,
     ) -> (u8, ValueSource, Option<u8>) {
         let (given, opacity, source) = self.value_under(ink, method);
         let under = read((given, opacity), self.overlay);
         let own = match kind {
-            Some(kind) => (kind != under.0).then(|| (kind, kind.opacity())),
+            // Semi-opaque drops the user's own kind: the source's value is the ink's.
+            Some(ShownKind::SemiOpaque) => None,
+            Some(kind) => (kind != ShownKind::of(under.0, under.1))
+                .then(|| (kind.ink_kind(), kind.ink_kind().opacity())),
             None => self.own_value(ink),
         };
         let has = own.map_or(under, |own| read(own, self.overlay));
@@ -1046,17 +1121,20 @@ enum KindSetting {
     #[default]
     Normal,
     Opaque,
+    #[serde(rename = "semi-opaque")]
+    SemiOpaque,
     Technical,
     Varnish,
 }
 
-impl From<KindSetting> for InkKind {
-    fn from(kind: KindSetting) -> InkKind {
+impl From<KindSetting> for ShownKind {
+    fn from(kind: KindSetting) -> ShownKind {
         match kind {
-            KindSetting::Normal => InkKind::Normal,
-            KindSetting::Opaque => InkKind::Opaque,
-            KindSetting::Technical => InkKind::Technical,
-            KindSetting::Varnish => InkKind::Varnish,
+            KindSetting::Normal => ShownKind::Normal,
+            KindSetting::Opaque => ShownKind::Opaque,
+            KindSetting::SemiOpaque => ShownKind::SemiOpaque,
+            KindSetting::Technical => ShownKind::Technical,
+            KindSetting::Varnish => ShownKind::Varnish,
         }
     }
 }
@@ -1259,11 +1337,17 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             inks.known(&s.ink)?;
             // The source's kind as the mode in force reads it clears the change: the ink
             // has the source's opacity again.
-            let kind = InkKind::from(s.kind);
-            if kind == inks.source_kind(&s.ink) {
+            let kind = ShownKind::from(s.kind);
+            if kind == ShownKind::SemiOpaque {
+                // There is no percent of one's own: only the source's can be brought back.
+                if inks.source_kind_in(&s.ink, Overlay::Simulation) != kind {
+                    return Err(Error::new("ink.semi.refused").arg("ink", s.ink));
+                }
+                inks.kinds.remove(&s.ink);
+            } else if kind == inks.source_kind(&s.ink) {
                 inks.kinds.remove(&s.ink);
             } else {
-                inks.kinds.insert(s.ink, kind);
+                inks.kinds.insert(s.ink, kind.ink_kind());
             }
             Ok(())
         },
