@@ -74,6 +74,11 @@ impl<W: Widget + ?Sized> Scroll<W> {
         }
     }
 
+    /// How far the content's top is above the box's top.
+    pub(crate) fn offset(&self) -> f64 {
+        self.offset
+    }
+
     /// How far the content may be scrolled.
     fn range(&self) -> f64 {
         (self.content - self.view.height).max(0.0)

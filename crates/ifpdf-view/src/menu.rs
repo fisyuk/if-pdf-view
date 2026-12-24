@@ -15,6 +15,8 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+use ifpdf_view_commands::HelpTextStep;
 use ifpdf_view_commands::updates::UPDATE_CHECK;
 use ifpdf_view_commands::{
     ABOUT, APP_EXTENSIONS, APP_SETTINGS, CHECK_PICK, Chord, Invocation, MenuId, QUIT, RECENT_CLEAR,
@@ -140,6 +142,25 @@ fn run(id: &str, settings: serde_json::Value) -> Invocation {
         id: id.to_string(),
         settings,
     }
+}
+
+/// `menus` as macOS has them while the Help window is in front: without the key equivalents that are
+/// the help's own keys there, which the menu bar would take before the window.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn without_help_keys(mut menus: Vec<Menu>) -> Vec<Menu> {
+    fn strip(items: &mut [Item]) {
+        for item in items {
+            match item {
+                Item::Run { chord, .. } => {
+                    *chord = chord.filter(|c| HelpTextStep::of(*c).is_none())
+                }
+                Item::Submenu { items, .. } => strip(items),
+                Item::Separator | Item::System(_) => {}
+            }
+        }
+    }
+    menus.iter_mut().for_each(|menu| strip(&mut menu.items));
+    menus
 }
 
 /// The menus of `window` for `platform`.
@@ -507,7 +528,7 @@ mod tests {
     use ifpdf_view_extension as wire;
     use serde_json::json;
 
-    use super::{Item, Menu, Platform, System, SystemItem, chord_text, model};
+    use super::{Item, Menu, Platform, System, SystemItem, chord_text, model, without_help_keys};
     use crate::frame::bound_chord;
     use crate::shell::{Shell, ToolbarEntry};
     use crate::view::tests::{File as PdfFile, three_pages};
@@ -547,6 +568,47 @@ mod tests {
             .iter()
             .find(|menu| menu.id == id)
             .unwrap_or_else(|| panic!("a menu {id:?}"))
+    }
+
+    /// of View's menus on macOS the three items of the page's zoom alone lose
+    /// their key for the Help window; every other item is as it was.
+    #[test]
+    fn the_help_window_takes_three_keys_of_the_menus() {
+        fn runs(items: &[Item], out: &mut Vec<(String, Option<Chord>)>) {
+            for item in items {
+                match item {
+                    Item::Run { run, chord, .. } => out.push((run.id.clone(), *chord)),
+                    Item::Submenu { items, .. } => runs(items, out),
+                    Item::Separator | Item::System(_) => {}
+                }
+            }
+        }
+        fn put_back(items: &mut [Item], of: &str, back: Chord) {
+            for item in items {
+                match item {
+                    Item::Run { run, chord, .. } if run.id == of => *chord = Some(back),
+                    Item::Submenu { items, .. } => put_back(items, of, back),
+                    _ => {}
+                }
+            }
+        }
+        let (shell, window) = shell();
+        let whole = model(&shell, window, Platform::MacOs);
+        let mut help = without_help_keys(whole.clone());
+        let [mut before, mut after] = [Vec::new(), Vec::new()];
+        whole.iter().for_each(|menu| runs(&menu.items, &mut before));
+        help.iter().for_each(|menu| runs(&menu.items, &mut after));
+        let lost: Vec<(String, Chord)> = (before.iter().zip(&after))
+            .filter(|(before, after)| before != after)
+            .filter_map(|((id, chord), _)| Some((id.clone(), (*chord)?)))
+            .collect();
+        let ids: Vec<&str> = lost.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["view.zoom.fit", "view.zoom.in", "view.zoom.out"]);
+        for (id, chord) in &lost {
+            help.iter_mut()
+                .for_each(|menu| put_back(&mut menu.items, id, *chord));
+        }
+        assert_eq!(help, whole, "all else as it was");
     }
 
     /// after `app.language` "ru" every menu's title, off macOS the Edit

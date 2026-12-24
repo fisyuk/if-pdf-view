@@ -12,7 +12,7 @@ use masonry::core::keyboard::{Key, NamedKey};
 use masonry::core::{
     AccessCtx, AccessEvent, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, PaintCtx, PointerButton,
     PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, TextEvent, Update, UpdateCtx, Widget,
-    WidgetId,
+    WidgetId, WidgetMut,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, BezPath, Rect, RoundedRect, Size, Stroke};
@@ -137,6 +137,17 @@ impl IconButton {
     pub(crate) fn tip(mut self, side: Side) -> Self {
         self.tip = side;
         self
+    }
+
+    /// Another title and whether it is enabled, in place. The toolkit asks once whether a widget
+    /// takes the focus, when it is added, so a `focusable` button that will be enabled at any time
+    /// is made enabled.
+    pub(crate) fn set(this: &mut WidgetMut<'_, IconButton>, title: String, enabled: bool) {
+        this.widget.title = title;
+        this.widget.enabled = enabled;
+        this.ctx.set_disabled(!enabled);
+        this.ctx.request_render();
+        this.ctx.request_accessibility_update();
     }
 
     /// The place of the button's whole group, in the button's coordinates.

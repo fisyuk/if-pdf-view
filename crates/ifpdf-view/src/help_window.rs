@@ -11,7 +11,10 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ifpdf_view_commands::{Language, Offer, Platform, Registrar, Session, TextKey, Texts};
+use ifpdf_view_commands::{
+    HELP_TEXT, HELP_TEXT_SIZE, HelpTextStep, Icon, Invocation, Language, Offer, Platform,
+    Registrar, Session, TextKey, Texts, chord_text,
+};
 use ifpdf_view_help::{Block, Context, Help, Page, Span as Run};
 use masonry::accesskit::{self, Node, NodeId, Role};
 use masonry::core::{
@@ -22,7 +25,9 @@ use masonry::core::{
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, Circle, Point, Rect, Size, Stroke};
 use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
-use masonry::parley::{Cluster, FontContext, FontWeight, Layout, LayoutContext, LineHeight};
+use masonry::parley::{
+    Cluster, FontContext, FontWeight, Layout, LayoutContext, LineHeight, OverflowWrap,
+};
 use masonry::peniko::{Brush, Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use masonry::properties::{ContentColor, Padding};
 use masonry::theme::{self, TEXT_COLOR};
@@ -35,8 +40,9 @@ use crate::help_pictures::{Asked, Cache, Runner};
 use crate::scene::Picture;
 use crate::settings_window::WINDOW;
 use crate::view::Tree;
-use crate::widgets::icon::CURRENT;
+use crate::widgets::icon::{CURRENT, IconButton, Pressed};
 use crate::widgets::scroll::Scroll;
+use crate::widgets::tip::Side;
 
 /// The window's first size and its least.
 pub(crate) const SIZE: (f64, f64) = (1000.0, 700.0);
@@ -47,7 +53,13 @@ const BAR: f64 = 44.0;
 const BUTTON: f64 = 28.0;
 const GAP: f64 = 8.0;
 const SEARCH: f64 = 320.0;
-/// The contents' column.
+/// The gap between the buttons of a pair: smaller and larger, EN and RU.
+const PAIR: f64 = 2.0;
+/// The buttons of the text's size: their icons' side, a letter A with a minus and with a plus.
+const ICON: f64 = 20.0;
+const SMALLER_ICON: Icon = Icon("M3 20L9 5L15 20M5 15H13M16 8H22");
+const LARGER_ICON: Icon = Icon("M3 20L9 5L15 20M5 15H13M16 8H22M19 5V11");
+/// The contents' column at the text's usual size; [`column`] at any.
 const CONTENTS: f64 = 240.0;
 /// The margin inside the contents and the page; a level of the contents; a list's indent.
 const MARGIN: f64 = 20.0;
@@ -56,7 +68,7 @@ const INDENT: f64 = 22.0;
 /// A note's and a current line's padding; a table cell's.
 const PAD: f64 = 6.0;
 const CELL: (f64, f64) = (8.0, 5.0);
-/// The texts' sizes: the page's title, a heading, the rest.
+/// The texts' sizes at 100 %: the page's title, a heading, the rest.
 const TITLE_SIZE: f32 = 22.0;
 const HEADING_SIZE: f32 = 16.0;
 const TEXT_SIZE: f32 = 13.0;
@@ -88,11 +100,21 @@ pub(crate) const ROOT: WidgetTag<HelpRoot> = WidgetTag::named("help root");
 const PAGE: WidgetTag<Sheet> = WidgetTag::named("help page");
 const PAGE_SCROLL: WidgetTag<Scroll<Sheet>> = WidgetTag::named("help page scroll");
 const CONTENTS_SHEET: WidgetTag<Sheet> = WidgetTag::named("help contents");
+const CONTENTS_SCROLL: WidgetTag<Scroll<Sheet>> = WidgetTag::named("help contents scroll");
 const BACK: WidgetTag<Button> = WidgetTag::named("help back");
 const FORWARD: WidgetTag<Button> = WidgetTag::named("help forward");
+const SMALLER: WidgetTag<IconButton> = WidgetTag::named("help text smaller");
+const LARGER: WidgetTag<IconButton> = WidgetTag::named("help text larger");
 const ENGLISH: WidgetTag<Button> = WidgetTag::named("help english");
 const RUSSIAN: WidgetTag<Button> = WidgetTag::named("help russian");
 const SEARCH_FIELD: WidgetTag<TextInput> = WidgetTag::named("help search");
+
+/// The width of the contents' column in a window `width` wide, its texts `size` times the usual:
+/// wider with them, at most a third of the window.
+fn column(size: f64, width: f64) -> f64 {
+    let wide = (CONTENTS * (1.0 + (size - 1.0) / 4.0)).round();
+    wide.min((width / 3.0).floor()).max(CONTENTS)
+}
 
 /// A link of the page or the contents pressed: the page it opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,6 +268,9 @@ struct Laid {
 struct Sheet_ {
     width: f64,
     height: f64,
+    /// Where its stretches meet, from the top down: the top margin, then the gap above each item
+    /// and the item, then the bottom margin.
+    edges: Vec<f64>,
     texts: Vec<Laid>,
     grounds: Vec<(Rect, Color)>,
     rules: Vec<(Point, Point)>,
@@ -254,6 +279,34 @@ struct Sheet_ {
     /// Every picture's place, whatever its state, in the items' order.
     pictures: Vec<Rect>,
     badges: Vec<(Point, Badge)>,
+}
+
+/// A place in a sheet that stays the same at another size of its texts: a stretch between two of
+/// [`Sheet_::edges`] and the share of it above the place.
+#[derive(Clone, Copy)]
+struct Place {
+    stretch: usize,
+    share: f64,
+}
+
+impl Sheet_ {
+    /// The place `y` from the top.
+    fn place(&self, y: f64) -> Option<Place> {
+        let stretch = self
+            .edges
+            .partition_point(|edge| *edge <= y)
+            .checked_sub(1)?;
+        let (from, to) = (*self.edges.get(stretch)?, *self.edges.get(stretch + 1)?);
+        let share = (y - from) / (to - from);
+        Some(Place { stretch, share })
+    }
+
+    /// How far `place` is from the top.
+    fn at(&self, place: Place) -> Option<f64> {
+        let from = self.edges.get(place.stretch)?;
+        let to = self.edges.get(place.stretch + 1)?;
+        Some(from + place.share * (to - from))
+    }
 }
 
 /// A callout's badge, a circle with its number: one piece of code for the Help window, which paints
@@ -310,6 +363,8 @@ pub(crate) struct Sheet {
     role: Role,
     /// Its texts' line height, of their size; none, the toolkit's.
     line: Option<f32>,
+    /// How many times larger than usual its texts and the gaps above them are.
+    size: f64,
     laid: Option<Sheet_>,
     /// The link under the press being held, as [`Sheet::link_at`] has it.
     pressed: Option<(Range<usize>, String)>,
@@ -323,12 +378,13 @@ impl Sheet {
             name,
             role,
             line: (role == Role::Document).then_some(PAGE_LINE),
+            size: 1.0,
             laid: None,
             pressed: None,
         }
     }
 
-    fn set(this: &mut WidgetMut<'_, Sheet>, items: Vec<Item>, name: String) {
+    fn set(this: &mut WidgetMut<'_, Sheet>, items: Vec<Item>, name: String, size: f64) {
         let mut before = std::mem::take(&mut this.widget.pictures);
         this.widget.pictures = (items.iter())
             .filter_map(|item| match item {
@@ -344,13 +400,14 @@ impl Sheet {
             .collect();
         this.widget.items = items;
         this.widget.name = name;
+        this.widget.size = size;
         this.widget.laid = None;
         this.ctx.request_layout();
         this.ctx.request_render();
         this.ctx.request_accessibility_update();
     }
 
-    /// The sheet laid out at `width`, once per width and content.
+    /// The sheet laid out at `width`, once per width, content and size.
     fn lay(&mut self, font: &mut FontContext, cx: &mut LayoutContext<BrushIndex>, width: f64) {
         if self.laid.as_ref().is_some_and(|laid| laid.width == width) {
             return;
@@ -360,8 +417,21 @@ impl Sheet {
             width,
             ..Sheet_::default()
         };
+        let grown = |size: f32| (f64::from(size) * self.size) as f32;
+        // A list's indent grows with its numbers, a level of the contents does not.
+        let indents = if self.role == Role::Document {
+            self.size
+        } else {
+            1.0
+        };
         let mut y = MARGIN;
+        sheet.edges.extend([0.0, y]);
         for item in &self.items {
+            let (Item::Text { before, .. }
+            | Item::Row { before, .. }
+            | Item::Picture { before, .. }) = item;
+            y += before * self.size;
+            sheet.edges.push(y);
             match item {
                 Item::Text {
                     runs,
@@ -370,16 +440,16 @@ impl Sheet {
                     indent,
                     marker,
                     ground,
-                    before,
                     brush,
                     quiet,
+                    ..
                 } => {
-                    y += before;
+                    let indent = indent * indents;
                     let pad = if ground.is_some() { PAD } else { 0.0 };
                     let x = MARGIN + indent + pad;
                     let room = (inner - indent - 2.0 * pad).max(20.0);
                     let style = Style {
-                        size: *size,
+                        size: grown(*size),
                         bold: *bold,
                         brush: *brush,
                         quiet: *quiet,
@@ -411,15 +481,10 @@ impl Sheet {
                     });
                     y += height + 2.0 * pad;
                 }
-                Item::Row {
-                    cells,
-                    head,
-                    before,
-                } => {
-                    y += before;
+                Item::Row { cells, head, .. } => {
                     let column = inner / cells.len().max(1) as f64;
                     let style = Style {
-                        size: TEXT_SIZE,
+                        size: grown(TEXT_SIZE),
                         bold: *head,
                         brush: TEXT_BRUSH,
                         quiet: false,
@@ -447,12 +512,8 @@ impl Sheet {
                     y = bottom;
                 }
                 Item::Picture {
-                    shown,
-                    unavailable,
-                    before,
-                    ..
+                    shown, unavailable, ..
                 } => {
-                    y += before;
                     let top = y;
                     let fit = |size: Size| {
                         let shrink = (inner / size.width.max(1.0)).min(1.0);
@@ -488,7 +549,7 @@ impl Sheet {
                             let rect = Rect::new(MARGIN, y, MARGIN + inner, y + UNAVAILABLE);
                             sheet.frames.push(rect);
                             let style = Style {
-                                size: TEXT_SIZE,
+                                size: grown(TEXT_SIZE),
                                 bold: false,
                                 brush: SECONDARY_BRUSH,
                                 quiet: true,
@@ -513,8 +574,10 @@ impl Sheet {
                     sheet.pictures.push(place);
                 }
             }
+            sheet.edges.push(y);
         }
         sheet.height = y + MARGIN;
+        sheet.edges.push(sheet.height);
         self.laid = Some(sheet);
     }
 
@@ -578,6 +641,8 @@ fn rich(
         let line = LineHeight::FontSizeRelative(line);
         builder.push_default(StyleProperty::LineHeight(line));
     }
+    // A word wider than its room breaks, or it would run into the next column.
+    builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
     builder.push_default(StyleProperty::Brush(BrushIndex(style.brush)));
     if style.bold {
         builder.push_default(StyleProperty::FontWeight(FontWeight::BOLD));
@@ -751,9 +816,13 @@ impl Widget for Sheet {
 
 /// The window's root: the bar's buttons and field, the contents, the page.
 pub(crate) struct HelpRoot {
+    /// How many times larger than usual the contents' and the page's texts are.
+    size: f64,
     back: WidgetPod<Button>,
     forward: WidgetPod<Button>,
     search: WidgetPod<TextInput>,
+    smaller: WidgetPod<IconButton>,
+    larger: WidgetPod<IconButton>,
     english: WidgetPod<Button>,
     russian: WidgetPod<Button>,
     contents: WidgetPod<Scroll<Sheet>>,
@@ -767,6 +836,8 @@ impl Widget for HelpRoot {
         ctx.register_child(&mut self.back);
         ctx.register_child(&mut self.forward);
         ctx.register_child(&mut self.search);
+        ctx.register_child(&mut self.smaller);
+        ctx.register_child(&mut self.larger);
         ctx.register_child(&mut self.english);
         ctx.register_child(&mut self.russian);
         ctx.register_child(&mut self.contents);
@@ -805,18 +876,25 @@ impl Widget for HelpRoot {
         let english = fit(ctx, &mut self.english);
         let right = size.width - GAP - russian;
         button(ctx, &mut self.russian, right);
-        let right = right - 2.0 - english;
+        let right = right - PAIR - english;
         button(ctx, &mut self.english, right);
+        let larger = right - GAP - BUTTON;
+        let right = larger - PAIR - BUTTON;
+        for (pod, x) in [(&mut self.smaller, right), (&mut self.larger, larger)] {
+            ctx.run_layout(pod, Size::new(BUTTON, BUTTON));
+            ctx.place_child(pod, Point::new(x, top));
+        }
         let width = (right - 2.0 * GAP - x).clamp(0.0, SEARCH);
         let field = Size::new(width, BUTTON);
         ctx.run_layout(&mut self.search, field);
         ctx.place_child(&mut self.search, Point::new(x, top));
         let height = (size.height - BAR).max(0.0);
-        ctx.run_layout(&mut self.contents, Size::new(CONTENTS, height));
+        let column = column(self.size, size.width);
+        ctx.run_layout(&mut self.contents, Size::new(column, height));
         ctx.place_child(&mut self.contents, Point::new(0.0, BAR));
-        let page = Size::new((size.width - CONTENTS - 1.0).max(0.0), height);
+        let page = Size::new((size.width - column - 1.0).max(0.0), height);
         ctx.run_layout(&mut self.page, page);
-        ctx.place_child(&mut self.page, Point::new(CONTENTS + 1.0, BAR));
+        ctx.place_child(&mut self.page, Point::new(column + 1.0, BAR));
     }
 
     fn paint(
@@ -829,7 +907,8 @@ impl Widget for HelpRoot {
         painter.fill_rect(ctx.content_box(), WINDOW);
         let under_bar = Rect::new(0.0, BAR - 1.0, size.width, BAR);
         painter.fill_rect(under_bar, DIVIDER);
-        let between = Rect::new(CONTENTS, BAR, CONTENTS + 1.0, size.height);
+        let column = column(self.size, size.width);
+        let between = Rect::new(column, BAR, column + 1.0, size.height);
         painter.fill_rect(between, DIVIDER);
     }
 
@@ -840,12 +919,14 @@ impl Widget for HelpRoot {
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
 
     fn children_ids(&self) -> ChildrenIds {
-        // In the order Tab follows: back, forward, the search field, EN, RU.
+        // In the order Tab follows: back, forward, the search field, smaller, larger, EN, RU.
         ChildrenIds::from_slice(
             &[
                 self.back.id(),
                 self.forward.id(),
                 self.search.id(),
+                self.smaller.id(),
+                self.larger.id(),
                 self.english.id(),
                 self.russian.id(),
                 self.contents.id(),
@@ -866,6 +947,8 @@ pub(crate) struct State {
     offer: Offer,
     /// The window's own language.
     language: Language,
+    /// The size of its text, percent, as the program had it at the last look.
+    size: u32,
     platform: Platform,
     app: String,
     since: Option<u32>,
@@ -883,8 +966,9 @@ pub(crate) struct State {
     pictures: HashMap<String, Shown>,
     waiting: usize,
     repaint: Option<Instant>,
-    /// The bar's buttons: back, forward, EN, RU.
+    /// The bar's buttons: back, forward, EN, RU; those of the text's size.
     buttons: [WidgetId; 4],
+    sizes: [(WidgetId, HelpTextStep); 2],
 }
 
 /// What the window is made with: the help, who it is, the build the previous opening kept, the
@@ -909,6 +993,30 @@ fn button(words: String, tag: WidgetTag<Button>) -> WidgetPod<Button> {
     NewWidget::new(button).with_tag(tag).to_pod()
 }
 
+/// The title of a step of the text's size with its key, in `language`.
+fn step_title(
+    texts: &Texts,
+    language: &Language,
+    platform: Platform,
+    step: HelpTextStep,
+) -> String {
+    let id = match step {
+        HelpTextStep::Larger => "help-text-larger",
+        HelpTextStep::Smaller => "help-text-smaller",
+        HelpTextStep::Usual => "help-text-usual",
+    };
+    let title = text(texts, language, id);
+    let Some(chord) = step.chords().first() else {
+        return title;
+    };
+    let args = [
+        ("title", title.clone()),
+        ("chord", chord_text(*chord, platform)),
+    ];
+    let key = TextKey::message("frame-tooltip");
+    texts.get(language, &key, &args).unwrap_or(title)
+}
+
 /// The window's root in `language`, the interface's. Its page is opened by [`go`].
 pub(crate) fn root(
     made: Made,
@@ -930,28 +1038,44 @@ pub(crate) fn root(
         left: 8.0.px(),
         right: 8.0.px(),
     });
+    // Titled and enabled by [`show`]; made enabled, as [`IconButton::set`] says.
+    let icon = |icon, tag| {
+        let button = IconButton::new(icon, "", false, BUTTON, ICON);
+        let button = NewWidget::new(button.focusable().tip(Side::Under));
+        button.with_tag(tag).to_pod()
+    };
     let page = Sheet::new(String::new(), Role::Document);
     let contents = Sheet::new(String::new(), Role::Navigation);
     let root = HelpRoot {
+        size: 1.0,
         back: button(text(texts, &language, "help-back"), BACK),
         forward: button(text(texts, &language, "help-forward"), FORWARD),
         search: search.with_tag(SEARCH_FIELD).to_pod(),
+        smaller: icon(SMALLER_ICON, SMALLER),
+        larger: icon(LARGER_ICON, LARGER),
         english: button("EN".to_string(), ENGLISH),
         russian: button("RU".to_string(), RUSSIAN),
         contents: NewWidget::new(Scroll::new(
             NewWidget::new(contents).with_tag(CONTENTS_SHEET),
         ))
+        .with_tag(CONTENTS_SCROLL)
         .to_pod(),
         page: NewWidget::new(Scroll::new(NewWidget::new(page).with_tag(PAGE)))
             .with_tag(PAGE_SCROLL)
             .to_pod(),
     };
     let buttons = [&root.back, &root.forward, &root.english, &root.russian].map(WidgetPod::id);
+    let sizes = [
+        (root.smaller.id(), HelpTextStep::Smaller),
+        (root.larger.id(), HelpTextStep::Larger),
+    ];
     let state = State {
         buttons,
+        sizes,
         help: made.help,
         offer: Offer::default(),
         language,
+        size: HELP_TEXT[0],
         platform: made.platform,
         app: made.app,
         since: made.since,
@@ -992,6 +1116,12 @@ fn take_offer(state: &mut State, session: &Session) -> bool {
     true
 }
 
+/// Keeps the text's size the program has now; whether it is another.
+fn take_size(state: &mut State, session: &Session) -> bool {
+    let size = session.start_arrangement().help_text;
+    std::mem::replace(&mut state.size, size) != size
+}
+
 /// The window opened at `reference` (a page id or `tool:`, `panel:`, `check:`, `cmd:`, `tab:`) by
 /// what the program offers now, its display at `scale`: the page shown, the one before kept behind.
 pub(crate) fn go(
@@ -1004,6 +1134,7 @@ pub(crate) fn go(
     scale: f64,
 ) {
     take_offer(state, session);
+    take_size(state, session);
     state.scale = scale;
     open(tree, state, registrar, texts, reference);
 }
@@ -1041,8 +1172,32 @@ fn clear_query(tree: &mut impl Tree, state: &mut State) {
     }
 }
 
+/// Where the reader is in a scrolled sheet as it is laid now.
+fn reading(
+    tree: &mut impl Tree,
+    sheet: WidgetTag<Sheet>,
+    scroll: WidgetTag<Scroll<Sheet>>,
+) -> Option<Place> {
+    let y = tree.edit(scroll, |scroll| scroll.widget.offset());
+    tree.edit(sheet, |sheet| sheet.widget.laid.as_ref()?.place(y))
+}
+
+/// The sheet scrolled back to `place`.
+fn read_on(
+    tree: &mut impl Tree,
+    sheet: WidgetTag<Sheet>,
+    scroll: WidgetTag<Scroll<Sheet>>,
+    place: Option<Place>,
+) {
+    let y = tree.edit(sheet, |sheet| sheet.widget.laid.as_ref()?.at(place?));
+    if let Some(y) = y {
+        tree.edit(scroll, |mut scroll| Scroll::to(&mut scroll, y));
+    }
+}
+
 /// The page or the search's hits shown, the contents with the page marked, the bar's texts in the
 /// window's language. `opened`: a page opened or the language switched, its pictures asked anew.
+/// At another size of the text the reader's place in the page and in the contents stays.
 fn show(
     tree: &mut impl Tree,
     state: &mut State,
@@ -1080,13 +1235,30 @@ fn show(
         )
     };
     let contents = contents_items(state.help, &cx, &state.page);
-    tree.edit(PAGE, |mut sheet| Sheet::set(&mut sheet, items, name));
+    let size = f64::from(state.size) / 100.0;
+    let resized = tree.edit(ROOT, |root| root.widget.size) != size;
+    let mut places = [None, None];
+    if resized {
+        places = [
+            reading(tree, PAGE, PAGE_SCROLL).filter(|_| !opened),
+            reading(tree, CONTENTS_SHEET, CONTENTS_SCROLL),
+        ];
+        tree.edit(ROOT, |mut root| {
+            root.widget.size = size;
+            root.ctx.request_layout();
+            root.ctx.request_render();
+        });
+    }
+    tree.edit(PAGE, |mut sheet| Sheet::set(&mut sheet, items, name, size));
     if opened {
         tree.edit(PAGE_SCROLL, |mut scroll| Scroll::to_top(&mut scroll));
     }
     tree.edit(CONTENTS_SHEET, |mut sheet| {
-        Sheet::set(&mut sheet, contents, String::new())
+        Sheet::set(&mut sheet, contents, String::new(), size)
     });
+    let [page, contents] = places;
+    read_on(tree, PAGE, PAGE_SCROLL, page);
+    read_on(tree, CONTENTS_SHEET, CONTENTS_SCROLL, contents);
     let (behind, ahead) = (state.behind.is_empty(), state.ahead.is_empty());
     for (tag, id, disabled) in [
         (BACK, "help-back", behind),
@@ -1096,6 +1268,16 @@ fn show(
             button.ctx.set_disabled(disabled);
             let mut label = Button::child_mut(&mut button);
             Label::set_text(&mut label.downcast(), text(texts, &language, id));
+        });
+    }
+    for (tag, step) in [
+        (SMALLER, HelpTextStep::Smaller),
+        (LARGER, HelpTextStep::Larger),
+    ] {
+        let title = step_title(texts, &language, state.platform, step);
+        let enabled = step.from(state.size) != state.size;
+        tree.edit(tag, |mut button| {
+            IconButton::set(&mut button, title, enabled)
         });
     }
     let russian = language.tag() == "ru";
@@ -1296,7 +1478,7 @@ pub(crate) fn fronted(state: &mut State, now: Instant) {
 }
 
 /// The pictures drawn since the last round shown and kept, the page shown again where the program
-/// offers another than before; the repaint asked once due.
+/// offers another than before or has another size of the text; the repaint asked once due.
 pub(crate) fn refresh(
     tree: &mut impl Tree,
     state: &mut State,
@@ -1306,7 +1488,8 @@ pub(crate) fn refresh(
     now: Instant,
 ) {
     let drawn = state.runner.take();
-    let other = take_offer(state, session) && !state.page.is_empty();
+    let other = take_offer(state, session) | take_size(state, session);
+    let other = other && !state.page.is_empty();
     if other || !drawn.is_empty() {
         for (asked, result) in drawn {
             state.waiting = state.waiting.saturating_sub(1);
@@ -1350,26 +1533,40 @@ pub(crate) fn title(state: &State, texts: &Texts) -> String {
         .unwrap_or_else(|| state.app.clone())
 }
 
-/// A press or a typed key of the window's own: back, forward, `EN | RU`, a link, the search.
+/// What sets the text's size a `step` on; none at an end of the range.
+pub(crate) fn ask_size(state: &State, step: HelpTextStep) -> Option<Invocation> {
+    let percent = step.from(state.size);
+    (percent != state.size).then(|| Invocation {
+        id: HELP_TEXT_SIZE.as_str().to_string(),
+        settings: serde_json::json!({ "percent": percent }),
+    })
+}
+
+/// A press or a typed key of the window's own: back, forward, `EN | RU`, a link, the search; the
+/// command a button of the text's size asks for.
 pub(crate) fn act(
     tree: &mut impl Tree,
     state: &mut State,
     registrar: &Registrar,
     texts: &Texts,
     (widget, action): (WidgetId, &ErasedAction),
-) {
+) -> Option<Invocation> {
+    if action.is::<Pressed>() {
+        let (_, step) = state.sizes.iter().find(|(id, _)| *id == widget)?;
+        return ask_size(state, *step);
+    }
     if let Some(TextAction::Changed(query)) = action.downcast_ref::<TextAction>() {
         state.query = query.clone();
         show(tree, state, registrar, texts, false);
-        return;
+        return None;
     }
     if let Some(Open(page)) = action.downcast_ref::<Open>() {
         let page = page.clone();
         open(tree, state, registrar, texts, &page);
-        return;
+        return None;
     }
     if !action.is::<ButtonPress>() {
-        return;
+        return None;
     }
     let [back, forward, english, russian] = state.buttons;
     if widget == back {
@@ -1392,13 +1589,14 @@ pub(crate) fn act(
         } else if widget == russian {
             "ru"
         } else {
-            return;
+            return None;
         };
         if state.language.tag() != tag {
             state.language = Language::new(tag);
             show(tree, state, registrar, texts, true);
         }
     }
+    None
 }
 
 #[cfg(test)]
@@ -1406,24 +1604,33 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use ifpdf_view_commands::{Language, Platform, Registrar, ViewExtension};
+    use ifpdf_view_commands::{
+        HELP_TEXT_SIZE, Invocation, Language, Platform, Registrar, ViewExtension,
+    };
     use ifpdf_view_help::{Help, Span as Run};
-    use masonry::accesskit::Role;
-    use masonry::core::{FromDynWidget, NewWidget, PointerButton, Widget, WidgetMut, WidgetTag};
+    use masonry::accesskit::{Role, TreeId};
+    use masonry::core::{
+        BrushIndex, ErasedAction, FromDynWidget, NewWidget, PointerButton, Widget, WidgetMut,
+        WidgetTag,
+    };
     use masonry::kurbo::{Point, Rect, Vec2};
-    use masonry::parley::{Affinity, Cursor, Selection};
+    use masonry::parley::{Affinity, Cursor, Layout, Selection};
     use masonry::theme::default_property_set;
+    use masonry::widgets::ButtonPress;
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
 
     use super::{
-        HelpRoot, INDENT, Item, Made, Open, PAGE, Sheet, Shown, State, TEXT_SIZE, act, baseline,
-        go, refresh, root, show,
+        BACK, CELL, CONTENTS_SCROLL, CONTENTS_SHEET, ENGLISH, FORWARD, HEADING_SIZE, HelpRoot,
+        INDENT, Item, LARGER, MARGIN, Made, Open, PAGE, PAGE_SCROLL, RUSSIAN, SEARCH_FIELD,
+        SMALLER, Sheet, Shown, State, TEXT_SIZE, act, baseline, go, refresh, root, show, text,
     };
     use crate::help_pictures::{Asked, Cache, Runner};
     use crate::scene::Picture;
     use crate::settings_window::WINDOW;
     use crate::shell::Shell;
     use crate::view::tests::Stub;
+    use crate::widgets::icon::{IconButton, Pressed};
+    use crate::widgets::scroll::Scroll;
 
     impl crate::view::Tree for TestHarness<HelpRoot> {
         fn edit<W: Widget + FromDynWidget + ?Sized, R>(
@@ -1524,14 +1731,311 @@ mod tests {
         assert_render_snapshot!(harness, "help_1_page");
     }
 
+    /// The window of `help` in English, `size` logical pixels, not opened at a page yet; the
+    /// fixture's picture is kept, so nothing is asked of the pictures' thread.
+    fn window(
+        shell: &Shell,
+        help: &'static Help,
+        size: (u32, u32),
+    ) -> (TestHarness<HelpRoot>, State) {
+        let mut cache = Cache::new(None, None);
+        let asked = Asked {
+            scene: "two-callouts".to_string(),
+            language: "en".to_string(),
+            scale: 100,
+        };
+        cache.put(asked, Arc::new(picture()));
+        let made = Made {
+            help,
+            app: "ifPDF View".to_string(),
+            since: None,
+            platform: Platform::Linux,
+            runner: Runner::new(Box::new(|_, _| Err("not drawn in the test".to_string()))),
+            cache,
+        };
+        let english = Language::new("en");
+        crate::content::set_language(english.clone());
+        let (root, state) = root(made, shell.texts(), english, Instant::now());
+        let harness = TestHarness::create_with_size(default_property_set(), root, size);
+        (harness, state)
+    }
+
+    fn shell() -> Shell {
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None).expect("the shell starts")
+    }
+
+    /// The text's size set by its command, then a round.
+    fn resize(
+        shell: &mut Shell,
+        (harness, state): (&mut TestHarness<HelpRoot>, &mut State),
+        percent: u32,
+    ) {
+        let window = shell.open_window();
+        let run = Invocation {
+            id: HELP_TEXT_SIZE.as_str().to_string(),
+            settings: serde_json::json!({ "percent": percent }),
+        };
+        shell.run(window, run);
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        let now = Instant::now();
+        refresh(harness, state, shell.session(), registrar, texts, now);
+    }
+
+    /// The font sizes a layout's runs are laid at, each once.
+    fn fonts(layout: &Layout<BrushIndex>) -> Vec<f32> {
+        let runs = layout.lines().flat_map(|line| {
+            let sizes: Vec<f32> = line.runs().map(|run| run.font_size()).collect();
+            sizes
+        });
+        let mut sizes: Vec<f32> = runs.collect();
+        sizes.dedup();
+        sizes
+    }
+
+    /// at 200 % every text of the page and the contents is laid at twice its
+    /// size, a table's cells and "Picture unavailable" too, and a list's indent is twice as wide; the
+    /// bar, a callout's number and a level of the contents stay. Back at 100 % the page is laid as
+    /// it was.
+    #[test]
+    fn a_larger_text_is_larger_everywhere() {
+        let mut shell = shell();
+        let (mut harness, mut state) = window(&shell, fixture(), (1000, 700));
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        go(
+            &mut harness,
+            &mut state,
+            shell.session(),
+            registrar,
+            texts,
+            "blocks",
+            1.0,
+        );
+        // Each text of a sheet: its left edge, its height, its font sizes.
+        type Text = (f64, f32, Vec<f32>);
+        let laid = |harness: &mut TestHarness<HelpRoot>, tag| -> (Vec<Text>, Vec<Vec<f32>>) {
+            harness.edit_widget(tag, |sheet: WidgetMut<'_, Sheet>| {
+                let laid = sheet.widget.laid.as_ref().expect("the sheet is laid out");
+                let texts = (laid.texts.iter())
+                    .map(|text| (text.at.x, text.layout.height(), fonts(&text.layout)))
+                    .collect();
+                let badges = laid.badges.iter().map(|(_, badge)| fonts(&badge.number));
+                (texts, badges.collect())
+            })
+        };
+        let bar = |harness: &TestHarness<HelpRoot>| {
+            [BACK, FORWARD, ENGLISH, RUSSIAN]
+                .map(|tag| harness.get_widget(tag).ctx().border_box().size())
+        };
+        // The page's list: the title, a paragraph and a heading stand before its first mark.
+        const ITEM: usize = 4;
+        let twice = |texts: &[Text]| -> Vec<Vec<f32>> {
+            let sizes = texts.iter().map(|(_, _, sizes)| sizes);
+            sizes.map(|s| s.iter().map(|s| s * 2.0).collect()).collect()
+        };
+        let sizes = |texts: &[Text]| -> Vec<Vec<f32>> {
+            texts.iter().map(|(_, _, sizes)| sizes.clone()).collect()
+        };
+        let lefts = |texts: &[Text]| -> Vec<f64> { texts.iter().map(|(x, _, _)| *x).collect() };
+
+        for unavailable in [false, true] {
+            if unavailable {
+                (state.pictures).insert("two-callouts".to_string(), Shown::Unavailable);
+                let (registrar, texts) = (shell.registrar(), shell.texts());
+                show(&mut harness, &mut state, registrar, texts, false);
+            }
+            let (page, badges) = laid(&mut harness, PAGE);
+            let (names, _) = laid(&mut harness, CONTENTS_SHEET);
+            let buttons = bar(&harness);
+            assert_eq!(badges.len(), if unavailable { 0 } else { 2 });
+
+            resize(&mut shell, (&mut harness, &mut state), 200);
+            let (larger, larger_badges) = laid(&mut harness, PAGE);
+            assert_eq!(sizes(&larger), twice(&page), "the page's texts");
+            let indent = |texts: &[Text]| texts[ITEM].0 - MARGIN;
+            assert_eq!((indent(&page), indent(&larger)), (INDENT, 2.0 * INDENT));
+            assert_eq!(larger_badges, badges, "the callouts' numbers");
+            let (larger, _) = laid(&mut harness, CONTENTS_SHEET);
+            assert_eq!(sizes(&larger), twice(&names), "the contents' names");
+            assert_eq!(lefts(&larger), lefts(&names), "the contents' levels");
+            assert_eq!(bar(&harness), buttons, "the bar");
+
+            resize(&mut shell, (&mut harness, &mut state), 100);
+            assert_eq!(laid(&mut harness, PAGE).0, page, "back at 100 %");
+        }
+    }
+
+    /// at another size the page and the contents stay at what stood at the
+    /// top, and a page not scrolled stays so.
+    #[test]
+    fn a_larger_text_keeps_the_readers_place() {
+        let mut shell = shell();
+        // Wide enough for the contents to grow with the text, too low for a sheet to come to its end.
+        let (mut harness, mut state) = window(&shell, Help::builtin(), (1000, 300));
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        go(
+            &mut harness,
+            &mut state,
+            shell.session(),
+            registrar,
+            texts,
+            ifpdf_view_help::KEYBOARD_SHORTCUTS,
+            1.0,
+        );
+        // How far under the box's top an item's own top is.
+        let under = |harness: &mut TestHarness<HelpRoot>, (sheet, scroll), item: usize| -> f64 {
+            let offset =
+                harness.edit_widget(scroll, |s: WidgetMut<'_, Scroll<Sheet>>| s.widget.offset());
+            harness.edit_widget(sheet, |sheet: WidgetMut<'_, Sheet>| {
+                let laid = sheet.widget.laid.as_ref().expect("the sheet is laid out");
+                // The two margins' edges, then two of each item: its top and its bottom.
+                laid.edges[2 + 2 * item] - offset
+            })
+        };
+        let page = (PAGE, PAGE_SCROLL);
+        let contents = (CONTENTS_SHEET, CONTENTS_SCROLL);
+        let unmoved = under(&mut harness, page, 0);
+        resize(&mut shell, (&mut harness, &mut state), 200);
+        assert_eq!(under(&mut harness, page, 0), unmoved, "not scrolled");
+        resize(&mut shell, (&mut harness, &mut state), 100);
+
+        let headings: Vec<usize> = harness.edit_widget(PAGE, |sheet| {
+            (sheet.widget.items.iter().enumerate())
+                .filter(
+                    |(_, item)| matches!(item, Item::Text { size, .. } if *size == HEADING_SIZE),
+                )
+                .map(|(n, _)| n)
+                .collect()
+        });
+        let heading = headings[headings.len() / 2];
+        for (at, item) in [(page, heading), (contents, 10)] {
+            let down = under(&mut harness, at, item);
+            harness.edit_widget(at.1, |mut scroll| Scroll::by(&mut scroll, down));
+            assert!(under(&mut harness, at, item).abs() < 0.01, "scrolled to it");
+        }
+        for percent in [150, 200, 100] {
+            resize(&mut shell, (&mut harness, &mut state), percent);
+            for (at, item) in [(page, heading), (contents, 10)] {
+                let under = under(&mut harness, at, item);
+                assert!(under.abs() < 0.01, "item {item} at {percent} %: {under}");
+            }
+        }
+    }
+
+    /// a word wider than its column breaks and does not run into the next.
+    #[test]
+    fn a_word_wider_than_its_column_breaks() {
+        let cells = ["Overprinting", "PANTONE", "misregistration", "Trim"];
+        let mut sheet = Sheet::new("table".to_string(), Role::Document);
+        sheet.items = vec![Item::Row {
+            cells: cells.map(|word| vec![Run::plain(word)]).to_vec(),
+            head: false,
+            before: 0.0,
+        }];
+        let root = NewWidget::new(sheet);
+        let harness = TestHarness::create_with_size(default_property_set(), root, (320, 200));
+        let root = harness.root_widget();
+        let laid = root.inner().laid.as_ref().expect("the sheet is laid out");
+        let room = (320.0 - 2.0 * MARGIN) / 4.0 - 2.0 * CELL.0;
+        let lines: Vec<usize> = laid.texts.iter().map(|text| text.layout.len()).collect();
+        assert!(
+            lines[2] > 1 && lines[3] == 1,
+            "lines of each word: {lines:?}"
+        );
+        for text in &laid.texts {
+            for line in text.layout.lines() {
+                let wide = f64::from(line.metrics().advance);
+                assert!(wide <= room, "{wide} in {room}");
+            }
+        }
+    }
+
+    /// a press of a button of the text's size asks for the next step its way, none
+    /// at an end; its title is in the window's language; Tab finds it once it is enabled, though the
+    /// window opened with it disabled.
+    #[test]
+    fn the_buttons_of_the_texts_size() {
+        let mut shell = shell();
+        let (mut harness, mut state) = window(&shell, fixture(), (1000, 700));
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        go(
+            &mut harness,
+            &mut state,
+            shell.session(),
+            registrar,
+            texts,
+            "blocks",
+            1.0,
+        );
+        // The size a press asks for; none, nothing.
+        let press = |shell: &Shell,
+                     harness: &mut TestHarness<HelpRoot>,
+                     state: &mut State,
+                     tag: WidgetTag<IconButton>| {
+            harness.mouse_click_on(tag, Some(PointerButton::Primary));
+            let (pressed, widget) = harness.pop_action::<Pressed>()?;
+            let action: ErasedAction = Box::new(pressed);
+            let (registrar, texts) = (shell.registrar(), shell.texts());
+            let run = act(harness, state, registrar, texts, (widget, &action))?;
+            assert_eq!(run.id, HELP_TEXT_SIZE.as_str());
+            run.settings["percent"].as_u64()
+        };
+        let focused = |harness: &TestHarness<HelpRoot>| harness.focused_widget().map(|w| w.id());
+        assert_eq!(press(&shell, &mut harness, &mut state, SMALLER), None);
+        let larger = press(&shell, &mut harness, &mut state, LARGER);
+        assert_eq!(larger, Some(110));
+
+        resize(&mut shell, (&mut harness, &mut state), 110);
+        let [smaller, english] = [
+            harness.get_widget(SMALLER).id(),
+            harness.get_widget(ENGLISH).id(),
+        ];
+        harness.mouse_move_to_unchecked(SEARCH_FIELD);
+        harness.mouse_button_press(Some(PointerButton::Primary));
+        harness.mouse_button_release(Some(PointerButton::Primary));
+        harness.press_tab_key(false);
+        assert_eq!(focused(&harness), Some(smaller), "Tab from the field");
+        assert_eq!(press(&shell, &mut harness, &mut state, SMALLER), Some(100));
+
+        resize(&mut shell, (&mut harness, &mut state), 200);
+        assert_eq!(press(&shell, &mut harness, &mut state, LARGER), None);
+        harness.focus_on(SMALLER);
+        harness.press_tab_key(false);
+        assert_eq!(focused(&harness), Some(english), "Tab over the disabled");
+
+        let names = |harness: &mut TestHarness<HelpRoot>| {
+            harness.redraw();
+            [SMALLER, LARGER].map(|tag| {
+                let id = harness.get_widget(tag).id();
+                let tree = harness.access_tree().state();
+                let node = tree.node_by_tree_local_id(id.into(), TreeId::ROOT);
+                node.expect("the button's node").label()
+            })
+        };
+        let of = |language: &str| {
+            let title = |id| text(shell.texts(), &Language::new(language), id);
+            [
+                ("help-text-smaller", "Ctrl+-"),
+                ("help-text-larger", "Ctrl+="),
+            ]
+            .map(|(id, key)| Some(format!("{} ({key})", title(id))))
+        };
+        assert_eq!(names(&mut harness), of("en"));
+        let russian: ErasedAction = Box::new(ButtonPress { button: None });
+        let button = (state.buttons[3], &russian);
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        act(&mut harness, &mut state, registrar, texts, button);
+        assert_eq!(names(&mut harness), of("ru"));
+    }
+
     /// a page's picture is one image under the sheet, named by
     /// its scene's `alt` in the window's language, the same node while it draws, drawn, and after
     /// a press of RU.
     #[test]
     fn a_picture_is_an_image_named_by_its_scene() {
-        use masonry::accesskit::TreeId;
-        use masonry::core::ErasedAction;
-        use masonry::widgets::ButtonPress;
         let mut registrar = Registrar::new();
         registrar
             .add(&ViewExtension)
@@ -1716,7 +2220,7 @@ mod tests {
         assert_eq!(top(&mut first), scrolled, "the page stands where it stood");
         let mark = vec![Item::text(vec![Run::plain("a mark")], TEXT_SIZE, 0.0)];
         first.0.edit_widget(PAGE, |mut sheet| {
-            Sheet::set(&mut sheet, mark, String::new());
+            Sheet::set(&mut sheet, mark, String::new(), 1.0);
         });
         round(&shell, &mut first);
         assert_eq!(said(&mut first.0), ["a mark"], "nothing built anew");

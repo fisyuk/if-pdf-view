@@ -7,9 +7,9 @@ use std::sync::{Arc, LazyLock};
 
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
-    AbsentRow, Availability, INKS, Key, Language, MAGNIFIER, Offer, Platform, Registrar,
-    RunContext, Session, TAPE, Text, TextKey, Unavailable, ViewExtension, ZOOM_IN, chord_text,
-    key_text,
+    AbsentRow, Availability, HelpTextStep, INKS, Key, Language, MAGNIFIER, Offer, Platform,
+    Registrar, RunContext, Session, TAPE, Text, TextKey, Unavailable, ViewExtension, ZOOM_IN,
+    chord_text, key_text,
 };
 use ifpdf_view_extension as wire;
 use ifpdf_view_help::site::{self, Drawn, Pictures, Stamp};
@@ -353,7 +353,7 @@ fn tables(blocks: &[Block<Span>]) -> Vec<Vec<String>> {
 }
 
 /// each command once in All Commands; Keyboard Shortcuts exactly the shown chords, and
-/// once the deeper zoom's arrows, which are no command's.
+/// once the deeper zoom's arrows, which are no command's; last the Help window's keys.
 #[test]
 fn generated() {
     let registrar = registrar();
@@ -398,8 +398,14 @@ fn generated() {
             .flatten()
             .map(|row| row[1].iter().filter(|span| span.key).count())
             .sum();
-        assert_eq!(marked, shown.len() + 4, "{platform:?}: a mark per key");
-        let (arrows, chords): (Vec<_>, Vec<_>) = tables(&blocks)
+        assert_eq!(marked, shown.len() + 4 + 3, "{platform:?}: a mark per key");
+        let mut rows = tables(&blocks);
+        let own: Vec<String> = (rows.split_off(rows.len() - 3).into_iter())
+            .map(|row| row[1].clone())
+            .collect();
+        let steps = HelpTextStep::ALL.map(|step| chord_text(step.chords()[0], platform));
+        assert_eq!(own, steps, "{platform:?}: the Help window's keys");
+        let (arrows, chords): (Vec<_>, Vec<_>) = rows
             .into_iter()
             .partition(|row| row[0] == cx.message("help-keys-point"));
         let named = [Key::Left, Key::Right, Key::Up, Key::Down].map(|key| key_text(key, platform));

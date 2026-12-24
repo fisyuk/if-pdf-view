@@ -96,6 +96,8 @@ command-view-units = Switch Units
     .description = Show lengths in millimeters, inches or points, in every window; without a setting, the next unit.
 command-view-thumbnails-size = Thumbnail Size
     .description = Set the size of the page pictures in Pages, in every window.
+command-help-text-size = Help Text Size
+    .description = Set the size of the text in the Help window, 100 to 200 %.
 command-view-info-whole = Show Whole List
     .description = Show a long list of the file information whole in the window, not cut short, while its document stays; without a setting, switch it.
 command-ink-visible = Show Ink
@@ -1671,6 +1673,7 @@ help-column-key = Hot Key
 help-column-description = Description
 help-column-menu = Menu
 help-keys-point = Move the point by a pixel of the Deeper Zoom, while it shows
+help-keys-help = Help Window
 help-news-since = New since you last opened { $app }: { $number } { $number ->
         [one] change
        *[other] changes
@@ -1684,6 +1687,9 @@ help-news-fixed = Fixed
 help-learn-more = Learn more
 help-back = Back
 help-forward = Forward
+help-text-larger = Larger text
+help-text-smaller = Smaller text
+help-text-usual = Default text size
 help-search = Search help
 help-no-results = Nothing found
 

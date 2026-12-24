@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::Error;
 use crate::extension::{Holding, PanelSpec, Registrar};
 use crate::gauge;
+use crate::keys::{Chord, Key, Mods};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, Spec};
 use crate::session::curve::StoredCurve;
 use crate::session::deeper::{DEEPER_TIMES, Reticle};
@@ -34,6 +35,8 @@ pub const ARRANGEMENT_RESET: CommandId = CommandId::new("window.arrangement.rese
 pub const SECTION_FULL: CommandId = CommandId::new("window.section.full");
 /// The size of the pictures in Pages.
 pub const THUMBNAILS_SIZE: CommandId = CommandId::new("view.thumbnails.size");
+/// The size of the Help window's text.
+pub const HELP_TEXT_SIZE: CommandId = CommandId::new("help.text.size");
 
 /// The version of the stored form.
 const VERSION: u32 = 1;
@@ -45,6 +48,64 @@ pub const SIDE_WIDTH: [f64; 3] = [280.0, 200.0, 480.0];
 /// In the drawer's default width with its bar the first gives
 /// two in a row, the least three, the most one.
 pub const THUMBNAIL_SIZE: [f64; 3] = [96.0, 48.0, 202.0];
+/// The size of the Help window's text: default, least, most; percent.
+pub const HELP_TEXT: [u32; 3] = [100, 100, 200];
+/// The sizes the Help window's buttons and keys go through; percent.
+pub const HELP_TEXT_STEPS: [u32; 6] = [100, 110, 125, 150, 175, 200];
+
+/// What a button or a key of the Help window does to its text's size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpTextStep {
+    Larger,
+    Smaller,
+    /// Back to the default.
+    Usual,
+}
+
+impl HelpTextStep {
+    pub const ALL: [HelpTextStep; 3] = [
+        HelpTextStep::Larger,
+        HelpTextStep::Smaller,
+        HelpTextStep::Usual,
+    ];
+
+    /// The keys that do it in the Help window, the shown one first. The registry binds them to the
+    /// page's zoom, so no command of the help can have them.
+    pub const fn chords(self) -> &'static [Chord] {
+        const fn primary(key: Key) -> Chord {
+            Chord::new(Mods::PRIMARY, key)
+        }
+        match self {
+            // With Shift it is the + of a US keyboard.
+            HelpTextStep::Larger => {
+                const {
+                    &[
+                        primary(Key::Equal),
+                        Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::Equal),
+                    ]
+                }
+            }
+            HelpTextStep::Smaller => const { &[primary(Key::Minus)] },
+            HelpTextStep::Usual => const { &[primary(Key::Digit0)] },
+        }
+    }
+
+    /// What `chord` does, if it is one of theirs.
+    pub fn of(chord: Chord) -> Option<HelpTextStep> {
+        (HelpTextStep::ALL.into_iter()).find(|step| step.chords().contains(&chord))
+    }
+
+    /// The size after it from `percent`: the next of [`HELP_TEXT_STEPS`], `percent` itself at an end.
+    pub fn from(self, percent: u32) -> u32 {
+        let mut steps = HELP_TEXT_STEPS.into_iter();
+        let next = match self {
+            HelpTextStep::Larger => steps.find(|step| *step > percent),
+            HelpTextStep::Smaller => steps.rfind(|step| *step < percent),
+            HelpTextStep::Usual => Some(HELP_TEXT[0]),
+        };
+        next.unwrap_or(percent)
+    }
+}
 
 /// A section of the side panel in the user's order; or the entry of a drawer with a full mode,
 /// for its `full` alone: no section.
@@ -383,6 +444,13 @@ pub struct Arrangement {
         skip_serializing_if = "is_thumbnail_size_default"
     )]
     pub thumbnail_size: f64,
+    /// The size of the Help window's text, percent ([`HELP_TEXT`]); absent, the default. Stored only
+    /// while not the default.
+    #[serde(
+        default = "help_text_default",
+        skip_serializing_if = "is_help_text_default"
+    )]
+    pub help_text: u32,
     /// The greatest distance between any two inks in Simulate Misregistration, in micrometers:
     /// at most 10000; out of range or absent, 200.
     ///
@@ -594,6 +662,10 @@ fn is_deeper_map_default(on: &bool) -> bool {
 
 fn is_thumbnail_size_default(size: &f64) -> bool {
     *size == thumbnail_size_default()
+}
+
+fn is_help_text_default(percent: &u32) -> bool {
+    *percent == help_text_default()
 }
 
 fn is_around_default(around: &String) -> bool {
@@ -908,6 +980,10 @@ fn thumbnail_size_default() -> f64 {
     THUMBNAIL_SIZE[0]
 }
 
+fn help_text_default() -> u32 {
+    HELP_TEXT[0]
+}
+
 fn around_default() -> String {
     crate::Around::default().name().to_string()
 }
@@ -1039,6 +1115,7 @@ impl Arrangement {
             deeper_reticle: reticle_default(),
             deeper_map: deeper_map_default(),
             thumbnail_size: thumbnail_size_default(),
+            help_text: help_text_default(),
             misregistration: misregistration_default(),
             repeat_by: repeat_by_default(),
             seam_lines: seam_lines_default(),
@@ -1108,6 +1185,8 @@ impl Arrangement {
         self.drawer_width = clamp(self.drawer_width, DRAWER_WIDTH);
         self.side_width = clamp(self.side_width, SIDE_WIDTH);
         self.thumbnail_size = clamp(self.thumbnail_size, THUMBNAIL_SIZE);
+        let [_, least, most] = HELP_TEXT;
+        self.help_text = self.help_text.clamp(least, most);
         let [_, least, most] = ifpdf_view_qc::METER_PPI;
         self.meter_ppi = self.meter_ppi.clamp(least, most);
         let [_, least, most] = ifpdf_view_qc::LIMIT;
@@ -1416,6 +1495,14 @@ struct ThumbnailSettings {
 
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct HelpTextSettings {
+    /// Percent, 100 to 200; absent, 100.
+    #[serde(default)]
+    percent: Option<i64>,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct NoSettings {}
 
 /// A command on the window it runs in; headless it changes nothing.
@@ -1614,6 +1701,18 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             Ok(())
         },
     })?;
+    r.command(OnWindow::<HelpTextSettings> {
+        spec: Spec::new(HELP_TEXT_SIZE),
+        act: |s, _, settings| {
+            let [usual, least, most] = HELP_TEXT;
+            let percent = settings.percent.map_or(usual, |percent| {
+                let percent = percent.clamp(i64::from(least), i64::from(most));
+                u32::try_from(percent).unwrap_or(usual)
+            });
+            s.set_application(|a| a.help_text = percent);
+            Ok(())
+        },
+    })?;
     r.command(OnWindow::<NoSettings> {
         spec: Spec::new(ARRANGEMENT_RESET).menu(window(5, 0)),
         act: |s, w, _| {
@@ -1671,6 +1770,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     deeper_reticle: std::mem::take(&mut a.deeper_reticle),
                     deeper_map: a.deeper_map,
                     thumbnail_size: a.thumbnail_size,
+                    help_text: a.help_text,
                     misregistration: a.misregistration,
                     repeat_by: std::mem::take(&mut a.repeat_by),
                     seam_lines: a.seam_lines,
@@ -1710,12 +1810,35 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::Arrangement;
+    use super::{Arrangement, HelpTextStep};
     use crate::jobs::Jobs;
     use crate::methods::{KeptMethod, MethodKind, Methods};
     use crate::{
         Around, Registrar, RestOrder, RunContext, Session, StoredCurve, Units, ViewExtension,
     };
+
+    /// a step from a size, at both ends and between two steps, and back to the usual one.
+    #[test]
+    fn the_steps_of_the_help_text() {
+        let through = |step: HelpTextStep, first: u32| -> Vec<u32> {
+            let next = |percent: &u32| Some(step.from(*percent)).filter(|next| next != percent);
+            std::iter::successors(Some(first), next).collect()
+        };
+        assert_eq!(
+            through(HelpTextStep::Larger, 100),
+            [100, 110, 125, 150, 175, 200]
+        );
+        assert_eq!(
+            through(HelpTextStep::Smaller, 200),
+            [200, 175, 150, 125, 110, 100]
+        );
+        assert_eq!(HelpTextStep::Larger.from(130), 150);
+        assert_eq!(HelpTextStep::Smaller.from(130), 125);
+        assert_eq!(
+            [100, 130, 200].map(|p| HelpTextStep::Usual.from(p)),
+            [100; 3]
+        );
+    }
 
 
 
@@ -1898,6 +2021,7 @@ mod tests {
         );
         object.insert("misregistration".into(), json!(10_001));
         object.insert("thumbnail_size".into(), json!(500.0));
+        object.insert("help_text".into(), json!(5000));
         // Gain up to under Prints at: neither is taken.
         object.insert("flexo_prints".into(), json!(400));
         object.insert("flexo_range".into(), json!(300));
@@ -1967,6 +2091,12 @@ mod tests {
         }
         assert_eq!(odd.misregistration, 200, "over 10 mm");
         assert_eq!(odd.thumbnail_size, 202.0, "over the most");
+        assert_eq!(odd.help_text, 200, "over the most");
+        stored["help_text"] = json!(0);
+        let odd = Arrangement::from_json(&stored.to_string())
+            .unwrap()
+            .merge(&[]);
+        assert_eq!(odd.help_text, 100, "under the least");
         let far = Arrangement {
             flexo_range: 1001,
             ..odd
@@ -2042,6 +2172,7 @@ mod tests {
             ("app.deeper.reticle", json!({ "reticle": "crosshair" })),
             // Under the least, taken as the least.
             ("view.thumbnails.size", json!({ "size": 1 })),
+            ("help.text.size", json!({ "percent": 5000 })),
             ("repeat.by", json!({ "frame": "bleed" })),
             ("repeat.on", json!({ "on": true })),
             ("repeat.lines", json!({ "on": false })),
@@ -2139,6 +2270,8 @@ mod tests {
         assert_eq!(settings(frame), (512, "ru".to_string(), 2048, 16, true));
         let sizes = [frame, beside].map(|a| a.thumbnail_size);
         assert_eq!(sizes, [48.0; 2], "every frame's, kept by Reset Layout");
+        let sizes = [frame, beside].map(|a| a.help_text);
+        assert_eq!(sizes, [200; 2], "every frame's, kept by Reset Layout");
         // Highlight Break's look, Total ink coverage's and Highlight Overprints' settings are
         // their extensions' entries; the minimum dot is the press's.
         assert_eq!(frame.minimum_dot, 30);
@@ -2314,6 +2447,7 @@ mod tests {
                 "deeper_reticle",
                 "deeper_map",
                 "thumbnail_size",
+                "help_text",
                 "repeat_by",
                 "seam_lines",
                 "layout_faults",
@@ -2554,6 +2688,12 @@ mod tests {
                 json!({ "size": 48 }),
                 json!({ "size": 96 }),
                 ("thumbnail_size", json!(48.0)),
+            ),
+            (
+                "help.text.size",
+                json!({ "percent": 125 }),
+                json!({}),
+                ("help_text", json!(125)),
             ),
             (
                 "repeat.by",

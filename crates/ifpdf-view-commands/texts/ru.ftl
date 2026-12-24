@@ -96,6 +96,8 @@ command-view-units = Единицы измерения
     .description = Показывать размеры в миллиметрах, дюймах или пунктах, во всех окнах.
 command-view-thumbnails-size = Размер миниатюр
     .description = Задать размер миниатюр на панели «Страницы», во всех окнах.
+command-help-text-size = Размер текста справки
+    .description = Задать размер текста в окне справки, от 100 до 200 %.
 command-view-info-whole = Показать список целиком
     .description = Показать длинный список в сведениях о файле полностью, пока документ открыт в этом окне.
 command-ink-visible = Показать краску
@@ -1670,6 +1672,7 @@ help-column-key = Клавиши
 help-column-description = Описание
 help-column-menu = Меню
 help-keys-point = Сдвинуть точку на один пиксель лупы, пока лупа видна
+help-keys-help = Окно справки
 help-news-since = Новое с прошлого запуска { $app }: { $number } { $number ->
         [one] изменение
         [few] изменения
@@ -1684,6 +1687,9 @@ help-news-fixed = Исправлено
 help-learn-more = Подробнее
 help-back = Назад
 help-forward = Вперёд
+help-text-larger = Увеличить текст
+help-text-smaller = Уменьшить текст
+help-text-usual = Обычный размер текста
 help-search = Поиск в справке
 help-no-results = Ничего не найдено
 

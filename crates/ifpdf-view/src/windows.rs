@@ -6,7 +6,8 @@
 //! in `app.rs`, numbers in the tests).
 
 use ifpdf_view_commands::{
-    AppWindow, CLOSE_WINDOW, Chord, Key, MINIMIZE, Mods, SettingsTab, WindowId as SessionId,
+    AppWindow, CLOSE_WINDOW, Chord, HelpTextStep, Key, MINIMIZE, Mods, SettingsTab,
+    WindowId as SessionId,
 };
 
 use crate::app::Signal;
@@ -80,12 +81,13 @@ pub(crate) struct Windows<W> {
     focused: Option<W>,
 }
 
-/// The windows whose field in use takes a key before the toolkit ([`Windows::fields`]).
+/// The windows that take a key before the toolkit ([`Windows::fields`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fields {
     Document,
     Panel,
     Settings,
+    Help,
     Nobody,
 }
 
@@ -251,14 +253,22 @@ impl<W: Copy + Eq> Windows<W> {
     }
 
     /// Whose field in use takes the key that opens its list ([`crate::widgets::zoom_field::opens_list`])
-    /// before the toolkit: of the application windows the settings window alone has such fields.
+    /// before the toolkit: of the application windows the settings window alone has such fields. The
+    /// Help window takes the keys of its text's size ([`Windows::help_step`]).
     pub(crate) fn fields(&self, from: W) -> Fields {
         match self.kind(from) {
             Some(Kind::Document(_)) => Fields::Document,
             Some(Kind::Panel(..)) => Fields::Panel,
             Some(Kind::App(AppWindow::Settings)) => Fields::Settings,
+            Some(Kind::App(AppWindow::Help)) => Fields::Help,
             Some(Kind::App(_)) | None => Fields::Nobody,
         }
+    }
+
+    /// The change of the help's text size `chord` asks for in the Help window, its search field in
+    /// use or not; none for any other key and in any other window.
+    pub(crate) fn help_step(&self, from: W, chord: Chord) -> Option<HelpTextStep> {
+        HelpTextStep::of(chord).filter(|_| self.fields(from) == Fields::Help)
     }
 
     /// What a `Show` of `app` does; under Wayland a window cannot be brought to the front.
@@ -302,7 +312,8 @@ mod tests {
     use std::sync::Arc;
 
     use ifpdf_view_commands::{
-        AppWindow, Chord, Key, Mods, Pressure, Registrar, Session, SettingsTab, ViewExtension,
+        AppWindow, Chord, HelpTextStep, Key, Mods, Pressure, Registrar, Session, SettingsTab,
+        ViewExtension,
     };
 
     use super::{Closed, Fields, KeyRoute, Kind, Route, Show, Windows};
@@ -463,9 +474,20 @@ mod tests {
                 Kind::Document(_) => Fields::Document,
                 Kind::Panel(..) => Fields::Panel,
                 Kind::App(AppWindow::Settings) => Fields::Settings,
+                Kind::App(AppWindow::Help) => Fields::Help,
                 Kind::App(_) => Fields::Nobody,
             };
             assert_eq!(windows.fields(id), fields, "{kind:?}: the key of a list");
+            let help = fields == Fields::Help;
+            for step in HelpTextStep::ALL {
+                for &chord in step.chords() {
+                    let taken = windows.help_step(id, chord);
+                    assert_eq!(taken, help.then_some(step), "{kind:?}: {chord:?}");
+                }
+            }
+            for chord in [letter, Chord::new(Mods::PRIMARY, Key::F)] {
+                assert_eq!(windows.help_step(id, chord), None, "{kind:?}: {chord:?}");
+            }
             let nobody = windows.key(id, f1, |_| false);
             assert_ne!(nobody, KeyRoute::Command, "{kind:?}: a key nobody binds");
         }

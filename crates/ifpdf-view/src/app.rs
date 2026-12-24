@@ -1488,7 +1488,14 @@ impl Driver {
                     let shown = focused.and_then(|focused| self.kinds.menu_window(focused));
                     let shows = self.platform != Platform::MacOs || shown == Some(window);
                     if shows && self.menus.is_installed(window) {
-                        self.menus.update(window, &data.menus);
+                        // The Help window keeps three keys for itself.
+                        let helps = focused.is_some_and(|id| self.kinds.fields(id) == Fields::Help);
+                        let menus = if helps && self.platform == Platform::MacOs {
+                            crate::menu::without_help_keys(data.menus)
+                        } else {
+                            data.menus
+                        };
+                        self.menus.update(window, &menus);
                     }
                 }
                 if self.titles.get(&id) != Some(&data.title) {
@@ -1796,11 +1803,12 @@ impl Driver {
                 return;
             }
             Some(Kind::App(AppWindow::Help)) => {
-                if let Some(state) = self.helps.get_mut(&id) {
+                let run = self.helps.get_mut(&id).and_then(|state| {
                     let (registrar, texts) = (self.shell.registrar(), self.shell.texts());
                     let root = ctx.render_root(id);
-                    crate::help_window::act(root, state, registrar, texts, (widget, &action));
-                }
+                    crate::help_window::act(root, state, registrar, texts, (widget, &action))
+                });
+                self.run_asked(id, run, ctx);
                 return;
             }
             _ => return,
@@ -1828,7 +1836,7 @@ impl Driver {
         match self.kinds.fields(id) {
             Fields::Panel => crate::panel_window::takes_key(self.panels.get(&id)?, chord),
             Fields::Settings => crate::settings_window::takes_key(self.settings.get(&id)?, chord),
-            Fields::Document | Fields::Nobody => None,
+            Fields::Document | Fields::Help | Fields::Nobody => None,
         }
     }
 
@@ -1848,6 +1856,8 @@ impl Driver {
             Fields::Settings => {
                 crate::settings_window::gives_key(self.settings.get(&id)?, &event, bound)?
             }
+            Fields::Help => crate::keys::of(&event)
+                .filter(|(chord, _)| self.kinds.help_step(id, *chord).is_some())?,
             Fields::Nobody => return None,
         };
         Some((id, Signal::Key(chord, key)))
@@ -2379,6 +2389,14 @@ impl Driver {
         false
     }
 
+    /// Runs what the Help window asks for, if it asks for anything ([`Driver::run_from`]).
+    fn run_asked(&mut self, id: WindowId, run: Option<Invocation>, ctx: &mut DriverCtx<'_>) {
+        if let Some(run) = run {
+            let command = run.id.clone();
+            self.run_from(id, &command, |shell, window| shell.run(window, run), ctx);
+        }
+    }
+
     /// A command from an application window: `window.close` and `window.minimize` act on it,
     /// every other runs in the front document window.
     fn run_from(
@@ -2747,7 +2765,10 @@ impl Driver {
         if let Some(window) = self.kinds.menu_window(id)
             && self.menus.is_installed(window)
         {
-            let model = crate::menu::model(&self.shell, window, self.platform);
+            let mut model = crate::menu::model(&self.shell, window, self.platform);
+            if self.kinds.fields(id) == Fields::Help {
+                model = crate::menu::without_help_keys(model);
+            }
             self.menus.update(window, &model);
         }
     }
@@ -3065,6 +3086,13 @@ impl AppDriver for Driver {
                             self.take_typed(id, ctx);
                             self.app_chord(id, chord, &key, ctx);
                         }
+                    }
+                    // Never `app_chord`: the document's zoom has the same chords.
+                    Fields::Help => {
+                        let step = self.kinds.help_step(id, chord);
+                        let run = (self.helps.get(&id).zip(step))
+                            .and_then(|(state, step)| crate::help_window::ask_size(state, step));
+                        self.run_asked(id, run, ctx);
                     }
                     Fields::Nobody => {}
                 },
