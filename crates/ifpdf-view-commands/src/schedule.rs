@@ -3978,8 +3978,8 @@ pub(super) fn refused_tile(error: DrawError) -> JobError {
     }
 }
 
-/// One tile as the page shows it, in the window or in small: on the substrate where it
-/// `lays`, by `simulate` where the Simulation mode mixes its levels, else covered by
+/// One tile as the page shows it, in the window, in small or in an extension's
+/// picture: on the substrate where it `lays`, by `simulate` where the Simulation mode mixes its levels, else covered by
 /// `covering` and composed of `composed`; and the covered tile, where anything covers. A trial's
 /// base and one ink in black do not lay: neither has levels here.
 pub(super) fn compose_tile(

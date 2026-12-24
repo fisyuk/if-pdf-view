@@ -8,10 +8,12 @@ use std::sync::Arc;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
-use ifpdf_view_drawing::{DrawError, Drawn, Kept, Region, Render, ShownInks, TileCache, fetch};
+use ifpdf_view_drawing::{
+    DrawError, Drawn, Kept, Region, Render, ShownInks, Substrate, TileCache, fetch,
+};
 use ifpdf_view_extension::Image;
 
-use super::schedule::plates_request;
+use super::schedule::{compose_tile, plates_request};
 use super::{Session, WindowId};
 use crate::jobs::{Job, JobError, Jobs, Wake};
 use crate::view::apply;
@@ -101,7 +103,8 @@ pub struct PictureOf {
     pub area: [f64; 4],
     /// The least pixels of its longer side, 1 to [`PagePicture::LONGEST`].
     pub longest: u32,
-    /// Composed as the window composes its own choice, over white.
+    /// Composed as the window composes its own choice, over white: a substrate in them is not
+    /// laid.
     pub inks: ShownInks,
 }
 
@@ -275,7 +278,10 @@ impl Session {
             page: view.page(),
             drawn: view.drawn(),
             ceiling: view.ceiling(),
-            inks: of.inks,
+            inks: ShownInks {
+                substrate: Substrate::default(),
+                ..of.inks
+            },
             region,
             ppi: ppi as u32,
             device,
@@ -284,11 +290,7 @@ impl Session {
             let cancel = Cancel::new();
             let flag = cancel.clone();
             stop.on_stop(move || flag.cancel());
-            match part.draw(cancel) {
-                Ok(picture) => Ok(Box::new(picture)),
-                Err(DrawError::Canceled) => Err(JobError::Stopped),
-                Err(error) => Err(JobError::Failed(refused(error.to_string()))),
-            }
+            Ok(Box::new(part.draw(cancel)?))
         }))
     }
 
@@ -297,6 +299,14 @@ impl Session {
         if let Some(sizes) = self.pictures.sizes.get_mut(&window) {
             sizes.retain(|(of, _, own), _| !(*own && of == panel));
         }
+    }
+}
+
+/// The end of the job at a drawing refused: a stop, else `page.picture` with the reason.
+fn failed(error: DrawError) -> JobError {
+    match error {
+        DrawError::Canceled => JobError::Stopped,
+        error => JobError::Failed(refused(error.to_string())),
     }
 }
 
@@ -320,9 +330,10 @@ struct Part {
 impl Part {
     /// The tiles of its region composed in its inks and laid into one image, the sides rounded outward
     /// to whole pixels.
-    fn draw(&self, cancel: Cancel) -> Result<PagePicture, DrawError> {
+    fn draw(&self, cancel: Cancel) -> Result<PagePicture, JobError> {
         let render = self.render.as_ref();
-        let (width, height) = render.raster(&self.document, self.page, self.ppi)?;
+        let raster = render.raster(&self.document, self.page, self.ppi);
+        let (width, height) = raster.map_err(failed)?;
         let k = f64::from(self.ppi) / 72.0;
         let first = |v: f64| (v * k + WITHIN).floor() as u32;
         let end = |v: f64, most: u32| ((v * k - WITHIN).ceil() as u32).min(most);
@@ -339,8 +350,15 @@ impl Part {
         let ceiling = (self.ceiling, self.ceiling);
         let (page, kept, drawn) = (self.page, &self.kept, self.drawn.clone());
         let request = plates_request(page, self.ppi, area, ceiling, kept, drawn, cancel);
-        for tile in fetch(&self.cache, render, &self.document, &request)? {
-            let composite = render.composite(&self.document, &tile, &self.inks)?;
+        let inks = (&self.inks, &self.inks);
+        let lays = !self.inks.black;
+        for tile in fetch(&self.cache, render, &self.document, &request).map_err(failed)? {
+            let (composite, _) = compose_tile(render, &self.document, &tile, inks, lays).map_err(
+                |error| match error {
+                    JobError::Failed(error) => JobError::Failed(refused(error.to_string())),
+                    other => other,
+                },
+            )?;
             let from = composite.region;
             let [x0, x1] = [from.x.max(left), (from.x + from.width).min(right)];
             if x0 >= x1 {
@@ -361,9 +379,11 @@ impl Part {
         let image = Image::new(area.width, area.height, Arc::new(rgba));
         let [a, b, c, d, e, f] = self.device.map(|v| v * k);
         Ok(PagePicture {
-            image: image.ok_or_else(|| DrawError::Refused {
-                code: "draw.empty",
-                message: "no pixel under the area".to_string(),
+            image: image.ok_or_else(|| {
+                failed(DrawError::Refused {
+                    code: "draw.empty",
+                    message: "no pixel under the area".to_string(),
+                })
             })?,
             to_image: [a, b, c, d, e - f64::from(left), f - f64::from(top)],
         })

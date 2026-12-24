@@ -13,8 +13,8 @@ use ifpdf_view_commands::{
 use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{boxed_pages_pdf, separation};
 use ifpdf_view_drawing::{
-    Composite, DrawError, EngineRender, InkKind, PlatesRequest, Render, ShownInk, ShownInks, Tile,
-    canceled,
+    Composite, DrawError, EngineRender, InkKind, Overlay, PlatesRequest, Render, ShownInk,
+    ShownInks, Substrate, SubstrateKind, Tile, canceled,
 };
 use serde_json::json;
 
@@ -26,6 +26,14 @@ const CROP: [f64; 4] = [20.0, -30.0, 220.0, 300.0];
 const FIELD: [u8; 3] = [0, 40, 200];
 const MARK: [u8; 3] = [210, 0, 30];
 const WHITE: [u8; 3] = [255; 3];
+/// The field's and the mark's colors of the covering tests: every channel of each is 0 or 255, so
+/// printed as Normal inks they give [0, 0, 255], neither of them.
+const AQUA: [u8; 3] = [0, 255, 255];
+const PINK: [u8; 3] = [255, 0, 255];
+const BOTH_PRINTED: [u8; 3] = [0, 0, 255];
+/// The place of the mark of the covering tests, and its center.
+const MARKED: [f64; 4] = [30.0, 275.0, 50.0, 285.0];
+const CENTER: [f64; 2] = [40.0, 280.0];
 
 /// The engine, that waits in a drawing while it is held, until it is told to stop.
 #[derive(Default)]
@@ -122,18 +130,26 @@ impl Bench {
 
     /// Asks for a page of the field, in Cyan, with a mark of its own ink over `mark`, turned by
     /// `rotate`; the document still opens.
-    fn ask(&mut self, name: &str, rotate: u32, [x0, y0, x1, y1]: [f64; 4]) {
+    fn ask(&mut self, name: &str, rotate: u32, mark: [f64; 4]) {
+        self.ask_page(name, rotate, false, mark);
+    }
+
+    /// As [`Bench::ask`]; a mark that overprints keeps the field under it.
+    fn ask_page(&mut self, name: &str, rotate: u32, overprint: bool, [x0, y0, x1, y1]: [f64; 4]) {
         let [left, bottom, right, top] = CROP;
         let boxes = format!(
             "/MediaBox [0 -50 400 400] /CropBox [{left} {bottom} {right} {top}] /Rotate {rotate}"
         );
         let mark = separation("Mark", [0.0, 1.0, 0.0, 0.0]);
+        let state = if overprint { "/O gs " } else { "" };
         let content = format!(
-            "1 0 0 0 k 0 -50 400 450 re f /M cs 1 scn {x0} {y0} {} {} re f",
+            "1 0 0 0 k 0 -50 400 450 re f {state}/M cs 1 scn {x0} {y0} {} {} re f",
             x1 - x0,
             y1 - y0
         );
-        let resources = format!("<< /ColorSpace << /M {mark} >> >>");
+        let resources = format!(
+            "<< /ColorSpace << /M {mark} >> /ExtGState << /O << /OP true /op true >> >> >>"
+        );
         let bytes = boxed_pages_pdf(&[(boxes, resources, content.into_bytes())]);
         let file = format!("ifpdf-view-picture-{}-{name}.pdf", std::process::id());
         let path = std::env::temp_dir().join(file);
@@ -315,4 +331,65 @@ fn a_stop_reaches_the_drawing() {
     run.stop();
     assert!(matches!(run.wait(), Err(JobError::Stopped)));
     assert_eq!(*bench.render.told.lock().expect("a drawing"), Some(true));
+}
+
+/// The field's ink and the mark's, the mark's of `kind` and `opacity`, mixed as `overlay` says.
+fn covering(kind: InkKind, opacity: u8, overlay: Overlay) -> ShownInks {
+    let mut shown = inks(&[("Cyan", AQUA), ("Mark", PINK)]);
+    (shown.inks[1].kind, shown.inks[1].opacity) = (kind, opacity);
+    shown.overlay = overlay;
+    shown
+}
+
+/// A session with the page of the covering tests open: the mark overprints the field.
+fn overprinted(name: &str) -> Bench {
+    let mut bench = Bench::new();
+    bench.ask_page(name, 0, true, MARKED);
+    bench.settle();
+    bench
+}
+
+/// The picture of the mark and of the field around it.
+fn marked(bench: &Bench, shown: ShownInks) -> PagePicture {
+    bench.picture([20.0, 260.0, 60.0, 300.0], 100, shown)
+}
+
+/// an Opaque ink of the inks asked hides the field's ink under it.
+#[test]
+fn an_opaque_ink_covers_in_the_picture() {
+    let bench = overprinted("opaque");
+    let printed = marked(&bench, covering(InkKind::Normal, 0, Overlay::Simple));
+    assert_eq!(color(&printed, CENTER), BOTH_PRINTED, "the field is under");
+    let covered = marked(&bench, covering(InkKind::Opaque, 255, Overlay::Simple));
+    assert_eq!(color(&covered, CENTER), PINK);
+}
+
+/// a Semi-opaque ink of 50 % in Simulation is mixed as light with what it covers.
+///
+///
+/// 50 % is the opacity 128 of 255, so at a solid it hides a = 128 · 255 = 32640 of 65025 of
+/// the pixel. Its level, the mark alone [255, 0, 255], has that weight; the last level, both inks
+/// [0, 0, 255], the rest, 32385. Red: LIN[255] = 65535 and LIN[0] = 0, so the light is
+/// (32640 · 65535 + 32512) / 65025 = 32896 of 65535, 0.50196; by the sRGB encoding
+/// (IEC 61966-2-1) 1.055 · 0.50196^(1 / 2.4) − 0.055 = 0.73664, 188 of 255. Green is 0 and blue
+/// 255 in both levels, and equal levels give back their own bytes.
+#[test]
+fn a_semi_opaque_ink_is_mixed_in_the_picture() {
+    let bench = overprinted("semi-opaque");
+    let picture = marked(&bench, covering(InkKind::Opaque, 128, Overlay::Simulation));
+    assert_eq!(color(&picture, CENTER), [188, 0, 255]);
+}
+
+/// the picture is over white, whatever substrate the inks asked name.
+#[test]
+fn a_substrate_is_not_laid_in_the_picture() {
+    let bench = overprinted("substrate");
+    let over_white = covering(InkKind::Opaque, 128, Overlay::Simulation);
+    let mut over_board = over_white.clone();
+    over_board.substrate = Substrate {
+        kind: SubstrateKind::Paper,
+        color: [190, 150, 100],
+    };
+    let [white, board] = [over_white, over_board].map(|shown| marked(&bench, shown));
+    assert!(white.image.rgba() == board.image.rgba(), "the same pixels");
 }

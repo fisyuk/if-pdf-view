@@ -36,8 +36,8 @@ Some inks cover only in part: a weak white lets the picture under it show throug
 In Simulation the picker of an ink has the row Opacity. For a Semi-opaque ink it shows the percent and where it comes from; for any other kind it shows a dash.
 
 - A spot ink takes its opacity from the solidity the file gives, or from the host.
-- The Kind list has Semi-opaque only for an ink that the file or the host gives 1 to 99 %.
-- Opaque picked for such an ink covers fully, at 100 %. Semi-opaque picked again, or Reset, brings back the percent of the file or the host.
+- The Kind list has Semi-opaque only for an ink that the file or the host gives 1 to 99 %, or when an extension lets you set the percentage.
+- Opaque picked for an ink that the file or the host gives 1 to 99 % covers fully, at 100 %. Semi-opaque picked again, or Reset, brings back the percent of the file or the host.
 - A Semi-opaque ink has a mark of its own in the list; point at the mark to read the percent.
 - In Simulation the tints and edges of an Opaque or Semi-opaque ink are mixed as light too, at 100 % as well, so a tint of white over a dark color looks lighter than in Simple.
 - A white on white paper is drawn in light gray, so that you see it: the lower the opacity, the paler the gray.
