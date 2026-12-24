@@ -405,34 +405,37 @@ pub fn area_block(
     rows
 }
 
-/// The Total rows of an area's reading: the total of all ink layers, its mean percent
-/// with its covered area, and its maximum, by their short names, the whole ones, cut before the
-/// covered area, in the tooltip.
+/// The total rows of an area's reading: the covered areas of all
+/// inks added up, the mean of the inks' sum in percent, and its maximum, each with one value and by
+/// its short name, the whole one in the tooltip.
 fn total_rows(unit: Unit, reading: &Values) -> Vec<Content> {
-    let row = |label: &str, sum: u64, pixels: u64, area: Option<Text>| {
-        let text = plain(format!("{} %", percent(sum, pixels)));
-        Content::Row {
-            items: vec![
-                Content::Label(key(&format!("{label}-short"))),
-                Content::Meter { text, area },
-            ],
-            selected: false,
-            dimmed: false,
-            tooltip: Some(key(label)),
-            run: None,
-            context: None,
-            tree: None,
-            hover: None,
-        }
+    let row = |label: &str, text: Text, area: Option<Text>| Content::Row {
+        items: vec![
+            Content::Label(key(&format!("{label}-short"))),
+            Content::Meter { text, area },
+        ],
+        selected: false,
+        dimmed: false,
+        tooltip: Some(key(label)),
+        run: None,
+        context: None,
+        tree: None,
+        hover: None,
     };
-    let covered = covered(reading.total_sum, reading.ppi, unit);
+    let pct = |sum, pixels| plain(format!("{} %", percent(sum, pixels)));
+    let area = covered(reading.total_sum, reading.ppi, unit);
     vec![
+        // No percent: the area stays in the column of the inks' areas.
+        row("meter-total-area", plain(""), Some(area)),
         row(
-            "meter-total-layers",
-            reading.total_sum,
-            reading.pixels,
-            Some(covered),
+            "meter-total-mean",
+            pct(reading.total_sum, reading.pixels),
+            None,
         ),
-        row("meter-total-max", u64::from(reading.total_max), 1, None),
+        row(
+            "meter-total-max",
+            pct(u64::from(reading.total_max), 1),
+            None,
+        ),
     ]
 }

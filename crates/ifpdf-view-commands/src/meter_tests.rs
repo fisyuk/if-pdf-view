@@ -208,12 +208,17 @@ fn expected_area(bench: &Bench, rect: [f64; 4], expected: &Reading, unit: Units)
         percent(u64::from(expected.total_max), 1),
     );
     let area = covered(expected.total_sum, expected.ppi, unit);
+    rows.extend(["-".into(), "Ink area".into(), format!("| {area}")]);
     rows.extend([
         "-".into(),
-        "Total, all layers".into(),
-        format!("| {area} {mean} %"),
+        "Total ink coverage, average".into(),
+        format!("| {mean} %"),
     ]);
-    rows.extend(["-".into(), "Total, max".into(), format!("| {max} %")]);
+    rows.extend([
+        "-".into(),
+        "Total ink coverage, max".into(),
+        format!("| {max} %"),
+    ]);
     rows
 }
 
@@ -1590,9 +1595,45 @@ fn the_box_lists_twelve() {
     assert!(zeros[0].starts_with("Area "), "{zeros:?}");
     let totals: Vec<&String> = zeros
         .iter()
-        .filter(|line| line.starts_with("Total"))
+        .filter(|line| line.starts_with("Ink area") || line.starts_with("Total"))
         .collect();
-    assert_eq!(totals, ["Total, all layers", "Total, max"]);
+    let names = [
+        "Ink area",
+        "Total ink coverage, average",
+        "Total ink coverage, max",
+    ];
+    assert_eq!(totals, names);
+
+    // An area of 10 x 10 pt read at 72 ppi: 100 pixels of 1 pt². Two inks at 100 % (level 255)
+    // over the same 50 of them: each sums 255 * 50, together 255 * 100. So the ink area is
+    // 255 * 100 / 255 = 100 pt², the area itself; the mean sum of the inks is
+    // 255 * 100 / (255 * 100) = 100 %; the maximum is 255 + 255 = 510 levels = 200 %.
+    let half = wire::Values {
+        pixels: 100,
+        sums: BTreeMap::from([1, 2].map(|i| (format!("Spot {i}"), 255 * 50))),
+        total_sum: 255 * 100,
+        total_max: 2 * 255,
+        ..reading(0, &[])
+    };
+    let points = crate::guest::unit(Units::Points);
+    let block = area_block(&inks, points, None, rect, Some(&half));
+    let lines = row_lines(&of_guest(block));
+    let at = lines.iter().position(|line| line == "Ink area");
+    let at = at.expect("the totals");
+    // Each row's own value alone: the area without a percent, the percents without an area.
+    assert_eq!(
+        lines[at..],
+        [
+            "Ink area",
+            "| 100.00 pt²",
+            "-",
+            "Total ink coverage, average",
+            "| 100.0 %",
+            "-",
+            "Total ink coverage, max",
+            "| 200.0 %",
+        ]
+    );
     assert_eq!(
         listed(&area_block(&inks, unit, None, rect, Some(&reading(0, &[])))),
         (0, None)

@@ -1,7 +1,7 @@
 ---
 covers: tool:view.meter
 related: total-ink-coverage, simulate-flexo, deeper-zoom
-words: densitometer, eyedropper, color picker, ink values, separation values, percentages, dot percentage, TAC, total area coverage, ink sum, read point
+words: densitometer, eyedropper, color picker, ink values, separation values, percentages, dot percentage, TAC, total area coverage, ink area, ink sum, read point
 ---
 # Inkspector
 
@@ -15,7 +15,7 @@ words: densitometer, eyedropper, color picker, ink values, separation values, pe
 2. Click a point of the page (2). A box beside the point lists each ink in percent and their total.
 3. Shift-click to add more points, up to eight; each is numbered.
 4. Hold the button and drag to read on the way; the reading follows the pointer while you hold it.
-5. To read an area, choose Area under What to measure, then drag a rectangle. The box gives the area's size, then each ink's mean value with the area it covers, then Total, all layers and Total, max.
+5. To read an area, choose Area under What to measure, then drag a rectangle. The box gives the area's size, then each ink's mean value with the area it covers, then three rows of totals: Ink area; Total ink coverage, average; and Total ink coverage, max.
 6. Right-click or press {key:Escape} to clear the measurement.
 
 ## Settings
@@ -30,7 +30,7 @@ words: densitometer, eyedropper, color picker, ink values, separation values, pe
 - A click reads the inks from the file's plates; dragging with the button held reads the picture on the screen.
 - With {check:view.flexo} on, the box shows each ink in the file and on the print; with {check:view.misregistration} on, it reads where the inks are on the screen.
 - Hold Alt for {cmd:tool.deeper}: see {page:deeper-zoom}.
-- Total, all layers adds up the area of every ink layer, so its area can be larger than the area you dragged: two inks at 100 % over the same place count twice.
+- Ink area adds up the area of every ink, so it can be larger than the area you dragged: two inks at 100 % over the same place count twice. A Technical ink, shown in parentheses, is in none of the totals.
 - The covered areas are in mm², in² or pt², by the window's units.
 - An area too large to read at the Inkspector Resolution is read at a lower one, and the box's last line says which. An ordinary reading shows no resolution.
 - Nothing in the document changes.

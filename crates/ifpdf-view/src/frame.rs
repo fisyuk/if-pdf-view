@@ -5725,8 +5725,24 @@ mod tests {
 
         let ink = "PANTONE 485 C";
         let totals = [
-            ("en", [ink, "Total, all layers", "Total, max"]),
-            ("ru", [ink, "Сумма, все слои", "Сумма, максимум"]),
+            (
+                "en",
+                [
+                    ink,
+                    "Ink area",
+                    "Total ink coverage, average",
+                    "Total ink coverage, max",
+                ],
+            ),
+            (
+                "ru",
+                [
+                    ink,
+                    "Площадь запечатки",
+                    "Сумма красок, средняя",
+                    "Сумма красок, максимум",
+                ],
+            ),
         ];
         for (language, names) in totals {
             run(&mut bench, "app.language", json!({ "language": language }));
