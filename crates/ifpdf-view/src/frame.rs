@@ -4576,6 +4576,53 @@ mod tests {
         assert_render_snapshot!(bench.harness, "omitted_1_not_yet");
     }
 
+    /// the engine's notes unfolded in the drawer at its least width, on a page with a
+    /// DeviceN color set by `sc` in its content and in a form XObject, through the engine; then in
+    /// Russian, where the heading's words do not fit. Defects: a note's text in a strip a few
+    /// letters wide, a cut object number; the count of the notes cut with the words.
+    #[test]
+    fn the_engine_notes_in_the_drawer_at_its_least_width() {
+        let file = File::new("notes", &ifpdf_view_document::testing::devicen_sc_pdf());
+        let mut bench = bench(Arc::new(EngineRender), 400, 700);
+        open(&mut bench, &file);
+        let messages = json!({ "id": ifpdf_view_commands::MESSAGES, "open": true });
+        run(&mut bench, "window.drawer", messages);
+        let narrow = json!({ "place": "drawer", "width": 160 });
+        run(&mut bench, WINDOW_WIDTH.as_str(), narrow);
+        run(&mut bench, "omitted.others", json!({ "shown": true }));
+        assert_render_snapshot!(bench.harness, "omitted_2_notes_narrow");
+
+        run(&mut bench, "app.language", json!({ "language": "ru" }));
+        let words = drawer_labels(&bench, &|text| text == "Замечания движка");
+        let count = drawer_labels(&bench, &|text| text == "2");
+        let ([(_, words)], [(_, count)]) = (words.as_slice(), count.as_slice()) else {
+            panic!("the heading's words {words:?} and count {count:?}");
+        };
+        let row = drawer_row(&bench, "2");
+        assert!(
+            words.x1 <= count.x0 && count.width() > 0.0 && count.x1 <= row.x1,
+            "the count at {count:?} after {words:?} in the row {row:?}"
+        );
+    }
+
+    /// The box of the drawer's row that holds the label `text`.
+    fn drawer_row(bench: &Bench, text: &str) -> Rect {
+        fn holds(widget: masonry::core::WidgetRef<'_, dyn Widget>, text: &str) -> bool {
+            label_text(&widget).is_some_and(|label| label == text)
+                || (widget.children().into_iter()).any(|child| holds(child, text))
+        }
+        fn find(widget: masonry::core::WidgetRef<'_, dyn Widget>, text: &str) -> Option<WidgetId> {
+            if widget.short_type_name() == "InkRow" && holds(widget, text) {
+                return Some(widget.id());
+            }
+            let children = widget.children();
+            children.into_iter().find_map(|child| find(child, text))
+        }
+        let drawer = bench.harness.get_widget(DRAWER).id();
+        let row = find(bench.harness.get_widget_with_id(drawer), text);
+        rect(bench, row.expect("the row of the label"))
+    }
+
     /// a page the engine draws with repairs and without an image, through the engine,
     /// Messages open, at scale 4: the Image under "Not Drawn" and in red; the two defects under
     /// "Repaired", their four objects in dashed frames; the triangle and right of it the wrench,

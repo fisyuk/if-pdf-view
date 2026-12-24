@@ -800,10 +800,6 @@ fn row(items: Vec<Content>, selected: bool, tooltip: Option<Text>, go: Invocatio
     }
 }
 
-fn page_name(page: usize) -> Content {
-    Content::Name(message("omitted-page", &[("page", page.to_string())]))
-}
-
 fn triangle() -> Content {
     Content::Mark {
         icon: WRONG_ICON,
@@ -822,14 +818,18 @@ fn kind_name(kind: Kind) -> Text {
     key(&format!("omitted-kind-{}", kind.name()))
 }
 
-fn object_note([number, generation]: [u32; 2]) -> Content {
-    Content::Note(message(
+fn object_name([number, generation]: [u32; 2]) -> Text {
+    message(
         "omitted-object",
         &[
             ("number", number.to_string()),
             ("generation", generation.to_string()),
         ],
-    ))
+    )
+}
+
+fn object_note(object: [u32; 2]) -> Content {
+    Content::Note(object_name(object))
 }
 
 /// The note under a row, over the drawer's whole width: our text `ours` of the reason, then the
@@ -1008,30 +1008,41 @@ fn repaired_rows(omitted: &Omitted, repaired: &Repaired, out: &mut Vec<Content>)
 }
 
 /// The rows of the engine's notes on the page shown, unfolded, all of them (a note carries no
-/// place): each its page, the triangle where an omission carries it, the wrench where a repair
-/// does, its object, and its text under it.
+/// place), in the form of the lists above them: a row with the triangle where an omission carries
+/// the note, the wrench where a repair does, then its object, or else the words of its first mark;
+/// its text under the row, over the drawer's whole width. A note with neither mark nor object is
+/// its text alone. No row runs anything or stands selected.
 fn note_rows(omitted: &Omitted, notes: &PageNotes, out: &mut Vec<Content>) {
-    let page = omitted.page;
     let all = notes.notes();
     for note in all.iter().take(omitted.bound(all.len())) {
-        let mut items = vec![page_name(page)];
-        if notes.carried(note) {
-            items.push(triangle());
+        let (carried, repaired) = (notes.carried(note), notes.repaired(note));
+        let mut items = Vec::new();
+        items.extend(carried.then(triangle));
+        items.extend(repaired.then(wrench));
+        let mark = (carried.then_some(OMITTED_TITLE)).or(repaired.then_some(REPAIRED_TITLE));
+        let name = note.object().map(object_name).or(mark.map(key));
+        let rowless = name.is_none();
+        if let Some(name) = name {
+            items.push(Content::Label(name));
+            out.push(Content::Row {
+                items,
+                selected: false,
+                dimmed: false,
+                tooltip: None,
+                run: None,
+                context: None,
+                tree: None,
+                hover: None,
+            });
         }
-        if notes.repaired(note) {
-            items.push(wrench());
-        }
-        items.extend(note.object().map(object_note));
-        out.push(row(
-            items,
-            true,
-            None,
-            run(PAGE_GO, json!({ "page": page })),
-        ));
-        out.push(Content::Detail {
-            name: Text::Plain(String::new()),
-            value: Text::Plain(note.text().to_string()),
-            wrong: false,
+        let text = Content::Note(Text::Plain(note.text().to_string()));
+        // Notes one after another under a row stand line under line, as one text: a note with no
+        // row of its own after another one is a list of its own, the list's gap under it.
+        let joined = rowless && matches!(out.last(), Some(Content::Note(_)));
+        out.push(if joined {
+            Content::List(vec![text])
+        } else {
+            text
         });
     }
     rows_button(omitted.shown.all, all.len(), out);
@@ -1039,7 +1050,8 @@ fn note_rows(omitted: &Omitted, notes: &PageNotes, out: &mut Vec<Content>) {
 
 /// Messages' lists under the window's last message: the heading with the
 /// number of the window's notice and the object rows; where the window has a repair, the heading
-/// with the count of its defects and their rows; the fold of the page shown's engine notes.
+/// with the count of its defects and their rows; the fold of the page shown's engine notes, their
+/// number an item of its own after its words, so that a narrow drawer cuts the words alone.
 /// "None" only while the window does not draw: a call in flight may bring a record of the part
 /// shown, and what is not known is never shown as clean.
 pub(crate) fn messages(omitted: &Omitted, repaired: Option<&Repaired>) -> Vec<Content> {
@@ -1078,7 +1090,7 @@ pub(crate) fn messages(omitted: &Omitted, repaired: Option<&Repaired>) -> Vec<Co
     }
     let others = notes.notes().len();
     if others > 0 {
-        let label = message("omitted-others", &[("count", others.to_string())]);
+        let label = key("omitted-others");
         let fold = run(OMITTED_OTHERS, json!({ "shown": !omitted.shown.others }));
         out.push(Content::Row {
             items: vec![
@@ -1089,6 +1101,7 @@ pub(crate) fn messages(omitted: &Omitted, repaired: Option<&Repaired>) -> Vec<Co
                     label: label.clone(),
                 },
                 Content::Label(label),
+                Content::Note(Text::Plain(others.to_string())),
             ],
             selected: false,
             dimmed: false,

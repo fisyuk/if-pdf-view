@@ -956,7 +956,6 @@ fn every_text_is_in_english_and_russian() {
         "omitted-none-short",
         "omitted-waiting-short",
         "omitted-note",
-        "omitted-page",
         "omitted-object",
         "omitted-others",
         "omitted-unknown",

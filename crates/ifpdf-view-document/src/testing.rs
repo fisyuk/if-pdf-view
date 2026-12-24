@@ -243,6 +243,23 @@ R >> >> /Contents 4 0 R >>"
     assemble(&objects, "")
 }
 
+
+
+
+pub fn devicen_sc_pdf() -> Vec<u8> {
+    let space = "/ColorSpace << /D [/DeviceN [/A /B] /DeviceCMYK 5 0 R] >>";
+    let form = stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 200 100] /Resources << {space} >>"),
+        b"/D cs 1 1 sc 110 10 80 80 re f",
+    );
+    catalog_pdf(
+        "",
+        &format!("<< {space} /XObject << /F 6 0 R >> >>"),
+        "/D cs 1 1 sc 10 10 80 80 re f /F Do",
+        vec![two_to_cmyk(), form],
+    )
+}
+
 ///
 ///
 ///

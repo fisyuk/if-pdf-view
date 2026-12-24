@@ -186,11 +186,11 @@ impl Bench {
     }
 
     /// Messages as lines: `#` a heading with its right part, `>` a selected row, `!` the
-    /// triangle, `~` the wrench, `+`/`-` a fold folded or open, `[…]` a button, `(…)` a note, an
-    /// indented text under a row.
+    /// triangle, `~` the wrench, `+`/`-` a fold folded or open, `[…]` a button, `(…)` a note,
+    /// `= (…)` a note apart from the one above it.
     fn messages(&self) -> Vec<String> {
         let item = |content: &Content| match content {
-            Content::Name(text) | Content::Label(text) => self.say(text),
+            Content::Label(text) => self.say(text),
             Content::Note(text) => format!("({})", self.say(text)),
             Content::Mark { icon, .. } if *icon == WRONG_ICON => "!".to_string(),
             Content::Mark { icon, .. } if *icon == REPAIRED_ICON => "~".to_string(),
@@ -213,8 +213,11 @@ impl Bench {
                     let items: Vec<String> = items.iter().map(item).collect();
                     format!("{}{}", if *selected { ">" } else { "" }, items.join(" "))
                 }
-                Content::Detail { value, .. } => format!("  {}", self.say(value)),
                 Content::Note(text) => format!("({})", self.say(text)),
+                Content::List(items) => match &items[..] {
+                    [Content::Note(text)] => format!("= ({})", self.say(text)),
+                    other => panic!("not in Messages: {other:?}"),
+                },
                 Content::Button { label, .. } => format!("[{}]", self.say(label)),
                 other => panic!("not in Messages: {other:?}"),
             })
@@ -370,10 +373,10 @@ fn the_window_tells_what_was_left_out() {
         messages[6..],
         [
             "- Engine notes (2)",
-            ">Page 3 !",
-            &format!("  {FILL}"),
-            ">Page 3 !",
-            &format!("  {STROKE}"),
+            "! Not Drawn",
+            &format!("({FILL})"),
+            "! Not Drawn",
+            &format!("({STROKE})"),
         ]
     );
 
@@ -447,6 +450,31 @@ fn the_window_tells_what_was_left_out() {
         frames(&bench.overlay()),
         [(Space::Page(2), corners([20.0, 30.0, 60.0, 50.0]), true)]
     );
+    // Its notes: one with a mark and an object, one with a mark alone, one with neither.
+    assert_eq!(
+        bench.messages()[6..],
+        [
+            "- Engine notes (3)",
+            "! Object 12 0",
+            &format!("({IMAGE})"),
+            "! Not Drawn",
+            &format!("({ANNOTATION})"),
+            "= (an entry of this test is read as absent)",
+        ]
+    );
+    // The notes' rows run nothing: a press brings no page.
+    let runs: Vec<bool> = (bench.content(crate::MESSAGES).iter())
+        .skip_while(|content| {
+            !matches!(content, Content::Row { items, .. }
+                if matches!(items[0], Content::Fold { .. }))
+        })
+        .skip(1)
+        .filter_map(|content| match content {
+            Content::Row { run, .. } => Some(run.is_some()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(runs, [false, false]);
     // A box far past the page brings the page, not a few pixels of it.
     bench.run("omitted.show", json!({ "page": 3, "at": 1 }));
     bench.settle();
@@ -461,6 +489,7 @@ fn the_window_tells_what_was_left_out() {
     // Its row alone is selected.
     let messages = bench.messages();
     let rows: Vec<&String> = (messages.iter())
+        .take_while(|line| !line.ends_with("Engine notes (2)"))
         .filter(|line| line.trim_start_matches('>').starts_with('!'))
         .collect();
     assert_eq!(rows, [">! Fill", "! Stroke"]);
@@ -1283,10 +1312,9 @@ fn a_repair_with_no_place_is_told_of() {
             "~ Place unknown",
             data,
             "- Engine notes (2)",
-            ">Page 1 ~",
-            &format!("  {A}"),
-            ">Page 1",
-            &format!("  {LACKS}"),
+            "~ Repaired",
+            &format!("({A})"),
+            &format!("= ({LACKS})"),
         ]
     );
     bench.run(
