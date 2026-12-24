@@ -62,7 +62,7 @@ command-view-back = Back Side
 command-view-orientation-reset = Reset Orientation
     .description = Show the page upright and from the front.
 command-view-draw-stop = Stop Drawing
-    .description = Stop drawing the page and opening the file; the next change of the view draws again.
+    .description = Stop drawing the page, opening the file and reading barcodes; the next change of the view draws again.
 
 command-tool-pick = Pick Tool
     .description = Make a tool the current tool of the window.
