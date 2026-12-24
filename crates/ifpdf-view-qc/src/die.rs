@@ -16,7 +16,7 @@ use std::fmt;
 use ifpdf_geometry::{Options, PageGeometry, Ring};
 use ifpdf_host::Cancel;
 use ifpdf_view_shapes::{
-    Line, LineKind, Panel, Path, Point, Polygon, Segment, Structure, StructureError,
+    Line, LineKind, Panel, Path, Point, Polygon, Segment, ShapeError, Structure,
 };
 
 /// The tolerance the die's curves are flattened to, in points: a third of a pixel at 4608 ppi.
@@ -47,7 +47,7 @@ pub enum DieError {
     /// A name that is no PDF name's spelling: the refusal's text.
     Name(String),
     /// The structure's refusal.
-    Structure(StructureError),
+    Structure(ShapeError),
 }
 
 impl fmt::Display for DieError {

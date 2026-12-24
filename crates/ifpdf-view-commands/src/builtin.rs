@@ -207,8 +207,9 @@ pub(crate) const TOOLS: [&str; 6] = [
 /// The built-in extensions, registered right after the core of View: the tools in the
 /// toolbar's order, then the quality control tools in the palette's (the Barcode tool's place on
 /// the toolbar is its own, so the pair stands at its check's), then Simulate Seamless Print, the
-/// modes, the Magnifier, the Navigator, the Document and Fonts sections.
-pub const BUILT_IN: [BuiltIn; 14] = [
+/// modes, the Magnifier, the Navigator, the Document and Fonts sections, then the DXF
+/// drawings.
+pub const BUILT_IN: [BuiltIn; 15] = [
     BuiltIn {
         id: "view.meter",
         title: "tool-view-meter",
@@ -326,6 +327,12 @@ pub const BUILT_IN: [BuiltIn; 14] = [
         title: "panel-view-document",
         about: "extension-view-document-about",
         register: Registers::Guest(crate::panels::document, None),
+    },
+    BuiltIn {
+        id: "view.dxf",
+        title: "extension-view-dxf",
+        about: "extension-view-dxf-about",
+        register: Registers::Guest(ifpdf_view_dxf::guest, None),
     },
 ];
 

@@ -3,7 +3,7 @@
 //! Seamless Print stands on the first; the second is public for the extensions.
 
 use ifpdf_view_shapes::{
-    Line, LineKind, POINTS_PER_MM, Panel, Path, Point, Polygon, Segment, Structure, StructureError,
+    Line, LineKind, POINTS_PER_MM, Panel, Path, Point, Polygon, Segment, ShapeError, Structure,
 };
 
 fn p(x: f64, y: f64) -> Point {
@@ -62,18 +62,15 @@ fn t7_broken_input() {
                 Segment::LineTo(Point { x: bad, y: 0.0 }),
             ],
         );
-        assert_eq!(
-            Structure::from_lines(vec![l]),
-            Err(StructureError::Coordinate)
-        );
+        assert_eq!(Structure::from_lines(vec![l]), Err(ShapeError::Coordinate));
         let r = Polygon(vec![p(0.0, 0.0), p(10.0, 0.0), Point { x: 5.0, y: bad }]);
         assert_eq!(
             Panel::from_rings(vec![r.clone()]),
-            Err(StructureError::Coordinate)
+            Err(ShapeError::Coordinate)
         );
         assert_eq!(
             Structure::with_panels(vec![panel(r)], vec![]),
-            Err(StructureError::Coordinate)
+            Err(ShapeError::Coordinate)
         );
     }
 
@@ -87,7 +84,7 @@ fn t7_broken_input() {
     let many = line(LineKind::Cutting, steps);
     assert!(matches!(
         Structure::from_lines(vec![many]),
-        Err(StructureError::TooLarge { .. })
+        Err(ShapeError::TooLarge { .. })
     ));
 
     let mut curves = Vec::new();
@@ -102,11 +99,11 @@ fn t7_broken_input() {
     let bomb = line(LineKind::Cutting, curves);
     assert!(matches!(
         Structure::with_panels(vec![], vec![bomb.clone()]),
-        Err(StructureError::TooLarge { .. })
+        Err(ShapeError::TooLarge { .. })
     ));
     assert!(matches!(
         Structure::from_lines(vec![bomb]),
-        Err(StructureError::TooLarge { .. })
+        Err(ShapeError::TooLarge { .. })
     ));
 
     let empty = Structure::from_lines(vec![]).unwrap();
@@ -138,7 +135,7 @@ fn t8_piled_up_input() {
     }
     assert!(matches!(
         Structure::from_lines(vec![line(LineKind::Cutting, stack)]),
-        Err(StructureError::TooLarge { .. })
+        Err(ShapeError::TooLarge { .. })
     ));
 
     let nested: Vec<Polygon> = (0..4000)
@@ -149,6 +146,6 @@ fn t8_piled_up_input() {
         .collect();
     assert!(matches!(
         Panel::from_rings(nested),
-        Err(StructureError::TooLarge { .. })
+        Err(ShapeError::TooLarge { .. })
     ));
 }

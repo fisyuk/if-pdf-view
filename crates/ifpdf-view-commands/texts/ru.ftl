@@ -19,7 +19,7 @@ command-help-shortcuts = Горячие клавиши
     .description = Открыть в справке список горячих клавиш, разложенный по меню.
 
 command-file-open = Открыть…
-    .description = Открыть PDF с диска в этом окне вместо текущего документа.
+    .description = Открыть с диска PDF или другой файл, который читает View, в этом окне вместо текущего документа.
 command-file-recent-clear = Очистить меню
     .description = Очистить список недавних файлов в меню «Файл › Открыть недавние».
 menu-open-recent = Открыть недавние
@@ -1209,6 +1209,12 @@ error-meter-outside = Точка или область за пределами �
 error-meter-full = Одновременно можно замерить не больше { $n } точек; щелчок без Shift начинает заново.
 error-tape-outside = Конец линии за пределами страницы.
 error-gauge-outside = Полоса за пределами страницы.
+error-dxf-not = Это не чертёж DXF.
+error-dxf-binary = Это двоичный DXF, такие View не читает. Сохраните чертёж как текстовый (ASCII) DXF.
+error-dxf-broken = Чертёж повреждён: строка { $line } файла.
+error-dxf-large = В чертеже слишком много объектов, его файл слишком велик для View или в нём есть имя длиннее 255 знаков.
+error-dxf-far = Чертёж больше 70 м или лежит слишком далеко от начала координат.
+error-dxf-empty = В чертеже нет линий, которые View может показать.
 
 ## The built-in printing methods.
 
@@ -1601,6 +1607,21 @@ extension-view-modes-about = Показывает только контуры о
 extension-view-magnifier-about = Увеличивает обведённую область; щелчок увеличивает, правый щелчок уменьшает.
 extension-view-navigator-about = Показывает всю страницу и отмечает рамкой часть, видимую в окне; рамку можно двигать, а масштаб — менять.
 extension-view-document-about = Показывает сведения о документе и его шрифты.
+extension-view-dxf = Чертежи DXF
+extension-view-dxf-about = Открывает чертежи DXF в натуральную величину, с их цветами и слоями.
+
+## What a DXF drawing does not show
+
+remark-dxf-unit = Единица измерения в чертеже не указана: размеры приняты за миллиметры.
+remark-dxf-skipped = Не показано: { $entity } ({ $count }).
+remark-dxf-plane = Не показаны объекты вне плоскости чертежа: { $count }.
+remark-dxf-splines = Не показаны сплайны, которые нельзя построить: { $count }.
+remark-dxf-external = Блок «{ $name }» лежит в другом файле и не показан.
+remark-dxf-missing = Блока «{ $name }» нет в файле, он не показан.
+remark-dxf-cycle = Блок «{ $name }» вставлен сам в себя или слишком глубоко и показан не целиком.
+remark-dxf-types = Штриховые и другие типы линий показаны сплошными.
+remark-dxf-paper = Не показаны объекты листа, например рамка и штамп: { $count }.
+remark-dxf-zero = Пропущены линии нулевой длины: { $count }.
 
 ## The debug panel
 

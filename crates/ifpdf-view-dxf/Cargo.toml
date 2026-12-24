@@ -1,0 +1,15 @@
+[package]
+name = "ifpdf-view-dxf"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# DXF Drawings (`view.dxf`), a built-in extension on View's interface:
+# the interface and the plain types of lines alone, no
+# crate of View with a session, no engine crate. Its reader of
+# drawings is public for other extensions.
+[dependencies]
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+ifpdf-view-shapes = { path = "../ifpdf-view-shapes" }

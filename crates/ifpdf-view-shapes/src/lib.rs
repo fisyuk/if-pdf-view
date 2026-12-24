@@ -9,8 +9,8 @@
 //! read and nothing is drawn here.
 //!
 //! Broken input gives an error, never a panic: a coordinate that is not finite or lies beyond
-//! ±10⁷ points is [`StructureError::Coordinate`], and work over the input's size is refused by
-//! [`StructureError::TooLarge`] before it is done.
+//! ±10⁷ points is [`ShapeError::Coordinate`], and work over the input's size is refused by
+//! [`ShapeError::TooLarge`] before it is done.
 //!
 //! The crate reaches no engine crate and no other crate of View, so an extension holds its values.
 //!
@@ -34,5 +34,6 @@ mod rings;
 
 pub use model::{
     CadLink, Checksum, Line, LineKind, LineProfile, LineRole, Matrix, POINTS_PER_MM, Panel,
-    PanelsFrom, Path, Point, Polygon, PrintSide, Segment, Step, Structure, StructureError,
+    PanelsFrom, Path, Point, Polygon, PrintSide, Segment, ShapeError, Step, Structure,
+    StructureError,
 };

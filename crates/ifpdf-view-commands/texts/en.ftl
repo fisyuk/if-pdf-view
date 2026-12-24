@@ -19,7 +19,7 @@ command-help-shortcuts = Keyboard Shortcuts
     .description = Open the help at the list of hot keys, by menu.
 
 command-file-open = Open…
-    .description = Open a PDF from a disk in the window, replacing the document it shows.
+    .description = Open a PDF, or another file that View reads, from a disk in the window, replacing the document it shows.
 command-file-recent-clear = Clear Menu
     .description = Forget the files listed in File › Open Recent.
 menu-open-recent = Open Recent
@@ -1213,6 +1213,12 @@ error-meter-outside = The point or area is outside the page.
 error-meter-full = At most { $n } points are measured at once; a click without Shift starts again.
 error-tape-outside = An end of the line is outside the page.
 error-gauge-outside = The band is outside the page.
+error-dxf-not = The file is not a DXF drawing.
+error-dxf-binary = The drawing is a binary DXF, which View does not read. Save it as an ASCII DXF.
+error-dxf-broken = The drawing is broken at line { $line } of the file.
+error-dxf-large = The drawing has too many objects, its file is too large for View, or a name in it is longer than 255 characters.
+error-dxf-far = The drawing is larger than 70 m, or lies too far from its origin.
+error-dxf-empty = The drawing has no lines that View can show.
 
 ## The built-in printing methods.
 
@@ -1602,6 +1608,21 @@ extension-view-modes-about = Shows the outlines of the page’s objects alone, o
 extension-view-magnifier-about = Zooms the view to an area dragged around, in at a click, out at a right click.
 extension-view-navigator-about = Shows the whole page with the part in the window, to move it and zoom.
 extension-view-document-about = Lists the document’s information and fonts.
+extension-view-dxf = DXF Drawings
+extension-view-dxf-about = Opens DXF drawings at their real size, with their colors and layers.
+
+## What a DXF drawing does not show
+
+remark-dxf-unit = The drawing names no unit: its sizes are taken as millimeters.
+remark-dxf-skipped = Not shown: { $entity } ({ $count }).
+remark-dxf-plane = Objects outside the plane of the drawing are not shown: { $count }.
+remark-dxf-splines = Splines that cannot be drawn are not shown: { $count }.
+remark-dxf-external = The block “{ $name }” is in another file and is not shown.
+remark-dxf-missing = The block “{ $name }” is not in the file and is not shown.
+remark-dxf-cycle = The block “{ $name }” is inserted into itself or too deep and is not shown whole.
+remark-dxf-types = Dashed and other line types are drawn as solid lines.
+remark-dxf-paper = Objects of the paper layout, such as a border or a title block, are not shown: { $count }.
+remark-dxf-zero = Lines of zero length are left out: { $count }.
 
 ## The debug panel
 

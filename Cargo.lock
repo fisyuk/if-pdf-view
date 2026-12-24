@@ -2167,6 +2167,7 @@ dependencies = [
  "ifpdf-view-codes",
  "ifpdf-view-document",
  "ifpdf-view-drawing",
+ "ifpdf-view-dxf",
  "ifpdf-view-extension",
  "ifpdf-view-gauge",
  "ifpdf-view-guests",
@@ -2220,6 +2221,14 @@ dependencies = [
  "ifpdf-view-document",
  "png",
  "tracing",
+]
+
+[[package]]
+name = "ifpdf-view-dxf"
+version = "0.1.0"
+dependencies = [
+ "ifpdf-view-extension",
+ "ifpdf-view-shapes",
 ]
 
 [[package]]

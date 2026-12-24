@@ -39,7 +39,7 @@ pub const MAX_RING_POINTS: usize = 1_000_000;
 /// examined: this many for each item searched (a segment, an edge, a ring point)...
 pub const WORK_PER_ITEM: usize = 1024;
 /// ...and at least this many: pairs piled up where the input packs thousands of boxes over one
-/// another (stacked lines, nested rings) are refused by [`StructureError::TooLarge`] before they
+/// another (stacked lines, nested rings) are refused by [`ShapeError::TooLarge`] before they
 /// are all examined.
 pub const WORK_FLOOR: usize = 1 << 22;
 
@@ -73,7 +73,7 @@ pub struct Path(pub Vec<Segment>);
 impl Path {
     /// The path as polylines, one per subpath, curves flattened within 0.01 mm; a closed
     /// subpath ends at its first point. Each piece is counted before it is made.
-    pub fn polylines(&self) -> Result<Vec<Vec<Point>>, StructureError> {
+    pub fn polylines(&self) -> Result<Vec<Vec<Point>>, ShapeError> {
         let mut out: Vec<Vec<Point>> = Vec::new();
         let mut budget = Budget::new(MAX_SEGMENTS);
         let mut cur: Vec<Point> = Vec::new();
@@ -331,7 +331,7 @@ impl Panel {
     /// Panels from closed rings: a ring inside no other is an outline, every other ring a
     /// hole of the smallest outline around it. A ring of fewer than 3 points, or of no area, is
     /// dropped; a point repeated next to itself counts once.
-    pub fn from_rings(rings: Vec<Polygon>) -> Result<Vec<Panel>, StructureError> {
+    pub fn from_rings(rings: Vec<Polygon>) -> Result<Vec<Panel>, ShapeError> {
         rings::panels_from_rings(rings)
     }
 
@@ -501,13 +501,13 @@ pub struct Structure {
 impl Structure {
     /// The structure of a die drawn as lines: the lines that cut or fold divide the
     /// board into panels; every line stays in `lines`.
-    pub fn from_lines(lines: Vec<Line>) -> Result<Structure, StructureError> {
+    pub fn from_lines(lines: Vec<Line>) -> Result<Structure, ShapeError> {
         let panels = planar::panels_from_lines(&lines)?;
         Ok(Structure::new(lines, panels, PanelsFrom::FoundFromLines))
     }
 
     /// The structure of panels given by the source, with its lines.
-    pub fn with_panels(panels: Vec<Panel>, lines: Vec<Line>) -> Result<Structure, StructureError> {
+    pub fn with_panels(panels: Vec<Panel>, lines: Vec<Line>) -> Result<Structure, ShapeError> {
         check_lines(&lines)?;
         let rings = panels
             .iter()
@@ -515,14 +515,14 @@ impl Structure {
         let mut points = 0usize;
         for ring in rings.clone() {
             if !ring.0.iter().all(|p| coordinate_ok(*p)) {
-                return Err(StructureError::Coordinate);
+                return Err(ShapeError::Coordinate);
             }
         }
         for ring in rings {
             points = points.saturating_add(ring.0.len());
         }
         if points > MAX_RING_POINTS {
-            return Err(StructureError::TooLarge { segments: points });
+            return Err(ShapeError::TooLarge { segments: points });
         }
         let mut budget = Budget::new(MAX_SEGMENTS);
         for line in lines.iter().filter(|l| l.kind.role() != LineRole::Mark) {
@@ -551,29 +551,32 @@ impl Structure {
     }
 }
 
-/// Why a structure could not be made.
+/// Why shapes are refused.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum StructureError {
+pub enum ShapeError {
     /// A coordinate that is not finite or lies beyond ±10⁷ points.
     Coordinate,
     /// More segments, edges or ring points than the bounds take; `segments` is the count reached.
     TooLarge { segments: usize },
 }
 
-impl fmt::Display for StructureError {
+/// The older name of [`ShapeError`].
+pub type StructureError = ShapeError;
+
+impl fmt::Display for ShapeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StructureError::Coordinate => {
+            ShapeError::Coordinate => {
                 write!(f, "a coordinate is not a finite number within ±10⁷ points")
             }
-            StructureError::TooLarge { segments } => {
-                write!(f, "the structure is too large: {segments} segments or more")
+            ShapeError::TooLarge { segments } => {
+                write!(f, "the shapes are too large: {segments} segments or more")
             }
         }
     }
 }
 
-impl std::error::Error for StructureError {}
+impl std::error::Error for ShapeError {}
 
 /// A coordinate within the bounds.
 pub fn coordinate_ok(p: Point) -> bool {
@@ -581,7 +584,7 @@ pub fn coordinate_ok(p: Point) -> bool {
 }
 
 /// Every coordinate of every line within the bounds.
-pub(crate) fn check_lines(lines: &[Line]) -> Result<(), StructureError> {
+pub(crate) fn check_lines(lines: &[Line]) -> Result<(), ShapeError> {
     for line in lines {
         for seg in &line.path.0 {
             let ok = match *seg {
@@ -592,7 +595,7 @@ pub(crate) fn check_lines(lines: &[Line]) -> Result<(), StructureError> {
                 Segment::Close => true,
             };
             if !ok {
-                return Err(StructureError::Coordinate);
+                return Err(ShapeError::Coordinate);
             }
         }
     }

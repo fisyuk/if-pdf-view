@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::flatten::{self, Budget};
 use crate::geom::{self, Bbox, UnionFind, Work};
 use crate::model::{
-    Line, LineRole, MAX_EDGES, MAX_SEGMENTS, Panel, Point, Polygon, SNAP_MM, StructureError,
+    Line, LineRole, MAX_EDGES, MAX_SEGMENTS, Panel, Point, Polygon, SNAP_MM, ShapeError,
     check_lines, pt,
 };
 use crate::rings::clean_ring;
@@ -25,12 +25,12 @@ struct Graph {
     edges: Vec<(usize, usize, bool)>,
 }
 
-pub(crate) fn panels_from_lines(lines: &[Line]) -> Result<Vec<Panel>, StructureError> {
+pub(crate) fn panels_from_lines(lines: &[Line]) -> Result<Vec<Panel>, ShapeError> {
     check_lines(lines)?;
     let segs = pieces(lines)?;
     // One bound on the pairs both searches examine: the pieces' and the faces' (principle 8).
     let mut work = Work::for_items(segs.len());
-    let too_large = || StructureError::TooLarge {
+    let too_large = || ShapeError::TooLarge {
         segments: segs.len(),
     };
     let graph = plane_graph(&segs, pt(SNAP_MM), &mut work)?;
@@ -38,7 +38,7 @@ pub(crate) fn panels_from_lines(lines: &[Line]) -> Result<Vec<Panel>, StructureE
 }
 
 /// The straight pieces of the lines that cut or fold, pieces of no length dropped.
-fn pieces(lines: &[Line]) -> Result<Vec<Seg>, StructureError> {
+fn pieces(lines: &[Line]) -> Result<Vec<Seg>, ShapeError> {
     let mut budget = Budget::new(MAX_SEGMENTS);
     let mut segs = Vec::new();
     for line in lines {
@@ -104,8 +104,8 @@ fn cuts(s: &Seg, t: &Seg, ends: [usize; 4], snap: f64, out: &mut Vec<(bool, f64,
 
 /// The plane graph of the pieces: crossings and near ends split the pieces, points within
 /// `snap` are one, a piece over another is one edge (a fold edge if a fold piece is among them).
-fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Graph, StructureError> {
-    let too_large = || StructureError::TooLarge {
+fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Graph, ShapeError> {
+    let too_large = || ShapeError::TooLarge {
         segments: segs.len(),
     };
     let mut points: Vec<Point> = Vec::with_capacity(segs.len() * 2);
@@ -116,7 +116,7 @@ fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Graph, Struct
     let mut splits: Vec<Vec<(f64, usize)>> = vec![Vec::new(); segs.len()];
     let mut made = segs.len();
     if made > MAX_EDGES {
-        return Err(StructureError::TooLarge { segments: made });
+        return Err(ShapeError::TooLarge { segments: made });
     }
     let boxes: Vec<Bbox> = segs
         .iter()
@@ -150,7 +150,7 @@ fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Graph, Struct
     })
     .map_err(|_| too_large())?;
     if over {
-        return Err(StructureError::TooLarge { segments: made });
+        return Err(ShapeError::TooLarge { segments: made });
     }
 
     // Points within `snap` are one: a grid of cells `snap` wide, each point against its 3×3.

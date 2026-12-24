@@ -1,7 +1,7 @@
 //! Panels from closed rings: outlines and the holes inside them.
 
 use crate::geom::{self, Bbox, Work};
-use crate::model::{MAX_RING_POINTS, Panel, Point, Polygon, StructureError, coordinate_ok};
+use crate::model::{MAX_RING_POINTS, Panel, Point, Polygon, ShapeError, coordinate_ok};
 
 /// The ring without a point repeated next to itself, its end included.
 pub(crate) fn clean_ring(ring: &[Point]) -> Vec<Point> {
@@ -25,15 +25,15 @@ pub(crate) fn oriented(mut ring: Vec<Point>, ccw: bool) -> Vec<Point> {
     ring
 }
 
-pub(crate) fn panels_from_rings(rings: Vec<Polygon>) -> Result<Vec<Panel>, StructureError> {
+pub(crate) fn panels_from_rings(rings: Vec<Polygon>) -> Result<Vec<Panel>, ShapeError> {
     if !rings.iter().all(|r| r.0.iter().all(|p| coordinate_ok(*p))) {
-        return Err(StructureError::Coordinate);
+        return Err(ShapeError::Coordinate);
     }
     let points = rings
         .iter()
         .fold(0usize, |n, r| n.saturating_add(r.0.len()));
     if points > MAX_RING_POINTS {
-        return Err(StructureError::TooLarge { segments: points });
+        return Err(ShapeError::TooLarge { segments: points });
     }
     let rings: Vec<Vec<Point>> = rings
         .iter()
@@ -73,7 +73,7 @@ pub(crate) fn panels_from_rings(rings: Vec<Polygon>) -> Result<Vec<Panel>, Struc
     geom::sweep_one(&boxes, &mut work, |i, j, work| {
         inside(i, j, &mut containers, work) && inside(j, i, &mut containers, work)
     })
-    .map_err(|_| StructureError::TooLarge { segments: points })?;
+    .map_err(|_| ShapeError::TooLarge { segments: points })?;
 
     let outline_of: Vec<Option<usize>> = containers
         .iter()

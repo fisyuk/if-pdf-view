@@ -1,6 +1,6 @@
 //! Paths flattened to straight pieces, counted against a bound before the pieces are made.
 
-use crate::model::{FLATNESS_MM, Path, Point, Segment, StructureError, pt};
+use crate::model::{FLATNESS_MM, Path, Point, Segment, ShapeError, pt};
 
 /// A count of segments against its bound.
 pub struct Budget {
@@ -14,10 +14,10 @@ impl Budget {
     }
 
     /// Counts `n` more; over the bound, the error with the count reached.
-    pub fn take(&mut self, n: usize) -> Result<(), StructureError> {
+    pub fn take(&mut self, n: usize) -> Result<(), ShapeError> {
         self.count = self.count.saturating_add(n);
         if self.count > self.limit {
-            Err(StructureError::TooLarge {
+            Err(ShapeError::TooLarge {
                 segments: self.count,
             })
         } else {
@@ -58,7 +58,7 @@ fn cubic(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
 }
 
 /// Counts the pieces of a path, making none.
-pub(crate) fn count(path: &Path, budget: &mut Budget) -> Result<(), StructureError> {
+pub(crate) fn count(path: &Path, budget: &mut Budget) -> Result<(), ShapeError> {
     walk(path, budget, &mut |_, _| {})
 }
 
@@ -68,7 +68,7 @@ pub fn walk(
     path: &Path,
     budget: &mut Budget,
     out: &mut dyn FnMut(Point, Point),
-) -> Result<(), StructureError> {
+) -> Result<(), ShapeError> {
     let mut current: Option<Point> = None;
     let mut start: Option<Point> = None;
     for seg in &path.0 {

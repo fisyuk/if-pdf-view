@@ -688,8 +688,13 @@ impl Hosted {
 
     /// A failure that is of the guest's own words: its code of its own tables (a native guest may name
     /// View's codes too, which are none of its own), its argument names those a text of its may use.
+    /// A built-in extension has no tables: its own codes are View's that begin with its id without
+    /// `view.` (`dxf.broken` of `view.dxf`).
     fn own_error(&self, failure: &wire::Failure) -> Option<Error> {
-        let own = self.codes.own(&failure.key);
+        let named = (self.id.strip_prefix("view.")).filter(|_| self.origin == Origin::BuiltIn);
+        let among = (named.and_then(|name| failure.key.strip_prefix(name)))
+            .is_some_and(|rest| rest.starts_with('.'));
+        let own = among || self.codes.own(&failure.key);
         let error = own.then(|| self.error(failure.clone()))?;
         (error.code == failure.key).then_some(error)
     }

@@ -33,7 +33,7 @@ The Settings window holds the application's settings in tabs: View, Log, Languag
 | Disk Cache | How much disk space drawn pieces may take: a file opened again is drawn from there. Clear drops the pieces no window shows, in memory and on the disk. | 1, 4, 16, 64 GB; 4 GB at first |
 | On Close | What a closed document leaves in the memory cache: {cmd:app.cache.free} returns the memory of its drawn pieces to the system; switched off, they stay, so that the file opened again shows at once; switched on again, it also frees the pieces of the documents closed in the meantime. The document itself is freed either way. | on, off; on at first |
 | Printing Methods | What each printing method gives its spot inks on the screen; see below. | Not Set, Normal, Opaque, Semi-opaque with 1 to 99 %; Not Set at first |
-| Extensions | Which tools, checks, viewing modes and panels are in the windows: a switch in each row. | on, off; on at first |
+| Extensions | Which tools, checks, viewing modes and panels are in the windows, and whether DXF drawings open: a switch in each row. | on, off; on at first |
 
 ## Printing Methods
 
@@ -53,7 +53,8 @@ The Printing Methods tab lists View's methods — Offset, Gravure, Flexo, Letter
 - the tools {tool:view.meter}, {tool:view.tape}, {tool:view.gauge} and {tool:view.magnifier};
 - the checks {check:view.coverage}, {check:view.break}, {check:view.barcodes}, {check:view.overlap}, {check:view.flexo}, {check:view.misregistration} and {cmd:repeat.on};
 - the viewing mode {page:wireframe};
-- the panels {panel:view.navigator} and {panel:view.document}.
+- the panels {panel:view.navigator} and {panel:view.document};
+- DXF drawings: {page:opening-a-file}.
 
 Some rows have one switch for two functions: {check:view.barcodes} with its frame tool; {panel:view.document} and {panel:view.fonts}.
 

@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
     Around, Content, DrawState, Error, FrameState, GuestMaker, Language, Live, Origin, PagePoint,
-    PanelView, Pressure, Registrar, RunContext, Session, Sign, Text, ViewExtension, WindowId, Zoom,
+    PanelView, Pressure, Registrar, RunContext, Session, Sign, Text, TextKey, ViewExtension,
+    WindowId, Zoom,
 };
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{ROUGH_K, Tile};
@@ -1484,7 +1485,7 @@ fn a_wrapped_pdf_is_its_pdf() {
     assert_eq!(hash(of_file), hash(of_pdf));
 
     let formats: Vec<_> = bench.session.formats().map(|(name, _)| name).collect();
-    assert_eq!(formats, ["Wrapped PDF", "Asked PDF"]);
+    assert_eq!(formats, ["DXF", "Wrapped PDF", "Asked PDF"]);
     assert_eq!(view(of_file).document_name(), Some("same.wrapped"));
     let file = bench.folder.join("same.wrapped");
     let id = view(of_file).document().expect("a document");
@@ -2359,4 +2360,198 @@ fn an_error_stays_at_the_page() {
         assert_eq!(bench.session.signs(w), [None, None]);
     }
     stands(&bench, second);
+}
+
+/// A DXF of these sections, written `code value`, the pairs a comma apart.
+fn dxf(unit: Option<u8>, [tables, blocks, entities]: [&str; 3]) -> Vec<u8> {
+    let unit = unit.map_or(String::new(), |unit| format!("9 $INSUNITS,70 {unit},"));
+    let text = format!(
+        "0 SECTION,2 HEADER,{unit}0 ENDSEC,0 SECTION,2 TABLES,0 TABLE,2 LAYER,{tables}0 ENDTAB,\
+         0 ENDSEC,0 SECTION,2 BLOCKS,{blocks}0 ENDSEC,0 SECTION,2 ENTITIES,{entities}0 ENDSEC,0 EOF"
+    );
+    let pairs = text.split(',').map(|pair| {
+        let (code, value) = pair.split_once(' ').expect("a code and its value");
+        format!("{code}\n{value}\n")
+    });
+    pairs.collect::<String>().into_bytes()
+}
+
+/// a drawing in inches far from its origin opens by View's own extension: the ArtBox is its
+/// real size, its layers and their states are the file's, the ground is black ink alone, a line has
+/// its color, and one of a layer that is off is not there.
+#[test]
+fn a_drawing_opens_at_its_size_with_its_layers() {
+    let mut bench = Bench::wrapped("drawing", &Arc::default());
+    let w = bench.window;
+    let line = |layer: &str, [x0, y0, x1, y1]: [u32; 4]| {
+        let [x0, x1] = [x0, x1].map(|x| 1000 + x);
+        let [y0, y1] = [y0, y1].map(|y| 2000 + y);
+        format!("0 LINE,8 {layer},10 {x0},20 {y0},11 {x1},21 {y1},")
+    };
+    let tables = "0 LAYER,2 Wände,70 0,62 2,0 LAYER,2 Achsen,70 0,62 -7,";
+    let sides = [[0, 0, 4, 0], [4, 0, 4, 3], [4, 3, 0, 3], [0, 3, 0, 0]];
+    let entities = sides.map(|side| line("Wände", side)).concat() + &line("Achsen", [2, 0, 2, 3]);
+    bench.open(w, "plan.DXF", &dxf(Some(1), [tables, "", &entities]));
+    bench.settle();
+    assert_eq!(bench.message(), None);
+    bench.session.set_zoom(w, Zoom::Pixels(72.0), None);
+    bench.settle();
+
+    let view = bench.session.view(w).expect("the window");
+    let boxes = view.page_boxes().expect("a page").as_ref();
+    let art = boxes.expect("its boxes").art;
+    assert!(art.declared);
+    // The margin: a twentieth of the 288 pt.
+    let edges = [
+        (art.rect.left, 14.4),
+        (art.rect.top, 14.4),
+        (art.rect.right, 14.4 + 288.0),
+        (art.rect.bottom, 14.4 + 216.0),
+    ];
+    for (found, expected) in edges {
+        assert!((found - expected).abs() < 0.001, "{:?}", art.rect);
+    }
+
+    let layers = bench.session.layers_of(w).expect("the information");
+    let states: Vec<_> = (layers.expect("the layers").items.iter())
+        .map(|layer| (layer.name.as_deref(), layer.default, layer.counts))
+        .collect();
+    let expected = [(Some("Wände"), true, true), (Some("Achsen"), false, true)];
+    assert_eq!(states, expected);
+
+    let tiles = bench.tiles(w);
+    let inks = |x: u32, y: u32| -> Vec<(&str, u8)> {
+        let within = |at: u32, start: u32, side: u32| (start..start + side).contains(&at);
+        let tile = (tiles.iter())
+            .find(|tile| {
+                let of = tile.region;
+                within(x, of.x, of.width) && within(y, of.y, of.height)
+            })
+            .expect("the tile");
+        let at = (y - tile.region.y) * tile.region.width + x - tile.region.x;
+        (tile.plates.iter())
+            .map(|plate| (plate.name.as_str(), plate.samples[at as usize]))
+            .filter(|(_, ink)| *ink > 0)
+            .collect()
+    };
+    assert_eq!(inks(80, 100), [("Black", 255)], "the ground");
+    assert_eq!(inks(158, 100), [("Black", 255)], "the layer that is off");
+    let yellow = inks(14, 100);
+    assert!(
+        yellow.iter().any(|(name, _)| *name == "Yellow"),
+        "{yellow:?}"
+    );
+}
+
+/// a drawing with no unit and with each thing that is not shown, or is shown otherwise, says
+/// so by the level it matters; one that cannot be opened says why. Every text is there in both
+/// languages.
+#[test]
+fn a_drawing_tells_what_is_not_shown() {
+    use wire::Level::{self, Error, Note, Warning};
+    let mut bench = Bench::wrapped("drawing-told", &Arc::default());
+    let w = bench.window;
+    // The words of a text or a failure, with what was put into them.
+    let words = |bench: &Bench, key: &TextKey, args: &[(&'static str, String)]| {
+        let texts = bench.registrar.text_tables();
+        let [en, ru] = [Language::ENGLISH, Language::RUSSIAN]
+            .map(|language| texts.get(&language, key, args).expect("its words"));
+        assert_ne!(en, ru, "{key:?}");
+        for (_, value) in args {
+            assert!(en.contains(value) && ru.contains(value), "{en} / {ru}");
+        }
+    };
+
+    let line = "0 LINE,8 0,10 0,20 0,11 9,21 0,";
+    let blocks = format!(
+        "0 BLOCK,2 AWAY,70 4,0 ENDBLK,0 BLOCK,2 ROUND,70 0,{line}0 INSERT,8 0,2 ROUND,0 ENDBLK,"
+    );
+    let entities = [
+        line,
+        "0 LINE,8 0,6 DASHED,10 0,20 5,11 9,21 5,",
+        "0 LINE,8 0,10 1,20 1,11 1,21 1,",
+        "0 TEXT,8 0,1 A,0 HATCH,8 0,0 TEXT,8 0,1 B,",
+        "0 CIRCLE,8 0,10 0,20 0,40 5,210 1,220 0,230 0,",
+        "0 LINE,8 0,67 1,10 0,20 0,11 9,21 9,",
+        "0 SPLINE,8 0,71 3,11 0,21 0,11 5,21 5,",
+        "0 SPLINE,8 0,71 3,10 0,20 0,",
+        "0 INSERT,8 0,2 AWAY,0 INSERT,8 0,2 NOWHERE,0 INSERT,8 0,2 ROUND,",
+    ]
+    .concat();
+    bench.open(w, "a.dxf", &dxf(None, ["", &blocks, &entities]));
+    bench.settle();
+    assert_eq!(bench.message(), None);
+    let Content::List(rows) = bench.section(w, "view.messages") else {
+        panic!("a list");
+    };
+    let mut level = Note;
+    let mut told: Vec<(Level, String)> = Vec::new();
+    for row in &rows {
+        match row {
+            Content::Row { items, .. } => {
+                let sign = items.iter().find_map(|item| match item {
+                    Content::Mark { level, .. } => Some(*level),
+                    _ => None,
+                });
+                level = sign.unwrap_or(level);
+            }
+            Content::Whole(text) => {
+                let (key, args) = match text {
+                    Text::Message { key, args } => (key, args.as_slice()),
+                    Text::Key(key) => (key, &[][..]),
+                    text => panic!("{text:?}"),
+                };
+                words(&bench, key, args);
+                let args: String = args.iter().map(|(_, value)| format!(" {value}")).collect();
+                told.push((std::mem::replace(&mut level, Note), key.id.clone() + &args));
+            }
+            _ => {}
+        }
+    }
+    let expected = [
+        (Error, "remark-dxf-plane 1"),
+        (Error, "remark-dxf-external AWAY"),
+        (Error, "remark-dxf-missing NOWHERE"),
+        (Error, "remark-dxf-cycle ROUND"),
+        (Error, "remark-dxf-splines 2"),
+        (Warning, "remark-dxf-unit"),
+        (Warning, "remark-dxf-skipped TEXT 2"),
+        (Warning, "remark-dxf-skipped HATCH 1"),
+        (Note, "remark-dxf-zero 1"),
+        (Note, "remark-dxf-paper 1"),
+        (Note, "remark-dxf-types"),
+    ];
+    assert_eq!(
+        told,
+        expected.map(|(level, text)| (level, text.to_string()))
+    );
+
+    let of = |blocks: &str, entities: &str| dxf(Some(4), ["", blocks, entities]);
+    let many = "0 INSERT,8 0,2 ONE,70 32767,71 32767,44 1,45 1,";
+    let cases = [
+        ("dxf.not", b"no drawing at all".to_vec()),
+        (
+            "dxf.binary",
+            b"AutoCAD Binary DXF\r\n\x1a\x00\x00\x00".to_vec(),
+        ),
+        (
+            "dxf.broken",
+            b"0\nSECTION\n2\nENTITIES\nxx\nLINE\n".to_vec(),
+        ),
+        (
+            "dxf.large",
+            of(&format!("0 BLOCK,2 ONE,70 0,{line}0 ENDBLK,"), many),
+        ),
+        ("dxf.far", of("", "0 LINE,8 0,10 0,20 0,11 70600,21 0,")),
+        ("dxf.empty", of("", "0 TEXT,8 0,1 A,")),
+    ];
+    for (code, bytes) in cases {
+        bench.open(w, "b.dxf", &bytes);
+        bench.settle();
+        let error = bench.message().unwrap_or_else(|| panic!("{code}: opened"));
+        assert_eq!(error.code, code, "{error}");
+        words(&bench, &TextKey::error(error.code), &error.args);
+        let line = (code == "dxf.broken").then_some("5");
+        assert_eq!(error.get("line"), line);
+    }
 }

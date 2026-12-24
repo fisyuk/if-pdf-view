@@ -14,6 +14,7 @@ ifpdf-view-drawing = { path = "../ifpdf-view-drawing" }
 ifpdf-view-extension = { path = "../ifpdf-view-extension" }
 ifpdf-view-browse = { path = "../ifpdf-view-browse" }
 ifpdf-view-codes = { path = "../ifpdf-view-codes" }
+ifpdf-view-dxf = { path = "../ifpdf-view-dxf" }
 ifpdf-view-gauge = { path = "../ifpdf-view-gauge" }
 ifpdf-view-guests = { path = "../ifpdf-view-guests" }
 ifpdf-view-marks = { path = "../ifpdf-view-marks" }

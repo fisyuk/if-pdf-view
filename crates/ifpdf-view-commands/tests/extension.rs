@@ -289,7 +289,7 @@ fn an_extension_registers_beside_view() {
     assert_eq!(
         r.extensions(),
         extensions,
-        "View's fourteen right after View"
+        "View's fifteen right after View"
     );
     assert_eq!(r.registry().source("app.quit"), Some("view"));
     assert_eq!(r.registry().source("test.name"), Some("test"));
