@@ -97,12 +97,12 @@ use {
 
 pub use extension::{
     Aim, BrailleCell, Button, CellLook, Check, CheckGroup, CheckSpec, Content, EntryRow, EntryTab,
-    EntryTabs, ExtSelection, Extension, Fact, Graph, GraphMark, Holding, Hover, Invocation,
-    KeyEvent, Lead, LengthField, Lines, Mark, MenuEntry, NOTE_FIELD, Overlay, PagePoint, PageRect,
-    PaletteGroup, PaletteItem, Panel, PanelContext, PanelPlace, PanelSpec, PanelView, PickOption,
-    PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply, Selection, SelectionKind,
-    Shape, Space, Style, SurfacePoint, Tag, Takes, Text, Tool, ToolContext, ToolFactory, ToolGate,
-    ToolSpec, ToolView, TreatmentPart, TreeItem, TreeNode,
+    EntryTabs, ExtSelection, Extension, Fact, Graph, GraphLine, GraphMark, Holding, Hover,
+    Invocation, KeyEvent, Lead, LengthField, Lines, Mark, MenuEntry, NOTE_FIELD, Overlay,
+    PagePoint, PageRect, PaletteGroup, PaletteItem, Panel, PanelContext, PanelPlace, PanelSpec,
+    PanelView, PickOption, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply,
+    Selection, SelectionKind, Shape, Space, Style, SurfacePoint, Tag, Takes, Text, Tool,
+    ToolContext, ToolFactory, ToolGate, ToolSpec, ToolView, TreatmentPart, TreeItem, TreeNode,
 };
 pub use gauge::{
     CAPITAL_SHARE, GAUGE, GAUGE_CLEAR, GAUGE_COLOR, GAUGE_DROP, GAUGE_FADING, GAUGE_KEEP,
@@ -137,7 +137,8 @@ pub use session::barcodes::{
 };
 pub use session::breaks::{BREAK, BREAK_COLOR};
 pub use session::curve::{
-    CHECK_DOT, CURVE_EXTENSIONS, CurveNote, FLEXO_CURVE, FLEXO_PLATES, FLEXO_WAY, StoredCurve,
+    CHECK_DOT, CURVE_EXTENSIONS, CurveNote, FLEXO_CURVE, FLEXO_INK, FLEXO_PLATES, FLEXO_WAY,
+    StoredCurve,
 };
 pub use session::debug::{APP_DEBUG, DEBUG, DebugSettings};
 pub use session::deeper::{

@@ -5,7 +5,7 @@
 //! press's (`curve.rs`).
 
 use ifpdf_view_drawing::{InkKind, Look};
-use ifpdf_view_qc::{Marks, Weak, dot};
+use ifpdf_view_qc::{Flexo, Marks, Weak, dot};
 
 use crate::arrangement::Arrangement;
 use crate::registry::CommandId;
@@ -29,12 +29,17 @@ pub(crate) fn printing_inks(view: &View) -> Vec<String> {
     inks
 }
 
-/// What marks a view's places with an ink weaker than `tenths` of a percent.
-pub(crate) fn marking(view: &View, tenths: u32, look: Look) -> Marking {
+/// What marks a view's places with an ink weaker than `tenths` of a percent, each ink under its
+/// own minimum dot at that one by the print in effect `by` (`Flexo::dot_of`): what Simulate Flexo
+/// loses.
+pub(crate) fn marking(view: &View, by: &Flexo, tenths: u32, look: Look) -> Marking {
+    let inks = printing_inks(view).into_iter().map(|ink| {
+        let weak = by.dot_of(&ink, tenths).map(dot);
+        (ink, weak)
+    });
     Marking {
         marks: Marks::Weak(Weak {
-            inks: printing_inks(view),
-            dot: dot(tenths),
+            inks: inks.collect(),
         }),
         look,
     }

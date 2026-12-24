@@ -1546,6 +1546,7 @@ fn the_box_lists_twelve() {
             own: None,
             chosen: None,
             shade: None,
+            curve: None,
         })
         .collect();
     let unit = crate::guest::unit(View::default().units());

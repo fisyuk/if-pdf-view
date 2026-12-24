@@ -9,9 +9,9 @@
 //! line names the print of the picture shown (`Query::Printed`), not the numbers just typed.
 
 use ifpdf_view_extension::{
-    Answer, CheckDecl, CheckGroup, Content, CurveNote, Declaration, Failure, Field, Graph,
-    GraphMark, Guest, Icon, Invocation, Press, PressCurve, Print, Printed, Query, Reach, Request,
-    Response, Text, Treatment,
+    Answer, CheckDecl, CheckGroup, Content, CurveNote, CurveOf, Declaration, Failure, Field, Graph,
+    GraphLine, GraphMark, Guest, Icon, InkCurve, Invocation, ListedInk, PickOption, Press,
+    PressCurve, Print, Printed, Query, Reach, Request, Response, Text, Treatment,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,8 @@ const CURVE: &str = "flexo.curve";
 const WAY: &str = "flexo.way";
 /// `flexo.plates`, View's: the print of a file's plates made with its compensation, or without.
 const PLATES: &str = "flexo.plates";
+/// `flexo.ink`, View's: the curve of the loaded file a spot ink prints by, or none.
+const INK: &str = "flexo.ink";
 
 /// What the minimum dot prints at by default, tenths of a percent.
 const PRINTS: u32 = 50;
@@ -46,7 +48,7 @@ const DOT: [u32; 3] = [20, 4, 500];
 /// The most a tone of View's print takes, tenths of a percent: 100 %.
 const PERMILLE: u32 = 1000;
 /// The extensions of a curve file, as View's dialog takes them, in capitals too.
-const CURVE_EXTENSIONS: [&str; 3] = ["dgc", "csv", "txt"];
+const CURVE_EXTENSIONS: [&str; 4] = ["dgc", "csv", "txt", "acv"];
 
 /// Simulate Flexo: a plate cylinder with its halftone dots.
 const ICON: &str = "M6.5 6A2.5 6 0 0 0 6.5 18A2.5 6 0 0 0 6.5 6ZM6.5 6H17.5M6.5 18H17.5M17.5 6A2.5 \
@@ -205,29 +207,41 @@ struct Curved<'a> {
     prints: Option<u32>,
 }
 
+/// The value at `percent` of a table of each tenth of a percent; past its ends, its last; with no
+/// table, the percent.
+fn at_tenth<T: Copy>(table: &[T], percent: f64, of: impl Fn(T) -> f64) -> f64 {
+    let Some(last) = table.len().checked_sub(1) else {
+        return percent;
+    };
+    let at = (percent * 10.0).round().clamp(0.0, last as f64) as usize;
+    of(table[at])
+}
+
 impl Curved<'_> {
     /// The curve's own print of a tint of `percent`, from View's print of each tenth of a percent
-    /// (`PressCurve::prints`); past its ends, its last; with no table, the tint.
+    /// (`PressCurve::prints`).
     fn curve_at(&self, percent: f64) -> f64 {
-        let table = &self.curve.prints;
-        let Some(last) = table.len().checked_sub(1) else {
-            return percent;
-        };
-        let at = (percent * 10.0).round().clamp(0.0, last as f64) as usize;
-        table[at][usize::from(self.compensated)]
+        let plates = usize::from(self.compensated);
+        at_tenth(&self.curve.prints, percent, |prints: [f64; 2]| {
+            prints[plates]
+        })
     }
 
-    /// The percent on the print of a tint of `percent`: nothing under the minimum dot, then the
-    /// larger of the curve and Prints at, which a minimum dot of 0 turns off.
-    fn on_print(&self, percent: f64) -> f64 {
-        if percent < f64::from(self.dot) / 10.0 {
-            return 0.0;
-        }
-        let print = self.curve_at(percent);
+    /// The print where an ink prints and a curve gives `print`: the larger of it and Prints at,
+    /// which a minimum dot of 0 turns off.
+    fn strengthened(&self, print: f64) -> f64 {
         match self.prints.filter(|_| self.dot > 0) {
             Some(prints) => print.max(f64::from(prints) / 10.0),
             None => print,
         }
+    }
+
+    /// From what percent an ink by one of the curves of a file with a curve per ink prints: the
+    /// larger of the minimum dot and the curve's first printing point; none, it never prints.
+    ///
+    fn from(&self, ink: &InkCurve) -> Option<f64> {
+        let first = ink.first?;
+        Some(f64::from(first.max(self.dot)) / 10.0)
     }
 }
 
@@ -321,6 +335,7 @@ fn graph(numbers: Numbers, most: f64) -> Graph {
         most,
         line,
         dots: Vec::new(),
+        lines: Vec::new(),
         marks: vec![
             mark([dot, 0.0], false, [0.0, largest], true, CHECK_DOT, most),
             mark(
@@ -340,23 +355,48 @@ fn graph(numbers: Numbers, most: f64) -> Graph {
 /// the curve's first printing point, and that of Prints at where the print begins, from the
 /// curve's own value there to 99.9, while it is on and the curve leaves it room; the file's
 /// points as dots, never with Compensated plates, for that print is not what was measured.
+///
+/// Of a file with a curve per ink a line with a name for each of its curves, from where
+/// its ink prints; Prints at stands on the lowest that prints at the minimum dot; no dots, for no
+/// point of the file is a print.
 fn curve_graph(curved: &Curved<'_>, most: f64) -> Graph {
     let dot = f64::from(curved.dot) / 10.0;
-    let steps = (0..=200).map(|step| most * f64::from(step) / 200.0);
-    let mut line: Vec<[f64; 2]> = steps
-        .clone()
-        .take_while(|at| *at < dot)
-        .map(|at| [at, 0.0])
+    // Zero up to `from`, all along with none, then the curve and Prints at.
+    let drawn = |from: Option<f64>, curve: &dyn Fn(f64) -> f64| {
+        let from = from.unwrap_or(f64::INFINITY);
+        let on_print = |at: f64| [at, curved.strengthened(curve(at))];
+        let steps = (0..=200).map(|step| most * f64::from(step) / 200.0);
+        let zero = steps.clone().take_while(|at| *at < from);
+        let mut line: Vec<[f64; 2]> = zero.map(|at| [at, 0.0]).collect();
+        if from <= most {
+            line.extend([[from, 0.0], on_print(from)]);
+        }
+        line.extend(steps.skip_while(|at| *at <= from).map(on_print));
+        line
+    };
+    let inks = &curved.curve.inks;
+    let ink_at = |ink: &InkCurve, at: f64| at_tenth(&ink.prints, at, |print| print);
+    let lines: Vec<GraphLine> = (inks.iter())
+        .map(|ink| {
+            let (name, color) = line_look(ink.of);
+            GraphLine {
+                name,
+                color,
+                at: drawn(curved.from(ink), &|at| ink_at(ink, at)),
+            }
+        })
         .collect();
-    if dot <= most {
-        line.extend([[dot, 0.0], [dot, curved.on_print(dot)]]);
-    }
-    line.extend(
-        steps
-            .skip_while(|at| *at <= dot)
-            .map(|at| [at, curved.on_print(at)]),
-    );
-    let own = curved.curve_at(dot);
+    let line = match inks.is_empty() {
+        true => drawn(Some(dot), &|at| curved.curve_at(at)),
+        false => Vec::new(),
+    };
+    let own = match inks.is_empty() {
+        true => curved.curve_at(dot),
+        false => (inks.iter())
+            .filter(|ink| curved.from(ink).is_some_and(|from| from <= dot))
+            .map(|ink| ink_at(ink, dot))
+            .fold(100.0, f64::min),
+    };
     let first = f64::from(curved.curve.first[usize::from(curved.compensated)]) / 10.0;
     let top = 99.9;
     let prints = curved.prints.filter(|_| curved.dot > 0 && own < top);
@@ -366,10 +406,11 @@ fn curve_graph(curved: &Curved<'_>, most: f64) -> Graph {
         axes: ["flexo-file", "flexo-print"].map(key),
         most,
         line,
-        dots: match curved.compensated {
+        dots: match curved.compensated || !inks.is_empty() {
             true => Vec::new(),
             false => dots.filter(|[at, _]| *at <= most).collect(),
         },
+        lines,
         marks: vec![
             mark(
                 [dot, 0.0],
@@ -380,7 +421,7 @@ fn curve_graph(curved: &Curved<'_>, most: f64) -> Graph {
                 most,
             ),
             mark(
-                [dot, curved.on_print(dot)],
+                [dot, curved.strengthened(own)],
                 true,
                 [own, top],
                 prints.is_some(),
@@ -389,6 +430,65 @@ fn curve_graph(curved: &Curved<'_>, most: f64) -> Graph {
             ),
         ],
     }
+}
+
+/// The name and the color of a file's curve on the graph, over its dark ground; the common one's is
+/// the graph's own blue.
+fn line_look(of: CurveOf) -> (Text, [u8; 3]) {
+    let color = match of {
+        CurveOf::Cyan => [0x35, 0xb8, 0xf0],
+        CurveOf::Magenta => [0xf0, 0x56, 0xa5],
+        CurveOf::Yellow => [0xf2, 0xdc, 0x3c],
+        CurveOf::Black => [0xd8, 0xd8, 0xd8],
+        CurveOf::Common | CurveOf::None => [0x6e, 0xa0, 0xf0],
+    };
+    (curve_name(of), color)
+}
+
+/// The name of a file's curve: an ink's as in a document, in every language.
+fn curve_name(of: CurveOf) -> Text {
+    let ink = |name: &str| Text::Plain(name.to_string());
+    match of {
+        CurveOf::Common => key("flexo-common"),
+        CurveOf::None => key("flexo-none"),
+        CurveOf::Cyan => ink("Cyan"),
+        CurveOf::Magenta => ink("Magenta"),
+        CurveOf::Yellow => ink("Yellow"),
+        CurveOf::Black => ink("Black"),
+    }
+}
+
+/// The row of a spot ink under the graph: its swatch and name, and which of the file's
+/// curves it prints by. None for an ink with no choice.
+fn ink_row(ink: &ListedInk) -> Option<Content> {
+    let chosen = ink.curve?;
+    let curves = [
+        CurveOf::Common,
+        CurveOf::None,
+        CurveOf::Cyan,
+        CurveOf::Magenta,
+        CurveOf::Yellow,
+        CurveOf::Black,
+    ];
+    let name = Text::Plain(ink.name.clone());
+    let options = curves.map(|of| PickOption {
+        name: curve_name(of),
+        note: Text::Plain(String::new()),
+        enabled: true,
+        run: run(INK, json!({ "ink": ink.name, "curve": of })),
+    });
+    Some(Content::Line(
+        Box::new(Content::Swatch {
+            color: ink.chosen.or(ink.own),
+            label: name.clone(),
+            run: None,
+        }),
+        Box::new(Content::Pick {
+            label: name,
+            options: options.to_vec(),
+            chosen: curves.iter().position(|of| *of == chosen).unwrap_or(0),
+        }),
+    ))
 }
 
 /// The curve's line: the file of a command's read on its way, else of the curve in
@@ -419,11 +519,13 @@ fn curve_line(press: &Press, by: Option<&PressCurve>) -> Content {
     Content::Tipped { label, tip, remove }
 }
 
-/// The yellow notes of a curve in effect: one that mostly weakens the ink, a newer
-/// file, then what the look after the file says, with Read Again under a changed one.
+/// The yellow notes of a curve in effect: one that mostly weakens the ink, a curve of
+/// the file left out, a newer file, then what the look after the file says, with Read
+/// Again under a changed one.
 fn curve_notes(press: &Press, curve: &PressCurve) -> Vec<Content> {
     let warnings = [
         (curve.weakens, "flexo-weakens"),
+        (curve.past, "flexo-past"),
         (curve.newer, "flexo-newer"),
     ];
     let warnings = warnings.into_iter().filter(|(shown, _)| *shown);
@@ -579,10 +681,11 @@ impl Flexo {
 
     /// One list in every state: the name; Load Curve…; the curve's line; Compensated
     /// plates; the minimum dot; Prints at; Gain up to; the graph; that the print holds for every
-    /// ink; the notes. Only values, texts, what is enabled, the × and the notes differ, so a
-    /// change rebuilds no line and a mark of the graph keeps the pointer while it is dragged. The
-    /// way in effect is the press's: Curve only with a curve loaded.
-    fn settings(reach: &mut dyn Reach) -> Result<Vec<Content>, Failure> {
+    /// ink, or by a curve per ink the rows of the spot inks; the notes. Only values,
+    /// texts, what is enabled, the × and the notes differ, so a change rebuilds no line and a mark
+    /// of the graph keeps the pointer while it is dragged. The way in effect is the press's:
+    /// Curve only with a curve loaded.
+    fn settings(reach: &mut dyn Reach, window: u64) -> Result<Vec<Content>, Failure> {
         let (press, kept) = (Self::press(reach)?, Self::kept(reach)?);
         let (open, whole) = (kept.graph, kept.whole);
         let parts = [("flexo-light", false), ("flexo-whole", true)];
@@ -641,6 +744,15 @@ impl Flexo {
         };
         let range = curved.is_none() && numbers.dot > 0;
         let notes = by.map(|curve| curve_notes(&press, curve));
+        let holds = match by.is_some_and(|curve| !curve.inks.is_empty()) {
+            true => Content::List(
+                Self::listed(reach, window)?
+                    .iter()
+                    .filter_map(ink_row)
+                    .collect(),
+            ),
+            false => Content::Note(key("flexo-holds")),
+        };
         Ok(vec![
             Content::Label(key("check-view-flexo")),
             Content::Button {
@@ -654,9 +766,17 @@ impl Flexo {
             prints,
             amount("flexo-range", numbers.range, RANGE_UP_TO, range),
             group(graph),
-            Content::Note(key("flexo-holds")),
+            holds,
             Content::List(notes.unwrap_or_default()),
         ])
+    }
+
+    /// The inks listed for the window's document, none with no document.
+    fn listed(reach: &mut dyn Reach, window: u64) -> Result<Vec<ListedInk>, Failure> {
+        match reach.ask(Query::Inks { window })? {
+            Answer::Inks(inks) => Ok(inks.map(|inks| inks.listed).unwrap_or_default()),
+            _ => Err(out_of_place(FLEXO, "inks")),
+        }
     }
 
     /// What the picture shown was made by: the numbers, or the curve, its file named.
@@ -761,7 +881,9 @@ impl Guest for Flexo {
                 reach,
             )?)))),
             Request::Treatment { .. } => Ok(Response::Treatment(None)),
-            Request::CheckSettings { .. } => Ok(Response::Contents(Self::settings(reach)?)),
+            Request::CheckSettings { window, .. } => {
+                Ok(Response::Contents(Self::settings(reach, window)?))
+            }
             Request::CheckStatus { window, .. } => Ok(Response::Text(Self::status(reach, window)?)),
             Request::CheckNote { .. } => Ok(Response::Note(Some(Text::Join(vec![
                 key("flexo-note"),

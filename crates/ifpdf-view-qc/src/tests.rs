@@ -1,12 +1,14 @@
 
 
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{
-    CSV_POINTS, MADE_POINTS, curve_file, made_csv, made_curve, mm, pages_pdf,
+    ACV_UNTOUCHED, CSV_POINTS, MADE_ACV, MADE_POINTS, acv_file, curve_file, made_acv, made_csv,
+    made_curve, mm, pages_pdf,
 };
 use ifpdf_view_drawing::{
     Drawn, EngineRender, InkKind, PREVIEW_OPTIONS, Plate, PlatesRequest, Print, Region, Render,
@@ -512,10 +514,11 @@ fn the_places_with_a_weak_ink() {
     });
     let tile = strip(cases.len() as u32, planes.collect());
     let marks = |tenths: u32| {
-        let inks = names.to_vec();
         let what = Weak {
-            inks,
-            dot: dot(tenths),
+            inks: names
+                .iter()
+                .map(|ink| (ink.clone(), Some(dot(tenths))))
+                .collect(),
         };
         Marks::Weak(what).mask(&tile)
     };
@@ -569,7 +572,7 @@ fn numbers([dot, prints, range]: [u32; 3]) -> Flexo {
 fn the_print_of_a_sample() {
     let file = [0, 10, 20, 30, 50, 100, 250, 500, 750];
     let result = [0, 0, 50, 59, 78, 125, 266, 500, 750];
-    let table = numbers([20, 50, 500]).table();
+    let table = numbers([20, 50, 500]).table("Cyan");
     for (tint, want) in file.into_iter().zip(result) {
         let (out, want) = (table[usize::from(dot(tint))], dot(want));
         assert!(out.abs_diff(want) <= 1, "{tint}: {out} for {want}");
@@ -577,21 +580,29 @@ fn the_print_of_a_sample() {
     let same = |table: &[u8; 256], from: u8| (from..=255).all(|v| table[usize::from(v)] == v);
     assert!(same(&table, dot(500)), "from Gain up to on");
     // The dot past both numbers: the range ends under it.
-    assert!(same(&numbers([500, 50, 400]).table(), dot(500)));
-    assert!(same(&numbers([0, 50, 500]).table(), 0), "no minimum dot");
+    assert!(same(&numbers([500, 50, 400]).table("Cyan"), dot(500)));
+    assert!(
+        same(&numbers([0, 50, 500]).table("Cyan"), 0),
+        "no minimum dot"
+    );
     // Prints at under the dot: the larger rules.
-    let over = numbers([60, 50, 500]).table();
+    let over = numbers([60, 50, 500]).table("Cyan");
     assert_eq!(over[usize::from(dot(60))], dot(60));
 }
 
 /// an ink is lost on the print exactly where Highlight Break marks it at the same minimum
-/// dot, every sample of it beside a strong one that stays.
+/// dot, every sample of it beside a strong one that stays. By a curve per ink each is lost under
+/// its own number, and one that never prints everywhere, its solid too.
 #[test]
 fn lost_is_marked() {
     let names = ["Cyan", "Black"].map(String::from);
     let every = (0..=u8::MAX).collect::<Vec<u8>>();
-    let planes = names.iter().cloned().zip([every.clone(), vec![200; 256]]);
-    let tile = strip(256, planes.collect());
+    let beside = vec![200; 256];
+    let samples = [
+        [&every[..], &beside].concat(),
+        [&beside[..], &every].concat(),
+    ];
+    let tile = strip(512, names.iter().cloned().zip(samples.clone()).collect());
     let ink = |name: &String| ShownInk {
         name: name.clone(),
         color: None,
@@ -602,37 +613,50 @@ fn lost_is_marked() {
         inks: names.iter().map(ink).collect(),
         ..ShownInks::default()
     };
-    let made = Arc::new(Curve::read(&made_curve(3)).expect("a curve"));
-    let curved = |dot| {
+    let by = |curve: &Arc<Curve>, dot, prints| {
         Flexo::Curve(Curved {
-            curve: Arc::clone(&made),
+            curve: Arc::clone(curve),
             compensated: true,
             dot,
-            prints: None,
+            prints,
+            inks: BTreeMap::new(),
         })
     };
+    let made = Arc::new(curve(&made_curve(3)));
+    // Straight lines, Cyan's and Black's own, the rest untouched: Cyan prints from ink 26 of 255,
+    // 10.2 %, Black from 16, 6.3 %; or Black never.
+    let own = |black: &[[u16; 2]]| {
+        let same = ACV_UNTOUCHED;
+        let curves = [same, &[[0, 0], [230, 255]], same, same, black];
+        Arc::new(curve(&acv_file(4, &curves)))
+    };
+    let later = by(&own(&[[0, 0], [240, 255]]), 20, None);
+    let never = by(&own(&[[0, 255], [255, 255]]), 20, Some(50));
+    let from = |ink| later.table(ink).iter().position(|out| *out > 0);
+    assert_eq!(["Cyan", "Black"].map(from), [Some(26), Some(16)]);
+    assert_eq!(never.table("Black"), [0; 256], "its solid too");
+
     let ways = [[20, 50, 500], [4, 50, 500], [500, 50, 400]].map(numbers);
-    for of in ways.into_iter().chain([31, 50].map(curved)) {
-        let table = Arc::new(of.table());
-        let tables = names.iter().map(|name| (name.clone(), Arc::clone(&table)));
+    let one = [31, 50].map(|dot| by(&made, dot, None));
+    for of in ways.into_iter().chain(one).chain([later, never]) {
+        let tables = (names.iter()).map(|name| (name.clone(), Arc::new(of.table(name))));
         let by = Print {
             tables: tables.collect(),
         };
         let out = print(&tile, &shown, &by).expect("the print differs");
-        let weak = weak(
-            &tile,
-            &Weak {
-                inks: names.to_vec(),
-                dot: dot(of.dot()),
-            },
-        );
-        let samples = &out.plate("Cyan").expect("shown").samples;
-        let lost = every
-            .iter()
-            .zip(samples)
-            .map(|(v, out)| *v > 0 && *out == 0);
-        let marked = weak.iter().map(|mark| *mark == 255);
-        assert!(lost.eq(marked), "at {}", of.dot());
+        let own = |name: &String| (name.clone(), of.dot_of(name, of.dot()).map(dot));
+        let what = Weak {
+            inks: names.iter().map(own).collect(),
+        };
+        let printed = names
+            .each_ref()
+            .map(|name| &out.plate(name).expect("shown").samples);
+        let lost = (0..512).map(|at| {
+            let mut inks = samples.iter().zip(printed);
+            inks.any(|(file, out)| file[at] > 0 && out[at] == 0)
+        });
+        let marked = weak(&tile, &what);
+        assert!(lost.eq(marked.iter().map(|mark| *mark == 255)), "{of:?}");
     }
 }
 
@@ -663,15 +687,79 @@ fn the_made_file_reads() {
         .zip(points.into_iter().zip(compensated).map(<[f64; 2]>::from))
     {
         for (out, want) in [
-            (made.on_print(x, false), plain),
-            (made.on_print(x, true), plates),
+            (made.on_print(Of::Common, x, false), plain),
+            (made.on_print(Of::Common, x, true), plates),
         ] {
             assert!((out - want).abs() <= 0.02, "{x}: {out} for {want}");
         }
     }
-    assert_eq!((made.first(false), made.first(true)), (0, 31));
+    assert_eq!(
+        (made.first(Of::Common, false), made.first(Of::Common, true)),
+        (0, 31)
+    );
     assert!(made.compensates() && !made.newer() && !made.weakens());
     assert_eq!(made.points(), MADE_POINTS);
+}
+
+/// The percent of `ink` of 255.
+fn of_255(ink: f64) -> f64 {
+    ink * 100.0 / 255.0
+}
+
+/// the made `.acv` file. By its own points each ink's curve puts out the value
+/// 195, which the common curve makes 215, 40 of 255 of ink: Cyan from the value 155, Magenta 205,
+/// Yellow 120, Black 225, and the common curve alone from 195. Between points a natural cubic
+/// spline: of three at even steps with the outputs a, b, c its second derivative at the middle one
+/// is 3 (a − 2b + c) / 2h², so at the middle of the first step it is
+/// (a + b) / 2 − 3 (a − 2b + c) / 32: of (3, 0), (129, 200), (255, 255) at 66
+/// 100 + 3 · 145 / 32 = 113.59375, where a straight line has 100.
+#[test]
+fn the_made_acv_reads() {
+    let made = curve(&made_acv(5));
+    assert!(made.per_ink() && !made.past() && !made.weakens() && !made.compensates());
+    let near = |out: f64, want: f64, what: &str| {
+        assert!((out - want).abs() <= 0.02, "{what}: {out} for {want}");
+    };
+    for (of, value) in [
+        (Of::Cyan, 155.0),
+        (Of::Magenta, 205.0),
+        (Of::Yellow, 120.0),
+        (Of::Black, 225.0),
+        (Of::Common, 195.0),
+    ] {
+        let out = made.on_print(of, of_255(255.0 - value), false);
+        near(out, of_255(40.0), &format!("{of:?}"));
+    }
+    let bent: &[[u16; 2]] = &[[3, 0], [129, 200], [255, 255]];
+    let bent = curve(&acv_file(5, &[ACV_UNTOUCHED, bent]));
+    let out = bent.on_print(Of::Cyan, of_255(255.0 - 66.0), false);
+    near(out, of_255(255.0 - 113.59375), "between points");
+    assert_eq!(curve(&made_acv(4)), made, "of version 4");
+}
+
+/// beyond a curve's first and last points it stays at their values, and where
+/// its spline runs over 255 it is cut: at the value 135 the one here comes to about 260.
+#[test]
+fn an_acv_past_its_ends() {
+    let points: &[[u16; 2]] = &[[20, 40], [100, 250], [170, 250], [230, 240]];
+    let made = curve(&acv_file(4, &[points]));
+    let print = |value: f64| made.on_print(Of::Common, of_255(255.0 - value), false);
+    for (value, out) in [(20.0, 40.0), (7.0, 40.0), (0.0, 40.0), (255.0, 240.0)] {
+        assert!(
+            (print(value) - of_255(255.0 - out)).abs() <= 0.02,
+            "{value}"
+        );
+    }
+    assert_eq!(print(135.0), 0.0, "over 255");
+    assert!(made.is_sound());
+    let by = Flexo::Curve(Curved {
+        curve: Arc::new(made),
+        compensated: false,
+        dot: 0,
+        prints: None,
+        inks: BTreeMap::new(),
+    });
+    assert_eq!(by.table("Cyan")[0], 0, "no ink stays no ink");
 }
 
 /// the points under the least minimum dot are passed over, so neither a compensation that
@@ -692,7 +780,11 @@ fn no_false_first_printing_point() {
     tenths.push([100.0, 100.0]);
     let double = curve(&lines(&tenths));
     for (name, of) in [("compensation", &same), ("tenths", &double)] {
-        assert_eq!([of.first(false), of.first(true)], [0, 0], "{name}");
+        assert_eq!(
+            [of.first(Of::Common, false), of.first(Of::Common, true)],
+            [0, 0],
+            "{name}"
+        );
     }
 }
 
@@ -763,7 +855,28 @@ fn files_that_are_no_curve() {
     let many = (0..=1001)
         .map(|t| [f64::from(t) / 20.0, f64::from(t) / 20.0])
         .collect::<Vec<_>>();
+    // The `.acv` form.
+    let steps = |count: u16| (0..count).map(|i| [i, i + 1]).collect::<Vec<[u16; 2]>>();
+    let acv = |points: &[[u16; 2]]| acv_file(4, &[points]);
+    let one = &MADE_ACV[..1];
+    // By this common curve the file prints from 61 %, by Cyan's over it from 34 %.
+    let late: &[[u16; 2]] = &[[0, 0], [100, 255]];
+    let sooner: &[[u16; 2]] = &[[0, 0], [255, 150]];
     let refused = [
+        (acv(&steps(1)), Refused::Damaged),
+        (acv(&steps(20)), Refused::Damaged),
+        (acv(&[[0, 0], [255, 256]]), Refused::Damaged),
+        (acv(&[[0, 0], [256, 255]]), Refused::Damaged),
+        (acv(&[[0, 0], [90, 80], [90, 95]]), Refused::Damaged),
+        (acv(&[[0, 0], [90, 80], [40, 95]]), Refused::Damaged),
+        (acv_file(4, &[]), Refused::Damaged),
+        (acv_file(4, &one.repeat(20)), Refused::Damaged),
+        ([made_acv(4), vec![0]].concat(), Refused::Damaged),
+        ([made_acv(4), vec![0; 2]].concat(), Refused::Damaged),
+        (made_acv(1), Refused::Form),
+        (made_acv(2), Refused::Form),
+        (acv_file(4, &[ACV_UNTOUCHED; 5]), Refused::Points),
+        (acv(late), Refused::Nothing),
         (b"1;3\n".repeat(300_000), Refused::Form),
         (vec![0x31, 0x3B, 0x80, 0x0A], Refused::Form),
         (new_form, Refused::Form),
@@ -786,7 +899,7 @@ fn files_that_are_no_curve() {
     }
     let print = curve(b"1;3\n50;105\n");
     assert_eq!(
-        print.on_print(50.0, false),
+        print.on_print(Of::Common, 50.0, false),
         100.0,
         "105 on the print is 100"
     );
@@ -794,6 +907,13 @@ fn files_that_are_no_curve() {
         Curve::read(b"0;0\n0.5;0.6\n1.5;1.6\n").is_ok(),
         "parts of 1.5"
     );
+    let one_prints = curve(&acv_file(4, &[late, sooner]));
+    let firsts = [Of::Common, Of::Cyan].map(|of| one_prints.first(of, false) / 10);
+    assert_eq!((firsts, one_prints.is_sound()), ([61, 33], true));
+    for (sixth, past) in [(ACV_UNTOUCHED, false), (late, true)] {
+        let six = [&MADE_ACV[..], &[sixth]].concat();
+        assert_eq!(curve(&acv_file(4, &six)).past(), past);
+    }
 }
 
 /// the made file cut at every length, and each number of its two lists' heads at -1, the
@@ -811,6 +931,10 @@ fn broken_never_ends_the_program() {
             let _ = Curve::read(&broken);
         }
     }
+    let made = made_acv(4);
+    for length in 0..made.len() {
+        assert!(Curve::read(&made[..length]).is_err(), "cut at {length}");
+    }
 }
 
 /// a curve that mostly weakens the ink is told apart; a zero up to 3 % prints from 4.
@@ -822,7 +946,7 @@ fn a_curve_that_weakens() {
     assert!(curve(&lines(&exchanged)).weakens());
     assert!(curve(&lines(&gains)).weakens());
     let zero = curve(b"1;0\n2;0\n3;0\n4;9\n");
-    assert_eq!(zero.first(false), 40);
+    assert_eq!(zero.first(Of::Common, false), 40);
 }
 
 
@@ -835,8 +959,9 @@ fn the_print_by_a_curve() {
             compensated: false,
             dot: 30,
             prints,
+            inks: BTreeMap::new(),
         })
-        .table()
+        .table("Cyan")
     };
     let check = |table: [u8; 256], rows: &[(u32, u32)]| {
         for (tint, want) in rows {

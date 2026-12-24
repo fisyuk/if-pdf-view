@@ -7,7 +7,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ifpdf_view_document::testing::{
-    BREAKS_SIDE, FLEXO_ROWS, flexo_pdf, flexo_square, layers_pdf, made_csv, mm,
+    ACV_UNTOUCHED, BREAKS_SIDE, FLEXO_ROWS, acv_file, flexo_pdf, flexo_square, layers_pdf,
+    made_csv, mm,
 };
 use ifpdf_view_drawing::{EngineRender, ViewImage};
 use ifpdf_view_qc::{dot, percent};
@@ -62,8 +63,9 @@ fn values(popup: &[String], name: &str) -> String {
 }
 
 /// The Ink Meter over the page of [`the_print_of_a_page`], at 2 / 5 / 50 %: a point's values in
-/// the file and on the print; of five points the last four; an area's are the file's alone.
-fn the_meter_reads_both(bench: &mut Bench) {
+/// the file and on the print, by a curve per ink each by its own; of five points the last four; an
+/// area's are the file's alone.
+fn the_meter_reads_both(bench: &mut Bench, folder: &Folder) {
     bench.run("tool.pick", json!({ "id": METER }));
     let hold = |bench: &mut Bench, index: usize, add: bool| {
         let [left, top, right, bottom] = flexo_square(TONES, index);
@@ -92,6 +94,24 @@ fn the_meter_reads_both(bench: &mut Bench) {
         total = [total[0] + of[0], total[1] + of[1]];
     }
     assert_eq!(values(&rows, "Total, %"), both(total));
+    // The first point by an `.acv` whose curves are untouched but Yellow's, a straight line from 0,
+    // 0 to 240, 255: Yellow's sample 25 lets 255 * (255 - 230 * 255 / 240) / 255 of 255
+    // through, 4.33 %, which is the sample 11; Magenta's stays.
+    let own = [
+        ACV_UNTOUCHED,
+        ACV_UNTOUCHED,
+        ACV_UNTOUCHED,
+        &[[0, 0], [240, 255]],
+    ];
+    let acv = folder.file("yellow.acv", &acv_file(4, &own));
+    bench.run("flexo.curve", json!({ "path": acv }));
+    settle(bench);
+    let rows = popup(bench);
+    for (ink, of) in [("Magenta", [20, 20]), ("Yellow", [25, 11])] {
+        assert_eq!(values(&rows, &format!("# {ink}")), both(of), "{ink}");
+    }
+    bench.run("flexo.way", json!({ "way": "numbers" }));
+    settle(bench);
     bench.run("ink.all", json!({}));
 
     (1..5).for_each(|index| hold(bench, index, true));
@@ -192,7 +212,7 @@ fn the_print_of_a_page() {
     assert_ne!(center(&before, TONES, 0), center(&before, TONES, 1));
     assert_eq!(center(&all, TONES, 2), [255; 3], "the spot of 1 %");
     assert_eq!(state(&bench, w), says(&prints_at_5(20)));
-    the_meter_reads_both(&mut bench);
+    the_meter_reads_both(&mut bench, &folder);
 
     // From 3 % up the print is the file: the Magenta of 4 % under "W" too.
     go(&mut bench, "check.dot", json!({ "percent": 3 }));

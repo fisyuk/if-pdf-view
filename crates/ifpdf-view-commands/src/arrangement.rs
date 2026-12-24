@@ -298,6 +298,15 @@ pub struct Arrangement {
     /// effect the curve's first printing point or 2 %.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flexo_curve_dot: Option<u32>,
+    /// The curve of the loaded file chosen for a spot ink, by the ink's name, whatever file is
+    /// loaded; absent, the common one. A word not known and a
+    /// process ink's name are dropped alone.
+    #[serde(
+        default,
+        deserialize_with = "read_flexo_inks",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub flexo_inks: BTreeMap<String, ifpdf_view_qc::Of>,
     /// Prints at of the way Curve, in tenths: 1 to 999; absent or out of range, 50.
     ///
     #[serde(default = "flexo_prints_default", skip_serializing)]
@@ -745,6 +754,28 @@ fn read_rows<'de, D: serde::Deserializer<'de>>(from: D) -> Result<serde_json::Va
     Ok(ifpdf_view_marks::overlap_rows(&stored))
 }
 
+/// The curves chosen for the spot inks, each entry read alone.
+fn read_flexo_inks<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<BTreeMap<String, ifpdf_view_qc::Of>, D::Error> {
+    use ifpdf_view_qc::Of;
+    let stored = <serde_json::Value as Deserialize>::deserialize(from)?;
+    let stored = match stored {
+        serde_json::Value::Object(entries) => entries,
+        _ => serde_json::Map::new(),
+    };
+    let read = stored.into_iter().filter_map(|(ink, word)| {
+        let of = Of::deserialize(word).ok();
+        let of = of.filter(|of| *of != Of::Common && Of::process(&ink).is_none());
+        if of.is_none() {
+            // The ink's name stays out of the log.
+            tracing::warn!("a stored curve of an ink not known: dropped alone");
+        }
+        Some((ink, of?))
+    });
+    Ok(read.collect())
+}
+
 fn overlap_any_default() -> bool {
     true
 }
@@ -993,6 +1024,7 @@ impl Arrangement {
             flexo_curve: None,
             flexo_plates: flexo_plates_default(),
             flexo_curve_dot: None,
+            flexo_inks: BTreeMap::new(),
             flexo_curve_prints: flexo_prints_default(),
             flexo_curve_prints_on: false,
             gauge_sizes: Vec::new(),
@@ -1624,6 +1656,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     flexo_curve: a.flexo_curve.take(),
                     flexo_plates: a.flexo_plates,
                     flexo_curve_dot: a.flexo_curve_dot,
+                    flexo_inks: std::mem::take(&mut a.flexo_inks),
                     flexo_curve_prints: a.flexo_curve_prints,
                     flexo_curve_prints_on: a.flexo_curve_prints_on,
                     gauge_sizes: std::mem::take(&mut a.gauge_sizes),
@@ -1742,12 +1775,12 @@ mod tests {
         }
 
 
-        fn curve(a: &Arrangement) -> (&str, Value, bool, Option<u32>) {
+        fn curve(a: &Arrangement) -> (&str, Value, bool, Option<u32>, Value) {
             let stored = json!(a.flexo_curve);
             let (way, plates, dot) = (&a.flexo_way, a.flexo_plates, a.flexo_curve_dot);
-            (way, stored, plates, dot)
+            (way, stored, plates, dot, json!(a.flexo_inks))
         }
-        let no_curve = ("numbers", Value::Null, true, None);
+        let no_curve = ("numbers", Value::Null, true, None, json!({}));
         // The mouse wheel's three rows.
         fn wheel(a: &Arrangement) -> (&str, &str, &str) {
             (&a.wheel, &a.wheel_shift, &a.wheel_primary)
@@ -1871,6 +1904,10 @@ mod tests {
         object.insert("flexo_way".into(), json!("profile"));
         object.insert("flexo_curve_dot".into(), json!(600));
         object.insert("flexo_curve_prints".into(), json!(1000));
+        // Of the curves chosen for the inks a word of a later build, a process ink's and one that
+        // is no word go alone.
+        let words = json!({ "Gold": "none", "Silver": "gamut", "Cyan": "black", "Varnish": 7 });
+        object.insert("flexo_inks".into(), words);
         let odd = Arrangement::from_json(&stored.to_string())
             .unwrap()
             .merge(&[]);
@@ -1902,7 +1939,9 @@ mod tests {
             "a size without a note"
         );
         assert_eq!(flexo(&odd), (50, 500, true, false));
-        assert_eq!(curve(&odd), no_curve);
+        let (way, none, plates, dot, _) = no_curve;
+        let gold = json!({ "Gold": "none" });
+        assert_eq!(curve(&odd), (way, none, plates, dot, gold));
         let curve_prints = (odd.flexo_curve_prints, odd.flexo_curve_prints_on);
         assert_eq!(curve_prints, (50, false), "the old key over 99.9 %");
         // A stored curve out of order, or with a compensation of 255 steps: it alone is dropped.
@@ -2026,12 +2065,33 @@ mod tests {
         let file = folder.join("press.csv");
         let bytes = b"1;3\n5;12\n5;12\n5;12.1\n50;70\n";
         std::fs::write(&file, bytes).unwrap();
-        run(&mut session, "flexo.curve", json!({ "path": file }));
-        while session.busy() {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            session.poll(&jobs);
-        }
+        let load = |session: &mut Session, file: &std::path::Path| {
+            run(session, "flexo.curve", json!({ "path": file }));
+            while session.busy() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                session.poll(&jobs);
+            }
+            json!(session.flexo_curve())
+        };
+        // One curve for all inks is stored as it was before there was one per ink.
+        let points = [
+            [0.0, 0.0],
+            [1.0, 3.0],
+            [5.0, 12.0333],
+            [50.0, 70.0],
+            [100.0, 100.0],
+        ];
+        let one = json!({ "path": file, "points": points, "compensation": [], "newer": false });
+        assert_eq!(load(&mut session, &file), one);
+        let file = folder.join("press.acv");
+        let bytes = ifpdf_view_document::testing::made_acv(4);
+        std::fs::write(&file, &bytes).unwrap();
+        load(&mut session, &file);
         for (id, settings) in [
+            (
+                "flexo.ink",
+                json!({ "ink": "PANTONE 485 C", "curve": "none" }),
+            ),
             ("flexo.plates", json!({ "compensated": false })),
             ("check.dot", json!({ "percent": 2.5 })),
             ("flexo.prints", json!({ "percent": 7.5, "on": true })),
@@ -2044,10 +2104,11 @@ mod tests {
             json!({ "id": "view.flexo", "on": false }),
         );
         std::fs::remove_dir_all(&folder).unwrap();
-        let read = Arc::new(ifpdf_view_qc::Curve::read(bytes).unwrap());
+        let read = Arc::new(ifpdf_view_qc::Curve::read(&bytes).unwrap());
         let path = file.to_string_lossy().into_owned();
-        let stored_curve = json!(StoredCurve { path, curve: read });
-        let curved = ("curve", stored_curve, false, Some(25));
+        let of_file = StoredCurve { path, curve: read };
+        let chosen = json!({ "PANTONE 485 C": "none" });
+        let curved = ("curve", json!(of_file), false, Some(25), chosen);
         assert_eq!(curve(session.arrangement(window).unwrap()), curved);
         assert!(!session.arrangement(window).unwrap().toolbar);
         let opened = session.open_window();
@@ -2157,8 +2218,8 @@ mod tests {
         assert_eq!(curve(&stored), curved, "written and read");
         assert_eq!(
             stored.merge(&[]).flexo_curve,
-            frame.flexo_curve,
-            "and still sound"
+            Some(of_file),
+            "still sound, and the file's own to a look after it"
         );
     }
 

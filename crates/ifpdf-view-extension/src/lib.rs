@@ -24,7 +24,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 9);
+pub const INTERFACE: (u16, u16) = (0, 10);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1120,7 +1120,7 @@ pub struct EntryTab {
 }
 
 /// A graph: its label, its axes, the most of both, its line, the marks dragged on it and its
-/// dots.
+/// dots; or, in the place of the line, lines with names, listed under it in their order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Graph {
@@ -1130,6 +1130,17 @@ pub struct Graph {
     pub line: Vec<[f64; 2]>,
     pub marks: Vec<GraphMark>,
     pub dots: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub lines: Vec<GraphLine>,
+}
+
+/// A line of a graph with a name: its color (sRGB) and its points.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphLine {
+    pub name: Text,
+    pub color: [u8; 3],
+    pub at: Vec<[f64; 2]>,
 }
 
 /// A mark of a graph a drag moves, within `least` and `most`.
@@ -2436,6 +2447,23 @@ pub struct ListedInk {
     /// Its shade while that is its own color; none while its own color is the swatch.
     #[serde(default)]
     pub shade: Option<[u8; 3]>,
+    /// By which of the loaded file's curves it prints (`flexo.ink`), whatever curve is loaded; none
+    /// for an ink with no choice: a process one, which prints by its own, or a Technical one.
+    #[serde(default)]
+    pub curve: Option<CurveOf>,
+}
+
+/// One of a file's curves an ink prints by in Simulate Flexo: the common one, a process ink's own,
+/// or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveOf {
+    Common,
+    None,
+    Cyan,
+    Magenta,
+    Yellow,
+    Black,
 }
 
 /// An ink shown: its name, its color (none: not known), its kind and its opacity, 0 to 255 (full).
@@ -2498,7 +2526,10 @@ pub struct Press {
 /// printing point without and with it, tenths of a percent; its file's path, its points (tint and
 /// print, percent), whether its print is mostly lighter than the file and whether the file is of a
 /// version over those known; and its print of each tenth of a percent from 0 to 100 (1001 pairs,
-/// percent), without and with the file's compensation.
+/// percent), without and with the file's compensation. Of a file with a curve per ink `first` is the
+/// least of its curves', `prints` and `points` are the common one's, `inks` holds each, Cyan,
+/// Magenta, Yellow, Black and the common one, and `past` says that a curve that names no ink was
+/// left out; of one curve `inks` is empty.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PressCurve {
@@ -2515,6 +2546,21 @@ pub struct PressCurve {
     pub newer: bool,
     #[serde(default)]
     pub prints: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub inks: Vec<InkCurve>,
+    #[serde(default)]
+    pub past: bool,
+}
+
+/// One of the curves of a file with a curve per ink: whose it is; its first printing point, tenths
+/// of a percent, none where it never prints; and its print of each tenth of a percent from 0 to 100
+/// (1001 of them, percent).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InkCurve {
+    pub of: CurveOf,
+    pub first: Option<u32>,
+    pub prints: Vec<f64>,
 }
 
 /// What a look after the curve's file found: the file read again gives another curve or none, or
@@ -2882,11 +2928,22 @@ pub enum MeterMode {
 }
 
 /// The print of the picture shown while Simulate Flexo is the check in use: the printed sample of
-/// each sample of the file (256 bytes), none while the picture shown holds no print yet.
+/// each sample of the file (256 bytes), none while the picture shown holds no print yet; and the
+/// tables of the listed inks that print otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeterPrint {
     pub table: Option<Vec<u8>>,
+    #[serde(default)]
+    pub inks: Vec<InkTable>,
+}
+
+/// The printed sample of each sample of an ink (256 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InkTable {
+    pub ink: String,
+    pub table: Vec<u8>,
 }
 
 /// The five boxes of a page as shown, with its `/Rotate` (0, 90, 180, 270) and its `/UserUnit`

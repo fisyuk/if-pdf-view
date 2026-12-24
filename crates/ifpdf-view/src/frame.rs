@@ -2924,6 +2924,7 @@ pub(crate) fn blank(item: &Content) -> Content {
         Content::Graph(graph) => {
             graph.line.clear();
             graph.dots.clear();
+            graph.lines.iter_mut().for_each(|line| line.at.clear());
             for mark in &mut graph.marks {
                 (mark.at, mark.least, mark.most, mark.shown) = ([0.0; 2], 0.0, 0.0, false);
             }
@@ -6938,6 +6939,80 @@ mod tests {
         fits_the_panel(&mut bench);
     }
 
+    /// The choice of the curve `ink` prints by, in Simulate Flexo's settings.
+    fn curve_choice(bench: &Bench, ink: &str) -> WidgetId {
+        let own = json!({ "ink": ink, "curve": "common" });
+        let mut bound = (bench.state.bound.iter()).filter(|(_, _, bound)| *bound == Bound::Pick);
+        let found = bound.find(|(_, id, _)| {
+            let field = bench.harness.get_widget_with_id(*id);
+            let field = field.downcast::<ZoomField>().expect("a choice");
+            let mut rows = field.inner().listed().into_iter();
+            rows.any(|(_, run)| run == invocation("flexo.ink", own.clone()))
+        });
+        found.expect("the ink's choice").1
+    }
+
+
+
+
+
+
+    #[test]
+    fn simulate_flexo_by_a_curve_per_ink() {
+        use ifpdf_view_document::testing::made_acv;
+        let (mut bench, file) = inks_bench(1200, 900);
+        let icon = tool_icon(&bench, FLEXO, true);
+        click(&mut bench, icon);
+        let path = file.path().with_file_name("press.acv");
+        std::fs::write(&path, made_acv(4)).expect("written");
+        let path = path.to_str().expect("a Unicode path");
+        run(&mut bench, "flexo.curve", json!({ "path": path }));
+        run(&mut bench, "flexo.graph", json!({ "whole": true }));
+        let none = json!({ "ink": "PANTONE 485 C", "curve": "none" });
+        run(&mut bench, "flexo.ink", none);
+        fold_navigator(&mut bench);
+        bench.harness.mouse_move(DOCUMENT);
+        pump(&mut bench);
+        ran(&mut bench);
+        let before = bench.harness.render();
+        let magenta = label_id(&bench, SIDE, "Magenta");
+        let magenta = rect(&bench, magenta).center();
+        bench.harness.mouse_move(magenta);
+        pump(&mut bench);
+        assert_render_snapshot!(bench.harness, "flexo_3_inks");
+        bench.harness.mouse_move(DOCUMENT);
+        pump(&mut bench);
+        assert!(bench.harness.render() == before, "off the names, as before");
+        assert_eq!(ran(&mut bench), [], "the pointing runs nothing");
+
+        let own = |curve: &str| {
+            let settings = json!({ "ink": "PANTONE 485 C", "curve": curve });
+            vec![invocation("flexo.ink", settings)]
+        };
+        let id = curve_choice(&bench, "PANTONE 485 C");
+        assert_eq!(heard(&mut bench, id), ("None".to_string(), false));
+        click(&mut bench, id);
+        let field = bench.harness.get_widget_with_id(id);
+        let field = field.downcast::<ZoomField>().expect("a choice");
+        let list = list_box(&bench, field.inner().list().expect("the list"));
+        // The list's inset of 4, then rows of 24: Cyan is the third.
+        let row = Point::new(list.center().x, list.y0 + 4.0 + 24.0 * 2.5);
+        press_at(&mut bench, row, PointerButton::Primary, false);
+        assert_eq!(ran(&mut bench), own("cyan"));
+        assert_eq!(curve_choice(&bench, "PANTONE 485 C"), id, "the same field");
+        assert_eq!(heard(&mut bench, id), ("Cyan".to_string(), false));
+        testing::acme::ask(&mut bench.harness, id, masonry::accesskit::Action::Expand);
+        pump(&mut bench);
+        named(&mut bench, NamedKey::ArrowDown);
+        named(&mut bench, NamedKey::Enter);
+        assert_eq!(ran(&mut bench), own("magenta"));
+        assert_eq!(heard(&mut bench, id), ("Magenta".to_string(), false));
+        assert_eq!(bench.harness.focused_widget_id(), Some(id), "the focus");
+
+        run(&mut bench, "app.language", json!({ "language": "ru" }));
+        fits_the_panel(&mut bench);
+    }
+
 
 
 
@@ -7026,10 +7101,10 @@ mod tests {
     /// the marks of the graph dragged in the window, a refresh after each move. The
     /// minimum dot follows the pointer from one press to its release, over Prints at and to 0,
     /// where a field is disabled and a mark gone; Prints at stops at its two neighbors; a press
-    /// beside the marks, or where one stood, runs nothing.
+    /// beside the marks, or where one stood, runs nothing. By a curve per ink the same.
     #[test]
     fn the_graph_sets_the_numbers() {
-        let (mut bench, _file) = inks_bench(1200, 750);
+        let (mut bench, file) = inks_bench(1200, 750);
         run(
             &mut bench,
             CHECK_PICK.as_str(),
@@ -7121,6 +7196,25 @@ mod tests {
         assert_eq!(numbers(&bench), "50 -50 50");
         nothing_taken(&mut bench, at(30.0, 60.0), "beside the marks");
         nothing_taken(&mut bench, at(50.0, 50.0), "where a mark stood, at 50");
+
+        // With a curve per ink the graph of named lines keeps its widget through a drag, and the
+        // minimum dot stops at the least of the file's first printing points.
+        let path = file.path().with_file_name("press.acv");
+        std::fs::write(&path, ifpdf_view_document::testing::made_acv(4)).expect("written");
+        let path = path.to_str().expect("a Unicode path");
+        run(&mut bench, "flexo.curve", json!({ "path": path }));
+        run(&mut bench, "check.dot", json!({ "percent": 8 }));
+        let stored = bench.shell.session().flexo_curve().expect("a curve");
+        let least = f64::from(stored.curve.least_first(false)) / 10.0;
+        let (id, at) = graph(&bench, 100.0);
+        ran(&mut bench);
+        press(&mut bench, at(8.0, 0.0));
+        for (file, dot) in [(5.0, 5.0), (0.0, least)] {
+            let runs = moved(&mut bench, at(file, 0.0));
+            assert_eq!(runs, asked("check.dot", dot), "at {file}, by the curves");
+            assert_eq!(graph(&bench, 100.0).0, id, "the same widget");
+        }
+        release(&mut bench);
     }
 
     /// a look after the curve's file ends while Prints at's mark
@@ -7143,9 +7237,9 @@ mod tests {
         // The print at the minimum dot, Prints at off: the curve's own value there.
         let flexo = bench.shell.session().flexo();
         let dot = f64::from(flexo.dot()) / 10.0;
-        let own = flexo.on_print(dot);
+        let own = flexo.on_print("Cyan", dot);
         run(&mut bench, "flexo.prints", json!({ "on": true }));
-        let prints = bench.shell.session().flexo().on_print(dot);
+        let prints = bench.shell.session().flexo().on_print("Cyan", dot);
         let other = [[0.0, 0.0], [40.0, 55.0], [100.0, 100.0]];
         std::fs::write(&path, curve_file(&other, &[], 3)).expect("written");
         let (id, at) = graph(&bench, 20.0);
@@ -7204,10 +7298,11 @@ mod tests {
     /// there in each. The × at the right end of the curve's line, inside the panel. Without a
     /// curve the two checkboxes take no click. At the panel's usual width in English, where "no
     /// curve loaded" fits beside Load Curve… and the long name does not, and at its least
-    /// width in Russian, where labels wrap.
+    /// width in Russian, where labels wrap. By a curve per ink all down to the
+    /// graph's title.
     #[test]
     fn the_section_stands_still() {
-        use ifpdf_view_document::testing::{made_csv, made_curve};
+        use ifpdf_view_document::testing::{made_acv, made_csv, made_curve};
         for (language, width) in [("en", None), ("ru", Some(200.0))] {
             let (mut bench, file) = inks_bench(1200, 750);
             run(&mut bench, "app.language", json!({ "language": language }));
@@ -7251,15 +7346,25 @@ mod tests {
                 widgets.into_iter().map(|id| rect(bench, id)).collect()
             };
             let one = places(&bench, "1");
-            let stands = |bench: &Bench, what: &str| {
+            // The graph's group, and under it the one item before the notes' list: where the graph
+            // `grows`, its top alone stands, and what is under it does not.
+            let group = section_items(&bench).len() - 3;
+            let stands_or = |bench: &Bench, what: &str, grows: bool| {
                 let now = places(bench, what);
                 assert_eq!(now.len(), one.len(), "{language}, {what}: as many");
                 for (at, (now, then)) in now.iter().zip(&one).enumerate() {
-                    let [a, b] = [now, then].map(|r| [r.x0, r.y0, r.x1, r.y1]);
-                    let still = a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 0.5);
+                    let [a, b] = [now, then].map(|r| [r.x0, r.x1, r.y0, r.y1]);
+                    let edges = match at.checked_sub(group) {
+                        Some(0) if grows => 3,
+                        Some(1) if grows => 0,
+                        _ => 4,
+                    };
+                    let mut both = a.iter().zip(b).take(edges);
+                    let still = both.all(|(a, b)| (a - b).abs() <= 0.5);
                     assert!(still, "{language}, {what}, {at}: {now:?} for {then:?}");
                 }
             };
+            let stands = |bench: &Bench, what: &str| stands_or(bench, what, false);
             let mut boxes = Vec::new();
             for item in section_items(&bench) {
                 checkboxes(&bench, item, &mut boxes);
@@ -7294,6 +7399,16 @@ mod tests {
             let weakens = bench.shell.session().flexo_curve();
             assert!(weakens.is_some_and(|stored| stored.curve.weakens()));
             stands(&bench, "6, weakens");
+
+            // A curve per ink: the names under the graph and the spot inks' rows are under all
+            // that stands above them.
+            let acv = (file.path()).with_file_name("made_curves_of_nobodys_press_number_1.acv");
+            std::fs::write(&acv, made_acv(4)).expect("written");
+            let path = acv.to_str().expect("a Unicode path");
+            run(&mut bench, "flexo.curve", json!({ "path": path }));
+            let per_ink = bench.shell.session().flexo_curve();
+            assert!(per_ink.is_some_and(|stored| stored.curve.per_ink()));
+            stands_or(&bench, "a curve per ink", true);
         }
     }
 

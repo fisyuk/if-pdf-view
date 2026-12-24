@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ifpdf_view_qc::{CURVE_BYTES, Curve, Curved, DOT, Flexo, Refused};
+use ifpdf_view_qc::{CURVE_BYTES, Curve, Curved, DOT, Flexo, Of, Refused};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -28,9 +28,11 @@ pub const FLEXO_WAY: CommandId = CommandId::new("flexo.way");
 pub const FLEXO_CURVE: CommandId = CommandId::new("flexo.curve");
 /// `flexo.plates`: the print of a `.dgc` file's plates made with its compensation, or without.
 pub const FLEXO_PLATES: CommandId = CommandId::new("flexo.plates");
+/// `flexo.ink`: the curve of the loaded file a spot ink prints by, or none.
+pub const FLEXO_INK: CommandId = CommandId::new("flexo.ink");
 
 /// The extensions of a curve file, for the dialog and a drop, in capitals too.
-pub const CURVE_EXTENSIONS: [&str; 3] = ["dgc", "csv", "txt"];
+pub const CURVE_EXTENSIONS: [&str; 4] = ["dgc", "csv", "txt", "acv"];
 
 /// A curve loaded: its file's path, and the curve as it was read; the curve shown is this one,
 /// whatever the file holds now.
@@ -140,27 +142,48 @@ impl Session {
     }
 
     /// What the print goes by, as asked: Curve only with a curve loaded. The minimum dot of the
-    /// curve is the one the user set, never under the curve's first printing point; until set,
-    /// that point, else 2 %. Prints at and Gain up to are Simulate Flexo's own settings.
-    ///
+    /// curve is the one the user set, never under the curve's first printing point, the least of
+    /// a file with a curve per ink; until set, that point, else 2 %. Prints at and Gain up to are
+    /// Simulate Flexo's own settings.
     pub fn flexo(&self) -> Flexo {
         let a = &self.start;
         let (true, Some(stored)) = (self.flexo_by_curve(), &a.flexo_curve) else {
             return Flexo::Numbers(self.flexo_numbers());
         };
         let compensated = a.flexo_plates && stored.curve.compensates();
-        let first = stored.curve.first(compensated);
+        let first = stored.curve.least_first(compensated);
         let dot = match a.flexo_curve_dot {
             Some(dot) => dot.max(first),
             None if first > 0 => first,
             None => DOT[0],
         };
+        self.curved(stored, compensated, dot, self.flexo_curve_prints())
+    }
+
+    /// The print by the curve `stored` and these numbers, with the curves chosen for the spot inks
+    /// where the file has one for each ink: whoever asks, the same.
+    pub(crate) fn curved(
+        &self,
+        stored: &StoredCurve,
+        compensated: bool,
+        dot: u32,
+        prints: Option<u32>,
+    ) -> Flexo {
+        let chosen = stored.curve.per_ink().then_some(&self.start.flexo_inks);
         Flexo::Curve(Curved {
             curve: Arc::clone(&stored.curve),
             compensated,
             dot,
-            prints: self.flexo_curve_prints(),
+            prints,
+            inks: chosen.cloned().unwrap_or_default(),
         })
+    }
+
+    /// The curve chosen for the spot ink `name`, whatever file is loaded; the common one until one
+    /// is.
+    pub(crate) fn flexo_ink(&self, name: &str) -> Of {
+        let chosen = self.start.flexo_inks.get(name);
+        chosen.copied().unwrap_or_default()
     }
 
     /// The name of the curve's file while the curve is in effect.
@@ -289,7 +312,7 @@ impl Session {
 
     /// Sets the minimum dot of the way Curve, refused under the curve's first printing point.
     pub(crate) fn set_curve_dot(&mut self, curved: &Curved, tenths: u32) -> Result<(), Error> {
-        let first = curved.curve.first(curved.compensated);
+        let first = curved.curve.least_first(curved.compensated);
         if tenths < first {
             let file = self
                 .flexo_curve()
@@ -420,11 +443,73 @@ impl Command for SetPlates {
     }
 }
 
-/// Registers the way's three commands.
+/// The curves an ink may print by: the common one, none, or a process ink's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum InkCurve {
+    #[default]
+    Common,
+    None,
+    Cyan,
+    Magenta,
+    Yellow,
+    Black,
+}
+
+impl InkCurve {
+    fn of(self) -> Of {
+        match self {
+            InkCurve::Common => Of::Common,
+            InkCurve::None => Of::None,
+            InkCurve::Cyan => Of::Cyan,
+            InkCurve::Magenta => Of::Magenta,
+            InkCurve::Yellow => Of::Yellow,
+            InkCurve::Black => Of::Black,
+        }
+    }
+}
+
+/// The settings of `flexo.ink`: the spot ink's name and its curve.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InkCurveSettings {
+    pub ink: String,
+    pub curve: InkCurve,
+}
+
+struct SetInk;
+
+impl Command for SetInk {
+    type Settings = InkCurveSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(FLEXO_INK)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: InkCurveSettings) -> Result<NoOutput, Error> {
+        let InkCurveSettings { ink, curve } = settings;
+        if Of::process(&ink).is_some() {
+            return Err(Error::new("flexo.own").arg("ink", ink));
+        }
+        let of = curve.of();
+        cx.session().set_marks(|a| {
+            match of {
+                Of::Common => a.flexo_inks.remove(&ink),
+                _ => a.flexo_inks.insert(ink.clone(), of),
+            };
+        });
+        quality::done(cx, "flexo.");
+        Ok(NoOutput {})
+    }
+}
+
+/// Registers the way's four commands.
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(SetWay)?;
     r.command(LoadCurve)?;
-    r.command(SetPlates)
+    r.command(SetPlates)?;
+    r.command(SetInk)
 }
 
 /// `check.dot`: the application's minimum dot, the press's:

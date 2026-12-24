@@ -3002,7 +3002,7 @@ mod tests {
     fn a_curve_file_dropped() {
         use std::sync::Arc;
 
-        use ifpdf_view_commands::{FLEXO, Invocation, Registrar, ViewExtension};
+        use ifpdf_view_commands::{CURVE_EXTENSIONS, FLEXO, Invocation, Registrar, ViewExtension};
         use ifpdf_view_document::testing::made_csv;
         use serde_json::json;
 
@@ -3049,6 +3049,18 @@ mod tests {
         pick(&mut shell, true);
         assert_eq!(dropped(&mut shell, &lower, OpenFrom::Drop), loaded(&lower));
         assert_eq!(dropped(&mut shell, &upper, OpenFrom::Drop), loaded(&upper));
+        // Every kind the dialog offers, an `.acv` among them.
+        assert!(CURVE_EXTENSIONS.contains(&"acv"));
+        let kinds = CURVE_EXTENSIONS.map(|of| format!("press.{of}"));
+        for name in ["PRESS.ACV".to_string()].into_iter().chain(kinds) {
+            let path = folder.join(&name);
+            std::fs::write(&path, made_csv()).expect("written");
+            assert_eq!(
+                dropped(&mut shell, &path, OpenFrom::Drop),
+                loaded(&path),
+                "{name}"
+            );
+        }
         let command_line = dropped(&mut shell, &lower, OpenFrom::CommandLine);
         assert_eq!(command_line, opened(&lower), "from the command line");
         shell.open_path(window, pdf.path(), OpenFrom::CommandLine);

@@ -2411,6 +2411,40 @@ pub fn made_csv() -> Vec<u8> {
     format!("In the file;On the print\n{}", lines.concat()).into_bytes()
 }
 
+/// A curve file of the `.acv` form, written by our own reading of the published table:
+/// 2-byte integers, the high byte first: the
+/// version, the number of curves, then of each the number of its points and the points, the output
+/// before the input. `curves` hold them as (input, output).
+pub fn acv_file(version: u16, curves: &[&[[u16; 2]]]) -> Vec<u8> {
+    let count = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let mut numbers = vec![version, count(curves.len())];
+    for curve in curves {
+        numbers.push(count(curve.len()));
+        numbers.extend(curve.iter().flat_map(|[input, output]| [*output, *input]));
+    }
+    numbers.into_iter().flat_map(u16::to_be_bytes).collect()
+}
+
+/// A curve of an `.acv` file that changes nothing.
+pub const ACV_UNTOUCHED: &[[u16; 2]] = &[[0, 0], [255, 255]];
+
+/// The curves of the made `.acv` file, nobody's press, as (input, output): the common
+/// one, then those of Cyan, Magenta, Yellow and Black. Each ink's has a point whose output is the
+/// input of a point of the common curve, 195. The common curve prints nothing up to ink 10 of 255,
+/// Yellow's own nothing up to 15; Cyan and Yellow come out lighter, Magenta and Black stronger.
+pub const MADE_ACV: [&[[u16; 2]]; 5] = [
+    &[[0, 0], [100, 40], [195, 215], [245, 255]],
+    &[[0, 0], [155, 195], [255, 255]],
+    &[[0, 0], [205, 195], [255, 255]],
+    &[[0, 0], [120, 195], [240, 255]],
+    &[[0, 0], [225, 195], [255, 255]],
+];
+
+/// The made `.acv` file of `version`: [`MADE_ACV`].
+pub fn made_acv(version: u16) -> Vec<u8> {
+    acv_file(version, &MADE_ACV)
+}
+
 
 pub const EDGES_TEXT: &str = "nox fruit sugar 12 g, mixed juice, x-height";
 /// The font size of [`edges_pdf`]'s text: an x-height of 1.2 mm (3.4016 pt) by Helvetica's

@@ -46,7 +46,7 @@ impl Ink {
 /// The process inks in plate order. The gathering may lack a record for a process ink no page
 /// marks (engine `ifpdf_info`, `InkKind::Process`), but a render always has the four process
 /// plates, so the list always starts with them.
-pub(crate) const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
+pub const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
 
 /// The inks of `gathered` in the document's plate order
 /// (`InkData::order`): the four process inks first, then the spot inks; `All` dropped.

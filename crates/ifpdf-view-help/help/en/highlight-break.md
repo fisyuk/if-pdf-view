@@ -21,7 +21,7 @@ Marks the places where an ink is there but weaker than the minimum dot, the weak
 
 | Setting | What it does | Range |
 |---|---|---|
-| Highlight break under | The minimum dot: every ink weaker than it is marked; 0 marks nothing. | 0, or 0.4 to 50 %; 2 at first |
+| Highlight break under | The minimum dot: every ink weaker than it is marked; 0 marks nothing, except with an .acv curve (see Good to know). | 0, or 0.4 to 50 %; 2 at first |
 | Mark in | The color of the marks: the swatch left of Fading, which opens the color picker. | any color; red at first |
 | Fading | How pale the page around the marks is: 0 keeps its colors, 100 makes a white sheet. | 0 to 100 %, 75 at first |
 
@@ -30,3 +30,4 @@ Marks the places where an ink is there but weaker than the minimum dot, the weak
 - The page is checked at the view's resolution, without edge smoothing. On a whole sheet a thin strip may be missed: zoom in to be sure.
 - Ink under 0.4 %, or weaker than the minimum dot by less than 0.4 %, may not be marked.
 - The minimum dot is the same as in {check:view.flexo}. With a curve loaded there, the minimum dot goes by the curve.
+- With an .acv file there, an ink whose own curve prints only from a higher percent is marked up to that percent, and one whose curve never prints is marked wherever it is.

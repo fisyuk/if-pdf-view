@@ -1023,6 +1023,15 @@ impl Hosted {
                     })
                     .collect::<Result<_, _>>()?,
                 dots: graph.dots,
+                lines: (graph.lines.into_iter())
+                    .map(|line| -> Result<_, String> {
+                        Ok(crate::GraphLine {
+                            name: text(line.name)?,
+                            color: line.color,
+                            at: line.at,
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
             }),
             W::Colors {
                 label,

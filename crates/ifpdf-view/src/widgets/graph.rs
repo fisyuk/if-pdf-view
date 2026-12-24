@@ -3,6 +3,9 @@
 //! [`GraphAct`] for each new tenth of a percent under the pointer, as it is there and not added
 //! up; the command's answer comes back by [`GraphView::set`], in place, so the drag outlives it.
 //! It never takes the keyboard's focus: the same numbers stand in the fields above it.
+//!
+//! In the place of the line it may have lines with names, listed under the numbers of
+//! the axis across: a name under the pointer shows its line over the others, paled.
 
 use ifpdf_view_commands::{Graph, GraphMark};
 use masonry::accesskit::{Node, Role};
@@ -12,8 +15,8 @@ use masonry::core::{
     StyleProperty, Update, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, BezPath, Circle, Join, Line, Point, Rect, Size, Stroke};
-use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
+use masonry::kurbo::{Axis, BezPath, Circle, Join, Line, Point, Rect, Size, Stroke, Vec2};
+use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::peniko::Color;
 use masonry::properties::ContentColor;
 use masonry::widgets::Label;
@@ -41,6 +44,15 @@ const MARK: f64 = 5.5;
 /// The radius of a measured point's dot.
 const DOT: f64 = 2.5;
 const NEAR: f64 = 12.0;
+/// A name of the list: its dash, the room beside the dash and at both sides, above and under, and
+/// its corners; the room between two names, across and down.
+const DASH: Size = Size::new(14.0, 4.0);
+const SIDE: f64 = 6.0;
+const AIR: f64 = 1.0;
+const CORNER: f64 = 3.0;
+const APART: Size = Size::new(6.0, 2.0);
+/// How seen the other lines stay while one is pointed at.
+const PALE: f32 = 0.22;
 
 const FIELD: Color = Color::from_rgb8(0x1b, 0x1b, 0x1b);
 const EDGE: Color = Color::from_rgb8(0x55, 0x55, 0x55);
@@ -48,6 +60,7 @@ const GRID: Color = Color::from_rgb8(0x33, 0x33, 0x33);
 const SAME: Color = Color::from_rgb8(0x77, 0x77, 0x77);
 const LINE: Color = Color::from_rgb8(0x6e, 0xa0, 0xf0);
 const RING: Color = Color::from_rgb8(0x2f, 0x5f, 0x9e);
+const POINTED: Color = Color::from_rgb8(0x3b, 0x5f, 0xa3);
 
 /// The mark with this index asks for `percent`, a whole number of tenths within its limits.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +81,11 @@ pub(crate) struct GraphView {
     /// The numbers of the axis up from 0, those of the axis across, then the axes' names, across
     /// and up.
     labels: Vec<WidgetPod<Label>>,
+    /// The names of the named lines, in their order, and where each stands with its dash.
+    names: Vec<WidgetPod<Label>>,
+    items: Vec<Rect>,
+    /// The named line pointed at in the list.
+    pointed: Option<usize>,
     /// Where the name of the axis across stands: no grid under it.
     quiet: Rect,
     taken: Option<Taken>,
@@ -80,9 +98,33 @@ fn field(size: Size) -> Rect {
     Rect::new(LEFT, TOP, size.width.max(LEFT + 1.0), TOP + HIGH)
 }
 
+/// Where the names stand whose texts are of these sizes, with their dashes and the room around, as
+/// many a line as fit in `width`, from the top of the list.
+fn listed(texts: &[Size], width: f64) -> Vec<Rect> {
+    let mut at = Point::ZERO;
+    let place = |text: &Size| {
+        let size = Size::new(
+            3.0 * SIDE + DASH.width + text.width,
+            text.height.max(DASH.height) + 2.0 * AIR,
+        );
+        if at.x > 0.0 && at.x + size.width > width {
+            at = Point::new(0.0, at.y + size.height + APART.height);
+        }
+        let item = Rect::from_origin_size(at, size);
+        at.x = item.x1 + APART.width;
+        item
+    };
+    texts.iter().map(place).collect()
+}
+
 impl GraphView {
-    /// The graph `name`, its axes named `axes`, across and up.
-    pub(crate) fn new(drawn: Graph, name: String, axes: [String; 2]) -> GraphView {
+    /// The graph `name`, its axes named `axes`, across and up, its lines `names`.
+    pub(crate) fn new(
+        drawn: Graph,
+        name: String,
+        axes: [String; 2],
+        names: Vec<String>,
+    ) -> GraphView {
         let number = |part: f64| amount::shown(drawn.most * part, 1);
         let up = [0.0, 0.5, 1.0].map(number);
         let across = [number(0.0), number(0.5), format!("{} %", number(1.0))];
@@ -94,6 +136,11 @@ impl GraphView {
         let texts = up.into_iter().chain(across).chain(axes);
         GraphView {
             labels: texts.map(label).collect(),
+            names: (names.into_iter())
+                .map(|name| NewWidget::new(Label::new(name)).to_pod())
+                .collect(),
+            items: Vec::new(),
+            pointed: None,
             drawn,
             name,
             quiet: Rect::ZERO,
@@ -102,7 +149,7 @@ impl GraphView {
         }
     }
 
-    /// Sets the line and the marks; a drag goes on while its mark is shown.
+    /// Sets the lines and the marks; a drag goes on while its mark is shown.
     pub(crate) fn set(this: &mut WidgetMut<'_, Self>, now: Graph) {
         if this.widget.drawn == now {
             return;
@@ -141,6 +188,25 @@ impl GraphView {
         };
         let percent = (part * self.drawn.most).min(mark.most).max(mark.least);
         (percent * 10.0).round()
+    }
+
+    /// Points at the named line `at` in the list, or at none.
+    fn point(&mut self, at: Option<usize>) -> bool {
+        std::mem::replace(&mut self.pointed, at) != at
+    }
+
+    /// The path of a line through its points.
+    fn path(&self, field: Rect, points: &[[f64; 2]]) -> BezPath {
+        let mut path = BezPath::new();
+        for at in points {
+            let at = self.place(field, *at);
+            if path.elements().is_empty() {
+                path.move_to(at);
+            } else {
+                path.line_to(at);
+            }
+        }
+        path
     }
 }
 
@@ -204,11 +270,24 @@ impl Widget for GraphView {
             }
             _ => {}
         }
+        let under = self.items.iter().position(|item| item.contains(at));
+        if self.point(under.filter(|_| self.taken.is_none())) {
+            ctx.request_render();
+        }
     }
 
-    fn update(&mut self, _: &mut UpdateCtx<'_>, _: &mut PropertiesMut<'_>, event: &Update) {
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _: &mut PropertiesMut<'_>, event: &Update) {
         if matches!(event, Update::ActiveChanged(false)) {
             self.taken = None;
+        }
+        // Of the widget and of a name in it, as `InkRow` has it.
+        let left = match event {
+            Update::ChildHoveredChanged(on) => !on,
+            Update::HoveredChanged(_) => !ctx.has_hovered(),
+            _ => false,
+        };
+        if left && self.point(None) {
+            ctx.request_render();
         }
     }
 
@@ -225,23 +304,37 @@ impl Widget for GraphView {
     }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
-        for label in &mut self.labels {
+        for label in self.labels.iter_mut().chain(&mut self.names) {
             ctx.register_child(label);
         }
     }
 
     fn measure(
         &mut self,
-        _ctx: &mut MeasureCtx<'_>,
+        ctx: &mut MeasureCtx<'_>,
         _props: &PropertiesRef<'_>,
         axis: Axis,
         len_req: LenReq,
-        _cross_length: Option<Length>,
+        cross_length: Option<Length>,
     ) -> Length {
         match (axis, len_req) {
             (Axis::Horizontal, LenReq::FitContent(space)) => space,
             (Axis::Horizontal, _) => WIDTH.px(),
-            (Axis::Vertical, _) => (TOP + HIGH + UNDER).px(),
+            (Axis::Vertical, _) => {
+                let mut length = |name: &mut _, axis| {
+                    let (whole, none) = (LenDef::MaxContent, LayoutSize::NONE);
+                    ctx.compute_length(name, whole, none, axis, None).get()
+                };
+                let texts: Vec<Size> = (self.names.iter_mut())
+                    .map(|name| {
+                        let width = length(name, Axis::Horizontal);
+                        Size::new(width, length(name, Axis::Vertical))
+                    })
+                    .collect();
+                let width = cross_length.map_or(f64::INFINITY, |width| width.get());
+                let list = listed(&texts, width).last().map_or(0.0, |last| last.y1);
+                (TOP + HIGH + UNDER + list).px()
+            }
         }
     }
 
@@ -272,6 +365,20 @@ impl Widget for GraphView {
                 self.quiet = Rect::from_origin_size(at, own);
             }
         }
+        let texts: Vec<Size> = (self.names.iter_mut())
+            .map(|name| {
+                let own = ctx.compute_size(name, SizeDef::MAX, LayoutSize::NONE);
+                ctx.run_layout(name, own);
+                own
+            })
+            .collect();
+        let under = Vec2::new(0.0, TOP + HIGH + UNDER);
+        let items = listed(&texts, size.width).into_iter();
+        self.items = items.map(|item| item + under).collect();
+        for (name, item) in self.names.iter_mut().zip(&self.items) {
+            let at = Vec2::new(2.0 * SIDE + DASH.width, AIR);
+            ctx.place_child(name, item.origin() + at);
+        }
     }
 
     fn paint(
@@ -299,15 +406,7 @@ impl Widget for GraphView {
         painter.fill(self.quiet, FIELD).draw();
         painter.stroke(field.inset(-0.5), &thin, EDGE).draw();
 
-        let mut line = BezPath::new();
-        for at in &self.drawn.line {
-            let at = self.place(field, *at);
-            if line.elements().is_empty() {
-                line.move_to(at);
-            } else {
-                line.line_to(at);
-            }
-        }
+        let line = self.path(field, &self.drawn.line);
         // The print may go over the part shown; along zero the line keeps its whole width.
         let room = Rect::new(field.x0, field.y0, field.x1, field.y1 + 2.0);
         let wide = Stroke::new(2.2).with_join(Join::Round);
@@ -319,7 +418,34 @@ impl Widget for GraphView {
                     .fill(Circle::new(self.place(field, *at), DOT), LINE)
                     .draw();
             }
+            // The named lines, the first over the last, the one pointed at over all.
+            let order = (0..self.drawn.lines.len()).rev();
+            let order = order.filter(|index| Some(*index) != self.pointed);
+            for index in order.chain(self.pointed) {
+                let Some(line) = self.drawn.lines.get(index) else {
+                    continue;
+                };
+                let [r, g, b] = line.color;
+                let color = Color::from_rgb8(r, g, b);
+                let (width, color) = match self.pointed {
+                    Some(pointed) if pointed == index => (2.6, color),
+                    Some(_) => (2.0, color.with_alpha(PALE)),
+                    None => (2.0, color),
+                };
+                let wide = Stroke::new(width).with_join(Join::Round);
+                let path = self.path(field, &line.at);
+                painter.stroke(&path, &wide, color).draw();
+            }
         });
+        for (index, (line, item)) in self.drawn.lines.iter().zip(&self.items).enumerate() {
+            if self.pointed == Some(index) {
+                painter.fill(item.to_rounded_rect(CORNER), POINTED).draw();
+            }
+            let [r, g, b] = line.color;
+            let at = Point::new(item.x0 + SIDE, item.center().y - DASH.height / 2.0);
+            let dash = Rect::from_origin_size(at, DASH);
+            painter.fill(dash, Color::from_rgb8(r, g, b)).draw();
+        }
     }
 
     /// The marks, over the numbers too.
@@ -346,7 +472,9 @@ impl Widget for GraphView {
     }
 
     fn children_ids(&self) -> ChildrenIds {
-        self.labels.iter().map(WidgetPod::id).collect()
+        (self.labels.iter().chain(&self.names))
+            .map(WidgetPod::id)
+            .collect()
     }
 
     fn make_trace_span(&self, id: WidgetId) -> Span {

@@ -69,7 +69,7 @@ pub use file_info::{Claims, FileInfo, Refused};
 pub use format::{FormatError, FormatFile, FormatInfo, FormatInk, FormatPage, format_hash};
 pub use ifpdf_conform::{Carrier, Claim};
 pub use ifpdf_info as info;
-pub use inks::{Ink, InkKind, inks};
+pub use inks::{Ink, InkKind, PROCESS, inks};
 pub use layers::{Layer, Layers, Node};
 pub use screens::{Dot, ScreenLabel, Screens};
 pub use values::{

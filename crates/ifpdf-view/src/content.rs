@@ -1095,8 +1095,24 @@ pub(crate) fn build(
         }
         Content::Line(first, second) => {
             let button = matches!(**first, Content::Button { .. });
+            // A choice after a swatch of its own name: the name is said once, the field keeps it
+            // for a screen reader.
+            let named = match (&**first, &**second) {
+                (
+                    Content::Swatch { label: said, .. },
+                    Content::Pick {
+                        label,
+                        options,
+                        chosen,
+                    },
+                ) if said == label => Some((text(texts, label), picked(texts, options, *chosen))),
+                _ => None,
+            };
             let first = build(texts, first, false, bound);
-            let second = build(texts, second, false, bound);
+            let second = match named {
+                Some((name, shown)) => pick_field(&name, shown, bound),
+                None => build(texts, second, false, bound),
+            };
             let pair = Pair::new(first, second);
             NewWidget::new(if button { pair.close() } else { pair }).erased()
         }
@@ -1150,10 +1166,12 @@ pub(crate) fn build(
         Content::Graph(graph) => {
             let axes = graph.axes.each_ref().map(|axis| text(texts, axis));
             let name = text(texts, &graph.label);
+            let names = graph.lines.iter().map(|line| text(texts, &line.name));
+            let names = names.collect();
             let marks = graph.marks.iter();
             let runs = marks.map(|mark| (mark.run.clone(), mark.key.clone()));
             let bind = Bound::Graph(runs.collect());
-            let graph = NewWidget::new(GraphView::new(graph.clone(), name, axes));
+            let graph = NewWidget::new(GraphView::new(graph.clone(), name, axes, names));
             bound.push((graph.id(), bind));
             graph.erased()
         }
@@ -1163,11 +1181,9 @@ pub(crate) fn build(
             chosen,
         } => {
             let name = text(texts, label);
-            let (given, rows) = picked(texts, options, *chosen);
-            let field = NewWidget::new(ZoomField::pick(&name, given, rows));
-            bound.push((field.id(), Bound::Pick));
+            let field = pick_field(&name, picked(texts, options, *chosen), bound);
             let label = NewWidget::new(Label::new(name)).erased();
-            NewWidget::new(Pair::new(label, field.erased())).erased()
+            NewWidget::new(Pair::new(label, field)).erased()
         }
         Content::Colors {
             label,
@@ -1743,6 +1759,18 @@ fn swatch(
     )
     .with_props(Gap::ZERO)
     .erased()
+}
+
+/// A choice's field, `name` its name for a screen reader, showing the words and the rows of
+/// [`picked`].
+fn pick_field(
+    name: &str,
+    (given, rows): (String, Vec<Row>),
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let field = NewWidget::new(ZoomField::pick(name, given, rows));
+    bound.push((field.id(), Bound::Pick));
+    field.erased()
 }
 
 /// The nodes of a tree, each indented by its level.

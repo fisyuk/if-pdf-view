@@ -1034,6 +1034,18 @@ pub struct Graph {
     /// Points drawn as dots on the line, across and up in percent.
     ///
     pub dots: Vec<[f64; 2]>,
+    /// In the place of `line`, lines with names, listed under the graph in this order; pointing at
+    /// a name shows its line.
+    pub lines: Vec<GraphLine>,
+}
+
+/// A line of a [`Graph`] with a name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphLine {
+    pub name: Text,
+    pub color: [u8; 3],
+    /// Its points, from left to right.
+    pub at: Vec<[f64; 2]>,
 }
 
 /// A mark of a [`Graph`]: dragged, it runs `run` with each new tenth of a percent under the

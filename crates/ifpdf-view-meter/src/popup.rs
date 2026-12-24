@@ -2,8 +2,8 @@
 //! points or the held area, from View's meter, its inks and what the window shows.
 
 use ifpdf_view_extension::{
-    Answer, Content, Failure, InkKind, ListedInk, Meter, PagePoint, Popup, Query, Reach, ReadAt,
-    Reading, Text, Unit, Values, apply,
+    Answer, Content, Failure, InkKind, ListedInk, Meter, MeterPrint, PagePoint, Popup, Query,
+    Reach, ReadAt, Reading, Text, Unit, Values, apply,
 };
 use ifpdf_view_guests::units::{covered, in_unit, length};
 
@@ -102,7 +102,7 @@ pub(crate) fn popup(reach: &mut dyn Reach, window: u64) -> Result<Option<Popup>,
     let Some(target) = clear.last().copied() else {
         return Ok(None);
     };
-    let print = (meter.print.as_ref()).map(|print| OnPrint(print.table.clone()));
+    let print = (meter.print.as_ref()).map(|print| OnPrint(print.clone()));
     // Two columns a point: more than the last points would not fit the window.
     let most = print.as_ref().map_or(METER_POINTS, |_| POPUP_PRINTED);
     let passed = points.len().saturating_sub(most);
@@ -174,14 +174,17 @@ fn bounds(points: &[[f64; 2]]) -> [f64; 4] {
 }
 
 /// The print of a point's values while Simulate Flexo is the window's check:
-/// by the table of the picture shown, the printed
-/// sample of each sample of the file; none while it holds no print. An ink not shown has its value
-/// too, as it has the file's.
-pub struct OnPrint(pub Option<Vec<u8>>);
+/// by the ink's table of the picture shown, the
+/// printed sample of each sample of the file; none while it holds no print. An ink not shown has its
+/// value too, as it has the file's.
+pub struct OnPrint(pub MeterPrint);
 
 impl OnPrint {
-    /// The sample of the ink `name` on the print; a Technical ink is not printed, so it stays.
-    fn sample(table: &[u8], inks: &[ListedInk], name: &str, sum: u64) -> u64 {
+    /// The sample of the ink `name` on the print, by its own table, else by the one of all, `common`;
+    /// a Technical ink is not printed, so it stays.
+    fn sample(&self, common: &[u8], inks: &[ListedInk], name: &str, sum: u64) -> u64 {
+        let own = self.0.inks.iter().find(|own| own.ink == name);
+        let table = own.map_or(common, |own| &own.table);
         match usize::try_from(sum).ok().and_then(|v| table.get(v)) {
             Some(printed) if kind(inks, name) != InkKind::Technical => u64::from(*printed),
             _ => sum,
@@ -190,19 +193,19 @@ impl OnPrint {
 
     /// The percent of `name` on the print, "…" while there is none.
     fn ink(&self, inks: &[ListedInk], name: &str, sum: u64) -> Text {
-        let of = |table| plain(percent(OnPrint::sample(table, inks, name, sum), 1));
-        self.0.as_deref().map_or_else(|| plain("…"), of)
+        let of = |common| plain(percent(self.sample(common, inks, name, sum), 1));
+        self.0.table.as_deref().map_or_else(|| plain("…"), of)
     }
 
     /// The total coverage of a point on the print: the counted inks' printed samples.
     fn total(&self, inks: &[ListedInk], reading: &Values) -> Text {
-        let of = |table| {
+        let of = |common| {
             let counted =
                 (reading.sums.iter()).filter(|(name, _)| kind(inks, name) != InkKind::Technical);
-            let samples = counted.map(|(name, sum)| OnPrint::sample(table, inks, name, *sum));
+            let samples = counted.map(|(name, sum)| self.sample(common, inks, name, *sum));
             plain(percent(samples.sum(), 1))
         };
-        self.0.as_deref().map_or_else(|| plain("…"), of)
+        self.0.table.as_deref().map_or_else(|| plain("…"), of)
     }
 }
 

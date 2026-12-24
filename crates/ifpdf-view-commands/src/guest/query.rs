@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ifpdf_view_document::FileInfo;
 use ifpdf_view_drawing::Overlay;
 use ifpdf_view_extension as wire;
+use ifpdf_view_qc::Of;
 use serde_json::Value;
 
 use super::{failure, page_point, shows, unit, view_point, wire_text};
@@ -344,11 +345,20 @@ impl Shared {
             return Arc::clone(made);
         }
         let curve = &stored.curve;
-        let print = |i: u32, compensated| curve.on_print(f64::from(i) / 10.0, compensated);
+        let ink = |of: Of| wire::InkCurve {
+            of: curve_of(of),
+            first: Some(curve.first(of, false)).filter(|first| *first != u32::MAX),
+            prints: (0..=1000)
+                .map(|i| curve.on_print(of, f64::from(i) / 10.0, false))
+                .collect(),
+        };
+        let inks = Of::PROCESS.into_iter().chain([Of::Common]);
+        let print =
+            |i: u32, compensated| curve.on_print(Of::Common, f64::from(i) / 10.0, compensated);
         let made = Arc::new(wire::PressCurve {
             name: stored.name(),
             compensates: curve.compensates(),
-            first: [curve.first(false), curve.first(true)],
+            first: [curve.least_first(false), curve.least_first(true)],
             path: stored.path.clone(),
             points: curve.points().to_vec(),
             weakens: curve.weakens(),
@@ -356,6 +366,8 @@ impl Shared {
             prints: (0..=1000)
                 .map(|i| [print(i, false), print(i, true)])
                 .collect(),
+            inks: (inks.filter(|_| curve.per_ink())).map(ink).collect(),
+            past: curve.past(),
         });
         *kept = Some((stored.clone(), Arc::clone(&made)));
         made
@@ -462,10 +474,45 @@ fn meter(session: &Session, window: WindowId) -> Option<wire::Meter> {
         ppi: session.meter_ppi(window),
         shifted: shown_shift(view).is_some(),
         lent: shown_lends(view).is_some(),
-        print: flexo.then(|| wire::MeterPrint {
-            table: (session.shown_print(window)).map(|printed| printed.by.table().to_vec()),
+        print: flexo.then(|| match session.shown_print(window) {
+            Some(printed) => meter_print(view, &printed.by),
+            None => wire::MeterPrint {
+                table: None,
+                inks: Vec::new(),
+            },
         }),
     })
+}
+
+/// The tables of the print `by`: the common one, and those of the inks listed that print otherwise,
+/// hidden ones too, for the pop-up reads them all.
+fn meter_print(view: &crate::view::View, by: &ifpdf_view_qc::Flexo) -> wire::MeterPrint {
+    let mut made = HashMap::new();
+    let mut table = |of| made.entry(of).or_insert_with(|| by.table_by(of)).to_vec();
+    let listed = view.inks().list().iter();
+    let own = listed.map(|ink| (&ink.name, by.of(&ink.name)));
+    wire::MeterPrint {
+        table: Some(table(Of::Common)),
+        inks: own
+            .filter(|(_, of)| *of != Of::Common)
+            .map(|(ink, of)| wire::InkTable {
+                ink: ink.clone(),
+                table: table(of),
+            })
+            .collect(),
+    }
+}
+
+/// A curve's name of View's as the interface's.
+fn curve_of(of: Of) -> wire::CurveOf {
+    match of {
+        Of::Common => wire::CurveOf::Common,
+        Of::None => wire::CurveOf::None,
+        Of::Cyan => wire::CurveOf::Cyan,
+        Of::Magenta => wire::CurveOf::Magenta,
+        Of::Yellow => wire::CurveOf::Yellow,
+        Of::Black => wire::CurveOf::Black,
+    }
 }
 
 /// The inks a window shows, in print order, and every ink listed; `None` with no document. By the
@@ -475,7 +522,11 @@ pub(crate) fn inks(session: &Session, window: WindowId) -> Option<wire::Inks> {
     let view = session.view(window)?;
     view.document?;
     let shown = view.shown_inks_in(Overlay::Simple);
-    let (listed, substrate) = listed_inks(view);
+    let (mut listed, substrate) = listed_inks(view);
+    for ink in &mut listed {
+        let choice = ink.kind != wire::InkKind::Technical && Of::process(&ink.name).is_none();
+        ink.curve = choice.then(|| curve_of(session.flexo_ink(&ink.name)));
+    }
     Some(wire::Inks {
         inks: (shown.inks.into_iter())
             .map(|ink| wire::ShownInk {
@@ -500,7 +551,8 @@ fn ink_kind(kind: ifpdf_view_drawing::InkKind) -> wire::InkKind {
     }
 }
 
-/// Every ink listed for a view's document, shown or hidden, and its substrate.
+/// Every ink listed for a view's document, shown or hidden, and its substrate; the curves chosen for
+/// the inks are the session's ([`inks`]).
 pub(crate) fn listed_inks(view: &crate::view::View) -> (Vec<wire::ListedInk>, wire::Substrate) {
     use ifpdf_view_drawing::SubstrateKind as Kind;
     let inks = view.inks();
@@ -512,6 +564,7 @@ pub(crate) fn listed_inks(view: &crate::view::View) -> (Vec<wire::ListedInk>, wi
         own: inks.own_color_in(&ink.name, Overlay::Simple).0,
         chosen: inks.color(&ink.name).map(|color| color.rgb()),
         shade: inks.shade_shown(&ink.name, Overlay::Simple),
+        curve: None,
     });
     let substrate = view.substrate.drawn();
     let kind = match substrate.kind {

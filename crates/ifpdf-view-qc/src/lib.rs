@@ -39,7 +39,7 @@ pub mod layout;
 mod misregistration;
 mod sums;
 
-pub use curve::{CURVE_BYTES, Curve, Refused};
+pub use curve::{CURVE_BYTES, Curve, Of, Refused};
 pub use die::{DIE_TOLERANCE, DieCut, DieError, die_cut};
 pub use edge::{
     ALONG, BUDGET, HALF, LEAST, REACH, SAME, Strip, TOLERANCE, caught, normal, strip_box,
@@ -345,21 +345,24 @@ pub fn dot(tenths: u32) -> u8 {
 /// What a marking of the places with a weak ink is made with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Weak {
-    /// The inks' names, sorted.
-    pub inks: Vec<String>,
-    /// The least sample that is not weak: [`dot`] of the minimum dot.
-    pub dot: u8,
+    /// The inks' names, sorted, each with its least sample that is not weak: [`dot`] of its
+    /// minimum dot (`Flexo::dot_of`); none, the ink never prints and is weak in any sample.
+    pub inks: Vec<(String, Option<u8>)>,
 }
 
-/// The pixels of `tile` where an ink is weaker than the minimum dot, a byte a
+/// The pixels of `tile` where an ink is weaker than its minimum dot, a byte a
 /// pixel of its region as [`over`]'s mask: 255 where the sample v of at least one of the inks is
 /// 0 < v < dot, 0 elsewhere: no ink is not weak, nor is an ink at the dot itself, and weak inks
 /// do not add up. An ink with no plate in the tile is nowhere.
 pub fn weak(tile: &Tile, what: &Weak) -> Vec<u8> {
     let mut mask = vec![0u8; tile.region.width as usize * tile.region.height as usize];
-    for plate in what.inks.iter().filter_map(|name| tile.plate(name)) {
+    for (name, dot) in &what.inks {
+        let Some(plate) = tile.plate(name) else {
+            continue;
+        };
+        let weakest = dot.map_or(u8::MAX, |dot| dot.saturating_sub(1));
         for (marked, v) in mask.iter_mut().zip(&plate.samples) {
-            *marked |= if *v > 0 && *v < what.dot { 255 } else { 0 };
+            *marked |= if *v > 0 && *v <= weakest { 255 } else { 0 };
         }
     }
     mask

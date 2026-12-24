@@ -720,12 +720,15 @@ fn the_marking_is_the_windows() {
     bench.run("meter.limit", json!({ "percent": 300 }));
     mark(&mut bench, &stub, true);
     let covered = shown(&bench);
+    // The dot stands with each ink marked, so the other window has a document too.
+    let path = folder.0.join("inks.pdf");
+    bench.run_in(other, "file.open", json!({ "path": path }));
     bench.run_in(other, "check.pick", pick(BREAK, true));
     mark_by(&mut bench, &stub, BREAK, true);
     let dot = |bench: &Bench, window: WindowId| {
         let marking = marking(bench.session.view(window)?)?;
         match &marking.marks {
-            Marks::Weak(weak) => Some(weak.dot),
+            Marks::Weak(weak) => weak.inks.first().and_then(|(_, dot)| *dot),
             Marks::Over(_) | Marks::Overlap(_) => None,
         }
     };

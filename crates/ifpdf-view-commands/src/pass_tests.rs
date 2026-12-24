@@ -731,9 +731,13 @@ fn a_frame_is_read_again_in_other_inks() {
         bench.stub.let_all();
         bench.settle();
         assert_eq!(bench.framed_state(), "Read", "late {late}");
-        let view = bench.session.view(bench.window).unwrap();
-        let (listed, substrate) = crate::guest::listed_inks(view);
-        let now = format!("{listed:?} {substrate:?}");
+        let window = bench.window.0;
+        let wire::Answer::Inks(Some(inks)) =
+            bench.session.answer_for_test(wire::Query::Inks { window })
+        else {
+            panic!("the inks");
+        };
+        let now = format!("{:?} {:?}", inks.listed, inks.substrate);
         assert_eq!(framed().last(), Some(&now), "late {late}: the inks now");
         let first = framed()[0].clone();
         assert_eq!(framed().len(), 2, "late {late}");

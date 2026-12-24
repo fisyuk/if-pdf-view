@@ -51,7 +51,7 @@ fn mark_look(look: &wire::MarkLook) -> ifpdf_view_drawing::Look {
 /// What the print goes by, as an extension asks it: its numbers, or the press's curve where one is
 /// loaded.
 fn flexo_of(session: &Session, print: wire::Print) -> ifpdf_view_qc::Flexo {
-    use ifpdf_view_qc::{Curved, Flexo, Numbers};
+    use ifpdf_view_qc::{Flexo, Numbers};
     let numbers = |dot, prints, range| Flexo::Numbers(Numbers { dot, prints, range });
     match print {
         wire::Print::Numbers { dot, prints, range } => numbers(dot, prints, range),
@@ -60,12 +60,7 @@ fn flexo_of(session: &Session, print: wire::Print) -> ifpdf_view_qc::Flexo {
             dot,
             prints,
         } => match session.flexo_curve() {
-            Some(stored) => Flexo::Curve(Curved {
-                curve: Arc::clone(&stored.curve),
-                compensated,
-                dot,
-                prints,
-            }),
+            Some(stored) => session.curved(stored, compensated, dot, prints),
             None => session.flexo(),
         },
     }
@@ -114,7 +109,7 @@ fn treated(session: &Session, of: &str, window: WindowId, part: wire::Treatment)
                     let sums = own.then(|| session.page_sums(window)).flatten();
                     meter::over_of(view, limit, look, sums)
                 }
-                wire::MarkPass::Weak { dot } => breaks::marking(view, dot, look),
+                wire::MarkPass::Weak { dot } => breaks::marking(view, &session.flexo(), dot, look),
                 wire::MarkPass::Overlap => overlaps::marking(view, look),
             };
             Treatment {

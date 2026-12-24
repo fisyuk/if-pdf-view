@@ -124,6 +124,13 @@ impl Break {
                 note,
                 Text::Plain(" ".to_string()),
                 Text::message("break-curve", vec![("file", curve.name.clone())]),
+                // Each ink under its own number too.
+                match curve.inks.is_empty() {
+                    true => Text::Plain(String::new()),
+                    false => {
+                        Text::Join(vec![Text::Plain(" ".to_string()), key("break-curve-inks")])
+                    }
+                },
             ]),
             None => note,
         }))
@@ -133,9 +140,16 @@ impl Break {
         if !checked(reach, BREAK, window)? {
             return Ok(key("status-break-wait"));
         }
-        let tenths = press(reach, BREAK)?.dot;
+        let press = press(reach, BREAK)?;
+        let tenths = press.dot;
+        // By a curve per ink one may print only from a higher percent, or never.
+        let curve = press.curve.filter(|_| press.in_effect);
+        let later = curve.is_some_and(|curve| {
+            let mut firsts = curve.inks.iter().map(|ink| ink.first);
+            firsts.any(|first| first.is_none_or(|first| dot(first) > 1))
+        });
         // No sample lies under it: a clean page must not read as "nothing found".
-        if dot(tenths) <= 1 {
+        if dot(tenths) <= 1 && !later {
             return Ok(key("status-break-nothing"));
         }
         Ok(Text::message(

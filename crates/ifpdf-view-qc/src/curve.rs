@@ -2,7 +2,9 @@
 //! the file → percent on the print" joined by straight segments, measured by the printer, and, in
 //! the `.dgc` form, the plates' compensation made from them.
 //!
+//!
 
+use ifpdf_view_document::PROCESS;
 use serde::{Deserialize, Serialize};
 
 /// The most bytes a curve file may have.
@@ -13,6 +15,11 @@ const MOST_POINTS: usize = 1001;
 const STEPS: usize = 256;
 /// The least print, in percent, a plate holds a dot for, and the least minimum dot.
 const LEAST: f64 = 0.4;
+/// The `.acv` form: the first bytes of the two versions
+/// known, the most curves of a file, and the least and the most points of a curve.
+const ACV: [[u8; 2]; 2] = [[0, 4], [0, 5]];
+const ACV_CURVES: usize = 19;
+const ACV_POINTS: std::ops::RangeInclusive<usize> = 2..=19;
 /// The first bytes of the `.dgc` form.
 const SIGNATURE: [u8; 4] = [0xCC, 0xCF, 0xCB, 0xC0];
 /// The size of the short `.dgc` form.
@@ -23,10 +30,39 @@ fn kept(percent: f64) -> f64 {
     (percent * 10_000.0).round() / 10_000.0
 }
 
+/// By which of a file's curves an ink prints. An ink's own curve is that one and then
+/// the common one.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Of {
+    #[default]
+    Common,
+    /// No curve: the print is the file's.
+    None,
+    Cyan,
+    Magenta,
+    Yellow,
+    Black,
+}
+
+impl Of {
+    /// The process inks' own, in the order of [`PROCESS`].
+    pub const PROCESS: [Of; 4] = [Of::Cyan, Of::Magenta, Of::Yellow, Of::Black];
+
+    /// The own curve of the ink `name`; none of a spot ink.
+    pub fn process(name: &str) -> Option<Of> {
+        let mut own = PROCESS.iter().zip(Of::PROCESS);
+        own.find_map(|(process, of)| (*process == name).then_some(of))
+    }
+}
+
 /// A curve of the press.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Curve {
-    /// Percents "in the file → on the print", to 0.0001, sorted, from 0 to 100.
+    /// Percents "in the file → on the print", to 0.0001, sorted, from 0 to 100; of an `.acv` file
+    /// its common curve at 256 even steps.
     points: Vec<[f64; 2]>,
     /// What goes on the plate at 256 even steps, in percent; empty where the file has no
     /// compensation.
@@ -34,6 +70,14 @@ pub struct Curve {
     plates: Vec<f64>,
     /// Of a version over those known.
     newer: bool,
+    /// Of an `.acv` file the prints of Cyan, Magenta, Yellow and Black, each by its own curve and
+    /// then the common one, in percent at 256 even steps; empty of any other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inks: Vec<Vec<f64>>,
+    /// The file has a curve after the fifth that changes something: it names no ink and is left
+    /// out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    past: bool,
 }
 
 /// Why a file is not a curve; the commands name them `flexo.*`.
@@ -71,10 +115,12 @@ impl Curve {
             dgc(bytes)?
         } else if bytes.len() == SHORT && bytes.starts_with(&[0; 4]) {
             return Err(Refused::Short);
+        } else if ACV.iter().any(|version| bytes.starts_with(version)) {
+            acv(bytes)?
         } else {
             csv(&text(bytes)?)?
         };
-        let nothing = |compensated| curve.first(compensated) > 500;
+        let nothing = |compensated| curve.least_first(compensated) > 500;
         if nothing(false) || (!curve.plates.is_empty() && nothing(true)) {
             return Err(Refused::Nothing);
         }
@@ -93,10 +139,13 @@ impl Curve {
             && self.points.last().is_some_and(|p| p[0] == 100.0)
             && (3..=MOST_POINTS + 2).contains(&self.points.len());
         let plates = matches!(self.plates.len(), 0 | STEPS) && self.plates.iter().all(percent);
+        let inks = matches!(self.inks.len(), 0 | 4)
+            && (self.inks.iter()).all(|ink| ink.len() == STEPS && ink.iter().all(percent));
         points
             && plates
-            && self.first(false) <= 500
-            && (self.plates.is_empty() || self.first(true) <= 500)
+            && inks
+            && self.least_first(false) <= 500
+            && (self.plates.is_empty() || self.least_first(true) <= 500)
     }
 
     /// Whether the file holds the plates' compensation: two prints to choose from.
@@ -109,39 +158,65 @@ impl Curve {
         self.newer
     }
 
+    /// Whether the file has a curve for each process ink beside the common one.
+    pub fn per_ink(&self) -> bool {
+        !self.inks.is_empty()
+    }
+
+    /// Whether a curve of the file that names no ink was left out.
+    pub fn past(&self) -> bool {
+        self.past
+    }
+
     /// The points, the dots of the graph.
     pub fn points(&self) -> &[[f64; 2]] {
         &self.points
     }
 
-    /// The print of a tint of `percent` in the file: by the points, or, `compensated`, of the
-    /// plate the compensation makes of it.
-    pub fn on_print(&self, percent: f64, compensated: bool) -> f64 {
+    /// The print by the ink's own curve; none where `of` is no ink or the file has no such curve.
+    fn own(&self, of: Of) -> Option<&[f64]> {
+        let at = Of::PROCESS.iter().position(|own| *own == of)?;
+        self.inks.get(at).map(Vec::as_slice)
+    }
+
+    /// The print of a tint of `percent` in the file by the curve `of`, an ink's where the file has
+    /// one for each: by the points, or, `compensated`, of the plate the compensation makes of it.
+    pub fn on_print(&self, of: Of, percent: f64, compensated: bool) -> f64 {
+        if of == Of::None {
+            return percent;
+        }
+        if let Some(own) = self.own(of) {
+            return between(own, percent);
+        }
         let percent = match compensated && self.compensates() {
-            true => self.plate(percent),
+            true => between(&self.plates, percent),
             false => percent,
         };
         along(&self.points, percent)
     }
 
-    /// The plate's percent of a tint, between the compensation's even steps.
-    fn plate(&self, percent: f64) -> f64 {
-        let at = percent.clamp(0.0, 100.0) / 100.0 * 255.0;
-        let i = (at.floor() as usize).min(STEPS - 2);
-        match (self.plates.get(i), self.plates.get(i + 1)) {
-            (Some(a), Some(b)) => a + (b - a) * (at - i as f64),
-            _ => percent,
-        }
+    /// The least first printing point of the file's curves: the common one's and the inks',
+    /// whatever inks a document has.
+    pub fn least_first(&self, compensated: bool) -> u32 {
+        let inks = Of::PROCESS.into_iter().filter(|_| self.per_ink());
+        let firsts = inks
+            .chain([Of::Common])
+            .map(|of| self.first(of, compensated));
+        firsts.min().unwrap_or(u32::MAX)
     }
 
-    /// The first printing point in tenths of a percent, 0 where the curve prints from the start:
-    /// the points under 0.4 % in the file are passed over; where the first after them print
-    /// under 0.4 %, the file's percent of the first that prints. The compensated print's points
-    /// are its 256 steps. `u32::MAX` where nothing prints.
-    pub fn first(&self, compensated: bool) -> u32 {
+    /// The first printing point by the curve `of` in tenths of a percent, 0 where it prints from
+    /// the start: the points under 0.4 % in the file are passed over; where the first after them
+    /// print under 0.4 %, the file's percent of the first that prints. The compensated print's
+    /// points are its 256 steps, and so are an ink's. `u32::MAX` where nothing prints.
+    pub fn first(&self, of: Of, compensated: bool) -> u32 {
+        if of == Of::None {
+            return 0;
+        }
+        let by_steps = self.own(of).is_some() || (compensated && self.compensates());
         let steps = (0..STEPS).map(|i| i as f64 * 100.0 / 255.0);
-        let points: Box<dyn Iterator<Item = [f64; 2]>> = match compensated && self.compensates() {
-            true => Box::new(steps.map(|x| [x, self.on_print(x, true)])),
+        let points: Box<dyn Iterator<Item = [f64; 2]>> = match by_steps {
+            true => Box::new(steps.map(|x| [x, self.on_print(of, x, compensated)])),
             false => Box::new(self.points.iter().copied()),
         };
         let mut asked = points.filter(|[x, _]| *x >= LEAST).enumerate();
@@ -153,15 +228,30 @@ impl Curve {
     }
 
     /// Whether the print is lighter than the file by more than 2 points on average over the
-    /// scale, by the points: the plates' compensation, or the gain alone.
+    /// scale, by the points: the plates' compensation, or the gain alone. Of a file with a curve
+    /// per ink the mean of the four inks' prints: one made lighter on purpose is not told.
     pub fn weakens(&self) -> bool {
+        let on_print = |x: f64| match self.per_ink() {
+            true => (self.inks.iter().map(|ink| between(ink, x)).sum::<f64>()) / 4.0,
+            false => along(&self.points, x),
+        };
         let lighter = (0..=1000)
             .map(|t| {
                 let x = f64::from(t) / 10.0;
-                x - along(&self.points, x)
+                x - on_print(x)
             })
             .sum::<f64>();
         lighter / 1001.0 > 2.0
+    }
+}
+
+/// The value at `percent` of a list at even steps from 0 to 100 %, `percent` itself of none.
+fn between(steps: &[f64], percent: f64) -> f64 {
+    let at = percent.clamp(0.0, 100.0) / 100.0 * 255.0;
+    let i = (at.floor() as usize).min(STEPS - 2);
+    match (steps.get(i), steps.get(i + 1)) {
+        (Some(a), Some(b)) => a + (b - a) * (at - i as f64),
+        _ => percent,
     }
 }
 
@@ -210,6 +300,8 @@ fn curve(read: Vec<[f64; 2]>, plates: Vec<f64>, newer: bool) -> Result<Curve, Re
         points,
         plates,
         newer,
+        inks: Vec::new(),
+        past: false,
     })
 }
 
@@ -278,6 +370,124 @@ fn dgc(bytes: &[u8]) -> Result<Curve, Refused> {
         return Err(Refused::Many);
     }
     curve(points, plates, (version & 0x0F) > 3)
+}
+
+/// The `.acv` form: 2-byte integers, the high byte first: the version, the number of
+/// curves, then of each the number of its points and the points, the output before the input; 255
+/// is no ink, 0 full ink. The common curve comes first, then Cyan's, Magenta's, Yellow's and
+/// Black's; one that is not there changes nothing.
+fn acv(bytes: &[u8]) -> Result<Curve, Refused> {
+    let (numbers, odd) = bytes.as_chunks::<2>();
+    let mut numbers = numbers.iter().map(|two| u16::from_be_bytes(*two)).skip(1);
+    let mut next = || numbers.next().ok_or(Refused::Damaged);
+    let count = usize::from(next()?);
+    if !(1..=ACV_CURVES).contains(&count) {
+        return Err(Refused::Damaged);
+    }
+    let mut curves = Vec::with_capacity(count);
+    for _ in 0..count {
+        let points = usize::from(next()?);
+        if !ACV_POINTS.contains(&points) {
+            return Err(Refused::Damaged);
+        }
+        let mut curve: Vec<[u16; 2]> = Vec::with_capacity(points);
+        for _ in 0..points {
+            let [output, input] = [next()?, next()?];
+            let rises = curve.last().is_none_or(|[last, _]| *last < input);
+            if output > 255 || input > 255 || !rises {
+                return Err(Refused::Damaged);
+            }
+            curve.push([input, output]);
+        }
+        curves.push(curve);
+    }
+    if next().is_ok() || !odd.is_empty() {
+        return Err(Refused::Damaged);
+    }
+    let touched = |curve: &Vec<[u16; 2]>| curve.as_slice() != [[0, 0], [255, 255]];
+    let past = curves.iter().skip(5).any(touched);
+    curves.truncate(5);
+    if !curves.iter().any(touched) {
+        return Err(Refused::Points);
+    }
+    curves.resize(5, vec![[0, 0], [255, 255]]);
+    let mut splines = curves.iter().map(|curve| Spline::new(curve));
+    let common = splines.next().ok_or(Refused::Damaged)?;
+    // The print of step k of 255: of the value 255 − k, the ink's own curve before the common one.
+    let print = |own: Option<&Spline>, step: usize| {
+        let value = 255.0 - step as f64;
+        let value = own.map_or(value, |own| own.at(value));
+        kept((255.0 - common.at(value)) / 255.0 * 100.0)
+    };
+    Ok(Curve {
+        points: (0..STEPS)
+            .map(|step| [kept(step as f64 * 100.0 / 255.0), print(None, step)])
+            .collect(),
+        plates: Vec::new(),
+        newer: false,
+        inks: splines
+            .map(|own| (0..STEPS).map(|step| print(Some(&own), step)).collect())
+            .collect(),
+        past,
+    })
+}
+
+/// A natural cubic spline through the points of an `.acv` curve, the inputs rising: the second
+/// derivative is 0 at both ends, so two points are a straight line.
+struct Spline {
+    /// Input, output and the second derivative there.
+    knots: Vec<[f64; 3]>,
+}
+
+impl Spline {
+    fn new(points: &[[u16; 2]]) -> Spline {
+        let mut knots = points
+            .iter()
+            .map(|[x, y]| [f64::from(*x), f64::from(*y), 0.0])
+            .collect::<Vec<[f64; 3]>>();
+        // The system of three diagonals, swept down: of each inner point what is left of the
+        // factor of the next one's derivative, and of the right side.
+        let mut swept = vec![[0.0, 0.0]];
+        for three in knots.windows(3) {
+            let ([[x0, y0, _], [x1, y1, _], [x2, y2, _]], Some([factor, right])) =
+                (three, swept.last().copied())
+            else {
+                break;
+            };
+            let (before, after) = (x1 - x0, x2 - x1);
+            let bend = 6.0 * ((y2 - y1) / after - (y1 - y0) / before);
+            let own = 2.0 * (before + after) - before * factor;
+            swept.push([after / own, (bend - before * right) / own]);
+        }
+        let mut next = 0.0;
+        let inner = knots.iter_mut().zip(&swept).skip(1);
+        for (knot, [factor, right]) in inner.rev() {
+            next = right - factor * next;
+            knot[2] = next;
+        }
+        Spline { knots }
+    }
+
+    /// The value of `x`: beyond the first and the last point that point's own, and a spline that
+    /// leaves 0 to 255 cut to it.
+    fn at(&self, x: f64) -> f64 {
+        let after = self.knots.partition_point(|knot| knot[0] < x);
+        let pair = (
+            after.checked_sub(1).and_then(|i| self.knots.get(i)),
+            self.knots.get(after),
+        );
+        let y = match pair {
+            (Some([x0, y0, m0]), Some([x1, y1, m1])) => {
+                let step = x1 - x0;
+                let [a, b] = [(x1 - x) / step, (x - x0) / step];
+                let bend = (a * a * a - a) * m0 + (b * b * b - b) * m1;
+                a * y0 + b * y1 + bend * step * step / 6.0
+            }
+            (_, Some([_, y, _])) | (Some([_, y, _]), None) => *y,
+            (None, None) => x,
+        };
+        y.clamp(0.0, 255.0)
+    }
 }
 
 /// The text of a file: UTF-8, or UTF-16 with a byte order mark; with no other control sign than

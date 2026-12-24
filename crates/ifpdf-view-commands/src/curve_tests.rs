@@ -1,18 +1,22 @@
 //! The way Curve of Simulate Flexo: real curve files in the test's folder,
 //! the stub of `session_tests.rs`.
 
-use ifpdf_view_document::testing::{MADE_POINTS, curve_file, inks_pdf, made_csv, made_curve};
+use ifpdf_view_document::testing::{
+    ACV_UNTOUCHED, MADE_ACV, MADE_POINTS, acv_file, curve_file, inks_pdf, made_acv, made_csv,
+    made_curve,
+};
 use serde_json::json;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use ifpdf_view_extension as wire;
+use ifpdf_view_qc::{Marks, Of};
 
 use super::RunContext;
 use super::breaks::{gated, settle};
 use super::flexo::at_a_wake;
-use super::inks::{opened, points};
+use super::inks::{PANTONE, opened, points};
 use super::over::{pick, section, shown, state};
 use super::{Bench, Folder};
 use crate::{
@@ -137,6 +141,114 @@ fn the_minimum_dot_of_a_curve() {
     );
 }
 
+/// The table each ink of the window is printed by, as asked of its composites.
+fn tables(bench: &Bench) -> Vec<(String, [u8; 256])> {
+    let view = bench.session.view(bench.window).expect("a view");
+    let asked = view.treatment.as_deref().and_then(|t| t.print.as_ref());
+    let tables = &asked.expect("a print").print.tables;
+    let tables = tables.iter().map(|(ink, table)| (ink.clone(), **table));
+    tables.collect()
+}
+
+/// by the made `.acv` a spot ink prints as every ink by a file of its common
+/// curve alone, a process ink by its own; after `flexo.ink` as the ink chosen, or as the file from
+/// the minimum dot up; a process ink takes no other. One curve is for all whatever was chosen, and
+/// the choice is there again with the file.
+#[test]
+fn each_ink_by_its_curve() {
+    let folder = Folder::new("each-ink-by-its-curve");
+    let mut bench = flexo_bench(&folder);
+    let acv = folder.file("press.acv", &made_acv(4));
+    let common = folder.file("common.acv", &acv_file(4, &MADE_ACV[..1]));
+    let csv = folder.file("press_b.csv", &made_csv());
+    let of = |bench: &Bench, name: &str| {
+        let found = tables(bench).into_iter().find(|(ink, _)| ink == name);
+        found.expect("an ink that prints").1
+    };
+    let same = |bench: &Bench, what: &str| {
+        let all = tables(bench);
+        assert!(all.iter().all(|(_, table)| *table == all[0].1), "{what}");
+        all[0].1
+    };
+    load(&mut bench, &common);
+    bench.run("check.dot", json!({ "percent": 5 }));
+    settle(&mut bench);
+    let alone = same(&bench, "a file of the common curve alone");
+    load(&mut bench, &acv);
+    bench.run("check.dot", json!({ "percent": 5 }));
+    settle(&mut bench);
+    let own = ["Cyan", "Magenta", "Yellow", "Black"].map(|ink| of(&bench, ink));
+    assert!(own.iter().all(|table| *table != alone));
+    assert_eq!(of(&bench, PANTONE), alone, "the common curve");
+
+    let choose = |bench: &mut Bench, curve: &str| {
+        bench.run("flexo.ink", json!({ "ink": PANTONE, "curve": curve }));
+        settle(bench);
+        of(bench, PANTONE)
+    };
+    assert_eq!(choose(&mut bench, "none"), {
+        let mut file = std::array::from_fn(|v| v as u8);
+        file[..usize::from(ifpdf_view_qc::dot(50))].fill(0);
+        file
+    });
+    assert_eq!(choose(&mut bench, "cyan"), own[0]);
+    let process = json!({ "ink": "Cyan", "curve": "black" });
+    let refused = bench.try_run("flexo.ink", process).expect_err("refused");
+    assert_eq!(refused.code, "flexo.own");
+    load(&mut bench, &csv);
+    same(&bench, "one curve for all");
+    load(&mut bench, &acv);
+    assert_eq!(
+        of(&bench, PANTONE),
+        of(&bench, "Cyan"),
+        "the choice is kept"
+    );
+}
+
+/// the minimum dot starts at the least first printing point of the file's
+/// curves and goes no lower: by the common curve every ink prints from ink 26 of 255, 10.2 %, by
+/// Cyan's over it from 17, 6.7 % (16 gives 0.24 % on the print, 17 gives 0.66). Highlight Break
+/// marks each ink under its own number, and says so where the one number marks nothing.
+#[test]
+fn the_dot_of_the_earliest_ink() {
+    let folder = Folder::new("dot-of-the-earliest-ink");
+    let mut bench = flexo_bench(&folder);
+    let late: &[[u16; 2]] = &[[0, 0], [230, 255]];
+    let sooner: &[[u16; 2]] = &[[0, 0], [250, 240]];
+    let one = folder.file("sooner.acv", &acv_file(4, &[late, sooner]));
+    load(&mut bench, &one);
+    assert_eq!(bench.session.minimum_dot(), 67);
+    let refused = dot_refused(&mut bench, 6.6);
+    assert!(
+        refused.contains("flexo.first") && refused.contains("6.7"),
+        "{refused}"
+    );
+
+    let two = folder.file("later.acv", &acv_file(4, &[ACV_UNTOUCHED, late]));
+    load(&mut bench, &two);
+    bench.run("check.dot", json!({ "percent": 0.4 }));
+    bench.run("check.pick", pick(BREAK, true));
+    settle(&mut bench);
+    let view = bench.session.view(bench.window).expect("a view");
+    let asked = view.treatment.as_deref().and_then(|t| t.marking.as_ref());
+    let Marks::Weak(weak) = &asked.expect("a marking").marks else {
+        panic!("the marks of another tool");
+    };
+    let under = |name: &str| {
+        weak.inks
+            .iter()
+            .find(|(ink, _)| ink == name)
+            .expect("asked")
+            .1
+    };
+    assert_eq!(
+        ["Cyan", "Magenta"].map(under),
+        [102, 4].map(|t| Some(ifpdf_view_qc::dot(t)))
+    );
+    let status = state(&bench, bench.window).1;
+    assert_eq!(status.as_deref(), Some("Highlight break under 0.4 %"));
+}
+
 /// What the guests ask on the path of every frame is converted once and shared: the
 /// curve loaded, whose prints are the curve's own at each tenth of a percent, until another is
 /// loaded; the facts of each document's file information, two windows' in turns.
@@ -157,7 +269,7 @@ fn what_the_guests_ask_is_made_once() {
     assert_eq!(first.prints.len(), 1001);
     for (i, print) in first.prints.iter().enumerate() {
         let tint = i as f64 / 10.0;
-        let expected = [false, true].map(|compensated| own.on_print(tint, compensated));
+        let expected = [false, true].map(|compensated| own.on_print(Of::Common, tint, compensated));
         assert_eq!(*print, expected, "{tint} %");
     }
     load(&mut bench, &csv);
@@ -430,6 +542,70 @@ fn the_states_of_the_section() {
     seen(&bench, &want, "5. the made CSV");
     let at = "curve press_b.csv, minimum dot 2 %, prints at 5 %";
     says(&bench, at);
+
+    // 5a. A curve per ink: the same items but the ninth, the spot inks' rows, none for
+    // a process ink or a Technical one; the graph's lines, none over 0 before its ink prints.
+    let by_csv = items(&bench);
+    let acv = folder.file("press_e.acv", &made_acv(4));
+    bench.run("ink.kind", json!({ "ink": "Die cut", "kind": "technical" }));
+    load(&mut bench, &acv);
+    let of_acv = kinds(&bench);
+    let differ = (0..first.len()).filter(|at| of_acv.get(*at) != first.get(*at));
+    assert_eq!(
+        (of_acv.len(), differ.collect()),
+        (first.len(), vec![8]),
+        "{of_acv:?}"
+    );
+    let mut own = five;
+    own[1] = "Minimum dot [2.4] %";
+    let mut per_ink = lines(
+        "press_e.acv",
+        own,
+        ", Cyan, Magenta, Yellow, Black, Common",
+        &[],
+    );
+    let rows = ["PANTONE 485 C", "White"].map(|ink| {
+        let curves = "(Common), None, Cyan, Magenta, Yellow, Black";
+        [format!("# {ink}"), format!("{ink}: {curves}")]
+    });
+    per_ink.splice(per_ink.len() - 1.., rows.concat());
+    assert_eq!(tool_lines(&bench, w), per_ink, "5a. a curve per ink");
+    says(
+        &bench,
+        "curve press_e.acv, minimum dot 2.4 %, prints at 5 %",
+    );
+    let curve = &bench.session.flexo_curve().expect("a curve").curve;
+    let of = Of::PROCESS.into_iter().chain([Of::Common]);
+    let drawn = graph(&bench).expect("a graph");
+    assert!(drawn.line.is_empty() && drawn.dots.is_empty());
+    for (line, of) in drawn.lines.iter().zip(of) {
+        let first = f64::from(curve.first(of, false)) / 10.0;
+        let printed = line.at.iter().filter(|at| at[1] > 0.0).map(|at| at[0]);
+        let from = printed.fold(f64::INFINITY, f64::min);
+        let prints = if first <= 20.0 { first } else { f64::INFINITY };
+        assert_eq!(from, prints, "{:?}", line.name);
+    }
+    // Prints at from the lowest print at the minimum dot, 5 %, of the curves that print there.
+    bench.run("check.dot", json!({ "percent": 5 }));
+    settle(&mut bench);
+    let curve = &bench.session.flexo_curve().expect("a curve").curve;
+    let there = (Of::PROCESS.into_iter().chain([Of::Common]))
+        .filter(|of| curve.first(*of, false) <= 50)
+        .map(|of| curve.on_print(of, 5.0, false));
+    let there: Vec<f64> = there.collect();
+    assert!((2..5).contains(&there.len()), "some, not all: {there:?}");
+    let lowest = there.into_iter().fold(f64::INFINITY, f64::min);
+    assert_eq!(marks(&bench)[1][0], lowest, "5a. Prints at");
+    // A sixth curve that is not a straight line is left out, and the section says so.
+    let six = [&MADE_ACV[..], &[&[[0, 0], [230, 255]]]].concat();
+    let six = folder.file("press_f.acv", &acv_file(4, &six));
+    load(&mut bench, &six);
+    let past = "! The file also has a curve for a channel after Black. View does not know its ink \
+                and leaves the curve out.";
+    assert!(tool_lines(&bench, w).contains(&past.to_string()), "5a. six");
+    bench.run("ink.kind", json!({ "ink": "Die cut", "kind": "normal" }));
+    load(&mut bench, &csv);
+    assert_eq!(items(&bench), by_csv, "5. the CSV again");
     let read = shown(&bench);
     // A refused file: the reason, the former lines, the former image.
     let columns = folder.file("three.csv", b"1;3;4\n50;70;71\n");

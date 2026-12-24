@@ -7,6 +7,7 @@
 //! takes while it is the window's tool; the window then draws without edge smoothing
 //! (`View::ceiling`): a smoothed edge is a mean, which a press does not print.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ifpdf_view_drawing::Print;
@@ -29,17 +30,19 @@ pub const FLEXO_RANGE: CommandId = CommandId::new("flexo.range");
 pub const FLEXO_GRAPH: CommandId = CommandId::new("flexo.graph");
 
 /// The print of a view's inks `by` the numbers or a curve, from the file `file`: one table for
-/// all that print.
+/// all the inks that print by the same curve.
 pub(crate) fn printed(view: &View, by: Flexo, file: Option<String>) -> Printed {
-    let table = Arc::new(by.table());
+    let mut made = BTreeMap::new();
     let inks = printing_inks(view).into_iter();
-    Printed {
-        by,
-        file,
-        print: Print {
-            tables: inks.map(|ink| (ink, Arc::clone(&table))).collect(),
-        },
-    }
+    let tables = inks.map(|ink| {
+        let of = by.of(&ink);
+        let table = made.entry(of).or_insert_with(|| Arc::new(by.table_by(of)));
+        (ink, Arc::clone(table))
+    });
+    let print = Print {
+        tables: tables.collect(),
+    };
+    Printed { by, file, print }
 }
 
 /// The settings of Simulate Flexo read from the keys it kept before it became an extension:

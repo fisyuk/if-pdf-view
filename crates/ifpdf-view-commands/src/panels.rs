@@ -2233,10 +2233,13 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                     0 => String::new(),
                     count => format!(", {count} dots"),
                 };
+                let names =
+                    (graph.lines.iter()).map(|line| format!(", {}", text(texts, &line.name)));
                 out.push(format!(
-                    "{pad}/ {}, 0 to {}{dots}",
+                    "{pad}/ {}, 0 to {}{dots}{}",
                     text(texts, &graph.label),
-                    graph.most
+                    graph.most,
+                    names.collect::<String>()
                 ));
             }
         }
