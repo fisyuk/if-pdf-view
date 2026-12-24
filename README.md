@@ -4,7 +4,7 @@ ifPDF View is a free, open-source viewer of production PDF for print, with quali
 
 ## Download
 
-The official build for macOS, Windows and Linux is at <https://ifpdf.app>; to build View from this source, see "Building" below.
+The official build for macOS, Windows and Linux is at <https://ifpdf.app>. It is not a straight build of this repository: it also contains closed-source tools and comes under its own license. For open code only, build View from this source: see "Building" below.
 
 ## Report a problem
 
