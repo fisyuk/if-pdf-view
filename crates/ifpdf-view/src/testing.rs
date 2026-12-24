@@ -589,6 +589,7 @@ impl Bench {
     /// A key's press or release by the application's road (`app.rs`, `takes_key` and `Signal::Key`):
     /// what the field in use gives away runs as a chord, the rest goes to the widgets.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
+        let event = seen(event);
         let bound = |chord| frame::bound_chord(&self.shell, chord);
         match frame::takes_key(&self.state, &event, bound) {
             Some((chord, key)) => frame::run_taken(
@@ -701,6 +702,7 @@ impl PanelBench<'_> {
     /// As [`Bench::key_event`]: the key of a list opens that of the field in use. The release after
     /// a press that closed the window comes to nobody.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
+        let event = seen(event);
         let mut panels = self.bench.panels.iter();
         if event.state == KeyState::Up && !panels.any(|own| own.state.panel == self.panel) {
             return;
@@ -833,6 +835,7 @@ impl SettingsBench<'_> {
 
     /// As [`PanelBench::key_event`]; a press that closes the window has no release here.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
+        let event = seen(event);
         let own = self.bench.settings.as_mut();
         let own = own.expect("the settings window is closed");
         let shell = &mut self.bench.shell;
@@ -914,6 +917,15 @@ fn document_window(
     params.max_screenshot_size = 256 * TestHarnessParams::KIBIBYTE;
     let harness = TestHarness::create_with(default_property_set(), root, params);
     (harness, state)
+}
+
+/// A key as the windows see it: `app.rs` (`window_event`) gives a field's chord of another alphabet
+/// its Latin letter before anything else.
+pub(crate) fn seen(mut event: KeyboardEvent) -> KeyboardEvent {
+    if let Some(letter) = crate::keys::latin(&event) {
+        event.key = Logical::Character(letter.into());
+    }
+    event
 }
 
 /// A key no field gave away, by the application's road (`app.rs`, `window_event`): a chord types

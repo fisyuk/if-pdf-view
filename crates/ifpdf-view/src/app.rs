@@ -766,7 +766,22 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         self.state.handle_suspended(event_loop);
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, handle: HandleId, event: WindowEvent) {
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        handle: HandleId,
+        mut event: WindowEvent,
+    ) {
+        // Before anything sees the key: the toolkit goes by the character, so under a layout of
+        // another alphabet the chords of a field get their Latin letter (`keys::latin`).
+        if let WindowEvent::KeyboardInput { event: key, .. } = &mut event {
+            let modifiers = self.modifiers.get(&handle).copied().unwrap_or_default();
+            let pressed =
+                ui_events_winit::keyboard::from_winit_keyboard_event(key.clone(), modifiers);
+            if let Some(letter) = crate::keys::latin(&pressed) {
+                key.logical_key = masonry_winit::winit::keyboard::Key::Character(letter.into());
+            }
+        }
         match event {
             // A Mac's pressure trackpad sends the pressure among the moves; nothing here reads it.
             WindowEvent::CursorMoved { .. } | WindowEvent::TouchpadPressure { .. } => {}
@@ -2378,6 +2393,9 @@ impl Driver {
         );
         if app == AppWindow::About {
             crate::about_window::dress(ctx.render_root(id));
+        }
+        if let Some(state) = self.reports.get(&id) {
+            crate::report_window::caret(ctx.render_root(id), state);
         }
         let handle = ctx.window(id).handle().id();
         self.handles.insert(handle, id);

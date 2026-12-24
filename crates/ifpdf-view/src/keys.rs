@@ -24,22 +24,27 @@ pub(crate) fn of(event: &KeyboardEvent) -> Option<(Chord, KeyEvent)> {
 }
 
 /// Whether a text field must not get the key: a press of a character with Ctrl or Cmd held is a
-/// chord, and the toolkit's text area would type the character, in any alphabet. Not a, c, v and x
-/// with Primary, on which the toolkit acts; not Ctrl with Alt outside macOS: that is AltGr, which
-/// types.
+/// chord, and the toolkit's text area would type the character, in any alphabet. Not select all,
+/// copy, cut and paste with Primary ([`letter`]), on which the toolkit acts; not Ctrl with Alt
+/// outside macOS: that is AltGr, which types.
 pub(crate) fn types_nothing(event: &KeyboardEvent) -> bool {
-    let Logical::Character(text) = &event.key else {
+    if !matches!(event.key, Logical::Character(_)) {
         return false;
-    };
+    }
     let held = event.modifiers;
     if event.state != KeyState::Down || !(held.ctrl() || held.meta()) {
         return false;
     }
-    let types = !cfg!(target_os = "macos") && held.ctrl() && held.alt();
-    let edits = mods(held).primary
-        && (["a", "c", "v", "x"].iter()).any(|letter| text.eq_ignore_ascii_case(letter));
-    !types && !edits
+    let edits = mods(held).primary && letter(event).is_some();
+    !alt_gr(held) && !edits
 }
+
+fn alt_gr(held: Modifiers) -> bool {
+    !cfg!(target_os = "macos") && held.ctrl() && held.alt()
+}
+
+/// The letters of select all, copy, cut and paste, the only ones the toolkit acts on.
+const EDITING: [(&str, Key); 4] = [("a", Key::A), ("c", Key::C), ("v", Key::V), ("x", Key::X)];
 
 /// Which letter of select all, copy, cut and paste a key press is, whatever is held with it: by the
 /// character A, C, V or X in either case and, where the layout gives a character outside ASCII, by
@@ -52,16 +57,28 @@ pub(crate) fn letter(event: &KeyboardEvent) -> Option<Key> {
     let Logical::Character(text) = &event.key else {
         return None;
     };
-    if !text.is_ascii() {
-        return key(event).filter(|key| matches!(key, Key::A | Key::C | Key::V | Key::X));
+    let by_place = if text.is_ascii() { None } else { key(event) };
+    let mut editing = EDITING.iter().filter(|(letter, key)| match by_place {
+        Some(place) => *key == place,
+        None => text.eq_ignore_ascii_case(letter),
+    });
+    editing.next().map(|(_, key)| *key)
+}
+
+/// The Latin letter the toolkit is to see in place of the layout's character, for [`letter`] under a
+/// layout of another alphabet with Primary held: the key then does what it does under a Latin one.
+/// None where the character already is that letter, and under AltGr, which types.
+pub(crate) fn latin(event: &KeyboardEvent) -> Option<&'static str> {
+    let Logical::Character(text) = &event.key else {
+        return None;
+    };
+    let held = event.modifiers;
+    if text.is_ascii() || !mods(held).primary || alt_gr(held) {
+        return None;
     }
-    match text.to_ascii_lowercase().as_str() {
-        "a" => Some(Key::A),
-        "c" => Some(Key::C),
-        "v" => Some(Key::V),
-        "x" => Some(Key::X),
-        _ => None,
-    }
+    let found = letter(event)?;
+    let editing = EDITING.iter().find(|(_, key)| *key == found);
+    editing.map(|(letter, _)| *letter)
 }
 
 /// Whether the widget that has the keys is a text field's, in any window.
@@ -218,6 +235,50 @@ mod tests {
             };
             assert!(!super::types_nothing(&release), "{release:?}");
         }
+    }
+
+    /// under a Russian layout the chords of a field reach the toolkit as the Latin
+    /// letters, by the key's place; without Primary, and with AltGr, the key types; a Latin letter
+    /// goes by itself wherever it is (Dvorak). Defect: a field where Primary with A, C, X or V does
+    /// nothing, or AltGr's character lost.
+    #[test]
+    fn another_alphabets_chord_is_the_latin_one() {
+        let mac = cfg!(target_os = "macos");
+        let primary = if mac {
+            Modifiers::META
+        } else {
+            Modifiers::CONTROL
+        };
+        let press = |text: &str, code, modifiers| KeyboardEvent {
+            key: Logical::Character(text.into()),
+            code,
+            modifiers,
+            ..KeyboardEvent::default()
+        };
+        for (text, code, letter) in [
+            ("ф", Code::KeyA, "a"),
+            ("с", Code::KeyC, "c"),
+            ("ч", Code::KeyX, "x"),
+            ("м", Code::KeyV, "v"),
+        ] {
+            let chord = press(text, code, primary);
+            assert_eq!(super::latin(&chord), Some(letter), "{chord:?}");
+            assert!(!super::types_nothing(&chord), "{chord:?}");
+            for types in [Modifiers::empty(), Modifiers::CONTROL | Modifiers::ALT] {
+                if mac && !types.is_empty() {
+                    continue;
+                }
+                let typed = press(text, code, types);
+                assert_eq!(super::latin(&typed), None, "{typed:?}");
+                assert!(!super::types_nothing(&typed), "{typed:?}");
+            }
+        }
+        let dot_on_v = press(".", Code::KeyV, primary);
+        assert_eq!(super::latin(&dot_on_v), None);
+        assert!(super::types_nothing(&dot_on_v));
+        let v_elsewhere = press("v", Code::Period, primary);
+        assert_eq!(super::latin(&v_elsewhere), None);
+        assert_eq!(super::letter(&v_elsewhere), Some(Key::V));
     }
 
     /// a digit of the numpad is the top row's, with NumLock off it is no key of View's.

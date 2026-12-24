@@ -439,11 +439,32 @@ pub(crate) fn show(
         });
         state.bound = bound;
     }
-    let cleared = matches!(model.state, problem::State::Sent { .. }) && !model.busy;
+    // The form came back after a report was sent: the caret is in Title again.
+    if cleared(&model) && state.shown.as_ref().is_some_and(|shown| !cleared(shown)) {
+        caret(tree, state);
+    }
+    let cleared = cleared(&model);
     let retake = cleared && !model.shot && model.snapshot && model.window && !state.retaken;
     state.retaken = (state.retaken || retake) && !model.shot;
     state.shown = Some(model);
     retake.then(|| bare(REPORT_RETAKE.as_str()))
+}
+
+/// Whether the draft was cleared for the next report: sent, with its PDF settled.
+fn cleared(model: &Model) -> bool {
+    matches!(model.state, problem::State::Sent { .. }) && !model.busy
+}
+
+/// The caret in Title at the end of its words, nothing selected, so that a key or a paste adds to
+/// them: at the window's opening and where the form comes back.
+pub(crate) fn caret(tree: &mut impl Tree, state: &State) {
+    if tree.focus_text(state.title) {
+        // The words set again leave the caret at their end, nothing selected.
+        tree.edit(TITLE_AREA, |mut area| {
+            let words = area.widget.text().to_string();
+            TextArea::reset_text(&mut area, &words);
+        });
+    }
 }
 
 /// The rows under the texts, made for `model`; each control's binding into `bound`.
@@ -788,7 +809,7 @@ mod tests {
     use masonry::accesskit::{Action, ActionRequest, TreeId};
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
     use masonry::core::{
-        FromDynWidget, KeyboardEvent, TextEvent, Widget, WidgetId, WidgetMut, WidgetTag,
+        FromDynWidget, KeyboardEvent, Modifiers, TextEvent, Widget, WidgetId, WidgetMut, WidgetTag,
     };
     use masonry::peniko::ImageData;
     use masonry::theme::default_property_set;
@@ -811,6 +832,10 @@ mod tests {
             f: impl FnOnce(WidgetMut<'_, W>) -> R,
         ) -> R {
             self.edit_widget(tag, f)
+        }
+
+        fn focus_text(&mut self, id: WidgetId) -> bool {
+            crate::view::Tree::focus_text(self.render_root(), id)
         }
     }
 
@@ -992,6 +1017,80 @@ mod tests {
             id: id.to_string(),
             settings,
         }))
+    }
+
+    /// A press of `text`'s key with Primary, by the road of `app.rs`.
+    fn chord(bench: &mut Bench, text: &str, code: Code) {
+        let modifiers = if cfg!(target_os = "macos") {
+            Modifiers::META
+        } else {
+            Modifiers::CONTROL
+        };
+        let press = KeyboardEvent {
+            state: KeyState::Down,
+            key: Key::Character(text.into()),
+            code,
+            modifiers,
+            ..KeyboardEvent::default()
+        };
+        let event = TextEvent::Keyboard(crate::testing::seen(press));
+        bench.harness.process_text_event(event);
+    }
+
+    /// the window opens with the caret in Title, at the end of the words and with nothing
+    /// selected, over an empty draft and a kept one; under a Russian layout Primary with A and X
+    /// acts there. Defects: a paste or a first key that goes nowhere, or that erases a kept title.
+    #[test]
+    fn the_window_opens_in_title() {
+        let shot = picture();
+        for kept in ["", "Inks"] {
+            let model = Model {
+                title: kept.to_string(),
+                ..full(Language::ENGLISH, &shot)
+            };
+            let mut bench = bench(model, Some(&shot));
+            super::caret(bench.harness.render_root(), &bench.state);
+            assert_eq!(bench.harness.focused_widget_id(), Some(bench.state.title));
+            bench.harness.keyboard_type_chars("!");
+            let typed = json!({ "title": format!("{kept}!") });
+            assert_eq!(acted(&mut bench), run("report.edit", typed));
+            chord(&mut bench, "ф", Code::KeyA);
+            chord(&mut bench, "ч", Code::KeyX);
+            let cut = json!({ "title": "" });
+            assert_eq!(acted(&mut bench), run("report.edit", cut));
+        }
+    }
+
+    /// the form come back after a report was sent has the caret in Title again, once: a
+    /// later round leaves the caret where it was put.
+    #[test]
+    fn a_sent_reports_form_comes_back_in_title() {
+        let shot = picture();
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        let sending = Model {
+            busy: true,
+            state: Sending::Sending,
+            ..full(Language::ENGLISH, &shot)
+        };
+        let mut bench = bench(sending, Some(&shot));
+        let cleared = Model {
+            title: String::new(),
+            description: String::new(),
+            busy: false,
+            ..sent(Language::ENGLISH, &shot, true)
+        };
+        for field in [bench.state.title, bench.state.description] {
+            let _ = show(
+                &mut bench.harness,
+                &mut bench.state,
+                cleared.clone(),
+                Some(&shot),
+                texts,
+            );
+            assert_eq!(bench.harness.focused_widget_id(), Some(field));
+            bench.harness.focus_on(DESCRIPTION_AREA);
+        }
     }
 
     /// each control runs its command with its settings; Send disabled without a title or a
