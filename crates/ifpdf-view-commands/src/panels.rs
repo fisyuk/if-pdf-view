@@ -22,7 +22,7 @@ use crate::extension::{
     Content, Fact, Hover, Invocation, Lead, Panel, PanelSpec, PanelView, Registrar, Text, TreeItem,
 };
 use crate::info::{BOXES, InfoState, UNITS};
-use crate::inks::{Inks, PLACE_KEYS, ValueSource};
+use crate::inks::{Inks, PLACE_KEYS, ValueSource, percent};
 use crate::layers::{
     LAYER_ALL, LAYER_ALONE, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE, ViewLayers, name, path_text,
 };
@@ -174,18 +174,23 @@ fn inks(cx: &PanelView<'_>) -> Content {
         let color = color.or(inks.own_color(&name).0);
         let eye = if shown { "inks-hide" } else { "inks-show" };
         let kind = inks.kind(&name);
+        let covers = percent(inks.value(&name, inks.overlay()).1);
         let mark = match kind {
             InkKind::Normal => None,
-            InkKind::Opaque => Some("inks-opaque-tip"),
-            InkKind::Technical => Some("inks-technical-tip"),
-            InkKind::Varnish => Some("inks-varnish-tip"),
+            InkKind::Opaque if covers < 100 => Some(message(
+                "inks-opaque-tip-percent",
+                vec![("percent", covers.to_string())],
+            )),
+            InkKind::Opaque => Some(key("inks-opaque-tip")),
+            InkKind::Technical => Some(key("inks-technical-tip")),
+            InkKind::Varnish => Some(key("inks-varnish-tip")),
         };
         // The rule, then the kind's source.
-        let (source, opacity) = inks.kind_source(&name, kind);
+        let (source, opacity) = inks.kind_source(&name);
         let mark = mark.map(|tip| Content::KindMark {
             kind,
             tooltip: Text::Join(vec![
-                key(tip),
+                tip,
                 plain(" ("),
                 source_words(source, opacity),
                 plain(")"),
@@ -362,7 +367,7 @@ fn ink_details(cx: &PanelView<'_>) -> Content {
             Some("source-changed")
         } else if ink.swatch.is_none() {
             None
-        } else if !ink.spot || inks.shade_shown(name).is_some() {
+        } else if !ink.spot || inks.shade_shown(name, inks.overlay()).is_some() {
             // A process ink's color and the shade near the substrate are View's own.
             Some("source-default")
         } else {

@@ -22,10 +22,10 @@ use ifpdf_view_document::{Document, InkKind};
 use ifpdf_view_drawing::{
     Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP, Look, OVERLAP, Offsets, Part,
     Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInks, Substrate, TILE_SIDE, Tile,
-    TileCache, TileKey, ViewImage, apply_trial, cells_area, center_out, cover, fade_over, faults,
-    fetch, finer, ground_ppi, in_memory, lookup, mark_over, moved, on_substrate, outline_over,
-    part, print, printed, printed_cells, quick_first, render_around, render_level, render_map,
-    render_missing, tile_cells, tile_region, trial_split,
+    TileCache, TileKey, ViewImage, apply_levels, apply_trial, cells_area, center_out, cover,
+    fade_over, faults, fetch, finer, ground_ppi, in_memory, lookup, mark_over, moved, on_substrate,
+    outline_over, part, print, printed, printed_cells, quick_first, render_around, render_level,
+    render_map, render_missing, simulate, tile_cells, tile_region, trial_levels, trial_split,
     work::{Budget, Strips, with_strips},
 };
 
@@ -2266,7 +2266,7 @@ impl Session {
                             let mut own = shown.clone();
                             for ink in &mut own.inks {
                                 if ink.name == trial.ink {
-                                    ink.color = view.inks.shade_shown(&ink.name);
+                                    ink.color = view.inks.shade_drawn(&ink.name, shown.overlay);
                                 }
                             }
                             let owns = Asked::Held(owns);
@@ -2805,6 +2805,9 @@ impl Session {
             return false;
         };
         let (substrate, back) = (shown.substrate, shown.back);
+        let opacities: Vec<(String, u8)> = (shown.inks.into_iter())
+            .map(|ink| (ink.name, ink.opacity))
+            .collect();
         // A cell of which nothing can be shown has no base; a base always has its fold.
         let pair = |cell: &PictureCell| {
             let (fold, base) = (trial.folds.get(&cell.key)?, trial.bases.get(&cell.key)?);
@@ -2843,7 +2846,7 @@ impl Session {
         trial.applying = true;
         let handle = jobs.spawn(Job::new(move |_| {
             let mut image = image;
-            apply_bands(&mut image, &pairs, &fold, &substrate, back);
+            apply_bands(&mut image, &pairs, &fold, &opacities, &substrate, back);
             Ok(Box::new(Applied { image, key }))
         }));
         let log = self.job_spawned(Some(window), "apply", Vec::new());
@@ -3963,7 +3966,8 @@ fn cells_region(cells: &[(u32, u32)], raster: (u32, u32)) -> Option<Region> {
 /// tiles reduced; as the print has it, where the tool prints;
 /// `render.composite` of it covered by `cover` (or of the tile itself when nothing is
 /// covered), then the substrate laid under it by the covered tile's share,
-/// and with a marking its
+/// both by `simulate` where the
+/// Simulation mode mixes the tile's levels, and with a marking its
 /// places, by the tile's own planes, marked last, the tiles split by
 /// scoped threads over the job's grant from the process's budget; a stop is seen between
 /// tiles. A base job keeps each tile's fold planes, with their share, beside its base, and the
@@ -4048,24 +4052,48 @@ pub(super) fn composite_job(
                                 .and_then(|treatment| treatment.print.as_ref())
                                 .and_then(|by| print(tile, &shown.covering, &by.print))
                                 .map_or_else(|| Arc::clone(tile), Arc::new);
-                            let covered = cover(&printed, &shown.covering);
-                            let laid = covered.as_ref().map_or(&*printed, |c| c.tile());
-                            let mut composite =
-                                match render.composite(document, laid, &shown.composed) {
-                                    Ok(composite) => composite,
-                                    Err(DrawError::Canceled) => return Err(JobError::Stopped),
-                                    Err(error) => {
-                                        return Err(JobError::Failed(draw_error(&error)));
+                            let failed = |error: DrawError| match error {
+                                DrawError::Canceled => JobError::Stopped,
+                                error => JobError::Failed(draw_error(&error)),
+                            };
+                            // The Simulation mode's composite, on its substrate, where the tile
+                            // has a need of it; else the simple mode's.
+                            let lit = if keep {
+                                let Shown {
+                                    covering,
+                                    composed,
+                                    fold,
+                                    ..
+                                } = shown;
+                                trial_levels(
+                                    &**render, document, &printed, covering, composed, fold,
+                                )
+                                .map_err(failed)?
+                                .map(|(last, covered, levels)| (last, covered, Some(levels)))
+                            } else {
+                                simulate(&**render, document, &printed, &shown.covering)
+                                    .map_err(failed)?
+                                    .map(|composite| (composite, None, None))
+                            };
+                            let (mut composite, covered, levels) = match lit {
+                                Some(lit) => lit,
+                                None => {
+                                    let covered = cover(&printed, &shown.covering);
+                                    let laid = covered.as_ref().map_or(&*printed, |c| c.tile());
+                                    let mut composite = render
+                                        .composite(document, laid, &shown.composed)
+                                        .map_err(failed)?;
+                                    if lays {
+                                        let beneath = Beneath {
+                                            share: covered.as_ref().and_then(Covered::share),
+                                            substrate: &shown.covering.substrate,
+                                            back: shown.covering.back,
+                                        };
+                                        on_substrate(&mut composite.rgba, tile.region, &beneath);
                                     }
-                                };
-                            if lays {
-                                let beneath = Beneath {
-                                    share: covered.as_ref().and_then(Covered::share),
-                                    substrate: &shown.covering.substrate,
-                                    back: shown.covering.back,
-                                };
-                                on_substrate(&mut composite.rgba, tile.region, &beneath);
-                            }
+                                    (composite, covered, None)
+                                }
+                            };
                             // the artwork faded under View's marks,
                             // with or without the outlines; a base keeps it for the apply.
                             let fade = (shown.wire.as_deref()).map(|wire| wire.artwork);
@@ -4129,6 +4157,7 @@ pub(super) fn composite_job(
                                     }
                                     None => FoldPlanes::Tile(printed),
                                 },
+                                levels,
                                 marked,
                                 fade,
                                 outlines,
@@ -4193,13 +4222,15 @@ pub(super) fn composite_job(
 
 /// A trial's move into `image`: its rows split into bands of one tile row each, the bands
 /// split by scoped threads over the job's grant from the process's budget, each band
-/// the `apply_trial` of every tile meeting it, on `substrate` by each tile's share,
+/// the `apply_trial` of every tile meeting it, or of one with levels their `apply_levels` by the
+/// `opacities` of the inks, on `substrate` by each tile's share,
 /// then, with a marking, the tile's places marked over it, and in a mode its outlines.
 ///
 fn apply_bands(
     image: &mut ViewImage,
     pairs: &[(Arc<Fold>, Arc<Composite>)],
     fold: &[(String, [u8; 3])],
+    opacities: &[(String, u8)],
     substrate: &Substrate,
     back: bool,
 ) {
@@ -4210,6 +4241,9 @@ fn apply_bands(
         .iter()
         .map(|(name, rgb)| (name.as_str(), *rgb))
         .collect();
+    let opacities: Vec<(&str, u8)> = (opacities.iter())
+        .map(|(name, opacity)| (name.as_str(), *opacity))
+        .collect();
     let budget = Budget::process();
     let grant = budget.job(budget.threads());
     let mut bands: Vec<(usize, &mut [u8])> =
@@ -4217,7 +4251,7 @@ fn apply_bands(
     let per = bands.len().div_ceil(grant.threads().max(1)).max(1);
     std::thread::scope(|scope| {
         for group in bands.chunks_mut(per) {
-            let fold = &fold;
+            let (fold, opacities) = (&fold, &opacities);
             scope.spawn(move || {
                 for (index, band) in group.iter_mut() {
                     let top = origin.1 + TILE_SIDE * *index as u32;
@@ -4233,7 +4267,13 @@ fn apply_bands(
                             substrate,
                             back,
                         };
-                        apply_trial(base, tile, fold, &beneath, band, (origin.0, top), width);
+                        let at = (origin.0, top);
+                        match &kept.levels {
+                            Some(levels) => apply_levels(
+                                base, levels, tile, fold, opacities, &beneath, band, at, width,
+                            ),
+                            None => apply_trial(base, tile, fold, &beneath, band, at, width),
+                        }
                         // the order of the composite job, the fading under the marks.
                         if let Some(artwork) = kept.fade {
                             fade_over(region, artwork, band, (origin.0, top), width);

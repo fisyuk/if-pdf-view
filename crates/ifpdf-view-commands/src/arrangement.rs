@@ -170,6 +170,14 @@ pub struct Arrangement {
         skip_serializing_if = "is_prepare_default"
     )]
     pub prepare: bool,
+    /// "Ink Opacity", one for the application: how an ink of an
+    /// opacity between none and full is shown, by [`crate::OverlayMode::name`]; absent, or another
+    /// value, `simulation`.
+    #[serde(
+        default = "overlay_default",
+        skip_serializing_if = "is_overlay_default"
+    )]
+    pub overlay: String,
     /// The minimum dot in tenths of a percent, one for the application:
     /// 0, or 4 to 500; absent, 20. Stored only while
     /// not the default, as the two after it.
@@ -574,6 +582,10 @@ fn is_prepare_default(on: &bool) -> bool {
     *on == prepare_default()
 }
 
+fn is_overlay_default(mode: &String) -> bool {
+    *mode == overlay_default()
+}
+
 fn is_free_on_close_default(on: &bool) -> bool {
     *on == free_on_close_default()
 }
@@ -852,6 +864,10 @@ fn prepare_default() -> bool {
     true
 }
 
+fn overlay_default() -> String {
+    crate::OverlayMode::default().name().to_string()
+}
+
 fn free_on_close_default() -> bool {
     true
 }
@@ -936,6 +952,7 @@ impl Arrangement {
             around: around_default(),
             rest_order: rest_order_default(),
             prepare: prepare_default(),
+            overlay: overlay_default(),
             minimum_dot: minimum_dot_default(),
             break_color: mark_color_default(),
             break_fading: break_fading_default(),
@@ -1549,6 +1566,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     around: std::mem::take(&mut a.around),
                     rest_order: std::mem::take(&mut a.rest_order),
                     prepare: a.prepare,
+                    overlay: std::mem::take(&mut a.overlay),
                     minimum_dot: a.minimum_dot,
                     break_color: std::mem::take(&mut a.break_color),
                     break_fading: a.break_fading,

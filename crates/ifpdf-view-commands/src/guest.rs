@@ -46,6 +46,8 @@ use finder::GuestFinder;
 pub(crate) use format::{Format, claims};
 use panel::GuestPanel;
 pub use query::Before;
+#[cfg(test)]
+pub(crate) use query::inks as told_inks;
 use query::look;
 pub(crate) use query::{Shared, listed_inks};
 pub(crate) use readers::{IDLE, Readers};

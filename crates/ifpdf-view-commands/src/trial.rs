@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ifpdf_view_drawing::{Composite, Covered, Look, Tile, TileKey, ViewImage};
+use ifpdf_view_drawing::{Composite, Covered, Look, Tile, TileKey, TrialLevels, ViewImage};
 
 use super::schedule::Parts;
 use super::{Kind, Session, WindowId};
@@ -48,6 +48,8 @@ impl FoldPlanes {
 #[derive(Debug)]
 pub(crate) struct Fold {
     pub planes: FoldPlanes,
+    /// The levels over the base in the Simulation mode, where the tile has them.
+    pub levels: Option<TrialLevels>,
     pub marked: Option<(Vec<u8>, Look)>,
     pub fade: Option<u8>,
     pub outlines: Option<Vec<u8>>,

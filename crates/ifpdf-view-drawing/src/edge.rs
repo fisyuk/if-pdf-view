@@ -37,7 +37,9 @@ const NEAR: i32 = 4;
 /// A substrate other than white paper is laid after this, by the share the covering inks leave
 /// uncovered, a mean of the pixel too. Where a covering ink ends at the edge, the far side would be
 /// mixed in as white paper and the substrate laid over that mean: a dark build over White on a
-/// brown board came out lighter than both its sides. Such an edge keeps its color.
+/// brown board came out lighter than both its sides. Such an edge keeps its color. In the
+/// Simulation mode the substrate is in the mixed picture already (`light.rs`), which this is told
+/// as white paper: such an edge is even there.
 pub(crate) fn even(rgba: &mut [u8], tile: &Tile, shown: &ShownInks) {
     if tile.key.k < 2 {
         return;

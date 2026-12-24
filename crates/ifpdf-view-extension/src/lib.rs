@@ -2417,7 +2417,7 @@ pub struct ListedInk {
     pub shade: Option<[u8; 3]>,
 }
 
-/// An ink shown: its name, its color (none: not known), its kind and its opacity in percent.
+/// An ink shown: its name, its color (none: not known), its kind and its opacity, 0 to 255 (full).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShownInk {

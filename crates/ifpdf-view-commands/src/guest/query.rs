@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ifpdf_view_document::FileInfo;
+use ifpdf_view_drawing::Overlay;
 use ifpdf_view_extension as wire;
 use serde_json::Value;
 
@@ -467,11 +468,13 @@ fn meter(session: &Session, window: WindowId) -> Option<wire::Meter> {
     })
 }
 
-/// The inks a window shows, in print order, and every ink listed; `None` with no document.
-fn inks(session: &Session, window: WindowId) -> Option<wire::Inks> {
+/// The inks a window shows, in print order, and every ink listed; `None` with no document. By the
+/// simple reading whatever the mode, as [`listed_inks`]: the interface knows an ink that covers
+/// and one that does not.
+pub(crate) fn inks(session: &Session, window: WindowId) -> Option<wire::Inks> {
     let view = session.view(window)?;
     view.document?;
-    let shown = session.shown_inks(window);
+    let shown = view.shown_inks_in(Overlay::Simple);
     let (listed, substrate) = listed_inks(view);
     Some(wire::Inks {
         inks: (shown.inks.into_iter())
@@ -505,10 +508,10 @@ pub(crate) fn listed_inks(view: &crate::view::View) -> (Vec<wire::ListedInk>, wi
         name: ink.name.clone(),
         on_page: ink.on_page,
         shown: inks.is_shown(&ink.name),
-        kind: ink_kind(inks.kind(&ink.name)),
-        own: inks.own_color(&ink.name).0,
+        kind: ink_kind(inks.kind_in(&ink.name, Overlay::Simple)),
+        own: inks.own_color_in(&ink.name, Overlay::Simple).0,
         chosen: inks.color(&ink.name).map(|color| color.rgb()),
-        shade: inks.shade_shown(&ink.name),
+        shade: inks.shade_shown(&ink.name, Overlay::Simple),
     });
     let substrate = view.substrate.drawn();
     let kind = match substrate.kind {

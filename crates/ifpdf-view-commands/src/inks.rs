@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ifpdf_view_document::{Applied, FileKind, FileValues, source_order};
-use ifpdf_view_drawing::{InkKind, ShownInk, ShownInks, Substrate, SubstrateKind, shade};
+use ifpdf_view_drawing::{
+    InkKind, Overlay, ShownInk, ShownInks, Substrate, SubstrateKind, shade, shaded,
+};
 use ifpdf_view_host::{InkClass, InkDefinition};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -125,6 +127,33 @@ pub enum ValueSource {
 /// A source's kind of one ink and its opacity (0–255), by the source that gives it.
 type Sourced = (InkKind, u8, ValueSource);
 
+/// A kind with its opacity (0–255): a value of an ink, whoever gave it, as the modes read it.
+type Pair = (InkKind, u8);
+
+/// `kind` with `opacity`, as its giver has them, read in `overlay`.
+/// Simple: Opaque from 128 up, else Normal; Simulation: Opaque at its opacity,
+/// Normal below one percent.
+fn read((kind, opacity): Pair, overlay: Overlay) -> Pair {
+    match kind {
+        InkKind::Technical | InkKind::Varnish => (kind, kind.opacity()),
+        InkKind::Normal | InkKind::Opaque => match overlay {
+            Overlay::Simple if opacity >= 128 => (InkKind::Opaque, u8::MAX),
+            Overlay::Simulation if opacity >= 2 => (InkKind::Opaque, opacity),
+            _ => (InkKind::Normal, 0),
+        },
+    }
+}
+
+/// An opacity (0–255) in percent, rounded.
+pub(crate) fn percent(opacity: u8) -> u8 {
+    ((u32::from(opacity) * 100 + 127) / 255) as u8
+}
+
+/// Whether two values are one: the kind and the percent.
+fn same(a: Pair, b: Pair) -> bool {
+    a.0 == b.0 && percent(a.1) == percent(b.1)
+}
+
 /// The inks of a window's view.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inks {
@@ -165,6 +194,9 @@ pub struct Inks {
     pub(crate) kinds: BTreeMap<String, InkKind>,
     /// The user's moves in turn: the ink, then the ink it follows, `None` for first.
     pub(crate) moves: Vec<(String, Option<String>)>,
+    /// How the values are read: the session's, the same in every
+    /// window.
+    pub(crate) overlay: Overlay,
 }
 
 impl Inks {
@@ -246,12 +278,18 @@ impl Inks {
         self.colors.get(ink)
     }
 
-    /// The inks of a new view over the library.
-    pub(crate) fn of(methods: Arc<Methods>) -> Inks {
+    /// The inks of a new view over the library, read in `overlay`.
+    pub(crate) fn of(methods: Arc<Methods>, overlay: Overlay) -> Inks {
         Inks {
             methods,
+            overlay,
             ..Inks::default()
         }
+    }
+
+    /// The mode the values are read in.
+    pub fn overlay(&self) -> Overlay {
+        self.overlay
     }
 
     /// The library anew: the kinds the methods bring are worked out again; what the user set
@@ -292,11 +330,18 @@ impl Inks {
         self.kinds.get(ink).copied()
     }
 
-    /// The kind, its opacity and its source with `method` as the ink's (`None`: Not Set), the
+    /// The kind read in the mode in force, its opacity as the source gives it and its source, with
+    /// `method` as the ink's (`None`: Not Set), the
     /// user's own kind left out: a method that is not the file's counts as chosen. The first
     /// that speaks: a chosen method's kind, the host's, the file's, the file's method's, else
     /// Normal. A method's kind goes to a spot ink alone and never over Technical or Varnish.
     pub fn kind_under(&self, ink: &str, method: Option<&MethodName>) -> (InkKind, u8, ValueSource) {
+        let (kind, opacity, source) = self.value_under(ink, method);
+        (read((kind, opacity), self.overlay).0, opacity, source)
+    }
+
+    /// [`Inks::kind_under`], the kind as the source gives it.
+    fn value_under(&self, ink: &str, method: Option<&MethodName>) -> Sourced {
         let given = self.given.get(ink).copied();
         let brought = method
             .filter(|_| self.list.iter().any(|one| one.name == ink && one.spot))
@@ -319,20 +364,54 @@ impl Inks {
         given.unwrap_or((InkKind::Normal, 0, ValueSource::Default))
     }
 
-    /// The kind of `ink` that applies: the user's, else the source's, else Normal.
+    /// The kind of `ink` that applies: the user's, else the source's, else Normal; read
+    /// in the mode in force.
     pub fn kind(&self, ink: &str) -> InkKind {
-        self.kinds
-            .get(ink)
-            .copied()
-            .unwrap_or_else(|| self.source_kind(ink))
+        self.kind_in(ink, self.overlay)
+    }
+
+    /// [`Inks::kind`] read in `overlay`.
+    pub fn kind_in(&self, ink: &str, overlay: Overlay) -> InkKind {
+        self.value(ink, overlay).0
+    }
+
+    /// The kind and the opacity of `ink` that apply, read in `overlay`.
+    pub(crate) fn value(&self, ink: &str, overlay: Overlay) -> Pair {
+        read(
+            self.own_value(ink).unwrap_or(self.given_value(ink)),
+            overlay,
+        )
+    }
+
+    /// The user's own value: the kind by hand with that kind's own opacity.
+    fn own_value(&self, ink: &str) -> Option<Pair> {
+        self.kinds.get(ink).map(|kind| (*kind, kind.opacity()))
+    }
+
+    /// The sources' value of `ink`, its method's among them, as they give it.
+    fn given_value(&self, ink: &str) -> Pair {
+        let sourced = self.sourced.get(ink);
+        sourced.map_or((InkKind::Normal, 0), |(kind, opacity, _)| (*kind, *opacity))
+    }
+
+    /// Whether the user's value of `ink` is other than its source's as both are read in `overlay`.
+    /// In Simulation the reading is the value itself, by kind and percent.
+    fn differs(&self, ink: &str, overlay: Overlay) -> bool {
+        self.own_value(ink)
+            .is_some_and(|own| !same(read(own, overlay), read(self.given_value(ink), overlay)))
+    }
+
+    /// How many inks the user has given a value other than their source's, whatever the mode.
+    pub(crate) fn own_values(&self) -> usize {
+        let own = self.kinds.keys();
+        own.filter(|ink| self.differs(ink, Overlay::Simulation))
+            .count()
     }
 
     /// The kind the sources give `ink`, its method among them: [`Inks::kind_under`] of the method
     /// that applies, so a chosen method's kind can go over the host's.
     pub fn source_kind(&self, ink: &str) -> InkKind {
-        self.sourced
-            .get(ink)
-            .map_or(InkKind::Normal, |(kind, ..)| *kind)
+        read(self.given_value(ink), self.overlay).0
     }
 
     /// The opacity (0–255) the sources keep for `ink`, `None` where no source gives a kind.
@@ -346,13 +425,11 @@ impl Inks {
     /// Where the kind of `ink` comes from: `Changed` while the user's differs from the
     /// source's; an equal one kept while a source is pending reads as the source's.
     pub fn source_of_kind(&self, ink: &str) -> ValueSource {
-        match self.kinds.get(ink) {
-            Some(kind) if *kind != self.source_kind(ink) => ValueSource::Changed,
-            _ => self
-                .sourced
-                .get(ink)
-                .map_or(ValueSource::Default, |(.., source)| *source),
+        if self.differs(ink, self.overlay) {
+            return ValueSource::Changed;
         }
+        let sourced = self.sourced.get(ink);
+        sourced.map_or(ValueSource::Default, |(.., source)| *source)
     }
 
     /// Where the place of `ink` comes from: `Changed` for an ink the user moved, else the
@@ -367,17 +444,37 @@ impl Inks {
         self.file_place(ink)
     }
 
-    /// The source of `kind` as `ink`'s kind, pending in a picker or applied, and the
-    /// opacity the source keeps: `Changed` while it differs from the source's kind.
-    pub fn kind_source(&self, ink: &str, kind: InkKind) -> (ValueSource, Option<u8>) {
-        if kind != self.source_kind(ink) {
-            return (ValueSource::Changed, None);
+    /// The source of the kind of `ink` that applies and the number its words carry: the
+    /// opacity the source keeps, in the simple mode alone.
+    pub fn kind_source(&self, ink: &str) -> (ValueSource, Option<u8>) {
+        let source = self.source_of_kind(ink);
+        let worded = self.overlay == Overlay::Simple && source != ValueSource::Changed;
+        let opacity = worded.then(|| self.source_opacity(ink)).flatten();
+        (source, opacity)
+    }
+
+    /// What `ink` has in the mode in force with `method` as its own, after `ink.kind` with `kind` or
+    /// with no such command: its opacity in percent, its source, and the number the source's words
+    /// carry, as [`Inks::kind_source`] gives it. A value by hand equal to its source's, by the kind
+    /// and the percent, reads as that.
+    pub fn value_after(
+        &self,
+        ink: &str,
+        method: Option<&MethodName>,
+        kind: Option<InkKind>,
+    ) -> (u8, ValueSource, Option<u8>) {
+        let (given, opacity, source) = self.value_under(ink, method);
+        let under = read((given, opacity), self.overlay);
+        let own = match kind {
+            Some(kind) => (kind != under.0).then(|| (kind, kind.opacity())),
+            None => self.own_value(ink),
+        };
+        let has = own.map_or(under, |own| read(own, self.overlay));
+        if !same(has, under) {
+            return (percent(has.1), ValueSource::Changed, None);
         }
-        let source = self
-            .sourced
-            .get(ink)
-            .map_or(ValueSource::Default, |(.., source)| *source);
-        (source, self.source_opacity(ink))
+        let worded = (self.overlay == Overlay::Simple).then_some(opacity);
+        (percent(has.1), source, worded)
     }
 
     /// The source of `place` (from 1) as `ink`'s place in the print order, pending in a picker:
@@ -416,11 +513,10 @@ impl Inks {
         self.file.is_none() || self.host.is_none()
     }
 
-    /// Whether any ink's kind differs from its source's.
+    /// Whether any ink's value differs from its source's in the mode in force.
     pub fn kinds_changed(&self) -> bool {
-        self.kinds
-            .iter()
-            .any(|(ink, kind)| *kind != self.source_kind(ink))
+        let mut own = self.kinds.keys();
+        own.any(|ink| self.differs(ink, self.overlay))
     }
 
     /// Whether a value of `source` applies and makes a difference. `File` or `Host`: a kind not
@@ -430,14 +526,15 @@ impl Inks {
         if source == ValueSource::Method {
             return self.list.iter().any(|ink| {
                 let name = &ink.name;
+                let (kind, opacity, _) = self.value_under(name, None);
+                let without = read((kind, opacity), self.overlay);
                 self.source_of_kind(name) == ValueSource::Method
-                    && self.kind(name) != self.kind_under(name, None).0
+                    && !same(self.value(name, self.overlay), without)
             });
         }
-        let kind = self
-            .sourced
-            .values()
-            .any(|(kind, _, from)| *from == source && *kind != InkKind::Normal);
+        let kind = (self.sourced.values()).any(|(kind, opacity, from)| {
+            *from == source && read((*kind, *opacity), self.overlay).0 != InkKind::Normal
+        });
         let below = self.file_order();
         let order = match source {
             ValueSource::File => below != self.plates,
@@ -454,25 +551,46 @@ impl Inks {
     /// The own color of `ink` and its Lab: the shade while its kind is Opaque,
     /// Technical or Varnish and the shade is set, else the swatch.
     pub fn own_color(&self, ink: &str) -> (Option<[u8; 3]>, Option<[f32; 3]>) {
-        self.find(ink)
-            .map_or((None, None), |listed| listed.own(self.kind(ink)))
+        self.own_color_in(ink, self.overlay)
     }
 
-    /// The color `ink` is shown in: the user's, else the shade while it is the own color.
-    pub fn shown_color(&self, ink: &str) -> Option<[u8; 3]> {
+    /// [`Inks::own_color`] by the kind read in `overlay`.
+    pub(crate) fn own_color_in(
+        &self,
+        ink: &str,
+        overlay: Overlay,
+    ) -> (Option<[u8; 3]>, Option<[f32; 3]>) {
+        self.find(ink).map_or((None, None), |listed| {
+            listed.own(self.kind_in(ink, overlay))
+        })
+    }
+
+    /// The color `ink` is shown in in `overlay`: the user's, else [`Inks::shade_drawn`].
+    pub(crate) fn shown_color(&self, ink: &str, overlay: Overlay) -> Option<[u8; 3]> {
         self.colors
             .get(ink)
             .map(DisplayColor::rgb)
-            .or_else(|| self.shade_shown(ink))
+            .or_else(|| self.shade_drawn(ink, overlay))
     }
 
-    /// The shade while it is the own color of `ink`; `None` while the own color is the swatch.
-    pub fn shade_shown(&self, ink: &str) -> Option<[u8; 3]> {
+    /// The shade while it is the own color of `ink` in `overlay`: that of its solid, whatever its
+    /// opacity; `None` while the own color is the swatch.
+    pub(crate) fn shade_shown(&self, ink: &str, overlay: Overlay) -> Option<[u8; 3]> {
         let listed = self.find(ink)?;
         listed
             .shade
-            .filter(|_| self.kind(ink).shaded())
+            .filter(|_| self.kind_in(ink, overlay).shaded())
             .map(|(rgb, _)| rgb)
+    }
+
+    /// The shade the page shows `ink` in: an Opaque ink's grows with its opacity from the swatch.
+    ///
+    pub(crate) fn shade_drawn(&self, ink: &str, overlay: Overlay) -> Option<[u8; 3]> {
+        let shade = self.shade_shown(ink, overlay)?;
+        match (self.value(ink, overlay), self.find(ink)?.swatch) {
+            ((InkKind::Opaque, opacity), Some(swatch)) => Some(shaded(swatch, shade, opacity)),
+            _ => Some(shade),
+        }
     }
 
     /// Lists `plates` (the inks in plate order) under the sources' values with the
@@ -485,8 +603,8 @@ impl Inks {
     }
 
     /// The sources' kinds and the source order from the file's values and the host's
-    /// definitions over the plate order; once no source is pending, a user's kind equal to its
-    /// source's is dropped.
+    /// definitions over the plate order; once no source is pending, a user's value equal to its
+    /// source's, by kind and percent, is dropped.
     fn resolve(&mut self) {
         let empty = FileValues::default();
         let file = self.file.as_ref().unwrap_or(&empty);
@@ -552,7 +670,11 @@ impl Inks {
         if !self.pending() {
             // An ink with a method keeps a kind equal to its source's: the library may change.
             let mut kinds = std::mem::take(&mut self.kinds);
-            kinds.retain(|ink, kind| self.method(ink).is_some() || *kind != self.source_kind(ink));
+            kinds.retain(|ink, kind| {
+                let own = (*kind, kind.opacity());
+                let given = read(self.given_value(ink), Overlay::Simulation);
+                self.method(ink).is_some() || !same(own, given)
+            });
             self.kinds = kinds;
         }
     }
@@ -564,7 +686,7 @@ impl Inks {
             .iter()
             .filter_map(|ink| {
                 let method = self.method(&ink.name);
-                let value = self.kind_under(&ink.name, method.as_ref());
+                let value = self.value_under(&ink.name, method.as_ref());
                 (value.2 != ValueSource::Default).then(|| (ink.name.clone(), value))
             })
             .collect();
@@ -625,19 +747,25 @@ impl Inks {
     /// shown ink with a plate on the page, the shown inks with none left out; with two or more
     /// shown the switch has no effect.
     pub fn shown(&self) -> ShownInks {
+        self.shown_in(self.overlay)
+    }
+
+    /// [`Inks::shown`] read in `overlay`.
+    pub(crate) fn shown_in(&self, overlay: Overlay) -> ShownInks {
         let shown = |name: &str| {
-            let kind = self.kind(name);
+            let (kind, opacity) = self.value(name, overlay);
             ShownInk {
                 name: name.to_string(),
-                color: self.shown_color(name),
+                color: self.shown_color(name, overlay),
                 kind,
-                opacity: kind.opacity(),
+                opacity,
             }
         };
         match self.lone() {
             Some(lone) if self.alone.is_some() || self.black => ShownInks {
                 inks: vec![shown(lone)],
                 black: self.black,
+                overlay,
                 ..ShownInks::default()
             },
             _ => ShownInks {
@@ -647,6 +775,7 @@ impl Inks {
                     .filter(|ink| !self.hidden.contains(&ink.name))
                     .map(|ink| shown(&ink.name))
                     .collect(),
+                overlay,
                 ..ShownInks::default()
             },
         }
@@ -1128,7 +1257,8 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         spec: Spec::new(INK_KIND),
         act: |_, _, inks, s| {
             inks.known(&s.ink)?;
-            // The source's kind clears the change.
+            // The source's kind as the mode in force reads it clears the change: the ink
+            // has the source's opacity again.
             let kind = InkKind::from(s.kind);
             if kind == inks.source_kind(&s.ink) {
                 inks.kinds.remove(&s.ink);

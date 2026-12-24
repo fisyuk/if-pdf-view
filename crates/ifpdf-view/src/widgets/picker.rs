@@ -41,6 +41,10 @@
 //! opening upward from y 304) has at most eleven rows of 24, the last "Manage Printing Methods…",
 //! and the wheel goes through the rest. In a window too low for the box above the side panel's
 //! bottom it ends 8 above the window's bottom.
+//!
+//! in the Simulation mode an ink's picker is 28 taller,
+//! 384 × 428: under Kind (y 304–328) the "Opacity" row, the opacity OK would leave as plain text and
+//! the source of the value, Kind's own; the rows and the buttons under it are 28 lower.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -56,7 +60,7 @@ use masonry::core::{
 };
 use masonry::dpi::{LogicalPosition, PhysicalPosition};
 use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, BezPath, Circle, Point, Rect, RoundedRect, Size, Stroke};
+use masonry::kurbo::{Axis, BezPath, Circle, Point, Rect, RoundedRect, Size, Stroke, Vec2};
 use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::peniko::{Color, Gradient};
 use masonry::properties::ContentColor;
@@ -101,13 +105,19 @@ const METHOD_ROW: (f64, f64) = (304.0, 328.0);
 const METHOD: Rect = Rect::new(128.0, 304.0, 256.0, 328.0);
 const METHOD_LIST: (f64, f64) = (128.0, 372.0);
 const METHOD_ROWS: usize = 11;
+
+
+const OPACITY_ROW: (f64, f64) = METHOD_ROW;
+const OPACITY_ROOM: f64 = 28.0;
 /// A wheel notch's travel, the scrolled columns' (`widgets/scroll.rs`).
 const WHEEL: f64 = 120.0;
 
-/// The method list's place in the box, `rows` rows long: it opens upward from its row.
-fn method_list(rows: usize) -> Rect {
-    let top = METHOD_ROW.0 - LIST_ROW * rows.min(METHOD_ROWS) as f64;
-    Rect::new(METHOD_LIST.0, top, METHOD_LIST.1, METHOD_ROW.0)
+/// The method list's place in the box, `rows` rows long: it opens upward from its row, which lies
+/// `lower` down.
+fn method_list(rows: usize, lower: f64) -> Rect {
+    let bottom = METHOD_ROW.0 + lower;
+    let top = bottom - LIST_ROW * rows.min(METHOD_ROWS) as f64;
+    Rect::new(METHOD_LIST.0, top, METHOD_LIST.1, bottom)
 }
 
 /// Where the parts that differ between an ink's picker, the substrate's and a mark's
@@ -125,6 +135,15 @@ struct Geometry {
     buttons: (f64, f64),
     /// The ink's rows: Printing method and Print order.
     order: bool,
+    /// How much lower the Opacity row puts them; 0 without it.
+    lower: f64,
+}
+
+impl Geometry {
+    /// A part of the rows Printing method and Print order.
+    fn lowered(&self, rect: Rect) -> Rect {
+        rect + Vec2::new(0.0, self.lower)
+    }
 }
 
 /// An ink's picker.
@@ -136,6 +155,7 @@ const FOR_INK: Geometry = Geometry {
     list: LIST,
     buttons: BUTTON_ROW,
     order: true,
+    lower: 0.0,
 };
 
 /// The substrate's picker.
@@ -147,6 +167,7 @@ const FOR_SUBSTRATE: Geometry = Geometry {
     list: Rect::new(112.0, 204.0, 284.0, 276.0),
     buttons: (308.0, 336.0),
     order: false,
+    lower: 0.0,
 };
 
 /// A mark's picker.
@@ -158,6 +179,7 @@ const FOR_MARK: Geometry = Geometry {
     list: Rect::ZERO,
     buttons: (320.0, 348.0),
     order: false,
+    lower: 0.0,
 };
 const ORDER_ROW: (f64, f64) = (332.0, 356.0);
 const EARLIER: Rect = Rect::new(128.0, 332.0, 152.0, 356.0);
@@ -286,6 +308,8 @@ pub(crate) struct PickerTexts {
     pub places: Vec<String>,
     /// "Printing method".
     pub method_label: String,
+    /// "Opacity".
+    pub opacity_label: String,
     pub live: PickerLive,
 }
 
@@ -297,6 +321,8 @@ pub(crate) struct PickerLive {
     pub method: String,
     /// The method list's rows.
     pub methods: Vec<String>,
+    /// The opacity OK would leave, with its unit; empty without its row.
+    pub opacity: String,
 }
 
 /// The index of the pending kind in the list.
@@ -312,6 +338,12 @@ fn index(shown: &PickerShown) -> usize {
 /// The geometry of the picker shown.
 fn geometry(shown: &PickerShown) -> Geometry {
     match shown.form {
+        Form::Ink if shown.opacity.is_some() => Geometry {
+            size: Size::new(BOX.width, BOX.height + OPACITY_ROOM),
+            buttons: (BUTTON_ROW.0 + OPACITY_ROOM, BUTTON_ROW.1 + OPACITY_ROOM),
+            lower: OPACITY_ROOM,
+            ..FOR_INK
+        },
         Form::Ink => FOR_INK,
         Form::Substrate(_) => FOR_SUBSTRATE,
         Form::Mark(_) => FOR_MARK,
@@ -505,7 +537,7 @@ impl Widget for MethodList {
         _len_req: LenReq,
         _cross_length: Option<Length>,
     ) -> Length {
-        let size = method_list(self.rows.len()).size();
+        let size = method_list(self.rows.len(), 0.0).size();
         match axis {
             Axis::Horizontal => size.width.px(),
             Axis::Vertical => size.height.px(),
@@ -588,7 +620,8 @@ pub(crate) struct Picker {
     /// Reset, Cancel, OK.
     buttons: Vec<WidgetPod<Button>>,
     drag: Option<Drag>,
-    /// "Kind", "Print order", the pending kind's name, the place, "Printing method".
+    /// "Kind", "Print order", the pending kind's name, the place, "Printing method",
+    /// "Opacity", its value.
     rows: Vec<WidgetPod<Label>>,
     /// A mark's ready colors.
     ready: Vec<WidgetPod<Swatch>>,
@@ -603,7 +636,8 @@ pub(crate) struct Picker {
     kind_focus: bool,
     /// The last press closed the open list: a button it fell on does not act.
     closed_list: bool,
-    /// The sources of the pending kind, place and method.
+    /// The sources of the pending kind, place and method, then the opacity's, which
+    /// is the kind's.
     sources: Vec<WidgetPod<Elided>>,
     /// The pending method's name, in its button.
     method: WidgetPod<Elided>,
@@ -641,6 +675,8 @@ impl Picker {
             }),
             Label::new(place).with_text_alignment(TextAlign::Center),
             Label::new(texts.method_label),
+            Label::new(texts.opacity_label),
+            Label::new(texts.live.opacity),
         ]
         .into_iter()
         .map(|label| NewWidget::new(label).to_pod())
@@ -674,9 +710,8 @@ impl Picker {
             .into_iter()
             .map(|text| NewWidget::new(Button::with_text(text)).to_pod())
             .collect();
-        let live = texts.live;
-        let sources = live
-            .sources
+        let [kind, place, method] = texts.live.sources;
+        let sources = [kind.clone(), place, method, kind]
             .into_iter()
             .map(|text| {
                 NewWidget::new(Elided::new(text))
@@ -692,11 +727,11 @@ impl Picker {
             _ => Vec::new(),
         };
         let method_first = Rc::new(Cell::new(0));
-        let mut methods = MethodList::new(live.methods, shown.marked, method_first.clone());
+        let mut methods = MethodList::new(texts.live.methods, shown.marked, method_first.clone());
         methods.reveal();
         Picker {
             sources,
-            method: NewWidget::new(Elided::new(live.method)).to_pod(),
+            method: NewWidget::new(Elided::new(texts.live.method)).to_pod(),
             methods: NewWidget::new(methods).to_pod(),
             method_first,
             method_focus: false,
@@ -729,12 +764,21 @@ impl Picker {
         let old = std::mem::replace(&mut this.widget.shown, shown);
         let shown = this.widget.shown.clone();
         if old.sources != shown.sources {
-            for (pod, text) in this.widget.sources.iter_mut().zip(live.sources) {
+            let [kind, place, method] = live.sources;
+            let texts = [kind.clone(), place, method, kind];
+            for (pod, text) in this.widget.sources.iter_mut().zip(texts) {
                 Elided::set_text(&mut this.ctx.get_mut(pod), text);
             }
         }
         if old.method != shown.method {
             Elided::set_text(&mut this.ctx.get_mut(&mut this.widget.method), live.method);
+        }
+        if old.opacity != shown.opacity {
+            if let Some(pod) = this.widget.rows.get_mut(6) {
+                Label::set_text(&mut this.ctx.get_mut(pod), live.opacity);
+            }
+            // The mode may have changed, and the row come or gone with it.
+            this.ctx.request_layout();
         }
         let opened = shown.method_listing && !old.method_listing;
         let changed = old.methods != shown.methods || old.marked != shown.marked;
@@ -837,7 +881,7 @@ impl Picker {
             // The open list takes the press: a row picks its kind or method, elsewhere it closes.
             self.closed_list = self.shown.listing || self.shown.method_listing;
             if self.shown.method_listing {
-                let list = method_list(self.shown.methods.len());
+                let list = method_list(self.shown.methods.len(), geometry.lower);
                 let input = if list.contains(q) {
                     let row = ((q.y - list.y0) / LIST_ROW) as usize;
                     PickerInput::Method(self.method_first.get() + row)
@@ -868,15 +912,15 @@ impl Picker {
             self.kind_focus = on_kind;
             let (place, count) = (self.shown.place, self.shown.count);
             let order = geometry.order;
-            let on_method = order && METHOD.contains(q);
+            let on_method = order && geometry.lowered(METHOD).contains(q);
             self.method_focus = on_method;
             let input = if on_kind {
                 Some(PickerInput::KindList)
             } else if on_method {
                 Some(PickerInput::MethodList)
-            } else if order && EARLIER.contains(q) && place > 1 {
+            } else if order && geometry.lowered(EARLIER).contains(q) && place > 1 {
                 Some(PickerInput::Earlier)
-            } else if order && LATER.contains(q) && place < count {
+            } else if order && geometry.lowered(LATER).contains(q) && place < count {
                 Some(PickerInput::Later)
             } else {
                 None
@@ -1193,17 +1237,35 @@ impl Widget for Picker {
         let name = Rect::new(kind.x0 + 6.0, KIND_ROW.0 + 4.0, kind.x1 - 16.0, KIND_ROW.1);
         let row_rects = [
             Rect::new(12.0, KIND_ROW.0 + 4.0, kind.x0 - 4.0, KIND_ROW.1),
-            Rect::new(12.0, ORDER_ROW.0 + 4.0, EARLIER.x0 - 4.0, ORDER_ROW.1),
+            geometry.lowered(Rect::new(
+                12.0,
+                ORDER_ROW.0 + 4.0,
+                EARLIER.x0 - 4.0,
+                ORDER_ROW.1,
+            )),
             name,
-            Rect::new(PLACE.x0, ORDER_ROW.0 + 4.0, PLACE.x1, ORDER_ROW.1),
-            Rect::new(12.0, METHOD_ROW.0 + 4.0, METHOD.x0 - 4.0, METHOD_ROW.1),
+            geometry.lowered(Rect::new(
+                PLACE.x0,
+                ORDER_ROW.0 + 4.0,
+                PLACE.x1,
+                ORDER_ROW.1,
+            )),
+            geometry.lowered(Rect::new(
+                12.0,
+                METHOD_ROW.0 + 4.0,
+                METHOD.x0 - 4.0,
+                METHOD_ROW.1,
+            )),
+            Rect::new(12.0, OPACITY_ROW.0 + 4.0, KIND.x0 - 4.0, OPACITY_ROW.1),
+            // Under the kind's name.
+            Rect::new(name.x0, OPACITY_ROW.0 + 4.0, name.x1, OPACITY_ROW.1),
         ];
         // The substrate's picker and a mark's: no rows of an ink's; the substrate's kind's name cut
         // with "…".
         let ink = self.shown.form == Form::Ink;
         let substrate = matches!(self.shown.form, Form::Substrate(_));
         for (at, (row, rect)) in self.rows.iter_mut().zip(row_rects).enumerate() {
-            let hidden = !ink && at != 0;
+            let hidden = !ink && at != 0 || at >= 5 && self.shown.opacity.is_none();
             ctx.set_stashed(row, hidden);
             if !hidden {
                 put!(*row, rect);
@@ -1218,14 +1280,26 @@ impl Widget for Picker {
             let (top, bottom) = METHOD_ROW;
             put!(
                 self.method,
-                Rect::new(METHOD.x0 + 6.0, top + 4.0, METHOD.x1 - 16.0, bottom)
+                geometry.lowered(Rect::new(
+                    METHOD.x0 + 6.0,
+                    top + 4.0,
+                    METHOD.x1 - 16.0,
+                    bottom
+                ))
             );
         }
-        let rows = [KIND_ROW, ORDER_ROW, METHOD_ROW];
-        for (source, (top, bottom)) in self.sources.iter_mut().zip(rows) {
-            ctx.set_stashed(source, !ink);
-            if ink {
-                put!(*source, Rect::new(SOURCES.0, top + 4.0, SOURCES.1, bottom));
+        let source = |(top, bottom): (f64, f64)| Rect::new(SOURCES.0, top + 4.0, SOURCES.1, bottom);
+        let rows = [
+            Some(source(KIND_ROW)),
+            Some(geometry.lowered(source(ORDER_ROW))),
+            Some(geometry.lowered(source(METHOD_ROW))),
+            self.shown.opacity.map(|_| source(OPACITY_ROW)),
+        ];
+        for (source, rect) in self.sources.iter_mut().zip(rows) {
+            let rect = rect.filter(|_| ink);
+            ctx.set_stashed(source, rect.is_none());
+            if let Some(rect) = rect {
+                put!(*source, rect);
             }
         }
         for (at, square) in self.ready.iter_mut().enumerate() {
@@ -1238,7 +1312,10 @@ impl Widget for Picker {
         }
         ctx.set_stashed(&mut self.methods, !self.shown.method_listing);
         if self.shown.method_listing {
-            put!(self.methods, method_list(self.shown.methods.len()));
+            put!(
+                self.methods,
+                method_list(self.shown.methods.len(), geometry.lower)
+            );
         }
     }
 
@@ -1347,16 +1424,21 @@ impl Widget for Picker {
             painter.fill(arrow(at(caret), false, 3.5), INK).draw();
         }
         if geometry.order {
+            let method = geometry.lowered(METHOD);
             painter
-                .stroke(at(METHOD).inset(-0.5), &Stroke::new(1.0), HAIRLINE)
+                .stroke(at(method).inset(-0.5), &Stroke::new(1.0), HAIRLINE)
                 .draw();
-            let caret = Rect::new(METHOD.x1 - 16.0, METHOD.y0, METHOD.x1 - 4.0, METHOD.y1);
+            let caret = Rect::new(method.x1 - 16.0, method.y0, method.x1 - 4.0, method.y1);
             painter.fill(arrow(at(caret), false, 3.5), INK).draw();
             let (place, count) = (self.shown.place, self.shown.count);
             let earlier = if place > 1 { INK } else { DISABLED };
             let later = if place < count { INK } else { DISABLED };
-            painter.fill(arrow(at(EARLIER), true, 4.5), earlier).draw();
-            painter.fill(arrow(at(LATER), false, 4.5), later).draw();
+            painter
+                .fill(arrow(at(geometry.lowered(EARLIER)), true, 4.5), earlier)
+                .draw();
+            painter
+                .fill(arrow(at(geometry.lowered(LATER)), false, 4.5), later)
+                .draw();
         }
         let (x0, x1) = BUTTONS[2];
         let (top, bottom) = geometry.buttons;

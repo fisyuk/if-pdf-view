@@ -17,8 +17,8 @@ use ifpdf_view_codes::barcodes::{
 };
 use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{
-    DrawError, InkKind, Kept, LayerChoice, Region, Render, ShownInk, ShownInks, TILE_SIDE, Tile,
-    tile_region, work::Budget,
+    DrawError, InkKind, Kept, LayerChoice, Overlay, Region, Render, ShownInk, ShownInks, TILE_SIDE,
+    Tile, tile_region, work::Budget,
 };
 use ifpdf_view_extension as wire;
 
@@ -119,15 +119,21 @@ pub(crate) struct Lit {
 
 impl Lit {
 
+
     pub(crate) fn of(view: &View) -> Lit {
         let kinds: Vec<(String, InkKind)> = (view.inks.list().iter())
-            .map(|ink| (ink.name.clone(), view.inks.kind(&ink.name)))
+            .map(|ink| {
+                (
+                    ink.name.clone(),
+                    view.inks.kind_in(&ink.name, Overlay::Simple),
+                )
+            })
             .collect();
         let inks = (kinds.iter())
             .filter(|(_, kind)| *kind != InkKind::Technical)
             .map(|(name, kind)| ShownInk {
                 name: name.clone(),
-                color: view.inks.shown_color(name),
+                color: view.inks.shown_color(name, Overlay::Simple),
                 kind: *kind,
                 opacity: kind.opacity(),
             })
@@ -137,6 +143,7 @@ impl Lit {
             black: false,
             back: false,
             substrate: view.substrate.drawn(),
+            overlay: Overlay::Simple,
         };
         Lit { kinds, shown }
     }
@@ -166,6 +173,7 @@ impl Lit {
             black: self.shown.black,
             back: self.shown.back,
             substrate: self.shown.substrate,
+            overlay: self.shown.overlay,
         }
     }
 

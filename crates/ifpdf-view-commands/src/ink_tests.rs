@@ -3,20 +3,22 @@
 
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::info::HintFrom;
-use ifpdf_view_document::testing::{inks_pdf, sourced_screens, sourced_values};
+use ifpdf_view_document::testing::{inks_pdf, pages_pdf, sourced_screens, sourced_values};
 use ifpdf_view_document::{
     Applied, Document, FileInfo, FileInk, FileKind, FileOrder, FileValues, Origin, Reading, Refused,
 };
 use ifpdf_view_drawing::{
-    Composite, DrawError, InkKind, PlatesRequest, Render, ShownInks, Tile, blend,
+    Composite, DrawError, EngineRender, InkKind, Overlay, PlatesRequest, Render, ShownInks, Tile,
+    ViewImage, blend,
 };
 use ifpdf_view_host::{Handle, HostError, InkClass, InkDefinition, Resources};
 use serde_json::json;
 
+use super::breaks::settle;
 use super::{Bench, Folder, Kind, Stub, to_corner};
 use crate::inks::DisplayColor;
 use crate::{Language, TextKey};
@@ -1647,6 +1649,7 @@ fn the_host_values_win() {
         defined("Cyan", InkClass::Process, None, Some(2)),
     ]);
     let mut bench = sourced_bench(render, Some(Arc::new(host)), &folder);
+    bench.run("app.overlay", json!({ "mode": "simple" }));
     bench.drain(&stub);
     let inks = bench.view().inks();
     assert_eq!(inks.kind("White"), InkKind::Varnish);
@@ -1964,7 +1967,8 @@ fn the_file_lines_in_ink_details() {
     assert_eq!(lines[at + 1].trim(), "Kind: all inks");
 }
 
-/// each kind mark's tooltip ends with its source.
+/// each kind mark's tooltip ends with its source; the number of a partial opacity is the
+/// source's in Simple and the rule's in Simulation.
 #[test]
 fn the_value_lines() {
     let folder = Folder::new("17-t-s8");
@@ -1978,17 +1982,358 @@ fn the_value_lines() {
     });
     let mut bench = sourced_bench(render, None, &folder);
     bench.drain(&stub);
-    let lines = bench.panel(bench.window, crate::INKS);
-    for mark in [
-        "~ Opaque: hides the inks printed before it (from the file)",
-        "~ Opaque: hides the inks printed before it (from the file, 0.7)",
-        "~ Technical: not printed, drawn over all inks (from the file)",
+    for (mode, partial) in [
+        (
+            "simulation",
+            "~ Opaque, 70 %: covers the inks printed before it by 70 % (from the file)",
+        ),
+        (
+            "simple",
+            "~ Opaque: hides the inks printed before it (from the file, 0.7)",
+        ),
     ] {
-        assert!(
-            lines.iter().any(|line| line.trim() == mark),
-            "{mark}: {lines:#?}"
-        );
+        bench.run("app.overlay", json!({ "mode": mode }));
+        let lines = bench.panel(bench.window, crate::INKS);
+        for mark in [
+            "~ Opaque: hides the inks printed before it (from the file)",
+            partial,
+            "~ Technical: not printed, drawn over all inks (from the file)",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.trim() == mark),
+                "{mode}, {mark}: {lines:#?}"
+            );
+        }
     }
+}
+
+/// A bench whose host gives `White` and [`PANTONE`] these opacities, on page 2, where White is
+/// listed with its swatch, the paper.
+fn opacities(white: f64, pantone: f64, folder: &Folder) -> (Bench, Arc<Stub>) {
+    let stub = Stub::inks();
+    let render = Arc::new(Sourced {
+        stub: stub.clone(),
+        gate: None,
+        order: None,
+        values: None,
+    });
+    let host = ifpdf_view_host::memory::MemoryHost::new();
+    host.set_inks(vec![
+        defined("White", InkClass::White, Some(white), None),
+        defined(PANTONE, InkClass::Spot, Some(pantone), None),
+    ]);
+    let mut bench = sourced_bench(render, Some(Arc::new(host)), folder);
+    bench.run("view.page.next", json!({}));
+    bench.drain(&stub);
+    (bench, stub)
+}
+
+/// The kind and the opacity `ink` is shown with, and its color.
+fn drawn(bench: &Bench, ink: &str) -> (InkKind, u8, Option<[u8; 3]>) {
+    let shown = bench.view().shown_inks();
+    let ink = shown.inks.iter().find(|one| one.name == ink);
+    ink.map(|ink| (ink.kind, ink.opacity, ink.color))
+        .expect("a shown ink")
+}
+
+/// a source's opacity in both modes and a change by hand over it: no switch of the mode
+/// loses or leaves a value, and the measures and the extensions see one reading.
+#[test]
+fn a_partial_opacity_in_both_modes() {
+    use InkKind::{Normal, Opaque};
+    let folder = Folder::new("ink-opacity");
+    let (mut bench, stub) = opacities(0.7, 0.3, &folder);
+    let mode = |bench: &mut Bench, mode: &str| {
+        bench.run("app.overlay", json!({ "mode": mode }));
+        bench.drain(&stub);
+    };
+    let kind = |bench: &mut Bench, kind: &str| {
+        bench.run("ink.kind", json!({ "ink": PANTONE, "kind": kind }));
+    };
+    let value = |bench: &Bench, ink: &str| {
+        let (kind, opacity, _) = drawn(bench, ink);
+        (kind, opacity)
+    };
+    // The status line counts a change, and the program's end loses it.
+    let changed = |bench: &Bench| {
+        let lost = bench.session.not_kept();
+        let lost = lost
+            .iter()
+            .any(|line| english(bench, line).contains("kind"));
+        (status(bench).contains("ink kinds changed"), lost)
+    };
+    let outside = |bench: &Bench| {
+        let lit = crate::session::barcodes::Lit::of(bench.view());
+        let told = crate::guest::told_inks(&bench.session, bench.window);
+        (lit, told.expect("a document"))
+    };
+
+    // As the sources give them, there and back.
+    let read = |bench: &Bench| [PANTONE, "White"].map(|ink| value(bench, ink));
+    let ours = [(Opaque, 77), (Opaque, 179)];
+    assert_eq!(read(&bench), ours, "0.3 and 0.7 of 255");
+    let seen = outside(&bench);
+    mode(&mut bench, "simple");
+    assert_eq!(read(&bench), [(Normal, 0), (Opaque, 255)]);
+    assert!(outside(&bench) == seen, "one reading for the measures");
+    mode(&mut bench, "simulation");
+    assert_eq!(read(&bench), ours);
+    assert_eq!(changed(&bench), (false, false));
+
+    // Opaque by hand where 30 % reads as Normal is 100 %, a change though both are Opaque.
+    mode(&mut bench, "simple");
+    kind(&mut bench, "opaque");
+    assert_eq!(value(&bench, PANTONE), (Opaque, 255));
+    assert_eq!(changed(&bench), (true, true));
+    mode(&mut bench, "simulation");
+    assert_eq!(value(&bench, PANTONE), (Opaque, 255));
+    assert_eq!(changed(&bench), (true, true));
+    kind(&mut bench, "opaque");
+    assert_eq!(value(&bench, PANTONE), (Opaque, 77), "the host's again");
+    assert_eq!(changed(&bench), (false, false));
+
+    // Normal by hand reads in Simple as the source does, and is kept.
+    kind(&mut bench, "normal");
+    assert_eq!(changed(&bench), (true, true));
+    mode(&mut bench, "simple");
+    assert_eq!(changed(&bench), (false, true));
+    mode(&mut bench, "simulation");
+    assert_eq!(value(&bench, PANTONE), (Normal, 0));
+    kind(&mut bench, "opaque");
+    assert_eq!(value(&bench, PANTONE), (Opaque, 77));
+
+    // An ink without a method: Simple reads both as Normal, and a turned page drops nothing.
+    let (mut bench, stub) = opacities(0.3, 0.3, &folder);
+    bench.run("ink.kind", json!({ "ink": "White", "kind": "normal" }));
+    bench.run("app.overlay", json!({ "mode": "simple" }));
+    for turn in ["view.page.previous", "view.page.next"] {
+        bench.run(turn, json!({}));
+        bench.drain(&stub);
+    }
+    bench.run("app.overlay", json!({ "mode": "simulation" }));
+    bench.drain(&stub);
+    assert_eq!(value(&bench, "White"), (Normal, 0), "the choice is kept");
+
+    // The shade that shows a white on white paper grows with the opacity.
+    for (opacity, color) in [(0.01, 255), (0.6, 242), (1.0, 232)] {
+        let (bench, _stub) = opacities(opacity, 0.3, &folder);
+        assert_eq!(drawn(&bench, "White").2, Some([color; 3]), "{opacity}");
+    }
+}
+
+/// the mode of the application: both open windows compose again with no plate call, it
+/// is Simulation where nothing is stored, and the choice outlives a restart.
+#[test]
+fn the_mode_reaches_every_window() {
+    let folder = Folder::new("ink-opacity-mode");
+    let (mut bench, stub) = opacities(0.7, 0.3, &folder);
+    let first = bench.window;
+    let second = bench.session.open_window();
+    super::open_in(
+        &mut bench,
+        &stub,
+        second,
+        &folder.file("second.pdf", &inks_pdf()),
+    );
+    let overlays =
+        |bench: &Bench| [first, second].map(|window| bench.session.shown_inks(window).overlay);
+    assert_eq!(overlays(&bench), [Overlay::Simulation; 2], "nothing stored");
+    let plates = stub.calls();
+    bench.run("app.overlay", json!({ "mode": "simple" }));
+    for window in [first, second] {
+        assert!(composes(&mut bench, window), "{window:?}");
+    }
+    bench.drain(&stub);
+    assert_eq!(overlays(&bench), [Overlay::Simple; 2]);
+    assert_eq!(stub.calls(), plates, "no plates");
+
+    let stored = bench.session.take_arrangement_change().expect("a change");
+    let read = crate::Arrangement::from_json(&stored.to_json()).unwrap();
+    let mut next = Bench::new(stub.clone(), 1);
+    next.session.set_start_arrangement(read);
+    let window = next.session.open_window();
+    for window in [next.window, window] {
+        assert_eq!(next.session.shown_inks(window).overlay, Overlay::Simple);
+    }
+}
+
+/// The engine, its calls for plates and for composites counted.
+#[derive(Default)]
+struct Counted {
+    plates: AtomicUsize,
+    composites: AtomicUsize,
+}
+
+impl Counted {
+    fn calls(&self) -> [usize; 2] {
+        [&self.plates, &self.composites].map(|calls| calls.load(Ordering::SeqCst))
+    }
+}
+
+impl Render for Counted {
+    fn plates(&self, d: &Document, r: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+        self.plates.fetch_add(1, Ordering::SeqCst);
+        EngineRender.plates(d, r)
+    }
+
+    fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+        self.composites.fetch_add(1, Ordering::SeqCst);
+        EngineRender.composite(d, t, s)
+    }
+
+    fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
+        EngineRender.swatch(d, e)
+    }
+
+    fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        EngineRender.from_lab(d, lab)
+    }
+
+    fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        EngineRender.to_lab(d, rgb)
+    }
+
+    fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+        EngineRender.size(d, page)
+    }
+
+    fn raster(&self, d: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+        EngineRender.raster(d, page, ppi)
+    }
+}
+
+/// colors tried over the levels of a White of 60 %, on a page of 200 × 200 pt with a
+/// build of three inks on its left half and a White over its middle, solid above and a tint below,
+/// all overprinted; unsmoothed, so that no pixel is an edge's. The trial's picture is the one OK
+/// gives, and a move composes nothing.
+#[test]
+fn a_trial_over_levels() {
+    let folder = Folder::new("ink-opacity-trial");
+    let resources = "<< /ExtGState << /O << /OP true /op true /OPM 1 >> >> /ColorSpace << /W \
+        [/Separation /White /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] \
+        /C1 [0 0 0 0] /N 1 >>] >> >>";
+    let content = "/O gs 0.6 0.4 0.2 0 k 0 0 100 200 re f \
+        /W cs 1 scn 50 100 100 60 re f 0.5 scn 50 40 100 60 re f";
+    let pdf = pages_pdf(
+        200.0,
+        200.0,
+        &[(resources.to_string(), content.as_bytes().to_vec())],
+    );
+    let render = Arc::new(Counted::default());
+    let mut bench = Bench::new(render.clone(), 2);
+    let w = bench.window;
+    bench.session.set_area(w, 400.0, 400.0, 1.0);
+    let host = ifpdf_view_host::memory::MemoryHost::new();
+    host.set_inks(vec![defined("White", InkClass::White, Some(0.6), None)]);
+    bench.session.set_resources(Arc::new(host));
+    bench.run("view.smoothing.set", json!({ "mode": "off" }));
+    points(&mut bench);
+    bench.open(&folder.file("white.pdf", &pdf));
+    settle(&mut bench);
+    assert_eq!(
+        drawn(&bench, "White"),
+        (InkKind::Opaque, 153, Some([242; 3]))
+    );
+
+    let color = |ink: &str, [r, g, b]: [u8; 3]| json!({ "ink": ink, "r": r, "g": g, "b": b });
+    let shown = |bench: &Bench| Arc::clone(bench.view().shown().expect("an image"));
+    let to = |bench: &mut Bench, rgb: [u8; 3]| {
+        bench.session.trial_color(w, DisplayColor::Rgb(rgb));
+        settle(bench);
+        shown(bench)
+    };
+    // Ends the trial as OK does; the picture is the one tried.
+    let ok = |bench: &mut Bench, tried: &ViewImage, id: &str, settings| {
+        bench.run(id, settings);
+        bench.session.trial_end(w);
+        settle(bench);
+        assert!(shown(bench).rgba == tried.rgba, "{id}: what OK gives");
+    };
+    // The White alone on paper, right of the build.
+    let alone = |image: &ViewImage| {
+        let [x, y] = [250, 140].map(|at| at * image.region.width as usize / 400);
+        let at = (y * image.region.width as usize + x) * 4;
+        [0, 1, 2].map(|channel| image.rgba[at + channel])
+    };
+
+    // (a) The White, recolored already: another color, there and back, then Reset's own.
+    bench.run("ink.color.rgb", color("White", [250, 200, 80]));
+    settle(&mut bench);
+    bench.session.trial_start(w, "White");
+    settle(&mut bench);
+    let stand = render.calls();
+    let green = to(&mut bench, [0, 160, 90]);
+    let other = to(&mut bench, [90, 0, 160]);
+    assert!(green.rgba != other.rgba);
+    assert_eq!(render.calls(), stand, "a move composes nothing");
+    let own = bench
+        .view()
+        .inks()
+        .shade_shown("White", Overlay::Simulation);
+    assert_eq!(own, Some([232; 3]), "the color Reset puts in the fields");
+    let own = own.expect("a shade");
+    let reset = to(&mut bench, own);
+    assert_eq!(alone(&reset), [242; 3], "the shade of 60 %");
+    let once = render.calls();
+    assert!(
+        once[0] == stand[0] && once[1] > stand[1],
+        "its own composites"
+    );
+    assert!(to(&mut bench, [0, 160, 90]).rgba == green.rgba);
+    assert!(to(&mut bench, own).rgba == reset.rgba);
+    assert_eq!(render.calls(), once, "once");
+    let green = to(&mut bench, [0, 160, 90]);
+    ok(
+        &mut bench,
+        &green,
+        "ink.color.rgb",
+        color("White", [0, 160, 90]),
+    );
+    bench.session.trial_start(w, "White");
+    let reset = to(&mut bench, own);
+    ok(
+        &mut bench,
+        &reset,
+        "ink.color.reset",
+        json!({ "ink": "White" }),
+    );
+
+    // (b) Cyan under the White, recolored, on brown board.
+    bench.run("ink.color.rgb", color("White", [250, 200, 80]));
+    bench.run(
+        "substrate.color.rgb",
+        json!({ "r": 181, "g": 137, "b": 94 }),
+    );
+    settle(&mut bench);
+    bench.session.trial_start(w, "Cyan");
+    settle(&mut bench);
+    let stand = render.calls();
+    let tried = to(&mut bench, [0, 160, 90]);
+    assert_eq!(render.calls(), stand, "a move composes nothing");
+    ok(
+        &mut bench,
+        &tried,
+        "ink.color.rgb",
+        color("Cyan", [0, 160, 90]),
+    );
+
+    // (c) On a tinted clear film from the back: the film's tint lies over the mix.
+    bench.run("substrate.kind", json!({ "kind": "clear" }));
+    bench.run(
+        "substrate.color.rgb",
+        json!({ "r": 200, "g": 230, "b": 255 }),
+    );
+    bench.run("view.back", json!({}));
+    settle(&mut bench);
+    bench.session.trial_start(w, "Cyan");
+    settle(&mut bench);
+    let tried = to(&mut bench, [90, 0, 160]);
+    ok(
+        &mut bench,
+        &tried,
+        "ink.color.rgb",
+        color("Cyan", [90, 0, 160]),
+    );
 }
 
 /// Ink Details, a block an ink.

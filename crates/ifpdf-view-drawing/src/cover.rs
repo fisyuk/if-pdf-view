@@ -2,9 +2,9 @@
 //! kind, the walk of the shown inks bottom to top, the covering of the inks beneath an Opaque or
 //! a Technical ink in proportion to its laid value, the varnish at half strength, the shade of an
 //! ink near the substrate, and the substrate with the share of it the covering inks leave
-//! uncovered.
+//! uncovered. `light.rs` has the Simulation mode's rule for the Opaque inks and this one for the rest.
 
-use crate::compose::ShownInks;
+use crate::compose::{ShownInk, ShownInks};
 use crate::tiles::{Plate, Tile};
 
 /// An ink's kind: how the simple mode shows it.
@@ -208,7 +208,7 @@ impl Covered {
 
 /// One ink of the walk: its plate in the tile, whether laid (not all 0), its changed samples.
 struct Step<'a> {
-    name: String,
+    name: &'a str,
     kind: InkKind,
     plate: Option<&'a Plate>,
     laid: bool,
@@ -233,17 +233,18 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
         return None;
     }
     for ink in &shown.inks {
-        debug_assert_eq!(
-            ink.opacity,
-            ink.kind.opacity(),
+        // An Opaque ink of the Simulation mode has its own.
+        debug_assert!(
+            ink.kind == InkKind::Opaque || ink.opacity == ink.kind.opacity(),
             "{}: the opacity of its kind",
             ink.name
         );
     }
     let mut steps: Vec<Step<'_>> = walk(shown)
         .into_iter()
-        .map(|(name, kind)| {
-            let plate = tile.plate(&name);
+        .map(|ink| {
+            let (name, kind) = (ink.name.as_str(), ink.kind);
+            let plate = tile.plate(name);
             let laid = plate.is_some_and(|plate| plate.samples.iter().any(|v| *v != 0));
             Step {
                 name,
@@ -332,24 +333,17 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
 
 /// The walk bottom to top: the Normal and Opaque inks in print order (reversed on the
 /// back side), then the Varnish inks, then the Technical inks, each in print order.
-fn walk(shown: &ShownInks) -> Vec<(String, InkKind)> {
-    let mut printed: Vec<(String, InkKind)> = shown
+pub(crate) fn walk(shown: &ShownInks) -> Vec<&ShownInk> {
+    let mut printed: Vec<&ShownInk> = shown
         .inks
         .iter()
         .filter(|ink| matches!(ink.kind, InkKind::Normal | InkKind::Opaque))
-        .map(|ink| (ink.name.clone(), ink.kind))
         .collect();
     if shown.back {
         printed.reverse();
     }
     for kind in [InkKind::Varnish, InkKind::Technical] {
-        printed.extend(
-            shown
-                .inks
-                .iter()
-                .filter(|ink| ink.kind == kind)
-                .map(|ink| (ink.name.clone(), ink.kind)),
-        );
+        printed.extend(shown.inks.iter().filter(|ink| ink.kind == kind));
     }
     printed
 }
@@ -361,7 +355,7 @@ fn strength(v: u8) -> u8 {
 }
 
 /// A value under the product `p` of the covering inks above it: ⌊(v · p + 32512) / 65025⌋.
-fn covered(v: u8, p: u32) -> u8 {
+pub(crate) fn covered(v: u8, p: u32) -> u8 {
     let out = (u32::from(v) * p + 32512) / WHOLE;
     u8::try_from(out).unwrap_or(u8::MAX)
 }
@@ -369,7 +363,7 @@ fn covered(v: u8, p: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compose::ShownInk;
+    use crate::light::Overlay;
     use crate::tiles::TileKey;
     use crate::{PREVIEW_OPTIONS, Region};
 
@@ -422,6 +416,7 @@ mod tests {
             black: false,
             back,
             substrate: Substrate::default(),
+            overlay: Overlay::Simple,
         }
     }
 

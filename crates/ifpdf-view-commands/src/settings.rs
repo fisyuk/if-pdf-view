@@ -14,6 +14,7 @@ use ifpdf_view_drawing::{Dropped, FREED_AT_ONCE};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
+use ifpdf_view_drawing::Overlay;
 use serde_json::json;
 
 use super::{AppWindow, RunContext, Session, WindowId, WindowRequest};
@@ -55,6 +56,9 @@ pub const APP_METHOD_REMOVE: CommandId = CommandId::new("app.method.remove");
 /// `app.prepare`: "Prepare on Open", on or off; no menu
 /// place, no chord, no MCP tool.
 pub const APP_PREPARE: CommandId = CommandId::new("app.prepare");
+/// `app.overlay`: "Ink Opacity", the mode of every window; no
+/// menu place, no chord, no MCP tool.
+pub const APP_OVERLAY: CommandId = CommandId::new("app.overlay");
 /// `app.cache.clear`: drops the drawn pieces no window shows, in memory and on disk.
 pub const APP_CACHE_CLEAR: CommandId = CommandId::new("app.cache.clear");
 /// `app.cache.free`: whether closing a document's last window drops its cached tiles.
@@ -121,6 +125,52 @@ impl PieceSize {
 #[serde(deny_unknown_fields)]
 pub struct PrepareSettings {
     pub on: bool,
+}
+
+/// How an ink of an opacity between none and full is shown: the
+/// setting "Ink Opacity".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OverlayMode {
+    /// An ink covers by its opacity, mixed as light.
+    #[default]
+    Simulation,
+    /// An ink covers fully or not at all.
+    Simple,
+}
+
+impl OverlayMode {
+    /// The choices in the Settings window's order.
+    pub const ALL: [OverlayMode; 2] = [OverlayMode::Simulation, OverlayMode::Simple];
+
+    /// The mode's stored name.
+    pub fn name(self) -> &'static str {
+        match self {
+            OverlayMode::Simulation => "simulation",
+            OverlayMode::Simple => "simple",
+        }
+    }
+
+    /// The mode of a stored name; any other is the default.
+    pub fn of(name: &str) -> OverlayMode {
+        let mut all = OverlayMode::ALL.into_iter();
+        all.find(|mode| mode.name() == name).unwrap_or_default()
+    }
+
+    /// The drawing's rule of the mode.
+    fn overlay(self) -> Overlay {
+        match self {
+            OverlayMode::Simulation => Overlay::Simulation,
+            OverlayMode::Simple => Overlay::Simple,
+        }
+    }
+}
+
+/// The settings of `app.overlay`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OverlaySettings {
+    pub mode: OverlayMode,
 }
 
 /// The settings of `app.method.add`.
@@ -538,6 +588,35 @@ impl Session {
         } else {
             crate::Prepare::Rest
         });
+    }
+
+    /// The stored setting "Ink Opacity".
+    pub fn overlay_mode(&self) -> OverlayMode {
+        OverlayMode::of(&self.start.overlay)
+    }
+
+    /// The rule the inks of a new window are read by.
+    pub(crate) fn overlay(&self) -> Overlay {
+        self.overlay_mode().overlay()
+    }
+
+    /// `app.overlay`: the setting, and every window by it at once.
+    pub(crate) fn choose_overlay(&mut self, mode: OverlayMode) {
+        self.set_application(|arrangement| arrangement.overlay = mode.name().to_string());
+        self.spread_overlay();
+    }
+
+    /// Every window's inks read by the stored setting; a window they change in composes again, with
+    /// no engine call.
+    pub(crate) fn spread_overlay(&mut self) {
+        let overlay = self.overlay();
+        for window in self.windows.clone() {
+            let before = self.shown_inks(window);
+            if let Some(view) = self.views.get_mut(&window) {
+                view.inks.overlay = overlay;
+            }
+            self.compose_if_shown_differs(window, &before);
+        }
     }
 
     /// A Piece Size redraw: the smoothing switch's restart, the shown image dropped, the
@@ -1244,6 +1323,23 @@ impl Command for PrepareOnOpen {
     }
 }
 
+/// `app.overlay`.
+struct InkOpacity;
+
+impl Command for InkOpacity {
+    type Settings = OverlaySettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_OVERLAY)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: OverlaySettings) -> Result<NoOutput, Error> {
+        cx.session().choose_overlay(settings.mode);
+        Ok(NoOutput {})
+    }
+}
+
 /// `app.language`.
 struct SetLanguage;
 
@@ -1446,6 +1542,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     super::deeper::register(r)?;
     r.command(Piece)?;
     r.command(PrepareOnOpen)?;
+    r.command(InkOpacity)?;
     r.command(AddMethod)?;
     r.command(SetMethodKind)?;
     r.command(RemoveMethod)?;
@@ -1571,6 +1668,18 @@ pub(crate) fn smoothing_chosen(mode: crate::SmoothingMode) -> Option<usize> {
         .position(|each| *each == mode)
 }
 
+/// The Ink Opacity options, each its text and `app.overlay` with its mode.
+fn overlay_options() -> Vec<(Text, Invocation)> {
+    let option = |mode: OverlayMode| {
+        let text = key(&format!("settings-overlay-{}", mode.name()));
+        (
+            text,
+            invocation(APP_OVERLAY, json!({ "mode": mode.name() })),
+        )
+    };
+    OverlayMode::ALL.map(option).to_vec()
+}
+
 /// The Piece Size options, each its text and `app.piece` with its size.
 pub(crate) fn piece_options() -> Vec<(Text, Invocation)> {
     PieceSize::ALL
@@ -1689,6 +1798,8 @@ impl Session {
                     super::smoothing::Smoothing::stored(start.smoothing, start.smoothing_grid);
                 let smoothing = smoothing_options(super::smoothing::APP_SMOOTHING);
                 let mode = smoothing_chosen(stored.mode());
+                let overlay =
+                    (OverlayMode::ALL.iter()).position(|mode| *mode == self.overlay_mode());
                 let pieces = piece_options();
                 let piece = self.piece_chosen();
                 let ppi = start.meter_ppi;
@@ -1708,6 +1819,11 @@ impl Session {
                         "settings-smoothing",
                         choice("settings-smoothing", smoothing, mode),
                         Some(key("settings-note-smoothing")),
+                    ),
+                    setting(
+                        "settings-overlay",
+                        choice("settings-overlay", overlay_options(), overlay),
+                        Some(key("settings-note-overlay")),
                     ),
                     setting(
                         "settings-piece",

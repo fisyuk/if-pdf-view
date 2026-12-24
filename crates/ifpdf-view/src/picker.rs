@@ -20,7 +20,7 @@ use ifpdf_view_commands::{
     SUBSTRATE_COLOR_RGB, SUBSTRATE_KIND, SUBSTRATE_RESET, Session, Text, TextKey, ValueSource,
     ViewSubstrate, WindowId, source_words,
 };
-use ifpdf_view_drawing::{InkKind, SubstrateKind};
+use ifpdf_view_drawing::{InkKind, Overlay, SubstrateKind};
 use serde_json::json;
 
 /// The color field's sides and the hue strip's height, logical pixels.
@@ -133,6 +133,9 @@ pub(crate) struct PickerShown {
     pub invalid: [bool; 3],
     /// The pending kind.
     pub kind: InkKind,
+    /// The opacity in percent OK would leave, of an ink's picker in the Simulation mode; its row's
+    /// source is the kind's.
+    pub opacity: Option<u8>,
     /// Whether the Kind list is open.
     pub listing: bool,
     /// The pending place in the print order, 1-based, of `count` listed inks.
@@ -295,6 +298,7 @@ impl PickerState {
                 fields: Default::default(),
                 invalid: [false; 3],
                 kind,
+                opacity: None,
                 listing: false,
                 place,
                 count: list.len(),
@@ -345,13 +349,12 @@ impl PickerState {
             self.shown.place = self.picked_place.unwrap_or(at + 1).min(count);
         }
         self.shown.kind = kind;
+        // The value OK would leave: by the command it sends, else the one the ink has.
+        let sent = self.sent_kind(inks);
         let ink = &self.shown.ink;
-        let (under, opacity, source) = inks.kind_under(ink, pending.as_ref());
-        let of_kind = if kind == under {
-            source_words(source, Some(opacity))
-        } else {
-            source_words(ValueSource::Changed, None)
-        };
+        let (percent, source, opacity) = inks.value_after(ink, pending.as_ref(), sent);
+        let of_kind = source_words(source, opacity);
+        self.shown.opacity = (inks.overlay() == Overlay::Simulation).then_some(percent);
         let file = inks.file_method(ink);
         let of_method = match (pending == file, &file) {
             (true, Some(_)) => ValueSource::File,
@@ -409,6 +412,18 @@ impl PickerState {
         }
     }
 
+    /// The kind OK sends by `ink.kind`: the pending one, where it is not the one the ink then has,
+    /// or where Reset finds a kind of the user's own, one hidden under an equal source too.
+    fn sent_kind(&self, inks: &Inks) -> Option<InkKind> {
+        let ink = &self.shown.ink;
+        let own = inks.user_kind(ink);
+        // Where OK sends no `ink.method`, the pending method is the ink's.
+        let under = || inks.kind_under(ink, self.pending_method(inks).as_ref()).0;
+        let kind = self.pending_kind(inks);
+        let has = own.unwrap_or_else(under);
+        (kind != has || (self.reset && own.is_some())).then_some(kind)
+    }
+
     /// The substrate's picker in `window`, its row's top at `top`; `None` with no
     /// document.
     pub(crate) fn open_substrate(
@@ -438,6 +453,7 @@ impl PickerState {
                 fields: Default::default(),
                 invalid: [false; 3],
                 kind: InkKind::Normal,
+                opacity: None,
                 listing: false,
                 place: 0,
                 count: 0,
@@ -489,6 +505,7 @@ impl PickerState {
                 fields: Default::default(),
                 invalid: [false; 3],
                 kind: InkKind::Normal,
+                opacity: None,
                 listing: false,
                 place: 0,
                 count: 0,
@@ -880,18 +897,13 @@ impl PickerState {
         let ink = self.shown.ink.clone();
         let mut runs = Vec::new();
         let pending = self.pending_method(inks);
-        let mut after = inks.method(&ink);
-        if (self.picked_method.is_some() || self.reset) && pending != after {
+        if (self.picked_method.is_some() || self.reset) && pending != inks.method(&ink) {
             runs.push(Invocation {
                 id: INK_METHOD.as_str().to_string(),
                 settings: json!({ "ink": ink, "method": pending.as_ref().map(MethodName::id) }),
             });
-            after = pending;
         }
-        let own = inks.user_kind(&ink);
-        let has = own.unwrap_or_else(|| inks.kind_under(&ink, after.as_ref()).0);
-        let kind = self.pending_kind(inks);
-        if kind != has || (self.reset && own.is_some()) {
+        if let Some(kind) = self.sent_kind(inks) {
             let kind = match kind {
                 InkKind::Normal => "normal",
                 InkKind::Opaque => "opaque",
@@ -1031,6 +1043,7 @@ mod tests {
                 fields: fields.map(str::to_string),
                 invalid: [false; 3],
                 kind: InkKind::Normal,
+                opacity: None,
                 listing: false,
                 place: 1,
                 count: 1,

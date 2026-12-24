@@ -280,12 +280,10 @@ impl Session {
             let view = self.view(*window)?;
             let document = view.document()?;
             let inks = &view.inks;
-            let by_hand = inks.kinds.iter();
-            let by_hand = by_hand.filter(|(ink, kind)| **kind != inks.source_kind(ink));
             let substrate = view.substrate() != ViewSubstrate::default();
             let host = self.document_path(document).is_none();
             let lost = [
-                count("update-lost-kinds", by_hand.count()),
+                count("update-lost-kinds", inks.own_values()),
                 count("update-lost-hidden", inks.hidden.len()),
                 count("update-lost-layers", view.layers.changes.len()),
                 substrate.then(|| Text::Key(TextKey::message("update-lost-substrate"))),

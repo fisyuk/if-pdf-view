@@ -1919,6 +1919,9 @@ mod tests {
             bench.run("app.settings", json!({ "tab": "view" }));
             bench.ran();
             let mut settings = bench.settings().expect("it is open");
+            // The field stands below the window's edge.
+            let over = settings.find("app.overlay", &json!({ "mode": "simple" }))[0];
+            settings.wheel(over, [0.0, -200.0]);
             let field = settings.find("meter.ppi", &json!({}))[0];
             settings.click(field);
             settings.type_text("5");

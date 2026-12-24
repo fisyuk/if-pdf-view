@@ -3,8 +3,8 @@
 //! file's hash in memory ([`TileCache`]) and on disk ([`TileStore`]); the composite of the shown
 //! inks by the engine with the display colors multiplied over it ([`Render::composite`]), one
 //! image per view ([`ViewImage`]) and the live trial of a color ([`trial_split`],
-//! [`apply_trial`]); the page's size, raster and boxes, with cancellation and the engine's store
-//! of decoded parts kept between renders ([`Kept`]).
+//! [`apply_trial`], [`apply_levels`]); the page's size, raster and boxes, with cancellation and
+//! the engine's store of decoded parts kept between renders ([`Kept`]).
 //!
 //! It never touches the window or the graphics card: the Window composes the tiles, and a host
 //! builds the same tiles on a server. Every picture is the engine's sRGB preview until View's
@@ -64,6 +64,7 @@ mod finer;
 mod format;
 mod geometry;
 mod letters;
+mod light;
 mod notes;
 mod overview;
 mod print;
@@ -89,6 +90,7 @@ pub use field::{Field, Repeat, Run};
 pub use finer::{FINER_BYTES, FINER_RATIO, Finer, finer};
 pub use geometry::{Painted, PaintedEdge};
 pub use letters::{LETTER_GLYPHS, LetterFont, LetterRun, Letters};
+pub use light::{LeveledBase, Overlay, TrialLevels, apply_levels, shaded, simulate, trial_levels};
 pub use notes::{
     Defect, Kind, NOT_DRAWN_YET_CODE, Omission, PageNote, PageNotes, Reason, Repair, RepairReason,
 };

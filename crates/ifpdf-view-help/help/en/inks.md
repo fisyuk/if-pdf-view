@@ -1,7 +1,7 @@
 ---
-covers: panel:view.inks, cmd:ink.alone, cmd:ink.kind, cmd:ink.method
+covers: panel:view.inks, cmd:ink.alone, cmd:ink.kind, cmd:ink.method, cmd:app.overlay
 related: substrate, ink-details, layers, settings
-words: separations, plates, spot color, show ink, hide ink, single plate, ink order, print order, opaque ink, white, varnish, technical ink, printing method, offset, gravure, flexo, screen printing, inkjet, toner
+words: separations, plates, spot color, show ink, hide ink, single plate, ink order, print order, opaque ink, ink opacity, semi-opaque ink, translucent ink, solidity, simulation, white, varnish, technical ink, printing method, offset, gravure, flexo, screen printing, inkjet, toner
 ---
 # Inks
 
@@ -13,7 +13,7 @@ The {panel:view.inks} section lists the document's inks in print order and sets 
 2. Right-click an ink to show it alone; right-click it again to bring back the inks shown before.
 3. Press {key:Digit1} to {key:Digit9} to show the ink of that place alone, {key:Digit0} for all inks, {key:Period} and {key:Comma} to go one by one: {cmd:ink.alone.next}, {cmd:ink.alone.previous}.
 4. Turn on Show one ink in black to see the one ink shown as a gray film, darker where more ink.
-5. Click an ink's swatch to open its picker: a display color in RGB or Lab, its kind, its printing method and its place in the print order.
+5. Click an ink's swatch to open its picker: a display color in RGB or Lab, its kind, its opacity, its printing method and its place in the print order.
 6. Drag an ink up or down to change the print order; Reset print order brings back the document's order.
 
 ## Ink kinds
@@ -21,9 +21,25 @@ The {panel:view.inks} section lists the document's inks in print order and sets 
 | Kind | What the screen shows |
 |---|---|
 | Normal | The ink multiplied over the inks printed before it. |
-| Opaque | The ink hides the inks printed before it, as a white or a metallic. |
+| Opaque | The ink hides the inks printed before it, as a white or a metallic, by as much as its opacity. |
 | Technical | Not printed: drawn over all inks, as a die line. |
 | Varnish | Drawn over all inks at half strength. |
+
+## Opacity
+
+Some inks cover only in part: a weak white lets the picture under it show through. The Ink Opacity setting, on the View tab of {page:settings}, says how every window shows such an ink:
+
+- Simulation, the choice at first: an ink covers by its opacity, and the inks mix as light. An ink of 1 % or more is Opaque at its percent.
+- Simple: an ink covers fully or not at all. It is Opaque from 50 % up and Normal below.
+
+In Simulation the picker of an ink has the row Opacity: the percent and where it comes from.
+
+- A spot ink takes its opacity from the solidity the file gives, or from the host.
+- A kind you pick yourself brings its own: 0 % for Normal and Varnish, 100 % for Opaque and Technical. Reset brings back the number of the file or the host.
+- An opaque ink under 100 % keeps its mark in the list; point at the mark to read the number.
+- In Simulation the tints and edges of an opaque ink are mixed as light too, at 100 % as well, so a tint of white over a dark color looks lighter than in Simple.
+- A white on white paper is drawn in light gray, so that you see it: the lower the opacity, the paler the gray.
+- {check:view.barcodes} reads the inks as in Simple, whatever the setting.
 
 ## Printing methods
 

@@ -7,8 +7,9 @@ use ifpdf_preview::PreviewOptions;
 use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{
-    Beneath, Covered, Drawn, EngineRender, InkKind, Plate, PlatesRequest, ROUGH_K, Region, Render,
-    ShownInk, ShownInks, Substrate, SubstrateKind, Tile, cover, on_substrate,
+    Beneath, Covered, Drawn, EngineRender, InkKind, Overlay, Plate, PlatesRequest, ROUGH_K, Region,
+    Render, ShownInk, ShownInks, Substrate, SubstrateKind, Tile, cover, on_substrate, shaded,
+    simulate,
 };
 
 const PPI: u32 = 72;
@@ -120,6 +121,7 @@ fn shown(names: &[&str]) -> ShownInks {
         black: false,
         back: false,
         substrate: Substrate::default(),
+        overlay: Overlay::Simple,
     }
 }
 
@@ -135,22 +137,29 @@ fn over_white(names: &[&str]) -> ShownInks {
     shown
 }
 
+/// The simple mode's composite of `tile` on its substrate.
+fn simple(document: &Document, tile: &Tile, shown: &ShownInks) -> Vec<u8> {
+    let covered = cover(tile, shown);
+    let laid = covered.as_ref().map_or(tile, Covered::tile);
+    let composite = EngineRender.composite(document, laid, shown);
+    let mut rgba = composite.expect("the composite").rgba;
+    let beneath = Beneath {
+        share: covered.as_ref().and_then(Covered::share),
+        substrate: &shown.substrate,
+        back: shown.back,
+    };
+    on_substrate(&mut rgba, tile.region, &beneath);
+    rgba
+}
+
 /// The colors of a page `side` pixels wide composed of `tiles`, covered and laid on the substrate
 /// as the view does.
 fn colors(document: &Document, tiles: &[Tile], shown: &ShownInks, side: u32) -> Vec<[u8; 3]> {
     let side = side as usize;
     let mut out = vec![[0; 3]; side * side];
     for tile in tiles {
-        let covered = cover(tile, shown);
-        let laid = covered.as_ref().map_or(tile, Covered::tile);
-        let composite = EngineRender.composite(document, laid, shown);
-        let mut rgba = composite.expect("the composite").rgba;
-        let beneath = Beneath {
-            share: covered.as_ref().and_then(Covered::share),
-            substrate: &shown.substrate,
-            back: shown.back,
-        };
-        on_substrate(&mut rgba, tile.region, &beneath);
+        let simulated = simulate(&EngineRender, document, tile, shown).expect("the composite");
+        let rgba = simulated.map_or_else(|| simple(document, tile, shown), |of| of.rgba);
         for (at, [r, g, b, _]) in rgba.as_chunks::<4>().0.iter().enumerate() {
             out[place(tile, at, side)] = [*r, *g, *b];
         }
@@ -483,4 +492,67 @@ fn an_edge_of_a_soft_image_is_not_dotted() {
         assert!(edge.len() > 200, "{} uneven pixels", edge.len());
         assert!(kept * 10 <= edge.len(), "{kept} of {} kept", edge.len());
     }
+}
+
+/// `names` under a White of `opacity`, in Simulation: on white paper in the color it has there, or
+/// on a brown board.
+fn under_white(names: &[&str], opacity: u8, board: bool) -> ShownInks {
+    let mut shown = shown(&[names, &["White"]].concat());
+    shown.overlay = Overlay::Simulation;
+    let white = shown.inks.last_mut().expect("White");
+    (white.kind, white.opacity) = (InkKind::Opaque, opacity);
+    if board {
+        shown.substrate.color = [181, 137, 94];
+    } else {
+        white.color = Some(shaded([255; 3], [232; 3], opacity));
+    }
+    shown
+}
+
+/// Test 8: the even edges of Simulation, at 2 × 2 against the page made at twice the ppi and
+/// averaged, the wedge's corners left out; of its 574 pixels of a whole edge at most 4 lie more
+/// than 8 levels off. A full White in its hole in solid
+/// black, on white paper and on a brown board, and two inks under a White of 60 %. In its hole a
+/// White of 10 % is at most 11 levels off. Defects: the pass by the planes the covering leaves
+/// left out, a light rim; an edge given up for the board; the pass by the planes as laid left out;
+/// the simple rule's planes in place of the opacity's.
+#[test]
+fn the_edges_of_simulation_are_even() {
+    let off = |content: &str, shown: &ShownInks| -> Vec<u8> {
+        let document = page(content, "");
+        let own = tiles(&document, PPI, 2, false);
+        let goal = averaged(&document, shown, 2);
+        let ours = colors(&document, &[joined(&own)], shown, SIDE);
+        let corner = |at: usize| {
+            let (x, y) = (at % SIDE as usize, at / SIDE as usize);
+            let near = |[cx, cy]: &[usize; 2]| cx.abs_diff(x) <= 2 && cy.abs_diff(y) <= 2;
+            CORNERS.iter().any(near)
+        };
+        let places = (0..goal.len()).filter(|at| !corner(*at));
+        places.map(|at| apart(ours[at], goal[at])).collect()
+    };
+    // The hole is cut in the black's own path, as a file has it: the engine draws a sample either
+    // shape touches in both, so that the two edges overlap.
+    let hole = "0 0 0 1 k 0 0 400 400 re 30 60 m 300 95 l 220 380 l h f*\n".to_owned()
+        + &wedge(&["/W cs 1 scn"]);
+    let over = wedge(&["0 1 0 1 k"]) + "/W cs 1 scn 0 0 400 400 re f\n";
+    let builds = [
+        ("a hole", &hole, under_white(&["Black"], 255, false)),
+        ("on a board", &hole, under_white(&["Black"], 255, true)),
+        (
+            "a build",
+            &over,
+            under_white(&["Magenta", "Black"], 153, false),
+        ),
+    ];
+    for (what, content, shown) in &builds {
+        let off = off(content, shown);
+        let uneven = off.iter().filter(|off| **off > 8).count();
+        eprintln!("{what}: {uneven} uneven, {:?} at most", off.iter().max());
+        assert!(uneven <= 4, "{what}: {uneven} pixels uneven");
+    }
+    let off = off(&hole, &under_white(&["Black"], 26, false));
+    let most = off.iter().max().copied().unwrap_or(0);
+    eprintln!("a hole of 10 %: {most} at most");
+    assert!(most <= 11, "a White of 10 %: {most} levels off");
 }

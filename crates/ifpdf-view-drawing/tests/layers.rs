@@ -6,8 +6,8 @@ use ifpdf_render::{Options, Profiles};
 use ifpdf_view_document::testing::{layers_pdf, layers_rewrite};
 use ifpdf_view_document::{Document, inks};
 use ifpdf_view_drawing::{
-    Drawn, EngineRender, Field, InkKind, LayerChoice, PlatesRequest, Region, Render, ShownInk,
-    ShownInks, Substrate, Tile, TileCache, ViewImage, fetch, tile_cells,
+    Drawn, EngineRender, Field, InkKind, LayerChoice, Overlay, PlatesRequest, Region, Render,
+    ShownInk, ShownInks, Substrate, Tile, TileCache, ViewImage, fetch, tile_cells,
 };
 
 
@@ -74,6 +74,7 @@ fn composite(
         black: false,
         back: false,
         substrate: Substrate::default(),
+        overlay: Overlay::Simple,
     };
     let mut image = ViewImage::new(1, PPI, Field::page(raster), whole(raster));
     for tile in &tiles {

@@ -1628,6 +1628,7 @@ impl Session {
         self.map = self.start.deeper_map;
         self.bound_tile_memory();
         self.remake_methods();
+        self.spread_overlay();
         // The store is read after the extensions registered: a built-in one's settings come from
         // the keys it kept before, once and here alone.
         self.settings_from_before();
@@ -1872,7 +1873,7 @@ impl Session {
             View {
                 smoothing,
                 units: self.units(),
-                inks: Inks::of(Arc::clone(&self.methods)),
+                inks: Inks::of(Arc::clone(&self.methods), self.overlay()),
                 ..View::default()
             },
         );
@@ -3091,7 +3092,7 @@ impl Session {
                 display: view.display.clone(),
                 display_ppi: view.display_ppi,
                 measure: view.measure,
-                inks: Inks::of(Arc::clone(&self.methods)),
+                inks: Inks::of(Arc::clone(&self.methods), view.inks.overlay),
                 ..View::default()
             };
             old_view = Some(std::mem::replace(view, next));

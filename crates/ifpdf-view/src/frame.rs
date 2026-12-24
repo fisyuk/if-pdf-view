@@ -1467,6 +1467,12 @@ fn picker_live(texts: &Texts, shown: &PickerShown) -> PickerLive {
         sources: shown.sources.each_ref().map(text),
         method: text(&shown.method),
         methods: shown.methods.iter().map(text).collect(),
+        opacity: (shown.opacity).map_or_else(String::new, |percent| {
+            text(&ifpdf_view_commands::Text::Message {
+                key: key("picker-opacity-value"),
+                args: vec![("percent", percent.to_string())],
+            })
+        }),
     }
 }
 
@@ -1529,6 +1535,7 @@ fn refresh_picker(
                 kinds,
                 places,
                 method_label: text("picker-method"),
+                opacity_label: text("picker-opacity"),
                 live: picker_live(texts, new),
             };
             let picker = Picker::new(new.clone(), texts, state.side_rect.clone());
@@ -10942,12 +10949,9 @@ mod tests {
     fn picker_box(bench: &Bench) -> Rect {
         let (id, _) = bench.state.picker.expect("the picker is open");
         let widget = bench.harness.get_widget_with_id(id);
-        let origin = widget
-            .downcast::<Picker>()
-            .expect("a picker")
-            .inner()
-            .origin();
-        Rect::from_origin_size(origin, BOX)
+        let picker = widget.downcast::<Picker>().expect("a picker");
+        let picker = picker.inner();
+        Rect::from_origin_size(picker.origin(), picker.size())
     }
 
     /// A left click at a point of the picker's box, in its own coordinates.
@@ -11004,11 +11008,11 @@ mod tests {
         }
     }
 
-    /// The picker's OK, Cancel and Reset buttons, the switch's halves, in
-    /// its coordinates.
-    const OK: (f64, f64) = (248.0, 378.0);
-    const CANCEL: (f64, f64) = (168.0, 378.0);
-    const RESET: (f64, f64) = (52.0, 378.0);
+    /// The picker's OK, Cancel and Reset buttons,
+    /// the switch's halves, in its coordinates.
+    const OK: (f64, f64) = (248.0, 406.0);
+    const CANCEL: (f64, f64) = (168.0, 406.0);
+    const RESET: (f64, f64) = (52.0, 406.0);
     const RGB: (f64, f64) = (30.0, 220.0);
     const LAB: (f64, f64) = (66.0, 220.0);
 
@@ -11046,7 +11050,7 @@ mod tests {
         let side = bench.state.side_rect.get();
         let at = picker_box(&bench);
 
-        let top = row.y0.min(side.y1 - 4.0 - BOX.height);
+        let top = row.y0.min(side.y1 - 4.0 - at.height());
         assert_eq!(
             (at.x1, at.y0),
             (side.x0 - 8.0, top),
@@ -11468,8 +11472,8 @@ mod tests {
         ("technical", (184.0, 240.0)),
         ("varnish", (184.0, 264.0)),
     ];
-    const EARLIER: (f64, f64) = (140.0, 344.0);
-    const LATER: (f64, f64) = (244.0, 344.0);
+    const EARLIER: (f64, f64) = (140.0, 372.0);
+    const LATER: (f64, f64) = (244.0, 372.0);
 
     /// A point of the Kind list's row of `kind`.
     fn kind_row(kind: &str) -> (f64, f64) {
@@ -11663,6 +11667,11 @@ mod tests {
             .map(|source| crate::content::text(bench.shell.registrar().text_tables(), &source))
     }
 
+    /// The number in the open picker's Opacity row; `None` without the row.
+    fn opacity(bench: &Bench) -> Option<u8> {
+        data(bench).picker.expect("the picker is open").opacity
+    }
+
     /// The Kind list's rows, in the picker's coordinates.
     const NORMAL_ROW: (f64, f64) = (184.0, 192.0);
     const OPAQUE_ROW: (f64, f64) = (184.0, 216.0);
@@ -11814,12 +11823,18 @@ mod tests {
         assert_eq!((shown.kind, shown.place), (InkKind::Opaque, 7));
         let all = ["from the file", "from the file", "default"];
         assert_eq!(sources(&bench), all);
+        assert_eq!(opacity(&bench), Some(100));
         assert_render_snapshot!(bench.harness, "inks_12_sources");
+        // The longest words of its rows.
+        run(&mut bench, "app.language", json!({ "language": "ru" }));
+        assert_render_snapshot!(bench.harness, "inks_12_sources_russian");
+        run(&mut bench, "app.language", json!({ "language": "en" }));
         in_picker(&mut bench, CANCEL.0, CANCEL.1);
         let swatch = swatch_of(&bench, "PANTONE 485 C");
         click(&mut bench, swatch);
-        let all = ["from the file, 0.7", "from the file", "from the file"];
+        let all = ["from the file"; 3];
         assert_eq!(sources(&bench), all);
+        assert_eq!(opacity(&bench), Some(70), "the number in its row alone");
         assert_eq!(data(&bench).picker.map(|shown| shown.place), Some(5));
         assert_render_snapshot!(bench.harness, "inks_13_source_file");
         in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
@@ -11845,9 +11860,11 @@ mod tests {
         in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
         in_picker(&mut bench, NORMAL_ROW.0, NORMAL_ROW.1);
         assert_eq!(sources(&bench)[0], "changed", "before OK");
+        assert_eq!(opacity(&bench), Some(0));
         in_picker(&mut bench, KIND_BUTTON.0, KIND_BUTTON.1);
         in_picker(&mut bench, OPAQUE_ROW.0, OPAQUE_ROW.1);
-        assert_eq!(sources(&bench)[0], "from the file, 0.7");
+        assert_eq!(sources(&bench)[0], "from the file");
+        assert_eq!(opacity(&bench), Some(70));
         ran(&mut bench);
         in_picker(&mut bench, OK.0, OK.1);
         assert!(data(&bench).picker.is_none());
@@ -12295,12 +12312,12 @@ mod tests {
     }
 
     /// The picker's Printing method button, in its coordinates.
-    const METHOD_BUTTON: (f64, f64) = (184.0, 316.0);
+    const METHOD_BUTTON: (f64, f64) = (184.0, 344.0);
 
     /// The method list's `at`-th row shown, in the picker's coordinates: it opens upward from
-    /// y 304, 24 a row, eleven rows at most.
+    /// y 332, 24 a row, eleven rows at most.
     fn method_row(at: usize) -> (f64, f64) {
-        (250.0, 52.0 + 24.0 * at as f64)
+        (250.0, 80.0 + 24.0 * at as f64)
     }
 
     /// The open picker's pending method and the rows of its list, in English.
@@ -12495,6 +12512,82 @@ mod tests {
         picker(&mut bench, "White");
         let default = (InkKind::Normal, "default".to_string());
         assert_eq!(shown(&bench), default, "row 8, the method at Not Set");
+    }
+
+    /// the Opacity row's number and source are of the value OK would leave, by the pending
+    /// kind and method; a kind picked again shows the user's own value where OK sends nothing, and
+    /// Reset asks for the source's though the kinds are equal. In Simple the window is as before.
+    #[test]
+    fn the_opacity_row() {
+        // White of an opacity by the file, of 255.
+        let white = |opacity: u8| {
+            let file = File::new("inks", &ifpdf_view_document::testing::inks_pdf());
+            // The kind as the simple mode reads it, the file's gatherer gives.
+            let kind = match opacity {
+                128.. => FileKind::Opaque,
+                _ => FileKind::Normal,
+            };
+            let value = Applied::Applied((kind, opacity));
+            let stub = SourcedStub {
+                cyan: None,
+                white: Some((value, "Letterpress")),
+            };
+            let mut bench = bench(Arc::new(stub), 1200, 750);
+            open(&mut bench, &file);
+            (bench, file)
+        };
+        let picker = |bench: &mut Bench| {
+            let swatch = swatch_of(bench, "White");
+            click(bench, swatch);
+            ran(bench);
+        };
+        let row = |bench: &Bench| {
+            let number = opacity(bench).expect("the row");
+            (number, sources(bench)[0].clone())
+        };
+        let is = |number: u8, source: &str| (number, source.to_string());
+
+        let (mut bench, _file) = white(153);
+        let opaque = json!({ "method": "screen", "kind": "opaque" });
+        run(&mut bench, "app.method.kind", opaque);
+        picker(&mut bench);
+        assert_eq!(row(&bench), is(60, "from the file"));
+        pick_kind(&mut bench, "normal");
+        assert_eq!(row(&bench), is(0, "changed"));
+        pick_kind(&mut bench, "opaque");
+        assert_eq!(row(&bench), is(60, "from the file"));
+        pick_method(&mut bench, "Screen Printing");
+        assert_eq!(row(&bench), is(100, "by the method"));
+        in_picker(&mut bench, CANCEL.0, CANCEL.1);
+
+        // Opaque by hand where 30 % reads as Normal.
+        let (mut bench, _file) = white(77);
+        let kind = |kind: &str| json!({ "ink": "White", "kind": kind });
+        run(&mut bench, "app.overlay", json!({ "mode": "simple" }));
+        run(&mut bench, "ink.kind", kind("opaque"));
+        run(&mut bench, "app.overlay", json!({ "mode": "simulation" }));
+        picker(&mut bench);
+        assert_eq!(row(&bench), is(100, "changed"));
+        pick_kind(&mut bench, "normal");
+        assert_eq!(row(&bench), is(0, "changed"));
+        pick_kind(&mut bench, "opaque");
+        assert_eq!(row(&bench), is(100, "changed"));
+        in_picker(&mut bench, OK.0, OK.1);
+        assert_eq!(ran(&mut bench), vec![], "OK sends nothing");
+        picker(&mut bench);
+        in_picker(&mut bench, RESET.0, RESET.1);
+        assert_eq!(row(&bench), is(30, "from the file"));
+        in_picker(&mut bench, OK.0, OK.1);
+        let sent = invocation("ink.kind", kind("opaque"));
+        assert_eq!(ran(&mut bench).first(), Some(&sent));
+        picker(&mut bench);
+        assert_eq!(row(&bench), is(30, "from the file"), "what OK left");
+
+        // The mode changed while it is open.
+        run(&mut bench, "app.overlay", json!({ "mode": "simple" }));
+        assert_eq!(opacity(&bench), None);
+        assert_eq!(picker_box(&bench).size(), BOX, "as before");
+        assert_eq!(sources(&bench)[0], "from the file, 0.3");
     }
 
     /// the method list: the wheel reaches its last row, which opens the Printing Methods
@@ -13871,6 +13964,9 @@ mod tests {
         run(&mut bench, "app.settings", json!({ "tab": "view" }));
         ran(&mut bench);
         let mut settings = bench.settings().expect("Settings is open");
+        // The field stands below the window's edge.
+        let over = settings.find("app.overlay", &json!({ "mode": "simple" }))[0];
+        settings.wheel(over, [0.0, -200.0]);
         let field = settings.find("meter.ppi", &json!({}))[0];
         settings.click(field);
         settings.type_text("5");

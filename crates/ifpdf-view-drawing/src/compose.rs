@@ -7,6 +7,7 @@
 use crate::Region;
 use crate::cover::{InkKind, Substrate, SubstrateKind, checker, tinted};
 use crate::field::Field;
+use crate::light::Overlay;
 use crate::tiles::{Tile, TileKey};
 
 /// One shown ink: its name, when changed its display color in the display's sRGB, its kind and
@@ -16,9 +17,10 @@ pub struct ShownInk {
     pub name: String,
     /// `None`: its own color, in the engine's sum; `Some`: multiplied over it.
     pub color: Option<[u8; 3]>,
-    /// How the simple mode shows it; Normal by default.
+    /// How it is shown; Normal by default.
     pub kind: InkKind,
-
+    /// 0 not opaque, 255 opaque: an Opaque ink's own,
+    /// else its kind's. The simple mode shows every Opaque ink as fully opaque.
     pub opacity: u8,
 }
 
@@ -33,6 +35,8 @@ pub struct ShownInks {
     pub back: bool,
     /// What the inks are printed on: laid last, never with `black`.
     pub substrate: Substrate,
+    /// How the Opaque inks cover.
+    pub overlay: Overlay,
 }
 
 /// A tile's composite: 4 bytes a pixel, alpha 255, the tile's region.
@@ -253,7 +257,7 @@ fn copy_into(
 
 /// The overlap of `region` with the rectangle of `width` × `rows` at `origin`: left, right, top,
 /// bottom in raster pixels.
-fn overlap(
+pub(crate) fn overlap(
     origin: (u32, u32),
     width: u32,
     rows: u32,
@@ -293,6 +297,7 @@ pub fn trial_split(shown: &ShownInks, ink: &str) -> Option<(ShownInks, Vec<Strin
             black: false,
             back: shown.back,
             substrate: shown.substrate,
+            overlay: shown.overlay,
         },
         fold,
     ))
@@ -309,7 +314,7 @@ pub struct Beneath<'a> {
 
 /// The substrate's colors for one call, taken once: flat, or a clear film's two
 /// cells, tinted on the front and untinted with the tint over them on the back side.
-struct Lay {
+pub(crate) struct Lay {
     clear: bool,
     back: bool,
     tint: [u8; 3],
@@ -319,7 +324,7 @@ struct Lay {
 
 impl Lay {
     /// `None` when laying the substrate is the identity (white paper).
-    fn of(beneath: &Beneath<'_>) -> Option<Lay> {
+    pub(crate) fn of(beneath: &Beneath<'_>) -> Option<Lay> {
         let substrate = beneath.substrate;
         if substrate.white() {
             return None;
@@ -344,7 +349,7 @@ impl Lay {
 
     /// Lays the substrate under one pixel at raster (`x`, `y`) with share `u`: per channel
     /// blend(out, u, s); on the back side of clear film blend(blend(out, u, cell), 255, tint).
-    fn pixel(&self, pixel: &mut [u8; 4], u: u8, x: u32, y: u32) {
+    pub(crate) fn pixel(&self, pixel: &mut [u8; 4], u: u8, x: u32, y: u32) {
         let s = if !self.clear {
             self.tint
         } else if checker(x, y) == crate::cover::CHECKER_DARK {

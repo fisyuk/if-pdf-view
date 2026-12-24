@@ -1,7 +1,7 @@
 ---
 covers: cmd:app.settings, cmd:app.extensions, cmd:app.extension, cmd:app.method.add, cmd:app.method.kind, cmd:app.method.remove, panel:view.timing, panel:view.debug
 related: zoom-and-pages, deeper-zoom, inkspector, inks
-words: preferences, options, settings, language, units, cache, memory, anti-aliasing, edge smoothing, timing log, report a problem, debug, display size, screen size, ruler, calibrate, DPI, extensions, plug-ins, plugins, add-ons, switch off a tool, hide a tool, hide a panel, turn off a panel, prepare on open, building tiles, tiles, render ahead, prerender, free memory, on close, close document, printing methods, ink kind, opaque ink
+words: preferences, options, settings, language, units, cache, memory, anti-aliasing, edge smoothing, ink opacity, semi-opaque ink, simulation, timing log, report a problem, debug, display size, screen size, ruler, calibrate, DPI, extensions, plug-ins, plugins, add-ons, switch off a tool, hide a tool, hide a panel, turn off a panel, prepare on open, building tiles, tiles, render ahead, prerender, free memory, on close, close document, printing methods, ink kind, opaque ink
 ---
 # Settings
 
@@ -19,6 +19,7 @@ The Settings window holds the application's settings in tabs: View, Log, Languag
 | Units | The unit of lengths in every window. | Millimeters, Inches, Points |
 | Display Size | How large the display is, so that {cmd:view.zoom.natural} and 100 % show real size. The row names the display and what the system reports for it. Hold a ruler to the line drawn in the row, type the length it shows into the field and press {key:Enter}; Use the System's Size drops it again. Kept for this display alone, and used again when the window is on it. | a length in millimeters |
 | Edge Smoothing | The smoothing of edges, at once in every open window and in new ones; the toolbar's button switches it off and on in one window, and its tooltip names the window's mode. Off is the fastest, 4 × 4 the smoothest. | Off, 2 × 2, 4 × 4; 2 × 2 at first |
+| Ink Opacity | How an ink that covers in part is shown, at once in every open window and in new ones. Simulation: it covers by its opacity, mixed as light. Simple: it covers fully or not at all. See {page:inks}. | Simulation, Simple; Simulation at first |
 | Piece Size | The side, in screen pixels, of the square one drawing call asks; Auto chooses per page by its measured cost. A choice redraws the view. | Auto, or a size in pixels |
 | Prepare on Open | Draws the whole page at 100 % or more before it opens, so that a zoom from the whole page to 100 % shows at once; until then the page waits dimmed under "Building tiles…", and Open Now opens it at once with what is ready. Off: the page opens sooner and its tiles are drawn while you look. See {page:opening-a-file}. | On, Off; On at first |
 | Inkspector Resolution, ppi | The resolution {tool:view.meter} reads at, and {check:view.coverage} checks the page at with At Inkspector resolution on. | 72 to 1200 ppi, 300 at first |

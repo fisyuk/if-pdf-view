@@ -11,8 +11,8 @@ use ifpdf_view_document::testing::{names_pdf, pages_pdf, separation};
 use ifpdf_view_document::{Document, inks};
 use ifpdf_view_drawing::{
     Beneath, CUT_PAGE_BYTES, Composite, DrawError, EngineRender, Field, InkKind, KEPT_BYTES, Kept,
-    PlatesRequest, ROUGH_K, Region, Render, ShownInk, ShownInks, Substrate, Tile, TileCache,
-    ViewImage, apply_trial, blend, fetch, lookup, render_missing, trial_split,
+    Overlay, PlatesRequest, ROUGH_K, Region, Render, ShownInk, ShownInks, Substrate, Tile,
+    TileCache, ViewImage, apply_trial, blend, fetch, lookup, render_missing, trial_split,
 };
 use ifpdf_view_drawing::{TILE_SIDE, tile_cells, tile_region};
 
@@ -74,6 +74,7 @@ fn all(names: &[&str]) -> ShownInks {
         black: false,
         back: false,
         substrate: Substrate::default(),
+        overlay: Overlay::Simple,
     }
 }
 

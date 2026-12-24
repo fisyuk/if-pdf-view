@@ -8,7 +8,7 @@ use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{mm, opaque_pdf};
 use ifpdf_view_drawing::{
-    Composite, EngineRender, InkKind, PlatesRequest, Region, Render, ShownInk, ShownInks,
+    Composite, EngineRender, InkKind, Overlay, PlatesRequest, Region, Render, ShownInk, ShownInks,
     Substrate, Tile, cover,
 };
 
@@ -37,6 +37,7 @@ fn shown(names: &[String], bronze: InkKind) -> ShownInks {
         black: false,
         back: false,
         substrate: Substrate::default(),
+        overlay: Overlay::Simple,
     }
 }
 

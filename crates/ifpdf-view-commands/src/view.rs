@@ -12,8 +12,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ifpdf_view_drawing::{
-    Composite, Drawn, Field, ImageFilter, InkKind, Look, Offsets, PageBoxes, Print, ROUGH_K,
-    Region, Repeat, ShownInks, TILE_SIDE, Tile, TileKey, ViewImage,
+    Composite, Drawn, Field, ImageFilter, InkKind, Look, Offsets, Overlay, PageBoxes, Print,
+    ROUGH_K, Region, Repeat, ShownInks, TILE_SIDE, Tile, TileKey, ViewImage,
 };
 use ifpdf_view_qc::{Apart, Flexo, Marks};
 
@@ -1054,7 +1054,12 @@ impl View {
     /// The inks the composite shows now: the inks' `shown`, the side and the
     /// substrate.
     pub fn shown_inks(&self) -> ShownInks {
-        let mut shown = self.inks.shown();
+        self.shown_inks_in(self.inks.overlay)
+    }
+
+    /// [`View::shown_inks`] read in `overlay`.
+    pub(crate) fn shown_inks_in(&self, overlay: Overlay) -> ShownInks {
+        let mut shown = self.inks.shown_in(overlay);
         shown.back = self.orientation.back();
         shown.substrate = self.substrate.drawn();
         shown
