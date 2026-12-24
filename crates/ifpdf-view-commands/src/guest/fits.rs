@@ -209,6 +209,10 @@ pub(super) fn query(query: &wire::Query) -> Result<(), String> {
             point(*at, "an edge's point")?;
             number(*along, "an edge's angle")
         }
+        wire::Query::Snap { at, along, .. } => {
+            point(*at, "a snapping end's point")?;
+            along.map_or(Ok(()), |along| number(along, "a snapping end's angle"))
+        }
         wire::Query::Letter { at, .. } => point(*at, "a letter's point"),
         wire::Query::Ways { microns, .. } if *microns > ifpdf_view_qc::APART[1] => {
             Err("a shift past its range".to_string())

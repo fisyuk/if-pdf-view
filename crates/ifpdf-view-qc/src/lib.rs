@@ -37,6 +37,7 @@ mod edge;
 mod flexo;
 pub mod layout;
 mod misregistration;
+pub mod snap;
 mod sums;
 
 pub use curve::{CURVE_BYTES, Curve, Of, Refused};

@@ -35,11 +35,23 @@ type Cross = Vec<[[f64; 2]; 2]>;
 const COLLINEAR: f64 = 0.01;
 
 /// An edge of a part that counts: a polyline in default user space, a closed one ending at its
-/// first point, and the indices in the asked inks of those it counts by.
+/// first point, the indices in the asked inks of those it counts by, its object in the paint order
+/// and whether it is of the object's stroke.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintedEdge {
     pub points: Vec<[f64; 2]>,
     pub inks: Vec<usize>,
+    pub object: u32,
+    pub stroke: bool,
+}
+
+/// How a stroke gives its edges ([`Painted::edges`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strokes {
+    /// The boundary of what it paints, each dash's own.
+    Outline,
+    /// The path in its middle, whole over the gaps of its dashes.
+    Middle,
 }
 
 impl Painted {
@@ -131,7 +143,8 @@ impl Painted {
     /// The edges within `area` (default user space, `[x0, y0, x1, y1]`, half-open as the
     /// engine's) of the parts that count for `inks`, View's names of the inks shown,
     /// as polylines within `tolerance` points (a curve at its hit's own tolerance, which may be
-    /// coarser), each with the indices in `inks` of those it counts by. `budget` is the work left
+    /// coarser), each with the indices in `inks` of those it counts by, the strokes as `strokes`
+    /// says. `budget` is the work left
     /// (the engine's `Query::budget`: the candidates of the page's index, the points flattened
     /// and the polygon operations' points), lessened by this query's; `Ok(None)` where the engine
     /// gave up at it, with nothing left.
@@ -139,12 +152,17 @@ impl Painted {
         &self,
         area: [f64; 4],
         tolerance: f64,
+        strokes: Strokes,
         inks: &[&str],
         budget: &mut u64,
     ) -> Result<Option<Vec<PaintedEdge>>, DrawError> {
         let mut query = Query::default();
         query.region = Region::Rect(area);
         query.tolerance = tolerance;
+        query.strokes = match strokes {
+            Strokes::Outline => StrokeAs::Outline,
+            Strokes::Middle => StrokeAs::Path,
+        };
         query.budget = Some(*budget);
         let mut found = Vec::new();
         let answer = self
@@ -157,6 +175,8 @@ impl Painted {
                             found.push(PaintedEdge {
                                 points,
                                 inks: by.clone(),
+                                object: hit.object.index,
+                                stroke: hit.part == Part::Stroke,
                             });
                         }
                     }

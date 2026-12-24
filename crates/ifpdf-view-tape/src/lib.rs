@@ -6,11 +6,13 @@
 #![forbid(unsafe_code)]
 
 mod guest;
+mod snap;
 
 pub use guest::{
     MEASURE_GROUP, NoOutput, NoSettings, SetOutput, SetSettings, ShowSettings, TAPE, TAPE_CLEAR,
-    TAPE_ICON, TAPE_SET, TAPE_SHOW, Tape, TapeLine, label_lines,
+    TAPE_ICON, TAPE_SET, TAPE_SHOW, TAPE_SNAP, Tape, TapeLine, label_lines,
 };
+pub use snap::SnapSettings;
 
 use ifpdf_view_extension::{PagePoint, apply, invert};
 use schemars::JsonSchema;

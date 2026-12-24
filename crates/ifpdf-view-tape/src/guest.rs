@@ -8,21 +8,23 @@ use std::collections::BTreeMap;
 use ifpdf_view_extension::{
     About, Aim, Answer, CommandDecl, Content, Declaration, Failure, Guest, Icon, Invocation,
     KeyEvent, Mark, Mods, PagePoint, PointerButton, PointerEvent, PointerKind, PointerShape, Query,
-    Reach, Reply, Request, Response, Shape, Shows, Space, Style, Text, ToolDecl, ToolbarPlace,
-    Unit, apply, invert, length,
+    Reach, Read, Reply, Request, Response, Shape, Shows, Space, Style, Text, ToolDecl,
+    ToolbarPlace, Unit, apply, invert, length,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Measure, angle_text, end_point, inside, measure, on_grid};
+use crate::snap::{self, Asked, Places, SnapKey, SnapSettings, Snapped};
+use crate::{Measure, angle_text, clamp, end_point, inside, measure, on_grid};
 
 /// The tool's id, and the extension's.
 pub const TAPE: &str = "view.tape";
 pub const TAPE_SET: &str = "tape.set";
 pub const TAPE_CLEAR: &str = "tape.clear";
 pub const TAPE_SHOW: &str = "tape.show";
+pub const TAPE_SNAP: &str = "tape.snap";
 /// The toolbar's group Measure, View's own number of it (held equal in View).
 pub const MEASURE_GROUP: u16 = 2;
 
@@ -33,7 +35,7 @@ pub const TAPE_ICON: &str = "M2 17L17 2L22 7L7 22ZM6 13L8 15M9.5 9.5L12.5 12.5M1
 const CLICK: f64 = 3.0;
 /// A press at most this far (logical pixels) from a held end's place grabs that end.
 const GRAB: f64 = 6.0;
-/// The side of an end's handle, logical pixels.
+/// The side of an end's handle, and of the sign that a moving end is caught, logical pixels.
 const HANDLE: f64 = 7.0;
 
 /// A held line, its ends in the default user space of one page.
@@ -66,6 +68,9 @@ struct Window {
 #[derive(Default)]
 pub struct Tape {
     windows: BTreeMap<u64, Window>,
+    /// Whether an end snaps as last read, with the stored settings it was read from: read again
+    /// only when they change.
+    snaps: Option<(Value, bool)>,
 }
 
 /// The settings of a command that takes none.
@@ -138,7 +143,7 @@ fn settings_error(id: &str, reason: impl std::fmt::Display) -> Failure {
 }
 
 /// View's answer was not the one its query takes.
-fn out_of_place(query: &str) -> Failure {
+pub(crate) fn out_of_place(query: &str) -> Failure {
     Failure::new("extension.failed")
         .arg("id", TAPE)
         .arg("reason", format!("an answer out of place to `{query}`"))
@@ -156,6 +161,22 @@ fn unit(reach: &mut dyn Reach) -> Result<Unit, Failure> {
     match reach.ask(Query::Unit)? {
         Answer::Unit(unit) => Ok(unit),
         _ => Err(out_of_place("unit")),
+    }
+}
+
+/// Whether an end snaps, read again where the stored settings changed since.
+fn snaps(kept: &mut Option<(Value, bool)>, reach: &mut dyn Reach) -> Result<bool, Failure> {
+    let value = match reach.ask(Query::Settings)? {
+        Answer::Settings(value) => value,
+        _ => return Err(out_of_place("settings")),
+    };
+    match kept {
+        Some((read, on)) if *read == value => Ok(*on),
+        _ => {
+            let on = snap::switch(&value);
+            *kept = Some((value, on));
+            Ok(on)
+        }
     }
 }
 
@@ -262,6 +283,11 @@ impl Sight<'_> {
         })
     }
 
+    /// A logical pixel in shown points at the view's zoom.
+    fn pixel(&self) -> f64 {
+        72.0 * self.shows.display / f64::from(self.shows.ppi)
+    }
+
     /// The pointer's last place on the surface and its modifiers.
     fn pointer_at(&self) -> Option<([f64; 2], Mods)> {
         self.shows.pointer
@@ -357,6 +383,18 @@ impl Tape {
                 }
                 output(NoOutput {})
             }
+            TAPE_SNAP => {
+                let s: SnapSettings = settings(id, value)?;
+                let value = snap::stored(s.on);
+                match reach.ask(Query::Save {
+                    settings: value.clone(),
+                })? {
+                    Answer::Done => {}
+                    _ => return Err(out_of_place("save")),
+                }
+                self.snaps = Some((value, s.on));
+                output(NoOutput {})
+            }
             _ => Err(Failure::new("extension.failed")
                 .arg("id", TAPE)
                 .arg("reason", format!("no command `{id}`"))),
@@ -410,6 +448,7 @@ impl Guest for Tape {
                 },
                 command::<NoSettings, NoOutput>(TAPE_CLEAR),
                 command::<ShowSettings, NoOutput>(TAPE_SHOW),
+                command::<SnapSettings, NoOutput>(TAPE_SNAP),
             ],
             tools: vec![ToolDecl {
                 id: TAPE.to_string(),
@@ -424,6 +463,7 @@ impl Guest for Tape {
                 shape: PointerShape::Cross,
                 aim: true,
                 twice: None,
+                reads: vec![Read::Geometry],
                 ..Default::default()
             }],
             texts: Vec::new(),
@@ -440,9 +480,20 @@ impl Guest for Tape {
             } => self.command(reach, window, &command, settings),
             Request::Pointer { window, event, .. } => {
                 let shows = shows(reach, window)?;
+                let on = snaps(&mut self.snaps, reach)?;
                 let Window { tape, tool } = self.windows.entry(window).or_default();
                 let view = shows.map(|shows| Sight { shows, tape });
-                Ok(Response::Reply(tool.pointer(view.as_ref(), &event)))
+                let mut places = Places {
+                    reach,
+                    window,
+                    on,
+                    failed: None,
+                };
+                let reply = tool.pointer(&mut places, view.as_ref(), &event);
+                match places.failed {
+                    Some(failure) => Err(failure),
+                    None => Ok(Response::Reply(reply)),
+                }
             }
             Request::Key { window, event, .. } => {
                 let shows = shows(reach, window)?;
@@ -485,19 +536,30 @@ impl Guest for Tape {
                     Answer::Text(text) => text,
                     _ => return Err(out_of_place("hint")),
                 };
+                let on = snaps(&mut self.snaps, reach)?;
                 let tape = self.windows.entry(window).or_default().tape;
+                let snap = Content::Toggle {
+                    label: Text::Key("tape-snap".to_string()),
+                    on,
+                    run: run(TAPE_SNAP, json!({ "on": !on })),
+                    enabled: true,
+                };
                 let toggle = |label: &str, on: bool, setting: &str| Content::Toggle {
                     label: Text::Key(label.to_string()),
                     on,
                     run: run(TAPE_SHOW, json!({ setting: !on })),
                     enabled: true,
                 };
-                Ok(Response::Content(Some(Content::List(vec![
-                    Content::Label(hint),
-                    toggle("tape-sizes", tape.sizes, "sizes"),
-                    toggle("tape-ends", tape.ends, "ends"),
-                    toggle("tape-clockwise", tape.clockwise, "clockwise"),
-                ]))))
+                Ok(Response::Content(Some(Content::Bar {
+                    needed: vec![
+                        snap,
+                        toggle("tape-sizes", tape.sizes, "sizes"),
+                        toggle("tape-ends", tape.ends, "ends"),
+                        toggle("tape-clockwise", tape.clockwise, "clockwise"),
+                    ],
+                    last: None,
+                    under: vec![Content::Label(hint)],
+                })))
             }
             Request::Opened { window } | Request::Page { window } => {
                 self.cleared(window);
@@ -510,6 +572,15 @@ impl Guest for Tape {
             Request::Closed { window } => {
                 self.windows.remove(&window);
                 Ok(Response::Done)
+            }
+            // The painted lines only while an end snaps: off, no page is walked for nothing.
+            Request::Reads { .. } => {
+                let on = snaps(&mut self.snaps, reach)?;
+                Ok(Response::Reads(if on {
+                    vec![Read::Geometry]
+                } else {
+                    Vec::new()
+                }))
             }
             // The Window asks the tool in hand for both at every frame; the tape has neither,
             // and a `Done` there would stop it.
@@ -568,11 +639,15 @@ struct TapeMeasure {
     swapped: bool,
     /// The last arrow's place, surface points, and its step.
     nudged: Option<([f64; 2], f64)>,
+    /// What the moving end, or the line carried whole, snapped to at the last event that asked.
+    ///
+    snapped: Option<Snapped>,
 }
 
 /// The nearest of the eight rays of k · 45° from `f` to `p`, in shown points, y down: the end
-/// `f + t · u`, `t = (p − f) · u`, cut to keep the end inside the stage.
-fn on_ray(f: [f64; 2], p: [f64; 2], [left, top, right, bottom]: [f64; 4]) -> [f64; 2] {
+/// `f + t · u`, `t = (p − f) · u`, cut to keep the end inside the stage; and the
+/// degrees of the ray's line, from 0 up to 180.
+fn on_ray(f: [f64; 2], p: [f64; 2], [left, top, right, bottom]: [f64; 4]) -> ([f64; 2], f64) {
     let r = std::f64::consts::FRAC_1_SQRT_2;
     let rays = [
         [1.0, 0.0],
@@ -586,10 +661,10 @@ fn on_ray(f: [f64; 2], p: [f64; 2], [left, top, right, bottom]: [f64; 4]) -> [f6
     ];
     let d = [p[0] - f[0], p[1] - f[1]];
     let along = |u: [f64; 2]| d[0] * u[0] + d[1] * u[1];
-    let mut best = rays[0];
-    for u in rays {
+    let (mut best, mut degrees) = (rays[0], 0.0);
+    for (u, line) in rays.into_iter().zip([0.0, 45.0, 90.0, 135.0].repeat(2)) {
         if along(u) > along(best) {
-            best = u;
+            (best, degrees) = (u, line);
         }
     }
     let mut t = along(best);
@@ -602,8 +677,87 @@ fn on_ray(f: [f64; 2], p: [f64; 2], [left, top, right, bottom]: [f64; 4]) -> [f6
         }
     }
     let t = t.max(0.0);
-    [f[0] + t * best[0], f[1] + t * best[1]]
+    ([f[0] + t * best[0], f[1] + t * best[1]], degrees)
 }
+
+/// The ends of a line carried whole and how it may move, shown points.
+struct Carried {
+    /// Its ends as it stood at the press.
+    ends: [[f64; 2]; 2],
+    stage: [f64; 4],
+}
+
+impl Carried {
+    fn of(view: &Sight, line: TapeLine) -> Option<Carried> {
+        let (device, stage) = view.frame()?;
+        let Measure { from, to, .. } = measure(device, stage, line.from, line.to);
+        let ends = [from, to];
+        Some(Carried { ends, stage })
+    }
+
+    /// The move `by` stopped where an end meets the stage's edge, in whole steps of
+    /// [`crate::GRID`].
+    fn cut(&self, by: [f64; 2]) -> [f64; 2] {
+        let [left, top, right, bottom] = self.stage;
+        let [a, b] = self.ends;
+        let cut = |i: usize, least: f64, most: f64| {
+            on_grid(by[i].min(most - a[i].max(b[i])).max(least - a[i].min(b[i])))
+        };
+        [cut(0, left, right), cut(1, top, bottom)]
+    }
+
+    /// The move by the pointer's way from `taken` to `at`, with Shift by the larger of its two
+    /// parts alone, cut; and with Shift the degrees of the way it goes.
+    fn free(&self, at: [f64; 2], taken: [f64; 2], shift: bool) -> ([f64; 2], Option<f64>) {
+        let (dx, dy) = (at[0] - taken[0], at[1] - taken[1]);
+        let level = dx.abs() >= dy.abs();
+        let (by, along) = match (shift, level) {
+            (false, _) => ([dx, dy], None),
+            (true, true) => ([dx, 0.0], Some(0.0)),
+            (true, false) => ([0.0, dy], Some(90.0)),
+        };
+        (self.cut(by), along)
+    }
+
+    /// The move that brings an end to what it is near after the move `free`, and its place: each
+    /// end asks where it stands so, the one whose catch is nearer leads, `to` at a tie. None where
+    /// the line so moved would leave the stage.
+    fn caught(
+        &self,
+        places: &mut Places<'_>,
+        (free, along): ([f64; 2], Option<f64>),
+    ) -> Option<([f64; 2], [f64; 2])> {
+        let mut best: Option<(f64, [f64; 2], [f64; 2])> = None;
+        for end in self.ends {
+            let stands = [end[0] + free[0], end[1] + free[1]];
+            let Some(place) = places.near(stands, along) else {
+                continue;
+            };
+            let mut by = [place[0] - end[0], place[1] - end[1]];
+            // With Shift the other part stays none at all.
+            match along {
+                Some(0.0) => by[1] = 0.0,
+                Some(_) => by[0] = 0.0,
+                None => {}
+            }
+            let way = (by[0] - free[0]).hypot(by[1] - free[1]);
+            if best.is_none_or(|(least, ..)| way <= least) {
+                best = Some((way, by, end));
+            }
+        }
+        let (_, by, end) = best?;
+        let cut = self.cut(by);
+        // Under what rounding makes of a place on the stage's edge itself.
+        let whole = (0..2).all(|i| (cut[i] - by[i]).abs() <= 1e-6);
+        whole.then_some((cut, [end[0] + cut[0], end[1] + cut[1]]))
+    }
+}
+
+/// What the first end asks: the pointer's place, with no other end to keep to.
+const FIRST: Asked = Asked::End {
+    fixed: None,
+    shift: false,
+};
 
 impl TapeMeasure {
     fn idle(&mut self) {
@@ -611,6 +765,7 @@ impl TapeMeasure {
         self.fixed = None;
         self.moving = None;
         self.swapped = false;
+        self.snapped = None;
     }
 
     /// A line in progress whose epoch is not the tape's (an opening, a page change or a new frame
@@ -623,24 +778,137 @@ impl TapeMeasure {
 
     /// The moving end through the current view.
     fn moving_end(&self, view: &Sight) -> Option<PagePoint> {
-        TapeMeasure::end_at(view, self.fixed, self.moving?)
+        // The first end, being moved, has no other end to keep to.
+        let fixed = self.fixed.filter(|_| !self.moving_first());
+        self.end_at(view, fixed, self.moving?)
     }
 
-    /// The end the pointer at `at` gives, with Shift by its ray from `fixed`.
+    /// The end the pointer at `at` gives: what it snapped to there, else its free place.
     fn end_at(
+        &self,
+        view: &Sight,
+        fixed: Option<PagePoint>,
+        now: ([f64; 2], bool),
+    ) -> Option<PagePoint> {
+        let asked = Asked::End {
+            fixed,
+            shift: now.1,
+        };
+        match self.caught(view, now.0, asked) {
+            Some((place, _)) => view.end_of(place),
+            None => view.end_of(TapeMeasure::free(view, fixed, now)?.0),
+        }
+    }
+
+    /// Where the end the pointer at `at` gives stands with nothing caught, on the stage (shown
+    /// points); with Shift on its ray from `fixed`, and the degrees of the ray's line.
+    fn free(
         view: &Sight,
         fixed: Option<PagePoint>,
         (at, shift): ([f64; 2], bool),
-    ) -> Option<PagePoint> {
+    ) -> Option<([f64; 2], Option<f64>)> {
         let p = view.page_point(at)?;
-        let s = if shift {
+        let stage = view.stage()?;
+        if shift {
             let fixed = fixed?;
-            let f = view.shown_point(fixed.x, fixed.y)?;
-            on_ray(f, p, view.stage()?)
+            let (end, along) = on_ray(view.shown_point(fixed.x, fixed.y)?, p, stage);
+            Some((clamp(end, stage), Some(along)))
         } else {
-            p
+            Some((clamp(p, stage), None))
+        }
+    }
+
+    /// The key an answer for `asked` with the pointer at `at` is kept by.
+    fn snap_key(view: &Sight, at: [f64; 2], asked: Asked) -> Option<SnapKey> {
+        let free = match asked {
+            Asked::End { fixed, shift } => TapeMeasure::free(view, fixed, (at, shift))?.0,
+            Asked::Whole { .. } => view.page_point(at)?,
         };
-        view.end_of(s)
+        Some(SnapKey {
+            surface: at,
+            free,
+            pixel: view.pixel(),
+            epoch: view.tape.epoch,
+            asked,
+        })
+    }
+
+    /// The kept answer where it is `asked`'s, with the pointer at `at`, through the view as it is
+    /// now: [`Snapped::answer`].
+    fn caught(&self, view: &Sight, at: [f64; 2], asked: Asked) -> Option<([f64; 2], [f64; 2])> {
+        let kept = self.snapped?;
+        kept.answer
+            .filter(|_| TapeMeasure::snap_key(view, at, asked) == Some(kept.key))
+    }
+
+    /// What snaps now with the pointer at `at`: with nothing begun the first end a press on the
+    /// page would put, none in reach of a held end, which the press takes; what is moved, while its
+    /// release would not be a click alone.
+    fn asked(&self, view: &Sight, at: [f64; 2]) -> Option<Asked> {
+        let Some(doing) = self.doing else {
+            view.user_point(at)?;
+            let taken = TapeMeasure::held(view).and_then(|held| grabbed(view, held, at));
+            return taken.is_none().then_some(FIRST);
+        };
+        let (_, shift) = self.moving?;
+        let end = |fixed| Some(Asked::End { fixed, shift });
+        match doing {
+            Doing::Pressed {
+                press,
+                how: How::Grab | How::First | How::Whole { .. },
+                ..
+            } if self.click(press, at) => None,
+            Doing::Pressed {
+                how: How::Whole { taken, .. },
+                ..
+            } => Some(Asked::Whole { taken, shift }),
+            _ if self.moving_first() => Some(FIRST),
+            _ => end(self.fixed),
+        }
+    }
+
+    /// Asks what snaps now at the pointer's place `at` and keeps the answer, a catch or none; a
+    /// press or a release at the kept answer's place for the same thing asks nothing. With Primary
+    /// held, the switch off, or at the place an arrow brought, all is free.
+    fn ask(&mut self, places: &mut Places<'_>, view: &Sight, e: &PointerEvent) {
+        let at = e.surface;
+        let key = (self.asked(view, at)).and_then(|asked| TapeMeasure::snap_key(view, at, asked));
+        let Some(key) = key else {
+            self.snapped = None;
+            return;
+        };
+        let nudged = self.nudged.is_some_and(|(place, _)| place == at);
+        if e.mods.primary || !places.on || nudged {
+            self.snapped = Some(Snapped { key, answer: None });
+            return;
+        }
+        if e.kind != PointerKind::Move && self.snapped.is_some_and(|kept| kept.key == key) {
+            return;
+        }
+        let answer = match (key.asked, self.doing) {
+            (Asked::End { fixed, shift }, _) => TapeMeasure::free(view, fixed, (at, shift))
+                .and_then(|(free, along)| {
+                    let place = places.near(free, along)?;
+                    // On the ray to the last bit, so that the angle reads a whole 45°.
+                    let place = if shift {
+                        let fixed = fixed?;
+                        on_ray(view.shown_point(fixed.x, fixed.y)?, place, view.stage()?).0
+                    } else {
+                        place
+                    };
+                    Some((place, place))
+                }),
+            (
+                Asked::Whole { taken, shift },
+                Some(Doing::Pressed {
+                    how: How::Whole { line, .. },
+                    ..
+                }),
+            ) => Carried::of(view, line)
+                .and_then(|carried| carried.caught(places, carried.free(key.free, taken, shift))),
+            _ => None,
+        };
+        self.snapped = Some(Snapped { key, answer });
     }
 
     /// The first end of a line in progress is being moved (`How::First`).
@@ -665,35 +933,26 @@ impl TapeMeasure {
         )
     }
 
-    /// `line` carried whole by the pointer's way in the page since `taken`; with Shift by the
-    /// larger of its two parts alone. It stops where an end meets the stage's edge. Both ends move
-    /// by one vector of whole steps of [`crate::GRID`], so every reading of the length and the
-    /// angle stays the same to the last bit.
+    /// `line` carried whole by the pointer's way in the page since `taken`, or by the move that
+    /// brings an end to what it snapped to; with Shift by the larger of its two parts alone. It
+    /// stops where an end meets the stage's edge. Both ends move by one vector of whole steps of
+    /// [`crate::GRID`], so every reading of the length and the angle stays the same to the last bit.
     fn carried(
+        &self,
         view: &Sight,
         (at, shift): ([f64; 2], bool),
         line: TapeLine,
         taken: [f64; 2],
     ) -> Option<TapeLine> {
-        let [x, y] = view.page_point(at)?;
-        let (device, stage) = view.frame()?;
-        let [left, top, right, bottom] = stage;
-        let (mut dx, mut dy) = (x - taken[0], y - taken[1]);
-        if shift && dx.abs() >= dy.abs() {
-            dy = 0.0;
-        } else if shift {
-            dx = 0.0;
-        }
-        let Measure { from, to, .. } = measure(device, stage, line.from, line.to);
-        let cut = |by: f64, a: f64, b: f64, least: f64, most: f64| {
-            on_grid(by.min(most - a.max(b)).max(least - a.min(b)))
+        let carried = Carried::of(view, line)?;
+        let by = match self.caught(view, at, Asked::Whole { taken, shift }) {
+            Some((by, _)) => by,
+            None => carried.free(view.page_point(at)?, taken, shift).0,
         };
-        let dx = cut(dx, from[0], to[0], left, right);
-        let dy = cut(dy, from[1], to[1], top, bottom);
-        let moved = |[x, y]: [f64; 2]| view.end_of([x + dx, y + dy]);
+        let [from, to] = (carried.ends).map(|[x, y]| view.end_of([x + by[0], y + by[1]]));
         Some(TapeLine {
-            from: moved(from)?,
-            to: moved(to)?,
+            from: from?,
+            to: to?,
         })
     }
 
@@ -708,7 +967,7 @@ impl TapeMeasure {
             ..
         }) = self.doing
         {
-            return TapeMeasure::carried(view, self.moving?, line, taken);
+            return self.carried(view, self.moving?, line, taken);
         }
         let fixed = self.fixed?;
         let moving = self.moving_end(view)?;
@@ -755,7 +1014,10 @@ impl TapeMeasure {
                 How::Grab
             }
             (None, None) => {
-                self.fixed = Some(page);
+                // The place the overlay's square and the aim showed.
+                let caught = self.caught(view, at, FIRST);
+                let first = caught.and_then(|(place, _)| view.end_of(place));
+                self.fixed = Some(first.unwrap_or(page));
                 self.swapped = false;
                 How::New
             }
@@ -768,14 +1030,19 @@ impl TapeMeasure {
         Reply::Handled
     }
 
-    /// The release of the button that made Pressed.
-    fn release(&mut self, view: &Sight, press: [f64; 2], how: How, at: [f64; 2]) -> Reply {
+    /// Whether a release at `at` of what was pressed at `press` is a click.
+    fn click(&self, press: [f64; 2], at: [f64; 2]) -> bool {
         let way = (at[0] - press[0]).hypot(at[1] - press[1]);
         // At the place an arrow brought a release is meant: no click's shake.
-        let click = match self.nudged {
+        match self.nudged {
             Some((place, step)) if place == at => way < step / 2.0,
             _ => way <= CLICK,
-        };
+        }
+    }
+
+    /// The release of the button that made Pressed.
+    fn release(&mut self, view: &Sight, press: [f64; 2], how: How, at: [f64; 2]) -> Reply {
+        let click = self.click(press, at);
         match how {
             How::First => {
                 // A right click on the first end changes nothing; a drag puts it at the
@@ -806,8 +1073,8 @@ impl TapeMeasure {
     }
 
     /// An arrow's step while the deeper zoom shows the point: idle and `takes`, the
-    /// end a press at the pointer takes goes by (dx, dy) from its own place; else the pointer
-    /// goes alone.
+    /// end a press at the pointer takes goes by (dx, dy) from its own place; an end that is caught
+    /// goes from there, as the Size Gauge's line; else the pointer goes alone.
     fn nudge(
         &mut self,
         view: Option<&Sight>,
@@ -824,13 +1091,26 @@ impl TapeMeasure {
                 Some((view, end, other, swapped))
             });
         let Some((view, end, other, swapped)) = taken else {
-            self.nudged = Some(([e.surface[0] + dx, e.surface[1] + dy], step));
-            return Reply::Ignored;
+            // The place an arrow brings is free: a step under a pixel would never leave the catch.
+            let from = view.and_then(|view| self.end_caught(view, e.surface));
+            let [x, y] = from.unwrap_or(e.surface);
+            let to = [x + dx, y + dy];
+            // The step View checks is the pointer's: a caught end's off the page moves nothing.
+            if from.is_some() && view.is_some_and(|view| view.user_point(to).is_none()) {
+                return Reply::Handled;
+            }
+            self.snapped = None;
+            self.nudged = Some((to, step));
+            return match from {
+                Some(_) => Reply::Nudged { at: to, run: None },
+                None => Reply::Ignored,
+            };
         };
         let moved = end_place(view, end)
             .map(|[x, y]| [x + dx, y + dy])
             .filter(|&place| view.user_point(place).is_some())
-            .and_then(|place| TapeMeasure::end_at(view, Some(other), (place, e.mods.shift)))
+            .and_then(|place| TapeMeasure::free(view, Some(other), (place, e.mods.shift)))
+            .and_then(|(place, _)| view.end_of(place))
             .and_then(|end| Some((end, end_place(view, end)?)))
             .filter(|(_, at)| (0..2).all(|i| (0.0..=view.shows.area[i]).contains(&at[i])));
         let Some((end, at)) = moved else {
@@ -841,6 +1121,15 @@ impl TapeMeasure {
         Reply::Nudged {
             at,
             run: Some(set(TapeLine { from, to })),
+        }
+    }
+
+    /// Where the end that is caught with the pointer at `at` stands on the surface; none of a line
+    /// carried whole.
+    fn end_caught(&self, view: &Sight, at: [f64; 2]) -> Option<[f64; 2]> {
+        match self.asked(view, at)? {
+            Asked::Whole { .. } => None,
+            asked => view.area_point(self.caught(view, at, asked)?.0),
         }
     }
 
@@ -855,7 +1144,7 @@ impl TapeMeasure {
                 how: How::Whole { line, taken },
                 ..
             }) => {
-                let carried = TapeMeasure::carried(view, now, line, taken)?;
+                let carried = self.carried(view, now, line, taken)?;
                 let off = |end: PagePoint| {
                     let [x, y] = view.shown_point(end.x, end.y)?;
                     Some((x - taken[0]).hypot(y - taken[1]))
@@ -868,13 +1157,15 @@ impl TapeMeasure {
             }
             Some(_) => {
                 let shift = mods.shift && !self.moving_first();
-                TapeMeasure::end_at(view, self.fixed, (at, shift))
+                let fixed = self.fixed.filter(|_| !self.moving_first());
+                self.end_at(view, fixed, (at, shift))
             }
             None => {
                 let first = view.user_point(at)?;
                 match TapeMeasure::held(view).and_then(|held| grabbed(view, held, at)) {
-                    Some((other, _)) => TapeMeasure::end_at(view, Some(other), now),
-                    None => Some(first),
+                    Some((other, _)) => self.end_at(view, Some(other), now),
+                    None => (self.caught(view, at, FIRST))
+                        .map_or(Some(first), |(place, _)| view.end_of(place)),
                 }
             }
         }
@@ -916,7 +1207,12 @@ impl TapeMeasure {
     }
 
     /// A pointer event; a wheel is View's (it scrolls).
-    fn pointer(&mut self, view: Option<&Sight>, e: &PointerEvent) -> Reply {
+    fn pointer(
+        &mut self,
+        places: &mut Places<'_>,
+        view: Option<&Sight>,
+        e: &PointerEvent,
+    ) -> Reply {
         self.check_epoch(view);
         let at = e.surface;
         // An event of the pointer elsewhere forgets the arrows' place.
@@ -925,7 +1221,15 @@ impl TapeMeasure {
         }
         let primary = e.button == Some(PointerButton::Primary);
         let secondary = e.button == Some(PointerButton::Secondary);
-        match e.kind {
+        // A press puts the first end where it is caught, asked now where no move came before it.
+        if self.doing.is_none()
+            && primary
+            && e.kind == PointerKind::Down
+            && let Some(view) = view
+        {
+            self.ask(places, view, e);
+        }
+        let reply = match e.kind {
             PointerKind::Wheel { .. } => Reply::Ignored,
             PointerKind::Nudge { dx, dy, takes } => self.nudge(view, e, (dx, dy, takes)),
             PointerKind::Down if primary => match (self.doing, view) {
@@ -985,12 +1289,23 @@ impl TapeMeasure {
             PointerKind::Up if primary || secondary => match (self.doing, view) {
                 (Some(Doing::Pressed { press, how, right }), Some(view)) if right == secondary => {
                     self.moving = Some((at, e.mods.shift && how != How::First));
+                    self.ask(places, view, e);
                     self.release(view, press, how, at)
                 }
                 _ => Reply::Ignored,
             },
             _ => Reply::Ignored,
+        };
+        // What follows the pointer now, after the event.
+        if let Some(view) = view
+            && matches!(
+                e.kind,
+                PointerKind::Move | PointerKind::Down | PointerKind::Up
+            )
+        {
+            self.ask(places, view, e);
         }
+        reply
     }
 
     fn key(&mut self, view: Option<&Sight>, e: &KeyEvent) -> Reply {
@@ -1021,21 +1336,43 @@ impl TapeMeasure {
             }
             return out;
         }
-        let line = if current && self.moving_first() {
-            // The first end moved by a right drag: its handle at the pointer, no line yet.
-            if let Some(first) = self.moving_end(view) {
-                handle(view, first, &mut out);
-            }
+        // An end that follows the pointer has its square only while it is caught: the first end,
+        // before the press that puts it too, is the square alone, no line yet.
+        let square = self.square(view);
+        if (!current || self.moving_first())
+            && let Some(at) = square
+        {
+            mark(at, &mut out);
+        }
+        if current && self.moving_first() {
             return out;
-        } else if current {
+        }
+        let line = if current {
             self.in_progress(view)
         } else {
             TapeMeasure::held(view)
         };
-        if let Some(line) = line {
-            line_marks(view, line, unit, &mut out);
-        }
+        let Some(line) = line else {
+            return out;
+        };
+        let moves = |end: PagePoint| current && (self.carrying() || Some(end) != self.fixed);
+        let squares = [line.from, line.to]
+            .into_iter()
+            .filter(|end| !moves(*end))
+            .filter_map(|end| end_place(view, end))
+            .chain(square.filter(|_| current));
+        line_marks(view, line, unit, squares.collect(), &mut out);
         out
+    }
+
+    /// Where the caught place of what follows the pointer stands on the surface.
+    fn square(&self, view: &Sight) -> Option<[f64; 2]> {
+        let at = match (self.doing, self.moving) {
+            (Some(_), Some((at, _))) => at,
+            _ => view.pointer_at()?.0,
+        };
+        let (_, place) = self.caught(view, at, self.asked(view, at)?)?;
+        view.area_point(place)
     }
 }
 
@@ -1097,24 +1434,35 @@ fn takes_whole(view: &Sight, line: TapeLine, at: [f64; 2], by_end: bool) -> bool
 
 /// An end's handle: a `HANDLE` square on the surface, centered on the end's place.
 fn handle(view: &Sight, end: PagePoint, out: &mut Vec<Mark>) {
-    if let Some([x, y]) = end_place(view, end) {
-        let half = HANDLE / 2.0;
-        out.push(Mark {
-            space: Space::Surface,
-            shape: Shape::Rectangle {
-                left: x - half,
-                bottom: y + half,
-                right: x + half,
-                top: y - half,
-            },
-            style: Style::Measure,
-        });
+    if let Some(at) = end_place(view, end) {
+        mark(at, out);
     }
 }
 
-/// The marks of a line: the line in the page's space, two handles on the
+/// The same square at a place of the surface.
+fn mark([x, y]: [f64; 2], out: &mut Vec<Mark>) {
+    let half = HANDLE / 2.0;
+    out.push(Mark {
+        space: Space::Surface,
+        shape: Shape::Rectangle {
+            left: x - half,
+            bottom: y + half,
+            right: x + half,
+            top: y - half,
+        },
+        style: Style::Measure,
+    });
+}
+
+/// The marks of a line: the line in the page's space, its `squares` on the
 /// surface, the label at `to`.
-fn line_marks(view: &Sight, line: TapeLine, unit: Unit, out: &mut Vec<Mark>) {
+fn line_marks(
+    view: &Sight,
+    line: TapeLine,
+    unit: Unit,
+    squares: Vec<[f64; 2]>,
+    out: &mut Vec<Mark>,
+) {
     let Some((device, stage)) = view.frame() else {
         return;
     };
@@ -1124,8 +1472,8 @@ fn line_marks(view: &Sight, line: TapeLine, unit: Unit, out: &mut Vec<Mark>) {
         shape: Shape::Line([line.from.x, line.from.y], [line.to.x, line.to.y]),
         style: Style::Measure,
     });
-    for end in [line.from, line.to] {
-        handle(view, end, out);
+    for at in squares {
+        mark(at, out);
     }
     let m = measure(device, stage, line.from, line.to);
     out.push(Mark {

@@ -28,6 +28,7 @@ words: loupe, magnifier, zoom lens, reticle, crosshair, chevron, type size, prec
 - After the first click with {tool:view.tape} or {tool:view.gauge}, the arrows move the second end or line.
 - The point stays where the arrows put it while the mouse pointer is within 3 pixels of where it was at the first arrow; a longer move gives the point back to the pointer.
 - While you hold Alt for the loupe, Alt with an arrow moves the point; with the Deeper Zoom button on instead, {cmd:view.place.previous} and {cmd:view.place.next} keep their hot keys.
+- With {tool:view.tape}, snapping does not pull an end off a place the arrows brought it to. While an end snaps, the loupe shows the place it snaps to.
 - With {tool:view.gauge}, {cmd:gauge.snap} does not pull a line off a place the arrows brought it to, and a line the arrows moved across has the ± of a loupe pixel, finer than the view's.
 - The loupe is drawn from the same pieces as the document, so it shows what the view shows, sharper.
 - With {tool:view.gauge}, the line of the band is drawn over the reticle you chose; it is open close to the point and breaks where it would cross a number or a unit.

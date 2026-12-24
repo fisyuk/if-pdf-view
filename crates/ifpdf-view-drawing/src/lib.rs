@@ -88,7 +88,7 @@ pub use cover::{
 pub use cut::{CUT_NEAR, Class, Cut, CutEdge, CutPanel, CutPlace, Mask};
 pub use field::{Field, Repeat, Run};
 pub use finer::{FINER_BYTES, FINER_RATIO, Finer, finer};
-pub use geometry::{Painted, PaintedEdge};
+pub use geometry::{Painted, PaintedEdge, Strokes};
 pub use letters::{LETTER_GLYPHS, LetterFont, LetterRun, Letters};
 pub use light::{LeveledBase, Overlay, TrialLevels, apply_levels, shaded, simulate, trial_levels};
 pub use notes::{
@@ -388,6 +388,17 @@ pub struct PageBoxes {
     /// taken out of `f` ([`engine_boxes`]), so the shown crop box's bottom stands at the page's
     /// own height (`Render::size`) and its top at 0, as in a picture at any finer ppi.
     pub device: [f64; 6],
+}
+
+impl PageBoxes {
+    /// The declared boxes in the order they are drawn, Media, Crop, Bleed, Trim, Art, each with its
+    /// place in that order: the one list of what the page shows of them and of what an end of a
+    /// measure snaps to.
+    pub fn declared(&self) -> impl Iterator<Item = (usize, ShownRect)> + use<> {
+        let all = [self.media, self.crop, self.bleed, self.trim, self.art];
+        (all.into_iter().enumerate())
+            .filter_map(|(index, shown)| shown.declared.then_some((index, shown.rect)))
+    }
 }
 
 /// The engine's reading of a PDF page's boxes (a file that is not a PDF gives its own): each box the model's effective box, `declared` when

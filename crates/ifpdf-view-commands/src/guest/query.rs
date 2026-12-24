@@ -22,6 +22,32 @@ use crate::view::DocumentId;
 /// [`Arrangement::extension_settings`], `None` where those keys hold nothing of it.
 pub type Before = fn(&Arrangement) -> Option<Value>;
 
+#[cfg(test)]
+impl super::Hosted {
+    /// What a test's request gives, and how many times it asked where an end snaps
+    /// ([`wire::Query::Snap`]); the tool in hand is `tool`.
+    pub(crate) fn snaps_asked(
+        &self,
+        session: &Session,
+        tool: &str,
+        request: wire::Request,
+    ) -> (wire::Response, usize) {
+        struct Count<'s>(&'static str, &'s Session, &'s str, usize);
+        impl wire::Reach for Count<'_> {
+            fn ask(&mut self, query: wire::Query) -> Result<wire::Answer, wire::Failure> {
+                self.3 += usize::from(matches!(query, wire::Query::Snap { .. }));
+                match query {
+                    wire::Query::Tool { .. } => Ok(wire::Answer::Tool(Some(self.2.to_string()))),
+                    query => look(self.0, self.1, query),
+                }
+            }
+        }
+        let mut reach = Count(self.id, session, tool, 0);
+        let given = self.call(&mut reach, request).expect("an answer");
+        (given, reach.3)
+    }
+}
+
 /// The answer of a query that changes nothing.
 pub(super) fn look(
     id: &str,
@@ -56,6 +82,9 @@ pub(super) fn look(
         } => wire::Answer::Reading(reading(session.meter_at(of(window), view_point(point)))),
         wire::Query::Edge { window, at, along } => {
             wire::Answer::Edge(session.gauge_edge(of(window), at, along))
+        }
+        wire::Query::Snap { window, at, along } => {
+            wire::Answer::Snap(session.snap_place(of(window), at, along))
         }
         wire::Query::Letter { window, at } => wire::Answer::Letter(
             (session.gauge_letter(of(window), at)).map(|(run, font, target)| wire::Letter {

@@ -9664,6 +9664,8 @@ pub(crate) mod tests {
         use ifpdf_view_commands::Shape;
         let (mut bench, _file) = inks_bench(1200, 750);
         run(&mut bench, TOOL_PICK.as_str(), json!({ "id": "view.tape" }));
+        // The moved end lies 2.5 pt over a square's bottom side; the pointer's own place is asked.
+        run(&mut bench, "tape.snap", json!({ "on": false }));
         let surface = rect(&bench, bench.harness.get_widget(crate::view::SURFACE).id()).origin();
         let window = move |[x, y]: [f64; 2]| Point::new(surface.x + x, surface.y + y);
         let view = |bench: &Bench| bench.shell.session().view(bench.window).cloned().unwrap();
@@ -9742,10 +9744,28 @@ pub(crate) mod tests {
         let (mut bench, _file) = inks_bench(1200, 750);
         type Fits = fn(&Bench, &str);
         // the Barcode tool has no bar; its lines stand in Quality Control.
-        let tools: [(&str, Fits); 2] = [
-            ("view.tape", fits::<Checkbox>),
-            ("view.meter", fits::<Elided>),
-        ];
+        let tape: Fits = |bench, what| {
+            fits::<Checkbox>(bench, what);
+            let laid = laid(bench);
+            assert!(!laid.shorts.contains(&true), "{what}: {:?}", laid.shorts);
+            let labels = labels(bench, OPTIONS_ROW);
+            let names = labels.iter().collect::<std::collections::BTreeSet<_>>();
+            let names = names.into_iter().filter(|label| {
+                [
+                    "Snap to edges",
+                    "Width and height",
+                    "Ends",
+                    "Clockwise angle",
+                    "Привязка к краям",
+                    "Ширина и высота",
+                    "Координаты концов",
+                    "Угол по часовой стрелке",
+                ]
+                .contains(&label.as_str())
+            });
+            assert_eq!(names.count(), 4, "{what}: {labels:?}");
+        };
+        let tools: [(&str, Fits); 2] = [("view.tape", tape), ("view.meter", fits::<Elided>)];
         for (tool, on, fits) in tools
             .iter()
             .flat_map(|(tool, fits)| [false, true].map(|on| (*tool, on, *fits)))
@@ -9768,8 +9788,54 @@ pub(crate) mod tests {
         }
     }
 
-    /// the options of Tape Measure and of the Inkspector, a list, in a bar 640 and
-    /// 240 wide, in English and in Russian: every item stands whole inside the bar, over no other,
+
+
+
+    #[test]
+    fn the_tapes_snapping_is_kept() {
+        use ifpdf_view_document::testing::{SNAPS_CREASE, SNAPS_PAGE, SNAPS_UPRIGHT};
+        let file = File::new("tape-snap", &ifpdf_view_document::testing::snaps_pdf());
+        let mut bench = bench(Arc::new(EngineRender), 1200, 750);
+        run(&mut bench, TOOL_PICK.as_str(), json!({ "id": "view.tape" }));
+        let off = bound(&bench, Part::Options, "tape.snap", json!({ "on": false }));
+        click(&mut bench, off);
+        bound(&bench, Part::Options, "tape.snap", json!({ "on": true }));
+
+        let name = format!("ifpdf-view-tape-snap-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let store = crate::store::Store::at(&folder);
+        let stored = bench.shell.session().start_arrangement();
+        store.write(stored).expect("the arrangement is written");
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let render = Arc::new(EngineRender);
+        let again = Shell::new("ifPDF View", registrar, render, None, Some(store));
+        let mut again = again.expect("the shell starts");
+        let window = again.open_window();
+        let (width, height, scale) = (900.0, 700.0, 1.0);
+        let area = Input::Area {
+            width,
+            height,
+            scale,
+        };
+        again.input(window, area);
+        again.open_path(window, file.path(), crate::shell::OpenFrom::CommandLine);
+        let mut run = |id: &str, settings: Value| {
+            let id = id.to_string();
+            again.run(window, Invocation { id, settings });
+            again.settle();
+            let crossing = [SNAPS_UPRIGHT.0[0], SNAPS_PAGE[1] - SNAPS_CREASE.1];
+            again.session().snap_place(window, crossing, None).is_some()
+        };
+        let read = run(TOOL_PICK.as_str(), json!({ "id": "view.tape" }));
+        assert!(!read, "off: no line is read");
+        assert!(run("tape.snap", json!({ "on": true })), "on: they are read");
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// the options of the Inkspector, a list, in a bar 640 and 240 wide, in English and in Russian: every item stands whole inside the bar, over no other,
     /// on the next row where the one before leaves no room, or as wide as a row. Defect: the list
     /// one item, its last switches past the bar's edge.
     #[test]
@@ -9778,10 +9844,7 @@ pub(crate) mod tests {
             let (mut bench, _file) = inks_bench(window, 750);
             let open = json!({ "id": "view.document", "open": true });
             run(&mut bench, WINDOW_DRAWER.as_str(), open);
-            for (language, tool) in ["en", "ru"]
-                .into_iter()
-                .flat_map(|language| ["view.tape", "view.meter"].map(|tool| (language, tool)))
-            {
+            for (language, tool) in ["en", "ru"].map(|language| (language, "view.meter")) {
                 run(&mut bench, "app.language", json!({ "language": language }));
                 run(&mut bench, TOOL_PICK.as_str(), json!({ "id": tool }));
                 let what = format!("{tool}, {language}, {width}");
@@ -9869,6 +9932,8 @@ pub(crate) mod tests {
         use ifpdf_view_commands::{PointerKind, Shape, Space};
         let (mut bench, _file) = inks_bench(1200, 750);
         run(&mut bench, TOOL_PICK.as_str(), json!({ "id": "view.tape" }));
+        // A corner of the Cyan square is 6 pixels from the first click: the pointer's own is meant.
+        run(&mut bench, "tape.snap", json!({ "on": false }));
         let pointer = |bench: &mut Bench, kind: PointerKind, at: [f64; 2]| {
             let button = matches!(kind, PointerKind::Down | PointerKind::Up)
                 .then_some(ifpdf_view_commands::Button::Primary);
@@ -15875,6 +15940,8 @@ pub(crate) mod tests {
             let b = &mut bench;
             open(b, &file);
             run(b, TOOL_PICK.as_str(), json!({ "id": TAPE }));
+            // The aim, half a pixel from a square's edge, is the pointer's own.
+            run(b, "tape.snap", json!({ "on": false }));
             run(b, "view.smoothing", json!({ "on": false }));
             bare(b, true);
             for (what, commands) in rows {
@@ -15995,6 +16062,11 @@ pub(crate) mod tests {
             let b = &mut bench;
             open(b, &file);
             run(b, TOOL_PICK.as_str(), json!({ "id": tool }));
+
+
+            if tool == TAPE {
+                run(b, "tape.snap", json!({ "on": false }));
+            }
             run(b, "view.smoothing", json!({ "on": false }));
             run(b, "tool.deeper", json!({ "on": true }));
             run(b, ZOOM_SET.as_str(), json!({ "scale": zoom }));
@@ -16304,6 +16376,39 @@ pub(crate) mod tests {
             move_to(b, to);
             pump(b);
             assert_render_snapshot!(b.harness, "tape_2_deeper");
+        }
+
+        /// The Tape Measure's ends snapped: a line in progress from the
+        /// crossing of the crease and an upright line, its moving end with Shift on the second one,
+        /// 40 mm on; the pointer beside it.
+        #[test]
+        fn the_snapped_tape_picture() {
+            use ifpdf_view_document::testing::{SNAPS_CREASE, SNAPS_UPRIGHT};
+            let pdf = ifpdf_view_document::testing::snaps_pdf();
+            let file = File::in_folder("tape-snapped", "snaps", &pdf);
+            let mut bench = bench(Arc::new(EngineRender), 1200, 750);
+            let b = &mut bench;
+            open(b, &file);
+            run(b, ZOOM_SET.as_str(), json!({ "scale": 3.0 }));
+            run(b, TOOL_PICK.as_str(), json!({ "id": TAPE }));
+            run(b, "tape.show", json!({ "sizes": true }));
+            let ([one, two], _) = SNAPS_UPRIGHT;
+            let beside = |b: &Bench, x: f64, by: [f64; 2]| {
+                on_window(b, surface_of(b, [x, SNAPS_CREASE.1])) + Vec2::new(by[0], by[1])
+            };
+            let from = beside(b, one, [3.0, -4.0]);
+            move_to(b, from);
+            press(b, PointerButton::Primary, from);
+            release(b, PointerButton::Primary);
+            let to = beside(b, two, [-4.0, 5.0]);
+            let surface = b.harness.get_widget(view::SURFACE).ctx().window_transform();
+            let to = surface.inverse() * to;
+            mouse(b, PointerKind::Move, false, [to.x, to.y], true);
+            let said = labels(b, view::SURFACE);
+            for line in ["Distance 40.00 mm", "Angle 0.00°"] {
+                assert!(said.iter().any(|label| label == line), "{said:?}");
+            }
+            assert_render_snapshot!(b.harness, "tape_3_snapped");
         }
 
 
@@ -16634,6 +16739,8 @@ pub(crate) mod tests {
                 let settings = json!({ "scale": 2.0 * fit, "at": { "x": die[0], "y": die[1] } });
                 run(b, ZOOM_SET.as_str(), settings);
                 run(b, TOOL_PICK.as_str(), json!({ "id": TAPE }));
+                // The second click is on the overprinting square's left side: the pointer's own is meant.
+                run(b, "tape.snap", json!({ "on": false }));
                 let die = surface_of(b, DIE_CUT);
                 let first = {
                     let view = b.shell.session().view(b.window).expect("a view");

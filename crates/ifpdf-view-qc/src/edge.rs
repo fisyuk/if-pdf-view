@@ -158,7 +158,7 @@ mod tests {
     use ifpdf_host::Cancel;
     use ifpdf_view_document::Document;
     use ifpdf_view_document::testing::*;
-    use ifpdf_view_drawing::{LayerChoice, Painted};
+    use ifpdf_view_drawing::{LayerChoice, Painted, Strokes};
 
     const LEVEL: Strip = Strip {
         foot: [0.0, 0.0],
@@ -282,7 +282,13 @@ mod tests {
         );
         let mut left = BUDGET;
         let edges = painted
-            .edges(area, TOLERANCE * strip.pixel, inks, &mut left)
+            .edges(
+                area,
+                TOLERANCE * strip.pixel,
+                Strokes::Outline,
+                inks,
+                &mut left,
+            )
             .unwrap()
             .unwrap();
         let lines: Vec<Vec<[f64; 2]>> = edges

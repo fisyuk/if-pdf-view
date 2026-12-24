@@ -1170,17 +1170,15 @@ fn clip_segment(a: Point, b: Point, rect: Rect) -> Option<(f64, f64)> {
     (range.0 <= range.1).then_some(range)
 }
 
-/// The boxes of `boxes` drawn over the page, the declared ones in the order Media, Crop, Bleed,
-/// Trim, Art: each its place in [`BOX_COLORS`], its rectangle and its corners by `map`. One whose
+/// The boxes of `boxes` drawn over the page, the declared ones ([`PageBoxes::declared`]) in the
+/// order Media, Crop, Bleed, Trim, Art: each its place in [`BOX_COLORS`], its rectangle and its corners by `map`. One whose
 /// mapped corners are not finite is not drawn. The one list of the frames' lines, of the
 /// pointer's test and of the sizes' labels.
 fn drawn_boxes(
     boxes: &PageBoxes,
     map: Affine,
 ) -> impl Iterator<Item = (usize, ShownRect, [Point; 4])> {
-    let all = [boxes.media, boxes.crop, boxes.bleed, boxes.trim, boxes.art];
-    (all.into_iter().enumerate()).filter_map(move |(index, shown)| {
-        let rect = shown.rect;
+    boxes.declared().filter_map(move |(index, rect)| {
         let corners = [
             (rect.left, rect.top),
             (rect.right, rect.top),
@@ -1188,7 +1186,7 @@ fn drawn_boxes(
             (rect.left, rect.bottom),
         ]
         .map(|corner| map * Point::from(corner));
-        (shown.declared && corners.iter().all(|p| p.is_finite())).then_some((index, rect, corners))
+        (corners.iter().all(|p| p.is_finite())).then_some((index, rect, corners))
     })
 }
 

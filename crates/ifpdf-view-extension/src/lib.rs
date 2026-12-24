@@ -156,7 +156,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 13);
+pub const INTERFACE: (u16, u16) = (0, 14);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1927,6 +1927,20 @@ pub enum Query {
         at: [f64; 2],
         along: f64,
     },
+    /// The place an end of a measure snaps to near `at` (shown points): an end, a corner or a
+    /// crossing of the lines of the page within 6 logical pixels; where there is none, or a line
+    /// is over 3 nearer, the nearest place on a line within the same 6. A stroke counts by its
+    /// middle, one wider than 12 by its sides too, but for the tip of a sharp corner; the page's
+    /// edge and its boxes shown are among the lines. With `along`, on the line through `at` at
+    /// that many degrees alone, as [`Query::Edge`]'s. Answered by [`Answer::Snap`]. The artwork's
+    /// lines ask [`Read::Geometry`]; without it the page's edge and boxes answer alone.
+    /// The answer is in the shown points of `at`; `None` says that nothing is near to snap to, and
+    /// is no refusal.
+    Snap {
+        window: u64,
+        at: [f64; 2],
+        along: Option<f64>,
+    },
     /// The live text under `at` (shown points); answered by [`Answer::Letter`]. Asks
     /// [`Read::Letters`].
     Letter { window: u64, at: [f64; 2] },
@@ -2011,6 +2025,7 @@ pub enum Answer {
     Inks(Option<Inks>),
     Reading(Reading),
     Edge(Option<f64>),
+    Snap(Option<[f64; 2]>),
     Letter(Option<Letter>),
     Checked(bool),
     Info(Option<Info>),
@@ -2583,7 +2598,7 @@ pub struct WindowContent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Read {
-    /// The painted edges ([`Query::Edge`]).
+    /// The painted edges ([`Query::Edge`], [`Query::Snap`]).
     Geometry,
     /// The live text ([`Query::Letter`]).
     Letters,

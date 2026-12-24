@@ -1,15 +1,18 @@
-//! The page's painted geometry for the Size Gauge's catch:
-//! walked once a window in a job of its own kind, started at a poll where the
-//! gauge is in hand and its switch on, held for its key (the document's bytes, the page, the layers
-//! drawn), and asked by [`Session::gauge_edge`] at the tool's pointer events alone. The strip's box
-//! goes to the engine through the inverse of the page's device matrix, the edges come back through
+//! The page's painted geometry for the Size Gauge's catch
+//! and for the places an end of a measure snaps to:
+//! walked once a window in a job of its own kind, started at a
+//! poll where a tool that reads it is in hand, held for its key (the document's bytes, the page, the
+//! layers drawn), and asked by [`Session::gauge_edge`] and [`Session::snap_place`] at the tool's
+//! pointer events alone. Both gather their lines by one function. The box asked goes to the engine through the inverse of the page's device matrix, the edges come back through
 //! it, each where its ink's plate stands in the picture shown and in each copy of a repeat
 //! that reaches the strip, none under a staggered cut.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ifpdf_host::Cancel;
-use ifpdf_view_drawing::{DrawError, LayerChoice, Painted, wire_mask};
+use ifpdf_view_drawing::{DrawError, LayerChoice, Painted, Strokes, wire_mask};
+use ifpdf_view_qc::snap::{FINE, Near, Of, Spot, middle_box, side_box, snapped};
 use ifpdf_view_qc::{BUDGET, Strip, TOLERANCE, caught, strip_box};
 
 use super::meter::{meter_inks, shift_unknown, shown_shift};
@@ -220,6 +223,94 @@ impl Session {
         budget: &mut u64,
     ) -> Option<f64> {
         let view = self.views.get(&window)?;
+        let strip = Strip {
+            foot: at,
+            angle,
+            pixel: pixel(view),
+        };
+        let tolerance = TOLERANCE * strip.pixel;
+        let asked = (strip_box(&strip), tolerance, Strokes::Outline);
+        let lines: Vec<_> = (self.painted_lines(view, asked, budget)?)
+            .into_iter()
+            .map(|line| line.points)
+            .collect();
+        let u = caught(&lines, &strip)?;
+        Some(along(at, angle) + u)
+    }
+
+    /// The place an end of a measure snaps to near `at` (shown points), with `along` on the line
+    /// through `at` at that many degrees alone; `None` where nothing is near.
+    /// The page's own edge, while the window shows the
+    /// page alone, and its declared boxes, while they are shown, need no geometry; the painted
+    /// lines join where they are known.
+    pub fn snap_place(
+        &self,
+        window: WindowId,
+        at: [f64; 2],
+        along: Option<f64>,
+    ) -> Option<[f64; 2]> {
+        let view = self.views.get(&window)?;
+        let stage = view.stage()?;
+        let spot = Spot {
+            at,
+            along,
+            pixel: pixel(view),
+        };
+        let mut lines: Vec<Near> = Vec::new();
+        // A stroke's number: one for each object, copy and shift.
+        let mut numbers: BTreeMap<(u32, usize, usize), usize> = BTreeMap::new();
+        let mut budget = BUDGET;
+        for (area, strokes) in [
+            (middle_box(&spot), Strokes::Middle),
+            (side_box(&spot), Strokes::Outline),
+        ] {
+            let asked = (area, FINE * spot.pixel, strokes);
+            let Some(found) = self.painted_lines(view, asked, &mut budget) else {
+                break;
+            };
+            for line in found {
+                let next = numbers.len();
+                let mut number = || *numbers.entry(line.of).or_insert(next);
+                let of = match strokes {
+                    Strokes::Middle if line.stroke => Of::Middle(number()),
+                    Strokes::Middle => Of::Edge,
+                    Strokes::Outline if line.stroke => Of::Side(number()),
+                    // The fills came with the middles.
+                    Strokes::Outline => continue,
+                };
+                lines.push(Near {
+                    points: line.points,
+                    of,
+                    asked: Some(line.asked),
+                });
+            }
+        }
+        if let Some(Ok(boxes)) = view.boxes.as_ref() {
+            let alone = view.repetition().is_none().then_some(boxes.crop.rect);
+            let declared = boxes.declared().filter(|_| view.boxes_shown());
+            for rect in alone.into_iter().chain(declared.map(|(_, rect)| rect)) {
+                let (l, t, r, b) = (rect.left, rect.top, rect.right, rect.bottom);
+                lines.push(Near {
+                    points: vec![[l, t], [r, t], [r, b], [l, b], [l, t]],
+                    of: Of::Edge,
+                    asked: None,
+                });
+            }
+        }
+        snapped(&lines, &spot, stage)
+    }
+
+    /// The painted lines within `area` (shown points) of the parts that count for the inks shown,
+    /// within `tolerance` points, the strokes as asked: each in shown points where its ink's plate
+    /// stands and in each copy of a repeat that reaches the area. `budget` is the work left,
+    /// lessened by the queries. `None` with no geometry of the view's key, a refused walk, the shift
+    /// not known, a staggered cut, or a query that gave up at its budget.
+    fn painted_lines(
+        &self,
+        view: &View,
+        (area, tolerance, strokes): ([f64; 4], f64, Strokes),
+        budget: &mut u64,
+    ) -> Option<Vec<Line>> {
         let geometry = &view.geometry;
         if geometry.key.is_none() || geometry.key != self.geometry_key(view) || shift_unknown(view)
         {
@@ -228,26 +319,22 @@ impl Session {
         let painted = geometry.held.as_ref()?.as_ref().ok()?;
         let device = view.device()?;
         let back = invert(device)?;
-        // a logical pixel in shown points, by the device's ppi and the display scale.
-        let pixel = 72.0 * view.area.scale / f64::from(view.ppi());
-        let strip = Strip {
-            foot: at,
-            angle,
-            pixel,
-        };
         let shown = view.shown_inks().inks;
         let names: Vec<&str> = shown.iter().map(|ink| ink.name.as_str()).collect();
         let shifts = shifts(view, &names);
         let reach = (shifts.iter()).fold(0.0_f64, |most, [x, y]| most.max(x.abs()).max(y.abs()));
-        let [left, top, right, bottom] = strip_box(&strip);
+        let [left, top, right, bottom] = area;
         let grown = [left - reach, top - reach, right + reach, bottom + reach];
-        let mut lines: Vec<Vec<[f64; 2]>> = Vec::new();
-        for ([dx, dy], area) in copies(view, grown)? {
+        let mut lines = Vec::new();
+        for (copy, [dx, dy], area) in copies(view, grown)? {
             let user = user_box(back, area);
-            let edges = (painted.edges(user, TOLERANCE * pixel, &names, budget)).ok()??;
+            let edges = (painted.edges(user, tolerance, strokes, &names, budget)).ok()??;
             for edge in edges {
                 let mut placed: Vec<[f64; 2]> = Vec::new();
-                for [sx, sy] in edge.inks.iter().filter_map(|ink| shifts.get(*ink).copied()) {
+                for ink in edge.inks {
+                    let Some([sx, sy]) = shifts.get(ink).copied() else {
+                        continue;
+                    };
                     if placed.contains(&[sx, sy]) {
                         continue;
                     }
@@ -256,13 +343,34 @@ impl Session {
                         let [x, y] = apply(device, *point);
                         [x + dx + sx, y + dy + sy]
                     });
-                    lines.push(line.collect());
+                    let [x0, y0, x1, y1] = area;
+                    lines.push(Line {
+                        points: line.collect(),
+                        stroke: edge.stroke,
+                        of: (edge.object, copy, ink),
+                        asked: [x0 + dx + sx, y0 + dy + sy, x1 + dx + sx, y1 + dy + sy],
+                    });
                 }
             }
         }
-        let u = caught(&lines, &strip)?;
-        Some(along(at, angle) + u)
+        Some(lines)
     }
+}
+
+/// A painted line near what is asked, in shown points.
+struct Line {
+    points: Vec<[f64; 2]>,
+    /// Of its object's stroke.
+    stroke: bool,
+    /// Its object, its copy of the repeat and the ink whose plate's shift it stands at.
+    of: (u32, usize, usize),
+    /// The area the engine was asked for, moved with the line.
+    asked: [f64; 4],
+}
+
+/// a logical pixel in shown points, by the device's ppi and the display scale.
+fn pixel(view: &View) -> f64 {
+    72.0 * view.area.scale / f64::from(view.ppi())
 }
 
 /// The outlines of a window in a mode, for its composite jobs:
@@ -342,16 +450,19 @@ fn shifts(view: &View, names: &[&str]) -> Vec<[f64; 2]> {
         .collect()
 }
 
+/// A copy of the lattice, by [`copies`]: its place there, its offset, the area asked of the page.
+type PageCopy = (usize, [f64; 2], [f64; 4]);
+
 /// each copy of the lattice (`Repeat::offsets`) whose span (`Repeat::span`, the
-/// frame) meets `grown` (shown points), as its offset and the area of the home page asked for it:
-/// that span met with `grown` and with the stage, both less the offset, so the engine makes the
-/// frame's cut.
+/// frame) meets `grown` (shown points), as its place in the lattice, its offset and the area of
+/// the home page asked for it: that span met with `grown` and with the stage, both less the
+/// offset, so the engine makes the frame's cut.
 /// Without the repeat the page is the one copy, uncut. With a staggered cut the die, not the frame,
 /// decides which copy a place shows: none, so nothing is caught, as while the shift
 /// is not known; the frame's grid would catch an edge the die hides and miss the one it shows.
-fn copies(view: &View, grown: [f64; 4]) -> Option<Vec<([f64; 2], [f64; 4])>> {
+fn copies(view: &View, grown: [f64; 4]) -> Option<Vec<PageCopy>> {
     let Some(repeat) = view.repetition() else {
-        return Some(vec![([0.0, 0.0], grown)]);
+        return Some(vec![(0, [0.0, 0.0], grown)]);
     };
     if repeat.cut.is_some() {
         return None;
@@ -359,11 +470,11 @@ fn copies(view: &View, grown: [f64; 4]) -> Option<Vec<([f64; 2], [f64; 4])>> {
     let stage = view.stage()?;
     let span = repeat.span();
     let mut out = Vec::new();
-    for [dx, dy] in repeat.offsets() {
+    for (copy, [dx, dy]) in repeat.offsets().into_iter().enumerate() {
         let less = |[x0, y0, x1, y1]: [f64; 4]| [x0 - dx, y0 - dy, x1 - dx, y1 - dy];
         let area = meet(meet(span, less(grown)), less(stage));
         if area[0] < area[2] && area[1] < area[3] {
-            out.push(([dx, dy], area));
+            out.push((copy, [dx, dy], area));
         }
     }
     Some(out)

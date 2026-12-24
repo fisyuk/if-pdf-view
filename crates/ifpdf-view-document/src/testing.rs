@@ -2626,6 +2626,64 @@ pub fn edges_pdf() -> Vec<u8> {
     assemble(&objects, "")
 }
 
+/// [`snaps_pdf`]'s page and what is on it, default user space. Not square, and no two insets of the
+/// trim box equal, so no turn and no mirror lays the boxes on themselves.
+pub const SNAPS_PAGE: [f64; 2] = [210.0, 180.0];
+/// How far the trim box stands inside the page: left, top, right, bottom.
+pub const SNAPS_INSET: [f64; 4] = [10.0, 14.0, 20.0, 30.0];
+/// The level crease, black, 1 wide, dashed 6 on 4 off: its ends' x, its y.
+pub const SNAPS_CREASE: ([f64; 2], f64) = ([17.0, 180.0], 120.0);
+/// The two upright lines, magenta, 1 wide, 40 mm apart: their x, their ends' y.
+pub const SNAPS_UPRIGHT: ([f64; 2], [f64; 2]) = ([40.0, 40.0 + 40.0 / 25.4 * 72.0], [50.0, 150.0]);
+/// The level cyan stroke seen as a bar: its ends' x, its y, its width.
+pub const SNAPS_WIDE: ([f64; 2], f64, f64) = ([70.0, 120.0], 80.0, 12.0);
+/// The filled black disc: its center and radius; its path begins at its rightmost point.
+pub const SNAPS_DISC: ([f64; 2], f64) = ([80.0, 50.0], 8.0);
+
+/// The page an end of a measure snaps on.
+pub fn snaps_pdf() -> Vec<u8> {
+    let [w, h] = SNAPS_PAGE;
+    let [left, top, right, bottom] = SNAPS_INSET;
+    let ([x0, x1], y) = SNAPS_CREASE;
+    let mut content = format!("q 0 0 0 1 K 1 w [6 4] 0 d {x0} {y} m {x1} {y} l S Q\n");
+    let (xs, [y0, y1]) = SNAPS_UPRIGHT;
+    for x in xs {
+        content.push_str(&format!("q 0 1 0 0 K 1 w {x} {y0} m {x} {y1} l S Q\n"));
+    }
+    let ([x0, x1], y, wide) = SNAPS_WIDE;
+    content.push_str(&format!("q 1 0 0 0 K {wide} w {x0} {y} m {x1} {y} l S Q\n"));
+    let ([cx, cy], r) = SNAPS_DISC;
+    // A quarter turn by one Bézier.
+    let k = 4.0 / 3.0 * (std::f64::consts::PI / 8.0).tan() * r;
+    content.push_str(&format!("q 0 0 0 1 k {} {cy} m", cx + r));
+    for [ux, uy] in [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]] {
+        let (vx, vy) = (-uy, ux);
+        content.push_str(&format!(
+            " {} {} {} {} {} {} c",
+            cx + r * ux + k * vx,
+            cy + r * uy + k * vy,
+            cx + r * vx + k * ux,
+            cy + r * vy + k * uy,
+            cx + r * vx,
+            cy + r * vy
+        ));
+    }
+    content.push_str(" h f Q\n");
+    let trim = [left, bottom, w - right, h - top].map(|side| side.to_string());
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /TrimBox [{}] /Resources << >> \
+             /Contents 4 0 R >>",
+            trim.join(" ")
+        )
+        .into_bytes(),
+        stream("", content.as_bytes()),
+    ];
+    assemble(&objects, "")
+}
+
 /// The page of the Size Gauge's readout, MediaBox
 /// `[0 0 200 160]`, `/Rotate 90`, in Helvetica, not embedded, in drawing order: "Type" at `Tf 4`
 /// under `cm 2 0 0 2` with `Tz 50` (8 pt high, 4 wide), its origin at [`LETTERS_TYPE`] in default

@@ -5,10 +5,11 @@
 
 use std::sync::Arc;
 
-use ifpdf_view_document::testing::inks_pdf;
-use ifpdf_view_drawing::PageBoxes;
+use ifpdf_view_document::testing::{SNAPS_CREASE, SNAPS_PAGE, SNAPS_UPRIGHT, inks_pdf, snaps_pdf};
+use ifpdf_view_drawing::{EngineRender, PageBoxes};
 use serde_json::{Value, json};
 
+use super::breaks::settle;
 use super::{Bench, Folder, STUB_BOXES, Stub};
 use crate::extension::{
     Aim, Button, Content, KeyEvent, Mark, Overlay, PagePoint, PointerEvent, PointerKind,
@@ -38,6 +39,11 @@ fn open_bench(stub: &Arc<Stub>, folder: &Folder) -> Bench {
     bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
     bench.open(&folder.file("inks.pdf", &inks_pdf()));
     bench.drain(stub);
+    in_hand(bench)
+}
+
+/// `bench` with its points given, its guests told of the window, and the Tape Measure in hand.
+fn in_hand(mut bench: Bench) -> Bench {
     let tools = bench.registrar.tools().map(|(_, spec)| spec.id).collect();
     let panels = bench
         .registrar
@@ -111,7 +117,7 @@ fn state(bench: &Bench) -> TapeState {
             _ => None,
         });
     let items = match ask(wire::Request::Options { window, tool }) {
-        Ok(wire::Response::Content(Some(wire::Content::List(items)))) => items,
+        Ok(wire::Response::Content(Some(wire::Content::Bar { needed, .. }))) => needed,
         other => panic!("{other:?}"),
     };
     let on = |i: usize| matches!(items[i], wire::Content::Toggle { on: true, .. });
@@ -454,7 +460,10 @@ fn the_tapes_events() {
             && matches!(m.shape, Shape::Rectangle { left, bottom, right, top }
                 if (right - left - 7.0).abs() < 1e-9 && (bottom - top).abs() - 7.0 < 1e-9)
     });
-    assert_eq!(squares, 2);
+    assert_eq!(
+        squares, 1,
+        "the first end's: the free one is the pointer's cross"
+    );
     let (at, _, text) = label(&marks).expect("a label");
     let moved = under(&bench, p1);
     assert!(near(
@@ -1070,4 +1079,347 @@ fn the_aim_is_what_the_tape_puts() {
     go(&mut bench, &mut tool, down, left, b, false);
     let (from, _) = ends(&go(&mut bench, &mut tool, up, left, a, false));
     assert_eq!(after, Some(from), "after a pan");
+}
+
+/// `snaps_pdf()` whole at 300 ppi, its lines read, the Tape Measure in hand and its tool.
+struct Snaps {
+    bench: Bench,
+    tool: TapeMeasure,
+    _folder: Folder,
+}
+
+impl Snaps {
+    fn new(name: &str) -> Snaps {
+        let folder = Folder::new(name);
+        let mut bench = Bench::new(Arc::new(EngineRender), 2);
+        bench.session.set_area(bench.window, 900.0, 900.0, 1.0);
+        bench.open(&folder.file("snaps.pdf", &snaps_pdf()));
+        settle(&mut bench);
+        bench.run("view.zoom.set", json!({ "scale": 300.0 / 72.0 }));
+        let mut bench = in_hand(bench);
+        settle(&mut bench);
+        let tool = tool_of(&bench);
+        Snaps {
+            bench,
+            tool,
+            _folder: folder,
+        }
+    }
+
+    /// The surface's point `by` pixels beside the shown point `s`.
+    fn beside(&self, s: [f64; 2], by: [f64; 2]) -> [f64; 2] {
+        let [x, y] = place(&self.bench, s);
+        [x + by[0], y + by[1]]
+    }
+
+    /// An event as the shell gives it, the session first, and what it runs.
+    fn go(&mut self, kind: PointerKind, button: Option<Button>, mods: Mods, at: [f64; 2]) -> Reply {
+        let e = PointerEvent {
+            kind,
+            button,
+            mods,
+            surface: SurfacePoint { x: at[0], y: at[1] },
+            page: self.bench.view().user_point(at),
+        };
+        self.bench.session.pointer(self.bench.window, &e);
+        let mut cx = ToolContext::new(&self.bench.session, self.bench.window);
+        let reply = self.tool.pointer(&mut cx, &e);
+        if let Reply::Run(run) = &reply {
+            self.bench.run(&run.id, run.settings.clone());
+        }
+        reply
+    }
+
+    fn to(&mut self, mods: Mods, at: [f64; 2]) {
+        self.go(PointerKind::Move, None, mods, at);
+    }
+
+    fn click(&mut self, button: Button, mods: Mods, at: [f64; 2]) -> Reply {
+        self.go(PointerKind::Down, Some(button), mods, at);
+        self.go(PointerKind::Up, Some(button), mods, at)
+    }
+
+    /// A shown point as the page's.
+    fn user(&self, s: [f64; 2]) -> PagePoint {
+        let at = place(&self.bench, s);
+        self.bench.view().user_point(at).expect("on the page")
+    }
+
+    fn aim(&self) -> PagePoint {
+        match (self.tool).aim(&ToolView::new(&self.bench.session, self.bench.window)) {
+            Aim::At { point, line: None } => point,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The places of the page under the overlay's squares.
+    fn squares(&self) -> Vec<PagePoint> {
+        let marks = overlay(&self.bench, &self.tool);
+        let centers = marks.iter().filter_map(|mark| match mark.shape {
+            Shape::Rectangle {
+                left,
+                bottom,
+                right,
+                top,
+            } => Some([(left + right) / 2.0, (bottom + top) / 2.0]),
+            _ => None,
+        });
+        (centers.map(|at| self.bench.view().user_point(at)))
+            .map(|point| point.expect("on the page"))
+            .collect()
+    }
+
+    /// The aim stands at the shown place `meant`, with a square there.
+    #[track_caller]
+    fn caught(&self, meant: [f64; 2], what: &str) -> PagePoint {
+        let aim = self.aim();
+        assert!(by_the_engine(aim, self.user(meant)), "{what}: {aim:?}");
+        let squares = self.squares();
+        assert!(
+            squares.iter().any(|at| near(*at, aim)),
+            "{what}: {squares:?}"
+        );
+        aim
+    }
+
+    /// The aim is the pointer's own place, with no square there.
+    #[track_caller]
+    fn free(&self, at: [f64; 2], what: &str) {
+        let aim = self.aim();
+        let own = self.bench.view().user_point(at).expect("on the page");
+        assert!(near(aim, own), "{what}: {aim:?}, the pointer's {own:?}");
+        let squares = self.squares();
+        assert!(!squares.iter().any(|at| near(*at, aim)), "{what}");
+    }
+}
+
+/// One place but for the precision of the engine's lines.
+fn by_the_engine(a: PagePoint, b: PagePoint) -> bool {
+    a.page == b.page && (a.x - b.x).hypot(a.y - b.y) <= 0.005
+}
+
+const PLAIN: Mods = Mods::NONE;
+const SHIFT: Mods = Mods {
+    shift: true,
+    ..Mods::NONE
+};
+
+/// `snaps_pdf()`'s crossing of the crease and the first upright line, and that of the second one,
+/// shown points.
+fn crossings() -> [[f64; 2]; 2] {
+    SNAPS_UPRIGHT.0.map(|x| [x, SNAPS_PAGE[1] - SNAPS_CREASE.1])
+}
+
+
+
+#[test]
+fn an_end_snaps_where_it_is_shown() {
+    use PointerKind::{Down, Move, Up};
+    let mut s = Snaps::new("tape-snaps");
+    let [one, two] = crossings();
+    let (left, right) = (Button::Primary, Button::Secondary);
+    // In a gap of the crease's dashes; away from every line.
+    let gap = [65.0, one[1]];
+    let clear = [62.0, 106.0];
+
+    // By clicks: the first end, then the second on its ray: 40 mm apart, level to the last bit.
+    let at = s.beside(one, [4.0, -4.0]);
+    s.to(PLAIN, at);
+    let first = s.caught(one, "the first end");
+    assert_eq!(s.click(left, PLAIN, at), Reply::Handled);
+    let at = s.beside(two, [3.0, 2.0]);
+    s.to(SHIFT, at);
+    let second = s.caught(two, "the second end, on its ray");
+    let shown = drawn(&s.bench, &s.tool);
+    assert_eq!(
+        (shown.from, shown.to),
+        (first, second),
+        "the overlay's line"
+    );
+    let (_, _, said) = label(&overlay(&s.bench, &s.tool)).expect("a label");
+    assert_eq!(said[..2], ["Distance 40.00 mm", "Angle 0.00°"]);
+    let put = ends(&s.click(left, SHIFT, at));
+    assert_eq!(put, (first, second), "put as shown");
+
+    // By a drag from a clear place, on a ray of 45°, to the bar's side.
+    let at = s.beside(clear, [0.0, 0.0]);
+    s.to(PLAIN, at);
+    s.free(at, "a clear place");
+    s.go(Down, Some(left), SHIFT, at);
+    let side = [74.0, 94.0];
+    let to = s.beside(side, [3.0, 1.0]);
+    s.to(SHIFT, to);
+    let end = s.caught(side, "on a ray of 45°");
+    let (_, _, said) = label(&overlay(&s.bench, &s.tool)).expect("a label");
+    assert_eq!(said[1], "Angle 45.00°");
+    let (from, put) = ends(&s.go(Up, Some(left), SHIFT, to));
+    assert_eq!(put, end);
+
+    // An end of the held line, by either button.
+    for button in [left, right] {
+        let at = s.beside(clear, [2.0, 0.0]);
+        s.go(Down, Some(button), PLAIN, at);
+        let to = s.beside(gap, [0.0, 4.0]);
+        s.to(PLAIN, to);
+        let moved = s.caught(gap, "an end taken");
+        assert_eq!(drawn(&s.bench, &s.tool).from, moved);
+        assert_eq!(ends(&s.go(Up, Some(button), PLAIN, to)).0, moved);
+        s.bench
+            .run("tape.set", set([from.x, from.y], [put.x, put.y]));
+    }
+
+    // The first end of a line in progress, by the right button.
+    s.bench.run("tape.clear", json!({}));
+    let at = s.beside(clear, [0.0, 0.0]);
+    s.to(PLAIN, at);
+    s.click(left, PLAIN, at);
+    s.go(Down, Some(right), PLAIN, at);
+    let to = s.beside(one, [-4.0, 3.0]);
+    s.to(PLAIN, to);
+    let first = s.caught(one, "the first end moved");
+    assert_eq!(s.squares().len(), 1, "no line yet");
+    assert_eq!(s.go(Up, Some(right), PLAIN, to), Reply::Handled);
+    assert_eq!(drawn(&s.bench, &s.tool).from, first);
+    s.click(right, PLAIN, s.beside(clear, [0.0, 0.0]));
+
+    // A press with no move before it asks itself.
+    s.go(Down, Some(left), PLAIN, s.beside(two, [-4.0, 4.0]));
+    s.go(Move, None, PLAIN, s.beside(clear, [0.0, 0.0]));
+    let line = drawn(&s.bench, &s.tool);
+    assert!(by_the_engine(line.from, s.user(two)), "{line:?}");
+    assert_eq!(s.squares().len(), 1, "the free end has no square");
+}
+
+/// Test 3, what frees an end and what moves none: Primary, the switch, an arrow's place; a click on
+/// an end or on the line; a zoom under the resting pointer, where the overlay asks nothing.
+#[test]
+fn an_end_is_let_go() {
+    use PointerKind::{Down, Nudge, Up};
+    let mut s = Snaps::new("tape-snaps-free");
+    let [one, _] = crossings();
+    let (left, right) = (Button::Primary, Button::Secondary);
+    let at = s.beside(one, [4.0, -4.0]);
+    let primary = Mods {
+        primary: true,
+        ..Mods::NONE
+    };
+    s.to(primary, at);
+    s.free(at, "Primary held");
+    s.bench.run("tape.snap", json!({ "on": false }));
+    s.to(PLAIN, at);
+    s.free(at, "the switch off");
+    s.bench.run("tape.snap", json!({ "on": true }));
+    s.to(PLAIN, at);
+    s.caught(one, "on again");
+
+    // An arrow takes a caught end on from where it stands, and leaves it free there.
+    let step = Nudge {
+        dx: 1.0,
+        dy: 0.0,
+        takes: true,
+    };
+    let stands = place(&s.bench, shown_of(&s.bench, s.aim()));
+    let Reply::Nudged { at: to, run: None } = s.go(step, None, PLAIN, at) else {
+        panic!("a step from the catch");
+    };
+    assert!((to[0] - stands[0] - 1.0).abs() < 1e-9 && (to[1] - stands[1]).abs() < 1e-9);
+    s.to(PLAIN, to);
+    s.free(to, "at an arrow's place");
+
+    // A zoom under the resting pointer: the end is the pointer's again, and nothing asks.
+    let far = s.beside([62.0, 106.0], [0.0, 0.0]);
+    s.to(PLAIN, far);
+    s.click(left, PLAIN, far);
+    s.to(PLAIN, at);
+    s.caught(one, "the second end");
+    let asked = |s: &Snaps| {
+        let guests = s.bench.registrar.guests();
+        let tape = guests.iter().find(|hosted| hosted.id() == TAPE);
+        let request = wire::Request::Overlay {
+            window: s.bench.window.0,
+            tool: TAPE.to_string(),
+        };
+        (tape.expect("the tape's guest"))
+            .snaps_asked(&s.bench.session, TAPE, request)
+            .1
+    };
+    assert_eq!(asked(&s), 0, "drawn from what is kept");
+    s.bench.run("view.zoom.in", json!({}));
+    assert_eq!(asked(&s), 0, "nor after a zoom");
+    s.free(at, "after a zoom");
+    escape(&s.bench, &mut s.tool, false);
+    s.bench
+        .run("view.zoom.set", json!({ "scale": 300.0 / 72.0 }));
+    settle(&mut s.bench);
+
+    // A click on an end 2 pixels beside a crossing, and one on the line with an end 4 beside the
+    // crease: nothing moves, not under the button either.
+    let px = 72.0 / 300.0;
+    let ends = [[one[0] + 2.0 * px, one[1]], [100.0, one[1] - 4.0 * px]];
+    let [a, b] = ends.map(|end| s.user(end));
+    s.bench.run("tape.set", set([a.x, a.y], [b.x, b.y]));
+    let held = state(&s.bench).held;
+    for button in [left, right] {
+        let on = s.beside(ends[0], [1.0, 0.0]);
+        s.to(PLAIN, on);
+        let aim = s.aim();
+        s.go(Down, Some(button), PLAIN, on);
+        assert_eq!(drawn(&s.bench, &s.tool).from, aim, "as the aim showed it");
+        assert_eq!(s.go(Up, Some(button), PLAIN, on), Reply::Handled);
+        assert_eq!(state(&s.bench).held, held, "a click on an end");
+    }
+    let half = [0, 1].map(|i| (ends[0][i] + ends[1][i]) / 2.0);
+    let on = s.beside(half, [0.0, 0.0]);
+    s.to(PLAIN, on);
+    s.go(Down, Some(right), PLAIN, on);
+    let line = drawn(&s.bench, &s.tool);
+    assert!(near(line.from, a) && near(line.to, b), "{line:?}");
+    assert_eq!(s.go(Up, Some(right), PLAIN, on), Reply::Handled);
+    assert_eq!(state(&s.bench).held, held, "a click on the line");
+}
+
+/// The shown point of a point of the page.
+fn shown_of(bench: &Bench, at: PagePoint) -> [f64; 2] {
+    bench
+        .view()
+        .shown_point(at.x, at.y)
+        .expect("the page's boxes")
+}
+
+/// Test 3, the line carried whole: the end nearer to its line stands on it, with a square there
+/// alone, and every reading stays to the last bit; with Shift along its axis.
+#[test]
+fn a_carried_line_snaps_by_an_end() {
+    use PointerKind::{Down, Up};
+    let mut s = Snaps::new("tape-snaps-whole");
+    let [_, two] = crossings();
+    let right = Some(Button::Secondary);
+    let px = 72.0 / 300.0;
+    let (from, to) = ([100.3, 70.7], [two[0] - 5.3, 78.9]);
+    let [a, b] = [from, to].map(|end| s.user(end));
+    s.bench.run("tape.set", set([a.x, a.y], [b.x, b.y]));
+    let held = state(&s.bench).held.expect("a held line");
+    let (device, stage) = crate::tape::frame(s.bench.view()).expect("the frame");
+    let before = measure(device, stage, held.from, held.to);
+    let half = [0, 1].map(|i| (from[i] + to[i]) / 2.0);
+    for (mods, down) in [(PLAIN, 2.0), (SHIFT, 0.0)] {
+        // The end 3 pixels short of the upright line.
+        let press = s.beside(half, [0.0, 0.0]);
+        let at = s.beside(half, [5.3 / px - 3.0, 2.0]);
+        s.to(PLAIN, press);
+        s.go(Down, right, PLAIN, press);
+        s.to(mods, at);
+        let line = drawn(&s.bench, &s.tool);
+        let end = shown_of(&s.bench, line.to);
+        assert!((end[0] - two[0]).abs() <= 0.005, "{end:?}");
+        assert!((end[1] - to[1] - down * px).abs() <= 1e-6, "{end:?}");
+        assert!(matches!(s.squares()[..], [at] if near(at, line.to)));
+        let m = measure(device, stage, line.from, line.to);
+        assert_eq!(
+            (m.distance, m.angle, m.width, m.height),
+            (before.distance, before.angle, before.width, before.height)
+        );
+        assert_eq!(ends(&s.go(Up, right, mods, at)), (line.from, line.to));
+        s.bench.run("tape.set", set([a.x, a.y], [b.x, b.y]));
+    }
 }

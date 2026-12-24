@@ -2,13 +2,15 @@
 //! the engine: shifted by Simulate Misregistration, in the copies of a repeat cut by their frames
 //! and stepped closer by Overhang, none under a staggered cut, under the layers drawn, of the page shown
 //! alone.
+//!
 
 use std::sync::Arc;
 
 use ifpdf_view_document::testing::{
     EDGES_LAYER, EDGES_MY, EDGES_PANEL, EDGES_TURNED, EDGES_X, OVERHANG_PAGE, OVERHANG_TRIM,
-    SEAMLESS_STEP, SEAMLESS_TRIM, STAGGERED_DIE, edges_pdf, edges_turn, overhang_pdf, seamless_pdf,
-    staggered_pdf,
+    SEAMLESS_PAGE, SEAMLESS_STEP, SEAMLESS_TRIM, SNAPS_CREASE, SNAPS_DISC, SNAPS_INSET, SNAPS_PAGE,
+    SNAPS_UPRIGHT, SNAPS_WIDE, STAGGERED_DIE, edges_pdf, edges_turn, overhang_pdf, seamless_pdf,
+    snaps_pdf, staggered_pdf,
 };
 use ifpdf_view_drawing::EngineRender;
 use ifpdf_view_qc::{Apart, BUDGET};
@@ -291,4 +293,137 @@ fn a_refusal_held() {
     }
     assert_eq!(walks(&bench), 0, "a refusal held: no walk again");
     assert_eq!(level(&bench, shown(&bench, EDGES_X)), None);
+}
+
+/// The place snapped to from `by` pixels beside `meant`, both shown points.
+fn snap(bench: &Bench, meant: [f64; 2], by: [f64; 2]) -> Option<[f64; 2]> {
+    let px = pixel(bench);
+    let at = [meant[0] + by[0] * px, meant[1] + by[1] * px];
+    bench.session.snap_place(bench.window, at, None)
+}
+
+#[track_caller]
+fn stands(found: Option<[f64; 2]>, meant: [f64; 2], what: &str) {
+    let found = found.unwrap_or_else(|| panic!("{what}: caught"));
+    let off = (found[0] - meant[0]).hypot(found[1] - meant[1]);
+    assert!(off <= 0.005, "{what}: {found:?} for {meant:?}");
+}
+
+
+#[test]
+fn places_of_a_measure() {
+    let folder = Folder::new("snap-places");
+    let mut bench = opened(&folder, &snaps_pdf());
+    let [w, h] = SNAPS_PAGE;
+    let ([one, two], _) = SNAPS_UPRIGHT;
+    // Shown points, y down.
+    let crease = h - SNAPS_CREASE.1;
+    let crossing = [one, crease];
+    let [left, top, right, bottom] = SNAPS_INSET;
+    let trim = [[left, top], [w - right, h - bottom]];
+    let page = [w, h];
+
+    stands(
+        snap(&bench, crossing, [4.0, -4.0]),
+        crossing,
+        "the crossing",
+    );
+    // The dashes begin at 17 and go on by 10: 63 to 67 is a gap, 57 the start of a dash.
+    let gap = [65.0, crease];
+    stands(snap(&bench, gap, [0.0, 4.0]), gap, "the crease in a gap");
+    let beside = [57.0 + 3.0 * pixel(&bench), crease];
+    stands(snap(&bench, beside, [0.0, 0.5]), beside, "no dash's end");
+    // Away from the crease the two upright lines, by their middles from either side.
+    let at = |x: f64, by: f64| snap(&bench, [x, 80.0], [by, 0.0]).expect("an upright line");
+    let apart = at(two, -3.0)[0] - at(one, 4.0)[0];
+    assert!((apart / MM - 40.0).abs() <= 0.01, "{apart}");
+    let ([_, end], y, wide) = SNAPS_WIDE;
+    let side = h - y - wide / 2.0;
+    let on = [100.0, side];
+    stands(snap(&bench, on, [0.0, -4.0]), on, "a wide stroke's side");
+    let corner = [end, side];
+    stands(snap(&bench, corner, [3.0, -3.0]), corner, "its corner");
+    let ([cx, cy], r) = SNAPS_DISC;
+    let first = [cx + r, h - cy];
+    let found = snap(&bench, first, [2.0, 3.0]).expect("the disc");
+    let off = (found[0] - cx).hypot(found[1] - (h - cy));
+    assert!((off - r).abs() <= 0.02, "on the disc: {off}");
+    let along = (found[1] - first[1]) / pixel(&bench);
+    assert!((2.0..4.0).contains(&along), "not its first point: {along}");
+
+    // The boxes shown and not; the page's own edge always.
+    let corners = |bench: &Bench, shown: bool, what: &str| {
+        for (corner, by) in trim.into_iter().zip([[3.0, 3.0], [-3.0, -3.0]]) {
+            let found = snap(bench, corner, by);
+            if shown {
+                stands(found, corner, what);
+            } else {
+                assert_eq!(found, None, "{what}: a box not shown");
+            }
+        }
+        stands(snap(bench, page, [-3.0, -3.0]), page, what);
+    };
+    corners(&bench, false, "plain");
+    bench.run("view.boxes", json!({}));
+    assert!(bench.view().boxes_shown());
+    corners(&bench, true, "the boxes shown");
+
+    // The view turned, and mirrored: the same shown points.
+    bench.run("view.turn.clockwise", json!({}));
+    for what in ["turned", "turned and mirrored"] {
+        corners(&bench, true, what);
+        stands(snap(&bench, crossing, [4.0, -4.0]), crossing, what);
+        bench.run("view.mirror", json!({}));
+    }
+    bench.run("view.turn.counterclockwise", json!({}));
+
+    // The upright lines' ink hidden: the crease alone.
+    bench.run("ink.visible", json!({ "ink": "Magenta", "on": false }));
+    settle(&mut bench);
+    let on = [one + 4.0 * pixel(&bench), crease];
+    stands(snap(&bench, on, [0.0, -4.0]), on, "no crossing");
+}
+
+/// Before the page's walk is done its edge and its boxes answer alone.
+#[test]
+fn boxes_before_the_walk() {
+    let folder = Folder::new("snap-before-the-walk");
+    let mut bench = opened(&folder, &snaps_pdf());
+    bench.run("view.boxes", json!({}));
+    bench.session.with_view(bench.window, |view| {
+        view.geometry = Default::default();
+    });
+    let [w, h] = SNAPS_PAGE;
+    let [left, top, ..] = SNAPS_INSET;
+    let trim = [left, top];
+    stands(snap(&bench, trim, [3.0, 3.0]), trim, "the trim box");
+    stands(snap(&bench, [w, h], [-3.0, -3.0]), [w, h], "the page");
+    let crossing = [SNAPS_UPRIGHT.0[0], h - SNAPS_CREASE.1];
+    assert_eq!(snap(&bench, crossing, [4.0, -4.0]), None, "no lines yet");
+}
+
+/// a line the frame cuts at the seam has no end there.
+#[test]
+fn no_end_at_the_seam() {
+    let folder = Folder::new("snap-seam");
+    let mut bench = opened(&folder, &seamless_pdf());
+    bench.run("repeat.on", json!({}));
+    // A frame of its own, 5 mm inside the trim box at the left and the right and 5 mm over its top:
+    // the solid's top side goes on over the seam, cut there in both copies.
+    let height = f64::from(SEAMLESS_PAGE[1]) * MM;
+    let [left, top, right, _] = SEAMLESS_TRIM.map(|mm| f64::from(mm) * MM);
+    let (inside, seam) = (left + 5.0 * MM, right - 5.0 * MM);
+    let own = json!({ "page": 1, "left": inside, "bottom": height - (top + 30.0 * MM),
+        "right": seam, "top": height - (top - 5.0 * MM) });
+    bench.run("repeat.own", json!({ "rect": own }));
+    settle(&mut bench);
+    assert_eq!(
+        bench.view().frame().map(|[_, _, right, _]| right),
+        Some(seam)
+    );
+    let px = pixel(&bench);
+    for by in [-3.0, 3.0] {
+        let on = [seam + by * px, top];
+        stands(snap(&bench, on, [0.0, -2.0]), on, "the line, no end");
+    }
 }
