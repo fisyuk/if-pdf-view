@@ -13,7 +13,7 @@ use serde_json::json;
 use ifpdf_view_document::{
     Applied, Dot, FileInfo, Layers, Node, Origin, Reading, ScreenLabel, info,
 };
-use ifpdf_view_drawing::{CHECKER_CELL, PageBoxes, SubstrateKind};
+use ifpdf_view_drawing::{CHECKER_CELL, PageBoxes, ShownBox, SubstrateKind};
 
 use crate::Error;
 use crate::WindowId;
@@ -52,6 +52,26 @@ pub const BOX_COLORS: [[u8; 3]; 5] = [
     [0x00, 0x50, 0xFF],
     [0x00, 0xA0, 0x00],
 ];
+
+/// The boxes of `boxes` with their names' keys, in the order of [`BOX_COLORS`].
+fn named_boxes(boxes: &PageBoxes) -> [(&'static str, ShownBox); 5] {
+    [
+        ("box-media", boxes.media),
+        ("box-crop", boxes.crop),
+        ("box-bleed", boxes.bleed),
+        ("box-trim", boxes.trim),
+        ("box-art", boxes.art),
+    ]
+}
+
+/// The name and the size in `unit` of each declared box of `boxes`, at its place in
+/// [`BOX_COLORS`]: what the Pages drawer's rows and the labels at the frames say.
+pub fn box_sizes(boxes: &PageBoxes, unit: units::Units) -> [Option<[Text; 2]>; 5] {
+    named_boxes(boxes).map(|(name, shown)| {
+        let (width, height) = (shown.rect.width(), shown.rect.height());
+        (shown.declared).then(|| [key(name), units::size(width, height, unit)])
+    })
+}
 
 /// Objects: a tree of boxes.
 const OBJECTS_ICON: Icon = Icon("M4 3H10V8H4ZM13 10H20V14H13ZM13 17H20V21H13ZM7 8V19H13M7 12H13");
@@ -1501,23 +1521,13 @@ fn box_rows(view: &View, boxes: &PageBoxes, rows: &mut Vec<Content>) {
         ));
     }
     units_button(view, rows);
-    let named = [
-        ("box-media", boxes.media),
-        ("box-crop", boxes.crop),
-        ("box-bleed", boxes.bleed),
-        ("box-trim", boxes.trim),
-        ("box-art", boxes.art),
-    ];
-    for (index, (name, shown)) in named.into_iter().enumerate() {
-        if shown.declared {
+    let named = named_boxes(boxes).into_iter().zip(box_sizes(boxes, unit));
+    for (index, ((name, _), sized)) in named.enumerate() {
+        if let Some([label, size]) = sized {
             rows.push(Content::Swatch {
                 color: Some(BOX_COLORS.get(index).copied().unwrap_or_default()),
                 run: None,
-                label: Text::Join(vec![
-                    key(name),
-                    plain(" · "),
-                    units::size(shown.rect.width(), shown.rect.height(), unit),
-                ]),
+                label: Text::Join(vec![label, plain(" · "), size]),
             });
         } else {
             let unset = if name == "box-crop" {

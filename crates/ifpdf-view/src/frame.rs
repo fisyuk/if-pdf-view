@@ -5331,6 +5331,215 @@ pub(crate) mod tests {
         bench.harness.render().get_pixel(x, y).0[2]
     }
 
+    /// the sizes of the page boxes at their frames, in the whole window.
+    mod sizes_at_frames {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use ifpdf_view_document::Document;
+        use ifpdf_view_document::testing::boxed_pages_pdf;
+        use ifpdf_view_drawing::{
+            Composite, DrawError, PageBoxes, PlatesRequest, ShownBox, ShownInks, Tile,
+        };
+
+        use super::*;
+
+        /// [`OwnPage`], counting the tiles asked for.
+        struct Counting(Arc<AtomicUsize>);
+
+        impl Render for Counting {
+            fn plates(&self, d: &Document, r: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                OwnPage.plates(d, r)
+            }
+
+            fn composite(
+                &self,
+                d: &Document,
+                t: &Tile,
+                s: &ShownInks,
+            ) -> Result<Composite, DrawError> {
+                OwnPage.composite(d, t, s)
+            }
+
+            fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
+                OwnPage.swatch(d, e)
+            }
+
+            fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+                OwnPage.from_lab(d, lab)
+            }
+
+            fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+                OwnPage.to_lab(d, rgb)
+            }
+
+            fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+                OwnPage.size(d, page)
+            }
+
+            fn raster(&self, d: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+                OwnPage.raster(d, page, ppi)
+            }
+
+            fn boxes(&self, d: &Document, page: usize) -> Result<PageBoxes, DrawError> {
+                OwnPage.boxes(d, page)
+            }
+        }
+
+        const THREE: &str = "/MediaBox [0 0 400 600] /BleedBox [20 20 380 580] \
+             /TrimBox [30 30 370 570]";
+        const FIVE: &str = "/MediaBox [0 0 400 600] /CropBox [10 10 390 590] \
+             /BleedBox [20 20 380 580] /TrimBox [30 30 370 570] /ArtBox [50 50 350 550]";
+
+        /// A window of `size` showing a page of `boxes`, its frames shown.
+        fn framed(name: &str, boxes: &str, size: (u32, u32)) -> (Bench, File, Arc<AtomicUsize>) {
+            let page = (boxes.to_string(), "<< >>".to_string(), Vec::new());
+            let file = File::new(name, &boxed_pages_pdf(&[page]));
+            let asked = Arc::new(AtomicUsize::new(0));
+            let mut bench = bench(Arc::new(Counting(asked.clone())), size.0, size.1);
+            open(&mut bench, &file);
+            run(&mut bench, "view.boxes", json!({}));
+            let _ = bench.harness.render();
+            (bench, file, asked)
+        }
+
+        /// The surface's top left corner in the window.
+        fn place(bench: &Bench) -> Point {
+            let surface = bench.harness.get_widget(crate::view::SURFACE);
+            surface.ctx().to_window(Point::ZERO)
+        }
+
+        /// The window's point on the left line of the box `pick` takes, `down` of its height.
+        fn on_line(bench: &Bench, pick: fn(&PageBoxes) -> ShownBox, down: f64) -> Point {
+            let view = bench.shell.session().view(bench.window).expect("a view");
+            let boxes = view.page_boxes().and_then(|boxes| boxes.as_ref().ok());
+            let rect = pick(boxes.expect("the boxes")).rect;
+            let p = [rect.left, rect.top + down * rect.height()];
+            let [x, y] = view.area_point(p).expect("a page");
+            place(bench) + Vec2::new(x, y)
+        }
+
+        /// The labels painted once the pointer came to `at`: each plate in the window, its name
+        /// and size.
+        fn labels_at(bench: &mut Bench, at: Point) -> Vec<(Rect, String, String)> {
+            bench.harness.mouse_move(at);
+            pump(bench);
+            let _ = bench.harness.render();
+            let by = place(bench).to_vec2();
+            let surface = bench.harness.get_widget(crate::view::SURFACE);
+            (surface.inner().sizes_shown().into_iter())
+                .map(|(plate, name, size)| (plate + by, name.to_string(), size.to_string()))
+                .collect()
+        }
+
+        /// the labels say what the Pages drawer's rows say, in millimeters and, after
+        /// two switches of the unit, in points.
+        #[test]
+        fn the_labels_read_as_the_drawers_rows() {
+            let (mut bench, _file, _) = framed("sizes-rows", FIVE, (1200, 750));
+            let drawer = json!({ "id": "view.pages", "open": true });
+            run(&mut bench, WINDOW_DRAWER.as_str(), drawer);
+            let read = |bench: &mut Bench| {
+                let at = on_line(bench, |boxes| boxes.trim, 0.3);
+                let shown = labels_at(bench, at);
+                let rows = labels(bench, DRAWER);
+                assert_eq!(shown.len(), 5, "{shown:?}");
+                for (_, name, size) in &shown {
+                    let row = format!("{name} · {size}");
+                    assert!(rows.contains(&row), "{row} of {rows:?}");
+                }
+                shown[0].2.clone()
+            };
+            let millimeters = read(&mut bench);
+            run(&mut bench, "view.units", json!({}));
+            run(&mut bench, "view.units", json!({}));
+            let points = read(&mut bench);
+            assert_ne!(millimeters, points);
+        }
+
+        /// a press on the row is the page's, and the sizes come and go with no
+        /// tile asked for.
+        #[test]
+        fn the_row_is_in_nobodys_way() {
+            let (mut bench, _file, asked) = framed("sizes-way", FIVE, (1200, 750));
+            let before = asked.load(Ordering::SeqCst);
+            assert!(before > 0, "the page was drawn");
+            let at = on_line(&bench, |boxes| boxes.trim, 0.3);
+            let shown = labels_at(&mut bench, at);
+            assert_eq!(shown.len(), 5);
+            let away = at + Vec2::new(100.0, 0.0);
+            assert_eq!(labels_at(&mut bench, away), [], "gone");
+            assert_eq!(asked.load(Ordering::SeqCst), before, "no tile");
+
+            // The page larger than the area, so that the hand can take it, its crop's left line 40
+            // from the area's left: the media's stands 10 from there, and the crop's runs through
+            // the first label.
+            run(&mut bench, "view.zoom.set", json!({ "scale": 3.0 }));
+            let view = bench.shell.session().view(bench.window).expect("a view");
+            let boxes = view.page_boxes().and_then(|boxes| boxes.as_ref().ok());
+            let crop = boxes.expect("the boxes").crop.rect;
+            let middle = [crop.left, crop.top + 0.5 * crop.height()];
+            let [x, y] = view.area_point(middle).expect("a page");
+            let dy = view.area().height / 2.0 - y;
+            run(&mut bench, "view.pan", json!({ "dx": 40.0 - x, "dy": dy }));
+            let _ = bench.harness.render();
+            let at = on_line(&bench, |boxes| boxes.crop, 0.5);
+            let first = labels_at(&mut bench, at)[0].0;
+            let line = on_line(&bench, |boxes| boxes.crop, 0.5);
+            let on_row = Point::new(line.x, first.center().y);
+            assert!(first.contains(on_row), "{on_row:?} on {first:?}");
+            assert_eq!(labels_at(&mut bench, on_row).len(), 5);
+            let origin = |bench: &Bench| {
+                let view = bench.shell.session().view(bench.window).expect("a view");
+                view.origin()
+            };
+            let [x, y] = origin(&bench);
+            bench
+                .harness
+                .mouse_button_press(Some(PointerButton::Primary));
+            pump(&mut bench);
+            bench.harness.mouse_move(on_row + Vec2::new(30.0, -20.0));
+            pump(&mut bench);
+            bench
+                .harness
+                .mouse_button_release(Some(PointerButton::Primary));
+            pump(&mut bench);
+            assert_eq!(
+                origin(&bench),
+                [x + 30.0, y - 20.0],
+                "the hand took the page"
+            );
+        }
+
+        /// The row's pictures: three boxes; all five, Crop's black and Art's green among them; two
+        /// lines in a narrow window; Russian.
+        #[test]
+        fn pictures_of_the_row() {
+            let shown = |bench: &mut Bench| {
+                let at = on_line(bench, |boxes| boxes.trim, 0.3);
+                let plates = labels_at(bench, at);
+                let mut lines: Vec<_> = plates.iter().map(|(plate, ..)| plate.y0).collect();
+                lines.dedup();
+                (plates.len(), lines.len())
+            };
+            let (mut bench, _file, _) = framed("sizes-three", THREE, (1200, 750));
+            assert_eq!(shown(&mut bench), (3, 1));
+            assert_render_snapshot!(bench.harness, "sizes_1_three");
+
+            let (mut bench, _file, _) = framed("sizes-five", FIVE, (2200, 750));
+            assert_eq!(shown(&mut bench), (5, 1));
+            assert_render_snapshot!(bench.harness, "sizes_2_five");
+            run(&mut bench, "app.language", json!({ "language": "ru" }));
+            assert_eq!(shown(&mut bench), (5, 1));
+            assert_render_snapshot!(bench.harness, "sizes_4_russian");
+
+            let (mut bench, _file, _) = framed("sizes-narrow", FIVE, (600, 750));
+            let (count, lines) = shown(&mut bench);
+            assert!(count == 5 && lines > 1, "{count} labels on {lines} lines");
+            assert_render_snapshot!(bench.harness, "sizes_3_narrow");
+        }
+    }
+
     /// the boxes over the page at 200 %, by the probe 2 logical
     /// pixels along the trim's top edge from its corner: the stub picture's blue (page 1: 40)
     /// while hidden, at least 60 over it while shown, upright and turned; a pixel 4 inside the

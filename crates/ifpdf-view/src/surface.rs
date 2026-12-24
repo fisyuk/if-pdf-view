@@ -13,7 +13,8 @@
 //! While shown, the page's declared boxes are stroked over the picture, 1 logical pixel, each in
 //! its color, the trim dashed: their points go through the shown
 //! picture's raster map × ppi / 72, so they stand on its pixels; with no picture, through the
-//! page's map, as the paper. Not clipped to the page.
+//! page's map, as the paper. Not clipped to the page. While the pointer is at one of their lines,
+//! their names and sizes stand inside them ([`crate::sizes`]).
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -23,8 +24,11 @@ use ifpdf_view_commands::units::in_unit;
 use ifpdf_view_commands::{
     BOX_COLORS, Button, Content, DEEPER_SIDE, DeeperShown, Icon, Mark, Mods, Orientation,
     PointerKind, Popup, Reticle, Shape, Space, Style, SurfacePoint, Tag, Text, Texts, Units,
+    box_sizes,
 };
-use ifpdf_view_drawing::{PageBoxes, Region, TILE_SIDE, ViewImage, tile_cells, tile_region};
+use ifpdf_view_drawing::{
+    PageBoxes, Region, ShownRect, TILE_SIDE, ViewImage, tile_cells, tile_region,
+};
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ActionCtx, ChildrenIds, CollectionWidget, ComposeCtx, CursorIcon, ErasedAction,
@@ -49,6 +53,7 @@ use crate::content::Bound;
 use crate::pointer::Look;
 use crate::reticle::{Laid, Marks, Sight, draw, marks};
 use crate::shell::{Input, Shown};
+use crate::sizes::{self, SizeLabel};
 use crate::tags::{MOST, Stands, Wanted, places, places_kept, rank};
 use crate::widgets::elided::lay_text;
 use crate::widgets::icon::path_of;
@@ -166,6 +171,8 @@ struct Painted {
     lit: Option<([f64; 4], [bool; 4])>,
     /// The page's boxes while shown.
     boxes: Option<PageBoxes>,
+    /// The name and the size of each declared box of them, at its place in [`BOX_COLORS`].
+    sizes: Vec<(usize, String, String)>,
     /// The page shown, its user space to the shown box, the tool's marks.
     page_number: usize,
     device: Option<[f64; 6]>,
@@ -195,6 +202,15 @@ pub(crate) struct Surface {
     /// `Arc` stays in the stack.
     pictures: Vec<Cut>,
     painted: Painted,
+    /// The sizes' labels of the boxes shown, laid out.
+    size_labels: Vec<SizeLabel>,
+    /// The lines of the frames as painted last, and the pointer's place over the surface.
+    box_lines: Vec<Line>,
+    pointer: Option<Point>,
+    /// Whether the sizes stand: the pointer is at a frame's line, or was when a button went down.
+    sizes_on: bool,
+    /// Where each label of the sizes was painted, with its box's place in [`BOX_COLORS`].
+    sizes_at: Vec<(usize, Rect)>,
     /// The deeper zoom's own pictures, and where its box stood last: its side of the tool's point,
     /// kept while it can be ([`deeper_place`]), and its top left corner.
     deeper: Vec<Cut>,
@@ -299,6 +315,11 @@ impl Default for Surface {
             hover: None,
             signs: [None, None],
             signs_language: String::new(),
+            size_labels: Vec::new(),
+            box_lines: Vec::new(),
+            pointer: None,
+            sizes_on: false,
+            sizes_at: Vec::new(),
             held: Vec::new(),
             last: Point::ZERO,
             look: Look::default(),
@@ -581,6 +602,10 @@ impl Surface {
         if this.widget.hover.take().is_some() {
             this.ctx.request_layout();
         }
+        this.widget.pointer = None;
+        if this.widget.sizes_stale() {
+            this.ctx.request_render();
+        }
         if this.widget.held.is_empty() {
             let leave = ifpdf_view_commands::PointerEvent {
                 kind: PointerKind::Leave,
@@ -718,6 +743,23 @@ impl Surface {
                 })
             });
         }
+        let sizes: Vec<_> = (shown.boxes.iter())
+            .flat_map(|boxes| {
+                box_sizes(boxes, shown.units)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, sized)| {
+                        let [name, size] = sized?.map(|text| crate::content::text(texts, &text));
+                        Some((index, name, size))
+                    })
+            })
+            .collect();
+        if sizes != this.widget.painted.sizes {
+            let (font, layout) = this.ctx.text_contexts();
+            this.widget.size_labels = (sizes.iter())
+                .map(|(index, name, size)| SizeLabel::new(font, layout, *index, name, size))
+                .collect();
+        }
         let painted = Painted {
             ppi: shown.ppi,
             scale: shown.scale,
@@ -731,6 +773,7 @@ impl Surface {
             side: shown.side,
             lit: shown.lit,
             boxes: shown.boxes,
+            sizes,
             page_number: shown.page_number,
             device: shown.device,
             marks: shown.overlay.clone(),
@@ -1126,6 +1169,28 @@ fn clip_segment(a: Point, b: Point, rect: Rect) -> Option<(f64, f64)> {
     (range.0 <= range.1).then_some(range)
 }
 
+/// The boxes of `boxes` drawn over the page, the declared ones in the order Media, Crop, Bleed,
+/// Trim, Art: each its place in [`BOX_COLORS`], its rectangle and its corners by `map`. One whose
+/// mapped corners are not finite is not drawn. The one list of the frames' lines, of the
+/// pointer's test and of the sizes' labels.
+fn drawn_boxes(
+    boxes: &PageBoxes,
+    map: Affine,
+) -> impl Iterator<Item = (usize, ShownRect, [Point; 4])> {
+    let all = [boxes.media, boxes.crop, boxes.bleed, boxes.trim, boxes.art];
+    (all.into_iter().enumerate()).filter_map(move |(index, shown)| {
+        let rect = shown.rect;
+        let corners = [
+            (rect.left, rect.top),
+            (rect.right, rect.top),
+            (rect.right, rect.bottom),
+            (rect.left, rect.bottom),
+        ]
+        .map(|corner| map * Point::from(corner));
+        (shown.declared && corners.iter().all(|p| p.is_finite())).then_some((index, rect, corners))
+    })
+}
+
 /// The strokes of each declared box of `boxes` by `map` (page points to the surface), in the
 /// order Media, Crop, Bleed, Trim, Art: 1 logical pixel, the trim dashed 4 on 4 off from its top
 /// left corner in page points along its top edge. Each edge is stroked only within the visible
@@ -1140,23 +1205,9 @@ pub(crate) fn box_strokes(
     area: Rect,
 ) -> Vec<(Line, Stroke, Color)> {
     let visible = area.inflate(MARGIN, MARGIN);
-    let all = [boxes.media, boxes.crop, boxes.bleed, boxes.trim, boxes.art];
     let mut strokes = Vec::new();
-    for (index, (shown, [r, g, b])) in all.into_iter().zip(BOX_COLORS).enumerate() {
-        if !shown.declared {
-            continue;
-        }
-        let rect = shown.rect;
-        let corners = [
-            (rect.left, rect.top),
-            (rect.right, rect.top),
-            (rect.right, rect.bottom),
-            (rect.left, rect.bottom),
-        ]
-        .map(|corner| map * Point::from(corner));
-        if corners.iter().any(|p| !p.is_finite()) {
-            continue;
-        }
+    for (index, _, corners) in drawn_boxes(boxes, map) {
+        let [r, g, b] = BOX_COLORS.get(index).copied().unwrap_or_default();
         let color = Color::from_rgb8(r, g, b);
         let mut run = 0.0_f64;
         for (at, start) in corners.iter().enumerate() {
@@ -2166,11 +2217,19 @@ fn draw_number(painter: &mut Painter<'_>, at: Point, n: u8) {
     }
 }
 
-/// Strokes [`box_strokes`].
-fn stroke_boxes(painter: &mut Painter<'_>, boxes: &PageBoxes, map: Affine, area: Rect) {
-    for (line, stroke, color) in box_strokes(boxes, map, area) {
-        painter.stroke(line, &stroke, color).draw();
-    }
+/// Strokes [`box_strokes`] and gives their lines.
+fn stroke_boxes(
+    painter: &mut Painter<'_>,
+    boxes: &PageBoxes,
+    map: Affine,
+    area: Rect,
+) -> Vec<Line> {
+    (box_strokes(boxes, map, area).into_iter())
+        .map(|(line, stroke, color)| {
+            painter.stroke(line, &stroke, color).draw();
+            line
+        })
+        .collect()
 }
 
 /// A piece of a picture as the surface draws it: the picture's part of one cell of
@@ -2545,6 +2604,51 @@ impl Surface {
         Some(map * Affine::new(self.painted.device?))
     }
 
+    /// Whether the pointer's place changed what should stand of the sizes. While a button is held
+    /// they neither come nor go.
+    fn sizes_stale(&self) -> bool {
+        let near = (self.pointer).is_some_and(|at| sizes::near(&self.box_lines, at));
+        self.held.is_empty() && near != self.sizes_on
+    }
+
+    /// Paints the sizes of the frames drawn by `map` while they stand.
+    fn paint_sizes(&mut self, painter: &mut Painter<'_>, map: Option<Affine>, area: Rect) {
+        if self.sizes_stale() {
+            self.sizes_on = !self.sizes_on;
+        }
+        self.sizes_at.clear();
+        let (true, Some(boxes), Some(map)) = (self.sizes_on, &self.painted.boxes, map) else {
+            return;
+        };
+        let drawn: Vec<_> = drawn_boxes(boxes, map).collect();
+        let mut points = drawn.iter().flat_map(|(_, _, corners)| corners);
+        let Some(first) = points.next() else {
+            return;
+        };
+        let frame = points.fold(Rect::from_points(*first, *first), |r, p| r.union_pt(*p));
+        let labels: Vec<_> = (self.size_labels.iter())
+            .filter(|label| drawn.iter().any(|(index, _, _)| *index == label.index))
+            .collect();
+        let plates: Vec<_> = labels.iter().map(|label| label.plate()).collect();
+        painter.push_fill_clip(area);
+        for (label, plate) in labels.iter().zip(sizes::places(frame, &plates, area)) {
+            sizes::draw(painter, label, plate);
+            self.sizes_at.push((label.index, plate));
+        }
+        painter.pop_clip();
+    }
+
+    /// The labels of the sizes as painted last: each one's plate, name and size.
+    #[cfg(test)]
+    pub(crate) fn sizes_shown(&self) -> Vec<(Rect, &str, &str)> {
+        (self.sizes_at.iter())
+            .filter_map(|(at, plate)| {
+                let (_, name, size) = self.painted.sizes.iter().find(|(i, _, _)| i == at)?;
+                Some((*plate, name.as_str(), size.as_str()))
+            })
+            .collect()
+    }
+
     /// The thing whose mark is under `at`, the one drawn last first.
     fn mark_at(&self, at: Point) -> Option<usize> {
         let mark = self.tag_marks.iter().rev().find(|mark| mark.holds(at));
@@ -2899,6 +3003,10 @@ impl Widget for Surface {
         // Masonry's cancel: a `Leave`, the buttons forgotten.
         if let PointerEvent::Cancel(_) = event {
             self.held.clear();
+            self.pointer = None;
+            if self.sizes_stale() {
+                ctx.request_render();
+            }
             self.hover_at(ctx, None);
             submit(ctx, PointerKind::Leave, None, Mods::NONE, self.last);
             ctx.set_handled();
@@ -2954,6 +3062,11 @@ impl Widget for Surface {
                 .extend(e.button.filter(|b| !self.held.contains(b))),
             PointerEvent::Up(e) => self.held.retain(|held| Some(*held) != e.button),
             _ => {}
+        }
+        // The sizes at the frames come and go by a paint of the surface alone.
+        self.pointer = ctx.content_box().contains(at).then_some(at);
+        if self.sizes_stale() {
+            ctx.request_render();
         }
         // The short pop-up of the mark under the pointer, none while a button is held: no call
         // of the tool for it.
@@ -3232,9 +3345,10 @@ impl Widget for Surface {
             parts.fill(painter, Part::Faded, window, faded);
         }
         painter.pop_clip();
+        self.box_lines.clear();
         if let (Some(boxes), Some(map)) = (&self.painted.boxes, overlay) {
             painter.push_fill_clip(area);
-            stroke_boxes(painter, boxes, map, area);
+            self.box_lines = stroke_boxes(painter, boxes, map, area);
             painter.pop_clip();
         }
         let (stage, seams) = (self.painted.stage, self.painted.seams);
@@ -3406,6 +3520,8 @@ impl Widget for Surface {
             }
             painter.pop_clip();
         }
+        // Over the marks, as the page's signs are, and under the deeper zoom.
+        self.paint_sizes(painter, overlay, area);
         self.paint_deeper(painter, area, place, display);
         // The veil over the page while the window waits for its level, the mark over it.
         if self.mark.is_some() {
@@ -3753,7 +3869,7 @@ mod tests {
 
     use ifpdf_view_commands::{Lines, Mark, Orientation, Shape, Space, Style, Texts};
     use ifpdf_view_drawing::{Region, ViewImage};
-    use masonry::core::NewWidget;
+    use masonry::core::{NewWidget, PointerButton};
     use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
@@ -4295,6 +4411,179 @@ mod tests {
             (marked_at - stroked_at).abs() <= 0.5,
             "the trim's edge at {stroked_at}, the picture's column at {marked_at}"
         );
+    }
+
+    /// A page of 400 × 600 points at 1 pixel a point from `origin`, its media and trim boxes
+    /// declared, the trim 20 inside; a bleed box not declared, 60 inside.
+    fn framed(origin: [f64; 2]) -> Shown {
+        use ifpdf_view_drawing::{PageBoxes, ShownBox, ShownRect};
+        let inset = |declared: bool, by: f64| ShownBox {
+            rect: ShownRect {
+                left: by,
+                top: by,
+                right: 400.0 - by,
+                bottom: 600.0 - by,
+            },
+            declared,
+        };
+        let media = inset(true, 0.0);
+        Shown {
+            document: true,
+            ppi: 72,
+            scale: 1.0,
+            origin,
+            page: Some([400.0, 600.0]),
+            page_number: 1,
+            boxes: Some(PageBoxes {
+                media,
+                crop: inset(false, 0.0),
+                bleed: inset(false, 60.0),
+                trim: inset(true, 20.0),
+                art: inset(false, 0.0),
+                rotate: 0,
+                user_unit: 1.0,
+                device: [1.0, 0.0, 0.0, -1.0, 0.0, 600.0],
+            }),
+            ..Shown::default()
+        }
+    }
+
+    /// The surface alone in a window of `size`, showing `shown`.
+    fn surface_of(shown: &Shown, size: (u32, u32)) -> TestHarness<Surface> {
+        let mut params = TestHarnessParams::default();
+        params.window_size = size.into();
+        let mut harness = TestHarness::create_with(
+            default_property_set(),
+            NewWidget::new(Surface::default()),
+            params,
+        );
+        show(&mut harness, shown);
+        harness
+    }
+
+    fn show(harness: &mut TestHarness<Surface>, shown: &Shown) {
+        harness.edit_root_widget(|mut root| Surface::set(&mut root, shown, &Texts::new()));
+        let _ = harness.redraw();
+    }
+
+    /// The plates of the sizes painted after the pointer came to (`x`, `y`).
+    fn plates_at(harness: &mut TestHarness<Surface>, x: f64, y: f64) -> Vec<Rect> {
+        harness.mouse_move(super::Point::new(x, y));
+        plates(harness)
+    }
+
+    fn plates(harness: &mut TestHarness<Surface>) -> Vec<Rect> {
+        let _ = harness.redraw();
+        let surface = harness.root_widget();
+        let shown = surface.inner().sizes_shown();
+        shown.iter().map(|(plate, _, _)| *plate).collect()
+    }
+
+    /// the sizes stand while the pointer is within 6 pixels of a
+    /// drawn box's line, one label per drawn box; not at 8, not at the line of a box not declared,
+    /// not without the frames, not with the pointer out of the area; and a held button keeps them
+    /// as they are.
+    #[test]
+    fn the_sizes_come_at_a_frames_line() {
+        let shown = framed([100.0, 50.0]);
+        let mut harness = surface_of(&shown, (800, 700));
+        // The media's left line stands at 100, the trim's at 120, the bleed's at 160.
+        assert_eq!(
+            plates_at(&mut harness, 95.0, 300.0).len(),
+            2,
+            "5 from a line"
+        );
+        assert_eq!(
+            plates_at(&mut harness, 92.0, 300.0).len(),
+            0,
+            "8 from a line"
+        );
+        assert_eq!(
+            plates_at(&mut harness, 160.0, 300.0).len(),
+            0,
+            "not declared"
+        );
+        assert_eq!(
+            plates_at(&mut harness, 125.0, 300.0).len(),
+            2,
+            "5 from the trim"
+        );
+        assert_eq!(
+            plates_at(&mut harness, 900.0, 300.0).len(),
+            0,
+            "out of the area"
+        );
+
+        show(
+            &mut harness,
+            &Shown {
+                boxes: None,
+                ..framed([100.0, 50.0])
+            },
+        );
+        assert_eq!(plates_at(&mut harness, 100.0, 300.0).len(), 0, "frames off");
+        show(&mut harness, &shown);
+
+        plates_at(&mut harness, 300.0, 300.0);
+        harness.mouse_button_press(Some(PointerButton::Primary));
+        assert_eq!(
+            plates_at(&mut harness, 100.0, 300.0).len(),
+            0,
+            "held: none comes"
+        );
+        harness.mouse_button_release(Some(PointerButton::Primary));
+        assert_eq!(plates(&mut harness).len(), 2, "released at the line");
+        harness.mouse_button_press(Some(PointerButton::Primary));
+        assert_eq!(
+            plates_at(&mut harness, 300.0, 300.0).len(),
+            2,
+            "held: none goes"
+        );
+        harness.mouse_button_release(Some(PointerButton::Primary));
+        assert_eq!(plates(&mut harness).len(), 0, "released away");
+    }
+
+    /// the row stands 6 inside the bottom left of the outermost frame as the
+    /// screen shows the page, or 6 inside the area where that corner is out of it; too wide a row
+    /// goes on in a line above.
+    #[test]
+    fn the_sizes_stand_inside_the_frame_and_the_area() {
+        // The first label's left and bottom, the pointer brought to (x, y) on a line.
+        let corner = |shown: &Shown, x: f64, y: f64| {
+            let mut harness = surface_of(shown, (800, 700));
+            let plates = plates_at(&mut harness, x, y);
+            (plates[0].x0, plates[0].y1)
+        };
+        // The whole page seen: its left at 100, its bottom at 650.
+        assert_eq!(corner(&framed([100.0, 50.0]), 100.0, 300.0), (106.0, 644.0));
+        // The bottom out of the area, 700 high.
+        assert_eq!(
+            corner(&framed([100.0, 400.0]), 100.0, 500.0),
+            (106.0, 694.0)
+        );
+        // The left out of the area: its right line at 200.
+        assert_eq!(corner(&framed([-200.0, 50.0]), 200.0, 300.0), (6.0, 644.0));
+        // A quarter turn: 600 wide and 400 high on the screen.
+        let turned = Shown {
+            orientation: Orientation::default().turned(1),
+            ..framed([100.0, 50.0])
+        };
+        assert_eq!(corner(&turned, 100.0, 300.0), (106.0, 444.0));
+
+        // A window narrower than the two labels.
+        let mut harness = surface_of(&framed([10.0, 50.0]), (300, 700));
+        let plates = plates_at(&mut harness, 10.0, 300.0);
+        let [first, second] = plates[..] else {
+            panic!("two labels: {plates:?}");
+        };
+        assert_eq!(first.y1, 644.0);
+        assert_eq!((second.x0, second.y1), (first.x0, first.y0 - 4.0), "above");
+        for plate in plates {
+            assert!(
+                plate.x0 >= 6.0 && plate.x1 <= 294.0,
+                "{plate:?} in the area"
+            );
+        }
     }
 
     /// The pieces' test: one settled view drawn by its

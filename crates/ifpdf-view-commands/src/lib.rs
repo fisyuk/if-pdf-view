@@ -126,7 +126,7 @@ pub use methods::{KeptMethod, MethodKind, MethodName, built_in_methods};
 pub use navigator::{NAVIGATOR, Navigator, NavigatorAct};
 pub use panels::{
     BOX_COLORS, DOCUMENT, FONTS, INK_DETAILS, INK_PICKER, INKS, LAYERS, MARK_PICKER, MESSAGES,
-    OBJECTS, PAGES, SUBSTRATE_PICKER, TIMING, TREE_CAP, source_words,
+    OBJECTS, PAGES, SUBSTRATE_PICKER, TIMING, TREE_CAP, box_sizes, source_words,
 };
 pub use prepare::{PREPARE_CALL_BYTES, PREPARE_CALLS, PREPARE_SIDE, Prepare};
 pub use recent::{RECENT_MOST, Recent, RecentChange};

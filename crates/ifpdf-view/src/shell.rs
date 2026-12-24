@@ -206,6 +206,8 @@ pub(crate) struct Shown {
     pub area: (f64, f64, f64),
     /// The current page's boxes, only while they are shown over it.
     pub boxes: Option<ifpdf_view_drawing::PageBoxes>,
+    /// The window's unit of length, the boxes' sizes in it.
+    pub units: ifpdf_view_commands::Units,
     /// The page shown, from 1, and its default user space to the shown box.
     pub page_number: usize,
     pub device: Option<[f64; 6]>,
@@ -2713,6 +2715,7 @@ impl Shell {
                         .and_then(|boxes| boxes.as_ref().ok().copied())
                 })
                 .flatten(),
+            units: view.units(),
         }
     }
 }

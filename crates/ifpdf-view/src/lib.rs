@@ -103,6 +103,7 @@ mod reticle;
 mod scene;
 mod settings_window;
 mod shell;
+mod sizes;
 mod store;
 mod surface;
 mod tags;
