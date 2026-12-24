@@ -1,0 +1,1175 @@
+//! The Report window: the report's draft as rows of controls, each
+//! running its command (`report.edit`, `report.picture`, `report.retake`, `report.save`,
+//! `report.send`, `report.stop`). The session's draft is the one truth: the type, the title and
+//! the description stay the widgets they are typed in, set from the draft when it differs (its
+//! clearing); the rows under them are made again whenever what they show ([`Model`]) changes.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use ifpdf_view_commands::log_rows::EVERY;
+use ifpdf_view_commands::problem::{
+    self, Pdf, REPORT_EDIT, REPORT_PICTURE, REPORT_RETAKE, REPORT_SAVE, REPORT_SEND, REPORT_STOP,
+    ReportFile, ReportKind, limits,
+};
+use ifpdf_view_commands::{Invocation, Language, Session, TextKey, Texts, units};
+use masonry::core::{
+    CollectionWidget, ErasedAction, NewWidget, StyleProperty, Widget, WidgetId, WidgetTag,
+};
+use masonry::layout::AsUnit;
+use masonry::parley::OverflowWrap;
+use masonry::peniko::{Blob, Color, ImageAlphaType, ImageData, ImageFormat};
+use masonry::properties::types::CrossAxisAlignment;
+use masonry::properties::{Background, ContentColor, Gap, LineBreaking, Padding};
+use masonry::theme::{TEXT_COLOR, ZYNC_800};
+use masonry::widgets::{
+    Button, ButtonPress, CheckboxToggled, Flex, Image, InsertNewline, Label, Portal, SizedBox,
+    TextAction, TextArea, TextInput,
+};
+use serde_json::{Value, json};
+
+use crate::about_window::Link;
+use crate::content::{self, SECONDARY};
+use crate::view::Tree;
+use crate::widgets::choice::Choice;
+
+/// The window's size in logical pixels, and its least.
+pub(crate) const SIZE: (f64, f64) = (CONTENT + 2.0 * MARGIN, 720.0);
+pub(crate) const MIN_SIZE: (f64, f64) = (CONTENT + 2.0 * MARGIN, 480.0);
+/// The privacy page of the report service, which the window links.
+pub(crate) const PRIVACY: &str = "https://report.ifpdf.app/privacy";
+
+/// The margin around the rows, the width of their names, the gap between rows.
+const MARGIN: f64 = 24.0;
+/// The content's width, however wide the window: each row is as wide, its texts wrapping.
+///
+const CONTENT: f64 = 560.0;
+const NAMES: f64 = 96.0;
+const GAP: f64 = 12.0;
+/// The description's field height, the thumbnail's width in logical pixels.
+const DESCRIPTION: f64 = 112.0;
+const THUMBNAIL: f64 = 160.0;
+const TEXT_SIZE: f32 = 13.0;
+/// A file the report service takes at most.
+const PDF_MOST: u64 = 2_147_483_648;
+
+const ROOT: WidgetTag<Portal<SizedBox>> = WidgetTag::named("report root");
+const KIND: WidgetTag<SizedBox> = WidgetTag::named("report kind");
+const TITLE: WidgetTag<TextInput> = WidgetTag::named("report title");
+const TITLE_AREA: WidgetTag<TextArea<true>> = WidgetTag::named("report title area");
+const DESCRIPTION_AREA: WidgetTag<TextArea<true>> = WidgetTag::named("report description area");
+const DESCRIPTION_FIELD: WidgetTag<TextInput> = WidgetTag::named("report description");
+const LOWER: WidgetTag<Flex> = WidgetTag::named("report lower");
+const NAME_TAGS: [WidgetTag<Label>; 3] = [
+    WidgetTag::named("report type name"),
+    WidgetTag::named("report title name"),
+    WidgetTag::named("report description name"),
+];
+const NAME_IDS: [&str; 3] = ["report-type", "report-title", "report-description"];
+const KINDS: [(ReportKind, &str); 3] = [
+    (ReportKind::Bug, "report-kind-bug"),
+    (ReportKind::Feature, "report-kind-feature"),
+    (ReportKind::Question, "report-kind-question"),
+];
+
+/// The reported window's file as the PDF row names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum File {
+    /// No reported window, or none with a document.
+    None,
+    /// A document from a host.
+    Host,
+    /// A file on a disk: its name and size.
+    Disk { name: String, size: u64 },
+}
+
+/// What the window shows of the draft and the session; the rows under the texts are made again
+/// when it changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Model {
+    pub(crate) kind: ReportKind,
+    pub(crate) title: String,
+    pub(crate) description: String,
+    /// The draft is closed to edits.
+    pub(crate) busy: bool,
+    /// A reported window.
+    pub(crate) window: bool,
+    pub(crate) snapshot: bool,
+    /// The snapshot is taken.
+    pub(crate) shot: bool,
+    /// The thumbnail's identity, when one is shown.
+    pub(crate) thumbnail: Option<u64>,
+    pub(crate) file: File,
+    pub(crate) attach: bool,
+    /// Each picture's name and size.
+    pub(crate) pictures: Vec<(String, u64)>,
+    /// A report service: Send shown.
+    pub(crate) service: bool,
+    /// The upload page.
+    pub(crate) page: &'static str,
+    pub(crate) state: problem::State,
+    pub(crate) pdf: Pdf,
+    pub(crate) language: Language,
+}
+
+/// What a control is bound to.
+#[derive(Clone, Debug)]
+enum Bound {
+    /// A command.
+    Run(Invocation),
+    /// A checkbox, its `report.edit` field.
+    Toggle(&'static str),
+    /// An address for the browser.
+    Browse(String),
+    /// Text for the clipboard.
+    Copy(String),
+}
+
+/// The window's own state: its last model, its controls' bindings, the thumbnail shown.
+pub(crate) struct State {
+    language: Language,
+    shown: Option<Model>,
+    kinds: Vec<WidgetId>,
+    title: WidgetId,
+    description: WidgetId,
+    bound: Vec<(WidgetId, Bound)>,
+    file: Option<(PathBuf, u64)>,
+    thumbnail: Option<ImageData>,
+    /// A new snapshot asked after the clearing, until one is taken.
+    retaken: bool,
+    repaint: Option<Instant>,
+}
+
+/// What a control asks of the driver.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Asked {
+    /// Run a command.
+    Run(Invocation),
+    /// Hand an address to the browser.
+    Browse(String),
+    /// Put the text on the clipboard.
+    Copy(String),
+    /// Close the window.
+    Close,
+}
+
+fn say(texts: &Texts, language: &Language, id: &str, args: &[(&'static str, String)]) -> String {
+    (texts.get(language, &TextKey::message(id), args)).unwrap_or_default()
+}
+
+/// A wrapping label of `color`; of the text's own color, the theme's, which a disabled control
+/// dims (a color set on the label would win over it).
+fn label(text: String, color: Color) -> NewWidget<Label> {
+    let text = Label::new(text)
+        .with_style(StyleProperty::FontSize(TEXT_SIZE))
+        .with_style(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+    let label = NewWidget::new(text).with_props(LineBreaking::WordWrap);
+    match color == TEXT_COLOR {
+        true => label,
+        false => label.with_props(ContentColor::new(color)),
+    }
+}
+
+/// A button of `text`; not `enabled`, disabled on the panel's ground, as the checkboxes
+/// (`content::checkbox`).
+fn button(text: String, enabled: bool) -> NewWidget<Button> {
+    let text = Label::new(text).with_style(StyleProperty::FontSize(TEXT_SIZE));
+    let button = Button::new(NewWidget::new(text));
+    match enabled {
+        true => NewWidget::new(button),
+        false => NewWidget::new(button)
+            .disabled(true)
+            .with_props(Background::Color(ZYNC_800)),
+    }
+}
+
+fn edit(field: &str, value: Value) -> Invocation {
+    let mut settings = serde_json::Map::new();
+    settings.insert(field.to_string(), value);
+    Invocation {
+        id: REPORT_EDIT.as_str().to_string(),
+        settings: Value::Object(settings),
+    }
+}
+
+fn bare(id: &str) -> Invocation {
+    Invocation::bare(id)
+}
+
+/// The draft's kind as the choice's index.
+fn kind_index(kind: ReportKind) -> usize {
+    KINDS.iter().position(|(k, _)| *k == kind).unwrap_or(0)
+}
+
+/// The choice of the type in `language`, `chosen` marked; its segments' ids.
+fn choice(texts: &Texts, language: &Language, chosen: ReportKind) -> (Choice, Vec<WidgetId>) {
+    let options: Vec<String> = (KINDS.iter())
+        .map(|(_, id)| say(texts, language, id, &[]))
+        .collect();
+    let name = say(texts, language, "report-type", &[]);
+    Choice::new(&name, &options, Some(kind_index(chosen)))
+}
+
+/// A row: its name in the names' column, then its content taking the rest.
+fn row(name: NewWidget<Label>, content: NewWidget<impl Widget + ?Sized>) -> NewWidget<Flex> {
+    let name = SizedBox::new(name).width(NAMES.px());
+    let row = Flex::row()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_fixed(NewWidget::new(name))
+        .with(content, 1.0);
+    NewWidget::new(row)
+}
+
+/// A button of `text` added to `row`, bound to `run`.
+fn add_button(
+    row: Flex,
+    (text, enabled): (String, bool),
+    run: Bound,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> Flex {
+    let button = button(text, enabled);
+    bound.push((button.id(), run));
+    row.with_fixed(button)
+}
+
+/// A line of `words`, then the link to `address`, bound to it.
+fn linked(
+    words: String,
+    address: String,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let link = NewWidget::new(Link::new(&address, address.clone()));
+    bound.push((link.id(), Bound::Browse(address)));
+    let line = Flex::row()
+        .with_fixed(label(words, SECONDARY))
+        .with_fixed_spacer(4.px())
+        .with_fixed(link);
+    NewWidget::new(line).erased()
+}
+
+/// The window's root at its first model, in the interface's language. Made at `now`, it asks
+/// its repaint (`fronted`).
+pub(crate) fn root(
+    model: &Model,
+    texts: &Texts,
+    now: Instant,
+) -> (NewWidget<Portal<SizedBox>>, State) {
+    let language = model.language.clone();
+    let names = NAME_IDS.map(|id| say(texts, &language, id, &[]));
+    let [type_name, title_name, description_name] = names.map(|name| label(name, SECONDARY));
+    let (kinds, ids) = choice(texts, &language, model.kind);
+    let kind = NewWidget::new(SizedBox::new(NewWidget::new(kinds))).with_tag(KIND);
+    let style = StyleProperty::FontSize(TEXT_SIZE);
+    let title = TextArea::new_editable(&model.title).with_style(style.clone());
+    let title = NewWidget::new(title).with_tag(TITLE_AREA);
+    let title_id = title.id();
+    let title = NewWidget::new(TextInput::from_text_area(title)).with_tag(TITLE);
+    let description = TextArea::new_editable(&model.description)
+        .with_style(style)
+        .with_word_wrap(true)
+        .with_insert_newline(InsertNewline::OnEnter);
+    let description = NewWidget::new(description).with_tag(DESCRIPTION_AREA);
+    let description_id = description.id();
+    let description =
+        NewWidget::new(TextInput::from_text_area(description)).with_tag(DESCRIPTION_FIELD);
+    let description = Portal::new(description)
+        .constrain_horizontal(true)
+        .content_must_fill(true);
+    let description = SizedBox::new(NewWidget::new(description)).height(DESCRIPTION.px());
+    let lower = NewWidget::new(Flex::column().cross_axis_alignment(CrossAxisAlignment::Stretch))
+        .with_tag(LOWER)
+        .with_props(Gap::ZERO);
+    let body = Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Stretch)
+        .with_fixed(row(type_name.with_tag(NAME_TAGS[0]), kind))
+        .with_fixed_spacer(GAP.px())
+        .with_fixed(row(title_name.with_tag(NAME_TAGS[1]), title))
+        .with_fixed_spacer(GAP.px())
+        .with_fixed(row(
+            description_name.with_tag(NAME_TAGS[2]),
+            NewWidget::new(description),
+        ))
+        .with_fixed_spacer(GAP.px())
+        .with_fixed(lower);
+    let body = NewWidget::new(body).with_props((Padding::all(MARGIN.px()), Gap::ZERO));
+    // The column itself, not its rows: it measures a row's height by its own width.
+    let body = NewWidget::new(SizedBox::new(body).width(SIZE.0.px()));
+    let root = Portal::new(body).constrain_horizontal(true);
+    let mut state = State {
+        language,
+        shown: None,
+        kinds: ids,
+        title: title_id,
+        description: description_id,
+        bound: Vec::new(),
+        file: None,
+        thumbnail: None,
+        retaken: false,
+        repaint: None,
+    };
+    fronted(&mut state, now);
+    (NewWidget::new(root).with_tag(ROOT), state)
+}
+
+/// The thumbnail of the report's snapshot as the window shows it: straight-alpha RGBA.
+pub(crate) fn thumbnail(width: u32, height: u32, rgba: Vec<u8>) -> ImageData {
+    ImageData {
+        data: Blob::from(rgba),
+        format: ImageFormat::Rgba8,
+        alpha_type: ImageAlphaType::Alpha,
+        width,
+        height,
+    }
+}
+
+/// What the window shows now: the draft, the reported window's file (its size read when its
+/// path is not `known`'s), the service, the page (the application's `site` when the session
+/// names none), and `thumbnail`, the snapshot's.
+pub(crate) fn model(
+    session: &Session,
+    known: &mut Option<(PathBuf, u64)>,
+    site: Option<&'static str>,
+    thumbnail: Option<&ImageData>,
+) -> Model {
+    let draft = session.report_draft();
+    let file = match session.report_file() {
+        ReportFile::NoWindow | ReportFile::NoDocument => File::None,
+        ReportFile::Host => File::Host,
+        ReportFile::Path(path) => {
+            let size = match known {
+                Some((known, size)) if *known == path => *size,
+                _ => std::fs::metadata(&path).map_or(0, |meta| meta.len()),
+            };
+            let name = path.file_name().unwrap_or_default();
+            let name = name.to_string_lossy().into_owned();
+            *known = Some((path, size));
+            File::Disk { name, size }
+        }
+    };
+    Model {
+        kind: draft.kind,
+        title: draft.title.clone(),
+        description: draft.description.clone(),
+        busy: draft.busy(),
+        window: !matches!(session.report_file(), ReportFile::NoWindow),
+        snapshot: draft.snapshot,
+        shot: draft.shot.is_some(),
+        thumbnail: thumbnail.map(|thumbnail| thumbnail.data.id()),
+        file,
+        attach: draft.attach,
+        pictures: (draft.pictures.iter())
+            .map(|picture| (picture.name.clone(), picture.bytes.len() as u64))
+            .collect(),
+        service: session.report_service().is_some(),
+        page: session.report_page().or(site).unwrap_or_default(),
+        state: draft.state.clone(),
+        pdf: draft.pdf.clone(),
+        language: session.language(),
+    }
+}
+
+/// The window refreshed from the session (`model`, then `show`): the run it asks, if any.
+pub(crate) fn refresh(
+    tree: &mut impl Tree,
+    state: &mut State,
+    (session, site): (&Session, Option<&'static str>),
+    thumbnail: Option<&ImageData>,
+    texts: &Texts,
+) -> Option<Invocation> {
+    let model = model(session, &mut state.file, site, thumbnail);
+    show(tree, state, model, thumbnail, texts)
+}
+
+/// The window shown as `model`, with `thumbnail`: its texts at a change of language, the type
+/// and the words when the draft's differ, the rows under them when anything shown changed.
+/// After the clearing (Sent with the PDF settled) a new snapshot is asked once: the run it
+/// gives back.
+pub(crate) fn show(
+    tree: &mut impl Tree,
+    state: &mut State,
+    model: Model,
+    thumbnail: Option<&ImageData>,
+    texts: &Texts,
+) -> Option<Invocation> {
+    state.thumbnail = thumbnail.cloned();
+    let language = model.language.clone();
+    if state.language != language {
+        for (tag, id) in NAME_TAGS.into_iter().zip(NAME_IDS) {
+            let text = say(texts, &language, id, &[]);
+            tree.edit(tag, |mut name| Label::set_text(&mut name, text));
+        }
+        let (kinds, ids) = choice(texts, &language, model.kind);
+        tree.edit(KIND, |mut kind| {
+            SizedBox::set_child(&mut kind, NewWidget::new(kinds));
+        });
+        state.kinds = ids;
+        state.language = language.clone();
+        state.shown = None;
+    }
+    let shown = state.shown.as_ref();
+    if shown.is_none_or(|shown| shown.kind != model.kind) {
+        let chosen = Some(kind_index(model.kind));
+        tree.edit(KIND, |mut kind| {
+            if let Some(mut choice) = SizedBox::child_mut(&mut kind) {
+                Choice::set_chosen(&mut choice.downcast::<Choice>(), chosen);
+            }
+        });
+    }
+    for (tag, words) in [
+        (TITLE, &model.title),
+        (DESCRIPTION_FIELD, &model.description),
+    ] {
+        tree.edit(tag, |mut input| {
+            input.ctx.set_disabled(model.busy);
+            let mut area = TextInput::text_mut(&mut input);
+            if area.widget.text().to_string() != *words {
+                TextArea::reset_text(&mut area, words);
+            }
+        });
+    }
+    tree.edit(KIND, |mut kind| kind.ctx.set_disabled(model.busy));
+    if state.shown.as_ref() != Some(&model) {
+        let mut bound = Vec::new();
+        let rows = lower(&model, state.thumbnail.as_ref(), texts, &mut bound);
+        tree.edit(LOWER, |mut lower| {
+            Flex::clear(&mut lower);
+            for row in rows {
+                Flex::add_fixed(&mut lower, row);
+            }
+        });
+        state.bound = bound;
+    }
+    let cleared = matches!(model.state, problem::State::Sent { .. }) && !model.busy;
+    let retake = cleared && !model.shot && model.snapshot && model.window && !state.retaken;
+    state.retaken = (state.retaken || retake) && !model.shot;
+    state.shown = Some(model);
+    retake.then(|| bare(REPORT_RETAKE.as_str()))
+}
+
+/// The rows under the texts, made for `model`; each control's binding into `bound`.
+fn lower(
+    model: &Model,
+    thumbnail: Option<&ImageData>,
+    texts: &Texts,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> Vec<NewWidget<dyn Widget>> {
+    let language = &model.language;
+    let say = |id: &str, args: &[(&'static str, String)]| say(texts, language, id, args);
+    let size = |bytes: u64| content::text_in(texts, language, &units::file_size(bytes));
+    let sending = model.state == problem::State::Sending;
+    let open = !model.busy && !sending;
+    let mut rows: Vec<NewWidget<dyn Widget>> = Vec::new();
+
+    // The snapshot: its checkbox, the thumbnail either way, Retake.
+    let check = content::checkbox(
+        model.snapshot,
+        label(say("report-snapshot", &[]), TEXT_COLOR),
+        model.window && open,
+    );
+    let mut toggles = vec![(check.id(), Bound::Toggle("snapshot"))];
+    let mut left = Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_fixed(check);
+    if !model.window {
+        left = left.with_fixed(label(say("report-no-window", &[]), SECONDARY));
+    }
+    let picture: NewWidget<dyn Widget> = match thumbnail.filter(|_| model.shot) {
+        Some(data) => {
+            let high = THUMBNAIL * f64::from(data.height) / f64::from(data.width.max(1));
+            let image = Image::new(data.clone()).with_alt_text(say("report-snapshot", &[]));
+            let image = SizedBox::new(NewWidget::new(image));
+            NewWidget::new(image.width(THUMBNAIL.px()).height(high.px())).erased()
+        }
+        None => NewWidget::new(SizedBox::empty().width(THUMBNAIL.px()).height(1.px())).erased(),
+    };
+    let shot = Flex::row()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with(NewWidget::new(left).with_props(Gap::new(4.px())), 1.0)
+        .with_fixed(picture)
+        .with_fixed_spacer(GAP.px());
+    let shot = add_button(
+        shot,
+        (say("report-retake", &[]), model.window && open),
+        Bound::Run(bare(REPORT_RETAKE.as_str())),
+        bound,
+    );
+    rows.push(NewWidget::new(shot).erased());
+    rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
+
+    // The PDF and its note.
+    let (text, usable) = match &model.file {
+        File::None => (say("report-pdf-none", &[]), false),
+        File::Host => (say("report-pdf-host", &[]), false),
+        File::Disk { name, size: bytes } if model.service && *bytes > PDF_MOST => {
+            (say("report-pdf-large", &[("name", name.clone())]), false)
+        }
+        File::Disk { name, size: bytes } => (
+            say(
+                "report-pdf",
+                &[("name", name.clone()), ("size", size(*bytes))],
+            ),
+            true,
+        ),
+    };
+    let check = content::checkbox(model.attach, label(text, TEXT_COLOR), usable && open);
+    toggles.push((check.id(), Bound::Toggle("attach")));
+    bound.extend(toggles);
+    rows.push(NewWidget::new(Flex::row().with_fixed(check)).erased());
+    let note = label(say("report-pdf-note", &[]), SECONDARY);
+    let note = NewWidget::new(Flex::row().with_fixed_spacer(24.px()).with(note, 1.0));
+    rows.push(note.erased());
+    rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
+
+    // The pictures, each with its remove, and Add Pictures….
+    let mut list = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
+    if model.pictures.is_empty() {
+        list = list.with_fixed(label(say("report-pictures-none", &[]), TEXT_COLOR));
+    }
+    for (n, (name, bytes)) in model.pictures.iter().enumerate() {
+        let text = say(
+            "report-picture",
+            &[("name", name.clone()), ("size", size(*bytes))],
+        );
+        let line = Flex::row().with(label(text, TEXT_COLOR), 1.0);
+        let line = add_button(
+            line.with_fixed_spacer(8.px()),
+            (say("report-remove", &[]), open),
+            Bound::Run(edit("drop", json!(n + 1))),
+            bound,
+        );
+        list = list.with_fixed(NewWidget::new(line));
+    }
+    let more = open && model.pictures.len() < limits::PICTURES;
+    let pictures = Flex::row()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with(NewWidget::new(list), 1.0)
+        .with_fixed_spacer(GAP.px());
+    let pictures = add_button(
+        pictures,
+        (say("report-add-pictures", &[]), more),
+        Bound::Run(bare(REPORT_PICTURE.as_str())),
+        bound,
+    );
+    let name = label(say("report-pictures", &[]), SECONDARY);
+    rows.push(row(name, NewWidget::new(pictures)).erased());
+    rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
+
+    // What else goes, the privacy page, the upload line.
+    rows.push(label(say("report-note", &[]), SECONDARY).erased());
+    rows.push(linked(
+        say("report-privacy", &[]),
+        PRIVACY.to_string(),
+        bound,
+    ));
+    // With a service, only once a Send failed or the zip is saved.
+    let by_hand = matches!(
+        model.state,
+        problem::State::Failed(_) | problem::State::Saved(_)
+    );
+    if (!model.service || by_hand) && !model.page.is_empty() {
+        rows.push(linked(
+            say("report-upload", &[]),
+            model.page.to_string(),
+            bound,
+        ));
+    }
+    rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
+
+    // The state's lines.
+    let reason = |error| texts.error(language, error);
+    match &model.state {
+        problem::State::Idle => {}
+        problem::State::Saved(name) => {
+            rows.push(label(say("save-done", &[("name", name.clone())]), TEXT_COLOR).erased());
+            if let (true, File::Disk { name, .. }) = (model.attach, &model.file) {
+                let line = say("report-saved-pdf", &[("name", name.clone())]);
+                rows.push(label(line, TEXT_COLOR).erased());
+            }
+        }
+        problem::State::Sending => {
+            rows.push(label(say("report-sending", &[]), TEXT_COLOR).erased());
+        }
+        problem::State::Failed(error) => {
+            let line = say("report-failed", &[("reason", reason(error))]);
+            rows.push(label(line, TEXT_COLOR).erased());
+        }
+        problem::State::Sent {
+            number,
+            link,
+            opens,
+        } => {
+            let line = say("report-sent", &[("number", number.to_string())]);
+            rows.push(label(line, TEXT_COLOR).erased());
+            let mut status = Flex::row()
+                .with_fixed(label(say("report-status", &[]), TEXT_COLOR))
+                .with_fixed_spacer(4.px());
+            status = if *opens {
+                let shown = NewWidget::new(Link::new(link, link.clone()));
+                bound.push((shown.id(), Bound::Browse(link.clone())));
+                status.with_fixed(shown)
+            } else {
+                status.with(label(link.clone(), TEXT_COLOR), 1.0)
+            };
+            let status = add_button(
+                status.with_fixed_spacer(GAP.px()),
+                (say("report-copy-link", &[]), true),
+                Bound::Copy(link.clone()),
+                bound,
+            );
+            rows.push(NewWidget::new(status).erased());
+            let (line, buttons): (Option<String>, Vec<(&str, &str)>) = match &model.pdf {
+                Pdf::None => (None, Vec::new()),
+                Pdf::Uploading { part, parts } => {
+                    let args = [("part", part.to_string()), ("parts", parts.to_string())];
+                    let line = say("report-pdf-uploading", &args);
+                    (Some(line), vec![("report-stop", REPORT_STOP.as_str())])
+                }
+                Pdf::Interrupted {
+                    received,
+                    parts,
+                    error,
+                } => {
+                    let part = (received + 1).min(*parts);
+                    let args = [
+                        ("part", part.to_string()),
+                        ("parts", parts.to_string()),
+                        ("reason", reason(error)),
+                    ];
+                    let line = say("report-pdf-interrupted", &args);
+                    let buttons = vec![
+                        ("report-resume", REPORT_SEND.as_str()),
+                        ("report-cancel", REPORT_STOP.as_str()),
+                    ];
+                    (Some(line), buttons)
+                }
+                Pdf::Received => (Some(say("report-pdf-received", &[])), Vec::new()),
+                Pdf::Canceled => (Some(say("report-pdf-canceled", &[])), Vec::new()),
+                Pdf::Failed(error) => {
+                    let line = say("report-pdf-failed", &[("reason", reason(error))]);
+                    (Some(line), Vec::new())
+                }
+            };
+            if let Some(line) = line {
+                let mut pdf = Flex::row().with(label(line, TEXT_COLOR), 1.0);
+                for (text, command) in buttons {
+                    pdf = add_button(
+                        pdf.with_fixed_spacer(8.px()),
+                        (say(text, &[]), true),
+                        Bound::Run(bare(command)),
+                        bound,
+                    );
+                }
+                rows.push(NewWidget::new(pdf).erased());
+            }
+        }
+    }
+
+    // Save Zip… and Send, or Stop while sending.
+    let words = !model.title.trim().is_empty() && !model.description.trim().is_empty();
+    let mut buttons = Flex::row();
+    buttons = match (model.service && !words && !sending).then(|| say("report-needed", &[])) {
+        Some(needed) => buttons.with(label(needed, SECONDARY), 1.0),
+        None => buttons.with_spacer(1.0),
+    };
+    buttons = add_button(
+        buttons,
+        (say("report-save", &[]), !sending),
+        Bound::Run(bare(REPORT_SAVE.as_str())),
+        bound,
+    );
+    if model.service {
+        let (text, command, enabled) = match sending {
+            true => ("report-stop", REPORT_STOP.as_str(), true),
+            false => ("report-send", REPORT_SEND.as_str(), words && !model.busy),
+        };
+        buttons = add_button(
+            buttons.with_fixed_spacer(GAP.px()),
+            (say(text, &[]), enabled),
+            Bound::Run(bare(command)),
+            bound,
+        );
+    }
+    rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
+    rows.push(NewWidget::new(buttons).erased());
+    rows
+}
+
+/// The window made, focused or fronted at `now`: one repaint asked `EVERY` later (as the About
+/// window's).
+pub(crate) fn fronted(state: &mut State, now: Instant) {
+    state.repaint = Some(now + EVERY);
+}
+
+/// The window's repaint asked once it is due at `now` (`fronted`).
+pub(crate) fn repaint(tree: &mut impl Tree, state: &mut State, now: Instant) {
+    if state.repaint.is_some_and(|at| at <= now) {
+        state.repaint = None;
+        tree.edit(ROOT, |mut root| root.ctx.request_render());
+    }
+}
+
+/// When the window asks a round with no event of its own: its repaint (`fronted`).
+pub(crate) fn wake(state: &State) -> Option<Instant> {
+    state.repaint
+}
+
+/// The window's title in `language`.
+pub(crate) fn title(texts: &Texts, language: &Language) -> String {
+    say(texts, language, "report-window-title", &[])
+}
+
+/// A control's action: the type's segments, the texts' edits and the checkboxes run
+/// `report.edit`; a button its command, its link or its copy; Escape in a text closes the
+/// window.
+pub(crate) fn act(state: &State, (widget, action): (WidgetId, &ErasedAction)) -> Option<Asked> {
+    if let Some(text) = action.downcast_ref::<TextAction>() {
+        let field = match widget {
+            id if id == state.title => "title",
+            id if id == state.description => "description",
+            _ => return None,
+        };
+        return match text {
+            TextAction::Changed(words) => Some(Asked::Run(edit(field, json!(words)))),
+            TextAction::Entered(_) => None,
+            // The text area's Escape (its third action, named in Masonry's spelling).
+            _ => Some(Asked::Close),
+        };
+    }
+    let chosen = state.kinds.iter().zip(KINDS).find(|(id, _)| **id == widget);
+    if let Some((_, (kind, _))) = chosen {
+        return action
+            .is::<ButtonPress>()
+            .then(|| Asked::Run(edit("kind", json!(kind))));
+    }
+    let bound = state.bound.iter().find(|(id, _)| *id == widget);
+    match (bound.map(|(_, bound)| bound), action) {
+        (Some(Bound::Toggle(field)), action) => {
+            let on = action.downcast_ref::<CheckboxToggled>()?.0;
+            Some(Asked::Run(edit(field, json!(on))))
+        }
+        (Some(bound), action) if action.is::<ButtonPress>() => match bound {
+            Bound::Run(run) => Some(Asked::Run(run.clone())),
+            Bound::Browse(address) => Some(Asked::Browse(address.clone())),
+            Bound::Copy(text) => Some(Asked::Copy(text.clone())),
+            Bound::Toggle(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// What `report.json` says of the program as the About window knows it: the version
+/// with the build's number and the commit's 12 digits, the system and its version, then the
+/// architecture.
+pub(crate) fn facts(about: &crate::about_window::About) -> (String, String) {
+    let version = match &about.build {
+        Some(build) => {
+            let commit: String = build.commit.chars().take(12).collect();
+            format!("{} ({}, {commit})", about.version, build.number)
+        }
+        None => about.version.clone(),
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    (
+        version,
+        format!("{}, {arch}", crate::platform::system::name()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use ifpdf_view_commands::problem::{Pdf, ReportKind, State as Sending};
+    use ifpdf_view_commands::{Error, Invocation, Language, Registrar, ViewExtension};
+    use masonry::accesskit::{Action, ActionRequest, TreeId};
+    use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
+    use masonry::core::{
+        FromDynWidget, KeyboardEvent, TextEvent, Widget, WidgetId, WidgetMut, WidgetTag,
+    };
+    use masonry::peniko::ImageData;
+    use masonry::theme::default_property_set;
+    use masonry::widgets::{Button, Label, Portal, SizedBox};
+    use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
+    use serde_json::{Value, json};
+
+    use super::{
+        Asked, Bound, DESCRIPTION_AREA, File, Model, SIZE, State, TITLE_AREA, act, root, show,
+        thumbnail,
+    };
+    use crate::settings_window::WINDOW;
+
+    const LINK: &str = "https://report.ifpdf.app/r/1003-k7x2";
+
+    impl crate::view::Tree for TestHarness<Portal<SizedBox>> {
+        fn edit<W: Widget + FromDynWidget + ?Sized, R>(
+            &mut self,
+            tag: WidgetTag<W>,
+            f: impl FnOnce(WidgetMut<'_, W>) -> R,
+        ) -> R {
+            self.edit_widget(tag, f)
+        }
+    }
+
+    fn registrar() -> Registrar {
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        registrar
+    }
+
+    /// A synthetic thumbnail: 160 × 100, a gradient from blue to orange under a white band.
+    fn picture() -> ImageData {
+        let (width, height) = (160u32, 100u32);
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let t = (x * 255 / (width - 1)) as u8;
+                let band = (40..60).contains(&y);
+                let pixel = if band {
+                    [255, 255, 255, 255]
+                } else {
+                    [t, 96, 255 - t, 255]
+                };
+                rgba.extend_from_slice(&pixel);
+            }
+        }
+        thumbnail(width, height, rgba)
+    }
+
+
+
+    fn full(language: Language, shot: &ImageData) -> Model {
+        Model {
+            kind: ReportKind::Bug,
+            title: "Пустой список красок у файла с Pantone".to_string(),
+            description: "Открыл файл, панель красок пуста, хотя в файле две плашки.".to_string(),
+            busy: false,
+            window: true,
+            snapshot: true,
+            shot: true,
+            thumbnail: Some(shot.data.id()),
+            file: File::Disk {
+                name: "label-42.pdf".to_string(),
+                size: 18_400_000,
+            },
+            attach: false,
+            pictures: vec![
+                ("detail.png".to_string(), 240_000),
+                ("screen.jpg".to_string(), 1_250_000),
+            ],
+            service: true,
+            page: "https://ifpdf.app",
+            state: Sending::Idle,
+            pdf: Pdf::None,
+            language,
+        }
+    }
+
+
+    fn sent(language: Language, shot: &ImageData, opens: bool) -> Model {
+        Model {
+            busy: true,
+            attach: true,
+            state: Sending::Sent {
+                number: 1003,
+                link: LINK.to_string(),
+                opens,
+            },
+            pdf: Pdf::Interrupted {
+                received: 1,
+                parts: 3,
+                error: Error::new("report.network").arg("reason", "timeout"),
+            },
+            ..full(language, shot)
+        }
+    }
+
+
+    fn bare(language: Language) -> Model {
+        Model {
+            title: String::new(),
+            description: String::new(),
+            window: false,
+            shot: false,
+            thumbnail: None,
+            file: File::None,
+            pictures: Vec::new(),
+            service: false,
+            ..full(language, &picture())
+        }
+    }
+
+    struct Bench {
+        harness: TestHarness<Portal<SizedBox>>,
+        state: State,
+    }
+
+    /// The window shown as `model` with `shot`, at its size.
+    fn bench(model: Model, shot: Option<&ImageData>) -> Bench {
+        sized(model, shot, 1.0)
+    }
+
+    /// The same, the window `times` as wide.
+    fn sized(model: Model, shot: Option<&ImageData>, times: f64) -> Bench {
+        let registrar = registrar();
+        crate::content::set_language(model.language.clone());
+        let texts = registrar.text_tables();
+        let (root, mut state) = root(&model, texts, Instant::now());
+        let mut params = TestHarnessParams::default();
+        params.window_size = ((SIZE.0 * times) as u32, SIZE.1 as u32).into();
+        params.background_color = WINDOW;
+        params.max_screenshot_size = 96 * TestHarnessParams::KIBIBYTE;
+        let mut harness = TestHarness::create_with(default_property_set(), root, params);
+        let asked = show(&mut harness, &mut state, model, shot, texts);
+        assert_eq!(asked, None, "no snapshot asked");
+        Bench { harness, state }
+    }
+
+    /// the window in Russian, which is longer and wraps: (a) a service, a reported window
+    /// with its thumbnail, the PDF row with its name and size, two pictures; (b) Sent, with the
+    /// number, the link and Copy Link, the PDF stopped at part 2 of 3 with Resume and Cancel;
+    /// (c) no service, no reported window, no document: the rows disabled, the upload line, no
+    /// Send.
+    #[test]
+    fn the_report_window() {
+        let shot = picture();
+        let mut first = bench(full(Language::RUSSIAN, &shot), Some(&shot));
+        assert_render_snapshot!(first.harness, "report_window_1_draft");
+        let mut second = bench(sent(Language::RUSSIAN, &shot, true), Some(&shot));
+        assert_render_snapshot!(second.harness, "report_window_2_sent");
+        let mut third = bench(bare(Language::RUSSIAN), None);
+        assert_render_snapshot!(third.harness, "report_window_3_bare");
+    }
+
+    /// in a window wider than the content a text that wraps has the room of its lines: no row
+    /// lies on the next one.
+    #[test]
+    fn a_wide_window_keeps_the_rows_apart() {
+        let shot = picture();
+        let bench = sized(full(Language::ENGLISH, &shot), Some(&shot), 1.4);
+        crate::testing::rows_apart(&bench.harness, super::LOWER);
+    }
+
+    /// The control whose label reads `text`: a button, a checkbox or a link of the window.
+    fn named(bench: &Bench, text: &str) -> WidgetId {
+        let found = bench.state.bound.iter().find(|(id, _)| {
+            let widget = bench.harness.get_widget_with_id(*id);
+            let mut labels = widget.children();
+            labels.push(widget);
+            labels.iter().any(|label| {
+                (label.downcast::<Label>()).is_some_and(|label| &**label.inner().text() == text)
+            })
+        });
+        found.unwrap_or_else(|| panic!("no control reads {text}")).0
+    }
+
+    /// A screen reader's click on `id`.
+    fn click(bench: &mut Bench, id: WidgetId) {
+        bench.harness.process_access_event(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: id.to_raw().into(),
+            data: None,
+        });
+    }
+
+    /// The actions taken to the window as the driver takes them; the last one's answer.
+    fn acted(bench: &mut Bench) -> Option<Asked> {
+        let mut asked = None;
+        while let Some((action, widget)) = bench.harness.pop_action_erased() {
+            asked = act(&bench.state, (widget, &action));
+        }
+        asked
+    }
+
+    fn run(id: &str, settings: Value) -> Option<Asked> {
+        Some(Asked::Run(Invocation {
+            id: id.to_string(),
+            settings,
+        }))
+    }
+
+    /// each control runs its command with its settings; Send disabled without a title or a
+    /// description; Escape in a text closes the window; a link the service's own origin does
+    /// not name asks no browser.
+    #[test]
+    fn each_control_runs_its_command() {
+        let shot = picture();
+        let empty = Model {
+            title: String::new(),
+            description: String::new(),
+            ..full(Language::ENGLISH, &shot)
+        };
+        let mut bench = bench(empty, Some(&shot));
+        for (text, kind) in [
+            ("Feature", "feature"),
+            ("Question", "question"),
+            ("Bug", "bug"),
+        ] {
+            let segment = bench.state.kinds[["Bug", "Feature", "Question"]
+                .iter()
+                .position(|name| *name == text)
+                .expect("a kind")];
+            let reads = (bench.harness.get_widget_with_id(segment).children())
+                .iter()
+                .any(|label| {
+                    (label.downcast::<Label>()).is_some_and(|label| &**label.inner().text() == text)
+                });
+            assert!(reads, "the segment reads {text}");
+            click(&mut bench, segment);
+            assert_eq!(
+                acted(&mut bench),
+                run("report.edit", json!({ "kind": kind }))
+            );
+        }
+        let cases = [
+            (
+                "Snapshot of the window",
+                "report.edit",
+                json!({ "snapshot": false }),
+            ),
+            (
+                "Include the PDF: label-42.pdf, 18.4 MB",
+                "report.edit",
+                json!({ "attach": true }),
+            ),
+            ("Retake", "report.retake", json!({})),
+            ("Add Pictures…", "report.picture", json!({})),
+            ("Save Zip…", "report.save", json!({})),
+        ];
+        for (text, id, settings) in cases {
+            let control = named(&bench, text);
+            click(&mut bench, control);
+            assert_eq!(acted(&mut bench), run(id, settings), "{text}");
+        }
+        // Each picture's Remove drops its own.
+        let removes: Vec<WidgetId> = (bench.state.bound.iter())
+            .filter(|(id, _)| {
+                let widget = bench.harness.get_widget_with_id(*id);
+                widget.downcast::<Button>().is_some()
+                    && widget.children().iter().any(|label| {
+                        (label.downcast::<Label>())
+                            .is_some_and(|label| &**label.inner().text() == "Remove")
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(removes.len(), 2);
+        for (n, remove) in removes.into_iter().enumerate() {
+            click(&mut bench, remove);
+            assert_eq!(
+                acted(&mut bench),
+                run("report.edit", json!({ "drop": n + 1 }))
+            );
+        }
+        // Send waits for the words.
+        let send = named(&bench, "Send");
+        assert!(bench.harness.get_widget_with_id(send).ctx().is_disabled());
+        click(&mut bench, send);
+        assert_eq!(acted(&mut bench), None, "a disabled Send runs nothing");
+        bench.harness.focus_on(TITLE_AREA);
+        bench.harness.keyboard_type_chars("Inks");
+        assert_eq!(
+            acted(&mut bench),
+            run("report.edit", json!({ "title": "Inks" }))
+        );
+        bench.harness.focus_on(DESCRIPTION_AREA);
+        bench.harness.keyboard_type_chars("None");
+        let typed = json!({ "description": "None" });
+        assert_eq!(acted(&mut bench), run("report.edit", typed));
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        let words = Model {
+            title: "Inks".to_string(),
+            description: "None".to_string(),
+            ..full(Language::ENGLISH, &shot)
+        };
+        show(
+            &mut bench.harness,
+            &mut bench.state,
+            words,
+            Some(&shot),
+            texts,
+        );
+        let send = named(&bench, "Send");
+        click(&mut bench, send);
+        assert_eq!(acted(&mut bench), run("report.send", json!({})));
+        // Escape in a text closes the window.
+        bench.harness.focus_on(TITLE_AREA);
+        bench
+            .harness
+            .process_text_event(TextEvent::Keyboard(KeyboardEvent {
+                state: KeyState::Down,
+                key: Key::Named(NamedKey::Escape),
+                code: Code::Escape,
+                ..KeyboardEvent::default()
+            }));
+        assert_eq!(acted(&mut bench), Some(Asked::Close));
+        // While sending: Stop.
+        let sending = Model {
+            state: Sending::Sending,
+            ..full(Language::ENGLISH, &shot)
+        };
+        show(
+            &mut bench.harness,
+            &mut bench.state,
+            sending,
+            Some(&shot),
+            texts,
+        );
+        let stop = named(&bench, "Stop");
+        click(&mut bench, stop);
+        assert_eq!(acted(&mut bench), run("report.stop", json!({})));
+        // Saved with a service: the upload line names the page.
+        let saved = Model {
+            state: Sending::Saved("report.zip".to_string()),
+            ..full(Language::ENGLISH, &shot)
+        };
+        let page = saved.page;
+        show(
+            &mut bench.harness,
+            &mut bench.state,
+            saved,
+            Some(&shot),
+            texts,
+        );
+        named(&bench, page);
+        // Sent, the PDF interrupted: Resume, Cancel, Copy Link, the link to the browser.
+        let interrupted = sent(Language::ENGLISH, &shot, true);
+        show(
+            &mut bench.harness,
+            &mut bench.state,
+            interrupted,
+            Some(&shot),
+            texts,
+        );
+        for (text, id) in [("Resume", "report.send"), ("Cancel", "report.stop")] {
+            let control = named(&bench, text);
+            click(&mut bench, control);
+            assert_eq!(acted(&mut bench), run(id, json!({})), "{text}");
+        }
+        let copy = named(&bench, "Copy Link");
+        click(&mut bench, copy);
+        assert_eq!(acted(&mut bench), Some(Asked::Copy(LINK.to_string())));
+        let link = named(&bench, LINK);
+        click(&mut bench, link);
+        assert_eq!(acted(&mut bench), Some(Asked::Browse(LINK.to_string())));
+        // A link of another origin is plain text: no browser.
+        let foreign = sent(Language::ENGLISH, &shot, false);
+        show(
+            &mut bench.harness,
+            &mut bench.state,
+            foreign,
+            Some(&shot),
+            texts,
+        );
+        let browsed = (bench.state.bound.iter())
+            .any(|(_, bound)| matches!(bound, Bound::Browse(address) if address == LINK));
+        assert!(!browsed, "a link that does not open asks no browser");
+    }
+}

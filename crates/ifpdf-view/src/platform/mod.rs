@@ -1,0 +1,123 @@
+//! What a platform needs beyond the windowing layer.
+
+pub(crate) mod alt_hold;
+pub(crate) mod browse;
+pub(crate) mod display;
+#[cfg(target_os = "linux")]
+pub(crate) mod flatpak;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+pub(crate) mod memory;
+pub(crate) mod package;
+pub(crate) mod pressure;
+#[cfg(target_os = "windows")]
+pub(crate) mod priority;
+pub(crate) mod replace;
+pub(crate) mod reveal;
+pub(crate) mod system;
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland;
+#[cfg(target_os = "windows")]
+pub(crate) mod window_dc;
+
+/// The local paths of a `text/uri-list`: the path
+/// bytes of each `file:` URI whose host is empty or `localhost` (RFC 8089, section 2), and every
+/// other line for the log. Lines end in CRLF, LF accepted too; a line starting with `#` is a
+/// comment (RFC 2483, section 5); `%XX` is the byte XX, with no UTF-8 decoding and no `+` for a
+/// space (RFC 3986, 2.1).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn uri_list_paths(bytes: &[u8]) -> (Vec<Vec<u8>>, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut ignored = Vec::new();
+    for line in bytes.split(|&byte| byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        match local_path(line) {
+            Some(path) => paths.push(path),
+            None => ignored.push(String::from_utf8_lossy(line).into_owned()),
+        }
+    }
+    (paths, ignored)
+}
+
+/// The path of a local `file:` URI, decoded; `None` for any other line.
+#[cfg(any(target_os = "linux", test))]
+fn local_path(uri: &[u8]) -> Option<Vec<u8>> {
+    let (scheme, rest) = uri.split_at_checked(b"file://".len())?;
+    if !scheme.eq_ignore_ascii_case(b"file://") {
+        return None;
+    }
+    let slash = rest.iter().position(|&byte| byte == b'/')?;
+    let (host, path) = rest.split_at(slash);
+    if !(host.is_empty() || host.eq_ignore_ascii_case(b"localhost")) {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut bytes = path.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte == b'%' {
+            let high = hex(*bytes.next()?)?;
+            let low = hex(*bytes.next()?)?;
+            decoded.push(high << 4 | low);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    Some(decoded)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn hex(digit: u8) -> Option<u8> {
+    char::from(digit)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uri_list_paths;
+
+    /// a dropped name decoded byte for byte, a CR not kept, `+` not a space, and a remote
+    /// file not taken as a local path.
+    #[test]
+    fn uri_list_paths_takes_local_files_byte_for_byte() {
+        // The Cyrillic copy's name, from its code points.
+        let cyrillic = "\u{43e}\u{431}\u{440}\u{430}\u{437}\u{435}\u{446}.pdf";
+        let encoded: String = cyrillic
+            .bytes()
+            .map(|byte| match byte {
+                b'.' | b'a'..=b'z' => char::from(byte).to_string(),
+                other => format!("%{other:02X}"),
+            })
+            .collect();
+        let input = format!(
+            "# dropped from Files\r\n\
+             file:///home/u/a%20b.pdf\r\n\
+             file://localhost/x.pdf\n\
+             file:///home/view/v12/drop1/{encoded}\r\n\
+             file:///tmp/%FF.pdf\r\n\
+             file:///tmp/a+b.pdf\r\n\
+             http://example.com/x.pdf\r\n\
+             file://otherhost/y.pdf\r\n\
+             \r\n"
+        );
+        let (paths, ignored) = uri_list_paths(input.as_bytes());
+        let expected: Vec<Vec<u8>> = vec![
+            b"/home/u/a b.pdf".to_vec(),
+            b"/x.pdf".to_vec(),
+            format!("/home/view/v12/drop1/{cyrillic}").into_bytes(),
+            b"/tmp/\xFF.pdf".to_vec(),
+            b"/tmp/a+b.pdf".to_vec(),
+        ];
+        assert_eq!(paths, expected);
+        assert_eq!(
+            ignored,
+            vec![
+                "http://example.com/x.pdf".to_string(),
+                "file://otherhost/y.pdf".to_string()
+            ]
+        );
+    }
+}

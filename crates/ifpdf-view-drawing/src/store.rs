@@ -1,0 +1,2114 @@
+//! The disk store of tiles: files in the system's cache
+//! folder, bounded, read on the plates job's worker, written on the store's own thread; a broken
+//! or foreign file is a miss, removed, and the tile rendered again.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use ifpdf_host::Cancel;
+
+use crate::Region;
+use crate::notes::{Kind, PageNote, PageNotes, Record, Told};
+use crate::tiles::{Plate, Tile, TileKey, tile_region};
+
+/// The bound of the disk store in bytes.
+pub const TILE_DISK_BYTES: u64 = 4 << 30;
+
+/// The layout of a tile file; it rises with the layout.
+///
+///
+pub const TILE_FORMAT: u32 = 5;
+
+/// The engine's rev the build read from `Cargo.lock` (`build.rs`).
+pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");
+
+const MAGIC: &[u8; 8] = b"IFPDFVT1";
+/// Writes queued at most; a full queue drops the write. 256 tiles of 256 hold the bytes 64 of
+/// 512 held.
+const QUEUE: usize = 256;
+/// How often the ring's waiting write reads its stop flag.
+const WAIT_STEP: Duration = Duration::from_millis(2);
+/// Four process plates plus the most inks of a format's file, all of them spot inks;
+/// the engine's spot limit is under it
+/// (`ifpdf_color::MAX_SPOTS`, 60 at the rev). A bound of reading alone, no part of [`TILE_FORMAT`].
+const MAX_PLANES: usize = 4 + 64;
+/// An eviction of the files goes on past the bound by this part of it, in whole files: 256 files
+/// of four plates at 64 GiB. Each goes over the whole index and reads the folders it
+/// touches, about 0.1 s there, so that a full store pays it once in 256 writes, not at each.
+const AHEAD: u64 = 1024;
+/// A `.tmp` file older than this is a crashed writer's.
+const STALE: Duration = Duration::from_secs(600);
+
+enum Message {
+    /// A tile, its page key's notes as known at the send, the ceiling of
+    /// the request that rendered it (its record's name) and the clear generation it was sent
+    /// under: a write of an older one is skipped.
+    Write(Arc<Tile>, Arc<PageNotes>, u8, u64),
+    Used(PathBuf, SystemTime),
+    /// Wakes the thread to read the bound and the clear generation: its loss to a full queue
+    /// does not matter, the queued messages wake it.
+    Wake,
+}
+
+/// Counts the messages not yet handled, for [`TileStore::settle`].
+#[derive(Default)]
+struct Pending {
+    count: Mutex<usize>,
+    done: Condvar,
+}
+
+impl Pending {
+    fn add(&self) {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    }
+
+    fn finish(&self) {
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.done.notify_all();
+        }
+    }
+}
+
+/// A gate the writer passes before each message and waits at before each write: the tests hold
+/// it shut; closed, it ends the thread (the store's last handle dropped).
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    open: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    shut: bool,
+    /// The store's last handle is dropped: the thread ends at its next message or at the gate.
+    closed: bool,
+    /// The thread waits at the gate shut (tests: a write held there).
+    #[cfg(test)]
+    waiting: bool,
+    /// The thread ends at the gate (tests: a disconnected writer).
+    #[cfg(test)]
+    quit: bool,
+}
+
+impl Gate {
+    /// Waits, before a `write`, while the gate is shut; `false`: the thread ends (the gate
+    /// closed, or a test's quit).
+    fn pass(&self, write: bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while write && state.shut && !state.closed {
+            #[cfg(test)]
+            if state.quit {
+                return false;
+            }
+            #[cfg(test)]
+            {
+                state.waiting = true;
+                self.open.notify_all();
+            }
+            state = self
+                .open
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        #[cfg(test)]
+        {
+            state.waiting = false;
+        }
+        !state.closed
+    }
+
+    /// Whether the last handle is dropped: the sweep ends at its next file.
+    fn closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed
+    }
+
+    /// Ends the thread at its next message, or at the gate where it waits.
+    fn close(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed = true;
+        self.open.notify_all();
+    }
+
+    #[cfg(test)]
+    fn set(&self, shut: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shut = shut;
+        self.open.notify_all();
+    }
+
+    /// Ends the thread at the gate (it must be shut).
+    #[cfg(test)]
+    fn quit(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .quit = true;
+        self.open.notify_all();
+    }
+
+    /// Waits until the thread waits at the gate shut.
+    #[cfg(test)]
+    fn held(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.waiting {
+            state = self
+                .open
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+struct Shared {
+    root: PathBuf,
+    /// The tiles served from disk.
+    reads: std::sync::atomic::AtomicU64,
+    sender: SyncSender<Message>,
+    pending: Pending,
+    gate: Gate,
+    /// The bound in bytes, read by the thread before each message.
+    bound: AtomicU64,
+    /// Raised by each Clear, read by the thread before each message.
+    generation: AtomicU64,
+    /// The bytes of the files, as the thread's running total publishes them.
+    used: AtomicU64,
+    /// The `Write` messages a full queue refused (no other message counts).
+    dropped: AtomicU64,
+    /// The thread runs: cleared when it ends, so that a waiting write does not wait for it.
+    alive: AtomicBool,
+    /// The cells held at k 1: filled by the thread's sweep
+    /// from the files' names, kept at each write, eviction and clear, and at a read that finds
+    /// a file gone.
+    cells: Mutex<Cells>,
+}
+
+/// The index of the cells held at k 1, by level.
+type Cells = HashMap<StoredLevel, LevelCells>;
+
+/// A level's cells held at k 1, each with its file's bytes.
+pub type LevelCells = HashMap<(u32, u32), u64>;
+
+/// A level of the disk store's index of k 1 cells: a
+/// document's hash, its drawing options, a page and a ppi.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StoredLevel {
+    pub hash: [u8; 32],
+    pub options: u64,
+    /// The page, from 1.
+    pub page: usize,
+    pub ppi: u32,
+}
+
+impl StoredLevel {
+    /// The level of `key`.
+    pub fn of(key: &TileKey) -> StoredLevel {
+        StoredLevel {
+            hash: key.hash,
+            options: key.options,
+            page: key.page,
+            ppi: key.ppi,
+        }
+    }
+}
+
+/// The disk store; a clone shares it. The drop of the last clone ends the thread and waits for
+/// it: the message in hand is finished, the queued ones are dropped, as the process's end drops
+/// them, and no file is written after the drop.
+#[derive(Clone)]
+pub struct TileStore(Arc<Owner>);
+
+/// The handles' share: the thread holds [`Shared`] alone, so that the last handle's drop is
+/// this one's.
+struct Owner {
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::ops::Deref for Owner {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.shared
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.shared.gate.close();
+        // Wakes a thread waiting for a message; with the queue full it does not wait and reads
+        // the gate before its next one.
+        let _ = self.shared.sender.try_send(Message::Wake);
+        if let Some(thread) = self.thread.take() {
+            // A thread that panicked has ended as well.
+            let _ = thread.join();
+        }
+    }
+}
+
+impl std::fmt::Debug for TileStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TileStore").field(&self.0.root).finish()
+    }
+}
+
+impl TileStore {
+    /// The store in `folder`, holding at most `bound` bytes of files: `None`, with one log line,
+    /// when the folder cannot be made or the thread not started.
+    pub fn open(folder: &Path, bound: u64) -> Option<TileStore> {
+        TileStore::open_as(folder, bound, ENGINE_REV)
+    }
+
+    /// [`TileStore::open`] as the engine `rev` (its first 12 hex digits name the folder).
+    fn open_as(folder: &Path, bound: u64, rev: &str) -> Option<TileStore> {
+        let name = format!("{TILE_FORMAT}-{}", rev.get(..12).unwrap_or(rev));
+        let root = folder.join(&name);
+        if let Err(error) = make_folder(&root) {
+            tracing::warn!(folder = %folder.display(), %error, "no tile store");
+            return None;
+        }
+        let (sender, receiver) = sync_channel(QUEUE);
+        let shared = Arc::new(Shared {
+            root: root.clone(),
+            reads: std::sync::atomic::AtomicU64::new(0),
+            sender,
+            pending: Pending::default(),
+            gate: Gate::default(),
+            bound: AtomicU64::new(bound),
+            generation: AtomicU64::new(0),
+            used: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            alive: AtomicBool::new(true),
+            cells: Mutex::default(),
+        });
+        shared.pending.add();
+        let writer = Arc::clone(&shared);
+        let folder = folder.to_path_buf();
+        let started = std::thread::Builder::new()
+            .name("tile store".to_string())
+            .spawn(move || {
+                let _alive = Alive(&writer.alive);
+                run(&writer, &folder, &name, &receiver);
+            });
+        match started {
+            Ok(thread) => Some(TileStore(Arc::new(Owner {
+                shared,
+                thread: Some(thread),
+            }))),
+            Err(error) => {
+                tracing::warn!(%error, "no tile store: its thread did not start");
+                None
+            }
+        }
+    }
+
+    /// The tile of `key` on a raster of `raster` pixels with its page's notes as known at its
+    /// write, or `None` (a miss: absent, broken or foreign, or its region not the key's on that
+    /// raster; such a file is removed). A hit refreshes the file's modified time.
+    pub fn read(&self, key: &TileKey, raster: (u32, u32)) -> Option<(Tile, PageNotes)> {
+        let path = self.path(key);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                forget(&self.0.cells, &path);
+                return None;
+            }
+            Err(_) => {
+                fs::remove_file(&path).ok();
+                forget(&self.0.cells, &path);
+                return None;
+            }
+        };
+        match decode(&bytes, key, raster) {
+            Some(tile) => {
+                let now = SystemTime::now();
+                if let Ok(file) = fs::File::options().write(true).open(&path) {
+                    file.set_modified(now).ok();
+                }
+                self.send(Message::Used(path, now));
+                self.0
+                    .reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(tile)
+            }
+            None => {
+                fs::remove_file(&path).ok();
+                forget(&self.0.cells, &path);
+                None
+            }
+        }
+    }
+
+    /// The cells of `level` held at k 1, from the index in memory: no file is read or
+    /// checked; a file removed behind the index is a miss at its read.
+    pub fn cells_k1(&self, level: &StoredLevel) -> HashSet<(u32, u32)> {
+        self.0
+            .cells
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(level)
+            .map(|cells| cells.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// The greatest ppi of a page held at k 1, from the index in memory.
+    pub fn finest_k1(&self, (hash, options, page): ([u8; 32], u64, usize)) -> Option<u32> {
+        let cells = self.0.cells.lock().unwrap_or_else(PoisonError::into_inner);
+        (cells.keys())
+            .filter(|level| (level.hash, level.options, level.page) == (hash, options, page))
+            .map(|level| level.ppi)
+            .max()
+    }
+
+    /// The levels of a page held at k 1 at a ppi above `ppi` and at most `last`, each with
+    /// its cells and their files' bytes, from the index in memory: no file is read or checked.
+    pub fn levels_k1(
+        &self,
+        (hash, options, page): ([u8; 32], u64, usize),
+        ppi: u32,
+        last: u64,
+    ) -> Vec<(u32, LevelCells)> {
+        let cells = self.0.cells.lock().unwrap_or_else(PoisonError::into_inner);
+        cells
+            .iter()
+            .filter(|(level, _)| {
+                (level.hash, level.options, level.page) == (hash, options, page)
+                    && level.ppi > ppi
+                    && u64::from(level.ppi) <= last
+            })
+            .map(|(level, held)| (level.ppi, held.clone()))
+            .collect()
+    }
+
+    /// The tiles served from disk since the store opened.
+    pub fn reads(&self) -> u64 {
+        self.0.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The k of a ppi under a smoothing ceiling, from its record beside its tiles.
+    /// A k above the ceiling is
+    /// no record.
+    pub fn ppi_k(
+        &self,
+        hash: &[u8; 32],
+        options: u64,
+        page: usize,
+        ppi: u32,
+        ceiling: u8,
+    ) -> Option<u8> {
+        let path = self
+            .0
+            .root
+            .join(hex(hash))
+            .join(k_name(options, page, ppi, ceiling)?);
+        match fs::read(path).ok()?.as_slice() {
+            [k @ (1 | 2 | 4)] if *k <= ceiling => Some(*k),
+            _ => None,
+        }
+    }
+
+    /// Queues a write of a tile a full request under `ceiling` rendered, with its page's `notes`
+    /// in the same file, and with the ppi's record
+    /// of that ceiling when absent; never blocks the caller. A full queue drops it (a `debug`
+    /// line).
+    pub fn write(&self, tile: Arc<Tile>, notes: Arc<PageNotes>, ceiling: u8) {
+        let generation = self.0.generation.load(Ordering::SeqCst);
+        self.send(Message::Write(tile, notes, ceiling, generation));
+    }
+
+    /// Sets the bound of the files; the thread evicts down to it before its next message, woken
+    /// by an empty one.
+    pub fn set_bound(&self, bytes: u64) {
+        self.0.bound.store(bytes, Ordering::SeqCst);
+        self.send(Message::Wake);
+    }
+
+    /// Removes every tile and record file: the thread does it before its next message, and
+    /// skips every write sent before this call.
+    pub fn clear(&self) {
+        self.0.generation.fetch_add(1, Ordering::SeqCst);
+        self.send(Message::Wake);
+    }
+
+    /// The bytes of the store's files, as its thread last counted them.
+    pub fn used(&self) -> u64 {
+        self.0.used.load(Ordering::SeqCst)
+    }
+
+    /// The bound of the store's files.
+    pub fn bound(&self) -> u64 {
+        self.0.bound.load(Ordering::SeqCst)
+    }
+
+    /// Whether the thread has work in hand (its sweep, a Clear, a bound, a write): [`used`] may
+    /// still change.
+    ///
+    /// [`used`]: TileStore::used
+    pub fn busy(&self) -> bool {
+        *self
+            .0
+            .pending
+            .count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            > 0
+    }
+
+    /// Sends a message; `false` when it was not queued (a full queue or no thread).
+    fn send(&self, message: Message) -> bool {
+        self.0.pending.add();
+        match self.0.sender.try_send(message) {
+            Ok(()) => true,
+            Err(TrySendError::Full(message)) => {
+                if matches!(message, Message::Write(..)) {
+                    tracing::debug!("the tile store's queue is full: a write dropped");
+                    self.0.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                self.0.pending.finish();
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.0.pending.finish();
+                false
+            }
+        }
+    }
+
+    /// The messages queued and not yet handled, the one in hand included.
+    pub fn pending(&self) -> usize {
+        *self
+            .0
+            .pending
+            .count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The `Write` messages a full queue refused since the store opened, the screen's and the
+    /// ring's: only those, no other message counts.
+    pub fn dropped(&self) -> u64 {
+        self.0.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The work at rest's write:
+    /// queues each tile under `ceiling`, waiting before each send, reading `stop` every
+    /// 2 ms, while more than half the queue is unhandled, so that the screen's writes keep the
+    /// other half. The ring writes as smoothing Off does (ceiling 1, no k record); the map at the
+    /// window's ceiling, with the ppi's k record. A set `stop` or a writer gone ends the wait;
+    /// the tiles not queued are `unwritten`.
+    pub fn write_waiting(
+        &self,
+        tiles: impl IntoIterator<Item = Arc<Tile>>,
+        notes: &Arc<PageNotes>,
+        ceiling: u8,
+        stop: &Cancel,
+    ) -> Queued {
+        let mut queued = Queued::default();
+        for tile in tiles {
+            let sent = self.wait_until(QUEUE / 2, stop) && {
+                let generation = self.0.generation.load(Ordering::SeqCst);
+                self.send(Message::Write(tile, Arc::clone(notes), ceiling, generation))
+            };
+            if sent {
+                queued.written += 1;
+            } else {
+                queued.unwritten += 1;
+            }
+        }
+        queued
+    }
+
+    /// Waits, reading `stop` every 2 ms, until at most `level` messages are unhandled (the ring's
+    /// job: its level at its start, so that the next rest and a pan find its files): `false`
+    /// when `stop` or a writer gone ended the wait.
+    pub fn wait_until(&self, level: usize, stop: &Cancel) -> bool {
+        loop {
+            if self.pending() <= level {
+                return true;
+            }
+            if crate::canceled(stop) || !self.0.alive.load(Ordering::SeqCst) {
+                return false;
+            }
+            std::thread::sleep(WAIT_STEP);
+        }
+    }
+
+    /// Waits until every queued message is handled (tests and `tile_time`).
+    pub fn settle(&self) {
+        let pending = &self.0.pending;
+        let mut count = pending.count.lock().unwrap_or_else(PoisonError::into_inner);
+        while *count > 0 {
+            count = pending
+                .done
+                .wait(count)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Whether the file of `key` is on disk (not read: [`TileStore::read`] checks it).
+    pub fn has(&self, key: &TileKey) -> bool {
+        self.path(key).is_file()
+    }
+
+    fn path(&self, key: &TileKey) -> PathBuf {
+        self.0.root.join(hex(&key.hash)).join(tile_name(key))
+    }
+}
+
+/// What [`TileStore::write_waiting`] did with its tiles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Queued {
+    /// The tiles queued for the writer.
+    pub written: usize,
+    /// The tiles not queued: the wait stopped, or the writer gone.
+    pub unwritten: usize,
+}
+
+/// Clears the store's `alive` flag when its thread ends, however it ends.
+struct Alive<'a>(&'a AtomicBool);
+
+impl Drop for Alive<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn tile_name(key: &TileKey) -> String {
+    format!(
+        "{:016x}-{}-{}-{}-{}-{}.tile",
+        key.options, key.page, key.ppi, key.k, key.column, key.row
+    )
+}
+
+/// The suffixes of the k records: ceiling 4 keeps the name of every store written
+/// before ceilings, ceiling 2 has its own.
+const K_SUFFIXES: [&str; 2] = [".k", ".k2"];
+
+/// The name of a ppi's k record under a ceiling: `None` for ceiling 1, which has none.
+fn k_name(options: u64, page: usize, ppi: u32, ceiling: u8) -> Option<String> {
+    let suffix = match ceiling {
+        4 => K_SUFFIXES[0],
+        2 => K_SUFFIXES[1],
+        _ => return None,
+    };
+    Some(format!("{options:016x}-{page}-{ppi}{suffix}"))
+}
+
+/// Makes `folder` and its parents; mode 0700 on Unix: it holds rasters of the user's files.
+fn make_folder(folder: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(folder)
+}
+
+/// The store's thread: the sweep at opening, then the queue's messages, until the gate is
+/// closed. Before each (for a write, after the test gate) it reads the clear generation and the
+/// bound: a raised generation removes every tile and record file, a write of an
+/// older one is skipped, and the files are evicted down to the bound.
+fn run(shared: &Shared, folder: &Path, name: &str, receiver: &Receiver<Message>) {
+    let Some(files) = sweep(folder, name, &shared.root, || shared.gate.closed()) else {
+        return;
+    };
+    let mut index = Index { files, total: 0 };
+    index.total = index.files.values().map(|(bytes, _)| *bytes).sum();
+    // Made outside the lock: the interface thread reads the cells.
+    let mut cells = Cells::new();
+    for (path, (bytes, _)) in &index.files {
+        if let Some((level, cell)) = cell_of(path) {
+            cells.entry(level).or_default().insert(cell, *bytes);
+        }
+    }
+    *shared.cells.lock().unwrap_or_else(PoisonError::into_inner) = cells;
+    let mut generation = shared.generation.load(Ordering::SeqCst);
+    evict(
+        &mut index,
+        shared.bound.load(Ordering::SeqCst),
+        None,
+        &shared.cells,
+    );
+    shared.used.store(index.total, Ordering::SeqCst);
+    shared.pending.finish();
+    for message in receiver {
+        if !shared.gate.pass(matches!(message, Message::Write(..))) {
+            return;
+        }
+        let now = shared.generation.load(Ordering::SeqCst);
+        if now != generation {
+            generation = now;
+            clear(&shared.root, &mut index);
+            shared
+                .cells
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+        let bound = shared.bound.load(Ordering::SeqCst);
+        let mut keep = None;
+        match message {
+            Message::Write(tile, notes, ceiling, sent) if sent >= generation => {
+                if let Some((path, bytes)) = store(&shared.root, &tile, &notes, ceiling) {
+                    if let Some((old, _)) =
+                        index.files.insert(path.clone(), (bytes, SystemTime::now()))
+                    {
+                        index.total = index.total.saturating_sub(old);
+                    }
+                    index.total = index.total.saturating_add(bytes);
+                    if tile.key.k == 1 {
+                        shared
+                            .cells
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .entry(StoredLevel::of(&tile.key))
+                            .or_default()
+                            .insert((tile.key.column, tile.key.row), bytes);
+                    }
+                    keep = Some(path);
+                }
+            }
+            Message::Write(..) | Message::Wake => {}
+            Message::Used(path, when) => {
+                if let Some(entry) = index.files.get_mut(&path) {
+                    entry.1 = when;
+                }
+            }
+        }
+        evict(&mut index, bound, keep.as_deref(), &shared.cells);
+        shared.used.store(index.total, Ordering::SeqCst);
+        shared.pending.finish();
+    }
+}
+
+/// The tile files the thread knows, with their bytes and last use, and their running total.
+struct Index {
+    files: HashMap<PathBuf, (u64, SystemTime)>,
+    total: u64,
+}
+
+/// The level and cell of a tile file held at k 1, from its folder's and its own name
+/// ([`tile_name`]); `None` for another k or a name not of a tile.
+fn cell_of(path: &Path) -> Option<(StoredLevel, (u32, u32))> {
+    let folder = path.parent()?.file_name()?.to_str()?;
+    if folder.len() != 64 {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    for (at, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(folder.get(2 * at..2 * at + 2)?, 16).ok()?;
+    }
+    let name = path.file_name()?.to_str()?.strip_suffix(".tile")?;
+    let mut parts = name.split('-');
+    let options = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let page = parts.next()?.parse().ok()?;
+    let ppi = parts.next()?.parse().ok()?;
+    let k: u8 = parts.next()?.parse().ok()?;
+    let column = parts.next()?.parse().ok()?;
+    let row = parts.next()?.parse().ok()?;
+    if k != 1 || parts.next().is_some() {
+        return None;
+    }
+    let level = StoredLevel {
+        hash,
+        options,
+        page,
+        ppi,
+    };
+    Some((level, (column, row)))
+}
+
+/// Drops the cell of the file `path` from the index of k 1 cells, its level with its last cell.
+fn forget(cells: &Mutex<Cells>, path: &Path) {
+    let Some((level, cell)) = cell_of(path) else {
+        return;
+    };
+    let mut cells = cells.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(held) = cells.get_mut(&level) {
+        held.remove(&cell);
+        if held.is_empty() {
+            cells.remove(&level);
+        }
+    }
+}
+
+/// Removes every tile and record file of the store, then the emptied document folders.
+fn clear(root: &Path, index: &mut Index) {
+    for document in fs::read_dir(root).into_iter().flatten().flatten() {
+        for file in fs::read_dir(document.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = file.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".tile") || K_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)) {
+                fs::remove_file(file.path()).ok();
+            }
+        }
+        fs::remove_dir(document.path()).ok();
+    }
+    index.files.clear();
+    index.total = 0;
+}
+
+/// At opening: removes the folders of other formats and engine revs, stale `.tmp` files, the
+/// k records with no tile left and emptied document folders, and indexes the tiles; `None` once
+/// `closed`, so that the last handle's drop does not wait for many files.
+fn sweep(
+    folder: &Path,
+    name: &str,
+    root: &Path,
+    closed: impl Fn() -> bool,
+) -> Option<HashMap<PathBuf, (u64, SystemTime)>> {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let other = entry.file_name().to_string_lossy().into_owned();
+        let ours = other.split_once('-').is_some_and(|(format, rev)| {
+            !format.is_empty()
+                && format.bytes().all(|b| b.is_ascii_digit())
+                && rev.len() == 12
+                && rev.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        if ours && other != name {
+            fs::remove_dir_all(entry.path()).ok();
+        }
+    }
+    let mut index = HashMap::new();
+    let now = SystemTime::now();
+    for document in fs::read_dir(root).into_iter().flatten().flatten() {
+        for file in fs::read_dir(document.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if closed() {
+                return None;
+            }
+            let path = file.path();
+            let Ok(meta) = file.metadata() else { continue };
+            let modified = meta.modified().unwrap_or(now);
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("tile") => {
+                    index.insert(path, (meta.len(), modified));
+                }
+                Some("tmp") if now.duration_since(modified).unwrap_or_default() > STALE => {
+                    fs::remove_file(&path).ok();
+                }
+                _ => {}
+            }
+        }
+        tidy(&document.path());
+    }
+    Some(index)
+}
+
+/// Removes from a document's folder the k records (`.k`, `.k2`) of ppis with no tile left,
+/// then the folder when it is empty: a record without tiles would skip the quick first tiles.
+///
+fn tidy(document: &Path) {
+    let names: Vec<String> = fs::read_dir(document)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    for name in &names {
+        let Some(ppi) = K_SUFFIXES
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+        else {
+            continue;
+        };
+        let prefix = format!("{ppi}-");
+        let drawn = names
+            .iter()
+            .any(|other| other.starts_with(&prefix) && other.ends_with(".tile"));
+        if !drawn {
+            fs::remove_file(document.join(name)).ok();
+        }
+    }
+    fs::remove_dir(document).ok();
+}
+
+/// Removes the least recently used files until the index is within `bound`, sparing `keep`
+/// ([`victims`]), then tidies each touched folder once.
+fn evict(index: &mut Index, bound: u64, keep: Option<&Path>, cells: &Mutex<Cells>) {
+    let mut touched = HashSet::new();
+    for path in victims(index, bound, keep) {
+        if let Some((bytes, _)) = index.files.remove(&path) {
+            index.total = index.total.saturating_sub(bytes);
+        }
+        fs::remove_file(&path).ok();
+        forget(cells, &path);
+        if let Some(document) = path.parent() {
+            touched.insert(document.to_path_buf());
+        }
+    }
+    for document in touched {
+        tidy(&document);
+    }
+}
+
+/// The least recently used files whose removal brings the index within `bound`, sparing `keep`,
+/// and as many more as fit in [`AHEAD`] of the bound: the candidates of one pass
+/// become a heap in linear time and only the victims are taken from it, never a sort of every
+/// candidate or a rescan per victim.
+fn victims(index: &Index, bound: u64, keep: Option<&Path>) -> Vec<PathBuf> {
+    let Some(over) = index.total.checked_sub(bound).filter(|over| *over > 0) else {
+        return Vec::new();
+    };
+    let most = over.saturating_add(bound / AHEAD);
+    let candidates: Vec<Reverse<(SystemTime, u64, &PathBuf)>> = (index.files.iter())
+        .filter(|(path, _)| Some(path.as_path()) != keep)
+        .map(|(path, (bytes, used))| Reverse((*used, *bytes, path)))
+        .collect();
+    let mut heap = BinaryHeap::from(candidates);
+    let mut freed = 0u64;
+    let mut chosen = Vec::new();
+    while let Some(Reverse((_, bytes, path))) = heap.pop() {
+        let after = freed.saturating_add(bytes);
+        if freed >= over && after > most {
+            break;
+        }
+        freed = after;
+        chosen.push(path.clone());
+    }
+    chosen
+}
+
+/// Writes a tile to a `.tmp` file, then renames it, with the ppi's k record under `ceiling`
+/// when absent (none under ceiling 1).
+fn store(root: &Path, tile: &Tile, notes: &PageNotes, ceiling: u8) -> Option<(PathBuf, u64)> {
+    let folder = root.join(hex(&tile.key.hash));
+    make_folder(&folder).ok()?;
+    let pid = std::process::id();
+    if let Some(record) = k_name(tile.key.options, tile.key.page, tile.key.ppi, ceiling) {
+        let k_path = folder.join(&record);
+        if !k_path.exists() {
+            let tmp = folder.join(format!("{record}.{pid}.tmp"));
+            if fs::write(&tmp, [tile.key.k]).is_ok() {
+                fs::rename(&tmp, &k_path).ok();
+            }
+        }
+    }
+    let path = folder.join(tile_name(&tile.key));
+    let tmp = path.with_extension(format!("tile.{pid}.tmp"));
+    let bytes = encode(tile, notes);
+    let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if fs::write(&tmp, bytes).is_err() || fs::rename(&tmp, &path).is_err() {
+        fs::remove_file(&tmp).ok();
+        return None;
+    }
+    Some((path, length))
+}
+
+/// The file: the magic, the format, the key, the region, the planes' names and equivalents, the
+/// page's notes (a count, then per note its code and text, each a length and its UTF-8 bytes,
+/// and its object, a flag and two numbers), the page's omissions, then its repairs
+/// ([`encode_records`]), the samples, a CRC-32 of all before it; integers little-endian.
+fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
+    let key = &tile.key;
+    let mut out = MAGIC.to_vec();
+    out.extend_from_slice(&TILE_FORMAT.to_le_bytes());
+    out.extend_from_slice(&key.hash);
+    out.extend_from_slice(&key.options.to_le_bytes());
+    out.extend_from_slice(&u64::try_from(key.page).unwrap_or(u64::MAX).to_le_bytes());
+    out.extend_from_slice(&key.ppi.to_le_bytes());
+    out.push(key.k);
+    for value in [
+        key.column,
+        key.row,
+        tile.region.x,
+        tile.region.y,
+        tile.region.width,
+        tile.region.height,
+    ] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    let count = u32::try_from(tile.plates.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&count.to_le_bytes());
+    for plate in &tile.plates {
+        let name = plate.name.as_bytes();
+        out.extend_from_slice(&u32::try_from(name.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(name);
+        match plate.equivalent {
+            Some(equivalent) => {
+                out.push(1);
+                for value in equivalent {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            None => out.extend_from_slice(&[0; 9]),
+        }
+    }
+    let count = u32::try_from(notes.notes().len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&count.to_le_bytes());
+    for note in notes.notes() {
+        for text in [note.code(), note.text()] {
+            out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+        let (flag, [number, generation]) = match note.object() {
+            Some(object) => (1, object),
+            None => (0, [0, 0]),
+        };
+        out.push(flag);
+        out.extend_from_slice(&number.to_le_bytes());
+        out.extend_from_slice(&generation.to_le_bytes());
+    }
+    encode_records(&mut out, notes.omissions(), notes.more());
+    encode_records(&mut out, notes.repairs(), notes.more_repairs());
+    for plate in &tile.plates {
+        out.extend_from_slice(&plate.samples);
+    }
+    let crc = crc32fast::hash(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// The bit of a record's flag: it has bounds.
+const BOUNDS: u8 = 1;
+/// The bit of a record's flag: it has an object.
+const OBJECT: u8 = 2;
+/// The bit of an omission's flag: it is left out wholly.
+const WHOLE: u8 = 4;
+/// The bits of a record's flag: the stream and the offset of its painting operator are known.
+const STREAM: u8 = 8;
+const OFFSET: u8 = 16;
+/// The bits of a repair's flag: the stream and the offset of its cause are known.
+const CAUSE_STREAM: u8 = 32;
+const CAUSE_OFFSET: u8 = 64;
+/// The index of a clause a record lacks.
+const NO_CLAUSE: u32 = u32::MAX;
+
+/// The bits the flag of a record `T` may have.
+const fn bits<T: Record>() -> u8 {
+    let own = if T::CAUSED {
+        CAUSE_STREAM | CAUSE_OFFSET
+    } else {
+        WHOLE
+    };
+    BOUNDS | OBJECT | STREAM | OFFSET | own
+}
+
+/// One of the page's two sets, its records and `more`: their two counts, and
+/// where either is not zero a table of the distinct strings (a count, then a length and the UTF-8
+/// bytes of each), then per record the indices into the table of its kind's name, its reason id,
+/// its clause ([`NO_CLAUSE`] for none), its code and its text, a flag ([`bits`]), and what the flag
+/// says it has, in this order: the bounds as the bits of their four `f64`, the object as two
+/// numbers, the stream as two numbers and the offset of its operator, then the same of its cause;
+/// then per reason of `more` the index of its id and its count. A set with nothing costs the two
+/// counts; the bounds' bits make a record read from disk equal the engine's next one.
+fn encode_records<T: Record>(out: &mut Vec<u8>, records: &[T], more: &[(String, u64)]) {
+    for count in [records.len(), more.len()] {
+        out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    if records.is_empty() && more.is_empty() {
+        return;
+    }
+    let mut table: Vec<&str> = Vec::new();
+    let mut indices: HashMap<&str, u32> = HashMap::new();
+    let mut index = |text| {
+        *indices.entry(text).or_insert_with(|| {
+            table.push(text);
+            u32::try_from(table.len() - 1).unwrap_or(u32::MAX)
+        })
+    };
+    let rows: Vec<[u32; 5]> = (records.iter())
+        .map(|record| {
+            let told = record.told();
+            [
+                index(told.kind.name()),
+                index(&told.reason),
+                told.clause.as_deref().map_or(NO_CLAUSE, &mut index),
+                index(&told.code),
+                index(&told.text),
+            ]
+        })
+        .collect();
+    let reasons: Vec<u32> = more.iter().map(|(reason, _)| index(reason)).collect();
+    out.extend_from_slice(&u32::try_from(table.len()).unwrap_or(u32::MAX).to_le_bytes());
+    for text in &table {
+        out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
+    for (record, row) in records.iter().zip(rows) {
+        for value in row {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let told = record.told();
+        let places = [
+            (told.place, STREAM, OFFSET),
+            (record.cause(), CAUSE_STREAM, CAUSE_OFFSET),
+        ];
+        let mut flag = told.bounds.map_or(0, |_| BOUNDS)
+            | told.object.map_or(0, |_| OBJECT)
+            | if record.whole() { WHOLE } else { 0 };
+        for ((stream, offset), with_stream, with_offset) in places {
+            flag |= stream.map_or(0, |_| with_stream) | offset.map_or(0, |_| with_offset);
+        }
+        out.push(flag);
+        for value in told.bounds.into_iter().flatten() {
+            out.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+        for value in told.object.into_iter().flatten() {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        for ((stream, offset), _, _) in places {
+            for value in stream.into_iter().flatten() {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            if let Some(value) = offset {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    for ((_, count), reason) in more.iter().zip(reasons) {
+        out.extend_from_slice(&reason.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+    }
+}
+
+/// A set's records and its counts by reason id past them.
+type Set<T> = (Vec<T>, Vec<(String, u64)>);
+
+/// A set as [`encode_records`] writes it; `None` for a short read, a string that is not UTF-8, an
+/// index past the table, or a flag with a bit the record has not.
+fn decode_records<T: Record>(at: &mut Cursor) -> Option<Set<T>> {
+    let (count, more) = (at.u32()?, at.u32()?);
+    if count == 0 && more == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let mut table: Vec<Arc<str>> = Vec::new();
+    for _ in 0..at.u32()? {
+        let length = at.u32()? as usize;
+        table.push(std::str::from_utf8(at.take(length)?).ok()?.into());
+    }
+    let string = |at: &mut Cursor| table.get(at.u32()? as usize).cloned();
+    let mut records = Vec::new();
+    for _ in 0..count {
+        let kind = Kind::of_name(&string(at)?);
+        let reason = string(at)?;
+        let clause = match at.u32()? {
+            NO_CLAUSE => None,
+            index => Some(table.get(index as usize)?.clone()),
+        };
+        let (code, text) = (string(at)?, string(at)?);
+        let flag = at.array::<1>()?[0];
+        if flag & !bits::<T>() != 0 {
+            return None;
+        }
+        let has = |bit: u8| flag & bit != 0;
+        let mut bounds = None;
+        if has(BOUNDS) {
+            let mut sides = [0.0; 4];
+            for side in &mut sides {
+                *side = f64::from_bits(at.u64()?);
+            }
+            bounds = Some(sides);
+        }
+        let pair = |at: &mut Cursor, bit| match has(bit) {
+            true => Some(Some([at.u32()?, at.u32()?])),
+            false => Some(None),
+        };
+        let object = pair(at, OBJECT)?;
+        let place = |at: &mut Cursor, stream, offset| {
+            let stream = pair(at, stream)?;
+            let offset = match has(offset) {
+                true => Some(at.u64()?),
+                false => None,
+            };
+            Some((stream, offset))
+        };
+        let told = Told {
+            kind,
+            reason,
+            clause,
+            code,
+            text,
+            bounds,
+            object,
+            place: place(at, STREAM, OFFSET)?,
+        };
+        let cause = place(at, CAUSE_STREAM, CAUSE_OFFSET)?;
+        records.push(T::of(told, has(WHOLE), cause));
+    }
+    let mut counts = Vec::new();
+    for _ in 0..more {
+        counts.push((string(at)?.to_string(), at.u64()?));
+    }
+    Some((records, counts))
+}
+
+/// A reader of the file's fields; any short read is `None`.
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(count)?;
+        self.0 = rest;
+        Some(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.array().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.array().map(u64::from_le_bytes)
+    }
+}
+
+/// The tile of a file when it is whole, of this format, of `key` and of its region on a raster of
+/// `raster` pixels (a crafted region would overflow the composites' sums).
+fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, PageNotes)> {
+    let (body, crc) = bytes.split_last_chunk::<4>()?;
+    if crc32fast::hash(body) != u32::from_le_bytes(*crc) {
+        return None;
+    }
+    let mut at = Cursor(body);
+    if at.take(8)? != MAGIC || at.u32()? != TILE_FORMAT {
+        return None;
+    }
+    let read = TileKey {
+        hash: at.array()?,
+        options: u64::from_le_bytes(at.array()?),
+        page: usize::try_from(u64::from_le_bytes(at.array()?)).ok()?,
+        ppi: at.u32()?,
+        k: at.array::<1>()?[0],
+        column: at.u32()?,
+        row: at.u32()?,
+    };
+    if read != *key {
+        return None;
+    }
+    let region = Region {
+        x: at.u32()?,
+        y: at.u32()?,
+        width: at.u32()?,
+        height: at.u32()?,
+    };
+    if region != tile_region(read.column, read.row, raster) {
+        return None;
+    }
+    let pixels = (region.width * region.height) as usize;
+    let count = at.u32()? as usize;
+    if count > MAX_PLANES {
+        return None;
+    }
+    let mut heads = Vec::with_capacity(count);
+    for _ in 0..count {
+        let length = at.u32()? as usize;
+        let name = String::from_utf8(at.take(length)?.to_vec()).ok()?;
+        let flag = at.array::<1>()?[0];
+        let words: [u8; 8] = at.array()?;
+        let equivalent = match flag {
+            0 => None,
+            1 => {
+                let pairs = words.as_chunks::<2>().0;
+                Some(std::array::from_fn(|index| {
+                    pairs.get(index).map_or(0, |pair| u16::from_le_bytes(*pair))
+                }))
+            }
+            _ => return None,
+        };
+        heads.push((name, equivalent));
+    }
+    let mut notes = Vec::new();
+    for _ in 0..at.u32()? {
+        let mut text = || {
+            let length = at.u32()? as usize;
+            String::from_utf8(at.take(length)?.to_vec()).ok()
+        };
+        let (code, text) = (text()?, text()?);
+        let flag = at.array::<1>()?[0];
+        let object = [at.u32()?, at.u32()?];
+        let object = match flag {
+            0 => None,
+            1 => Some(object),
+            _ => return None,
+        };
+        notes.push(PageNote::new(code, text, object));
+    }
+    let (omissions, more) = decode_records(&mut at)?;
+    let (repairs, more_repairs) = decode_records(&mut at)?;
+    let notes = PageNotes::new(notes)
+        .with_omissions(omissions, more)
+        .with_repairs(repairs, more_repairs);
+    if at.0.len() != count * pixels {
+        return None;
+    }
+    let plates = heads
+        .into_iter()
+        .map(|(name, equivalent)| {
+            Some(Plate {
+                name,
+                equivalent,
+                samples: at.take(pixels)?.to_vec(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let tile = Tile {
+        key: read,
+        region,
+        plates,
+    };
+    Some((tile, notes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TILE_SIDE;
+    use crate::tiles::tests::{Counting, document, need};
+    use crate::tiles::{PlatesRequest, TileCache, fetch, quick_first};
+    use ifpdf_view_document::Document;
+    use std::time::Instant;
+
+    const ONE_FILE: u64 = (TILE_SIDE * TILE_SIDE) as u64 + 200;
+
+    fn folder(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("ifpdf-view-tiles-{name}-{}", std::process::id()));
+        fs::remove_dir_all(&path).ok();
+        path
+    }
+
+    fn files(store: &TileStore) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(&store.0.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|document| {
+                fs::read_dir(document.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
+            .map(|file| file.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "tile"))
+            .collect();
+        out.sort();
+        out
+    }
+
+
+
+
+    #[test]
+    fn the_store_serves_and_repairs() {
+        let folder = folder("serve");
+        let render = Counting::new(2);
+        let one = document(1);
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        let first = fetch(
+            &TileCache::new(1 << 30, Some(store.clone())),
+            &render,
+            &one,
+            &need(0, 0, 3, 2),
+        )
+        .unwrap();
+        store.settle();
+        assert_eq!(files(&store).len(), 6);
+
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        let second = fetch(
+            &TileCache::new(1 << 30, Some(store.clone())),
+            &render,
+            &one,
+            &need(0, 0, 3, 2),
+        )
+        .unwrap();
+        assert_eq!(render.calls(), 1, "the second launch reads the disk");
+        let mut a: Vec<Tile> = first.iter().map(|t| (**t).clone()).collect();
+        let mut b: Vec<Tile> = second.iter().map(|t| (**t).clone()).collect();
+        a.sort_by_key(|t| (t.key.row, t.key.column));
+        b.sort_by_key(|t| (t.key.row, t.key.column));
+        assert_eq!(a, b);
+        store.settle();
+
+        let paths = files(&store);
+        let bytes = fs::read(&paths[0]).unwrap();
+        fs::write(&paths[0], &bytes[..bytes.len() / 2]).unwrap();
+        let mut flipped = fs::read(&paths[1]).unwrap();
+        let middle = flipped.len() / 2;
+        flipped[middle] ^= 0x40;
+        fs::write(&paths[1], flipped).unwrap();
+        fs::copy(&paths[3], &paths[2]).unwrap();
+        fs::write(&paths[4], b"").unwrap();
+        fs::write(paths[5].with_file_name("stray.tile"), [7u8; 333]).unwrap();
+        let craft = |path: &Path, region: fn(Region) -> Region| {
+            let mut tile = a
+                .iter()
+                .find(|tile| store.path(&tile.key) == path)
+                .unwrap()
+                .clone();
+            tile.region = region(tile.region);
+            let pixels = (tile.region.width * tile.region.height) as usize;
+            for plate in &mut tile.plates {
+                plate.samples = vec![7; pixels];
+            }
+            fs::write(path, encode(&tile, &PageNotes::default())).unwrap();
+        };
+        craft(&paths[3], |region| Region {
+            x: u32::MAX - 100,
+            ..region
+        });
+        craft(&paths[5], |region| Region {
+            width: TILE_SIDE / 2,
+            ..region
+        });
+
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        let cache = TileCache::new(1 << 30, Some(store.clone()));
+        let third = fetch(&cache, &render, &one, &need(0, 0, 3, 2)).unwrap();
+        assert_eq!(render.calls(), 2, "the broken files rendered in one call");
+        let cells: std::collections::BTreeSet<(u32, u32)> =
+            third.iter().map(|t| (t.key.column, t.key.row)).collect();
+        assert_eq!(cells.len(), 6, "each tile is the one asked");
+        for tile in &third {
+            assert_eq!(
+                tile.region,
+                tile_region(tile.key.column, tile.key.row, (2048, 2048)),
+                "a crafted region is a miss"
+            );
+            assert!(
+                tile.plates
+                    .iter()
+                    .all(|p| p.samples.iter().all(|v| *v == 7))
+            );
+        }
+        store.settle();
+        let again = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        fetch(
+            &TileCache::new(1 << 30, Some(again)),
+            &render,
+            &one,
+            &need(0, 0, 3, 2),
+        )
+        .unwrap();
+        assert_eq!(render.calls(), 2, "the files were rewritten");
+        fs::remove_dir_all(&folder).ok();
+    }
+
+
+
+    #[test]
+    fn the_store_forgets_evicted_tiles() {
+        let folder = folder("forget");
+        let render = Counting::new(1);
+        let (one, two) = (document(1), document(2));
+        let wanted = need(0, 0, 1, 1);
+        let quick = |store: &TileStore| {
+            let cache = TileCache::new(0, Some(store.clone()));
+            quick_first(&cache, &one, &wanted, &[(0, 0)], None)
+        };
+        let store = TileStore::open(&folder, ONE_FILE).unwrap();
+        fetch(
+            &TileCache::new(0, Some(store.clone())),
+            &render,
+            &one,
+            &wanted,
+        )
+        .unwrap();
+        store.settle();
+        assert!(!quick(&store), "drawn before: from disk at once");
+        for path in files(&store) {
+            fs::remove_file(path).unwrap();
+        }
+        assert!(quick(&store), "its tiles gone: the quick tiles first");
+
+        let place = store.0.root.join(hex(&one.hash()));
+        assert!(place.exists());
+        let store = TileStore::open(&folder, ONE_FILE).unwrap();
+        store.settle();
+        assert!(
+            !place.exists(),
+            "the sweep removes the record and the folder"
+        );
+
+        fetch(
+            &TileCache::new(0, Some(store.clone())),
+            &render,
+            &one,
+            &wanted,
+        )
+        .unwrap();
+        store.settle();
+        assert!(place.exists());
+        fetch(
+            &TileCache::new(0, Some(store.clone())),
+            &render,
+            &two,
+            &wanted,
+        )
+        .unwrap();
+        store.settle();
+        assert_eq!(files(&store).len(), 1);
+        assert!(
+            !place.exists(),
+            "the eviction removes the record and the folder"
+        );
+        assert!(quick(&store));
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// a cell written at k 1 is in the index once its write is handled;
+    /// gone after its eviction and after a clear; a store opened again on the same folder builds
+    /// the same index from the files' names; a file removed behind the index is a miss, not an
+    /// error, and leaves the index.
+    #[test]
+    fn the_index_of_k1_cells_follows_the_files() {
+        let folder = folder("index");
+        let render = Counting::new(1);
+        let one = document(1);
+        let tile = (*fetch(
+            &TileCache::new(1 << 30, None),
+            &render,
+            &one,
+            &need(0, 0, 1, 1),
+        )
+        .unwrap()[0])
+            .clone();
+        let at = |column: u32, k: u8| {
+            Arc::new(Tile {
+                key: TileKey {
+                    column,
+                    row: 0,
+                    k,
+                    ..tile.key
+                },
+                ..tile.clone()
+            })
+        };
+        let level = StoredLevel::of(&tile.key);
+        let held = |store: &TileStore| {
+            let mut cells: Vec<(u32, u32)> = store.cells_k1(&level).into_iter().collect();
+            cells.sort_unstable();
+            cells
+        };
+        let write = |store: &TileStore, tile: Arc<Tile>, ceiling: u8| {
+            store.write(tile, Arc::default(), ceiling);
+            store.settle();
+        };
+
+        let store = TileStore::open(&folder, 2 * ONE_FILE).unwrap();
+        store.settle();
+        write(&store, at(0, 1), 1);
+        assert_eq!(held(&store), [(0, 0)], "written at k 1: in the index");
+        write(&store, at(1, 1), 1);
+        write(&store, at(2, 2), 2);
+        assert_eq!(files(&store).len(), 2, "the bound holds two files");
+        assert_eq!(
+            held(&store),
+            [(1, 0)],
+            "the oldest evicted, the k 2 cell not indexed"
+        );
+
+        drop(store);
+        let store = TileStore::open(&folder, 2 * ONE_FILE).unwrap();
+        store.settle();
+        assert_eq!(held(&store), [(1, 0)], "the same index from the names");
+
+        let gone = at(1, 1).key;
+        fs::remove_file(store.path(&gone)).unwrap();
+        assert!(store.read(&gone, (256, 256)).is_none(), "a miss");
+        assert_eq!(held(&store), [], "the missing file leaves the index");
+
+        write(&store, at(3, 1), 1);
+        assert_eq!(held(&store), [(3, 0)]);
+        store.clear();
+        store.settle();
+        assert_eq!(held(&store), [], "a clear empties the index");
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// (a) ceiling 4 keeps the record name of every store written before
+    /// ceilings (`….k`) and reads it back; ceiling 2 writes `….k2` beside it, read back after
+    /// reopening; the sweep removes a `.k2` whose tiles are gone and keeps records with tiles.
+    /// (b) Off's ceiling-1 full tiles are written with no record and read back after
+    /// reopening; a quick request writes nothing.
+    #[test]
+    fn the_store_keeps_a_record_per_ceiling() {
+        let folder = folder("ceiling");
+        let render = Counting::new(1);
+        let one = document(1);
+        let four = need(0, 0, 2, 1);
+        let two = PlatesRequest {
+            max_k: 2,
+            ceiling: 2,
+            ..four.clone()
+        };
+        let two_96 = PlatesRequest {
+            ppi: 96,
+            ..two.clone()
+        };
+        let fetch_in = |store: &TileStore, request: &PlatesRequest| {
+            let tiles = fetch(
+                &TileCache::new(1 << 30, Some(store.clone())),
+                &render,
+                &one,
+                request,
+            )
+            .unwrap();
+            store.settle();
+            tiles
+        };
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        for request in [&four, &two, &two_96] {
+            fetch_in(&store, request);
+        }
+        assert_eq!(render.calls(), 3);
+        let place = store.0.root.join(hex(&one.hash()));
+        let options = four.drawn.options();
+        let record = |name: String| fs::read(place.join(name)).ok();
+        assert_eq!(
+            record(format!("{options:016x}-1-72.k")),
+            Some(vec![4]),
+            "ceiling 4: the name and meaning of every earlier store"
+        );
+        assert_eq!(record(format!("{options:016x}-1-72.k2")), Some(vec![2]));
+        assert_eq!(record(format!("{options:016x}-1-96.k2")), Some(vec![2]));
+
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        for (request, k) in [(&four, 4), (&two, 2), (&two_96, 2)] {
+            let tiles = fetch_in(&store, request);
+            assert!(tiles.iter().all(|tile| tile.key.k == k));
+        }
+        assert_eq!(render.calls(), 3, "every ceiling's tiles read back");
+        for path in files(&store) {
+            if path.to_string_lossy().contains("-1-96-") {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        TileStore::open(&folder, TILE_DISK_BYTES).unwrap().settle();
+        assert_eq!(
+            record(format!("{options:016x}-1-96.k2")),
+            None,
+            "a .k2 with no tile left goes"
+        );
+        assert_eq!(record(format!("{options:016x}-1-72.k")), Some(vec![4]));
+        assert_eq!(record(format!("{options:016x}-1-72.k2")), Some(vec![2]));
+
+        let (off_document, quick_document) = (document(2), document(3));
+        let off = PlatesRequest {
+            max_k: 1,
+            ceiling: 1,
+            ..four.clone()
+        };
+        let quick = PlatesRequest {
+            max_k: 1,
+            ..four.clone()
+        };
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        let in_folder = |document: &Document| -> Vec<String> {
+            fs::read_dir(store.0.root.join(hex(&document.hash())))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let calls = render.calls();
+        fetch(
+            &TileCache::new(1 << 30, Some(store.clone())),
+            &render,
+            &off_document,
+            &off,
+        )
+        .unwrap();
+        fetch(
+            &TileCache::new(1 << 30, Some(store.clone())),
+            &render,
+            &quick_document,
+            &quick,
+        )
+        .unwrap();
+        store.settle();
+        assert_eq!(render.calls(), calls + 2);
+        let written = in_folder(&off_document);
+        assert_eq!(written.len(), 2, "Off's two tiles, no record: {written:?}");
+        assert!(
+            written
+                .iter()
+                .all(|name| name.ends_with("-1-0.tile") || name.ends_with("-0-0.tile"))
+        );
+        assert!(
+            in_folder(&quick_document).is_empty(),
+            "quick tiles stay in memory"
+        );
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        let tiles = fetch(
+            &TileCache::new(1 << 30, Some(store.clone())),
+            &render,
+            &off_document,
+            &off,
+        )
+        .unwrap();
+        assert_eq!(render.calls(), calls + 2, "Off's tiles read back");
+        assert!(tiles.iter().all(|tile| tile.key.k == 1));
+        fs::remove_dir_all(&folder).ok();
+    }
+
+
+    #[test]
+    fn the_store_is_bounded_and_per_engine() {
+        let folder = folder("bound");
+        let render = Counting::new(1);
+        let one = document(1);
+        let store = TileStore::open(&folder, 3 * ONE_FILE).unwrap();
+        for column in 0..4 {
+            fetch(
+                &TileCache::new(0, Some(store.clone())),
+                &render,
+                &one,
+                &need(column, 0, 1, 1),
+            )
+            .unwrap();
+            store.settle();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let read = TileStore::open(&folder, 3 * ONE_FILE).unwrap();
+        read.settle();
+        let calls = render.calls();
+        fetch(
+            &TileCache::new(0, Some(read.clone())),
+            &render,
+            &one,
+            &need(1, 0, 1, 1),
+        )
+        .unwrap();
+        assert_eq!(render.calls(), calls, "the second is on disk");
+        read.settle();
+        std::thread::sleep(Duration::from_millis(20));
+        fetch(
+            &TileCache::new(0, Some(read.clone())),
+            &render,
+            &one,
+            &need(0, 1, 1, 1),
+        )
+        .unwrap();
+        read.settle();
+        let left = files(&read);
+        assert_eq!(left.len(), 3, "{left:?}");
+        assert!(
+            left.iter()
+                .any(|p| p.to_string_lossy().ends_with("-1-0.tile")),
+            "{left:?}"
+        );
+
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let store = TileStore::open_as(&folder, TILE_DISK_BYTES, &a).unwrap();
+        fetch(
+            &TileCache::new(1 << 30, Some(store.clone())),
+            &render,
+            &one,
+            &need(0, 0, 1, 1),
+        )
+        .unwrap();
+        store.settle();
+        let calls = render.calls();
+        let store = TileStore::open_as(&folder, TILE_DISK_BYTES, &b).unwrap();
+        fetch(
+            &TileCache::new(1 << 30, Some(store.clone())),
+            &render,
+            &one,
+            &need(0, 0, 1, 1),
+        )
+        .unwrap();
+        store.settle();
+        assert_eq!(
+            render.calls(),
+            calls + 1,
+            "another engine's tiles are not served"
+        );
+        assert!(!folder.join(format!("{TILE_FORMAT}-{}", &a[..12])).exists());
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// Holds the store's thread at the shut gate with a write of `tile`, then fills its queue
+    /// with `QUEUE` writes of other keys: the next message is dropped.
+    fn pin_full(store: &TileStore, tile: &Tile) {
+        store.0.gate.set(true);
+        store.write(Arc::new(tile.clone()), Arc::default(), 4);
+        store.0.gate.held();
+        for column in 1..=QUEUE {
+            let key = TileKey {
+                column: u32::try_from(column).unwrap(),
+                ..tile.key
+            };
+            store.write(
+                Arc::new(Tile {
+                    key,
+                    ..tile.clone()
+                }),
+                Arc::default(),
+                4,
+            );
+        }
+        assert!(
+            matches!(
+                store.0.sender.try_send(Message::Wake),
+                Err(TrySendError::Full(_))
+            ),
+            "the queue is full"
+        );
+    }
+
+    /// The bytes of the store's tile files, and whether a tile or record file is left.
+    fn on_disk(store: &TileStore) -> (u64, bool) {
+        let mut bytes = 0;
+        let mut left = false;
+        for document in fs::read_dir(&store.0.root).into_iter().flatten().flatten() {
+            for file in fs::read_dir(document.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let name = file.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".tile") {
+                    bytes += file.metadata().unwrap().len();
+                }
+                left |= name.ends_with(".tile") || name.ends_with(".k") || name.ends_with(".k2");
+            }
+        }
+        (bytes, left)
+    }
+
+    /// The last handle's drop ends the thread and returns after it: an idle thread, and one
+    /// held at the gate with a write in hand and the queue full, whose writes stay off the disk.
+    #[test]
+    fn the_last_handle_s_drop_ends_the_thread() {
+        let folder = folder("drop");
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        store.settle();
+        let shared = Arc::clone(&store.0.shared);
+        drop(store);
+        assert!(!shared.alive.load(Ordering::SeqCst), "an idle thread ends");
+
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        store.settle();
+        let tile = (*fetch(
+            &TileCache::new(1 << 30, None),
+            &Counting::new(1),
+            &document(1),
+            &need(0, 0, 1, 1),
+        )
+        .unwrap()[0])
+            .clone();
+        pin_full(&store, &tile);
+        let shared = Arc::clone(&store.0.shared);
+        drop(store);
+        assert!(!shared.alive.load(Ordering::SeqCst), "a held thread ends");
+        let written = fs::read_dir(&shared.root).unwrap().count();
+        assert_eq!(written, 0, "no write after the drop");
+        fs::remove_dir_all(&folder).ok();
+    }
+
+
+
+
+
+
+    #[test]
+    fn the_bound_and_the_clear_bypass_the_queue() {
+        let folder = folder("controls");
+        let render = Counting::new(1);
+        let one = document(1);
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        store.settle();
+        let tile = (*fetch(
+            &TileCache::new(1 << 30, None),
+            &render,
+            &one,
+            &need(0, 0, 1, 1),
+        )
+        .unwrap()[0])
+            .clone();
+
+        pin_full(&store, &tile);
+        let bound = 10 * ONE_FILE;
+        store.set_bound(bound);
+        assert!(store.busy(), "work in hand");
+        store.0.gate.set(false);
+        store.settle();
+        assert!(!store.busy(), "idle once settled");
+        let (bytes, _) = on_disk(&store);
+        assert!(bytes > 0 && bytes <= bound, "{bytes} within {bound}");
+        assert_eq!(store.bound(), bound);
+        assert_eq!(store.used(), bytes);
+
+        store.set_bound(TILE_DISK_BYTES);
+        let cache = TileCache::new(1 << 30, Some(store.clone()));
+        fetch(&cache, &render, &one, &need(0, 0, 2, 2)).unwrap();
+        store.settle();
+        store.clear();
+        store.settle();
+        assert_eq!(on_disk(&store), (0, false), "no tile or record left");
+        assert_eq!(store.used(), 0);
+        let wanted = need(1, 1, 1, 1);
+        fetch(
+            &TileCache::new(1 << 30, Some(store.clone())),
+            &render,
+            &one,
+            &wanted,
+        )
+        .unwrap();
+        store.settle();
+        let key = TileKey {
+            column: 1,
+            row: 1,
+            ..tile.key
+        };
+        assert!(
+            store.read(&key, (2048, 2048)).is_some(),
+            "written after the Clear"
+        );
+        let (bytes, _) = on_disk(&store);
+        assert!(bytes > 0);
+        assert_eq!(store.used(), bytes);
+
+        pin_full(&store, &tile);
+        store.clear();
+        store.0.gate.set(false);
+        store.settle();
+        assert_eq!(on_disk(&store), (0, false), "the held write too");
+        assert_eq!(store.used(), 0);
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// the ring's waiting write with the writer's gate shut. A ring write of
+    /// `QUEUE` + 64 tiles drops none: all are on disk once the gate opens and the job's final
+    /// wait ends; a screen write sent while the ring waits is not dropped. A stopped wait and a
+    /// disconnected writer return their unwritten counts.
+    #[test]
+    fn the_ring_waits_for_room() {
+        let folder = folder("ring");
+        let render = Counting::new(1);
+        let one = document(1);
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        store.settle();
+        let tile = (*fetch(
+            &TileCache::new(1 << 30, None),
+            &render,
+            &one,
+            &need(0, 0, 1, 1),
+        )
+        .unwrap()[0])
+            .clone();
+        let ring = |row: u32, count: usize| -> Vec<Arc<Tile>> {
+            (0..count)
+                .map(|column| {
+                    let key = TileKey {
+                        column: u32::try_from(column).unwrap(),
+                        row,
+                        k: 1,
+                        ..tile.key
+                    };
+                    Arc::new(Tile {
+                        key,
+                        ..tile.clone()
+                    })
+                })
+                .collect()
+        };
+        let waits = |store: &TileStore| {
+            store.0.gate.held();
+            while store.pending() <= QUEUE / 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        store.0.gate.set(true);
+        let level = store.pending();
+        let tiles = ring(10, QUEUE + 64);
+        let keys: Vec<TileKey> = tiles.iter().map(|tile| tile.key).collect();
+        let job = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let stop = Cancel::new();
+                let queued = store.write_waiting(tiles, &Arc::default(), 1, &stop);
+                (queued, store.wait_until(level, &stop))
+            })
+        };
+        waits(&store);
+        let screen = Arc::new(Tile {
+            key: TileKey {
+                row: 11,
+                ..tile.key
+            },
+            ..tile.clone()
+        });
+        store.write(Arc::clone(&screen), Arc::default(), 4);
+        store.0.gate.set(false);
+        let (queued, back) = job.join().unwrap();
+        assert_eq!(
+            queued,
+            Queued {
+                written: QUEUE + 64,
+                unwritten: 0
+            }
+        );
+        assert!(back, "the final wait ends at the start's level");
+        assert_eq!(store.dropped(), 0, "no write dropped");
+        assert!(
+            keys.iter().all(|key| store.has(key)),
+            "every ring tile on disk"
+        );
+        store.settle();
+        assert!(store.has(&screen.key), "the screen's write kept its room");
+
+        store.0.gate.set(true);
+        let stop = Cancel::new();
+        let job = {
+            let store = store.clone();
+            let stop = stop.clone();
+            let tiles = ring(12, QUEUE);
+            std::thread::spawn(move || store.write_waiting(tiles, &Arc::default(), 1, &stop))
+        };
+        waits(&store);
+        stop.cancel();
+        assert_eq!(
+            job.join().unwrap(),
+            Queued {
+                written: QUEUE / 2 + 1,
+                unwritten: QUEUE - QUEUE / 2 - 1
+            },
+            "a stopped wait"
+        );
+        assert!(!store.wait_until(0, &stop), "a stopped final wait");
+
+        store.0.gate.quit();
+        let stop = Cancel::new();
+        assert_eq!(
+            store.write_waiting(ring(13, 3), &Arc::default(), 1, &stop),
+            Queued {
+                written: 0,
+                unwritten: 3
+            },
+            "a disconnected writer"
+        );
+        assert!(!store.wait_until(0, &stop));
+        assert_eq!(store.dropped(), 0);
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// an eviction goes past a large bound by at most 1/1024 of it, in whole files, the
+    /// oldest ones, and past a small one by none; a sweep whose store is closed ends at a file.
+    #[test]
+    fn an_eviction_goes_a_little_ahead() {
+        let now = SystemTime::now();
+        let index = |count: u64| Index {
+            files: (0..count)
+                .map(|i| {
+                    let used = now + Duration::from_millis(i);
+                    (PathBuf::from(i.to_string()), (16, used))
+                })
+                .collect(),
+            total: count * 16,
+        };
+        for (count, ahead) in [(4097, 4), (100, 0)] {
+            let mut chosen: Vec<u64> = victims(&index(count), (count - 1) * 16, None)
+                .iter()
+                .map(|path| path.to_str().unwrap().parse().unwrap())
+                .collect();
+            chosen.sort_unstable();
+            assert_eq!(chosen, (0..=ahead).collect::<Vec<u64>>(), "of {count}");
+        }
+
+        let folder = folder("closed");
+        fs::create_dir_all(folder.join("a/b")).unwrap();
+        fs::write(folder.join("a/b/c.tile"), [0]).unwrap();
+        let root = folder.join("a");
+        assert!(sweep(&folder, "a", &root, || true).is_none());
+        assert_eq!(sweep(&folder, "a", &root, || false).unwrap().len(), 1);
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// the victim choice over 65,536 entries for
+    /// a cut to an eighth, the removals untimed (the store's thread does them).
+    #[test]
+    #[ignore = "a probe, run by hand with --release"]
+    fn e1_the_disk_victims_of_a_cut() {
+        let now = SystemTime::now();
+        let files: HashMap<PathBuf, (u64, SystemTime)> = (0..65_536u64)
+            .map(|i| {
+                let used = now - Duration::from_millis(i * 7 % 65_536);
+                (PathBuf::from(format!("/nowhere/{i}.tile")), (16, used))
+            })
+            .collect();
+        let index = Index {
+            files,
+            total: 65_536 * 16,
+        };
+        let started = Instant::now();
+        let chosen = victims(&index, index.total / 8, None);
+        let took = started.elapsed();
+        println!("the disk cache: the victims of 65536 entries cut to an eighth in {took:?}");
+        assert_eq!(chosen.len(), 65_536 - 8_192);
+    }
+
+
+
+    #[test]
+    fn the_store_never_blocks_or_breaks() {
+        let folder = folder("gate");
+        let render = Counting::new(1);
+        let one = document(1);
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        store.settle();
+        store.0.gate.set(true);
+        // The disk is held until after the fetch: a fetch that waited for it would
+        // never return, so the claim needs no clock.
+        fetch(
+            &TileCache::new(1 << 30, Some(store.clone())),
+            &render,
+            &one,
+            &need(0, 0, 2, 2),
+        )
+        .unwrap();
+        assert!(files(&store).is_empty());
+        store.0.gate.set(false);
+        store.settle();
+        assert_eq!(files(&store).len(), 4);
+        fs::remove_dir_all(&folder).ok();
+
+        let file =
+            std::env::temp_dir().join(format!("ifpdf-view-tiles-file-{}", std::process::id()));
+        fs::write(&file, b"not a folder").unwrap();
+        assert!(TileStore::open(&file, TILE_DISK_BYTES).is_none());
+        let cache = TileCache::new(1 << 30, None);
+        assert_eq!(
+            fetch(&cache, &render, &one, &need(0, 0, 1, 1))
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::remove_file(&file).ok();
+    }
+}

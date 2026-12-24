@@ -1,0 +1,10 @@
+# Highlight Break at a minimum dot of 5 %: the vignette's 1 to 4 % steps marked; the callout on the Black row.
+sample flexo
+window 1000 640
+run check.dot {"percent":5}
+run check.pick {"id":"view.break","on":true}
+crop window
+callout 1 check view.break
+callout 2 page 99 56.7
+alt en Highlight Break is on (1): on two vignettes, blue and black, the lightest steps are marked red (2) and the rest of the page fades.
+alt ru Включён «Обрыв» (1): на двух растяжках, синей и чёрной, самые светлые ступени отмечены красным (2), остальное бледнеет.

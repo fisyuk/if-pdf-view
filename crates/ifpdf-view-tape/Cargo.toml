@@ -1,0 +1,17 @@
+[package]
+name = "ifpdf-view-tape"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The Tape Measure, a built-in extension on View's interface:
+# the interface and its own geometry, no crate of View with a session, no
+# engine crate.
+[dependencies]
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+ifpdf-view-guests = { path = "../ifpdf-view-guests" }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,51 @@
+[package]
+name = "ifpdf-view-commands"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+ifpdf-host = { workspace = true }
+ifpdf-view-barcodes = { path = "../ifpdf-view-barcodes" }
+ifpdf-view-document = { path = "../ifpdf-view-document" }
+ifpdf-view-drawing = { path = "../ifpdf-view-drawing" }
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+ifpdf-view-browse = { path = "../ifpdf-view-browse" }
+ifpdf-view-codes = { path = "../ifpdf-view-codes" }
+ifpdf-view-gauge = { path = "../ifpdf-view-gauge" }
+ifpdf-view-guests = { path = "../ifpdf-view-guests" }
+ifpdf-view-marks = { path = "../ifpdf-view-marks" }
+ifpdf-view-meter = { path = "../ifpdf-view-meter" }
+ifpdf-view-modes = { path = "../ifpdf-view-modes" }
+ifpdf-view-press = { path = "../ifpdf-view-press" }
+ifpdf-view-seamless = { path = "../ifpdf-view-seamless" }
+ifpdf-view-tape = { path = "../ifpdf-view-tape" }
+ifpdf-view-host = { path = "../ifpdf-view-host" }
+ifpdf-view-qc = { path = "../ifpdf-view-qc" }
+ifpdf-view-shapes = { path = "../ifpdf-view-shapes" }
+ifpdf-view-updates = { path = "../ifpdf-view-updates" }
+crc32fast = { workspace = true }
+flate2 = { workspace = true }
+fluent-bundle = { workspace = true }
+fluent-syntax = { workspace = true }
+rustls = { workspace = true }
+same-file = "1.0.6"
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tracing = { workspace = true }
+ureq = { workspace = true }
+
+[dev-dependencies]
+ifpdf-view-barcodes = { path = "../ifpdf-view-barcodes", features = ["testing"] }
+ifpdf-view-drawing = { path = "../ifpdf-view-drawing", features = ["testing"] }
+ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] }
+# The Size Gauge's `gauge.state`, answered and never declared, for the tests' reach of its state.
+#
+ifpdf-view-gauge = { path = "../ifpdf-view-gauge", features = ["testing"] }
+mimalloc = { workspace = true }
+# A throw-away key signs the update of the tests.
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }

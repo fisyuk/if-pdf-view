@@ -1,0 +1,1879 @@
+//! A panel's declarative [`Content`] to widgets: `Label` a
+//! label; `Value` a row of label and value; `Button` a button; `Toggle` a checkbox; `Field` a
+//! text field that runs on Enter, and when its focus leaves with a typed text, with the new
+//! value at `key`; `List` a column (a row at the top
+//! of the options bar); `Tree` a column indented by level; `Swatch` a square of a color and a
+//! label; `Group` a line like a section's header, bound to what it runs, and, unfolded, its
+//! content indented. Every widget that acts is bound by its id
+//! to what it runs. A label, a value, a swatch's label and a group's title end in "…" when the
+//! panel is narrower than their text: the panel keeps its width.
+//! `Row` a row of 24 bound to its left and right
+//! clicks; `Eye` our eye icon; `Swatch` with no color an empty square; `Swatches` the square in
+//! quadrants; `Meter` a value of the ink meter's area; `Note` a wrapping secondary line.
+//! `KindMark` an ink kind's mark; `Sortable` rows reordered by dragging, bound to what a drop
+//! runs. `SubstrateRow` an ink row with no eye, its swatch bound to what it runs,
+//! a hairline under it. `Row` with `tree` a tree item
+//! for a screen reader; `Eye` not enabled dimmed and inert; `Fold` the indent and the fold's
+//! triangle bound to what it runs; `Mark` our 16 × 16 icon with its accessible name.
+//! `Palette` icon buttons that wrap, each bound to what it
+//! runs; `Amount` a label, a number field and its unit, the field bound as `Bound::Amount`.
+//! `Colors` a square of each color, the chosen one ringed,
+//! each bound to what it runs; a mark's color one swatch of it, none ringed, opening the mark's
+//! picker. `Line` two contents on a
+//! line; an amount's tip a small (i), set in place.
+//! `Graph` a line over two axes with marks to drag, each bound to what it runs, set in place.
+//! `Pick` a choice of one from a list that a click opens;
+//! `Colors` with a control before the squares. a
+//! `Toggle`'s short form in a bar, the checkbox alone, and a `Button`'s, the `short` attribute of
+//! its label's message ([`Bare`]).
+
+use std::sync::Arc;
+
+use ifpdf_view_commands::{
+    BrailleCell, CellLook, CommandId, Content, EntryRow, EntryTabs, Fact, Icon, Invocation,
+    Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NOTE_FIELD, PickOption, Takes, Text,
+    TextKey, Texts, TreeNode, Units, ZOOM_IN, ZOOM_OUT,
+};
+use masonry::TextAlign;
+use masonry::accesskit::{Node, Role};
+use masonry::core::{
+    AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerButton,
+    PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, Update, UpdateCtx, Widget, WidgetId,
+    WidgetPod,
+};
+use masonry::imaging::Painter;
+use masonry::kurbo::{Axis, Point, Rect, Size};
+use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
+use masonry::parley::{OverflowWrap, StyleProperty};
+use masonry::properties::types::{CrossAxisAlignment, MainAxisAlignment};
+use masonry::properties::{Background, ContentColor, Gap, LineBreaking, Padding};
+use masonry::theme::ZYNC_800;
+use masonry::widgets::{Button, Checkbox, CheckboxToggled, Flex, Label, SizedBox};
+use tracing::{Span, trace_span};
+
+use crate::widgets::amount::{Amount, Typed, number};
+use crate::widgets::choice::Choice;
+use crate::widgets::detail::{Detail, Lines};
+use crate::widgets::elided::Elided;
+use crate::widgets::graph::GraphView;
+use crate::widgets::icon::IconButton;
+use crate::widgets::ink_row::{Cells, FactRow, Facts, InkRow, Meter, Rule};
+use crate::widgets::link::Link;
+use crate::widgets::mark::KindMark;
+use crate::widgets::menu_bar::Row;
+use crate::widgets::navigator::{NavigatorView, ZoomSlider};
+use crate::widgets::pair::Pair;
+use crate::widgets::palette::{self, Palette};
+use crate::widgets::picture::PictureView;
+use crate::widgets::section::{FOLDED, UNFOLDED};
+use crate::widgets::sortable::Sortable;
+use crate::widgets::swatch::Swatch;
+use crate::widgets::tip::{self, Side, Tip};
+use crate::widgets::tree::IconMark;
+use crate::widgets::zoom_field::{Tabs, ZoomField};
+
+/// The signs on the buttons beside the zoom's slider, and the room of the percent
+/// after them: "6400 %".
+const MINUS: Icon = Icon("M6 12H18");
+const PLUS: Icon = Icon("M6 12H18M12 6V18");
+const PERCENT: f64 = 52.0;
+/// The slot at the right end of a cut label, holding its control.
+const SLOT: f64 = 24.0;
+
+/// What a widget of a panel runs.
+// A `Sortable`'s `run` compared by address: at worst its bindings are rebuilt once.
+#[allow(unpredictable_function_pointer_comparisons)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Bound {
+    /// Run this invocation.
+    Run(Invocation),
+    /// The tool menu of this opening: its [`Closed`](crate::widgets::tool_menu::Closed).
+    ToolMenu(u64),
+    /// A button of the toolbar: run `run`, at the second click of a double one `twice`.
+    Twice { run: Invocation, twice: Invocation },
+    /// Run this invocation with the field's text at `key`.
+    Field { run: Invocation, key: String },
+    /// Set the width of the drawer (`"drawer"`) or the side panel (`"side"`) by a drag.
+    Width(&'static str),
+    /// Run the item picked from the in-window menu bar.
+    Menu,
+    /// A row: a left click on its free area runs `run`, a right click (on macOS a Control-click
+    /// too) `context`.
+    Row {
+        run: Option<Invocation>,
+        context: Option<Invocation>,
+        /// What the row runs as the pointer comes onto it and goes off it.
+        hover: Option<ifpdf_view_commands::Hover>,
+    },
+    /// A clickable swatch: its run, or for `ink.picker` the Window's color picker.
+    Swatch(Invocation),
+    /// The color picker's input.
+    Picker,
+    /// A sortable list: a drop runs `run(key, to)`.
+    Sortable(fn(&str, usize) -> Invocation),
+    /// A value of the meter's area, its texts set in place; runs nothing.
+    Meter,
+    /// A row's values in columns, set in place; runs nothing.
+    Cells,
+    /// A line of secondary text, set in place; runs nothing.
+    Note,
+    /// The mark of an amount's note, the note set in place; runs nothing.
+    Tip,
+    /// The navigator's picture or its slider, set in place: the shell turns its act
+    /// into a command on the view as it is.
+    Navigate,
+    /// An extension's picture, by its panel and its own name.
+    Picture { panel: String, id: String },
+    /// A slider of [`Content::Slider`], set in place: the knob's place
+    /// times the last runs `run` with it at `key`.
+    Slide(Invocation, String, f64),
+    /// A number field of a tool's settings: Enter runs `run` with the typed number, at
+    /// most `decimals` after its point, at `key`; a `length` as [`Bound::Entry`]'s.
+    Amount {
+        run: Invocation,
+        key: String,
+        decimals: u8,
+        length: Option<(LengthField, [String; 3])>,
+    },
+    /// The steps of the [`Bound::Amount`] bound before it to the same field, a field of
+    /// [`Content::Stepped`]: Up and Down step the value in effect by the
+    /// first, with Shift by the second, and run that field's command; runs nothing itself.
+    Stepped(f64, [f64; 2]),
+    /// The number of a row: Enter runs `run` with the typed words at `key`, unless they are
+    /// empty or `given`, what the field showed.
+    Count {
+        run: Invocation,
+        key: String,
+        given: String,
+    },
+    /// A graph, set in place: a mark dragged runs its invocation, by its index, with
+    /// the percent at its key.
+    Graph(Vec<(Invocation, String)>),
+    /// A tool's field: Enter runs `run` with what was typed at `key`, unless it is
+    /// `given`, what the field showed: a `length` in the unit shown or typed ([`typed`]), with the
+    /// interface's words for the units; with `angle`, degrees ([`degrees`]), the text emptied
+    /// running that by Enter alone; else the words. A row of its list runs its own.
+    Entry {
+        run: Invocation,
+        key: String,
+        length: Option<(LengthField, [String; 3])>,
+        angle: Option<Invocation>,
+        given: String,
+        /// The key Enter says itself at ([`Content::Entry`]).
+        entered: Option<String>,
+    },
+    /// A choice from a list, its words and rows set in place: a row of the list
+    /// runs its own.
+    Pick,
+    /// The same with a face that is a button: a press on it runs this.
+    Split(Invocation),
+    /// A choice, its chosen option set in place; its segments are bound to their
+    /// options' invocations.
+    Choice,
+}
+
+impl Bound {
+    /// Its texts are set in place.
+    pub(crate) fn in_place(&self) -> bool {
+        matches!(
+            self,
+            Bound::Meter
+                | Bound::Cells
+                | Bound::Note
+                | Bound::Tip
+                | Bound::Navigate
+                | Bound::Picture { .. }
+                | Bound::Slide(..)
+                | Bound::Graph(_)
+                | Bound::Pick
+        )
+    }
+
+    /// Whether a press on it keeps its part of a window as shown until the release: a
+    /// control set in place outlives its part's changes, but for a choice.
+    pub(crate) fn holds(&self) -> bool {
+        !self.in_place() || *self == Bound::Pick
+    }
+
+    /// Whether it is of `other`'s kind and runs its commands, their settings aside: one
+    /// control before a change of its panel and after it.
+    pub(crate) fn runs_as(&self, other: &Bound) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+            && self.commands() == other.commands()
+    }
+
+    /// The ids of the commands it runs, in the order of its parts; `None` for a part with none.
+    fn commands(&self) -> Vec<Option<&str>> {
+        fn id(run: &Invocation) -> Option<&str> {
+            Some(&run.id)
+        }
+        match self {
+            Bound::Run(run)
+            | Bound::Field { run, .. }
+            | Bound::Swatch(run)
+            | Bound::Slide(run, ..)
+            | Bound::Amount { run, .. }
+            | Bound::Count { run, .. }
+            | Bound::Entry { run, .. }
+            | Bound::Split(run) => vec![id(run)],
+            Bound::Twice { run, twice } => vec![id(run), id(twice)],
+            Bound::Row { run, context, .. } => {
+                vec![run.as_ref().and_then(id), context.as_ref().and_then(id)]
+            }
+            Bound::Graph(runs) => runs.iter().map(|(run, _)| id(run)).collect(),
+            Bound::ToolMenu(_)
+            | Bound::Width(_)
+            | Bound::Menu
+            | Bound::Picker
+            | Bound::Sortable(_)
+            | Bound::Meter
+            | Bound::Cells
+            | Bound::Note
+            | Bound::Tip
+            | Bound::Navigate
+            | Bound::Picture { .. }
+            | Bound::Stepped(..)
+            | Bound::Pick
+            | Bound::Choice => Vec::new(),
+        }
+    }
+}
+
+/// A field's invocation with its entered `text` at `key` (`Bound::Field`): a number where the
+/// invocation holds a number at `key` and the trimmed text reads as one, else the text.
+///
+pub(crate) fn entered(mut run: Invocation, key: String, text: String) -> Invocation {
+    if let Some(settings) = run.settings.as_object_mut() {
+        let number = (settings.get(&key))
+            .filter(|held| held.is_number())
+            .and_then(|_| text.trim().parse::<serde_json::Number>().ok());
+        let value = number.map_or(serde_json::Value::String(text), serde_json::Value::Number);
+        settings.insert(key, value);
+    }
+    run
+}
+
+/// A field's invocation with the `text` its focus left in it: as
+/// [`entered`], but none where the invocation holds a number at `key` and the text is no number.
+pub(crate) fn left(run: Invocation, key: String, text: String) -> Option<Invocation> {
+    let number = (run.settings.get(&key)).is_some_and(serde_json::Value::is_number);
+    let read = text.trim().parse::<serde_json::Number>().is_ok();
+    (read || !number).then(|| entered(run, key, text))
+}
+
+/// An amount's invocation with its typed `text` at `key` (`Bound::Amount`): a number of at most
+/// `decimals` after its point, or a `length` ([`with_length`]); `None` where the text is not a
+/// number the field takes.
+pub(crate) fn amount(
+    run: Invocation,
+    key: String,
+    (decimals, length): (u8, Option<(LengthField, [String; 3])>),
+    text: &str,
+) -> Option<Invocation> {
+    match length {
+        Some(length) => with_length(run, key, &length, text),
+        None => with_number(run, key, number(text, decimals)?),
+    }
+}
+
+/// An invocation with the length typed in `text` at `key` and its unit at the field's own key;
+/// `None` where the text is not a length ([`typed`]).
+fn with_length(
+    run: Invocation,
+    key: String,
+    (field, words): &(LengthField, [String; 3]),
+    text: &str,
+) -> Option<Invocation> {
+    let (number, unit) = typed(text, field, words)?;
+    let mut run = with_number(run, key, number)?;
+    (run.settings.as_object_mut()?).insert(field.key.clone(), serde_json::json!(unit));
+    Some(run)
+}
+
+/// A row's number's invocation with its typed `text` at `key` (`Bound::Count`); `None` where
+/// nothing was typed, or what the field showed.
+pub(crate) fn count(run: Invocation, key: String, given: &str, text: &str) -> Option<Invocation> {
+    let typed = !text.trim().is_empty();
+    typed
+        .then(|| entry(run, key, (None, None), given, (text, false), None))
+        .flatten()
+}
+
+/// An invocation with `number` at `key`: a whole one goes out as an integer.
+pub(crate) fn with_number(mut run: Invocation, key: String, number: f64) -> Option<Invocation> {
+    let value = if number.fract() == 0.0 {
+        serde_json::json!(number as i64)
+    } else {
+        serde_json::json!(number)
+    };
+    run.settings.as_object_mut()?.insert(key, value);
+    Some(run)
+}
+
+/// A tool's field's invocation with its typed `text` at `key` (`Bound::Entry`); `None` where the
+/// text is what the field showed, or is not what it takes. A field of an angle emptied runs `empty`
+/// by Enter, nothing when it is `left`. With a key at `entered`, Enter
+/// puts `true` there, and runs with the text shown too; `left` does neither.
+pub(crate) fn entry(
+    mut run: Invocation,
+    key: String,
+    (length, angle): (Option<(LengthField, [String; 3])>, Option<Invocation>),
+    given: &str,
+    (text, left): (&str, bool),
+    entered: Option<String>,
+) -> Option<Invocation> {
+    let text = text.trim();
+    let entered = entered.filter(|_| !left);
+    if text == given && entered.is_none() {
+        return None;
+    }
+    let mut run = match (angle, length) {
+        (Some(empty), _) if text.is_empty() => (!left).then_some(empty)?,
+        (Some(_), _) => {
+            run.settings
+                .as_object_mut()?
+                .insert(key, degrees(text)?.into());
+            run
+        }
+        (None, Some(length)) => with_length(run, key, &length, text)?,
+        (None, None) => {
+            run.settings.as_object_mut()?.insert(key, text.into());
+            run
+        }
+    };
+    if let Some(entered) = entered {
+        run.settings.as_object_mut()?.insert(entered, true.into());
+    }
+    Some(run)
+}
+
+/// The binding of a [`Content::Entry`]; none of any other content.
+pub(crate) fn entry_bound(texts: &Texts, content: &Content) -> Option<Bound> {
+    let Content::Entry {
+        value,
+        takes,
+        run,
+        key,
+        entered,
+        ..
+    } = content
+    else {
+        return None;
+    };
+    let (length, angle) = match takes {
+        // The gauge's digits: three after the point in inches, two else.
+        Takes::Length { unit } => {
+            let field = LengthField {
+                shown: *unit,
+                decimals: Units::ALL.map(|one| if one == Units::Inches { 3 } else { 2 }),
+                key: "unit".to_string(),
+            };
+            (Some((field, unit_words(texts))), None)
+        }
+        Takes::Angle { empty } => (None, Some(empty.clone())),
+        Takes::Words => (None, None),
+    };
+    Some(Bound::Entry {
+        run: run.clone(),
+        key: key.clone(),
+        length,
+        angle,
+        given: text(texts, value),
+        entered: entered.clone(),
+    })
+}
+
+/// A typed angle: a "-" or "−" before the number, [`number`]'s digits
+/// with at most two after the point, a "°" after it; −180 to 180. `None` for anything else.
+fn degrees(text: &str) -> Option<f64> {
+    let text = text.strip_suffix('°').unwrap_or(text).trim();
+    let (sign, rest) = match text.strip_prefix('-').or_else(|| text.strip_prefix('−')) {
+        Some(rest) => (-1.0, rest),
+        None => (1.0, text),
+    };
+    let angle = sign * number(rest, 2)?;
+    (-180.0..=180.0).contains(&angle).then_some(angle)
+}
+
+/// The short form of a bar's item: a `Line` of colors and an amount
+/// with the amount's name not shown, still its name for a screen reader; a `Toggle` bare, the
+/// checkbox alone, its name for a screen reader ([`Bare`], the whole name its tooltip). Bound as
+/// the whole one. `None` for any other content.
+pub(crate) fn short(
+    texts: &Texts,
+    content: &Content,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> Option<NewWidget<dyn Widget>> {
+    if let Content::Toggle {
+        label,
+        on,
+        run,
+        enabled,
+    } = content
+    {
+        let name = text(texts, label);
+        // The name in a label laid in no width: the checkbox's name, as the whole one's is.
+        let label = NewWidget::new(Label::new(name.clone())).with_props(LineBreaking::Clip);
+        let check = checkbox(*on, label, *enabled);
+        bound.push((check.id(), Bound::Run(run.clone())));
+        let bare = Bare {
+            inner: check.erased().to_pod(),
+            name,
+            on: *on,
+            click: |on| CheckboxToggled(!on),
+            square: true,
+            enabled: *enabled,
+        };
+        let bare = NewWidget::new(bare);
+        bound.push((bare.id(), Bound::Run(run.clone())));
+        return Some(bare.erased());
+    }
+    let Content::Line(first, second) = content else {
+        return None;
+    };
+    if !matches!(**second, Content::Amount { .. }) {
+        return None;
+    }
+    let first = build(texts, first, false, bound);
+    let second = amount_line(texts, second, true, bound)?;
+    Some(NewWidget::new(Pair::new(first, second)).erased())
+}
+
+/// An amount's line, with its name not shown where `bare`; `None` for any other content.
+fn amount_line(
+    texts: &Texts,
+    content: &Content,
+    bare: bool,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> Option<NewWidget<dyn Widget>> {
+    let Content::Amount {
+        label,
+        value,
+        decimals,
+        unit,
+        tip,
+        run,
+        key,
+        enabled,
+        length,
+        check,
+    } = content
+    else {
+        return None;
+    };
+    let name = text(texts, &Text::Key(TextKey::message("check-note")));
+    let tip = tip.as_ref().map(|tip| Tip::new(name, text(texts, tip)));
+    let line = Amount::new(
+        text(texts, label),
+        tip,
+        (*value, *decimals),
+        text(texts, unit),
+        *enabled,
+    );
+    let line = match check {
+        Some((on, run)) => {
+            let (line, check) = line.checked(*on, run.is_some());
+            bound.extend(run.iter().map(|run| (check, Bound::Run(run.clone()))));
+            line
+        }
+        None => line,
+    };
+    let line = if bare { line.bare() } else { line };
+    bound.extend(line.tip().map(|id| (id, Bound::Tip)));
+    let line = NewWidget::new(line);
+    let (run, key, decimals) = (run.clone(), key.clone(), *decimals);
+    let length = length.clone().map(|field| (field, unit_words(texts)));
+    let bind = Bound::Amount {
+        run,
+        key,
+        decimals,
+        length,
+    };
+    bound.push((line.id(), bind));
+    Some(line.erased())
+}
+
+/// The interface's words for the units, in the order of [`Units::ALL`].
+pub(crate) fn unit_words(texts: &Texts) -> [String; 3] {
+    Units::ALL.map(|unit| {
+        let word = TextKey::message(format!("gauge-unit-{}", unit.short()));
+        text(texts, &Text::Key(word))
+    })
+}
+
+/// A typed length and its unit: the one typed after the number, by the interface's
+/// `words` in the order of [`Units::ALL`], by `mm`, `in`, `pt` or by `"` for inches; with none, the
+/// field's `shown`. The digits are [`number`]'s, as many after the point as the field's `decimals`
+/// of the unit. In inches a fraction too, `1/16`, `1 1/2`, `1-1/2`. `None` for anything else.
+fn typed(text: &str, field: &LengthField, words: &[String; 3]) -> Option<(f64, Units)> {
+    let shown = field.shown;
+    let text = text.trim();
+    let named = Units::ALL.iter().zip(words).find_map(|(&unit, word)| {
+        let sign = (unit == Units::Inches).then_some("\"");
+        [word.as_str(), unit.short()]
+            .into_iter()
+            .chain(sign)
+            .find_map(|word| text.strip_suffix(word))
+            .map(|rest| (rest, unit))
+    });
+    let (rest, unit) = named.unwrap_or((text, shown));
+    let inches = unit == Units::Inches;
+    let Some((over, under)) = rest.split_once('/') else {
+        let mut decimals = Units::ALL.iter().zip(field.decimals);
+        let decimals = decimals.find_map(|(&one, decimals)| (one == unit).then_some(decimals));
+        return number(rest, decimals?).map(|number| (number, unit));
+    };
+    let over = over.trim();
+    // The whole before a space or a hyphen; a hyphen with nothing before it is no whole.
+    let apart = |c: char| c.is_whitespace() || c == '-';
+    let (whole, over) = over.rsplit_once(apart).unwrap_or(("0", over));
+    let [whole, over, under] = [whole, over, under].map(|part| number(part, 0));
+    let length = whole? + over? / under.filter(|under| *under > 0.0)?;
+    (inches && length.is_finite()).then_some((length, unit))
+}
+
+/// The field of degrees of a tool's bar: "−180.00°" in it.
+pub(crate) const DEGREES: f64 = 68.0;
+/// A setting's label and its note.
+const SETTING_LABEL: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(0xaa, 0xaa, 0xaa);
+const SETTING_NOTE: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(0x88, 0x88, 0x88);
+/// The width of a setting's label column.
+const SETTING_COLUMN: f64 = 190.0;
+
+/// The column of the names beside their values: "Pharmacode" is 85 wide. That of the
+/// lines under an open row or of a hint is wider where a name of theirs is ([`Lines`]).
+const NAME: f64 = 86.0;
+/// A value that is wrong, on the panel's ground.
+const WRONG: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(255, 110, 100);
+/// A warned name or value of a block of facts:
+/// `#f0c04a`, the picture's.
+const WARNING: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(0xf0, 0xc0, 0x4a);
+
+/// The secondary text's color.
+pub(crate) const SECONDARY: masonry::peniko::Color =
+    masonry::peniko::Color::from_rgb8(0xa0, 0xa0, 0xa0);
+
+/// The eye, open: an eye's outline and its pupil, in the icons' 24-unit box.
+const EYE_OPEN: Icon =
+    Icon("M2 12C5 6.5 19 6.5 22 12C19 17.5 5 17.5 2 12Z M15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12Z");
+/// The eye, closed: the outline struck through.
+const EYE_CLOSED: Icon = Icon("M2 12C5 6.5 19 6.5 22 12C19 17.5 5 17.5 2 12Z M4 4L20 20");
+/// Where the folds of a tree's rows begin: after the eye of 24 and the printer of 16, 4 after each.
+const FOLD_AT: f64 = 48.0;
+
+thread_local! {
+    /// The interface's language, kept per thread: the
+    /// language is the application's, one for every window, and content is built only on the
+    /// interface's thread (a test's harness has its own). Set from the stored setting by the
+    /// driver at each round, before its refreshes, and before it makes a window; by
+    /// `frame::refresh` from `FrameShown::language` and by `settings_window::refresh` from the
+    /// session, so a refresh without a round (a test's) builds in the stored language too.
+    static LANGUAGE: std::cell::RefCell<Language> =
+        std::cell::RefCell::new(Language::new(LanguageChoice::default().tag()));
+}
+
+/// Sets the interface's language for the widgets built from now on.
+pub(crate) fn set_language(language: Language) {
+    LANGUAGE.with(|current| *current.borrow_mut() = language);
+}
+
+/// The interface's language.
+pub(crate) fn language() -> Language {
+    LANGUAGE.with(|current| current.borrow().clone())
+}
+
+/// The text of a panel's text in the interface's language.
+pub(crate) fn text(texts: &Texts, text: &Text) -> String {
+    text_in(texts, &language(), text)
+}
+
+/// The text of a panel's text in `language`.
+pub(crate) fn text_in(texts: &Texts, language: &Language, text: &Text) -> String {
+    match text {
+        Text::Key(key) => texts
+            .get(language, key, &[])
+            .unwrap_or_else(|| key.id.clone()),
+        Text::Message { key, args } => texts
+            .get(language, key, args)
+            .unwrap_or_else(|| key.id.clone()),
+        Text::Plain(text) => text.clone(),
+        Text::Join(parts) => parts
+            .iter()
+            .map(|part| text_in(texts, language, part))
+            .collect(),
+    }
+}
+
+/// The widgets of `content`; `row` lays a top-level list out as a row. Acting widgets are added
+/// to `bound`.
+/// A [`Content::Entry`]'s list as the field shows it: its groups with a line between two, and
+/// its places with the rows of each.
+pub(crate) fn entry_list(
+    texts: &Texts,
+    rows: &[Vec<EntryRow>],
+    tabs: Option<&EntryTabs>,
+) -> (Vec<Row>, Option<Tabs>) {
+    let row = |row: &EntryRow| Row::Run {
+        title: text(texts, &row.label),
+        chord: row
+            .note
+            .as_ref()
+            .map_or_else(String::new, |n| text(texts, n)),
+        checked: row.chosen.then_some(true),
+        run: row.run.clone(),
+        swatch: None,
+    };
+    let groups = rows
+        .iter()
+        .map(|group| group.iter().map(row).collect::<Vec<_>>());
+    let rows = groups.collect::<Vec<_>>().join(&Row::Separator);
+    let tabs = tabs.map(|tabs| Tabs {
+        names: tabs
+            .tabs
+            .iter()
+            .map(|tab| text(texts, &tab.label))
+            .collect(),
+        runs: tabs.tabs.iter().map(|tab| tab.run.clone()).collect(),
+        rows: (tabs.tabs.iter())
+            .map(|tab| tab.rows.iter().map(row).collect())
+            .collect(),
+        chosen: tabs.chosen,
+    });
+    (rows, tabs)
+}
+
+/// An item of a tool's bar, built as in a row: its `Press` takes the focus as masonry's `Button`
+/// does. Elsewhere they stay out of the Tab order: `frame::refocus`
+/// gives the focus back to a text area and a choice from a list alone, so a
+/// focusable button in rows that Tab's command makes anew would lose it.
+pub(crate) fn bar_item(
+    texts: &Texts,
+    item: &Content,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    icon_press(texts, item, true, bound).unwrap_or_else(|| build(texts, item, true, bound))
+}
+
+/// A `Press` as a 24 × 24 icon button: on as the current tool and dimmed
+/// where not `enabled`; `focus`: it takes the focus. Any other content: none.
+fn icon_press(
+    texts: &Texts,
+    content: &Content,
+    focus: bool,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> Option<NewWidget<dyn Widget>> {
+    let Content::Press {
+        icon,
+        label,
+        run,
+        on,
+        enabled,
+    } = content
+    else {
+        return None;
+    };
+    let button = IconButton::new(*icon, &text(texts, label), *on, 24.0, 16.0);
+    let button = if *enabled { button } else { button.disabled() };
+    let button = NewWidget::new(if focus { button.focusable() } else { button });
+    bound.push((button.id(), Bound::Run(run.clone())));
+    Some(button.erased())
+}
+
+/// What a [`Content::Pick`] shows: the words of its `chosen` option and its list's rows.
+pub(crate) fn picked(texts: &Texts, options: &[PickOption], chosen: usize) -> (String, Vec<Row>) {
+    let row = |(index, one): (usize, &PickOption)| {
+        let [title, note] = [&one.name, &one.note].map(|of| text(texts, of));
+        if !one.enabled {
+            return Row::Gray { title, note };
+        }
+        Row::Run {
+            title,
+            chord: note,
+            checked: Some(index == chosen),
+            run: one.run.clone(),
+            swatch: None,
+        }
+    };
+    let rows = options.iter().enumerate().map(row).collect();
+    let given = options.get(chosen).map(|one| text(texts, &one.name));
+    (given.unwrap_or_default(), rows)
+}
+
+/// The [`Content::Detail`]s of a list, whose names share one column.
+pub(crate) fn details(texts: &Texts, items: &[Content]) -> Arc<Lines> {
+    let lines = items.iter().filter_map(|item| match item {
+        Content::Detail { name, value, .. } => Some([name, value].map(|of| text(texts, of))),
+        _ => None,
+    });
+    Lines::new(lines.collect(), NAME)
+}
+
+/// The widget of an item of a list with these `details`.
+pub(crate) fn build_listed(
+    texts: &Texts,
+    item: &Content,
+    details: &Arc<Lines>,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let Content::Detail { name, value, wrong } = item else {
+        return build(texts, item, false, bound);
+    };
+    let color = if *wrong {
+        WRONG
+    } else {
+        masonry::theme::TEXT_COLOR
+    };
+    let [name, value] =
+        [(name, SECONDARY), (value, color)].map(|(of, color)| wrapped(texts, of, color));
+    NewWidget::new(Detail::new(name, value, Arc::clone(details))).erased()
+}
+
+pub(crate) fn build(
+    texts: &Texts,
+    content: &Content,
+    row: bool,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    match content {
+        Content::Label(label) => NewWidget::new(Elided::new(text(texts, label))).erased(),
+        // The spacers are the gaps (the toolkit's default gap is not added), so the Pages
+        // drawer's rows fit its 240 pixels.
+        Content::Value { label, value } => NewWidget::new(
+            Flex::row()
+                .with_fixed(NewWidget::new(Label::new(text(texts, label))))
+                .with_fixed_spacer(12.0.px())
+                .with(NewWidget::new(Elided::new(text(texts, value))), 1.0),
+        )
+        .with_props(Gap::ZERO)
+        .erased(),
+        Content::Button {
+            label,
+            run,
+            enabled,
+        } => {
+            let mut button =
+                NewWidget::new(Button::with_text(text(texts, label))).disabled(!*enabled);
+            if !*enabled {
+                // The text dims; the toolkit's own black would stand out more than the enabled.
+                button = button.with_props(Background::Color(ZYNC_800));
+            }
+            bound.push((button.id(), Bound::Run(run.clone())));
+            button.erased()
+        }
+        Content::Toggle {
+            label,
+            on,
+            run,
+            enabled,
+        } => {
+            let label = text(texts, label);
+            toggle(&label, (*on, *enabled), run, LineBreaking::Overflow, bound)
+        }
+        Content::Choice {
+            label,
+            options,
+            chosen,
+        } => {
+            let shown: Vec<String> = options.iter().map(|(name, _)| text(texts, name)).collect();
+            let (choice, ids) = Choice::new(&text(texts, label), &shown, *chosen);
+            let choice = NewWidget::new(choice);
+            bound.push((choice.id(), Bound::Choice));
+            for (id, (_, run)) in ids.into_iter().zip(options) {
+                bound.push((id, Bound::Run(run.clone())));
+            }
+            choice.erased()
+        }
+        // the label right-aligned in its column, the control beside it, the note
+        // under the control, wrapping.
+        Content::Setting {
+            label,
+            control,
+            note,
+        } => {
+            // The label's line at the middle of a control's 26 pixels, of the 32 of a button beside
+            // it, or at the first line of a text or a checkbox's.
+            let button = |item: &Content| matches!(item, Content::Button { .. });
+            let top = match control.as_ref() {
+                Content::Label(_) => 0.0,
+                Content::Toggle { .. } => 1.0,
+                Content::List(items) if items.iter().any(button) => 7.0,
+                _ => 4.0,
+            };
+            let shown = text(texts, label);
+            let style = (ContentColor::new(SETTING_LABEL), Padding::top(top.px()));
+            let line = Flex::row()
+                .main_axis_alignment(MainAxisAlignment::End)
+                .cross_axis_alignment(CrossAxisAlignment::Start);
+            // A name of the user's or a file's may be longer than the column: it wraps in it,
+            // inside a word too.
+            let line = if matches!(label, Text::Join(parts) if matches!(parts.first(), Some(Text::Plain(_))))
+            {
+                let anywhere = StyleProperty::OverflowWrap(OverflowWrap::Anywhere);
+                let name = Label::new(shown)
+                    .with_style(anywhere)
+                    .with_text_alignment(TextAlign::End);
+                let name =
+                    NewWidget::new(name).with_props((LineBreaking::WordWrap, style.0, style.1));
+                line.with(name, 1.0)
+            } else {
+                line.with_fixed(NewWidget::new(Label::new(shown)).with_props(style))
+            };
+            let column = SizedBox::new(NewWidget::new(line)).width(SETTING_COLUMN.px());
+            let row = matches!(control.as_ref(), Content::List(_));
+            let control = match control.as_ref() {
+                // A text wraps in the column as the note does, never cut.
+                //
+                Content::Label(said) => NewWidget::new(Label::new(text(texts, said)))
+                    .with_props(LineBreaking::WordWrap)
+                    .erased(),
+                // A line led by an amount of the setting's own name says the name once, in the
+                // label column.
+                Content::List(items) if matches!(items.first(), Some(Content::Amount { label: own, .. }) if own == label) =>
+                {
+                    let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+                    for (at, item) in items.iter().enumerate() {
+                        let bare = match at {
+                            0 => amount_line(texts, item, true, bound),
+                            _ => None,
+                        };
+                        let built = bare.unwrap_or_else(|| build(texts, item, false, bound));
+                        line = line.with_fixed(built).with_fixed_spacer(12.0.px());
+                    }
+                    NewWidget::new(line).erased()
+                }
+                // The label column names it; Tab comes to it, as to the other settings.
+                Content::Pick {
+                    label,
+                    options,
+                    chosen,
+                } => {
+                    let (given, rows) = picked(texts, options, *chosen);
+                    let field = ZoomField::pick(&text(texts, label), given, rows).setting();
+                    let field = NewWidget::new(field);
+                    bound.push((field.id(), Bound::Pick));
+                    field.erased()
+                }
+                _ => build(texts, control, row, bound),
+            };
+            let mut right = Flex::column()
+                .cross_axis_alignment(CrossAxisAlignment::Start)
+                .with_fixed(control);
+            if let Some(note) = note {
+                let note = NewWidget::new(Label::new(text(texts, note)))
+                    .with_props((LineBreaking::WordWrap, ContentColor::new(SETTING_NOTE)));
+                bound.push((note.id(), Bound::Note));
+                right = right.with_fixed_spacer(4.0.px()).with_fixed(note);
+            }
+            NewWidget::new(
+                Flex::row()
+                    .cross_axis_alignment(CrossAxisAlignment::Start)
+                    .with_fixed(NewWidget::new(column))
+                    .with_fixed_spacer(12.0.px())
+                    .with(NewWidget::new(right), 1.0),
+            )
+            .erased()
+        }
+        Content::Field {
+            label,
+            value,
+            run,
+            key,
+        } => {
+            let shown = match value {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            // The text area under a parent that keeps its edit and the value in effect.
+            let field = NewWidget::new(Typed::new(shown));
+            bound.push((
+                field.id(),
+                Bound::Field {
+                    run: run.clone(),
+                    key: key.clone(),
+                },
+            ));
+            NewWidget::new(
+                Flex::row()
+                    .cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_fixed(NewWidget::new(Label::new(text(texts, label))))
+                    .with_fixed_spacer(8.0.px())
+                    .with_fixed(field),
+            )
+            .erased()
+        }
+        Content::Palette(groups) => {
+            let mut palette = Vec::new();
+            for group in groups {
+                let buttons = group.items.iter().map(|tool| {
+                    let name = text(texts, &tool.label);
+                    let (side, icon) = (palette::SIDE, palette::ICON);
+                    let button = IconButton::new(tool.icon, &name, tool.on, side, icon);
+                    let note = tool.note.as_ref().map(|note| text(texts, note));
+                    let button = button.in_palette(text(texts, &group.label), note);
+                    let button = NewWidget::new(button);
+                    bound.push((button.id(), Bound::Run(tool.run.clone())));
+                    button
+                });
+                palette.push((buttons.collect(), group.joined));
+            }
+            NewWidget::new(Palette::new(palette)).erased()
+        }
+        Content::Navigator(page) => {
+            let name = text(texts, &Text::Key(TextKey::panel_title(NAVIGATOR)));
+            let page = NewWidget::new(NavigatorView::new(page.clone(), name));
+            bound.push((page.id(), Bound::Navigate));
+            page.erased()
+        }
+        Content::ZoomRow { at, text: zoom } => {
+            let mut button = |id: CommandId, icon| {
+                let name = text(texts, &Text::Key(TextKey::command_title(id)));
+                let button = NewWidget::new(IconButton::new(icon, &name, false, 24.0, 18.0));
+                bound.push((button.id(), Bound::Run(Invocation::bare(id.as_str()))));
+                button
+            };
+            let minus = button(ZOOM_OUT, MINUS);
+            let plus = button(ZOOM_IN, PLUS);
+            let percent = text(texts, zoom);
+            let name = text(texts, &Text::Key(TextKey::message("frame-zoom")));
+            let slider = NewWidget::new(ZoomSlider::new(*at, name, percent.clone()));
+            bound.push((slider.id(), Bound::Navigate));
+            let label = Label::new(percent).with_text_alignment(TextAlign::End);
+            let label = NewWidget::new(label);
+            bound.push((label.id(), Bound::Note));
+            let label = SizedBox::new(label).width(PERCENT.px());
+            let row = Flex::row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_fixed(minus)
+                .with(slider, 1.0)
+                .with_fixed(plus)
+                .with_fixed(NewWidget::new(label));
+            let row = NewWidget::new(row).with_props(Gap::new(4.0.px()));
+            NewWidget::new(SizedBox::new(row).height(24.0.px())).erased()
+        }
+        Content::Picture(shown) => {
+            let picture = NewWidget::new(PictureView::new(shown, text(texts, &shown.name)));
+            let (panel, id) = (shown.panel.clone(), shown.id.clone());
+            bound.push((picture.id(), Bound::Picture { panel, id }));
+            picture.erased()
+        }
+        // The zoom row's form: the ends' text buttons in the places of
+        // its minus and plus.
+        Content::Slider {
+            label,
+            at,
+            text: shown,
+            ends,
+            run,
+            key,
+            max,
+        } => {
+            // Compact, 24 high as the zoom row's icon buttons, so the knob keeps its rail at the
+            // section's narrowest in either language.
+            let [first, last] = ends.each_ref().map(|(name, run)| {
+                let button = NewWidget::new(Button::with_text(text(texts, name)))
+                    .with_props(Padding::from_vh(0.0.px(), 5.0.px()));
+                bound.push((button.id(), Bound::Run(run.clone())));
+                NewWidget::new(SizedBox::new(button).height(24.0.px()))
+            });
+            let percent = text(texts, shown);
+            let slider = ZoomSlider::new(*at, text(texts, label), percent.clone());
+            let slider = NewWidget::new(slider);
+            bound.push((slider.id(), Bound::Slide(run.clone(), key.clone(), *max)));
+            let label = Label::new(percent).with_text_alignment(TextAlign::End);
+            let label = NewWidget::new(label);
+            bound.push((label.id(), Bound::Note));
+            let label = SizedBox::new(label).width(PERCENT.px());
+            let row = Flex::row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_fixed(first)
+                .with(slider, 1.0)
+                .with_fixed(last)
+                .with_fixed(NewWidget::new(label));
+            NewWidget::new(row).with_props(Gap::new(4.0.px())).erased()
+        }
+        Content::Stepped { amount, step } => {
+            let built = build(texts, amount, row, bound);
+            let field = bound.iter().rev().find_map(|(id, bind)| match bind {
+                Bound::Amount { .. } => Some(*id),
+                _ => None,
+            });
+            if let (Content::Amount { value, .. }, Some(field)) = (amount.as_ref(), field) {
+                bound.push((field, Bound::Stepped(*value, *step)));
+            }
+            built
+        }
+        Content::Link { label, tip, run } => {
+            let link = NewWidget::new(Link::new(text(texts, label), text(texts, tip)));
+            bound.push((link.id(), Bound::Run(run.clone())));
+            link.erased()
+        }
+        // Out of a tool's bar, which lays it out in rows: its items in a row.
+        Content::Bar {
+            needed,
+            last,
+            under,
+        } => {
+            let all = needed.iter().chain(last.as_deref()).chain(under);
+            build(texts, &Content::List(all.cloned().collect()), true, bound)
+        }
+        // A tool's button in a panel: the icon as the toolbar draws a tool's,
+        // pressed while it is the window's tool, its tip under it; its label beside it.
+        Content::Tool {
+            icon,
+            label,
+            tip,
+            on,
+            run,
+        } => {
+            let button = IconButton::new(*icon, &text(texts, tip), *on, 32.0, 20.0);
+            let button = NewWidget::new(button.tip(Side::Under));
+            bound.push((button.id(), Bound::Run(run.clone())));
+            NewWidget::new(
+                Flex::row()
+                    .cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_fixed(button.erased())
+                    .with_fixed_spacer(4.0.px())
+                    .with_fixed(NewWidget::new(Label::new(text(texts, label)))),
+            )
+            .with_props(Gap::ZERO)
+            .erased()
+        }
+        Content::Line(first, second) => {
+            let button = matches!(**first, Content::Button { .. });
+            let first = build(texts, first, false, bound);
+            let second = build(texts, second, false, bound);
+            let pair = Pair::new(first, second);
+            NewWidget::new(if button { pair.close() } else { pair }).erased()
+        }
+        Content::Entry {
+            label,
+            list,
+            value,
+            takes,
+            rows,
+            tabs,
+            wide,
+            ..
+        } => {
+            let given = text(texts, value);
+            let (rows, tabs) = entry_list(texts, rows, tabs.as_ref());
+            let (name, list) = (text(texts, label), text(texts, list));
+            let field = ZoomField::entry(&name, &list, given, rows).with_tabs(tabs);
+            let field = match takes {
+                Takes::Angle { .. } => field.wide(DEGREES),
+                _ if *wide => field.wide(NOTE_FIELD),
+                _ => field,
+            };
+            let field = NewWidget::new(field);
+            bound.extend(entry_bound(texts, content).map(|bind| (field.id(), bind)));
+            field.erased()
+        }
+        // `amount` gives one for every amount; the empty label is never made.
+        Content::Amount { .. } => amount_line(texts, content, false, bound)
+            .unwrap_or_else(|| NewWidget::new(Elided::new(String::new())).erased()),
+        Content::Count {
+            label,
+            value,
+            unit,
+            run,
+            key,
+        } => {
+            let count = Amount::count(text(texts, label), value.clone(), text(texts, unit));
+            let count = NewWidget::new(count);
+            let bind = Bound::Count {
+                run: run.clone(),
+                key: key.clone(),
+                given: value.clone(),
+            };
+            bound.push((count.id(), bind));
+            count.erased()
+        }
+        // Out of a tool's bar, out of the Tab order (`bar_item`); `icon_press` gives one for both,
+        // so the empty label is never made.
+        Content::Press { .. } => icon_press(texts, content, false, bound)
+            .unwrap_or_else(|| NewWidget::new(Elided::new(String::new())).erased()),
+        Content::Graph(graph) => {
+            let axes = graph.axes.each_ref().map(|axis| text(texts, axis));
+            let name = text(texts, &graph.label);
+            let marks = graph.marks.iter();
+            let runs = marks.map(|mark| (mark.run.clone(), mark.key.clone()));
+            let bind = Bound::Graph(runs.collect());
+            let graph = NewWidget::new(GraphView::new(graph.clone(), name, axes));
+            bound.push((graph.id(), bind));
+            graph.erased()
+        }
+        Content::Pick {
+            label,
+            options,
+            chosen,
+        } => {
+            let name = text(texts, label);
+            let (given, rows) = picked(texts, options, *chosen);
+            let field = NewWidget::new(ZoomField::pick(&name, given, rows));
+            bound.push((field.id(), Bound::Pick));
+            let label = NewWidget::new(Label::new(name)).erased();
+            NewWidget::new(Pair::new(label, field.erased())).erased()
+        }
+        Content::Colors {
+            label,
+            before,
+            options,
+            chosen,
+        } => {
+            let label = text(texts, label);
+            let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+            for (index, (name, color, run)) in options.iter().enumerate() {
+                let name = format!("{label}: {}", text(texts, name));
+                let square = Swatch::choice(*color, name, index == *chosen);
+                let square = NewWidget::new(square);
+                bound.push((square.id(), Bound::Swatch(run.clone())));
+                line = line.with_fixed(square);
+            }
+            let line = NewWidget::new(line).with_props(Gap::ZERO).erased();
+            match before {
+                Some(before) => {
+                    let before = build(texts, before, false, bound);
+                    NewWidget::new(Pair::new(before, line)).erased()
+                }
+                None => line,
+            }
+        }
+        // Rows in a list of their own, within a tool's settings: back to back, each across
+        // the list's width, as a section's.
+        Content::List(items) if items.iter().any(|item| matches!(item, Content::Row { .. })) => {
+            let mut list = Flex::column().cross_axis_alignment(CrossAxisAlignment::Stretch);
+            let details = details(texts, items);
+            for item in items {
+                list = list.with_fixed(build_listed(texts, item, &details, bound));
+            }
+            NewWidget::new(list).with_props(Gap::ZERO).erased()
+        }
+        Content::List(items) => {
+            let mut list = if row {
+                Flex::row().cross_axis_alignment(CrossAxisAlignment::Center)
+            } else {
+                Flex::column().cross_axis_alignment(CrossAxisAlignment::Start)
+            };
+            for item in items {
+                list = list.with_fixed(build(texts, item, false, bound));
+                if row {
+                    list = list.with_fixed_spacer(12.0.px());
+                }
+            }
+            NewWidget::new(list).erased()
+        }
+        Content::Tree(nodes) => {
+            let mut column = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
+            tree(texts, nodes, 0, &mut column, bound);
+            NewWidget::new(column).erased()
+        }
+        Content::Swatch { color, label, run } => {
+            swatch(square(color, run, bound), text(texts, label), 6.0, None)
+        }
+        Content::Swatches { colors, label } => swatch(
+            NewWidget::new(Swatch::of(colors, false)),
+            text(texts, label),
+            8.0,
+            None,
+        ),
+        Content::Eye {
+            label,
+            on,
+            run,
+            enabled,
+        } => {
+            let icon = if *on { EYE_OPEN } else { EYE_CLOSED };
+            let button = IconButton::new(icon, &text(texts, label), false, 24.0, 16.0);
+            let button = button.tip(Side::Left);
+            let eye = NewWidget::new(if *enabled { button } else { button.disabled() });
+            bound.push((eye.id(), Bound::Run(run.clone())));
+            eye.erased()
+        }
+        Content::Fold {
+            depth,
+            folded,
+            run,
+            label,
+        } => {
+            let indent = (16.0 * f64::from(*depth)).px();
+            let line = Flex::row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_fixed_spacer(indent);
+            let line = match folded {
+                Some(folded) => {
+                    let icon = if *folded { FOLDED } else { UNFOLDED };
+                    let name = text(texts, label);
+                    let fold = IconButton::new(icon, &name, false, 16.0, 16.0);
+                    let fold = fold.tip(Side::Left);
+                    // Its tooltip clear of the eyes' column too, left of it in the rows.
+                    let row = FOLD_AT + 16.0 * f64::from(*depth);
+                    fold.set_group(Rect::new(-row, 0.0, 16.0, 16.0));
+                    let fold = NewWidget::new(fold);
+                    if let Some(run) = run {
+                        bound.push((fold.id(), Bound::Run(run.clone())));
+                    }
+                    line.with_fixed(fold)
+                }
+                None => line.with_fixed_spacer(16.0.px()),
+            };
+            NewWidget::new(line).with_props(Gap::ZERO).erased()
+        }
+        Content::Mark { icon, label } => {
+            NewWidget::new(IconMark::new(*icon, text(texts, label))).erased()
+        }
+        Content::Meter { text: shown, area } => {
+            let area = area.as_ref().map(|area| text(texts, area));
+            let meter = NewWidget::new(Meter::new(text(texts, shown), area));
+            bound.push((meter.id(), Bound::Meter));
+            meter.erased()
+        }
+        Content::Cells(cells) => {
+            let cells = cells.iter().map(|cell| text(texts, cell)).collect();
+            let cells = NewWidget::new(Cells::new(cells));
+            bound.push((cells.id(), Bound::Cells));
+            cells.erased()
+        }
+        Content::Rule => NewWidget::new(Rule).erased(),
+        Content::Ruler { length, caption } => {
+            let caption = NewWidget::new(Label::new(text(texts, caption)))
+                .with_props(ContentColor::new(SETTING_NOTE));
+            NewWidget::new(crate::widgets::ruler::Ruler::new(*length, caption)).erased()
+        }
+        Content::Braille { label, cells } => {
+            let letters = cells.iter().map(|cell| {
+                let color = match cell.look {
+                    CellLook::Letter => masonry::theme::TEXT_COLOR,
+                    CellLook::Sign => SECONDARY,
+                    CellLook::Unknown | CellLook::Unsure => WRONG,
+                };
+                NewWidget::new(Label::new(cell.under.clone())).with_props(ContentColor::new(color))
+            });
+            let wrong =
+                |cell: &BrailleCell| matches!(cell.look, CellLook::Unknown | CellLook::Unsure);
+            let dots = (cells.iter())
+                .map(|cell| (cell.dots, wrong(cell), cell.framed))
+                .collect();
+            let line = crate::widgets::braille::BrailleLine::new(
+                text(texts, label),
+                dots,
+                letters.collect(),
+                masonry::theme::TEXT_COLOR,
+                WRONG,
+            );
+            NewWidget::new(line).erased()
+        }
+        Content::Part { text: name, mark } => {
+            let label = NewWidget::new(Label::new(text(texts, name)))
+                .with_props(ContentColor::new(SECONDARY));
+            let mut line = Flex::row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_fixed(label)
+                .with_fixed_spacer(8.0.px())
+                .with(NewWidget::new(Rule), 1.0);
+            if let Some((icon, tip)) = mark {
+                let mark = NewWidget::new(IconMark::new(*icon, text(texts, tip)));
+                line = line.with_fixed_spacer(4.0.px()).with_fixed(mark);
+            }
+            NewWidget::new(line).erased()
+        }
+        Content::Heading {
+            text: name,
+            tip,
+            right,
+            button,
+        } => {
+            let mut line = Flex::row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_fixed(NewWidget::new(Label::new(text(texts, name))));
+            if let Some(tip) = tip {
+                let name = text(texts, &Text::Key(TextKey::message("check-note")));
+                let tip = NewWidget::new(Tip::new(name, text(texts, tip)));
+                bound.push((tip.id(), Bound::Tip));
+                line = line.with_fixed_spacer(4.0.px()).with_fixed(tip);
+            }
+            let mut side = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+            if let Some(right) = right {
+                let right = NewWidget::new(Label::new(text(texts, right)))
+                    .with_props(ContentColor::new(SECONDARY));
+                bound.push((right.id(), Bound::Note));
+                side = side.with_fixed(right);
+            }
+            if let Some(button) = button {
+                let button = low(texts, button, bound);
+                side = side.with_fixed_spacer(8.0.px()).with_fixed(button);
+            }
+            let line = NewWidget::new(line).with_props(Gap::ZERO).erased();
+            let side = NewWidget::new(side).with_props(Gap::ZERO).erased();
+            NewWidget::new(Pair::new(line, side)).erased()
+        }
+        Content::Middle(label) => NewWidget::new(Elided::middle(text(texts, label))).erased(),
+        Content::Name(name) => {
+            let name = wrapped(texts, name, SECONDARY);
+            NewWidget::new(SizedBox::new(name).width(NAME.px())).erased()
+        }
+        // Out of a list of rows and of a hint: in the column of 86, which every such line has.
+        Content::Detail { .. } => build_listed(texts, content, &details(texts, &[]), bound),
+        Content::Buttons {
+            depth,
+            first,
+            second,
+        } => {
+            let first = low(texts, first, bound);
+            let buttons = match second {
+                Some(second) => {
+                    let pair = Pair::new(first, low(texts, second, bound)).close();
+                    NewWidget::new(pair).erased()
+                }
+                None => first,
+            };
+            let indent = Padding::left((16.0 * f64::from(*depth)).px());
+            NewWidget::new(SizedBox::new(buttons))
+                .with_props(indent)
+                .erased()
+        }
+        Content::Note(note) | Content::Warning(note) => {
+            let color = match content {
+                Content::Warning(_) => WARNING,
+                _ => SECONDARY,
+            };
+            let label = NewWidget::new(Label::new(text(texts, note)))
+                .with_props((LineBreaking::WordWrap, ContentColor::new(color)));
+            bound.push((label.id(), Bound::Note));
+            label.erased()
+        }
+        // Across the width it is offered, a flex row asking for all of it: the text cut before
+        // the slot at the right end, which is there in every state.
+        Content::Tipped { label, tip, remove } => {
+            let label = Elided::new(text(texts, label)).tip(Some(text(texts, tip)));
+            let slot = match remove {
+                Some(remove) => SizedBox::new(build(texts, remove, false, bound)),
+                None => SizedBox::empty(),
+            };
+            let slot = NewWidget::new(slot.size(SLOT.px(), SLOT.px()));
+            let line = Flex::row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .with(NewWidget::new(label), 1.0)
+                .with_fixed(slot);
+            NewWidget::new(line).with_props(Gap::ZERO).erased()
+        }
+        Content::Facts {
+            lead,
+            name,
+            warn,
+            right,
+            lines,
+        } => {
+            // the head as an ink row's swatch and name,
+            // or the name alone, a place at the right where there is one; the lines as
+            // `Content::Detail`'s without the indent.
+            let shown = text(texts, name);
+            let title = Elided::new(shown.clone()).tip(Some(shown));
+            let title = if *warn { title.color(WARNING) } else { title };
+            let title = NewWidget::new(title).erased();
+            let mut head = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+            head = match lead {
+                Lead::Swatch(color) => {
+                    let lead = Flex::row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_fixed(square(color, &None, bound))
+                        .with_fixed_spacer(8.0.px())
+                        .with(title, 1.0);
+                    head.with(NewWidget::new(lead).with_props(Gap::ZERO).erased(), 1.0)
+                }
+                Lead::Bare => head.with(title, 1.0),
+            };
+            if let Some(right) = right {
+                let right = NewWidget::new(Label::new(text(texts, right)))
+                    .with_props(ContentColor::new(SECONDARY));
+                head = head.with_fixed_spacer(8.0.px()).with_fixed(right);
+            }
+            let head = NewWidget::new(head).with_props(Gap::ZERO).erased();
+            let value = masonry::theme::TEXT_COLOR;
+            let lines = lines
+                .iter()
+                .flat_map(|line| match line {
+                    Fact::Line {
+                        name,
+                        value: shown,
+                        warn,
+                    } => {
+                        // A remark has no name row.
+                        let name = (!text(texts, name).is_empty())
+                            .then(|| wrapped(texts, name, SECONDARY));
+                        let color = if *warn { WARNING } else { value };
+                        vec![FactRow::Line(name, wrapped(texts, shown, color))]
+                    }
+                    Fact::Table { heads, rows } => {
+                        let cells = |cells: &[Text], color| {
+                            cells
+                                .iter()
+                                .map(|cell| wrapped(texts, cell, color))
+                                .collect()
+                        };
+                        let rows = rows.iter().map(|row| FactRow::Row(cells(row, value)));
+                        [FactRow::Heads(cells(heads, SECONDARY))]
+                            .into_iter()
+                            .chain(rows)
+                            .collect()
+                    }
+                })
+                .collect();
+            NewWidget::new(Facts::new(head, lines, NAME)).erased()
+        }
+        Content::KindMark { kind, tooltip } => {
+            NewWidget::new(KindMark::new(*kind, text(texts, tooltip))).erased()
+        }
+        Content::SubstrateRow {
+            colors,
+            label,
+            tooltip,
+            run,
+        } => {
+            let square = NewWidget::new(Swatch::of(colors, true));
+            bound.push((square.id(), Bound::Swatch(run.clone())));
+            // The eye's 24 empty and the 4 after it: the swatch stands where an ink row's does.
+            let line = Flex::row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_fixed_spacer(28.0.px())
+                .with(swatch(square, text(texts, label), 8.0, None), 1.0);
+            let row = NewWidget::new(InkRow::new(
+                NewWidget::new(line).with_props(Gap::ZERO).erased(),
+                false,
+                false,
+                true,
+                Some(text(texts, tooltip)),
+            ));
+            bound.push((
+                row.id(),
+                Bound::Row {
+                    run: None,
+                    context: None,
+                    hover: None,
+                },
+            ));
+            row.erased()
+        }
+        Content::Sortable { rows, keys, run } => {
+            let mut inner = Vec::new();
+            let rows = rows
+                .iter()
+                .map(|row| build(texts, row, false, &mut inner))
+                .collect();
+            // The swatches keep the pointer they capture: their click opens the picker.
+            let capturing = inner
+                .iter()
+                .filter(|(_, bound)| matches!(bound, Bound::Swatch(_)))
+                .map(|(id, _)| *id)
+                .collect();
+            bound.extend(inner);
+            let list = NewWidget::new(Sortable::new(rows, keys.clone(), capturing));
+            bound.push((list.id(), Bound::Sortable(*run)));
+            list.erased()
+        }
+        Content::Row {
+            items,
+            selected,
+            dimmed,
+            tooltip,
+            run,
+            context,
+            tree,
+            hover,
+        } => {
+            let tooltip = tooltip.as_ref().map(|tip| text(texts, tip));
+            // A line of words under a row with a mark, which runs nothing, says what that row is of
+            // (the Extensions tab): it is read whole, wrapped, the row as high as it.
+            let says = match &items[..] {
+                [Content::Mark { icon, .. }, Content::Label(says)]
+                    if *icon == Icon::NONE && run.is_none() && tree.is_none() =>
+                {
+                    Some(text(texts, says))
+                }
+                _ => None,
+            };
+            // A button of an extension's row, alone under it: as high as it, clear of the rows above
+            // and under by as much as their texts are.
+            let button = matches!(
+                &items[..],
+                [Content::Mark { icon, .. }, Content::Button { .. }]
+                    if *icon == Icon::NONE && run.is_none() && tree.is_none()
+            );
+            let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    line = line.with_fixed_spacer(4.0.px());
+                }
+                line = match item {
+                    // A first empty mark stands for a missing eye, before a switch for a
+                    // missing icon, so that the switches of a list stand in one column.
+                    Content::Mark { icon, .. } if index == 0 && *icon == Icon::NONE => {
+                        let switch = matches!(items.get(1), Some(Content::Toggle { .. }));
+                        line.with_fixed_spacer(if switch { 16.0 } else { 24.0 }.px())
+                    }
+
+                    Content::Swatch { color, label, run } => {
+                        let square = square(color, run, bound);
+                        // The row's tooltip is its name's: the toolkit never asks the row.
+                        let label = text(texts, label);
+                        line.with(swatch(square, label, 8.0, tooltip.clone()), 1.0)
+                    }
+                    Content::Swatches { colors, label } => {
+                        let square = NewWidget::new(Swatch::of(colors, false));
+                        let label = text(texts, label);
+                        line.with(swatch(square, label, 8.0, tooltip.clone()), 1.0)
+                    }
+                    Content::Label(_) if says.is_some() => {
+                        let says = Label::new(says.as_deref().unwrap_or_default());
+                        line.with(NewWidget::new(says).with_props(LineBreaking::WordWrap), 1.0)
+                    }
+                    Content::Label(_) | Content::Middle(_) | Content::Count { .. } => {
+                        line.with(build(texts, item, false, bound), 1.0)
+                    }
+                    _ => line.with_fixed(build(texts, item, false, bound)),
+                };
+            }
+            // A last mark keeps 8 to the row's right edge.
+            if matches!(items.last(), Some(Content::Mark { .. })) {
+                line = line.with_fixed_spacer(8.0.px());
+            }
+            let summary = items
+                .iter()
+                .any(|item| matches!(item, Content::Swatches { .. }));
+            // With the 3 a row that grows keeps above and under what it holds: 4.
+            let air = if button { 1.0 } else { 0.0 };
+            let row = NewWidget::new(
+                InkRow::new(
+                    NewWidget::new(line)
+                        .with_props((Gap::ZERO, Padding::from_vh(air.px(), Length::ZERO)))
+                        .erased(),
+                    *selected,
+                    *dimmed,
+                    summary,
+                    tooltip,
+                )
+                .tree(tree.map(|tree| (tree.level, tree.expanded)))
+                .hover(hover.is_some())
+                .grows(says.is_some() || button),
+            );
+            bound.push((
+                row.id(),
+                Bound::Row {
+                    run: run.clone(),
+                    context: context.clone(),
+                    hover: hover.clone(),
+                },
+            ));
+            row.erased()
+        }
+        Content::Group {
+            title,
+            folded,
+            run,
+            side,
+            content,
+        } => {
+            let title = text(texts, title);
+            let icon = if *folded { FOLDED } else { UNFOLDED };
+            let fold = IconButton::new(icon, &title, false, 24.0, 16.0);
+            let fold = NewWidget::new(fold.tip(Side::Left));
+            bound.push((fold.id(), Bound::Run(run.clone())));
+            let line = Flex::row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_fixed(fold)
+                .with(NewWidget::new(Elided::told(title)), 1.0);
+            let line = NewWidget::new(line);
+            // At the panel's least width the side, a choice, goes under the title.
+            let line = match side {
+                Some(side) => {
+                    let line = line.erased();
+                    let side = build(texts, side, false, bound);
+                    NewWidget::new(Pair::new(line, side)).erased()
+                }
+                None => line.erased(),
+            };
+            let mut column = Flex::column()
+                .cross_axis_alignment(CrossAxisAlignment::Start)
+                .with_fixed(line);
+            if !*folded {
+                let inner = build(texts, content, false, bound);
+                // A graph has its own room for the numbers at its left.
+                let own = matches!(**content, Content::Graph(_));
+                let indent = Padding::left(if own { 0.0 } else { 16.0 }.px());
+                column = column.with_fixed(NewWidget::new(wrap(inner)).with_props(indent));
+            }
+            NewWidget::new(column).erased()
+        }
+    }
+}
+
+/// A text button as wide as its text and as high as a line of 24, so that nothing moves when it
+/// comes or goes; its text is cut only where the whole line is narrower.
+fn low(
+    texts: &Texts,
+    (label, run): &(Text, Invocation),
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let label = NewWidget::new(Elided::new(text(texts, label)));
+    let button =
+        NewWidget::new(Button::new(label)).with_props(Padding::from_vh(0.0.px(), 8.0.px()));
+    bound.push((button.id(), Bound::Run(run.clone())));
+    let button = NewWidget::new(SizedBox::new(button).height(24.0.px()));
+    let line = Flex::row().with_fixed(button);
+    NewWidget::new(line).with_props(Gap::ZERO).erased()
+}
+
+/// A checkbox with its text, broken as `breaking` says, bound to `run`; `on`, and `enabled`: not,
+/// it shows its state and takes no click and no key.
+pub(crate) fn toggle(
+    text: &str,
+    (on, enabled): (bool, bool),
+    run: &Invocation,
+    breaking: LineBreaking,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let label = NewWidget::new(Label::new(text)).with_props(breaking);
+    let toggle = checkbox(on, label, enabled);
+    bound.push((toggle.id(), Bound::Run(run.clone())));
+    toggle.erased()
+}
+
+/// A checkbox `on` or not with its `label`; not `enabled`, disabled on the panel's ground, as a
+/// disabled button (the toolkit's own black would stand behind its label too).
+pub(crate) fn checkbox(on: bool, label: NewWidget<Label>, enabled: bool) -> NewWidget<Checkbox> {
+    let checkbox = NewWidget::new(Checkbox::from_label(on, label));
+    match enabled {
+        true => checkbox,
+        false => checkbox
+            .disabled(true)
+            .with_props(Background::Color(ZYNC_800)),
+    }
+}
+
+/// A swatch's square of `color`; with `run` clickable, bound to it.
+fn square(
+    color: &Option<[u8; 3]>,
+    run: &Option<Invocation>,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<Swatch> {
+    let colors: Vec<[u8; 3]> = color.iter().copied().collect();
+    let square = NewWidget::new(Swatch::of(&colors, run.is_some()));
+    if let Some(run) = run {
+        bound.push((square.id(), Bound::Swatch(run.clone())));
+    }
+    square
+}
+
+/// A name or a value of a line (`Content::Detail`, `Fact`): wrapped, and broken inside a word
+/// too, for a content may be one word of hundreds of characters and a word wider than the
+/// column goes on in the next line, not over its neighbor.
+fn wrapped(texts: &Texts, shown: &Text, color: masonry::peniko::Color) -> NewWidget<Label> {
+    let anywhere = StyleProperty::OverflowWrap(OverflowWrap::Anywhere);
+    NewWidget::new(Label::new(text(texts, shown)).with_style(anywhere))
+        .with_props((LineBreaking::WordWrap, ContentColor::new(color)))
+}
+
+/// A swatch's square, `gap` pixels, then its label, cut with "…", with the label's tooltip.
+fn swatch(
+    square: NewWidget<Swatch>,
+    label: String,
+    gap: f64,
+    tip: Option<String>,
+) -> NewWidget<dyn Widget> {
+    NewWidget::new(
+        Flex::row()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_fixed(square)
+            .with_fixed_spacer(gap.px())
+            .with(NewWidget::new(Elided::new(label).tip(tip)), 1.0),
+    )
+    .with_props(Gap::ZERO)
+    .erased()
+}
+
+/// The nodes of a tree, each indented by its level.
+fn tree(
+    texts: &Texts,
+    nodes: &[TreeNode],
+    level: u32,
+    column: &mut Flex,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) {
+    for node in nodes {
+        let indent = Padding::left((16.0 * f64::from(level)).px());
+        let widget = build(texts, &node.content, false, bound);
+        let row = NewWidget::new(wrap(widget)).with_props(indent);
+        let taken = std::mem::replace(column, Flex::column());
+        *column = taken.with_fixed(row);
+        tree(texts, &node.children, level + 1, column, bound);
+    }
+}
+
+/// A column of one widget that offers it the column's width, not more (a row would offer a
+/// child all it asks).
+fn wrap(widget: NewWidget<dyn Widget>) -> Flex {
+    Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_fixed(widget)
+}
+
+/// A bar's item in a short form with its whole name as the tooltip under it:
+/// a `Toggle`'s checkbox alone, or a `Button` with its short text; the name the
+/// inner control's for a screen reader (in a label laid in no width). The pointer is this
+/// widget's, for the toolkit gives a tooltip only to the widget under the pointer: a click submits
+/// `click` of `on` (a checkbox's state), bound as the control is; the focus, the keys and a screen
+/// reader's click are the control's own.
+pub(crate) struct Bare<A> {
+    inner: WidgetPod<dyn Widget>,
+    name: String,
+    on: bool,
+    click: fn(bool) -> A,
+    /// The checkbox's box, square, in the place of the inner control's own size.
+    square: bool,
+    enabled: bool,
+}
+
+impl<A: Send + std::fmt::Debug + 'static> Widget for Bare<A> {
+    type Action = A;
+
+    fn propagates_pointer_interaction(&self) -> bool {
+        false
+    }
+
+    fn accepts_tooltips(&self) -> bool {
+        true
+    }
+
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        match event {
+            PointerEvent::Down(e) if e.button == Some(PointerButton::Primary) => {
+                ctx.capture_pointer();
+                ctx.set_handled();
+            }
+            PointerEvent::Up(e) if e.button == Some(PointerButton::Primary) => {
+                if self.enabled && ctx.is_active() && ctx.is_hovered() {
+                    ctx.submit_action::<A>((self.click)(self.on));
+                }
+                ctx.set_handled();
+            }
+            _ => {}
+        }
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        if let Update::TooltipRequested(_) = event {
+            tip::show_beside(ctx, &self.name, Side::Under, ctx.content_box());
+        }
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.inner);
+    }
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        cross_length: Option<Length>,
+    ) -> Length {
+        if self.square {
+            // The checkbox's box, square.
+            return masonry::theme::BASIC_WIDGET_HEIGHT;
+        }
+        let (auto, none) = (LenDef::from(len_req), LayoutSize::NONE);
+        ctx.compute_length(&mut self.inner, auto, none, axis, cross_length)
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        ctx.run_layout(&mut self.inner, size);
+        ctx.place_child(&mut self.inner, Point::ORIGIN);
+        // The label past the box is not seen; the focus ring around the box is (3 = its 2 out and
+        // its width's half).
+        ctx.set_clip_path(size.to_rect().inflate(3.0, 3.0));
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::GenericContainer
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.inner.id()])
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("Bare", id = id.trace())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ifpdf_view_commands::LengthField;
+    use ifpdf_view_commands::Units::{self, Inches, Millimeters};
+
+    use super::typed;
+
+    /// A field showing `shown`, with `decimals` after the point in each unit.
+    fn field(shown: Units, decimals: [u8; 3]) -> LengthField {
+        let key = "unit".to_string();
+        LengthField {
+            shown,
+            decimals,
+            key,
+        }
+    }
+
+    /// a typed length by the unit written after it, the interface's word, the
+    /// short name or the inch's sign, else by the one shown; a fraction in inches alone.
+    /// a number without its zero, a whole and its fraction by a hyphen, the digits of the field's
+    /// own per unit.
+    #[test]
+    fn typed_lengths() {
+        let words = |words: [&str; 3]| words.map(str::to_string);
+        let (english, russian) = (words(["mm", "in", "pt"]), words(["мм", "дюйм", "пт"]));
+        let gauge = [2, 3, 2];
+        for (text, words, shown, length) in [
+            ("1.2 mm", &english, Inches, (1.2, Millimeters)),
+            ("1,2мм", &russian, Inches, (1.2, Millimeters)),
+            ("1/16 in", &russian, Millimeters, (1.0 / 16.0, Inches)),
+            ("1 1/2\"", &english, Millimeters, (1.5, Inches)),
+            ("1/16", &english, Inches, (1.0 / 16.0, Inches)),
+            ("0.047", &english, Inches, (0.047, Inches)),
+            ("5", &english, Inches, (5.0, Inches)),
+            (".4 mm", &english, Inches, (0.4, Millimeters)),
+            ("1-1/2 in", &english, Millimeters, (1.5, Inches)),
+        ] {
+            let read = typed(text, &field(shown, gauge), words);
+            assert_eq!(read, Some(length), "{text:?}");
+        }
+        let fine = typed("0.0079", &field(Inches, [2, 4, 2]), &english);
+        assert_eq!(fine, Some((0.0079, Inches)), "four digits in inches");
+        assert_eq!(typed("0.0079", &field(Inches, gauge), &english), None);
+        for (text, shown) in [
+            ("1/16", Millimeters),
+            ("1/0", Inches),
+            ("1/16 mm", Inches),
+            ("1.234 mm", Inches),
+            ("mm", Millimeters),
+            ("-1", Millimeters),
+            ("1.2 cm", Millimeters),
+            ("-1/2", Inches),
+            ("1-", Inches),
+        ] {
+            assert_eq!(
+                typed(text, &field(shown, gauge), &english),
+                None,
+                "{text:?}"
+            );
+        }
+    }
+}

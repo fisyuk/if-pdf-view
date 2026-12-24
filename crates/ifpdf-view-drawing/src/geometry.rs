@@ -1,0 +1,701 @@
+//! The painted geometry of a page: the
+//! engine's `ifpdf_geometry::PageGeometry`, walked once, and the edges within an area of the parts
+//! that count for the inks shown, as polylines. The engine's types stay inside [`Painted`]; every
+//! point is in the page's default user space, in points. A refusal is [`DrawError`]'s with the
+//! engine's code; a walk stopped by its cancel flag is [`DrawError::Canceled`]. A mode's
+//! outlines come from the same
+//! geometry: [`Painted::outlines`], with the crosses of the images' frames made after the walk.
+
+use ifpdf_geometry::{
+    Answer, Edge, Flow, Hit, Kind, Object, Options, PageGeometry, Paint, Part, Query, Region,
+    StrokeAs,
+};
+use ifpdf_host::Cancel;
+use ifpdf_view_document::Document;
+
+use crate::{DrawError, LayerChoice, canceled, engine_of, page_of, refused};
+
+/// The painted geometry of one page, walked once, with the crosses of its images'
+/// frames.
+#[derive(Debug)]
+pub struct Painted {
+    geometry: PageGeometry,
+    /// The cross of each visible image's and image mask's frame, by its object's index: its
+    /// lines, two points each.
+    crosses: Vec<(u32, Cross)>,
+    /// The code of the crosses' query's refusal: the frames have no crosses.
+    crosses_refused: Option<&'static str>,
+}
+
+/// The lines of an image's cross, two points each.
+type Cross = Vec<[[f64; 2]; 2]>;
+
+/// A point within this of the line through its neighbors is no corner of a frame,
+/// points.
+const COLLINEAR: f64 = 0.01;
+
+/// An edge of a part that counts: a polyline in default user space, a closed one ending at its
+/// first point, and the indices in the asked inks of those it counts by.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintedEdge {
+    pub points: Vec<[f64; 2]>,
+    pub inks: Vec<usize>,
+}
+
+impl Painted {
+    /// Walks `page` (numbered as [`crate::EngineRender`] asks the engine) of `document` under
+    /// `layers`, the annotations as the pictures draw them.
+    pub fn new(
+        document: &Document,
+        page: usize,
+        layers: &LayerChoice,
+        cancel: &Cancel,
+    ) -> Result<Painted, DrawError> {
+        let found = page_of(document, page)?;
+        let mut options = Options::default();
+        options.annotations = true;
+        options.layers = layers.engine();
+        options.cancel = cancel.clone();
+        let geometry = PageGeometry::new(engine_of(document)?, &found, &options)
+            .map_err(|error| geometry_error(error, cancel))?;
+        let (crosses, crosses_refused) = match frames(&geometry, cancel) {
+            Ok(crosses) => (crosses, None),
+            Err(DrawError::Canceled) => return Err(DrawError::Canceled),
+            Err(DrawError::Refused { code, .. } | DrawError::Reader { code, .. }) => {
+                (Vec::new(), Some(code))
+            }
+        };
+        Ok(Painted {
+            geometry,
+            crosses,
+            crosses_refused,
+        })
+    }
+
+    /// The code of the refusal of the query that gives the images' frames their crosses:
+    /// the frames are outlined without crosses.
+    pub fn crosses_refused(&self) -> Option<&'static str> {
+        self.crosses_refused
+    }
+
+    /// A mode's outlines within `area` (default user space,
+    /// `[x0, y0, x1, y1]`, half-open as the engine's), as polylines in default user space within
+    /// `tolerance` points: the fills' edges, the painted strokes' outlines (a
+    /// hairline as its center line), the shadings' bounds, and with `images` the images' frames
+    /// and the held crosses of those whose cross's box meets `area`, of the objects visible and
+    /// counting for `inks` (View's names of the inks shown). No work bound; a stop by `cancel` is
+    /// [`DrawError::Canceled`].
+    pub fn outlines(
+        &self,
+        area: [f64; 4],
+        tolerance: f64,
+        inks: &[&str],
+        images: bool,
+        cancel: &Cancel,
+    ) -> Result<Vec<Vec<[f64; 2]>>, DrawError> {
+        let mut query = Query::default();
+        query.region = Region::Rect(area);
+        query.tolerance = tolerance;
+        query.strokes = StrokeAs::Outline;
+        query.budget = None;
+        query.cancel = cancel.clone();
+        let mut found = Vec::new();
+        self.geometry
+            .edges(&query, &mut |hit: Hit<'_>| {
+                let image = matches!(hit.object.kind, Kind::Image | Kind::ImageMask);
+                let shown = images || !(image && hit.part == Part::Bounds);
+                if shown && !counted(hit.object, hit.part, inks).is_empty() {
+                    let lines = hit.edges.iter();
+                    found.extend(lines.filter_map(|edge| polyline(edge, hit.tolerance)));
+                }
+                Flow::Continue
+            })
+            .map_err(|error| geometry_error(error, cancel))?;
+        if images {
+            let objects = self.geometry.objects();
+            for (index, lines) in &self.crosses {
+                let Some(object) = objects.get(*index as usize) else {
+                    continue;
+                };
+                let [x0, y0, x1, y1] = area;
+                let [bx0, by0, bx1, by1] = lines_box(lines);
+                let meets = bx0 <= x1 && bx1 >= x0 && by0 <= y1 && by1 >= y0;
+                if meets && !counted(object, Part::Bounds, inks).is_empty() {
+                    found.extend(lines.iter().map(|line| line.to_vec()));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The edges within `area` (default user space, `[x0, y0, x1, y1]`, half-open as the
+    /// engine's) of the parts that count for `inks`, View's names of the inks shown,
+    /// as polylines within `tolerance` points (a curve at its hit's own tolerance, which may be
+    /// coarser), each with the indices in `inks` of those it counts by. `budget` is the work left
+    /// (the engine's `Query::budget`: the candidates of the page's index, the points flattened
+    /// and the polygon operations' points), lessened by this query's; `Ok(None)` where the engine
+    /// gave up at it, with nothing left.
+    pub fn edges(
+        &self,
+        area: [f64; 4],
+        tolerance: f64,
+        inks: &[&str],
+        budget: &mut u64,
+    ) -> Result<Option<Vec<PaintedEdge>>, DrawError> {
+        let mut query = Query::default();
+        query.region = Region::Rect(area);
+        query.tolerance = tolerance;
+        query.budget = Some(*budget);
+        let mut found = Vec::new();
+        let answer = self
+            .geometry
+            .edges(&query, &mut |hit: Hit<'_>| {
+                let by = counted(hit.object, hit.part, inks);
+                if !by.is_empty() {
+                    for edge in &hit.edges {
+                        if let Some(points) = polyline(edge, hit.tolerance) {
+                            found.push(PaintedEdge {
+                                points,
+                                inks: by.clone(),
+                            });
+                        }
+                    }
+                }
+                Flow::Continue
+            })
+            .map_err(|error| geometry_error(error, &query.cancel))?;
+        *budget = budget.saturating_sub(answer.work());
+        Ok(match answer {
+            Answer::GaveUp { .. } => {
+                *budget = 0;
+                None
+            }
+            _ => Some(found),
+        })
+    }
+}
+
+/// the indices in `shown` of the inks the part of
+/// `object` counts by; none for an object hidden by the layers or a form's box.
+fn counted(object: &Object, part: Part, shown: &[&str]) -> Vec<usize> {
+    let paint = match part {
+        _ if !object.visible || matches!(object.kind, Kind::Form) => None,
+        Part::Fill | Part::Bounds => object.fill.as_ref(),
+        Part::Stroke => object.stroke.as_ref(),
+        _ => None,
+    };
+    paint
+        .map(|paint| counts_by(paint, shown))
+        .unwrap_or_default()
+}
+
+/// the crosses of the frames of the page's visible images and image masks, by
+/// one query of their frames' whole rings over the box of their bounds grown by a point, the
+/// strokes as paths, at the engine's default tolerance, unbounded, stopped by `cancel`. None on a
+/// page without an image.
+fn frames(geometry: &PageGeometry, cancel: &Cancel) -> Result<Vec<(u32, Cross)>, DrawError> {
+    let image = |object: &&Object| {
+        object.visible
+            && matches!(object.kind, Kind::Image | Kind::ImageMask)
+            && object.bounds[0] <= object.bounds[2]
+            && object.bounds[1] <= object.bounds[3]
+    };
+    let images: Vec<&Object> = geometry.objects().iter().filter(image).collect();
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let [x0, y0, x1, y1] = (images.iter()).fold(
+        [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
+        |[x0, y0, x1, y1], object| {
+            let [a, b, c, d] = object.bounds;
+            [x0.min(a), y0.min(b), x1.max(c), y1.max(d)]
+        },
+    );
+    let mut query = Query::default();
+    query.region = Region::Rect([x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0]);
+    query.strokes = StrokeAs::Path;
+    query.budget = None;
+    query.cancel = cancel.clone();
+    let mut rings: Vec<(u32, Vec<Vec<[f64; 2]>>)> = Vec::new();
+    geometry
+        .edges(&query, &mut |hit: Hit<'_>| {
+            let object = hit.object;
+            if hit.part == Part::Bounds && image(&object) {
+                let found = hit.edges.iter();
+                let found = found.filter_map(|edge| polyline(edge, hit.tolerance));
+                match rings.iter_mut().find(|(index, _)| *index == object.index) {
+                    Some((_, held)) => held.extend(found),
+                    None => rings.push((object.index, found.collect())),
+                }
+            }
+            Flow::Continue
+        })
+        .map_err(|error| geometry_error(error, cancel))?;
+    Ok((rings.into_iter())
+        .map(|(index, rings)| (index, cross(&rings)))
+        .filter(|(_, lines)| !lines.is_empty())
+        .collect())
+}
+
+/// the cross of a frame given as its rings (closed polylines). One convex ring
+/// of four corners, after dropping each point within [`COLLINEAR`] of the line through its
+/// neighbors: its two diagonals, corner to corner. Any other frame: the two diagonals of its
+/// rings' box, kept only inside the frame, the parts between consecutive crossings with the rings
+/// whose midpoint is inside by the even-odd rule.
+pub(crate) fn cross(rings: &[Vec<[f64; 2]>]) -> Cross {
+    let rings: Vec<&[[f64; 2]]> = (rings.iter())
+        .map(|ring| match ring.split_last() {
+            Some((last, rest)) if rest.first() == Some(last) => rest,
+            _ => ring.as_slice(),
+        })
+        .filter(|ring| ring.len() >= 3)
+        .collect();
+    if let [ring] = rings.as_slice() {
+        let found = corners(ring);
+        if let [a, b, c, d] = found.as_slice()
+            && convex(&[*a, *b, *c, *d])
+        {
+            return vec![[*a, *c], [*b, *d]];
+        }
+    }
+    let all = rings.iter().flat_map(|ring| ring.iter());
+    let [x0, y0, x1, y1] = all.fold(
+        [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
+        |[x0, y0, x1, y1], [x, y]| [x0.min(*x), y0.min(*y), x1.max(*x), y1.max(*y)],
+    );
+    if !(x0 < x1 && y0 < y1) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for [a, b] in [[[x0, y0], [x1, y1]], [[x0, y1], [x1, y0]]] {
+        let at = |t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+        let mut cuts = vec![0.0, 1.0];
+        for ring in &rings {
+            cuts.extend(sides(ring).filter_map(|(p, q)| crossing(a, b, p, q)));
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|one, two| (*one - *two).abs() < 1e-9);
+        let mut kept: Option<[f64; 2]> = None;
+        for pair in cuts.windows(2) {
+            let &[from, to] = pair else {
+                continue;
+            };
+            if inside(&rings, at((from + to) / 2.0)) {
+                kept = Some(match kept {
+                    Some([start, end]) if end == from => [start, to],
+                    Some([start, end]) => {
+                        out.push([at(start), at(end)]);
+                        [from, to]
+                    }
+                    None => [from, to],
+                });
+            }
+        }
+        if let Some([start, end]) = kept {
+            out.push([at(start), at(end)]);
+        }
+    }
+    out
+}
+
+/// The corners of a ring without its closing point: each point within [`COLLINEAR`] of the line
+/// through its neighbors dropped, the neighbors being those left.
+fn corners(ring: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
+    for point in ring {
+        while let [.., before, last] = out.as_slice()
+            && off_line(*last, *before, *point) < COLLINEAR
+        {
+            out.pop();
+        }
+        out.push(*point);
+    }
+    while let [first, second, _, ..] = out.as_slice() {
+        let (first, second) = (*first, *second);
+        let [.., before, last] = out.as_slice() else {
+            break;
+        };
+        if off_line(*last, *before, first) < COLLINEAR {
+            out.pop();
+        } else if off_line(first, *last, second) < COLLINEAR {
+            out.remove(0);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// The sides of a ring without its closing point, the last one back to the first point.
+fn sides(ring: &[[f64; 2]]) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + '_ {
+    let next = ring.iter().cycle().skip(1);
+    ring.iter().zip(next).map(|(p, q)| (*p, *q))
+}
+
+/// The distance of `point` from the line through `a` and `b` (from `a` where they meet).
+fn off_line(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let length = dx.hypot(dy);
+    let (px, py) = (point[0] - a[0], point[1] - a[1]);
+    if length < 1e-12 {
+        return px.hypot(py);
+    }
+    (dx * py - dy * px).abs() / length
+}
+
+/// Four corners turning one way, none straight.
+fn convex(corners: &[[f64; 2]; 4]) -> bool {
+    let after = corners.iter().cycle().skip(2);
+    let turns = sides(corners)
+        .zip(after)
+        .map(|((a, b), c)| (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]));
+    let turns: Vec<f64> = turns.collect();
+    turns.iter().all(|turn| *turn > 0.0) || turns.iter().all(|turn| *turn < 0.0)
+}
+
+/// Where the segment `a`–`b` crosses the segment `p`–`q`, as the parameter along `a`–`b`; none
+/// where they are parallel or miss.
+fn crossing(a: [f64; 2], b: [f64; 2], p: [f64; 2], q: [f64; 2]) -> Option<f64> {
+    let (rx, ry) = (b[0] - a[0], b[1] - a[1]);
+    let (sx, sy) = (q[0] - p[0], q[1] - p[1]);
+    let denominator = rx * sy - ry * sx;
+    if denominator.abs() < 1e-12 {
+        return None;
+    }
+    let (wx, wy) = (p[0] - a[0], p[1] - a[1]);
+    let t = (wx * sy - wy * sx) / denominator;
+    let u = (wx * ry - wy * rx) / denominator;
+    let near = -1e-9..=1.0 + 1e-9;
+    (near.contains(&t) && near.contains(&u)).then_some(t.clamp(0.0, 1.0))
+}
+
+/// Inside the rings by the even-odd rule.
+fn inside(rings: &[&[[f64; 2]]], [x, y]: [f64; 2]) -> bool {
+    let mut odd = false;
+    for ring in rings {
+        for (p, q) in sides(ring) {
+            if (p[1] > y) != (q[1] > y) {
+                let at = p[0] + (y - p[1]) / (q[1] - p[1]) * (q[0] - p[0]);
+                if x < at {
+                    odd = !odd;
+                }
+            }
+        }
+    }
+    odd
+}
+
+/// The box of a cross's lines, `[x0, y0, x1, y1]`.
+fn lines_box(lines: &[[[f64; 2]; 2]]) -> [f64; 4] {
+    let points = lines.iter().flat_map(|line| line.iter());
+    points.fold(
+        [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
+        |[x0, y0, x1, y1], [x, y]| [x0.min(*x), y0.min(*y), x1.max(*x), y1.max(*y)],
+    )
+}
+
+/// the indices in `shown` of the inks a paint counts by. An ink of the paint at a tint
+/// above 0 or varying; where it reaches none of its inks, all of them; `All` and a paint with no
+/// inks, every ink shown.
+fn counts_by(paint: &Paint, shown: &[&str]) -> Vec<usize> {
+    if paint.inks.is_empty() || paint.inks.iter().any(|ink| ink.name == b"All") {
+        return (0..shown.len()).collect();
+    }
+    let reached: Vec<String> = paint
+        .inks
+        .iter()
+        .filter(|ink| ink.tint.is_none_or(|tint| tint > 0.0))
+        .map(|ink| ifpdf_view_document::info::name(&ink.name))
+        .collect();
+    let names = if reached.is_empty() {
+        let all = paint.inks.iter();
+        all.map(|ink| ifpdf_view_document::info::name(&ink.name))
+            .collect()
+    } else {
+        reached
+    };
+    (shown.iter().enumerate())
+        .filter(|(_, name)| names.iter().any(|one| one == *name))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// An edge as a polyline, a closed one ending at its first point; a subpath of cubics flattened
+/// within `tolerance`.
+fn polyline(edge: &Edge, tolerance: f64) -> Option<Vec<[f64; 2]>> {
+    let closed = |mut points: Vec<[f64; 2]>| {
+        if let (Some(first), Some(last)) = (points.first(), points.last())
+            && first != last
+        {
+            points.push(*first);
+        }
+        points
+    };
+    match edge {
+        Edge::Line {
+            points,
+            closed: true,
+        } => Some(closed(points.clone())),
+        Edge::Line { points, .. } | Edge::Hairline { points } => Some(points.clone()),
+        Edge::Curves {
+            start,
+            segments,
+            closed: shut,
+        } => {
+            let mut points = vec![*start];
+            let mut from = *start;
+            for &[one, two, to] in segments {
+                flatten([from, one, two, to], tolerance, &mut points);
+                from = to;
+            }
+            Some(if *shut { closed(points) } else { points })
+        }
+        _ => None,
+    }
+}
+
+/// A cubic by Wang's bound: `n = ⌈√(0.75 · L / tolerance)⌉` pieces of equal parameter, `L` the
+/// larger length of the control points' two second differences; one piece for a straight side.
+/// The points after the first go to `out`.
+fn flatten([p0, p1, p2, p3]: [[f64; 2]; 4], tolerance: f64, out: &mut Vec<[f64; 2]>) {
+    let second = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        (a[0] - 2.0 * b[0] + c[0]).hypot(a[1] - 2.0 * b[1] + c[1])
+    };
+    let most = second(p0, p1, p2).max(second(p1, p2, p3));
+    let pieces = (0.75 * most / tolerance).sqrt().ceil().clamp(1.0, 4096.0) as usize;
+    for k in 1..=pieces {
+        let t = k as f64 / pieces as f64;
+        let s = 1.0 - t;
+        let (a, b, c, d) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t);
+        out.push([
+            a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+            a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
+        ]);
+    }
+}
+
+/// The engine's refusal as View's: stopped where `cancel` is set, else its code.
+fn geometry_error(error: ifpdf_geometry::Error, cancel: &Cancel) -> DrawError {
+    if canceled(cancel) {
+        DrawError::Canceled
+    } else {
+        refused(error.code(), error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ifpdf_view_document::testing::{
+        EDGES_FADES, EDGES_PAGE, EDGES_PANEL, EDGES_PICTURE, EDGES_TURNED, edges_pdf, edges_turn,
+    };
+
+    use super::*;
+
+    const INKS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
+
+    fn near(a: [f64; 2], b: [f64; 2], within: f64) -> bool {
+        (a[0] - b[0]).hypot(a[1] - b[1]) <= within
+    }
+
+    /// A polyline of two points joining `a` and `b`, either way.
+    fn has_line(lines: &[Vec<[f64; 2]>], a: [f64; 2], b: [f64; 2]) -> bool {
+        lines.iter().any(|line| match line.as_slice() {
+            [p, q] => {
+                (near(*p, a, 0.01) && near(*q, b, 0.01)) || (near(*p, b, 0.01) && near(*q, a, 0.01))
+            }
+            _ => false,
+        })
+    }
+
+    /// A closed polyline lying on the boundary of `[x0, y0, x1, y1]` and reaching its four
+    /// corners.
+    fn has_frame(lines: &[Vec<[f64; 2]>], [x0, y0, x1, y1]: [f64; 4]) -> bool {
+        let on = |[x, y]: [f64; 2]| {
+            let side =
+                (x - x0).abs().min((x - x1).abs()) < 0.01 && (y0 - 0.01..=y1 + 0.01).contains(&y);
+            let level =
+                (y - y0).abs().min((y - y1).abs()) < 0.01 && (x0 - 0.01..=x1 + 0.01).contains(&x);
+            side || level
+        };
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        lines.iter().any(|line| {
+            line.len() > 4
+                && line.iter().all(|point| on(*point))
+                && corners
+                    .iter()
+                    .all(|corner| line.iter().any(|point| near(*point, *corner, 0.01)))
+        })
+    }
+
+    /// the outlines of `edges_pdf()`'s pages 1 and 2 through the engine.
+    #[test]
+    fn outlines_of_a_page() {
+        let document = Document::open(edges_pdf()).expect("edges_pdf opens");
+        let cancel = Cancel::new();
+        let one = Painted::new(&document, 1, &LayerChoice::Document, &cancel).expect("page 1");
+        assert_eq!(one.crosses_refused(), None);
+        let [w, h] = EDGES_PAGE;
+        let page = [-1.0, -1.0, w + 1.0, h + 1.0];
+        let inner = [60.0, 50.0, 100.0, 60.0];
+        let [x0, y0, x1, y1] = EDGES_PICTURE;
+        let diagonals = [[[x0, y0], [x1, y1]], [[x0, y1], [x1, y0]]];
+        for images in [true, false] {
+            let lines = one
+                .outlines(page, 0.1, &INKS, images, &cancel)
+                .expect("outlines");
+            assert_eq!(
+                has_frame(&lines, EDGES_PICTURE),
+                images,
+                "the picture's frame"
+            );
+            for fade in EDGES_FADES {
+                assert!(has_frame(&lines, fade), "the shading's bounds {fade:?}");
+            }
+            let within = one
+                .outlines(inner, 0.1, &INKS, images, &cancel)
+                .expect("outlines");
+            assert!(!has_frame(&within, EDGES_PICTURE));
+            for [a, b] in diagonals {
+                assert_eq!(has_line(&lines, a, b), images, "the cross on the page");
+                assert_eq!(
+                    has_line(&within, a, b),
+                    images,
+                    "the cross inside the picture"
+                );
+            }
+        }
+        // Page 2: page 1 as a form turned; the form's box is never outlined, its contents are.
+        let two = Painted::new(&document, 2, &LayerChoice::Document, &cancel).expect("page 2");
+        let (size, degrees) = EDGES_TURNED;
+        let turn = edges_turn(size, degrees);
+        let place = |[x, y]: [f64; 2]| {
+            let [a, b, c, d, e, f] = turn;
+            [a * x + c * y + e, b * x + d * y + f]
+        };
+        let page = [-1.0, -1.0, size[0] + 1.0, size[1] + 1.0];
+        let lines = two
+            .outlines(page, 0.1, &INKS, true, &cancel)
+            .expect("outlines");
+        let box_corners = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]].map(place);
+        let points = || lines.iter().flat_map(|line| line.iter());
+        assert!(
+            !points().any(|point| box_corners.iter().any(|corner| near(*point, *corner, 1.0))),
+            "the form's box"
+        );
+        let [px0, py0, _, _] = EDGES_PANEL;
+        assert!(
+            points().any(|point| near(*point, place([px0, py0]), 0.01)),
+            "the panel"
+        );
+        let [a, b, c, d] = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(place);
+        assert!(
+            has_line(&lines, a, c) && has_line(&lines, b, d),
+            "the turned picture's own corners"
+        );
+        // A cancel already set reaches the engine.
+        let set = Cancel::new();
+        set.cancel();
+        let stopped = one.outlines(page, 0.1, &INKS, true, &set);
+        assert!(matches!(stopped, Err(DrawError::Canceled)), "{stopped:?}");
+    }
+
+    /// the cross of frames `edges_pdf()` has not.
+    #[test]
+    fn the_cross_of_a_frame() {
+        // A rectangle turned by 30°, one point on a side between two corners.
+        let (sin, cos) = 30f64.to_radians().sin_cos();
+        let turn = |[x, y]: [f64; 2]| [10.0 + cos * x - sin * y, 20.0 + sin * x + cos * y];
+        let [a, b, c, d] = [[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]].map(turn);
+        let side = turn([40.0, 7.0]);
+        let lines = cross(&[vec![a, b, side, c, d, a]]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let joins = |p: [f64; 2], q: [f64; 2]| {
+            lines.iter().any(|[one, two]| {
+                (near(*one, p, 1e-9) && near(*two, q, 1e-9))
+                    || (near(*one, q, 1e-9) && near(*two, p, 1e-9))
+            })
+        };
+        assert!(joins(a, c) && joins(b, d), "{lines:?}");
+        // An L: its box's diagonals cut to the L.
+        let l = vec![
+            [0.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 10.0],
+            [10.0, 10.0],
+            [10.0, 40.0],
+            [0.0, 40.0],
+            [0.0, 0.0],
+        ];
+        let lines = cross(std::slice::from_ref(&l));
+        assert!(!lines.is_empty());
+        let open: &[[f64; 2]] = &l[..l.len() - 1];
+        let on_ring = |point: [f64; 2]| {
+            (0..open.len()).any(|index| {
+                let [p, q] = [open[index], open[(index + 1) % open.len()]];
+                let t = ((point[0] - p[0]) * (q[0] - p[0]) + (point[1] - p[1]) * (q[1] - p[1]))
+                    / ((q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2));
+                let t = t.clamp(0.0, 1.0);
+                near(
+                    point,
+                    [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])],
+                    1e-9,
+                )
+            })
+        };
+        for [p, q] in &lines {
+            let middle = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
+            assert!(inside(&[open], middle), "{p:?}–{q:?} leaves the L");
+            assert!(on_ring(*p) && on_ring(*q), "{p:?}–{q:?} ends off the ring");
+        }
+        let box_corner = |point: [f64; 2]| {
+            [[0.0, 0.0], [30.0, 40.0], [0.0, 40.0], [30.0, 0.0]]
+                .iter()
+                .any(|corner| near(point, *corner, 1e-9))
+        };
+        assert!(
+            lines.iter().any(|[p, q]| box_corner(*p) || box_corner(*q)),
+            "the box's diagonals"
+        );
+        // A rectangle with a rectangular hole: nothing of the cross inside the hole.
+        let outer = vec![
+            [0.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 40.0],
+            [0.0, 40.0],
+            [0.0, 0.0],
+        ];
+        let hole = vec![
+            [10.0, 10.0],
+            [10.0, 30.0],
+            [30.0, 30.0],
+            [30.0, 10.0],
+            [10.0, 10.0],
+        ];
+        let lines = cross(&[outer, hole]);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        for [p, q] in &lines {
+            for t in [0.01, 0.5, 0.99] {
+                let [x, y] = [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])];
+                assert!(
+                    !((10.0..=30.0).contains(&x) && (10.0..=30.0).contains(&y)),
+                    "{p:?}–{q:?}"
+                );
+            }
+        }
+    }
+}

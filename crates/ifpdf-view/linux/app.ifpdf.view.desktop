@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ifPDF View
+Comment=View production PDF for print
+Exec=ifpdf-view %F
+TryExec=ifpdf-view
+Icon=app.ifpdf.view
+Terminal=false
+MimeType=application/pdf;
+Categories=Graphics;Viewer;

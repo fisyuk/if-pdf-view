@@ -1,0 +1,25 @@
+[package]
+name = "ifpdf-view-gauge"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The Size Gauge (`view.gauge`), built-in extensions on View's interface: the
+# interface and the guests' shared formatting alone, no crate of View with a session, no engine
+# crate.
+#
+[dependencies]
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+ifpdf-view-guests = { path = "../ifpdf-view-guests" }
+ifpdf-view-tape = { path = "../ifpdf-view-tape" }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+# The tests' reach of the gauge's state: the command `gauge.state` (no menu, not offered by the MCP
+# server), and the giver of made-up sizes; turned on only by the dev-dependencies of
+# `ifpdf-view-commands` and `ifpdf-view`.
+testing = []

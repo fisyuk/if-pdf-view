@@ -1,0 +1,345 @@
+//! A one-line label that ends in "…" when its width is short of its text,
+//! so a panel's rows keep the
+//! panel's width. Its text and styles are a masonry `Label`'s, its color the text color or one of
+//! its own. It asks for its whole
+//! text's width at most and for the width of "…" at least; laid out narrower than its text it
+//! shows the longest start of the text that fits with "…" after it.
+
+use masonry::accesskit::{Node, Role};
+use masonry::core::{
+    AccessCtx, ArcStr, BrushIndex, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, MutateCtx,
+    PaintCtx, PropertiesMut, PropertiesRef, RegisterCtx, StyleSet, Update, UpdateCtx, Widget,
+    WidgetId, WidgetMut, render_text,
+};
+use masonry::imaging::Painter;
+use masonry::kurbo::{Affine, Axis, Size};
+use masonry::layout::{AsUnit, LenReq, Length};
+use masonry::parley::{FontContext, Layout, LayoutContext};
+use masonry::peniko::Color;
+use masonry::{TextAlign, TextAlignOptions, theme};
+use tracing::{Span, trace_span};
+
+use super::tip;
+
+/// The mark of an elided end.
+const ELLIPSIS: &str = "…";
+
+/// `text` laid out as a masonry `Label` in `styles` lays it out, its lines broken at `width`.
+pub(crate) fn lay_text(
+    font: &mut FontContext,
+    layout: &mut LayoutContext<BrushIndex>,
+    styles: &StyleSet,
+    text: &str,
+    width: Option<f32>,
+) -> Layout<BrushIndex> {
+    let mut builder = layout.ranged_builder(font, text, 1.0, true);
+    for style in styles.inner().values() {
+        builder.push_default(style.to_owned());
+    }
+    let mut built = Layout::new();
+    builder.build_into(&mut built, text);
+    built.break_all_lines(width);
+    built.align(TextAlign::Start, TextAlignOptions::default());
+    built
+}
+
+/// A context that lays text out.
+pub(crate) trait TextCtx {
+    fn contexts(&mut self) -> (&mut FontContext, &mut LayoutContext<BrushIndex>);
+}
+
+impl TextCtx for EventCtx<'_> {
+    fn contexts(&mut self) -> (&mut FontContext, &mut LayoutContext<BrushIndex>) {
+        self.text_contexts()
+    }
+}
+
+impl TextCtx for MeasureCtx<'_> {
+    fn contexts(&mut self) -> (&mut FontContext, &mut LayoutContext<BrushIndex>) {
+        self.text_contexts()
+    }
+}
+
+impl TextCtx for LayoutCtx<'_> {
+    fn contexts(&mut self) -> (&mut FontContext, &mut LayoutContext<BrushIndex>) {
+        self.text_contexts()
+    }
+}
+
+impl TextCtx for MutateCtx<'_> {
+    fn contexts(&mut self) -> (&mut FontContext, &mut LayoutContext<BrushIndex>) {
+        self.text_contexts()
+    }
+}
+
+/// The width of the widest of `texts`, each on one line in the toolkit's normal style; 0 of none.
+pub(crate) fn widest(
+    ctx: &mut impl TextCtx,
+    texts: impl IntoIterator<Item = impl AsRef<str>>,
+) -> f64 {
+    let mut styles = StyleSet::new(theme::TEXT_SIZE_NORMAL);
+    theme::default_text_styles(&mut styles);
+    let (font, layout) = ctx.contexts();
+    let widths = texts.into_iter().map(|text| {
+        let laid = lay_text(font, layout, &styles, text.as_ref(), None);
+        f64::from(laid.width())
+    });
+    widths.fold(0.0, f64::max)
+}
+
+pub(crate) struct Elided {
+    text: ArcStr,
+    styles: StyleSet,
+    /// The whole text's layout, once built.
+    whole: Option<Layout<BrushIndex>>,
+    /// The width of "…" alone, once built.
+    least: f64,
+    /// The shown layout and the width it was made for.
+    shown: Option<(f64, Layout<BrushIndex>)>,
+    /// The text a resting pointer shows.
+    tip: Option<String>,
+    /// The text a resting pointer shows is its own whole one, while it is cut.
+    told: bool,
+    /// Cut in its middle: its end stays.
+    middle: bool,
+    color: Color,
+}
+
+impl Elided {
+    pub(crate) fn new(text: impl Into<ArcStr>) -> Elided {
+        let mut styles = StyleSet::new(theme::TEXT_SIZE_NORMAL);
+        theme::default_text_styles(&mut styles);
+        Elided {
+            text: text.into(),
+            styles,
+            whole: None,
+            least: 0.0,
+            shown: None,
+            tip: None,
+            told: false,
+            middle: false,
+            color: theme::TEXT_COLOR,
+        }
+    }
+
+    /// Cut in its middle, the halves of one length in characters, with the whole text as its tip.
+    pub(crate) fn middle(text: impl Into<ArcStr>) -> Elided {
+        let text: ArcStr = text.into();
+        let tip = Some(text.to_string());
+        Elided {
+            middle: true,
+            ..Elided::new(text).tip(tip)
+        }
+    }
+
+    /// Under a resting pointer it shows its own whole text, whatever that is then, and only while it
+    /// is cut. Chosen as it is made: the toolkit asks once, as the widget is added, whether it takes
+    /// the pointer and a tooltip (masonry_core 0.5.0, `src/passes/update.rs`).
+    pub(crate) fn told(text: impl Into<ArcStr>) -> Elided {
+        Elided {
+            told: true,
+            ..Elided::new(text)
+        }
+    }
+
+    /// Shows `tip` under a resting pointer; with none the label stays transparent to the
+    /// pointer. The toolkit asks only the innermost widget for a tooltip, never the row around
+    /// this label.
+    pub(crate) fn tip(mut self, tip: Option<String>) -> Elided {
+        self.tip = tip;
+        self
+    }
+
+    /// Drawn in `color`. The property `ContentColor` does nothing here: for a widget not in the
+    /// toolkit's own set its default is black.
+    pub(crate) fn color(mut self, color: Color) -> Elided {
+        self.color = color;
+        self
+    }
+
+    /// Another text: laid out again.
+    pub(crate) fn set_text(this: &mut WidgetMut<'_, Self>, text: impl Into<ArcStr>) {
+        this.widget.text = text.into();
+        this.widget.whole = None;
+        this.widget.shown = None;
+        this.ctx.request_layout();
+    }
+
+    /// The whole text, elided or not.
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> &ArcStr {
+        &self.text
+    }
+
+    /// The width of the text as it is drawn, elided or not.
+    #[cfg(test)]
+    pub(crate) fn drawn_width(&self) -> f64 {
+        let shown = self.shown.as_ref().map(|(_, shown)| shown);
+        let drawn = shown.or(self.whole.as_ref());
+        drawn.map_or(0.0, |drawn| f64::from(drawn.width()))
+    }
+
+    fn lay(
+        &self,
+        font: &mut FontContext,
+        layout: &mut LayoutContext<BrushIndex>,
+        text: &str,
+    ) -> Layout<BrushIndex> {
+        lay_text(font, layout, &self.styles, text, None)
+    }
+
+    fn ensure_whole(&mut self, font: &mut FontContext, layout: &mut LayoutContext<BrushIndex>) {
+        if self.whole.is_none() {
+            let whole = self.lay(font, layout, &self.text);
+            self.least = f64::from(self.lay(font, layout, ELLIPSIS).width());
+            self.whole = Some(whole);
+        }
+    }
+
+    /// The whole text's width, once laid out.
+    pub(crate) fn whole_width(&self) -> f64 {
+        self.whole
+            .as_ref()
+            .map_or(0.0, |whole| f64::from(whole.width()))
+    }
+}
+
+impl Widget for Elided {
+    type Action = ();
+
+    fn accepts_pointer_interaction(&self) -> bool {
+        self.told || self.tip.is_some()
+    }
+
+    fn accepts_tooltips(&self) -> bool {
+        self.told || self.tip.is_some()
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        let Update::TooltipRequested(at) = event else {
+            return;
+        };
+        if self.told && self.shown.is_some() {
+            tip::show(ctx, &self.text, *at);
+        } else if let Some(tip) = &self.tip {
+            tip::show(ctx, tip, *at);
+        }
+    }
+
+    fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        let (font, layout) = ctx.text_contexts();
+        self.ensure_whole(font, layout);
+        let whole = self.whole_width();
+        if axis == Axis::Vertical {
+            return self
+                .whole
+                .as_ref()
+                .map_or(0.0, |whole| f64::from(whole.height()))
+                .px();
+        }
+        match len_req {
+            LenReq::MinContent => self.least.min(whole),
+            LenReq::MaxContent => whole,
+            LenReq::FitContent(space) => whole.min(space.get().max(self.least.min(whole))),
+        }
+        .px()
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        let (font, layout) = ctx.text_contexts();
+        self.ensure_whole(font, layout);
+        let width = size.width;
+        let fits = self.whole_width() <= width + 0.01;
+        if fits {
+            self.shown = None;
+        } else if self.shown.as_ref().is_none_or(|(at, _)| *at != width) {
+            // The longest start of the text, at a character boundary, that fits with "…"; cut in
+            // the middle, as many characters in two halves, the first the longer by one.
+            let ends: Vec<usize> = self.text.char_indices().map(|(at, _)| at).collect();
+            let (mut low, mut high) = (0, ends.len());
+            let mut best = self.lay(font, layout, ELLIPSIS);
+            while low < high {
+                let mid = (low + high).div_ceil(2);
+                let at = |index: usize| ends.get(index).copied().unwrap_or(self.text.len());
+                let tail = if self.middle { mid / 2 } else { 0 };
+                let start = self
+                    .text
+                    .get(..at(mid - tail))
+                    .unwrap_or_default()
+                    .trim_end();
+                let end = self.text.get(at(ends.len() - tail)..).unwrap_or_default();
+                let tried = self.lay(font, layout, &format!("{start}{ELLIPSIS}{end}"));
+                if f64::from(tried.width()) <= width + 0.01 {
+                    best = tried;
+                    low = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            self.shown = Some((width, best));
+        }
+        let shown = self.shown.as_ref().map(|(_, shown)| shown);
+        if let Some(line) = shown.or(self.whole.as_ref()).and_then(|l| l.get(0)) {
+            let baseline = f64::from(line.metrics().baseline);
+            ctx.set_baselines(baseline, baseline);
+        } else {
+            ctx.clear_baselines();
+        }
+        // With the padding, as a masonry `Label` clips: the status line's text is higher than its
+        // content box.
+        let border_box = size.to_rect() + ctx.border_box_insets();
+        ctx.set_clip_path(border_box);
+    }
+
+    fn paint(
+        &mut self,
+        _ctx: &mut PaintCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        painter: &mut Painter<'_>,
+    ) {
+        let shown = self.shown.as_ref().map(|(_, shown)| shown);
+        if let Some(layout) = shown.or(self.whole.as_ref()) {
+            render_text(
+                painter,
+                Affine::IDENTITY,
+                layout,
+                &[self.color.into()],
+                true,
+            );
+        }
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::Label
+    }
+
+    fn accessibility(
+        &mut self,
+        _ctx: &mut AccessCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        node: &mut Node,
+    ) {
+        node.set_value(self.text.to_string());
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::new()
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("Elided", id = id.trace())
+    }
+
+    fn get_debug_text(&self) -> Option<String> {
+        Some(self.text.to_string())
+    }
+}

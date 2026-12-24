@@ -1,0 +1,176 @@
+//! Errors as codes with arguments: a person reads the message `error-<code>` of the
+//! texts in his language; a log or an MCP client reads the code.
+
+use std::fmt;
+
+/// An error of a command, a registration or a text table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    /// One of [`ERROR_CODES`], or an extension's own code.
+    pub code: &'static str,
+    /// The arguments of the message, by name.
+    pub args: Vec<(&'static str, String)>,
+}
+
+impl Error {
+    pub fn new(code: &'static str) -> Error {
+        Error {
+            code,
+            args: Vec::new(),
+        }
+    }
+
+    /// The error with one more argument.
+    pub fn arg(mut self, name: &'static str, value: impl fmt::Display) -> Error {
+        self.args.push((name, value.to_string()));
+        self
+    }
+
+    /// The value of the argument `name`.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.args
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The refusal of an extension that is off, by the user's switch or because it cannot be used
+    /// now: nothing is wrong, and it is asked again once the extension is on.
+    pub(crate) fn of_one_off(&self) -> bool {
+        matches!(self.code, "extension.off" | "extension.unavailable")
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.code)?;
+        for (index, (name, value)) in self.args.iter().enumerate() {
+            let lead = if index == 0 { ": " } else { ", " };
+            write!(f, "{lead}{name} = {value}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Every error code of this crate; each has the message `error-<code, '.' replaced by '-'>` in
+/// English and Russian.
+pub const ERROR_CODES: [&str; 116] = [
+    "command.id",
+    "command.taken",
+    "command.chord",
+    "command.schema",
+    "command.unknown",
+    "command.settings",
+    "command.output",
+    "command.panicked",
+    "command.window",
+    "command.reserved",
+    "panel.context",
+    "panel.unknown",
+    "tool.unknown",
+    "tool.unavailable",
+    "tool.gate",
+    "check.unknown",
+    "arrangement.read",
+    "point.name",
+    "point.taken",
+    "extension.taken",
+    "extension.off",
+    "extension.unavailable",
+    "extension.stopped",
+    "attendant.stopped",
+    "extension.outside",
+    "extension.failed",
+    "format.failed",
+    "text.syntax",
+    "text.language",
+    "text.taken",
+    "job.panicked",
+    "job.stopped",
+    "frame.stopped",
+    "open.host",
+    "open.pdf",
+    "structure.read",
+    "file.reveal",
+    "page.picture",
+    "save.open",
+    "open.empty",
+    "open.path",
+    "open.command",
+    "draw.page",
+    "draw.empty",
+    "info.read",
+    "ink.unknown",
+    "ink.lab.refused",
+    "layer.unknown",
+    "layer.locked",
+    "layer.inert",
+    "substrate.lab.refused",
+    "overlap.inks",
+    "overlap.twice",
+    "overlap.none",
+    "flexo.prints",
+    "flexo.range",
+    "flexo.none",
+    "flexo.read",
+    "flexo.form",
+    "flexo.xml",
+    "flexo.short",
+    "flexo.line",
+    "flexo.columns",
+    "flexo.fractions",
+    "flexo.damaged",
+    "flexo.points",
+    "flexo.many",
+    "flexo.nothing",
+    "flexo.first",
+    "flexo.at",
+    "misregistration.apart",
+    "barcodes.page",
+    "barcodes.frame-large",
+    "barcodes.outside",
+    "barcodes.row",
+    "omitted.object",
+    "repaired.defect",
+    "repeat.off",
+    "repeat.frame",
+    "repeat.own",
+    "repeat.amount",
+    "repeat.die",
+    "repeat.die-none",
+    "repeat.ink",
+    "repeat.step",
+    "repeat.no-shape",
+    "meter.outside",
+    "meter.full",
+    "tape.outside",
+    "gauge.outside",
+    "log.write",
+    "report.write",
+    "report.attach",
+    "report.picture",
+    "report.large",
+    "report.service",
+    "report.field",
+    "report.refused",
+    "report.room",
+    "report.upload",
+    "report.network",
+    "update.state",
+    "update.network",
+    "update.answer",
+    "update.signature",
+    "update.older",
+    "update.checksum",
+    "update.space",
+    "update.folder",
+    "update.format",
+    "update.changed",
+    "update.open",
+    "update.interrupted",
+    "update.denied",
+    "reopen.gone",
+    "view.preparing",
+];

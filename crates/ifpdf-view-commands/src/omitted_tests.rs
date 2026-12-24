@@ -1,0 +1,1507 @@
+//!
+//! what the engine left out of the part of the page the window
+//! shows and what it repaired there: Messages, Pages, the status part, the triangle, the wrench and
+//! the frames, `omitted.show` and `omitted.list`, `repaired.show` and `repaired.list`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use ifpdf_view_document::Document;
+use ifpdf_view_drawing::{
+    Composite, DrawError, EngineRender, Kind, NOT_DRAWN_YET_CODE, Omission, PageNote, PageNotes,
+    PlatesRequest, Render, Repair, ShownInks, Tile, testing as drawn,
+};
+use serde_json::{Value, json};
+
+use super::super::{Session, WindowId};
+use super::REPAIRED_ICON;
+use crate::jobs::Jobs;
+use crate::panels::WRONG_ICON;
+use crate::session::tests::to_corner;
+use crate::view::DrawState;
+use crate::{
+    Content, Error, Language, Mark, Mods, Overlay, PanelView, PointerEvent, PointerKind,
+    PointerShape, Registrar, RunContext, Shape, Space, Style, SurfacePoint, Text, TextKey,
+    ViewExtension,
+};
+
+/// The sides of the stub's pages in points.
+const SIDE: f64 = 100.0;
+
+/// A stub whose plates come with sets of our own for some pages: notes by `PageNote::new`,
+/// omissions by `Omission::new` and repairs by `Repair::new`; once `turned` is on, those of
+/// `later` for its pages instead.
+#[derive(Default)]
+struct Noted {
+    pages: HashMap<usize, PageNotes>,
+    later: HashMap<usize, PageNotes>,
+    turned: Arc<AtomicBool>,
+}
+
+fn raster(ppi: u32) -> (u32, u32) {
+    let side = (SIDE * f64::from(ppi) / 72.0).ceil() as u32;
+    (side, side)
+}
+
+impl Render for Noted {
+    fn plates_noted(
+        &self,
+        document: &Document,
+        request: &PlatesRequest,
+    ) -> Result<(Vec<Tile>, PageNotes), DrawError> {
+        let later = (self.later.get(&request.page)).filter(|_| self.turned.load(Ordering::SeqCst));
+        let notes = later.or_else(|| self.pages.get(&request.page));
+        let notes = notes.cloned().unwrap_or_default();
+        Ok((self.plates(document, request)?, notes))
+    }
+
+    fn plates(&self, document: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+        drawn::plates(document.hash(), raster(request.ppi), request)
+    }
+
+    fn composite(&self, _: &Document, tile: &Tile, i: &ShownInks) -> Result<Composite, DrawError> {
+        Ok(drawn::composite(tile, i))
+    }
+
+    fn swatch(&self, _: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
+        Ok(drawn::swatch(equivalent))
+    }
+
+    fn from_lab(&self, _: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        Ok(drawn::from_lab(lab))
+    }
+
+    fn to_lab(&self, _: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        Ok(drawn::to_lab(rgb))
+    }
+
+    fn size(&self, _: &Document, _: usize) -> Result<[f64; 2], DrawError> {
+        Ok([SIDE, SIDE])
+    }
+
+    fn raster(&self, _: &Document, _: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+        Ok(raster(ppi))
+    }
+}
+
+struct Bench {
+    session: Session,
+    registrar: Registrar,
+    jobs: Jobs,
+    window: WindowId,
+}
+
+impl Bench {
+
+
+    fn new(name: &str, render: Noted) -> Bench {
+        let file = ifpdf_view_document::testing::omissions_pdf();
+        Bench::of(name, Arc::new(render), &file)
+    }
+
+    /// The file `bytes` drawn by `render`, page 1 shown.
+    fn of(name: &str, render: Arc<dyn Render>, bytes: &[u8]) -> Bench {
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).unwrap();
+        let mut session = Session::new(render);
+        // The panels known, so that `window.drawer` opens Messages.
+        let tools = registrar.tools().map(|(_, spec)| spec.id).collect();
+        let panels = (registrar.panels())
+            .map(|(source, panel)| (source, panel.spec()))
+            .collect();
+        session.set_points(tools, panels).expect("the points");
+        let window = session.open_window();
+        session.set_area(window, 400.0, 300.0, 1.0);
+        let mut bench = Bench {
+            session,
+            registrar,
+            jobs: Jobs::new(2, None),
+            window,
+        };
+        let folder = std::env::temp_dir().join(format!("ifpdf-omitted-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!("{name}.pdf"));
+        std::fs::write(&path, bytes).unwrap();
+        bench.run("file.open", json!({ "path": path.to_str().unwrap() }));
+        bench.settle();
+        std::fs::remove_file(&path).unwrap();
+        bench
+    }
+
+    fn run(&mut self, id: &str, settings: Value) -> Value {
+        self.try_run(id, settings)
+            .unwrap_or_else(|error| panic!("{id}: {error}"))
+    }
+
+    fn try_run(&mut self, id: &str, settings: Value) -> Result<Value, Error> {
+        let mut cx = RunContext::new(&mut self.session, Some(self.window), &self.jobs);
+        self.registrar.registry().run_json(&mut cx, id, settings)
+    }
+
+    /// The marks of what the engine left out of the page shown.
+    fn overlay(&self) -> Vec<Mark> {
+        let mut overlay = Overlay::default();
+        self.session.omitted_overlay(self.window, &mut overlay);
+        overlay.marks
+    }
+
+    /// Polls until nothing runs and nothing waits, a poll after each of both.
+    fn settle(&mut self) {
+        let start = crate::hang_tests::start();
+        let mut quiet = 0;
+        while quiet < 2 {
+            start.check("the jobs end");
+            self.session.poll(&self.jobs);
+            let waits = self.session.busy() || self.session.wake_at().is_some();
+            quiet = if waits { 0 } else { quiet + 1 };
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn go(&mut self, page: usize) {
+        self.run("view.page.go", json!({ "page": page }));
+        self.settle();
+    }
+
+    fn content(&self, id: &str) -> Vec<Content> {
+        let panel = self.registrar.find_panel(id).expect("the panel");
+        match panel.content(&PanelView::new(&self.session, self.window).of(id)) {
+            Content::List(items) => items,
+            other => vec![other],
+        }
+    }
+
+    fn say(&self, text: &Text) -> String {
+        let texts = self.registrar.text_tables();
+        let english = Language::ENGLISH;
+        match text {
+            Text::Key(key) => texts.get(&english, key, &[]),
+            Text::Message { key, args } => texts.get(&english, key, args),
+            Text::Plain(plain) => Some(plain.clone()),
+            Text::Join(parts) => Some(parts.iter().map(|part| self.say(part)).collect()),
+        }
+        .unwrap_or_else(|| panic!("no English text for {text:?}"))
+    }
+
+    /// Messages as lines: `#` a heading with its right part, `>` a selected row, `!` the
+    /// triangle, `~` the wrench, `+`/`-` a fold folded or open, `[…]` a button, `(…)` a note, an
+    /// indented text under a row.
+    fn messages(&self) -> Vec<String> {
+        let item = |content: &Content| match content {
+            Content::Name(text) | Content::Label(text) => self.say(text),
+            Content::Note(text) => format!("({})", self.say(text)),
+            Content::Mark { icon, .. } if *icon == WRONG_ICON => "!".to_string(),
+            Content::Mark { icon, .. } if *icon == REPAIRED_ICON => "~".to_string(),
+            Content::Fold { folded, .. } => (if *folded == Some(true) { "+" } else { "-" }).into(),
+            other => panic!("not in a row: {other:?}"),
+        };
+        (self.content(crate::MESSAGES).iter())
+            .map(|content| match content {
+                Content::Label(text) => self.say(text),
+                Content::Heading { text, right, .. } => {
+                    format!(
+                        "# {} | {}",
+                        self.say(text),
+                        self.say(right.as_ref().unwrap())
+                    )
+                }
+                Content::Row {
+                    items, selected, ..
+                } => {
+                    let items: Vec<String> = items.iter().map(item).collect();
+                    format!("{}{}", if *selected { ">" } else { "" }, items.join(" "))
+                }
+                Content::Detail { value, .. } => format!("  {}", self.say(value)),
+                Content::Note(text) => format!("({})", self.say(text)),
+                Content::Button { label, .. } => format!("[{}]", self.say(label)),
+                other => panic!("not in Messages: {other:?}"),
+            })
+            .collect()
+    }
+}
+
+const LOST: &str = "test.lost";
+const OTHER: &str = "test.other";
+const IMAGE: &str = "an image of this test is not drawn";
+const ANNOTATION: &str = "an annotation of this test is drawn without its mask";
+const FILL: &str = "a fill of this test is skipped";
+const STROKE: &str = "a stroke of this test is lost for a reason not known yet";
+
+
+
+
+
+fn noted() -> Noted {
+    let pages = HashMap::from([
+        (
+            1,
+            PageNotes::new([PageNote::new(
+                LOST,
+                "a form of this test is not drawn",
+                None,
+            )]),
+        ),
+        (
+            2,
+            PageNotes::new([
+                PageNote::new(LOST, IMAGE, Some([12, 0])),
+                PageNote::new(LOST, ANNOTATION, None),
+                PageNote::new(OTHER, "an entry of this test is read as absent", None),
+            ])
+            .with_omissions(
+                [
+                    Omission::new(Kind::Image, "image_dict", LOST, IMAGE)
+                        .with_clause("ISO 32000-2 Table 87")
+                        .with_bounds([20.0, 30.0, 60.0, 50.0])
+                        .with_object([12, 0]),
+                    Omission::new(Kind::Annotation, "mask_dropped", LOST, ANNOTATION).in_part(),
+                ],
+                [],
+            ),
+        ),
+        (
+            3,
+            PageNotes::new([
+                PageNote::new(LOST, FILL, None),
+                PageNote::new(LOST, STROKE, None),
+            ])
+            .with_omissions(
+                [
+                    Omission::new(Kind::Fill, "operands", LOST, FILL)
+                        .with_bounds([-5000.0, -5000.0, 5000.0, 5000.0]),
+                    Omission::new(Kind::Stroke, "test_reason_not_known", LOST, STROKE)
+                        .with_bounds([10.0, 10.0, 20.0, 20.0]),
+                ],
+                [],
+            ),
+        ),
+    ]);
+    Noted {
+        pages,
+        ..Noted::default()
+    }
+}
+
+fn triangles(marks: &[Mark]) -> usize {
+    signs(marks)
+        .iter()
+        .filter(|points| points.len() == 3)
+        .count()
+}
+
+/// The outlines of the signs at the page: 3 points the triangle's, 21 the wrench's.
+fn signs(marks: &[Mark]) -> Vec<&[[f64; 2]]> {
+    (marks.iter())
+        .filter_map(|mark| match &mark.shape {
+            Shape::Polygon(points)
+                if mark.space == Space::Surface && mark.style == Style::Warning =>
+            {
+                Some(points.as_slice())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The frames of the marks: their page, corners and strength.
+fn frames(marks: &[Mark]) -> Vec<(Space, [[f64; 2]; 4], bool)> {
+    (marks.iter())
+        .filter_map(|mark| match mark.shape {
+            Shape::Frame { corners, strong } => {
+                assert_eq!(mark.style, Style::Color([220, 0, 0]));
+                Some((mark.space, corners, strong))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// what the engine left out of the part of the page the window shows, by the window's
+/// document and layers: a row per object in Messages under its last message with our reason and
+/// the fold of the engine's notes, the marks in Pages, in the status line and at the page, the
+/// frames while Messages is open, `omitted.show` and `omitted.list`. Defects: a mark made from the
+/// words of notes; frames drawn with Messages closed or past the rows shown; `omitted.show` that
+/// does not bring, or brings a box far past the page; a missing fallback text for a reason not
+/// known; a row, a note or a Pages mark of a page not shown; the window's last message lost; and
+/// a code in the output.
+#[test]
+fn the_window_tells_what_was_left_out() {
+    let mut bench = Bench::new("noted", noted());
+    let window = bench.window;
+    // Page 1: a note in words of loss, no record: no mark.
+    assert_eq!(triangles(&bench.overlay()), 0, "page 1's overlay");
+    assert_eq!(bench.session.omitted_status(window), None);
+
+    bench.go(2);
+    bench.go(3);
+    bench
+        .session
+        .refuse(window, Error::new("barcodes.page").arg("page", 9));
+    assert_eq!(
+        bench.messages(),
+        [
+            "This document has no page 9.",
+            "# Not Drawn | 2 objects",
+            "! Fill",
+            "(The operator's operands are missing or of the wrong type.)",
+            "! Stroke",
+            &format!("({STROKE})"),
+            "+ Engine notes (2)",
+        ]
+    );
+    let rows = bench.content(crate::MESSAGES);
+    let show = rows.iter().find_map(|content| match content {
+        Content::Row { items, run, .. } if !matches!(items[0], Content::Fold { .. }) => {
+            Some(run.clone().unwrap()).filter(|run| run.settings["page"] == 3)
+        }
+        _ => None,
+    });
+    let show = show.expect("page 3's first row");
+    assert_eq!(
+        (show.id.as_str(), show.settings),
+        ("omitted.show", json!({ "page": 3, "at": 1 }))
+    );
+
+    bench.run("omitted.others", json!({}));
+    let messages = bench.messages();
+    assert_eq!(
+        messages[6..],
+        [
+            "- Engine notes (2)",
+            ">Page 3 !",
+            &format!("  {FILL}"),
+            ">Page 3 !",
+            &format!("  {STROKE}"),
+        ]
+    );
+
+    let pages = bench.content(crate::PAGES);
+    let marked: Vec<(String, bool)> = (pages.iter())
+        .filter_map(|content| match content {
+            Content::Button { label, run, .. } if run.id == crate::PAGE_GO.as_str() => {
+                Some((bench.say(label), false))
+            }
+            Content::Row { items, tooltip, .. } => {
+                let tip = tooltip.as_ref().map(|tip| bench.say(tip));
+                assert_eq!(
+                    tip.as_deref(),
+                    Some("Drawn with omissions: the objects are in Messages.")
+                );
+                assert!(matches!(items[1], Content::Mark { .. }));
+                Some((
+                    bench.say(match &items[0] {
+                        Content::Label(text) => text,
+                        other => panic!("{other:?}"),
+                    }),
+                    true,
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<(String, bool)> = (1..=6)
+        .map(|page| (format!("Page {page}"), page == 3))
+        .collect();
+    assert_eq!(marked, expected);
+
+    let status = bench
+        .session
+        .omitted_status(window)
+        .map(|part| bench.say(&part));
+    assert_eq!(
+        status.as_deref(),
+        Some("Drawn with omissions (2 objects): see Messages")
+    );
+
+    // Messages closed: the triangle, no frame. Open: a frame per row of the page shown with
+    // bounds.
+    let marks = bench.overlay();
+    assert_eq!((triangles(&marks), frames(&marks).len()), (1, 0));
+    bench.run(
+        "window.drawer",
+        json!({ "id": crate::MESSAGES, "open": true }),
+    );
+    let corners = |[l, b, r, t]: [f64; 4]| [[l, b], [r, b], [r, t], [l, t]];
+    assert_eq!(
+        frames(&bench.overlay()),
+        [
+            (
+                Space::Page(3),
+                corners([-5000.0, -5000.0, 5000.0, 5000.0]),
+                false
+            ),
+            (Space::Page(3), corners([10.0, 10.0, 20.0, 20.0]), false),
+        ]
+    );
+
+    // `omitted.show` brings the object to the middle and makes its frame strong.
+    bench.run("omitted.show", json!({ "page": 2, "at": 1 }));
+    bench.settle();
+    let view = bench.session.view(window).unwrap();
+    assert_eq!(view.page(), 2);
+    let middle = view
+        .shown_point(40.0, 40.0)
+        .and_then(|shown| view.area_point(shown))
+        .expect("the image's middle on the area");
+    let center = view.center();
+    assert!(
+        (middle[0] - center[0]).abs() <= 1.0 && (middle[1] - center[1]).abs() <= 1.0,
+        "the middle at {middle:?}, the area's at {center:?}"
+    );
+    assert_eq!(
+        frames(&bench.overlay()),
+        [(Space::Page(2), corners([20.0, 30.0, 60.0, 50.0]), true)]
+    );
+    // A box far past the page brings the page, not a few pixels of it.
+    bench.run("omitted.show", json!({ "page": 3, "at": 1 }));
+    bench.settle();
+    let view = bench.session.view(window).unwrap();
+    let width = view.page_size().unwrap()[0] * view.scale();
+    assert_eq!(view.page(), 3);
+    assert!(
+        width >= view.area().width / 4.0,
+        "page 3 shown {width} wide in {}",
+        view.area().width
+    );
+    // Its row alone is selected.
+    let messages = bench.messages();
+    let rows: Vec<&String> = (messages.iter())
+        .filter(|line| line.trim_start_matches('>').starts_with('!'))
+        .collect();
+    assert_eq!(rows, [">! Fill", "! Stroke"]);
+    let error = bench
+        .try_run("omitted.show", json!({ "page": 2, "at": 9 }))
+        .expect_err("no object 9");
+    assert_eq!(error.code, "omitted.object");
+
+    let listed = bench.run("omitted.list", json!({ "page": 2 }));
+    assert_eq!(listed["known"], true);
+    for object in listed["objects"].as_array().unwrap() {
+        let mut keys: Vec<&str> = (object.as_object().unwrap().keys())
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "bounds",
+                "clause",
+                "kind",
+                "not_drawn_yet",
+                "object",
+                "reason",
+                "text",
+                "whole"
+            ]
+        );
+    }
+    assert_eq!(listed["objects"][0]["kind"], "image");
+    assert_eq!(listed["objects"][0]["reason"], "image-dict");
+    let carried: Vec<bool> = (listed["notes"].as_array().unwrap().iter())
+        .map(|note| note["not_drawn"].as_bool().unwrap())
+        .collect();
+    assert_eq!(carried, [true, true, false]);
+    assert!(!listed.to_string().contains("\"code\""), "{listed}");
+    assert_eq!(
+        bench.run("omitted.list", json!({ "page": 4 }))["known"],
+        false
+    );
+
+    // The layer that is off by default, shown: a choice no page is drawn with yet.
+    let layers = bench.session.layers_of(window).unwrap().unwrap();
+    let [number, generation] = layers.items[0].id;
+    let layer = format!("{number} {generation}");
+    bench.run("layer.visible", json!({ "layer": layer, "on": true }));
+    let pages = bench.content(crate::PAGES);
+    assert!(
+        !pages
+            .iter()
+            .any(|content| matches!(content, Content::Row { .. }))
+    );
+    let messages = bench.messages();
+    assert_eq!(
+        messages[1..],
+        ["# Not Drawn | Waiting…", "(The page is not drawn yet.)"]
+    );
+    // The open object belongs to the list of the choice it was opened under: page 3 drawn under
+    // the new one has its frames, none strong.
+    bench.settle();
+    let framed = frames(&bench.overlay());
+    assert!(
+        !framed.is_empty() && framed.iter().all(|(_, _, strong)| !strong),
+        "{framed:?}"
+    );
+}
+
+
+
+
+
+#[test]
+fn a_list_past_its_bound_has_the_button_for_all() {
+    let omissions =
+        (1..=26).map(|n| {
+            Omission::new(Kind::Fill, "operands", LOST, format!("fill {n} not drawn"))
+                .with_bounds([f64::from(n), 10.0, f64::from(n) + 1.0, 20.0])
+        });
+    let render = Noted {
+        pages: HashMap::from([(
+            1,
+            PageNotes::default().with_omissions(omissions, [("operands".to_string(), 3)]),
+        )]),
+        ..Noted::default()
+    };
+    let mut bench = Bench::new("bound", render);
+    bench.run(
+        "window.drawer",
+        json!({ "id": crate::MESSAGES, "open": true }),
+    );
+    let count = |messages: &[String]| messages.iter().filter(|line| line.starts_with('!')).count();
+    let messages = bench.messages();
+    assert_eq!(count(&messages), 25);
+    assert!(messages.contains(&"[All 27]".to_string()), "{messages:#?}");
+    assert_eq!(frames(&bench.overlay()).len(), 25);
+    bench.run("omitted.rows", json!({ "all": true }));
+    let messages = bench.messages();
+    assert_eq!(count(&messages), 27);
+    let last = messages.iter().rfind(|line| line.starts_with('!'));
+    assert_eq!(last.map(String::as_str), Some("! There may be more"));
+    assert!(
+        messages.contains(&"[First 25]".to_string()),
+        "{messages:#?}"
+    );
+    assert_eq!(frames(&bench.overlay()).len(), 26);
+}
+
+/// page 1 has 1,100 fills left out, more than one call of the engine lists, gathered
+/// from the calls for its strips, and the largest count past the list one call gave, 76; at scale 8
+/// the bottom right shows 3 of them, the top right none. Page 2 has 3 and 1 there and no
+/// such count; page 3 is page 1 with a repair as large as the page. Defects: the count of a call
+/// added to the list, which has a part of it already; the plus lost with a part of the list out of
+/// sight; the triangle, the mark or "None" by the number alone.
+#[test]
+fn past_the_engines_list_the_number_has_a_plus() {
+    let fill = |n: usize, [left, bottom]: [f64; 2]| {
+        Omission::new(Kind::Fill, "operands", LOST, format!("fill {n}")).with_bounds([
+            left,
+            bottom,
+            left + 5.0,
+            bottom + 5.0,
+        ])
+    };
+    let (seen, away, above) = ([80.0, 10.0], [10.0, 80.0], [80.0, 80.0]);
+    let many = || {
+        PageNotes::default().with_omissions(
+            (0..1100).map(|n| fill(n, if n < 3 { seen } else { away })),
+            [("operands".to_string(), 76)],
+        )
+    };
+    let few = (0..4).map(|n| fill(n, if n < 3 { seen } else { above }));
+    let whole = repair(Kind::Fill, "operands", A, 10).with_bounds([0.0, 0.0, 100.0, 100.0]);
+    let render = Noted {
+        pages: HashMap::from([
+            (1, many()),
+            (2, PageNotes::default().with_omissions(few, [])),
+            (3, many().with_repairs([whole], [])),
+        ]),
+        ..Noted::default()
+    };
+    let mut bench = Bench::new("past", render);
+    let complete = |bench: &mut Bench, page: usize| {
+        bench.run("omitted.list", json!({ "page": page }))["complete"].clone()
+    };
+    assert_eq!(complete(&mut bench, 2), false, "page 2 is not drawn yet");
+    // The heading's right, the status line's part, the triangles and the pages marked: of the
+    // whole page, of its bottom right and of its top right.
+    let mut told = |page: usize| {
+        bench.go(page);
+        bench.run("view.zoom.fit", json!({}));
+        [None, Some([true, true]), Some([true, false])].map(|corner| {
+            if let Some(corner) = corner {
+                bench.run("view.zoom.set", json!({ "scale": 8 }));
+                to_corner(&mut bench.session, bench.window, corner);
+            }
+            bench.settle();
+            let heading = bench.messages().remove(0);
+            let right = heading.split(" | ").nth(1).expect("the right part");
+            assert_eq!(
+                (triangles(&bench.overlay()), marked_pages(&bench)),
+                (1, vec![page as u64]),
+                "{heading}"
+            );
+            (right.to_string(), status(&bench).expect("a status"))
+        })
+    };
+    let alone = |number: &str| {
+        let status = format!("Drawn with omissions ({number}): see Messages");
+        (number.to_string(), status)
+    };
+    let unknown = |status: &str| ("Place unknown".to_string(), status.to_string());
+    assert_eq!(
+        told(1),
+        [
+            alone("1100+ objects"),
+            alone("3+ objects"),
+            unknown("Drawn with omissions: see Messages"),
+        ]
+    );
+    assert_eq!(
+        told(2),
+        [alone("4 objects"), alone("3 objects"), alone("1 object")]
+    );
+    let both = |number: &str| {
+        let status = format!(
+            "Drawn with omissions (objects: {number}) and repairs (defects: 1): see Messages"
+        );
+        (format!("{number} objects"), status)
+    };
+    assert_eq!(
+        told(3),
+        [
+            both("1100+"),
+            both("3+"),
+            unknown("Drawn with omissions and repairs (defects: 1): see Messages"),
+        ]
+    );
+    assert_eq!([1, 2].map(|page| complete(&mut bench, page)), [false, true]);
+}
+
+/// a font record of the engine's gap, known by the warning born with it,
+/// gets the line "not drawn yet"; a font record of a defect of the file keeps the font's line;
+/// `omitted.list` tells them apart and keeps View's name of the reason id for both. Defects: the
+/// line made from the reason alone (the engine's gap blamed on the file), the field missing from
+/// the MCP output.
+#[test]
+fn a_row_the_engine_does_not_draw_yet_says_so_under_it() {
+    const A: &str = "a text of this test is shown with a font the engine does not draw yet";
+    const B: &str = "a text of this test has no font to show it with";
+    let render = Noted {
+        pages: HashMap::from([(
+            1,
+            PageNotes::new([
+                PageNote::new(NOT_DRAWN_YET_CODE, A, None),
+                PageNote::new(LOST, B, None),
+            ])
+            .with_omissions(
+                [
+                    Omission::new(Kind::Text, "font", NOT_DRAWN_YET_CODE, A),
+                    Omission::new(Kind::Text, "font", LOST, B),
+                ],
+                [],
+            ),
+        )]),
+        ..Noted::default()
+    };
+    let mut bench = Bench::new("not-yet", render);
+    let messages = bench.messages();
+    let lines: Vec<&str> = (messages.iter())
+        .filter_map(|line| line.strip_prefix('(')?.strip_suffix(')'))
+        .take(2)
+        .collect();
+    let not_yet = bench.say(&Text::Key(TextKey::message("omitted-reason-unmodeled")));
+    assert_eq!(
+        lines,
+        [not_yet.as_str(), "The text has no usable font."],
+        "{messages:#?}"
+    );
+    let listed = bench.run("omitted.list", json!({ "page": 1 }));
+    let listed: Vec<(bool, &str)> = (listed["objects"].as_array().unwrap().iter())
+        .map(|object| {
+            let yet = object["not_drawn_yet"].as_bool().unwrap();
+            (yet, object["reason"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(listed, [(true, "font"), (false, "font")]);
+}
+
+/// The pages Pages marks drawn with omissions.
+fn marked_pages(bench: &Bench) -> Vec<u64> {
+    (bench.content(crate::PAGES).iter())
+        .filter_map(|content| match content {
+            Content::Row { run, .. } => run.as_ref()?.settings["page"].as_u64(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The status line's part of the window's notice.
+fn status(bench: &Bench) -> Option<String> {
+    let part = bench.session.omitted_status(bench.window)?;
+    Some(bench.say(&part))
+}
+
+/// the notice follows the window. Page 1 holds an Image whose bounds,
+/// `[70, 70, 90, 90]` in user space, show at page points x 70 to 90, y 10 to 30 (the page's
+/// MediaBox `[0 0 100 100]`); page 2 the same Image and an Annotation without a place. At scale 8
+/// the area of 400 by 300 shows 50 by 37.5 points: the bottom right corner, x 50 to 100 and y
+/// 62.5 to 100, misses the Image (but by y alone), the top right meets it; the stage's top right
+/// corner under Seamless Print shows it only through a copy. Defects: no predicate;
+/// bounds met in the wrong space, user y taken for page points' y; "None" while the
+/// window draws; a record without bounds dropped; met rows numbered from 1, so
+/// a click on a row shows another object; copies not folded in.
+#[test]
+fn the_notice_follows_the_window() {
+    const ANNOTATION: &str = "an annotation of this test is drawn without its mask";
+    let image = || {
+        Omission::new(Kind::Image, "image_data", LOST, IMAGE).with_bounds([70.0, 70.0, 90.0, 90.0])
+    };
+    let render = Noted {
+        pages: HashMap::from([
+            (
+                1,
+                PageNotes::new([PageNote::new(LOST, IMAGE, None)]).with_omissions([image()], []),
+            ),
+            (
+                2,
+                PageNotes::new([
+                    PageNote::new(LOST, IMAGE, None),
+                    PageNote::new(LOST, ANNOTATION, None),
+                ])
+                .with_omissions(
+                    [
+                        image(),
+                        Omission::new(Kind::Annotation, "mask_dropped", LOST, ANNOTATION),
+                    ],
+                    [],
+                ),
+            ),
+        ]),
+        ..Noted::default()
+    };
+    let mut bench = Bench::new("window", render);
+    let image_row = [
+        "! Image",
+        "(The image data does not decode, wholly or in part.)",
+    ];
+    bench.run(
+        "window.drawer",
+        json!({ "id": crate::MESSAGES, "open": true }),
+    );
+    let signs = |bench: &Bench| {
+        let marks = bench.overlay();
+        (triangles(&marks), frames(&marks).len())
+    };
+
+    // 1. The fit: the whole page.
+    assert_eq!(signs(&bench), (1, 1));
+    let one = Some("Drawn with omissions (1 object): see Messages".to_string());
+    assert_eq!(status(&bench), one);
+    assert_eq!(marked_pages(&bench), [1]);
+
+    // 2. The bottom right: the Image is past the part shown. While the window draws, not "None".
+    let bottom_right = |bench: &mut Bench| {
+        bench.run("view.zoom.set", json!({ "scale": 8 }));
+        to_corner(&mut bench.session, bench.window, [true, true]);
+    };
+    bottom_right(&mut bench);
+    let drawing =
+        |bench: &Bench| *bench.session.view(bench.window).unwrap().state() == DrawState::Drawing;
+    if !drawing(&bench) {
+        bench.session.poll(&bench.jobs);
+    }
+    assert!(drawing(&bench), "the window draws after the move");
+    assert_eq!(
+        bench.messages(),
+        ["# Not Drawn | Waiting…", "+ Engine notes (1)"]
+    );
+    bench.settle();
+    assert_eq!(signs(&bench), (0, 0));
+    assert_eq!(status(&bench), None);
+    assert_eq!(marked_pages(&bench), [0_u64; 0]);
+    assert_eq!(
+        bench.messages(),
+        [
+            "# Not Drawn | None",
+            "(Everything the window shows is drawn.)",
+            "+ Engine notes (1)",
+        ]
+    );
+
+    // 3. The top right: the Image's place.
+    to_corner(&mut bench.session, bench.window, [true, false]);
+    bench.settle();
+    assert_eq!(signs(&bench), (1, 1));
+    assert_eq!(status(&bench), one);
+    assert_eq!(marked_pages(&bench), [1]);
+    assert_eq!(
+        bench.messages(),
+        [
+            "# Not Drawn | 1 object",
+            image_row[0],
+            image_row[1],
+            "+ Engine notes (1)"
+        ]
+    );
+
+    // 4. Page 2 at the bottom right: the Annotation, whose place is unknown, alone.
+    bench.go(2);
+    bottom_right(&mut bench);
+    bench.settle();
+    assert_eq!(
+        bench.messages(),
+        [
+            "# Not Drawn | 1 object",
+            "! Annotation (Place unknown)",
+            "(A soft mask or the image's own mask is not applied: the object is drawn without it.)",
+            "+ Engine notes (2)",
+        ]
+    );
+    let rows = bench.content(crate::MESSAGES);
+    let show = rows.iter().find_map(|content| match content {
+        Content::Row { run, tooltip, .. } if tooltip.is_some() => run.clone(),
+        _ => None,
+    });
+    let show = show.expect("the Annotation's row");
+    assert_eq!(
+        (show.id.as_str(), show.settings),
+        ("omitted.show", json!({ "page": 2, "at": 2 }))
+    );
+    assert_eq!(marked_pages(&bench), [2]);
+
+    // 5. Page 1 under Seamless Print, the stage's top right corner: a copy's Image.
+    bench.go(1);
+    bench.run("repeat.on", json!({ "on": true }));
+    bench.settle();
+    let view = bench.session.view(bench.window).unwrap();
+    assert!(view.repetition().is_some(), "Seamless Print is on");
+    bench.run("view.zoom.set", json!({ "scale": 8 }));
+    to_corner(&mut bench.session, bench.window, [true, false]);
+    bench.settle();
+    assert_eq!(signs(&bench).0, 1);
+    assert_eq!(status(&bench), one);
+}
+
+/// Whether each frame of the marks is dashed, as a repair's is, its corners and its strength, in
+/// the order drawn.
+fn all_frames(marks: &[Mark]) -> Vec<(bool, [[f64; 2]; 4], bool)> {
+    (marks.iter())
+        .filter_map(|mark| match mark.shape {
+            Shape::Frame { corners, strong } => {
+                let dashed = mark.style == Style::Dashed([214, 107, 0]);
+                assert!(dashed || mark.style == Style::Color([220, 0, 0]));
+                Some((dashed, corners, strong))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+const CORNERS: fn([f64; 4]) -> [[f64; 2]; 4] = |[l, b, r, t]| [[l, b], [r, b], [r, t], [l, t]];
+
+/// A repair of `kind` for the engine's `reason` under the text `text`, painted by the operator at
+/// `offset`, which is its cause too.
+fn repair(kind: Kind, reason: &'static str, text: &'static str, offset: u64) -> Repair {
+    Repair::new(kind, reason, FIXED, text)
+        .at([9, 0], offset)
+        .caused([9, 0], offset)
+}
+
+const FIXED: &str = "test.repair";
+const A: &str = "a number of this test is read another way";
+const B: &str = "a spacing of this test is skipped";
+const C: &str = "a font of this test is read in part";
+const D: &str = "an image of this test is completed";
+const LACKS: &str = "an appearance of this test lacks its box";
+const E: &str = "another image of this test is completed";
+
+/// The defect `A`: two fills and a text at `boxes`, the text with two records from two causes.
+fn defect_a([one, two, text]: [[f64; 4]; 3]) -> [Repair; 4] {
+    let shown = repair(Kind::Text, "operands", A, 30)
+        .with_bounds(text)
+        .with_object([31, 0]);
+    [
+        repair(Kind::Fill, "operands", A, 10).with_bounds(one),
+        repair(Kind::Fill, "operands", A, 20).with_bounds(two),
+        shown.clone(),
+        shown.caused([9, 0], 5),
+    ]
+}
+
+/// The box of the text of `defect_a` on page 1, and those of its objects on page 2.
+const TEXT: [f64; 4] = [72.0, 74.0, 96.0, 86.0];
+const SECOND: [[f64; 4]; 3] = [
+    [20.0, 90.0, 28.0, 96.0],
+    [30.0, 90.0, 38.0, 96.0],
+    [20.0, 76.0, 44.0, 86.0],
+];
+/// The boxes of page 2's Image left out, near its top left corner, and of its annotation.
+const LEFT_OUT: [f64; 4] = [4.0, 84.0, 16.0, 96.0];
+const APPEARANCE: [f64; 4] = [4.0, 64.0, 16.0, 76.0];
+
+/// The boxes of page 2's `C`, 30 texts, and `D`, 128 images: ten of each in the top right quarter
+/// that a window of 400 by 300 shows at scale 8 (x from 50, y from 62.5), the rest left of it, all
+/// in the upper half and none inside the box of `A` or of the annotation.
+fn crowds() -> [Vec<[f64; 4]>; 2] {
+    let texts = (0..30).map(|n| match n {
+        0..10 => [52.0 + 4.0 * f64::from(n), 70.0, 1.0, 2.0],
+        _ => [2.0 * f64::from(n) - 19.0, 60.0, 1.0, 1.0],
+    });
+    let images = (0..128).map(|n| match n {
+        0..10 => [52.0 + 4.0 * f64::from(n), 64.0, 2.0, 2.0],
+        _ => {
+            let (column, row) = ((n - 10) % 24, (n - 10) / 24);
+            [
+                2.0 * f64::from(column) + 1.0,
+                51.0 + 1.5 * f64::from(row),
+                1.0,
+                1.0,
+            ]
+        }
+    });
+    let sides =
+        |[left, bottom, width, height]: [f64; 4]| [left, bottom, left + width, bottom + height];
+    [texts.map(sides).collect(), images.map(sides).collect()]
+}
+
+/// The notes of the defects of `texts`.
+fn fixed_notes(texts: &[&str]) -> PageNotes {
+    PageNotes::new(texts.iter().map(|text| PageNote::new(FIXED, *text, None)))
+}
+
+
+
+
+
+fn mended() -> HashMap<usize, PageNotes> {
+    let [texts, images] = crowds();
+    let annotation = |bounds| {
+        repair(Kind::Annotation, "annotation", LACKS, 0)
+            .at(None, None)
+            .with_bounds(bounds)
+            .with_object([40, 0])
+    };
+    let many = |kind, reason, text, from: u64, boxes: Vec<[f64; 4]>| {
+        (from..)
+            .zip(boxes)
+            .map(move |(offset, bounds)| repair(kind, reason, text, offset).with_bounds(bounds))
+    };
+    let lost = images.clone();
+    let b = repair(Kind::Text, "text_state", B, 30)
+        .with_bounds(TEXT)
+        .with_object([31, 0]);
+    let one = defect_a([[72.0, 90.0, 80.0, 96.0], [84.0, 90.0, 92.0, 96.0], TEXT]);
+    HashMap::from([
+        (
+            1,
+            fixed_notes(&[A, B]).with_repairs(one.into_iter().chain([b]), []),
+        ),
+        (
+            2,
+            fixed_notes(&[A, C, D, LACKS])
+                .with_omissions(
+                    [
+                        Omission::new(Kind::Image, "image_dict", LOST, IMAGE)
+                            .with_bounds(LEFT_OUT)
+                            .with_object([12, 0]),
+                        Omission::new(Kind::Annotation, "mask_dropped", LOST, ANNOTATION)
+                            .with_bounds(APPEARANCE)
+                            .with_object([40, 0])
+                            .in_part(),
+                    ],
+                    [],
+                )
+                .with_repairs(
+                    (defect_a(SECOND).into_iter())
+                        .chain(many(Kind::Text, "font", C, 1000, texts))
+                        .chain(many(Kind::Image, "image_data", D, 2000, images))
+                        .chain([annotation(APPEARANCE)]),
+                    [("image_data".to_string(), 86)],
+                ),
+        ),
+        (
+            3,
+            fixed_notes(&[E])
+                .with_repairs(
+                    many(Kind::Image, "image_data", E, 3000, lost.clone()),
+                    [("image_data".to_string(), 22)],
+                )
+                .with_omissions(
+                    (3000..).zip(lost).map(|(offset, bounds)| {
+                        Omission::new(Kind::Image, "image_data", LOST, IMAGE)
+                            .at([9, 0], offset)
+                            .with_bounds(bounds)
+                    }),
+                    [],
+                ),
+        ),
+    ])
+}
+
+/// what the engine drew with a repair in the part of the page the window shows: a row
+/// per defect under "Repaired", below what is missing; the status line; the dashed frames;
+/// `repaired.show` and `repaired.list`. Defects: repairs that take the place of what is missing;
+/// records, or one object of two defects, counted as objects; frames of half a defect, or of
+/// hundreds unasked; two rows open at once; the objects past the engine's list passed over in
+/// silence; a defect told of whose objects are all missing; the triangle's icon at a repair.
+#[test]
+fn the_window_tells_what_was_repaired() {
+    let mut bench = Bench::new(
+        "mended",
+        Noted {
+            pages: mended(),
+            ..Noted::default()
+        },
+    );
+    let read_another = "(An operand is written against the standard and was read another way.)";
+    let data = "(The image data is broken; it was completed or read another way, and a part of the \
+                image may be wrong.)";
+    let unplaced = "(Not all their places are known.)";
+    let drawn = |status: &str| Some(format!("Drawn with {status}: see Messages"));
+
+    // Page 1: repairs alone. The text of `A` has two records and is one object.
+    assert_eq!(status(&bench), drawn("repairs (2 defects)"));
+    assert_eq!(
+        bench.messages(),
+        [
+            "# Not Drawn | None",
+            "(Everything the window shows is drawn.)",
+            "# Repaired | 2 defects",
+            "~ Fill, Text (3 objects)",
+            read_another,
+            "~ Text (Object 31 0)",
+            "(A setting of the text, such as its position or spacing, was skipped; the text may \
+             stand or look otherwise in another program.)",
+            "+ Engine notes (2)",
+        ]
+    );
+
+    // Page 2: what is missing first, then the defects in the order found.
+    bench.go(2);
+    assert_eq!(
+        status(&bench),
+        drawn("omissions (objects: 2) and repairs (defects: 4)")
+    );
+    let messages = bench.messages();
+    let rows: Vec<&str> = messages.iter().map(String::as_str).collect();
+    assert_eq!(
+        rows,
+        [
+            "# Not Drawn | 2 objects",
+            "! Image (Object 12 0)",
+            "(The image dictionary holds a key or value the standard forbids, or it does not \
+             define an image.)",
+            "! Annotation (Object 40 0) (In part)",
+            "(A soft mask or the image's own mask is not applied: the object is drawn without it.)",
+            "# Repaired | 4 defects",
+            "~ Fill, Text (3 objects)",
+            read_another,
+            "~ Text (30 objects)",
+            "(The font or its encoding is broken or not known; some letters may be wrong.)",
+            "~ Image (128+ objects)",
+            data,
+            unplaced,
+            "~ Annotation (Object 40 0)",
+            "(The annotation's appearance lacks a required entry or has it broken; it was drawn all \
+             the same.)",
+            "+ Engine notes (4)",
+        ]
+    );
+
+    // The frames: none with Messages closed; open, those of `A` and the annotation, dashed, the
+    // missing ones' over them; `C` and `D` are too many.
+    assert_eq!(all_frames(&bench.overlay()), []);
+    bench.run(
+        "window.drawer",
+        json!({ "id": crate::MESSAGES, "open": true }),
+    );
+    let (thin, bold) = (false, true);
+    let [one, two, text] = SECOND.map(CORNERS);
+    assert_eq!(
+        all_frames(&bench.overlay()),
+        [
+            (true, one, thin),
+            (true, two, thin),
+            (true, text, thin),
+            (true, CORNERS(APPEARANCE), thin),
+            (false, CORNERS(LEFT_OUT), thin),
+            (false, CORNERS(APPEARANCE), thin),
+        ]
+    );
+    let [texts, _] = crowds();
+    let of_c = |bench: &Bench, weight: bool| {
+        (all_frames(&bench.overlay()).iter())
+            .filter(|(dashed, corners, strong)| {
+                let of = texts.iter().any(|bounds| CORNERS(*bounds) == *corners);
+                *dashed && of && *strong == weight
+            })
+            .count()
+    };
+    let open = |bench: &Bench| {
+        let lines = bench.messages().into_iter();
+        lines
+            .filter(|line| line.starts_with('>'))
+            .collect::<Vec<_>>()
+    };
+    bench.run("repaired.show", json!({ "page": 2, "defect": 2 }));
+    bench.settle();
+    assert_eq!((of_c(&bench, bold), of_c(&bench, thin)), (30, 0));
+    assert_eq!(open(&bench), [">~ Text (30 objects)"]);
+    bench.run("omitted.show", json!({ "page": 2, "at": 1 }));
+    bench.settle();
+    assert_eq!((of_c(&bench, bold), of_c(&bench, thin)), (0, 0));
+    assert_eq!(open(&bench), [">! Image (Object 12 0)"]);
+
+    // Ten objects of `C` and ten of `D` in the window: those of `C`, listed whole, are framed with
+    // no click; those of `D` are not, for others of it have no place.
+    bench.run("view.zoom.set", json!({ "scale": 8 }));
+    to_corner(&mut bench.session, bench.window, [true, false]);
+    bench.settle();
+    let frames = all_frames(&bench.overlay());
+    assert_eq!((frames.len(), of_c(&bench, thin)), (10, 10), "{frames:?}");
+    let messages = bench.messages();
+    for row in ["~ Text (10 objects)", "~ Image (10+ objects)"] {
+        assert!(messages.contains(&row.to_string()), "{messages:#?}");
+    }
+
+    // The page's lower half, away from them all: what the engine only counted may be there.
+    to_corner(&mut bench.session, bench.window, [true, true]);
+    bench.settle();
+    assert_eq!(status(&bench), drawn("repairs (1 defect)"));
+    assert_eq!(
+        bench.messages(),
+        [
+            "# Not Drawn | None",
+            "(Everything the window shows is drawn.)",
+            "# Repaired | 1 defect",
+            "~ Image (Place unknown)",
+            data,
+            "+ Engine notes (4)",
+        ]
+    );
+
+    // `repaired.show` brings the box of all the objects of `A`, none of them in the window now.
+    bench.run("repaired.show", json!({ "defect": 1 }));
+    bench.settle();
+    let view = bench.session.view(bench.window).unwrap();
+    let middle = view
+        .shown_point(32.0, 86.0)
+        .and_then(|shown| view.area_point(shown))
+        .expect("the middle of the three on the area");
+    let center = view.center();
+    assert!(
+        (middle[0] - center[0]).abs() <= 1.0 && (middle[1] - center[1]).abs() <= 1.0,
+        "the middle at {middle:?}, the area's at {center:?}"
+    );
+    let refused = |bench: &mut Bench, page: usize, defect: usize| {
+        let of = json!({ "page": page, "defect": defect });
+        (bench.try_run("repaired.show", of))
+            .expect_err("no such defect")
+            .code
+    };
+    assert_eq!(refused(&mut bench, 2, 9), "repaired.defect");
+
+    let listed = bench.run("repaired.list", json!({ "page": 2 }));
+    let keys = |value: &Value| {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort_unstable();
+        keys.join(" ")
+    };
+    assert_eq!(keys(&listed), "defects known more page");
+    assert_eq!(
+        listed["more"],
+        json!([{ "reason": "image-data", "count": 86 }])
+    );
+    let defects = listed["defects"].as_array().unwrap();
+    for defect in defects {
+        assert_eq!(keys(defect), "clause complete defect objects reason text");
+        for object in defect["objects"].as_array().unwrap() {
+            assert_eq!(keys(object), "bounds kind object");
+        }
+    }
+    let told: Vec<Value> = (defects.iter())
+        .map(|defect| {
+            let count = defect["objects"].as_array().unwrap().len();
+            json!([
+                defect["defect"],
+                defect["reason"],
+                count,
+                defect["complete"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            json!([1, "operands", 3, true]),
+            json!([2, "font", 30, true]),
+            json!([3, "image-data", 128, false]),
+            json!([4, "annotation", 1, true]),
+        ]
+    );
+
+    // Page 3, the whole of it: every object of `E` is missing, so nothing is told of `E`.
+    bench.run("view.zoom.set", json!({ "scale": 1 }));
+    bench.go(3);
+    assert_eq!(status(&bench), drawn("omissions (128 objects)"));
+    let messages = bench.messages();
+    assert!(
+        !(messages.iter()).any(|line| line.contains("Repaired") || line.contains('~')),
+        "{messages:#?}"
+    );
+    assert_eq!(refused(&mut bench, 3, 1), "repaired.defect");
+    let listed = bench.run("repaired.list", json!({ "page": 3 }));
+    assert_eq!(
+        (&listed["known"], &listed["defects"]),
+        (&json!(true), &json!([]))
+    );
+}
+
+
+
+
+
+
+#[test]
+fn a_repair_with_no_place_is_told_of() {
+    let shared = [20.0, 20.0, 40.0, 40.0];
+    let fill = |text, reason, offset| repair(Kind::Fill, reason, text, offset);
+    let counted = || [("image_data".to_string(), 5)];
+    let few = [
+        fill(A, "operands", 10).with_bounds(shared),
+        fill(A, "operands", 20).with_bounds(shared),
+        fill(C, "font", 30).with_bounds([60.0, 20.0, 80.0, 40.0]),
+        repair(Kind::Text, "font", C, 40),
+    ];
+    let full = (0..1024).map(|offset| fill(A, "operands", offset).with_bounds(shared));
+    let pages = HashMap::from([
+        (1, fixed_notes(&[A, LACKS]).with_repairs(few, counted())),
+        (2, PageNotes::default().with_repairs(full, counted())),
+    ]);
+    let render = Noted {
+        pages,
+        ..Noted::default()
+    };
+    let mut bench = Bench::new("unplaced", render);
+    bench.run("omitted.others", json!({ "shown": true }));
+    let data = "(The image data is broken; it was completed or read another way, and a part of the \
+                image may be wrong.)";
+    let messages = bench.messages();
+    assert_eq!(
+        messages[2..],
+        [
+            "# Repaired | 3 defects",
+            "~ Fill (2 objects)",
+            "(An operand is written against the standard and was read another way.)",
+            "~ Fill, Text (2 objects)",
+            "(The font or its encoding is broken or not known; some letters may be wrong.)",
+            "(Not all their places are known.)",
+            "~ Place unknown",
+            data,
+            "- Engine notes (2)",
+            ">Page 1 ~",
+            &format!("  {A}"),
+            ">Page 1",
+            &format!("  {LACKS}"),
+        ]
+    );
+    bench.run(
+        "window.drawer",
+        json!({ "id": crate::MESSAGES, "open": true }),
+    );
+    assert_eq!(
+        all_frames(&bench.overlay()),
+        [(true, CORNERS(shared), false)]
+    );
+
+    bench.go(2);
+    let messages = bench.messages();
+    assert!(
+        messages.contains(&"# Repaired | 2+ defects".to_string()),
+        "{messages:#?}"
+    );
+}
+
+/// the wrench at the page and in Pages stands exactly where "Repaired" has a row: in
+/// the triangle's place, or beside the triangle, which keeps its own.
+///
+///
+///
+///
+#[test]
+fn the_wrench_stands_where_repaired_has_a_row() {
+    const WHOLE: [f64; 4] = [0.0, 0.0, 100.0, 100.0];
+    let fill = fixed_notes(&[A]).with_repairs(
+        [repair(Kind::Fill, "operands", A, 10).with_bounds(WHOLE)],
+        [],
+    );
+    let lost = Omission::new(Kind::Fill, "operands", LOST, FILL)
+        .at([9, 0], 10)
+        .with_bounds(WHOLE);
+    let turned = Arc::new(AtomicBool::new(false));
+    let mut pages = mended();
+    pages.insert(4, fill);
+    let later = HashMap::from([(4, PageNotes::default().with_omissions([lost], []))]);
+    let render = Noted {
+        pages,
+        later,
+        turned: Arc::clone(&turned),
+    };
+    let mut bench = Bench::new("wrench", render);
+    let window = bench.window;
+
+    // The signs, told by their outlines, each inside a box of 16 named by its top left corner.
+    let (triangle, wrench) = (3, 21);
+    let stand = |bench: &Bench, expected: &[(usize, [f64; 2])]| {
+        let marks = bench.overlay();
+        let stood = signs(&marks);
+        assert_eq!(stood.len(), expected.len(), "{stood:?}");
+        for (points, (count, [left, top])) in stood.iter().zip(expected) {
+            assert_eq!(points.len(), *count, "{points:?}");
+            let inside = points
+                .iter()
+                .all(|[x, y]| (*left..=left + 16.0).contains(x) && (*top..=top + 16.0).contains(y));
+            assert!(inside, "{points:?} in the box at {left}, {top}");
+        }
+    };
+    // Whether a press at a point is a sign's, and the pointer over it the arrow.
+    let press = |bench: &mut Bench, at: [f64; 2]| {
+        let event = PointerEvent {
+            kind: PointerKind::Move,
+            button: None,
+            mods: Mods::default(),
+            surface: SurfacePoint { x: at[0], y: at[1] },
+            page: None,
+        };
+        bench.session.pointer(window, &event);
+        let arrow = bench.session.omitted_shape(window) == Some(PointerShape::default());
+        assert_eq!(
+            bench.session.omitted_press(window, at).is_some(),
+            arrow,
+            "at {at:?}"
+        );
+        arrow
+    };
+    let middle = |[left, top]: [f64; 2]| [left + 8.0, top + 8.0];
+    // The rows of Pages with a mark: the page, its marks and its tooltip.
+    let marked = |bench: &Bench| {
+        let rows = bench.content(crate::PAGES).into_iter();
+        rows.filter_map(|content| match content {
+            Content::Row {
+                items,
+                tooltip,
+                run,
+                ..
+            } => {
+                let marks: Vec<&str> = (items.iter())
+                    .filter_map(|item| match item {
+                        Content::Mark { icon, .. } if *icon == WRONG_ICON => Some("!"),
+                        Content::Mark { icon, .. } if *icon == REPAIRED_ICON => Some("~"),
+                        _ => None,
+                    })
+                    .collect();
+                let page = run?.settings["page"].as_u64()?;
+                Some((page, marks.join(" "), bench.say(&tooltip?)))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    let row = |page: u64, marks: &str, tip: &str| vec![(page, marks.to_string(), tip.to_string())];
+    let repaired_tip = "Drawn with repairs: the defects are in Messages.";
+    let omitted_tip = "Drawn with omissions: the objects are in Messages.";
+    let scale = |bench: &mut Bench, scale: u32| {
+        bench.run("view.zoom.set", json!({ "scale": scale }));
+    };
+
+    // Page 1, repairs alone: the wrench in the triangle's place.
+    scale(&mut bench, 1);
+    bench.settle();
+    stand(&bench, &[(wrench, [256.0, 78.0])]);
+    assert!(press(&mut bench, middle([256.0, 78.0])));
+    assert_eq!(marked(&bench), row(1, "~", repaired_tip));
+
+    // Page 2, both: the wrench beside the triangle, right of it, left of it where the area ends.
+    bench.go(2);
+    stand(
+        &bench,
+        &[(triangle, [256.0, 78.0]), (wrench, [276.0, 78.0])],
+    );
+    assert!(press(&mut bench, middle([256.0, 78.0])));
+    assert!(press(&mut bench, middle([276.0, 78.0])));
+    assert!(!press(&mut bench, [274.0, 86.0]), "between the two");
+    assert_eq!(
+        marked(&bench),
+        row(
+            2,
+            "! ~",
+            "Drawn with omissions and repairs: both are in Messages."
+        )
+    );
+    bench.session.set_area(window, 160.0, 300.0, 1.0);
+    bench.settle();
+    stand(
+        &bench,
+        &[(triangle, [136.0, 78.0]), (wrench, [116.0, 78.0])],
+    );
+    bench.session.set_area(window, 400.0, 300.0, 1.0);
+    scale(&mut bench, 8);
+    to_corner(&mut bench.session, window, [false, false]);
+    bench.settle();
+    stand(&bench, &[(triangle, [376.0, 8.0]), (wrench, [356.0, 8.0])]);
+
+    // Page 3, every object of its defect missing: the triangle alone, as ever.
+    scale(&mut bench, 1);
+    bench.go(3);
+    stand(&bench, &[(triangle, [256.0, 78.0])]);
+    assert_eq!(marked(&bench), row(3, "!", omitted_tip));
+
+    // Page 1 at scale 8: away from the repairs no sign, before the window settles; there again,
+    // the wrench inside the area's corner.
+    bench.go(1);
+    stand(&bench, &[(wrench, [256.0, 78.0])]);
+    scale(&mut bench, 8);
+    to_corner(&mut bench.session, window, [true, true]);
+    stand(&bench, &[]);
+    assert!(!press(&mut bench, [384.0, 16.0]));
+    assert_eq!(marked(&bench), []);
+    to_corner(&mut bench.session, window, [true, false]);
+    stand(&bench, &[(wrench, [376.0, 8.0])]);
+
+    // The notice is kept while the page's set and the sight hold, whatever the pointer does.
+    let first = bench.session.repaired(window).expect("the notice");
+    press(&mut bench, [100.0, 100.0]);
+    let second = bench.session.repaired(window).expect("the notice");
+    assert!(Arc::ptr_eq(&first, &second), "made anew");
+
+    // Page 4: a call that leaves the Fill out takes its repair's row and the wrench with it.
+    scale(&mut bench, 1);
+    bench.go(4);
+    stand(&bench, &[(wrench, [256.0, 78.0])]);
+    turned.store(true, Ordering::SeqCst);
+    // No poll here: it would start the call.
+    scale(&mut bench, 8);
+    stand(&bench, &[(wrench, [376.0, 8.0])]);
+    bench.settle();
+    stand(&bench, &[(triangle, [376.0, 8.0])]);
+    assert_eq!(marked(&bench), row(4, "!", omitted_tip));
+    let messages = bench.messages();
+    assert!(
+        !messages.iter().any(|line| line.contains("Repaired")),
+        "{messages:#?}"
+    );
+}
+
+/// the engine's answer for a membership dictionary
+/// with a visibility expression reaches the window's picture, and its note Messages.
+#[test]
+fn the_window_draws_by_the_visibility_expression() {
+    let file = ifpdf_view_document::testing::expression_pdf();
+    let mut bench = Bench::of("expression", Arc::new(EngineRender), &file);
+    let view = bench.session.view(bench.window).expect("the view");
+    let image = view.shown().expect("the picture");
+    let [x, y] = [
+        image.raster.0 / 2 - image.region.x,
+        image.raster.1 / 2 - image.region.y,
+    ];
+    let at = (y * image.region.width + x) as usize * 4;
+    assert!(image.rgba[at] < 128, "the square is not drawn");
+
+    bench.run("omitted.others", json!({ "shown": true }));
+    let messages = bench.messages();
+    assert!(
+        messages.iter().any(|line| line.contains("/VE")),
+        "{messages:#?}"
+    );
+}

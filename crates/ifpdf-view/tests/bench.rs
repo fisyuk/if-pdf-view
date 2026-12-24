@@ -1,0 +1,1572 @@
+//! The test bench of the window, by public items alone, as a
+//! program's tests of its module use it.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use ifpdf_view::testing::{Bench, Found};
+use ifpdf_view::{App, Identity};
+use ifpdf_view_commands::{
+    AppWindow, Attendant, Attending, Button, Error, Extension, GuestMaker, Invocation, Key,
+    Language, News, PictureAct, PictureDo, Registrar, Turn, WindowRequest,
+};
+use ifpdf_view_document::testing::{info_pdf, inks_pdf};
+use ifpdf_view_extension as wire;
+use ifpdf_view_help::Added;
+use serde_json::{Value, json};
+
+const PANEL: &str = "works.board";
+
+const ENGLISH: &str = "works-name = Boards
+works-about = Cuts boards
+panel-works-board = Board
+works-first = First board
+works-long = Length
+works-mm = mm
+works-cut = Cut
+error-works-none = No board
+";
+
+const RUSSIAN: &str = "works-name = Доски
+works-about = Режет доски
+panel-works-board = Доска
+works-first = Первая доска
+works-long = Длина
+works-mm = мм
+works-cut = Отрезать
+error-works-none = Нет доски
+";
+
+/// The files `works.load` was given, by name.
+type Given = Arc<Mutex<Vec<String>>>;
+
+/// The module's guest: a section with a row, a number field and, last, a button; a format whose
+/// file goes to its command.
+struct Boards {
+    given: Given,
+    long: f64,
+}
+
+fn run(id: &str, settings: Value) -> wire::Invocation {
+    wire::Invocation {
+        id: id.to_string(),
+        settings,
+    }
+}
+
+impl wire::Guest for Boards {
+    fn declare(&self) -> wire::Declaration {
+        let table = |language: &str, ftl: &str| wire::TextTable {
+            language: language.to_string(),
+            ftl: ftl.to_string(),
+        };
+        let command = |id: &str| wire::CommandDecl {
+            id: id.to_string(),
+            settings: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "board": { "type": "integer" },
+                    "long": { "type": "number" },
+                },
+            }),
+            output: json!({ "type": "object" }),
+            ..Default::default()
+        };
+        wire::Declaration {
+            about: wire::About {
+                id: "works.boards".to_string(),
+                version: "1.0".to_string(),
+                author: "The Works".to_string(),
+                name: "works-name".to_string(),
+                about: "works-about".to_string(),
+            },
+            texts: vec![table("en", ENGLISH), table("ru", RUSSIAN)],
+            commands: ["load", "pick", "size", "cut", "refuse"]
+                .map(|name| command(&format!("works.{name}")))
+                .into(),
+            panels: vec![wire::PanelDecl {
+                id: PANEL.to_string(),
+                place: wire::PanelPlace::Side,
+                contexts: Vec::new(),
+                full_mode: false,
+                title: "panel-works-board".to_string(),
+                window: None,
+            }],
+            formats: vec![wire::FormatDecl {
+                id: "works.plan".to_string(),
+                name: "Plan".to_string(),
+                extensions: vec!["plan".to_string()],
+                starts: Vec::new(),
+                gives: wire::Gives::Command {
+                    id: "works.load".to_string(),
+                },
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        _reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        use wire::{Content, Request, Response, Text};
+        let text = |key: &str| Text::Key(key.to_string());
+        match request {
+            Request::Run {
+                command, settings, ..
+            } => {
+                match command.as_str() {
+                    "works.refuse" => return Err(wire::Failure::new("works.none")),
+                    "works.size" => self.long = settings["long"].as_f64().expect("a number"),
+                    "works.load" => {
+                        let path = PathBuf::from(settings["path"].as_str().expect("a path"));
+                        let name = path.file_name().expect("a name").to_string_lossy();
+                        self.given.lock().unwrap().push(name.into_owned());
+                    }
+                    _ => {}
+                }
+                Ok(Response::Output(json!({})))
+            }
+            Request::Panel { .. } => Ok(Response::Content(Some(Content::List(vec![
+                Content::Row {
+                    items: vec![Content::Label(text("works-first"))],
+                    selected: false,
+                    dimmed: false,
+                    tooltip: None,
+                    run: Some(run("works.pick", json!({ "board": 1 }))),
+                    context: None,
+                    tree: None,
+                    hover: None,
+                },
+                Content::Amount {
+                    label: text("works-long"),
+                    value: self.long,
+                    decimals: 0,
+                    unit: text("works-mm"),
+                    tip: None,
+                    run: run("works.size", json!({ "board": 1 })),
+                    key: "long".to_string(),
+                    enabled: true,
+                    length: None,
+                    check: None,
+                },
+                Content::Button {
+                    label: text("works-cut"),
+                    run: run("works.cut", json!({ "board": 1 })),
+                    enabled: true,
+                },
+            ])))),
+            _ => Ok(Response::Done),
+        }
+    }
+}
+
+struct Module(Given);
+
+impl Extension for Module {
+    fn name(&self) -> &'static str {
+        "works"
+    }
+
+    fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+        let given = Arc::clone(&self.0);
+        let make: GuestMaker = Arc::new(move || {
+            Box::new(Boards {
+                given: Arc::clone(&given),
+                long: 40.0,
+            })
+        });
+        r.guest_module(make)
+    }
+}
+
+/// A folder of the test's, deleted at its end.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let name = format!("ifpdf-view-tests-bench-{}-{name}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).expect("a scratch folder");
+        for name in ["a.pdf", "c.pdf"] {
+            std::fs::write(folder.join(name), info_pdf()).expect("the PDF is written");
+        }
+        std::fs::write(folder.join("b.plan"), b"a plan").expect("the plan is written");
+        Folder(folder)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The program's window at scale 2, 640 wide and `high`, its side panel with the module's section
+/// alone.
+fn bench(given: &Given, high: u32) -> Bench {
+    let app = App::new(Identity::new("works-view", "Works", "1.0"));
+    let app = app.extension(Module(Arc::clone(given)));
+    let mut bench = Bench::new(app.expect("the module registers"), (640, high), 2.0);
+    alone(&mut bench, PANEL);
+    bench
+}
+
+/// The side panel with the section of `panel` alone.
+fn alone(bench: &mut Bench, panel: &str) {
+    let window = bench.window();
+    let sections = &bench.session().arrangement(window).expect("one").sections;
+    let others: Vec<String> = (sections.iter().map(|section| section.id.clone()))
+        .filter(|id| id != panel)
+        .collect();
+    for id in others {
+        bench.run("window.section", json!({ "id": id, "open": false }));
+    }
+    bench.ran();
+}
+
+fn only(bench: &Bench, id: &str) -> Found {
+    let found = bench.find(id, &json!({ "board": 1 }));
+    assert_eq!(found.len(), 1, "{id}");
+    found[0]
+}
+
+/// The panic's message.
+fn refused(run: impl FnOnce()) -> String {
+    let panic = catch_unwind(AssertUnwindSafe(run)).expect_err("a panic");
+    *panic.downcast::<String>().expect("its message")
+}
+
+
+#[test]
+fn a_module_in_the_window() {
+    const PAGE: &[u8] = b"# Boards\n\nHow boards are cut.\n";
+    let help = |by| Added {
+        by,
+        pages: &[("en/boards.md", PAGE), ("ru/boards.md", PAGE)],
+        entries: &[],
+        contents: &[(None, "boards\n")],
+    };
+    let app = App::new(Identity::new("works-view", "Works", "1.0"));
+    let app = app.help(help("works.boards")).expect("the first is taken");
+    let error = app.help(help("works.other")).err().expect("the same page");
+    let told = ["name", "first", "second"].map(|arg| error.get(arg));
+    assert_eq!(error.code, "point.taken");
+    assert_eq!(
+        told,
+        ["boards", "works.boards", "works.other"].map(Some),
+        "both are named"
+    );
+
+    let folder = Folder::new("acts");
+    let [pdf, plan, second] = ["a.pdf", "b.plan", "d.plan"].map(|name| folder.0.join(name));
+    std::fs::copy(&plan, &second).expect("the second plan is written");
+    let given = Given::default();
+    let mut bench = bench(&given, 400);
+    let shown = |bench: &Bench| {
+        let view = bench.session().view(bench.window()).expect("a view");
+        view.document_name().map(str::to_string)
+    };
+    bench.drop_files(&[plan, second, pdf]);
+    assert_eq!(shown(&bench).as_deref(), Some("a.pdf"));
+    assert_eq!(*given.lock().unwrap(), ["b.plan"], "for the first alone");
+    bench.open(&folder.0.join("c.pdf"));
+    assert_eq!(shown(&bench).as_deref(), Some("c.pdf"));
+
+    let [row, field, button] =
+        ["pick", "size", "cut"].map(|it| only(&bench, &format!("works.{it}")));
+    assert!(row != field && field != button);
+    assert_eq!(bench.find("works.cut", &json!({ "board": 2 })), []);
+    bench.ran();
+    bench.click(button);
+    let ran = bench.ran();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(ran[0].id, "works.cut");
+    assert_eq!(bench.ran(), []);
+    bench.click(only(&bench, "works.pick"));
+    assert_eq!(bench.ran()[0].id, "works.pick");
+
+    bench.click(only(&bench, "works.size"));
+    bench.type_text("75");
+    bench.key(Key::Enter);
+    let ran = bench.ran();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(ran[0].id, "works.size");
+    assert_eq!(ran[0].settings["board"], 1);
+    assert_eq!(ran[0].settings["long"].as_f64(), Some(75.0));
+
+    assert_eq!(bench.message(), None);
+    bench.run("works.refuse", json!({}));
+    assert_eq!(bench.message().map(|error| error.code), Some("works.none"));
+
+    bench.run("view.zoom.set", json!({ "percent": 800 }));
+    let place = |bench: &Bench| {
+        let view = bench.session().view(bench.window()).expect("a view");
+        view.origin()
+    };
+    let before = place(&bench);
+    bench.wheel(bench.document(), [0.0, -40.0]);
+    let after = place(&bench);
+    assert_eq!(after[0], before[0]);
+    assert!(
+        after[1] < before[1],
+        "the page goes up: {before:?}, {after:?}"
+    );
+}
+
+/// A bench has the settings and the recent files of nobody, though its program's id be that of an
+/// installed View: what one keeps, the next with that id does not find.
+#[test]
+fn a_bench_keeps_to_itself() {
+    let folder = Folder::new("kept");
+    let bench = || Bench::new(App::new(Identity::view()), (640, 400), 1.0);
+    let mut first = bench();
+    first.run("app.language", json!({ "language": "ru" }));
+    first.open(&folder.0.join("a.pdf"));
+    assert_eq!(first.session().language(), Language::RUSSIAN);
+    assert_eq!(first.session().recent().files().len(), 1);
+    let second = bench();
+    assert_eq!(second.session().language(), Language::ENGLISH);
+    assert!(second.session().recent().is_empty());
+}
+
+
+#[test]
+fn pictures_in_the_callers_folder() {
+    let given = Given::default();
+    // Too low for the section: neither its last button nor its picture.
+    let mut low = bench(&given, 200);
+    let button = only(&low, "works.cut");
+    let said = refused(|| low.click(button));
+    assert!(said.contains("works.cut"), "{said}");
+    let folder = Folder::new("pictures");
+    let at = folder.0.to_str().expect("a Unicode path");
+    let said = refused(|| low.compare_section(PANEL, at, "low"));
+    assert!(said.contains("not wholly in sight"), "{said}");
+
+    // Blessing writes what is missing and fails nothing: there is nothing to see then.
+    if std::env::var_os("MASONRY_TEST_BLESS").is_some_and(|value| !value.is_empty()) {
+        return;
+    }
+    let mut bench = bench(&given, 400);
+    let file = |name: &str| Path::new(at).join("screenshots").join(name);
+    let accept = |name: &str| {
+        let new = file(&format!("{name}.new.png"));
+        std::fs::rename(new, file(&format!("{name}.png"))).expect("the new picture");
+    };
+    refused(|| bench.compare(at, "window"));
+    accept("window");
+    bench.compare(at, "window");
+
+    let mut section = |act: &mut dyn FnMut(&mut Bench)| {
+        act(&mut bench);
+        catch_unwind(AssertUnwindSafe(|| {
+            bench.compare_section(PANEL, at, "section");
+        }))
+        .is_ok()
+    };
+    assert!(!section(&mut |_| {}), "none is stored");
+    accept("section");
+    assert!(section(&mut |_| {}), "the stored one");
+    let long = |long: f64| {
+        move |bench: &mut Bench| bench.run("works.size", json!({ "board": 1, "long": long }))
+    };
+    assert!(!section(&mut long(75.0)), "another number");
+    assert!(section(&mut long(40.0)), "the number is back");
+    assert!(!file("section.new.png").exists(), "nothing is left");
+    let speak = |language: &'static str| {
+        move |bench: &mut Bench| bench.run("app.language", json!({ "language": language }))
+    };
+    assert!(!section(&mut speak("ru")), "another language");
+    assert!(section(&mut speak("en")), "the language is back");
+}
+
+const SHEET: &str = "sketch.sheet";
+const CANVAS: &str = "canvas";
+const OTHER: &str = "other";
+
+/// What a test and the module with the pictures share.
+#[derive(Default)]
+struct Sketch {
+    image: Option<Arc<wire::Image>>,
+    /// Each step of a drag brings another image.
+    lively: bool,
+    /// Its own window asked for by `sketch.window`, or closed.
+    asked: Option<bool>,
+    /// Each act: its picture, whether in the own window, and what was done.
+    acts: Vec<(String, bool, PictureDo)>,
+    /// The image of each act but a size, beside them.
+    seen: Vec<Option<Arc<wire::Image>>>,
+    /// What it was told.
+    news: Vec<News>,
+    /// The parts the own window has, and its status line.
+    parts: Vec<&'static str>,
+    status: String,
+    /// The own window's picture is another one; the next step of a drag brings it.
+    other: bool,
+    swaps: bool,
+    /// The board the column's rows have chosen, and what each board is long.
+    chosen: usize,
+    long: [String; 2],
+}
+
+type Shared = Arc<Mutex<Sketch>>;
+
+/// An image of one pixel, unlike every other: two are equal when they are one.
+fn dot() -> Option<Arc<wire::Image>> {
+    wire::Image::new(1, 1, Arc::new([0x40, 0x80, 0xc0, 0xff]))
+}
+
+/// The module's guest: a picture over a number field in its section, and a window of its own with
+/// a button across the top, the picture, and in the column a field and, where asked, a second picture.
+struct Sheet(Shared);
+
+impl wire::Guest for Sheet {
+    fn declare(&self) -> wire::Declaration {
+        let command = |id: &str| wire::CommandDecl {
+            id: id.to_string(),
+            settings: json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "integer" },
+                    "long": {},
+                    "on": { "type": "boolean" },
+                },
+            }),
+            output: json!({ "type": "object" }),
+            ..Default::default()
+        };
+        wire::Declaration {
+            about: wire::About {
+                id: "sketch".to_string(),
+                version: "1.0".to_string(),
+                name: "sketch-name".to_string(),
+                about: "sketch-name".to_string(),
+                ..Default::default()
+            },
+            texts: vec![wire::TextTable {
+                language: "en".to_string(),
+                ftl: "sketch-name = Sketches\npanel-sketch-sheet = Sheet\n\
+                      command-sketch-window = Sheet in Its Own Window\n"
+                    .to_string(),
+            }],
+            commands: ["draw", "size", "window", "choose", "cut"]
+                .map(|name| command(&format!("sketch.{name}")))
+                .into(),
+            panels: vec![wire::PanelDecl {
+                id: SHEET.to_string(),
+                place: wire::PanelPlace::Side,
+                contexts: Vec::new(),
+                full_mode: false,
+                title: "panel-sketch-sheet".to_string(),
+                window: Some(wire::OwnWindow {
+                    command: "sketch.window".to_string(),
+                }),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        _reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        use wire::{Content, Request, Response, Text};
+        let text = |plain: &str| Text::Plain(plain.to_string());
+        let mut sketch = self.0.lock().unwrap();
+        let picture = |id: &str, image: &Option<Arc<wire::Image>>| Content::Picture {
+            id: id.to_string(),
+            image: image.clone(),
+            ratio: 0.5,
+            name: text(id),
+        };
+        let size = || run("sketch.size", json!({ "board": 1 }));
+        match request {
+            Request::Run {
+                command, settings, ..
+            } => {
+                match command.as_str() {
+                    "sketch.draw" => sketch.image = dot(),
+                    "sketch.window" => sketch.asked = settings["on"].as_bool(),
+                    "sketch.choose" => {
+                        let board = settings["board"].as_u64().expect("a board");
+                        sketch.chosen = board as usize - 1;
+                    }
+                    "sketch.cut" => {
+                        let long = settings["long"].as_str().expect("a length");
+                        let chosen = sketch.chosen;
+                        sketch.long[chosen] = long.to_string();
+                    }
+                    _ => {}
+                }
+                Ok(Response::Output(json!({})))
+            }
+            Request::Panel { .. } => Ok(Response::Content(Some(Content::List(vec![
+                picture(CANVAS, &sketch.image),
+                Content::Amount {
+                    label: text("Length"),
+                    value: 40.0,
+                    decimals: 0,
+                    unit: text("mm"),
+                    tip: None,
+                    run: size(),
+                    key: "long".to_string(),
+                    enabled: true,
+                    length: None,
+                    check: None,
+                },
+            ])))),
+            Request::Window { .. } => {
+                let has = |part: &str| sketch.parts.contains(&part);
+                let above = Content::Button {
+                    label: text("Draw"),
+                    run: run("sketch.draw", json!({ "board": 1 })),
+                    enabled: true,
+                };
+                let mut beside = vec![Content::Count {
+                    label: text("Boards"),
+                    value: "40".to_string(),
+                    unit: text("pcs"),
+                    run: size(),
+                    key: "long".to_string(),
+                }];
+                beside.extend(has("second").then(|| picture("second", &None)));
+                if has("boards") {
+                    beside.push(Content::Count {
+                        label: text("Length"),
+                        value: sketch.long[sketch.chosen].clone(),
+                        unit: text("mm"),
+                        run: run("sketch.cut", json!({})),
+                        key: "long".to_string(),
+                    });
+                    beside.extend((1..).zip(&sketch.long).map(|(board, long)| Content::Row {
+                        items: vec![Content::Label(text(&format!("Board {board}, {long} mm")))],
+                        selected: board == sketch.chosen + 1,
+                        dimmed: false,
+                        tooltip: None,
+                        run: Some(run("sketch.choose", json!({ "board": board }))),
+                        context: None,
+                        tree: None,
+                        hover: None,
+                    }));
+                }
+                let first = if sketch.other { OTHER } else { CANVAS };
+                Ok(Response::Window(Box::new(wire::WindowContent {
+                    title: text("Sheet"),
+                    picture: has("picture").then(|| picture(first, &sketch.image)),
+                    above: has("above").then_some(above),
+                    beside: has("beside").then_some(Content::List(beside)),
+                    status: has("status").then(|| text(&sketch.status)),
+                })))
+            }
+            _ => Ok(Response::Done),
+        }
+    }
+}
+
+/// The module's attendant: it notes the acts and asks for the window.
+struct Hand(Shared);
+
+impl Attendant for Hand {
+    fn news(&mut self, _: &mut Attending<'_>, news: News) {
+        self.0.lock().unwrap().news.push(news);
+    }
+
+    fn picture(&mut self, _: &mut Attending<'_>, act: PictureAct<'_>) -> Option<Invocation> {
+        assert_eq!(act.panel, SHEET);
+        let mut sketch = self.0.lock().unwrap();
+        let picture = act.picture.to_string();
+        sketch.acts.push((picture, act.own_window, act.act));
+        if !matches!(act.act, PictureDo::Size { .. }) {
+            sketch.seen.push(act.image.cloned());
+        }
+        if sketch.lively && matches!(act.act, PictureDo::Drag { .. }) {
+            sketch.image = dot();
+        }
+        if sketch.swaps && matches!(act.act, PictureDo::Drag { .. }) {
+            sketch.other = true;
+        }
+        None
+    }
+
+    fn turn(&mut self, cx: &mut Attending<'_>) -> Turn {
+        let asked = self.0.lock().unwrap().asked.take();
+        if let (Some(on), Some(window)) = (asked, cx.session().windows().first().copied()) {
+            let panel = SHEET;
+            cx.request(WindowRequest::PanelWindow { window, panel, on });
+        }
+        Turn::default()
+    }
+}
+
+struct Sketches(Shared);
+
+impl Extension for Sketches {
+    fn name(&self) -> &'static str {
+        "sketches"
+    }
+
+    fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+        let (guest, own) = (Arc::clone(&self.0), Arc::clone(&self.0));
+        r.guest_module_with(
+            Arc::new(move || Box::new(Sheet(Arc::clone(&guest)))),
+            Box::new(move |r| r.attendant(Box::new(Hand(own)))),
+        )
+    }
+}
+
+/// The program's window with the sheet alone in its side panel, on a display of `scale`.
+fn sketches(shared: &Shared, scale: f64) -> Bench {
+    {
+        let mut sketch = shared.lock().unwrap();
+        sketch.image = dot();
+        sketch.parts = vec!["picture", "above", "beside", "status"];
+        sketch.status = "Dry".to_string();
+    }
+    let app = App::new(Identity::new("works-view", "Works", "1.0"));
+    let app = app.extension(Sketches(Arc::clone(shared)));
+    let mut bench = Bench::new(app.expect("the module registers"), (800, 500), scale);
+    alone(&mut bench, SHEET);
+    bench
+}
+
+/// The acts since the last question on the pictures `of` the section or the own window: each
+/// picture's name and what was done.
+fn done(shared: &Shared, of: bool) -> Vec<(String, PictureDo)> {
+    let acts = std::mem::take(&mut shared.lock().unwrap().acts);
+    let here = acts.into_iter().filter(|(_, own, _)| *own == of);
+    here.map(|(picture, _, act)| (picture, act)).collect()
+}
+
+/// The images of the acts since the last question, but of the sizes.
+fn seen(shared: &Shared) -> Vec<Option<Arc<wire::Image>>> {
+    std::mem::take(&mut shared.lock().unwrap().seen)
+}
+
+/// The one size among `acts` of `picture`, display pixels, with the display's scale.
+fn sized(acts: &[(String, PictureDo)], picture: &str) -> ([f64; 2], f64) {
+    let sizes: Vec<_> = (acts.iter())
+        .filter_map(|(of, act)| match act {
+            PictureDo::Size { size, scale, .. } if of == picture => Some((*size, *scale)),
+            _ => None,
+        })
+        .collect();
+    let [(size, scale)] = sizes[..] else {
+        panic!("one size of `{picture}`: {acts:?}");
+    };
+    (size.map(f64::from), scale)
+}
+
+/// the acts on a module's picture in its section, on a display of scale 2, where
+/// logical and display pixels part.
+#[test]
+fn a_picture_in_the_window() {
+    let shared = Shared::default();
+    let mut bench = sketches(&shared, 2.0);
+    for open in [false, true] {
+        done(&shared, false);
+        bench.run("window.section", json!({ "id": SHEET, "open": open }));
+    }
+    let ([wide, high], scale) = sized(&done(&shared, false), CANVAS);
+    assert_eq!((high, scale), ((wide * 0.5).round(), 2.0), "of {wide}");
+    let acts = || -> Vec<PictureDo> {
+        let acts = done(&shared, false).into_iter();
+        acts.inspect(|(picture, _)| assert_eq!(picture, CANVAS))
+            .map(|(_, act)| act)
+            .collect()
+    };
+
+    let share = [0.25, 0.5];
+    let picture = bench.picture(SHEET, CANVAS).at(share);
+    let at = [wide * share[0], high * share[1]];
+    let click = |at, button, shift| PictureDo::Click { at, button, shift };
+    bench.click(picture);
+    bench.click_by(picture, Button::Middle, false);
+    bench.click_by(picture, Button::Primary, true);
+    let clicks = [
+        click(at, Button::Primary, false),
+        click(at, Button::Middle, false),
+        click(at, Button::Primary, true),
+    ];
+    assert_eq!(acts(), clicks);
+    bench.double_click(picture);
+    let double = PictureDo::Double { at };
+    assert_eq!(acts(), [click(at, Button::Primary, false), double]);
+    for by in [40.0, -8.0] {
+        bench.wheel(picture, [0.0, by]);
+        assert_eq!(acts(), [PictureDo::Wheel { by, at: share }]);
+    }
+    bench.pinch(picture, 0.125);
+    let by = 0.125;
+    assert_eq!(acts(), [PictureDo::Pinch { by, at: share }]);
+
+    // A press let go 3 logical pixels off is a click, there; 4 off, a drag.
+    let drag = |step, button, shift| PictureDo::Drag {
+        step,
+        button,
+        shift,
+    };
+    bench.drag_by(picture, &[[3.0, 0.0]], Button::Primary, false);
+    let there = [at[0] + 3.0 * scale, at[1]];
+    assert_eq!(acts(), [click(there, Button::Primary, false)]);
+    bench.drag_by(picture, &[[0.0, 4.0]], Button::Primary, false);
+    assert_eq!(acts(), [drag([0.0, 4.0], Button::Primary, false)]);
+
+    // Another image at each step: the later steps still come, and each image goes to the card once.
+    let steps = [[4.0, 0.0], [2.0, 1.0], [-3.0, 5.0]];
+    shared.lock().unwrap().lively = true;
+    let images = bench.images(picture);
+    let pressed = shared.lock().unwrap().image.clone();
+    assert!(pressed.is_some());
+    seen(&shared);
+    bench.drag_by(picture, &steps, Button::Middle, true);
+    assert_eq!(acts(), steps.map(|step| drag(step, Button::Middle, true)));
+    assert_eq!(seen(&shared), steps.map(|_| pressed.clone()));
+    assert_eq!(bench.images(picture), images + steps.len());
+    bench.settle();
+    bench.run("sketch.size", json!({ "board": 1 }));
+    assert_eq!(bench.images(picture), images + steps.len(), "the same one");
+
+    // With no press, which would end the edit: a number half typed outlives another image.
+    bench.click(only(&bench, "sketch.size"));
+    bench.type_text("7");
+    bench.run("sketch.draw", json!({}));
+    assert_eq!(bench.images(picture), images + steps.len() + 1);
+    bench.ran();
+    bench.type_text("5");
+    bench.key(Key::Enter);
+    let ran = bench.ran();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(ran[0].settings["long"].as_f64(), Some(75.0));
+
+    // The size once more at a wider panel, not at anything before.
+    assert_eq!(acts(), []);
+    let wider = json!({ "place": "side", "width": wide / scale + 80.0 });
+    bench.run("window.width", wider);
+    let ([now, high], _) = sized(&done(&shared, false), CANVAS);
+    assert!(now > wide, "{now} of {wide}");
+    assert_eq!(high, (now * 0.5).round());
+
+    // An image of other sides than the place's fills it: its corners stand in the place's.
+    let corners = [[201, 3, 77], [5, 190, 60], [9, 40, 210], [230, 180, 7]];
+    let pixels: Vec<u8> = (corners.iter())
+        .flat_map(|[r, g, b]| [*r, *g, *b, 0xff])
+        .collect();
+    shared.lock().unwrap().image = wire::Image::new(2, 2, Arc::new(pixels));
+    bench.settle();
+    let folder = Folder::new("stretched");
+    let at = folder.0.to_str().expect("a Unicode path");
+    // Blessing would write another file; there is nothing to see then.
+    if std::env::var_os("MASONRY_TEST_BLESS").is_some_and(|value| !value.is_empty()) {
+        return;
+    }
+    refused(|| bench.compare_section(SHEET, at, "stretched"));
+    let picture = folder.0.join("screenshots/stretched.new.png");
+    let (across, pixels) = pixels_of(&picture);
+    let place = |color: [u8; 3], last: bool| {
+        let mut places = (0..pixels.len()).filter(|at| pixels[*at] == color);
+        let place = if last {
+            places.next_back()
+        } else {
+            places.next()
+        };
+        let place = place.unwrap_or_else(|| panic!("no pixel of {color:?}"));
+        [place % across, place / across]
+    };
+    let (first, last) = (place(corners[0], false), place(corners[3], true));
+    let sides = [last[0] - first[0] + 1, last[1] - first[1] + 1];
+    assert_eq!(sides.map(|side| side as f64), [now, high]);
+}
+
+/// another picture comes while a button is held: the click has the image that was
+/// shown as the button went down, none where none was, and a wheel after it the one shown then.
+#[test]
+fn a_click_has_the_image_of_its_press() {
+    let shared = Shared::default();
+    let mut bench = sketches(&shared, 1.0);
+    let picture = bench.picture(SHEET, CANVAS);
+    for shown in [dot(), None] {
+        shared.lock().unwrap().image.clone_from(&shown);
+        bench.settle();
+        done(&shared, false);
+        seen(&shared);
+        bench.hold(picture, Button::Primary, false);
+        bench.run("sketch.draw", json!({}));
+        let next = shared.lock().unwrap().image.clone();
+        assert!(next.is_some() && next != shown);
+        bench.let_go(picture, Button::Primary, false);
+        bench.wheel(picture, [0.0, 8.0]);
+        let acts = done(&shared, false);
+        assert!(
+            matches!(
+                acts[..],
+                [(_, PictureDo::Click { .. }), (_, PictureDo::Wheel { .. })]
+            ),
+            "{acts:?}"
+        );
+        assert_eq!(seen(&shared), [shown, next]);
+    }
+}
+
+/// The pixels of an RGB file, and how many stand in a row.
+fn pixels_of(file: &Path) -> (usize, Vec<[u8; 3]>) {
+    let bytes = std::fs::read(file).expect("the picture");
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().expect("a PNG");
+    let mut data = vec![0; reader.output_buffer_size().expect("its size")];
+    let info = reader.next_frame(&mut data).expect("its pixels");
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    (info.width as usize, data.as_chunks::<3>().0.to_vec())
+}
+
+/// a panel's own window, each of its parts there and left out.
+#[test]
+fn a_panels_own_window() {
+    let shared = Shared::default();
+    let mut bench = sketches(&shared, 1.0);
+    assert!(bench.panel_window(SHEET).is_none());
+    let open = |bench: &mut Bench| {
+        let button = bench.find("sketch.window", &json!({ "on": true }));
+        assert_eq!(button.len(), 1, "the section's button");
+        done(&shared, true);
+        bench.click(button[0]);
+        assert!(bench.session().panel_window(bench.window(), SHEET));
+        done(&shared, true)
+    };
+    let ([wide, high], _) = sized(&open(&mut bench), CANVAS);
+
+    // What is half typed in the column outlives another image and another status line.
+    let mut own = bench.panel_window(SHEET).expect("it is open");
+    let field = own.find("sketch.size", &json!({ "board": 1 }));
+    assert_eq!(field.len(), 1);
+    own.click(field[0]);
+    own.type_text("7");
+    shared.lock().unwrap().status = "Wet".to_string();
+    bench.run("sketch.draw", json!({}));
+    bench.ran();
+    let mut own = bench.panel_window(SHEET).expect("it is open");
+    own.type_text("5");
+    own.key(Key::Enter);
+    let ran = bench.ran();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(ran[0].id, "sketch.size");
+    assert_eq!(ran[0].settings, json!({ "board": 1, "long": "75" }));
+
+    // Its picture, in the caller's folder. Blessing would write it at once.
+    let folder = Folder::new("own");
+    let at = folder.0.to_str().expect("a Unicode path");
+    if std::env::var_os("MASONRY_TEST_BLESS").is_none_or(|value| value.is_empty()) {
+        let mut own = bench.panel_window(SHEET).expect("it is open");
+        refused(|| own.compare(at, "own"));
+        let file = |name: &str| folder.0.join("screenshots").join(name);
+        std::fs::rename(file("own.new.png"), file("own.png")).expect("the new picture");
+        own.compare(at, "own");
+    }
+
+    let with = |bench: &mut Bench, parts: &[&'static str]| {
+        done(&shared, true);
+        shared.lock().unwrap().parts = parts.to_vec();
+        bench.settle();
+        done(&shared, true)
+    };
+    // The acts of both its pictures say they are of the window.
+    let every = ["picture", "above", "beside", "status", "second"];
+    let ([column, _], _) = sized(&with(&mut bench, &every), "second");
+    let first = shared.lock().unwrap().image.clone();
+    assert!(first.is_some());
+    seen(&shared);
+    let mut own = bench.panel_window(SHEET).expect("it is open");
+    own.click(own.picture(CANVAS));
+    own.click(own.picture("second"));
+    let clicked: Vec<_> = (done(&shared, true).into_iter())
+        .map(|(picture, act)| (picture, matches!(act, PictureDo::Click { .. })))
+        .collect();
+    assert_eq!(clicked, [CANVAS, "second"].map(|id| (id.to_string(), true)));
+    // Each with the image it shows: the second has none.
+    assert_eq!(seen(&shared), [first, None]);
+
+    // A part left out leaves its place to the others.
+    let ([whole, still], _) = sized(&with(&mut bench, &["picture", "above", "status"]), CANVAS);
+    assert!(whole > wide, "{whole} of {wide}");
+    assert_eq!(still, high);
+    let (all, _) = sized(&with(&mut bench, &["picture"]), CANVAS);
+    // the window's first size.
+    assert_eq!(all, [1000.0, 700.0]);
+    assert_eq!(whole, all[0]);
+    let ([alone, _], _) = sized(&with(&mut bench, &["beside", "second"]), "second");
+    assert_eq!(alone - column, wide, "the column has the picture's width");
+    with(&mut bench, &every);
+
+    // Closed by the person, the panel shows in its place; opened again, the window is made anew.
+    bench.panel_window(SHEET).expect("it is open").close();
+    assert!(bench.panel_window(SHEET).is_none());
+    assert!(!bench.session().panel_window(bench.window(), SHEET));
+    let size = bench.session().picture_size(bench.window(), SHEET, CANVAS);
+    assert!(size.is_some_and(|size| !size.own_window), "the section's");
+    assert_eq!(sized(&open(&mut bench), CANVAS).0, [wide, high]);
+}
+
+/// the own window has one place for its picture. One the panel gives only once the window
+/// is open is told its size, and so is another one there, of the same place; the press in the one
+/// before is over with it.
+#[test]
+fn another_picture_in_a_panels_own_window() {
+    let shared = Shared::default();
+    let mut bench = sketches(&shared, 1.0);
+    shared.lock().unwrap().parts = vec!["above", "beside", "status"];
+    bench.run("sketch.window", json!({ "on": true }));
+    assert!(bench.session().panel_window(bench.window(), SHEET));
+    assert_eq!(done(&shared, true), []);
+    let place = |bench: &Bench, picture: &str| {
+        let size = bench.session().picture_size(bench.window(), SHEET, picture);
+        size.map(|size| (size.own_window, size.size.map(f64::from)))
+    };
+    shared.lock().unwrap().parts.push("picture");
+    bench.settle();
+    let (size, _) = sized(&done(&shared, true), CANVAS);
+    assert_eq!(place(&bench, CANVAS), Some((true, size)));
+
+    shared.lock().unwrap().swaps = true;
+    let mut own = bench.panel_window(SHEET).expect("it is open");
+    let picture = own.picture(CANVAS);
+    own.drag_by(picture, &[[4.0, 0.0]; 3], Button::Primary, false);
+    let acts = done(&shared, true);
+    let drags = (acts.iter()).filter(|(_, act)| matches!(act, PictureDo::Drag { .. }));
+    let drags: Vec<_> = drags.map(|(picture, _)| picture.as_str()).collect();
+    assert_eq!(drags, [CANVAS]);
+    assert_eq!(sized(&acts, OTHER).0, size);
+    assert_eq!(place(&bench, OTHER), Some((true, size)));
+
+    // Gone for a while, then the first one again.
+    shared.lock().unwrap().parts.pop();
+    bench.settle();
+    shared.lock().unwrap().other = false;
+    shared.lock().unwrap().parts.push("picture");
+    bench.settle();
+    assert_eq!(sized(&done(&shared, true), CANVAS).0, size);
+}
+
+/// two document windows. One file open in both is two documents, each with a zoom and
+/// an ink's color of its own; the module's attendant is told of both and of the front that changes.
+/// The window behind goes on: a panel's own window opened there is told its picture's place at once,
+/// and is there when the calls come back.
+#[test]
+fn two_windows() {
+    let folder = Folder::new("two");
+    let file = folder.0.join("inks.pdf");
+    std::fs::write(&file, inks_pdf()).expect("the PDF is written");
+    let shared = Shared::default();
+    let mut bench = sketches(&shared, 1.0);
+    let told = || std::mem::take(&mut shared.lock().unwrap().news);
+    let opened = |news: &[News]| {
+        let documents = news.iter().filter_map(|news| match news {
+            News::Opened {
+                window, document, ..
+            } => Some((*window, *document)),
+            _ => None,
+        });
+        documents.collect::<Vec<_>>()
+    };
+    let state = |bench: &Bench, window| {
+        let view = bench.session().view(window).expect("a view");
+        (view.percent(), view.shown_inks())
+    };
+
+    let first = bench.window();
+    bench.open(&file);
+    let one = opened(&told());
+    let second = bench.new_window();
+    assert_eq!(bench.window(), second);
+    assert!(told().contains(&News::Focused { window: second }));
+    bench.open(&file);
+    let two = opened(&told());
+    let ([(in_first, one)], [(in_second, two)]) = (&one[..], &two[..]) else {
+        panic!("one document each: {one:?}, {two:?}");
+    };
+    assert_eq!([*in_first, *in_second], [first, second]);
+    assert_ne!(one, two);
+
+    let before = state(&bench, first);
+    bench.run("view.zoom.set", json!({ "percent": 300 }));
+    let color = json!({ "ink": "PANTONE 485 C", "r": 0, "g": 200, "b": 0 });
+    bench.run("ink.color.rgb", color);
+    assert_eq!(bench.message(), None);
+    assert_eq!(state(&bench, first), before);
+    let here = state(&bench, second);
+    assert_eq!(here.0, 300.0);
+    assert_ne!(here.1, before.1);
+
+    // The module opens its panel's window in the first document window, which is behind.
+    done(&shared, true);
+    bench.run("sketch.window", json!({ "on": true }));
+    assert!(bench.panel_window(SHEET).is_none(), "the second has none");
+    sized(&done(&shared, true), CANVAS);
+    told();
+    bench.go_to(first);
+    assert_eq!(told(), [News::Focused { window: first }]);
+    assert_eq!(bench.window(), first);
+    assert!(bench.panel_window(SHEET).is_some());
+    bench.run("view.zoom.set", json!({ "percent": 50 }));
+    assert_eq!(state(&bench, first).0, 50.0);
+    assert_eq!(state(&bench, second), here);
+}
+
+const TAB: &str = "stock.tab";
+const STOCK: &str = "stock.panel";
+
+/// The steps of the stepped size: by Up, and by Up with Shift.
+const STEP: [f64; 2] = [2.0, 15.0];
+
+/// What a test and the module with the lists share.
+#[derive(Default)]
+struct Stock {
+    grade: usize,
+    table: usize,
+    loaded: Option<String>,
+    /// Asked for by a command, and done by the attendant's next turn.
+    asks: bool,
+    window: Option<bool>,
+    /// The news of its tab.
+    tab: Vec<bool>,
+    /// Its panel and its panel's window hold [`lit`]'s row alone.
+    lit: bool,
+    /// Its panel holds a field of this size alone, stepped by [`STEP`].
+    stepped: Option<f64>,
+}
+
+type Stocked = Arc<Mutex<Stock>>;
+
+/// The module's guest: a tool with a table of widths, a panel with a choice and a window of its own,
+/// and a tab of the settings window.
+struct Rolls(Stocked);
+
+fn plain(text: &str) -> wire::Text {
+    wire::Text::Plain(text.to_string())
+}
+
+/// The field of the width: a list of `count` widths, or over a line of two places the width 5000 and
+/// under it as many widths of the chosen place.
+fn width(count: usize, table: Option<usize>) -> wire::Content {
+    let rows = |from: usize, rows: usize| -> Vec<wire::EntryRow> {
+        let row = |width: usize| wire::EntryRow {
+            label: plain(&format!("{width} mm")),
+            note: None,
+            chosen: false,
+            run: run("stock.width", json!({ "width": width })),
+        };
+        (from..from + rows).map(row).collect()
+    };
+    let place = |at: usize| wire::EntryTab {
+        label: plain(["Narrow", "Wide"][at]),
+        run: run("stock.table", json!({ "table": at })),
+        rows: rows(1000 * at, count),
+    };
+    wire::Content::Entry {
+        label: plain("Width"),
+        list: plain("Widths"),
+        value: plain("10"),
+        takes: wire::Takes::Words,
+        rows: vec![match table {
+            Some(_) => rows(5000, 1),
+            None => rows(0, count),
+        }],
+        tabs: table.map(|chosen| wire::EntryTabs {
+            tabs: vec![place(0), place(1)],
+            chosen,
+        }),
+        run: run("stock.typed", json!({})),
+        key: "width".to_string(),
+        wide: false,
+        entered: None,
+        focus: false,
+    }
+}
+
+/// A row that runs one command under the pointer, another off it and a third by a right click;
+/// none by a click.
+fn lit() -> wire::Content {
+    wire::Content::Row {
+        items: vec![wire::Content::Label(plain("Core"))],
+        selected: false,
+        dimmed: false,
+        tooltip: None,
+        run: None,
+        context: Some(run("stock.table", json!({ "table": 1 }))),
+        tree: None,
+        hover: Some(wire::Hover {
+            enter: run("stock.light", json!({ "sheet": 2 })),
+            leave: run("stock.light", json!({})),
+        }),
+    }
+}
+
+impl wire::Guest for Rolls {
+    fn declare(&self) -> wire::Declaration {
+        let keys = ["grade", "on", "path", "sheet", "size", "table", "width"];
+        let properties: serde_json::Map<_, _> = keys
+            .map(|key| (key.to_string(), json!({})))
+            .into_iter()
+            .collect();
+        let command = |id: &str| wire::CommandDecl {
+            id: id.to_string(),
+            settings: json!({ "type": "object", "properties": properties }),
+            output: json!({ "type": "object" }),
+            chord: (id == "stock.turn").then(|| wire::Chord {
+                mods: wire::Mods {
+                    shift: true,
+                    ..Default::default()
+                },
+                key: "F7".to_string(),
+            }),
+            ..Default::default()
+        };
+        wire::Declaration {
+            about: wire::About {
+                id: "stock.rolls".to_string(),
+                version: "1.0".to_string(),
+                name: "stock-name".to_string(),
+                about: "stock-name".to_string(),
+                ..Default::default()
+            },
+            texts: vec![wire::TextTable {
+                language: "en".to_string(),
+                ftl: "stock-name = Rolls\npanel-stock-panel = Rolls\ntool-stock-tool = Rolls\n\
+                      command-stock-window = Rolls in Their Own Window\n"
+                    .to_string(),
+            }],
+            commands: [
+                "ask", "grade", "light", "load", "save", "size", "table", "turn", "typed", "width",
+                "window",
+            ]
+            .map(|name| command(&format!("stock.{name}")))
+            .into(),
+            tools: vec![wire::ToolDecl {
+                id: "stock.tool".to_string(),
+                ..Default::default()
+            }],
+            panels: vec![wire::PanelDecl {
+                id: STOCK.to_string(),
+                place: wire::PanelPlace::Side,
+                contexts: Vec::new(),
+                full_mode: false,
+                title: "panel-stock-panel".to_string(),
+                window: Some(wire::OwnWindow {
+                    command: "stock.window".to_string(),
+                }),
+            }],
+            settings_tabs: vec![wire::SettingsTabDecl {
+                id: TAB.to_string(),
+                title: "stock-name".to_string(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        _reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        use wire::{Content, Request, Response};
+        let mut stock = self.0.lock().unwrap();
+        let grade = |chosen| Content::Pick {
+            label: plain("Grade"),
+            options: ["A", "B", "C"]
+                .iter()
+                .enumerate()
+                .map(|(at, name)| wire::PickOption {
+                    name: plain(name),
+                    note: plain(""),
+                    enabled: true,
+                    run: run("stock.grade", json!({ "grade": at })),
+                })
+                .collect(),
+            chosen,
+        };
+        let size = |value| Content::Amount {
+            label: plain("Size"),
+            value,
+            decimals: 0,
+            unit: plain("mm"),
+            tip: None,
+            run: run("stock.size", json!({})),
+            key: "size".to_string(),
+            enabled: true,
+            length: None,
+            check: None,
+        };
+        let row = |label: &str, control| Content::Setting {
+            label: plain(label),
+            control: Box::new(control),
+            note: None,
+        };
+        let content = match request {
+            Request::Run {
+                command, settings, ..
+            } => {
+                let number = |key: &str| settings[key].as_u64().expect("a number") as usize;
+                match command.as_str() {
+                    "stock.ask" => stock.asks = true,
+                    "stock.grade" => stock.grade = number("grade"),
+                    "stock.table" => stock.table = number("table"),
+                    "stock.size" if stock.stepped.is_some() => {
+                        stock.stepped = settings["size"].as_f64();
+                    }
+                    "stock.load" => stock.loaded = settings["path"].as_str().map(str::to_string),
+                    "stock.window" => stock.window = settings["on"].as_bool(),
+                    _ => {}
+                }
+                return Ok(Response::Output(json!({})));
+            }
+            Request::Overlay { .. } => return Ok(Response::Marks(Vec::new())),
+            Request::Popup { .. } => return Ok(Response::Popup(None)),
+            Request::Tags { .. } => return Ok(Response::Tags(Vec::new())),
+            Request::Shape { .. } => return Ok(Response::Shape(wire::PointerShape::Cross)),
+            Request::Options { .. } => vec![width(60, Some(stock.table)), size(40.0)],
+            Request::Panel { .. } if stock.lit => vec![lit()],
+            Request::Panel { .. } => vec![match stock.stepped {
+                Some(value) => Content::Stepped {
+                    amount: Box::new(size(value)),
+                    step: STEP,
+                },
+                None => grade(stock.grade),
+            }],
+            Request::SettingsTab { .. } => vec![
+                row(
+                    "Stock list",
+                    Content::Button {
+                        label: plain("Ask…"),
+                        run: run("stock.ask", json!({})),
+                        enabled: true,
+                    },
+                ),
+                row("Size", size(40.0)),
+                row("Grade", grade(stock.grade)),
+            ],
+            Request::Window { .. } => {
+                return Ok(Response::Window(Box::new(wire::WindowContent {
+                    title: plain("Rolls"),
+                    picture: None,
+                    above: None,
+                    beside: Some(Content::List(vec![if stock.lit {
+                        lit()
+                    } else {
+                        width(5, None)
+                    }])),
+                    status: None,
+                })));
+            }
+            _ => return Ok(Response::Done),
+        };
+        Ok(Response::Content(Some(Content::List(content))))
+    }
+}
+
+/// The module's attendant: it notes the news of its tab and asks what its commands left for it.
+struct Clerk(Stocked);
+
+impl Attendant for Clerk {
+    fn news(&mut self, _: &mut Attending<'_>, news: News) {
+        if let News::SettingsTab { tab, on } = news {
+            assert_eq!(tab, TAB);
+            self.0.lock().unwrap().tab.push(on);
+        }
+    }
+
+    fn turn(&mut self, cx: &mut Attending<'_>) -> Turn {
+        let mut stock = self.0.lock().unwrap();
+        let window = cx.session().windows()[0];
+        if std::mem::take(&mut stock.asks) {
+            for request in asks(window) {
+                cx.request(request);
+            }
+        }
+        if let Some(on) = stock.window.take() {
+            let panel = STOCK;
+            cx.request(WindowRequest::PanelWindow { window, panel, on });
+        }
+        Turn::default()
+    }
+}
+
+/// What `stock.ask` asks of the program's window.
+fn asks(window: ifpdf_view_commands::WindowId) -> [WindowRequest; 3] {
+    let run = |id: &str| Invocation {
+        id: id.to_string(),
+        settings: json!({ "sheet": 2 }),
+    };
+    [
+        WindowRequest::Browse {
+            window,
+            address: "https://example.com/rolls".to_string(),
+        },
+        WindowRequest::OpenFile {
+            window,
+            invocation: run("stock.load"),
+            key: "path",
+            extensions: &["csv"],
+        },
+        WindowRequest::SaveFile {
+            window,
+            invocation: run("stock.save"),
+            key: "path",
+            name: "rolls.csv".to_string(),
+        },
+    ]
+}
+
+struct Rolled(Stocked);
+
+impl Extension for Rolled {
+    fn name(&self) -> &'static str {
+        "stock"
+    }
+
+    fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+        let (guest, own) = (Arc::clone(&self.0), Arc::clone(&self.0));
+        r.guest_module_with(
+            Arc::new(move || Box::new(Rolls(Arc::clone(&guest)))),
+            Box::new(move |r| r.attendant(Box::new(Clerk(own)))),
+        )
+    }
+}
+
+/// The program's window with the module's section alone in its side panel, at scale 1.
+fn stock(shared: &Stocked) -> Bench {
+    let app = App::new(Identity::new("works-view", "Works", "1.0"));
+    let app = app.extension(Rolled(Arc::clone(shared)));
+    let mut bench = Bench::new(app.expect("the module registers"), (800, 500), 1.0);
+    alone(&mut bench, STOCK);
+    bench
+}
+
+/// The one of `found`.
+#[track_caller]
+fn one(found: &[Found]) -> Found {
+    assert_eq!(found.len(), 1, "{found:?}");
+    found[0]
+}
+
+/// What ran since the last question, one invocation.
+#[track_caller]
+fn one_ran(bench: &mut Bench) -> (String, Value) {
+    let ran = bench.ran();
+    let [run] = &ran[..] else {
+        panic!("one: {ran:?}");
+    };
+    (run.id.clone(), run.settings.clone())
+}
+
+/// a module's tab in the settings window, opened as a user's command does. Its
+/// button's requests are read from the bench and the dialog's answer run by the test; the attendant
+/// has the news of the tab when a call returns.
+#[test]
+fn a_modules_tab_of_the_settings_window() {
+    let shared = Stocked::default();
+    let mut bench = stock(&shared);
+    let told = || std::mem::take(&mut shared.lock().unwrap().tab);
+    assert!(bench.settings().is_none());
+    bench.asked();
+    bench.run("app.settings", json!({ "tab": TAB }));
+    assert_eq!(told(), [true]);
+    let show = WindowRequest::Show(AppWindow::Settings);
+    assert_eq!(bench.asked(), [show]);
+    bench.ran();
+
+    let mut settings = bench.settings().expect("it is open");
+    settings.compare(env!("CARGO_MANIFEST_DIR"), "bench_settings_tab");
+    settings.click(one(&settings.find("stock.ask", &json!({}))));
+    assert_eq!(one_ran(&mut bench).0, "stock.ask");
+    let asked = bench.asked();
+    assert_eq!(asked, asks(bench.window()));
+    let WindowRequest::OpenFile {
+        invocation, key, ..
+    } = &asked[1]
+    else {
+        panic!("{asked:?}");
+    };
+    let mut answer = invocation.settings.clone();
+    answer[*key] = json!("/rolls.csv");
+    bench.run(&invocation.id, answer);
+    assert_eq!(shared.lock().unwrap().loaded.as_deref(), Some("/rolls.csv"));
+    bench.ran();
+
+    let mut settings = bench.settings().expect("it is open");
+    settings.click(one(&settings.find("stock.size", &json!({}))));
+    settings.type_text("75");
+    settings.key(Key::Enter);
+    let (id, size) = one_ran(&mut bench);
+    assert_eq!(id, "stock.size");
+    assert_eq!(size["size"].as_f64(), Some(75.0));
+
+    assert!(told().is_empty(), "the same tab");
+    let mut settings = bench.settings().expect("it is open");
+    settings.click(settings.tab("memory"));
+    assert_eq!(told(), [false]);
+    assert_eq!(settings.find("stock.ask", &json!({})), []);
+    settings.click(settings.tab(TAB));
+    assert_eq!(told(), [true]);
+    settings.close();
+    assert_eq!(told(), [false]);
+    assert!(bench.settings().is_none());
+}
+
+/// the lists of fields: a field typed into in the options, with a table of two places, a
+/// choice in a panel and in the settings window, a field typed into in a panel's own window. Each is
+/// found by what its list runs, opened, and a row of it picked, one out of sight too.
+#[test]
+fn the_lists_of_the_fields() {
+    let shared = Stocked::default();
+    let mut bench = stock(&shared);
+    bench.run("tool.pick", json!({ "id": "stock.tool" }));
+    assert_eq!(bench.message(), None);
+    bench.ran();
+    let is = |width: usize| json!({ "width": width });
+    let ran = |width: usize| ("stock.width".to_string(), is(width));
+
+    assert_eq!(bench.find("stock.width", &is(55)), [], "it is closed");
+    let field = one(&bench.with_list("stock.width", &is(55)));
+    assert_eq!(field, one(&bench.find("stock.typed", &json!({}))));
+    for width in [55, 3] {
+        bench.open_list(field);
+        bench.click(one(&bench.find("stock.width", &is(width))));
+        assert_eq!(one_ran(&mut bench), ran(width));
+        assert_eq!(
+            bench.find("stock.width", &is(width)),
+            [],
+            "a pick closes it"
+        );
+    }
+    // A place stays open with its own rows.
+    bench.open_list(field);
+    bench.click(one(&bench.find("stock.table", &json!({ "table": 1 }))));
+    let table = ("stock.table".to_string(), json!({ "table": 1 }));
+    assert_eq!(one_ran(&mut bench), table);
+    bench.click(one(&bench.find("stock.width", &is(1042))));
+    assert_eq!(one_ran(&mut bench), ran(1042));
+
+    let plain = one(&bench.find("stock.size", &json!({})));
+    let said = refused(|| bench.open_list(plain));
+    assert!(
+        said.contains("stock.size") && said.contains("no list"),
+        "{said}"
+    );
+
+    let grade = |at: usize| json!({ "grade": at });
+    let graded = |at: usize| ("stock.grade".to_string(), grade(at));
+    assert_eq!(bench.find("stock.grade", &grade(2)), [], "a closed choice");
+    bench.open_list(one(&bench.with_list("stock.grade", &grade(2))));
+    bench.click(one(&bench.find("stock.grade", &grade(2))));
+    assert_eq!(one_ran(&mut bench), graded(2));
+
+    bench.run("app.settings", json!({ "tab": TAB }));
+    bench.ran();
+    let mut settings = bench.settings().expect("it is open");
+    settings.open_list(one(&settings.with_list("stock.grade", &grade(1))));
+    settings.click(one(&settings.find("stock.grade", &grade(1))));
+    assert_eq!(one_ran(&mut bench), graded(1));
+    assert_eq!(shared.lock().unwrap().grade, 1);
+
+    bench.run("stock.window", json!({ "on": true }));
+    bench.ran();
+    let mut own = bench.panel_window(STOCK).expect("it is open");
+    own.open_list(one(&own.with_list("stock.width", &is(4))));
+    own.click(one(&own.find("stock.width", &is(4))));
+    assert_eq!(one_ran(&mut bench), ran(4));
+}
+
+/// a number typed in the column of a panel's own window, then a press on a row there, which
+/// acts on the press: the number runs first, on the board it was typed for, though it makes the
+/// pressed row anew, then the row's command.
+#[test]
+fn a_number_left_by_a_row_in_a_panels_own_window() {
+    let shared = Shared::default();
+    let mut bench = sketches(&shared, 1.0);
+    {
+        let mut sketch = shared.lock().unwrap();
+        sketch.parts = vec!["beside", "boards"];
+        sketch.long = ["40", "50"].map(str::to_string);
+    }
+    bench.run("sketch.window", json!({ "on": true }));
+    bench.ran();
+    let mut own = bench.panel_window(SHEET).expect("it is open");
+    own.click(own.find("sketch.cut", &json!({}))[0]);
+    own.type_text("75");
+    own.click(own.find("sketch.choose", &json!({ "board": 2 }))[0]);
+    let ran: Vec<_> = (bench.ran().into_iter())
+        .map(|run| (run.id, run.settings))
+        .collect();
+    let cut = ("sketch.cut".to_string(), json!({ "long": "75" }));
+    let choose = ("sketch.choose".to_string(), json!({ "board": 2 }));
+    assert_eq!(ran, [cut, choose]);
+    let sketch = shared.lock().unwrap();
+    assert_eq!(
+        (sketch.chosen, &sketch.long),
+        (1, &["75", "50"].map(str::to_string))
+    );
+}
+
+/// a row with a hover and no click, in a section and in the panel's own window: found by
+/// `find_hover`, not by `find`. In the section `hover` runs its command and nothing else.
+#[test]
+fn a_row_found_by_its_hover() {
+    let shared = Stocked::default();
+    shared.lock().unwrap().lit = true;
+    let mut bench = stock(&shared);
+    let sheet = json!({ "sheet": 2 });
+    let row = one(&bench.find_hover("stock.light", &sheet));
+    assert_eq!(bench.find("stock.light", &sheet), []);
+    assert_eq!(bench.find_hover("stock.light", &json!({ "sheet": 3 })), []);
+    let said = refused(|| bench.hover(row.at([0.5, 3.0])));
+    assert!(said.contains("stock.light"), "{said}");
+    bench.hover(row);
+    assert_eq!(
+        one_ran(&mut bench),
+        ("stock.light".to_string(), sheet.clone())
+    );
+
+    bench.run("stock.window", json!({ "on": true }));
+    bench.ran();
+    let mut own = bench.panel_window(STOCK).expect("it is open");
+    let row = one(&own.find_hover("stock.light", &sheet));
+    assert_eq!(own.find("stock.light", &sheet), []);
+    own.hover(row);
+    // The window itself drops a row's hover (`panel_window::act`); nor does a click command run.
+    assert_eq!(bench.ran(), []);
+}
+
+/// a command's chord with Shift.
+#[test]
+fn a_chord_with_shift() {
+    let mut bench = stock(&Stocked::default());
+    bench.key(Key::F7);
+    assert_eq!(bench.ran(), []);
+    bench.key_by(Key::F7, true);
+    assert_eq!(one_ran(&mut bench).0, "stock.turn");
+}
+
+/// Up in a stepped field, and Shift+Up, as the program takes them before the field moves its
+/// caret: each runs the field's command with its own step on the value in effect.
+#[test]
+fn a_stepped_field_by_its_keys() {
+    let shared = Stocked::default();
+    shared.lock().unwrap().stepped = Some(40.0);
+    let mut bench = stock(&shared);
+    bench.click(one(&bench.find("stock.size", &json!({}))));
+    bench.ran();
+    bench.key(Key::Up);
+    let small = bench.ran();
+    bench.key_by(Key::Up, true);
+    let large = bench.ran();
+    let sizes: [Vec<Option<f64>>; 2] = [small, large].map(|ran| {
+        let sizes = ran.iter().filter(|run| run.id == "stock.size");
+        sizes.map(|run| run.settings["size"].as_f64()).collect()
+    });
+    let [up, up_by_shift] = STEP;
+    let expected = [40.0 + up, 40.0 + up + up_by_shift].map(|size| vec![Some(size)]);
+    assert_eq!(sizes, expected);
+}

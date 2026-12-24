@@ -1,0 +1,1417 @@
+//! The color picker: a subwindow attached to the frame's root,
+//! its root spanning the window so every pointer event outside its box lands on it and goes no
+//! further (modal to its window), the box 296 × 336 left of the side panel, its top at the ink
+//! row's top, moved up to stay over the side panel's bottom less 4, never above its top plus 4.
+//!
+//!
+//!
+//!
+//!
+//!
+//!
+//! two rows taller, 296 × 372. The "Kind" row
+//! (y 276–300): a drop-down button 112–224 with the pending kind and "▾", reached by Tab after
+//! the fields, Up and Down stepping the kind while it has the focus; its list (x 112–224, y
+//! 180–276, four rows of 24) opens upward over the switch and the fields, the pending kind
+//! marked; a press on a row picks it, a press elsewhere in the picker or Escape closes it (the
+//! picker stays). The "Print order" row (y 304–328): ▲ 112–136, "5 of 7" 136–200, ▼ 200–224,
+//! disabled at the ends. The buttons at y 336–364.
+//!
+//! an ink's picker 352 wide; right of the Kind
+//! button and of ▼, at x 232–340, the source of the pending kind and of the pending place in the
+//! secondary text color, cut with "…". The box's x is at least 4, even over the side panel.
+//!
+//! the substrate's picker, 296 × 344, titled
+//! "Substrate": its Kind row (y 276–300) a drop-down button 112–284 with the pending kind's name
+//! cut with "…", its list (x 112–284, y 204–276, three rows) of the substrate's kinds; no Print
+//! order row; the buttons at y 308–336.
+//!
+//! a mark's picker, 296 × 356: "Ready colors" and
+//! their squares (x 130–284), the mark's own ringed, in the place of the Kind row; no Print order
+//! row and no Reset; Cancel and OK at y 320–348, 20 under the squares. Tab goes round the fields.
+//!
+//! a mark's picker opened from the options
+//! bar's swatch stands with its top left at the swatch's lower left, moved only to stay 4 inside
+//! the window; it needs no side panel.
+//!
+//! an ink's picker 384 × 400, its column of controls at
+//! x 128–256 and the sources at x 264–372. Between Kind and Print order (y 332–356, the buttons at
+//! y 364–392) the "Printing method" row (y 304–328): a button with the pending method's name cut
+//! with "…", reached by Tab after Kind, Up and Down stepping the method; its list (x 128–372,
+//! opening upward from y 304) has at most eleven rows of 24, the last "Manage Printing Methods…",
+//! and the wheel goes through the rest. In a window too low for the box above the side panel's
+//! bottom it ends 8 above the window's bottom.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use ifpdf_view_drawing::{InkKind, SubstrateKind};
+use masonry::TextAlign;
+use masonry::accesskit::{Node, Role};
+use masonry::core::keyboard::{Key, KeyState, NamedKey};
+use masonry::core::{
+    AccessCtx, ActionCtx, ChildrenIds, ErasedAction, EventCtx, LayoutCtx, MeasureCtx, NewWidget,
+    PaintCtx, PointerButton, PointerEvent, PointerScrollEvent, PropertiesMut, PropertiesRef,
+    RegisterCtx, Subwindow, TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
+};
+use masonry::dpi::{LogicalPosition, PhysicalPosition};
+use masonry::imaging::Painter;
+use masonry::kurbo::{Axis, BezPath, Circle, Point, Rect, RoundedRect, Size, Stroke};
+use masonry::layout::{AsUnit, LenReq, Length};
+use masonry::peniko::{Color, Gradient};
+use masonry::properties::ContentColor;
+use masonry::widgets::{Button, ButtonPress, Label, TextAction, TextArea, TextInput};
+use tracing::{Span, trace_span};
+
+use super::elided::Elided;
+use super::icon::{CURRENT, INK};
+use super::swatch::{CHOICE, Swatch, SwatchPressed};
+use crate::content::SECONDARY;
+use crate::frame::HAIRLINE;
+use crate::picker::{FIELD, Form, Model, PickerInput, PickerShown, rgb_of};
+
+/// The box's size and the room kept from the side panel.
+pub(crate) const BOX: Size = Size::new(384.0, 400.0);
+/// The source column of an ink's picker.
+const SOURCES: (f64, f64) = (264.0, 372.0);
+const GAP: f64 = 8.0;
+const MARGIN: f64 = 4.0;
+pub(crate) const BACK: Color = Color::from_rgb8(0x30, 0x30, 0x30);
+const WRONG: Color = Color::from_rgb8(0xe0, 0x40, 0x40);
+
+/// The parts of the box, in its own coordinates.
+const TITLE: Rect = Rect::new(12.0, 0.0, 284.0, 28.0);
+const SV: Rect = Rect::new(12.0, 36.0, 12.0 + FIELD.0, 36.0 + FIELD.1);
+const HUE: Rect = Rect::new(220.0, 36.0, 236.0, 36.0 + FIELD.1);
+const NEW: Rect = Rect::new(248.0, 52.0, 284.0, 84.0);
+const OLD: Rect = Rect::new(248.0, 84.0, 284.0, 116.0);
+const SWITCH: Rect = Rect::new(12.0, 208.0, 84.0, 232.0);
+const FIELDS: [f64; 3] = [24.0, 104.0, 184.0];
+const LETTERS: [f64; 3] = [12.0, 92.0, 172.0];
+const FIELD_ROW: (f64, f64) = (244.0, 268.0);
+const BUTTONS: [(f64, f64); 3] = [(12.0, 92.0), (132.0, 204.0), (212.0, 284.0)];
+const BUTTON_ROW: (f64, f64) = (364.0, 392.0);
+
+const KIND_ROW: (f64, f64) = (276.0, 300.0);
+const KIND: Rect = Rect::new(128.0, 276.0, 256.0, 300.0);
+const LIST: Rect = Rect::new(128.0, 180.0, 256.0, 276.0);
+const LIST_ROW: f64 = 24.0;
+
+const METHOD_ROW: (f64, f64) = (304.0, 328.0);
+const METHOD: Rect = Rect::new(128.0, 304.0, 256.0, 328.0);
+const METHOD_LIST: (f64, f64) = (128.0, 372.0);
+const METHOD_ROWS: usize = 11;
+/// A wheel notch's travel, the scrolled columns' (`widgets/scroll.rs`).
+const WHEEL: f64 = 120.0;
+
+/// The method list's place in the box, `rows` rows long: it opens upward from its row.
+fn method_list(rows: usize) -> Rect {
+    let top = METHOD_ROW.0 - LIST_ROW * rows.min(METHOD_ROWS) as f64;
+    Rect::new(METHOD_LIST.0, top, METHOD_LIST.1, METHOD_ROW.0)
+}
+
+/// Where the parts that differ between an ink's picker, the substrate's and a mark's
+/// lie.
+#[derive(Clone, Copy)]
+struct Geometry {
+    size: Size,
+    /// The title's right end.
+    title: f64,
+    /// The Kind button, or the ready colors, of which there is no button and no list.
+    kind: Rect,
+    /// The Kind button and Reset are there.
+    kinds: bool,
+    list: Rect,
+    buttons: (f64, f64),
+    /// The ink's rows: Printing method and Print order.
+    order: bool,
+}
+
+/// An ink's picker.
+const FOR_INK: Geometry = Geometry {
+    size: BOX,
+    title: TITLE.x1,
+    kind: KIND,
+    kinds: true,
+    list: LIST,
+    buttons: BUTTON_ROW,
+    order: true,
+};
+
+/// The substrate's picker.
+const FOR_SUBSTRATE: Geometry = Geometry {
+    size: Size::new(296.0, 344.0),
+    title: TITLE.x1,
+    kind: Rect::new(112.0, 276.0, 284.0, 300.0),
+    kinds: true,
+    list: Rect::new(112.0, 204.0, 284.0, 276.0),
+    buttons: (308.0, 336.0),
+    order: false,
+};
+
+/// A mark's picker.
+const FOR_MARK: Geometry = Geometry {
+    size: Size::new(296.0, 356.0),
+    title: 292.0,
+    kind: Rect::new(130.0, 276.0, 284.0, 300.0),
+    kinds: false,
+    list: Rect::ZERO,
+    buttons: (320.0, 348.0),
+    order: false,
+};
+const ORDER_ROW: (f64, f64) = (332.0, 356.0);
+const EARLIER: Rect = Rect::new(128.0, 332.0, 152.0, 356.0);
+const PLACE: Rect = Rect::new(152.0, 332.0, 232.0, 356.0);
+const LATER: Rect = Rect::new(232.0, 332.0, 256.0, 356.0);
+/// An arrow that cannot act.
+const DISABLED: Color = Color::from_rgba8(0xe6, 0xe6, 0xe6, 0x50);
+
+/// What a field says to the picker.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FieldAct {
+    Focused,
+    /// The text edited.
+    Changed(String),
+    /// The focus left it: an edited text is applied.
+    Left,
+    Entered(String),
+    Escape,
+}
+
+/// A text field of the picker: a text input that says when the focus leaves it.
+pub(crate) struct PickerField {
+    input: WidgetPod<TextInput>,
+}
+
+impl PickerField {
+    fn new(area: NewWidget<TextArea<true>>) -> PickerField {
+        PickerField {
+            input: NewWidget::new(TextInput::from_text_area(area)).to_pod(),
+        }
+    }
+
+    fn set_text(this: &mut WidgetMut<'_, Self>, text: &str) {
+        let mut input = this.ctx.get_mut(&mut this.widget.input);
+        let mut area = TextInput::text_mut(&mut input);
+        TextArea::reset_text(&mut area, text);
+    }
+}
+
+impl Widget for PickerField {
+    type Action = FieldAct;
+
+    fn on_action(
+        &mut self,
+        ctx: &mut ActionCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        action: &ErasedAction,
+        _source: WidgetId,
+    ) {
+        if let Some(action) = action.downcast_ref::<TextAction>() {
+            match action {
+                TextAction::Changed(text) => {
+                    ctx.submit_action::<FieldAct>(FieldAct::Changed(text.clone()));
+                }
+                TextAction::Entered(text) => {
+                    ctx.submit_action::<FieldAct>(FieldAct::Entered(text.clone()));
+                }
+                // The text area's Escape (its third action, named in Masonry's spelling).
+                _ => ctx.submit_action::<FieldAct>(FieldAct::Escape),
+            }
+            ctx.set_handled();
+        }
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        match event {
+            Update::ChildFocusChanged(true) => ctx.submit_action::<FieldAct>(FieldAct::Focused),
+            Update::ChildFocusChanged(false) => {
+                ctx.submit_action::<FieldAct>(FieldAct::Left);
+            }
+            _ => {}
+        }
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.input);
+    }
+
+    fn measure(
+        &mut self,
+        _ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        _len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        match axis {
+            Axis::Horizontal => 56.0.px(),
+            Axis::Vertical => (FIELD_ROW.1 - FIELD_ROW.0).px(),
+        }
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        ctx.run_layout(&mut self.input, size);
+        ctx.place_child(&mut self.input, Point::ORIGIN);
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::GenericContainer
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.input.id()])
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("PickerField", id = id.trace())
+    }
+}
+
+
+
+
+
+pub(crate) struct PickerTexts {
+    pub title: String,
+    pub words: [String; 7],
+    pub kind: String,
+    pub order: String,
+    pub kinds: Vec<String>,
+    pub ready: Vec<String>,
+    pub places: Vec<String>,
+    /// "Printing method".
+    pub method_label: String,
+    pub live: PickerLive,
+}
+
+/// The texts that change while the picker is open.
+pub(crate) struct PickerLive {
+    /// The sources of the pending kind, place and method.
+    pub sources: [String; 3],
+    /// The pending method's name, or "Not Set".
+    pub method: String,
+    /// The method list's rows.
+    pub methods: Vec<String>,
+}
+
+/// The index of the pending kind in the list.
+fn index(shown: &PickerShown) -> usize {
+    match shown.form {
+        Form::Substrate(kind) => SubstrateKind::ALL.iter().position(|&k| k == kind),
+        Form::Ink => InkKind::ALL.iter().position(|&k| k == shown.kind),
+        Form::Mark(_) => None,
+    }
+    .unwrap_or(0)
+}
+
+/// The geometry of the picker shown.
+fn geometry(shown: &PickerShown) -> Geometry {
+    match shown.form {
+        Form::Ink => FOR_INK,
+        Form::Substrate(_) => FOR_SUBSTRATE,
+        Form::Mark(_) => FOR_MARK,
+    }
+}
+
+/// The Kind list, open: the four kinds in rows of 24, the pending one marked, on the
+/// dropdowns' background and border. It answers no event: a press goes on to the picker.
+struct KindList {
+    labels: Vec<WidgetPod<Label>>,
+    marked: usize,
+    size: Size,
+}
+
+impl Widget for KindList {
+    type Action = ();
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        for label in &mut self.labels {
+            ctx.register_child(label);
+        }
+    }
+
+    fn measure(
+        &mut self,
+        _ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        _len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        match axis {
+            Axis::Horizontal => self.size.width.px(),
+            Axis::Vertical => self.size.height.px(),
+        }
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, _size: Size) {
+        for (row, label) in self.labels.iter_mut().enumerate() {
+            ctx.run_layout(label, Size::new(self.size.width - 16.0, 16.0));
+            ctx.place_child(label, Point::new(8.0, LIST_ROW * row as f64 + 4.0));
+        }
+    }
+
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, painter: &mut Painter<'_>) {
+        let area = ctx.content_box();
+        painter.fill(area, BACK).draw();
+        let y = LIST_ROW * self.marked as f64;
+        let marked = Rect::new(area.x0, y, area.x1, y + LIST_ROW);
+        painter.fill(marked.inset(-1.0), CURRENT).draw();
+        painter
+            .stroke(area.inset(-0.5), &Stroke::new(1.0), HAIRLINE)
+            .draw();
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::ListBox
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        let mut ids = ChildrenIds::new();
+        ids.extend(self.labels.iter().map(WidgetPod::id));
+        ids
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("KindList", id = id.trace())
+    }
+}
+
+/// The method list, open: at most eleven rows of 24, each cut with "…", the pending
+/// method's marked; the wheel goes through the rest by rows, a thumb showing where. It takes the
+/// wheel alone: a press goes on to the picker.
+struct MethodList {
+    rows: Vec<WidgetPod<Elided>>,
+    /// The rows' texts.
+    texts: Vec<String>,
+    marked: Option<usize>,
+    /// The first row shown: the picker reads by it the row a press falls on.
+    first: Rc<Cell<usize>>,
+    /// The wheel's travel short of a row.
+    travel: f64,
+}
+
+impl MethodList {
+    fn new(texts: Vec<String>, marked: Option<usize>, first: Rc<Cell<usize>>) -> MethodList {
+        MethodList {
+            rows: (texts.iter())
+                .map(|text| NewWidget::new(Elided::new(text.as_str())).to_pod())
+                .collect(),
+            texts,
+            marked,
+            first,
+            travel: 0.0,
+        }
+    }
+
+    /// The furthest the first row may stand.
+    fn last_first(&self) -> usize {
+        self.rows.len().saturating_sub(METHOD_ROWS)
+    }
+
+    /// Brings the marked row into view, the first rows with none.
+    fn reveal(&mut self) {
+        let marked = self.marked.unwrap_or(0);
+        let first = (self.first.get())
+            .clamp((marked + 1).saturating_sub(METHOD_ROWS), marked)
+            .min(self.last_first());
+        self.first.set(first);
+    }
+
+    /// The rows and the marked one anew; just `opened`, or another row marked, shows it.
+    fn set(this: &mut WidgetMut<'_, Self>, texts: &[String], marked: Option<usize>, opened: bool) {
+        let moved = opened || this.widget.marked != marked;
+        if this.widget.texts != texts {
+            this.widget.texts = texts.to_vec();
+            if this.widget.rows.len() > texts.len() {
+                for pod in this.widget.rows.split_off(texts.len()) {
+                    this.ctx.remove_child(pod);
+                }
+            }
+            let mut texts = texts.iter();
+            for (pod, text) in this.widget.rows.iter_mut().zip(&mut texts) {
+                Elided::set_text(&mut this.ctx.get_mut(pod), text.as_str());
+            }
+            for text in texts {
+                let pod = NewWidget::new(Elided::new(text.as_str())).to_pod();
+                this.widget.rows.push(pod);
+            }
+            this.ctx.children_changed();
+        }
+        this.widget.marked = marked;
+        if moved {
+            this.widget.reveal();
+        }
+        let first = this.widget.first.get().min(this.widget.last_first());
+        this.widget.first.set(first);
+        this.ctx.request_layout();
+        this.ctx.request_paint_only();
+    }
+}
+
+impl Widget for MethodList {
+    type Action = ();
+
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        let PointerEvent::Scroll(PointerScrollEvent { delta, .. }) = event else {
+            return;
+        };
+        let scale = ctx.scale_factor();
+        let line = PhysicalPosition {
+            x: WHEEL * scale,
+            y: WHEEL * scale,
+        };
+        let size = ctx.content_box().size();
+        let page = PhysicalPosition {
+            x: size.width * scale,
+            y: size.height * scale,
+        };
+        let LogicalPosition { y, .. } = delta.to_pixel_delta(line, page).to_logical::<f64>(scale);
+        self.travel -= y;
+        let rows = (self.travel / LIST_ROW).trunc();
+        self.travel -= rows * LIST_ROW;
+        let first = (self.first.get() as f64 + rows).clamp(0.0, self.last_first() as f64) as usize;
+        if first != self.first.get() {
+            self.first.set(first);
+            ctx.request_layout();
+            ctx.request_paint_only();
+        }
+        ctx.set_handled();
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        for row in &mut self.rows {
+            ctx.register_child(row);
+        }
+    }
+
+    fn measure(
+        &mut self,
+        _ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        _len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        let size = method_list(self.rows.len()).size();
+        match axis {
+            Axis::Horizontal => size.width.px(),
+            Axis::Vertical => size.height.px(),
+        }
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        let first = self.first.get();
+        for (at, row) in self.rows.iter_mut().enumerate() {
+            let shown = (first..first + METHOD_ROWS).contains(&at);
+            ctx.set_stashed(row, !shown);
+            if shown {
+                ctx.run_layout(row, Size::new(size.width - 16.0, 16.0));
+                let y = LIST_ROW * (at - first) as f64 + 4.0;
+                ctx.place_child(row, Point::new(8.0, y));
+            }
+        }
+    }
+
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, painter: &mut Painter<'_>) {
+        let area = ctx.content_box();
+        let first = self.first.get();
+        painter.fill(area, BACK).draw();
+        let marked = self.marked.and_then(|at| at.checked_sub(first));
+        if let Some(row) = marked.filter(|&row| row < METHOD_ROWS) {
+            let y = LIST_ROW * row as f64;
+            let marked = Rect::new(area.x0, y, area.x1, y + LIST_ROW);
+            painter.fill(marked.inset(-1.0), CURRENT).draw();
+        }
+        if self.rows.len() > METHOD_ROWS {
+            let of = area.height() / self.rows.len() as f64;
+            let y = area.y0 + of * first as f64;
+            let thumb = Rect::new(area.x1 - 6.0, y, area.x1 - 3.0, y + of * METHOD_ROWS as f64);
+            painter.fill(thumb.to_rounded_rect(1.5), HAIRLINE).draw();
+        }
+        painter
+            .stroke(area.inset(-0.5), &Stroke::new(1.0), HAIRLINE)
+            .draw();
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::ListBox
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        let mut ids = ChildrenIds::new();
+        ids.extend(self.rows.iter().map(WidgetPod::id));
+        ids
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("MethodList", id = id.trace())
+    }
+}
+
+/// What a press in the box is dragging.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    Field,
+    Hue,
+}
+
+pub(crate) struct Picker {
+    shown: PickerShown,
+    /// The side panel in the window, its left edge the boundary's, as the frame last laid it out.
+    side: Rc<Cell<Rect>>,
+    /// The box's top left in the window, at the last layout.
+    origin: Point,
+    title: WidgetPod<Elided>,
+    /// New, Current, RGB, Lab, then the three fields' letters.
+    labels: Vec<WidgetPod<Label>>,
+    fields: Vec<WidgetPod<PickerField>>,
+    /// The fields' text areas, for Tab.
+    areas: Vec<WidgetId>,
+    focused: Option<usize>,
+    /// The fields' texts edited and not yet applied.
+    edits: [Option<String>; 3],
+    /// Reset, Cancel, OK.
+    buttons: Vec<WidgetPod<Button>>,
+    drag: Option<Drag>,
+    /// "Kind", "Print order", the pending kind's name, the place, "Printing method".
+    rows: Vec<WidgetPod<Label>>,
+    /// A mark's ready colors.
+    ready: Vec<WidgetPod<Swatch>>,
+    /// The substrate's pending kind's name, cut with "…".
+    name: WidgetPod<Elided>,
+    list: WidgetPod<KindList>,
+    kinds: Vec<String>,
+    /// The title's text, the box's accessible name.
+    title_text: String,
+    places: Vec<String>,
+    /// The Kind button has the focus: Up and Down step the kind.
+    kind_focus: bool,
+    /// The last press closed the open list: a button it fell on does not act.
+    closed_list: bool,
+    /// The sources of the pending kind, place and method.
+    sources: Vec<WidgetPod<Elided>>,
+    /// The pending method's name, in its button.
+    method: WidgetPod<Elided>,
+    methods: WidgetPod<MethodList>,
+    /// The method list's first row shown.
+    method_first: Rc<Cell<usize>>,
+    /// The method button has the focus: Up and Down step the method.
+    method_focus: bool,
+}
+
+/// The fields' letters of a model.
+fn letters(model: Model) -> [&'static str; 3] {
+    match model {
+        Model::Rgb => ["R", "G", "B"],
+        Model::Lab => ["L", "a", "b"],
+    }
+}
+
+impl Picker {
+    pub(crate) fn new(shown: PickerShown, texts: PickerTexts, side: Rc<Cell<Rect>>) -> Picker {
+        let [new, current, reset, cancel, ok, rgb, lab] = texts.words;
+        let kinds = texts.kinds;
+        let places = texts.places;
+        // The substrate's picker has no place (0).
+        let place = shown.place.checked_sub(1).and_then(|at| places.get(at));
+        let place = place.cloned().unwrap_or_default();
+        let name = kinds.get(index(&shown)).cloned().unwrap_or_default();
+        let rows = [
+            Label::new(texts.kind),
+            Label::new(texts.order),
+            Label::new(if shown.form == Form::Ink {
+                name.clone()
+            } else {
+                String::new()
+            }),
+            Label::new(place).with_text_alignment(TextAlign::Center),
+            Label::new(texts.method_label),
+        ]
+        .into_iter()
+        .map(|label| NewWidget::new(label).to_pod())
+        .collect();
+        let list = KindList {
+            labels: kinds
+                .iter()
+                .map(|name| NewWidget::new(Label::new(name.clone())).to_pod())
+                .collect(),
+            marked: index(&shown),
+            size: geometry(&shown).list.size(),
+        };
+        let mut labels: Vec<WidgetPod<Label>> = [new, current, rgb, lab]
+            .into_iter()
+            .map(|text| NewWidget::new(Label::new(text)).to_pod())
+            .collect();
+        for letter in letters(shown.model) {
+            labels.push(NewWidget::new(Label::new(letter)).to_pod());
+        }
+        let mut areas = Vec::new();
+        let fields = shown
+            .fields
+            .iter()
+            .map(|text| {
+                let area = NewWidget::new(TextArea::new_editable(text));
+                areas.push(area.id());
+                NewWidget::new(PickerField::new(area)).to_pod()
+            })
+            .collect();
+        let buttons = [reset, cancel, ok]
+            .into_iter()
+            .map(|text| NewWidget::new(Button::with_text(text)).to_pod())
+            .collect();
+        let live = texts.live;
+        let sources = live
+            .sources
+            .into_iter()
+            .map(|text| {
+                NewWidget::new(Elided::new(text))
+                    .with_props(ContentColor::new(SECONDARY))
+                    .to_pod()
+            })
+            .collect();
+        let ready = match &shown.form {
+            Form::Mark(pick) => (pick.ready().zip(texts.ready))
+                .map(|((_, color), name)| Swatch::choice(color.rgb(), name, color == pick.color))
+                .map(|square| NewWidget::new(square).to_pod())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let method_first = Rc::new(Cell::new(0));
+        let mut methods = MethodList::new(live.methods, shown.marked, method_first.clone());
+        methods.reveal();
+        Picker {
+            sources,
+            method: NewWidget::new(Elided::new(live.method)).to_pod(),
+            methods: NewWidget::new(methods).to_pod(),
+            method_first,
+            method_focus: false,
+            ready,
+            title: NewWidget::new(Elided::new(texts.title.clone())).to_pod(),
+            title_text: texts.title,
+            name: NewWidget::new(Elided::new(name)).to_pod(),
+            shown,
+            side,
+            origin: Point::ZERO,
+            labels,
+            fields,
+            areas,
+            focused: None,
+            edits: Default::default(),
+            buttons,
+            drag: None,
+            rows,
+            list: NewWidget::new(list).to_pod(),
+            kinds,
+            places,
+            kind_focus: false,
+            closed_list: false,
+        }
+    }
+
+    /// Brings the picker to the Window's state: the colors, the model's letters, the fields whose
+    /// text the state changed.
+    pub(crate) fn set(this: &mut WidgetMut<'_, Self>, shown: PickerShown, live: PickerLive) {
+        let old = std::mem::replace(&mut this.widget.shown, shown);
+        let shown = this.widget.shown.clone();
+        if old.sources != shown.sources {
+            for (pod, text) in this.widget.sources.iter_mut().zip(live.sources) {
+                Elided::set_text(&mut this.ctx.get_mut(pod), text);
+            }
+        }
+        if old.method != shown.method {
+            Elided::set_text(&mut this.ctx.get_mut(&mut this.widget.method), live.method);
+        }
+        let opened = shown.method_listing && !old.method_listing;
+        let changed = old.methods != shown.methods || old.marked != shown.marked;
+        if opened || changed {
+            let mut list = this.ctx.get_mut(&mut this.widget.methods);
+            MethodList::set(&mut list, &live.methods, shown.marked, opened);
+        }
+        if old.methods.len() != shown.methods.len() || old.method_listing != shown.method_listing {
+            this.ctx.request_layout();
+        }
+        if old.model != shown.model {
+            let pods = this.widget.labels.iter_mut().skip(4);
+            for (pod, letter) in pods.zip(letters(shown.model)) {
+                let mut label = this.ctx.get_mut(pod);
+                Label::set_text(&mut label, letter);
+            }
+        }
+        if old.kind != shown.kind || old.form != shown.form {
+            let name = this.widget.kinds.get(index(&shown)).cloned();
+            let name = name.unwrap_or_default();
+            if matches!(shown.form, Form::Substrate(_)) {
+                Elided::set_text(&mut this.ctx.get_mut(&mut this.widget.name), name);
+            } else if let Some(pod) = this.widget.rows.get_mut(2) {
+                Label::set_text(&mut this.ctx.get_mut(pod), name);
+            }
+            this.ctx.get_mut(&mut this.widget.list).widget.marked = index(&shown);
+        }
+        if old.place != shown.place {
+            let place = shown.place.checked_sub(1);
+            let place = place.and_then(|at| this.widget.places.get(at)).cloned();
+            if let (Some(pod), Some(place)) = (this.widget.rows.get_mut(3), place) {
+                Label::set_text(&mut this.ctx.get_mut(pod), place);
+            }
+        }
+        if old.listing != shown.listing {
+            this.ctx.request_layout();
+        }
+        let fields = this.widget.fields.iter_mut().zip(&old.fields);
+        for ((pod, old), text) in fields.zip(&shown.fields) {
+            if old != text {
+                let mut field = this.ctx.get_mut(pod);
+                PickerField::set_text(&mut field, text);
+            }
+        }
+        this.ctx.request_paint_only();
+    }
+
+    /// The first field's text area: it has the focus when the picker opens.
+    pub(crate) fn first_field(&self) -> Option<WidgetId> {
+        self.areas.first().copied()
+    }
+
+    /// The box's top left in the window, at the last layout.
+    #[cfg(test)]
+    pub(crate) fn origin(&self) -> Point {
+        self.origin
+    }
+
+    /// The box's size, as its form makes it.
+    #[cfg(test)]
+    pub(crate) fn size(&self) -> Size {
+        geometry(&self.shown).size
+    }
+
+    /// The title's text and the substrate's kind name's widget.
+    #[cfg(test)]
+    pub(crate) fn title_and_name(&self) -> (&str, WidgetId) {
+        (&self.title_text, self.name.id())
+    }
+
+    /// The box in the window; from the options bar's swatch, at the swatch's lower
+    /// left, moved only to stay inside the window of `window`'s size.
+    fn place(&self, window: Size) -> Point {
+        let side = self.side.get();
+        let size = geometry(&self.shown).size;
+        if let Some([x, y]) = self.shown.corner {
+            let inside =
+                |from: f64, length: f64, room: f64| from.min(room - MARGIN - length).max(MARGIN);
+            return Point::new(
+                inside(x, size.width, window.width),
+                inside(y, size.height, window.height),
+            );
+        }
+        // At least 4 from the window's left, over the side panel if need be.
+        let x = (side.x0 - GAP - size.width).max(MARGIN);
+        // A side panel too low for the box: the window bounds it, 8 above its bottom.
+        let (least, most) = if side.y0 + size.height + 2.0 * MARGIN <= side.y1 {
+            (side.y0 + MARGIN, side.y1 - MARGIN)
+        } else {
+            (MARGIN, window.height - GAP)
+        };
+        let y = self.shown.top.min(most - size.height);
+        Point::new(x, y.max(least))
+    }
+
+    fn press(&mut self, ctx: &mut EventCtx<'_>, at: Point, drag: bool) {
+        let q = (at - self.origin).to_point();
+        let geometry = geometry(&self.shown);
+        if !drag {
+            // The open list takes the press: a row picks its kind or method, elsewhere it closes.
+            self.closed_list = self.shown.listing || self.shown.method_listing;
+            if self.shown.method_listing {
+                let list = method_list(self.shown.methods.len());
+                let input = if list.contains(q) {
+                    let row = ((q.y - list.y0) / LIST_ROW) as usize;
+                    PickerInput::Method(self.method_first.get() + row)
+                } else {
+                    PickerInput::CloseList
+                };
+                ctx.submit_action::<PickerInput>(input);
+                return;
+            }
+            if self.shown.listing {
+                let list = geometry.list;
+                let input = if list.contains(q) {
+                    let row = ((q.y - list.y0) / LIST_ROW) as usize;
+                    if matches!(self.shown.form, Form::Substrate(_)) {
+                        let kind = SubstrateKind::ALL.get(row).copied();
+                        PickerInput::SubstrateKind(kind.unwrap_or(SubstrateKind::Metallized))
+                    } else {
+                        let kind = InkKind::ALL.get(row).copied();
+                        PickerInput::Kind(kind.unwrap_or(InkKind::Varnish))
+                    }
+                } else {
+                    PickerInput::CloseList
+                };
+                ctx.submit_action::<PickerInput>(input);
+                return;
+            }
+            let on_kind = geometry.kinds && geometry.kind.contains(q);
+            self.kind_focus = on_kind;
+            let (place, count) = (self.shown.place, self.shown.count);
+            let order = geometry.order;
+            let on_method = order && METHOD.contains(q);
+            self.method_focus = on_method;
+            let input = if on_kind {
+                Some(PickerInput::KindList)
+            } else if on_method {
+                Some(PickerInput::MethodList)
+            } else if order && EARLIER.contains(q) && place > 1 {
+                Some(PickerInput::Earlier)
+            } else if order && LATER.contains(q) && place < count {
+                Some(PickerInput::Later)
+            } else {
+                None
+            };
+            if let Some(input) = input {
+                ctx.submit_action::<PickerInput>(input);
+                return;
+            }
+        }
+        let part = match self.drag {
+            Some(part) if drag => Some(part),
+            _ if drag => None,
+            _ if SV.contains(q) => Some(Drag::Field),
+            _ if HUE.contains(q) => Some(Drag::Hue),
+            _ => None,
+        };
+        match part {
+            Some(Drag::Field) => ctx.submit_action::<PickerInput>(PickerInput::Field {
+                x: q.x - SV.x0,
+                y: q.y - SV.y0,
+            }),
+            Some(Drag::Hue) => {
+                ctx.submit_action::<PickerInput>(PickerInput::Hue { y: q.y - HUE.y0 })
+            }
+            None if !drag && SWITCH.contains(q) => {
+                let model = if q.x < SWITCH.center().x {
+                    Model::Rgb
+                } else {
+                    Model::Lab
+                };
+                ctx.submit_action::<PickerInput>(PickerInput::Switch(model));
+            }
+            None => {}
+        }
+        if !drag {
+            self.drag = part;
+            if part.is_some() {
+                ctx.capture_pointer();
+            }
+        }
+    }
+}
+
+impl Widget for Picker {
+    type Action = PickerInput;
+
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        match event {
+            PointerEvent::Down(e) => {
+                // A field's edit is applied before what the press does (the focus leaves it
+                // only after this event).
+                for (index, edit) in self.edits.iter_mut().enumerate() {
+                    if let Some(text) = edit.take() {
+                        ctx.submit_action::<PickerInput>(PickerInput::Text { index, text });
+                    }
+                }
+                // A press on a field leaves it the focus it asked for (the last request wins,
+                // and the press reaches this box after the field); anywhere else the box takes
+                // the focus, so the field's edit is left.
+                if !self.areas.contains(&ctx.target()) {
+                    ctx.request_focus();
+                }
+                if e.button == Some(PointerButton::Primary) {
+                    let at = ctx.local_position(e.state.position);
+                    self.press(ctx, at, false);
+                }
+            }
+            PointerEvent::Move(e) if self.drag.is_some() => {
+                let at = ctx.local_position(e.current.position);
+                self.press(ctx, at, true);
+            }
+            PointerEvent::Up(_) | PointerEvent::Cancel(_) => self.drag = None,
+            _ => {}
+        }
+        ctx.set_handled();
+    }
+
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        let TextEvent::Keyboard(key) = event else {
+            return;
+        };
+        let down = key.state == KeyState::Down;
+        match &key.key {
+            Key::Named(NamedKey::Enter) => {
+                if down {
+                    ctx.submit_action::<PickerInput>(PickerInput::Ok);
+                }
+            }
+            Key::Named(NamedKey::Escape) => {
+                if down {
+                    // The open list closes; the picker stays.
+                    let input = if self.shown.listing || self.shown.method_listing {
+                        PickerInput::CloseList
+                    } else {
+                        PickerInput::Cancel
+                    };
+                    ctx.submit_action::<PickerInput>(input);
+                }
+            }
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if self.kind_focus => {
+                if down {
+                    let later = key.key == Key::Named(NamedKey::ArrowDown);
+                    ctx.submit_action::<PickerInput>(PickerInput::KindStep(later));
+                }
+            }
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if self.method_focus => {
+                if down {
+                    let later = key.key == Key::Named(NamedKey::ArrowDown);
+                    ctx.submit_action::<PickerInput>(PickerInput::MethodStep(later));
+                }
+            }
+            Key::Named(NamedKey::Tab) => {
+                if down {
+                    // The fields, then the Kind button and the method button
+                    // where there are, round.
+                    let geometry = geometry(&self.shown);
+                    let buttons = usize::from(geometry.kinds) + usize::from(geometry.order);
+                    let round = self.areas.len() + buttons;
+                    let last = round - 1;
+                    let back = key.modifiers.shift();
+                    let at = match (self.focused, self.kind_focus, self.method_focus) {
+                        (Some(at), _, _) => Some(at),
+                        (None, true, _) => Some(3),
+                        (None, false, true) => Some(4),
+                        (None, false, false) => None,
+                    };
+                    let next = match (at, back) {
+                        (None, false) => 0,
+                        (None, true) => last,
+                        (Some(at), false) => (at + 1) % round,
+                        (Some(at), true) => (at + last) % round,
+                    };
+                    self.kind_focus = next == 3;
+                    self.method_focus = next == 4;
+                    match self.areas.get(next) {
+                        Some(&area) => ctx.set_focus(area),
+                        None => ctx.request_focus(),
+                    }
+                }
+            }
+            _ => return,
+        }
+        ctx.set_handled();
+    }
+
+    fn on_action(
+        &mut self,
+        ctx: &mut ActionCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        action: &ErasedAction,
+        source: WidgetId,
+    ) {
+        let input = if let Some(act) = action.downcast_ref::<FieldAct>() {
+            let Some(index) = self.fields.iter().position(|field| field.id() == source) else {
+                return;
+            };
+            match act {
+                FieldAct::Focused => {
+                    self.focused = Some(index);
+                    self.kind_focus = false;
+                    self.method_focus = false;
+                    None
+                }
+                FieldAct::Changed(text) => {
+                    if let Some(edit) = self.edits.get_mut(index) {
+                        *edit = Some(text.clone());
+                    }
+                    None
+                }
+                FieldAct::Left => {
+                    if self.focused == Some(index) {
+                        self.focused = None;
+                    }
+                    let edit = self.edits.get_mut(index).and_then(Option::take);
+                    edit.map(|text| PickerInput::Text { index, text })
+                }
+                FieldAct::Entered(text) => {
+                    if let Some(edit) = self.edits.get_mut(index) {
+                        *edit = None;
+                    }
+                    Some(PickerInput::Entered {
+                        index,
+                        text: text.clone(),
+                    })
+                }
+                FieldAct::Escape if self.shown.listing || self.shown.method_listing => {
+                    Some(PickerInput::CloseList)
+                }
+                FieldAct::Escape => Some(PickerInput::Cancel),
+            }
+        } else if action.is::<SwatchPressed>() {
+            let at = self.ready.iter().position(|square| square.id() == source);
+            at.map(PickerInput::Ready)
+        } else if action.is::<ButtonPress>() {
+            if self.closed_list {
+                ctx.set_handled();
+                return;
+            }
+            match self.buttons.iter().position(|button| button.id() == source) {
+                Some(0) => Some(PickerInput::Reset),
+                Some(1) => Some(PickerInput::Cancel),
+                Some(_) => Some(PickerInput::Ok),
+                None => return,
+            }
+        } else {
+            return;
+        };
+        if let Some(input) = input {
+            ctx.submit_action::<PickerInput>(input);
+        }
+        ctx.set_handled();
+    }
+
+    fn accepts_focus(&self) -> bool {
+        true
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.title);
+        for label in &mut self.labels {
+            ctx.register_child(label);
+        }
+        for field in &mut self.fields {
+            ctx.register_child(field);
+        }
+        for button in &mut self.buttons {
+            ctx.register_child(button);
+        }
+        for row in &mut self.rows {
+            ctx.register_child(row);
+        }
+        for square in &mut self.ready {
+            ctx.register_child(square);
+        }
+        ctx.register_child(&mut self.name);
+        for source in &mut self.sources {
+            ctx.register_child(source);
+        }
+        ctx.register_child(&mut self.method);
+        ctx.register_child(&mut self.list);
+        ctx.register_child(&mut self.methods);
+    }
+
+    /// The window's size: the root spans the window (the subwindow stack offers its size as
+    /// the context).
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        match len_req {
+            LenReq::FitContent(space) => space,
+            _ => ctx.context_size().length(axis).unwrap_or(Length::ZERO),
+        }
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        self.origin = self.place(size);
+        let o = self.origin.to_vec2();
+        let geometry = geometry(&self.shown);
+        macro_rules! put {
+            ($pod:expr, $rect:expr) => {{
+                let rect: Rect = $rect;
+                ctx.run_layout(&mut $pod, rect.size());
+                ctx.place_child(&mut $pod, rect.origin() + o);
+            }};
+        }
+        put!(self.title, Rect::new(TITLE.x0, 6.0, geometry.title, 22.0));
+        let label_rects = [
+            Rect::new(NEW.x0, 36.0, BOX.width - 4.0, NEW.y0),
+            Rect::new(OLD.x0, OLD.y1, BOX.width - 4.0, OLD.y1 + 16.0),
+            Rect::new(SWITCH.x0, SWITCH.y0, SWITCH.center().x, SWITCH.y1),
+            Rect::new(SWITCH.center().x, SWITCH.y0, SWITCH.x1, SWITCH.y1),
+        ];
+        for (label, rect) in self.labels.iter_mut().zip(label_rects) {
+            let natural = Size::new(rect.width(), rect.height());
+            ctx.run_layout(label, natural);
+            ctx.place_child(label, rect.origin() + o);
+        }
+        for (letter, x) in self.labels.iter_mut().skip(4).zip(LETTERS) {
+            put!(
+                *letter,
+                Rect::new(x, FIELD_ROW.0 + 4.0, x + 12.0, FIELD_ROW.1)
+            );
+        }
+        for (field, x) in self.fields.iter_mut().zip(FIELDS) {
+            ctx.run_layout(field, Size::new(56.0, FIELD_ROW.1 - FIELD_ROW.0));
+            ctx.place_child(field, Point::new(x, FIELD_ROW.0) + o);
+        }
+        let (top, bottom) = geometry.buttons;
+        for (at, (button, (x0, x1))) in self.buttons.iter_mut().zip(BUTTONS).enumerate() {
+            let hidden = at == 0 && !geometry.kinds;
+            ctx.set_stashed(button, hidden);
+            if hidden {
+                continue;
+            }
+            ctx.run_layout(button, Size::new(x1 - x0, bottom - top));
+            ctx.place_child(button, Point::new(x0, top) + o);
+        }
+        let kind = geometry.kind;
+        let name = Rect::new(kind.x0 + 6.0, KIND_ROW.0 + 4.0, kind.x1 - 16.0, KIND_ROW.1);
+        let row_rects = [
+            Rect::new(12.0, KIND_ROW.0 + 4.0, kind.x0 - 4.0, KIND_ROW.1),
+            Rect::new(12.0, ORDER_ROW.0 + 4.0, EARLIER.x0 - 4.0, ORDER_ROW.1),
+            name,
+            Rect::new(PLACE.x0, ORDER_ROW.0 + 4.0, PLACE.x1, ORDER_ROW.1),
+            Rect::new(12.0, METHOD_ROW.0 + 4.0, METHOD.x0 - 4.0, METHOD_ROW.1),
+        ];
+        // The substrate's picker and a mark's: no rows of an ink's; the substrate's kind's name cut
+        // with "…".
+        let ink = self.shown.form == Form::Ink;
+        let substrate = matches!(self.shown.form, Form::Substrate(_));
+        for (at, (row, rect)) in self.rows.iter_mut().zip(row_rects).enumerate() {
+            let hidden = !ink && at != 0;
+            ctx.set_stashed(row, hidden);
+            if !hidden {
+                put!(*row, rect);
+            }
+        }
+        ctx.set_stashed(&mut self.name, !substrate);
+        if substrate {
+            put!(self.name, name);
+        }
+        ctx.set_stashed(&mut self.method, !ink);
+        if ink {
+            let (top, bottom) = METHOD_ROW;
+            put!(
+                self.method,
+                Rect::new(METHOD.x0 + 6.0, top + 4.0, METHOD.x1 - 16.0, bottom)
+            );
+        }
+        let rows = [KIND_ROW, ORDER_ROW, METHOD_ROW];
+        for (source, (top, bottom)) in self.sources.iter_mut().zip(rows) {
+            ctx.set_stashed(source, !ink);
+            if ink {
+                put!(*source, Rect::new(SOURCES.0, top + 4.0, SOURCES.1, bottom));
+            }
+        }
+        for (at, square) in self.ready.iter_mut().enumerate() {
+            let x = kind.x0 + CHOICE.width * at as f64;
+            put!(*square, Rect::from_origin_size((x, kind.y0), CHOICE));
+        }
+        ctx.set_stashed(&mut self.list, !self.shown.listing);
+        if self.shown.listing {
+            put!(self.list, geometry.list);
+        }
+        ctx.set_stashed(&mut self.methods, !self.shown.method_listing);
+        if self.shown.method_listing {
+            put!(self.methods, method_list(self.shown.methods.len()));
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _ctx: &mut PaintCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        painter: &mut Painter<'_>,
+    ) {
+        let o = self.origin.to_vec2();
+        let at = |rect: Rect| rect + o;
+        let rgb = |[r, g, b]: [u8; 3]| Color::from_rgb8(r, g, b);
+        let geometry = geometry(&self.shown);
+        let frame = RoundedRect::from_rect(Rect::from_origin_size(self.origin, geometry.size), 6.0);
+        painter.fill(frame, BACK).draw();
+        painter
+            .stroke(
+                frame.rect().inset(-0.5).to_rounded_rect(6.0),
+                &Stroke::new(1.0),
+                HAIRLINE,
+            )
+            .draw();
+        // The field: the hue at full saturation and value, white from the left, black from
+        // below.
+        let [h, s, v] = self.shown.hsv;
+        let field = at(SV);
+        painter.fill(field, rgb(rgb_of([h, 1.0, 1.0]))).draw();
+        let white = Gradient::new_linear((field.x0, field.y0), (field.x1, field.y0)).with_stops([
+            Color::from_rgba8(255, 255, 255, 255),
+            Color::from_rgba8(255, 255, 255, 0),
+        ]);
+        painter.fill(field, &white).draw();
+        let black = Gradient::new_linear((field.x0, field.y0), (field.x0, field.y1)).with_stops([
+            Color::from_rgba8(0, 0, 0, 0),
+            Color::from_rgba8(0, 0, 0, 255),
+        ]);
+        painter.fill(field, &black).draw();
+        let ring = Point::new(field.x0 + s * FIELD.0, field.y0 + (1.0 - v) * FIELD.1);
+        painter
+            .stroke(Circle::new(ring, 5.0), &Stroke::new(2.5), Color::BLACK)
+            .draw();
+        painter
+            .stroke(Circle::new(ring, 5.0), &Stroke::new(1.5), Color::WHITE)
+            .draw();
+        // The strip: red at the top through yellow, green, cyan, blue, magenta to red.
+        let strip = at(HUE);
+        let hues = Gradient::new_linear((strip.x0, strip.y0), (strip.x0, strip.y1)).with_stops(
+            [0.0, 60.0, 120.0, 180.0, 240.0, 300.0, 360.0].map(|hue| rgb(rgb_of([hue, 1.0, 1.0]))),
+        );
+        painter.fill(strip, &hues).draw();
+        let y = strip.y0 + h / 360.0 * FIELD.1;
+        let mark = Rect::new(strip.x0 - 2.0, y - 2.0, strip.x1 + 2.0, y + 2.0);
+        painter.stroke(mark, &Stroke::new(1.5), Color::WHITE).draw();
+        // New and current.
+        painter.fill(at(NEW), rgb(self.shown.new)).draw();
+        if let Some(current) = self.shown.current {
+            painter.fill(at(OLD), rgb(current)).draw();
+        }
+        painter
+            .stroke(at(NEW.union(OLD)).inset(-0.5), &Stroke::new(1.0), INK)
+            .draw();
+        // The switch: the model's half filled.
+        let switch = at(SWITCH);
+        let half = match self.shown.model {
+            Model::Rgb => Rect::new(switch.x0, switch.y0, switch.center().x, switch.y1),
+            Model::Lab => Rect::new(switch.center().x, switch.y0, switch.x1, switch.y1),
+        };
+        painter
+            .fill(RoundedRect::from_rect(half, 4.0), CURRENT)
+            .draw();
+        painter
+            .stroke(
+                RoundedRect::from_rect(switch.inset(-0.5), 4.0),
+                &Stroke::new(1.0),
+                HAIRLINE,
+            )
+            .draw();
+        // A wrong field outlined red; OK drawn as the default.
+        for (x, invalid) in FIELDS.into_iter().zip(self.shown.invalid) {
+            if invalid {
+                let rect = at(Rect::new(x, FIELD_ROW.0, x + 56.0, FIELD_ROW.1)).inflate(1.5, 1.5);
+                painter.stroke(rect, &Stroke::new(1.5), WRONG).draw();
+            }
+        }
+        // The Kind button: a 1-px border and "▾"; the arrows, dim at the ends.
+        let arrow = |rect: Rect, up: bool, half: f64| {
+            let c = rect.center();
+            let (tip, base) = if up {
+                (-half, half * 0.6)
+            } else {
+                (half, -half * 0.6)
+            };
+            let mut path = BezPath::new();
+            path.move_to((c.x - half, c.y + base));
+            path.line_to((c.x + half, c.y + base));
+            path.line_to((c.x, c.y + tip));
+            path.close_path();
+            path
+        };
+        if geometry.kinds {
+            let kind = geometry.kind;
+            painter
+                .stroke(at(kind).inset(-0.5), &Stroke::new(1.0), HAIRLINE)
+                .draw();
+            let caret = Rect::new(kind.x1 - 16.0, kind.y0, kind.x1 - 4.0, kind.y1);
+            painter.fill(arrow(at(caret), false, 3.5), INK).draw();
+        }
+        if geometry.order {
+            painter
+                .stroke(at(METHOD).inset(-0.5), &Stroke::new(1.0), HAIRLINE)
+                .draw();
+            let caret = Rect::new(METHOD.x1 - 16.0, METHOD.y0, METHOD.x1 - 4.0, METHOD.y1);
+            painter.fill(arrow(at(caret), false, 3.5), INK).draw();
+            let (place, count) = (self.shown.place, self.shown.count);
+            let earlier = if place > 1 { INK } else { DISABLED };
+            let later = if place < count { INK } else { DISABLED };
+            painter.fill(arrow(at(EARLIER), true, 4.5), earlier).draw();
+            painter.fill(arrow(at(LATER), false, 4.5), later).draw();
+        }
+        let (x0, x1) = BUTTONS[2];
+        let (top, bottom) = geometry.buttons;
+        let ok = at(Rect::new(x0, top, x1, bottom)).inflate(1.5, 1.5);
+        painter
+            .stroke(RoundedRect::from_rect(ok, 6.0), &Stroke::new(1.5), CURRENT)
+            .draw();
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::Dialog
+    }
+
+    fn accessibility(
+        &mut self,
+        _ctx: &mut AccessCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        node: &mut Node,
+    ) {
+        node.set_label(self.title_text.clone());
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        let mut ids = ChildrenIds::new();
+        ids.push(self.title.id());
+        ids.extend(self.labels.iter().map(WidgetPod::id));
+        ids.extend(self.fields.iter().map(WidgetPod::id));
+        ids.extend(self.buttons.iter().map(WidgetPod::id));
+        ids.extend(self.rows.iter().map(WidgetPod::id));
+        ids.extend(self.ready.iter().map(WidgetPod::id));
+        ids.push(self.name.id());
+        ids.extend(self.sources.iter().map(WidgetPod::id));
+        ids.push(self.method.id());
+        // Last: the open lists lie over the switch and the fields.
+        ids.push(self.list.id());
+        ids.push(self.methods.id());
+        ids
+    }
+
+    fn as_subwindow(&mut self) -> Option<&mut dyn Subwindow> {
+        Some(self)
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("Picker", id = id.trace())
+    }
+}
+
+impl Subwindow for Picker {
+    /// Nothing: the root spans the window, so every pointer event reaches it as a widget.
+    fn capture_pointer_event(
+        &mut self,
+        _ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        _event: &PointerEvent,
+    ) {
+    }
+}

@@ -1,0 +1,151 @@
+
+
+
+
+
+
+use crate::{Composite, Plate, PlatesRequest, ShownInks, Tile, TileKey};
+use crate::{DrawError, tile_cells, tile_region};
+
+/// The plates of a page and their CMYK equivalents: page 1 Cyan, Magenta, Yellow, Black,
+/// "PANTONE 485 C", "Die cut"; page 2 the four and "White"; any other the four.
+pub fn page_inks(page: usize) -> Vec<(&'static str, [u16; 4])> {
+    let mut inks = vec![
+        ("Cyan", [32760, 0, 0, 0]),
+        ("Magenta", [0, 32760, 0, 0]),
+        ("Yellow", [0, 0, 32760, 0]),
+        ("Black", [0, 0, 0, 32760]),
+    ];
+    match page {
+        1 => {
+            inks.push(("PANTONE 485 C", [0, 31122, 32760, 0]));
+            inks.push(("Die cut", [0, 32760, 0, 0]));
+        }
+        2 => inks.push(("White", [0, 0, 0, 0])),
+        _ => {}
+    }
+    inks
+}
+
+/// The value of plate `index` of `page` at raster pixel (x, y): Cyan 255 − (x mod 256), Magenta
+/// 255 − (y mod 256), Yellow 255 − page × 40; Black and each spot 0 but a 24 × 24 square at x 16,
+/// y 16 + 32 · i, i its index after Yellow.
+pub fn value(page: usize, index: usize, x: u32, y: u32) -> u8 {
+    match index {
+        0 => 255 - (x % 256) as u8,
+        1 => 255 - (y % 256) as u8,
+        2 => 255u8.saturating_sub(u8::try_from(page * 40).unwrap_or(255)),
+        _ => {
+            let top = 16 + 32 * (index as u32 - 3);
+            let inside = (16..40).contains(&x) && (top..top + 24).contains(&y);
+            if inside { 255 } else { 0 }
+        }
+    }
+}
+
+/// The stub's tiles of a request on a raster of `raster` pixels, keyed by `hash`, at k
+/// `request.max_k` within 1–4. A rough request's miss the squares, the stub's fine details.
+pub fn plates(
+    hash: [u8; 32],
+    raster: (u32, u32),
+    request: &PlatesRequest,
+) -> Result<Vec<Tile>, DrawError> {
+    let inks = page_inks(request.page);
+    Ok(tile_cells(request.region, raster)?
+        .into_iter()
+        .map(|(column, row)| {
+            let region = tile_region(column, row, raster);
+            let plates = inks
+                .iter()
+                .enumerate()
+                .map(|(index, (name, equivalent))| {
+                    let mut samples = Vec::with_capacity((region.width * region.height) as usize);
+                    for y in region.y..region.y + region.height {
+                        for x in region.x..region.x + region.width {
+                            let missed = request.rough && index > 2;
+                            let value = value(request.page, index, x, y);
+                            samples.push(if missed { 0 } else { value });
+                        }
+                    }
+                    Plate {
+                        name: (*name).to_string(),
+                        equivalent: Some(*equivalent),
+                        samples,
+                    }
+                })
+                .collect();
+            Tile {
+                key: TileKey {
+                    hash,
+                    options: request.drawn.options(),
+                    page: request.page,
+                    ppi: request.ppi,
+                    k: request.max_k.clamp(1, 4),
+                    column,
+                    row,
+                },
+                region,
+                plates,
+            }
+        })
+        .collect())
+}
+
+/// The stub's swatch: white less each CMYK channel's share, ⌊255 · (e + black) / 32760⌋, so
+/// Cyan is (0, 255, 255), Magenta (255, 0, 255), Yellow (255, 255, 0), Black (0, 0, 0).
+pub fn swatch(equivalent: [u16; 4]) -> [u8; 3] {
+    let [c, m, y, k] = equivalent.map(u32::from);
+    [c, m, y].map(|e| 255 - u8::try_from((255 * (e + k) / 32760).min(255)).unwrap_or(255))
+}
+
+/// The stub's composite: white, then each shown plane subtracted in its color s (its display
+/// color, else its swatch), ⌊v · (255 − s) / 255⌋ per channel, saturating; alone in black, 255 − v.
+pub fn composite(tile: &Tile, shown: &ShownInks) -> Composite {
+    if shown.black {
+        let name = shown.inks.first().map_or("", |ink| ink.name.as_str());
+        return crate::black(tile, name);
+    }
+    let pixels = (tile.region.width * tile.region.height) as usize;
+    let mut rgba = vec![255u8; pixels * 4];
+    for ink in &shown.inks {
+        let Some(plate) = tile.plate(&ink.name) else {
+            continue;
+        };
+        let color = ink
+            .color
+            .unwrap_or_else(|| swatch(plate.equivalent.unwrap_or_default()));
+        for (pixel, v) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&plate.samples) {
+            for (channel, s) in pixel.iter_mut().zip(color) {
+                let less = u32::from(*v) * (255 - u32::from(s)) / 255;
+                *channel = channel.saturating_sub(u8::try_from(less).unwrap_or(255));
+            }
+        }
+    }
+    Composite::of(tile, rgba)
+}
+
+/// The stub's Lab: an invertible map of its own, L = R / 2.55, a = G − 128, b = B − 128.
+pub fn to_lab(rgb: [u8; 3]) -> [f32; 3] {
+    let [r, g, b] = rgb.map(f32::from);
+    [r / 2.55, g - 128.0, b - 128.0]
+}
+
+/// The inverse of [`to_lab`], rounded and clamped.
+pub fn from_lab(lab: [f32; 3]) -> [u8; 3] {
+    let [l, a, b] = lab;
+    [l * 2.55, a + 128.0, b + 128.0].map(|v| v.round().clamp(0.0, 255.0) as u8)
+}
+
+/// Puts into `kept` a value counted as `bytes`, under a key of its own, through the store's
+/// `entry`.
+pub fn fill_kept(kept: &crate::Kept, bytes: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    /// A fill's key.
+    #[derive(PartialEq)]
+    struct Fill(u64);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let key = Fill(NEXT.fetch_add(1, Ordering::Relaxed));
+    if let Some(kept) = &kept.0 {
+        let _ = kept.entry(key, || Ok::<_, std::convert::Infallible>(((), bytes)));
+    }
+}

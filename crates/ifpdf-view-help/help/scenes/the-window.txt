@@ -1,0 +1,11 @@
+# The parts of a document window: the toolbar, a drawer, the side panel, the status line.
+sample label
+window 1100 700
+run window.drawer {"id":"view.document","open":true}
+crop window
+callout 1 button view.hand
+callout 2 drawer view.document
+callout 3 section view.inks
+callout 4 status
+alt en A document window: the toolbar at the top (1), the Document drawer on the left (2), the side panel on the right (3) and the status line below (4).
+alt ru Окно документа: сверху панель инструментов (1), слева выдвижная панель «Документ» (2), справа боковая панель (3), внизу строка состояния (4).

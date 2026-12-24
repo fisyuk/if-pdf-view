@@ -1,0 +1,25 @@
+// The interface of View's extensions: its functions'
+// strings are the JSON of the Rust crate's `Query`, `Answer`, `Declaration`, `Request` and
+// `Response`, so that crate is the one definition of the data. The package's version is
+// `INTERFACE` of the crate (a test holds them equal).
+package ifpdf:view-extension@0.8.0;
+
+/// What an extension may ask View.
+interface reach {
+    ask: func(query: string) -> result<string, string>;
+    /// `Reach::read` of the crate: bytes of the file a format's reader reads; a failure as JSON.
+    read: func(file: u32, at: u64, length: u32) -> result<list<u8>, string>;
+    /// `Reach::plate` of the crate: an ink's samples of the block drawn; a failure as JSON.
+    plate: func(ink: u32, samples: list<u8>) -> result<_, string>;
+}
+
+/// What View asks an extension.
+interface guest {
+    declare: func() -> string;
+    handle: func(request: string) -> result<string, string>;
+}
+
+world extension {
+    import reach;
+    export guest;
+}

@@ -1,0 +1,443 @@
+//! A tool's menu: a subwindow attached to
+//! the frame's root, its root spanning the window, transparent outside the menu's columns, so
+//! every pointer event outside them lands on it and goes no further, as the color picker's:
+//! a press there closes the menu and does nothing else, a
+//! scroll does nothing. Its columns are the bar's dropdown's ([`Column`]): the menu, and its open
+//! submenu beside the submenu's row; [`place`] puts them in the window. A row is marked on hover
+//! and a submenu's row opens it; a click on a row runs it. Up and Down move the mark, Right and
+//! Left go into and out of the submenu, Enter runs, Escape closes (the submenu first); other keys
+//! pass on. It takes the focus once its subwindow is in (the frame's `menu_focus`) and closes when
+//! the window loses it. Its action is [`Closed`], once.
+
+use ifpdf_view_commands::{Invocation, Key, Mods};
+use masonry::accesskit::{Node, Role};
+use masonry::core::keyboard::KeyState;
+use masonry::core::{
+    AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerButton,
+    PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, Subwindow,
+    TextEvent, Widget, WidgetId, WidgetMut,
+};
+use masonry::imaging::Painter;
+use masonry::kurbo::{Axis, Point, Size};
+use masonry::layout::{LenReq, Length};
+use tracing::{Span, trace_span};
+
+use crate::widgets::menu_bar::{BarMenu, Column, Nav, NavKey, Row, Step};
+
+/// How far the columns stay inside the window's edges.
+const MARGIN: f64 = 4.0;
+/// How far a submenu's column stands over its menu's, and above its row's top, as the bar's.
+const OVERLAP: f64 = 4.0;
+
+/// The menu closed: with the run of the row picked, none at Escape, at a press outside it or
+/// when the window lost the focus.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Closed(pub Option<Invocation>);
+
+/// Where the menu's column and its submenu's stand in a window of `window`'s size:
+/// the menu's top left at `at`; where it has no room below, above the point; moved to end
+/// [`MARGIN`] inside the window. `sub`: the submenu's size and its row's top in the menu; it
+/// stands right of the menu, [`OVERLAP`] over it, its top [`OVERLAP`] above the row's; where it
+/// has no room there, left of the menu; moved up to end [`MARGIN`] inside the window.
+pub(crate) fn place(
+    menu: Size,
+    sub: Option<(Size, f64)>,
+    at: Point,
+    window: Size,
+) -> (Point, Option<Point>) {
+    let inside = |from: f64, length: f64, room: f64| from.min(room - MARGIN - length).max(MARGIN);
+    let y = if at.y + menu.height > window.height - MARGIN {
+        at.y - menu.height
+    } else {
+        at.y
+    };
+    let menu_at = Point::new(
+        inside(at.x, menu.width, window.width),
+        inside(y, menu.height, window.height),
+    );
+    let sub_at = sub.map(|(size, row)| {
+        let right = menu_at.x + menu.width - OVERLAP;
+        let x = if right + size.width > window.width - MARGIN {
+            menu_at.x - size.width + OVERLAP
+        } else {
+            right
+        };
+        let y = menu_at.y + row - OVERLAP;
+        Point::new(x.max(MARGIN), inside(y, size.height, window.height))
+    });
+    (menu_at, sub_at)
+}
+
+/// The open menu: its rows as one bar's menu, the mark, its columns.
+pub(crate) struct ToolMenu {
+    menus: Vec<BarMenu>,
+    nav: Nav,
+    /// The point it opened at, in the window.
+    at: Point,
+    columns: Vec<Column>,
+    /// The row of the menu whose submenu the second column shows.
+    sub_of: Option<usize>,
+    /// [`Closed`] given: nothing more.
+    done: bool,
+    /// A primary press began in a column: its release picks.
+    pressed: bool,
+}
+
+impl ToolMenu {
+    pub(crate) fn new(rows: Vec<Row>, at: Point) -> ToolMenu {
+        let mut menu = ToolMenu {
+            menus: vec![BarMenu {
+                title: String::new(),
+                rows,
+            }],
+            nav: Nav {
+                open: Some(0),
+                hot: Vec::new(),
+            },
+            at,
+            columns: Vec::new(),
+            sub_of: None,
+            done: false,
+            pressed: false,
+        };
+        menu.columns = menu.made();
+        menu
+    }
+
+    fn rows(&self) -> &[Row] {
+        self.menus.first().map_or(&[], |menu| &menu.rows)
+    }
+
+    /// The columns the mark asks for: the menu's, and its open submenu's.
+    fn made(&mut self) -> Vec<Column> {
+        let rows = self.menus.first().map_or(&[][..], |menu| &menu.rows[..]);
+        let mut columns = vec![Column::new(rows, self.nav.hot.first().copied())];
+        let mut sub_of = None;
+        if let Some(row) = self.nav.hot.first().copied()
+            && let Some(Row::Submenu { rows: sub, .. }) = rows.get(row)
+        {
+            columns.push(Column::new(sub, self.nav.hot.get(1).copied()));
+            sub_of = Some(row);
+        }
+        self.sub_of = sub_of;
+        columns
+    }
+
+    /// Brings the columns to the mark: made again where the open submenu changes, else marked.
+    fn sync(this: &mut WidgetMut<'_, Self>) {
+        let menu = &mut *this.widget;
+        let sub = match menu.nav.hot.first().and_then(|row| menu.rows().get(*row)) {
+            Some(Row::Submenu { .. }) => menu.nav.hot.first().copied(),
+            _ => None,
+        };
+        if sub == menu.sub_of && menu.columns.len() == 1 + usize::from(sub.is_some()) {
+            for (index, column) in menu.columns.iter_mut().enumerate() {
+                column.hot = menu.nav.hot.get(index).copied();
+            }
+            this.ctx.request_paint_only();
+            return;
+        }
+        let columns = menu.made();
+        for column in std::mem::replace(&mut this.widget.columns, columns) {
+            column.remove(&mut this.ctx);
+        }
+        this.ctx.children_changed();
+        this.ctx.request_layout();
+    }
+
+    /// The path of the selectable row under a point of the window.
+    fn path_at(&self, point: Point) -> Option<Vec<usize>> {
+        if let (Some(sub), Some(of)) = (self.columns.get(1), self.sub_of)
+            && let Some(row) = sub.row_at(point)
+        {
+            return Some(vec![of, row]);
+        }
+        let row = self.columns.first()?.row_at(point)?;
+        Some(vec![row])
+    }
+
+    /// The columns' boxes in the window and the title of each one's marked row.
+    #[cfg(test)]
+    pub(crate) fn seen(&self) -> Vec<(masonry::kurbo::Rect, Option<String>)> {
+        let title = |column: &Column| match column.hot.and_then(|row| column.rows.get(row)) {
+            Some(Row::Run { title, .. } | Row::Submenu { title, .. }) => Some(title.clone()),
+            _ => None,
+        };
+        let seen = |column: &Column| (column.rect(), title(column));
+        self.columns.iter().map(seen).collect()
+    }
+
+    /// The middle of the row titled `title` in the window, in any column.
+    #[cfg(test)]
+    pub(crate) fn row_middle(&self, title: &str) -> Option<Point> {
+        self.columns.iter().find_map(|column| {
+            let row = column.rows.iter().position(|row| match row {
+                Row::Run { title: t, .. } | Row::Submenu { title: t, .. } => t == title,
+                _ => false,
+            })?;
+            let rect = column.rect();
+            Some(Point::new(
+                rect.center().x,
+                rect.y0 + column.top(row)? + 12.0,
+            ))
+        })
+    }
+
+    fn inside(&self, point: Point) -> bool {
+        self.columns
+            .iter()
+            .any(|column| column.rect().contains(point))
+    }
+
+    fn close(&mut self, ctx: &mut EventCtx<'_>, run: Option<Invocation>) {
+        if !self.done {
+            self.done = true;
+            ctx.submit_action::<Closed>(Closed(run));
+        }
+    }
+
+    /// What a step of the mark asks: a run closes the menu, a change of the mark syncs it.
+    fn step(&mut self, ctx: &mut EventCtx<'_>, step: Step) {
+        match step {
+            Step::Run(run) => self.close(ctx, Some(run)),
+            Step::Close => self.close(ctx, None),
+            Step::Stay => {
+                let id = ctx.widget_id();
+                ctx.mutate_later(id, |mut menu| Self::sync(&mut menu.downcast::<Self>()));
+            }
+        }
+    }
+
+    /// A key the menu takes; `None` for one it leaves.
+    fn key(&mut self, key: NavKey) -> Option<Step> {
+        let sub = self
+            .nav
+            .hot
+            .first()
+            .and_then(|row| match self.rows().get(*row) {
+                Some(Row::Submenu { rows, .. }) => Some(rows),
+                _ => None,
+            });
+        let into = sub.is_some_and(|rows| crate::widgets::menu_bar::next(rows, None, 1).is_some());
+        // One menu, no bar: Left and Right go nowhere but into and out of a submenu.
+        let nowhere = match key {
+            NavKey::Left => self.nav.hot.len() < 2,
+            NavKey::Right => self.nav.hot.len() != 1 || !into,
+            _ => false,
+        };
+        if nowhere {
+            return Some(Step::Stay);
+        }
+        Some(self.nav.key(&self.menus, key))
+    }
+}
+
+impl Widget for ToolMenu {
+    type Action = Closed;
+
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        match event {
+            PointerEvent::Down(PointerButtonEvent { button, state, .. }) => {
+                let point = ctx.local_position(state.position);
+                self.pressed = false;
+                if !self.inside(point) {
+                    self.close(ctx, None);
+                } else if *button == Some(PointerButton::Primary) {
+                    self.pressed = true;
+                }
+            }
+            PointerEvent::Move(update) => {
+                let point = ctx.local_position(update.current.position);
+                if let Some(path) = self.path_at(point)
+                    && path != self.nav.hot
+                {
+                    // A submenu's row opens it, none of its rows marked.
+                    self.nav.hot = path;
+                    self.step(ctx, Step::Stay);
+                }
+            }
+            PointerEvent::Up(PointerButtonEvent {
+                button: None | Some(PointerButton::Primary),
+                state,
+                ..
+            }) if std::mem::take(&mut self.pressed) => {
+                if let Some(path) = self.path_at(ctx.local_position(state.position)) {
+                    let step = self.nav.pick(&self.menus, &path);
+                    self.step(ctx, step);
+                }
+            }
+            PointerEvent::Cancel(..) => self.close(ctx, None),
+            _ => {}
+        }
+        ctx.set_handled();
+    }
+
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        match event {
+            TextEvent::Keyboard(key) => {
+                let Some((chord, _)) = crate::keys::of(key) else {
+                    return;
+                };
+                if chord.mods != Mods::NONE {
+                    return;
+                }
+                let nav = match chord.key {
+                    Key::Left => NavKey::Left,
+                    Key::Right => NavKey::Right,
+                    Key::Up => NavKey::Up,
+                    Key::Down => NavKey::Down,
+                    Key::Enter => NavKey::Enter,
+                    Key::Escape => NavKey::Escape,
+                    _ => return,
+                };
+                if key.state == KeyState::Down
+                    && let Some(step) = self.key(nav)
+                {
+                    self.step(ctx, step);
+                }
+                ctx.set_handled();
+            }
+            TextEvent::WindowFocusChange(false) => self.close(ctx, None),
+            _ => {}
+        }
+    }
+
+    fn accepts_focus(&self) -> bool {
+        true
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        for column in &mut self.columns {
+            column.register(ctx);
+        }
+    }
+
+    /// The window's size: the root spans the window, as the picker's.
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        match len_req {
+            LenReq::FitContent(space) => space,
+            _ => ctx.context_size().length(axis).unwrap_or(Length::ZERO),
+        }
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        for column in &mut self.columns {
+            column.size(ctx);
+        }
+        let menu = self
+            .columns
+            .first()
+            .map(|c| c.rect().size())
+            .unwrap_or_default();
+        let sub = match (self.columns.get(1), self.sub_of) {
+            (Some(sub), Some(of)) => {
+                let top = (self.columns.first()).and_then(|c| c.top(of));
+                let top = top.unwrap_or_default();
+                Some((sub.rect().size(), top))
+            }
+            _ => None,
+        };
+        let (menu_at, sub_at) = place(menu, sub, self.at, size);
+        if let Some(first) = self.columns.first_mut() {
+            first.origin = menu_at;
+        }
+        if let (Some(second), Some(at)) = (self.columns.get_mut(1), sub_at) {
+            second.origin = at;
+        }
+        for column in &mut self.columns {
+            column.place(ctx);
+        }
+    }
+
+    fn paint(&mut self, _ctx: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, painter: &mut Painter<'_>) {
+        for column in &self.columns {
+            column.paint(painter);
+        }
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::Menu
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _node: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        let mut ids = ChildrenIds::new();
+        for column in &self.columns {
+            column.ids(&mut ids);
+        }
+        ids
+    }
+
+    fn as_subwindow(&mut self) -> Option<&mut dyn Subwindow> {
+        Some(self)
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("ToolMenu", id = id.trace())
+    }
+}
+
+/// The root spans the window: every event lands on it, nothing to capture.
+impl Subwindow for ToolMenu {
+    fn capture_pointer_event(
+        &mut self,
+        _ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        _event: &PointerEvent,
+    ) {
+    }
+}
+
+/// A new menu's widget.
+pub(crate) fn new(rows: Vec<Row>, at: Point) -> NewWidget<ToolMenu> {
+    NewWidget::new(ToolMenu::new(rows, at))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the menu and its submenu placed in a window of 1200 × 750, a
+    /// 200 × 172 menu whose fourth row (the edge and three rows of 24) opens a 120 × 200 submenu.
+    #[test]
+    fn the_menus_place() {
+        let window = Size::new(1200.0, 750.0);
+        let (menu, sub) = (Size::new(200.0, 172.0), Size::new(120.0, 200.0));
+        let row = 4.0 + 3.0 * 24.0;
+        let at = |x: f64, y: f64| place(menu, Some((sub, row)), Point::new(x, y), window);
+        // Room everywhere: the menu at the point, the submenu right of it, 72 below its top.
+        let (m, s) = at(100.0, 100.0);
+        let s = s.expect("a submenu");
+        assert_eq!(m, Point::new(100.0, 100.0));
+        assert!(s.x >= m.x + menu.width - OVERLAP, "{s:?}");
+        assert_eq!(s.y, m.y + 72.0);
+        // At the right edge: the menu moved to end at 1196, the submenu left of it.
+        let (m, s) = at(1150.0, 100.0);
+        let s = s.expect("a submenu");
+        assert_eq!(m.x + menu.width, 1196.0);
+        assert!(s.x < m.x, "{s:?} {m:?}");
+        // At the bottom: the menu above the point, the submenu moved up to end at 746.
+        let (m, s) = at(100.0, 700.0);
+        let s = s.expect("a submenu");
+        assert_eq!(m.y, 528.0);
+        assert_eq!(s.y + sub.height, 746.0);
+    }
+}

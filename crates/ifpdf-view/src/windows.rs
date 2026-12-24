@@ -1,0 +1,507 @@
+//! The application's windows by kind: a document window
+//! with its session window, or an application window that shows no document; the front
+//! document window; and the routing of what reaches an application window: its commands, the
+//! macOS menu bar's model, its keys on Windows and Linux, a `Show` of an open one, and the end
+//! of the last document window. No toolkit type: the ids are the driver's (Masonry's window ids
+//! in `app.rs`, numbers in the tests).
+
+use ifpdf_view_commands::{
+    AppWindow, CLOSE_WINDOW, Chord, Key, MINIMIZE, Mods, SettingsTab, WindowId as SessionId,
+};
+
+use crate::app::Signal;
+use crate::shell::OpenFrom;
+
+/// A window's kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A document window and its session window.
+    Document(SessionId),
+    /// An application window.
+    App(AppWindow),
+    /// The own window of a panel of a document window's session window:
+    /// its commands run there; it closes with it.
+    Panel(SessionId, &'static str),
+}
+
+/// Where a command from a window goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route<W> {
+    /// Runs in this session window.
+    Run(SessionId),
+    /// `window.close` from an application window: it closes.
+    Close(W),
+    /// `window.minimize` from an application window: it is minimized.
+    Minimize(W),
+    /// No document window to run it in.
+    Dropped,
+}
+
+/// Where a key pressed in a window goes, on Windows and Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyRoute {
+    /// A document window's own path (the zoom field, its widgets, `Shell::key`).
+    Document,
+    /// A registry's chord with Primary in an application window: routed as its command.
+    Command,
+    /// Any other key in an application window: its own widgets.
+    Widgets,
+}
+
+/// What a `Show` of an application window does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Show<W> {
+    /// None is open: made.
+    Make,
+    /// Open: unminimized, then focused.
+    Front(W),
+    /// Open under Wayland, not focused: closed and made again.
+    Remake(W),
+    /// Open and focused under Wayland: its own key pressed in it.
+    Nothing,
+}
+
+/// What closing a window leaves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Closed<W> {
+    /// Application windows to close with it: the last document window takes them.
+    pub(crate) apps: Vec<W>,
+    /// The application ends: no document window is left.
+    pub(crate) end: bool,
+}
+
+/// The windows by kind, the document windows in the order they were last focused, the
+/// focused window.
+#[derive(Debug)]
+pub(crate) struct Windows<W> {
+    kinds: Vec<(W, Kind)>,
+    /// Document windows, the last focused last: the front is the last.
+    order: Vec<W>,
+    focused: Option<W>,
+}
+
+/// The windows whose field in use takes a key before the toolkit ([`Windows::fields`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fields {
+    Document,
+    Panel,
+    Settings,
+    Nobody,
+}
+
+impl<W: Copy + Eq> Windows<W> {
+    pub(crate) fn new() -> Windows<W> {
+        Windows {
+            kinds: Vec::new(),
+            order: Vec::new(),
+            focused: None,
+        }
+    }
+
+    /// A window made: a document window goes behind the others, so the first one made is the
+    /// front until another one is focused.
+    pub(crate) fn add(&mut self, id: W, kind: Kind) {
+        self.kinds.retain(|(other, _)| *other != id);
+        self.kinds.push((id, kind));
+        if matches!(kind, Kind::Document(_)) {
+            self.order.retain(|other| *other != id);
+            self.order.insert(0, id);
+        }
+    }
+
+    pub(crate) fn kind(&self, id: W) -> Option<Kind> {
+        self.kinds
+            .iter()
+            .find(|(other, _)| *other == id)
+            .map(|(_, kind)| *kind)
+    }
+
+    /// The open application window of a kind.
+    pub(crate) fn app(&self, app: AppWindow) -> Option<W> {
+        self.kinds
+            .iter()
+            .find(|(_, kind)| *kind == Kind::App(app))
+            .map(|(id, _)| *id)
+    }
+
+    /// The application windows open.
+    pub(crate) fn apps(&self) -> Vec<(W, AppWindow)> {
+        self.kinds
+            .iter()
+            .filter_map(|(id, kind)| match kind {
+                Kind::App(app) => Some((*id, *app)),
+                Kind::Document(_) | Kind::Panel(..) => None,
+            })
+            .collect()
+    }
+
+    /// The own window of `panel` of a session window.
+    pub(crate) fn panel(&self, session: SessionId, panel: &str) -> Option<W> {
+        (self.kinds.iter())
+            .find(|(_, kind)| matches!(kind, Kind::Panel(of, id) if *of == session && *id == panel))
+            .map(|(id, _)| *id)
+    }
+
+    /// The own windows of the panels of a session window.
+    pub(crate) fn panels(&self, session: SessionId) -> Vec<W> {
+        (self.kinds.iter())
+            .filter(|(_, kind)| matches!(kind, Kind::Panel(of, _) if *of == session))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// A window gained the focus: a document window becomes the front.
+    pub(crate) fn focus(&mut self, id: W) {
+        self.focused = Some(id);
+        if matches!(self.kind(id), Some(Kind::Document(_))) {
+            self.order.retain(|other| *other != id);
+            self.order.push(id);
+        }
+    }
+
+    /// The front document window: the last document window focused.
+    pub(crate) fn front(&self) -> Option<W> {
+        self.order.last().copied()
+    }
+
+    /// The front document window's session window.
+    pub(crate) fn front_session(&self) -> Option<SessionId> {
+        match self.kind(self.front()?)? {
+            Kind::Document(session) => Some(session),
+            Kind::App(_) | Kind::Panel(..) => None,
+        }
+    }
+
+    /// The window a signal sent to `id` goes to: `id` while it is open. The application's own
+    /// signals, a wake, the memory pressure and the files the system opens, are sent to the first
+    /// window, a wake also to an event's own: once that window is closed they go to the front
+    /// document window, `None` with none open. Any other signal is its window's alone.
+    pub(crate) fn live(&self, id: W, signal: &Signal) -> Option<W> {
+        let applications = matches!(
+            signal,
+            Signal::Wake | Signal::Pressure(_) | Signal::Paths(_, OpenFrom::OpenUrls)
+        );
+        if applications && self.kind(id).is_none() {
+            self.front()
+        } else {
+            Some(id)
+        }
+    }
+
+    /// The session window a command from `from` runs in: a document window's own; from an
+    /// application window the front one's, but `window.close` and `window.minimize`, which act
+    /// on the application window itself.
+    pub(crate) fn command(&self, from: W, command: &str) -> Route<W> {
+        match self.kind(from) {
+            Some(Kind::Document(session)) => Route::Run(session),
+            Some(Kind::App(_) | Kind::Panel(..)) if command == CLOSE_WINDOW.as_str() => {
+                Route::Close(from)
+            }
+            Some(Kind::App(_) | Kind::Panel(..)) if command == MINIMIZE.as_str() => {
+                Route::Minimize(from)
+            }
+            Some(Kind::Panel(session, _)) => Route::Run(session),
+            Some(Kind::App(_)) | None => self.front_session().map_or(Route::Dropped, Route::Run),
+        }
+    }
+
+    /// The window a file dialog that `session` asks for stands over: the focused one where its
+    /// commands run in that session window, the person asking from it, else the session's document
+    /// window.
+    pub(crate) fn over(&self, session: SessionId) -> Option<W> {
+        let runs = |id: &W| self.command(*id, "") == Route::Run(session);
+        self.focused.filter(runs).or_else(|| {
+            let document = |(_, kind): &&(W, Kind)| *kind == Kind::Document(session);
+            self.kinds.iter().find(document).map(|(id, _)| *id)
+        })
+    }
+
+    /// The session window whose model the macOS menu bar shows while `focused` is focused: its
+    /// own, or the front document window's for an application window. Native menus are
+    /// macOS's and Windows'; Linux has none to update.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    pub(crate) fn menu_window(&self, focused: W) -> Option<SessionId> {
+        match self.kind(focused)? {
+            Kind::Document(session) | Kind::Panel(session, _) => Some(session),
+            Kind::App(_) => self.front_session(),
+        }
+    }
+
+    /// What the help opens at by the window in front: the
+    /// Settings window's by `tab`, the one it shows, a panel's own by the panel; none for any other,
+    /// where the front document window says it.
+    pub(crate) fn help(&self, tab: Option<SettingsTab>) -> Option<String> {
+        match self.kind(self.focused?)? {
+            Kind::App(AppWindow::Settings) => tab.map(|tab| format!("tab:{}", tab.id())),
+            Kind::Panel(_, panel) => Some(format!("panel:{panel}")),
+            Kind::App(_) | Kind::Document(_) => None,
+        }
+    }
+
+    /// Where a key pressed in `from` goes: in an application window or a panel's own a chord with
+    /// Primary, and F1, that the registry binds (`bound`) is routed as its command, every other key,
+    /// a tool's letter and a page key among them, goes to the window's widgets.
+    pub(crate) fn key(&self, from: W, chord: Chord, bound: impl Fn(Chord) -> bool) -> KeyRoute {
+        let command = chord.mods.primary || chord == Chord::new(Mods::NONE, Key::F1);
+        match self.kind(from) {
+            Some(Kind::App(_) | Kind::Panel(..)) if command && bound(chord) => KeyRoute::Command,
+            Some(Kind::App(_) | Kind::Panel(..)) => KeyRoute::Widgets,
+            _ => KeyRoute::Document,
+        }
+    }
+
+    /// Whose field in use takes the key that opens its list ([`crate::widgets::zoom_field::opens_list`])
+    /// before the toolkit: of the application windows the settings window alone has such fields.
+    pub(crate) fn fields(&self, from: W) -> Fields {
+        match self.kind(from) {
+            Some(Kind::Document(_)) => Fields::Document,
+            Some(Kind::Panel(..)) => Fields::Panel,
+            Some(Kind::App(AppWindow::Settings)) => Fields::Settings,
+            Some(Kind::App(_)) | None => Fields::Nobody,
+        }
+    }
+
+    /// What a `Show` of `app` does; under Wayland a window cannot be brought to the front.
+    pub(crate) fn show(&self, app: AppWindow, wayland: bool) -> Show<W> {
+        match self.app(app) {
+            None => Show::Make,
+            Some(id) if !wayland => Show::Front(id),
+            Some(id) if self.focused == Some(id) => Show::Nothing,
+            Some(id) => Show::Remake(id),
+        }
+    }
+
+    /// A window closed: the front moves to the document window focused before it; the last
+    /// document window takes the application windows with it and ends the application.
+    pub(crate) fn remove(&mut self, id: W) -> Closed<W> {
+        let kind = self.kind(id);
+        self.kinds.retain(|(other, _)| *other != id);
+        self.order.retain(|other| *other != id);
+        if self.focused == Some(id) {
+            self.focused = None;
+        }
+        let documents = self
+            .kinds
+            .iter()
+            .any(|(_, kind)| matches!(kind, Kind::Document(_)));
+        if !matches!(kind, Some(Kind::Document(_))) || documents {
+            return Closed {
+                apps: Vec::new(),
+                end: false,
+            };
+        }
+        let apps: Vec<W> = self.apps().into_iter().map(|(id, _)| id).collect();
+        self.kinds.clear();
+        self.focused = None;
+        Closed { apps, end: true }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ifpdf_view_commands::{
+        AppWindow, Chord, Key, Mods, Pressure, Registrar, Session, SettingsTab, ViewExtension,
+    };
+
+    use super::{Closed, Fields, KeyRoute, Kind, Route, Show, Windows};
+    use crate::app::Signal;
+    use crate::shell::OpenFrom;
+
+
+
+
+
+
+
+
+    #[test]
+    fn the_application_window() {
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View registers");
+        let bound = |chord: Chord| {
+            registrar.registry().by_chord(chord).is_some()
+                || registrar.tool_by_chord(chord).is_some()
+        };
+        let command = |chord: Chord| {
+            registrar
+                .registry()
+                .by_chord(chord)
+                .map(|spec| spec.id.as_str().to_string())
+                .expect("a bound chord")
+        };
+        let mut session = Session::new(Arc::new(crate::view::tests::Stub));
+        let (s1, s2) = (session.open_window(), session.open_window());
+        let (d1, d2, t) = (1_u32, 2_u32, 3_u32);
+        let mut windows = Windows::new();
+        windows.add(d1, Kind::Document(s1));
+        windows.add(d2, Kind::Document(s2));
+        assert_eq!(windows.front(), Some(d1), "the first window is the front");
+        windows.add(t, Kind::App(AppWindow::TimingLog));
+        windows.focus(d1);
+        windows.focus(d2);
+        windows.focus(t);
+        assert_eq!(windows.front(), Some(d2), "T's focus moves no front");
+
+        assert_eq!(windows.command(t, "window.close"), Route::Close(t));
+        assert_eq!(windows.command(t, "window.minimize"), Route::Minimize(t));
+        assert_eq!(windows.command(t, "log.save"), Route::Run(s2));
+        assert_eq!(windows.command(t, "view.zoom.in"), Route::Run(s2));
+        assert_eq!(windows.command(d1, "window.close"), Route::Run(s1));
+        assert_eq!(windows.menu_window(t), Some(s2), "the bar shows D2's model");
+        assert_eq!(windows.menu_window(d1), Some(s1));
+
+
+        assert_eq!(windows.over(s2), Some(t), "a dialog asked for from T");
+        assert_eq!(windows.over(s1), Some(d1), "T runs nothing for D1");
+        windows.focus(d1);
+        assert_eq!(windows.over(s1), Some(d1), "D1 focused");
+        windows.focus(d2);
+        windows.focus(t);
+
+        let log = AppWindow::TimingLog;
+        assert_eq!(windows.show(log, false), Show::Front(t), "no second window");
+        assert_eq!(windows.show(log, true), Show::Nothing, "Wayland, T focused");
+        windows.focus(d2);
+        assert_eq!(
+            windows.show(log, true),
+            Show::Remake(t),
+            "Wayland, D2 focused"
+        );
+        windows.focus(t);
+
+        let primary = |key| Chord::new(Mods::PRIMARY, key);
+        let close = primary(Key::W);
+        assert_eq!(windows.key(t, close, bound), KeyRoute::Command);
+        assert_eq!(
+            windows.command(t, &command(close)),
+            Route::Close(t),
+            "Ctrl+W"
+        );
+        let save = Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::L);
+        assert_eq!(windows.key(t, save, bound), KeyRoute::Command);
+        assert_eq!(
+            windows.command(t, &command(save)),
+            Route::Run(s2),
+            "Ctrl+Shift+L"
+        );
+        let plain = [Key::Z, Key::PageDown].map(|key| Chord::new(Mods::NONE, key));
+        assert!(
+            plain.iter().all(|chord| bound(*chord)),
+            "bound in a document window"
+        );
+        assert_eq!(
+            plain.map(|chord| windows.key(t, chord, bound)),
+            [KeyRoute::Widgets, KeyRoute::Widgets],
+            "Z and PageDown"
+        );
+        assert_eq!(windows.key(d2, close, bound), KeyRoute::Document);
+
+        let none = Closed {
+            apps: Vec::new(),
+            end: false,
+        };
+        assert_eq!(windows.remove(d2), none);
+        assert_eq!(windows.front(), Some(d1), "D2 closed: the front is D1");
+        assert_eq!(windows.command(t, "log.save"), Route::Run(s1));
+        assert_eq!(
+            windows.remove(d1),
+            Closed {
+                apps: vec![t],
+                end: true
+            },
+            "D1 closed: T closes and the application ends"
+        );
+        assert_eq!(windows.command(t, "log.save"), Route::Dropped);
+    }
+
+    /// what the help opens at by the window in front, whatever document stands behind
+    /// it; F1 is the registry's in every window, a letter an application window's own; the key that
+    /// opens a field's list is taken for the fields of three kinds of windows.
+    #[test]
+    fn the_help_by_the_window_in_front() {
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View registers");
+        let bound = |chord: Chord| {
+            registrar.registry().by_chord(chord).is_some()
+                || registrar.tool_by_chord(chord).is_some()
+        };
+        let mut session = Session::new(Arc::new(crate::view::tests::Stub));
+        let document = session.open_window();
+        let mut windows = Windows::new();
+        windows.add(1_u32, Kind::Document(document));
+        let [f1, letter] = [Key::F1, Key::Z].map(|key| Chord::new(Mods::NONE, key));
+        assert_eq!(
+            windows.help(Some(SettingsTab::Memory)),
+            None,
+            "none focused"
+        );
+        let rows = [
+            (Kind::Document(document), None),
+            (Kind::App(AppWindow::Settings), Some("tab:memory")),
+            (
+                Kind::Panel(document, "acme.board"),
+                Some("panel:acme.board"),
+            ),
+            (Kind::App(AppWindow::TimingLog), None),
+            (Kind::App(AppWindow::Help), None),
+            (Kind::App(AppWindow::About), None),
+        ];
+        for (id, (kind, reference)) in (2_u32..).zip(rows) {
+            windows.add(id, kind);
+            windows.focus(id);
+            let help = windows.help(Some(SettingsTab::Memory));
+            assert_eq!(help.as_deref(), reference, "{kind:?}");
+            let routes = match kind {
+                Kind::Document(_) => [KeyRoute::Document; 2],
+                Kind::App(_) | Kind::Panel(..) => [KeyRoute::Command, KeyRoute::Widgets],
+            };
+            let keys = [f1, letter].map(|chord| windows.key(id, chord, bound));
+            assert_eq!(keys, routes, "{kind:?}: F1 and Z");
+            let fields = match kind {
+                Kind::Document(_) => Fields::Document,
+                Kind::Panel(..) => Fields::Panel,
+                Kind::App(AppWindow::Settings) => Fields::Settings,
+                Kind::App(_) => Fields::Nobody,
+            };
+            assert_eq!(windows.fields(id), fields, "{kind:?}: the key of a list");
+            let nobody = windows.key(id, f1, |_| false);
+            assert_ne!(nobody, KeyRoute::Command, "{kind:?}: a key nobody binds");
+        }
+        windows.focus(3);
+        let module = windows.help(Some(SettingsTab::Module("acme.numbers")));
+        assert_eq!(module.as_deref(), Some("tab:acme.numbers"));
+    }
+
+
+
+
+
+    #[test]
+    fn a_closed_first_window_passes_the_applications_signals_on() {
+        let mut session = Session::new(Arc::new(crate::view::tests::Stub));
+        let (d1, d2) = (1_u32, 2_u32);
+        let mut windows = Windows::new();
+        windows.add(d1, Kind::Document(session.open_window()));
+        windows.add(d2, Kind::Document(session.open_window()));
+        let applications = [
+            Signal::Wake,
+            Signal::Pressure(Pressure::Warning),
+            Signal::Paths(Vec::new(), OpenFrom::OpenUrls),
+        ];
+        let own = [
+            Signal::Paths(Vec::new(), OpenFrom::Drop),
+            Signal::NotRevealed(String::new()),
+        ];
+        let live = |windows: &Windows<u32>, signals: &[Signal]| -> Vec<Option<u32>> {
+            signals.iter().map(|s| windows.live(d1, s)).collect()
+        };
+        assert_eq!(live(&windows, &applications), [Some(d1); 3]);
+        windows.remove(d1);
+        assert_eq!(live(&windows, &applications), [Some(d2); 3]);
+        assert_eq!(live(&windows, &own), [Some(d1); 2]);
+        windows.remove(d2);
+        assert_eq!(live(&windows, &applications), [None; 3]);
+    }
+}

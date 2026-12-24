@@ -1,0 +1,16 @@
+[package]
+name = "ifpdf-view-press"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Simulate Flexo and Simulate Misregistration (`view.flexo`, `view.misregistration`), built-in
+# extensions on View's interface: the interface alone, no
+# crate of View with a session, no engine crate.
+[dependencies]
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

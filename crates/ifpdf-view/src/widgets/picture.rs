@@ -1,0 +1,304 @@
+//! A picture an extension draws: its latest image, set in place
+//! as the navigator is, in a place its `ratio` high. A drag, a click, a double click, the wheel and a
+//! pinch are each a [`PictureDo`] the shell gives to the session with the image it was done on
+//! ([`Done`]); so is its size in display pixels, at each layout that changes it. It never takes the
+//! keyboard's focus.
+
+use std::sync::Arc;
+
+use ifpdf_view_commands::{Button, PanelPicture, PictureDo};
+use ifpdf_view_extension::Image;
+use masonry::accesskit::{Node, Role};
+use masonry::core::{
+    AccessCtx, ChildrenIds, ComposeCtx, EventCtx, LayoutCtx, MeasureCtx, PaintCtx, PointerButton,
+    PointerEvent, PointerGesture, PropertiesMut, PropertiesRef, RegisterCtx, ScrollDelta, Widget,
+    WidgetId, WidgetMut,
+};
+use masonry::imaging::Painter;
+use masonry::kurbo::{Affine, Axis, Point, Size};
+use masonry::layout::{AsUnit, LenReq, Length};
+use masonry::peniko::{Blob, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
+use tracing::{Span, trace_span};
+
+use crate::surface::{BACKGROUND, LINE};
+
+/// The width where it is asked for the least.
+const WIDTH: f64 = 280.0;
+/// A press let go within this many logical pixels of its place is a click.
+const SLOP: f64 = 3.0;
+
+/// A press in the picture: where it was, the last place, its button, whether Shift was
+/// down, whether it moved past the slop, and the image shown then.
+struct Press {
+    at: Point,
+    last: Point,
+    button: Button,
+    shift: bool,
+    moved: bool,
+    image: Option<Arc<Image>>,
+}
+
+/// An act and the image the person saw as it began ([`ifpdf_view_commands::PictureAct::image`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Done {
+    pub(crate) act: PictureDo,
+    pub(crate) image: Option<Arc<Image>>,
+}
+
+/// An extension's picture.
+pub(crate) struct PictureView {
+    image: Option<Arc<Image>>,
+    /// The image's own, made once for each: its pixels go to the card once.
+    brush: Option<ImageBrush>,
+    ratio: f64,
+    name: String,
+    press: Option<Press>,
+    /// The size last given: display pixels and the scale.
+    given: Option<([u32; 2], f64)>,
+    /// The brushes made, each of new pixels for the card: the bench's count.
+    #[cfg(feature = "testing")]
+    pub(crate) made: usize,
+}
+
+/// The image for the painter, its bytes shared.
+fn brush_of(image: &Image) -> ImageBrush {
+    ImageBrush::new(ImageData {
+        data: Blob::new(image.bytes()),
+        format: ImageFormat::Rgba8,
+        alpha_type: ImageAlphaType::Alpha,
+        width: image.width(),
+        height: image.height(),
+    })
+}
+
+impl PictureView {
+    pub(crate) fn new(shown: &PanelPicture, name: String) -> PictureView {
+        PictureView {
+            brush: shown.image.as_deref().map(brush_of),
+            image: shown.image.clone(),
+            ratio: shown.ratio,
+            name,
+            press: None,
+            given: None,
+            #[cfg(feature = "testing")]
+            made: usize::from(shown.image.is_some()),
+        }
+    }
+
+    /// An act on the image shown now.
+    fn now(&self, act: PictureDo) -> Done {
+        let image = self.image.clone();
+        Done { act, image }
+    }
+
+    /// Another picture takes its place: it is told its size as one built for it would be, and the
+    /// press in the one before is over.
+    pub(crate) fn renew(this: &mut WidgetMut<'_, Self>) {
+        this.widget.press = None;
+        this.widget.given = None;
+        this.ctx.request_compose();
+    }
+
+    /// What it shows now; a drag goes on. The same image again changes nothing.
+    pub(crate) fn set(this: &mut WidgetMut<'_, Self>, now: &PanelPicture, name: String) {
+        if this.widget.image != now.image {
+            this.widget.brush = now.image.as_deref().map(brush_of);
+            this.widget.image.clone_from(&now.image);
+            this.ctx.request_render();
+            #[cfg(feature = "testing")]
+            {
+                this.widget.made += usize::from(now.image.is_some());
+            }
+        }
+        if this.widget.ratio != now.ratio {
+            this.widget.ratio = now.ratio;
+            this.ctx.request_layout();
+        }
+        if this.widget.name != name {
+            this.widget.name = name;
+            this.ctx.request_accessibility_update();
+        }
+    }
+}
+
+impl Widget for PictureView {
+    type Action = Done;
+
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        let scale = ctx.scale_factor();
+        let size = ctx.content_box().size();
+        match event {
+            PointerEvent::Down(e)
+                if matches!(
+                    e.button,
+                    Some(PointerButton::Primary | PointerButton::Auxiliary)
+                ) =>
+            {
+                let at = ctx.local_position(e.state.position);
+                if e.state.count >= 2 {
+                    self.press = None;
+                    let act = PictureDo::Double {
+                        at: [at.x * scale, at.y * scale],
+                    };
+                    ctx.submit_action::<Done>(self.now(act));
+                } else {
+                    ctx.capture_pointer();
+                    self.press = Some(Press {
+                        at,
+                        last: at,
+                        button: match e.button {
+                            Some(PointerButton::Auxiliary) => Button::Middle,
+                            _ => Button::Primary,
+                        },
+                        shift: e.state.modifiers.shift(),
+                        moved: false,
+                        image: self.image.clone(),
+                    });
+                }
+                ctx.set_handled();
+            }
+            PointerEvent::Move(e) if ctx.is_active() => {
+                let at = ctx.local_position(e.current.position);
+                if let Some(press) = &mut self.press {
+                    press.moved |= (at - press.at).hypot() > SLOP;
+                    if press.moved {
+                        let step = [at.x - press.last.x, at.y - press.last.y];
+                        press.last = at;
+                        let act = PictureDo::Drag {
+                            step,
+                            button: press.button,
+                            shift: press.shift,
+                        };
+                        let image = press.image.clone();
+                        ctx.submit_action::<Done>(Done { act, image });
+                    }
+                }
+                ctx.set_handled();
+            }
+            PointerEvent::Up(e) => {
+                if let Some(press) = self.press.take()
+                    && !press.moved
+                {
+                    let at = ctx.local_position(e.state.position);
+                    let act = PictureDo::Click {
+                        at: [at.x * scale, at.y * scale],
+                        button: press.button,
+                        shift: press.shift,
+                    };
+                    let image = press.image;
+                    ctx.submit_action::<Done>(Done { act, image });
+                }
+                ctx.set_handled();
+            }
+            PointerEvent::Cancel(_) => self.press = None,
+            PointerEvent::Scroll(e) => {
+                let dy = match e.delta {
+                    ScrollDelta::LineDelta(_, y) => f64::from(y) * LINE,
+                    ScrollDelta::PixelDelta(p) => p.y / scale,
+                    ScrollDelta::PageDelta(_, y) => f64::from(y) * size.height,
+                };
+                let at = ctx.local_position(e.state.position);
+                let at = [at.x / size.width.max(1.0), at.y / size.height.max(1.0)];
+                ctx.submit_action::<Done>(self.now(PictureDo::Wheel { by: dy, at }));
+                ctx.set_handled();
+            }
+            PointerEvent::Gesture(e) => {
+                if let PointerGesture::Pinch(delta) = e.gesture {
+                    let at = ctx.local_position(e.state.position);
+                    let at = [at.x / size.width.max(1.0), at.y / size.height.max(1.0)];
+                    let by = f64::from(delta);
+                    ctx.submit_action::<Done>(self.now(PictureDo::Pinch { by, at }));
+                    ctx.set_handled();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}
+
+    fn measure(
+        &mut self,
+        _ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        cross_length: Option<Length>,
+    ) -> Length {
+        match (axis, len_req) {
+            (Axis::Horizontal, LenReq::FitContent(space)) => space,
+            (Axis::Horizontal, _) => WIDTH.px(),
+            (Axis::Vertical, _) => {
+                let width = cross_length.map_or(WIDTH, |width| width.get());
+                (width * self.ratio).round().px()
+            }
+        }
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        ctx.set_clip_path(size.to_rect());
+    }
+
+    // The layout knows no display scale: the size is given once placed.
+    fn compose(&mut self, ctx: &mut ComposeCtx<'_>) {
+        let scale = ctx.scale_factor();
+        let size = ctx.content_box().size();
+        // Built, but its panel has no width yet: not placed.
+        if size.is_zero_area() {
+            return;
+        }
+        let pixels = [size.width, size.height].map(|side| (side * scale).round().max(1.0) as u32);
+        if self.given != Some((pixels, scale)) {
+            self.given = Some((pixels, scale));
+            let [r, g, b] = BACKGROUND.to_rgba8().to_u8_array()[..3] else {
+                return;
+            };
+            ctx.submit_action::<Done>(self.now(PictureDo::Size {
+                size: pixels,
+                scale,
+                behind: [r, g, b],
+            }));
+        }
+    }
+
+    fn paint(
+        &mut self,
+        ctx: &mut PaintCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        painter: &mut Painter<'_>,
+    ) {
+        let rect = ctx.content_box();
+        painter.fill(rect, BACKGROUND).draw();
+        let (Some(brush), Some(image)) = (&self.brush, &self.image) else {
+            return;
+        };
+        // Stretched to the whole place, each side by its own factor: the frames of a drag have
+        // fewer pixels, the first ones after a change of size other sides.
+        let map = Affine::scale_non_uniform(
+            rect.width() / f64::from(image.width()),
+            rect.height() / f64::from(image.height()),
+        );
+        painter.fill(rect, brush).brush_transform(Some(map)).draw();
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::Image
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        node.set_label(self.name.clone());
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::new()
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("PictureView", id = id.trace())
+    }
+}

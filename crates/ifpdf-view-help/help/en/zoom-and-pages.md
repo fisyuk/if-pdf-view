@@ -1,0 +1,27 @@
+---
+covers: panel:view.navigator, cmd:view.zoom.fit, cmd:view.page.next, cmd:view.page.go
+related: hand-and-magnifier, document-and-pages, settings
+words: zoom, magnification, fit page, actual size, real size, actual size on screen, 100 %, page navigation, thumbnail, overview, go to page, page number, render ahead, prerender, tiles
+---
+# Zoom and Pages
+
+Set how large the page shows, go back to a place looked at before, and move from page to page.
+
+## How to use
+
+1. Type a percent into the zoom field of the toolbar and press {key:Enter}, or open its list: fit, natural size, pixel for pixel and a row of percents.
+2. {cmd:view.zoom.in} and {cmd:view.zoom.out} change the zoom around the window's center; {cmd:view.zoom.fit} shows the whole page.
+3. {cmd:view.place.previous} goes back to the place you looked at before, its page, zoom and turn included; {cmd:view.place.next} goes forward again.
+4. {cmd:view.page.previous}, {cmd:view.page.next}, {cmd:view.page.first} and {cmd:view.page.last} change the page; the {panel:view.pages} drawer lists every page to click.
+5. To go to a page by its number, type it into the field between the two page arrows of the toolbar and press {key:Enter}; the page count stands after the field.
+6. In the {panel:view.navigator} section, the frame over the whole page shows the part in the window: drag it to move, drag a rectangle to zoom to it, or turn the wheel over it.
+
+## Good to know
+
+- The zoom field's list also opens from the keyboard: with the cursor in the field, hold Alt (Option on the Mac) and press {key:Down}. The arrows then move through the list, {key:Enter} picks and {key:Escape} closes it.
+- The page field is there for a document of two pages or more. A number the document does not have changes nothing, and the current page comes back into the field; {key:Escape} drops what you typed. In a narrow window the page count leaves the toolbar before the field does, and the arrows stay.
+- {cmd:view.zoom.natural} shows the page at its real size on the display the window is on, and 100 % is the same size; every zoom percent counts from it. The size comes from what the system reports for the display: a ruler held to the screen reads what the file says when that size is right; if it is not, set the size under Display Size in {page:settings}. When the system reports no usable size, the status line says "Display size unknown", and pages show as at 72 pixels per inch until you set the size there. {cmd:view.zoom.pixels} gives one display pixel to each pixel of the page at 72 pixels per inch.
+- When the page's edge is moved into the window, the frame in the {panel:view.navigator} section runs out past the page's picture: it shows where the window stands.
+- A view draws in pieces: first the screen, quickly and unsmoothed, then sharp. A place seen before comes back from memory at once.
+- When the window rests, View draws ahead, in its free time, the whole page at 100 % or more, then at twice that, then the other pages, the following ones first, and keeps these tiles in the disk cache. A zoom from the whole page to 100 % then shows at once, and a zoom in between first shows a picture made from them. A change of the view in any window stops this drawing until the next rest. See {page:opening-a-file}.
+- {cmd:view.smoothing} switches the smoothing of edges off and on in this window, on at the grid chosen in {page:settings}; a choice there applies at once to every open window and to new ones.

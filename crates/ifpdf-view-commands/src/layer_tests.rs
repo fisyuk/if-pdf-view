@@ -1,0 +1,470 @@
+//! The view's layers: `testing::layers_pdf()` through `run_json`,
+//! drawn by the stub of `session_tests.rs`, its layers the engine's information of the sample.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use ifpdf_host::Cancel;
+use ifpdf_view_document::testing::layers_pdf;
+use ifpdf_view_document::{Document, FileInfo, Refused};
+use ifpdf_view_drawing::{
+    Composite, DrawError, LayerChoice, PageBoxes, PlatesRequest, Render, ShownInks, Tile,
+};
+use serde_json::{Value, json};
+
+use super::{A4, Bench, Folder, Kind, Stub, a4_ground, bench_in_flight, release_until};
+use crate::info::InfoState;
+use crate::{DrawState, Language, TextKey};
+
+/// Renders by `Stub`, the file information edited by `edit`; `refuse`, a `plates` call of the
+/// print state is refused, as by a bad `/OCProperties`; `info` waits until `gate` is open.
+struct Edited {
+    stub: Arc<Stub>,
+    edit: fn(&mut FileInfo),
+    refuse: bool,
+    gate: (Mutex<bool>, Condvar),
+}
+
+impl Edited {
+    fn new(stub: &Arc<Stub>, edit: fn(&mut FileInfo), refuse: bool, open: bool) -> Arc<Edited> {
+        Arc::new(Edited {
+            stub: Arc::clone(stub),
+            edit,
+            refuse,
+            gate: (Mutex::new(open), Condvar::new()),
+        })
+    }
+
+    fn open(&self) {
+        *self.gate.0.lock().unwrap() = true;
+        self.gate.1.notify_all();
+    }
+}
+
+impl Render for Edited {
+    fn plates(&self, document: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+        if self.refuse && request.drawn.layers == LayerChoice::Document {
+            return Err(DrawError::Refused {
+                code: "draw.page",
+                message: "a stub's bad /OCProperties".to_string(),
+            });
+        }
+        self.stub.plates(document, request)
+    }
+
+    fn composite(
+        &self,
+        document: &Document,
+        tile: &Tile,
+        shown: &ShownInks,
+    ) -> Result<Composite, DrawError> {
+        self.stub.composite(document, tile, shown)
+    }
+
+    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
+        self.stub.swatch(document, equivalent)
+    }
+
+    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        self.stub.from_lab(document, lab)
+    }
+
+    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        self.stub.to_lab(document, rgb)
+    }
+
+    fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+        self.stub.size(document, page)
+    }
+
+    fn boxes(&self, document: &Document, page: usize) -> Result<PageBoxes, DrawError> {
+        self.stub.boxes(document, page)
+    }
+
+    fn raster(&self, document: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+        self.stub.raster(document, page, ppi)
+    }
+
+    fn info(&self, document: &Document, cancel: &Cancel) -> FileInfo {
+        let mut open = self.gate.0.lock().unwrap();
+        while !*open {
+            open = self.gate.1.wait(open).unwrap();
+        }
+        drop(open);
+        let mut info = document.info(cancel);
+        (self.edit)(&mut info);
+        info
+    }
+}
+
+/// A bench with `render`, an area of 800 × 600 at scale 1 and `layers_pdf()` opened.
+fn opened(render: Arc<dyn Render>, folder: &Folder) -> Bench {
+    let mut bench = Bench::new(render, 2);
+    bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+    let path = folder.file("layers.pdf", &layers_pdf());
+    bench.open(&path);
+    bench
+}
+
+/// The item of the layer named `name`.
+fn item(bench: &Bench, name: &str) -> usize {
+    let layers = bench.session.layers_of(bench.window);
+    let layers = layers.expect("the information").expect("the layers");
+    layers
+        .items
+        .iter()
+        .position(|layer| layer.name.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("no layer {name}"))
+}
+
+/// The id of the layer named `name`, as the engine's choice takes it.
+fn pair(bench: &Bench, name: &str) -> [u32; 2] {
+    let layers = bench.session.layers_of(bench.window).unwrap().unwrap();
+    layers.items[item(bench, name)].id
+}
+
+/// The id of the layer named `name`, as the commands take it: "12 0".
+fn id(bench: &Bench, name: &str) -> String {
+    let [number, generation] = pair(bench, name);
+    format!("{number} {generation}")
+}
+
+/// The shown state of each layer named.
+fn shown(bench: &Bench, names: &[&str]) -> Vec<bool> {
+    let layers = bench.session.layers_of(bench.window).unwrap().unwrap();
+    names
+        .iter()
+        .map(|name| bench.view().layers().shown(layers, item(bench, name)))
+        .collect()
+}
+
+/// The status line's layers part, in English.
+fn status(bench: &Bench) -> String {
+    let texts = bench.registrar.text_tables();
+    bench
+        .session
+        .layers_status(bench.window)
+        .map_or_else(String::new, |(id, args)| {
+            texts
+                .get(&Language::ENGLISH, &TextKey::message(id), &args)
+                .unwrap()
+        })
+}
+
+fn choice(bench: &Bench) -> LayerChoice {
+    bench.view().layers().choice().clone()
+}
+
+/// Runs `id` on the layer named `name` with `more` settings.
+pub(super) fn on_layer(
+    bench: &mut Bench,
+    id_: &str,
+    name: &str,
+    more: Option<bool>,
+) -> Result<Value, crate::Error> {
+    let layer = id(bench, name);
+    let settings = match more {
+        Some(on) => json!({ "layer": layer, "on": on }),
+        None => json!({ "layer": layer }),
+    };
+    bench.try_run(id_, settings)
+}
+
+fn visible(bench: &mut Bench, name: &str, on: bool) {
+    on_layer(bench, "layer.visible", name, Some(on)).unwrap();
+}
+
+fn alone(bench: &mut Bench, name: &str) {
+    on_layer(bench, "layer.alone", name, None).unwrap();
+}
+
+const TREE: [&str; 8] = [
+    "Artwork",
+    "Text",
+    "Images",
+    "English",
+    "Deutsch",
+    "Dieline",
+    "Old version",
+    "Varnish",
+];
+
+/// the layer state through the five commands, their refusals and status texts, its life
+/// across pages and openings; the commands before the information; a page refused for a bad
+/// `/OCProperties` asked again with every layer when the information arrives; a failed
+/// gathering and a refused report drawn as printed.
+#[test]
+fn the_layer_state() {
+    let folder = Folder::new("111-t-s1");
+    let stub = Stub::inks();
+    let mut bench = opened(stub.clone(), &folder);
+    bench.drain(&stub);
+    assert_eq!(status(&bench), "");
+    assert_eq!(choice(&bench), LayerChoice::Document);
+
+    visible(&mut bench, "Dieline", true);
+    assert_eq!(status(&bench), "Layers: 1 changed");
+    let dieline = pair(&bench, "Dieline");
+    assert_eq!(choice(&bench), LayerChoice::States(vec![(dieline, true)]));
+    visible(&mut bench, "Deutsch", true);
+    assert_eq!(shown(&bench, &["English", "Deutsch"]), [false, true]);
+    assert_eq!(status(&bench), "Layers: 3 changed");
+    let code = |result: Result<Value, crate::Error>| result.unwrap_err().code;
+    let varnish = on_layer(&mut bench, "layer.visible", "Varnish", Some(false));
+    assert_eq!(code(varnish), "layer.locked");
+    let notes = on_layer(&mut bench, "layer.visible", "Notes", Some(true));
+    assert_eq!(code(notes), "layer.inert");
+    let unknown = bench.try_run("layer.visible", json!({ "layer": "99 0", "on": true }));
+    assert_eq!(code(unknown), "layer.unknown");
+    assert_eq!(
+        status(&bench),
+        "Layers: 3 changed",
+        "a refusal changes nothing"
+    );
+
+    alone(&mut bench, "Text");
+    assert_eq!(
+        shown(&bench, &TREE),
+        [true, true, false, false, false, false, false, true]
+    );
+    assert_eq!(status(&bench), "Text alone");
+    alone(&mut bench, "Text");
+    assert_eq!(status(&bench), "Layers: 3 changed");
+    assert_eq!(
+        shown(&bench, &["Dieline", "Deutsch", "English"]),
+        [true, true, false],
+        "the three changes back"
+    );
+    alone(&mut bench, "Text");
+    visible(&mut bench, "Images", false);
+    assert_eq!(bench.view().layers().alone(), None);
+    assert_eq!(status(&bench), "Layers: 4 changed");
+    alone(&mut bench, "Varnish");
+    assert_eq!(status(&bench), "Varnish alone");
+    alone(&mut bench, "Varnish");
+    assert_eq!(status(&bench), "Layers: 4 changed");
+    let changed = choice(&bench);
+
+    bench.run("layer.all", json!({}));
+    assert_eq!(status(&bench), "All layers shown");
+    assert_eq!(choice(&bench), LayerChoice::Absent);
+    assert!(shown(&bench, &TREE).iter().all(|on| *on));
+    bench.run("layer.all", json!({}));
+    assert_eq!(status(&bench), "Layers: 4 changed");
+    assert_eq!(choice(&bench), changed);
+
+    bench.run("view.page.next", json!({}));
+    assert_eq!(bench.view().page(), 2);
+    assert_eq!(status(&bench), "Layers: 4 changed");
+    assert_eq!(choice(&bench), changed);
+    bench.run("layer.printed", json!({}));
+    assert_eq!(status(&bench), "");
+    assert_eq!(choice(&bench), LayerChoice::Document);
+
+    visible(&mut bench, "Dieline", true);
+    bench.drain(&stub);
+    let path = folder.file("layers.pdf", &layers_pdf());
+    bench.open(&path);
+    bench.drain(&stub);
+    assert!(
+        bench.view().layers().printed(),
+        "a new opening shows the print state"
+    );
+    assert_eq!(choice(&bench), LayerChoice::Document);
+    assert_eq!(status(&bench), "");
+
+    // English locked too: Deutsch on would turn it off.
+    let lock = |info: &mut FileInfo| {
+        if let Ok(layers) = &mut info.layers {
+            for layer in &mut layers.items {
+                if layer.name.as_deref() == Some("English") {
+                    layer.locked = true;
+                }
+            }
+        }
+    };
+    let mut bench = opened(Edited::new(&stub, lock, false, true), &folder);
+    bench.drain(&stub);
+    let error = on_layer(&mut bench, "layer.visible", "Deutsch", Some(true)).unwrap_err();
+    assert_eq!(
+        (error.code, error.args),
+        ("layer.locked", vec![("layer", "English".to_string())])
+    );
+
+    // Before the information: every layer command refused, the page drawn as printed.
+    let reading = Edited::new(&stub, |_| {}, false, false);
+    let mut bench = opened(reading.clone(), &folder);
+    let w = bench.window;
+    bench.poll_until(|s| s.on_screen(w));
+    let document = bench.view().document().expect("a document");
+    assert_eq!(bench.session.file_info(document), Some(&InfoState::Reading));
+    let before = bench.try_run("layer.visible", json!({ "layer": "5 0", "on": true }));
+    assert_eq!(code(before), "layer.unknown");
+    assert_eq!(code(bench.try_run("layer.all", json!({}))), "layer.unknown");
+    assert_eq!(choice(&bench), LayerChoice::Document);
+    reading.open();
+    bench.drain(&stub);
+
+    // A bad `/OCProperties`: the page refused, then asked again with every layer.
+    let refuse = |info: &mut FileInfo| {
+        info.layers = Err(Refused {
+            code: "layers.read".to_string(),
+            message: "a stub's bad /OCProperties".to_string(),
+        });
+    };
+    let refusing = Edited::new(&stub, refuse, true, false);
+    let mut bench = opened(refusing.clone(), &folder);
+    let w = bench.window;
+    bench.poll_until(|s| {
+        s.view(w)
+            .is_some_and(|v| matches!(v.state(), DrawState::Refused(_)))
+    });
+    assert_eq!(bench.message(), Some("draw.page"));
+    refusing.open();
+    bench.poll_until(|s| s.on_screen(w));
+    assert_eq!(choice(&bench), LayerChoice::Absent);
+    assert_eq!(bench.message(), None);
+    // The section says why and what is drawn.
+    assert_eq!(
+        bench.panel(w, crate::panels::LAYERS),
+        ["The layers could not be read: a stub's bad /OCProperties. All content is drawn."]
+    );
+    bench.drain(&stub);
+
+    // A failed gathering: drawn as printed; the section shows the gathering's error alone.
+    let failed = Edited::new(&stub, |_| panic!("a stub's failed gathering"), false, true);
+    let mut bench = opened(failed, &folder);
+    let w = bench.window;
+    let failed = |s: &crate::session::Session| {
+        let document = s.view(w).and_then(|view| view.document());
+        matches!(
+            document.and_then(|d| s.file_info(d)),
+            Some(InfoState::Failed(_))
+        )
+    };
+    bench.poll_until(failed);
+    let document = bench.view().document().expect("a document");
+    assert_eq!(choice(&bench), LayerChoice::Document);
+    let Some(InfoState::Failed(error)) = bench.session.file_info(document) else {
+        unreachable!("polled until failed");
+    };
+    let said = bench
+        .registrar
+        .text_tables()
+        .error(&Language::ENGLISH, error);
+    assert_eq!(bench.panel(w, crate::panels::LAYERS), [said]);
+    bench.drain(&stub);
+
+    // A refused report: the same, the report's refusal in the section.
+    let report = |info: &mut FileInfo| {
+        let refused = Refused {
+            code: "pdf.malformed".to_string(),
+            message: "a stub's refused report".to_string(),
+        };
+        info.report = Err(refused.clone());
+        info.layers = Err(refused);
+    };
+    let mut bench = opened(Edited::new(&stub, report, false, true), &folder);
+    bench.drain(&stub);
+    assert_eq!(choice(&bench), LayerChoice::Document);
+    assert_eq!(
+        bench.panel(bench.window, crate::panels::LAYERS),
+        ["The layers could not be read: a stub's refused report"]
+    );
+    bench.drain(&stub);
+}
+
+/// a switch draws the view again by the engine, with the new choice; going back reads
+/// the cache and shows the image before the switch; while the switch's tiles are in flight no
+/// tile of the old choice is composed.
+#[test]
+fn a_switch_draws_again_and_going_back_reads_the_cache() {
+    let folder = Folder::new("111-t-s2");
+    let stub = Stub::new(A4, false);
+    let mut bench = opened(stub.clone(), &folder);
+    let w = bench.window;
+    bench.drain(&stub);
+    assert!(bench.session.on_screen(w));
+    let before = bench.view().shown().expect("an image").rgba.clone();
+    let dieline = pair(&bench, "Dieline");
+    let calls = stub.calls();
+    visible(&mut bench, "Dieline", true);
+    bench.poll_until(|s| s.on_screen(w));
+    assert!(stub.calls() > calls, "the switch draws again");
+    bench.drain(&stub);
+    let switched = LayerChoice::States(vec![(dieline, true)]);
+    for call in &stub.calls.lock().unwrap()[calls..] {
+        assert_eq!(call.layers, switched);
+    }
+    let calls = stub.calls();
+    visible(&mut bench, "Dieline", false);
+    bench.poll_until(|s| s.on_screen(w));
+    assert_eq!(stub.calls(), calls, "going back reads the cache");
+    assert!(
+        bench.view().shown().expect("an image").rgba == before,
+        "the image before the switch"
+    );
+    bench.drain(&stub);
+    assert_eq!(stub.calls(), calls);
+
+    // The switch's tiles gated: nothing of the old choice composed, nothing on the screen.
+    let stub = Stub::new(A4, true);
+    let mut bench = opened(stub.clone(), &folder);
+    let w = bench.window;
+    bench.drain(&stub);
+    visible(&mut bench, "Dieline", true);
+    bench.poll_until(|_| bench_in_flight(&stub));
+    let composites = stub.composites();
+    for _ in 0..50 {
+        bench.session.poll(&bench.jobs);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !bench.session.on_screen(w),
+        "the old choice is not on the screen"
+    );
+    assert_eq!(
+        stub.composites(),
+        composites,
+        "no composite of the old choice"
+    );
+    bench.drain(&stub);
+    assert!(bench.session.on_screen(w));
+}
+
+/// a layer's eye clicked while the ground's call runs stops that call's job
+/// (its result would be thrown away), and the new layers' need is asked before it returns.
+#[test]
+fn a_layer_change_stops_the_ground() {
+    let folder = Folder::new("114-t-q2");
+    let stub = Stub::new(A4, true);
+    let mut bench = opened(stub.clone(), &folder);
+    bench.drain(&stub);
+    bench.run("view.zoom.set", json!({ "scale": 4.0 }));
+    let ground = a4_ground();
+    let ground_call = release_until(&mut bench, &stub, None, |stub, i| stub.call(i).1 == ground);
+    let w = bench.window;
+    let stops = bench.session.stops(w, Kind::Ground);
+    assert!(!stops.is_empty(), "the ground's job runs");
+    let calls = stub.calls();
+    visible(&mut bench, "Dieline", true);
+    assert!(
+        stops.iter().all(crate::jobs::JobStop::is_stopped),
+        "the ground's job is stopped"
+    );
+    bench.poll_until(|_| stub.calls() > calls);
+    let dieline = pair(&bench, "Dieline");
+    assert_eq!(
+        stub.calls.lock().unwrap()[calls].layers,
+        LayerChoice::States(vec![(dieline, true)]),
+        "the new layers' call, the ground's gate still closed"
+    );
+    assert!(
+        !*stub.calls.lock().unwrap()[ground_call]
+            .gate
+            .0
+            .lock()
+            .unwrap()
+    );
+    bench.drain(&stub);
+}

@@ -1,0 +1,486 @@
+//! The even edge where inks end together, on the engine: the
+//! composite of plates smoothed k × k against the same page made at k × the ppi with one sample a
+//! pixel and averaged after the color, and against the composite of before, the engine's own.
+
+use ifpdf_host::Cancel;
+use ifpdf_preview::PreviewOptions;
+use ifpdf_view_document::Document;
+use ifpdf_view_document::testing::{pages_pdf, separation};
+use ifpdf_view_drawing::{
+    Beneath, Covered, Drawn, EngineRender, InkKind, Plate, PlatesRequest, ROUGH_K, Region, Render,
+    ShownInk, ShownInks, Substrate, SubstrateKind, Tile, cover, on_substrate,
+};
+
+const PPI: u32 = 72;
+/// The page's sides, points and pixels: 2 × 2 tiles of 256.
+const SIDE: u32 = 400;
+/// Overprint, so that a fill leaves the plates it does not name (ISO 32000-2:2020, 8.6.7).
+const OVERPRINT: &str = "/GS0 gs\n";
+const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
+
+
+
+fn page(content: &str, objects: &str) -> Document {
+    let resources = format!(
+        "<< /ColorSpace << /S1 {} /W {} >> /ExtGState << /GS0 << /OP true /op true /OPM 1 >> /GS1 << /OP false /op false >> >> \
+         {objects} >>",
+        separation("S1", [0.0, 0.5, 1.0, 0.0]),
+        separation("White", [0.0; 4])
+    );
+    let side = SIDE as f32;
+    let pdf = pages_pdf(side, side, &[(resources, content.as_bytes().to_vec())]);
+    Document::open(pdf).expect("the page opens")
+}
+
+/// The wedge filled with each of `paints`: its edges slanted, a flat and a steep one across the
+/// border of two tiles in a row, both others across that of two in a column.
+fn wedge(paints: &[&str]) -> String {
+    let fill = |paint: &&str| format!("{paint} 30 60 m 300 95 l 220 380 l h f\n");
+    OVERPRINT.to_owned() + &paints.iter().map(fill).collect::<String>()
+}
+
+/// The page's tiles at `ppi` with `k` samples a side of a pixel.
+fn tiles(document: &Document, ppi: u32, k: u8, rough: bool) -> Vec<Tile> {
+    let raster = EngineRender.raster(document, 1, ppi).expect("the raster");
+    let side = SIDE * ppi / PPI;
+    assert_eq!(raster, (side, side));
+    let request = PlatesRequest {
+        page: 1,
+        ppi,
+        region: Region {
+            x: 0,
+            y: 0,
+            width: side,
+            height: side,
+        },
+        max_k: k,
+        kept: None,
+        cancel: Cancel::new(),
+        drawn: Drawn::default(),
+        spots: None,
+        ceiling: k,
+        rough,
+    };
+    let tiles = EngineRender.plates(document, &request).expect("the plates");
+    let of = if rough { ROUGH_K } else { k };
+    let tile = |mut tile: Tile| {
+        assert!(rough || tile.key.k == k, "the k of a tile");
+        // The key a cache gives a rough tile.
+        tile.key.k = of;
+        tile
+    };
+    tiles.into_iter().map(tile).collect()
+}
+
+/// `tiles` as one tile of the whole page.
+fn joined(tiles: &[Tile]) -> Tile {
+    let side = SIDE as usize;
+    let plates = (tiles[0].plates.iter())
+        .map(|plate| {
+            let mut samples = vec![0; side * side];
+            for tile in tiles {
+                let of = tile.plate(&plate.name).expect("a plate of every tile");
+                for (at, v) in of.samples.iter().enumerate() {
+                    samples[place(tile, at, side)] = *v;
+                }
+            }
+            Plate {
+                samples,
+                ..plate.clone()
+            }
+        })
+        .collect();
+    Tile {
+        key: tiles[0].key,
+        region: Region {
+            x: 0,
+            y: 0,
+            width: SIDE,
+            height: SIDE,
+        },
+        plates,
+    }
+}
+
+/// The place on a page `side` pixels wide of a tile's pixel.
+fn place(tile: &Tile, at: usize, side: usize) -> usize {
+    let (region, width) = (tile.region, tile.region.width as usize);
+    (region.y as usize + at / width) * side + region.x as usize + at % width
+}
+
+fn shown(names: &[&str]) -> ShownInks {
+    let ink = |name: &&str| ShownInk {
+        name: (*name).to_string(),
+        color: None,
+        kind: InkKind::Normal,
+        opacity: 0,
+    };
+    ShownInks {
+        inks: names.iter().map(ink).collect(),
+        black: false,
+        back: false,
+        substrate: Substrate::default(),
+    }
+}
+
+/// `names` over an opaque White, on a brown board.
+fn over_white(names: &[&str]) -> ShownInks {
+    let mut shown = shown(&[&["White"], names].concat());
+    shown.inks[0].kind = InkKind::Opaque;
+    shown.inks[0].opacity = InkKind::Opaque.opacity();
+    shown.substrate = Substrate {
+        kind: SubstrateKind::Paper,
+        color: [181, 137, 94],
+    };
+    shown
+}
+
+/// The colors of a page `side` pixels wide composed of `tiles`, covered and laid on the substrate
+/// as the view does.
+fn colors(document: &Document, tiles: &[Tile], shown: &ShownInks, side: u32) -> Vec<[u8; 3]> {
+    let side = side as usize;
+    let mut out = vec![[0; 3]; side * side];
+    for tile in tiles {
+        let covered = cover(tile, shown);
+        let laid = covered.as_ref().map_or(tile, Covered::tile);
+        let composite = EngineRender.composite(document, laid, shown);
+        let mut rgba = composite.expect("the composite").rgba;
+        let beneath = Beneath {
+            share: covered.as_ref().and_then(Covered::share),
+            substrate: &shown.substrate,
+            back: shown.back,
+        };
+        on_substrate(&mut rgba, tile.region, &beneath);
+        for (at, [r, g, b, _]) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            out[place(tile, at, side)] = [*r, *g, *b];
+        }
+    }
+    out
+}
+
+/// `tiles` under another k: their samples composed as if taken at it.
+fn at_k(tiles: &[Tile], k: u8) -> Vec<Tile> {
+    let mut tiles = tiles.to_vec();
+    tiles.iter_mut().for_each(|tile| tile.key.k = k);
+    tiles
+}
+
+/// The page made at `k` × the ppi, one sample a pixel, each k × k of its colors averaged.
+fn averaged(document: &Document, shown: &ShownInks, k: u8) -> Vec<[u8; 3]> {
+    let by = u32::from(k);
+    let fine = tiles(document, PPI * by, 1, false);
+    let fine = colors(document, &fine, shown, SIDE * by);
+    let (side, k) = (SIDE as usize, usize::from(k));
+    let mean = |at: usize, c: usize| {
+        let first = (at / side * side * k + at % side) * k;
+        let block = (0..k * k).map(|i| usize::from(fine[first + i / k * side * k + i % k][c]));
+        ((block.sum::<usize>() + k * k / 2) / (k * k)) as u8
+    };
+    (0..side * side)
+        .map(|at| [0, 1, 2].map(|c| mean(at, c)))
+        .collect()
+}
+
+/// The largest difference of a channel.
+fn apart(one: [u8; 3], other: [u8; 3]) -> u8 {
+    let [r, g, b] = [0, 1, 2].map(|c: usize| one[c].abs_diff(other[c]));
+    r.max(g).max(b)
+}
+
+/// The engine's own picture of the page at `k`, the composite of before the rule.
+fn engines(document: &Document, k: u8) -> Vec<[u8; 3]> {
+    let engine = document.engine().expect("a PDF");
+    let page = engine.page(1).expect("page 1").expect("page 1");
+    let mut render = ifpdf_render::Options::new(PPI);
+    render.resolution = None;
+    render.page_box = ifpdf_model::BoxKind::Crop;
+    let options = PreviewOptions {
+        render,
+        ..PreviewOptions::default()
+    };
+    let preview = ifpdf_preview::preview_max_k(engine, &page, &options, k);
+    let preview = preview.expect("the preview");
+    assert_eq!((preview.width, preview.height, preview.k), (SIDE, SIDE, k));
+    preview.rgb.as_chunks::<3>().0.to_vec()
+}
+
+/// The wedge's worst pixel was this far off the average before the rule, or farther; with it at
+/// most a rounding of the mix and one of the average.
+const WAS: u8 = 24;
+const IS: u8 = 1;
+
+/// The wedge's corners on the raster. Within two pixels of one the wedge is narrower than the
+/// neighbors stand apart, and no pair has a side whole.
+const CORNERS: [[usize; 2]; 3] = [[30, 340], [300, 305], [220, 20]];
+
+/// The page's edges by the rule, composed in one piece, lie [`IS`] off the average at most, where
+/// they lay [`WAS`] off or more before it; at the wedge's corners no pixel lies farther than then.
+fn evened(document: &Document, own: &[Tile], shown: &ShownInks) {
+    let k = own[0].key.k;
+    let goal = averaged(document, shown, k);
+    let before = colors(document, &at_k(own, 1), shown, SIDE);
+    let after = colors(document, &[joined(own)], shown, SIDE);
+    let (mut was, mut is) = (0, 0);
+    for (at, goal) in goal.iter().enumerate() {
+        let place = [at % SIDE as usize, at / SIDE as usize];
+        let (old, new) = (apart(before[at], *goal), apart(after[at], *goal));
+        let near = |c: &[usize; 2]| c[0].abs_diff(place[0]) <= 2 && c[1].abs_diff(place[1]) <= 2;
+        if CORNERS.iter().any(near) {
+            assert!(new <= old, "k {k}: {new} off, {old} before, at {place:?}");
+        } else {
+            (was, is) = (was.max(old), is.max(new));
+        }
+    }
+    eprintln!("k {k}: {was} off before the rule, {is} with it");
+    assert!(
+        was >= WAS && is <= IS,
+        "k {k}: {was} off before the rule, {is} with it"
+    );
+}
+
+/// Test 1: the edges of two solid inks are those of the page made at k × and averaged.
+/// Defect: the color made of the averaged plates, ink by ink.
+#[test]
+fn an_edge_of_two_solid_inks_is_the_average() {
+    let document = page(&wedge(&["0 1 1 0 k"]), "");
+    for k in [4, 2] {
+        let own = tiles(&document, PPI, k, false);
+        evened(&document, &own, &shown(&PROCESS));
+    }
+}
+
+/// Test 2: three inks, one a spot ink; two of them with an ink switched off whose own edge runs
+/// through the same pixels, which keeps them as before while it is shown; two inks against two
+/// others. Defects: a hidden ink read, an ink that ends elsewhere not read, an edge taken for one
+/// against paper only.
+#[test]
+fn the_shown_inks_that_end_together_are_even() {
+    let every = ["Cyan", "Magenta", "Yellow", "Black", "S1"];
+    let document = page(&wedge(&["0 1 1 0 k", "/S1 cs 1 scn"]), "");
+    let own = tiles(&document, PPI, 4, false);
+    evened(&document, &own, &shown(&every));
+
+    // Black ends half a pixel below the wedge's lower left edge.
+    let content = wedge(&["0 1 1 0 k"]) + "0 0 0 1 k 30 60.5 m 220 380.5 l 0 380 l h f\n";
+    let document = page(&content, "");
+    let own = tiles(&document, PPI, 4, false);
+    let two = shown(&["Magenta", "Yellow"]);
+    evened(&document, &own, &two);
+    let plate = |name: &str| joined(&own).plate(name).expect("a plate").samples.clone();
+    let (red, black) = (plate("Magenta"), plate("Black"));
+    let three = shown(&["Magenta", "Yellow", "Black"]);
+    let before = colors(&document, &at_k(&own, 1), &three, SIDE);
+    let after = colors(&document, &own, &three, SIDE);
+    // Cut by both edges, less those where one ink ends exactly as the other begins.
+    let cut = |v: u8| (1..255).contains(&v);
+    let apart = |at: &usize| cut(red[*at]) && cut(black[*at]) && red[*at] != 255 - black[*at];
+    let both: Vec<usize> = (0..red.len()).filter(apart).collect();
+    assert!(both.len() > 100, "{} pixels cut by both edges", both.len());
+    for at in both {
+        assert_eq!(after[at], before[at], "pixel {at}");
+    }
+
+    let content = "0 0 1 0 k 0 0 400 400 re f /GS0 gs /S1 cs 1 scn 0 0 400 400 re f /GS1 gs \
+                   1 1 0 0 k 30 60 m 300 95 l 220 380 l h f\n";
+    let document = page(content, "");
+    let own = tiles(&document, PPI, 4, false);
+    let inside = 250 * SIDE as usize + 190;
+    let at = |name: &str| joined(&own).plate(name).expect("a plate").samples[inside];
+    assert_eq!(every.map(at), [255, 255, 0, 0, 0], "the wedge knocks out");
+    evened(&document, &own, &shown(&every));
+}
+
+/// An image of `width` × `height` samples of `space`, `components` each, a sample a pixel, its
+/// lower left corner at `at`.
+fn image(at: [u32; 2], (width, height): (u32, u32), space: &str, samples: &[u8]) -> String {
+    let hex: String = samples.iter().map(|v| format!("{v:02x}")).collect();
+    format!(
+        "q {width} 0 0 {height} {} {} cm BI /W {width} /H {height} /CS /{space} /BPC 8 /F /AHx ID\n\
+         {hex}>\nEI Q\n",
+        at[0], at[1]
+    )
+}
+
+/// Test 3: a flat tint of two inks, slanted edges and all, a shade of them from 0 to 100 % over
+/// 300 pixels and over 48, an image of four inks that rise and fall together and a gray one, both
+/// with a hard outline: the engine's own picture, byte for byte.
+/// Defects: sides a soft shape reaches, a shade beside its own straight end taken for cut, a plate
+/// alone taken for inks that end together.
+#[test]
+fn tints_shades_and_images_stay() {
+    // Soft shapes, a hard outline and grain: the inks of a photograph, each its share of the
+    // darkness and a grain of its own.
+    let mut seed = 1u32;
+    let mut grain = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        f64::from((seed >> 16) % 13) - 6.0
+    };
+    let (mut four, mut gray) = (Vec::new(), Vec::new());
+    for at in 0..120 * 80 {
+        let (x, y) = (f64::from(at % 120), f64::from(at / 120));
+        let soft = 60.0 + 50.0 * (x / 5.0).sin() * (y / 7.0).cos();
+        let outline = (x - 60.0).hypot(y - 40.0) < 30.0 + 4.0 * (x / 3.0).sin();
+        let dark = if outline {
+            250.0 - soft / 4.0
+        } else {
+            soft / 2.0
+        };
+        gray.push((dark + grain()) as u8);
+        for share in [0.9, 1.0, 0.8, 0.6] {
+            four.push((dark * share + grain()) as u8);
+        }
+    }
+    let shade = |name: &str, x: u32, long: u32| {
+        format!(
+            "/{name} << /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [{x} 0 {} 0] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >> >>",
+            x + long
+        )
+    };
+    let shades = format!(
+        "/Shading << {} {} >>",
+        shade("Long", 20, 300),
+        shade("Short", 340, 48)
+    );
+    let content = String::from("0 0.6 0.7 0 k 30 20 m 370 35 l 200 100 l h f\n")
+        + "q 20 120 300 40 re W n /Long sh Q q 340 120 48 40 re W n /Short sh Q\n"
+        + &image([20, 200], (120, 80), "CMYK", &four)
+        + &image([200, 200], (120, 80), "G", &gray);
+    let document = page(&content, &shades);
+    let own = tiles(&document, PPI, 4, false);
+    let ours = colors(&document, &own, &shown(&PROCESS), SIDE);
+    let engines = engines(&document, 4);
+    let differ = ours
+        .iter()
+        .zip(&engines)
+        .position(|(one, other)| one != other);
+    let side = SIDE as usize;
+    assert_eq!(
+        differ.map(|at| (at % side, at / side)),
+        None,
+        "the first pixel that differs"
+    );
+}
+
+/// Test 4: the wedge cut by the tiles' borders. A composite has its own tile alone, so a pixel at
+/// a border has only the pair along it: by the rule or as before, and never farther from the page
+/// made at k × and averaged than before; every other pixel is as in one piece.
+/// Defect: a pair read past the tile's border.
+#[test]
+fn a_tile_border_never_worsens_an_edge() {
+    let document = page(&wedge(&["0 1 1 0 k"]), "");
+    let own = tiles(&document, PPI, 4, false);
+    assert_eq!(own.len(), 4, "2 × 2 tiles");
+    let shown = shown(&PROCESS);
+    let goal = averaged(&document, &shown, 4);
+    let whole = colors(&document, &[joined(&own)], &shown, SIDE);
+    let before = colors(&document, &at_k(&own, 1), &shown, SIDE);
+    let cut = colors(&document, &own, &shown, SIDE);
+    let side = SIDE as usize;
+    let (mut ruled, mut kept) = (0, 0);
+    for at in 0..cut.len() {
+        let (x, y) = (at % side, at / side);
+        if ![x, y].iter().any(|v| [255, 256].contains(v)) {
+            assert_eq!(cut[at], whole[at], "off the borders, at {x}, {y}");
+            continue;
+        }
+        let (now, was) = (apart(cut[at], goal[at]), apart(before[at], goal[at]));
+        assert!(now <= was, "{now} off, {was} before, at {x}, {y}");
+        ruled += usize::from(cut[at] != before[at]);
+        kept += usize::from(cut[at] == before[at] && whole[at] != before[at]);
+    }
+    eprintln!("at the borders: {ruled} by the rule, {kept} as before");
+    assert!(ruled > 0, "an edge crosses a border");
+}
+
+/// Test 5: one sample a pixel and a rough picture stay, also where two inks step up over three
+/// samples of an image as they do at an edge: the engine's own picture at k 1, and the same
+/// colors of the rough samples under k 1's key. Defect: either taken for a smoothed one.
+#[test]
+fn one_sample_a_pixel_and_a_rough_picture_stay() {
+    let step = |x: u32| [0, 128, 255].get(x as usize % 4).copied().unwrap_or(255);
+    let samples: Vec<u8> = (0..40 * 40)
+        .flat_map(|at| [0, step(at % 40), step(at % 40), 0])
+        .collect();
+    let content = wedge(&["0 1 1 0 k"]) + &image([20, 340], (40, 40), "CMYK", &samples);
+    let document = page(&content, "");
+    let shown = shown(&PROCESS);
+    let one = tiles(&document, PPI, 1, false);
+    let ours = colors(&document, &one, &shown, SIDE);
+    assert!(ours == engines(&document, 1), "k 1 is the engine's own");
+    assert!(
+        ours != colors(&document, &at_k(&one, 4), &shown, SIDE),
+        "a step like an edge"
+    );
+    let rough = tiles(&document, PPI, 1, true);
+    let (ours, before) = (at_k(&rough, ROUGH_K), at_k(&rough, 1));
+    let of = |tiles: &[Tile]| colors(&document, tiles, &shown, SIDE);
+    assert!(of(&ours) == of(&before), "a rough picture");
+}
+
+/// Test 6: a dark build over an opaque White on a brown board. Where the White ends with it no
+/// pixel lies farther from the average than before; over a White that runs on, the edge is even.
+/// Defects: the far side mixed in as white paper and the board laid by the pixel's mean share;
+/// every edge given up where a covering ink is shown.
+#[test]
+fn an_edge_of_a_covering_ink_never_gets_worse_on_a_board() {
+    let document = page(&wedge(&["/W cs 1 scn", "0.6 0.4 0.4 1 k"]), "");
+    let own = tiles(&document, PPI, 4, false);
+    let shown = over_white(&PROCESS);
+    let goal = averaged(&document, &shown, 4);
+    let before = colors(&document, &at_k(&own, 1), &shown, SIDE);
+    let after = colors(&document, &own, &shown, SIDE);
+    let off = |colors: &[[u8; 3]]| {
+        let off = colors
+            .iter()
+            .zip(&goal)
+            .map(|(one, goal)| apart(*one, *goal));
+        off.collect::<Vec<u8>>()
+    };
+    let (was, is) = (off(&before), off(&after));
+    let worse = is.iter().zip(&was).filter(|(is, was)| is > was).count();
+    assert_eq!(worse, 0, "pixels farther from the average than before");
+
+    let content = "/W cs 1 scn 0 0 400 400 re f\n".to_owned() + &wedge(&["0 1 1 0 k"]);
+    let document = page(&content, "");
+    let own = tiles(&document, PPI, 4, false);
+    evened(&document, &own, &over_white(&PROCESS));
+}
+
+/// Test 7: the wedge cut out of an image of two inks that differ softly and by a grain of their
+/// own. Its edge is even as a whole: of the pixels that lay off the average, few keep their color.
+/// Defect: a proportion asked to the level, which leaves an uneven pixel beside each even one.
+#[test]
+fn an_edge_of_a_soft_image_is_not_dotted() {
+    let mut seed = 1u32;
+    let mut grain = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        f64::from((seed >> 16) % 7) - 3.0
+    };
+    let mut samples = Vec::new();
+    for at in 0..SIDE * SIDE {
+        let (x, y) = (f64::from(at % SIDE), f64::from(at / SIDE));
+        let soft = 230.0 + 15.0 * (x / 9.0).sin() * (y / 7.0).cos();
+        samples.extend([0, (soft + grain()) as u8, (soft * 0.95 + grain()) as u8, 0]);
+    }
+    let content = "q 30 60 m 300 95 l 220 380 l h W n\n".to_owned()
+        + &image([0, 0], (SIDE, SIDE), "CMYK", &samples)
+        + "Q\n";
+    let document = page(&content, "");
+    let shown = shown(&PROCESS);
+    for k in [4, 2] {
+        let own = tiles(&document, PPI, k, false);
+        let goal = averaged(&document, &shown, k);
+        let before = colors(&document, &at_k(&own, 1), &shown, SIDE);
+        let after = colors(&document, &[joined(&own)], &shown, SIDE);
+        let uneven = |at: &usize| apart(before[*at], goal[*at]) >= 8;
+        let edge: Vec<usize> = (0..goal.len()).filter(uneven).collect();
+        let kept = edge.iter().filter(|at| after[**at] == before[**at]).count();
+        eprintln!(
+            "k {k}: {kept} of {} uneven pixels keep their color",
+            edge.len()
+        );
+        assert!(edge.len() > 200, "{} uneven pixels", edge.len());
+        assert!(kept * 10 <= edge.len(), "{kept} of {} kept", edge.len());
+    }
+}

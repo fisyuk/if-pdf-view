@@ -1,0 +1,31 @@
+[package]
+name = "ifpdf-view-updates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The updates of a program: the source's contract, the
+# signed text, the order of builds, the download and one ready source over HTTPS. No engine crate
+# and no other crate of View.
+[dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+rustls = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tracing = { workspace = true }
+ureq = { workspace = true }
+
+# The exchange of two folders in one act, and the plain archive of Linux.
+[target.'cfg(unix)'.dependencies]
+flate2 = { workspace = true }
+rustix = { workspace = true, features = ["fs", "process"] }
+tar = { workspace = true }
+
+# The small program of the tests of the installation.
+[[bin]]
+name = "update-trial"
+test = false

@@ -1,0 +1,36 @@
+# The Flatpak of ifPDF View.
+#
+#
+#
+app-id: app.ifpdf.view
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: ifpdf-view
+finish-args:
+  - --socket=wayland
+  - --device=dri
+  # Send in Report a Problem; View goes to the network only when the user asks for it.
+  - --share=network
+  # The accessibility bus's launcher on the session bus, which AccessKit asks for the bus of screen
+  # readers.
+  - --talk-name=org.a11y.Bus
+modules:
+  - name: ifpdf-view
+    buildsystem: simple
+    #
+    #
+    build-options:
+      no-debuginfo: true
+      strip: false
+    build-commands:
+      - install -Dm755 ifpdf-view /app/bin/ifpdf-view
+      - install -Dm644 app.ifpdf.view.desktop /app/share/applications/app.ifpdf.view.desktop
+      - install -Dm644 app.ifpdf.view.metainfo.xml /app/share/metainfo/app.ifpdf.view.metainfo.xml
+      - for n in 16 24 32 48 64 128 256 512; do install -Dm644 icons/ifpdf-view-$n.png /app/share/icons/hicolor/${n}x$n/apps/app.ifpdf.view.png || exit 1; done
+      - install -Dm644 -t /app/share/licenses/app.ifpdf.view LICENSE NOTICE
+      # The repository this copy's updates come from; a build that looks for none has no such file.
+      - if [ -f updates/repository ]; then install -Dm644 updates/repository /app/share/updates/repository; fi
+    sources:
+      - type: dir
+        path: stage

@@ -1,0 +1,10 @@
+# Simulate Misregistration at 1 mm on the label: the inks of the rich black patch parted at its lower edge.
+sample label
+window 1000 640
+run check.pick {"id":"view.misregistration","on":true}
+run misregistration.apart {"apart":1,"units":"mm"}
+crop window
+callout 1 check view.misregistration
+callout 2 page 246.6 48.2
+alt en Simulate Misregistration is on (1): the inks of the rich black patch have parted, and color fringes show at its edges (2).
+alt ru Включена «Имитация неприводки» (1): краски плашки глубокого чёрного разошлись, и по её краям (2) видны цветные каёмки.

@@ -1,0 +1,3067 @@
+//! The interface of View's extensions: what an extension
+//! declares, what View asks it, what it may ask View, and the data both exchange.
+//!
+//! A built-in extension passes these values as Rust values; an outside one, run in a sandbox,
+//! exchanges the same values as JSON through the functions of `src/extension.wit`,
+//! the bytes of a file and of its plates as
+//! they are, so this crate is the one definition of the data. View converts them to its own types at one
+//! border, so a change inside View never changes the interface.
+//!
+//! Rules: this crate depends on `serde` and `serde_json` alone,
+//! on no crate of View, no engine crate and no toolkit; it builds for `wasm32-unknown-unknown`.
+//! Its types are owned; every struct refuses unknown fields; every request and every query is a
+//! variant of one enum, so a new one is an addition.
+
+#![forbid(unsafe_code)]
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The interface's version, major and minor: every form of the interface has a number of its
+/// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
+/// `ifpdf:view-extension@<major>.<minor>.0` says the same.
+pub const INTERFACE: (u16, u16) = (0, 8);
+
+/// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
+/// path to the file.
+pub const WIT: &str = include_str!("extension.wit");
+
+/// The interface's version as a manifest names it: `<major>.<minor>`.
+pub fn interface_text() -> String {
+    format!("{}.{}", INTERFACE.0, INTERFACE.1)
+}
+
+/// The WIT package's version of [`INTERFACE`]: `<major>.<minor>.0`.
+pub fn package_version() -> String {
+    format!("{}.{}.0", INTERFACE.0, INTERFACE.1)
+}
+
+/// The extension's side of the interface: it declares what it holds and answers View's requests.
+/// One call at a time.
+pub trait Guest: Send {
+    /// What the extension holds; asked once, at registration.
+    fn declare(&self) -> Declaration;
+    /// One request of View; `reach` answers the extension's queries during this call only.
+    fn handle(&mut self, reach: &mut dyn Reach, request: Request) -> Result<Response, Failure>;
+}
+
+/// What an extension may ask View during a call.
+pub trait Reach {
+    fn ask(&mut self, query: Query) -> Result<Answer, Failure>;
+
+    /// `length` bytes at `at` of the file a format's reader reads ([`Request::Describe`],
+    /// [`Request::Draw`]), at most 16 MiB: `file` is 0, the file opened. Past its end is a failure,
+    /// as is any other call.
+    fn read(&mut self, file: u32, at: u64, length: u32) -> Result<Vec<u8>, Failure> {
+        let _ = (file, at, length);
+        Err(Failure::new("extension.failed").arg("reason", "no file in this call"))
+    }
+
+    /// The samples of the ink `ink` (its place in [`Sheets::inks`]) over the region a
+    /// [`Request::Draw`] asks, row by row: once for each ink of the page.
+    fn plate(&mut self, ink: u32, samples: Vec<u8>) -> Result<(), Failure> {
+        let _ = (ink, samples);
+        Err(Failure::new("extension.failed").arg("reason", "no plate in this call"))
+    }
+}
+
+/// An error of an extension or of a query: a text key and its arguments, shown as View shows a
+/// command's error. An error of View's in an answer (a reading that failed) is one too, its key
+/// the error's code: its words are the message `error-<code, '.' replaced by '-'>` with the
+/// arguments. A guest's own code is any whose message its tables hold, dots and hyphens as it
+/// spells them, one spelling for each message; an outside one's begins with `<id>.`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Failure {
+    pub key: String,
+    pub args: Vec<(String, String)>,
+}
+
+impl Failure {
+    pub fn new(key: impl Into<String>) -> Failure {
+        Failure {
+            key: key.into(),
+            args: Vec::new(),
+        }
+    }
+
+    pub fn arg(mut self, name: impl Into<String>, value: impl std::fmt::Display) -> Failure {
+        self.args.push((name.into(), value.to_string()));
+        self
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.key)?;
+        for (name, value) in &self.args {
+            write!(f, " {name}={value}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a character turns or breaks the text shown after it: a control character, the
+/// separators of lines and of paragraphs (U+2028, U+2029), and the directional embeddings,
+/// overrides and isolates with their ends (U+202A to U+202E, U+2066 to U+2069; Unicode, UAX #9,
+/// section 2, <https://www.unicode.org/reports/tr9/>). View shows none of an extension's.
+pub fn disturbs(c: char) -> bool {
+    let of_text = matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    c.is_control() || of_text
+}
+
+/// The most characters of [`cut_reason`].
+pub const REASON_MAX: usize = 255;
+
+/// An extension's own words of why something failed, as View shows, keeps and logs them: their
+/// first [`REASON_MAX`] characters, each run of those that disturb the text ([`disturbs`]) a space.
+pub fn cut_reason(words: &str) -> String {
+    let mut kept = String::new();
+    let words = words.split(disturbs);
+    for word in words.filter(|word| !word.is_empty()) {
+        if !kept.is_empty() {
+            kept.push(' ');
+        }
+        kept.extend(word.chars().take(REASON_MAX));
+        if kept.chars().count() >= REASON_MAX {
+            break;
+        }
+    }
+    kept.chars().take(REASON_MAX).collect()
+}
+
+/// The key of a failure that stops the extension for the session,
+/// its argument `reason` saying why: the loader's answer to a trap, spent fuel, memory
+/// refused or an answer that does not parse. View stops a built-in extension that panics the same
+/// way.
+pub const STOPPED: &str = "extension.stopped";
+
+/// The key of a failure with which [`Reach`] ends the call of a format's reader: the drawing was
+/// canceled, or the reader went over a limit. An outside reader's call ends there; a built-in one
+/// gives the failure back.
+pub const ENDED: &str = "format.ended";
+
+/// Who an extension is, in its declaration: its name and what it does are text keys of its own
+/// Fluent tables (a built-in one's of View's).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct About {
+    pub id: String,
+    pub version: String,
+    pub author: String,
+    pub name: String,
+    pub about: String,
+}
+
+/// Everything an extension holds.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Declaration {
+    pub about: About,
+    pub commands: Vec<CommandDecl>,
+    pub tools: Vec<ToolDecl>,
+    /// Its Fluent tables by language; a built-in extension declares none (View's own hold its
+    /// texts), a module's holds the messages View's have not.
+    pub texts: Vec<TextTable>,
+    /// Its quality control tools, each asked by [`Request::CheckSettings`] and the requests
+    /// after it.
+    #[serde(default)]
+    pub checks: Vec<CheckDecl>,
+    /// The fields of the composite it may fill ([`Request::Treatment`]); a field `Repeat` another
+    /// extension declared first is refused at registration, and `Outlines` without a mode of the
+    /// window ([`Declaration::modes`]).
+    #[serde(default)]
+    pub treats: Vec<Field>,
+    /// It shows marks whatever the tool in hand ([`Request::Marks`]).
+    #[serde(default)]
+    pub marks: bool,
+    /// Its finders: each reads a frame or a page piece by piece ([`Request::Plan`]).
+    #[serde(default)]
+    pub finders: Vec<FinderDecl>,
+    /// Its panels ([`Request::Panel`]).
+    #[serde(default)]
+    pub panels: Vec<PanelDecl>,
+    /// Its commands whose entry in a window's menu carries a check, each asked by
+    /// [`Request::Checked`]; a command it does not declare is refused at registration.
+    #[serde(default)]
+    pub checked: Vec<String>,
+    /// Its switches, each standing in the Quality Control section beside any quality control
+    /// tool, with its palette entry and rows ([`Request::Switch`]) and its part of the status line
+    /// ([`Request::SwitchStatus`]); an id outside the form or taken is refused at registration.
+    #[serde(default)]
+    pub switches: Vec<SwitchDecl>,
+    /// The file formats it reads ([`Request::Describe`], [`Request::Draw`]); an id outside the
+    /// form or taken, or a format that neither names an extension nor a leading byte, is refused at
+    /// registration.
+    #[serde(default)]
+    pub formats: Vec<FormatDecl>,
+    /// Where its tools, checks and panels stand among those registered before it; refused of an
+    /// outside extension, which stands after View's.
+    #[serde(default)]
+    pub places: Vec<Place>,
+    /// It gives the Size Gauge a table of sizes ([`Request::Sizes`]); refused of an outside
+    /// extension.
+    #[serde(default)]
+    pub sizes: bool,
+    /// Its tabs of the Settings window ([`Request::SettingsTab`]), behind View's own and those of
+    /// the extensions registered before it; an id outside the form or taken is refused at
+    /// registration, as is any of an outside extension.
+    #[serde(default)]
+    pub settings_tabs: Vec<SettingsTabDecl>,
+    /// The modes of the window it brings, each showing the page by its part of the field
+    /// [`Field::Outlines`], which it then declares too ([`Declaration::treats`]).
+    #[serde(default)]
+    pub modes: Vec<ModeDecl>,
+}
+
+/// A mode of the window beside Preview: how it shows its page while the mode is on, one mode a
+/// window. View makes its command of it, of the same id: it takes `{ "on": true / false }`, `true`
+/// putting the mode on and `false` leaving it for Preview, and switches it with neither; its item
+/// in the View menu and its button on the toolbar stand beside the other modes'. Its title is the
+/// message `command-<id, '.' replaced by '-'>`, as a command's.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModeDecl {
+    pub id: String,
+    pub chord: Option<Chord>,
+    pub icon: Icon,
+}
+
+/// A tab of the Settings window: its id, of the form of a command's, which `app.settings` takes to
+/// show it; its title, a message of the extension's own tables, a short one: the tabs stand in one
+/// line, and View's five leave some 230 of the window's least width, 640.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsTabDecl {
+    pub id: String,
+    pub title: String,
+}
+
+/// The sizes an extension gives the Size Gauge: the tabs of its list, `chosen` the one shown.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeTable {
+    pub tabs: Vec<SizeTab>,
+    pub chosen: usize,
+}
+
+/// A tab of the list: its id and name, what a click on it runs, its rows in their order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeTab {
+    pub id: String,
+    pub name: Text,
+    pub choose: Invocation,
+    pub rows: Vec<GivenSize>,
+}
+
+/// A size given: its id, one among all given; its name; the size; what the estimate of a type
+/// size reads of it; what is measured; and what stands of it on the plate under the bar.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GivenSize {
+    pub id: String,
+    pub name: Text,
+    pub size: SizeValue,
+    pub estimate: Estimate,
+    pub measured: Text,
+    pub about: Vec<Content>,
+}
+
+/// A size given: millimeters, or sixteenths of an inch kept exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizeValue {
+    Mm(f64),
+    Sixteenths(u32),
+}
+
+/// What the estimate of a type size reads of a given size: a small x's height alone, a capital's and
+/// a small x's, or nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Estimate {
+    SmallX,
+    Both,
+    None,
+}
+
+/// Where the extension's own `id` at `point` stands: right behind `after` of the same point, and
+/// behind what stands there by the same `after`; a check, behind one of its own group. An id
+/// View's own order holds stands by that order; with an `after` nobody registered before it,
+/// `id` stands at the end. An `id` the extension does not declare at that point, or placed twice
+/// there, is refused at registration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    pub point: PlacePoint,
+    pub id: String,
+    pub after: String,
+}
+
+/// What a [`Place`] is of: a tool and its quality control tool may share an id and stand by
+/// different ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacePoint {
+    Tool,
+    Check,
+    Panel,
+}
+
+/// A Fluent table of one language.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextTable {
+    pub language: String,
+    pub ftl: String,
+}
+
+/// A command: its id, its settings and output as JSON Schemas (each of type `object`), its place
+/// in the menu, its chords, a toolbar button, and whether the MCP server offers it. Every command
+/// of an extension reads: none changes the document. Its title is the message
+/// `command-<id, '.' replaced by '-'>`, as View's, or the one it names.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandDecl {
+    pub id: String,
+    pub settings: Value,
+    pub output: Value,
+    pub menu: Option<MenuPlace>,
+    pub chord: Option<Chord>,
+    pub toolbar: Option<Button>,
+    pub mcp: bool,
+    /// Refused while its window waits for its level (`view.preparing`): it acts on the page or
+    /// changes what is shown of it.
+    #[serde(default)]
+    pub refused_waiting: bool,
+    /// The message of its title, `.description` its description, in place of the one of its id: of
+    /// a command whose id's message says what another extension's command of that id does.
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// A menu of the menu bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Menu {
+    Application,
+    File,
+    Edit,
+    View,
+    Document,
+    Tools,
+    Window,
+    Help,
+}
+
+/// A place in a menu: the menu, a group (separators between groups) and an order in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuPlace {
+    pub menu: Menu,
+    pub group: u16,
+    pub order: u16,
+}
+
+/// A place on the toolbar: a group, an order in it, apart from the group's others, and how soon
+/// it gives way when the bar is narrow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolbarPlace {
+    pub group: u16,
+    pub order: u16,
+    pub apart: bool,
+    pub yields: u8,
+}
+
+/// A command's button on the toolbar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Button {
+    pub place: ToolbarPlace,
+    pub icon: Icon,
+}
+
+/// An icon: a path of View's icons' form (24 by 24); an empty one shows the generic icon.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Icon(pub String);
+
+/// A tool of the document surface: its id (the form of a command id), the chord that picks it,
+/// its icon, its place on the toolbar, its pointer, whether it has an exact point (the deeper
+/// zoom's switch) and what a double click on its button runs. Its title is the message
+/// `tool-<id, '.' replaced by '-'>`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDecl {
+    pub id: String,
+    pub chord: Option<Chord>,
+    pub icon: Icon,
+    pub toolbar: Option<ToolbarPlace>,
+    pub shape: PointerShape,
+    pub aim: bool,
+    pub twice: Option<Invocation>,
+    /// What View keeps ready while the tool is in hand, for its queries: the most it reads,
+    /// of which [`Request::Reads`] asks what it wants now.
+    #[serde(default)]
+    pub reads: Vec<Read>,
+    /// The finder of its own declaration whose frame the tool drags: View's frame drag is then
+    /// the tool, the extension giving its options.
+    #[serde(default)]
+    pub frame: Option<String>,
+}
+
+/// Modifier keys: Primary is Command on macOS and Control elsewhere; Control apart from it on
+/// macOS only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mods {
+    pub primary: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub control: bool,
+}
+
+/// A hot key: modifiers and a physical key named by its place on the US layout (`A`, `Digit1`,
+/// `F5`, `Escape`, `Delete`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chord {
+    pub mods: Mods,
+    pub key: String,
+}
+
+/// A command to run: its id and its settings as a JSON object.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invocation {
+    pub id: String,
+    pub settings: Value,
+}
+
+/// A point of a page in its default user space, in points; the page from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PagePoint {
+    pub page: usize,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// What the pointer did.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PointerKind {
+    Down,
+    Move,
+    Up,
+    Leave,
+    /// A wheel or a trackpad scroll by (dx, dy): in lines (or pages) where `lines`, a mouse
+    /// wheel's steps; in logical pixels otherwise, a trackpad's.
+    Wheel {
+        dx: f64,
+        dy: f64,
+        lines: bool,
+    },
+    /// An arrow key pressed while the deeper zoom shows the tool's exact point: `surface` is where
+    /// the pointer is, (dx, dy) the step, logical pixels. With `takes` what stands there goes by
+    /// the step from its own place, however short, by [`Reply::Nudged`]; without it what stands
+    /// stays, for the arrows before this one moved the pointer alone. What follows the pointer and
+    /// was caught goes from where it was caught, by `Nudged` too. Else `Ignored`, and the pointer
+    /// goes by the step alone, as by a `Move`. A press or a release at the place an arrow brought
+    /// is meant, however near the one before it: no click's shake. Only for a tool with an exact
+    /// point.
+    Nudge {
+        dx: f64,
+        dy: f64,
+        takes: bool,
+    },
+}
+
+/// A pointer button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerButton {
+    Primary,
+    Secondary,
+    Middle,
+}
+
+/// An event of the pointer over the document surface: `surface` in logical pixels; over a page,
+/// the page and the point in its default user space.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PointerEvent {
+    pub kind: PointerKind,
+    pub button: Option<PointerButton>,
+    pub mods: Mods,
+    pub surface: [f64; 2],
+    pub page: Option<PagePoint>,
+}
+
+/// A key pressed while a tool is active: the key's name (as [`Chord::key`]), the modifiers and
+/// the text it typed, empty if none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyEvent {
+    pub key: String,
+    pub mods: Mods,
+    pub text: String,
+}
+
+/// What a tool did with an event.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Reply {
+    Ignored,
+    Handled,
+    /// Run a command.
+    Run(Invocation),
+    /// Open the tool's menu at the event's point: only as the answer to a pointer event.
+    Menu(Vec<MenuEntry>),
+    /// Open View's color picker titled `title` at `color` (sRGB); the color picked runs `run`, its
+    /// settings with `r`, `g` and `b` added.
+    Pick {
+        title: Text,
+        color: [u8; 3],
+        run: Invocation,
+    },
+    /// Only as the answer to a [`PointerKind::Nudge`]: the thing at the pointer has its new place
+    /// at `at` of the surface, where the pointer is told to be from now on; `run` puts it.
+    Nudged {
+        at: [f64; 2],
+        run: Option<Invocation>,
+    },
+}
+
+/// A row of a tool's menu.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MenuEntry {
+    /// A row that runs `run`; `checked` gives it a check mark's place, `swatch` a square of that
+    /// color (sRGB) before its label.
+    Run {
+        label: Text,
+        run: Invocation,
+        checked: Option<bool>,
+        swatch: Option<[u8; 3]>,
+    },
+    /// A row that opens its entries beside it: one level.
+    Submenu {
+        label: Text,
+        entries: Vec<MenuEntry>,
+    },
+    /// A line between two groups.
+    Separator,
+}
+
+/// The pointer a tool shows over the document surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerShape {
+    #[default]
+    Arrow,
+    Hand,
+    HandClosed,
+    Lens,
+    Eyedropper,
+    EyedropperArea,
+    Cross,
+    Move,
+    EdgeLevel,
+    EdgeUpright,
+    EdgeRising,
+    EdgeFalling,
+}
+
+/// Where a tool's exact point is now; asked only of a tool that declares one
+/// ([`ToolDecl::aim`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Aim {
+    /// It has one, but not now.
+    Away,
+    /// The point the next press, or the release of this drag, would put; `line`: the angle of a
+    /// line it places, degrees counterclockwise from the level as seen, 0 up to 180.
+    At { point: PagePoint, line: Option<f64> },
+}
+
+/// A text: a message of the texts, a message with its arguments, a value as it is, or texts one
+/// after another.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Text {
+    Key(String),
+    Message {
+        key: String,
+        args: Vec<(String, String)>,
+    },
+    Plain(String),
+    Join(Vec<Text>),
+}
+
+impl Text {
+    /// The message `key` with `args`.
+    pub fn message(key: impl Into<String>, args: Vec<(&str, String)>) -> Text {
+        Text::Message {
+            key: key.into(),
+            args: args
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value))
+                .collect(),
+        }
+    }
+}
+
+/// Where a mark is drawn: a page's default user space in points (the page from 1), or the
+/// document surface in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Space {
+    Page(usize),
+    Surface,
+}
+
+/// A style of the small palette of marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Style {
+    Guide,
+    Measure,
+    Selection,
+    Warning,
+    /// Strokes in a color of its own, sRGB.
+    Color([u8; 3]),
+    /// A [`Shape::Line`] or [`Shape::Lines`] dashed in a color of its own, sRGB, over white.
+    Dashed([u8; 3]),
+}
+
+/// The shape of a mark, in the coordinates of its space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Shape {
+    Line([f64; 2], [f64; 2]),
+    /// Many segments in one mark, shared and not copied: a native extension's alone (built in or
+    /// a module's), as it has no JSON.
+    #[serde(skip)]
+    Lines(Lines),
+    Rectangle {
+        left: f64,
+        bottom: f64,
+        right: f64,
+        top: f64,
+    },
+    Polygon(Vec<[f64; 2]>),
+    /// A box of lines beside `at`, on the side away from `from`; only the first label of an
+    /// overlay is drawn.
+    Label {
+        at: [f64; 2],
+        from: [f64; 2],
+        lines: Vec<Text>,
+    },
+    /// A held point's number in a circle at `at`.
+    Number {
+        at: [f64; 2],
+        n: u8,
+    },
+    /// A band from `from` to `to` (none while it is placed) at `angle` degrees, the artwork
+    /// around it faded by `fading` percent.
+    Band {
+        from: [f64; 2],
+        to: Option<[f64; 2]>,
+        angle: f64,
+        fading: u8,
+    },
+    /// A ring around a caught point.
+    Ring {
+        at: [f64; 2],
+    },
+    /// A frame by its corners, `strong` when it is the one in focus.
+    Frame {
+        corners: [[f64; 2]; 4],
+        strong: bool,
+    },
+}
+
+/// Segments of one style, shared: a copy is one of a pointer. Two are equal when they are the same
+/// value, so keep it until a segment changes. It has no JSON: a native extension's alone (built in
+/// or a module's).
+#[derive(Clone, Debug)]
+pub struct Lines(Arc<[[[f64; 2]; 2]]>);
+
+impl Lines {
+    /// The segments, each from a point to a point; one with a number that is not finite is left out.
+    pub fn new(segments: Vec<[[f64; 2]; 2]>) -> Lines {
+        let finite = |segment: &[[f64; 2]; 2]| segment.iter().flatten().all(|v| v.is_finite());
+        Lines(segments.into_iter().filter(finite).collect())
+    }
+
+    pub fn segments(&self) -> &[[[f64; 2]; 2]] {
+        &self.0
+    }
+}
+
+impl PartialEq for Lines {
+    fn eq(&self, other: &Lines) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Pixels a native extension draws and keeps, for [`Content::Picture`]: RGBA, 8 bits each,
+/// straight alpha, sRGB, rows from the top without a gap. View shares the bytes and never copies
+/// them. Two are equal when they are the same value, so answer with the `Arc` answered before
+/// until the picture changes: one made anew goes to the graphics card anew.
+pub struct Image {
+    width: u32,
+    height: u32,
+    rgba: Arc<dyn AsRef<[u8]> + Send + Sync>,
+}
+
+impl Image {
+    /// The longest side, pixels.
+    pub const MAX_SIDE: u32 = 8192;
+
+    /// None unless each side is 1 to [`Image::MAX_SIDE`] and there are exactly 4 × `width` ×
+    /// `height` bytes. The pixels may stay in a type of the extension's own that gives them out.
+    pub fn new(
+        width: u32,
+        height: u32,
+        rgba: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    ) -> Option<Arc<Image>> {
+        let side = 1..=Image::MAX_SIDE;
+        let whole = 4 * u64::from(width) * u64::from(height);
+        let fits = side.contains(&width)
+            && side.contains(&height)
+            && (*rgba).as_ref().len() as u64 == whole;
+        fits.then(|| {
+            Arc::new(Image {
+                width,
+                height,
+                rgba,
+            })
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn rgba(&self) -> &[u8] {
+        (*self.rgba).as_ref()
+    }
+
+    /// The same bytes, shared.
+    pub fn bytes(&self) -> Arc<dyn AsRef<[u8]> + Send + Sync> {
+        Arc::clone(&self.rgba)
+    }
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image({} x {})", self.width, self.height)
+    }
+}
+
+impl PartialEq for Image {
+    fn eq(&self, other: &Image) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+/// One mark of an overlay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mark {
+    pub space: Space,
+    pub shape: Shape,
+    pub style: Style,
+}
+
+/// What a tool shows in the tool options bar, a check under its icon, a panel, a tag or a pop-up:
+/// the variants the moved functions use, each the form of View's own of the same name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Content {
+    Label(Text),
+    /// A label and its value on one line.
+    Value {
+        label: Text,
+        value: Text,
+    },
+    Toggle {
+        label: Text,
+        on: bool,
+        run: Invocation,
+        enabled: bool,
+    },
+    Button {
+        label: Text,
+        run: Invocation,
+        enabled: bool,
+    },
+    List(Vec<Content>),
+    /// View's overview of the window's page, with its frame: a reference, never pixels. View
+    /// fills it in a panel alone, as its Navigator's; elsewhere it stops the guest.
+    Navigator,
+    /// The zoom's row of the Navigator: its percent and its text.
+    ZoomRow {
+        at: f64,
+        text: Text,
+    },
+    /// A square of a color (none: crossed out) and its label; `run` opens a picker.
+    Swatch {
+        color: Option<[u8; 3]>,
+        label: Text,
+        run: Option<Invocation>,
+    },
+    /// A row of a list.
+    Row {
+        items: Vec<Content>,
+        selected: bool,
+        dimmed: bool,
+        tooltip: Option<Text>,
+        run: Option<Invocation>,
+        context: Option<Invocation>,
+        tree: Option<TreeItem>,
+        hover: Option<Hover>,
+    },
+    Heading {
+        text: Text,
+        tip: Option<Text>,
+        right: Option<Text>,
+        button: Option<(Text, Invocation)>,
+    },
+    /// A line in the middle of its place, gray.
+    Middle(Text),
+    Tipped {
+        label: Text,
+        tip: Text,
+        remove: Option<Box<Content>>,
+    },
+    Name(Text),
+    Detail {
+        name: Text,
+        value: Text,
+        wrong: bool,
+    },
+    Buttons {
+        depth: u8,
+        first: (Text, Invocation),
+        second: Option<(Text, Invocation)>,
+    },
+    Eye {
+        label: Text,
+        on: bool,
+        run: Invocation,
+        enabled: bool,
+    },
+    Fold {
+        depth: u32,
+        folded: Option<bool>,
+        run: Option<Invocation>,
+        label: Text,
+    },
+    Mark {
+        icon: Icon,
+        label: Text,
+    },
+    /// The Inkspector's reading.
+    Meter {
+        text: Text,
+        area: Option<Text>,
+    },
+    Cells(Vec<Text>),
+    Rule,
+    Part {
+        text: Text,
+        mark: Option<(Icon, Text)>,
+    },
+    Braille {
+        label: Text,
+        cells: Vec<BrailleCell>,
+    },
+    Note(Text),
+    Warning(Text),
+    Facts {
+        lead: Lead,
+        name: Text,
+        warn: bool,
+        right: Option<Text>,
+        lines: Vec<Fact>,
+    },
+    Group {
+        title: Text,
+        folded: bool,
+        run: Invocation,
+        side: Option<Box<Content>>,
+        content: Box<Content>,
+    },
+    Choice {
+        label: Text,
+        options: Vec<(Text, Invocation)>,
+        chosen: Option<usize>,
+    },
+    Tool {
+        icon: Icon,
+        label: Text,
+        tip: Text,
+        on: bool,
+        run: Invocation,
+    },
+    Line(Box<Content>, Box<Content>),
+    Amount {
+        label: Text,
+        value: f64,
+        decimals: u8,
+        unit: Text,
+        tip: Option<Text>,
+        run: Invocation,
+        key: String,
+        enabled: bool,
+        length: Option<LengthField>,
+        check: Option<(bool, Option<Invocation>)>,
+    },
+    Count {
+        label: Text,
+        value: String,
+        unit: Text,
+        run: Invocation,
+        key: String,
+    },
+    Press {
+        icon: Icon,
+        label: Text,
+        run: Invocation,
+        on: bool,
+        enabled: bool,
+    },
+    Graph(Graph),
+    Colors {
+        label: Text,
+        before: Option<Box<Content>>,
+        options: Vec<(Text, [u8; 3], Invocation)>,
+        chosen: usize,
+    },
+    Pick {
+        label: Text,
+        options: Vec<PickOption>,
+        chosen: usize,
+    },
+    Entry {
+        label: Text,
+        list: Text,
+        value: Text,
+        takes: Takes,
+        rows: Vec<Vec<EntryRow>>,
+        tabs: Option<EntryTabs>,
+        run: Invocation,
+        key: String,
+        wide: bool,
+        /// The key its settings carry `true` under when Enter ended the input; Enter then runs it
+        /// with the text already shown too. None: the settings do not tell, and Enter runs it with
+        /// another text alone.
+        #[serde(default)]
+        entered: Option<String>,
+        /// In a tab of the Settings window ([`Request::SettingsTab`]) the field takes the focus once,
+        /// its whole text selected, when it appears: the round before did not show this field in the
+        /// tab, or showed another tab. The same field is one of the same `key` that runs the same
+        /// command with the same settings: one put in another row is another field where its settings
+        /// name the row, and so is one whose settings change as the tab is made anew. A text half
+        /// typed in another field keeps the focus, and of several that appear at once the first
+        /// takes it. Anywhere else it gives no focus, and a change of it alone may make the content
+        /// around the field anew: leave it as it is there.
+        #[serde(default)]
+        focus: bool,
+    },
+    Bar {
+        needed: Vec<Content>,
+        last: Option<Box<Content>>,
+        under: Vec<Content>,
+    },
+    Link {
+        label: Text,
+        tip: Text,
+        run: Invocation,
+    },
+    /// A tree of rows, each node's children under it (the Document section's lists): at most
+    /// [`TREE_DEPTH_MAX`] deep and [`TREE_NODES_MAX`] nodes, else View stops the guest.
+    Tree(Vec<TreeNode>),
+    /// A picture a native extension draws, in a panel's section, drawer or own window alone;
+    /// elsewhere, or from an outside extension, it stops the guest. A new `image`, `ratio` or
+    /// `name` is set in place, so a drag goes on; `id` is the picture's own, once a panel. What the
+    /// person does with it goes to the extension's attendant. The image fills its place whatever
+    /// its sides, stretched across and down apart; none: the background alone.
+    #[serde(skip)]
+    Picture {
+        id: String,
+        image: Option<Arc<Image>>,
+        /// The place's height over its width in a section, taken into 0.1 to 4 (one not finite:
+        /// 0.75); a window of its own gives the picture what is free.
+        ratio: f64,
+        /// What a screen reader says.
+        name: Text,
+    },
+    /// A slider: at its ends two buttons with their words, its knob at `at`, 0 to 1, `text` at the
+    /// right. A drag runs `run` with the knob's place times `max` at `key`; `label` is what a
+    /// screen reader says. Set in place.
+    Slider {
+        label: Text,
+        at: f64,
+        text: Text,
+        ends: [(Text, Invocation); 2],
+        run: Invocation,
+        key: String,
+        max: f64,
+    },
+    /// An [`Content::Amount`] whose field steps the value in effect: with the focus in it, Up and
+    /// Down by `step[0]`, with Shift by `step[1]`, each running the field's command.
+    Stepped {
+        amount: Box<Content>,
+        step: [f64; 2],
+    },
+    /// A row of a tab of the Settings window ([`Request::SettingsTab`]), as View's own tabs have
+    /// it: `label` in the column of labels, `control` beside it (a [`Content::List`] in one line),
+    /// `note` under the control. Without JSON: an outside extension has no such tab.
+    #[serde(skip)]
+    Setting {
+        label: Text,
+        control: Box<Content>,
+        note: Option<Text>,
+    },
+}
+
+/// A node of a [`Content::Tree`]: its row and the nodes under it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeNode {
+    pub content: Content,
+    #[serde(default)]
+    pub children: Vec<TreeNode>,
+}
+
+/// The deepest a [`Content::Tree`] goes: its top nodes at depth 1.
+pub const TREE_DEPTH_MAX: usize = 32;
+
+/// The most nodes a [`Content::Tree`] holds, every level counted.
+pub const TREE_NODES_MAX: usize = 1 << 18;
+
+/// A row's place in a tree: its level and, where it has children, whether they show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeItem {
+    pub level: u32,
+    pub expanded: Option<bool>,
+}
+
+/// What a row runs as the pointer comes over it and leaves it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hover {
+    pub enter: Invocation,
+    pub leave: Invocation,
+}
+
+/// An amount that is a length: the unit it is shown in, the decimals by unit (mm, in, pt) and the
+/// key its settings carry the unit under.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LengthField {
+    pub shown: Unit,
+    pub decimals: [u8; 3],
+    pub key: String,
+}
+
+/// What an entry takes as typed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Takes {
+    Length { unit: Unit },
+    Words,
+    Angle { empty: Invocation },
+}
+
+/// A row of an entry's list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryRow {
+    pub label: Text,
+    pub note: Option<Text>,
+    pub chosen: bool,
+    pub run: Invocation,
+}
+
+/// An entry's tabs over its list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryTabs {
+    pub tabs: Vec<EntryTab>,
+    pub chosen: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryTab {
+    pub label: Text,
+    pub run: Invocation,
+    pub rows: Vec<EntryRow>,
+}
+
+/// A graph: its label, its axes, the most of both, its line, the marks dragged on it and its
+/// dots.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Graph {
+    pub label: Text,
+    pub axes: [Text; 2],
+    pub most: f64,
+    pub line: Vec<[f64; 2]>,
+    pub marks: Vec<GraphMark>,
+    pub dots: Vec<[f64; 2]>,
+}
+
+/// A mark of a graph a drag moves, within `least` and `most`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphMark {
+    pub at: [f64; 2],
+    pub up: bool,
+    pub least: f64,
+    pub most: f64,
+    pub shown: bool,
+    pub run: Invocation,
+    pub key: String,
+}
+
+/// An option of a pick: its name, its note, and what it runs; a disabled one runs nothing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickOption {
+    pub name: Text,
+    pub note: Text,
+    pub enabled: bool,
+    pub run: Invocation,
+}
+
+/// What leads a facts' block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Lead {
+    Swatch(Option<[u8; 3]>),
+    Bare,
+}
+
+/// A line of a facts' block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Fact {
+    Line {
+        name: Text,
+        value: Text,
+        warn: bool,
+    },
+    Table {
+        heads: Vec<Text>,
+        rows: Vec<Vec<Text>>,
+    },
+}
+
+/// A Braille cell as shown: its dots (bit 0 is dot 1), the letter under it, its look, and whether a
+/// thin red frame stands around it, a cell with no dots too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrailleCell {
+    pub dots: u8,
+    pub under: String,
+    pub look: CellLook,
+    #[serde(default)]
+    pub framed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellLook {
+    Letter,
+    Sign,
+    Unknown,
+    Unsure,
+}
+
+/// A box beside a thing a tool found: its corners in the page's default user space, its rows, its
+/// color, whether it is wrong, and whether it is the first of its page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tag {
+    pub corners: [[f64; 2]; 4],
+    pub page: usize,
+    pub rows: Content,
+    pub color: [u8; 3],
+    pub wrong: bool,
+    pub first: bool,
+}
+
+/// The box a tool keeps over the document: its rows, its width, the place it points at and the
+/// places it must leave clear (left, top, right, bottom, logical pixels).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Popup {
+    pub rows: Content,
+    pub width: f64,
+    pub target: [f64; 4],
+    pub clear: Vec<[f64; 4]>,
+}
+
+/// The unit of the lengths shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unit {
+    #[default]
+    Millimeters,
+    Inches,
+    Points,
+}
+
+impl Unit {
+    /// The unit's short name in message ids: `mm`, `in`, `pt`.
+    pub fn short(self) -> &'static str {
+        match self {
+            Unit::Millimeters => "mm",
+            Unit::Inches => "in",
+            Unit::Points => "pt",
+        }
+    }
+}
+
+/// Points to millimeters: 25.4 mm and 72 points to the inch (ISO 32000-2:2020, 8.3.2.3: a
+/// default user space unit is 1/72 inch; `/UserUnit` is already in the shown rectangle).
+pub const MM_PER_POINT: f64 = 25.4 / 72.0;
+
+/// A length of `points` in `unit`: mm and pt with 2 decimals, in with 3; the decimal separator
+/// is a point in every language.
+pub fn length(points: f64, unit: Unit) -> String {
+    match unit {
+        Unit::Millimeters => format!("{:.2}", points * MM_PER_POINT),
+        Unit::Inches => format!("{:.3}", points / 72.0),
+        Unit::Points => format!("{points:.2}"),
+    }
+}
+
+/// A point mapped by affine coefficients `[a, b, c, d, e, f]`.
+pub fn apply(m: [f64; 6], [x, y]: [f64; 2]) -> [f64; 2] {
+    [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
+}
+
+/// The inverse of an affine map, `None` when it has none.
+pub fn invert(m: [f64; 6]) -> Option<[f64; 6]> {
+    let [a, b, c, d, e, f] = m;
+    let det = a * d - b * c;
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let (ia, ib, ic, id) = (d / det, -b / det, -c / det, a / det);
+    Some([ia, ib, ic, id, -(ia * e + ic * f), -(ib * e + id * f)])
+}
+
+/// What a window shows (the answer of [`Query::Shows`]): the page (from 1) and the document's count
+/// of pages, the page's device
+/// matrix from its default user space to shown points (from the shown box's top left, y down;
+/// `None` while its boxes are not read), the stage in shown points (left, top, right, bottom:
+/// the page, or with Simulate Seamless Print the frame and the steps past it), the view's turn and
+/// mirror, zoom and place, by which [`Shows::shown`] and [`Shows::surface`] map as View maps, to
+/// the last bit, the pointer's last place on the surface with its modifiers, and the surface's
+/// sides, the display's scale and the picture's ppi.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shows {
+    pub page: usize,
+    pub pages: usize,
+    pub device: Option<[f64; 6]>,
+    pub stage: [f64; 4],
+    /// The view's turn and mirror: the map of shown points onto the turned box, affine
+    /// coefficients whose linear part is a signed permutation; `turn_back` its inverse. Both exact.
+    pub turn: [f64; 6],
+    pub turn_back: [f64; 6],
+    /// The zoom: logical pixels a point.
+    pub scale: f64,
+    /// Where the turned box's top left stands on the surface, logical pixels.
+    pub origin: [f64; 2],
+    pub pointer: Option<([f64; 2], Mods)>,
+    /// The surface's sides (width, height), logical pixels.
+    #[serde(default)]
+    pub area: [f64; 2],
+    /// The display's scale: device pixels a logical pixel.
+    #[serde(default)]
+    pub display: f64,
+    /// The ppi the window's picture is drawn at: 72 × `scale` × `display`, rounded as View
+    /// rounds it.
+    #[serde(default)]
+    pub ppi: u32,
+    /// The zoom of Fit, logical pixels a point; `None` while the page's boxes are not read or
+    /// there is no surface.
+    #[serde(default)]
+    pub fit: Option<f64>,
+    /// The deepest zoom, logical pixels a point.
+    #[serde(default)]
+    pub limit: f64,
+    /// The zoom as a percent of the real size on the display, as View's zoom row shows it.
+    #[serde(default)]
+    pub percent: f64,
+    /// The document shown: a number of its opening, the same in every window of it and never
+    /// given to another opening in the session, by which a guest keeps what it holds per
+    /// document.
+    #[serde(default)]
+    pub document: u64,
+}
+
+impl Shows {
+    /// The shown point under a point of the surface.
+    pub fn shown(&self, at: [f64; 2]) -> [f64; 2] {
+        shown_at(self.turn_back, self.scale, self.origin, at)
+    }
+
+    /// The point of the surface a shown point stands at.
+    pub fn surface(&self, s: [f64; 2]) -> [f64; 2] {
+        surface_at(self.turn, self.scale, self.origin, s)
+    }
+}
+
+/// The shown point under a point `at` of the surface, by the view's `turn_back`, `scale` and
+/// `origin` ([`Shows`]): View's own map, so an extension reads the pointer as View does.
+pub fn shown_at(turn_back: [f64; 6], scale: f64, origin: [f64; 2], at: [f64; 2]) -> [f64; 2] {
+    let s = [(at[0] - origin[0]) / scale, (at[1] - origin[1]) / scale];
+    apply(turn_back, s)
+}
+
+/// The point of the surface a shown point `s` stands at, by the view's `turn`, `scale` and
+/// `origin` ([`Shows`]): View's own map.
+pub fn surface_at(turn: [f64; 6], scale: f64, origin: [f64; 2], s: [f64; 2]) -> [f64; 2] {
+    let [x, y] = apply(turn, s);
+    [origin[0] + x * scale, origin[1] + y * scale]
+}
+
+/// View to the guest. A window is named by its number.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    /// Run a command with its settings (a JSON object); answered by [`Response::Output`].
+    Run {
+        window: Option<u64>,
+        command: String,
+        settings: Value,
+    },
+    /// A pointer event for a tool; answered by [`Response::Reply`].
+    Pointer {
+        window: u64,
+        tool: String,
+        event: PointerEvent,
+    },
+    /// A key for a tool; answered by [`Response::Reply`].
+    Key {
+        window: u64,
+        tool: String,
+        event: KeyEvent,
+    },
+    /// The tool's pointer now; answered by [`Response::Shape`].
+    Shape { window: u64, tool: String },
+    /// The tool's marks now; answered by [`Response::Marks`].
+    Overlay { window: u64, tool: String },
+    /// The tool's options bar now; answered by [`Response::Content`].
+    Options { window: u64, tool: String },
+    /// The tool's exact point now; answered by [`Response::Aim`].
+    Aim { window: u64, tool: String },
+    /// The window shows a new document; answered by [`Response::Done`].
+    Opened { window: u64 },
+    /// The window shows another page; answered by [`Response::Done`].
+    Page { window: u64 },
+    /// The window shows another stage of the page: a new frame, step or axes of the repeat
+    /// (Simulate Seamless Print); answered by [`Response::Done`].
+    Frame { window: u64 },
+    /// The window is closed; answered by [`Response::Done`].
+    Closed { window: u64 },
+    /// The boxes beside what the tool found; answered by [`Response::Tags`].
+    Tags { window: u64, tool: String },
+    /// The box the tool keeps over the document; answered by [`Response::Popup`].
+    Popup { window: u64, tool: String },
+    /// The rows under the check's icon while it is on in the window; answered by
+    /// [`Response::Contents`].
+    CheckSettings { window: u64, check: String },
+    /// The check's part of the status line; answered by [`Response::Text`].
+    CheckStatus { window: u64, check: String },
+    /// What the check sees and what it cannot; answered by [`Response::Note`].
+    CheckNote { window: u64, check: String },
+    /// What the check draws over the document; answered by [`Response::Marks`].
+    CheckOverlay { window: u64, check: String },
+    /// What a file dropped on a window runs while the check is on; answered by
+    /// [`Response::Takes`], none: the file is opened.
+    Takes { check: String, path: String },
+    /// The extension's part of the window's composite in `field`, one it declared
+    /// ([`Declaration::treats`]), so an extension owning two fields answers for each; answered by
+    /// [`Response::Treatment`], a part of that field or none.
+    Treatment { window: u64, field: Field },
+    /// The marks it shows whatever the tool ([`Declaration::marks`]); answered by
+    /// [`Response::Marks`].
+    Marks { window: u64 },
+    /// A panel's content; answered by [`Response::Content`].
+    Panel { window: u64, panel: String },
+    /// Whether `panel`, one it declared with [`PanelContext::Asked`], is offered in the window now;
+    /// answered by [`Response::Offered`]. Asked often, so the answer is one it has at hand, and only
+    /// where the panel would show: of a section the user keeps open, of a drawer for its button.
+    Offered { window: u64, panel: String },
+    /// What the panel's own window ([`PanelDecl::window`]) shows, at each refresh while it is open;
+    /// answered by [`Response::Window`]. The panel's own content is asked by [`Request::Panel`] all
+    /// the same: a note that it is in its window, and the button that brings it back.
+    Window { window: u64, panel: String },
+    /// The content of its tab `tab` of the Settings window ([`Declaration::settings_tabs`]);
+    /// answered by [`Response::Content`], none: an empty tab. Asked at each round of the window
+    /// while the tab shows, the end of a job a command of its own started among them.
+    ///
+    /// The kinds for a tab, which the window acts on: `Setting`, `Label`, `Note`, `Warning`,
+    /// `List`, `Part`, `Rule`, `Choice`, `Pick`, `Toggle`, `Button`, `Amount`, `Entry`, and a `Row`
+    /// of them with no run of its own. No other kind is for a tab, though one may be drawn. An
+    /// `Entry` here has no `tabs`: a change of its rows waits until its list closes, and a press on
+    /// one of them leaves it open.
+    ///
+    /// The values of `Choice`, `Pick`, `Toggle`, `Entry`, `Note` and `Warning` change in place; any
+    /// other change builds the tab anew, once nothing of it is pressed, open or half typed. So a
+    /// button stays enabled and its command refuses: one disabled at the press takes no click. And
+    /// a button's settings carry no value of a field, since they may be those from before the
+    /// field's command: the button's own command reads the state that one left.
+    SettingsTab { tab: String },
+    /// What View's color picker shows for `command` with `settings` but the color: answered by
+    /// [`Response::Reply`] with [`Reply::Pick`], or with [`Reply::Ignored`] where the command
+    /// takes no color or its mark is not there.
+    Pick { command: String, settings: Value },
+    /// An area reading asked by [`Query::Reading`] has ended; answered by [`Response::Done`].
+    Read { window: u64 },
+    /// The finder's next piece of the frame held (left, top, right, bottom, points of the page as
+    /// shown), or of the page when `frame` is none; answered by [`Response::Plan`], none when it
+    /// is done, or, where the frame has something to show already, by [`Response::PlanShowing`].
+    Plan {
+        window: u64,
+        finder: String,
+        #[serde(default)]
+        frame: Option<[f64; 4]>,
+    },
+    /// A piece the extension reads, its plates rendered by View, on an instance of its own made for
+    /// the job; answered by [`Response::Output`]. Its [`Reach`] answers [`Query::Canceled`] alone.
+    Work {
+        finder: String,
+        piece: Piece,
+        plates: Vec<Plate>,
+    },
+    /// A piece's output handed back ([`Output`]): the extension's own, or what View read of the
+    /// codes in a frame; answered by [`Response::Done`], or, of a piece of the frame held, by
+    /// [`Response::Showing`].
+    Found {
+        window: u64,
+        finder: String,
+        piece: Piece,
+        output: Output,
+    },
+    /// Which of its tool's declared reads ([`ToolDecl::reads`]) the extension wants now, its tool
+    /// in hand in the window: View keeps ready only those, so a read that waits on a setting of
+    /// the tool's (the Size Gauge's edges on its catch) is not made while the setting is off.
+    /// Answered by [`Response::Reads`]; a read outside the tool's declaration stops the
+    /// extension, and an extension that fails the request has its declared reads kept.
+    Reads { window: u64 },
+    /// The extension's tool `tool` was picked in the window, by itself or by its section opening,
+    /// with a document shown there ("Whole page at once" of a section reads the page then);
+    /// answered by [`Response::Done`]. Its finders plan their pieces of the page shown again
+    /// after it, as after one of its commands.
+    Shown { window: u64, tool: String },
+    /// Whether `command`, one of its own it named in [`Declaration::checked`], is checked in the
+    /// window's menu; answered by [`Response::Checked`].
+    Checked { window: u64, command: String },
+    /// A switch's palette entry and rows in the window's Quality Control section, `switch` one it
+    /// declared ([`Declaration::switches`]); answered by [`Response::Switch`].
+    Switch { window: u64, switch: String },
+    /// A switch's part of the window's status line; answered by [`Response::Note`], none while
+    /// it has none.
+    SwitchStatus { window: u64, switch: String },
+    /// A mode's own line of the options bar, behind its title, `mode` the window's and one it
+    /// declared ([`Declaration::modes`]): asked while its part of [`Field::Outlines`] is shown;
+    /// answered by [`Response::Contents`].
+    ModeOptions { window: u64, mode: String },
+    /// The sizes it gives the Size Gauge ([`Declaration::sizes`]); answered by
+    /// [`Response::Sizes`]. Of the queries it may ask [`Query::Settings`], [`Query::Unit`] and
+    /// [`Query::Language`] alone, so that no two extensions wait for each other: another stops it.
+    Sizes,
+    /// A command of the Size Gauge's took the given size `id`, of whichever extension, or none, for
+    /// the one in effect in the window: within that command's run, so what it saves is kept.
+    /// Answered by [`Response::Done`].
+    SizeTaken { window: u64, id: Option<String> },
+    /// What the file of `length` bytes holds, `format` one the extension declared
+    /// ([`Declaration::formats`]): the first request to an instance made for one open file, once,
+    /// its bytes by [`Reach::read`]; answered by [`Response::Described`].
+    Describe { format: String, length: u64 },
+    /// Draw `region` (left, top, right, bottom, pixels from the page's top left corner, y down) of
+    /// the page `page` (from 1) of the file described, at `ppi`: the page's raster is each side ×
+    /// ppi / 72, rounded, at least 1, and a sample the mean ink over its pixel, 0 none, 255 full.
+    /// Every ink of the page is handed over by [`Reach::plate`]; answered by [`Response::Done`].
+    /// `inks` is how many inks the file described has, as View holds them: the call's time grows
+    /// with them and with the pixels of `region`.
+    Draw {
+        format: String,
+        page: usize,
+        ppi: u32,
+        region: [u32; 4],
+        inks: usize,
+    },
+}
+
+/// The guest's answer to a request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Response {
+    /// A command's output, a JSON object.
+    Output(Value),
+    Reply(Reply),
+    Shape(PointerShape),
+    Marks(Vec<Mark>),
+    Content(Option<Content>),
+    Aim(Aim),
+    Done,
+    /// Of [`Request::Found`]: taken, and the frame held has something to show already. Of a
+    /// piece of a page's search it means [`Response::Done`].
+    ///
+    /// From then until the frame's reading ends or begins anew (another frame, layers or inks) the
+    /// frame's pop-ups are the extension's own tags ([`Request::Tags`]), in place of nothing or
+    /// View's words for a reading, asked after each piece taken and after each command of the
+    /// extension's; a later [`Response::Done`] does not take that back. View adds no words of its
+    /// own to them: an extension that says that the reading goes on reads its state, lateness and
+    /// percent ([`Query::Held`]) and says it in its rows or its status line. It is asked once more
+    /// when the reading becomes late ([`Held::late`]). A box keeps its place while its thing keeps
+    /// its corners; one that gets smaller stays at its thing, and another language of the interface
+    /// places the boxes anew.
+    ///
+    /// A failure after it keeps the extension's tags: **it is the extension's duty to learn of the
+    /// failure from [`Query::Held`]** (its state and [`Held::failed`]) **and to say it itself**, as
+    /// View then shows no words of its own, unless the extension gives no tags any more (stopped,
+    /// switched off). Stop Drawing (the command `view.draw.stop`) is such a failure, its key
+    /// `frame.stopped`: what is shown stays, and the rest is not read. Escape with the frame's tool
+    /// in the hand still clears the frame, its pop-ups with it.
+    Showing,
+    Tags(Vec<Tag>),
+    Popup(Option<Popup>),
+    Contents(Vec<Content>),
+    Text(Text),
+    Note(Option<Text>),
+    Takes(Option<Invocation>),
+    Treatment(Option<Treatment>),
+    Plan(Option<Piece>),
+    /// Of [`Request::Plan`] of the frame held: the next piece, as [`Response::Plan`], and the frame
+    /// has something to show already, as [`Response::Showing`] says it of a piece found: its
+    /// pop-ups are the extension's own from now, before the piece is read, and while the frame
+    /// waits for the memory too. With no piece the frame shows and is read. Of a page it means
+    /// [`Response::Plan`].
+    ///
+    /// The extension is asked for its tags when the frame begins to show by it. A later one asks
+    /// for nothing more, as a plan counts as a request that changes nothing: what the extension
+    /// learned at it shows at the latest after the next piece.
+    PlanShowing(Option<Piece>),
+    /// A command's output, a JSON object, with what View does after it ([`Effect`]).
+    Ran {
+        output: Value,
+        effects: Vec<Effect>,
+    },
+    /// The reads wanted now, of those the tool declared ([`Request::Reads`]).
+    Reads(Vec<Read>),
+    /// The sizes given ([`Request::Sizes`]).
+    Sizes(SizeTable),
+    /// Whether the command asked is checked in the window's menu.
+    Checked(bool),
+    /// Whether the panel asked is offered ([`Request::Offered`]).
+    Offered(bool),
+    /// What the panel's own window shows ([`Request::Window`]): a built-in extension's or a module's.
+    Window(Box<WindowContent>),
+    /// A switch's palette entry and rows; none while the window shows no entry of it.
+    Switch(Option<SwitchPart>),
+    /// What the file holds ([`Request::Describe`]).
+    Described(Described),
+    /// What a job of a [`Reader::Native`] piece read: a built-in extension's alone.
+    Native(Native),
+}
+
+/// What a command asks View to do once it has run, in the window it ran in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Effect {
+    /// Hand an address to the system's browser: a built-in extension's alone, an `https` address
+    /// from its own code (an outside extension has no network, and is stopped for asking).
+    Browse { address: String },
+    /// Run a command of View's: a built-in extension's alone, and only a command View lets a guest
+    /// run (`view.boxes`); an outside extension asking, a command off that list or settings its
+    /// schema refuses stop the guest.
+    Run { command: Invocation },
+    /// Give a text to the clipboard: a built-in extension's alone (an outside one is stopped for
+    /// asking).
+    Copy { text: String },
+    /// Go to page `page` (from 1) and bring `rect` into view (left, bottom, right, top, the page's
+    /// default user space), one step of the history; the extension's own tool `tool` is picked
+    /// first where another is in hand, with no reading asked by it ([`Request::Shown`] is not
+    /// sent). A built-in extension's alone; a page the document has not, or a tool not its own,
+    /// stops the guest.
+    Show {
+        page: usize,
+        rect: [f64; 4],
+        tool: Option<String>,
+    },
+    /// Put the extension's own check `check` on in the window, in place of another, the hand
+    /// unmoved; already on, nothing changes. A built-in extension's alone; a check not its own
+    /// stops the guest.
+    Check { check: String },
+    /// The given size `id`, or none, is the one in effect in the window: told to each extension that
+    /// gives sizes ([`Request::SizeTaken`]). An outside extension is stopped for asking.
+    SizeTaken { id: Option<String> },
+}
+
+/// The guest to View, during a call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Query {
+    /// What the window shows; answered by [`Answer::Shows`], `None` with no document.
+    Shows { window: u64 },
+    /// The application's unit of lengths; answered by [`Answer::Unit`].
+    Unit,
+    /// The tool in hand in the window; answered by [`Answer::Tool`].
+    Tool { window: u64 },
+    /// The hint of the deeper zoom for `tool` (its switch, its key), `key` its message when it
+    /// is off; answered by [`Answer::Text`].
+    Hint { tool: String, key: String },
+    /// The extension's own settings; answered by [`Answer::Settings`], `null` when none.
+    Settings,
+    /// Keep the extension's own settings (at most 64 KiB of JSON); only during a command's run.
+    Save { settings: Value },
+    /// Draw the window again.
+    Redraw { window: u64 },
+    /// The inks the window shows; answered by [`Answer::Inks`].
+    Inks { window: u64 },
+    /// The plates' values at a point or over an area of the window's page; answered by
+    /// [`Answer::Reading`]. An area is read in a job of View's, its end told by [`Request::Read`].
+    Reading { window: u64, at: ReadAt },
+    /// The painted edge across a line at `along` degrees through `at` (shown points); answered by
+    /// [`Answer::Edge`]. Asks [`Read::Geometry`].
+    Edge {
+        window: u64,
+        at: [f64; 2],
+        along: f64,
+    },
+    /// The live text under `at` (shown points); answered by [`Answer::Letter`]. Asks
+    /// [`Read::Letters`].
+    Letter { window: u64, at: [f64; 2] },
+    /// Whether the picture the window shows carries its present treatment; answered by
+    /// [`Answer::Checked`].
+    Checked { window: u64 },
+    /// The file information of the window's document, as the Document and Fonts sections read
+    /// it; answered by [`Answer::Info`], `None` with no document.
+    Info { window: u64 },
+    /// The press: the minimum dot and the curve read from a file; answered by [`Answer::Press`].
+    Press,
+    /// The frame and copies of the window's repeat; answered by [`Answer::Stage`].
+    Stage { window: u64 },
+    /// The die an ink paints on the window's page (a repeat by ink); answered by [`Answer::Die`],
+    /// `None` with no document.
+    Die { window: u64, ink: String },
+    /// Whether the job is canceled: the one query of [`Request::Work`]; answered by
+    /// [`Answer::Canceled`].
+    Canceled,
+    /// The window's Inkspector as View holds it ([`Meter`]); answered by [`Answer::Meter`],
+    /// `None` with no such window.
+    Meter { window: u64 },
+    /// The boxes of the window's page as View reads them ([`PageBoxes`]); answered by
+    /// [`Answer::Boxes`], `None` with no document or while they are not read.
+    Boxes { window: u64 },
+    /// The name of the window's document as View shows it (the Document section's file line);
+    /// answered by [`Answer::Name`], `None` with no document.
+    Name { window: u64 },
+    /// The print the picture the window shows carries over its whole visible region, the present
+    /// one or an older one; answered by [`Answer::Printed`], `None` while the picture holds no
+    /// print, is of other layers or does not cover the region.
+    Printed { window: u64 },
+    /// The ways View draws the window's inks apart by for a shift of `microns` (at most 10 mm), as
+    /// [`Shift`] has them drawn; answered by [`Answer::Ways`], `None` with no document.
+    Ways { window: u64, microns: u32 },
+    /// What Simulate Seamless Print's settings make of the window's page, as View computes it
+    /// ([`RepeatEffect`]); answered by [`Answer::Repeat`], `None` before a page is shown.
+    Repeat { window: u64 },
+    /// The window's choice of the file's layers; answered by [`Answer::Layers`], `None` with no
+    /// such window.
+    Layers { window: u64 },
+    /// The frame the window holds for one of the extension's finders ([`Held`]); answered by
+    /// [`Answer::Held`], `None` where it holds none of that finder's.
+    Held { window: u64, finder: String },
+    /// The interface's language, `en` or `ru`; answered by [`Answer::Language`].
+    Language,
+    /// The sizes the other extensions give ([`Declaration::sizes`]), those on, in the order they
+    /// registered; answered by [`Answer::Sizes`]. An outside extension is stopped for asking.
+    Sizes,
+    /// How far the pass of one of the extension's finders is ([`Reader::Pass`]) over the pages of
+    /// the window's document, under the layers it shows; answered by [`Answer::Pass`], of no pages
+    /// where none is begun. An outside extension is stopped for asking.
+    Pass { window: u64, finder: String },
+    /// The pixels of a page of the window's document (from 1) at `ppi`; answered by
+    /// [`Answer::Raster`], `None` where it has no such page. An outside extension is stopped for
+    /// asking.
+    Raster { window: u64, page: usize, ppi: u32 },
+    /// The window's mode, how it shows its page; answered by [`Answer::Mode`]: the mode's id as
+    /// its extension declared it ([`Declaration::modes`]), `view.preview` while the page shows as
+    /// it prints, `None` with no such window.
+    Mode { window: u64 },
+    /// Which long lists of the file information the window shows whole (View's command
+    /// `view.info.whole`); answered by [`Answer::Whole`], none whole for a window that does not
+    /// exist.
+    Whole { window: u64 },
+    /// A question of a built-in extension in a type both it and View are built with, answered by
+    /// [`Answer::Native`]; one of a type View does not know stops the extension. It has no JSON,
+    /// so an outside extension cannot ask it.
+    Native(Native),
+}
+
+/// View's answer to a query.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Answer {
+    Shows(Option<Shows>),
+    Unit(Unit),
+    Tool(Option<String>),
+    Text(Text),
+    Settings(Value),
+    Done,
+    Inks(Option<Inks>),
+    Reading(Reading),
+    Edge(Option<f64>),
+    Letter(Option<Letter>),
+    Checked(bool),
+    Info(Option<Info>),
+    Press(Press),
+    Stage(Option<Stage>),
+    Die(Option<Die>),
+    Canceled(bool),
+    Meter(Option<Meter>),
+    Boxes(Option<PageBoxes>),
+    Name(Option<String>),
+    Printed(Option<Printed>),
+    Ways(Option<Ways>),
+    Repeat(Option<RepeatEffect>),
+    Layers(Option<Layers>),
+    Held(Option<Held>),
+    Language(String),
+    /// Without JSON: an outside extension is stopped for asking, and reading the tables would add a
+    /// third to the size of its component.
+    #[serde(skip)]
+    Sizes(Vec<SizeTable>),
+    Pass(PassFar),
+    Raster(Option<(u32, u32)>),
+    Mode(Option<String>),
+    Whole(Whole),
+    Native(Native),
+}
+
+/// A value that crosses the interface as it is, in the process alone: between View and a built-in
+/// extension, both built with its type. Two are equal when they are the same value; it has no
+/// JSON, so writing or reading one fails.
+#[derive(Clone)]
+pub struct Native(Arc<dyn Any + Send + Sync>);
+
+impl Native {
+    pub fn new<T: Any + Send + Sync>(value: T) -> Native {
+        Native(Arc::new(value))
+    }
+
+    /// The value, `None` when it is of another type.
+    pub fn of<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+
+    /// The value itself, not copied: `None` when it is of another type or held elsewhere too.
+    pub fn into_inner<T: Any + Send + Sync>(self) -> Option<T> {
+        Arc::into_inner(self.0.downcast().ok()?)
+    }
+}
+
+impl std::fmt::Debug for Native {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Native(..)")
+    }
+}
+
+impl PartialEq for Native {
+    fn eq(&self, other: &Native) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Why a [`Native`] is neither written nor read.
+const NO_JSON: &str = "a native value has no JSON";
+
+impl Serialize for Native {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom(NO_JSON))
+    }
+}
+
+impl<'de> Deserialize<'de> for Native {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Native, D::Error> {
+        Err(serde::de::Error::custom(NO_JSON))
+    }
+}
+
+/// Which long lists of the file information a window shows whole, each other one capped: the
+/// output intents, the color spaces and the profiles of objects (the Document section's), and the
+/// fonts (the Fonts section's).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Whole {
+    pub intents: bool,
+    pub spaces: bool,
+    pub profiles: bool,
+    pub fonts: bool,
+}
+
+/// A quality control tool's group in the palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckGroup {
+    /// It finds places of the page.
+    Find,
+    /// It shows the page as a fault of the print would make it.
+    Simulate,
+}
+
+/// A quality control tool: its id (the form of a command id; its name the message
+/// `check-<id, '.' replaced by '-'>`, that in the menu its attribute `.menu`), its group, its icon and the tool its section holds, if any.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckDecl {
+    pub id: String,
+    pub group: CheckGroup,
+    pub icon: Icon,
+    pub tool: Option<String>,
+}
+
+/// A switch that stands beside any quality control tool (Simulate Seamless Print): its id (the
+/// form of a command id), the palette's group its entry joins, its icon.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchDecl {
+    pub id: String,
+    pub group: CheckGroup,
+    pub icon: Icon,
+}
+
+/// A switch's palette entry in a window: its label, whether it is on, what a click runs and its
+/// note; then its rows, under the settings of the quality control tool in use.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchPart {
+    pub label: Text,
+    pub on: bool,
+    pub run: Invocation,
+    pub note: Option<Text>,
+    pub rows: Vec<Content>,
+}
+
+/// A field of the composite an extension may fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Field {
+    /// One of View's mark passes, asked of the owner of the window's check in use.
+    Marking,
+    /// The press's printed tones, asked of the owner of the window's check in use.
+    Print,
+    /// An offset an ink, asked of the owner of the window's check in use.
+    Shift,
+    /// The repeat, asked of the one on extension that declares it.
+    Repeat,
+    /// The outlines, asked of the owner of the window's mode ([`Declaration::modes`]) while the
+    /// window is in one: several extensions may declare it.
+    Outlines,
+}
+
+/// What an extension's part of a window's composite is, by its field ([`Field`]); View builds the
+/// treatment from the parts and runs its passes, native, on them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Treatment {
+    Marking(Marking),
+    Print(Print),
+    Shift(Shift),
+    Repeat(Repeat),
+    Outlines(Outlines),
+}
+
+/// A mark pass of View's with its parameters, and how its marks look.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Marking {
+    pub pass: MarkPass,
+    pub look: MarkLook,
+}
+
+/// View's mark passes: each over the window's inks as View counts them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MarkPass {
+    /// The places whose counted inks sum over `limit` percent.
+    Over { limit: u32 },
+    /// The places with a printing ink weaker than `dot` tenths of a percent.
+    Weak { dot: u32 },
+    /// The places where printing inks lie over each other.
+    Overlap,
+}
+
+/// How a marking looks: its colors (sRGB) and how much it fades the artwork around its marks, in
+/// percent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkLook {
+    pub colors: MarkColors,
+    pub fading: u32,
+}
+
+/// The colors of a marking's marks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MarkColors {
+    /// One color for every mark.
+    One([u8; 3]),
+    /// A color, or none, by the number of inks at a place, from 0.
+    ByCount(Vec<Option<[u8; 3]>>),
+}
+
+/// What the print of the highlights goes by (Simulate Flexo), tenths of a percent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Print {
+    /// The minimum dot, what it prints at, and the percent up to which the print strengthens.
+    Numbers { dot: u32, prints: u32, range: u32 },
+    /// The press's curve ([`Query::Press`]): of plates made with the file's compensation or not,
+    /// the minimum dot in effect, and Prints at where it is on.
+    Curve {
+        compensated: bool,
+        dot: u32,
+        prints: Option<u32>,
+    },
+}
+
+/// The shift of the window's inks (Simulate Misregistration): the greatest distance between any
+/// two, in micrometers; View draws the ways from the window's document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shift {
+    pub microns: u32,
+}
+
+/// What is repeated (Simulate Seamless Print): the frame (left, top, right, bottom, points from the
+/// page's top left as shown, y down), the step on each axis, which axes repeat (across, down), the
+/// cut by an ink View reads, and the color of the layout's faults, none while they are hidden.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Repeat {
+    pub frame: [f64; 4],
+    pub step: [f64; 2],
+    pub repeats: [bool; 2],
+    pub cut: Option<RepeatCut>,
+    pub faults: Option<[u8; 3]>,
+}
+
+/// The cut of a repeat: by a technical ink's die (the staggered cut) or by an ink's shape; View
+/// reads the ink.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatCut {
+    pub ink: String,
+    pub shape: bool,
+}
+
+/// The outlines of the window's mode, its owner's answer: how much of the artwork's own color
+/// stays, in percent, 0 to 100 (more stops the extension), and whether the images' frames are
+/// outlined. With no answer the page shows as in Preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outlines {
+    pub artwork: u8,
+    pub images: bool,
+}
+
+/// A finder: it reads a frame the user drags or a whole page, piece by piece.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinderDecl {
+    pub id: String,
+    /// Whether its frame command `<id>.frame` is offered to the MCP server, as a command's
+    /// [`CommandDecl::mcp`].
+    #[serde(default)]
+    pub mcp: bool,
+    /// What it reads hangs on the look of the window's inks (their kinds and colors, the
+    /// substrate): a frame held is planned again when it changes.
+    #[serde(default)]
+    pub inks: bool,
+    /// Whether its frame command is refused while its window waits for its level, as a command's
+    /// [`CommandDecl::refused_waiting`].
+    #[serde(default)]
+    pub refused_waiting: bool,
+}
+
+/// A piece of a finder's search: the page, the region of its raster at `ppi` (left, top, right,
+/// bottom, pixels), the inks whose plates View renders, who reads it, and whether View renders
+/// its red light too.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Piece {
+    pub page: usize,
+    pub region: [u32; 4],
+    pub ppi: u32,
+    pub plates: Vec<String>,
+    pub reader: Reader,
+    /// One more plate after the named ones, its ink empty: the page's reflectance in red light
+    /// over the region, the red channel of the composite of the plates View renders there (each
+    /// ink but the Technical ones, whatever its eye, in the window's print order with its color
+    /// and opacity; the front side; the substrate), decoded from sRGB to linear light, 255 a
+    /// reflectance of 1. Only of a piece the extension reads.
+    #[serde(default)]
+    pub red: bool,
+}
+
+/// Who reads a piece.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Reader {
+    /// The extension, in a job ([`Request::Work`]), with its own input handed back unchanged.
+    Guest(Value),
+    /// View's own reading of the codes in a frame, for a native extension alone: the frame's region
+    /// is drawn and read. What it reads comes back in [`Output::Codes`].
+    Codes,
+    /// The extension's own pass over the page whole, for a native extension alone: View draws the
+    /// page block by block at its rest, in the order the pass names ([`TilePass::order`]), and hands
+    /// each to `pass`, an `Arc<dyn TilePass>`, whose readings run beside the drawing; an empty
+    /// region is the readings alone, over what is drawn, by the pass in work whatever `key` says.
+    /// `key` tells one pass of the finder from another: the pages begun by one are let go when
+    /// another is planned with a region. What a reading makes comes back in
+    /// [`Output::Native`]. After a command of the extension's a plan that no longer names the page
+    /// in work stops it; a page that ended goes on only after such a command. Stop Drawing and the
+    /// switch off run the extension's command `<finder>.stop`, where it has one.
+    Pass { key: String, pass: Native },
+    /// The extension, in a job, with a native input: for a native one alone. View renders every
+    /// plate of whole tiles around the region through a store of the finder's own, let go at the
+    /// frame's end (but see `document_store`), and hands the piece over with the region of those
+    /// tiles; [`Response::Native`] comes back in [`Output::Native`]. `key` tells what it looks for:
+    /// two pieces that differ never share it. `left`, of a frame: its pieces left as far as they
+    /// are known, this one among them; View tells its percent by them. `waits`, of a frame: while
+    /// the memory is short it does not begin; one with a piece drawn is read on.
+    ///
+    /// A piece of an empty region (left at or past right, or top at or past bottom), which only
+    /// counts, has nothing drawn for it: it comes with no plate, the red light's neither, and with
+    /// the region as given, and is counted among those left. It needs no `waits`, and is not the
+    /// piece after which a frame is read on. A piece of a page planned beside a pass
+    /// ([`Reader::Pass`]) gives another empty region than `[0, 0, 0, 0]`: that one names no page
+    /// there, and the pass in work ends after a command of the extension's.
+    ///
+    /// `document_store`, of a frame: the piece is drawn through the document's own store, which
+    /// holds what the window drew the page from, and what it adds stays for the frames after it.
+    /// For a piece of at most 4 tiles a side, the tiles around its region counted; a larger one,
+    /// and any piece of a page, goes through the finder's store all the same. Each resolution
+    /// leaves a prepared page of its own there: mark only a piece at a resolution that later frames
+    /// of the page come back to. A frame of one marked piece gives `waits: false`, to be read while
+    /// the memory is short, as View's own frames of one call are.
+    Native {
+        key: String,
+        input: Native,
+        left: usize,
+        waits: bool,
+        document_store: bool,
+    },
+}
+
+/// The order a page's blocks are drawn in for a pass ([`TilePass::order`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockOrder {
+    /// Those the window shows first, from the middle of what it shows outward.
+    #[default]
+    Middle,
+    /// By number: row by row from the top, whatever the window shows.
+    Top,
+}
+
+/// A pass of a finder over a page drawn whole ([`Reader::Pass`]). View keeps the blocks and which
+/// is next, their drawing through a store of the finder's own, one reading beside it, the stop and
+/// the page's end; the pass keeps what it makes of the tiles, its bound of memory and the readings
+/// due. Of a pass that panics the page fails and the extension is stopped.
+pub trait TilePass: Send + Sync {
+    /// The resolutions it works at, the finest first.
+    fn ppis(&self) -> Vec<u32>;
+    /// Whether a page of these pixels and plates fits the memory it allows itself. View takes the
+    /// first resolution that does; where none does, the last refusal is the page's end.
+    fn fits(&self, raster: (u32, u32), plates: usize) -> Result<(), Failure>;
+    /// The tiles of one block, across and down, for a page of `tiles` across and down. View cuts the
+    /// page by them, row by row, a block at the right and lower edge smaller. It takes at least one
+    /// tile and at most the page's, and of a block of over 64 tiles the rows that fit, at least one.
+    fn block_tiles(&self, tiles: (u32, u32)) -> (u32, u32) {
+        let _ = tiles;
+        (4, 4)
+    }
+    /// The order of the page's blocks, asked with their size, once for a page begun. By
+    /// [`BlockOrder::Top`] View promises, whatever windows show the document:
+    ///
+    /// 1. One block of a page at a time: `take` of a block comes after `taken` of the one before it.
+    /// 2. A block whose job was stopped is not told by `taken`, though its `take` may have ended,
+    ///    and is drawn again before any later one.
+    /// 3. After `let_tiles_go` the page begins again from block 0, and `taken` tells no block whose
+    ///    job began before it; the `take` of such a job may still come, and what it made is dropped.
+    fn order(&self) -> BlockOrder {
+        BlockOrder::Middle
+    }
+    /// A block is drawn: what the pass makes of it. Called in the drawing's job, the samples
+    /// borrowed, nothing copied. It changes nothing of the pass: the job may end after View let the
+    /// page go.
+    fn take(&self, page: &PassPage, block: usize, tiles: &[PassTile<'_>]) -> Native;
+    /// That value, on the session's thread, while View still holds the page, the block among those
+    /// drawn: once a block, and never of a job stopped or of a page forgotten.
+    fn taken(&self, page: &PassPage, block: usize, made: Native);
+    /// What it reads next of what is drawn, if anything is due; on the session's thread. View asks
+    /// it also of a page about to give way to another: one with every block drawn and nothing due
+    /// is done and keeps its place. Never asked of a page whose urgent reading runs.
+    fn next(&self, page: &PassPage) -> Option<PassRead>;
+    /// Another page is searched, or other layers are chosen: the tiles go, the answers stay, and the
+    /// blocks are drawn anew when the page is searched on. `page` tells the blocks drawn until now.
+    fn let_tiles_go(&self, page: &PassPage);
+    /// The page's record goes, answers too: an older choice of layers, a page made anew, the
+    /// document closed.
+    fn forget(&self, page: &PassPage);
+}
+
+/// A reading of a pass, in a job of its own beside the drawing.
+pub struct PassRead {
+    /// It goes before a reading that is not: View stops that one and asks for it again.
+    pub urgent: bool,
+    /// Runs in a job on what [`TilePass::next`] gave it, and holds no lock of the pass; it is given
+    /// what tells that it is stopped, and then gives none.
+    pub run: PassRun,
+}
+
+/// What a reading runs: it is given what tells that it is stopped.
+pub type PassRun = Box<dyn FnOnce(&dyn Fn() -> bool) -> Option<Native> + Send>;
+
+/// A page in a pass: the document's and the layers' numbers, the page (from 1), the resolution it
+/// is drawn at and its pixels there, and its blocks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassPage {
+    pub document: u64,
+    pub layers: u64,
+    pub page: usize,
+    pub ppi: u32,
+    pub raster: (u32, u32),
+    /// From the points of the page as shown to its default user space.
+    pub to_page: [f64; 6],
+    /// The trim box in points of the page as shown.
+    pub trim: Option<[f64; 4]>,
+    /// The pixels of each block (left, top, right, bottom), row by row.
+    pub blocks: Arc<[[u32; 4]]>,
+    /// By block, whether it is drawn.
+    pub drawn: Vec<bool>,
+    /// The blocks the window shows.
+    pub shown: Vec<usize>,
+    /// Why it ended before its end; none while it is searched.
+    pub ended: Option<PassEnd>,
+}
+
+/// Why a page of a pass ended before its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassEnd {
+    /// By the extension's command or View's: what is drawn may still be read.
+    Stopped,
+    /// A block could not be drawn: what is drawn may still be read.
+    Failed,
+    /// A reading failed: View asks for no other.
+    Broken,
+}
+
+/// A tile of a block as drawn: its place and its sides in pixels of the page, and its plates.
+#[derive(Clone, Debug)]
+pub struct PassTile<'a> {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub plates: Vec<PassPlate<'a>>,
+}
+
+/// A plate of a tile: its ink and its samples, a byte a pixel, row by row.
+#[derive(Clone, Copy, Debug)]
+pub struct PassPlate<'a> {
+    pub ink: &'a str,
+    pub samples: &'a [u8],
+}
+
+/// How far a finder's pass is ([`Query::Pass`]): the pages begun, ascending, and whether a piece of
+/// a search flies in the window.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassFar {
+    pub pages: Vec<PageFar>,
+    pub flies: bool,
+}
+
+/// How far a pass is over one page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageFar {
+    pub page: PassPage,
+    /// What the window shows of it, its pixels.
+    pub seen: Option<[f64; 4]>,
+    /// The next block to draw, and whether the window shows it; none once all are drawn.
+    pub next: Option<bool>,
+    /// The error it ended with.
+    pub failed: Option<Failure>,
+}
+
+/// A plate of a piece: its ink, its sides in pixels and its samples, a byte a pixel, row by row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plate {
+    pub ink: String,
+    pub width: u32,
+    pub height: u32,
+    pub samples: Arc<[u8]>,
+}
+
+/// A piece's output ([`Request::Found`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Output {
+    /// The extension's own, from [`Request::Work`].
+    Guest(Value),
+    /// What View read of the codes in a frame ([`Reader::Codes`]).
+    Codes(Native),
+    /// The extension's own of a [`Reader::Native`] piece, or of a reading of its
+    /// [`Reader::Pass`].
+    Native(Native),
+    /// A [`Reader::Native`] piece not rendered: over the bound of its memory.
+    Memory,
+}
+
+/// Where a panel stands: a section of the side panel, or a drawer with its icon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PanelPlace {
+    Side,
+    Drawer(Icon),
+}
+
+/// When a panel is offered: while a tool is in hand, or while the extension says so, asked by
+/// [`Request::Offered`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PanelContext {
+    Tool(String),
+    Asked,
+}
+
+/// A panel: its id, its place, when it is offered (always, with none), whether it has a full
+/// mode, and its title's text key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelDecl {
+    pub id: String,
+    pub place: PanelPlace,
+    pub contexts: Vec<PanelContext>,
+    pub full_mode: bool,
+    pub title: String,
+    /// Its own window, opened by a button in the panel's header.
+    #[serde(default)]
+    pub window: Option<OwnWindow>,
+}
+
+/// A panel's own window ([`PanelDecl::window`]): the extension's command that opens and closes it. What
+/// it shows is asked by [`Request::Window`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnWindow {
+    pub command: String,
+}
+
+/// What a panel's own window shows. A part left out leaves its place to the others; the kinds in
+/// `above` and `beside` are those of a panel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowContent {
+    pub title: Text,
+    /// A [`Content::Picture`]: it takes what the others leave.
+    pub picture: Option<Content>,
+    /// A row across the top.
+    pub above: Option<Content>,
+    /// A column at the right.
+    pub beside: Option<Content>,
+    /// The line at the bottom.
+    pub status: Option<Text>,
+}
+
+/// What View keeps ready while a tool is in hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Read {
+    /// The painted edges ([`Query::Edge`]).
+    Geometry,
+    /// The live text ([`Query::Letter`]).
+    Letters,
+    /// The plates' samples, so the treatment's filter of images applies.
+    Samples,
+}
+
+/// What a reading reads: a point, or an area (left, bottom, right, top in the page's default user
+/// space).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReadAt {
+    Point(PagePoint),
+    Area {
+        page: usize,
+        left: f64,
+        bottom: f64,
+        right: f64,
+        top: f64,
+    },
+}
+
+/// The answer of a reading.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Reading {
+    /// Nothing to read there.
+    None,
+    /// A pass reads it; asked again later.
+    Wait,
+    Ready(Values),
+}
+
+/// What a reading found over its region (left, top, right, bottom, pixels) of the page raster at
+/// its ppi: the pixels, Σ v of each ink with a plate, Σ of the counted inks' Σ v, and its most.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Values {
+    pub page: usize,
+    pub ppi: u32,
+    pub region: [u32; 4],
+    pub pixels: u64,
+    pub sums: BTreeMap<String, u64>,
+    pub total_sum: u64,
+    pub total_max: u32,
+}
+
+/// The inks a window shows, in print order, and whether black shows as such; and every ink listed
+/// for its document, shown or hidden.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inks {
+    pub inks: Vec<ShownInk>,
+    pub black: bool,
+    /// Every listed ink in print order, shown or hidden, with a plate on the page or not.
+    #[serde(default)]
+    pub listed: Vec<ListedInk>,
+    /// What the inks are printed on.
+    #[serde(default)]
+    pub substrate: Substrate,
+}
+
+/// What the inks are printed on: its kind and its color as shown, of a clear film its tint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Substrate {
+    pub kind: SubstrateKind,
+    pub color: [u8; 3],
+}
+
+impl Default for Substrate {
+    /// White paper.
+    fn default() -> Substrate {
+        Substrate {
+            kind: SubstrateKind::Paper,
+            color: [255; 3],
+        }
+    }
+}
+
+/// A substrate's kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubstrateKind {
+    Paper,
+    Clear,
+    Metallized,
+}
+
+/// A listed ink: its name; whether it has a plate on the page shown; whether its eye is open
+/// (shown); its kind as it applies; its own color (its shade while its kind is Opaque, Technical
+/// or Varnish and it has one, else its screen color; none while not known); and the display color
+/// the person chose for it, none while it shows its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListedInk {
+    pub name: String,
+    pub on_page: bool,
+    pub shown: bool,
+    pub kind: InkKind,
+    pub own: Option<[u8; 3]>,
+    pub chosen: Option<[u8; 3]>,
+    /// Its shade while that is its own color; none while its own color is the swatch.
+    #[serde(default)]
+    pub shade: Option<[u8; 3]>,
+}
+
+/// An ink shown: its name, its color (none: not known), its kind and its opacity in percent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownInk {
+    pub name: String,
+    pub color: Option<[u8; 3]>,
+    pub kind: InkKind,
+    pub opacity: u8,
+}
+
+/// How an ink is laid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InkKind {
+    Normal,
+    Opaque,
+    Technical,
+    Varnish,
+}
+
+/// The live text under a point: its run's size and corners (points of the page as shown), its font
+/// and whether that is embedded, and the run's box on the surface (left, top, right, bottom,
+/// logical pixels).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Letter {
+    pub size: f64,
+    pub corners: [[f64; 2]; 4],
+    pub font: String,
+    pub embedded: bool,
+    pub target: [f64; 4],
+}
+
+/// The press: the minimum dot in effect, tenths of a percent, and the curve read from a file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Press {
+    pub dot: u32,
+    pub curve: Option<Arc<PressCurve>>,
+    /// The print goes by the curve: its way is chosen and a curve is loaded; with the numbers
+    /// chosen a loaded curve is kept but not in effect, and `dot` is the numbers'.
+    #[serde(default)]
+    pub in_effect: bool,
+    /// The name of the file a command's read of a curve has on its way, without its folder.
+    #[serde(default)]
+    pub reading: Option<String>,
+    /// What the last look after the curve's file found.
+    #[serde(default)]
+    pub note: Option<CurveNote>,
+    /// The plates of the curve loaded are made with its file's compensation: the file holds one
+    /// and they are chosen so (`flexo.plates`); false with no curve. The print by the curve and
+    /// its first printing point go by them.
+    #[serde(default)]
+    pub compensated: bool,
+}
+
+/// The curve of the press: its file's name, whether it holds the file's compensation, and its first
+/// printing point without and with it, tenths of a percent; its file's path, its points (tint and
+/// print, percent), whether its print is mostly lighter than the file and whether the file is of a
+/// version over those known; and its print of each tenth of a percent from 0 to 100 (1001 pairs,
+/// percent), without and with the file's compensation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PressCurve {
+    pub name: String,
+    pub compensates: bool,
+    pub first: [u32; 2],
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub points: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub weakens: bool,
+    #[serde(default)]
+    pub newer: bool,
+    #[serde(default)]
+    pub prints: Vec<[f64; 2]>,
+}
+
+/// What a look after the curve's file found: the file read again gives another curve or none, or
+/// there is no file there, or it may not be opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveNote {
+    Changed,
+    Gone,
+}
+
+/// The print a window's picture carries (Simulate Flexo's status): what it goes by, as asked of
+/// View by [`Print`]; whether the curve holds its file's compensation (`false` by the numbers);
+/// and the name of the curve's file, none by the numbers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Printed {
+    pub print: Print,
+    pub compensates: bool,
+    pub file: Option<String>,
+}
+
+/// The ways of a shift on a window's document (Simulate Misregistration), at the ppi its picture is
+/// drawn at: each ink listed but the Technical ones, sorted by name, with where it stands from its
+/// place; how far an ink may stand, half the shift in whole pixels rounded down (0: none moves);
+/// and the micrometers of the shift the picture shown carries over its whole visible region,
+/// whatever shift is asked now, none while it carries none; and whether that shift is of these
+/// very ways, the document's number (Shift Again) included.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ways {
+    pub inks: Vec<InkOffset>,
+    pub reach: u32,
+    pub shown: Option<u32>,
+    #[serde(default)]
+    pub present: bool,
+}
+
+/// Where an ink stands from its place, whole pixels right and down.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InkOffset {
+    pub ink: String,
+    pub offset: [i32; 2],
+}
+
+/// What Simulate Seamless Print's settings make of a window's page, as View computes it, whether
+/// the repeat is on or not: the box the frame is taken from; the frame (left, top, right, bottom,
+/// points from the page's top left as shown, y down), the step and the axes that repeat; on each
+/// axis (across, down) whether the plate trim cuts it, why the trim cuts nothing and why Overhang
+/// lends nothing (the names of View's messages); while Staggered cut is on, the die line's ink and
+/// where its cut stands; while By ink… is chosen, the ink and where its frame stands; the frame in
+/// the hand while its sides are moved; and the own frame kept for the artwork and page, cut to it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatEffect {
+    pub by: FrameBox,
+    pub frame: [f64; 4],
+    pub step: [f64; 2],
+    pub repeats: [bool; 2],
+    pub trimmed: [bool; 2],
+    pub trim_why: [Option<String>; 2],
+    pub overhang_why: [Option<String>; 2],
+    pub die: Option<(String, CutState)>,
+    pub ink: Option<(String, InkFrame)>,
+    pub held: Option<[f64; 4]>,
+    pub own: Option<[f64; 4]>,
+    /// Whether the window's Simulate Seamless Print is on.
+    #[serde(default)]
+    pub on: bool,
+    /// The settings as View holds them, with what their rows show of the window's page.
+    #[serde(default)]
+    pub settings: Option<Box<RepeatSettings>>,
+    /// The color of the layout's faults, none while they are hidden ([`Repeat::faults`]).
+    #[serde(default)]
+    pub faults: Option<[u8; 3]>,
+    /// The repeat the window shows, none while it repeats nothing.
+    #[serde(default)]
+    pub shown: Option<Box<RepeatShown>>,
+}
+
+/// Simulate Seamless Print's settings as View holds them (they are View's): the file's box chosen
+/// and the box in effect on this page; Custom; By ink… and its shape; the axes the copies repeat
+/// on (across, down); the plate trim and Overhang on each axis (micrometers), none while off;
+/// the seam lines and the layout's faults shown; the lines' color, its words and its value; the
+/// window's unit of lengths; then what the rows show of the page: each file box's frame (Trim,
+/// Bleed, Crop, Media), the inks a frame can be taken from and the technical inks of a die line.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatSettings {
+    pub by: FrameBox,
+    pub boxed: FrameBox,
+    pub own: bool,
+    pub ink: bool,
+    pub shape: bool,
+    pub copies: [bool; 2],
+    pub trim: Option<[u32; 2]>,
+    pub overhang: Option<[u32; 2]>,
+    pub lines: bool,
+    pub faults: bool,
+    pub color: (Text, [u8; 3]),
+    pub unit: Unit,
+    pub boxes: [BoxFrame; 4],
+    pub frame_inks: Vec<String>,
+    pub die_inks: Vec<String>,
+}
+
+/// A file box's frame on a page: absent, its frame (left, top, right, bottom, points from the
+/// page's top left as shown, y down), or why it cannot be repeated (the end of View's message
+/// `repeat-<why>`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BoxFrame {
+    Absent,
+    Frame([f64; 4]),
+    Unfit(String),
+}
+
+/// The repeat a window shows (its stage): the frame, step and axes as [`Repeat`]'s, whether a cut
+/// stands in it, and whether the picture shown carries it and covers what the window shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatShown {
+    pub frame: [f64; 4],
+    pub step: [f64; 2],
+    pub repeats: [bool; 2],
+    pub cut: bool,
+    pub drawn: bool,
+}
+
+/// The box a repeat's frame is taken from: a box of the page, the artwork's own frame (`custom`),
+/// or an ink's box or shape (`ink`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameBox {
+    Trim,
+    Bleed,
+    Crop,
+    Media,
+    Custom,
+    Ink,
+}
+
+/// Where Staggered cut stands on a page: its cut in effect; its die line being read (the repeat
+/// goes by the frame); open (no panel, or outlines holding under half the frame's area); or its
+/// reading failed (why).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CutState {
+    Cut,
+    Reading,
+    Open,
+    Failed(String),
+}
+
+/// Where By ink… stands on a page: the ink's box is the frame; its shape's cut is in effect, the
+/// frame its box; it is being read; it paints no frame of 1 mm or more; its box reaches outside
+/// the crop box; its shape is not closed (the repeat goes by its box); or its reading failed (why).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum InkFrame {
+    Frame,
+    Shape,
+    Reading,
+    Empty,
+    Outside,
+    Open,
+    Failed(String),
+}
+
+/// The stage of a window's repeat: its frame, step and axes as [`Repeat`]'s, and the offsets of the
+/// copies it shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stage {
+    pub frame: [f64; 4],
+    pub step: [f64; 2],
+    pub repeats: [bool; 2],
+    pub offsets: Vec<[f64; 2]>,
+}
+
+/// An ink's die on a window's page, as View reads it: being read (asked again after the window's
+/// next news), its reading failed (why), or read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Die {
+    Reading,
+    Failed(String),
+    /// Its box as a frame (left, top, right, bottom, points from the page's top left as shown, y
+    /// down) cut to the page, none where it paints nothing or one side is under 1 mm; `outside`
+    /// where it reaches past the crop box (no frame then); and the area its outlines close, square
+    /// points, none where they close none or it was read for its box alone.
+    Read {
+        frame: Option<[f64; 4]>,
+        outside: bool,
+        area: Option<f64>,
+    },
+}
+
+/// The file information of a window's document: being read, its reading failed (the error, as a
+/// command's), or read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Info {
+    Reading,
+    Failed(Failure),
+    Ready(Arc<FileFacts>),
+}
+
+/// A part of the file information, read or refused (the refusal's reason).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Part<T> {
+    Read(T),
+    Refused(String),
+}
+
+/// What the Document and Fonts sections show of the file information: its size in bytes, its
+/// version and its header's, the names of the PDF/X parts it is recognized to claim, the PDF/X
+/// version it gives where none is recognized, its output intents, color spaces, profiles of objects
+/// and fonts, and the page ranges it could not read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileFacts {
+    pub bytes: u64,
+    pub version: String,
+    pub header: String,
+    pub claims: Part<Vec<String>>,
+    pub given: Option<String>,
+    pub intents: Part<Vec<Intent>>,
+    pub spaces: Part<Vec<ColorSpace>>,
+    pub profiles: Part<Vec<ProfileUse>>,
+    pub fonts: Part<Vec<Font>>,
+    pub unread: Vec<[u32; 2]>,
+    /// The format of a file that is not a PDF: what only a PDF has is then empty.
+    #[serde(default)]
+    pub format: Option<FormatFacts>,
+}
+
+/// A file that is not a PDF: its format's name ([`FormatDecl::name`]) and the shown page's name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormatFacts {
+    pub name: String,
+    pub page: Option<String>,
+}
+
+/// An output intent: its condition's identifier and condition, its subtype, its embedded profile,
+/// whether it refers to a profile outside the file, and its registry's name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Intent {
+    pub condition_identifier: Option<String>,
+    pub condition: Option<String>,
+    pub subtype: Option<String>,
+    pub profile: Option<Profile>,
+    pub profile_ref: bool,
+    pub registry_name: Option<String>,
+}
+
+/// An ICC profile's header as read: its description, its space, its class and its version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub description: Option<String>,
+    pub space: Option<String>,
+    pub class: Option<String>,
+    pub version: Option<String>,
+}
+
+/// A color space of the file: its family, its components and the page ranges that use it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColorSpace {
+    pub family: String,
+    pub components: u32,
+    pub pages: Vec<[u32; 2]>,
+}
+
+/// A profile of objects: the profile, the page ranges that use it and where it is used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileUse {
+    pub profile: Profile,
+    pub pages: Vec<[u32; 2]>,
+    pub contexts: Vec<UseContext>,
+}
+
+/// Where a profile of objects is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UseContext {
+    Page,
+    Annotation,
+    Smask,
+}
+
+/// A font of the file: its name, whether it is a subset, its subtype and its descendant's, whether
+/// it is embedded, the font file shown in its place, and the page ranges that use it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Font {
+    pub name: Option<String>,
+    pub subset: bool,
+    pub subtype: Option<String>,
+    pub descendant: Option<String>,
+    pub embedded: bool,
+    pub substitute: Option<String>,
+    pub pages: Vec<[u32; 2]>,
+}
+
+/// A window's Inkspector as View holds it: `meter.point`, `meter.area`, `meter.clear`,
+/// `meter.live`, `meter.mode` and `meter.ppi` are View's commands, and the held places are read
+/// in View's jobs. What is held; each held place's reading as its job read it, at the measurement
+/// resolution, in the order of the places (shorter while the last ones are not read); the point
+/// a held button carries; the mode; the epoch, raised wherever a press is cut from outside the
+/// tool (another tool, page or file); the measurement resolution set; whether the picture shown
+/// has its inks shifted there by a pixel at least, and whether its copies lend (Overhang) or a
+/// cut decides there (the staggered cut); and the print of Simulate Flexo while it is the
+/// window's check in use.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Meter {
+    pub mark: Option<MeterMark>,
+    pub readings: Vec<Values>,
+    pub carried: Option<Carried>,
+    pub mode: MeterMode,
+    pub epoch: u64,
+    pub ppi: u32,
+    pub shifted: bool,
+    pub lent: bool,
+    pub print: Option<MeterPrint>,
+}
+
+/// What the Inkspector holds, in the page's default user space: points in the order of their
+/// numbers, never none, or an area (left, bottom, right, top).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MeterMark {
+    Points(Vec<PagePoint>),
+    Area {
+        page: usize,
+        left: f64,
+        bottom: f64,
+        right: f64,
+        top: f64,
+    },
+}
+
+/// The point a held button carries: `add`, it joins the held ones at the release, else it takes
+/// their place.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Carried {
+    pub point: PagePoint,
+    pub add: bool,
+}
+
+/// What a press of the Inkspector measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeterMode {
+    Points,
+    Area,
+}
+
+/// The print of the picture shown while Simulate Flexo is the check in use: the printed sample of
+/// each sample of the file (256 bytes), none while the picture shown holds no print yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeterPrint {
+    pub table: Option<Vec<u8>>,
+}
+
+/// The five boxes of a page as shown, with its `/Rotate` (0, 90, 180, 270) and its `/UserUnit`
+/// (1 when absent).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageBoxes {
+    pub media: PageBox,
+    pub crop: PageBox,
+    pub bleed: PageBox,
+    pub trim: PageBox,
+    pub art: PageBox,
+    pub rotate: u16,
+    pub user_unit: f64,
+}
+
+/// A box of a page: whether the file gives it (Media always, Crop its own or inherited); the
+/// effective box (left, top, right, bottom, points from the page's top left as shown, y down;
+/// ISO 32000-2:2020, 14.11.2); and as Simulate Seamless Print takes a box for its frame, as
+/// [`Die::Read`]: cut to the page, none where it is not given, one side is under 1 mm or it
+/// reaches past the crop box, `outside` then.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageBox {
+    pub declared: bool,
+    pub rect: [f64; 4],
+    pub frame: Option<[f64; 4]>,
+    pub outside: bool,
+}
+
+/// The window's choice of the file's layers ([`Query::Layers`]): how many of the file's layers are
+/// off in it, and a key of the choice, equal for equal choices (the key View's tile store keys the
+/// pictures of that choice by, the same in every process).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layers {
+    pub off: usize,
+    pub key: u64,
+}
+
+/// A frame a window holds for a finder ([`Query::Held`]): its page (from 1); the frame as dragged
+/// (left, bottom, right, top, the page's default user space, in the copy of a repeat it was dragged
+/// in); the same at home (left, top, right, bottom, points of the page as shown: what is read); how
+/// far its reading is; whether it has read for View's delay before "Reading…" shows or longer; the
+/// part of its calls made in whole percent, at most 99, where it has more than one; why it failed,
+/// once it has; and whether its pop-ups are the extension's own by [`Response::Showing`] or
+/// [`Response::PlanShowing`] (`showing`), false again as soon as the frame is read anew.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Held {
+    pub page: usize,
+    pub rect: [f64; 4],
+    pub home: [f64; 4],
+    pub state: HeldState,
+    pub late: bool,
+    pub percent: Option<usize>,
+    pub failed: Option<Failure>,
+    #[serde(default)]
+    pub showing: bool,
+}
+
+/// How far the reading of a frame held is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldState {
+    /// For the memory: a frame of more than one call waits for the window's picture.
+    Waiting,
+    Reading,
+    /// Read: its output has come by [`Request::Found`].
+    Read,
+    Failed,
+}
+
+/// A file format an extension reads: its id, its name as it is
+/// shown (plain text), the file name extensions it is told by (lowercase, no dot), the leading
+/// bytes it is told by, any one of them, and what its files hold. View never gives it a file that
+/// begins as a PDF. A format whose files go to a command is told by its extensions alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormatDecl {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub starts: Vec<Start>,
+    pub gives: Gives,
+}
+
+/// Bytes a format's file has at `at`. In a file longer than a PDF may be (2 GiB) they are looked for
+/// in the first 1 MiB alone: one told by bytes past it is refused there as a PDF too long.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Start {
+    pub at: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// What a format's files hold.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Gives {
+    /// Pages of inks: a document.
+    Pages,
+    /// No document: View runs the command `id` with `{ "path": <the file> }` in the window the
+    /// file came to. A built-in extension's or a module's
+    /// alone.
+    Command { id: String },
+}
+
+/// What a file holds, as [`Gives`] says.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Described {
+    Pages(Sheets),
+}
+
+/// The most pages and inks of a file ([`Sheets`]).
+pub const PAGES_MAX: usize = 10_000;
+pub const INKS_MAX: usize = 64;
+/// The longest name of a page, an ink or a format, bytes of UTF-8.
+pub const NAME_MAX: usize = 255;
+
+/// The pages of a file and the inks they hold, at least one page and one ink; at most
+/// [`PAGES_MAX`] and [`INKS_MAX`], and no name over [`NAME_MAX`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sheets {
+    pub pages: Vec<Sheet>,
+    pub inks: Vec<SheetInk>,
+}
+
+/// A page: its name, its size in points, and its bleed and trim boxes in points from its top left
+/// corner, y down (left, top, right, bottom); `inks` the places of its inks in [`Sheets::inks`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sheet {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub size: [f64; 2],
+    #[serde(default)]
+    pub bleed: Option<[f64; 4]>,
+    #[serde(default)]
+    pub trim: Option<[f64; 4]>,
+    pub inks: Vec<u32>,
+}
+
+/// An ink: `Cyan`, `Magenta`, `Yellow` and `Black` are the process inks, any other name a spot
+/// ink; `cmyk` a spot ink's equivalent at 100 %, tenths of a percent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SheetInk {
+    pub name: String,
+    #[serde(default)]
+    pub cmyk: Option<[u32; 4]>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the WIT package names the version of [`INTERFACE`].
+    #[test]
+    fn the_wit_package_has_the_interface_version() {
+        let package = WIT
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("package "))
+            .expect("a package line");
+        assert_eq!(
+            package,
+            format!("ifpdf:view-extension@{};", package_version())
+        );
+    }
+
+    /// a native value has no JSON, as a query and as an answer, either way;
+    /// it holds its own type alone and equals itself alone.
+    #[test]
+    fn a_native_value_has_no_json() {
+        let native = Native::new(7_u32);
+        let refused = |written: serde_json::Result<String>| {
+            written.is_err_and(|error| error.to_string().contains(NO_JSON))
+        };
+        assert!(refused(serde_json::to_string(&Query::Native(
+            native.clone()
+        ))));
+        assert!(refused(serde_json::to_string(&Answer::Native(
+            native.clone()
+        ))));
+        for value in ["null", "7", "{}", "[]"] {
+            let text = format!(r#"{{"native":{value}}}"#);
+            assert!(serde_json::from_str::<Query>(&text).is_err(), "{text}");
+            assert!(serde_json::from_str::<Answer>(&text).is_err(), "{text}");
+        }
+        assert_eq!(native.of::<u32>(), Some(&7));
+        assert_eq!(native.of::<u64>(), None);
+        assert_eq!(native, native.clone());
+        assert_ne!(native, Native::new(7_u32));
+    }
+}

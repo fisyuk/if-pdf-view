@@ -1,0 +1,1206 @@
+//! The view's inks and their commands:
+//! the listed inks with their own screen colors, the hidden ones, the one shown
+//! alone (in its color or in black) and the display colors; the kinds and the print order.
+//! Per window, reset by every opening, kept across pages, never written. Every command reads (nothing in the document changes), none is offered to the MCP
+//! server; on a window with no document each changes nothing and returns `Ok`.
+//! the kinds and the order the file and the host give, each with its source, under the user's.
+//! an ink's printing method, which may bring its kind.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use ifpdf_view_document::{Applied, FileKind, FileValues, source_order};
+use ifpdf_view_drawing::{InkKind, ShownInk, ShownInks, Substrate, SubstrateKind, shade};
+use ifpdf_view_host::{InkClass, InkDefinition};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::Error;
+use crate::extension::Registrar;
+use crate::keys::{Chord, Key, Mods};
+use crate::methods::{MethodName, Methods};
+use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, Spec};
+use crate::session::{RunContext, WindowId};
+
+pub const INK_VISIBLE: CommandId = CommandId::new("ink.visible");
+pub const INK_ALONE: CommandId = CommandId::new("ink.alone");
+pub const INK_ALONE_NEXT: CommandId = CommandId::new("ink.alone.next");
+pub const INK_ALONE_PREVIOUS: CommandId = CommandId::new("ink.alone.previous");
+pub const INK_ALL: CommandId = CommandId::new("ink.all");
+pub const INK_BLACK: CommandId = CommandId::new("ink.black");
+pub const INK_COLOR_RGB: CommandId = CommandId::new("ink.color.rgb");
+pub const INK_COLOR_LAB: CommandId = CommandId::new("ink.color.lab");
+pub const INK_COLOR_RESET: CommandId = CommandId::new("ink.color.reset");
+pub const INK_KIND: CommandId = CommandId::new("ink.kind");
+pub const INK_METHOD: CommandId = CommandId::new("ink.method");
+pub const INK_ORDER_MOVE: CommandId = CommandId::new("ink.order.move");
+pub const INK_ORDER_RESET: CommandId = CommandId::new("ink.order.reset");
+
+/// The keys of the first places of the Inks list: each shows the ink there alone.
+pub(crate) const PLACE_KEYS: [Key; 9] = [
+    Key::Digit1,
+    Key::Digit2,
+    Key::Digit3,
+    Key::Digit4,
+    Key::Digit5,
+    Key::Digit6,
+    Key::Digit7,
+    Key::Digit8,
+    Key::Digit9,
+];
+
+/// An ink's display color: RGB as entered, or Lab (D50) as entered with its sRGB by the
+/// engine's `from_lab`, so a picker reopens in its model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DisplayColor {
+    Rgb([u8; 3]),
+    Lab { lab: [f32; 3], rgb: [u8; 3] },
+}
+
+impl DisplayColor {
+    /// The display sRGB the composite multiplies.
+    pub fn rgb(&self) -> [u8; 3] {
+        match self {
+            DisplayColor::Rgb(rgb) | DisplayColor::Lab { rgb, .. } => *rgb,
+        }
+    }
+}
+
+/// One listed ink.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedInk {
+    /// Its name as the gathering spells it, matched to a plate by the same text.
+    pub name: String,
+    /// A spot ink; a process ink else.
+    pub spot: bool,
+    /// Whether it has a plate on the page shown; listed dimmed else.
+    pub on_page: bool,
+    /// Its own screen color: its CMYK equivalent as the composite adds it, through the
+    /// engine's link. `None` while unknown: an ink with no equivalent in the file information
+    /// whose plate no drawn page has given yet.
+    pub swatch: Option<[u8; 3]>,
+    /// Its own color in Lab (`to_lab` of the swatch).
+    pub lab: Option<[f32; 3]>,
+    /// The shade near the substrate and its Lab: `Some` when the swatch lies near
+    /// it; the own color while the ink's kind is Opaque, Technical or Varnish.
+    pub shade: Option<([u8; 3], [f32; 3])>,
+}
+
+impl ListedInk {
+    /// Its own color and that color's Lab for `kind`: the shade while the kind is
+    /// Opaque, Technical or Varnish and the shade is set, else the swatch.
+    pub fn own(&self, kind: InkKind) -> (Option<[u8; 3]>, Option<[f32; 3]>) {
+        match self.shade {
+            Some((rgb, lab)) if kind.shaded() => (Some(rgb), Some(lab)),
+            _ => (self.swatch, self.lab),
+        }
+    }
+}
+
+/// The shade of a swatch on the view's substrate, the one caller of `shade`:
+/// none on clear film, as no ink is near a film the eye looks through.
+pub(crate) fn shade_of(swatch: [u8; 3], substrate: &Substrate) -> Option<[u8; 3]> {
+    if substrate.kind == SubstrateKind::Clear {
+        return None;
+    }
+    shade(swatch, substrate.color)
+}
+
+/// Where the value of an ink that applies comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueSource {
+    /// No source names the ink: Normal, or its place in the plate order.
+    Default,
+    File,
+    /// The file's values of the ink disagree, or disagreeing arrays name it; none applies.
+    FileDiffers,
+    Host,
+    /// The user's change.
+    Changed,
+    /// The printing method's entry in View's library.
+    Method,
+}
+
+/// A source's kind of one ink and its opacity (0–255), by the source that gives it.
+type Sourced = (InkKind, u8, ValueSource);
+
+/// The inks of a window's view.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Inks {
+    /// The listed inks in print order: the source order, then each move.
+    pub(crate) list: Vec<ListedInk>,
+    /// The source order's names: the plate order under the file's order, then the
+    /// host's places.
+    pub(crate) source: Vec<String>,
+    /// The plate order's names.
+    plates: Vec<String>,
+    /// The file's values once the information has arrived (empty when refused); `None` while
+    /// it is pending.
+    pub(crate) file: Option<FileValues>,
+    /// The host's ink definitions once it has answered (empty for an error); `None` while its
+    /// job runs.
+    pub(crate) host: Option<Vec<InkDefinition>>,
+    /// What the host and the file give each ink by name, its method left out: the host's over the
+    /// file's; an ink the file's values disagree on and the host does not name has `FileDiffers`
+    /// with Normal.
+    given: BTreeMap<String, Sourced>,
+    /// The inks whose file kind is the standard's default and not the file's word
+    /// ([`FileInk::implied`]).
+    implied: BTreeSet<String>,
+    /// The kind each source gives, the ink's method among them, by ink name.
+    sourced: BTreeMap<String, Sourced>,
+    /// View's library of printing methods: the session's, the same in every window.
+    methods: Arc<Methods>,
+    /// The methods the user chose, by ink name, where they are other than the file's; `None` is
+    /// Not Set.
+    chosen: BTreeMap<String, Option<MethodName>>,
+    /// The inks the host places in the order.
+    host_placed: BTreeSet<String>,
+    pub(crate) hidden: BTreeSet<String>,
+    pub(crate) alone: Option<String>,
+    pub(crate) black: bool,
+    pub(crate) colors: BTreeMap<String, DisplayColor>,
+    /// The user's kinds, by ink name; the source's kind is not stored.
+    pub(crate) kinds: BTreeMap<String, InkKind>,
+    /// The user's moves in turn: the ink, then the ink it follows, `None` for first.
+    pub(crate) moves: Vec<(String, Option<String>)>,
+}
+
+impl Inks {
+    /// The listed inks in print order, the first printed first.
+    pub fn list(&self) -> &[ListedInk] {
+        &self.list
+    }
+
+    /// Whether `ink` is in the hidden set: what the eyes keep, beside the one alone by a right
+    /// click. The screen's own question is [`Inks::is_shown`].
+    pub fn hidden(&self, ink: &str) -> bool {
+        self.hidden.contains(ink)
+    }
+
+    /// Whether `ink` is shown: the one alone by a right click, also if it
+    /// was hidden by hand, and no other; with none alone, every ink not hidden. An eye is open
+    /// exactly when this holds.
+    pub fn is_shown(&self, ink: &str) -> bool {
+        match &self.alone {
+            Some(alone) => alone == ink,
+            None => !self.hidden.contains(ink),
+        }
+    }
+
+    /// The ink the page shows by itself: the one alone by a right click,
+    /// else the only shown ink with a plate on the page (a shown ink with none draws nothing).
+    fn lone(&self) -> Option<&str> {
+        if let Some(alone) = &self.alone {
+            return Some(alone);
+        }
+        let mut drawn = self
+            .list
+            .iter()
+            .filter(|ink| ink.on_page && !self.hidden.contains(&ink.name));
+        match (drawn.next(), drawn.next()) {
+            (Some(only), None) => Some(&only.name),
+            _ => None,
+        }
+    }
+
+    /// The ink shown alone.
+    pub fn alone(&self) -> Option<&str> {
+        self.alone.as_deref()
+    }
+
+    /// `ink` alone; the same ink again, the inks shown before.
+    fn toggle_alone(&mut self, ink: String) {
+        self.alone = (self.alone.as_ref() != Some(&ink)).then_some(ink);
+    }
+
+    /// The next or the previous ink of the page alone, a hidden one too; past the last
+    /// and before the first none is alone: the inks shown before.
+    fn step(&mut self, forward: bool) {
+        let at = self
+            .alone
+            .as_ref()
+            .and_then(|alone| self.list.iter().position(|ink| ink.name == *alone));
+        let next = if forward {
+            self.list
+                .iter()
+                .skip(at.map_or(0, |at| at + 1))
+                .find(|ink| ink.on_page)
+        } else {
+            self.list
+                .iter()
+                .take(at.unwrap_or(self.list.len()))
+                .rfind(|ink| ink.on_page)
+        };
+        self.alone = next.map(|ink| ink.name.clone());
+    }
+
+    /// Whether an ink shown alone shows in black.
+    pub fn black(&self) -> bool {
+        self.black
+    }
+
+    /// The display color of `ink`, if changed.
+    pub fn color(&self, ink: &str) -> Option<&DisplayColor> {
+        self.colors.get(ink)
+    }
+
+    /// The inks of a new view over the library.
+    pub(crate) fn of(methods: Arc<Methods>) -> Inks {
+        Inks {
+            methods,
+            ..Inks::default()
+        }
+    }
+
+    /// The library anew: the kinds the methods bring are worked out again; what the user set
+    /// stays.
+    pub(crate) fn set_methods(&mut self, methods: Arc<Methods>) {
+        self.methods = methods;
+        self.source_kinds();
+    }
+
+    /// The printing method of `ink`: the user's choice, else the one the file names.
+    pub fn method(&self, ink: &str) -> Option<MethodName> {
+        match self.chosen.get(ink) {
+            Some(chosen) => chosen.clone(),
+            None => self.file_method(ink),
+        }
+    }
+
+    /// Where the method of `ink` comes from: `Changed` for the user's choice, `File` for the
+    /// file's, else `Default`.
+    pub fn source_of_method(&self, ink: &str) -> ValueSource {
+        if self.chosen.contains_key(ink) {
+            ValueSource::Changed
+        } else if self.file_method(ink).is_some() {
+            ValueSource::File
+        } else {
+            ValueSource::Default
+        }
+    }
+
+    /// The method the file names; `None` also while the file is still being read.
+    pub fn file_method(&self, ink: &str) -> Option<MethodName> {
+        let named = self.file.as_ref()?.inks.get(ink)?.method.as_deref()?;
+        self.methods.named(named)
+    }
+
+    /// The user's own kind, also one that equals its source's and reads as that.
+    pub fn user_kind(&self, ink: &str) -> Option<InkKind> {
+        self.kinds.get(ink).copied()
+    }
+
+    /// The kind, its opacity and its source with `method` as the ink's (`None`: Not Set), the
+    /// user's own kind left out: a method that is not the file's counts as chosen. The first
+    /// that speaks: a chosen method's kind, the host's, the file's, the file's method's, else
+    /// Normal. A method's kind goes to a spot ink alone and never over Technical or Varnish.
+    pub fn kind_under(&self, ink: &str, method: Option<&MethodName>) -> (InkKind, u8, ValueSource) {
+        let given = self.given.get(ink).copied();
+        let brought = method
+            .filter(|_| self.list.iter().any(|one| one.name == ink && one.spot))
+            .and_then(|method| self.methods.kind(method).brings());
+        let kept = matches!(given, Some((InkKind::Technical | InkKind::Varnish, ..)));
+        if let Some(kind) = brought
+            && !kept
+        {
+            let chosen = method != self.file_method(ink).as_ref();
+            let silent = match given {
+                None | Some((.., ValueSource::FileDiffers)) => true,
+                Some((.., ValueSource::File)) => self.implied.contains(ink),
+                Some(_) => false,
+            };
+            if chosen || silent {
+                let opacity = if kind == InkKind::Opaque { 255 } else { 0 };
+                return (kind, opacity, ValueSource::Method);
+            }
+        }
+        given.unwrap_or((InkKind::Normal, 0, ValueSource::Default))
+    }
+
+    /// The kind of `ink` that applies: the user's, else the source's, else Normal.
+    pub fn kind(&self, ink: &str) -> InkKind {
+        self.kinds
+            .get(ink)
+            .copied()
+            .unwrap_or_else(|| self.source_kind(ink))
+    }
+
+    /// The kind the sources give `ink`, its method among them: [`Inks::kind_under`] of the method
+    /// that applies, so a chosen method's kind can go over the host's.
+    pub fn source_kind(&self, ink: &str) -> InkKind {
+        self.sourced
+            .get(ink)
+            .map_or(InkKind::Normal, |(kind, ..)| *kind)
+    }
+
+    /// The opacity (0–255) the sources keep for `ink`, `None` where no source gives a kind.
+    pub fn source_opacity(&self, ink: &str) -> Option<u8> {
+        self.sourced
+            .get(ink)
+            .filter(|(.., source)| *source != ValueSource::FileDiffers)
+            .map(|(_, opacity, _)| *opacity)
+    }
+
+    /// Where the kind of `ink` comes from: `Changed` while the user's differs from the
+    /// source's; an equal one kept while a source is pending reads as the source's.
+    pub fn source_of_kind(&self, ink: &str) -> ValueSource {
+        match self.kinds.get(ink) {
+            Some(kind) if *kind != self.source_kind(ink) => ValueSource::Changed,
+            _ => self
+                .sourced
+                .get(ink)
+                .map_or(ValueSource::Default, |(.., source)| *source),
+        }
+    }
+
+    /// Where the place of `ink` comes from: `Changed` for an ink the user moved, else the
+    /// highest source that names it: the host's places, an applied file array, disagreeing ones.
+    pub fn source_of_place(&self, ink: &str) -> ValueSource {
+        if self.order_changed() && self.moves.iter().any(|(moved, _)| moved == ink) {
+            return ValueSource::Changed;
+        }
+        if self.host_placed.contains(ink) {
+            return ValueSource::Host;
+        }
+        self.file_place(ink)
+    }
+
+    /// The source of `kind` as `ink`'s kind, pending in a picker or applied, and the
+    /// opacity the source keeps: `Changed` while it differs from the source's kind.
+    pub fn kind_source(&self, ink: &str, kind: InkKind) -> (ValueSource, Option<u8>) {
+        if kind != self.source_kind(ink) {
+            return (ValueSource::Changed, None);
+        }
+        let source = self
+            .sourced
+            .get(ink)
+            .map_or(ValueSource::Default, |(.., source)| *source);
+        (source, self.source_opacity(ink))
+    }
+
+    /// The source of `place` (from 1) as `ink`'s place in the print order, pending in a picker:
+    /// `Changed` while it is not its place in the source order.
+    pub fn place_source(&self, ink: &str, place: usize) -> ValueSource {
+        if self
+            .source
+            .iter()
+            .position(|name| name == ink)
+            .map(|at| at + 1)
+            != Some(place)
+        {
+            return ValueSource::Changed;
+        }
+        if self.host_placed.contains(ink) {
+            return ValueSource::Host;
+        }
+        self.file_place(ink)
+    }
+
+    /// The file's source of `ink`'s place: an applied array names it, disagreeing ones do, or
+    /// none.
+    fn file_place(&self, ink: &str) -> ValueSource {
+        match self.file.as_ref().map(|file| &file.order) {
+            Some(order) if order.named.contains(ink) => match order.order {
+                Applied::Applied(_) => ValueSource::File,
+                Applied::Differ => ValueSource::FileDiffers,
+                Applied::Absent => ValueSource::Default,
+            },
+            _ => ValueSource::Default,
+        }
+    }
+
+    /// Whether a source is still to answer: the file's information or the host.
+    pub fn pending(&self) -> bool {
+        self.file.is_none() || self.host.is_none()
+    }
+
+    /// Whether any ink's kind differs from its source's.
+    pub fn kinds_changed(&self) -> bool {
+        self.kinds
+            .iter()
+            .any(|(ink, kind)| *kind != self.source_kind(ink))
+    }
+
+    /// Whether a value of `source` applies and makes a difference. `File` or `Host`: a kind not
+    /// Normal, or an order other than the one below it. `Method`: an ink whose kind reads as its
+    /// method's and is not the one it would have without the method.
+    fn values_from(&self, source: ValueSource) -> bool {
+        if source == ValueSource::Method {
+            return self.list.iter().any(|ink| {
+                let name = &ink.name;
+                self.source_of_kind(name) == ValueSource::Method
+                    && self.kind(name) != self.kind_under(name, None).0
+            });
+        }
+        let kind = self
+            .sourced
+            .values()
+            .any(|(kind, _, from)| *from == source && *kind != InkKind::Normal);
+        let below = self.file_order();
+        let order = match source {
+            ValueSource::File => below != self.plates,
+            _ => !self.host_placed.is_empty() && below != self.source,
+        };
+        kind || order
+    }
+
+    /// Whether the print order differs from the source order.
+    pub fn order_changed(&self) -> bool {
+        !self.list.iter().map(|ink| &ink.name).eq(self.source.iter())
+    }
+
+    /// The own color of `ink` and its Lab: the shade while its kind is Opaque,
+    /// Technical or Varnish and the shade is set, else the swatch.
+    pub fn own_color(&self, ink: &str) -> (Option<[u8; 3]>, Option<[f32; 3]>) {
+        self.find(ink)
+            .map_or((None, None), |listed| listed.own(self.kind(ink)))
+    }
+
+    /// The color `ink` is shown in: the user's, else the shade while it is the own color.
+    pub fn shown_color(&self, ink: &str) -> Option<[u8; 3]> {
+        self.colors
+            .get(ink)
+            .map(DisplayColor::rgb)
+            .or_else(|| self.shade_shown(ink))
+    }
+
+    /// The shade while it is the own color of `ink`; `None` while the own color is the swatch.
+    pub fn shade_shown(&self, ink: &str) -> Option<[u8; 3]> {
+        let listed = self.find(ink)?;
+        listed
+            .shade
+            .filter(|_| self.kind(ink).shaded())
+            .map(|(rgb, _)| rgb)
+    }
+
+    /// Lists `plates` (the inks in plate order) under the sources' values with the
+    /// user's moves replayed by name.
+    pub(crate) fn relist(&mut self, plates: Vec<ListedInk>) {
+        self.plates = plates.iter().map(|ink| ink.name.clone()).collect();
+        self.list = plates;
+        self.resolve();
+        self.replay();
+    }
+
+    /// The sources' kinds and the source order from the file's values and the host's
+    /// definitions over the plate order; once no source is pending, a user's kind equal to its
+    /// source's is dropped.
+    fn resolve(&mut self) {
+        let empty = FileValues::default();
+        let file = self.file.as_ref().unwrap_or(&empty);
+        let host = self.host.as_deref().unwrap_or(&[]);
+        let mut given = BTreeMap::new();
+        let mut implied = BTreeSet::new();
+        for name in &self.plates {
+            let defined: Vec<&InkDefinition> = host
+                .iter()
+                .filter(|definition| {
+                    definition.name == *name || definition.aliases.iter().any(|a| a == name)
+                })
+                .collect();
+            let from_host = agreed(
+                defined
+                    .iter()
+                    .filter_map(|definition| host_kind(definition)),
+            );
+            let from_file = match file.inks.get(name).map(|ink| &ink.kind) {
+                Some(Applied::Applied((kind, opacity))) => {
+                    Applied::Applied((ink_kind(*kind), *opacity))
+                }
+                Some(Applied::Differ) => Applied::Differ,
+                _ => Applied::Absent,
+            };
+            let value = match (from_host, from_file) {
+                (Applied::Applied((kind, opacity)), _) => Some((kind, opacity, ValueSource::Host)),
+                (_, Applied::Applied((kind, opacity))) => Some((kind, opacity, ValueSource::File)),
+                (_, Applied::Differ) => Some((InkKind::Normal, 0, ValueSource::FileDiffers)),
+                _ => None,
+            };
+            if let Some(value) = value {
+                given.insert(name.clone(), value);
+            }
+            if file.inks.get(name).is_some_and(|ink| ink.implied()) {
+                implied.insert(name.clone());
+            }
+        }
+        self.given = given;
+        self.implied = implied;
+        if self.file.is_some() {
+            let chosen = std::mem::take(&mut self.chosen);
+            self.chosen = chosen
+                .into_iter()
+                .filter(|(ink, choice)| *choice != self.file_method(ink))
+                .collect();
+        }
+        let below = self.file_order();
+        let mut places = Vec::new();
+        for name in &below {
+            let wanted = agreed(
+                host.iter()
+                    .filter(|d| d.name == *name || d.aliases.iter().any(|a| a == name))
+                    .filter_map(|definition| definition.order),
+            );
+            if let Applied::Applied(place) = wanted {
+                places.push((name.clone(), place));
+            }
+        }
+        self.host_placed = places.iter().map(|(name, _)| name.clone()).collect();
+        self.source = host_places(&below, &places);
+        self.source_kinds();
+        if !self.pending() {
+            // An ink with a method keeps a kind equal to its source's: the library may change.
+            let mut kinds = std::mem::take(&mut self.kinds);
+            kinds.retain(|ink, kind| self.method(ink).is_some() || *kind != self.source_kind(ink));
+            self.kinds = kinds;
+        }
+    }
+
+    /// The kind each listed ink's sources give it, its method among them.
+    fn source_kinds(&mut self) {
+        self.sourced = self
+            .list
+            .iter()
+            .filter_map(|ink| {
+                let method = self.method(&ink.name);
+                let value = self.kind_under(&ink.name, method.as_ref());
+                (value.2 != ValueSource::Default).then(|| (ink.name.clone(), value))
+            })
+            .collect();
+    }
+
+    /// The plate order under the file's applied order.
+    fn file_order(&self) -> Vec<String> {
+        match self.file.as_ref().map(|file| &file.order.order) {
+            Some(Applied::Applied(order)) => {
+                source_order(&self.plates, std::slice::from_ref(order))
+                    .unwrap_or_else(|| self.plates.clone())
+            }
+            _ => self.plates.clone(),
+        }
+    }
+
+    /// The list again from the source order and the moves: each ink taken out and put directly
+    /// after the one it follows, or first; a move whose ink or anchor is not listed is skipped.
+    fn replay(&mut self) {
+        let mut list = std::mem::take(&mut self.list);
+        list.sort_by_key(|ink| {
+            self.source
+                .iter()
+                .position(|name| *name == ink.name)
+                .unwrap_or(usize::MAX)
+        });
+        for (ink, after) in &self.moves {
+            let Some(from) = list.iter().position(|listed| listed.name == *ink) else {
+                continue;
+            };
+            if after
+                .as_ref()
+                .is_some_and(|after| after == ink || !list.iter().any(|l| l.name == *after))
+            {
+                continue;
+            }
+            let moved = list.remove(from);
+            let to = match after {
+                Some(after) => list
+                    .iter()
+                    .position(|listed| listed.name == *after)
+                    .map_or(list.len(), |at| at + 1),
+                None => 0,
+            };
+            list.insert(to, moved);
+        }
+        self.list = list;
+    }
+
+    /// The listed ink of `name`.
+    pub fn find(&self, name: &str) -> Option<&ListedInk> {
+        self.list.iter().find(|ink| ink.name == name)
+    }
+
+    /// The inks the composite shows, in print order (the list's): the one alone, else the list
+    /// less the hidden ones, each with its display color. Black holds whenever exactly one ink
+    /// is shown: the one alone by a right click on every page, else the only
+    /// shown ink with a plate on the page, the shown inks with none left out; with two or more
+    /// shown the switch has no effect.
+    pub fn shown(&self) -> ShownInks {
+        let shown = |name: &str| {
+            let kind = self.kind(name);
+            ShownInk {
+                name: name.to_string(),
+                color: self.shown_color(name),
+                kind,
+                opacity: kind.opacity(),
+            }
+        };
+        match self.lone() {
+            Some(lone) if self.alone.is_some() || self.black => ShownInks {
+                inks: vec![shown(lone)],
+                black: self.black,
+                ..ShownInks::default()
+            },
+            _ => ShownInks {
+                inks: self
+                    .list
+                    .iter()
+                    .filter(|ink| !self.hidden.contains(&ink.name))
+                    .map(|ink| shown(&ink.name))
+                    .collect(),
+                ..ShownInks::default()
+            },
+        }
+    }
+
+    /// Whether `color` for `ink` is the ink's own: its own color's RGB, or in Lab
+    /// its own color's Lab at one decimal; such a value clears the change.
+    pub fn own(&self, ink: &str, color: &DisplayColor) -> bool {
+        if self.find(ink).is_none() {
+            return false;
+        }
+        let (rgb, own_lab) = self.own_color(ink);
+        match color {
+            DisplayColor::Rgb(color) => rgb == Some(*color),
+            DisplayColor::Lab { lab, .. } => {
+                own_lab.is_some_and(|own| own.map(one_decimal) == lab.map(one_decimal))
+            }
+        }
+    }
+
+    /// The status line's part, message ids and their arguments, said one after another;
+    /// empty while every ink is shown in its own color and `substrate`, whether the substrate is
+    /// not white paper, is false.
+    pub fn status(&self, substrate: bool) -> Vec<(&'static str, Vec<(&'static str, String)>)> {
+        let mut parts = Vec::new();
+        // One ink alone: by a right click, or left by the eyes (another ink
+        // hidden) and by the same count as black's; in black the picture is that film whatever
+        // the eyes did.
+        let alone = self
+            .lone()
+            .filter(|_| self.alone.is_some() || self.black || !self.hidden.is_empty());
+        if let Some(alone) = alone {
+            let id = if self.black {
+                "status-inks-alone-black"
+            } else {
+                "status-inks-alone"
+            };
+            parts.push((id, vec![("ink", alone.to_string())]));
+        } else if !self.hidden.is_empty()
+            || !self.colors.is_empty()
+            || self.kinds_changed()
+            || self.order_changed()
+            || substrate
+            || self.values_from(ValueSource::File)
+            || self.values_from(ValueSource::Host)
+            || self.values_from(ValueSource::Method)
+        {
+            let all = self.list.len();
+            let shown = self
+                .list
+                .iter()
+                .filter(|ink| !self.hidden.contains(&ink.name))
+                .count();
+            parts.push((
+                "status-inks-some",
+                vec![("shown", shown.to_string()), ("all", all.to_string())],
+            ));
+        }
+        if self.values_from(ValueSource::File) {
+            parts.push(("status-inks-file", Vec::new()));
+        }
+        if self.values_from(ValueSource::Host) {
+            parts.push(("status-inks-host", Vec::new()));
+        }
+        if self.values_from(ValueSource::Method) {
+            parts.push(("status-inks-method", Vec::new()));
+        }
+        if !self.colors.is_empty() {
+            parts.push(("status-inks-recolored", Vec::new()));
+        }
+        if self.kinds_changed() {
+            parts.push(("status-inks-kinds", Vec::new()));
+        }
+        if self.order_changed() {
+            parts.push(("status-inks-order", Vec::new()));
+        }
+        if substrate {
+            parts.push(("status-inks-substrate", Vec::new()));
+        }
+        parts
+    }
+
+    /// Turns the ink alone by a right click into the hidden set it stands for: every other
+    /// listed ink hidden, it shown, whatever the eyes held before; the way back is forgotten.
+    /// An ink hidden by hand and not listed now (the list is the page's plates while the file
+    /// information is read, or for good when it is refused) stays in the set.
+    fn settle(&mut self) {
+        if let Some(alone) = self.alone.take() {
+            self.hidden
+                .extend(self.list.iter().map(|ink| ink.name.clone()));
+            self.hidden.remove(&alone);
+        }
+    }
+
+    /// Refuses an ink not listed (`ink.unknown`).
+    fn known(&self, ink: &str) -> Result<(), Error> {
+        if self.find(ink).is_some() {
+            Ok(())
+        } else {
+            Err(Error::new("ink.unknown").arg("ink", ink))
+        }
+    }
+}
+
+/// The value several entries of one source give: none, the one they agree on, or `Differ`.
+fn agreed<T: PartialEq>(values: impl Iterator<Item = T>) -> Applied<T> {
+    let mut agreed = Applied::Absent;
+    for value in values {
+        agreed = match agreed {
+            Applied::Absent => Applied::Applied(value),
+            Applied::Applied(earlier) if earlier == value => Applied::Applied(earlier),
+            _ => return Applied::Differ,
+        };
+    }
+    agreed
+}
+
+/// A file's kind as the view's.
+fn ink_kind(kind: FileKind) -> InkKind {
+    match kind {
+        FileKind::Normal => InkKind::Normal,
+        FileKind::Opaque => InkKind::Opaque,
+        FileKind::Technical => InkKind::Technical,
+        FileKind::Varnish => InkKind::Varnish,
+    }
+}
+
+/// An opacity 0–1 (clamped) on the plates' scale, ⌊v · 255 + 0.5⌋.
+fn opacity_of(value: f64) -> u8 {
+    let clamped = if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    };
+    (clamped * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
+}
+
+/// The kind a host's definition gives and its opacity: Varnish and Technical by their
+/// class; a process, spot or white ink by its `opacity`,
+/// none without it.
+fn host_kind(definition: &InkDefinition) -> Option<(InkKind, u8)> {
+    let opacity = definition.opacity.map(opacity_of);
+    match definition.kind {
+        InkClass::Varnish => Some((InkKind::Varnish, opacity.unwrap_or(0))),
+        InkClass::Technical => Some((InkKind::Technical, opacity.unwrap_or(255))),
+        _ => opacity.map(|opacity| {
+            let kind = if opacity >= 128 {
+                InkKind::Opaque
+            } else {
+                InkKind::Normal
+            };
+            (kind, opacity)
+        }),
+    }
+}
+
+/// The host's order over `base`, the file's order: each
+/// `(ink, place)` is a laydown place from 1, absolute. The inks the host places take those
+/// places, sorted by (place, place in `base`): each the first free place at or after its own
+/// (clamped to the list's length), else the last free place before it; the other inks fill the
+/// free places in `base`'s order. An ink not in `base`, or placed twice after its first, is
+/// dropped.
+pub fn host_places(base: &[String], places: &[(String, u32)]) -> Vec<String> {
+    let count = base.len();
+    // (the host's place, the place in `base`, the slot it asks for, the ink)
+    let mut placed: Vec<(u32, usize, usize, &String)> = Vec::new();
+    for (name, place) in places {
+        let Some(index) = base.iter().position(|listed| listed == name) else {
+            continue;
+        };
+        if placed.iter().any(|(_, _, _, earlier)| *earlier == name) {
+            continue;
+        }
+        let want = usize::try_from(*place)
+            .unwrap_or(usize::MAX)
+            .clamp(1, count.max(1))
+            - 1;
+        placed.push((*place, index, want, name));
+    }
+    placed.sort();
+    let mut slots: Vec<Option<&String>> = vec![None; count];
+    for (_, _, want, name) in &placed {
+        let free = (*want..count)
+            .find(|&slot| slots.get(slot).is_some_and(Option::is_none))
+            .or_else(|| {
+                (0..*want)
+                    .rev()
+                    .find(|&slot| slots.get(slot).is_some_and(Option::is_none))
+            });
+        if let Some(slot) = free.and_then(|slot| slots.get_mut(slot)) {
+            *slot = Some(*name);
+        }
+    }
+    let mut rest = base
+        .iter()
+        .filter(|name| !placed.iter().any(|(_, _, _, placed)| placed == name));
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.or_else(|| rest.next()))
+        .cloned()
+        .collect()
+}
+
+/// A Lab value at one decimal, as the commands take it.
+pub(crate) fn one_decimal(value: f32) -> f32 {
+    (value * 10.0).round() / 10.0
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct VisibleSettings {
+    ink: String,
+    on: bool,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct InkSettings {
+    ink: String,
+}
+
+/// The settings of `ink.alone`: the ink by its name or by its place, one of the two.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AloneSettings {
+    #[serde(default)]
+    ink: Option<String>,
+    /// The place in the Inks list, from 1; no ink there, nothing changes.
+    #[serde(default)]
+    place: Option<usize>,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BlackSettings {
+    on: bool,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoInkSettings {}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RgbSettings {
+    ink: String,
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LabSettings {
+    ink: String,
+    /// 0–100, one decimal.
+    l: f32,
+    /// −128–127, one decimal.
+    a: f32,
+    /// −128–127, one decimal.
+    b: f32,
+}
+
+/// A kind as `ink.kind` takes it.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum KindSetting {
+    #[default]
+    Normal,
+    Opaque,
+    Technical,
+    Varnish,
+}
+
+impl From<KindSetting> for InkKind {
+    fn from(kind: KindSetting) -> InkKind {
+        match kind {
+            KindSetting::Normal => InkKind::Normal,
+            KindSetting::Opaque => InkKind::Opaque,
+            KindSetting::Technical => InkKind::Technical,
+            KindSetting::Varnish => InkKind::Varnish,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct KindSettings {
+    ink: String,
+    kind: KindSetting,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MethodSettings {
+    ink: String,
+    /// A built-in method's id or a name; none is Not Set.
+    #[serde(default)]
+    method: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MoveSettings {
+    ink: String,
+    /// The place in the print order, 1 to the number of listed inks.
+    to: usize,
+}
+
+/// What an ink command does to the inks of the window it runs in.
+type Act<S> = fn(&mut RunContext<'_>, WindowId, &mut Inks, S) -> Result<(), Error>;
+
+/// An ink command on the window it runs in.
+struct OnInks<S> {
+    spec: Spec,
+    act: Act<S>,
+    /// Composes again only where the inks shown differ, not on any change of the inks.
+    by_shown: bool,
+}
+
+impl<S> Command for OnInks<S>
+where
+    S: Serialize + serde::de::DeserializeOwned + JsonSchema + Default + Send + Sync + 'static,
+{
+    type Settings = S;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        self.spec.clone()
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: S) -> Result<NoOutput, Error> {
+        let Some(window) = cx.window() else {
+            return Ok(NoOutput {});
+        };
+        let shown = self.by_shown.then(|| cx.session().shown_inks(window));
+        let Some(mut inks) = cx.session().take_inks(window) else {
+            return Ok(NoOutput {});
+        };
+        let before = inks.clone();
+        let done = (self.act)(cx, window, &mut inks, settings);
+        let changed = shown.is_none() && inks != before;
+        cx.session().put_inks(window, inks, changed);
+        if let Some(shown) = shown {
+            cx.session().compose_if_shown_differs(window, &shown);
+        }
+        done.map(|()| NoOutput {})
+    }
+}
+
+/// Registers the thirteen ink commands.
+pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
+    let bare = |key| Chord::new(Mods::NONE, key);
+    r.command(OnInks::<VisibleSettings> {
+        spec: Spec::new(INK_VISIBLE),
+        by_shown: false,
+        act: |_, _, inks, s| {
+            inks.known(&s.ink)?;
+            // A click on an eye changes that ink and nothing else on the screen:
+            // an ink alone first becomes the hidden set it stands for.
+            inks.settle();
+            if s.on {
+                inks.hidden.remove(&s.ink);
+            } else {
+                inks.hidden.insert(s.ink);
+            }
+            Ok(())
+        },
+    })?;
+    let mut alone = Spec::new(INK_ALONE);
+    for (place, key) in (1..).zip(PLACE_KEYS) {
+        alone = alone.also(bare(key), json!({ "place": place }));
+    }
+    r.command(OnInks::<AloneSettings> {
+        spec: alone,
+        by_shown: false,
+        act: |_, _, inks, s| {
+            match (s.ink, s.place) {
+                (Some(ink), None) => {
+                    inks.known(&ink)?;
+                    inks.toggle_alone(ink);
+                }
+                (None, Some(place)) => {
+                    let at = place.checked_sub(1).and_then(|at| inks.list.get(at));
+                    if let Some(ink) = at.map(|ink| ink.name.clone()) {
+                        inks.toggle_alone(ink);
+                    }
+                }
+                _ => {
+                    return Err(Error::new("command.settings")
+                        .arg("id", INK_ALONE.as_str())
+                        .arg("reason", "one of “ink” and “place”"));
+                }
+            }
+            Ok(())
+        },
+    })?;
+    r.command(OnInks::<NoInkSettings> {
+        spec: Spec::new(INK_ALL)
+            .menu(MenuPlace::new(MenuId::View, 5, 0))
+            .chord(bare(Key::Digit0)),
+        act: |_, _, inks, _| {
+            inks.alone = None;
+            inks.hidden.clear();
+            Ok(())
+        },
+        by_shown: false,
+    })?;
+    r.command(OnInks::<NoInkSettings> {
+        spec: Spec::new(INK_ALONE_NEXT)
+            .menu(MenuPlace::new(MenuId::View, 5, 0))
+            .chord(bare(Key::Period)),
+        act: |_, _, inks, _| {
+            inks.step(true);
+            Ok(())
+        },
+        by_shown: false,
+    })?;
+    r.command(OnInks::<NoInkSettings> {
+        spec: Spec::new(INK_ALONE_PREVIOUS)
+            .menu(MenuPlace::new(MenuId::View, 5, 0))
+            .chord(bare(Key::Comma)),
+        act: |_, _, inks, _| {
+            inks.step(false);
+            Ok(())
+        },
+        by_shown: false,
+    })?;
+    r.command(OnInks::<BlackSettings> {
+        spec: Spec::new(INK_BLACK),
+        by_shown: false,
+        act: |_, _, inks, s| {
+            inks.black = s.on;
+            Ok(())
+        },
+    })?;
+    r.command(OnInks::<RgbSettings> {
+        spec: Spec::new(INK_COLOR_RGB),
+        by_shown: false,
+        act: |_, _, inks, s| {
+            inks.known(&s.ink)?;
+            set_color(inks, s.ink, DisplayColor::Rgb([s.r, s.g, s.b]));
+            Ok(())
+        },
+    })?;
+    r.command(OnInks::<LabSettings> {
+        spec: Spec::new(INK_COLOR_LAB),
+        by_shown: false,
+        act: |cx, window, inks, s| {
+            let outside = |value: f32, low: f32, high: f32| !(low..=high).contains(&value);
+            if outside(s.l, 0.0, 100.0)
+                || outside(s.a, -128.0, 127.0)
+                || outside(s.b, -128.0, 127.0)
+            {
+                return Err(Error::new("command.settings")
+                    .arg("id", INK_COLOR_LAB.as_str())
+                    .arg("reason", "l is 0–100, a and b −128–127"));
+            }
+            inks.known(&s.ink)?;
+            let lab = [s.l, s.a, s.b].map(one_decimal);
+            let rgb = cx
+                .session()
+                .from_lab(window, lab)
+                .ok_or_else(|| Error::new("ink.lab.refused").arg("ink", s.ink.clone()))?;
+            set_color(inks, s.ink, DisplayColor::Lab { lab, rgb });
+            Ok(())
+        },
+    })?;
+    r.command(OnInks::<InkSettings> {
+        spec: Spec::new(INK_COLOR_RESET),
+        by_shown: false,
+        act: |_, _, inks, s| {
+            inks.known(&s.ink)?;
+            inks.colors.remove(&s.ink);
+            Ok(())
+        },
+    })?;
+    r.command(OnInks::<KindSettings> {
+        spec: Spec::new(INK_KIND),
+        act: |_, _, inks, s| {
+            inks.known(&s.ink)?;
+            // The source's kind clears the change.
+            let kind = InkKind::from(s.kind);
+            if kind == inks.source_kind(&s.ink) {
+                inks.kinds.remove(&s.ink);
+            } else {
+                inks.kinds.insert(s.ink, kind);
+            }
+            Ok(())
+        },
+        by_shown: false,
+    })?;
+    r.command(OnInks::<MethodSettings> {
+        spec: Spec::new(INK_METHOD),
+        act: |_, _, inks, s| {
+            inks.known(&s.ink)?;
+            let method = s.method.as_deref();
+            let choice = method.and_then(|name| inks.methods.named(name));
+            // The file's choice is no change; while the file is being read it names none.
+            if choice == inks.file_method(&s.ink) {
+                inks.chosen.remove(&s.ink);
+            } else {
+                inks.chosen.insert(s.ink, choice);
+            }
+            inks.source_kinds();
+            Ok(())
+        },
+        by_shown: true,
+    })?;
+    r.command(OnInks::<MoveSettings> {
+        spec: Spec::new(INK_ORDER_MOVE),
+        by_shown: false,
+        act: |_, _, inks, s| {
+            inks.known(&s.ink)?;
+            let count = inks.list.len();
+            if !(1..=count).contains(&s.to) {
+                return Err(Error::new("command.settings")
+                    .arg("id", INK_ORDER_MOVE.as_str())
+                    .arg("reason", format!("to is 1–{count}")));
+            }
+            let others: Vec<&str> = inks
+                .list
+                .iter()
+                .map(|ink| ink.name.as_str())
+                .filter(|name| *name != s.ink)
+                .collect();
+            let after =
+                s.to.checked_sub(2)
+                    .and_then(|at| others.get(at))
+                    .map(|name| (*name).to_string());
+            let at = inks.list.iter().position(|ink| ink.name == s.ink);
+            if at.map(|at| at + 1) != Some(s.to) {
+                inks.moves.push((s.ink, after));
+                inks.replay();
+            }
+            Ok(())
+        },
+    })?;
+    r.command(OnInks::<NoInkSettings> {
+        spec: Spec::new(INK_ORDER_RESET),
+        by_shown: false,
+        act: |_, _, inks, _| {
+            inks.moves.clear();
+            inks.replay();
+            Ok(())
+        },
+    })
+}
+
+/// Sets `ink`'s display color; its own color clears the change.
+fn set_color(inks: &mut Inks, ink: String, color: DisplayColor) {
+    if inks.own(&ink, &color) {
+        inks.colors.remove(&ink);
+    } else {
+        inks.colors.insert(ink, color);
+    }
+}

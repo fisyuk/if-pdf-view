@@ -1,0 +1,24 @@
+[package]
+name = "ifpdf-view-document"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# The test files of the file information (`testing::info_pdf`), for the tests of the crates over this one.
+testing = []
+
+[dependencies]
+ifpdf-conform = { workspace = true }
+ifpdf-host = { workspace = true }
+ifpdf-info = { workspace = true }
+ifpdf-inks = { workspace = true }
+ifpdf-model = { workspace = true }
+ifpdf-pdfx = { workspace = true }
+ifpdf-xmp = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

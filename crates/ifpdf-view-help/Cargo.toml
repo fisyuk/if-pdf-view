@@ -1,0 +1,19 @@
+[package]
+name = "ifpdf-view-help"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+ifpdf-view-commands = { path = "../ifpdf-view-commands" }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+ifpdf-host = { workspace = true }
+ifpdf-view-barcodes = { path = "../ifpdf-view-barcodes", features = ["testing"] }
+ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] }
+ifpdf-view-drawing = { path = "../ifpdf-view-drawing" }
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }

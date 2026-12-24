@@ -1,0 +1,294 @@
+//! where `Session::gauge_edge` finds the edges, through
+//! the engine: shifted by Simulate Misregistration, in the copies of a repeat cut by their frames
+//! and stepped closer by Overhang, none under a staggered cut, under the layers drawn, of the page shown
+//! alone.
+
+use std::sync::Arc;
+
+use ifpdf_view_document::testing::{
+    EDGES_LAYER, EDGES_MY, EDGES_PANEL, EDGES_TURNED, EDGES_X, OVERHANG_PAGE, OVERHANG_TRIM,
+    SEAMLESS_STEP, SEAMLESS_TRIM, STAGGERED_DIE, edges_pdf, edges_turn, overhang_pdf, seamless_pdf,
+    staggered_pdf,
+};
+use ifpdf_view_drawing::EngineRender;
+use ifpdf_view_qc::{Apart, BUDGET};
+use serde_json::json;
+
+use super::super::breaks::settle;
+use super::super::inks::points;
+use super::super::layers::on_layer;
+use super::super::over::pick;
+use super::super::{A4, Bench, Folder, Stub};
+use crate::gauge::GAUGE;
+use crate::jobs::JobError;
+use crate::session::Kind;
+use crate::{MISREGISTRATION, PointerEvent, PointerKind, SurfacePoint};
+
+const MM: f64 = 72.0 / 25.4;
+
+/// `file` in a window that shows it whole at 300 ppi, the gauge in hand, settled.
+fn opened(folder: &Folder, file: &[u8]) -> Bench {
+    let mut bench = Bench::new(Arc::new(EngineRender), 2);
+    points(&mut bench);
+    bench.session.set_area(bench.window, 900.0, 900.0, 1.0);
+    bench.open(&folder.file("edges.pdf", file));
+    settle(&mut bench);
+    bench.run("view.zoom.set", json!({ "scale": 300.0 / 72.0 }));
+    bench.run("tool.pick", json!({ "id": GAUGE }));
+    settle(&mut bench);
+    assert_eq!(bench.view().ppi(), 300);
+    bench
+}
+
+/// A logical pixel in shown points.
+fn pixel(bench: &Bench) -> f64 {
+    72.0 / f64::from(bench.view().ppi())
+}
+
+/// The place caught across a level line through `at` (shown points).
+fn level(bench: &Bench, at: [f64; 2]) -> Option<f64> {
+    bench.session.gauge_edge(bench.window, at, 0.0)
+}
+
+/// The shown point of a point of default user space.
+fn shown(bench: &Bench, [x, y]: [f64; 2]) -> [f64; 2] {
+    bench.view().shown_point(x, y).expect("the page's boxes")
+}
+
+/// The geometry walks of the window: in flight, of the view's generation.
+fn walks(bench: &Bench) -> usize {
+    let running = bench.session.running.iter();
+    running.filter(|job| job.kind == Kind::Geometry).count()
+}
+
+fn near(found: Option<f64>, meant: f64, within: f64, what: &str) {
+    let found = found.unwrap_or_else(|| panic!("{what}: caught"));
+    assert!(
+        (found - meant).abs() <= within,
+        "{what}: {found} for {meant}"
+    );
+}
+
+/// plain, shifted, repeated and lent edges; the layers and the page by the key; one walk a
+/// key, none by a move; a strip given up at its budget.
+#[test]
+fn edges_where_the_print_stands() {
+    let folder = Folder::new("146-t-g3");
+    let mut bench = opened(&folder, &edges_pdf());
+    let px = pixel(&bench);
+    let generation = bench.view().geometry.generation;
+    // One key, one walk: polls and a move start none.
+    let at = bench.view().area_point(shown(&bench, EDGES_X)).unwrap();
+    let event = PointerEvent {
+        kind: PointerKind::Move,
+        button: None,
+        mods: Default::default(),
+        surface: SurfacePoint { x: at[0], y: at[1] },
+        page: bench.view().user_point(at),
+    };
+    bench.session.pointer(bench.window, &event);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(walks(&bench), 0, "a move starts no walk");
+    assert_eq!(bench.view().geometry.generation, generation);
+    // The lone "x" from 4 pixels below its baseline, and the layer's line.
+    let [x, y] = shown(&bench, EDGES_X);
+    near(level(&bench, [x + 1.7, y + 4.0 * px]), y, 0.01, "the x");
+    let [lx, ly] = shown(&bench, EDGES_LAYER);
+    near(
+        level(&bench, [lx + 4.0, ly + 3.0 * px]),
+        ly,
+        px / 2.0,
+        "the layer",
+    );
+
+    // Simulate Misregistration at 2 mm, Yellow hidden: the M+Y text's baseline is Magenta's alone,
+    // the panel's top edge Cyan's, each where its plate stands.
+    let hash = ifpdf_view_document::sha256(&edges_pdf());
+    let down = |seed: u32, ink: &str| {
+        let apart = Apart {
+            microns: 2000,
+            document: hash,
+            seed,
+        };
+        apart.offset(ink, 300)[1]
+    };
+    let seed = (0..200).find(|seed| {
+        let (magenta, cyan) = (down(*seed, "Magenta"), down(*seed, "Cyan"));
+        let apart = (magenta - cyan).abs() >= 2;
+        let across = |dy: i32| (2..=8).contains(&dy.abs());
+        apart && across(magenta) && across(cyan)
+    });
+    let seed = seed.expect("a seed moving both 2 pixels at least, 2 apart");
+    bench.run("misregistration.apart", json!({ "apart": 2.0 }));
+    bench.run("misregistration.again", json!({ "seed": seed }));
+    bench.run("check.pick", pick(MISREGISTRATION, true));
+    bench.run("ink.visible", json!({ "ink": "Yellow", "on": false }));
+    settle(&mut bench);
+    let apart = bench.session.apart(bench.window).expect("a document");
+    assert_eq!((apart.microns, apart.seed), (2000, seed));
+    let by = |ink: &str| f64::from(apart.offset(ink, 300)[1]) * px;
+    let [mx, my] = shown(&bench, EDGES_MY);
+    let baseline = my + by("Magenta");
+    near(
+        level(&bench, [mx + 6.0, baseline + 3.0 * px]),
+        baseline,
+        px / 2.0,
+        "the M+Y text's baseline, Magenta's",
+    );
+    let [left, _, _, top] = EDGES_PANEL;
+    let [px0, py0] = shown(&bench, [left, top]);
+    let edge = py0 + by("Cyan");
+    near(
+        level(&bench, [px0 + 60.0, edge + 3.0 * px]),
+        edge,
+        px / 2.0,
+        "the panel's top edge, Cyan's",
+    );
+    bench.run("check.pick", pick(MISREGISTRATION, false));
+    bench.run("ink.visible", json!({ "ink": "Yellow", "on": true }));
+    settle(&mut bench);
+
+    // The layer hidden: read again, its line is not caught; the "x" still is.
+    let walked = bench.view().geometry.generation;
+    on_layer(&mut bench, "layer.visible", "Line", Some(false)).expect("the layer");
+    settle(&mut bench);
+    assert!(bench.view().geometry.generation > walked, "read again");
+    assert_eq!(
+        level(&bench, [lx + 4.0, ly + 3.0 * px]),
+        None,
+        "a hidden layer"
+    );
+    near(
+        level(&bench, [x + 1.7, y + 4.0 * px]),
+        y,
+        0.01,
+        "the x again",
+    );
+
+    // Another page: nothing until its geometry comes, then its own edges.
+    bench.run("view.page.next", json!({}));
+    assert_eq!(
+        level(&bench, [x + 1.7, y + 4.0 * px]),
+        None,
+        "the former page's"
+    );
+    settle(&mut bench);
+    assert_eq!(walks(&bench), 0);
+    assert!(bench.view().geometry.generation > walked + 1);
+    // Page 2 turns page 1 by 24°: the lone "x"'s turned baseline from 4 pixels below it.
+    let (size, degrees) = EDGES_TURNED;
+    let [a, b, c, d, e, f] = edges_turn(size, degrees);
+    let [ux, uy] = [EDGES_X[0] + 1.7, EDGES_X[1]];
+    let on = shown(&bench, [a * ux + c * uy + e, b * ux + d * uy + f]);
+    let [sin, cos] = ifpdf_view_qc::normal(degrees);
+    let foot = [on[0] + 4.0 * px * sin, on[1] + 4.0 * px * cos];
+    let found = bench.session.gauge_edge(bench.window, foot, degrees);
+    near(found, on[0] * sin + on[1] * cos, 0.01, "page 2's x");
+
+
+
+
+    let mut left = BUDGET;
+    let found = bench
+        .session
+        .edge_within(bench.window, foot, degrees, &mut left);
+    near(found, on[0] * sin + on[1] * cos, 0.01, "within the budget");
+    let mut short = BUDGET - left - 1;
+    let given_up = bench
+        .session
+        .edge_within(bench.window, foot, degrees, &mut short);
+    assert_eq!(given_up, None, "a strip short of its work by one: free");
+}
+
+
+
+
+#[test]
+fn edges_of_the_copies() {
+    let folder = Folder::new("146-t-g3-copies");
+    let mut bench = opened(&folder, &seamless_pdf());
+    bench.run("repeat.on", json!({ "on": true }));
+    settle(&mut bench);
+    let px = pixel(&bench);
+    let [_, _, right, _] = SEAMLESS_TRIM.map(|mm| f64::from(mm) * MM);
+    // The right copy's left half of "Step", 3 mm past the seam, from 3 pixels above its top.
+    let top = f64::from(SEAMLESS_STEP[0][1]) * MM;
+    let foot = [right + 3.0 * MM, top - 3.0 * px];
+    near(level(&bench, foot), top, px / 2.0, "the neighbor's bar");
+    // "Out" outside the home frame's right edge, its top at 20 mm: cut away with the frame.
+    let out = [right + 2.0 * MM, 20.0 * MM + 3.0 * px];
+    assert_eq!(level(&bench, out), None, "past the home frame");
+
+    // Overhang: Custom, the trim box grown by 4 mm on the right and 1.5 mm at the
+    // bottom, stepped by 4 mm and 1.5 mm closer, so the step is the trim box's sides. The left
+    // neighbor's Yellow, 2 mm out of its trim's right side over its top 2 mm, inside its frame,
+    // lies at [12, 14] × [12, 14] mm; Yellow alone shown.
+    let mut bench = opened(&folder, &overhang_pdf());
+    bench.run("repeat.on", json!({}));
+    let [l, t, r, b] = OVERHANG_TRIM.map(|mm| mm * MM);
+    let height = OVERHANG_PAGE[1] * MM;
+    let own = json!({ "page": 1, "left": l, "bottom": height - (b + 1.5 * MM),
+        "right": r + 4.0 * MM, "top": height - t });
+    bench.run("repeat.own", json!({ "rect": own }));
+    let lend = json!({ "on": true, "horizontal": 4.0, "vertical": 1.5 });
+    bench.run("repeat.overhang", lend);
+    bench.run("ink.alone", json!({ "ink": "Yellow" }));
+    settle(&mut bench);
+    let px = pixel(&bench);
+    let foot = [13.0 * MM, 14.0 * MM + 3.0 * px];
+    near(
+        level(&bench, foot),
+        14.0 * MM,
+        px / 2.0,
+        "the neighbor's overhang",
+    );
+    // Off, the copies stand 64 mm apart: the neighbor's Yellow lies at 8 mm, cut by the frame.
+    bench.run("repeat.overhang", json!({ "on": false }));
+    settle(&mut bench);
+    assert_eq!(level(&bench, foot), None, "no overhang");
+
+    // A staggered cut: the die, not the frame, decides which copy a place shows. Column 2's top
+    // step, where the copy above meets the home one: caught by the frame's grid with no cut; with
+    // the cut that step of the home page is hidden, so nothing is caught.
+    let mut bench = opened(&folder, &staggered_pdf());
+    bench.run("repeat.on", json!({}));
+    settle(&mut bench);
+    let px = pixel(&bench);
+    let [_, step] = STAGGERED_DIE[2];
+    let foot = [36.0 * MM, step * MM - 3.0 * px];
+    near(level(&bench, foot), step * MM, px, "the die's step, no cut");
+    bench.run("repeat.stagger", json!({ "on": true }));
+    settle(&mut bench);
+    let cut = bench.view().repetition().and_then(|repeat| repeat.cut);
+    assert!(cut.is_some(), "the cut in effect");
+    assert_eq!(level(&bench, foot), None, "a staggered cut");
+}
+
+/// a refusal is held for its key, asked as none; no poll starts its walk again. The
+/// engine reads `edges_pdf()`, so its walk is taken out and a refusal of its generation applied.
+#[test]
+fn a_refusal_held() {
+    let folder = Folder::new("146-refused");
+    let stub = Stub::new(A4, false);
+    let mut bench = Bench::new(stub.clone(), 2);
+    points(&mut bench);
+    bench.open(&folder.file("edges.pdf", &edges_pdf()));
+    bench.drain(&stub);
+    bench.run("tool.pick", json!({ "id": GAUGE }));
+    bench.session.poll(&bench.jobs);
+    assert_eq!(walks(&bench), 1, "the key's walk");
+    bench
+        .session
+        .running
+        .retain(|job| job.kind != Kind::Geometry);
+    let generation = bench.view().geometry.generation;
+    let refused = Err(JobError::Failed(crate::Error::new("draw.page")));
+    bench
+        .session
+        .apply_geometry(bench.window, generation, refused);
+    for _ in 0..3 {
+        bench.session.poll(&bench.jobs);
+    }
+    assert_eq!(walks(&bench), 0, "a refusal held: no walk again");
+    assert_eq!(level(&bench, shown(&bench, EDGES_X)), None);
+}

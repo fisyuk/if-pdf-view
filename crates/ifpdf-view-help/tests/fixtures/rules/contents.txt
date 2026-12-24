@@ -1,0 +1,6 @@
+hand
+find
+pictures
+whats-new
+keyboard-shortcuts
+all-commands

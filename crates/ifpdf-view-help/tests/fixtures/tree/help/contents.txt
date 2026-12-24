@@ -1,0 +1,7 @@
+start
+  zoom
+    deep
+  inks
+whats-new
+keyboard-shortcuts
+all-commands

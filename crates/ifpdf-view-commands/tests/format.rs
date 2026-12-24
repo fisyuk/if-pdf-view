@@ -1,0 +1,1369 @@
+
+
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ifpdf_view_commands::jobs::Jobs;
+use ifpdf_view_commands::{
+    Around, Content, DrawState, Error, FrameState, GuestMaker, Language, Live, Origin, PagePoint,
+    PanelView, Pressure, Registrar, RunContext, Session, Text, ViewExtension, WindowId, Zoom,
+};
+use ifpdf_view_document::testing::{pages_pdf, separation};
+use ifpdf_view_drawing::{ROUGH_K, Tile};
+use ifpdf_view_extension as wire;
+use serde_json::json;
+
+mod counting;
+use counting::Trial;
+
+mod sheet;
+#[path = "../src/problem/zip_tests.rs"]
+mod zip_tests;
+
+/// A guest that reads one format by `read`, what it answers a request about it.
+struct Reads {
+    format: wire::FormatDecl,
+    read: Read,
+}
+
+type Read = Box<
+    dyn FnMut(&mut dyn wire::Reach, &wire::Request) -> Result<wire::Response, wire::Failure> + Send,
+>;
+
+impl wire::Guest for Reads {
+    fn declare(&self) -> wire::Declaration {
+        wire::Declaration {
+            about: wire::About {
+                id: "sample".to_string(),
+                version: "1.0.0".to_string(),
+                ..Default::default()
+            },
+            formats: vec![self.format.clone()],
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        match &request {
+            wire::Request::Describe { .. } | wire::Request::Draw { .. } => {
+                (self.read)(reach, &request)
+            }
+            _ => Ok(wire::Response::Done),
+        }
+    }
+}
+
+/// View with a reader made by `make`, in a session of one window of 800 × 600 at 72 ppi a point,
+/// and a folder of its own.
+struct Bench {
+    registrar: Registrar,
+    session: Session,
+    jobs: Jobs,
+    window: WindowId,
+    folder: std::path::PathBuf,
+}
+
+impl Bench {
+    fn new(name: &str, make: GuestMaker) -> Bench {
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        registrar
+            .guest_made(Origin::BuiltIn, make)
+            .expect("the reader registers");
+        let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+        registrar
+            .give_points(&mut session)
+            .expect("the points hold");
+        let folder =
+            std::env::temp_dir().join(format!("ifpdf-view-format-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a scratch folder");
+        let mut bench = Bench {
+            registrar,
+            session,
+            jobs: Jobs::new(2, None),
+            window: WindowId(0),
+            folder,
+        };
+        bench.window = bench.window();
+        bench
+    }
+
+    fn window(&mut self) -> WindowId {
+        let window = self.session.open_window();
+        self.session.set_area(window, 800.0, 600.0, 1.0);
+        window
+    }
+
+    fn run(&mut self, window: WindowId, id: &str, settings: serde_json::Value) {
+        let mut cx = RunContext::new(&mut self.session, Some(window), &self.jobs);
+        (self.registrar.registry().run_json(&mut cx, id, settings))
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+    }
+
+    /// Writes `bytes` as the file `name` and opens it in `window`.
+    fn open(&mut self, window: WindowId, name: &str, bytes: &[u8]) {
+        let path = self.folder.join(name);
+        std::fs::write(&path, bytes).expect("the file is written");
+        let path = path.to_str().expect("a path").to_string();
+        self.run(window, "file.open", json!({ "path": path }));
+    }
+
+    /// Polls until `done`.
+    fn until(&mut self, what: &str, done: impl Fn(&Session) -> bool) {
+        let start = Instant::now();
+        while !done(&self.session) {
+            self.session.poll(&self.jobs);
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Polls until nothing runs.
+    fn settle(&mut self) {
+        self.session.poll(&self.jobs);
+        self.until("nothing runs", |session| !session.busy());
+    }
+
+    fn message(&self) -> Option<Error> {
+        self.session.view(self.window)?.message().cloned()
+    }
+
+    /// The tiles the window holds of its page at the view's ppi, in the order of the grid.
+    fn tiles(&self, window: WindowId) -> Vec<Arc<Tile>> {
+        let view = self.session.view(window).expect("the window");
+        assert_eq!(view.message(), None);
+        let mut tiles: Vec<_> = (view.held_tiles().iter())
+            .filter(|tile| tile.key.ppi == view.ppi() && tile.key.page == view.page())
+            .cloned()
+            .collect();
+        tiles.sort_by_key(|tile| (tile.key.row, tile.key.column));
+        assert!(!tiles.is_empty(), "the page is drawn");
+        tiles
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// The rectangles of a page: the place of the ink in the file (0 Magenta, 1 Varnish), its tint, and
+/// the left, top, right and bottom in points.
+type Rects = &'static [(usize, u8, [u32; 4])];
+const SIZE: [u32; 2] = [300, 280];
+/// Two pages, the second of the spot ink alone. The first page's height is over a tile's.
+const PAGES: [Rects; 2] = [
+    &[
+        (0, 102, [20, 30, 120, 90]),
+        (0, 255, [200, 200, 290, 270]),
+        (1, 153, [130, 40, 280, 180]),
+    ],
+    &[(1, 51, [10, 20, 100, 260])],
+];
+
+/// The sheet file of [`PAGES`], a sample a point.
+fn sheet_file() -> Vec<u8> {
+    let ink = |name: &str, cmyk| wire::SheetInk {
+        name: name.to_string(),
+        cmyk,
+    };
+    let page = |name: &str, inks: &[u32]| wire::Sheet {
+        name: Some(name.to_string()),
+        size: SIZE.map(f64::from),
+        bleed: None,
+        trim: None,
+        inks: inks.to_vec(),
+    };
+    let sheets = wire::Sheets {
+        pages: vec![page("Front", &[0, 1]), page("Back", &[1])],
+        inks: vec![
+            ink("Magenta", None),
+            ink("Varnish", Some([0, 500, 1000, 0])),
+        ],
+    };
+    let mut plates = Vec::new();
+    for (page, rects) in sheets.pages.iter().zip(PAGES) {
+        for ink in &page.inks {
+            let mut plate = vec![0u8; (SIZE[0] * SIZE[1]) as usize];
+            for (_, tint, [left, top, right, bottom]) in
+                rects.iter().filter(|(of, ..)| *of == *ink as usize)
+            {
+                for y in *top..*bottom {
+                    let row = (y * SIZE[0]) as usize;
+                    plate[row + *left as usize..row + *right as usize].fill(*tint);
+                }
+            }
+            plates.push(plate);
+        }
+    }
+    sheet::write(&sheets, &[SIZE; 2], &plates)
+}
+
+/// The PDF of [`PAGES`].
+fn pdf_file() -> Vec<u8> {
+    let spot = separation("Varnish", [0.0, 0.5, 1.0, 0.0]);
+    let resources = format!("<< /ColorSpace << /CS0 {spot} >> >>");
+    let pages: Vec<(String, Vec<u8>)> = (PAGES.iter())
+        .map(|rects| {
+            let mut content = String::new();
+            for (ink, tint, [left, top, right, bottom]) in *rects {
+                let tint = f64::from(*tint) / 255.0;
+                let paint = match ink {
+                    0 => format!("0 {tint} 0 0 k"),
+                    _ => format!("/CS0 cs {tint} scn"),
+                };
+                let (width, height) = (right - left, bottom - top);
+                let y = SIZE[1] - bottom;
+                content += &format!("{paint} {left} {y} {width} {height} re f\n");
+            }
+            (resources.clone(), content.into_bytes())
+        })
+        .collect();
+    pages_pdf(SIZE[0] as f32, SIZE[1] as f32, &pages)
+}
+
+/// a sheet file and a PDF of the same rectangles show the same: the page's size, the ink list,
+/// the tiles at 72 and 144 ppi but for a pixel at the rectangles' edges, the Inkspector's readings.
+/// The sheet opened again takes its tiles from the cache: its reader draws nothing.
+#[test]
+fn a_sheet_and_a_pdf_of_the_same_page_show_the_same() {
+    static DRAWS: AtomicUsize = AtomicUsize::new(0);
+    let make: GuestMaker = Arc::new(|| {
+        let mut reader = sheet::Reader::default();
+        Box::new(Reads {
+            format: sheet::declaration(),
+            read: Box::new(move |reach, request| {
+                if matches!(request, wire::Request::Draw { .. }) {
+                    DRAWS.fetch_add(1, Ordering::SeqCst);
+                }
+                reader.answer(reach, request).expect("about a format")
+            }),
+        })
+    });
+    let mut bench = Bench::new("same", make);
+    let (of_sheet, of_pdf) = (bench.window, bench.window());
+    bench.open(of_sheet, "same.sheet", &sheet_file());
+    bench.open(of_pdf, "same.pdf", &pdf_file());
+    bench.settle();
+    for page in [1usize, 2] {
+        for ppi in [72u32, 144] {
+            for window in [of_sheet, of_pdf] {
+                bench.session.go_to_page(window, |_, _| page);
+                bench
+                    .session
+                    .set_zoom(window, Zoom::Pixels(f64::from(ppi)), None);
+            }
+            bench.settle();
+            let what = format!("page {page} at {ppi} ppi");
+            let view = |window| bench.session.view(window).expect("the window");
+            let (a, b) = (view(of_sheet), view(of_pdf));
+            assert_eq!((a.page(), a.ppi(), a.pages()), (page, ppi, 2), "{what}");
+            assert_eq!(a.page_size(), b.page_size(), "{what}");
+            assert_eq!(a.page_boxes(), b.page_boxes(), "{what}");
+            let inks = |view: &ifpdf_view_commands::View| format!("{:?}", view.inks().list());
+            assert_eq!(inks(a), inks(b), "{what}");
+            same_tiles(&bench.tiles(of_sheet), &bench.tiles(of_pdf), page, &what);
+            for [x, y] in [
+                [70.0, 60.0],
+                [250.5, 230.5],
+                [200.0, 100.0],
+                [50.0, 30.0],
+                [5.0, 5.0],
+            ] {
+                let at = PagePoint {
+                    page,
+                    x,
+                    y: f64::from(SIZE[1]) - y,
+                };
+                let read = |window| bench.session.meter_at(window, at);
+                assert!(matches!(read(of_pdf), Live::Ready(_)), "{what}");
+                let read = |window| format!("{:?}", read(window));
+                assert_eq!(read(of_sheet), read(of_pdf), "{what}, at {x}, {y}");
+            }
+        }
+    }
+    let drawn = DRAWS.load(Ordering::SeqCst);
+    assert!(drawn > 0);
+    bench.open(of_sheet, "again.sheet", &sheet_file());
+    bench.settle();
+    bench.session.go_to_page(of_sheet, |_, _| 2);
+    bench.session.set_zoom(of_sheet, Zoom::Pixels(144.0), None);
+    bench.settle();
+    bench.tiles(of_sheet);
+    assert_eq!(
+        DRAWS.load(Ordering::SeqCst),
+        drawn,
+        "opened again, drawn again"
+    );
+}
+
+/// The tiles' plates are the same, name, equivalent and samples, but within a pixel of an edge of
+/// the page's rectangles.
+fn same_tiles(a: &[Arc<Tile>], b: &[Arc<Tile>], page: usize, what: &str) {
+    assert_eq!(a.len(), b.len(), "{what}");
+    for (a, b) in a.iter().zip(b) {
+        assert_eq!(a.region, b.region, "{what}");
+        let names = |tile: &Tile| -> Vec<_> {
+            (tile.plates.iter())
+                .map(|plate| (plate.name.clone(), plate.equivalent))
+                .collect()
+        };
+        assert_eq!(names(a), names(b), "{what}");
+        let scale = a.key.ppi / 72;
+        let at_edge = |x: u32, y: u32| {
+            PAGES[page - 1]
+                .iter()
+                .any(|(_, _, [left, top, right, bottom])| {
+                    let near = |v: u32, edge: &u32| v.abs_diff(edge * scale) <= 1;
+                    near(x, left) || near(x, right) || near(y, top) || near(y, bottom)
+                })
+        };
+        for (one, other) in a.plates.iter().zip(&b.plates) {
+            assert_eq!(one.samples.len(), other.samples.len(), "{what}");
+            for (at, (one_v, other_v)) in one.samples.iter().zip(&other.samples).enumerate() {
+                let at = at as u32;
+                let x = a.region.x + at % a.region.width;
+                let y = a.region.y + at / a.region.width;
+                assert!(
+                    one_v == other_v || at_edge(x, y),
+                    "{what}: {} at {x}, {y}: {one_v} and {other_v}",
+                    one.name
+                );
+            }
+        }
+    }
+}
+
+/// What a hostile reader answers a `Describe` and a `Draw`, told the samples of a plate (none for a
+/// `Describe`).
+#[derive(Clone)]
+struct Hostile {
+    describe: Answer,
+    draw: Answer,
+}
+
+type Answer =
+    Arc<dyn Fn(&mut dyn wire::Reach, usize) -> Result<wire::Response, wire::Failure> + Send + Sync>;
+
+fn answer(
+    answer: impl Fn(&mut dyn wire::Reach, usize) -> Result<wire::Response, wire::Failure>
+    + Send
+    + Sync
+    + 'static,
+) -> Answer {
+    Arc::new(answer)
+}
+
+/// Two inks, a page of 10 × 10 points of both.
+fn small() -> wire::Sheets {
+    let ink = |name: &str| wire::SheetInk {
+        name: name.to_string(),
+        cmyk: None,
+    };
+    wire::Sheets {
+        pages: vec![wire::Sheet {
+            name: None,
+            size: [10.0; 2],
+            bleed: None,
+            trim: None,
+            inks: vec![0, 1],
+        }],
+        inks: vec![ink("Black"), ink("White")],
+    }
+}
+
+fn describes(sheets: wire::Sheets) -> Answer {
+    answer(move |_, _| {
+        Ok(wire::Response::Described(wire::Described::Pages(
+            sheets.clone(),
+        )))
+    })
+}
+
+/// [`small`] changed by `change`.
+fn changed(change: impl Fn(&mut wire::Sheets)) -> Answer {
+    let mut sheets = small();
+    change(&mut sheets);
+    describes(sheets)
+}
+
+/// every answer over a limit or out of place, and a panic, fails the opening or the drawing
+/// with its own reason and is never drawn; the file is asked nothing more until it is opened again,
+/// and the extension goes on. A read outside the file is the reader's to answer for. A cancel ends
+/// a draw and leaves the file whole.
+#[test]
+fn a_hostile_reader_breaks_its_file_alone() {
+    let now: Arc<Mutex<Option<Hostile>>> = Arc::default();
+    let draws = Arc::new(AtomicUsize::new(0));
+    let make: GuestMaker = {
+        let (now, draws) = (Arc::clone(&now), Arc::clone(&draws));
+        Arc::new(move || {
+            let hostile = now.lock().unwrap().clone();
+            let draws = Arc::clone(&draws);
+            Box::new(Reads {
+                format: wire::FormatDecl {
+                    id: "sample.hostile".to_string(),
+                    name: "Hostile".to_string(),
+                    extensions: vec!["hostile".to_string()],
+                    starts: Vec::new(),
+                    gives: wire::Gives::Pages,
+                },
+                read: Box::new(move |reach, request| {
+                    let hostile = hostile.as_ref().expect("a reader made for a file");
+                    match request {
+                        wire::Request::Describe { .. } => (hostile.describe)(reach, 0),
+                        wire::Request::Draw {
+                            region: [left, top, right, bottom],
+                            ..
+                        } => {
+                            draws.fetch_add(1, Ordering::SeqCst);
+                            (hostile.draw)(reach, ((right - left) * (bottom - top)) as usize)
+                        }
+                        _ => unreachable!("only what is about a format"),
+                    }
+                }),
+            })
+        })
+    };
+    let mut bench = Bench::new("hostile", make);
+    let w = bench.window;
+    let good = answer(|reach, samples| {
+        reach.plate(0, vec![0; samples])?;
+        reach.plate(1, vec![255; samples])?;
+        Ok(wire::Response::Done)
+    });
+    let long = "x".repeat(256);
+    type Change = Box<dyn Fn(&mut wire::Sheets)>;
+    let change = |change: fn(&mut wire::Sheets)| -> Change { Box::new(change) };
+    let sheets: Vec<(&str, Change)> = vec![
+        ("0 pages", change(|s| s.pages.clear())),
+        (
+            "10001 pages",
+            change(|s| s.pages = vec![s.pages[0].clone(); 10_001]),
+        ),
+        ("0 inks", change(|s| s.inks.clear())),
+        (
+            "65 inks",
+            change(|s| {
+                let ink = |n| wire::SheetInk {
+                    name: format!("Ink {n}"),
+                    cmyk: None,
+                };
+                s.inks = (0..65).map(ink).collect();
+            }),
+        ),
+        ("the ink 1 twice", change(|s| s.pages[0].inks = vec![1, 1])),
+        (
+            "the ink 2 twice, or no",
+            change(|s| s.pages[0].inks = vec![2]),
+        ),
+        ("its size is [0.0", change(|s| s.pages[0].size[0] = 0.0)),
+        ("its size is [0.009", change(|s| s.pages[0].size[0] = 0.009)),
+        (
+            "its size is [NaN",
+            change(|s| s.pages[0].size[0] = f64::NAN),
+        ),
+        (
+            "its size is [inf",
+            change(|s| s.pages[0].size[0] = f64::INFINITY),
+        ),
+        (
+            "its size is [200000.5",
+            change(|s| s.pages[0].size[0] = 200_000.5),
+        ),
+        (
+            "a box of [NaN",
+            change(|s| s.pages[0].trim = Some([f64::NAN, 0.0, 1.0, 1.0])),
+        ),
+        (
+            "a box of [5.0",
+            change(|s| s.pages[0].bleed = Some([5.0, 0.0, 1.0, 1.0])),
+        ),
+        (
+            "page 1: a name",
+            change(|s| s.pages[0].name = Some("a\nb".to_string())),
+        ),
+        (
+            "page 1: a name",
+            change(|s| s.pages[0].name = Some("a\u{202e}b".to_string())),
+        ),
+        (
+            "page 1: a name",
+            Box::new({
+                let long = long.clone();
+                move |s| s.pages[0].name = Some(long.clone())
+            }),
+        ),
+        ("the ink 0 has no name", change(|s| s.inks[0].name.clear())),
+        (
+            "the ink 0 has no name",
+            change(|s| s.inks[0].name = "All".to_string()),
+        ),
+        (
+            "the ink 1 has no name",
+            change(|s| s.inks[1].name = "None".to_string()),
+        ),
+        (
+            "the ink 1 has no name",
+            Box::new(move |s| s.inks[1].name = long.clone()),
+        ),
+        (
+            "two inks named “Black”",
+            change(|s| s.inks[1].name = "Black".to_string()),
+        ),
+    ];
+    let mut rows: Vec<(&str, Answer)> = (sheets.into_iter())
+        .map(|(reason, of)| (reason, changed(of)))
+        .collect();
+    rows.extend([
+        (
+            "out of place to `describe`",
+            answer(|_, _| Ok(wire::Response::Done)),
+        ),
+        (
+            "the reader breaks",
+            answer(|_, _| panic!("the reader breaks")),
+        ),
+        (
+            "which the page has not",
+            answer(|reach, _| {
+                let _ = reach.plate(0, Vec::new());
+                Ok(wire::Response::Described(wire::Described::Pages(small())))
+            }),
+        ),
+    ]);
+    for (reason, describe) in rows {
+        *now.lock().unwrap() = Some(Hostile {
+            describe,
+            draw: Arc::clone(&good),
+        });
+        bench.open(w, "a.hostile", b"hostile");
+        bench.settle();
+        let error = bench
+            .message()
+            .unwrap_or_else(|| panic!("{reason}: it opened"));
+        assert_eq!(error.code, "format.failed", "{reason}: {error}");
+        assert!(
+            error.get("reason").is_some_and(|r| r.contains(reason)),
+            "{reason}: {error}"
+        );
+        assert_eq!(
+            bench.session.view(w).and_then(|v| v.document()),
+            None,
+            "{reason}"
+        );
+    }
+    assert_eq!(draws.load(Ordering::SeqCst), 0);
+
+    // Reads outside the file are told to the reader, which goes on.
+    let told: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let reads = {
+        let told = Arc::clone(&told);
+        answer(move |reach, _| {
+            let tries = [
+                (0, 0, 7),
+                (0, 7, 0),
+                (0, 0, 8),
+                (0, 8, 0),
+                (0, u64::MAX, 1),
+                (1, 0, 1),
+            ];
+            let mut list: Vec<bool> = (tries.iter())
+                .map(|(file, at, length)| reach.read(*file, *at, *length).is_ok())
+                .collect();
+            list.push(reach.ask(wire::Query::Unit).is_ok());
+            *told.lock().unwrap() = list;
+            Ok(wire::Response::Described(wire::Described::Pages(small())))
+        })
+    };
+    let draw_rows: [(&str, Answer); 8] = [
+        (
+            "a plate is missing",
+            answer(|reach, samples| {
+                reach.plate(0, vec![0; samples])?;
+                Ok(wire::Response::Done)
+            }),
+        ),
+        (
+            "a second plate of the ink 0",
+            answer(|reach, samples| {
+                // Its failure taken lightly: the call has ended all the same.
+                let _ = reach.plate(0, vec![0; samples]);
+                let _ = reach.plate(0, vec![0; samples]);
+                let _ = reach.plate(1, vec![0; samples]);
+                Ok(wire::Response::Done)
+            }),
+        ),
+        (
+            "a plate of the ink 7",
+            answer(|reach, samples| {
+                reach.plate(7, vec![0; samples])?;
+                Ok(wire::Response::Done)
+            }),
+        ),
+        (
+            " samples of ",
+            answer(|reach, samples| {
+                reach.plate(0, vec![0; samples - 1])?;
+                Ok(wire::Response::Done)
+            }),
+        ),
+        (
+            "out of place to `draw`",
+            answer(|_, _| Ok(wire::Response::Checked(true))),
+        ),
+        (
+            "the drawing breaks",
+            answer(|_, _| panic!("the drawing breaks")),
+        ),
+        (
+            "its own words",
+            answer(|_, _| Err(wire::Failure::new("sample.wrong").arg("reason", "its own words"))),
+        ),
+        (
+            "its first line its second",
+            answer(|_, _| {
+                let words = format!("its first line\r\n\u{1b}its second {}", "ю".repeat(1 << 20));
+                Err(wire::Failure::new("sample.wrong").arg("reason", words))
+            }),
+        ),
+    ];
+    for (reason, draw) in draw_rows {
+        *now.lock().unwrap() = Some(Hostile {
+            describe: Arc::clone(&reads),
+            draw,
+        });
+        bench.session.set_zoom(w, Zoom::Pixels(72.0), None);
+        draws.store(0, Ordering::SeqCst);
+        bench.open(w, "b.hostile", b"hostile");
+        bench.settle();
+        let refused = |bench: &Bench| {
+            let view = bench.session.view(w).expect("the window");
+            let DrawState::Refused(error) = view.state() else {
+                panic!("{reason}: {:?}", view.state());
+            };
+            assert_eq!(error.code, "format.failed", "{reason}: {error}");
+            let told = error.get("reason").unwrap_or_default();
+            assert!(told.contains(reason), "{reason}: {error}");
+            let fits = told.chars().count() <= 255 && !told.contains(char::is_control);
+            assert!(fits, "{reason}: {} bytes", told.len());
+        };
+        refused(&bench);
+        let asked = draws.load(Ordering::SeqCst);
+        bench.session.set_zoom(w, Zoom::Pixels(144.0), None);
+        bench.settle();
+        refused(&bench);
+        assert_eq!(draws.load(Ordering::SeqCst), asked, "{reason}: asked again");
+    }
+    let expected = [true, true, false, false, false, false, false];
+    assert_eq!(
+        *told.lock().unwrap(),
+        expected,
+        "the reads the reader was given"
+    );
+
+    // So is a read over a call's most bytes, of a file that has them.
+    let most = 16 << 20;
+    let given = Arc::clone(&told);
+    *now.lock().unwrap() = Some(Hostile {
+        describe: answer(move |reach, _| {
+            *given.lock().unwrap() = [most, most + 1]
+                .map(|length| reach.read(0, 0, length).is_ok())
+                .to_vec();
+            Ok(wire::Response::Described(wire::Described::Pages(small())))
+        }),
+        draw: Arc::clone(&good),
+    });
+    bench.open(w, "long.hostile", &vec![0; most as usize + 1]);
+    bench.settle();
+    assert_eq!(bench.message(), None);
+    assert_eq!(*told.lock().unwrap(), [true, false], "a call's most bytes");
+
+    // The canceled draw waits in its reach; the next one draws.
+    static WAITS: AtomicUsize = AtomicUsize::new(0);
+    *now.lock().unwrap() = Some(Hostile {
+        describe: describes(small()),
+        draw: answer(move |reach, samples| {
+            if WAITS.fetch_add(1, Ordering::SeqCst) == 0 {
+                loop {
+                    reach.ask(wire::Query::Canceled)?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            good(reach, samples)
+        }),
+    });
+    bench.session.set_zoom(w, Zoom::Pixels(72.0), None);
+    bench.open(w, "c.hostile", b"hostile");
+    bench.until("the reader draws", |_| WAITS.load(Ordering::SeqCst) > 0);
+    bench.session.stop_drawing(w);
+    bench.settle();
+    assert_eq!(bench.message(), None, "a cancel is no failure");
+    bench.session.set_zoom(w, Zoom::Fit, None);
+    bench.session.set_zoom(w, Zoom::Pixels(72.0), None);
+    bench.settle();
+    let tiles = bench.tiles(w);
+    let white = tiles[0].plate("White").expect("its ink");
+    assert!(
+        white.samples.iter().all(|v| *v == 255),
+        "drawn after a cancel"
+    );
+}
+
+/// The sample's reader in this process, what it is asked noted in `calls`; while `holds`, a draw waits in
+/// its reach until the reach ends it.
+fn counted(calls: &Arc<Mutex<Vec<String>>>, holds: &Arc<AtomicBool>) -> GuestMaker {
+    let (calls, holds) = (Arc::clone(calls), Arc::clone(holds));
+    Arc::new(move || {
+        let (calls, holds) = (Arc::clone(&calls), Arc::clone(&holds));
+        let mut reader = sheet::Reader::default();
+        Box::new(Reads {
+            format: sheet::declaration(),
+            read: Box::new(move |reach, request| {
+                calls.lock().unwrap().push(format!("{request:?}"));
+                while matches!(request, wire::Request::Draw { .. }) && holds.load(Ordering::SeqCst)
+                {
+                    reach.read(0, 0, 1)?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                reader.answer(reach, request).expect("about a format")
+            }),
+        })
+    })
+}
+
+/// the extension switched off with its file open ends the draw at work and asks its reader
+/// nothing more: what is drawn stays, a place that is not says the extension is off, and an opening
+/// is refused so. On again, the same view draws.
+#[test]
+fn a_file_of_an_extension_switched_off_waits_for_it() {
+    let (calls, holds): (Arc<Mutex<Vec<String>>>, _) = (Arc::default(), Arc::default());
+    let mut bench = Bench::new("off", counted(&calls, &holds));
+    let w = bench.window;
+    let switch = |bench: &mut Bench, on: bool| {
+        bench.run(w, "app.extension", json!({ "id": "sample", "on": on }));
+    };
+    let off = |bench: &Bench| {
+        let state = bench.session.view(w).expect("the window").state().clone();
+        matches!(state, DrawState::Refused(error) if error.code == "extension.off")
+    };
+    bench.open(w, "a.sheet", &sheet_file());
+    bench.settle();
+    let drawn = bench.tiles(w);
+
+    switch(&mut bench, false);
+    let before = calls.lock().unwrap().len();
+    bench.settle();
+    assert_eq!(bench.tiles(w), drawn, "what is drawn stays");
+    bench.session.go_to_page(w, |_, _| 2);
+    bench.settle();
+    assert!(off(&bench), "a page that is not drawn");
+    let other = bench.window();
+    bench.open(other, "b.sheet", &sheet_file());
+    bench.settle();
+    let refused = bench.session.view(other).and_then(|view| view.message());
+    assert_eq!(refused.map(|error| error.code), Some("extension.off"));
+    assert_eq!(calls.lock().unwrap().len(), before, "asked while off");
+
+    switch(&mut bench, true);
+    bench.settle();
+    assert!(!bench.tiles(w).is_empty(), "drawn again");
+
+    holds.store(true, Ordering::SeqCst);
+    let before = calls.lock().unwrap().len();
+    bench.session.set_zoom(w, Zoom::Pixels(144.0), None);
+    bench.until("the reader draws", |_| calls.lock().unwrap().len() > before);
+    switch(&mut bench, false);
+    bench.settle();
+    assert!(off(&bench), "the draw at work ends");
+    holds.store(false, Ordering::SeqCst);
+    switch(&mut bench, true);
+    bench.settle();
+    bench.tiles(w);
+}
+
+/// a frame that failed because the extension that reads its file was off is read
+/// to its end once it is on, with nothing asked again.
+#[test]
+fn a_frame_refused_while_the_extension_was_off_is_asked_anew() {
+    let mut bench = Bench::new("anew", counted(&Arc::default(), &Arc::default()));
+    let w = bench.window;
+    let switch = |bench: &mut Bench, on: bool| {
+        bench.run(w, "app.extension", json!({ "id": "sample", "on": on }));
+        bench.settle();
+    };
+    let frame = |bench: &Bench| {
+        let frame = bench.session.frame_held_by(w, "barcodes");
+        frame.expect("a frame").state.clone()
+    };
+    bench.open(w, "a.sheet", &sheet_file());
+    bench.settle();
+
+    switch(&mut bench, false);
+    let [right, top] = SIZE.map(|side| side / 2);
+    let rect = json!({ "page": 1, "left": 0, "bottom": 0, "right": right, "top": top });
+    bench.run(w, "barcodes.frame", rect);
+    bench.settle();
+    // Its other commands leave it as it is.
+    bench.run(w, "barcodes.list", json!({}));
+    bench.settle();
+    let held = frame(&bench);
+    assert!(
+        matches!(&held, FrameState::Failed(error) if error.code == "extension.off"),
+        "{held:?}"
+    );
+
+    switch(&mut bench, true);
+    let held = frame(&bench);
+    assert!(matches!(held, FrameState::Read), "{held:?}");
+}
+
+/// The message that an extension is off goes from every window as that extension goes on, whatever
+/// the window shows: here the Tape Measure, refused to be taken, in a window with a file of
+/// another extension and in an empty one. Another extension's switch leaves it.
+#[test]
+fn a_message_that_an_extension_is_off_goes_as_it_goes_on() {
+    const TAPE: &str = "view.tape";
+    let mut bench = Bench::new("message", counted(&Arc::default(), &Arc::default()));
+    let (w, empty) = (bench.window, bench.window());
+    let switch = |bench: &mut Bench, id: &str, on: bool| {
+        bench.run(w, "app.extension", json!({ "id": id, "on": on }));
+        bench.settle();
+    };
+    bench.open(w, "a.sheet", &sheet_file());
+    bench.settle();
+    switch(&mut bench, TAPE, false);
+    let mut cx = RunContext::new(&mut bench.session, Some(w), &bench.jobs);
+    let pick = json!({ "id": TAPE });
+    let refused = (bench.registrar.registry()).run_json(&mut cx, "tool.pick", pick);
+    let refused = refused.expect_err("the Tape Measure is off");
+    assert_eq!(
+        (refused.code, refused.get("id")),
+        ("extension.off", Some(TAPE))
+    );
+    let messages = |bench: &Bench| {
+        [w, empty].map(|window| {
+            bench
+                .session
+                .view(window)
+                .and_then(|view| view.message().cloned())
+        })
+    };
+    // As the window shows a command's refusal.
+    for window in [w, empty] {
+        bench.session.refuse(window, refused.clone());
+    }
+    for on in [false, true] {
+        switch(&mut bench, "sample", on);
+        assert_eq!(
+            messages(&bench),
+            [Some(refused.clone()), Some(refused.clone())]
+        );
+    }
+    switch(&mut bench, TAPE, true);
+    assert_eq!(messages(&bench), [None, None]);
+}
+
+
+
+#[test]
+fn a_piece_refused_and_taken_late_is_asked_anew() {
+    let [right, top] = SIZE.map(|side| side / 2);
+    let rect = json!({ "page": 1, "left": 0, "bottom": 0, "right": right, "top": top });
+    let (calls, holds): (Arc<Mutex<Vec<String>>>, Arc<AtomicBool>) = Default::default();
+    let mut bench = Bench::new("late", counted(&calls, &holds));
+    let w = bench.window;
+    bench.open(w, "a.sheet", &sheet_file());
+    bench.settle();
+    calls.lock().unwrap().clear();
+    holds.store(true, Ordering::SeqCst);
+    bench.run(w, "barcodes.frame", rect);
+    bench.until("the piece is drawn", |_| {
+        (calls.lock().unwrap().iter()).any(|call| call.starts_with("Draw"))
+    });
+    // Its job ends off, and nothing takes its result till the extension is on.
+    bench.run(w, "app.extension", json!({ "id": "sample", "on": false }));
+    std::thread::sleep(Duration::from_millis(100));
+    holds.store(false, Ordering::SeqCst);
+    bench.run(w, "app.extension", json!({ "id": "sample", "on": true }));
+    bench.settle();
+    let frame = bench.session.frame_held_by(w, "barcodes").expect("a frame");
+    assert!(matches!(frame.state, FrameState::Read), "{:?}", frame.state);
+}
+
+/// a pass refused because the extension that reads its file
+/// is off, or a block of it that ends then and is taken once it is on, is asked anew, and the page
+/// comes to its end with nothing asked again.
+#[test]
+fn a_pass_refused_or_taken_late_is_asked_anew() {
+    for late in [false, true] {
+        let (calls, holds): (Arc<Mutex<Vec<String>>>, Arc<AtomicBool>) = Default::default();
+        let mut bench = Bench::new("pass", counted(&calls, &holds));
+        let trial = Trial::open("shop.tiles", "tiles");
+        (bench.registrar.guest_module(Arc::new(trial.maker()))).expect("the module registers");
+        (bench.registrar.give_points(&mut bench.session)).expect("the points hold");
+        let w = bench.window;
+        let switch = |bench: &mut Bench, on: bool| {
+            bench.run(w, "app.extension", json!({ "id": "sample", "on": on }));
+        };
+        bench.open(w, "a.sheet", &sheet_file());
+        bench.settle();
+        if late {
+            calls.lock().unwrap().clear();
+            holds.store(true, Ordering::SeqCst);
+            bench.run(w, "tiles.read", json!({}));
+            bench.until("the block is drawn", |_| {
+                (calls.lock().unwrap().iter()).any(|call| call.starts_with("Draw"))
+            });
+            // Its job ends off, and nothing takes its result till the extension is on.
+            switch(&mut bench, false);
+            std::thread::sleep(Duration::from_millis(100));
+            holds.store(false, Ordering::SeqCst);
+        } else {
+            switch(&mut bench, false);
+            bench.settle();
+            bench.run(w, "tiles.read", json!({}));
+            bench.settle();
+            assert_eq!(trial.passes[0].taken(), [], "refused");
+        }
+        switch(&mut bench, true);
+        bench.settle();
+        let told = trial.passes[0].told();
+        let page = told.pages.values().next().expect("the page searched");
+        let blocks = page.raster.0.div_ceil(1024) * page.raster.1.div_ceil(1024);
+        assert_eq!(
+            page.blocks.len(),
+            blocks as usize,
+            "late {late}: to its end"
+        );
+    }
+}
+
+/// what a reader does not give is empty or grayed, never an error. Layers and Fonts read as of a
+/// PDF with none; Document names the format and the page, and what a PDF alone has is not in the
+/// format; smoothing and outlines have nothing to act on, a mode kept from a PDF shows the file as
+/// Preview does, and each tile is drawn once.
+#[test]
+fn what_a_reader_does_not_give_is_gray() {
+    let calls = Arc::default();
+    let mut bench = Bench::new("gray", counted(&calls, &Arc::default()));
+    let (of_sheet, of_pdf) = (bench.window, bench.window());
+    let outlined = bench.window();
+    bench.open(outlined, "kept.pdf", &pdf_file());
+    bench.settle();
+    bench.run(outlined, "view.wireframe", json!({ "on": true }));
+    bench.settle();
+    bench.open(of_sheet, "a.sheet", &sheet_file());
+    bench.settle();
+    // A part of the page, whose first picture is a rough one of a PDF alone.
+    let near = bench.window();
+    bench.open(near, "near.sheet", &sheet_file());
+    bench.settle();
+    bench.session.set_zoom(near, Zoom::Pixels(720.0), None);
+    bench.session.poll(&bench.jobs);
+    bench.until("the part is drawn", |session| {
+        let held = session.view(near).expect("the window").held_tiles();
+        assert!(held.iter().all(|tile| tile.key.k != ROUGH_K));
+        !session.busy()
+    });
+    let mut asked = calls.lock().unwrap().clone();
+    asked.retain(|request| request.starts_with("Draw"));
+    asked.sort();
+    assert!(
+        !asked.is_empty() && asked.windows(2).all(|two| two[0] != two[1]),
+        "{asked:?}"
+    );
+    for (window, name, bytes) in [
+        (of_pdf, "a.pdf", pdf_file()),
+        (outlined, "kept.sheet", sheet_file()),
+    ] {
+        bench.open(window, name, &bytes);
+    }
+    bench.settle();
+    let session = &bench.session;
+    let content = |window, panel| {
+        let panel = bench.registrar.find_panel(panel).expect("the section");
+        format!("{:?}", panel.content(&PanelView::new(session, window)))
+    };
+    for panel in ["view.layers", "view.fonts"] {
+        assert_eq!(content(of_sheet, panel), content(of_pdf, panel), "{panel}");
+    }
+    let document = content(of_sheet, "view.document");
+    assert!(
+        document.contains("\"Sample sheet\"") && document.contains("\"Front\""),
+        "{document}"
+    );
+    assert_eq!(
+        document.matches("info-not-in-format").count(),
+        5,
+        "{document}"
+    );
+    assert!(!content(of_pdf, "view.document").contains("info-not-in-format"));
+    for id in ["view.smoothing", "view.smoothing.set", "view.wireframe"] {
+        assert!(!session.command_available(of_sheet, id), "{id}");
+        assert!(session.command_available(of_pdf, id), "{id}");
+    }
+    let view = |window| session.view(window).expect("the window");
+    for window in [of_sheet, outlined] {
+        assert!(view(window).smoothing().on);
+        bench.tiles(window);
+    }
+    let shown = |window| view(window).shown().expect("a picture").rgba.clone();
+    assert!(shown(outlined) == shown(of_sheet), "a mode kept from a PDF");
+    assert_eq!(
+        session.mode_options(outlined),
+        [],
+        "no options of a mode with nothing to outline"
+    );
+}
+
+/// a spot ink to which the file gives no color is not in the picture, and Messages
+/// names it under "Not Drawn", in both languages; with a color chosen for it, or shown alone in
+/// black, the picture has it and nothing is said.
+#[test]
+fn an_ink_without_a_color_is_named_as_not_drawn() {
+    // The file of `sheet_file`, its Varnish without a color.
+    let of = |cmyk| {
+        let ink = |name: &str, cmyk| wire::SheetInk {
+            name: name.to_string(),
+            cmyk,
+        };
+        let sheets = wire::Sheets {
+            pages: vec![wire::Sheet {
+                name: None,
+                size: [40.0; 2],
+                bleed: None,
+                trim: None,
+                inks: vec![0, 1],
+            }],
+            inks: vec![ink("Magenta", None), ink("Varnish", cmyk)],
+        };
+        let plates = [vec![0; 1600], vec![255; 1600]];
+        sheet::write(&sheets, &[[40; 2]], &plates)
+    };
+    let mut bench = Bench::new("colorless", counted(&Arc::default(), &Arc::default()));
+    let (w, given) = (bench.window, bench.window());
+    bench.open(w, "none.sheet", &of(None));
+    bench.open(given, "given.sheet", &of(Some([0, 500, 1000, 0])));
+    bench.settle();
+    let messages = |bench: &Bench, window| {
+        let panel = bench.registrar.find_panel("view.messages");
+        let Content::List(items) =
+            (panel.expect("Messages")).content(&PanelView::new(&bench.session, window))
+        else {
+            panic!("a list");
+        };
+        // What the rows under the heading say, by language.
+        ["en", "ru"].map(|tag| {
+            let say = |text: &Text| match text {
+                Text::Message { key, args } => {
+                    (bench.registrar.text_tables()).get(&Language::new(tag), key, args)
+                }
+                Text::Key(key) => bench
+                    .registrar
+                    .text_tables()
+                    .get(&Language::new(tag), key, &[]),
+                _ => None,
+            };
+            // What a row says, then the note right under it; a note under no row is not a row's.
+            let mut row_before = false;
+            let said = items.iter().flat_map(|item| {
+                let under = std::mem::replace(&mut row_before, matches!(item, Content::Row { .. }));
+                match item {
+                    Content::Row { items, .. } => (items.iter())
+                        .filter_map(|item| match item {
+                            Content::Label(text) => say(text),
+                            _ => None,
+                        })
+                        .collect(),
+                    Content::Note(text) if under => say(text).into_iter().collect(),
+                    _ => Vec::new(),
+                }
+            });
+            said.collect::<Vec<String>>()
+        })
+    };
+    let picture = |bench: &Bench, window| {
+        let view = bench.session.view(window).expect("the window");
+        view.shown().expect("a picture").rgba.clone()
+    };
+    let [english, russian] = messages(&bench, w);
+    assert!(
+        english[0] == "Ink “Varnish”" && english[1].contains("no color"),
+        "{english:?}"
+    );
+    assert!(
+        russian[0] == "Краска «Varnish»" && russian[1].contains("цвет"),
+        "{russian:?}"
+    );
+    assert!(bench.session.omitted_status(w).is_some());
+    assert!(messages(&bench, given).concat().is_empty());
+    let without = picture(&bench, w);
+    assert!(without != picture(&bench, given), "the varnish is seen");
+
+    bench.run(
+        w,
+        "ink.color.rgb",
+        json!({ "ink": "Varnish", "r": 0, "g": 0, "b": 255 }),
+    );
+    bench.settle();
+    assert!(without != picture(&bench, w), "drawn in the color chosen");
+    assert!(messages(&bench, w).concat().is_empty());
+
+    bench.run(w, "ink.color.reset", json!({ "ink": "Varnish" }));
+    bench.settle();
+    assert_eq!(messages(&bench, w)[0].len(), 2);
+    bench.run(w, "ink.black", json!({ "on": true }));
+    bench.run(w, "ink.alone", json!({ "ink": "Varnish" }));
+    bench.settle();
+    assert!(without != picture(&bench, w), "alone, in black");
+    assert!(messages(&bench, w).concat().is_empty());
+}
+
+/// A guest counted as it goes.
+struct Alive(Box<dyn wire::Guest>, Arc<AtomicUsize>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.1.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl wire::Guest for Alive {
+    fn declare(&self) -> wire::Declaration {
+        self.0.declare()
+    }
+
+    fn handle(
+        &mut self,
+        reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        self.0.handle(reach, request)
+    }
+}
+
+/// an instance that drew a file stays for what is asked soon after, another page
+/// among it, and is let go once nothing has asked for a time, for which the window wakes, or at
+/// once when the memory runs short; the file draws on.
+#[test]
+fn a_reader_at_rest_is_let_go_in_time() {
+    let bench = |name: &str| {
+        let (made, gone) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let make: GuestMaker = {
+            let make = counted(&Arc::default(), &Arc::default());
+            let (made, gone) = (Arc::clone(&made), Arc::clone(&gone));
+            Arc::new(move || {
+                made.fetch_add(1, Ordering::SeqCst);
+                Box::new(Alive(make(), Arc::clone(&gone)))
+            })
+        };
+        let mut bench = Bench::new(name, make);
+        bench.session.set_around(Around::Off);
+        bench.session.set_map(false);
+        let of = |count: &AtomicUsize| count.load(Ordering::SeqCst);
+        // The guest registered is no instance of a file.
+        (bench, move || (of(&made) - 1, of(&gone)))
+    };
+    let (mut kept, counts) = bench("kept");
+    let w = kept.window;
+    kept.open(w, "a.sheet", &sheet_file());
+    kept.settle();
+    for page in [2, 1] {
+        kept.session.go_to_page(w, |_, _| page);
+        kept.session
+            .set_zoom(w, Zoom::Scale(3.0 + page as f64), None);
+        kept.settle();
+        assert!(!kept.tiles(w).is_empty());
+        assert_eq!(counts().1, 0, "none let go between two draws");
+    }
+    let wakes = kept.session.wake_at().expect("the window wakes for them");
+    assert!(wakes > Instant::now() + Duration::from_secs(5), "in a time");
+    kept.session.on_pressure(Pressure::Warning);
+    let (made, gone) = counts();
+    assert_eq!(
+        (made > 0, gone),
+        (true, made),
+        "let go as the memory runs short"
+    );
+    assert_eq!(kept.session.wake_at(), None, "nothing to wake for");
+
+    let (mut timed, counts) = bench("timed");
+    let w = timed.window;
+    timed.session.set_reader_idle(Duration::from_millis(100));
+    timed.open(w, "a.sheet", &sheet_file());
+    timed.settle();
+    assert!(!timed.tiles(w).is_empty());
+    // As the window does: nothing but the wake asks for the poll.
+    for _ in 0..5 {
+        if let Some(at) = timed.session.wake_at() {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            timed.session.poll(&timed.jobs);
+        }
+    }
+    let (made, gone) = counts();
+    assert_eq!((made > 0, gone), (true, made), "let go in time");
+}
+
+/// what names the file goes by the file's own SHA-256, not by the key of its tiles,
+/// which has its reader in it. A report takes the file and finds it the one opened; an own frame
+/// is kept for the file.
+#[test]
+fn a_file_is_told_by_its_own_hash() {
+    let make = counted(&Arc::default(), &Arc::default());
+    let mut first = Bench::new("told", make);
+    let w = first.window;
+    let bytes = sheet_file();
+    first.open(w, "a.Sheet", &bytes);
+    first.settle();
+    let hex = |hash: [u8; 32]| -> String { hash.iter().map(|b| format!("{b:02x}")).collect() };
+
+    let report = first.folder.join("report.zip");
+    let settings = json!({ "path": report.to_str().expect("a path"), "attach": true });
+    first.run(w, "log.report", settings);
+    first.until("the report is written", |_| report.is_file());
+    assert_eq!(zip_tests::system_list(&report)[0], "document.sheet");
+    let about = zip_tests::system_unzip(&report, "about.txt");
+    let about = String::from_utf8(about).expect("about.txt");
+    assert!(
+        about.contains("document.sheet: attached, its SHA-256 matches"),
+        "{about}"
+    );
+    assert!(zip_tests::system_unzip(&report, "document.sheet") == bytes);
+
+    let rect = json!({ "page": 1, "left": 10, "bottom": 10, "right": 100, "top": 100 });
+    first.run(w, "repeat.own", json!({ "rect": rect }));
+    let kept =
+        serde_json::from_str::<serde_json::Value>(&first.session.start_arrangement().to_json());
+    assert_eq!(
+        kept.expect("JSON")["own_frames"][0]["document"],
+        hex(ifpdf_view_document::sha256(&bytes))
+    );
+    first.run(w, "repeat.on", json!({ "on": false }));
+}
+
+/// A guest that declares formats, and two commands of which one takes a file.
+struct Declares(Vec<wire::FormatDecl>);
+
+impl wire::Guest for Declares {
+    fn declare(&self) -> wire::Declaration {
+        let command = |id: &str, properties: serde_json::Value| wire::CommandDecl {
+            id: id.to_string(),
+            settings: json!({ "type": "object", "properties": properties }),
+            output: json!({ "type": "object" }),
+            ..Default::default()
+        };
+        wire::Declaration {
+            about: wire::About {
+                id: "sample".to_string(),
+                version: "1.0.0".to_string(),
+                ..Default::default()
+            },
+            commands: vec![
+                command("sample.take", json!({ "path": { "type": "string" } })),
+                command("sample.look", json!({ "at": { "type": "string" } })),
+            ],
+            formats: self.0.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        _: &mut dyn wire::Reach,
+        _: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        unreachable!("nothing is opened")
+    }
+}
+
+/// the formats that would lead a file nowhere, or name one of
+/// another format's, stop the start. A row: whose the formats are, each with its extension, its
+/// leading byte and where its files go, and why the start is refused.
+#[test]
+fn a_format_that_leads_nowhere_is_refused() {
+    use Origin::{BuiltIn, Module, Outside};
+    type Format = (&'static str, &'static [u8], Option<&'static str>);
+    let plan = |to| -> Format { ("plan", b"", Some(to)) };
+    let read = |extension| -> Format { (extension, b"", None) };
+    let to_command = "gives its files to a command";
+    let rows: Vec<(Origin, Vec<Format>, Option<&str>)> = vec![
+        (Module, vec![plan("sample.take")], None),
+        (BuiltIn, vec![plan("sample.take")], None),
+        (Module, vec![read("plan"), read("plan")], None),
+        (Outside, vec![plan("sample.take")], Some(to_command)),
+        (
+            Module,
+            vec![("plan", b"P", Some("sample.take"))],
+            Some(to_command),
+        ),
+        (
+            Module,
+            vec![("pdf", b"", Some("sample.take"))],
+            Some("the extension `pdf`"),
+        ),
+        (Module, vec![read("pdf")], Some("the extension `pdf`")),
+        (
+            Module,
+            vec![plan("sample.take"), read("plan")],
+            Some("the extension `plan`"),
+        ),
+        (
+            Module,
+            vec![read("plan"), plan("sample.take")],
+            Some("the extension `plan`"),
+        ),
+        (Module, vec![plan("sample.gone")], Some("nobody registered")),
+        (Module, vec![plan("sample.look")], Some("takes no `path`")),
+        (Module, vec![plan("file.open")], Some("opens files itself")),
+    ];
+    let started = |origin: Origin, formats: &[Format]| {
+        let decl = |(at, (extension, start, to)): (usize, &Format)| wire::FormatDecl {
+            id: format!("sample.{at}"),
+            name: "Sample".to_string(),
+            extensions: vec![(*extension).to_string()],
+            starts: (!start.is_empty())
+                .then(|| wire::Start {
+                    at: 0,
+                    bytes: start.to_vec(),
+                })
+                .into_iter()
+                .collect(),
+            gives: to.map_or(wire::Gives::Pages, |id| wire::Gives::Command {
+                id: id.to_string(),
+            }),
+        };
+        let formats: Vec<_> = formats.iter().enumerate().map(decl).collect();
+        let make: GuestMaker = Arc::new(move || Box::new(Declares(formats.clone())));
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View registers");
+        registrar.guest_made(origin, make)?;
+        let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+        registrar.give_points(&mut session)?;
+        Ok::<_, Error>(session)
+    };
+    for (origin, formats, refused) in rows {
+        let row = format!("{origin:?}, {formats:?}");
+        match (started(origin, &formats), refused) {
+            (Ok(session), None) => {
+                let command = formats.iter().any(|(_, _, to)| to.is_some());
+                assert_eq!(session.goes_to_command("a.plan"), command, "{row}");
+            }
+            (Err(error), Some(refused)) => {
+                assert_eq!(error.code, "extension.failed", "{row}: {error}");
+                let reason = error.get("reason").unwrap_or_default();
+                assert!(reason.contains(refused), "{row}: {reason}");
+            }
+            (started, _) => panic!("{row}: {:?}", started.err()),
+        }
+    }
+}

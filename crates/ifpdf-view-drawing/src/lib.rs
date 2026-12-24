@@ -1,0 +1,1071 @@
+//! Pictures of pages for a screen: tiles of the
+//! engine's averaged plates at a view's exact ppi ([`Render::plates`], [`fetch`]), cached by the
+//! file's hash in memory ([`TileCache`]) and on disk ([`TileStore`]); the composite of the shown
+//! inks by the engine with the display colors multiplied over it ([`Render::composite`]), one
+//! image per view ([`ViewImage`]) and the live trial of a color ([`trial_split`],
+//! [`apply_trial`]); the page's size, raster and boxes, with cancellation and the engine's store
+//! of decoded parts kept between renders ([`Kept`]).
+//!
+//! It never touches the window or the graphics card: the Window composes the tiles, and a host
+//! builds the same tiles on a server. Every picture is the engine's sRGB preview until View's
+//! own color conversion, never called a proof.
+//!
+//!
+//!
+//! - G1, the screen fence: only the Window crate `ifpdf-view` depends, in any way, on the
+//!   toolkit, windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`,
+//!   `vello*`, `muda`, `accesskit*`); every other crate builds and tests with no display.
+//! - G2, the contract stands alone: `ifpdf-view-host` depends on no engine crate and no other
+//!   crate of View.
+//! - G3, foreign types stay inside: no public item names a type of the toolkit, the graphics
+//!   layer or the platform; types of `serde`, `serde_json` and `schemars` are the allowed data
+//!   border.
+//! - G4, lints and panics: no `unsafe`; outside tests no `unwrap`, `expect`, `panic!` or
+//!   indexing that can panic; panics unwind, and the job and command borders catch them.
+//!
+//! A picture is drawn by `ppi` alone, never by `ifpdf_render::Options::resolution`, so its level is
+//! `ppi / 72`. The document's store keeps the page's ink list
+//! across `ppi`, not across `resolution`, which is a part of the list's key: by it the first
+//! picture at every new scale would read the page's content once more.
+//!
+//! A page's boxes ([`Render::boxes`]) are the engine model's effective boxes mapped by the matrix
+//! the picture is drawn by, so the boxes, the size and the picture share one geometry.
+//!
+//!
+//! A file that is not a PDF is drawn by its format's reader, in the module `format`.
+//!
+
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use ifpdf_host::Cancel;
+use ifpdf_model::BoxKind;
+use ifpdf_preview::{PreviewOptions, SrgbLink};
+use ifpdf_render::{ColorLimits, KeptDocument, KeptStats, Limits, Options, Profiles, Window};
+use ifpdf_view_document::{Document, FileInfo};
+
+mod compose;
+mod cover;
+mod cut;
+mod edge;
+mod field;
+mod finer;
+mod format;
+mod geometry;
+mod letters;
+mod notes;
+mod overview;
+mod print;
+mod shift;
+mod store;
+mod strips;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+mod tiles;
+mod wire;
+pub mod work;
+
+pub use compose::{
+    Beneath, Composite, Look, OVER, ShownInk, ShownInks, ViewImage, apply_trial, black, blend,
+    fade_over, fold, mark_over, on_substrate, outline_over, trial_split,
+};
+pub use cover::{
+    CHECKER_CELL, CHECKER_DARK, CHECKER_LIGHT, Covered, InkKind, METALLIZED, SUBSTRATE_NEAR,
+    SUBSTRATE_SHADE, SUBSTRATE_WHITE, Substrate, SubstrateKind, VARNISH_STRENGTH, cover, shade,
+};
+pub use cut::{CUT_NEAR, Class, Cut, CutEdge, CutPanel, CutPlace, Mask};
+pub use field::{Field, Repeat, Run};
+pub use finer::{FINER_BYTES, FINER_RATIO, Finer, finer};
+pub use geometry::{Painted, PaintedEdge};
+pub use letters::{LETTER_GLYPHS, LetterFont, LetterRun, Letters};
+pub use notes::{
+    Defect, Kind, NOT_DRAWN_YET_CODE, Omission, PageNote, PageNotes, Reason, Repair, RepairReason,
+};
+pub use overview::{OVERVIEW, overview};
+pub use print::{Print, Table, print};
+pub use shift::{GAP, OVERLAP, Offsets, Part, faults, moved, part, printed, printed_cells};
+pub use store::{
+    ENGINE_REV, LevelCells, Queued, StoredLevel, TILE_DISK_BYTES, TILE_FORMAT, TileStore,
+};
+pub use tiles::{
+    AroundCall, CacheStats, Drawn, Dropped, FREED_AT_ONCE, GROUND_PIXELS, GROUND_SIDE, ImageFilter,
+    LayerChoice, MapCall, PREVIEW_OPTIONS, Plate, PlatesRequest, ROUGH_K, TILE_CACHE_BYTES, Tile,
+    TileCache, TileKey, blocks, cells_area, center_out, fetch, ground_ppi, in_map_call, in_memory,
+    lacking, lookup, quick_first, render_around, render_level, render_map, render_missing,
+    tile_cells, tile_region,
+};
+pub use wire::wire_mask;
+
+/// The side of a tile in device pixels: one grid in memory, on disk and in the surface; an
+/// engine call asks a block of 1 × 1, 2 × 2 or 4 × 4 of them.
+pub const TILE_SIDE: u32 = 256;
+
+/// A rectangle of a page raster at a ppi, in device pixels from its top left corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Why a picture was not drawn. A canceled request is dropped silently; a refused page is
+/// shown as an error.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DrawError {
+    Canceled,
+    /// The engine's or this crate's code (`draw.page`, `draw.region`, `draw.bits`, `draw.empty`)
+    /// and message.
+    Refused {
+        code: &'static str,
+        message: String,
+    },
+    /// The reader of a file that is not a PDF gave no picture: the code of View's error and its
+    /// arguments by name.
+    Reader {
+        code: &'static str,
+        args: Vec<(&'static str, String)>,
+    },
+}
+
+impl fmt::Display for DrawError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DrawError::Canceled => write!(f, "draw.canceled: the request was canceled"),
+            DrawError::Refused { code, message } => write!(f, "{code}: {message}"),
+            DrawError::Reader { code, args } => {
+                write!(f, "{code}:")?;
+                (args.iter()).try_for_each(|(name, value)| write!(f, " {name}={value}"))
+            }
+        }
+    }
+}
+
+impl std::error::Error for DrawError {}
+
+/// The bytes of the engine's store of decoded page parts per open document, outside
+/// `limits.memory` (`ifpdf_render::KeptDocument`), when the machine's memory is unknown: the
+/// session's limit is a quarter of the memory.
+pub const KEPT_BYTES: u64 = 2 << 30;
+
+/// The most bytes of a cut page record (a render that cut an image or a shading draw to its
+/// window) a window's store keeps (`ifpdf_render::Limits::cut_page_bytes`). Such a record serves
+/// only its own window again, at its own ppi and k, and View serves that window from its tiles;
+/// at 150 ppi on a production sheet one added 274.0 to 890.6 MiB a window.
+///
+///
+///
+///
+pub const CUT_PAGE_BYTES: u64 = 0;
+
+/// The engine's store of decoded page parts kept between the pictures of one document, and the
+/// bound of its cut page records, the renders' `limits.cut_page_bytes` (`preview_options`); a
+/// clone shares the store. Empty for a file that is not a PDF.
+#[derive(Clone)]
+pub struct Kept(Option<KeptDocument>, u64);
+
+impl Kept {
+    /// A store for `document` holding at most `bytes`, its cut page records under the engine's
+    /// default bound (every one kept): a store that is not a window's (a search's).
+    pub fn new(document: &Document, bytes: u64) -> Kept {
+        Kept::with_cut_pages(document, bytes, Limits::default().cut_page_bytes)
+    }
+
+    /// A store for `document` holding at most `bytes`, each cut page record kept only up to
+    /// `cut_page_bytes` (a window's store: [`CUT_PAGE_BYTES`]).
+    pub fn with_cut_pages(document: &Document, bytes: u64, cut_page_bytes: u64) -> Kept {
+        Kept(
+            (document.engine()).map(|engine| KeptDocument::new(engine.clone(), bytes)),
+            cut_page_bytes,
+        )
+    }
+
+    /// The engine's counters of the store; none for a file that is not a PDF.
+    fn counted(&self) -> KeptStats {
+        self.0.as_ref().map(KeptDocument::stats).unwrap_or_default()
+    }
+
+    /// The bytes the store holds.
+    pub fn held(&self) -> u64 {
+        self.counted().held
+    }
+
+    /// The renders the store served from a page record.
+    ///
+    pub fn page_hits(&self) -> u64 {
+        self.counted().page_hits
+    }
+
+    /// The renders the store served from a prepared page.
+    ///
+    pub fn prepared_hits(&self) -> u64 {
+        self.counted().prepared_hits
+    }
+
+    /// The page records the store holds.
+    pub fn pages(&self) -> u64 {
+        self.counted().pages
+    }
+
+    /// The path sites and text paints those renders served by the outside work on record.
+    ///
+    pub fn shortcuts(&self) -> u64 {
+        self.counted().shortcuts
+    }
+
+    /// The paints those renders passed without a visit, their boxes missing the window.
+    ///
+    pub fn units_skipped(&self) -> u64 {
+        self.counted().units_skipped
+    }
+
+    /// The times a render took the page's ink list from the store in place of a pass over the
+    /// content: the first one at another ppi, at another k, a rough one.
+    ///
+    pub fn census_hits(&self) -> u64 {
+        self.counted().census_hits
+    }
+
+    /// The renders from a prepared page made again, for they refused after taking a shading or an
+    /// image record from it.
+    pub fn redone(&self) -> u64 {
+        self.counted().redone
+    }
+
+    /// Drops every entry of the store.
+    pub fn clear(&self) {
+        if let Some(kept) = &self.0 {
+            kept.clear();
+        }
+    }
+
+    /// The store's counters now: a copy the engine makes
+    /// under its store's lock.
+    pub fn stats(&self) -> KeptCounts {
+        let stats = self.counted();
+        KeptCounts {
+            held: stats.held,
+            items: stats.items,
+            pages: stats.pages,
+            evicted: stats.evicted,
+            hits: stats.hits,
+            misses: stats.misses,
+            page_hits: stats.page_hits,
+            prepared_hits: stats.prepared_hits,
+            prepared_held: stats.prepared_held,
+            cut_pages_dropped: stats.cut_pages_dropped,
+        }
+    }
+}
+
+/// A kept store's counters, View's own copy of the engine's (the timing log's `store`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeptCounts {
+    pub held: u64,
+    pub items: u64,
+    pub pages: u64,
+    pub evicted: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub page_hits: u64,
+    pub prepared_hits: u64,
+    /// The bytes the prepared pages hold (of `held`).
+    pub prepared_held: u64,
+    /// The cut page records not kept, over the store's bound.
+    pub cut_pages_dropped: u64,
+}
+
+impl fmt::Debug for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Kept")
+    }
+}
+
+/// A painter of pages: the engine for the application and a server, a stub of fixed pixels for
+/// the window's tests.
+pub trait Render: Send + Sync {
+    /// The plates of the request's region (on the tile grid, within the raster), cut into
+    /// tiles, every key with the k the engine took.
+    fn plates(&self, document: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError>;
+    /// [`Self::plates`] with the engine's notes of the page:
+    /// empty by default, as a stub has none.
+    fn plates_noted(
+        &self,
+        document: &Document,
+        request: &PlatesRequest,
+    ) -> Result<(Vec<Tile>, PageNotes), DrawError> {
+        self.plates(document, request)
+            .map(|tiles| (tiles, PageNotes::default()))
+    }
+    /// A tile's composite of the shown inks.
+    fn composite(
+        &self,
+        document: &Document,
+        tile: &Tile,
+        shown: &ShownInks,
+    ) -> Result<Composite, DrawError>;
+    /// The screen color of an ink alone at 100 %, from its CMYK equivalent.
+    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError>;
+    /// A Lab D50 color in the display's sRGB.
+    #[allow(clippy::wrong_self_convention)]
+    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError>;
+    /// A display sRGB color in Lab D50.
+    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError>;
+    /// The sides in points of the box a picture shows, after `/UserUnit` and the `/Rotate` swap.
+    fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError>;
+    /// The width and height of the page raster at `ppi`, as a picture's region counts them.
+    fn raster(&self, document: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError>;
+    /// The page's boxes as shown; by default the engine's reading ([`engine_boxes`]).
+    fn boxes(&self, document: &Document, page: usize) -> Result<PageBoxes, DrawError> {
+        engine_boxes(document, page)
+    }
+    /// The file information; by default [`Document::info`], which a set `cancel` ends soon.
+    /// The session's one seam to the engine, so the tests' stubs reach the gathering too.
+    fn info(&self, document: &Document, cancel: &Cancel) -> FileInfo {
+        document.info(cancel)
+    }
+}
+
+/// A rectangle as the page is shown: points from the top left of the shown box (the crop box),
+/// y down, after `/Rotate` and `/UserUnit`; left ≤ right, top ≤ bottom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShownRect {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl ShownRect {
+    pub fn width(&self) -> f64 {
+        self.right - self.left
+    }
+
+    pub fn height(&self) -> f64 {
+        self.bottom - self.top
+    }
+}
+
+/// One box of a page as shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShownBox {
+    /// The effective box (ISO 32000-2:2020, 14.11.2).
+    pub rect: ShownRect,
+    /// Given in the file: Media always; Crop its own or inherited.
+    pub declared: bool,
+}
+
+/// The five boxes of a page as shown, with its `/Rotate` and `/UserUnit`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageBoxes {
+    pub media: ShownBox,
+    pub crop: ShownBox,
+    pub bleed: ShownBox,
+    pub trim: ShownBox,
+    pub art: ShownBox,
+    /// `/Rotate`: 0, 90, 180, 270.
+    pub rotate: u16,
+    /// `/UserUnit`, 1 when absent.
+    pub user_unit: f64,
+    /// The device matrix `[a, b, c, d, e, f]` of the page's geometry: default user space to
+    /// points from the shown box's top left, y down (`x' = a·x + c·y + e`,
+    /// `y' = b·x + d·y + f`), after `/Rotate` and `/UserUnit`; the boxes are shown by it. The
+    /// points are exact: the engine's whole-pixel rounding of the raster's height at 72 ppi is
+    /// taken out of `f` ([`engine_boxes`]), so the shown crop box's bottom stands at the page's
+    /// own height (`Render::size`) and its top at 0, as in a picture at any finer ppi.
+    pub device: [f64; 6],
+}
+
+/// The engine's reading of a PDF page's boxes (a file that is not a PDF gives its own): each box the model's effective box, `declared` when
+/// the model has it declared; the four corners through the device matrix of the page's geometry
+/// at 72 ppi (whose pixels are points), the matrix the picture is drawn by, less the engine's
+/// rounding; the shown rectangle is their bounds. A box whose corners or whose shown width or
+/// height are not finite is refused as `draw.boxes`.
+///
+/// The engine rounds the raster's height to whole pixels at every ppi and stands the page on the
+/// raster's bottom row, so at 72 ppi the rows of the matrix are moved by up to half a point from
+/// the page's own: a picture at a finer ppi has the same rounding as a part of its pixel. The
+/// matrix's translation `f` is the raster's height plus terms that are exact, so the rounding
+/// is taken out of `f` alone: the page's height less the raster's.
+pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawError> {
+    if let Some(file) = document.format() {
+        return format::boxes(file.as_ref(), page);
+    }
+    let page = page_of(document, page)?;
+    let geometry = ifpdf_render::geometry(&page, &box_options(72))
+        .map_err(engine_error)?
+        .value;
+    let height = geometry
+        .media
+        .map(|media| media.size[1])
+        .ok_or_else(|| refused("draw.empty", "the page has no box"))?;
+    let mut device = geometry.device;
+    device[5] += height - f64::from(geometry.height);
+    let [a, b, c, d, e, f] = device;
+    let shown = |kind: BoxKind| -> Result<ShownBox, DrawError> {
+        let model = |error: ifpdf_model::Error| refused(error.code(), error);
+        let rect = page.effective(kind).map_err(model)?.value;
+        let declared = page.declared(kind).map_err(model)?.value.is_some();
+        let corners = [
+            [rect.left, rect.bottom],
+            [rect.right, rect.bottom],
+            [rect.right, rect.top],
+            [rect.left, rect.top],
+        ]
+        .map(|[x, y]| [a * x + c * y + e, b * x + d * y + f]);
+        if corners.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(refused(
+                "draw.boxes",
+                format!("the {kind:?} box is not finite: {rect:?}"),
+            ));
+        }
+        let xs = corners.map(|[x, _]| x);
+        let ys = corners.map(|[_, y]| y);
+        let least = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
+        let most = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        let shown = ShownRect {
+            left: least(xs),
+            top: least(ys),
+            right: most(xs),
+            bottom: most(ys),
+        };
+        if !shown.width().is_finite() || !shown.height().is_finite() {
+            return Err(refused(
+                "draw.boxes",
+                format!("the {kind:?} box's extent is not finite: {rect:?}"),
+            ));
+        }
+        Ok(ShownBox {
+            rect: shown,
+            declared,
+        })
+    };
+    Ok(PageBoxes {
+        media: shown(BoxKind::Media)?,
+        crop: shown(BoxKind::Crop)?,
+        bleed: shown(BoxKind::Bleed)?,
+        trim: shown(BoxKind::Trim)?,
+        art: shown(BoxKind::Art)?,
+        rotate: page.rotate(),
+        user_unit: page.user_unit(),
+        device,
+    })
+}
+
+/// The engine's renderer. Every page is the crop box (ISO 32000-2:2020, 14.11.2; absent, the
+/// media box).
+///
+///
+///
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EngineRender;
+
+impl Render for EngineRender {
+    /// A plates call under the request's spot ceiling, by [`spot_tries`].
+    fn plates(&self, document: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+        self.plates_noted(document, request).map(|(tiles, _)| tiles)
+    }
+
+    /// The plates with the page's notes: the call's warnings without `render.aa`.
+    fn plates_noted(
+        &self,
+        document: &Document,
+        request: &PlatesRequest,
+    ) -> Result<(Vec<Tile>, PageNotes), DrawError> {
+        if let Some(file) = document.format() {
+            let tiles = format::plates(document, file.as_ref(), request)?;
+            return Ok((tiles, PageNotes::default()));
+        }
+        // The pages whose census ceiling the engine refused, by the document's hash: rare.
+        static REFUSED: Mutex<Vec<([u8; 32], usize)>> = Mutex::new(Vec::new());
+        spot_tries(&REFUSED, document.hash(), request, |request| {
+            self.plates_at(document, request, None)
+        })
+    }
+
+    fn composite(
+        &self,
+        _: &Document,
+        tile: &Tile,
+        shown: &ShownInks,
+    ) -> Result<Composite, DrawError> {
+        if shown.black {
+            let name = shown.inks.first().map_or("", |ink| ink.name.as_str());
+            return Ok(black(tile, name));
+        }
+        let summed: Vec<&str> = shown
+            .inks
+            .iter()
+            .filter(|ink| ink.color.is_none())
+            .map(|ink| ink.name.as_str())
+            .collect();
+        let planes: Vec<ifpdf_render::Plane> = tile
+            .plates
+            .iter()
+            .filter(|plate| summed.contains(&plate.name.as_str()))
+            .map(|plate| ifpdf_render::Plane {
+                name: ifpdf_model::Name::new(plate.name.as_bytes()),
+                samples: ifpdf_render::Samples::U8(plate.samples.clone()),
+                equivalent: plate.equivalent,
+            })
+            .collect();
+        let (width, height) = (tile.region.width, tile.region.height);
+        let plates = ifpdf_render::Plates {
+            width,
+            height,
+            bits: ifpdf_render::Bits::Eight,
+            capacity: planes.len().saturating_sub(4),
+            free: 0,
+            planes,
+            shared: None,
+        };
+        let composed = ifpdf_preview::compose(&plates, 1, width, height, false);
+        let (_, link) = engine_link()?;
+        let rgb = link.convert(&composed.cmyk).map_err(preview_error)?;
+        let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
+        for [r, g, b] in rgb.as_chunks::<3>().0 {
+            rgba.extend_from_slice(&[*r, *g, *b, 255]);
+        }
+        fold(&mut rgba, tile, shown);
+        edge::even(&mut rgba, tile, shown);
+        Ok(Composite::of(tile, rgba))
+    }
+
+    fn swatch(&self, _: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
+        let cmyk =
+            equivalent.map(|e| u8::try_from((255 * u32::from(e) / 32760).min(255)).unwrap_or(255));
+        let (_, link) = engine_link()?;
+        let rgb = link.convert(&cmyk).map_err(preview_error)?;
+        match rgb.as_slice() {
+            [r, g, b] => Ok([*r, *g, *b]),
+            _ => Err(refused("draw.swatch", "the link gave no color")),
+        }
+    }
+
+    fn from_lab(&self, _: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        engine_link()?.1.from_lab(lab).map_err(preview_error)
+    }
+
+    fn to_lab(&self, _: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        engine_link()?.1.to_lab(rgb).map_err(preview_error)
+    }
+
+    fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+        if let Some(file) = document.format() {
+            return format::size(file.as_ref(), page);
+        }
+        let page = page_of(document, page)?;
+        let geometry = ifpdf_render::geometry(&page, &box_options(72))
+            .map_err(engine_error)?
+            .value;
+        let size = geometry
+            .media
+            .map(|media| media.size)
+            .ok_or_else(|| refused("draw.empty", "the page has no box"))?;
+        if size.iter().all(|side| side.is_finite() && *side > 0.0) {
+            Ok(size)
+        } else {
+            Err(refused(
+                "draw.empty",
+                format!("the page's box is {size:?} pt"),
+            ))
+        }
+    }
+
+    fn raster(&self, document: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+        if let Some(file) = document.format() {
+            return format::raster(file.as_ref(), page, ppi);
+        }
+        let page = page_of(document, page)?;
+        let geometry = ifpdf_render::geometry(&page, &box_options(ppi))
+            .map_err(engine_error)?
+            .value;
+        if geometry.width == 0 || geometry.height == 0 {
+            return Err(refused(
+                "draw.empty",
+                format!(
+                    "the raster is {} × {} pixels",
+                    geometry.width, geometry.height
+                ),
+            ));
+        }
+        Ok((geometry.width, geometry.height))
+    }
+}
+
+/// A plates call's failure, the spot ceiling's refusal apart.
+enum Failure {
+    /// The engine's refusal `spots`: the page's spot planes exceed the request's ceiling.
+    Spots(DrawError),
+    Other(DrawError),
+}
+
+impl Failure {
+    fn error(self) -> DrawError {
+        match self {
+            Failure::Spots(error) | Failure::Other(error) => error,
+        }
+    }
+}
+
+impl From<DrawError> for Failure {
+    fn from(error: DrawError) -> Failure {
+        Failure::Other(error)
+    }
+}
+
+/// A plates call under the census's spot ceiling.
+/// `call` is one engine call at its request's ceiling; `refused` holds the (document
+/// `hash`, page) pairs whose census ceiling the engine refused.
+///
+/// - The census's count is tried only below the engine's own ceiling, the one `None` gives
+///   (`Options::new` takes `ColorLimits::for_ppi`): a count above it would let a page draw that
+///   `None` refuses, so the output would change with the census; a count equal to it is `None`
+///   already.
+/// - A page in `refused` goes at `None` at once, without the refused call first.
+/// - On the refusal `spots` the page enters `refused`, logged once, and the call runs once more
+///   at `None`: a stale census, or a page the engine reads otherwise.
+///
+/// The ceiling changes no plate sample at a given k. The engine reserves (4 + spots) · w · h, so
+/// near the memory limit the ceiling can change the k taken or a memory refusal.
+///
+fn spot_tries<T>(
+    refused: &Mutex<Vec<([u8; 32], usize)>>,
+    hash: [u8; 32],
+    request: &PlatesRequest,
+    call: impl Fn(&PlatesRequest) -> Result<T, Failure>,
+) -> Result<T, DrawError> {
+    let page = (hash, request.page);
+    let refused = || refused.lock().unwrap_or_else(PoisonError::into_inner);
+    let engine = ColorLimits::for_ppi(request.ppi).spots;
+    let tried = request
+        .spots
+        .filter(|&spots| spots < engine && !refused().contains(&page));
+    if tried.is_some() {
+        match call(request) {
+            Err(Failure::Spots(error)) => {
+                let first = {
+                    let mut refused = refused();
+                    let first = !refused.contains(&page);
+                    if first {
+                        refused.push(page);
+                    }
+                    first
+                };
+                if first {
+                    tracing::info!(
+                        page = request.page,
+                        spots = tried,
+                        %error,
+                        "the census's spot ceiling refused: the engine's own from now on"
+                    );
+                }
+            }
+            result => return result.map_err(Failure::error),
+        }
+    }
+    match request.spots {
+        None => call(request),
+        Some(_) => call(&PlatesRequest {
+            spots: None,
+            ..request.clone()
+        }),
+    }
+    .map_err(Failure::error)
+}
+
+impl EngineRender {
+    /// One plates call at the request's spot ceiling, without [`Render::plates`]' retry.
+    #[doc(hidden)]
+    pub fn plates_once(
+        &self,
+        document: &Document,
+        request: &PlatesRequest,
+    ) -> Result<Vec<Tile>, DrawError> {
+        self.plates_at(document, request, None)
+            .map(|(tiles, _)| tiles)
+            .map_err(Failure::error)
+    }
+
+    /// [`Self::plates_once`] at `threads` threads, in place of the budget's grant and with no
+    /// least of 2.
+    #[doc(hidden)]
+    pub fn plates_threads(
+        &self,
+        document: &Document,
+        request: &PlatesRequest,
+        threads: usize,
+    ) -> Result<Vec<Tile>, DrawError> {
+        self.plates_at(document, request, Some(threads))
+            .map(|(tiles, _)| tiles)
+            .map_err(Failure::error)
+    }
+
+    /// One plates call: at `threads` threads, or with `None` at the budget's grant, where it may
+    /// go in strips ([`strips`], [`work::with_strips`]).
+    fn plates_at(
+        &self,
+        document: &Document,
+        request: &PlatesRequest,
+        threads: Option<usize>,
+    ) -> Result<(Vec<Tile>, PageNotes), Failure> {
+        let page = page_of(document, request.page)?;
+        let raster = self.raster(document, request.page, request.ppi)?;
+        let region = request.region;
+        let cells = tile_cells(region, raster)?;
+        let inside = |cell: Region| {
+            cell.x >= region.x
+                && cell.y >= region.y
+                && cell.x + cell.width <= region.x.saturating_add(region.width)
+                && cell.y + cell.height <= region.y.saturating_add(region.height)
+        };
+        if !cells
+            .iter()
+            .all(|(column, row)| inside(tile_region(*column, *row, raster)))
+        {
+            return Err(refused(
+                "draw.region",
+                format!("the region {region:?} is not on the tile grid of {raster:?}"),
+            )
+            .into());
+        }
+        // The call's threads from the process's budget, held for its whole run; they
+        // leave the budget's counts once the call's flag is set.
+        let Some(threads) = threads else {
+            let budget = work::Budget::process();
+            let grant = budget.call(budget.threads(), &request.cancel);
+            let parts = strips::cut(region, work::strips_most(), grant.threads());
+            let (drawn, strips) = strips::run(
+                region,
+                &parts,
+                grant.threads(),
+                || canceled(&request.cancel),
+                |region, threads| self.plates_in(document, &page, raster, request, region, threads),
+            );
+            work::went_in(strips);
+            let mut drawn = drawn?.into_iter();
+            let (mut tiles, mut notes) = drawn.next().unwrap_or_default();
+            for (more, noted) in drawn {
+                tiles.extend(more);
+                notes.union(&noted);
+            }
+            return Ok((tiles, notes));
+        };
+        self.plates_in(document, &page, raster, request, region, threads)
+    }
+
+    /// One engine call: the tiles and the notes of `region`, on the tile grid within the request's,
+    /// at `threads` threads.
+    fn plates_in(
+        &self,
+        document: &Document,
+        page: &ifpdf_model::Page<'_>,
+        raster: (u32, u32),
+        request: &PlatesRequest,
+        region: Region,
+        threads: usize,
+    ) -> Result<(Vec<Tile>, PageNotes), Failure> {
+        let cells = tile_cells(region, raster)?;
+        let (profiles, _) = engine_link()?;
+        let mut options = preview_options(
+            request.ppi,
+            region,
+            request.kept.as_ref(),
+            &request.cancel,
+            profiles,
+            threads,
+        )?;
+        options.render.layers = request.drawn.layers.engine();
+        options.render.image_filter = match request.drawn.images {
+            ImageFilter::Document => ifpdf_render::ImageFilter::Document,
+            ImageFilter::Off => ifpdf_render::ImageFilter::Off,
+        };
+        if let Some(spots) = request.spots {
+            options.render.color.spots = spots;
+        }
+        options.render.rough_window = request.rough;
+        let preview = ifpdf_preview::preview_plates_max_k(
+            engine_of(document)?,
+            page,
+            &options,
+            request.max_k,
+        )
+        .map_err(|error| match error {
+            ifpdf_render::Error::Limit { what: "spots", .. } => Failure::Spots(engine_error(error)),
+            error => Failure::Other(engine_error(error)),
+        })?;
+        let notes = PageNotes::of_engine(&preview.warnings, &preview.omitted, &preview.repaired);
+        let plates = preview.plates;
+        if plates.width != region.width || plates.height != region.height {
+            return Err(refused(
+                "draw.region",
+                format!(
+                    "the engine gave {} × {} plates for the region {region:?}",
+                    plates.width, plates.height
+                ),
+            )
+            .into());
+        }
+        let planes = plates
+            .planes
+            .into_iter()
+            .map(|plane| match plane.samples {
+                ifpdf_render::Samples::U8(samples) => Ok((
+                    ifpdf_view_document::info::name(plane.name.as_bytes()),
+                    plane.equivalent,
+                    samples,
+                )),
+                ifpdf_render::Samples::U16(_) => Err(refused("draw.bits", "16-bit plates")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let hash = document.hash();
+        let tiles = format::cut_tiles(&cells, raster, region, &planes, |column, row| TileKey {
+            hash,
+            options: request.drawn.options(),
+            page: request.page,
+            ppi: request.ppi,
+            k: preview.k,
+            column,
+            row,
+        });
+        Ok((tiles, notes))
+    }
+}
+
+/// The options of a preview or its plates: `ppi` alone (no `resolution`), the limits of that
+/// ppi with the store's bound of its cut page records (with no store, the engine's default), the
+/// crop box, the region as the engine's window, the document's store, the request's own
+/// cancel flag (a clone that shares it), `threads` (the call's grant, at least 2, since a kept
+/// page record serves only renders with more than one thread), and the process's one `Profiles`
+/// value, the one its sRGB link is built from (links compare sets by pointer).
+fn preview_options(
+    ppi: u32,
+    region: Region,
+    kept: Option<&Kept>,
+    cancel: &Cancel,
+    profiles: &Profiles,
+    threads: usize,
+) -> Result<PreviewOptions, DrawError> {
+    let mut render = box_options(ppi);
+    render.window = Some(window(region)?);
+    if let Some(kept) = kept {
+        render.kept = kept.0.clone();
+        render.limits.cut_page_bytes = kept.1;
+    }
+    render.cancel = cancel.clone();
+    render.threads = threads;
+    render.profiles = profiles.clone();
+    Ok(PreviewOptions {
+        render,
+        ..PreviewOptions::default()
+    })
+}
+
+
+
+fn engine_link() -> Result<&'static (Profiles, SrgbLink), DrawError> {
+    static LINK: OnceLock<Result<(Profiles, SrgbLink), DrawError>> = OnceLock::new();
+    LINK.get_or_init(|| {
+        let profiles = Profiles::default();
+        SrgbLink::new(&profiles)
+            .map(|link| (profiles, link))
+            .map_err(preview_error)
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn preview_error(error: impl fmt::Display) -> DrawError {
+    refused("draw.link", error)
+}
+
+/// The options that fix a page's raster: `ppi`, its limits and the crop box. A picture's
+/// options add to these only what changes no geometry.
+fn box_options(ppi: u32) -> Options {
+    let mut options = Options::new(ppi);
+    options.resolution = None;
+    options.page_box = BoxKind::Crop;
+    options
+}
+
+/// The engine's window of a region.
+fn window(region: Region) -> Result<Window, DrawError> {
+    let x = i32::try_from(region.x);
+    let y = i32::try_from(region.y);
+    match (x, y) {
+        (Ok(x), Ok(y)) if region.width > 0 && region.height > 0 => Ok(Window {
+            x,
+            y,
+            width: region.width,
+            height: region.height,
+        }),
+        _ => Err(refused(
+            "draw.region",
+            format!("no such region: {region:?}"),
+        )),
+    }
+}
+
+/// The engine's document; a file that is not a PDF is refused.
+pub(crate) fn engine_of(document: &Document) -> Result<&Arc<ifpdf_model::Document>, DrawError> {
+    (document.engine()).ok_or_else(|| refused("draw.format", "the file is not a PDF"))
+}
+
+fn page_of(document: &Document, page: usize) -> Result<ifpdf_model::Page<'_>, DrawError> {
+    match engine_of(document)?.page(page) {
+        Some(Ok(page)) => Ok(page),
+        Some(Err(error)) => Err(refused(error.code(), error)),
+        None => Err(refused("draw.page", "no such page")),
+    }
+}
+
+fn engine_error(error: ifpdf_render::Error) -> DrawError {
+    match error {
+        ifpdf_render::Error::Cancelled => DrawError::Canceled,
+        error => refused(error.code(), error),
+    }
+}
+
+/// Whether a job's cancel flag is set (the engine's `Cancel`).
+pub fn canceled(cancel: &Cancel) -> bool {
+    cancel.is_cancelled()
+}
+
+pub(crate) fn refused(code: &'static str, message: impl fmt::Display) -> DrawError {
+    DrawError::Refused {
+        code,
+        message: message.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the preview's cancel flag is the request's own: setting the request's flag after
+    /// the options are built cancels the options' flag too.
+    #[test]
+    fn preview_options_share_the_request_cancel() {
+        let cancel = Cancel::new();
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        let options = preview_options(72, region, None, &cancel, &Profiles::default(), 2)
+            .expect("the region is a window");
+        assert!(!options.render.cancel.is_cancelled());
+        cancel.cancel();
+        assert!(options.render.cancel.is_cancelled());
+    }
+
+    /// the engine's options take the store's own bound of its cut page records, a
+    /// window's store's as given and `Kept::new`'s the engine's default (every record kept).
+    /// Defect: the bound left out of the options, a constant used in place of the store's, or
+    /// `Kept::new` given the windows' bound, so a search's store drops its cut records.
+    #[test]
+    fn preview_options_take_the_stores_cut_page_bound() {
+        let document = crate::tiles::tests::document(0);
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        let bound = |kept: &Kept| {
+            preview_options(
+                72,
+                region,
+                Some(kept),
+                &Cancel::new(),
+                &Profiles::default(),
+                2,
+            )
+            .expect("the region is a window")
+            .render
+            .limits
+            .cut_page_bytes
+        };
+        let window = Kept::with_cut_pages(&document, KEPT_BYTES, 0);
+        assert_eq!(bound(&window), 0, "a window's store");
+        let search = Kept::new(&document, KEPT_BYTES);
+        assert_eq!(bound(&search), u64::MAX, "`Kept::new`");
+    }
+
+    /// The spot ceilings `spot_tries` gives `call` for a request of `page` at `spots`; `call`
+    /// refuses `spots` under 2, as the engine does on a page of two spot planes.
+    fn tries(
+        pages: &Mutex<Vec<([u8; 32], usize)>>,
+        hash: [u8; 32],
+        page: usize,
+        spots: usize,
+    ) -> Vec<Option<usize>> {
+        let seen = Mutex::new(Vec::new());
+        let request = PlatesRequest {
+            page,
+            spots: Some(spots),
+            ..crate::tiles::tests::need(0, 0, 1, 1)
+        };
+        spot_tries(pages, hash, &request, |request| {
+            seen.lock().unwrap().push(request.spots);
+            match request.spots {
+                Some(spots) if spots < 2 => Err(Failure::Spots(refused("render.limit", "spots"))),
+                _ => Ok(Vec::<Tile>::new()),
+            }
+        })
+        .expect("the plates");
+        seen.into_inner().unwrap()
+    }
+
+    /// a census count at or above the engine's own
+    /// ceiling goes to the engine as `None`. Defect: a count above 64 raised the ceiling, so a
+    /// page the engine refuses at `None` drew once the census was ready: the output changed with
+    /// the census.
+    #[test]
+    fn a_count_from_the_engines_ceiling_up_is_the_engines() {
+        let engine = ColorLimits::for_ppi(crate::tiles::tests::need(0, 0, 1, 1).ppi).spots;
+        let pages = Mutex::new(Vec::new());
+        let at = |spots| tries(&pages, [1; 32], 1, spots);
+        assert_eq!(at(engine + 1), [None], "above the engine's");
+        assert_eq!(at(engine), [None], "the engine's");
+        assert_eq!(at(engine - 1), [Some(engine - 1)], "under the engine's");
+    }
+
+    /// once the engine refused a page's census
+    /// count, that page's calls go at `None` at once; another page, and the same page of another
+    /// document, still try their count. Defect: a page the census undercounts paid a refused
+    /// call before each of its calls.
+    #[test]
+    fn a_refused_page_goes_at_the_engines_ceiling() {
+        let pages = Mutex::new(Vec::new());
+        assert_eq!(
+            tries(&pages, [1; 32], 1, 1),
+            [Some(1), None],
+            "refused, then `None`"
+        );
+        assert_eq!(tries(&pages, [1; 32], 1, 1), [None], "the page again");
+        assert_eq!(
+            tries(&pages, [1; 32], 2, 1),
+            [Some(1), None],
+            "another page"
+        );
+        assert_eq!(
+            tries(&pages, [2; 32], 1, 1),
+            [Some(1), None],
+            "another document"
+        );
+    }
+}

@@ -1,0 +1,966 @@
+//! The native menus' core, free of the menu library: the
+//! native tree of a window's menus on macOS or Windows, the plan from the installed tree to the
+//! next, and the map from an item's id to its window and invocation. The menu library's layer
+//! (`menu::layer`) implements `Backend`; the tests fake it.
+//!
+//! Built once: after a command only checks and titles are set; a menu is made again only when
+//! its shape changes (an item added, removed or moved, an invocation or a chord changed): on
+//! Windows each changed top-level menu, on macOS the whole tree. After every menu event every
+//! check of its window is set from the model (the system flipped the clicked one), and on macOS
+//! a change of the focused window sets every check and title from that window's model.
+
+use std::collections::HashSet;
+
+use ifpdf_view_commands::{Chord, Invocation, WindowId};
+
+use super::{Item, Menu, Platform, System, SystemItem, chord_text};
+
+/// What an item shows of its chord.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Shortcut {
+    None,
+    /// macOS: the menu's key equivalent, only for a chord with Primary.
+    Equivalent(Chord),
+    /// Windows: the chord's text after a tab; the menu takes no key.
+    Text(String),
+}
+
+/// An item of a native menu.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Node {
+    Item {
+        id: String,
+        /// The title with `&` doubled.
+        title: String,
+        shortcut: Shortcut,
+        checked: Option<bool>,
+        /// Not enabled, the system shows it dimmed and takes no click.
+        enabled: bool,
+        run: Invocation,
+    },
+    Submenu {
+        id: String,
+        title: String,
+        items: Vec<Node>,
+    },
+    Separator,
+    System(System),
+}
+
+impl Node {
+    /// The text the native item shows: its title, on Windows with a tab and the chord's text.
+    pub(crate) fn text(&self) -> String {
+        match self {
+            Node::Item {
+                title,
+                shortcut: Shortcut::Text(text),
+                ..
+            } => format!("{title}\t{text}"),
+            Node::Item { title, .. } | Node::Submenu { title, .. } => title.clone(),
+            Node::System(System { title, .. }) => title.clone(),
+            Node::Separator => String::new(),
+        }
+    }
+}
+
+/// A menu of the native bar.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NativeMenu {
+    pub id: String,
+    /// The bar's title, with `&` before its access key.
+    pub title: String,
+    pub items: Vec<Node>,
+    /// The Window menu on macOS: the system lists the open windows in it.
+    pub windows: bool,
+    /// The Help menu on macOS: the system puts its own search items into it.
+    ///
+    pub help: bool,
+}
+
+/// The native tree of a window's menus: ids unique across the tree, made from the item's path
+/// (its menu, the places of its submenus, its invocation) and on Windows the window's number.
+pub(crate) fn tree(window: WindowId, menus: &[Menu], platform: Platform) -> Vec<NativeMenu> {
+    let prefix = match platform {
+        Platform::Windows => format!("{}:", window.0),
+        _ => String::new(),
+    };
+    let mut ids = HashSet::new();
+    menus
+        .iter()
+        .map(|menu| {
+            let id = unique(&mut ids, format!("{prefix}{:?}", menu.id));
+            NativeMenu {
+                items: nodes(&menu.items, &id, platform, &mut ids),
+                id,
+                title: menu.title.clone(),
+                windows: platform == Platform::MacOs
+                    && menu.id == ifpdf_view_commands::MenuId::Window,
+                help: platform == Platform::MacOs && menu.id == ifpdf_view_commands::MenuId::Help,
+            }
+        })
+        .collect()
+}
+
+/// An id not yet taken: the path, with a number after it if an item of the same path came first.
+fn unique(ids: &mut HashSet<String>, path: String) -> String {
+    let mut id = path.clone();
+    let mut n = 1;
+    while !ids.insert(id.clone()) {
+        n += 1;
+        id = format!("{path}#{n}");
+    }
+    id
+}
+
+/// An item's id as a log line prints it: up to its invocation's settings, so the command alone
+/// shows and never a recent file's path.
+pub(crate) fn printed_id(id: &str) -> &str {
+    id.split('{').next().unwrap_or_default()
+}
+
+/// `&` doubled, so the system shows it and takes no access key from it.
+fn escaped(title: &str) -> String {
+    title.replace('&', "&&")
+}
+
+fn nodes(items: &[Item], parent: &str, platform: Platform, ids: &mut HashSet<String>) -> Vec<Node> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Item::Run {
+                title,
+                run,
+                chord,
+                checked,
+                enabled,
+            } => {
+                let shortcut = match (platform, chord) {
+                    (Platform::Windows, Some(chord)) => {
+                        Shortcut::Text(chord_text(*chord, Platform::Windows))
+                    }
+                    (Platform::MacOs, Some(chord)) if chord.mods.primary => {
+                        Shortcut::Equivalent(*chord)
+                    }
+                    _ => Shortcut::None,
+                };
+                Node::Item {
+                    id: unique(ids, format!("{parent}/{}{}", run.id, run.settings)),
+                    title: escaped(title),
+                    shortcut,
+                    checked: *checked,
+                    enabled: *enabled,
+                    run: run.clone(),
+                }
+            }
+            Item::Submenu { title, items } => {
+                let id = unique(ids, format!("{parent}/{index}"));
+                Node::Submenu {
+                    items: nodes(items, &id, platform, ids),
+                    id,
+                    title: escaped(title),
+                }
+            }
+            Item::Separator => Node::Separator,
+            Item::System(system) => Node::System(system.clone()),
+        })
+        .collect()
+}
+
+/// What the native menus are told: the muda layer does it, the tests record it.
+pub(crate) trait Backend {
+    /// The window's whole bar (macOS: the application's menu) made and set.
+    fn install(&mut self, window: WindowId, menus: &[NativeMenu]);
+    /// The top-level menu at `index` of the window's bar made again (Windows).
+    fn replace(&mut self, window: WindowId, index: usize, menu: &NativeMenu);
+    fn set_checked(&mut self, window: WindowId, id: &str, checked: bool);
+    fn set_text(&mut self, window: WindowId, id: &str, text: &str);
+    /// The window's bar taken off before the window closes (Windows).
+    fn remove(&mut self, window: WindowId);
+}
+
+/// A window's installed tree.
+struct Installed {
+    window: WindowId,
+    menus: Vec<NativeMenu>,
+    /// Checks to set from the model at the next update: a menu event flipped one.
+    stale_checks: bool,
+    /// Titles to set from the model at the next update: the tree shows another window's.
+    stale_titles: bool,
+    /// macOS: its window closed; the tree stays installed until the focused window's comes.
+    orphan: bool,
+}
+
+/// The installed menus: one tree per window on Windows, one on macOS (the focused window's).
+pub(crate) struct Native {
+    platform: Platform,
+    trees: Vec<Installed>,
+}
+
+impl Native {
+    pub(crate) fn new(platform: Platform) -> Native {
+        Native {
+            platform,
+            trees: Vec::new(),
+        }
+    }
+
+    /// Whether the window's menus are installed (macOS: any window's).
+    pub(crate) fn is_installed(&self, window: WindowId) -> bool {
+        match self.platform {
+            Platform::MacOs => !self.trees.is_empty(),
+            _ => self.trees.iter().any(|tree| tree.window == window),
+        }
+    }
+
+    /// Brings the window's native menus to its model (macOS: `window` is the focused one).
+    pub(crate) fn update(&mut self, window: WindowId, model: &[Menu], backend: &mut dyn Backend) {
+        let next = tree(window, model, self.platform);
+        let mac = self.platform == Platform::MacOs;
+        let found = self
+            .trees
+            .iter_mut()
+            .find(|tree| mac || tree.window == window);
+        let Some(installed) = found else {
+            backend.install(window, &next);
+            self.trees.push(Installed {
+                window,
+                menus: next,
+                stale_checks: false,
+                stale_titles: false,
+                orphan: false,
+            });
+            return;
+        };
+        if installed.window != window || installed.orphan {
+            installed.window = window;
+            installed.orphan = false;
+            installed.stale_checks = true;
+            installed.stale_titles = true;
+        }
+        for step in plan(installed, &next, self.platform) {
+            match step {
+                Step::Install => backend.install(window, &next),
+                Step::Replace(index) => {
+                    if let Some(menu) = next.get(index) {
+                        backend.replace(window, index, menu);
+                    }
+                }
+                Step::Checked(id, checked) => backend.set_checked(window, &id, checked),
+                Step::Text(id, text) => backend.set_text(window, &id, &text),
+            }
+        }
+        installed.menus = next;
+        installed.stale_checks = false;
+        installed.stale_titles = false;
+    }
+
+    /// The window and invocation of an item's id; the window's checks are set again at its next
+    /// update, since the system flipped the clicked one.
+    pub(crate) fn resolve(&mut self, id: &str) -> Option<(WindowId, Invocation)> {
+        self.trees
+            .iter_mut()
+            .filter(|tree| !tree.orphan)
+            .find_map(|tree| {
+                let run = find(&tree.menus, id)?;
+                tree.stale_checks = true;
+                Some((tree.window, run))
+            })
+    }
+
+    /// Forgets a closing window's tree; on Windows its bar is taken off first.
+    pub(crate) fn close(&mut self, window: WindowId, backend: &mut dyn Backend) {
+        if self.platform == Platform::MacOs {
+            for tree in self.trees.iter_mut().filter(|tree| tree.window == window) {
+                tree.orphan = true;
+            }
+            return;
+        }
+        if let Some(index) = self.trees.iter().position(|tree| tree.window == window) {
+            backend.remove(window);
+            self.trees.remove(index);
+        }
+    }
+}
+
+fn find(menus: &[NativeMenu], id: &str) -> Option<Invocation> {
+    fn search(items: &[Node], id: &str) -> Option<Invocation> {
+        items.iter().find_map(|node| match node {
+            Node::Item { id: own, run, .. } if own == id => Some(run.clone()),
+            Node::Submenu { items, .. } => search(items, id),
+            _ => None,
+        })
+    }
+    menus.iter().find_map(|menu| search(&menu.items, id))
+}
+
+/// A step of the plan.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Install,
+    Replace(usize),
+    Checked(String, bool),
+    Text(String, String),
+}
+
+/// A node as its shape: what a change of makes the menu again.
+///
+#[derive(PartialEq)]
+enum Shape<'a> {
+    Item(&'a str, &'a Shortcut, bool, bool),
+    Submenu(&'a str, &'a str, Vec<Shape<'a>>),
+    Separator,
+    System(SystemItem),
+}
+
+fn shape(items: &[Node]) -> Vec<Shape<'_>> {
+    items
+        .iter()
+        .map(|node| match node {
+            Node::Item {
+                id,
+                shortcut,
+                checked,
+                enabled,
+                ..
+            } => Shape::Item(id, shortcut, checked.is_some(), *enabled),
+            Node::Submenu { id, title, items } => Shape::Submenu(id, title, shape(items)),
+            Node::Separator => Shape::Separator,
+            Node::System(System { item, .. }) => Shape::System(*item),
+        })
+        .collect()
+}
+
+fn same_shape(old: &NativeMenu, new: &NativeMenu) -> bool {
+    old.id == new.id
+        && old.title == new.title
+        && old.windows == new.windows
+        && shape(&old.items) == shape(&new.items)
+}
+
+/// The steps from the installed tree to the next.
+fn plan(installed: &Installed, next: &[NativeMenu], platform: Platform) -> Vec<Step> {
+    let old = &installed.menus;
+    if old.len() != next.len() {
+        return vec![Step::Install];
+    }
+    let changed: Vec<usize> = old
+        .iter()
+        .zip(next)
+        .enumerate()
+        .filter(|(_, (old, new))| !same_shape(old, new))
+        .map(|(index, _)| index)
+        .collect();
+    if !changed.is_empty() && platform == Platform::MacOs {
+        return vec![Step::Install];
+    }
+    let mut steps: Vec<Step> = changed.iter().map(|&index| Step::Replace(index)).collect();
+    for (index, (old, new)) in old.iter().zip(next).enumerate() {
+        if !changed.contains(&index) {
+            settings(&old.items, &new.items, installed, &mut steps);
+        }
+    }
+    steps
+}
+
+/// Checks and texts that differ, or all of them when they are stale.
+fn settings(old: &[Node], new: &[Node], installed: &Installed, steps: &mut Vec<Step>) {
+    for (old, new) in old.iter().zip(new) {
+        match (old, new) {
+            (
+                Node::Item {
+                    checked: was, id, ..
+                },
+                Node::Item { checked, .. },
+            ) => {
+                if let Some(checked) = *checked
+                    && (installed.stale_checks || *was != Some(checked))
+                {
+                    steps.push(Step::Checked(id.clone(), checked));
+                }
+                if installed.stale_titles || old.text() != new.text() {
+                    steps.push(Step::Text(id.clone(), new.text()));
+                }
+            }
+            (Node::Submenu { items: was, .. }, Node::Submenu { items, .. }) => {
+                settings(was, items, installed, steps);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ifpdf_view_commands::{
+        BOXES, Chord, Content, DRAW_STOP, Error, Extension, HAND, Icon, Invocation, Key, Language,
+        MenuId, Mods, NEW_WINDOW, OPEN, PAGE_NEXT, Panel, PanelContext, PanelSpec, PanelView,
+        PointerEvent, Registrar, Reply, SECTION_FULL, TOOL_PICK, TextKey, Tool, ToolContext,
+        ToolSpec, ViewExtension, WINDOW_TOOLBAR, WindowId,
+    };
+    use serde_json::json;
+
+    use super::{Backend, Native, NativeMenu, Node, Shortcut, tree};
+    use crate::menu::{Item, Menu, Platform, model};
+    use crate::shell::{OpenFrom, Shell};
+    use crate::view::tests::{File, Stub, three_pages};
+
+    /// A call the backend received.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Call {
+        Install(WindowId),
+        Replace(WindowId, usize),
+        Checked(WindowId, String, bool),
+        Text(WindowId, String, String),
+        Remove(WindowId),
+    }
+
+    /// The calls, and the menus each install and replace received.
+    #[derive(Default)]
+    struct Fake(Vec<Call>, Vec<Vec<NativeMenu>>);
+
+    impl Backend for Fake {
+        fn install(&mut self, window: WindowId, menus: &[NativeMenu]) {
+            self.0.push(Call::Install(window));
+            self.1.push(menus.to_vec());
+        }
+        fn replace(&mut self, window: WindowId, index: usize, menu: &NativeMenu) {
+            self.0.push(Call::Replace(window, index));
+            self.1.push(vec![menu.clone()]);
+        }
+        fn set_checked(&mut self, window: WindowId, id: &str, checked: bool) {
+            self.0.push(Call::Checked(window, id.to_string(), checked));
+        }
+        fn set_text(&mut self, window: WindowId, id: &str, text: &str) {
+            self.0
+                .push(Call::Text(window, id.to_string(), text.to_string()));
+        }
+        fn remove(&mut self, window: WindowId) {
+            self.0.push(Call::Remove(window));
+        }
+    }
+
+    impl Fake {
+        fn take(&mut self) -> Vec<Call> {
+            std::mem::take(&mut self.0)
+        }
+
+        fn take_menus(&mut self) -> Vec<Vec<NativeMenu>> {
+            std::mem::take(&mut self.1)
+        }
+    }
+
+    /// The text of every item and submenu of a tree, by id.
+    fn texts_of(menus: &[NativeMenu]) -> std::collections::HashMap<String, String> {
+        fn walk(items: &[Node], out: &mut std::collections::HashMap<String, String>) {
+            for node in items {
+                match node {
+                    Node::Item { id, .. } => {
+                        out.insert(id.clone(), node.text());
+                    }
+                    Node::Submenu { id, items, .. } => {
+                        out.insert(id.clone(), node.text());
+                        walk(items, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = std::collections::HashMap::new();
+        for menu in menus {
+            walk(&menu.items, &mut out);
+        }
+        out
+    }
+
+
+
+
+
+    #[test]
+    fn a_language_switch_in_every_window() {
+        let file = File::new("g1", &three_pages());
+        let run = Invocation {
+            id: "app.language".to_string(),
+            settings: json!({ "language": "ru" }),
+        };
+        for platform in [Platform::Windows, Platform::MacOs] {
+            let (mut shell, w1) = shell(&file);
+            let w2 = shell.open_window();
+            let mut native = Native::new(platform);
+            let mut fake = Fake::default();
+            let installed: &[WindowId] = match platform {
+                Platform::Windows => &[w1, w2],
+                _ => &[w1],
+            };
+            for &w in installed {
+                native.update(w, &model(&shell, w, platform), &mut fake);
+            }
+            fake.take();
+            fake.take_menus();
+            shell.run(w1, run.clone());
+            let russian = |shell: &Shell, w| tree(w, &model(shell, w, platform), platform);
+            if platform == Platform::Windows {
+                for w in [w1, w2] {
+                    let menus = russian(&shell, w);
+                    native.update(w, &model(&shell, w, platform), &mut fake);
+                    let replaced: Vec<Call> =
+                        (0..menus.len()).map(|at| Call::Replace(w, at)).collect();
+                    assert_eq!(fake.take(), replaced, "{w:?}");
+                    let carried: Vec<Vec<NativeMenu>> =
+                        menus.iter().map(|menu| vec![menu.clone()]).collect();
+                    assert_eq!(fake.take_menus(), carried, "{w:?}");
+                }
+                continue;
+            }
+            native.update(w1, &model(&shell, w1, platform), &mut fake);
+            assert_eq!(fake.take(), [Call::Install(w1)]);
+            assert_eq!(fake.take_menus(), [russian(&shell, w1)]);
+            native.update(w2, &model(&shell, w2, platform), &mut fake);
+            let texts = texts_of(&russian(&shell, w2));
+            let calls = fake.take();
+            let hide = (shell.registrar().text_tables())
+                .get(
+                    &Language::RUSSIAN,
+                    &TextKey::message("menu-hide-toolbar"),
+                    &[],
+                )
+                .expect("the toolbar item's Russian");
+            let mut toolbar = false;
+            for call in &calls {
+                match call {
+                    Call::Checked(w, ..) => assert_eq!(*w, w2),
+                    Call::Text(w, id, text) => {
+                        assert_eq!((*w, texts.get(id)), (w2, Some(text)), "{id}");
+                        toolbar |= *text == hide;
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert!(toolbar, "the toolbar item's Russian: {calls:?}");
+        }
+    }
+
+    /// `test.marker`: a tool with nothing to do.
+    struct Marker;
+
+    impl Tool for Marker {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                id: "test.marker",
+                chord: None,
+                icon: Icon("M5 5H19V19H5Z"),
+                toolbar: None,
+                shape: ifpdf_view_commands::PointerShape::default(),
+            }
+        }
+
+        fn pointer(&mut self, _: &mut ToolContext<'_>, _: &PointerEvent) -> Reply {
+            Reply::Ignored
+        }
+    }
+
+    /// `test.marker.drawer`: a drawer only while the marker is the tool.
+    struct MarkerDrawer;
+
+    impl Panel for MarkerDrawer {
+        fn spec(&self) -> PanelSpec {
+            PanelSpec::drawer("test.marker.drawer", Icon("M5 5H19V19H5Z"))
+                .when(PanelContext::Tool("test.marker"))
+        }
+
+        fn content(&self, _: &PanelView<'_>) -> Content {
+            Content::List(Vec::new())
+        }
+    }
+
+    /// `test.full`: a drawer with a full mode, since none of View's has one.
+    struct FullDrawer;
+
+    impl Panel for FullDrawer {
+        fn spec(&self) -> PanelSpec {
+            PanelSpec::drawer("test.full", Icon("M4 4H20V20H4Z")).with_full_mode()
+        }
+
+        fn content(&self, _: &PanelView<'_>) -> Content {
+            Content::List(Vec::new())
+        }
+    }
+
+    struct Marking;
+
+    impl Extension for Marking {
+        fn name(&self) -> &'static str {
+            "marking"
+        }
+
+        fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+            r.tool(Box::new(|| Box::new(Marker)))?;
+            r.panel(Box::new(MarkerDrawer))?;
+            r.panel(Box::new(FullDrawer))?;
+            r.texts(
+                Language::ENGLISH,
+                "tool-test-marker = Marker\npanel-test-marker-drawer = Marker's drawer\n\
+                 panel-test-full = Full drawer\n",
+            )
+        }
+    }
+
+    /// The shell on the three-page stub with View's extension, the marker and the full drawer,
+    /// and one window showing the three pages.
+    fn shell(file: &File) -> (Shell, WindowId) {
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        registrar.add(&Marking).expect("the marker registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        (shell, window)
+    }
+
+    fn bare_shell() -> (Shell, WindowId) {
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        (shell, window)
+    }
+
+    /// Every item of the tree with the model's item it was made from, in order.
+    fn pairs<'a>(model: &'a [Item], nodes: &'a [Node], out: &mut Vec<(&'a Item, &'a Node)>) {
+        assert_eq!(model.len(), nodes.len());
+        for (item, node) in model.iter().zip(nodes) {
+            if let (Item::Submenu { items, .. }, Node::Submenu { items: inner, .. }) = (item, node)
+            {
+                pairs(items, inner, out);
+            }
+            out.push((item, node));
+        }
+    }
+
+    fn all_pairs<'a>(menus: &'a [Menu], tree: &'a [NativeMenu]) -> Vec<(&'a Item, &'a Node)> {
+        let mut out = Vec::new();
+        for (menu, native) in menus.iter().zip(tree) {
+            pairs(&menu.items, &native.items, &mut out);
+        }
+        out
+    }
+
+    /// The node of the item running `id` with no settings.
+    fn node<'a>(tree: &'a [(&'a Item, &'a Node)], id: &str) -> &'a Node {
+        tree.iter()
+            .find_map(|(_, node)| match node {
+                Node::Item { run, .. } if run == &Invocation::bare(id) => Some(*node),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("an item running {id}"))
+    }
+
+    fn id_of(node: &Node) -> String {
+        match node {
+            Node::Item { id, .. } | Node::Submenu { id, .. } => id.clone(),
+            _ => panic!("a node with an id"),
+        }
+    }
+
+    /// the native tree from View's model per platform: key equivalents on macOS only for
+    /// chords with Primary, texts and no accelerator on Windows, unique ids, the model's checks,
+    /// `&` doubled in item titles.
+    #[test]
+    fn native_tree_per_platform() {
+        let (shell, w) = bare_shell();
+        let sections: Vec<(String, bool)> = shell
+            .session()
+            .panels()
+            .iter()
+            .filter(|spec| spec.is_side())
+            .map(|spec| {
+                let title = shell
+                    .texts()
+                    .get(&Language::ENGLISH, &TextKey::panel_title(spec.id), &[])
+                    .expect("a section's title");
+                (title, spec.full_mode)
+            })
+            .collect();
+        assert!(!sections.is_empty());
+        for platform in [Platform::MacOs, Platform::Windows] {
+            let menus = model(&shell, w, platform);
+            let native = tree(w, &menus, platform);
+            let pairs = all_pairs(&menus, &native);
+            let mut ids: Vec<String> = native.iter().map(|menu| menu.id.clone()).collect();
+            for (item, node) in &pairs {
+                if let Node::Item { id, .. } | Node::Submenu { id, .. } = node {
+                    ids.push(id.clone());
+                }
+                if let (Item::Run { checked, .. }, Node::Item { checked: own, .. }) = (item, node) {
+                    assert_eq!(checked, own, "{platform:?}: a check from the model");
+                }
+            }
+            let distinct: std::collections::HashSet<&String> = ids.iter().collect();
+            assert_eq!(
+                distinct.len(),
+                ids.len(),
+                "{platform:?}: ids unique: {ids:#?}"
+            );
+            // Window, Fold, Move Up, Move Down, and Full Section for a section with a full mode.
+            for (section, full) in &sections {
+                let count = pairs
+                    .iter()
+                    .filter(
+                        |(_, node)| matches!(node, Node::Item { title, .. } if title == section),
+                    )
+                    .count();
+                assert_eq!(
+                    count,
+                    4 + usize::from(*full),
+                    "{platform:?}: {section} in Window and its submenus"
+                );
+            }
+            match platform {
+                Platform::MacOs => {
+                    let open = node(&pairs, OPEN.as_str());
+                    assert!(matches!(
+                        open,
+                        Node::Item { shortcut: Shortcut::Equivalent(chord), .. }
+                            if *chord == Chord::new(Mods::PRIMARY, Key::O)
+                    ));
+                    let new = node(&pairs, NEW_WINDOW.as_str());
+                    assert!(matches!(
+                        new,
+                        Node::Item { shortcut: Shortcut::Equivalent(chord), .. }
+                            if *chord == Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::N)
+                    ));
+                    let mut without = 0;
+                    for (item, node) in &pairs {
+                        if let (Item::Run { chord, .. }, Node::Item { shortcut, .. }) = (item, node)
+                        {
+                            let primary = chord.is_some_and(|chord| chord.mods.primary);
+                            if chord.is_some() && !primary {
+                                without += 1;
+                            }
+                            assert_eq!(
+                                matches!(shortcut, Shortcut::Equivalent(_)),
+                                primary,
+                                "{node:?}"
+                            );
+                            assert!(!matches!(shortcut, Shortcut::Text(_)));
+                        }
+                    }
+                    // Stop Drawing and the four page keys at least.
+                    assert!(without >= 5, "chords without Primary: {without}");
+                    assert!(matches!(
+                        node(&pairs, DRAW_STOP.as_str()),
+                        Node::Item {
+                            shortcut: Shortcut::None,
+                            ..
+                        }
+                    ));
+                }
+                Platform::Windows => {
+                    for (_, node) in &pairs {
+                        if let Node::Item { shortcut, .. } = node {
+                            assert!(!matches!(shortcut, Shortcut::Equivalent(_)), "{node:?}");
+                        }
+                    }
+                    assert_eq!(node(&pairs, OPEN.as_str()).text(), "Open…\tCtrl+O");
+                    assert_eq!(node(&pairs, PAGE_NEXT.as_str()).text(), "Next Page\tPgDn");
+                    let titles: Vec<&str> = native.iter().map(|menu| menu.title.as_str()).collect();
+                    assert!(titles.contains(&"&File") && titles.contains(&"&Window"));
+                }
+                Platform::Linux => unreachable!(),
+            }
+        }
+
+        let made = [Menu {
+            id: MenuId::Tools,
+            title: "&Tools".to_string(),
+            items: vec![Item::Run {
+                title: "Bleed & Trim".to_string(),
+                run: Invocation::bare("test.bleed"),
+                chord: None,
+                checked: None,
+                enabled: true,
+            }],
+        }];
+        let native = tree(w, &made, Platform::Windows);
+        assert_eq!(native[0].title, "&Tools");
+        assert_eq!(native[0].items[0].text(), "Bleed && Trim");
+    }
+
+    /// The id of the model's item running `run` in the window's tree.
+    fn id_in(shell: &Shell, w: WindowId, platform: Platform, run: &Invocation) -> String {
+        let menus = model(shell, w, platform);
+        let native = tree(w, &menus, platform);
+        let pairs = all_pairs(&menus, &native);
+        pairs
+            .iter()
+            .find_map(|(_, node)| match node {
+                Node::Item { run: own, .. } if own == run => Some(id_of(node)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("an item running {run:?}"))
+    }
+
+    /// The index of the Window menu in the window's bar.
+    fn window_index(shell: &Shell, w: WindowId, platform: Platform) -> usize {
+        model(shell, w, platform)
+            .iter()
+            .position(|menu| menu.id == MenuId::Window)
+            .expect("a Window menu")
+    }
+
+    /// the plan and the events through the fake backend: checks and titles set in place
+    /// after a command;
+    /// only the changed menu
+    /// made again (Windows) or the tree (macOS) when a tool brings a drawer; the clicked check
+    /// set again after its event; an event runs in its window (Windows: the bar's; macOS: the
+    /// focused one's, whose model the tree takes); on macOS a closed window's tree stays
+    /// installed and runs nothing.
+    #[test]
+    fn plan_and_events() {
+        let file = File::new("n2", &three_pages());
+        let toolbar = Invocation::bare(WINDOW_TOOLBAR.as_str());
+        let pick = |id: &str| Invocation {
+            id: TOOL_PICK.as_str().to_string(),
+            settings: json!({ "id": id }),
+        };
+        for platform in [Platform::Windows, Platform::MacOs] {
+            // A command: only its check (Windows) or its title (macOS) set.
+            let (mut shell, w) = shell(&file);
+            let mut native = Native::new(platform);
+            let mut fake = Fake::default();
+            assert!(!native.is_installed(w));
+            native.update(w, &model(&shell, w, platform), &mut fake);
+            assert_eq!(fake.take(), [Call::Install(w)]);
+            assert!(native.is_installed(w));
+            native.update(w, &model(&shell, w, platform), &mut fake);
+            assert_eq!(
+                fake.take(),
+                [],
+                "{platform:?}: nothing changed, nothing done"
+            );
+            let id = id_in(&shell, w, platform, &toolbar);
+            shell.run(w, toolbar.clone());
+            native.update(w, &model(&shell, w, platform), &mut fake);
+            let expected = match platform {
+                Platform::Windows => Call::Checked(w, id, false),
+                _ => Call::Text(w, id, "Show Toolbar".to_string()),
+            };
+            assert_eq!(fake.take(), [expected], "{platform:?}");
+
+            // Page Boxes and Full Section › the full drawer checked in place.
+            let boxes = Invocation::bare(BOXES.as_str());
+            let full = Invocation {
+                id: SECTION_FULL.as_str().to_string(),
+                settings: json!({ "id": "test.full" }),
+            };
+            let checks = [&boxes, &full].map(|run| id_in(&shell, w, platform, run));
+            shell.run(w, boxes);
+            shell.run(w, full);
+            native.update(w, &model(&shell, w, platform), &mut fake);
+            let expected = checks.map(|id| Call::Checked(w, id, true));
+            assert_eq!(fake.take(), expected, "{platform:?}");
+
+            // A tool that brings a drawer: Window's menu made again (Windows), the tree (macOS).
+            shell.run(w, pick("test.marker"));
+            native.update(w, &model(&shell, w, platform), &mut fake);
+            let calls = fake.take();
+            match platform {
+                Platform::Windows => {
+                    let made: Vec<&Call> = calls
+                        .iter()
+                        .filter(|call| matches!(call, Call::Replace(..) | Call::Install(_)))
+                        .collect();
+                    let index = window_index(&shell, w, platform);
+                    assert_eq!(made, [&Call::Replace(w, index)]);
+                    let marker = id_in(&shell, w, platform, &pick("test.marker"));
+                    assert!(calls.contains(&Call::Checked(w, marker, true)), "{calls:?}");
+                }
+                _ => assert_eq!(calls, [Call::Install(w)]),
+            }
+
+            // Hand's event while Hand is current: the system flipped its check; it is set again.
+            shell.run(w, pick(HAND));
+            native.update(w, &model(&shell, w, platform), &mut fake);
+            fake.take();
+            let hand = id_in(&shell, w, platform, &pick(HAND));
+            let (window, run) = native.resolve(&hand).expect("Hand's item");
+            assert_eq!((window, &run), (w, &pick(HAND)));
+            shell.run(window, run);
+            native.update(w, &model(&shell, w, platform), &mut fake);
+            assert!(
+                fake.take().contains(&Call::Checked(w, hand, true)),
+                "{platform:?}: Hand checked again"
+            );
+        }
+
+        // Windows, two windows: an event from the second window's bar runs in the second.
+        let (mut shell, w1) = shell(&file);
+        let w2 = shell.open_window();
+        let mut native = Native::new(Platform::Windows);
+        let mut fake = Fake::default();
+        for w in [w1, w2] {
+            native.update(w, &model(&shell, w, Platform::Windows), &mut fake);
+        }
+        assert_eq!(fake.take(), [Call::Install(w1), Call::Install(w2)]);
+        let id = id_in(&shell, w2, Platform::Windows, &toolbar);
+        assert_eq!(native.resolve(&id), Some((w2, toolbar.clone())));
+        native.close(w2, &mut fake);
+        assert_eq!(fake.take(), [Call::Remove(w2)]);
+        assert_eq!(native.resolve(&id), None);
+
+        // macOS: focus moved to the second window: every check and title set from its model,
+        // and an event runs there.
+        shell.run(w2, toolbar.clone());
+        let mut native = Native::new(Platform::MacOs);
+        native.update(w1, &model(&shell, w1, Platform::MacOs), &mut fake);
+        assert_eq!(fake.take(), [Call::Install(w1)]);
+        native.update(w2, &model(&shell, w2, Platform::MacOs), &mut fake);
+        let calls = fake.take();
+        let menus = model(&shell, w2, Platform::MacOs);
+        let native_tree = tree(w2, &menus, Platform::MacOs);
+        let mut expected_checks = 0;
+        let mut expected_texts = 0;
+        for (_, node) in all_pairs(&menus, &native_tree) {
+            if let Node::Item { id, checked, .. } = node {
+                expected_texts += 1;
+                assert!(calls.contains(&Call::Text(w2, id.clone(), node.text())));
+                if let Some(checked) = checked {
+                    expected_checks += 1;
+                    assert!(calls.contains(&Call::Checked(w2, id.clone(), *checked)));
+                }
+            }
+        }
+        assert_eq!(calls.len(), expected_checks + expected_texts, "{calls:?}");
+        let toolbar_id = id_in(&shell, w2, Platform::MacOs, &toolbar);
+        assert!(calls.contains(&Call::Text(w2, toolbar_id.clone(), "Show Toolbar".into())));
+        assert_eq!(native.resolve(&toolbar_id), Some((w2, toolbar.clone())));
+
+        // macOS: the window whose model the tree shows closes: the application's menu stays,
+        // runs nothing until the focused window's model comes, then sets its checks and titles.
+        fake.take();
+        native.close(w2, &mut fake);
+        assert_eq!(fake.take(), [], "no menu removed");
+        assert_eq!(native.resolve(&toolbar_id), None);
+        assert!(native.is_installed(w1));
+        native.update(w1, &model(&shell, w1, Platform::MacOs), &mut fake);
+        let calls = fake.take();
+        assert!(
+            calls
+                .iter()
+                .all(|call| matches!(call, Call::Checked(..) | Call::Text(..))),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&Call::Text(w1, toolbar_id.clone(), "Hide Toolbar".into())));
+        assert_eq!(native.resolve(&toolbar_id), Some((w1, toolbar)));
+    }
+}

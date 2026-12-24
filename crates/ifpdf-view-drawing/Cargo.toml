@@ -1,0 +1,26 @@
+[package]
+name = "ifpdf-view-drawing"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+#
+testing = []
+
+[dependencies]
+crc32fast = { workspace = true }
+ifpdf-geometry = { workspace = true }
+ifpdf-host = { workspace = true }
+ifpdf-model = { workspace = true }
+ifpdf-preview = { workspace = true }
+ifpdf-render = { workspace = true }
+ifpdf-text = { workspace = true }
+ifpdf-view-document = { path = "../ifpdf-view-document" }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] }
+png = { workspace = true }

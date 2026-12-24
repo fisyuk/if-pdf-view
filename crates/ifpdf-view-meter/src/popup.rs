@@ -1,0 +1,438 @@
+//! The Inkspector's pop-up: the rows of the held
+//! points or the held area, from View's meter, its inks and what the window shows.
+
+use ifpdf_view_extension::{
+    Answer, Content, Failure, InkKind, ListedInk, Meter, PagePoint, Popup, Query, Reach, ReadAt,
+    Reading, Text, Unit, Values, apply,
+};
+use ifpdf_view_guests::units::{covered, in_unit, length};
+
+use crate::{METER_POINTS, NEAR, on_surface, out_of_place, shown, shown_area, shows};
+
+/// What the pop-up of an area keeps clear around its rectangle, logical pixels.
+const AREA_NEAR: f64 = 6.0;
+/// The most inks the pop-up lists.
+const POPUP_INKS: usize = 12;
+/// The pop-up's width for points without their columns, a column's, and its width for an area:
+/// a name of the length of "PANTONE 485 C" is whole, beside a whole sheet's covered area
+/// too.
+const POPUP_NAMES: f64 = 184.0;
+const POPUP_COLUMN: f64 = 52.0;
+const POPUP_AREA: f64 = 352.0;
+/// The most points the pop-up lists with two columns each, in the file and on the print.
+const POPUP_PRINTED: usize = 4;
+
+/// An area of a page, in its default user space: left, bottom, right, top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub page: usize,
+    pub left: f64,
+    pub bottom: f64,
+    pub right: f64,
+    pub top: f64,
+}
+
+/// The tenths of a percent of a mean `sum / (255 · pixels)`, rounded half up in integers:
+/// ⌊(2000 · Σ + 255 · n) / (510 · n)⌋; 0 over no pixel. View's quality
+/// control reads it so.
+pub fn tenths(sum: u64, pixels: u64) -> u64 {
+    if pixels == 0 {
+        return 0;
+    }
+    let (sum, pixels) = (u128::from(sum), u128::from(pixels));
+    u64::try_from((2000 * sum + 255 * pixels) / (510 * pixels)).unwrap_or(u64::MAX)
+}
+
+/// [`tenths`] as text with one decimal and a point: "36.9".
+pub fn percent(sum: u64, pixels: u64) -> String {
+    let tenths = tenths(sum, pixels);
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
+fn key(id: &str) -> Text {
+    Text::Key(id.to_string())
+}
+
+fn plain(text: impl Into<String>) -> Text {
+    Text::Plain(text.into())
+}
+
+/// The kind of the listed ink `name` as it applies; Normal for one not listed.
+fn kind(inks: &[ListedInk], name: &str) -> InkKind {
+    (inks.iter().find(|ink| ink.name == name)).map_or(InkKind::Normal, |ink| ink.kind)
+}
+
+/// The window's pop-up: an area's, else the points'; none with nothing shown.
+pub(crate) fn popup(reach: &mut dyn Reach, window: u64) -> Result<Option<Popup>, Failure> {
+    let Some(meter) = crate::meter(reach, window)? else {
+        return Ok(None);
+    };
+    let Some(shows) = shows(reach, window)? else {
+        return Ok(None);
+    };
+    if let Some(area) = shown_area(&meter) {
+        let Some(device) = shows.device else {
+            return Ok(None);
+        };
+        let [l, t, r, b] = shown_rect(device, area);
+        let [l, t, r, b] = bounds(&[shows.surface([l, t]), shows.surface([r, b])]);
+        let target = [l - AREA_NEAR, t - AREA_NEAR, r + AREA_NEAR, b + AREA_NEAR];
+        let unit = match reach.ask(Query::Unit)? {
+            Answer::Unit(unit) => unit,
+            _ => return Err(out_of_place("unit")),
+        };
+        let inks = listed(reach, window)?;
+        let reading = meter.readings.first();
+        let mut rows = area_block(&inks, unit, Some(device), area, reading);
+        rows.extend(file_only(&meter));
+        rows.extend(reading.and_then(|reading| capped(reading, meter.ppi)));
+        return Ok(Some(Popup {
+            rows: Content::List(rows),
+            width: POPUP_AREA,
+            target,
+            clear: vec![target],
+        }));
+    }
+    let points = shown(&meter);
+    let clear: Vec<[f64; 4]> = points
+        .iter()
+        .filter_map(|(point, _)| on_surface(&shows, *point))
+        .map(|[x, y]| [x - NEAR, y - NEAR, x + NEAR, y + NEAR])
+        .collect();
+    let Some(target) = clear.last().copied() else {
+        return Ok(None);
+    };
+    let print = (meter.print.as_ref()).map(|print| OnPrint(print.table.clone()));
+    // Two columns a point: more than the last points would not fit the window.
+    let most = print.as_ref().map_or(METER_POINTS, |_| POPUP_PRINTED);
+    let passed = points.len().saturating_sub(most);
+    let mut readings = Vec::new();
+    for (point, reading) in points.into_iter().skip(passed) {
+        readings.push(value(reach, window, point, reading)?);
+    }
+    let inks = listed(reach, window)?;
+    let columns = readings.len() * if print.is_some() { 2 } else { 1 };
+    let mut rows: Vec<Content> = moved_line(&meter).into_iter().collect();
+    rows.extend(points_block(&inks, passed, &readings, print.as_ref()));
+    Ok(Some(Popup {
+        width: POPUP_NAMES + POPUP_COLUMN * columns as f64,
+        rows: Content::List(rows),
+        target,
+        clear,
+    }))
+}
+
+/// Every ink listed for the window's document, none with no document.
+fn listed(reach: &mut dyn Reach, window: u64) -> Result<Vec<ListedInk>, Failure> {
+    match reach.ask(Query::Inks { window })? {
+        Answer::Inks(inks) => Ok(inks.map(|inks| inks.listed).unwrap_or_default()),
+        _ => Err(out_of_place("inks")),
+    }
+}
+
+/// What is shown for a point: its reading at the measurement resolution, else the value of
+/// the tiles on the screen; none where those are not there yet.
+fn value(
+    reach: &mut dyn Reach,
+    window: u64,
+    point: PagePoint,
+    reading: Option<&Values>,
+) -> Result<Option<Values>, Failure> {
+    if let Some(reading) = reading {
+        return Ok(Some(reading.clone()));
+    }
+    let at = ReadAt::Point(point);
+    match reach.ask(Query::Reading { window, at })? {
+        Answer::Reading(Reading::Ready(values)) => Ok(Some(values)),
+        Answer::Reading(Reading::None | Reading::Wait) => Ok(None),
+        _ => Err(out_of_place("reading")),
+    }
+}
+
+/// The shown rectangle (points from the shown box's top left, y down: left, top, right, bottom)
+/// of an area, by the page's device matrix.
+fn shown_rect(device: [f64; 6], r: Rect) -> [f64; 4] {
+    bounds(&[
+        apply(device, [r.left, r.bottom]),
+        apply(device, [r.right, r.bottom]),
+        apply(device, [r.right, r.top]),
+        apply(device, [r.left, r.top]),
+    ])
+}
+
+/// The least rectangle (left, top, right, bottom) around `points`.
+fn bounds(points: &[[f64; 2]]) -> [f64; 4] {
+    let start = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    points.iter().fold(start, |[l, t, r, b], [x, y]| {
+        [l.min(*x), t.min(*y), r.max(*x), b.max(*y)]
+    })
+}
+
+/// The print of a point's values while Simulate Flexo is the window's check:
+/// by the table of the picture shown, the printed
+/// sample of each sample of the file; none while it holds no print. An ink not shown has its value
+/// too, as it has the file's.
+pub struct OnPrint(pub Option<Vec<u8>>);
+
+impl OnPrint {
+    /// The sample of the ink `name` on the print; a Technical ink is not printed, so it stays.
+    fn sample(table: &[u8], inks: &[ListedInk], name: &str, sum: u64) -> u64 {
+        match usize::try_from(sum).ok().and_then(|v| table.get(v)) {
+            Some(printed) if kind(inks, name) != InkKind::Technical => u64::from(*printed),
+            _ => sum,
+        }
+    }
+
+    /// The percent of `name` on the print, "…" while there is none.
+    fn ink(&self, inks: &[ListedInk], name: &str, sum: u64) -> Text {
+        let of = |table| plain(percent(OnPrint::sample(table, inks, name, sum), 1));
+        self.0.as_deref().map_or_else(|| plain("…"), of)
+    }
+
+    /// The total coverage of a point on the print: the counted inks' printed samples.
+    fn total(&self, inks: &[ListedInk], reading: &Values) -> Text {
+        let of = |table| {
+            let counted =
+                (reading.sums.iter()).filter(|(name, _)| kind(inks, name) != InkKind::Technical);
+            let samples = counted.map(|(name, sum)| OnPrint::sample(table, inks, name, *sum));
+            plain(percent(samples.sum(), 1))
+        };
+        self.0.as_deref().map_or_else(|| plain("…"), of)
+    }
+}
+
+/// The line that an area's values are the file's alone, while Simulate Flexo is the window's
+/// check, for the print of a mean is not the mean of the print, or the picture shown has its inks
+/// shifted or lent by a neighbor (Overhang) or cut by the staggered cut: an area is read at its
+/// home, as the file has it.
+fn file_only(meter: &Meter) -> Option<Content> {
+    let says = meter.shifted || meter.lent || meter.print.is_some();
+    says.then(|| Content::Note(key("meter-file-only")))
+}
+
+/// The line that an area was read below the measurement resolution `setting`:
+/// too large for the memory cap at it, it is read at the largest
+/// ppi that fits. A reading at the setting names no resolution; a setting's change reads every
+/// area again, so a reading below it is always a capped one.
+fn capped(reading: &Values, setting: u32) -> Option<Content> {
+    (reading.ppi < setting).then(|| {
+        let args = vec![
+            ("ppi", reading.ppi.to_string()),
+            ("set", setting.to_string()),
+        ];
+        Content::Note(Text::message("meter-capped-ppi", args))
+    })
+}
+
+/// The line that a point's inks are read where the picture shown has them.
+fn moved_line(meter: &Meter) -> Option<Content> {
+    meter.shifted.then(|| Content::Note(key("meter-moved")))
+}
+
+/// The first line of an area's pop-up: its size, in `unit`, as shown by `device` (the page's own
+/// sides while it is not read).
+fn head(unit: Unit, device: Option<[f64; 6]>, r: Rect) -> Text {
+    let length = |v: f64| length(v, unit);
+    let [l, t, rr, b] = device.map_or([r.left, r.top, r.right, r.bottom], |device| {
+        shown_rect(device, r)
+    });
+    in_unit(
+        "meter-area",
+        unit,
+        vec![("w", length(rr - l)), ("h", length(b - t))],
+    )
+}
+
+fn in_parentheses(text: Text, counted: bool) -> Text {
+    if counted {
+        text
+    } else {
+        Text::Join(vec![plain("("), text, plain(")")])
+    }
+}
+
+/// A row of the pop-up.
+fn popup_row(items: Vec<Content>) -> Content {
+    Content::Row {
+        items,
+        selected: false,
+        dimmed: false,
+        tooltip: None,
+        run: None,
+        context: None,
+        tree: None,
+        hover: None,
+    }
+}
+
+/// An ink's swatch and name in the pop-up: the color the person chose, else its own.
+fn ink_label(inks: &[ListedInk], name: &str) -> Content {
+    let ink = inks.iter().find(|ink| ink.name == name);
+    Content::Swatch {
+        color: ink.and_then(|ink| ink.chosen.or(ink.own)),
+        label: plain(name),
+        run: None,
+    }
+}
+
+fn more(n: usize) -> Content {
+    Content::Label(Text::message("meter-more", vec![("n", n.to_string())]))
+}
+
+/// The pop-up's rows for points, a column for each of `readings`, "…" where one is not
+/// there: the points' numbers after the `passed` ones, the listed inks with a plate on the page,
+/// zeros too, the total. With `print` a point has two columns, in the file and on the print, and
+/// one alone no number.
+/// Of more than [`POPUP_INKS`] such inks only those above 0.0 at a point at least, the first of
+/// them, then "+ n more".
+pub fn points_block(
+    inks: &[ListedInk],
+    passed: usize,
+    readings: &[Option<Values>],
+    print: Option<&OnPrint>,
+) -> Vec<Content> {
+    let on_page = inks.iter().filter(|ink| ink.on_page);
+    let mut names: Vec<&str> = on_page.map(|ink| ink.name.as_str()).collect();
+    let mut over = 0;
+    if names.len() > POPUP_INKS {
+        names.retain(|name| {
+            readings.iter().flatten().any(|reading| {
+                let sum = reading.sums.get(*name);
+                sum.is_some_and(|sum| tenths(*sum, reading.pixels) > 0)
+            })
+        });
+        over = names.len().saturating_sub(POPUP_INKS);
+        names.truncate(POPUP_INKS);
+    }
+    // A cell for each reading by `file`, with `print` one more by `printed`.
+    let cells = |file: &dyn Fn(&Values) -> Text, printed: &dyn Fn(&OnPrint, &Values) -> Text| {
+        let mut cells = Vec::new();
+        for reading in readings {
+            let reading = reading.as_ref();
+            cells.push(reading.map_or_else(|| plain("…"), file));
+            if let Some(print) = print {
+                cells.push(reading.map_or_else(|| plain("…"), |reading| printed(print, reading)));
+            }
+        }
+        Content::Cells(cells)
+    };
+    let head = |cells: Vec<Text>| popup_row(vec![Content::Label(plain("")), Content::Cells(cells)]);
+    let mut rows = Vec::new();
+    if print.is_none() || readings.len() > 1 {
+        let numbers = (passed + 1..).take(readings.len());
+        rows.push(head(match print {
+            None => numbers.map(|n| plain(n.to_string())).collect(),
+            Some(_) => numbers
+                .flat_map(|n| [plain(n.to_string()), plain("")])
+                .collect(),
+        }));
+    }
+    if print.is_some() {
+        let pair = ["meter-file", "meter-print"].map(key);
+        rows.push(head(readings.iter().flat_map(|_| pair.clone()).collect()));
+    }
+    rows.extend(names.into_iter().map(|name| {
+        let counted = kind(inks, name) != InkKind::Technical;
+        let values = cells(
+            &|reading| match reading.sums.get(name) {
+                Some(sum) => in_parentheses(plain(percent(*sum, reading.pixels)), counted),
+                None => plain(""),
+            },
+            &|print, reading| match reading.sums.get(name) {
+                Some(sum) => in_parentheses(print.ink(inks, name, *sum), counted),
+                None => plain(""),
+            },
+        );
+        popup_row(vec![ink_label(inks, name), values])
+    }));
+    if over > 0 {
+        rows.push(more(over));
+    }
+    rows.push(Content::Rule);
+    rows.push(popup_row(vec![
+        Content::Label(key("meter-total-short")),
+        cells(
+            &|reading| plain(percent(reading.total_sum, reading.pixels)),
+            &|print, reading| print.total(inks, reading),
+        ),
+    ]));
+    rows
+}
+
+/// The pop-up's rows for an area: its size, in `unit` as shown by `device`, then, once it is
+/// read, each listed ink above 0.0 with its percent and its covered area, at most
+/// [`POPUP_INKS`] then "+ n more", then the totals.
+pub fn area_block(
+    inks: &[ListedInk],
+    unit: Unit,
+    device: Option<[f64; 6]>,
+    area: Rect,
+    reading: Option<&Values>,
+) -> Vec<Content> {
+    let mut rows = vec![Content::Note(head(unit, device, area))];
+    let Some(reading) = reading else {
+        rows.push(Content::Label(plain("…")));
+        return rows;
+    };
+    let above: Vec<(&str, u64)> = inks
+        .iter()
+        .filter_map(|ink| {
+            let sum = *reading.sums.get(&ink.name)?;
+            (tenths(sum, reading.pixels) > 0).then_some((ink.name.as_str(), sum))
+        })
+        .collect();
+    for (name, sum) in above.iter().take(POPUP_INKS) {
+        let counted = kind(inks, name) != InkKind::Technical;
+        let pct = plain(format!("{} %", percent(*sum, reading.pixels)));
+        let covered = covered(*sum, reading.ppi, unit);
+        rows.push(popup_row(vec![
+            ink_label(inks, name),
+            Content::Meter {
+                text: in_parentheses(pct, counted),
+                area: Some(in_parentheses(covered, counted)),
+            },
+        ]));
+    }
+    if above.len() > POPUP_INKS {
+        rows.push(more(above.len() - POPUP_INKS));
+    }
+    rows.extend(total_rows(unit, reading));
+    rows
+}
+
+/// The Total rows of an area's reading: the total of all ink layers, its mean percent
+/// with its covered area, and its maximum, by their short names, the whole ones, cut before the
+/// covered area, in the tooltip.
+fn total_rows(unit: Unit, reading: &Values) -> Vec<Content> {
+    let row = |label: &str, sum: u64, pixels: u64, area: Option<Text>| {
+        let text = plain(format!("{} %", percent(sum, pixels)));
+        Content::Row {
+            items: vec![
+                Content::Label(key(&format!("{label}-short"))),
+                Content::Meter { text, area },
+            ],
+            selected: false,
+            dimmed: false,
+            tooltip: Some(key(label)),
+            run: None,
+            context: None,
+            tree: None,
+            hover: None,
+        }
+    };
+    let covered = covered(reading.total_sum, reading.ppi, unit);
+    vec![
+        row(
+            "meter-total-layers",
+            reading.total_sum,
+            reading.pixels,
+            Some(covered),
+        ),
+        row("meter-total-max", u64::from(reading.total_max), 1, None),
+    ]
+}

@@ -1,0 +1,9 @@
+# Wireframe on the carton: its panels and die line as outlines.
+sample carton
+window 1000 640
+run view.wireframe {"on":true}
+crop window
+callout 1 button view.wireframe
+callout 2 options
+alt en A carton shown as outlines with Wireframe pressed on the toolbar (1), and the Image frames checkbox in the options bar (2).
+alt ru Коробка показана контурами: на панели инструментов нажата кнопка «Каркас» (1), на строке настроек — флажок «Рамки картинок» (2).

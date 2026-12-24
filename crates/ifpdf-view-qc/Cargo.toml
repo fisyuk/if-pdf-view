@@ -1,0 +1,20 @@
+[package]
+name = "ifpdf-view-qc"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+ifpdf-geometry = { workspace = true }
+ifpdf-host = { workspace = true }
+ifpdf-info = { workspace = true }
+ifpdf-model = { workspace = true }
+ifpdf-view-document = { path = "../ifpdf-view-document" }
+ifpdf-view-drawing = { path = "../ifpdf-view-drawing" }
+ifpdf-view-shapes = { path = "../ifpdf-view-shapes" }
+serde = { workspace = true }
+
+[dev-dependencies]
+ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] }

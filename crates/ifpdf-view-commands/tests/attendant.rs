@@ -1,0 +1,2395 @@
+//! A module's extension with a state of its own: a guest and what
+//! the module registers beside it, written with public items alone, so a type left private does not
+//! compile here. The extension is a tally: it counts by hand what the user marks.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use ifpdf_view_commands::jobs::{Job, JobError, JobResult, Jobs, Wake};
+use ifpdf_view_commands::{
+    AbsentRow, Attendant, Attending, Availability, Button, Command, CommandId, Content, DocumentId,
+    Error, HAND, Icon, Invocation, JobId, JobOf, JobWhen, MarkColor, MarkPick, Mods, News,
+    NoOutput, NoSettings, Overlay, OwnPart, Panel, PanelSpec, PanelView, PictureAct, PictureDo,
+    PointerEvent, PointerKind, PointerShape, Pressure, Registrar, Reply, RunContext, Session,
+    SettingsTab, Spec, SurfacePoint, Text, TextKey, Tool, ToolContext, ToolGate, ToolSpec,
+    ToolView, Turn, Unavailable, ViewWithout, WindowId, WindowRequest,
+};
+use ifpdf_view_extension as wire;
+use serde_json::{Value, json};
+
+mod counting;
+use counting::Trial;
+
+const ENGLISH: &str = "tally-name = Tally\ntally-about = Counts by hand\n\
+    tally-counted = Counted { $marks }\npanel-tally-sheet = Tally\n\
+    command-tally-add = Count One More\ncommand-tally-save = Save the Sheet\n\
+    tool-tally-mark = Count\ntool-tally-own = Count by Hand\n";
+
+/// What a call of the tally that panics says: words of a file, which no log may hold.
+const SECRET: &str = "a word of the file";
+
+/// The state the guest and the own part share.
+#[derive(Default)]
+struct Book {
+    counted: usize,
+    /// Its tool can be taken.
+    offered: bool,
+    /// The calls of the extension, in order.
+    calls: Vec<&'static str>,
+    /// The call that panics.
+    fault: Option<&'static str>,
+    /// What its attendant was told, in order, and how many turns it had.
+    news: Vec<News>,
+    turns: usize,
+    /// What each window shows by the news, and what is counted in each document.
+    shown: HashMap<WindowId, DocumentId>,
+    marks: HashMap<DocumentId, usize>,
+    /// What each turn answers, and what the next one asks of the Window.
+    turn: Turn,
+    asks: Vec<WindowRequest>,
+    /// What its next turn does with a window's message: tells an error, or takes one back by its
+    /// code.
+    says: Vec<(WindowId, Result<&'static str, Error>)>,
+    /// The ends of its own saves, told at its next turn.
+    own_saves: Vec<(WindowId, Result<String, Error>)>,
+    /// The way to wake the loop, from its last turn.
+    waker: Option<Wake>,
+    /// The extensions that cannot be used.
+    held: Vec<&'static str>,
+    /// The jobs its next turn starts, those it started, those its next turn stops by their place
+    /// among them, and the ends it was told by the same.
+    starts: Vec<(&'static str, JobOf, JobWhen, Job)>,
+    jobs: Vec<(JobId, JobOf)>,
+    stops: Vec<usize>,
+    ends: Vec<(usize, End)>,
+    /// The job it starts as it is told the next end.
+    follows: Option<(&'static str, JobOf, JobWhen, Job)>,
+    /// The files its next turn holds with a document, and those it holds as it is told the next end.
+    holds: Vec<(DocumentId, Vec<PathBuf>)>,
+    gains: Vec<(DocumentId, Vec<PathBuf>)>,
+    /// What [`Save`] was refused with, file by file.
+    saves: Vec<Result<(), &'static str>>,
+}
+
+/// How a job ended, as its attendant is told.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Counted(usize),
+    Failed(&'static str),
+    Panicked,
+    Stopped,
+}
+
+impl Book {
+    /// The count of the document a window shows, of the whole tally where none was told.
+    fn count(&mut self, window: WindowId) -> &mut usize {
+        match self.shown.get(&window) {
+            Some(document) => self.marks.entry(*document).or_default(),
+            None => &mut self.counted,
+        }
+    }
+
+    /// The news since the last look.
+    fn told(&mut self) -> Vec<News> {
+        std::mem::take(&mut self.news)
+    }
+
+    /// The ends since the last look.
+    fn ended(&mut self) -> Vec<(usize, End)> {
+        std::mem::take(&mut self.ends)
+    }
+
+    /// The calls since the last look.
+    fn called(&mut self) -> Vec<&'static str> {
+        std::mem::take(&mut self.calls)
+    }
+
+    /// The news of an opening, less those of its inks, whose list comes once it is read.
+    fn told_opening(&mut self) -> Vec<News> {
+        let mut news = self.told();
+        news.retain(|news| !matches!(news, News::Inks { .. }));
+        news
+    }
+}
+
+type Shared = Arc<Mutex<Book>>;
+
+/// The state, also after a call that panicked with its lock held: what the test looks at.
+fn open(book: &Shared) -> MutexGuard<'_, Book> {
+    book.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The state in a call of the extension, noted. The one that is to panic does so with the lock
+/// held, so any call after it would find the state poisoned and panic too.
+fn enter<'a>(book: &'a Shared, call: &'static str) -> MutexGuard<'a, Book> {
+    let mut book = book.lock().expect("its state");
+    book.calls.push(call);
+    assert!(book.fault != Some(call), "{SECRET}");
+    book
+}
+
+/// The tally's guest: its panel shows the count.
+struct Sheet(wire::Declaration, Shared);
+
+impl wire::Guest for Sheet {
+    fn declare(&self) -> wire::Declaration {
+        self.0.clone()
+    }
+
+    fn handle(
+        &mut self,
+        _: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        Ok(match request {
+            wire::Request::Panel { window, .. } => {
+                let counted = *enter(&self.1, "guest.panel").count(WindowId(window));
+                wire::Response::Content(Some(wire::Content::Label(wire::Text::Message {
+                    key: "tally-counted".to_string(),
+                    args: vec![("marks".to_string(), counted.to_string())],
+                })))
+            }
+            _ => wire::Response::Done,
+        })
+    }
+}
+
+/// The declaration of the tally under `id`.
+fn declaration(id: &str) -> wire::Declaration {
+    wire::Declaration {
+        about: wire::About {
+            id: id.to_string(),
+            version: "1.0".to_string(),
+            author: "The Counting House".to_string(),
+            name: "tally-name".to_string(),
+            about: "tally-about".to_string(),
+        },
+        texts: vec![wire::TextTable {
+            language: "en".to_string(),
+            ftl: ENGLISH.to_string(),
+        }],
+        panels: vec![wire::PanelDecl {
+            id: "tally.sheet".to_string(),
+            place: wire::PanelPlace::Side,
+            contexts: Vec::new(),
+            full_mode: false,
+            title: "panel-tally-sheet".to_string(),
+            window: None,
+        }],
+        ..Default::default()
+    }
+}
+
+/// The own command `0`: one more counted.
+struct Add(&'static str, Shared);
+
+impl Command for Add {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(CommandId::new(self.0))
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+        let window = cx.window().ok_or(Error::new("command.window"))?;
+        *enter(&self.1, "command.run").count(window) += 1;
+        Ok(NoOutput {})
+    }
+}
+
+/// The own command `tally.save`, its state locked through the whole run: it holds the first two of
+/// its files with the window's document and asks of each whether a save may replace it.
+struct Save(Vec<PathBuf>, Shared);
+
+impl Command for Save {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(CommandId::new("tally.save"))
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+        let window = cx.window().ok_or(Error::new("command.window"))?;
+        let mut book = enter(&self.1, "command.run");
+        let document = cx.session().view(window).and_then(|view| view.document());
+        let document = document.expect("its document");
+        (cx.session()).hold_files("tally", document, self.0[..2].to_vec());
+        let open = cx.session().open_files();
+        let refused = |file: &PathBuf| open.refuse(file).map_err(|error| error.code);
+        book.saves = self.0.iter().map(refused).collect();
+        Ok(NoOutput {})
+    }
+}
+
+/// The tally's attendant: it writes down what it is told and keeps the count by document.
+struct Watch(Shared);
+
+impl Attendant for Watch {
+    fn news(&mut self, _: &mut Attending<'_>, news: News) {
+        let mut book = enter(&self.0, "attendant.news");
+        book.news.push(news);
+        match news {
+            News::Opened {
+                window, document, ..
+            } => {
+                book.shown.insert(window, document);
+            }
+            News::Closed { document, .. } => {
+                book.marks.remove(&document);
+                book.shown.retain(|_, shown| *shown != document);
+            }
+            _ => {}
+        }
+    }
+
+    /// A count goes to its document, a failure to the window that shows it.
+    fn ended(&mut self, cx: &mut Attending<'_>, job: JobId, result: JobResult) {
+        let mut book = enter(&self.0, "attendant.ended");
+        let at = (book.jobs.iter()).position(|(id, _)| *id == job);
+        let at = at.expect("a job it started");
+        let document = match book.jobs[at].1 {
+            JobOf::Document(document) => Some(document),
+            JobOf::Window(window) => book.shown.get(&window).copied(),
+        };
+        let end = match result {
+            Ok(value) => {
+                let count = *value.downcast::<usize>().expect("a count");
+                if let Some(document) = document {
+                    *book.marks.entry(document).or_default() += count;
+                }
+                End::Counted(count)
+            }
+            Err(JobError::Failed(error)) => {
+                let code = error.code;
+                let shows = |(_, shown): &(&WindowId, &DocumentId)| Some(**shown) == document;
+                let window = book.shown.iter().find(shows).map(|(window, _)| *window);
+                cx.refuse(window.expect("its window"), error);
+                End::Failed(code)
+            }
+            Err(JobError::Panicked(_)) => End::Panicked,
+            Err(_) => End::Stopped,
+        };
+        book.ends.push((at, end));
+        for (document, files) in std::mem::take(&mut book.gains) {
+            cx.hold_files(document, files);
+        }
+        if let Some((name, of, when, job)) = book.follows.take() {
+            let job = cx.start(name, of, when, job);
+            book.jobs.push((job, of));
+        }
+    }
+
+    fn turn(&mut self, cx: &mut Attending<'_>) -> Turn {
+        let waker = cx.waker();
+        let mut book = enter(&self.0, "attendant.turn");
+        book.turns += 1;
+        for (name, of, when, job) in std::mem::take(&mut book.starts) {
+            let job = cx.start(name, of, when, job);
+            book.jobs.push((job, of));
+        }
+        for at in std::mem::take(&mut book.stops) {
+            cx.stop(book.jobs[at].0);
+        }
+        for (document, files) in std::mem::take(&mut book.holds) {
+            cx.hold_files(document, files);
+        }
+        book.waker = Some(waker);
+        for request in std::mem::take(&mut book.asks) {
+            cx.request(request);
+        }
+        for (window, does) in std::mem::take(&mut book.says) {
+            match does {
+                Ok(code) => cx.take_back(window, code),
+                Err(error) => cx.refuse(window, error),
+            }
+        }
+        for (window, end) in std::mem::take(&mut book.own_saves) {
+            cx.save_ended(window, end);
+        }
+        book.turn
+    }
+}
+
+/// The own tool `0`, there while the state offers it.
+struct Mark(&'static str, Shared);
+
+impl Tool for Mark {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            id: self.0,
+            chord: None,
+            icon: Icon::NONE,
+            toolbar: None,
+            shape: PointerShape::Cross,
+        }
+    }
+
+    fn gate(&self) -> Option<ToolGate> {
+        let book = Arc::clone(&self.1);
+        Some(Arc::new(move |_, _| enter(&book, "tool.gate").offered))
+    }
+
+    fn pointer(&mut self, _: &mut ToolContext<'_>, _: &PointerEvent) -> Reply {
+        enter(&self.1, "tool.pointer").counted += 1;
+        Reply::Handled
+    }
+
+    fn overlay(&self, _: &ToolView<'_>, _: &mut Overlay) {
+        drop(enter(&self.1, "tool.overlay"));
+    }
+}
+
+/// Registers View without the extensions `left`, then the tally under `id` with the own part
+/// `own`.
+fn register(
+    left: &'static [&'static str],
+    id: &str,
+    book: &Shared,
+    own: OwnPart,
+) -> Result<Registrar, Error> {
+    register_as(left, declaration(id), book, own)
+}
+
+/// [`register`], the tally declared as given.
+fn register_as(
+    left: &'static [&'static str],
+    declaration: wire::Declaration,
+    book: &Shared,
+    own: OwnPart,
+) -> Result<Registrar, Error> {
+    let mut r = Registrar::new();
+    r.add(&ViewWithout(left)).expect("View registers");
+    let book = Arc::clone(book);
+    let make =
+        move || Box::new(Sheet(declaration.clone(), Arc::clone(&book))) as Box<dyn wire::Guest>;
+    r.guest_module_with(Arc::new(make), own)?;
+    Ok(r)
+}
+
+/// The tally with its command and its attendant.
+fn attended(book: &Shared) -> Registrar {
+    let own = Arc::clone(book);
+    let own: OwnPart = Box::new(move |r| {
+        r.command(Add("tally.add", own.clone()))?;
+        r.attendant(Box::new(Watch(own)))
+    });
+    register(&[], "tally", book, own).expect("the module registers")
+}
+
+/// A tab of the Settings window.
+fn tab(id: &str, title: &str) -> wire::SettingsTabDecl {
+    wire::SettingsTabDecl {
+        id: id.to_string(),
+        title: title.to_string(),
+    }
+}
+
+/// Registers behind it a second extension, with a command and an attendant of its own.
+fn second(r: &mut Registrar, book: &Shared) {
+    let mut beside = declaration("second");
+    beside.panels.clear();
+    beside.texts[0].ftl = "second-name = Second\ncommand-second-add = Count\n".to_string();
+    beside.about.name = "second-name".to_string();
+    beside.about.about = "second-name".to_string();
+    beside.settings_tabs = vec![tab("second.tab", "second-name")];
+    let (guest, own) = (Arc::clone(book), Arc::clone(book));
+    r.guest_module_with(
+        Arc::new(move || Box::new(Sheet(beside.clone(), Arc::clone(&guest)))),
+        Box::new(move |r| {
+            r.command(Add("second.add", own.clone()))?;
+            r.attendant(Box::new(Watch(own)))
+        }),
+    )
+    .expect("the second registers");
+}
+
+/// How long a wait for another thread lasts before the test fails: a guard, no measure.
+const HANG: Duration = Duration::from_secs(60);
+
+/// Where a thread waits until the test opens it.
+#[derive(Clone, Default)]
+struct Gate(Arc<(Mutex<Door>, Condvar)>);
+
+#[derive(Default)]
+struct Door {
+    reached: bool,
+    open: bool,
+    stopped: bool,
+}
+
+impl Gate {
+    fn set(&self, change: impl FnOnce(&mut Door)) {
+        change(&mut self.0.0.lock().expect("a gate"));
+        self.0.1.notify_all();
+    }
+
+    fn wait(&self, until: impl Fn(&Door) -> bool) {
+        let door = self.0.0.lock().expect("a gate");
+        let waited = (self.0.1).wait_timeout_while(door, HANG, |door| !until(door));
+        assert!(!waited.expect("a gate").1.timed_out(), "a wait that hangs");
+    }
+
+    fn opened() -> Gate {
+        let gate = Gate::default();
+        gate.open();
+        gate
+    }
+
+    fn open(&self) {
+        self.set(|door| door.open = true);
+    }
+
+    /// Waits until a thread is at it.
+    fn reached(&self) {
+        self.wait(|door| door.reached);
+    }
+
+    fn is_reached(&self) -> bool {
+        self.0.0.lock().expect("a gate").reached
+    }
+
+    /// Whether the job at it was stopped.
+    fn stopped(&self) -> bool {
+        self.0.0.lock().expect("a gate").stopped
+    }
+
+    /// Waits there, on a worker.
+    fn pass(&self) {
+        self.set(|door| door.reached = true);
+        self.wait(|door| door.open);
+    }
+
+    /// A job that waits there, whatever stops it, then ends by `end`.
+    fn job(&self, end: fn() -> JobResult) -> Job {
+        let gate = self.clone();
+        Job::new(move |stop| {
+            let seen = gate.clone();
+            stop.on_stop(move || seen.set(|door| door.stopped = true));
+            gate.pass();
+            end()
+        })
+    }
+}
+
+/// What a job counts.
+fn counts() -> JobResult {
+    Ok(Box::new(7_usize))
+}
+
+/// A module's reader of files that waits at a gate as it opens one and as it draws.
+struct Slow {
+    describe: Gate,
+    draw: Gate,
+}
+
+impl wire::Guest for Slow {
+    fn declare(&self) -> wire::Declaration {
+        wire::Declaration {
+            about: wire::About {
+                id: "slow".to_string(),
+                version: "1.0".to_string(),
+                name: "slow-name".to_string(),
+                about: "slow-name".to_string(),
+                ..Default::default()
+            },
+            texts: vec![wire::TextTable {
+                language: "en".to_string(),
+                ftl: "slow-name = Slow\n".to_string(),
+            }],
+            formats: vec![wire::FormatDecl {
+                id: "slow.sheets".to_string(),
+                name: "Slow".to_string(),
+                extensions: vec!["slow".to_string()],
+                starts: Vec::new(),
+                gives: wire::Gives::Pages,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        match request {
+            wire::Request::Describe { .. } => {
+                self.describe.pass();
+                let sheet = wire::Sheet {
+                    name: None,
+                    size: [100.0; 2],
+                    bleed: None,
+                    trim: None,
+                    inks: vec![0],
+                };
+                let ink = wire::SheetInk {
+                    name: "Black".to_string(),
+                    cmyk: None,
+                };
+                let sheets = wire::Sheets {
+                    pages: vec![sheet],
+                    inks: vec![ink],
+                };
+                Ok(wire::Response::Described(wire::Described::Pages(sheets)))
+            }
+            wire::Request::Draw {
+                region: [left, top, right, bottom],
+                ..
+            } => {
+                self.draw.pass();
+                reach.plate(0, vec![0; ((right - left) * (bottom - top)) as usize])?;
+                Ok(wire::Response::Done)
+            }
+            _ => Ok(wire::Response::Done),
+        }
+    }
+}
+
+/// Registers the reader, and gives a file it reads.
+fn slow(r: &mut Registrar, name: &str, describe: &Gate, draw: &Gate) -> File {
+    let (describe, draw) = (describe.clone(), draw.clone());
+    r.guest_module(Arc::new(move || {
+        Box::new(Slow {
+            describe: describe.clone(),
+            draw: draw.clone(),
+        })
+    }))
+    .expect("the reader registers");
+    let name = format!("ifpdf-117-{name}-{}.slow", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, b"slow").expect("the file is written");
+    File(path)
+}
+
+struct Bench {
+    r: Registrar,
+    session: Session,
+    window: WindowId,
+    jobs: Jobs,
+    /// A word for each result the pool has sent.
+    waked: Receiver<()>,
+}
+
+/// A pool of `workers`, and a word for each result it sends.
+fn pool(workers: usize) -> (Jobs, Receiver<()>) {
+    let (sends, waked) = channel();
+    let sends = Mutex::new(sends);
+    let wake: Wake = Arc::new(move || {
+        let _ = sends.lock().expect("whole").send(());
+    });
+    (Jobs::new(workers, Some(wake)), waked)
+}
+
+/// A session with one window and the points of `r`.
+fn bench(r: Registrar) -> Bench {
+    let (jobs, waked) = pool(4);
+    let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+    r.give_points(&mut session).expect("the points hold");
+    let window = session.open_window();
+    session.set_area(window, 200.0, 200.0, 1.0);
+    Bench {
+        r,
+        session,
+        window,
+        jobs,
+        waked,
+    }
+}
+
+impl Bench {
+    fn run(&mut self, id: &str, settings: Value) -> Result<Value, Error> {
+        self.run_in(self.window, id, settings)
+    }
+
+    fn run_in(&mut self, window: WindowId, id: &str, settings: Value) -> Result<Value, Error> {
+        let mut cx = RunContext::new(&mut self.session, Some(window), &self.jobs);
+        self.r.registry().run_json(&mut cx, id, settings)
+    }
+
+    /// What the tally's panel shows in the window.
+    fn sheet(&self) -> Content {
+        self.sheet_in(self.window)
+    }
+
+    fn sheet_in(&self, window: WindowId) -> Content {
+        let panel = self.r.find_panel("tally.sheet").expect("its panel");
+        panel.content(&PanelView::new(&self.session, window))
+    }
+
+    /// Opens `file` in `window` and waits for its picture; the document shown.
+    fn open(&mut self, window: WindowId, file: &File) -> DocumentId {
+        let path = json!({ "path": file.0.to_str().expect("a path of Unicode") });
+        self.run_in(window, "file.open", path).expect("it opens");
+        self.session.settle(&self.jobs);
+        let view = self.session.view(window).expect("its view");
+        view.document().expect("its document")
+    }
+
+    fn poll(&mut self) -> bool {
+        self.session.poll(&self.jobs)
+    }
+
+    /// Has the attendant of `book` start a job of `of` that waits at the gate given, then ends by
+    /// `end`; one whose time has come is in the pool.
+    fn start(
+        &mut self,
+        book: &Shared,
+        (name, of, when): (&'static str, JobOf, JobWhen),
+        end: fn() -> JobResult,
+    ) -> Gate {
+        let gate = Gate::default();
+        open(book).starts.push((name, of, when, gate.job(end)));
+        self.poll();
+        gate
+    }
+
+    /// Opens the gate of the one job that runs and waits until its result was sent.
+    fn finish(&mut self, gate: &Gate) {
+        while self.waked.try_recv().is_ok() {}
+        gate.open();
+        self.waked.recv_timeout(HANG).expect("its result");
+    }
+
+    /// Polls until `done` holds, at each result and as often as that takes.
+    fn until(&mut self, done: impl Fn(&Bench) -> bool) {
+        let began = Instant::now();
+        loop {
+            self.poll();
+            if done(self) {
+                return;
+            }
+            assert!(began.elapsed() < HANG, "a wait that hangs");
+            let _ = self.waked.recv_timeout(Duration::from_millis(1));
+        }
+    }
+
+    /// The places among all lines of the timing log of those named `name` about jobs of `kind`.
+    fn places(&self, name: &str, kind: &str) -> Vec<usize> {
+        (self.session.timing().events().iter().enumerate())
+            .filter(|(_, event)| event.name == name && event.text("kind") == Some(kind))
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    /// Whether a job of `kind` was given to the pool.
+    fn given(&self, kind: &str) -> bool {
+        !self.places("job", kind).is_empty()
+    }
+
+    /// The next poll is due with nothing to bring it.
+    fn due(&self) -> bool {
+        (self.session.wake_at()).is_some_and(|at| at <= Instant::now())
+    }
+
+    fn message(&self, window: WindowId) -> Option<Error> {
+        let view = self.session.view(window).expect("its view");
+        view.message().cloned()
+    }
+
+    /// The lines of the timing log named `name`.
+    fn lines(&self, name: &str) -> Vec<Value> {
+        (self.session.timing().events().iter())
+            .filter(|event| event.name == name)
+            .map(|event| {
+                let mut line = String::new();
+                event.write(&mut line);
+                serde_json::from_str(&line).expect("a line of the log")
+            })
+            .collect()
+    }
+}
+
+/// A move of the pointer over the surface.
+fn moved() -> PointerEvent {
+    PointerEvent {
+        kind: PointerKind::Move,
+        button: None,
+        mods: Mods::NONE,
+        surface: SurfacePoint { x: 1.0, y: 1.0 },
+        page: None,
+    }
+}
+
+/// A file of a test's own, gone with it.
+struct File(PathBuf);
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A document of `pages` blank pages, named by the test.
+fn file(name: &str, pages: usize) -> File {
+    let name = format!("ifpdf-117-{name}-{}.pdf", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let pages = vec![("<< >>".to_string(), Vec::new()); pages];
+    let bytes = ifpdf_view_document::testing::pages_pdf(200.0, 200.0, &pages);
+    std::fs::write(&path, bytes).expect("the file is written");
+    File(path)
+}
+
+/// What the panel shows of `marks`.
+fn counted(marks: usize) -> Content {
+    Content::Label(Text::Message {
+        key: TextKey::message("tally-counted"),
+        args: vec![("marks", marks.to_string())],
+    })
+}
+
+/// A panel in Rust, which no own part may register.
+struct Loose;
+
+impl Panel for Loose {
+    fn spec(&self) -> PanelSpec {
+        PanelSpec::side("tally.loose")
+    }
+
+    fn content(&self, _: &PanelView<'_>) -> Content {
+        counted(0)
+    }
+}
+
+/// what an own part registers acts with the state it shares with its guest:
+/// its command counts and the guest's panel shows it, its tool is offered and taken away by its
+/// gate, its command's color stands in the picker.
+#[test]
+fn an_own_part_acts_with_the_state_of_its_guest() {
+    let book = Shared::default();
+    let own = Arc::clone(&book);
+    let r = register(
+        &[],
+        "tally",
+        &book,
+        Box::new(move |r| {
+            r.command(Add("tally.add", own.clone()))?;
+            r.pick(
+                "tally.add",
+                Arc::new(|_, run| {
+                    let title = Text::Key(TextKey::message("tally-name"));
+                    Some(MarkPick::new(title, MarkColor::new([1, 2, 3]), run))
+                }),
+            )?;
+            r.tool(Box::new(move || Box::new(Mark("tally.mark", own.clone()))))
+        }),
+    );
+    let mut bench = bench(r.expect("the module registers"));
+    assert_eq!(bench.sheet(), counted(0));
+    bench.run("tally.add", json!({})).expect("its command");
+    assert_eq!(bench.sheet(), counted(1));
+
+    let pick = |bench: &mut Bench| bench.run("tool.pick", json!({ "id": "tally.mark" }));
+    let refused = pick(&mut bench).expect_err("its gate is closed");
+    assert_eq!(refused.code, "tool.unavailable");
+    open(&book).offered = true;
+    pick(&mut bench).expect("its gate is open");
+    open(&book).offered = false;
+    bench.poll();
+    assert_eq!(bench.session.tool(bench.window), Some(HAND));
+
+    let run = Invocation::bare("tally.add");
+    let shown = bench.session.mark_pick(&run).expect("its color");
+    assert_eq!(shown.color, MarkColor::new([1, 2, 3]));
+}
+
+/// The declaration of an extension `id` whose guest has the tool `tool`.
+fn with_tool(id: &str, tool: &str) -> wire::Declaration {
+    wire::Declaration {
+        tools: vec![wire::ToolDecl {
+            id: tool.to_string(),
+            ..Default::default()
+        }],
+        ..declaration(id)
+    }
+}
+
+/// an own part says when a tool its guest declares can be taken, as a factory's tool says
+/// it. Closed, the tool is offered dimmed and `tool.pick` refuses it; open by the state of the
+/// extension, it is taken; closed again, it gives way to the Hand. A panic of the gate stops the
+/// extension, and the gate is closed for good, not asked again.
+#[test]
+fn a_declared_tool_is_taken_by_its_gate() {
+    let book = Shared::default();
+    let own = Arc::clone(&book);
+    let own: OwnPart = Box::new(move |r| {
+        let gate: ToolGate = Arc::new(move |_, _| enter(&own, "tool.gate").offered);
+        r.gate("tally.mark", gate)
+    });
+    let r = register_as(&[], with_tool("tally", "tally.mark"), &book, own);
+    let mut bench = bench(r.expect("the module registers"));
+    let window = bench.window;
+    let pick = |bench: &mut Bench| {
+        let picked = bench.run("tool.pick", json!({ "id": "tally.mark" }));
+        picked.map(drop).map_err(|error| error.code)
+    };
+    assert!(!bench.session.tool_available(window, "tally.mark"));
+    assert_eq!(pick(&mut bench), Err("tool.unavailable"));
+    for fault in [None, Some("tool.gate")] {
+        open(&book).offered = true;
+        assert!(bench.session.tool_available(window, "tally.mark"));
+        assert_eq!(pick(&mut bench), Ok(()));
+        bench.poll();
+        assert_eq!(bench.session.tool(window), Some("tally.mark"), "it stays");
+        assert_eq!(bench.message(window), None);
+        open(&book).offered = fault.is_some();
+        open(&book).fault = fault;
+        bench.poll();
+        assert_eq!(bench.session.tool(window), Some(HAND), "{fault:?}");
+    }
+    bench.poll();
+    let told = bench.message(window).expect("the window says it");
+    assert_eq!(told.code, "extension.stopped");
+    open(&book).called();
+    assert!(!bench.session.tool_available(window, "tally.mark"));
+    assert_eq!(open(&book).called(), [""; 0]);
+}
+
+/// a gate is given to a tool of the extension's own guest alone: refused, by the name of
+/// the tool, for one nobody has, for one of View's guest and of another module's, for one its own
+/// part registers by a factory, and for its own guest's from outside of its own part.
+#[test]
+fn a_gate_is_of_a_tool_its_own_guest_declares() {
+    let open_gate = || -> ToolGate { Arc::new(|_, _| true) };
+    let registered = |of: &'static str| {
+        let book = Shared::default();
+        let mut r = Registrar::new();
+        r.add(&ViewWithout(&[])).expect("View registers");
+        let mut beside = with_tool("second", "second.mark");
+        beside.texts[0].ftl = "second-name = Second\n".to_string();
+        beside.about.name = "second-name".to_string();
+        beside.about.about = "second-name".to_string();
+        beside.panels.clear();
+        for (declaration, own) in [
+            (beside, None),
+            (with_tool("tally", "tally.mark"), Some(Arc::clone(&book))),
+        ] {
+            let guest = Arc::clone(&book);
+            let make = move || -> Box<dyn wire::Guest> {
+                Box::new(Sheet(declaration.clone(), Arc::clone(&guest)))
+            };
+            let own: OwnPart = Box::new(move |r| {
+                let Some(own) = own else { return Ok(()) };
+                r.tool(Box::new(move || Box::new(Mark("tally.own", own.clone()))))?;
+                r.gate(of, open_gate())
+            });
+            r.guest_module_with(Arc::new(make), own)?;
+        }
+        Ok(r)
+    };
+    let refused = |error: Error, of: &str, source: &str| {
+        assert_eq!(error.code, "tool.gate", "{of}");
+        assert_eq!(error.get("id"), Some(of));
+        assert_eq!(error.get("source"), Some(source), "{of}");
+    };
+    for of in ["tally.none", "view.tape", "second.mark", "tally.own"] {
+        refused(registered(of).err().expect("refused"), of, "tally");
+    }
+    let mut r = registered("tally.mark").expect("its own guest's");
+    let outside = r.gate("tally.mark", open_gate()).expect_err("outside");
+    refused(outside, "tally.mark", "application");
+}
+
+/// an own part that registers what it may not refuses the start, each by its code and the
+/// name of what is wrong. The title of View's is allowed to the extension in the place of the one
+/// left out alone.
+#[test]
+fn an_own_part_registers_what_it_may_alone() {
+    let refused = |id: &'static str, own: fn(&mut Registrar, Shared) -> Result<(), Error>| {
+        let book = Shared::default();
+        let shared = Arc::clone(&book);
+        let own = Box::new(move |r: &mut Registrar| own(r, shared));
+        let error = register(&["view.meter"], id, &book, own).err()?;
+        let reason = error.get("reason").unwrap_or_default().to_string();
+        assert_eq!(
+            (error.code, error.get("id")),
+            ("extension.failed", Some(id))
+        );
+        Some(reason)
+    };
+    let of_view = |r: &mut Registrar, book| r.command(Add("meter.clear", book));
+    let titled = refused("tally", of_view).expect("a title only View's tables have");
+    assert!(titled.contains("command-meter-clear"), "{titled}");
+    assert_eq!(refused("view.meter", of_view), None, "in its place");
+
+    let nameless = refused("tally", |r, book| {
+        r.tool(Box::new(move || {
+            Box::new(Mark("tally.nameless", book.clone()))
+        }))
+    });
+    let nameless = nameless.expect("a tool with no title");
+    assert!(nameless.contains("tool-tally-nameless"), "{nameless}");
+
+    let panel = refused("tally", |r, _| r.panel(Box::new(Loose)));
+    let panel = panel.expect("a panel beside the declaration");
+    assert!(panel.contains("a panel"), "{panel}");
+
+    // The command of a panel's own window is looked for once the own part has run.
+    let mut windowed = declaration("tally");
+    windowed.panels[0].window = Some(wire::OwnWindow {
+        command: "tally.open".to_string(),
+    });
+    let book = Shared::default();
+    let own = Arc::clone(&book);
+    let own: OwnPart = Box::new(move |r| r.command(Add("tally.add", own)));
+    let error = register_as(&[], windowed, &book, own).err();
+    let error = error.expect("a window opened by no command of its own");
+    assert_eq!(error.code, "extension.failed");
+    let reason = error.get("reason").unwrap_or_default();
+    assert!(reason.contains("tally.open"), "{reason}");
+
+    let panicked = refused("tally", |_, _| panic!("the ink is dry"));
+    assert_eq!(panicked.as_deref(), Some("the ink is dry"));
+
+    let program = refused("tally", |r, book| {
+        r.program_attendant("watch", Box::new(Watch(book)))
+    });
+    let program = program.expect("an attendant of the program");
+    assert!(program.contains("of the program"), "{program}");
+}
+
+/// one attendant an own part, and one an id: a second is refused, as are an attendant outside
+/// an own part, one of the program under an extension's id or out of the form of one, and an
+/// extension under the id of such an attendant.
+#[test]
+fn an_attendant_has_an_id_of_its_own() {
+    let book = Shared::default();
+    let watch = || Box::new(Watch(Shared::default()));
+    let names = |error: Error| {
+        let of = |arg: &str| error.get(arg).unwrap_or_default().to_string();
+        (error.code, of("point"), of("name"), of("id"))
+    };
+    let taken = |point: &str, name: &str| {
+        let none = String::new();
+        ("point.taken", point.to_string(), name.to_string(), none)
+    };
+    let failed = |id: &str| {
+        let none = String::new;
+        ("extension.failed", none(), none(), id.to_string())
+    };
+    let twice: OwnPart = Box::new(move |r| {
+        r.attendant(watch())?;
+        r.attendant(watch())
+    });
+    let error = register(&[], "tally", &book, twice).err();
+    assert_eq!(names(error.expect("a second")), taken("attendant", "tally"));
+
+    let mut r = attended(&book);
+    let error = r.attendant(watch()).expect_err("outside of an own part");
+    assert_eq!(error.code, "extension.failed");
+    let mut program = |id| r.program_attendant(id, watch()).map_err(names);
+    assert_eq!(program("tally"), Err(taken("attendant", "tally")));
+    assert_eq!(program("A Watch"), Err(failed("A Watch")));
+    assert_eq!(program("watch"), Ok(()));
+    assert_eq!(program("watch"), Err(taken("attendant", "watch")));
+
+    let guest = move || Box::new(Sheet(declaration("watch"), Shared::default())) as Box<_>;
+    let error = r.guest_module(Arc::new(guest)).expect_err("its id");
+    assert_eq!(names(error), taken("extension", "watch"));
+}
+
+/// an attendant is told what happened in each window, once, so its extension keeps a state by
+/// document: a count in one window is not the other's. A file opened in place comes with the one
+/// before it, which is gone after; a failed opening is no news; a window closed brings a poll by
+/// itself.
+#[test]
+fn the_news_are_told_once_and_the_state_goes_by_document() {
+    let book = Shared::default();
+    let mut bench = bench(attended(&book));
+    let first = bench.window;
+    let second = bench.session.open_window();
+    bench.session.set_area(second, 200.0, 200.0, 1.0);
+    let one = bench.open(first, &file("one", 2));
+    let two = bench.open(second, &file("two", 1));
+    let opened = |window, document, before| News::Opened {
+        window,
+        document,
+        before,
+    };
+    let expected = [
+        News::On,
+        opened(first, one, None),
+        opened(second, two, None),
+    ];
+    assert_eq!(open(&book).told_opening(), expected);
+    (bench.run_in(second, "tally.add", json!({}))).expect("its command");
+    assert_eq!(bench.sheet_in(second), counted(1));
+    assert_eq!(bench.sheet_in(first), counted(0), "the other document's");
+
+    let path = {
+        let file = file("three", 2);
+        let three = bench.open(first, &file);
+        let closed = News::Closed {
+            window: first,
+            document: one,
+        };
+        let expected = [opened(first, three, Some(one)), closed];
+        assert_eq!(open(&book).told_opening(), expected);
+        assert!(bench.session.document(one).is_none());
+        let document = bench.session.document(three).expect("it is shown");
+        assert_eq!(document.page_count(), 2);
+        assert_eq!(bench.session.document_path(three), Some(file.0.as_path()));
+        file.0.clone()
+    };
+    let gone = json!({ "path": path.to_str().expect("a path of Unicode") });
+    bench.run("file.open", gone).expect("it begins");
+    bench.session.settle(&bench.jobs);
+    assert!(bench.message(first).is_some(), "it failed");
+    assert_eq!(open(&book).told(), []);
+
+    let ink = json!({ "ink": "Cyan", "on": false });
+    let changes = [
+        ("view.page.next", json!({}), News::Page { window: first }),
+        (
+            "view.zoom.set",
+            json!({ "scale": 3.0 }),
+            News::Zoom { window: first },
+        ),
+        ("ink.visible", ink, News::Inks { window: first }),
+        ("view.draw.stop", json!({}), News::Stopped { window: first }),
+    ];
+    for (command, settings, news) in changes {
+        bench.run(command, settings).expect(command);
+        assert!(bench.due(), "{command}: a poll follows at once");
+        bench.poll();
+        assert_eq!(open(&book).told(), [news], "{command}");
+        bench.poll();
+        assert_eq!(open(&book).told(), [], "{command}: told once");
+    }
+    for _ in 0..2 {
+        bench.session.attendants_focus(first);
+        bench.poll();
+        let focused = News::Focused { window: first };
+        assert_eq!(open(&book).told(), [focused], "at each gain");
+    }
+
+    open(&book).turn.held = 4096;
+    for told in [vec![News::Pressure(Pressure::Warning)], Vec::new()] {
+        bench.session.on_pressure(Pressure::Warning);
+        bench.poll();
+        assert_eq!(open(&book).told(), told);
+    }
+    let held = bench.lines("held");
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(
+        (&held[0]["ext"], &held[0]["bytes"]),
+        (&json!("tally"), &json!(4096))
+    );
+
+    bench.session.settle(&bench.jobs);
+    assert!(!bench.due());
+    bench.session.attendants_focus(second);
+    assert!(bench.session.close_window(second));
+    assert!(bench.due(), "a poll follows at once");
+    bench.poll();
+    let closed = [
+        News::Closed {
+            window: second,
+            document: two,
+        },
+        News::WindowClosed { window: second },
+    ];
+    assert_eq!(open(&book).told(), closed);
+}
+
+/// an attendant with nothing to do leaves the loop asleep; one with a time is waked then, and a
+/// time that has passed makes no busy loop. Its waker is the pool's.
+#[test]
+fn an_attendant_with_nothing_to_do_lets_the_loop_sleep() {
+    let book = Shared::default();
+    let mut bench = bench(attended(&book));
+    let waked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&waked);
+    let wake: Wake = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    bench.jobs = Jobs::new(4, Some(wake));
+    bench.open(bench.window, &file("asleep", 1));
+    assert_eq!(bench.session.wake_at(), None);
+    assert!(!bench.session.busy());
+    let turns = open(&book).turns;
+    bench.poll();
+    assert_eq!(open(&book).turns, turns + 1, "a turn a poll");
+
+    let hour = Instant::now() + Duration::from_secs(3600);
+    open(&book).turn.wake_at = Some(hour);
+    bench.poll();
+    assert_eq!(bench.session.wake_at(), Some(hour));
+    let before = Instant::now();
+    open(&book).turn.wake_at = before.checked_sub(Duration::from_millis(1));
+    bench.poll();
+    let at = bench.session.wake_at().expect("its next turn");
+    assert!(at >= before + Duration::from_millis(10));
+
+    open(&book).turn = Turn {
+        busy: true,
+        ..Turn::default()
+    };
+    bench.poll();
+    assert!(bench.session.busy(), "it says so");
+    let waker = open(&book).waker.take().expect("its waker");
+    let before = waked.load(Ordering::SeqCst);
+    std::thread::spawn(move || waker())
+        .join()
+        .expect("it wakes");
+    assert_eq!(waked.load(Ordering::SeqCst), before + 1);
+}
+
+/// a panic in a call of an extension with an own part ends that extension alone. The page
+/// turns, another module's attendant has its turn and its command answers; nothing of the first is
+/// called again, though its state is poisoned; its job is stopped, its command refuses with the
+/// reason, the Hand is in hand; the window says so once; the timing log has one line, with the call
+/// and without what the panic said.
+#[test]
+fn a_panic_stops_its_own_extension_alone() {
+    for fault in [
+        "tool.pointer",
+        "tool.overlay",
+        "command.run",
+        "guest.panel",
+        "attendant.news",
+        "attendant.ended",
+        "attendant.turn",
+    ] {
+        let (book, other) = (Shared::default(), Shared::default());
+        let own = Arc::clone(&book);
+        let r = register(
+            &[],
+            "tally",
+            &book,
+            Box::new(move |r| {
+                r.command(Add("tally.add", own.clone()))?;
+                r.attendant(Box::new(Watch(own.clone())))?;
+                r.tool(Box::new(move || Box::new(Mark("tally.mark", own.clone()))))
+            }),
+        );
+        let mut r = r.expect("the module registers");
+        second(&mut r, &other);
+        let mut bench = bench(r);
+        bench.open(bench.window, &file(&fault.replace('.', "-"), 2));
+        open(&book).offered = true;
+        bench
+            .run("tool.pick", json!({ "id": "tally.mark" }))
+            .expect("its tool");
+        let mut tool = bench.r.make_tool("tally.mark").expect("its tool");
+        bench.session.settle(&bench.jobs);
+        assert_eq!(bench.session.wake_at(), None, "{fault}: at rest");
+        let of = JobOf::Window(bench.window);
+        let ends = bench.start(&book, ("ends", of, JobWhen::Beside), counts);
+        let goes = bench.start(&book, ("goes", of, JobWhen::Beside), counts);
+        ends.reached();
+        goes.reached();
+
+        // Every way the extension is called but the turn of its attendant.
+        let mut call_all = |bench: &mut Bench| {
+            let (session, window) = (&bench.session, bench.window);
+            let reply = tool.pointer(&mut ToolContext::new(session, window), &moved());
+            tool.overlay(&ToolView::new(session, window), &mut Overlay::default());
+            let sheet = bench.sheet();
+            (reply, sheet, bench.run("tally.add", json!({})))
+        };
+        let turns = open(&other).turns;
+        open(&book).fault = Some(fault);
+        if fault == "attendant.ended" {
+            bench.finish(&ends);
+            assert!(bench.session.busy());
+        } else if fault.starts_with("attendant") {
+            bench.session.attendants_focus(bench.window);
+            assert!(bench.due(), "{fault}: a poll follows at once");
+        } else {
+            let (.., ran) = call_all(&mut bench);
+            assert_eq!(ran.expect_err("stopped").code, "extension.stopped");
+            assert_eq!(open(&book).calls.last(), Some(&fault));
+            assert!(bench.due(), "{fault}: a poll follows at once");
+        }
+
+        assert!(bench.poll(), "{fault}: shown anew");
+        assert_eq!(open(&book).calls.last(), Some(&fault));
+        assert!(open(&other).turns > turns, "{fault}: the second's turn");
+        let calls = open(&book).calls.len();
+        assert!(goes.stopped(), "{fault}: its job is stopped");
+        ends.open();
+        goes.open();
+        assert_eq!(bench.session.tool(bench.window), Some(HAND), "{fault}");
+        let told = bench.message(bench.window).expect("the window says it");
+        assert_eq!(
+            (told.code, told.get("id"), told.get("reason")),
+            ("extension.stopped", Some("tally"), Some(SECRET))
+        );
+        let another = Error::new("command.window").arg("id", "second.add");
+        bench.session.refuse(bench.window, another.clone());
+
+        bench.run("view.page.next", json!({})).expect("it turns");
+        bench.session.settle(&bench.jobs);
+        let view = bench.session.view(bench.window).expect("its view");
+        assert_eq!(view.page(), 2, "{fault}");
+        bench
+            .run("second.add", json!({}))
+            .expect("the second answers");
+        assert_eq!(open(&other).marks.values().sum::<usize>(), 1, "{fault}");
+        let (reply, sheet, ran) = call_all(&mut bench);
+        assert!(matches!(reply, Reply::Run(run) if run.settings["id"] == HAND));
+        let empty = |sheet| (0..9).all(|marks| counted(marks) != sheet);
+        assert!(empty(sheet), "{fault}: its panel is empty");
+        let refused = ran.expect_err("stopped");
+        assert_eq!(refused.code, "extension.stopped", "{fault}");
+        bench.poll();
+        assert_eq!(open(&book).calls.len(), calls, "{fault}: called again");
+        assert_eq!(bench.message(bench.window), Some(another), "{fault}: once");
+        assert_eq!(bench.session.wake_at(), None, "{fault}: at rest again");
+
+        let lines = bench.lines("extension");
+        assert_eq!(lines.len(), 1, "{fault}: one line");
+        assert_eq!(
+            (&lines[0]["ext"], &lines[0]["call"]),
+            (&json!("tally"), &json!(fault))
+        );
+        assert!(!lines[0].to_string().contains(SECRET), "{lines:?}");
+    }
+}
+
+/// An attendant of the program: a thread of its own finds which extension cannot be used, and the
+/// state it keeps answers for it.
+struct Finder {
+    watch: Watch,
+    /// What the thread waits for, taken by it.
+    gate: Option<Receiver<()>>,
+    found: Option<Receiver<&'static str>>,
+}
+
+impl Attendant for Finder {
+    fn news(&mut self, cx: &mut Attending<'_>, news: News) {
+        if let (News::On, Some(gate)) = (news, self.gate.take()) {
+            let ((found, comes), waker) = (channel(), cx.waker());
+            self.found = Some(comes);
+            std::thread::spawn(move || {
+                gate.recv().expect("the test opens it");
+                found.send("tally").expect("it is waited for");
+                waker();
+            });
+        }
+        self.watch.news(cx, news);
+    }
+
+    fn turn(&mut self, cx: &mut Attending<'_>) -> Turn {
+        let mut turn = self.watch.turn(cx);
+        if let Some(held) = self.found.as_ref().and_then(|found| found.try_recv().ok()) {
+            self.found = None;
+            open(&self.watch.0).held.push(held);
+            turn.changed = true;
+        }
+        turn.busy = self.found.is_some();
+        turn
+    }
+}
+
+/// What answers for the extensions from the state of [`Finder`], and panics once that is poisoned.
+struct Found(Shared);
+
+impl Availability for Found {
+    fn unavailable(&self, id: &str) -> Option<Unavailable> {
+        let held = self.0.lock().expect("its state").held.contains(&id);
+        held.then(|| Unavailable {
+            reason: Text::Plain("counted out".to_string()),
+            action: None,
+        })
+    }
+
+    fn absent(&self) -> Vec<AbsentRow> {
+        Vec::new()
+    }
+
+    fn revision(&self) -> u64 {
+        self.0.lock().expect("its state").held.len() as u64
+    }
+}
+
+/// an attendant of the program stands beside no extension: it has no row and no switch. What
+/// it finds is in effect at the end of the poll of the turn that says so; the commands it asks for
+/// run without a shell; a panic of it leaves the answers as they were and every extension at work.
+#[test]
+fn an_attendant_of_the_program_stands_alone() {
+    let (book, tally, other) = (Shared::default(), Shared::default(), Shared::default());
+    let (gate, waits) = channel();
+    let mut r = attended(&tally);
+    second(&mut r, &other);
+    let finder = Finder {
+        watch: Watch(Arc::clone(&book)),
+        gate: Some(waits),
+        found: None,
+    };
+    r.program_attendant("watch", Box::new(finder))
+        .expect("an id of its own");
+    r.availability(Arc::new(Found(Arc::clone(&book))))
+        .expect("the first");
+    let mut bench = bench(r);
+    let tab = (bench.session).settings_content(SettingsTab::Extensions, None);
+    let tab = format!("{tab:?}");
+    assert!(tab.contains("tally") && !tab.contains("watch"), "{tab}");
+    bench.poll();
+    assert!(bench.session.busy(), "its thread goes on");
+    bench.run("tally.add", json!({})).expect("not held yet");
+
+    while bench.waked.try_recv().is_ok() {}
+    gate.send(()).expect("its thread waits");
+    let waked = bench.waked.recv_timeout(HANG);
+    waked.expect("its thread wakes the loop");
+    assert!(bench.poll(), "it changed");
+    let refused = bench.run("tally.add", json!({})).expect_err("held");
+    assert_eq!(refused.code, "extension.unavailable");
+    bench.run("second.add", json!({})).expect("not held");
+
+    let window = bench.window;
+    bench.open(window, &file("alone", 2));
+    let run = |id: &str, settings| Invocation {
+        id: id.to_string(),
+        settings,
+    };
+    open(&book).asks = vec![
+        WindowRequest::Run {
+            window: Some(window),
+            run: run("view.page.next", json!({})),
+        },
+        WindowRequest::Run {
+            window: None,
+            run: run("app.extension", json!({ "id": "second", "on": false })),
+        },
+    ];
+    loop {
+        bench.session.settle(&bench.jobs);
+        let mut cx = RunContext::new(&mut bench.session, None, &bench.jobs);
+        if !bench.r.registry().run_asked(&mut cx) {
+            break;
+        }
+    }
+    let view = bench.session.view(window).expect("its view");
+    assert_eq!(view.page(), 2, "run in the window");
+    assert!(!bench.session.extension_on("second"), "run in none");
+    let switched = |news: &News| matches!(news, News::On | News::Off);
+    let told: Vec<_> = open(&book).told().into_iter().filter(switched).collect();
+    assert_eq!(told, [News::On], "it has no switch");
+    assert_eq!(open(&other).news.last(), Some(&News::Off));
+
+    let on = json!({ "id": "second", "on": true });
+    bench.run("app.extension", on).expect("on again");
+    open(&book).fault = Some("attendant.turn");
+    for _ in 0..2 {
+        bench.poll();
+        let refused = bench.run("tally.add", json!({})).expect_err("held still");
+        assert_eq!(refused.code, "extension.unavailable");
+        bench.run("second.add", json!({})).expect("at work");
+    }
+    let told = bench.message(window).expect("the window says it");
+    assert_eq!(
+        (told.code, told.get("id")),
+        ("attendant.stopped", Some("watch"))
+    );
+    let lines = bench.lines("extension");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["ext"], "watch");
+}
+
+/// the end of a job is told once, before the turn of the same poll, so the panel shows what it
+/// counted; its times are in the timing log. What stops with a document, a window or the drawing
+/// ends before the news of that, though its value had come. A panic ends its own job alone.
+#[test]
+fn a_job_ends_once_and_before_the_news_of_what_stopped_it() {
+    let book = Shared::default();
+    let mut bench = bench(attended(&book));
+    let window = bench.window;
+    let document = bench.open(window, &file("jobs", 2));
+    let count = ("count", JobOf::Document(document), JobWhen::Beside);
+    let gate = bench.start(&book, count, counts);
+    gate.reached();
+    assert!(bench.session.busy());
+    bench.finish(&gate);
+    open(&book).called();
+    bench.poll();
+    let calls = open(&book).called();
+    assert_eq!(calls, ["attendant.ended", "attendant.turn"]);
+    assert_eq!(open(&book).ended(), [(0, End::Counted(7))]);
+    assert_eq!(bench.sheet(), counted(7));
+    let of_count = |line: &Value| line["kind"] == "tally.count";
+    let job: Vec<_> = bench.lines("job").into_iter().filter(of_count).collect();
+    let end: Vec<_> = (bench.lines("job.end").into_iter())
+        .filter(of_count)
+        .collect();
+    assert_eq!((job.len(), end.len()), (1, 1));
+    assert_eq!(end[0]["id"], job[0]["id"]);
+    assert_eq!(end[0]["outcome"], "finished");
+    assert!(end[0]["queue_ms"].is_number() && end[0]["job_ms"].is_number());
+
+    for finished in [false, true] {
+        let window = bench.session.open_window();
+        bench.session.set_area(window, 200.0, 200.0, 1.0);
+        let document = bench.open(window, &file("closed", 1));
+        let count = ("count", JobOf::Document(document), JobWhen::Beside);
+        let gate = bench.start(&book, count, counts);
+        gate.reached();
+        if finished {
+            bench.finish(&gate);
+        }
+        let at = {
+            let mut book = open(&book);
+            book.told();
+            book.called();
+            book.jobs.len() - 1
+        };
+        bench.session.close_window(window);
+        bench.poll();
+        let news = "attendant.news";
+        let calls = ["attendant.ended", news, news, "attendant.turn"];
+        assert_eq!(open(&book).called(), calls, "finished: {finished}");
+        assert_eq!(open(&book).ended(), [(at, End::Stopped)]);
+        let closed = News::Closed { window, document };
+        assert_eq!(open(&book).told(), [closed, News::WindowClosed { window }]);
+        if !finished {
+            assert!(gate.stopped());
+            assert!(bench.session.busy(), "its worker is not free");
+            bench.finish(&gate);
+        }
+        bench.poll();
+        assert!(!bench.session.busy());
+        assert_eq!(open(&book).ended(), [], "once");
+    }
+
+    let of = [JobOf::Window(window), JobOf::Document(document)];
+    let gates = of.map(|of| bench.start(&book, ("count", of, JobWhen::Beside), counts));
+    gates.iter().for_each(Gate::reached);
+    open(&book).called();
+    bench.run("view.draw.stop", json!({})).expect("it stops");
+    bench.poll();
+    let ended = "attendant.ended";
+    let calls = [ended, ended, "attendant.news", "attendant.turn"];
+    assert_eq!(open(&book).called(), calls);
+    let ends = [(3, End::Stopped), (4, End::Stopped)];
+    assert_eq!(open(&book).ended(), ends);
+    assert_eq!(open(&book).told(), [News::Stopped { window }]);
+    gates.iter().for_each(Gate::open);
+    bench.session.settle(&bench.jobs);
+
+    let ends: [fn() -> JobResult; 2] = [|| panic!("the ink is dry"), counts];
+    for end in ends {
+        bench.start(&book, count, end).open();
+        bench.session.settle(&bench.jobs);
+    }
+    let ends = [(5, End::Panicked), (6, End::Counted(7))];
+    assert_eq!(open(&book).ended(), ends);
+}
+
+/// a job that fails while another file opens in its window is told as a refusal is, by the
+/// window's message and a line of its code, and the opening goes on: its lines are in the log of the
+/// document it opens, not in the application's.
+#[test]
+fn a_failure_leaves_an_opening_its_own_lines() {
+    let book = Shared::default();
+    let mut r = attended(&book);
+    let describe = Gate::default();
+    let next = slow(&mut r, "opens", &describe, &Gate::opened());
+    let mut bench = bench(r);
+    let logs = std::env::temp_dir().join(format!("ifpdf-117-logs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&logs);
+    bench.session.set_log_folder(Some(logs.clone()));
+    let window = bench.window;
+    let document = bench.open(window, &file("fails", 1));
+    let gate = bench.start(
+        &book,
+        ("count", JobOf::Document(document), JobWhen::Beside),
+        || {
+            let error = Error::new("command.window").arg("id", "tally.add");
+            Err(JobError::Failed(error))
+        },
+    );
+    gate.reached();
+    let path = json!({ "path": next.0.to_str().expect("a path of Unicode") });
+    bench.run("file.open", path).expect("it begins");
+    bench.poll();
+    describe.reached();
+    bench.finish(&gate);
+    bench.poll();
+    let ends = [(0, End::Failed("command.window"))];
+    assert_eq!(open(&book).ended(), ends);
+    let view = bench.session.view(window).expect("its view");
+    assert!(view.opening(), "the opening goes on");
+    let told = bench.message(window).expect("the window says it");
+    assert_eq!(told.code, "command.window");
+    let line = bench.lines("document").pop().expect("its line");
+    assert_eq!(line["code"], "command.window");
+    assert_eq!(line.get("a"), None, "not the opening's action");
+
+    describe.open();
+    bench.session.settle(&bench.jobs);
+    let view = bench.session.view(window).expect("its view");
+    let shown = view.document().expect("it opened");
+    let hash = bench.session.document(shown).expect("shown").file_hash();
+    let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert!(bench.session.timing_mut().sync_disk(HANG));
+    let logged = |of: &dyn Fn(&str) -> bool| -> Vec<Value> {
+        let files = std::fs::read_dir(&logs).expect("the logs");
+        (files.map(|file| file.expect("a log").path()))
+            // Not a log's lock beside it, which Windows lets nobody read while it is held.
+            .filter(|path| path.extension().is_some_and(|kind| kind == "jsonl"))
+            .filter(|path| {
+                of(path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(""))
+            })
+            .flat_map(|path| {
+                let text = std::fs::read_to_string(path).expect("a log");
+                let lines = text.lines().map(serde_json::from_str);
+                lines.collect::<Result<Vec<_>, _>>().expect("its lines")
+            })
+            .collect()
+    };
+    let opens = |line: &Value| line["event"] == "job.end" && line["kind"] == "opening";
+    let own = logged(&|name| !name.is_empty() && hash.starts_with(name));
+    assert_eq!(own.iter().filter(|line| opens(line)).count(), 1);
+    let failed = |line: &Value| line["event"] == "document" && line["code"] == "command.window";
+    assert!(!own.iter().any(failed));
+    let application = logged(&|name| name == "application");
+    assert!(application.iter().any(failed));
+    let _ = std::fs::remove_dir_all(&logs);
+}
+
+/// an extension that goes off, by its switch or because it cannot be used, has its jobs stopped
+/// and is told their ends and that it is off, and then nothing, asks for no time and keeps nothing
+/// busy; on again it is told what changed meanwhile, its state as it was.
+#[test]
+fn an_extension_off_is_left_alone_until_it_is_on() {
+    for held in [false, true] {
+        let (book, answers) = (Shared::default(), Shared::default());
+        let mut r = attended(&book);
+        r.availability(Arc::new(Found(Arc::clone(&answers))))
+            .expect("the first");
+        let mut bench = bench(r);
+        let second = bench.session.open_window();
+        bench.session.set_area(second, 200.0, 200.0, 1.0);
+        let document = bench.open(bench.window, &file("stays", 1));
+        let gone = bench.open(second, &file("goes", 1));
+        bench.run("tally.add", json!({})).expect("its command");
+        open(&book).turn = Turn {
+            busy: true,
+            wake_at: Some(Instant::now() + HANG),
+            ..Turn::default()
+        };
+        let count = ("count", JobOf::Document(document), JobWhen::Beside);
+        let gate = bench.start(&book, count, counts);
+        gate.reached();
+        let turn = |bench: &mut Bench, on: bool| {
+            if held {
+                open(&answers).held = if on { Vec::new() } else { vec!["tally"] };
+            } else {
+                let switch = json!({ "id": "tally", "on": on });
+                bench.run("app.extension", switch).expect("it switches");
+            }
+        };
+        {
+            let mut book = open(&book);
+            book.told();
+            book.called();
+            let of = JobOf::Document(document);
+            let late = Job::new(|_| counts());
+            book.follows = Some(("late", of, JobWhen::Beside, late));
+        }
+        turn(&mut bench, false);
+        bench.poll();
+        let calls = open(&book).called();
+        assert_eq!(calls, ["attendant.ended", "attendant.news"], "held: {held}");
+        assert_eq!(open(&book).ended(), [(0, End::Stopped)]);
+        assert_eq!(open(&book).told(), [News::Off]);
+        assert!(gate.stopped() && bench.session.busy());
+        bench.session.close_window(second);
+        for _ in 0..3 {
+            bench.poll();
+        }
+        assert_eq!(bench.session.wake_at(), None, "held: {held}");
+        bench.finish(&gate);
+        bench.poll();
+        assert!(!bench.session.busy(), "held: {held}");
+        assert_eq!(open(&book).called(), [""; 0], "held: {held}");
+        assert_eq!(open(&book).jobs.len(), 2, "one started as it went off");
+        assert!(!bench.given("tally.late"), "held: {held}");
+
+        turn(&mut bench, true);
+        bench.poll();
+        let closed = News::Closed {
+            window: second,
+            document: gone,
+        };
+        let expected = [News::On, closed, News::WindowClosed { window: second }];
+        assert_eq!(open(&book).told(), expected, "held: {held}");
+        assert_eq!(bench.sheet(), counted(1));
+    }
+}
+
+/// a command of an own part holds two files and asks in the same run what a save to
+/// them is refused with, its shared state locked all along: `save.open` for both, a third is free.
+/// Catches a list asked of the extension, a deadlock, or one that comes only at the next poll.
+#[test]
+fn a_command_holds_its_files_with_its_state_locked() {
+    let book = Shared::default();
+    let files = ["held-cad", "held-view", "held-not"].map(|name| file(name, 1));
+    let paths = files.iter().map(|file| file.0.clone()).collect();
+    let own = Arc::clone(&book);
+    let own: OwnPart = Box::new(move |r| r.command(Save(paths, own)));
+    let mut bench = bench(register(&[], "tally", &book, own).expect("the module registers"));
+    bench.open(bench.window, &file("held", 1));
+    bench.run("tally.save", json!({})).expect("it runs");
+    let refused = Err("save.open");
+    assert_eq!(open(&book).saves, [refused, refused, Ok(())]);
+}
+
+/// the files an attendant holds, from the call that names them until their document
+/// closes: a job's file as it starts, with an image at its end; each list the whole of one extension
+/// for one document, so a shorter one frees the image alone; switched off and stopped they are held
+/// still. Catches an append in the place of a replacement, one list for all, a list that goes with
+/// the extension's work, one that outlives its document.
+#[test]
+fn an_attendants_files_are_held_until_their_document_closes() {
+    let (book, others) = (Shared::default(), Shared::default());
+    let mut r = attended(&book);
+    second(&mut r, &others);
+    let mut bench = bench(r);
+    let elsewhere = bench.session.open_window();
+    bench.session.set_area(elsewhere, 200.0, 200.0, 1.0);
+    let document = bench.open(bench.window, &file("holds", 1));
+    let another = bench.open(elsewhere, &file("holds-elsewhere", 1));
+    let files = ["model", "image", "beside", "far"].map(|name| file(name, 1));
+    let [model, image, beside, far] = files.each_ref().map(|file| file.0.clone());
+    let held = |bench: &Bench| {
+        let open = bench.session.open_files();
+        (files.each_ref()).map(|file| open.refuse(&file.0).map_err(|error| error.code))
+    };
+    let (yes, no) = (Err("save.open"), Ok(()));
+    assert_eq!(held(&bench), [no, no, no, no], "nothing is held yet");
+
+    open(&book).holds = vec![(document, vec![model.clone()]), (another, vec![far])];
+    open(&others).holds = vec![(document, vec![beside])];
+    let read = ("read", JobOf::Document(document), JobWhen::Beside);
+    let gate = bench.start(&book, read, counts);
+    assert_eq!(held(&bench), [yes, no, yes, yes], "as the job starts");
+    open(&book).gains = vec![(document, vec![model.clone(), image])];
+    bench.finish(&gate);
+    bench.poll();
+    assert_eq!(held(&bench), [yes, yes, yes, yes], "at the job's end");
+    open(&book).holds = vec![(document, vec![model])];
+    bench.poll();
+    assert_eq!(held(&bench), [yes, no, yes, yes], "a shorter list");
+
+    for on in [false, true] {
+        let switch = json!({ "id": "tally", "on": on });
+        bench.run("app.extension", switch).expect("it switches");
+        bench.poll();
+        assert_eq!(held(&bench), [yes, no, yes, yes], "on: {on}");
+    }
+    open(&book).fault = Some("attendant.turn");
+    bench.poll();
+    let refused = bench.run("tally.add", json!({})).expect_err("stopped");
+    assert_eq!(refused.code, "extension.stopped");
+    assert_eq!(held(&bench), [yes, no, yes, yes], "stopped");
+    bench.session.close_window(bench.window);
+    assert_eq!(held(&bench), [no, no, no, yes], "its document closed");
+}
+
+/// attendants' jobs go behind the drawing: one beside it starts while a page is drawn, one at
+/// rest once that is done and the windows rest, the last once the searches are done too, and not
+/// under memory pressure. The searches wait for none of them. The search is the trial's.
+#[test]
+fn attendants_jobs_start_in_their_order() {
+    let book = Shared::default();
+    let mut r = attended(&book);
+    let trial = Trial::open("shop.tiles", "tiles");
+    (r.guest_module(Arc::new(trial.maker()))).expect("the trial registers");
+    let draw = Gate::default();
+    let drawn = slow(&mut r, "draws", &Gate::opened(), &draw);
+    let mut bench = bench(r);
+    bench.session.set_rest(Duration::ZERO);
+    let window = bench.window;
+    let of = JobOf::Window(window);
+    let path = json!({ "path": drawn.0.to_str().expect("a path of Unicode") });
+    bench.run("file.open", path).expect("it begins");
+    bench.until(|_| draw.is_reached());
+    let beside = bench.start(&book, ("beside", of, JobWhen::Beside), counts);
+    let rest = bench.start(&book, ("rest", of, JobWhen::AtRest), counts);
+    beside.reached();
+    for _ in 0..3 {
+        bench.poll();
+    }
+    assert!(!bench.given("tally.rest"), "the page is drawn first");
+    draw.open();
+    bench.until(|bench| bench.given("tally.rest"));
+    rest.reached();
+    let ends = bench.places("job.end", "plates");
+    let given = bench.places("job", "tally.rest");
+    assert!(!ends.is_empty() && ends.iter().all(|end| *end < given[0]));
+    beside.open();
+    rest.open();
+    bench.session.settle(&bench.jobs);
+
+    bench.open(window, &file("searched", 1));
+    let long = Duration::from_secs(3600);
+    bench.session.set_rest(long);
+    let rest = bench.start(&book, ("rests", of, JobWhen::AtRest), counts);
+    assert!(!bench.given("tally.rests"), "the windows do not rest");
+    let at = bench.session.wake_at().expect("the rest");
+    assert!(at <= Instant::now() + long, "waked for it");
+    bench.session.set_rest(Duration::ZERO);
+    bench.until(|bench| bench.given("tally.rests"));
+    rest.reached();
+
+    let before = bench.places("job", "search").len();
+    bench.run("tiles.read", json!({})).expect("it searches");
+    let last = bench.start(&book, ("last", of, JobWhen::Last), counts);
+    bench.until(|bench| bench.given("tally.last"));
+    let given = bench.places("job", "tally.last")[0];
+    let (begun, ended) = (
+        bench.places("job", "search"),
+        bench.places("job.end", "search"),
+    );
+    assert!(begun.len() > before, "a search ran beside a job at rest");
+    assert_eq!(begun.len(), ended.len());
+    assert!(ended.iter().all(|end| *end < given), "it was the last");
+    assert!(!rest.stopped());
+    last.open();
+    rest.open();
+    bench.session.settle(&bench.jobs);
+
+    bench.session.on_pressure(Pressure::Warning);
+    let last = bench.start(&book, ("spared", of, JobWhen::Last), counts);
+    for _ in 0..3 {
+        bench.poll();
+    }
+    assert!(!bench.given("tally.spared"), "memory is short");
+    bench.session.on_pressure(Pressure::Normal);
+    bench.until(|bench| bench.given("tally.spared"));
+    last.open();
+    bench.session.settle(&bench.jobs);
+}
+
+/// the jobs of all attendants hold half of the workers at most: in a pool of two a second one
+/// waits for the first, also once that is stopped, until its worker is free.
+#[test]
+fn attendants_jobs_hold_half_of_the_workers_at_most() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let mut r = attended(&book);
+    second(&mut r, &other);
+    let mut bench = bench(r);
+    (bench.jobs, bench.waked) = pool(2);
+    bench.open(bench.window, &file("half", 1));
+    let of = JobOf::Window(bench.window);
+    let first = bench.start(&book, ("first", of, JobWhen::Beside), counts);
+    first.reached();
+    let next = bench.start(&other, ("next", of, JobWhen::Beside), counts);
+    assert!(
+        !bench.given("second.next"),
+        "a place is left to the drawing"
+    );
+    open(&book).stops.push(0);
+    for _ in 0..3 {
+        bench.poll();
+    }
+    assert!(first.stopped());
+    assert_eq!(open(&book).ended(), [(0, End::Stopped)]);
+    assert!(!bench.given("second.next"), "its worker is not free");
+    bench.finish(&first);
+    bench.poll();
+    assert!(bench.given("second.next"));
+    next.open();
+    bench.session.settle(&bench.jobs);
+    assert_eq!(open(&other).ended(), [(0, End::Counted(7))]);
+}
+
+/// a picture's frame waits for no other work, in a pool of two and of one, neither the
+/// attendants' nor the session's own, which holds back all their other jobs in a pool of one. A
+/// document window draws one at a time, whoever asks, and another window beside it. The stop of
+/// the drawing, the close of the window and the switch end the one going on and the one waiting; one
+/// that panics ends alone.
+#[test]
+fn a_pictures_frames_go_beside_all_other_work() {
+    for workers in [2, 1] {
+        let (book, other) = (Shared::default(), Shared::default());
+        let mut r = attended(&book);
+        second(&mut r, &other);
+        let draw = Gate::default();
+        let page = slow(&mut r, "frames", &Gate::opened(), &draw);
+        let mut bench = bench(r);
+        (bench.jobs, bench.waked) = pool(workers);
+        bench.session.set_picture_wake(Some(bench.jobs.waker()));
+        let first = bench.window;
+        let beside = bench.session.open_window();
+        let frame = |window| ("frame", JobOf::Window(window), JobWhen::Picture);
+
+        let of = JobOf::Window(beside);
+        let held = bench.start(&book, ("held", of, JobWhen::Beside), counts);
+        held.reached();
+        let waits = bench.start(&other, ("waits", of, JobWhen::Beside), counts);
+        assert!(!bench.given("second.waits"), "the half is held");
+        let drawn = bench.start(&book, frame(first), counts);
+        drawn.reached();
+        let next = bench.start(&other, frame(first), counts);
+        let apart = bench.start(&book, frame(beside), counts);
+        apart.reached();
+        assert!(!next.is_reached(), "{workers}: one at a time in a window");
+        assert!(!bench.given("second.waits"), "a frame frees no place");
+        bench.finish(&drawn);
+        next.reached();
+        bench.poll();
+        assert_eq!(open(&book).ended(), [(1, End::Counted(7))]);
+        // No place of the half was the frames': the one held is still the only one.
+        bench.finish(&held);
+        bench.poll();
+        assert!(bench.given("second.waits"), "the frames count for none");
+        bench.finish(&waits);
+        bench.poll();
+        assert_eq!(open(&book).ended(), [(0, End::Counted(7))]);
+        assert_eq!(open(&other).ended(), [(0, End::Counted(7))]);
+
+        // `next` goes on and `queued` waits for it: both end at each of the three stops.
+        let queued = bench.start(&other, frame(first), counts);
+        bench.run("view.draw.stop", json!({})).expect("it stops");
+        bench.poll();
+        let ends = [(1, End::Stopped), (2, End::Stopped)];
+        assert_eq!(open(&other).ended(), ends, "the stop of the drawing");
+        assert!(next.stopped() && !apart.stopped());
+        next.open();
+        let shut = bench.start(&other, frame(first), counts);
+        shut.reached();
+        let queued = [queued, bench.start(&other, frame(first), counts)];
+        assert!(bench.session.close_window(first));
+        bench.poll();
+        let ends = [(3, End::Stopped), (4, End::Stopped)];
+        assert_eq!(open(&other).ended(), ends, "the window's close");
+        assert!(shut.stopped() && !apart.stopped());
+        shut.open();
+        apart.open();
+        bench.session.settle(&bench.jobs);
+        assert_eq!(open(&book).ended(), [(2, End::Counted(7))]);
+
+        let off = bench.start(&other, frame(beside), counts);
+        off.reached();
+        let queued = [
+            &queued[0],
+            &queued[1],
+            &bench.start(&other, frame(beside), counts),
+        ];
+        let switch = json!({ "id": "second", "on": false });
+        (bench.run_in(beside, "app.extension", switch)).expect("it switches");
+        bench.poll();
+        let ends = [(5, End::Stopped), (6, End::Stopped)];
+        assert_eq!(open(&other).ended(), ends, "the switch");
+        assert!(off.stopped());
+        off.open();
+        let ends: [fn() -> JobResult; 2] = [|| panic!("the ink is dry"), counts];
+        let gates = ends.map(|end| bench.start(&book, frame(beside), end));
+        gates.iter().for_each(Gate::open);
+        bench.session.settle(&bench.jobs);
+        let ends = [(3, End::Panicked), (4, End::Counted(7))];
+        assert_eq!(open(&book).ended(), ends);
+        assert!(!queued.iter().any(|gate| gate.is_reached()), "none ran");
+
+        // A page is drawn: the session's own work, on the one worker of the pool of one.
+        let path = json!({ "path": page.0.to_str().expect("a path of Unicode") });
+        bench.session.set_area(beside, 200.0, 200.0, 1.0);
+        (bench.run_in(beside, "file.open", path)).expect("it begins");
+        bench.until(|_| draw.is_reached());
+        let over = ("over", JobOf::Window(beside), JobWhen::Picture);
+        let over = bench.start(&book, over, counts);
+        assert!(bench.given("tally.over"), "{workers}: beside the page");
+        over.reached();
+        assert!(bench.session.busy_but_map());
+        bench.finish(&over);
+        bench.poll();
+        assert_eq!(open(&book).ended(), [(5, End::Counted(7))]);
+        draw.open();
+        bench.session.settle(&bench.jobs);
+    }
+}
+
+/// What the easel's attendant heard and how it answers the next act.
+#[derive(Default)]
+struct Easel {
+    /// The window, the panel, the picture, whether in the own window, and the act, of each call.
+    acts: Vec<(WindowId, String, String, bool, PictureDo)>,
+    turns: usize,
+    ended: usize,
+    /// Answered by the next act.
+    run: Option<Invocation>,
+    /// The next act starts a job and asks this of the Window; it panics after both.
+    ask: Option<WindowRequest>,
+    panics: bool,
+}
+
+/// The attendant of an extension with a picture; its state is the test's too.
+struct Painter(Arc<Mutex<Easel>>);
+
+impl Attendant for Painter {
+    fn picture(&mut self, cx: &mut Attending<'_>, act: PictureAct<'_>) -> Option<Invocation> {
+        let mut easel = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (panel, picture) = (act.panel.to_string(), act.picture.to_string());
+        (easel.acts).push((act.window, panel, picture, act.own_window, act.act));
+        if let Some(request) = easel.ask.take() {
+            let of = JobOf::Window(act.window);
+            cx.start("easel.frame", of, JobWhen::Beside, Job::new(|_| counts()));
+            cx.request(request);
+        }
+        assert!(!easel.panics, "{SECRET}");
+        easel.run.take()
+    }
+
+    fn ended(&mut self, _: &mut Attending<'_>, _: JobId, _: JobResult) {
+        self.0.lock().expect("its state").ended += 1;
+    }
+
+    fn turn(&mut self, _: &mut Attending<'_>) -> Turn {
+        self.0.lock().expect("its state").turns += 1;
+        Turn::default()
+    }
+}
+
+/// Registers an extension `id` with one panel `<id>.sheet` and a painter; its state.
+fn easel(r: &mut Registrar, id: &'static str) -> Arc<Mutex<Easel>> {
+    let mut declared = declaration(id);
+    declared.panels[0].id = format!("{id}.sheet");
+    declared.panels[0].title = format!("panel-{id}-sheet");
+    let opens = if id == "easel" {
+        "easel.open"
+    } else {
+        "other.open"
+    };
+    let command = opens.to_string();
+    declared.panels[0].window = Some(wire::OwnWindow { command });
+    declared.texts[0].ftl =
+        format!("{id}-name = Easel\npanel-{id}-sheet = Easel\ncommand-{id}-open = Open\n");
+    declared.about.name = format!("{id}-name");
+    declared.about.about = format!("{id}-name");
+    let state = Arc::new(Mutex::new(Easel::default()));
+    let own = Arc::clone(&state);
+    let guest = Shared::default();
+    r.guest_module_with(
+        Arc::new(move || Box::new(Sheet(declared.clone(), Arc::clone(&guest)))),
+        Box::new(move |r| {
+            r.command(Add(opens, Shared::default()))?;
+            r.attendant(Box::new(Painter(own)))
+        }),
+    )
+    .expect("the easel registers");
+    state
+}
+
+
+
+
+
+#[test]
+fn the_acts_on_a_picture() {
+    let mut r = Registrar::new();
+    r.add(&ViewWithout(&[])).expect("View registers");
+    let (first, other) = (easel(&mut r, "easel"), easel(&mut r, "other"));
+    let state = Shared::default();
+    r.availability(Arc::new(Found(Arc::clone(&state))))
+        .expect("it answers for the extensions");
+    let mut bench = bench(r);
+    let window = bench.window;
+    let second = bench.session.open_window();
+    let sized = |side: u32| PictureDo::Size {
+        size: [side, side + 1],
+        scale: 2.0,
+        behind: [0x80; 3],
+    };
+    let on = |panel: &'static str, window: WindowId, own_window: bool, act: PictureDo| PictureAct {
+        window,
+        panel,
+        picture: "canvas",
+        own_window,
+        act,
+        image: None,
+    };
+    let acts = |easel: &Arc<Mutex<Easel>>| {
+        std::mem::take(&mut easel.lock().unwrap_or_else(PoisonError::into_inner).acts)
+    };
+    let at = |bench: &Bench, panel: &str| {
+        let size = bench.session.picture_size(window, panel, "canvas");
+        size.map(|size| (size.size[0], size.own_window))
+    };
+
+    // Before `On`: the size alone is kept.
+    assert_eq!(
+        bench
+            .session
+            .picture_act(on("other.sheet", window, false, sized(10))),
+        None
+    );
+    assert_eq!(
+        (acts(&other).len(), at(&bench, "other.sheet")),
+        (0, Some((10, false)))
+    );
+    bench.poll();
+
+    let given = [
+        sized(20),
+        PictureDo::Drag {
+            step: [1.5, -2.0],
+            button: Button::Middle,
+            shift: true,
+        },
+        PictureDo::Click {
+            at: [3.0, 4.0],
+            button: Button::Primary,
+            shift: false,
+        },
+        PictureDo::Double { at: [5.0, 6.0] },
+        PictureDo::Wheel {
+            by: -7.0,
+            at: [0.25, 0.75],
+        },
+        PictureDo::Pinch {
+            by: 0.125,
+            at: [0.5, 1.0],
+        },
+    ];
+    let run = Invocation {
+        id: "other.turn".to_string(),
+        settings: json!({ "by": 1 }),
+    };
+    for (place, act) in given.into_iter().enumerate() {
+        let (to, own_window) = ([window, second][place % 2], place % 3 == 0);
+        other.lock().expect("its state").run = Some(run.clone());
+        let answer = bench
+            .session
+            .picture_act(on("other.sheet", to, own_window, act));
+        assert_eq!(answer.as_ref(), Some(&run), "{act:?}");
+        let heard = ("other.sheet".to_string(), "canvas".to_string());
+        assert_eq!(acts(&other), [(to, heard.0, heard.1, own_window, act)]);
+    }
+    assert!(
+        acts(&first).is_empty(),
+        "an act of another extension's panel"
+    );
+    // The own window gave 20, but none is open: the section's stands.
+    assert_eq!(at(&bench, "other.sheet"), Some((10, false)));
+    // Open, the section's until it gives one of its own; closed, the section's again.
+    let own = |bench: &mut Bench, on: bool| {
+        let panel = "other.sheet";
+        let mut cx = RunContext::new(&mut bench.session, Some(window), &bench.jobs);
+        cx.request(WindowRequest::PanelWindow { window, panel, on });
+        assert_eq!(cx.take_requests().len(), 1, "{on}");
+    };
+    own(&mut bench, true);
+    let mut sizes = vec![at(&bench, "other.sheet")];
+    (bench.session).picture_act(on("other.sheet", window, true, sized(50)));
+    sizes.push(at(&bench, "other.sheet"));
+    own(&mut bench, false);
+    sizes.push(at(&bench, "other.sheet"));
+    own(&mut bench, true);
+    sizes.push(at(&bench, "other.sheet"));
+    own(&mut bench, false);
+    let section = Some((10, false));
+    assert_eq!(sizes, [section, Some((50, true)), section, section]);
+    acts(&other);
+    assert_eq!(
+        bench.session.picture_size(second, "other.sheet", "canvas"),
+        None
+    );
+    let nobodys = on("nobody.sheet", window, false, given[3]);
+    assert_eq!(bench.session.picture_act(nobodys), None);
+
+    // Answered by none: the next poll has its turn; what the call asked for is done.
+    let turns = other.lock().expect("its state").turns;
+    other.lock().expect("its state").ask = Some(WindowRequest::Minimize(second));
+    let answer = bench
+        .session
+        .picture_act(on("other.sheet", window, false, given[3]));
+    assert_eq!(answer, None);
+    bench.session.settle(&bench.jobs);
+    let mut cx = RunContext::new(&mut bench.session, None, &bench.jobs);
+    bench.r.registry().run_asked(&mut cx);
+    assert_eq!(cx.take_requests(), [WindowRequest::Minimize(second)]);
+    {
+        let easel = other.lock().expect("its state");
+        assert!(
+            easel.turns > turns && easel.ended == 1,
+            "{} {}",
+            easel.turns,
+            easel.ended
+        );
+    }
+    acts(&other);
+
+    // Switched off, then held back: not called, the size kept all the same.
+    let switch = |bench: &mut Bench, on: bool| {
+        bench
+            .run("app.extension", json!({ "id": "other", "on": on }))
+            .expect("it switches");
+        bench.poll();
+    };
+    switch(&mut bench, false);
+    assert_eq!(
+        bench
+            .session
+            .picture_act(on("other.sheet", window, false, sized(30))),
+        None
+    );
+    switch(&mut bench, true);
+    state.lock().expect("its state").held.push("other");
+    bench.poll();
+    assert_eq!(
+        bench
+            .session
+            .picture_act(on("other.sheet", window, false, sized(40))),
+        None
+    );
+    assert_eq!(
+        (acts(&other).len(), at(&bench, "other.sheet")),
+        (0, Some((40, false)))
+    );
+    state.lock().expect("its state").held.clear();
+    bench.poll();
+
+    // A panic: what the call asked for is not done, its extension alone is stopped.
+    {
+        let mut easel = other.lock().expect("its state");
+        (easel.ask, easel.panics) = (Some(WindowRequest::Minimize(window)), true);
+    }
+    assert_eq!(
+        bench
+            .session
+            .picture_act(on("other.sheet", window, false, given[3])),
+        None
+    );
+    bench.session.settle(&bench.jobs);
+    let mut cx = RunContext::new(&mut bench.session, None, &bench.jobs);
+    bench.r.registry().run_asked(&mut cx);
+    assert_eq!(cx.take_requests(), []);
+    assert_eq!(
+        other.lock().unwrap_or_else(PoisonError::into_inner).ended,
+        1
+    );
+    // Told in the front window.
+    let message = bench
+        .session
+        .view(second)
+        .and_then(|view| view.message().cloned());
+    assert_eq!(message.map(|error| error.code), Some("extension.stopped"));
+    acts(&other);
+    assert_eq!(
+        bench
+            .session
+            .picture_act(on("other.sheet", window, false, given[3])),
+        None
+    );
+    first.lock().expect("its state").run = Some(run.clone());
+    let answer = bench
+        .session
+        .picture_act(on("easel.sheet", window, false, given[3]));
+    assert_eq!((acts(&other).len(), answer), (0, Some(run)));
+}
+
+/// the news of a tab of the Settings window comes to the attendant of the extension
+/// whose tab it is and to nobody else, the tab left before the one shown and both before the
+/// extension is off; a tab opened and left between two polls is none.
+#[test]
+fn a_settings_tab_is_told_to_its_own_attendant() {
+    let books: [Shared; 3] = std::array::from_fn(|_| Shared::default());
+    let mut tally = declaration("tally");
+    let title = tally.about.name.clone();
+    tally.settings_tabs = vec![tab("tally.one", &title), tab("tally.two", &title)];
+    let own = Arc::clone(&books[0]);
+    let own: OwnPart = Box::new(move |r| r.attendant(Box::new(Watch(own))));
+    let mut r = register_as(&[], tally, &books[0], own).expect("the module registers");
+    second(&mut r, &books[1]);
+    let program = Box::new(Watch(Arc::clone(&books[2])));
+    r.program_attendant("watch", program)
+        .expect("the program's");
+    let mut bench = bench(r);
+    bench.session.poll(&bench.jobs);
+    let told = || {
+        let [first, second, program] = books.each_ref().map(|book| open(book).told());
+        assert!(
+            !program
+                .iter()
+                .any(|news| matches!(news, News::SettingsTab { .. })),
+            "{program:?}"
+        );
+        (first, second)
+    };
+    told();
+
+    let on = |tab| News::SettingsTab { tab, on: true };
+    let off = |tab| News::SettingsTab { tab, on: false };
+    let switch = |bench: &mut Bench, on: bool| {
+        (bench.run("app.extension", json!({ "id": "tally", "on": on }))).expect("the switch");
+    };
+    let show = |bench: &mut Bench, tab| bench.session.set_settings_shown(tab);
+    let module = |tab| Some(SettingsTab::Module(tab));
+    type Step<'a> = (&'a str, &'a dyn Fn(&mut Bench), Vec<News>, Vec<News>);
+    let steps: [Step<'_>; 10] = [
+        (
+            "the first",
+            &|b| show(b, module("tally.one")),
+            vec![on("tally.one")],
+            vec![],
+        ),
+        (
+            "the same",
+            &|b| show(b, module("tally.one")),
+            vec![],
+            vec![],
+        ),
+        (
+            "the second",
+            &|b| show(b, module("tally.two")),
+            vec![off("tally.one"), on("tally.two")],
+            vec![],
+        ),
+        (
+            "another's",
+            &|b| show(b, module("second.tab")),
+            vec![off("tally.two")],
+            vec![on("second.tab")],
+        ),
+        (
+            "View's own",
+            &|b| show(b, Some(SettingsTab::Memory)),
+            vec![],
+            vec![off("second.tab")],
+        ),
+        (
+            "opened and left",
+            &|b| {
+                show(b, module("tally.one"));
+                show(b, Some(SettingsTab::View));
+            },
+            vec![],
+            vec![],
+        ),
+        (
+            "again",
+            &|b| show(b, module("tally.one")),
+            vec![on("tally.one")],
+            vec![],
+        ),
+        (
+            "off while it shows",
+            &|b| switch(b, false),
+            vec![off("tally.one"), News::Off],
+            vec![],
+        ),
+        (
+            "on again",
+            &|b| switch(b, true),
+            vec![News::On, on("tally.one")],
+            vec![],
+        ),
+        ("closed", &|b| show(b, None), vec![off("tally.one")], vec![]),
+    ];
+    for (step, does, first, second) in steps {
+        does(&mut bench);
+        let waits = (bench.session.wake_at()).is_some_and(|at| at <= Instant::now());
+        assert_eq!(
+            waits,
+            !(first.is_empty() && second.is_empty()),
+            "{step}: a poll"
+        );
+        bench.session.poll(&bench.jobs);
+        assert_eq!(told(), (first, second), "{step}");
+    }
+}
+
+/// an attendant takes back the message it told, and no other: not a command's, a
+/// failed opening's nor another attendant's told after it, though they say the same. For a window that is
+/// gone, and a second time, nothing happens.
+#[test]
+fn a_message_is_taken_back_by_who_told_it() {
+    let books: [Shared; 2] = std::array::from_fn(|_| Shared::default());
+    let mut r = attended(&books[0]);
+    second(&mut r, &books[1]);
+    let mut bench = bench(r);
+    let window = bench.window;
+    let error = || {
+        Error::new("open.pdf")
+            .arg("name", "a.pdf")
+            .arg("reason", "none")
+    };
+    let told = |bench: &mut Bench, who: usize, does: Result<&'static str, Error>| {
+        open(&books[who]).says.push((window, does));
+        bench.session.poll(&bench.jobs);
+        (bench.session.view(window)).and_then(|view| view.message().cloned())
+    };
+    let back = || Ok("open.pdf");
+    assert_eq!(told(&mut bench, 0, Err(error())), Some(error()));
+    assert_eq!(
+        told(&mut bench, 0, Ok("open.empty")),
+        Some(error()),
+        "another code"
+    );
+    assert_eq!(
+        told(&mut bench, 1, back()),
+        Some(error()),
+        "another attendant"
+    );
+    assert_eq!(told(&mut bench, 0, back()), None);
+
+    // What came after stays, though it says the same.
+    told(&mut bench, 0, Err(error()));
+    bench.session.refuse(window, error());
+    assert_eq!(told(&mut bench, 0, back()), Some(error()), "a command's");
+    told(&mut bench, 0, Err(error()));
+    told(&mut bench, 1, Err(error()));
+    assert_eq!(told(&mut bench, 0, back()), Some(error()), "the second's");
+    assert_eq!(told(&mut bench, 1, back()), None, "by the second itself");
+    assert_eq!(told(&mut bench, 1, back()), None, "a second time");
+    let broken = file("broken", 1);
+    std::fs::write(&broken.0, b"%PDF-1.7\nbroken").expect("the file is written");
+    let fails = |bench: &mut Bench| {
+        let path = json!({ "path": broken.0.to_str().expect("a path of Unicode") });
+        bench.run("file.open", path).expect("it begins");
+        bench.session.settle(&bench.jobs);
+        bench.message(window).expect("why it does not open")
+    };
+    let why = fails(&mut bench);
+    assert_eq!(why.code, "open.pdf");
+    told(&mut bench, 0, Err(why.clone()));
+    assert_eq!(fails(&mut bench), why, "the same again");
+    assert_eq!(told(&mut bench, 0, back()), Some(why), "the opening's");
+
+    // Within one turn, in its order.
+    let says = [Err(error()), back(), Err(error())];
+    (open(&books[0]).says).extend(says.map(|does| (window, does)));
+    bench.session.poll(&bench.jobs);
+    let message = (bench.session.view(window)).and_then(|view| view.message().cloned());
+    assert_eq!(message, Some(error()));
+    bench.session.close_window(window);
+    assert_eq!(told(&mut bench, 0, back()), None);
+    assert_eq!(open(&books[0]).turns, open(&books[1]).turns, "both go on");
+}
+
+/// the end of an extension's own save is a window's save's end like View's: View's save
+/// after it takes its error back, and its success is the window's last save.
+#[test]
+fn an_attendants_save_ends_as_views_does() {
+    let book = Shared::default();
+    let mut bench = bench(attended(&book));
+    let window = bench.window;
+    let error = Error::new("log.write").arg("reason", "none");
+    open(&book).own_saves.push((window, Err(error.clone())));
+    bench.session.poll(&bench.jobs);
+    assert_eq!(bench.message(window), Some(error));
+
+    let log = std::env::temp_dir().join(format!("152-attendant-{}.jsonl", std::process::id()));
+    let path = json!({ "path": log.to_str().expect("a path of Unicode") });
+    bench.run("log.save", path).expect("it begins");
+    bench.until(|bench| !bench.session.saving());
+    let _ = std::fs::remove_file(&log);
+    assert_eq!(bench.message(window), None, "View's save after it");
+
+    let name = || Ok("export.txt".to_string());
+    open(&book).own_saves.push((window, name()));
+    bench.session.poll(&bench.jobs);
+    assert_eq!(bench.session.last_save(window), Some(&name()));
+}

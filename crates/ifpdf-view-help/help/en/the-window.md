@@ -1,0 +1,29 @@
+---
+covers: cmd:window.toolbar, cmd:window.side, cmd:window.arrangement.reset
+related: hand-and-magnifier, quality-control, settings
+words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard
+---
+# The Window
+
+A document window: the toolbar on top, the drawers on the left, the side panel on the right and the status line at the bottom.
+
+{scene:the-window}
+
+## Parts
+
+1. The toolbar (1): the tools in two blocks, Navigate and Measure, the zoom field, the page number of a document of two pages or more, the units button and the edge smoothing button. In Navigate, buttons switch how the page is shown, {cmd:view.preview} and {cmd:view.wireframe} among them; the pressed one is the window's mode. See {page:wireframe}.
+2. A drawer (2): the file information, the page's objects and messages; while {cmd:app.debug} is on, also {panel:view.timing} and {panel:view.debug}. Click an icon on the left edge to open one; opening one closes the other.
+3. The tool options bar, over the page: the current tool's settings and a hint on how to use it.
+4. The side panel (3): the sections {panel:view.navigator}, {panel:view.quality}, {panel:view.inks} and {panel:view.layers}. Fold a section by its header, close it with its ×, and move it up or down with {cmd:window.section.move}.
+5. The status line (4): the page, the zoom, what the screen shows and the state of the check that is on.
+
+## Good to know
+
+- {cmd:window.toolbar} and {cmd:window.side} hide and show the toolbar and the side panel; {cmd:window.arrangement.reset} brings everything back to its first places.
+- When the window is too narrow for the whole toolbar, the buttons that turn and mirror the page, show its back side and switch the view mode leave it. Their commands stay in the View menu.
+- The arrangement of the panels and their widths is kept between launches.
+- A status line too long for the window ends in "…": rest the pointer on it to read the whole line.
+- The "?" button on a section header, a drawer's title line and, where there is room, the options bar opens its help page.
+- A choice from a list in the side panel, a drawer or the options bar also works from the keyboard. {key:Tab} comes to it; {key:Space}, {key:Enter}, {key:Down} or {key:Up} opens the list; {key:Down} and {key:Up} mark a row, {key:Enter} picks it and {key:Escape} closes the list. {key:Escape} on the closed choice leaves it.
+- An open list stays inside the window: near the right edge it moves left, and where it does not fit under its field it opens over it if there is more room there, and scrolls if it is still too long.
+- A tool's settings that do not fit into one row of the options bar go on in the next row.

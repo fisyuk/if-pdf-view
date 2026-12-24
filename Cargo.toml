@@ -1,0 +1,103 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "AGPL-3.0-only"
+
+# Crates of ifPDF Engine: one `rev` for all.
+[workspace.dependencies]
+ifpdf-conform = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "f49e2bc561d7f0c0bca0dad820689718133fc502" }
+ifpdf-geometry = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "f49e2bc561d7f0c0bca0dad820689718133fc502" }
+ifpdf-host = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "f49e2bc561d7f0c0bca0dad820689718133fc502" }
+ifpdf-info = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "f49e2bc561d7f0c0bca0dad820689718133fc502" }
+ifpdf-inks = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "f49e2bc561d7f0c0bca0dad820689718133fc502" }
+ifpdf-model = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "f49e2bc561d7f0c0bca0dad820689718133fc502" }
+ifpdf-pdfx = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "f49e2bc561d7f0c0bca0dad820689718133fc502" }
+ifpdf-preview = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "f49e2bc561d7f0c0bca0dad820689718133fc502" }
+ifpdf-render = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "f49e2bc561d7f0c0bca0dad820689718133fc502" }
+ifpdf-text = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "f49e2bc561d7f0c0bca0dad820689718133fc502" }
+ifpdf-xmp = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "f49e2bc561d7f0c0bca0dad820689718133fc502" }
+
+# External dependencies of View: declared once here; a semver series the
+# engine's `Cargo.lock` also holds has exactly the engine's version.
+# The answer of `NSWorkspace` (`crates/ifpdf-view/src/platform/replace.rs`).
+block2 = "0.5.1"
+crc32fast = "1.5.6"
+dispatch2 = "0.3.1"
+embed-resource = "3.0.12"
+flate2 = "1.1.11"
+fluent-bundle = "0.16.0"
+fluent-syntax = "0.12.0"
+image-webp = "0.2.5"
+imaging_vello = "0.0.3"
+imaging_vello_cpu = "0.0.3"
+imaging_wgpu = "0.0.3"
+log = "0.4.35"
+masonry = "0.5.0"
+masonry_testing = "0.5.0"
+masonry_winit = "0.5.0"
+mimalloc = "0.1.52"
+muda = { version = "0.22.2", default-features = false }
+objc2 = "0.5.2"
+objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSScreen", "NSWorkspace", "block2"] }
+objc2-foundation = { version = "0.2.2", features = ["NSArray", "NSError", "NSProcessInfo", "NSString", "NSThread", "NSURL"] }
+png = "0.18.1"
+pollster = "0.4.0"
+rfd = "0.18.0"
+rustix = { version = "1.1.6", features = ["event"] }
+# The report service's TLS by ring alone: ureq's own `rustls` feature brings aws-lc-rs.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The cells of Data Matrix and QR alone: its finder of codes is never called.
+rxing = { version = "=0.9.4", default-features = false, features = ["datamatrix", "decoders", "encoding_rs", "qrcode"] }
+schemars = "1.2.3"
+# The order of builds in the updates (`crates/ifpdf-view-updates/src/order.rs`).
+semver = "1.0.28"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+tiny-skia = "0.12"
+# The version winit has: the display of a window on Wayland is read from its data.
+smithay-client-toolkit = { version = "0.19.2", default-features = false }
+tar = { version = "0.4", default-features = false }
+tracing = "0.1.44"
+ui-events-winit = "0.3.0"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
+wayland-client = "0.31.15"
+windows-sys = { version = "0.61.2", features = ["Wdk_System_SystemServices", "Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+
+# The separator `%` of a GS1 QR code of letters and digits: `rxing` 0.9.4 subtracts 1 from a length of 0 there
+# (`decoded_bit_stream_parser.rs`, line 373). A release build wraps around and reads the code, a checked one panics.
+# So a debug build and the tests do what the program does.
+[profile.dev.package.rxing]
+overflow-checks = false
+
+# The barcode search's tight loops (upright drawing, components) in a debug build and the tests: a turned linear code
+# test takes about 21 s unoptimized, about 5 s at this level. Release builds are untouched.
+[profile.dev.package.ifpdf-view-barcodes]
+opt-level = 1
+
+# Every crate that is not View's own (the engine, the decoders, the window's text and raster) in a debug build
+# and the tests, and below View's own pixel work (the tiles' composite, the checks' masks): the tests draw real pages.
+# All the tests took 793 s on Linux and 594 s on Windows; with the libraries at this level 362 s and 359 s, with the two
+# crates below as well 134 s and 127 s. Overflow checks and debug assertions stay on. View's other crates stay
+# unoptimized, for they are rebuilt on every edit. Release builds are untouched.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.ifpdf-view-drawing]
+opt-level = 2
+
+[profile.dev.package.ifpdf-view-qc]
+opt-level = 2
+
+# As in the engine's root manifest at `rev`.
+[profile.release.package.subsetter]
+overflow-checks = true
+debug-assertions = true

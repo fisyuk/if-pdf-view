@@ -1,0 +1,1578 @@
+//! A module's extensions: a small module written with
+//! public items alone, registered beside View or in the place of a built-in extension left out.
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ifpdf_view_commands::jobs::Jobs;
+use ifpdf_view_commands::{
+    AbsentRow, Action, Arrangement, Availability, BUILT_IN, Command, CommandId, Content, EntryRow,
+    EntryTabs, Error, Extension, GuestMaker, HAND, Invocation, Language, NoOutput, NoSettings,
+    Origin, PanelView, Registrar, RunContext, Session, SettingsTab, Spec, Text, TextKey, ToolView,
+    Unavailable, ViewExtension, ViewWithout, WindowId, ZOOM_IN, visible_drawers, visible_sections,
+};
+use ifpdf_view_extension as wire;
+use serde_json::{Value, json};
+
+mod counting;
+use counting::{Count, Trial};
+
+/// The module's texts: an argument `shelf` that no table of View's has, and a code of its own.
+const ENGLISH: &str = "shop-name = Shop\nshop-about = Sells sizes\nshop-shelf = Shelf { $shelf }\npanel-shop-shelf = Shelves\n\
+    error-shop-closed = Closed on shelf { $shelf }\nerror-shop-too-big = Too big for shelf { $shelf }\n";
+const RUSSIAN: &str = "shop-name = Лавка\nshop-about = Продаёт размеры\n\
+    shop-shelf = Полка { $shelf }\npanel-shop-shelf = Полки\nerror-shop-closed = Закрыто на полке { $shelf }\n\
+    error-shop-too-big = Не влезает на полку { $shelf }\n";
+
+fn message(key: &str, name: &str, value: &str) -> wire::Text {
+    wire::Text::Message {
+        key: key.to_string(),
+        args: vec![(name.to_string(), value.to_string())],
+    }
+}
+
+/// The module's guest: it answers as its declaration's commands, panels and sizes need.
+struct Shop(wire::Declaration);
+
+/// The id of a size given by a module that asks for the sizes given while it is asked for its own.
+const STRAYS: &str = "stray";
+
+/// A module's table: one tab of one size, its name of the module's own message.
+fn sizes(id: &str) -> wire::SizeTable {
+    let size = wire::GivenSize {
+        id: format!("{id}-size"),
+        name: message("shop-shelf", "shelf", "9"),
+        size: wire::SizeValue::Mm(4.0),
+        estimate: wire::Estimate::Both,
+        measured: wire::Text::Key("shop-name".to_string()),
+        about: Vec::new(),
+    };
+    let tab = wire::SizeTab {
+        id: id.to_string(),
+        name: wire::Text::Key("shop-name".to_string()),
+        choose: wire::Invocation {
+            id: "shop.choose".to_string(),
+            settings: json!({}),
+        },
+        rows: vec![size],
+    };
+    wire::SizeTable {
+        tabs: vec![tab],
+        chosen: 0,
+    }
+}
+
+impl wire::Guest for Shop {
+    fn declare(&self) -> wire::Declaration {
+        self.0.clone()
+    }
+
+    fn handle(
+        &mut self,
+        reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        use wire::{Request, Response};
+        Ok(match request {
+            Request::Run { command, .. } if command == "shop.close" => {
+                return Err(wire::Failure::new("shop.closed").arg("shelf", 3));
+            }
+            Request::Run { command, .. } if command == "shop.refuse" => {
+                return Err(wire::Failure::new("command.settings")
+                    .arg("id", command)
+                    .arg("reason", "not today"));
+            }
+            Request::Run {
+                command, settings, ..
+            } if command == "shop.fail" => {
+                let key = settings["key"].as_str().unwrap_or_default();
+                return Err(wire::Failure::new(key).arg("shelf", 3));
+            }
+            Request::Run { command, .. } if command == "shop.kept" => {
+                match reach.ask(wire::Query::Settings)? {
+                    wire::Answer::Settings(kept) => Response::Output(kept),
+                    _ => Response::Output(json!({})),
+                }
+            }
+            Request::Run { .. } => Response::Output(json!({})),
+            Request::Sizes => {
+                if self.0.about.id == STRAYS {
+                    // Whatever it is told, it answers as if nothing were wrong.
+                    let _ = reach.ask(wire::Query::Sizes);
+                }
+                Response::Sizes(sizes(&self.0.about.id))
+            }
+            Request::Panel { .. } => Response::Content(Some(wire::Content::Label(message(
+                "shop-shelf",
+                "shelf",
+                "7",
+            )))),
+            Request::Plan { .. } => Response::Plan(None),
+            _ => Response::Done,
+        })
+    }
+}
+
+/// A declaration of the module's extension `id`.
+fn shop(id: &str) -> wire::Declaration {
+    let table = |language: &str, ftl: &str| wire::TextTable {
+        language: language.to_string(),
+        ftl: ftl.to_string(),
+    };
+    wire::Declaration {
+        about: wire::About {
+            id: id.to_string(),
+            version: "2.0".to_string(),
+            author: "The Shop".to_string(),
+            name: "shop-name".to_string(),
+            about: "shop-about".to_string(),
+        },
+        texts: vec![table("en", ENGLISH), table("ru", RUSSIAN)],
+        ..Default::default()
+    }
+}
+
+/// One that gives sizes.
+fn giving(id: &str) -> wire::Declaration {
+    wire::Declaration {
+        sizes: true,
+        ..shop(id)
+    }
+}
+
+fn command(id: &str) -> wire::CommandDecl {
+    wire::CommandDecl {
+        id: id.to_string(),
+        settings: json!({ "type": "object" }),
+        output: json!({ "type": "object" }),
+        menu: None,
+        chord: None,
+        toolbar: None,
+        mcp: false,
+        ..Default::default()
+    }
+}
+
+fn tool(id: &str) -> wire::ToolDecl {
+    wire::ToolDecl {
+        id: id.to_string(),
+        ..Default::default()
+    }
+}
+
+fn check(id: &str) -> wire::CheckDecl {
+    wire::CheckDecl {
+        id: id.to_string(),
+        group: wire::CheckGroup::Find,
+        icon: wire::Icon::default(),
+        tool: None,
+    }
+}
+
+fn panel(id: &str) -> wire::PanelDecl {
+    wire::PanelDecl {
+        id: id.to_string(),
+        place: wire::PanelPlace::Side,
+        contexts: Vec::new(),
+        full_mode: false,
+        title: "panel-shop-shelf".to_string(),
+        window: None,
+    }
+}
+
+fn place(point: wire::PlacePoint, id: &str, after: &str) -> wire::Place {
+    wire::Place {
+        point,
+        id: id.to_string(),
+        after: after.to_string(),
+    }
+}
+
+fn maker(declaration: &wire::Declaration) -> GuestMaker {
+    let declaration = declaration.clone();
+    Arc::new(move || Box::new(Shop(declaration.clone())))
+}
+
+struct Bench {
+    r: Registrar,
+    session: Session,
+    window: WindowId,
+    jobs: Jobs,
+    files: Vec<Folder>,
+}
+
+/// A folder of a test's own, gone with it.
+struct Folder(std::path::PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// View without the extensions `left`, then the module's `shops`.
+fn bench(left: &'static [&'static str], shops: &[wire::Declaration]) -> Bench {
+    let mut r = Registrar::new();
+    r.add(&ViewWithout(left)).expect("View registers");
+    for shop in shops {
+        r.guest_module(maker(shop)).expect("the module registers");
+    }
+    let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+    r.give_points(&mut session).expect("the points hold");
+    let window = session.open_window();
+    Bench {
+        r,
+        session,
+        window,
+        jobs: Jobs::new(1, None),
+        files: Vec::new(),
+    }
+}
+
+impl Bench {
+    fn run(&mut self, id: &str, settings: Value) -> Result<Value, Error> {
+        let mut cx = RunContext::new(&mut self.session, Some(self.window), &self.jobs);
+        self.r.registry().run_json(&mut cx, id, settings)
+    }
+
+    fn words(&self, language: &str, text: &Text) -> String {
+        let get = |key: &TextKey, args: &[(&'static str, String)]| {
+            let text = (self.r.text_tables()).get(&Language::new(language), key, args);
+            text.unwrap_or_else(|| format!("?{key:?}"))
+        };
+        match text {
+            Text::Key(key) => get(key, &[]),
+            Text::Message { key, args } => get(key, args),
+            Text::Plain(text) => text.clone(),
+            Text::Join(texts) => texts
+                .iter()
+                .map(|text| self.words(language, text))
+                .collect(),
+        }
+    }
+
+    /// The switches of the Extensions tab, by their names and credits in English.
+    fn rows(&self) -> Vec<String> {
+        let Content::List(tab) = self.session.settings_content(SettingsTab::Extensions, None)
+        else {
+            panic!("the tab is a list");
+        };
+        let Some(Content::List(rows)) = tab.last() else {
+            panic!("the tab's rows");
+        };
+        (rows.iter())
+            .filter_map(|row| match row {
+                Content::Row { items, .. } => match items.last() {
+                    Some(Content::Toggle { label, .. }) => Some(self.words("en", label)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Why an extension is stopped, if it is.
+    fn stopped(&self, id: &str) -> Option<String> {
+        let hosted = self.r.guests().iter().find(|guest| guest.id() == id);
+        hosted.expect("it registered").stopped()
+    }
+
+    fn tools(&self) -> Vec<&'static str> {
+        self.r.tools().map(|(_, tool)| tool.id).collect()
+    }
+
+    fn checks(&self) -> Vec<&'static str> {
+        (self.session.checks())
+            .map(|check| check.spec().id)
+            .collect()
+    }
+}
+
+/// The size's field of the gauge's bar, with no document open.
+fn size_field(bench: &Bench) -> (Vec<Vec<EntryRow>>, Option<EntryTabs>) {
+    let gauge = bench.r.make_tool("view.gauge").expect("the gauge");
+    let bar = gauge.options(&ToolView::new(&bench.session, bench.window));
+    let mut parts = vec![bar.expect("its bar")];
+    while let Some(part) = parts.pop() {
+        match part {
+            Content::Entry {
+                key, rows, tabs, ..
+            } if key == "size" => return (rows, tabs),
+            Content::List(more) => parts.extend(more),
+            Content::Line(left, right) => parts.extend([*left, *right]),
+            Content::Bar {
+                needed,
+                last,
+                under,
+            } => {
+                parts.extend(
+                    needed
+                        .into_iter()
+                        .chain(last.map(|last| *last))
+                        .chain(under),
+                );
+            }
+            _ => {}
+        }
+    }
+    panic!("no size's field");
+}
+
+/// What stands right behind `id` in `ids`.
+fn behind<'a>(ids: &[&'a str], id: &str) -> Option<&'a str> {
+    let at = ids.iter().position(|own| *own == id)?;
+    ids.get(at + 1).copied()
+}
+
+/// a module's own message, with an argument no table of View's has, shows in
+/// both languages; it refuses by a code of View's and by one of its own; its row credits its
+/// author.
+#[test]
+fn a_module_speaks_by_its_own_texts_and_codes() {
+    let mut declaration = shop("shop");
+    declaration.commands = vec![command("shop.close"), command("shop.refuse")];
+    declaration.panels = vec![panel("shop.shelf")];
+    declaration.sizes = true;
+    let mut bench = bench(&[], &[declaration]);
+
+    let view = PanelView::new(&bench.session, bench.window);
+    let shown = (bench.r.find_panel("shop.shelf").expect("its panel")).content(&view);
+    let Content::Label(shown) = shown else {
+        panic!("its label, not {shown:?}");
+    };
+    assert_eq!(bench.words("en", &shown), "Shelf 7");
+    assert_eq!(bench.words("ru", &shown), "Полка 7");
+
+    let (_, tabs) = size_field(&bench);
+    let tabs = tabs.expect("the sizes given").tabs;
+    let [row] = tabs.last().expect("the module's tab").rows.as_slice() else {
+        panic!("one row of the module's");
+    };
+    assert_eq!(bench.words("en", &row.label), "Shelf 9");
+    assert_eq!(bench.words("ru", &row.label), "Полка 9");
+
+    let refused = bench.run("shop.refuse", json!({})).expect_err("refused");
+    assert_eq!(
+        (refused.code, refused.get("reason")),
+        ("command.settings", Some("not today"))
+    );
+    let closed = bench.run("shop.close", json!({})).expect_err("refused");
+    assert_eq!(closed.code, "shop.closed", "{closed}");
+    let told = |tag| (bench.r.text_tables()).error(&Language::new(tag), &closed);
+    assert_eq!(told("en"), "Closed on shelf 3");
+    assert_eq!(told("ru"), "Закрыто на полке 3");
+
+    let rows = bench.rows();
+    assert_eq!(rows.last().map(String::as_str), Some("Shop  ·  The Shop"));
+}
+
+/// a code of a module's own works as it spells it, with a hyphen too, and one
+/// with no text is the guest's failure.
+#[test]
+fn a_modules_code_works_as_it_is_spelled() {
+    let mut declaration = shop("shop");
+    declaration.commands = vec![wire::CommandDecl {
+        settings: json!({ "type": "object", "properties": { "key": {} } }),
+        ..command("shop.fail")
+    }];
+    let fail = |bench: &mut Bench, key: &str| {
+        let settings = json!({ "key": key });
+        bench.run("shop.fail", settings).expect_err("it fails")
+    };
+    let mut first = bench(&[], &[declaration.clone()]);
+    let big = fail(&mut first, "shop.too-big");
+    assert_eq!(
+        (big.code, big.get("shelf")),
+        ("shop.too-big", Some("3")),
+        "{big}"
+    );
+    let told = |tag| (first.r.text_tables()).error(&Language::new(tag), &big);
+    assert_eq!(told("en"), "Too big for shelf 3");
+    assert_eq!(told("ru"), "Не влезает на полку 3");
+
+    let small = fail(&mut first, "shop.too-small");
+    assert_eq!(small.code, "extension.failed", "{small}");
+    let reason = small.get("reason").unwrap_or_default();
+    assert!(reason.contains("shop.too-small"), "{small}");
+
+    // A guest has one spelling of a text, so this one is in a bench of its own.
+    let mut second = bench(&[], &[declaration]);
+    let dots = fail(&mut second, "shop.too.big");
+    assert_eq!(
+        (dots.code, dots.get("shelf")),
+        ("shop.too.big", Some("3")),
+        "{dots}"
+    );
+}
+
+/// a module's tool in the place of a built-in extension's stands where that one stood; without
+/// it the extension left out has no row and no switch; an id no built-in extension has is refused.
+#[test]
+fn a_module_stands_in_the_place_of_a_built_in_extension() {
+    const TAPE: &str = "view.tape";
+    let whole = bench(&[], &[]);
+    let mut declaration = shop(TAPE);
+    declaration.tools = vec![tool(TAPE)];
+    let replaced = bench(&[TAPE], &[declaration]);
+    assert_eq!(replaced.tools(), whole.tools(), "the same places");
+    let row = whole
+        .rows()
+        .iter()
+        .position(|row| row.starts_with("Tape Measure"));
+    let row = row.expect("the Tape Measure's row");
+    assert_eq!(
+        replaced.rows().get(row).map(String::as_str),
+        Some("Shop  ·  The Shop")
+    );
+    assert_eq!(replaced.rows().len(), whole.rows().len());
+
+    let mut without = bench(&[TAPE], &[]);
+    assert!(!without.tools().contains(&TAPE));
+    let left: Vec<_> = (whole.rows().into_iter())
+        .filter(|row| !row.starts_with("Tape Measure"))
+        .collect();
+    assert_eq!(without.rows(), left);
+    let switch = json!({ "id": TAPE, "on": true });
+    let refused = (without.run("app.extension", switch)).expect_err("nothing to switch");
+    assert_eq!(refused.code, "command.settings", "{refused}");
+
+    let unknown = Registrar::new().add(&ViewWithout(&["view.tapes"]));
+    let unknown = unknown.expect_err("no such extension");
+    assert_eq!(unknown.code, "command.settings", "{unknown}");
+}
+
+/// with nobody to give sizes the gauge's list has the user's alone, and no size is taken by an
+/// id.
+#[test]
+fn a_gauge_with_no_sizes_given() {
+    let mut bench = bench(&[], &[]);
+    let (rows, tabs) = size_field(&bench);
+    assert_eq!((rows.len(), tabs), (1, None), "Free alone");
+    let refused = bench.run("gauge.show", json!({ "rule": "shop.sizes-size" }));
+    assert_eq!(refused.expect_err("no such size").code, "command.settings");
+}
+
+/// an extension that asks for the sizes given while it is asked for its own is stopped, and the
+/// gauge answers its bar without it.
+#[test]
+fn an_extension_that_strays_giving_its_sizes_is_stopped() {
+    let mut stray = giving(STRAYS);
+    (stray.about.name, stray.about.about) = ("stray-name".to_string(), "stray-name".to_string());
+    for table in &mut stray.texts {
+        table.ftl = "stray-name = Stray\n".to_string();
+    }
+    let given = [giving("shop.sizes"), stray];
+    let bench = bench(&[], &given);
+    let (_, tabs) = size_field(&bench);
+    let ids: Vec<_> = (tabs.expect("the shop's tab").tabs.iter())
+        .map(|tab| tab.run.id.clone())
+        .collect();
+    assert_eq!(ids, ["shop.choose"]);
+    let why = bench.stopped(STRAYS).expect("stopped");
+    assert!(why.contains("while it gives its sizes"), "{why}");
+    for id in ["view.gauge", "shop.sizes"] {
+        assert_eq!(bench.stopped(id), None);
+    }
+}
+
+/// the places a module declares. Its check and its first tool share an id and stand by
+/// different ones; its tool under an id of View's list stands by the list; its section by its
+/// place, in a stored arrangement that lacks it too; a place nobody registered, or a check's of
+/// another group, is the end.
+#[test]
+fn a_module_stands_by_its_places() {
+    use wire::PlacePoint::{Check, Panel, Tool};
+    const LEFT: &[&str] = &["view.barcodes"];
+    let mut codes = shop("view.barcodes");
+    codes.tools = vec![tool("view.barcodes")];
+    codes.checks = vec![check("view.barcodes")];
+    codes.panels = vec![panel("shop.shelf")];
+    codes.places = vec![
+        place(Check, "view.barcodes", "view.break"),
+        place(Tool, "view.barcodes", "view.gauge"),
+        place(Panel, "shop.shelf", "view.navigator"),
+    ];
+    let mut late = shop("shop");
+    late.texts.clear();
+    late.tools = vec![tool(ifpdf_view_commands::BARCODE), tool("shop.lost")];
+    late.checks = vec![check("shop.lost"), check("shop.strange")];
+    late.places = vec![
+        place(Tool, "shop.lost", "view.nowhere"),
+        place(Check, "shop.lost", "view.nowhere"),
+        // Simulate Flexo is of the other group.
+        place(Check, "shop.strange", "view.flexo"),
+    ];
+    let bench = bench(LEFT, &[codes, late]);
+
+    let checks = bench.checks();
+    assert_eq!(behind(&checks, "view.break"), Some("view.barcodes"));
+    assert_eq!(behind(&checks, "view.barcodes"), Some("view.overlap"));
+    assert_eq!(
+        behind(&checks, "view.overlap"),
+        Some("shop.lost"),
+        "the end of its group"
+    );
+    assert_eq!(behind(&checks, "shop.lost"), Some("shop.strange"));
+
+    let tools = bench.tools();
+    assert_eq!(behind(&tools, "view.gauge"), Some("view.barcodes"));
+    assert_eq!(
+        behind(&tools, "view.barcodes"),
+        Some(ifpdf_view_commands::BARCODE)
+    );
+    assert_eq!(tools.last(), Some(&"shop.lost"));
+
+    let panels: Vec<_> = (bench.session.panels().iter())
+        .map(|spec| spec.id)
+        .collect();
+    assert_eq!(behind(&panels, "view.navigator"), Some("shop.shelf"));
+    let mut stored = bench
+        .session
+        .arrangement(bench.window)
+        .expect("its frame")
+        .clone();
+    let sections = |arrangement: &ifpdf_view_commands::Arrangement| -> Vec<String> {
+        arrangement
+            .sections
+            .iter()
+            .map(|section| section.id.clone())
+            .collect()
+    };
+    let whole = sections(&stored);
+    assert!(whole.iter().any(|id| id == "shop.shelf"), "{whole:?}");
+    stored.sections.retain(|section| section.id != "shop.shelf");
+    assert_eq!(sections(&stored.merge(bench.session.panels())), whole);
+}
+
+/// a module's extension under Hybrid Preview's id reads what the user set there
+/// before the modes were parted: the carry-over is the store's own, no part of an extension.
+#[test]
+fn a_module_in_a_modes_place_reads_what_the_user_set() {
+    let mut own = shop("view.hybrid");
+    own.commands = vec![command("shop.kept")];
+    let mut bench = bench(&[], &[own]);
+    let defaults = bench.session.start_arrangement().to_json();
+    let mut before: Value = serde_json::from_str(&defaults).expect("the defaults");
+    let object = before.as_object_mut().expect("the store");
+    assert!(object.remove("modes_parted").is_some());
+    let both = json!({ "hybrid_fading": 40, "wireframe_images": false });
+    object.insert(
+        "extension_settings".to_string(),
+        json!({ "view.modes": both }),
+    );
+    let read = Arrangement::from_json(&before.to_string()).expect("the store of before");
+    bench.session.set_start_arrangement(read);
+    let kept = bench.run("shop.kept", json!({})).expect("it is asked");
+    assert_eq!(kept, json!({ "fading": 40, "images": false }));
+}
+
+/// Who says that the module's extensions it holds back cannot be used now, and the commands left
+/// out for a time.
+#[derive(Default)]
+struct Till {
+    /// The built-in extensions the program names, and those asked about.
+    built_in: Vec<&'static str>,
+    asked: Mutex<BTreeSet<String>>,
+    held: Mutex<Vec<&'static str>>,
+    withheld: Mutex<Vec<&'static str>>,
+    /// What the user may do about what is held back: a command's id.
+    action: Option<&'static str>,
+    panics: AtomicBool,
+    revision: std::sync::atomic::AtomicU64,
+}
+
+impl Till {
+    fn hold(&self, ids: &[&'static str]) {
+        *self.held.lock().unwrap() = ids.to_vec();
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().iter().cloned().collect()
+    }
+
+    fn leave_out(&self, ids: &[&'static str]) {
+        *self.withheld.lock().unwrap() = ids.to_vec();
+        self.revision.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Availability for Till {
+    fn built_in(&self) -> Vec<&'static str> {
+        self.built_in.clone()
+    }
+
+    fn unavailable(&self, id: &str) -> Option<Unavailable> {
+        self.asked.lock().unwrap().insert(id.to_string());
+        let held = self.held.lock().unwrap().contains(&id);
+        held.then(|| Unavailable {
+            reason: Text::Message {
+                key: TextKey::message("shop-shelf"),
+                args: vec![("shelf", "4".to_string())],
+            },
+            action: self.action.map(|id| Action {
+                label: Text::Key(TextKey::message("shop-name")),
+                run: Invocation::bare(id),
+            }),
+        })
+    }
+
+    fn absent(&self) -> Vec<AbsentRow> {
+        Vec::new()
+    }
+
+    fn withheld(&self) -> Vec<&'static str> {
+        assert!(
+            !self.panics.load(Ordering::SeqCst),
+            "the provider is broken"
+        );
+        self.withheld.lock().unwrap().clone()
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// a module's extension that cannot be used any more gives way at the next poll as one switched
+/// off does, its commands refused with the module's reason; the user's switch stays as it was, so
+/// that it works once it can be used again, unless he had switched it off. A part of View, and a
+/// module's guest in the place of one, that the program has not named is not asked about.
+#[test]
+fn an_extension_that_cannot_be_used_gives_way_and_comes_back() {
+    let mut own = shop("shop");
+    own.commands = vec![command("shop.sell")];
+    own.tools = vec![tool("shop.tool")];
+    let mut second = shop("shop.second");
+    second.texts.clear();
+    second.commands = vec![command("second.sell")];
+    let mut tape = shop("view.tape");
+    tape.texts.clear();
+    tape.tools = vec![tool("view.tape")];
+    let mut bench = bench(&["view.tape"], &[own, second, tape]);
+    let till = Arc::new(Till::default());
+    (bench.r.availability(till.clone())).expect("the first");
+    let another = bench.r.availability(till.clone());
+    assert_eq!(another.expect_err("one a program").code, "point.taken");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+    bench
+        .run("app.extension", json!({ "id": "shop.second", "on": false }))
+        .expect("the user's switch");
+    bench
+        .run("tool.pick", json!({ "id": "shop.tool" }))
+        .expect("the module's tool");
+
+    till.hold(&["shop", "shop.second", "view.tape", "view.meter"]);
+    assert!(bench.session.poll(&bench.jobs), "shown anew");
+    assert_eq!(bench.session.tool(bench.window), Some(HAND));
+    for id in ["shop.sell", "second.sell"] {
+        let refused = bench.run(id, json!({})).expect_err("it cannot be used");
+        assert_eq!(refused.code, "extension.unavailable", "{refused}");
+        let told = |tag| (bench.r.text_tables()).error(&Language::new(tag), &refused);
+        assert_eq!([told("en"), told("ru")], ["Shelf 4", "Полка 4"]);
+    }
+    let switched = bench.run("app.extension", json!({ "id": "shop", "on": false }));
+    assert_eq!(
+        switched.expect_err("its switch is disabled").code,
+        "extension.unavailable"
+    );
+    for id in ["view.tape", "view.meter"] {
+        assert!(bench.session.offers(id), "{id} is View's");
+    }
+    assert_eq!(till.asked(), ["shop", "shop.second"]);
+
+    till.hold(&[]);
+    bench.session.poll(&bench.jobs);
+    bench.run("shop.sell", json!({})).expect("it works again");
+    bench
+        .run("tool.pick", json!({ "id": "shop.tool" }))
+        .expect("its tool too");
+    let refused = bench.run("second.sell", json!({}));
+    assert_eq!(
+        refused.expect_err("the user's switch, kept").code,
+        "extension.off"
+    );
+}
+
+
+const NAMED: [&str; 4] = [
+    "view.navigator",
+    "view.document",
+    "view.gauge",
+    "view.barcodes",
+];
+
+/// A built-in extension the program names is refused as a module's is where it cannot be used, from
+/// the start on: each of its commands and tools and its switch with the provider's reason, its
+/// panels in no list. Its row says the reason over the provider's button, its box empty and
+/// dimmed, the user's choice kept.
+#[test]
+fn a_built_in_extension_the_program_names() {
+    let mut bench = bench(&[], &[shop("shop")]);
+    let till = Arc::new(Till {
+        built_in: NAMED.to_vec(),
+        action: Some("app.settings"),
+        ..Till::default()
+    });
+    till.hold(&NAMED);
+    (bench.r.availability(till.clone())).expect("the first");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+    let mut asked = [&NAMED[..], &["shop"]].concat();
+    asked.sort_unstable();
+    assert_eq!(till.asked(), asked);
+
+    let registry = bench.r.registry();
+    let mut runs: Vec<(String, String, Option<String>)> = Vec::new();
+    for spec in registry.specs() {
+        let id = spec.id.as_str();
+        let of = registry.source(id).unwrap_or_default();
+        runs.push((of.to_string(), id.to_string(), None));
+    }
+    let tools = bench.r.tools().map(|(of, tool)| (of, "tool.pick", tool.id));
+    let checks = (bench.r.checks()).map(|(of, check)| (of, "check.pick", check.spec().id));
+    let picks = (tools.chain(checks))
+        .map(|(of, run, id)| (of.to_string(), run.to_string(), Some(id.to_string())));
+    runs.extend(picks);
+    runs.retain(|(of, ..)| NAMED.contains(&of.as_str()));
+    assert!(runs.len() > 20, "{runs:?}");
+    let panels: Vec<_> = (bench.r.panels())
+        .filter(|(of, _)| NAMED.contains(of))
+        .map(|(_, panel)| panel.spec().id)
+        .collect();
+    assert_eq!(panels, ["view.document", "view.fonts", "view.navigator"]);
+    let refused = |bench: &mut Bench, id: &str, settings: Value, of: &str| {
+        let refused = bench.run(id, settings).expect_err(id);
+        assert_eq!(
+            (refused.code, refused.get("id")),
+            ("extension.unavailable", Some(of)),
+            "{id}"
+        );
+        let told = (bench.r.text_tables()).error(&Language::ENGLISH, &refused);
+        assert_eq!(told, "Shelf 4", "{id}");
+    };
+    for (of, id, picked) in runs {
+        let settings = (picked.as_ref()).map_or(json!({}), |id| json!({ "id": id }));
+        assert!(
+            !bench.session.offers(picked.as_ref().unwrap_or(&id)),
+            "{id}"
+        );
+        refused(&mut bench, &id, settings, &of);
+    }
+    for id in NAMED {
+        let switch = json!({ "id": id, "on": false });
+        refused(&mut bench, "app.extension", switch, id);
+        assert!(!bench.session.extension_on(id), "{id}");
+    }
+    let offered: Vec<_> = (bench.session.offered_panels().iter())
+        .map(|spec| spec.id)
+        .collect();
+    assert!(panels.iter().all(|id| !offered.contains(id)), "{offered:?}");
+
+    let row = |bench: &Bench| {
+        let rows = rows_of(bench, "Size Gauge");
+        let Content::Toggle { on, enabled, .. } = rows[0] else {
+            panic!("{:?}", rows[0]);
+        };
+        let Content::Label(line) = &rows[1] else {
+            panic!("{:?}", rows[1]);
+        };
+        let button = matches!(rows[2], Content::Button { enabled: true, .. });
+        ((on, enabled), bench.words("en", line), button)
+    };
+    let gone = ((false, false), "Shelf 4".to_string(), true);
+    assert_eq!(row(&bench), gone);
+    till.hold(&[]);
+    bench.session.poll(&bench.jobs);
+    let ((on, enabled), about, button) = row(&bench);
+    assert_eq!((on, enabled, button), (true, true, false));
+    assert_ne!(about, "Shelf 4");
+    let switch = json!({ "id": "view.gauge", "on": false });
+    bench.run("app.extension", switch).expect("it works again");
+    till.hold(&NAMED);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(row(&bench), gone);
+    till.hold(&[]);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(row(&bench), ((false, true), about, false), "his own choice");
+}
+
+/// A name no built-in extension has stops the start by the refusal of [`ViewWithout`].
+#[test]
+fn a_misspelled_built_in_extension_stops_the_start() {
+    let mut r = Registrar::new();
+    r.add(&ViewExtension).expect("View registers");
+    let till = Till {
+        built_in: vec!["view.tape", "view.tap"],
+        ..Till::default()
+    };
+    let named = r.availability(Arc::new(till)).expect_err("no such id");
+    let left = (Registrar::new().add(&ViewWithout(&["view.tap"]))).expect_err("no such id");
+    for refused in [&named, &left] {
+        assert_eq!(
+            (refused.code, refused.get("id")),
+            ("command.settings", Some("app.extension"))
+        );
+        let reason = refused.get("reason").expect("why");
+        assert!(reason.contains("“view.tap”"), "{reason}");
+    }
+}
+
+/// Named, a module's guest in the place of a built-in extension left out is asked about by the
+/// same id; a place nobody took is not, and stays off.
+#[test]
+fn a_named_place_is_asked_about_whoever_holds_it() {
+    let mut tape = shop("view.tape");
+    tape.texts.clear();
+    tape.commands = vec![command("tape.sell")];
+    tape.tools = vec![tool("view.tape")];
+    let mut bench = bench(&["view.tape", "view.gauge"], &[shop("shop"), tape]);
+    let till = Arc::new(Till {
+        built_in: vec!["view.tape", "view.gauge"],
+        ..Till::default()
+    });
+    (bench.r.availability(till.clone())).expect("the first");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+    assert_eq!(till.asked(), ["shop", "view.tape"]);
+    let pick = json!({ "id": "view.tape" });
+    (bench.run("tool.pick", pick.clone())).expect("the module's tool");
+
+    assert!(!bench.session.extension_on("view.gauge"), "left out alone");
+    till.hold(&["view.tape", "view.gauge"]);
+    assert!(bench.session.poll(&bench.jobs), "shown anew");
+    assert_eq!(bench.session.tool(bench.window), Some(HAND));
+    for (id, settings) in [("tape.sell", json!({})), ("tool.pick", pick.clone())] {
+        let refused = bench.run(id, settings).expect_err("it cannot be used");
+        assert_eq!(refused.code, "extension.unavailable", "{refused}");
+    }
+    assert!(!bench.session.extension_on("view.gauge"));
+
+    till.hold(&[]);
+    bench.session.poll(&bench.jobs);
+    (bench.run("tool.pick", pick)).expect("it is back");
+}
+
+/// The rows of the Extensions tab from the one whose switch is named `name` on, what each shows after
+/// its mark.
+fn rows_of(bench: &Bench, name: &str) -> Vec<Content> {
+    let tab = bench
+        .session
+        .settings_content(SettingsTab::Extensions, None);
+    let Content::List(tab) = tab else {
+        panic!("the tab is a list");
+    };
+    let Some(Content::List(rows)) = tab.into_iter().last() else {
+        panic!("the tab's rows");
+    };
+    let shows = (rows.into_iter()).filter_map(|row| match row {
+        Content::Row { mut items, .. } => items.pop(),
+        _ => None,
+    });
+    let named = |row: &Content| matches!(row, Content::Toggle { label, .. } if bench.words("en", label).starts_with(name));
+    shows.skip_while(|row| !named(row)).collect()
+}
+
+/// the box of an extension that cannot be used is empty and dimmed, the user's choice
+/// kept, and is on again by itself.
+#[test]
+fn the_box_of_an_extension_that_cannot_be_used() {
+    let mut own = shop("shop");
+    own.about.name = "shop-about".to_string();
+    let mut bench = bench(&[], &[own]);
+    let till = Arc::new(Till::default());
+    bench.r.availability(till.clone()).expect("the first");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+    let shows = |bench: &Bench| {
+        let extensions = &bench.session.start_arrangement().extensions;
+        let kept = extensions.get("shop").copied().unwrap_or(true);
+        match rows_of(bench, "Sells sizes").first() {
+            Some(Content::Toggle { on, enabled, .. }) => ([*on, *enabled], kept),
+            other => panic!("{other:?}"),
+        }
+    };
+    for on in [false, true] {
+        (bench.run("app.extension", json!({ "id": "shop", "on": on }))).expect("the switch");
+        assert_eq!(shows(&bench), ([on, true], on));
+        till.hold(&["shop"]);
+        bench.session.poll(&bench.jobs);
+        assert_eq!(shows(&bench), ([false, false], on));
+        till.hold(&[]);
+        bench.session.poll(&bench.jobs);
+        assert_eq!(shows(&bench), ([on, true], on));
+    }
+}
+
+/// the button under the row of an extension that cannot be used is dimmed while the
+/// extension of its command is switched off, over the words that command refuses by, and works once
+/// it is on.
+#[test]
+fn the_button_of_a_row_whose_command_cannot_run() {
+    let mut own = shop("shop");
+    own.about.name = "shop-about".to_string();
+    let mut second = shop("shop.second");
+    second.texts.clear();
+    second.commands = vec![command("second.sell")];
+    let mut bench = bench(&[], &[own, second]);
+    let till = Arc::new(Till {
+        action: Some("second.sell"),
+        ..Till::default()
+    });
+    bench.r.availability(till.clone()).expect("the first");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+    let switch = |bench: &mut Bench, id: &str, on: bool| {
+        (bench.run("app.extension", json!({ "id": id, "on": on }))).expect("the switch");
+    };
+    till.hold(&["shop"]);
+    bench.session.poll(&bench.jobs);
+
+    let button = |bench: &Bench| {
+        let rows = rows_of(bench, "Sells sizes");
+        // The switch, the reason, the button, then what stands under it.
+        let Content::Button { enabled, .. } = &rows[2] else {
+            panic!("{:?}", rows[2]);
+        };
+        let under = match &rows[3] {
+            Content::Label(text) => Some(["en", "ru"].map(|tag| bench.words(tag, text))),
+            _ => None,
+        };
+        (*enabled, under)
+    };
+    assert_eq!(button(&bench), (true, None));
+    switch(&mut bench, "shop.second", false);
+    let refused = bench.run("second.sell", json!({})).expect_err("it is off");
+    let texts = bench.r.text_tables();
+    let words = ["en", "ru"].map(|tag| texts.error(&Language::new(tag), &refused));
+    assert_ne!(words[0], words[1]);
+    assert_eq!(button(&bench), (false, Some(words)));
+    switch(&mut bench, "shop.second", true);
+    assert_eq!(button(&bench), (true, None));
+}
+
+/// A module's extension with no guest, and its command.
+struct Plain;
+
+impl Extension for Plain {
+    fn name(&self) -> &'static str {
+        "shop.plain"
+    }
+
+    fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+        r.command(Plain)
+    }
+}
+
+impl Command for Plain {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(CommandId::new("plain.sell"))
+    }
+
+    fn run(&self, _cx: &mut RunContext<'_>, _settings: NoSettings) -> Result<NoOutput, Error> {
+        Ok(NoOutput {})
+    }
+}
+
+/// a command the program leaves out is one nobody registered, before its settings are
+/// looked at, whoever's guest or none registered it, and is back with the next revision; what is
+/// View's own, a tool or nobody's is passed by. A provider that panics is asked no more.
+#[test]
+fn a_command_left_out_for_a_time_is_unknown_and_comes_back() {
+    let mut own = shop("shop");
+    own.commands = vec![command("shop.sell")];
+    own.tools = vec![tool("shop.tool")];
+    let mut tape = shop("view.tape");
+    tape.texts.clear();
+    tape.commands = vec![command("tape.sell")];
+    let mut bench = bench(&["view.tape"], &[own, tape]);
+    let mut outside = shop("out");
+    for table in &mut outside.texts {
+        table.ftl = "out-name = Out\nout-about = Sells outside\n".to_string();
+    }
+    outside.about.name = "out-name".to_string();
+    outside.about.about = "out-about".to_string();
+    outside.commands = vec![command("out.sell")];
+    (bench.r.guest_made(Origin::Outside, maker(&outside))).expect("the outside one registers");
+    bench.r.add(&Plain).expect("the plain one registers");
+    let till = Arc::new(Till::default());
+    bench.r.availability(till.clone()).expect("the first");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+
+    let registry = bench.r.registry();
+    let of_built_in = (registry.specs().map(|spec| spec.id.as_str()))
+        .find(|id| {
+            let source = registry.source(id);
+            BUILT_IN
+                .iter()
+                .any(|own| Some(own.id) == source && own.id != "view.tape")
+        })
+        .expect("a command of a built-in extension");
+    let passed_by = [ZOOM_IN.as_str(), of_built_in, "shop.tool", "shop.nobody"];
+    let commands = ["shop.sell", "tape.sell", "out.sell", "plain.sell"];
+
+    till.leave_out(&[&commands[..], &passed_by[..]].concat());
+    assert!(bench.session.poll(&bench.jobs), "shown anew");
+    for id in commands {
+        assert!(!bench.session.offers(id), "{id} offered");
+        let refused = bench.run(id, json!({ "no": "such" })).expect_err(id);
+        assert_eq!(
+            (refused.code, refused.get("id")),
+            ("command.unknown", Some(id))
+        );
+    }
+    for id in passed_by {
+        assert!(bench.session.offers(id), "{id} taken away");
+    }
+    let picked = bench.run("tool.pick", json!({ "id": "shop.tool" }));
+    picked.expect("a tool has its gate");
+
+    till.leave_out(&["shop.sell"]);
+    bench.session.poll(&bench.jobs);
+    for id in &commands[1..] {
+        bench.run(id, json!({})).expect("it is back");
+    }
+
+    till.panics.store(true, Ordering::SeqCst);
+    till.leave_out(&[]);
+    bench.session.poll(&bench.jobs);
+    assert!(!bench.session.offers("shop.sell"), "the last answers stand");
+}
+
+/// View, a module's extension that gives a size, and one of two passes for each of `finders`; a page
+/// of two blocks or more shown.
+fn counting(name: &str, finders: &[&'static str]) -> (Bench, Vec<[Arc<Count>; 2]>) {
+    let mut bench = bench(&[], &[giving("shop.sizes")]);
+    bench.jobs = Jobs::new(4, None);
+    let mut passes = Vec::new();
+    for finder in finders {
+        let trial = Trial::new(&format!("shop.{finder}"), finder);
+        passes.push(trial.passes.clone());
+        let make: GuestMaker = Arc::new(trial.maker());
+        bench.r.guest_module(make).expect("the module registers");
+    }
+    bench
+        .r
+        .give_points(&mut bench.session)
+        .expect("the points hold");
+    bench.open(name);
+    (bench, passes)
+}
+
+impl Bench {
+    /// A page of two inks shown in the window.
+    fn open(&mut self, name: &str) {
+        let dir = std::env::temp_dir().join(format!("ifpdf-114-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{name}.pdf"));
+        self.files.push(Folder(dir));
+        std::fs::write(&file, ifpdf_view_document::testing::inks_pdf()).unwrap();
+        self.session.set_area(self.window, 400.0, 400.0, 1.0);
+        self.run("file.open", json!({ "path": file.to_str().unwrap() }))
+            .unwrap();
+        self.until("the file shown", |bench| {
+            let view = bench.session.view(bench.window).unwrap();
+            (view.document_name()).is_some_and(|shown| shown.starts_with(name))
+        });
+    }
+
+    fn until(&mut self, what: &str, holds: impl Fn(&Bench) -> bool) {
+        let start = Instant::now();
+        while !holds(self) {
+            self.session.poll(&self.jobs);
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// a pass is handed each tile of a page once a plate; the document closed while a block is
+/// taken in its job, the page is forgotten and nothing of it comes after. A frame of the module's
+/// finder off the page is refused with the module's own code.
+#[test]
+fn a_pass_has_each_tile_once_and_nothing_of_a_page_forgotten() {
+    let (mut bench, passes) = counting("pass", &["tiles"]);
+    let [pass, _] = &passes[0];
+    let off = json!({ "page": 1, "left": -90.0, "bottom": -90.0, "right": -80.0, "top": -80.0 });
+    assert_eq!(
+        bench.run("tiles.frame", off).unwrap_err().code,
+        "tiles.outside"
+    );
+
+    pass.let_through(1);
+    bench.run("tiles.read", json!({})).unwrap();
+    bench.until("a second block held", |_| {
+        pass.held() && pass.taken().len() == 1
+    });
+    let [(document, 1)] = pass.taken()[..] else {
+        panic!("one block taken: {:?}", pass.taken())
+    };
+    bench.open("pass-other");
+    assert_eq!(pass.told().forgotten, [document], "closed: forgotten");
+    pass.let_through(usize::MAX);
+    // Asked still, it goes on with the page shown now.
+    bench.until("the other page whole", |_| {
+        (pass.taken().iter()).any(|(of, _)| *of != document && pass.whole(*of))
+    });
+    assert_eq!(pass.taken()[0], (document, 1), "nothing of it after");
+}
+
+
+
+
+#[test]
+fn nothing_of_a_pass_let_go_reaches_the_next() {
+    for reads in [false, true] {
+        let (mut bench, passes) = counting(&format!("keys-{reads}"), &["tiles"]);
+        let [first, second] = &passes[0];
+        if reads {
+            first.reading.once();
+            second.reading.once();
+        }
+        first.let_through(1);
+        bench.run("tiles.read", json!({})).unwrap();
+        bench.until("a block held, and a reading", |_| {
+            first.held() && first.taken().len() == 1 && first.reading.page() == usize::from(reads)
+        });
+        let taken = first.taken();
+        let [(document, 1)] = taken[..] else {
+            panic!("one block taken: {taken:?}")
+        };
+        bench.run("tiles.read", json!({ "pass": 1 })).unwrap();
+        assert_eq!(first.told().forgotten, [document]);
+        if reads {
+            // Beside a reading nothing is begun before the block's job ends.
+            first.let_through(usize::MAX);
+        }
+        bench.until("the page begun for the other", |_| {
+            second.told().fitted.len() == 1
+        });
+        for pass in [first, second] {
+            pass.reading.let_go();
+            pass.let_through(usize::MAX);
+        }
+        // Its reading begins once the first's has ended.
+        bench.until("the other whole and read", |_| {
+            second.whole(document) && second.told().read.is_empty() != reads
+        });
+        assert_eq!(first.taken(), taken);
+        let told = second.told();
+        assert_eq!(told.made, BTreeSet::from([second.key.clone()]));
+        assert_eq!(told.read, vec![second.key.clone(); usize::from(reads)]);
+    }
+}
+
+/// a pass is asked once, for the page's size in tiles, the size of its
+/// blocks, and is handed each tile of the page once a plate in the blocks it asked for.
+#[test]
+fn a_pass_names_the_blocks_it_is_handed() {
+    let (mut bench, passes) = counting("strips", &["tiles"]);
+    let [pass, _] = &passes[0];
+    pass.rows.set(2).unwrap();
+    pass.let_through(usize::MAX);
+    bench.run("tiles.read", json!({})).unwrap();
+    bench.until("the page whole", |_| {
+        let taken = pass.taken();
+        taken
+            .first()
+            .is_some_and(|(document, _)| pass.whole(*document))
+    });
+    assert_eq!(pass.told().asked, [(7, 5)]);
+    let [(_, strips)] = pass.taken()[..] else {
+        panic!("one document: {:?}", pass.taken())
+    };
+    assert_eq!(strips, 3);
+}
+
+/// A page ended whose urgent reading runs keeps its place while another page is searched, and is
+/// not asked what it reads next, which might begin its pass anew under the reading; handed over,
+/// with nothing more to read, its tiles go.
+#[test]
+fn a_page_being_read_keeps_its_place() {
+    let (mut bench, passes) = counting("read", &["tiles"]);
+    let [pass, _] = &passes[0];
+    pass.reading.once();
+    pass.let_through(1);
+    bench.run("tiles.read", json!({})).unwrap();
+    bench.until("a block and a reading held", |_| {
+        pass.held() && pass.reading.page() == 1
+    });
+    bench.run("tiles.stop", json!({})).unwrap();
+    pass.let_through(2);
+    bench.run("tiles.read", json!({ "page": 2 })).unwrap();
+    bench.until("a block of the second page held", |_| {
+        pass.told().begun == 3
+    });
+    assert!(!pass.told().asked_beside);
+    assert_eq!(pass.told().let_go, [0; 0]);
+    pass.reading.let_go();
+    bench.until("the reading handed over", |_| {
+        pass.told().read == [pass.key.as_str()]
+    });
+    pass.let_through(usize::MAX);
+    bench.until("its tiles gone", |_| pass.told().let_go == [1]);
+}
+
+/// A pass that panics, in any of its calls, stops its extension with the panic's words, and
+/// nothing else: the window goes on, its commands too.
+#[test]
+fn a_pass_that_panics_stops_its_extension_alone() {
+    let calls = [
+        "ppis",
+        "fits",
+        "block_tiles",
+        "take",
+        "taken",
+        "next",
+        "run",
+        "let_tiles_go",
+        "forget",
+    ];
+    for call in calls {
+        let (mut bench, passes) = counting(&format!("breaks-{call}"), &["tiles"]);
+        let [pass, _] = &passes[0];
+        pass.breaks.set(call).unwrap();
+        pass.reading.once();
+        pass.reading.let_go();
+        pass.let_through(1);
+        bench.run("tiles.read", json!({})).unwrap();
+        if ["let_tiles_go", "forget"].contains(&call) {
+            bench.until("a block taken and read", |_| !pass.told().read.is_empty());
+            match call {
+                "forget" => bench.open("breaks-other"),
+                _ => _ = bench.run("tiles.read", json!({ "page": 2 })).unwrap(),
+            }
+        }
+        bench.until(call, |bench| bench.stopped("shop.tiles").is_some());
+        pass.let_through(usize::MAX);
+        let refused = bench.run("tiles.read", json!({})).unwrap_err();
+        assert_eq!(refused.code, "extension.stopped", "{refused}");
+        let why = refused.get("reason").unwrap();
+        assert!(why.contains(&format!("in `{call}`")), "{why}");
+        bench
+            .run("gauge.show", json!({ "rule": "shop.sizes-size" }))
+            .expect("the gauge works on");
+    }
+}
+
+/// The passes of two finders in one window stand apart: one stopped, or its extension switched
+/// off, the other goes on to its end; asked again, the first goes on where it stood, each tile of
+/// both taken once and no page forgotten before the document closes.
+#[test]
+fn two_passes_in_one_window_stand_apart() {
+    let (mut bench, passes) = counting("two", &["tiles", "marks"]);
+    let (tiles, marks) = (&passes[0][0], &passes[1][0]);
+    let blocks = |pass: &Arc<Count>| pass.taken().first().map_or(0, |(_, blocks)| *blocks);
+    tiles.let_through(1);
+    marks.let_through(1);
+    bench.run("tiles.read", json!({})).unwrap();
+    bench.run("marks.read", json!({})).unwrap();
+    bench.until("the first pass at its second block", |_| {
+        tiles.held() && blocks(tiles) == 1
+    });
+    assert_eq!(blocks(marks), 0, "one piece at a time");
+
+    // Stopped by its command, its block in the job is not taken; the other goes on.
+    bench.run("tiles.stop", json!({})).unwrap();
+    tiles.let_through(2);
+    bench.until("the second pass at its second block", |_| {
+        marks.held() && blocks(marks) == 1
+    });
+    assert_eq!(blocks(tiles), 1);
+
+    // Asked again, then switched off with its extension: the other's block flies on.
+    bench.run("tiles.read", json!({})).unwrap();
+    bench
+        .run("app.extension", json!({ "id": "shop.tiles", "on": false }))
+        .unwrap();
+    marks.let_through(usize::MAX);
+    let document = marks.taken()[0].0;
+    bench.until("the second pass whole", |_| marks.whole(document));
+    assert_eq!(blocks(tiles), 1);
+
+    tiles.let_through(usize::MAX);
+    bench
+        .run("app.extension", json!({ "id": "shop.tiles", "on": true }))
+        .unwrap();
+    bench.run("tiles.read", json!({})).unwrap();
+    bench.until("the first pass whole", |_| tiles.whole(document));
+    let forgotten = || [tiles, marks].map(|pass| pass.told().forgotten.clone());
+    assert_eq!(forgotten(), [Vec::<u64>::new(), Vec::new()]);
+    bench.open("two-other");
+    assert_eq!(forgotten(), [vec![document], vec![document]]);
+}
+
+/// while its window waits for its level a module's command, and
+/// the frame of its finder, are refused where it says so and run where it does not; the wait over,
+/// each runs.
+#[test]
+fn a_command_that_says_so_is_refused_while_the_window_waits() {
+    let mut declaration = shop("shop");
+    let refused = |id: &str| wire::CommandDecl {
+        refused_waiting: true,
+        ..command(id)
+    };
+    declaration.commands = vec![refused("shop.mark"), command("shop.tell")];
+    let finder = |id: &str, refused_waiting| wire::FinderDecl {
+        id: id.to_string(),
+        refused_waiting,
+        ..Default::default()
+    };
+    declaration.finders = vec![finder("shop.held", true), finder("shop.free", false)];
+    let mut bench = bench(&[], &[declaration]);
+    let tiles = std::env::temp_dir().join(format!("ifpdf-119-tiles-{}", std::process::id()));
+    let store = ifpdf_view_drawing::TileStore::open(&tiles, 1 << 30).unwrap();
+    bench.files.push(Folder(tiles));
+    let cache = ifpdf_view_drawing::TileCache::new(1 << 30, Some(store));
+    bench.session.set_tile_cache(cache);
+    bench
+        .session
+        .set_prepare(ifpdf_view_commands::Prepare::Open);
+    bench.open("waits");
+
+    let frame = json!({ "page": 1, "left": 9.0, "bottom": 9.0, "right": 90.0, "top": 90.0 });
+    let ran = |bench: &mut Bench| {
+        [
+            ("shop.mark", json!({})),
+            ("shop.tell", json!({})),
+            ("shop.held.frame", frame.clone()),
+            ("shop.held.clear", json!({})),
+            ("shop.free.frame", frame.clone()),
+        ]
+        .map(|(id, settings)| bench.run(id, settings).err().map(|error| error.code))
+    };
+    assert!(bench.session.waiting(bench.window));
+    let refused = Some("view.preparing");
+    assert_eq!(ran(&mut bench), [refused, None, refused, None, None]);
+    bench.until("the level built", |bench| {
+        !bench.session.waiting(bench.window)
+    });
+    assert_eq!(ran(&mut bench), [None; 5]);
+}
+
+/// `app.settings` shows the window at the tab asked for by its id, a module's or one of
+/// View's own, and where it stands without one. A tab nobody has and one of an extension that is off
+/// or cannot be used are refused, and then no window shows.
+#[test]
+fn the_settings_open_at_a_tab_by_its_id() {
+    let mut own = shop("shop");
+    own.settings_tabs = vec![wire::SettingsTabDecl {
+        id: "shop.settings".to_string(),
+        title: "shop-name".to_string(),
+    }];
+    let mut bench = bench(&[], &[own]);
+    let till = Arc::new(Till::default());
+    (bench.r.availability(till.clone())).expect("the first");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+    let ask = |bench: &mut Bench, settings: Value| {
+        let mut cx = RunContext::new(&mut bench.session, Some(bench.window), &bench.jobs);
+        let ran = (bench.r.registry()).run_json(&mut cx, "app.settings", settings);
+        let shows = cx.take_requests().len();
+        (ran.map(|_| shows).map_err(|error| error.code), shows)
+    };
+    let module = SettingsTab::Module("shop.settings");
+    for (at, (settings, tab)) in [
+        (json!({ "tab": "shop.settings" }), Some(module)),
+        (json!({ "tab": "memory" }), Some(SettingsTab::Memory)),
+        (json!({}), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(ask(&mut bench, settings), (Ok(1), 1));
+        assert_eq!(bench.session.settings_asked(), (at as u64 + 1, tab));
+    }
+    let before = bench.session.settings_asked();
+    let by_id = json!({ "tab": "shop.settings" });
+    let refused = |code| (Err(code), 0);
+    let unknown = ask(&mut bench, json!({ "tab": "shop.other" }));
+    assert_eq!(unknown, refused("command.settings"));
+    (bench.run("app.extension", json!({ "id": "shop", "on": false }))).expect("off");
+    assert_eq!(ask(&mut bench, by_id.clone()), refused("extension.off"));
+    (bench.run("app.extension", json!({ "id": "shop", "on": true }))).expect("on");
+    till.hold(&["shop"]);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(ask(&mut bench, by_id), refused("extension.unavailable"));
+    assert_eq!(bench.session.settings_asked(), before);
+}
+
+/// What a guest that offers its panels by its own answer says, in the test's hand, and the panels
+/// it was asked of.
+#[derive(Default)]
+struct Says {
+    offered: AtomicBool,
+    /// It offers them while its own tool is in hand, in place of `offered`.
+    by_tool: AtomicBool,
+    /// It answers something else.
+    strays: AtomicBool,
+    asked: Mutex<BTreeSet<String>>,
+}
+
+impl Says {
+    /// The panels it was asked of since the last call.
+    fn asked(&self) -> Vec<String> {
+        let asked = std::mem::take(&mut *self.asked.lock().unwrap());
+        asked.into_iter().collect()
+    }
+}
+
+/// A guest with a section and a drawer offered by its answer ([`Says`]).
+struct Offering(Arc<Says>);
+
+impl wire::Guest for Offering {
+    fn declare(&self) -> wire::Declaration {
+        let mut own = shop("shop");
+        for table in &mut own.texts {
+            table.ftl.push_str("panel-shop-counter = Counter\n");
+        }
+        let asked = |id: &str, title: &str, place| wire::PanelDecl {
+            title: title.to_string(),
+            place,
+            contexts: vec![wire::PanelContext::Asked],
+            ..panel(id)
+        };
+        let drawer = wire::PanelPlace::Drawer(wire::Icon::default());
+        own.panels = vec![
+            asked("shop.shelf", "panel-shop-shelf", wire::PanelPlace::Side),
+            asked("shop.counter", "panel-shop-counter", drawer),
+        ];
+        own.tools = vec![tool("shop.tool")];
+        own
+    }
+
+    fn handle(
+        &mut self,
+        reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        let wire::Request::Offered { window, panel } = request else {
+            return Ok(wire::Response::Done);
+        };
+        self.0.asked.lock().unwrap().insert(panel);
+        if self.0.strays.load(Ordering::SeqCst) {
+            return Ok(wire::Response::Done);
+        }
+        let offered = if self.0.by_tool.load(Ordering::SeqCst) {
+            let hand = reach.ask(wire::Query::Tool { window })?;
+            hand == wire::Answer::Tool(Some("shop.tool".to_string()))
+        } else {
+            self.0.offered.load(Ordering::SeqCst)
+        };
+        Ok(wire::Response::Offered(offered))
+    }
+}
+
+/// a panel its guest offers by its own answer shows only while it says so. A drawer
+/// left open is still open once it says so again, whatever tool was picked meanwhile; one offered by
+/// the tool in hand closes with it. A guest off or stopped, and one whose section the user closed,
+/// is not asked.
+#[test]
+fn a_panel_shows_while_its_guest_says_so() {
+    let mut bench = bench(&[], &[]);
+    let says = Arc::new(Says::default());
+    let made = Arc::clone(&says);
+    (bench.r)
+        .guest_module(Arc::new(move || Box::new(Offering(Arc::clone(&made)))))
+        .expect("the module registers");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+    let shown = |bench: &Bench| -> Vec<&'static str> {
+        let session = &bench.session;
+        let arrangement = session.arrangement(bench.window).expect("a frame");
+        let holding = session.holding(bench.window);
+        // Of every registered panel: an extension that is off is not asked even so.
+        (visible_sections(arrangement, session.panels(), holding).into_iter())
+            .chain(visible_drawers(session.panels(), holding, false))
+            .map(|panel| panel.id)
+            .filter(|id| id.starts_with("shop."))
+            .collect()
+    };
+    let drawer = |bench: &Bench| {
+        let arrangement = bench.session.arrangement(bench.window).expect("a frame");
+        arrangement.drawer.clone()
+    };
+    let pick = |bench: &mut Bench, tool: &str| {
+        (bench.run("tool.pick", json!({ "id": tool }))).expect("a tool");
+    };
+    let both = ["shop.shelf", "shop.counter"];
+    let open = Some("shop.counter".to_string());
+    let say = |says: &AtomicBool, it: bool| says.store(it, Ordering::SeqCst);
+
+    say(&says.offered, true);
+    (bench.run("window.drawer", json!({ "id": "shop.counter" }))).expect("the drawer opens");
+    assert_eq!(shown(&bench), both);
+    say(&says.offered, false);
+    assert!(shown(&bench).is_empty(), "it says no");
+    say(&says.offered, true);
+    assert_eq!(
+        (shown(&bench), drawer(&bench)),
+        (both.to_vec(), open.clone())
+    );
+    say(&says.offered, false);
+    pick(&mut bench, "view.tape");
+    say(&says.offered, true);
+    let back = (shown(&bench), drawer(&bench));
+    assert_eq!(
+        back,
+        (both.to_vec(), open.clone()),
+        "another tool meanwhile"
+    );
+
+    says.asked();
+    (bench.run(
+        "window.section",
+        json!({ "id": "shop.shelf", "open": false }),
+    ))
+    .expect("closed");
+    assert_eq!(shown(&bench), ["shop.counter"]);
+    assert_eq!(says.asked(), ["shop.counter"], "a closed section");
+    (bench.run(
+        "window.section",
+        json!({ "id": "shop.shelf", "open": true }),
+    ))
+    .expect("open");
+
+    (bench.run("app.extension", json!({ "id": "shop", "on": false }))).expect("off");
+    says.asked();
+    assert!(shown(&bench).is_empty(), "off");
+    pick(&mut bench, HAND);
+    assert!(says.asked().is_empty(), "off, it is not asked");
+    (bench.run("app.extension", json!({ "id": "shop", "on": true }))).expect("on");
+    assert_eq!(
+        (shown(&bench), drawer(&bench)),
+        (both.to_vec(), open.clone())
+    );
+
+    say(&says.by_tool, true);
+    pick(&mut bench, "shop.tool");
+    assert_eq!((shown(&bench), drawer(&bench)), (both.to_vec(), open));
+    pick(&mut bench, HAND);
+    assert_eq!(drawer(&bench), None, "no of the new tool");
+
+    say(&says.by_tool, false);
+    say(&says.strays, true);
+    assert!(shown(&bench).is_empty(), "another answer");
+    let stopped = bench.stopped("shop").expect("it is stopped");
+    assert_eq!(stopped, "an answer out of place to `offered`");
+    says.asked();
+    say(&says.strays, false);
+    assert!(shown(&bench).is_empty(), "stopped");
+    assert!(says.asked().is_empty(), "stopped, it is not asked");
+}
+
+/// a program that takes View as a library keeps the guard with its own writer: the set
+/// taken in the session, asked on another thread. Catches a guard, or the name it tells, that only
+/// this crate reaches.
+#[test]
+fn a_program_asks_before_it_writes_over_an_open_file() {
+    let mut bench = bench(&[], &[]);
+    bench.open("label");
+    let folder = &bench.files.last().expect("the file's folder").0;
+    let (label, other) = (folder.join("label.pdf"), folder.join("other.pdf"));
+    std::fs::copy(&label, &other).expect("a file not open");
+    let open = bench.session.open_files();
+    let asked = std::thread::spawn(move || [label, other].map(|target| open.refuse(&target)));
+    let refused = Error::new("save.open").arg("name", "label.pdf");
+    assert_eq!(asked.join().expect("it answers"), [Err(refused), Ok(())]);
+}

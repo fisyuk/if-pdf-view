@@ -1,0 +1,5071 @@
+//! The toolkit-free glue the application and the tests share: the
+//! registrar, the session and its jobs, the active tool of each window; running an invocation,
+//! taking window requests, `poll` after every command and every wake, and the log lines of
+//! openings and pictures. A picture test drives these functions as the driver does, never a copy.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use ifpdf_view_commands::jobs::{JobHandle, Jobs, Wake};
+use ifpdf_view_commands::timing::Graphics;
+use ifpdf_view_commands::{
+    Aim, Arrangement, BACK, Button, Chord, CommandId, Content, DEEPER_ICON, DeeperShown, Display,
+    DocumentId, Error, HAND, Icon, Invocation, Key, KeyEvent, Language, MAX_LEVEL, MIN_LEVEL,
+    MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD, PagePoint, PanelPlace,
+    PanelView, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply, RunContext,
+    SMOOTHING, Session, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey, Texts, Tool,
+    ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER, WindowId,
+    WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom, path_refused,
+    visible_drawers, visible_sections,
+};
+use ifpdf_view_drawing::{Render, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage};
+use serde_json::json;
+
+use crate::menu::{Item, Menu, Platform, chord_text, plain_title};
+use crate::picker::{Form, PickerInput, PickerShown, PickerState, Step};
+use crate::platform::alt_hold::AltHold;
+use crate::pointer::Look;
+use crate::store::Store;
+
+/// The keys that show inks by place and one by one.
+fn ink_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Digit0
+            | Key::Digit1
+            | Key::Digit2
+            | Key::Digit3
+            | Key::Digit4
+            | Key::Digit5
+            | Key::Digit6
+            | Key::Digit7
+            | Key::Digit8
+            | Key::Digit9
+            | Key::Comma
+            | Key::Period
+    )
+}
+
+/// Where an opening came from, named in its log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenFrom {
+    CommandLine,
+    Drop,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    OpenUrls,
+    Dialog,
+    /// File › Open Recent.
+    Recent,
+    /// The windows of the run that ended for an update.
+    Reopen,
+}
+
+impl OpenFrom {
+    fn name(self) -> &'static str {
+        match self {
+            OpenFrom::CommandLine => "command line",
+            OpenFrom::Drop => "drop",
+            OpenFrom::OpenUrls => "application:openURLs:",
+            OpenFrom::Dialog => "dialog",
+            OpenFrom::Recent => "recent",
+            OpenFrom::Reopen => "reopen",
+        }
+    }
+}
+
+/// What the Window does with an input of its widgets, free of the toolkit's types.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Input {
+    /// The "Open…" button of the empty view.
+    Open,
+    /// The document surface's size in logical pixels and the display scale.
+    Area { width: f64, height: f64, scale: f64 },
+    /// A pointer event over the document surface.
+    Pointer(PointerEvent),
+    /// A widget of the frame runs an invocation.
+    Run(Invocation),
+    /// What a row under the pointer runs as the pointer comes onto it and goes off: as `Run`, but no
+    /// command of the person's, so the status bar keeps the word of a save.
+    Hover(Invocation),
+    /// A sign at the page pressed by a screen reader: what its press by the pointer does, with the
+    /// text key of its heading in Messages.
+    Messages(&'static str),
+    /// The Linux bar's pick: as a native menu's item, by [`Shell::menu`].
+    Menu(Invocation),
+    /// The color picker's input: never a command.
+    Picker(PickerInput),
+    /// An act in the navigator.
+    Navigate(NavigatorAct),
+    /// An act on an extension's picture `id` of `panel`.
+    Picture {
+        panel: String,
+        id: String,
+        own_window: bool,
+        done: crate::widgets::picture::Done,
+    },
+    /// The window's tool menu closed: the shell drops the menu of that opening and
+    /// runs the row picked, if any.
+    MenuClosed {
+        opening: u64,
+        run: Option<Invocation>,
+    },
+}
+
+/// Where a tool's menu opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MenuAt {
+    /// A point of the document surface, where a right click opened it: the frame turns it into
+    /// the window's coordinates.
+    Surface([f64; 2]),
+}
+
+/// The window's open tool menu: where, its rows, and its opening's number.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MenuShown {
+    pub at: MenuAt,
+    pub entries: Vec<MenuEntry>,
+    pub opening: u64,
+}
+
+/// An open tool menu and what it was opened over: it closes once the tool, the page or the
+/// document is another.
+struct OpenMenu {
+    shown: MenuShown,
+    tool: Option<String>,
+    page: Option<usize>,
+}
+
+/// Whether the command `id` is on in `window`: the check of its menu item and the highlight of
+/// its toolbar button, one function for both; `None` for a command with no such state.
+pub(crate) fn orientation_check(
+    session: &Session,
+    window: WindowId,
+    id: CommandId,
+) -> Option<bool> {
+    let orientation = session
+        .view(window)
+        .map(|view| view.orientation())
+        .unwrap_or_default();
+    if id == MIRROR {
+        Some(orientation.mirrored())
+    } else if id == BACK {
+        Some(orientation.back())
+    } else {
+        None
+    }
+}
+
+/// What the main view shows of a window, taken after every change.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shown {
+    /// Whether a document is open in the window.
+    pub document: bool,
+    /// The status line: page, zoom, the not-color-managed mark, the drawing state, the message.
+    pub status: String,
+    /// The window's last message, as text; empty if none.
+    pub message: String,
+    /// The pictures, bottom first: the shown image alone
+    /// once it is on screen; while tiles are missing, a coarser level under the tiles in.
+    pub pictures: Vec<Arc<ViewImage>>,
+    /// The view's ppi: a picture at another is placed by the page's exact sides.
+    pub ppi: u32,
+    /// Logical pixels per point.
+    pub scale: f64,
+    /// The top left corner of the box the page shows as, in the area, logical pixels.
+    pub origin: [f64; 2],
+    /// How the page is shown.
+    pub orientation: Orientation,
+    /// The page's sides in points.
+    pub page: Option<[f64; 2]>,
+    /// The page's frame with its copies while it is repeated, points from the page's top left; the
+    /// color of the seam lines while they are shown.
+    pub stage: Option<[f64; 4]>,
+    pub seams: Option<[u8; 3]>,
+    /// Where the seam lines stand, upright then level, points from the page's top left: the own
+    /// frame's edges and its neighbors' within an overlap, none across an axis that does not
+    /// repeat.
+    pub seam_places: [Vec<f64>; 2],
+    /// While the staggered cut is in effect and the seam lines are shown, the cut they follow in
+    /// place of the frame's edges.
+    pub seam_cut: Option<std::sync::Arc<ifpdf_view_drawing::Cut>>,
+    /// The own frame's sides in the hand, drawn under the pointer at once while the picture
+    /// and the stage of their frame come: the frame, points from the page's top left, and the
+    /// sides taken, left, top, right and bottom as the window shows them.
+    pub side: Option<([f64; 4], [bool; 4])>,
+    /// The sides a press at the pointer would take, with none in the hand, drawn wide: the
+    /// frame, points from the page's top left, and those sides. A move of the pointer repaints.
+    pub lit: Option<([f64; 4], [bool; 4])>,
+    /// The area the session knows: width and height in logical pixels, the display scale.
+    pub area: (f64, f64, f64),
+    /// The current page's boxes, only while they are shown over it.
+    pub boxes: Option<ifpdf_view_drawing::PageBoxes>,
+    /// The page shown, from 1, and its default user space to the shown box.
+    pub page_number: usize,
+    pub device: Option<[f64; 6]>,
+    /// The active tool's overlay.
+    pub overlay: Vec<ifpdf_view_commands::Mark>,
+    /// The box the active tool keeps over the document.
+    pub popup: Option<Popup>,
+    /// The boxes beside what the active tool found: the same `Arc` while
+    /// nothing in them changes.
+    pub tags: Option<Arc<[Tag]>>,
+    /// The boxes of the signs at the page that stand, the triangle's and the wrench's, in the area:
+    /// left, top, right, bottom.
+    pub signs: [Option<[f64; 4]>; 2],
+    /// The deeper zoom beside the pointer, while it is open.
+    pub deeper: Option<DeeperShown>,
+    /// The pointer's look over the surface.
+    pub look: Look,
+    /// While the window waits for its level past the mark's first 0.3 s, the share of it done,
+    /// 0 to 1: the page area dimmed under the mark.
+    pub preparing: Option<f64>,
+}
+
+/// A button of the toolbar: a command's or a tool's.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ToolbarItem {
+    pub icon: Icon,
+    pub title: String,
+    /// The title and the hot key: "Zoom In (Ctrl+=)".
+    pub tooltip: String,
+    pub run: Invocation,
+    /// What a double click runs after it.
+    pub twice: Option<Invocation>,
+    /// Highlighted: the window's current tool, or a command that is on (Mirror, Back Side).
+    pub current: bool,
+    /// Not enabled, the button shows at half opacity and takes no press.
+    ///
+    pub enabled: bool,
+    /// One of a switch's buttons, which stand side by side: the switch's name.
+    pub switch: Option<String>,
+    /// Its rank among the switch's buttons, 0 with no switch.
+    pub rank: u8,
+}
+
+/// An entry of the toolbar, in the order of the places: a block's label, a button, the units, the
+/// zoom field (its data is [`FrameShown::zoom`]), the page field (its data is [`FrameShown::page`]:
+/// with the page here every page turn would make the buttons anew) or the page count.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ToolbarEntry {
+    Name(String),
+    Button(ToolbarItem),
+    Units(UnitsShown),
+    Zoom,
+    Page,
+    Count(String),
+}
+
+/// The toolbar's units: the unit in effect, a click that goes to
+/// another, and a list of the three.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UnitsShown {
+    /// What a screen reader reads of it and of its chevron, and its tooltip with the hot key.
+    pub name: String,
+    pub list_name: String,
+    pub tooltip: String,
+    /// The three units as the face shows them, and the place of the one in effect.
+    pub faces: [String; 3],
+    pub shown: usize,
+    /// A click on the face.
+    pub run: Invocation,
+    pub list: Vec<Item>,
+}
+
+/// What the zoom field shows: the status line's zoom text,
+/// empty while the window has no page size, and its list: the three zoom modes, a separator
+/// and the percentages within the zoom limits at the window's display scale, the current
+/// zoom's row checked.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ZoomShown {
+    pub text: String,
+    pub list: Vec<Item>,
+}
+
+/// What the page field shows: the page and the page count, and the document they are of,
+/// for an edit belongs to one document; no document and zeros in a window with none.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PageShown {
+    pub document: Option<DocumentId>,
+    pub page: usize,
+    pub pages: usize,
+}
+
+/// The percentages of the zoom field's list.
+const ZOOM_PERCENTS: [u32; 9] = [25, 50, 100, 200, 400, 800, 1600, 3200, 6400];
+
+/// The word of a save that succeeded, one wherever it is told.
+pub(crate) fn saved_text(texts: &Texts, language: &Language, name: &str) -> String {
+    let args = [("name", name.to_string())];
+    (texts.get(language, &TextKey::message("save-done"), &args)).unwrap_or_default()
+}
+
+/// The zoom text of a percent of the real size (`View::percent`): the status line's and the zoom
+/// field's, "157 %".
+pub(crate) fn zoom_text(texts: &Texts, language: &Language, percent: f64) -> String {
+    let percent = percent.round();
+    texts
+        .get(
+            language,
+            &TextKey::message("status-zoom"),
+            &[("percent", format!("{percent}"))],
+        )
+        .unwrap_or_default()
+}
+
+/// A button of the drawer strip.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StripItem {
+    pub id: &'static str,
+    pub icon: Icon,
+    pub title: String,
+    pub open: bool,
+    pub run: Invocation,
+}
+
+/// A panel as the frame shows it: the open drawer or a section of the side panel.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PanelShown {
+    pub id: &'static str,
+    pub title: String,
+    pub folded: bool,
+    /// The section has a full mode while a document is open, and is in it.
+    ///
+    pub full_mode: bool,
+    pub full: bool,
+    pub content: Content,
+    /// What its "?" asks the help for: `panel:<id>`; the Quality Control
+    /// section's, `check:<id>` of the check that is on.
+    pub help: String,
+    /// The command of its header's own-window button.
+    pub window: Option<&'static str>,
+}
+
+/// What the frame of a window shows: the plain data its widgets are brought to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FrameShown {
+    /// `<document name> — <application name>`, or the application's name.
+    pub title: String,
+    pub status: String,
+    pub toolbar: Vec<(ToolbarPlace, ToolbarEntry)>,
+    pub zoom: ZoomShown,
+    pub page: PageShown,
+    /// The options bar: the current tool's title and its options.
+    pub tool: String,
+    /// What the options bar's "?" asks the help for: `tool:<id>` of the current tool.
+    pub help: String,
+    pub options: Option<Content>,
+    /// The group of the window's mode after the tool's options:
+    /// empty in Preview.
+    pub mode: Vec<Content>,
+    /// The switch of the tool's deeper zoom, between the two; none for a tool with no
+    /// exact point.
+    pub deeper: Option<ToolbarItem>,
+    pub strip: Vec<StripItem>,
+    pub drawer: Option<PanelShown>,
+    /// The heading of the drawer, by its text key, the last press of a sign at the page asked for,
+    /// and the count of such presses: another count scrolls the drawer to it.
+    pub heading: Option<(&'static str, u64)>,
+    pub sections: Vec<PanelShown>,
+    pub arrangement: Arrangement,
+    /// The menus of the window, drawn by the in-window bar on Linux.
+    pub menus: Vec<Menu>,
+    /// The window's open color picker.
+    pub picker: Option<PickerShown>,
+    /// The window's open tool menu.
+    pub tool_menu: Option<MenuShown>,
+    /// The interface's language: a change rebuilds every part of the frame.
+    pub language: Language,
+}
+
+/// Who owns a press: the window's tool, the lent Hand, or the own frame's sides,
+/// which no tool of the registry is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    Tool,
+    Hand,
+    Sides,
+    /// The page's triangle of what the engine left out or its wrench of what it
+    /// repaired.
+    Triangle,
+}
+
+/// A press in progress: its first button, its owner and the pointer's last surface point.
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    button: Button,
+    owner: Owner,
+    last: PointerEvent,
+}
+
+/// The Hand a window lends while plain Space is held and for a middle drag; it
+/// changes no tool.
+#[derive(Default)]
+struct Lent {
+    /// A plain Space down was taken and its release has not come.
+    space: bool,
+    /// Alt is held, alone or with Shift: the deeper zoom shows.
+    alt: bool,
+    /// What the window's menu asks on Windows after a hold of Alt.
+    hold: Rc<AltHold>,
+    /// Made at its first use, then kept.
+    hand: Option<Box<dyn Tool>>,
+    press: Option<Press>,
+    brought: Option<Brought>,
+}
+
+/// Where the arrow keys brought the pointer of the tool in hand.
+///
+#[derive(Clone, Copy, Debug)]
+struct Brought {
+    /// The pointer's own place, and the one the tool is told.
+    stood: [f64; 2],
+    to: [f64; 2],
+    /// An arrow takes what stands: not after one that moved the pointer alone, until a button.
+    takes: bool,
+    /// The tool's press left [`SHAKE`]: both places go with the pointer.
+    goes: bool,
+}
+
+/// The pointer within this of where it stood keeps the place brought: the tools' click.
+const SHAKE: f64 = 3.0;
+
+/// The rounds the moves of one frame get ahead of its redraw: a mouse of 125 moves a
+/// second makes about two moves a frame at 60 Hz, so both are in the frame; a faster one costs no
+/// more.
+const ROUNDS_AHEAD: u32 = 2;
+
+/// What the event loop has come to while a round may be owed ([`Shell::due`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Turn {
+    /// No event waits: the loop is about to sleep.
+    Idle,
+    /// This window is to be drawn: the toolkit's number of it.
+    Redraw(u64),
+    /// Any event but a move: it finds what it always found.
+    Event,
+}
+
+/// The session of the application and everything around it that knows no toolkit.
+pub(crate) struct Shell {
+    /// The application's name.
+    name: String,
+    registrar: Registrar,
+    /// Where the arrangement is kept; `None` in tests and when the system names no folder.
+    store: Option<Store>,
+    /// `recent.json`; `None` in tests and when the system
+    /// names no folder: the list lives for the run.
+    recent_file: Option<std::path::PathBuf>,
+    /// The recent files' changes taken from the session and not yet written, ahead of the
+    /// next ones: a passing error must not lose them.
+    recent_kept: Vec<ifpdf_view_commands::RecentChange>,
+    session: Session,
+    jobs: Jobs,
+    tools: HashMap<WindowId, Box<dyn Tool>>,
+    /// The tools a pick set aside, by window and id, each with its state: a return to one finds
+    /// it as it was left.
+    kept: HashMap<(WindowId, &'static str), Box<dyn Tool>>,
+    /// Openings asked by a path, for their log line: source, file name, start.
+    openings: HashMap<WindowId, (OpenFrom, String, Instant)>,
+    /// The picture last logged per window.
+    logged: HashMap<WindowId, usize>,
+    /// The disk store of tiles, for its reads in the log.
+    tiles: Option<TileStore>,
+    /// Openings whose "page on screen" line is still to come: file name, start, the store's
+    /// reads at the start.
+    to_screen: HashMap<WindowId, (String, Instant, u64)>,
+    requests: Vec<WindowRequest>,
+    /// Jobs a command started by `RunContext::spawn`, polled for their failures.
+    started: Vec<JobHandle>,
+    /// The heading of Messages the last press of a sign at the page asked for, and the count of
+    /// such presses, per window.
+    headings: HashMap<WindowId, (&'static str, u64)>,
+    /// The open color picker per window and the count of openings.
+    pickers: HashMap<WindowId, PickerState>,
+    picker_openings: u64,
+    /// The open tool menu per window and the count of openings.
+    menus: HashMap<WindowId, OpenMenu>,
+    menu_openings: u64,
+    /// The lent Hand per window.
+    lent: HashMap<WindowId, Lent>,
+    /// When the event loop last woke from waiting.
+    woke: Option<Instant>,
+    /// Set by an off-thread document/tile reclaim so `Shell::poll` runs `collect` on the UI
+    /// thread.
+    ui_reclaim: Arc<AtomicBool>,
+    /// Optional allocator collect hook for this shell.
+    collect: Option<Wake>,
+    /// The system whose pointer looks the windows show: the running one; the tests' own.
+    platform: Platform,
+    /// A move that may wait is given ([`Shell::moved`]): what asks for a round owes one.
+    lazy: bool,
+    /// Since when a round waits, owed by a move.
+    owed: Option<Instant>,
+    /// The window the owing moves come in, the toolkit's number of it: its frames alone count, for
+    /// the windows are redrawn each in its own time.
+    dragged: Option<u64>,
+    /// The owed rounds made since the last redraw of `dragged`, of [`ROUNDS_AHEAD`].
+    ahead: u32,
+    /// The memory pressure last reported.
+    pressure: ifpdf_view_commands::Pressure,
+    /// The rounds made.
+    #[cfg(test)]
+    rounds: usize,
+    /// Every invocation run, in order: the tests' record.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) ran: Vec<Invocation>,
+}
+
+impl Shell {
+    /// A shell of the application `name` over `registrar` drawing by `render`; `wake` is called
+    /// when a job's result is sent. The session takes the registered points, refusing a panel's
+    /// context nobody registers (the start is refused), and the store's arrangement, if any.
+    pub(crate) fn new(
+        name: &str,
+        registrar: Registrar,
+        render: Arc<dyn Render>,
+        wake: Option<Wake>,
+        store: Option<Store>,
+    ) -> Result<Shell, Error> {
+        Shell::new_with_reclaim(name, registrar, render, wake, store, None)
+    }
+
+    /// As [`Shell::new`], wiring an allocator `collect` hook across the job workers, off-thread
+    /// document drops, and UI-thread `Shell::poll`. The calling thread is the
+    /// interface's: [`crate::platform::memory::collect`] never forces the purge on it.
+    pub(crate) fn new_with_reclaim(
+        name: &str,
+        registrar: Registrar,
+        render: Arc<dyn Render>,
+        wake: Option<Wake>,
+        store: Option<Store>,
+        collect: Option<Wake>,
+    ) -> Result<Shell, Error> {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+        let mut session = Session::new(render);
+        // The run's facts for the timing log: the threads' priority classes, the
+        // workers' read as each starts, and the resident memory.
+        ifpdf_view_commands::timing::set_class_reader(crate::platform::system::thread_class);
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        let start: Wake = {
+            let workers = Arc::clone(&workers);
+            Arc::new(move || {
+                if let Some(class) = crate::platform::system::thread_class() {
+                    workers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(class);
+                }
+            })
+        };
+        session
+            .timing_mut()
+            .set_classes(crate::platform::system::thread_class(), workers);
+        session
+            .timing_mut()
+            .set_resident_reader(crate::platform::system::resident_bytes);
+        // Before the points: the availability reads there what its first answers are taken from.
+        session.set_settings_folder(store.as_ref().map(|store| store.folder().to_path_buf()));
+        registrar.give_points(&mut session)?;
+        // The workers of the panels' pictures wake the loop as the session's pool does.
+        //
+        session.set_picture_wake(wake.clone());
+        session.set_picture_collect(collect.clone());
+        if let Some(arrangement) = store.as_ref().and_then(Store::read) {
+            session.set_start_arrangement(arrangement);
+        } else {
+            // No stored arrangement: the ring takes the arrangement's defaults.
+            session.set_around(ifpdf_view_commands::Around::default());
+            session.set_rest_order(ifpdf_view_commands::RestOrder::default());
+            // And so does the map for the lens.
+            session.set_map(true);
+        }
+        // "Prepare on Open": the setting on waits at each opening, off draws the
+        // level at rest only.
+        session.set_prepare(if session.start_arrangement().prepare {
+            ifpdf_view_commands::Prepare::Open
+        } else {
+            ifpdf_view_commands::Prepare::Rest
+        });
+        let jobs = Jobs::with_hooks(threads, wake.clone(), Some(start), collect.clone());
+        let ui_reclaim = Arc::new(AtomicBool::new(false));
+        let ui_thread = std::thread::current().id();
+        if let Some(collect_hook) = collect.clone() {
+            crate::platform::memory::spare_this_thread();
+            let reclaim_handle = jobs.reclaim_handle();
+            let ui_flag = Arc::clone(&ui_reclaim);
+            let reclaim: Wake = Arc::new(move || {
+                collect_hook();
+                reclaim_handle.reclaim();
+                if std::thread::current().id() != ui_thread {
+                    ui_flag.store(true, Ordering::Release);
+                    if let Some(wake) = &wake {
+                        wake();
+                    }
+                }
+            });
+            session.set_reclaim(Some(reclaim));
+        }
+        Ok(Shell {
+            name: name.to_string(),
+            registrar,
+            store,
+            recent_file: None,
+            recent_kept: Vec::new(),
+            session,
+            jobs,
+            tools: HashMap::new(),
+            kept: HashMap::new(),
+            openings: HashMap::new(),
+            logged: HashMap::new(),
+            tiles: None,
+            to_screen: HashMap::new(),
+            requests: Vec::new(),
+            started: Vec::new(),
+            headings: HashMap::new(),
+            pickers: HashMap::new(),
+            picker_openings: 0,
+            menus: HashMap::new(),
+            menu_openings: 0,
+            lent: HashMap::new(),
+            woke: None,
+            ui_reclaim,
+            collect,
+            platform: Platform::current(),
+            lazy: false,
+            owed: None,
+            dragged: None,
+            ahead: 0,
+            pressure: ifpdf_view_commands::Pressure::Normal,
+            #[cfg(test)]
+            rounds: 0,
+            #[cfg(any(test, feature = "testing"))]
+            ran: Vec::new(),
+        })
+    }
+
+    /// Draws through a memory cache over the disk store in `folder`, both at the stored
+    /// bounds: `app.rs` names the system's cache folder;
+    /// tests keep the memory cache alone.
+    pub(crate) fn set_tile_folder(&mut self, folder: Option<&std::path::Path>) {
+        let disk = ifpdf_view_commands::gib_bytes(self.session.start_arrangement().tile_disk_gib);
+        let store = folder.and_then(|folder| TileStore::open(folder, disk));
+        self.session
+            .set_tile_cache(TileCache::new(TILE_CACHE_BYTES, store.clone()));
+        // Here, not by the arrangement read at the start: a first run has none.
+        self.session.bound_tile_memory();
+        self.tiles = store;
+    }
+
+    /// The folder of the timing logs of files; `None` ends
+    /// the writer, as `App::exiting` does at quit.
+    pub(crate) fn set_log_folder(&mut self, folder: Option<std::path::PathBuf>) {
+        self.session.set_log_folder(folder);
+    }
+
+    /// Where the recent files are kept, named by `app.rs` alone; the file read into the
+    /// session, so the menus show it at start.
+    pub(crate) fn set_recent_file(&mut self, file: Option<std::path::PathBuf>) {
+        if let Some(file) = &file {
+            match ifpdf_view_commands::recent::merged(std::fs::read_to_string(file), &[]) {
+                Some(recent) => self.session.set_recent(recent),
+                None => tracing::warn!(path = %file.display(), "the recent files are not read"),
+            }
+        }
+        self.recent_file = file;
+    }
+
+    /// What draws the windows, for the timing log's head and the Debug drawer.
+    pub(crate) fn set_graphics(&mut self, graphics: Graphics) {
+        self.session.timing_mut().set_graphics(graphics);
+    }
+
+    /// Another renderer draws the windows from now on, for the same two and the open logs.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn change_renderer(
+        &mut self,
+        renderer: &'static str,
+        why: &'static str,
+        os_error: Option<i32>,
+    ) {
+        (self.session.timing_mut()).change_renderer(renderer, why, os_error);
+    }
+
+    pub(crate) fn texts(&self) -> &Texts {
+        self.registrar.text_tables()
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn registrar(&self) -> &Registrar {
+        &self.registrar
+    }
+
+    /// The own window of `panel` was closed by the person; no round follows
+    /// ([`Shell::close_window`]).
+    pub(crate) fn panel_window_closed(&mut self, window: WindowId, panel: &'static str) {
+        self.session.panel_window_closed(window, panel);
+        self.wake_if_due();
+    }
+
+    pub(crate) fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// The report's snapshot of `window`.
+    pub(crate) fn set_report_snapshot(
+        &mut self,
+        window: ifpdf_view_commands::WindowId,
+        png: Vec<u8>,
+    ) {
+        self.session.set_report_snapshot(window, png);
+    }
+
+    /// What a report says of the program.
+    pub(crate) fn set_report_facts(&mut self, version: String, system: String) {
+        self.session.set_report_facts(version, system);
+    }
+
+    /// Where a document window stands, for the run after an update.
+    pub(crate) fn set_window_place(
+        &mut self,
+        window: WindowId,
+        place: ifpdf_view_commands::reopen::WindowPlace,
+    ) {
+        self.session.set_window_place(window, place);
+    }
+
+    /// The program and where its updates come from.
+    pub(crate) fn set_updates(&mut self, setup: ifpdf_view_commands::updates::Setup) {
+        self.session.set_updates(setup);
+    }
+
+    /// The first frame of the program is on the screen.
+    pub(crate) fn first_frame_drawn(&mut self) {
+        self.session.first_frame_drawn();
+    }
+
+    /// The files to open again after an update were asked for.
+    pub(crate) fn reopened_asked(&mut self) {
+        self.session.reopened_asked();
+    }
+
+    /// The command that installs the update by hand was copied.
+    pub(crate) fn update_command_copied(&mut self) {
+        self.session.update_command_copied();
+    }
+
+    /// After [`Shell::quit`]: the windows closed since that copy are written down.
+    pub(crate) fn write_closed(&mut self) {
+        self.session.write_closed();
+    }
+
+    /// Where a report of a problem goes.
+    pub(crate) fn set_reports(&mut self, reports: crate::Reports, name: &str) {
+        self.session
+            .set_reports(reports.service, reports.page, name);
+    }
+
+    /// A failure found after its round, told in `window`.
+    pub(crate) fn refuse(&mut self, window: WindowId, error: Error) {
+        self.session.refuse(window, error);
+    }
+
+    /// A window of the session with its current tool (View's hand tool) made.
+    pub(crate) fn open_window(&mut self) -> WindowId {
+        let window = self.session.open_window();
+        self.follow_tool(window);
+        self.measuring(window);
+        window
+    }
+
+    /// Tells the session whether the window's tool has an aim: its own, whatever
+    /// Alt, its switch or the pointer say.
+    fn measuring(&mut self, window: WindowId) {
+        let measuring = self.tools.get(&window).is_some_and(|tool| {
+            !matches!(tool.aim(&ToolView::new(&self.session, window)), Aim::Never)
+        });
+        self.session.set_measuring(window, measuring);
+    }
+
+    /// Makes the window's tool when the session's current tool differs from it; whether it did.
+    fn follow_tool(&mut self, window: WindowId) -> bool {
+        let Some(id) = self.session.tool(window) else {
+            return false;
+        };
+        if self.tools.get(&window).map(|tool| tool.spec().id) == Some(id) {
+            return false;
+        }
+        let tool = match self
+            .kept
+            .keys()
+            .find(|(w, kept)| *w == window && *kept == id)
+        {
+            Some(&key) => self.kept.remove(&key),
+            None => self.registrar.make_tool(id),
+        };
+        let Some(tool) = tool else {
+            return false;
+        };
+        if let Some(old) = self.tools.insert(window, tool) {
+            self.kept.insert((window, old.spec().id), old);
+        }
+        // Another tool in hand ends a place brought at once: the pointer is where it stood.
+        if let Some(brought) = (self.lent.get_mut(&window)).and_then(|lent| lent.brought.take()) {
+            let at = (self.session.view(window)).and_then(|view| view.pointer_at());
+            let mods = at.map_or(Mods::NONE, |(_, mods)| mods);
+            self.tell(window, brought.stood, mods);
+        }
+        true
+    }
+
+    /// Makes the tools in hand those of the session, which a poll itself may put in the place of
+    /// others (an extension stopped, or one that cannot be used any more): what went gets no call
+    /// after it, and its menu closes.
+    fn follow_tools(&mut self) {
+        let mut changed = false;
+        for window in self.session.windows().to_vec() {
+            if self.follow_tool(window) {
+                self.measuring(window);
+                changed = true;
+            }
+        }
+        if changed {
+            self.close_stale();
+        }
+    }
+
+    /// Closes what an opening or another tool ends: a mark's picker closes at an opening as Cancel;
+    /// a tool menu closes when another tool is picked, at another page or at an opening.
+    ///
+    fn close_stale(&mut self) {
+        let session = &self.session;
+        self.pickers.retain(|window, picker| {
+            let opening = session.view(*window).is_some_and(|view| view.opening());
+            !(opening && matches!(picker.form(), Form::Mark(_)))
+        });
+        self.menus.retain(|window, menu| {
+            let view = session.view(*window);
+            view.is_some_and(|view| !view.opening() && Some(view.page()) == menu.page)
+                && session.tool(*window).map(str::to_string) == menu.tool
+        });
+    }
+
+    /// What follows a poll of the session: the tools in hand,
+    /// then what waited for it (`Registry::run_asked`), the files whose document shows and the
+    /// commands asked for while it polled; if any ran, the tools again and one more poll, as after
+    /// a command of the user's. What that poll asks for waits for the next round, which the
+    /// session's `wake_at` brings at once. Before the log, so that the refusal of a file stands in
+    /// the line of its opening. Whether any ran.
+    fn after_poll(&mut self) -> bool {
+        self.follow_tools();
+        let mut cx = RunContext::new(&mut self.session, None, &self.jobs);
+        let ran = self.registrar.registry().run_asked(&mut cx);
+        self.requests.extend(cx.take_requests());
+        self.started.extend(cx.take_jobs());
+        if ran {
+            self.follow_tools();
+            self.close_stale();
+            self.session.poll(&self.jobs);
+            self.follow_tools();
+        }
+        ran
+    }
+
+    /// Writes the arrangement last changed, if one changed and there is a store; `app.rs`
+    /// calls it once per batch of events and at exit.
+    pub(crate) fn save_arrangement(&mut self) {
+        self.save_recent();
+        let Some(arrangement) = self.session.take_arrangement_change() else {
+            return;
+        };
+        if let Some(store) = &self.store
+            && let Err(error) = store.write(&arrangement)
+        {
+            tracing::warn!(path = %store.path().display(), %error, "the arrangement is not written");
+        }
+    }
+
+    /// Writes the recent files' changes since the last writing:
+    /// the file read again under its lock, these changes applied to what it holds,
+    /// written, and the result given to the session, so another copy's files show too. A write
+    /// skipped keeps the changes ahead of the next ones.
+    fn save_recent(&mut self) {
+        let changes = self.session.take_recent_changes();
+        if changes.is_empty() {
+            return;
+        }
+        self.recent_kept.extend(changes);
+        self.write_recent();
+    }
+
+    /// Tries the recent files' changes a skipped write kept once more; `app.rs` calls it at exit,
+    /// after the last `save_arrangement`: a run's last opening has no next change to carry it.
+    /// Not once per batch: a lasting failure would lock and warn at each.
+    pub(crate) fn save_kept_recent(&mut self) {
+        if !self.recent_kept.is_empty() {
+            self.write_recent();
+        }
+    }
+
+    fn write_recent(&mut self) {
+        let Some(file) = &self.recent_file else {
+            self.recent_kept.clear();
+            return;
+        };
+        if let Some(recent) = crate::store::merge_recent(file, &self.recent_kept) {
+            self.session.set_recent(recent);
+            self.recent_kept.clear();
+        }
+    }
+
+    /// Closes a window: its jobs stop. No round follows a close by the title bar, so what
+    /// waits for the next poll, the news of the modules' attendants, wakes the loop from here.
+    pub(crate) fn close_window(&mut self, window: WindowId) {
+        self.session.close_window(window);
+        self.tools.remove(&window);
+        self.kept.retain(|(w, _), _| *w != window);
+        self.openings.remove(&window);
+        self.logged.remove(&window);
+        self.to_screen.remove(&window);
+        self.pickers.remove(&window);
+        self.headings.remove(&window);
+        self.lent.remove(&window);
+        self.wake_if_due();
+    }
+
+    /// The Settings window shows `tab` now, none once it is closed. A click on a tab runs no command,
+    /// so where that leaves news for an attendant the loop is woken; for the same tab again it is
+    /// not, for the window says it after every round.
+    pub(crate) fn settings_shown(&mut self, tab: Option<ifpdf_view_commands::SettingsTab>) {
+        if self.session.settings_shown() != tab {
+            self.session.set_settings_shown(tab);
+            self.wake_if_due();
+        }
+    }
+
+    /// Wakes the loop where a poll is due that nothing else brings.
+    fn wake_if_due(&self) {
+        if (self.session.wake_at()).is_some_and(|at| at <= Instant::now()) {
+            (self.jobs.waker())();
+        }
+    }
+
+    /// Runs an invocation in `window`, keeps its window requests and polls; a refusal becomes
+    /// the window's message.
+    pub(crate) fn run(&mut self, window: WindowId, invocation: Invocation) {
+        // The refusal is the window's message already.
+        let _ = self.try_run(window, invocation);
+    }
+
+    /// As [`Shell::run`], giving the refusal back too: a help scene stops at it (`scene.rs`).
+    pub(crate) fn try_run(
+        &mut self,
+        window: WindowId,
+        invocation: Invocation,
+    ) -> Result<(), Error> {
+        self.perform(window, invocation, true)
+    }
+
+    /// Runs an invocation in `window`; one of the person's takes the word of a save from the status
+    /// bar at its start.
+    fn perform(
+        &mut self,
+        window: WindowId,
+        invocation: Invocation,
+        persons: bool,
+    ) -> Result<(), Error> {
+        // A command grayed in the menus does nothing by a key either.
+        if !self.session.command_available(window, &invocation.id) {
+            tracing::debug!(command = %invocation.id, "nothing to act on");
+            return Ok(());
+        }
+        if persons {
+            self.session.drop_saved_word(window);
+        }
+        #[cfg(any(test, feature = "testing"))]
+        self.ran.push(invocation.clone());
+        let mut cx = RunContext::new(&mut self.session, Some(window), &self.jobs);
+        let result =
+            self.registrar
+                .registry()
+                .run_json(&mut cx, &invocation.id, invocation.settings);
+        self.requests.extend(cx.take_requests());
+        self.started.extend(cx.take_jobs());
+        if let Err(error) = &result {
+            tracing::warn!(command = %invocation.id, %error, "command refused");
+            self.session.refuse(window, error.clone());
+        }
+        self.follow_tool(window);
+        self.aimed(window);
+        self.poll_or_owe();
+        result.map(|_| ())
+    }
+
+    /// The text a command gave for the clipboard, once.
+    pub(crate) fn take_copy(&mut self) -> Option<String> {
+        self.session.take_copy()
+    }
+
+    /// An item of a menu chosen, native or the Linux bar's: a recent file (`file.open` whose
+    /// settings are a path alone) opens as a drop does, by [`Shell::open_path`], so its opening
+    /// and "page on screen" lines come as for any opening; anything else runs.
+    pub(crate) fn menu(&mut self, window: WindowId, invocation: Invocation) {
+        let path = (invocation.id == ifpdf_view_commands::OPEN.as_str())
+            .then(|| invocation.settings.as_object())
+            .flatten()
+            .filter(|settings| settings.len() == 1)
+            .and_then(|settings| settings.get("path")?.as_str())
+            .map(std::path::PathBuf::from);
+        match path {
+            Some(path) => self.open_path(window, &path, OpenFrom::Recent),
+            None => self.run(window, invocation),
+        }
+    }
+
+    /// Opens a path in `window` by `file.open` with `path`; the registration with the disk host
+    /// happens in the opening job. A path that is not valid Unicode is refused with `open.path`.
+    pub(crate) fn open_path(&mut self, window: WindowId, path: &Path, from: OpenFrom) {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match path.to_str() {
+            Some(text) => {
+                let reads = self.tiles.as_ref().map_or(0, TileStore::reads);
+                self.to_screen
+                    .insert(window, (name.clone(), Instant::now(), reads));
+                self.openings.insert(window, (from, name, Instant::now()));
+                self.run(window, Invocation::open_path(text));
+            }
+            None => {
+                tracing::warn!(source = from.name(), file = %name, "opening refused: the path is not Unicode");
+                self.session.refuse(window, path_refused(path));
+            }
+        }
+    }
+
+    /// The windows of the last run opened again in `windows`, the front ones first: their files
+    /// at their places. A file that is gone, or has no window here, is named once in the front
+    /// window.
+    pub(crate) fn reopen(
+        &mut self,
+        windows: &[WindowId],
+        kept: &ifpdf_view_commands::reopen::Reopen,
+    ) {
+        let mut gone = Vec::new();
+        let mut windows = windows.iter();
+        let first = windows.as_slice().first().copied();
+        for kept in kept.windows.iter().rev() {
+            let window = windows.next();
+            let Some(file) = &kept.file else { continue };
+            match window {
+                Some(window) if file.is_file() => {
+                    self.open_path(*window, file, OpenFrom::Reopen);
+                    self.session.restore(*window, kept);
+                }
+                _ => {
+                    tracing::info!(file = %file.display(), "did not open again");
+                    let name = file.file_name().unwrap_or(file.as_os_str());
+                    gone.push(name.to_string_lossy().into_owned());
+                }
+            }
+        }
+        if let Some(first) = first.filter(|_| !gone.is_empty()) {
+            self.session.tell_gone(first, &gone);
+            self.poll();
+        }
+    }
+
+    /// Paths that came together open the first; the rest are logged and ignored. A path
+    /// dropped on a window whose tool takes it runs what the tool asks instead.
+    pub(crate) fn open_paths(&mut self, window: WindowId, paths: &[PathBuf], from: OpenFrom) {
+        // A document and a file that goes to a command, given together, are a pair:
+        // the first document among them opens, then the first such file goes to its
+        // command, which acts on it.
+        let session = &self.session;
+        let command = |p: &&PathBuf| session.goes_to_command(&p.to_string_lossy());
+        let document = paths.iter().find(|p| !command(p));
+        let given = (paths.iter().find(command)).filter(|_| document.is_some());
+        let first = document.or_else(|| paths.first());
+        if let Some(first) = first {
+            let check = self
+                .session
+                .check(window)
+                .filter(|_| from == OpenFrom::Drop);
+            let taken = (first.to_str()).and_then(|path| check?.takes(path));
+            match taken {
+                Some(run) => {
+                    self.run(window, run);
+                }
+                None => self.open_path(window, first, from),
+            }
+        }
+        if let Some(given) = given {
+            self.open_path(window, given, from);
+        }
+        let taken = |p: &&PathBuf| Some(*p) == first || Some(*p) == given;
+        for path in paths.iter().filter(|p| !taken(p)) {
+            tracing::info!(source = from.name(), file = %path.display(), "ignored: one opening per group of paths");
+        }
+    }
+
+    /// A key the focused widget left: the command of its chord, else the tool it picks,
+    /// else the active tool's. Escape goes to the active tool first and falls through to its chord
+    /// when the tool ignores it.
+    /// While the window's color picker is open the inks' keys without a modifier do nothing: a
+    /// number meant for its fields must not change the picture behind it.
+    pub(crate) fn key(&mut self, window: WindowId, chord: Chord, event: &KeyEvent) -> bool {
+        if chord.mods == Mods::NONE && ink_key(chord.key) && self.pickers.contains_key(&window) {
+            return false;
+        }
+        let escape = event.key == ifpdf_view_commands::Key::Escape;
+        // Escape with the sides in the hand gives the frame back as at the press.
+        if escape && self.session.side_escape(window) {
+            return true;
+        }
+        if escape && let Some(tool) = self.tools.get_mut(&window) {
+            let reply = tool.key(&mut ToolContext::new(&self.session, window), event);
+            if reply != Reply::Ignored {
+                return self.reply(window, reply);
+            }
+        }
+        if self.nudge(window, chord) {
+            return true;
+        }
+        // The chords of an extension switched off are not offered.
+        let offered = |id: &str| self.session.offers(id);
+        if let Some(invocation) =
+            (self.registrar.registry().run_of(chord)).filter(|invocation| offered(&invocation.id))
+        {
+            self.run(window, invocation);
+            return true;
+        }
+        let pressed = self
+            .lent
+            .get(&window)
+            .is_some_and(|lent| lent.press.is_some());
+        let tool = self.registrar.tool_by_chord(chord);
+        if let Some(tool) = tool.filter(|tool| !pressed && self.session.offers(tool.id)) {
+            let invocation = Invocation {
+                id: TOOL_PICK.as_str().to_string(),
+                settings: json!({ "id": tool.id }),
+            };
+            self.run(window, invocation);
+            return true;
+        }
+        if escape {
+            return false;
+        }
+        let Some(tool) = self.tools.get_mut(&window) else {
+            return false;
+        };
+        let reply = tool.key(&mut ToolContext::new(&self.session, window), event);
+        self.reply(window, reply)
+    }
+
+    /// An arrow key while the box shows; whether it
+    /// was the box's.
+    fn nudge(&mut self, window: WindowId, chord: Chord) -> bool {
+        let (dx, dy) = match chord.key {
+            Key::Left => (-1.0, 0.0),
+            Key::Right => (1.0, 0.0),
+            Key::Up => (0.0, -1.0),
+            Key::Down => (0.0, 1.0),
+            _ => return false,
+        };
+        if chord.mods.primary || chord.mods.control {
+            return false;
+        }
+        // With Alt the arrow is the box's where Alt is held for it, else the registry's.
+        let held = chord.mods.alt
+            && self.lent.get(&window).is_some_and(|lent| lent.alt)
+            && !self.switched(window);
+        if chord.mods.alt && !held {
+            return false;
+        }
+        let brought = self.lent.get(&window).and_then(|lent| lent.brought);
+        let aim = self.aim(window);
+        // The step before may have closed the box: the arrow is still its.
+        if aim.is_none() && !(held && brought.is_some()) {
+            return false;
+        }
+        // The arrow's press took the hold back from the menu: it is the box's.
+        if held && let Some(lent) = self.lent.get(&window) {
+            lent.hold.shows();
+        }
+        let Some((_, _, times)) = aim else {
+            return true;
+        };
+        let pressed = self.lent.get(&window).and_then(|lent| lent.press);
+        if self.session.waiting(window) || pressed.is_some_and(|press| press.owner != Owner::Tool) {
+            return true;
+        }
+        let Some(view) = self.session.view(window) else {
+            return true;
+        };
+        let Some((from, _)) = view.pointer_at() else {
+            return true;
+        };
+        let step = 1.0 / f64::from(times);
+        let to = [from[0] + dx * step, from[1] + dy * step];
+        let area = view.area();
+        let within =
+            |[x, y]: [f64; 2]| (0.0..=area.width).contains(&x) && (0.0..=area.height).contains(&y);
+        // A step out of the area, or off the page from on it, moves nothing.
+        if !within(to) || (view.user_point(from).is_some() && view.user_point(to).is_none()) {
+            return true;
+        }
+        let takes = brought.is_none_or(|brought| brought.takes);
+        let stood = brought.map_or(from, |brought| brought.stood);
+        let event = PointerEvent {
+            kind: PointerKind::Nudge {
+                dx: dx * step,
+                dy: dy * step,
+                takes,
+            },
+            button: None,
+            mods: chord.mods,
+            surface: SurfacePoint {
+                x: from[0],
+                y: from[1],
+            },
+            page: view.user_point(from),
+        };
+        let Some(tool) = self.tools.get_mut(&window) else {
+            return true;
+        };
+        match tool.pointer(&mut ToolContext::new(&self.session, window), &event) {
+            Reply::Nudged { at, run } => {
+                if !within(at) {
+                    return true;
+                }
+                self.bring(window, stood, at, takes, chord.mods);
+                if let Some(run) = run {
+                    self.run(window, run);
+                }
+            }
+            Reply::Ignored => {
+                let moved = self.bring(window, stood, to, false, chord.mods);
+                if let Some(tool) = self.tools.get_mut(&window) {
+                    let reply = tool.pointer(&mut ToolContext::new(&self.session, window), &moved);
+                    self.pointer_reply(window, reply, to);
+                }
+            }
+            reply => self.pointer_reply(window, reply, from),
+        }
+        self.aimed(window);
+        true
+    }
+
+    /// Brings the pointer to `to`: the session is told a move there, which a press in progress
+    /// takes as its last, and the place is kept; the move.
+    fn bring(
+        &mut self,
+        window: WindowId,
+        stood: [f64; 2],
+        to: [f64; 2],
+        takes: bool,
+        mods: Mods,
+    ) -> PointerEvent {
+        let moved = self.tell(window, to, mods);
+        let lent = self.lent.entry(window).or_default();
+        if let Some(press) = &mut lent.press {
+            press.last = moved;
+        }
+        lent.brought = Some(Brought {
+            stood,
+            to,
+            takes,
+            goes: false,
+        });
+        moved
+    }
+
+    /// Tells the session alone that the pointer is at `at`, by which it reads the aim; the move.
+    fn tell(&mut self, window: WindowId, at: [f64; 2], mods: Mods) -> PointerEvent {
+        let moved = PointerEvent {
+            kind: PointerKind::Move,
+            button: None,
+            mods,
+            surface: SurfacePoint { x: at[0], y: at[1] },
+            page: (self.session.view(window)).and_then(|view| view.user_point(at)),
+        };
+        self.session.pointer(window, &moved);
+        moved
+    }
+
+    /// The pointer's event as the tool is to get it; none: a move to drop.
+    fn brought(&mut self, window: WindowId, mut event: PointerEvent) -> Option<PointerEvent> {
+        let lent_hand = self.hand_lent(window);
+        let told = (self.session.view(window)).and_then(|view| view.pointer_at());
+        let Some(lent) = self.lent.get_mut(&window) else {
+            return Some(event);
+        };
+        let pressed = (lent.press).is_some_and(|press| press.owner == Owner::Tool);
+        let Some(brought) = &mut lent.brought else {
+            return Some(event);
+        };
+        let own = [event.surface.x, event.surface.y];
+        let shaken = (own[0] - brought.stood[0]).hypot(own[1] - brought.stood[1]) <= SHAKE;
+        let middle = event.kind == PointerKind::Down && event.button == Some(Button::Middle);
+        if event.kind == PointerKind::Leave || middle || lent_hand || (!shaken && !pressed) {
+            lent.brought = None;
+            return Some(event);
+        }
+        if matches!(event.kind, PointerKind::Down | PointerKind::Up) {
+            brought.takes = true;
+        }
+        if pressed && (brought.goes || !shaken) {
+            let way = [
+                brought.to[0] - brought.stood[0],
+                brought.to[1] - brought.stood[1],
+            ];
+            brought.stood = own;
+            brought.to = [own[0] + way[0], own[1] + way[1]];
+            brought.goes = event.kind != PointerKind::Up;
+        } else if event.kind == PointerKind::Move
+            && told.is_some_and(|(_, mods)| mods == event.mods)
+        {
+            return None;
+        }
+        event.surface = SurfacePoint {
+            x: brought.to[0],
+            y: brought.to[1],
+        };
+        Some(event)
+    }
+
+    /// The Window reports the display `window` is on.
+    pub(crate) fn set_display(&mut self, window: WindowId, display: Option<Display>) {
+        self.session.set_display(window, display);
+        self.poll();
+    }
+
+    /// The Window reports the area of `window` and its display at once: one layout.
+    pub(crate) fn set_place(
+        &mut self,
+        window: WindowId,
+        width: f64,
+        height: f64,
+        scale: f64,
+        display: Option<Display>,
+    ) {
+        self.session
+            .set_place(window, width, height, scale, display);
+        self.poll();
+    }
+
+    /// A move whose round may wait: its tool gets it and the command it asks for runs, both at once,
+    /// but the round after them is owed ([`Shell::owes`]), one for all the moves until it is made.
+    /// `within` is the toolkit's number of the window it came in: a panel's own window is not the
+    /// document `window` it speaks for.
+    pub(crate) fn moved(&mut self, within: u64, window: WindowId, input: Input) {
+        self.lazy = true;
+        self.input(window, input);
+        self.lazy = false;
+        if self.owed.is_some() && self.dragged != Some(within) {
+            self.dragged = Some(within);
+            self.ahead = 0;
+        }
+    }
+
+    /// Since when a round is owed; none: nothing waits for one.
+    pub(crate) fn owes(&self) -> Option<Instant> {
+        self.owed
+    }
+
+    /// Whether the owed round is made now, one for all the moves before it. Between the redraw's time
+    /// and the frame's end nothing may stand that could stand before: on integrated graphics a frame
+    /// takes most of the display's period, and a round there makes it miss the next one.
+    /// So the first rounds of a frame are made ahead of its
+    /// redraw; the moves after them wait for the next frame. This is so on Wayland, where the redraw
+    /// waits for the compositor; on macOS and Windows it comes in the very turn of the move, before
+    /// [`Turn::Idle`], and makes the round itself. The redraw of a window the moves
+    /// do not come in makes none.
+    pub(crate) fn due(&mut self, turn: Turn) -> bool {
+        if self.owed.is_none() {
+            return false;
+        }
+        match turn {
+            Turn::Event => true,
+            Turn::Redraw(window) => self.dragged == Some(window) && self.ahead == 0,
+            Turn::Idle => {
+                let due = self.ahead < ROUNDS_AHEAD;
+                self.ahead += u32::from(due);
+                due
+            }
+        }
+    }
+
+    /// A window was redrawn: the next frame of the dragged one has its own rounds.
+    pub(crate) fn drawn(&mut self, window: u64) {
+        if self.dragged == Some(window) {
+            self.ahead = 0;
+        }
+    }
+
+    fn owe(&mut self) {
+        self.owed.get_or_insert_with(Instant::now);
+    }
+
+    /// The round after a command or a change of the box: a move that may wait owes it.
+    fn poll_or_owe(&mut self) {
+        if self.lazy {
+            self.owe();
+        } else {
+            self.poll();
+        }
+    }
+
+    /// An input of the main view's widgets.
+    pub(crate) fn input(&mut self, window: WindowId, input: Input) {
+        match input {
+            Input::Open => self.run(window, Invocation::bare(ifpdf_view_commands::OPEN.as_str())),
+            Input::Area {
+                width,
+                height,
+                scale,
+            } => {
+                self.session.set_area(window, width, height, scale);
+                self.poll();
+            }
+            Input::Run(invocation) => self.run(window, invocation),
+            Input::Hover(invocation) => {
+                // The refusal is the window's message already.
+                let _ = self.perform(window, invocation, false);
+            }
+            Input::Messages(heading) => self.open_messages(window, heading),
+            Input::Menu(invocation) => self.menu(window, invocation),
+            Input::Navigate(act) => {
+                // From the view as it is: moves may come faster than the window is refreshed.
+                let run = (self.session.view(window)).and_then(|view| act.invocation(view));
+                if let Some(run) = run {
+                    self.run(window, run);
+                }
+            }
+            Input::Picture {
+                panel,
+                id,
+                own_window,
+                done,
+            } => {
+                let act = ifpdf_view_commands::PictureAct {
+                    window,
+                    panel: &panel,
+                    picture: &id,
+                    own_window,
+                    act: done.act,
+                    image: done.image.as_ref(),
+                };
+                if let Some(run) = self.session.picture_act(act) {
+                    self.run(window, run);
+                } else {
+                    self.poll();
+                }
+            }
+            Input::Picker(input) => self.picker(window, input),
+            Input::MenuClosed { opening, run } => {
+                if self
+                    .menus
+                    .get(&window)
+                    .is_some_and(|m| m.shown.opening == opening)
+                {
+                    self.menus.remove(&window);
+                }
+                if let Some(run) = run {
+                    self.run(window, run);
+                }
+            }
+            // While the window waits for its level the page's gestures are dropped, without a
+            // message; the pointer's leaving still reaches the tool.
+            Input::Pointer(event)
+                if self.session.waiting(window) && event.kind != PointerKind::Leave => {}
+            Input::Pointer(event) => {
+                let Some(mut event) = self.brought(window, event) else {
+                    return;
+                };
+                event.page = match event.kind {
+                    PointerKind::Leave => None,
+                    _ => self
+                        .session
+                        .view(window)
+                        .and_then(|view| view.user_point([event.surface.x, event.surface.y])),
+                };
+                self.session.pointer(window, &event);
+                self.pointer(window, event);
+                self.aimed(window);
+            }
+        }
+    }
+
+    /// Plain Space down (`true`, its repeats never come here) or any Space up (`false`), as it
+    /// reached the root: the hold of the lent Hand. No hold starts while the
+    /// window's color picker is open.
+    pub(crate) fn space(&mut self, window: WindowId, down: bool) {
+        if down && self.pickers.contains_key(&window) {
+            return;
+        }
+        let lent = self.lent.entry(window).or_default();
+        lent.space = down;
+        if down && lent.hand.is_none() {
+            lent.hand = self.registrar.make_tool(HAND);
+        }
+    }
+
+    /// The system whose pointer looks the tests see, whatever system runs them.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn set_platform(&mut self, platform: Platform) {
+        self.platform = platform;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_machine_memory(&mut self, bytes: u64) {
+        self.session.set_machine_memory(Some(bytes));
+    }
+
+    /// Whether the pointer is the lent Hand's: it owns the press, or Space is held with no press.
+    fn hand_lent(&self, window: WindowId) -> bool {
+        (self.lent.get(&window)).is_some_and(|lent| match lent.press {
+            Some(press) => press.owner == Owner::Hand,
+            None => lent.space,
+        })
+    }
+
+    /// The modifiers held in `window` changed, with no event of the pointer: whether the deeper
+    /// zoom opened or closed by it, so that the window is drawn again at once.
+    pub(crate) fn modifiers(&mut self, window: WindowId, mods: Mods) -> bool {
+        // With Primary or Control Alt is a shortcut's, or AltGr, which Windows reports as both.
+        let alt = mods.alt && !mods.primary && !mods.control;
+        let lent = self.lent.entry(window).or_default();
+        lent.alt = alt;
+        lent.hold.modifiers(mods.alt);
+        self.aimed(window)
+    }
+
+    /// The window's holds of Alt, for its menu on Windows; `app.rs` tells it the keys pressed.
+    pub(crate) fn alt_hold(&mut self, window: WindowId) -> Rc<AltHold> {
+        self.lent.entry(window).or_default().hold.clone()
+    }
+
+    /// Gives the session what the deeper zoom shows, by the tool's aim, its switch and the key;
+    /// whether the box opened or closed.
+    pub(crate) fn aimed(&mut self, window: WindowId) -> bool {
+        self.measuring(window);
+        let shown = self.session.deeper(window).is_some();
+        let to = self.aim(window);
+        if to.is_some()
+            && let Some(lent) = self.lent.get(&window).filter(|lent| lent.alt)
+            && !self.switched(window)
+        {
+            lent.hold.shows();
+        }
+        // Nothing polls after a move of the pointer: the box's new cells are asked for here.
+        if self.session.set_deeper(window, to) {
+            self.poll_or_owe();
+        }
+        shown != to.is_some()
+    }
+
+    /// Whether the window's tool has its switch of the deeper zoom on: Alt changes nothing then.
+    fn switched(&self, window: WindowId) -> bool {
+        (self.tools.get(&window)).is_some_and(|tool| self.session.deeper_on(tool.spec().id))
+    }
+
+    /// The point the deeper zoom shows now, a line's angle as seen if it is a line's, and the times.
+    fn aim(&self, window: WindowId) -> Option<(PagePoint, Option<f64>, u8)> {
+        let tool = self.tools.get(&window)?;
+        let lent = self.lent.get(&window);
+        let asked = lent.is_some_and(|lent| lent.alt) || self.switched(window);
+        if !asked || self.hand_lent(window) || self.pickers.contains_key(&window) {
+            return None;
+        }
+        let view = self.session.view(window)?;
+        let area = view.area();
+        let within =
+            |[x, y]: [f64; 2]| (0.0..=area.width).contains(&x) && (0.0..=area.height).contains(&y);
+        let dragged = lent.is_some_and(|lent| lent.press.is_some());
+        if !dragged && !within(view.pointer_at()?.0) {
+            return None;
+        }
+        let Aim::At { point, line } = tool.aim(&ToolView::new(&self.session, window)) else {
+            return None;
+        };
+        let place = view.area_point(view.shown_point(point.x, point.y)?)?;
+        if !within(place) {
+            return None;
+        }
+        Some((point, line, self.session.deeper_times(window)?))
+    }
+
+    /// The pointer's shape over the surface: the lent Hand's while it owns the press,
+    /// or while Space is held with no press; else the arrow over the page's triangle or its
+    /// wrench; else the own frame's sides' over them; else the window's
+    /// tool's.
+    pub(crate) fn shape(&self, window: WindowId) -> PointerShape {
+        let cx = ToolView::new(&self.session, window);
+        let hand = self.hand_lent(window);
+        if hand {
+            return self
+                .lent
+                .get(&window)
+                .and_then(|lent| lent.hand.as_ref())
+                .map_or(PointerShape::Hand, |hand| hand.shape(&cx));
+        }
+        let press = (self.lent.get(&window)).and_then(|lent| lent.press.map(|press| press.owner));
+        if matches!(press, None | Some(Owner::Triangle))
+            && let Some(shape) = self.session.omitted_shape(window)
+        {
+            return shape;
+        }
+        if matches!(press, None | Some(Owner::Sides))
+            && let Some(shape) = self.session.side_shape(window)
+        {
+            return shape;
+        }
+        self.tools
+            .get(&window)
+            .map_or_else(PointerShape::default, |tool| tool.shape(&cx))
+    }
+
+    /// Opens Messages at the heading of the text key `heading`: a sign at the page was pressed.
+    fn open_messages(&mut self, window: WindowId, heading: &'static str) {
+        let (at, presses) = self.headings.entry(window).or_default();
+        (*at, *presses) = (heading, *presses + 1);
+        let open = json!({ "id": ifpdf_view_commands::MESSAGES, "open": true });
+        self.run(
+            window,
+            Invocation {
+                id: ifpdf_view_commands::WINDOW_DRAWER.as_str().to_string(),
+                settings: open,
+            },
+        );
+    }
+
+    /// The system's memory pressure. A level other than the
+    /// last one makes a round: what waited for the memory begins at once, for no time to come tells
+    /// of it (its rest is past), and the modules hear of a rise at a round.
+    pub(crate) fn on_pressure(&mut self, level: ifpdf_view_commands::Pressure) {
+        self.session.on_pressure(level);
+        if std::mem::replace(&mut self.pressure, level) != level {
+            self.poll();
+        }
+    }
+
+    /// The window gained the system's focus: its document's kept store goes last.
+    /// Only macOS and Windows track the focused window (`app.rs`, `Driver::focus`).
+    #[cfg(any(target_os = "macos", target_os = "windows", test, feature = "testing"))]
+    pub(crate) fn set_front(&mut self, window: WindowId) {
+        self.session.set_front(window);
+    }
+
+    /// The window lost the system's focus (`app.rs`, `WindowEvent::Focused(false)`): the hold
+    /// ends, Alt's too, and a press in progress ends by a `Leave` to its owner at its last point.
+    /// Whether the deeper zoom closed by it.
+    pub(crate) fn focus_lost(&mut self, window: WindowId) -> bool {
+        let Some(lent) = self.lent.get_mut(&window) else {
+            return false;
+        };
+        lent.space = false;
+        lent.alt = false;
+        if let Some(press) = lent.press {
+            let leave = PointerEvent {
+                kind: PointerKind::Leave,
+                button: None,
+                page: None,
+                ..press.last
+            };
+            self.pointer(window, leave);
+        }
+        self.aimed(window)
+    }
+
+    /// The event loop woke from waiting.
+    pub(crate) fn woke(&mut self, at: Instant) {
+        self.woke = Some(at);
+    }
+
+    /// The wake-up the Timing Log drawer asked while its content was stale, joined
+    /// with the session's: when work waiting for a view's rest may start; now, while a
+    /// request waits that a poll outside the Window's round left.
+    pub(crate) fn take_wake(&mut self) -> Option<Instant> {
+        let drawer = self.session.timing_mut().take_wake();
+        let asked = (!self.requests.is_empty()).then(Instant::now);
+        let wakes = [drawer, self.session.wake_at(), asked];
+        wakes.into_iter().flatten().min()
+    }
+
+    /// Sets the map for the lens off or on: for a test whose pictures the map never changes and
+    /// that waits for the session to be idle.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn set_map(&mut self, on: bool) {
+        self.session.set_map(on);
+    }
+
+    /// Sets how long no move makes a view's rest; the application's one place.
+    pub(crate) fn set_rest(&mut self, rest: std::time::Duration) {
+        self.session.set_rest(rest);
+    }
+
+    /// A frame of `window` drawn, for the session's log.
+    pub(crate) fn frame_drawn(
+        &mut self,
+        window: WindowId,
+        times: (Instant, Instant),
+        parts: ifpdf_view_commands::timing::Parts,
+        paint: Option<ifpdf_view_commands::timing::Paint>,
+        atlas: ifpdf_view_commands::timing::Atlas,
+    ) {
+        self.session.frame_drawn(window, times, parts, paint, atlas);
+    }
+
+    /// A refresh of what `window` shows, for the session's log.
+    pub(crate) fn refresh_line(
+        &mut self,
+        window: WindowId,
+        times: (Duration, Duration, Duration),
+        cut: (usize, u64),
+    ) {
+        self.session.refresh_line(window, times, cut);
+    }
+
+    /// A pointer event, timed for the log: a press, a release, a wheel step and a
+    /// move or leave while a button is held are written with the action they made; a move
+    /// with no button held is only counted.
+    fn pointer(&mut self, window: WindowId, event: PointerEvent) {
+        let began = Instant::now();
+        let held = self
+            .lent
+            .get(&window)
+            .is_some_and(|lent| lent.press.is_some());
+        let actions = self.session.timing().actions();
+        self.route_pointer(window, event);
+        let (kind, logged) = match event.kind {
+            PointerKind::Down => ("down", true),
+            PointerKind::Up => ("up", true),
+            PointerKind::Wheel { .. } => ("wheel", true),
+            // No nudge comes this way: the keys ask the tool themselves.
+            PointerKind::Move | PointerKind::Nudge { .. } => ("move", held),
+            // A leave ends a held press as a release does.
+            PointerKind::Leave => ("up", held),
+        };
+        if !logged && event.kind == PointerKind::Leave {
+            return;
+        }
+        let woke = self.woke.map(|woke| began.saturating_duration_since(woke));
+        self.session
+            .pointer_line(window, (kind, logged), woke, began.elapsed(), actions);
+    }
+
+
+
+    fn route_pointer(&mut self, window: WindowId, event: PointerEvent) {
+        let lent = self.lent.entry(window).or_default();
+        let by_space = if lent.space { Owner::Hand } else { Owner::Tool };
+        if let Some(press) = &mut lent.press {
+            press.last = event;
+        }
+        let start = |button, owner| {
+            Some(Press {
+                button,
+                owner,
+                last: event,
+            })
+        };
+        let at = [event.surface.x, event.surface.y];
+        let owner = match (event.kind, lent.press) {
+            (PointerKind::Down, None) => match event.button {
+                // The page's triangle and its wrench before the tool, as the sides are.
+                //
+                Some(Button::Primary)
+                    if by_space == Owner::Tool
+                        && self.session.omitted_press(window, at).is_some() =>
+                {
+                    lent.press = start(Button::Primary, Owner::Triangle);
+                    return;
+                }
+                // The sides before the tool, as Space's Hand is.
+                Some(Button::Primary)
+                    if by_space == Owner::Tool
+                        && (self.session)
+                            .side_press(window, [event.surface.x, event.surface.y]) =>
+                {
+                    lent.press = start(Button::Primary, Owner::Sides);
+                    return;
+                }
+                Some(Button::Primary) => {
+                    lent.press = start(Button::Primary, by_space);
+                    Some(by_space)
+                }
+                Some(Button::Middle) => {
+                    lent.press = start(Button::Middle, Owner::Hand);
+                    Some(Owner::Hand)
+                }
+                // The tool's, Space or not: a press it owns starts unless it ignores it.
+                Some(Button::Secondary) => {
+                    let Some(tool) = self.tools.get_mut(&window) else {
+                        return;
+                    };
+                    let reply = tool.pointer(&mut ToolContext::new(&self.session, window), &event);
+                    if reply != Reply::Ignored {
+                        lent.press = start(Button::Secondary, Owner::Tool);
+                    }
+                    self.pointer_reply(window, reply, at);
+                    return;
+                }
+                None => None,
+            },
+            // Another button during a press: the tool's press takes the primary and the
+            // secondary one; the Hand's takes none.
+            (PointerKind::Down | PointerKind::Up, Some(press))
+                if event.kind == PointerKind::Down || event.button != Some(press.button) =>
+            {
+                let theirs = press.owner == Owner::Tool
+                    && matches!(event.button, Some(Button::Primary | Button::Secondary));
+                theirs.then_some(Owner::Tool)
+            }
+            (PointerKind::Up | PointerKind::Leave, Some(press)) => {
+                lent.press = None;
+                Some(press.owner)
+            }
+            (PointerKind::Up, None) => None,
+            (_, Some(press)) => Some(press.owner),
+            (_, None) => Some(by_space),
+        };
+        // The release inside the box of the triangle or of the wrench opens Messages at its
+        // heading; outside, nothing.
+        if owner == Some(Owner::Triangle) {
+            if event.kind == PointerKind::Up
+                && let Some(heading) = self.session.omitted_press(window, at)
+            {
+                self.open_messages(window, heading);
+            }
+            return;
+        }
+        if owner == Some(Owner::Sides) {
+            match event.kind {
+                PointerKind::Move => {
+                    (self.session).side_move(window, [event.surface.x, event.surface.y]);
+                    if self.lazy {
+                        self.owe();
+                    }
+                }
+                PointerKind::Up | PointerKind::Leave => {
+                    if let Some(run) = self.session.side_release(window) {
+                        self.run(window, run);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let reply = match owner {
+            Some(Owner::Tool) => self.tools.get_mut(&window),
+            Some(Owner::Hand) => {
+                if lent.hand.is_none() {
+                    lent.hand = self.registrar.make_tool(HAND);
+                }
+                lent.hand.as_mut()
+            }
+            Some(Owner::Sides | Owner::Triangle) | None => None,
+        }
+        .map(|tool| tool.pointer(&mut ToolContext::new(&self.session, window), &event));
+        if let Some(reply) = reply {
+            // A primary press the tool takes during its secondary one owns the press from here:
+            // else the secondary's release would end it and its own would be dropped. One the tool
+            // ignores leaves the press to the secondary button.
+            if let Some(press) = &mut lent.press
+                && press.owner == Owner::Tool
+                && event.kind == PointerKind::Down
+                && event.button == Some(Button::Primary)
+                && reply != Reply::Ignored
+            {
+                press.button = Button::Primary;
+            }
+            // Taken, a command run or not: what the tool draws of it is to be shown.
+            if self.lazy && reply != Reply::Ignored {
+                self.owe();
+            }
+            self.pointer_reply(window, reply, at);
+        }
+    }
+
+    /// A tool's answer to a pointer event: its menu opens at the event's point;
+    /// any other answer as [`Shell::reply`] takes it.
+    fn pointer_reply(&mut self, window: WindowId, reply: Reply, at: [f64; 2]) {
+        let Reply::Menu(entries) = reply else {
+            self.reply(window, reply);
+            return;
+        };
+        self.open_menu(window, MenuAt::Surface(at), entries);
+    }
+
+    /// Opens the window's tool menu at `at`, in place of one open: it closes once the tool, the
+    /// page or the document is another.
+    fn open_menu(&mut self, window: WindowId, at: MenuAt, entries: Vec<MenuEntry>) {
+        self.menu_openings += 1;
+        let view = self.session.view(window);
+        let open = OpenMenu {
+            shown: MenuShown {
+                at,
+                entries,
+                opening: self.menu_openings,
+            },
+            tool: self.session.tool(window).map(str::to_string),
+            page: view.map(|view| view.page()),
+        };
+        self.menus.insert(window, open);
+    }
+
+    /// The color picker's input: an opening starts the window's trial; OK runs its
+    /// commands in order, then ends the trial; Cancel
+    /// only ends it. One picker per window.
+    fn picker(&mut self, window: WindowId, input: PickerInput) {
+        // The substrate's picker: no trial; OK runs its commands.
+        if let PickerInput::OpenSubstrate { top } = &input {
+            if !self.pickers.contains_key(&window) {
+                self.picker_openings += 1;
+                let opening = self.picker_openings;
+                if let Some(picker) =
+                    PickerState::open_substrate(&self.session, window, *top, opening)
+                {
+                    self.pickers.insert(window, picker);
+                }
+            }
+            self.poll();
+            return;
+        }
+        // A mark's: no trial either.
+        if let PickerInput::OpenMark {
+            command,
+            top,
+            corner,
+        } = &input
+        {
+            if !self.pickers.contains_key(&window) {
+                self.picker_openings += 1;
+                let opening = self.picker_openings;
+                let at = (*top, *corner);
+                if let Some(picker) =
+                    PickerState::open_mark(&self.session, window, command, at, opening)
+                {
+                    self.pickers.insert(window, picker);
+                }
+            }
+            self.poll();
+            return;
+        }
+        if let PickerInput::Open { ink, top } = &input {
+            if !self.pickers.contains_key(&window) {
+                self.picker_openings += 1;
+                let opening = self.picker_openings;
+                if let Some(picker) = PickerState::open(&self.session, window, ink, *top, opening) {
+                    self.session.trial_start(window, ink);
+                    self.pickers.insert(window, picker);
+                }
+            }
+            self.poll();
+            return;
+        }
+        let Some(picker) = self.pickers.get_mut(&window) else {
+            return;
+        };
+        let step = picker.input(&mut self.session, window, input);
+        let tried = *picker.form() == Form::Ink;
+        match step {
+            Step::Stay => {}
+            // The settings from the method list: the picker stays open.
+            Step::Run(run) => self.run(window, run),
+            Step::Close(runs) => {
+                self.pickers.remove(&window);
+                for run in runs {
+                    self.run(window, run);
+                }
+                if tried {
+                    self.session.trial_end(window);
+                }
+            }
+        }
+        self.poll();
+    }
+
+    fn reply(&mut self, window: WindowId, reply: Reply) -> bool {
+        match reply {
+            Reply::Run(invocation) => {
+                self.run(window, invocation);
+                true
+            }
+            Reply::Handled => true,
+            _ => false,
+        }
+    }
+
+    /// A document window gained the focus: a look after a curve's file is due, started here, for
+    /// nothing else polls at a focus.
+    pub(crate) fn focus_gained(&mut self) -> bool {
+        self.session.focus_gained();
+        self.poll()
+    }
+
+    /// `window` gained the system's focus: the modules' attendants are told, then
+    /// [`Shell::focus_gained`]. True also while the session waits for a time: the loop learns it
+    /// in a round alone ([`Shell::take_wake`]).
+    pub(crate) fn focused(&mut self, window: WindowId) -> bool {
+        self.session.attendants_focus(window);
+        self.focus_gained() || self.session.wake_at().is_some()
+    }
+
+    /// Applies finished jobs and starts the pictures the views need; whether anything shown
+    /// changed (a job a command started that has ended counts, whatever it ended with), a command
+    /// asked for ran or something is asked of the Window.
+    pub(crate) fn poll(&mut self) -> bool {
+        self.round().0
+    }
+
+    /// [`Shell::poll`], and whether a command asked for ran in it.
+    fn round(&mut self) -> (bool, bool) {
+        self.owed = None;
+        #[cfg(test)]
+        {
+            self.rounds += 1;
+        }
+        // Seen before the session's poll: a quick opening ends there.
+        self.close_stale();
+        let asked = self.requests.len();
+        let mut changed = self.session.poll(&self.jobs);
+        let ran = self.after_poll();
+        changed |= ran || self.requests.len() > asked;
+        // The picker closes as Cancel once its window's trial is gone (an opening ended it); the
+        // substrate's, which has no trial, once an opening starts; a mark's once its row
+        // is gone or asks another number.
+        let session = &self.session;
+        self.pickers.retain(|window, picker| {
+            let view = session.view(*window);
+            match picker.form() {
+                Form::Ink => session
+                    .trial(*window)
+                    .is_some_and(|(ink, _)| ink == picker.ink()),
+                Form::Substrate(_) => {
+                    view.is_some_and(|view| !view.opening() && view.document().is_some())
+                }
+                Form::Mark(pick) => view.is_some() && pick.holds(session),
+            }
+        });
+        // What was not picked in an ink's picker is read anew.
+        for (window, picker) in &mut self.pickers {
+            changed |= picker.refresh(session, *window);
+        }
+        let running = self.started.len();
+        self.started.retain(|job| match job.try_result() {
+            Some(Err(error)) => {
+                tracing::warn!(error = %error.to_error(), "job failed");
+                false
+            }
+            Some(Ok(_)) => false,
+            None => true,
+        });
+        let ended = self.started.len() < running;
+        self.log();
+        if self.ui_reclaim.swap(false, Ordering::AcqRel)
+            && let Some(collect) = &self.collect
+        {
+            collect();
+        }
+        (changed || ended, ran)
+    }
+
+    /// Waits until no job of the session runs: the tests' way; the Window never calls it.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn settle(&mut self) {
+        self.owed = None;
+        loop {
+            self.session.settle(&self.jobs);
+            if !self.after_poll() {
+                break;
+            }
+        }
+        self.log();
+    }
+
+    /// Polls until no job of the session runs, or `stop` says so: a help scene's own session
+    /// waits so (`scene.rs`); the application's never does. A command asked for in the last round
+    /// is waited for too. Whether no job runs.
+    pub(crate) fn settle_unless(&mut self, stop: &dyn Fn() -> bool) -> bool {
+        loop {
+            let (_, ran) = self.round();
+            if !ran && !self.session.busy() {
+                return true;
+            }
+            if stop() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Sets the arrangement new windows start with: a help scene's own session (`scene.rs`).
+    pub(crate) fn set_start_arrangement(&mut self, arrangement: Arrangement) {
+        self.session.set_start_arrangement(arrangement);
+    }
+
+    /// Stops every job: the session's windows close, the front one last, the pool stops its jobs
+    /// when dropped.
+    pub(crate) fn quit(&mut self) {
+        for window in self.session.windows_by_front() {
+            self.close_window(window);
+        }
+    }
+
+    pub(crate) fn take_requests(&mut self) -> Vec<WindowRequest> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// One line per finished opening (source, file, milliseconds, outcome), one per new picture
+    /// (page, ppi, region, k, milliseconds) and, once per opening, "page on screen" when every
+    /// visible tile is drawn.
+    ///
+    fn log(&mut self) {
+        for window in self.session.windows().to_vec() {
+            let Some(view) = self.session.view(window) else {
+                continue;
+            };
+            if !view.opening()
+                && let Some((from, name, at)) = self.openings.remove(&window)
+            {
+                let ms = at.elapsed().as_millis();
+                match view.message() {
+                    Some(error) => {
+                        tracing::info!(source = from.name(), file = %name, ms, outcome = error.code, "opening")
+                    }
+                    None => {
+                        tracing::info!(source = from.name(), file = %name, ms, pages = view.pages(), "opening")
+                    }
+                }
+            }
+            if !view.opening() && view.message().is_some() && view.document().is_none() {
+                self.to_screen.remove(&window);
+            }
+            if !view.opening()
+                && self.session.on_screen(window)
+                && let Some(picture) = view.shown()
+                && let Some((file, at, reads)) = self.to_screen.remove(&window)
+            {
+                let disk = self.tiles.as_ref().map_or(0, TileStore::reads) - reads;
+                tracing::info!(
+                    file = %file,
+                    page = picture.page,
+                    ppi = picture.ppi,
+                    k = view.shown_k(),
+                    ms = at.elapsed().as_millis(),
+                    disk,
+                    "page on screen"
+                );
+            }
+            if let Some(picture) = view.shown() {
+                let key = Arc::as_ptr(picture) as usize;
+                if self.logged.insert(window, key) != Some(key) {
+                    let region = &picture.region;
+                    tracing::info!(
+                        page = picture.page,
+                        ppi = picture.ppi,
+                        region = %format!("{},{} {}x{}", region.x, region.y, region.width, region.height),
+                        k = view.shown_k(),
+                        ms = view.picture_time().map_or(0, |time| time.as_millis()),
+                        "picture"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What the frame of `window` shows; chords are written as `platform` writes them.
+    pub(crate) fn frame(&self, window: WindowId, platform: Platform) -> FrameShown {
+        let texts = self.registrar.text_tables();
+        let language = self.session.language();
+        let text = |key: &TextKey, args: &[(&'static str, String)]| {
+            texts
+                .get(&language, key, args)
+                .unwrap_or_else(|| key.id.clone())
+        };
+        let tooltip = |title: &str, chord: Option<Chord>| match chord {
+            Some(chord) => text(
+                &TextKey::message("frame-tooltip"),
+                &[
+                    ("title", title.to_string()),
+                    ("chord", chord_text(chord, platform)),
+                ],
+            ),
+            None => title.to_string(),
+        };
+        let view = self.session.view(window);
+        let title = match view.and_then(|view| view.document_name()) {
+            Some(name) => format!("{name} — {}", self.name),
+            None => self.name.clone(),
+        };
+        let current = self.session.tool(window).unwrap_or_default();
+
+        // The labels first: each stands before the button of its own order.
+        let mut toolbar: Vec<_> = [
+            (ToolbarPlace::NAVIGATE, "toolbar-navigate"),
+            (ToolbarPlace::MEASURE, "toolbar-measure"),
+        ]
+        .map(|(group, id)| {
+            let name = text(&TextKey::message(id), &[]);
+            (ToolbarPlace::new(group, 0), ToolbarEntry::Name(name))
+        })
+        .into();
+        // The buttons of an extension switched off are not offered.
+        let specs = self.registrar.registry().specs();
+        for spec in specs.filter(|spec| self.session.offers(spec.id.as_str())) {
+            if let Some((place, icon)) = spec.toolbar {
+                let title = text(&TextKey::command_title(spec.id), &[]);
+                // Smooth Edges' tooltip names the window's mode, in the menu's words.
+                let named = if spec.id == SMOOTHING {
+                    let view = self.session.view(window);
+                    let mode = view.map(|view| view.smoothing().mode()).unwrap_or_default();
+                    let mode = TextKey::message(format!("menu-smoothing-{}", mode.name()));
+                    let mode = text(&mode, &[]);
+                    text(&TextKey::message("smoothing-tip"), &[("mode", mode)])
+                } else {
+                    title.clone()
+                };
+                let item = ToolbarItem {
+                    icon,
+                    tooltip: tooltip(&named, spec.chord),
+                    title,
+                    // A switch's button sets: pressed already, it changes nothing.
+                    run: Invocation {
+                        id: spec.id.as_str().to_string(),
+                        settings: match spec.switch {
+                            Some(_) => json!({ "on": true }),
+                            None => json!({}),
+                        },
+                    },
+                    twice: None,
+                    current: orientation_check(&self.session, window, spec.id).or_else(|| {
+                        self.registrar
+                            .registry()
+                            .checked(spec.id.as_str(), &self.session, window)
+                    }) == Some(true),
+                    enabled: self.session.command_available(window, spec.id.as_str()),
+                    switch: (spec.switch)
+                        .map(|name| plain_title(&text(&TextKey::message(name), &[]))),
+                    rank: spec.rank,
+                };
+                toolbar.push((place, ToolbarEntry::Button(item)));
+            }
+        }
+        let tools = self.registrar.tools();
+        for (_, tool) in tools.filter(|(_, tool)| self.session.offers(tool.id)) {
+            if let Some(place) = tool.toolbar {
+                let title = text(&TextKey::tool_title(tool.id), &[]);
+                let item = ToolbarItem {
+                    icon: tool.icon,
+                    tooltip: tooltip(&title, tool.chord),
+                    title,
+                    run: Invocation {
+                        id: TOOL_PICK.as_str().to_string(),
+                        settings: json!({ "id": tool.id }),
+                    },
+                    twice: self.registrar.tool_twice(tool.id).cloned(),
+                    current: tool.id == current,
+                    enabled: self.session.tool_available(window, tool.id),
+                    switch: None,
+                    rank: 0,
+                };
+                toolbar.push((place, ToolbarEntry::Button(item)));
+            }
+        }
+        let units = self.session.units();
+        let show = |unit: Units| Invocation {
+            id: UNITS.as_str().to_string(),
+            settings: json!({ "unit": unit }),
+        };
+        let word =
+            |id: &str, unit: Units| text(&TextKey::message(format!("{id}-{}", unit.short())), &[]);
+        let name = text(&TextKey::message("frame-units"), &[]);
+        let mut specs = self.registrar.registry().specs();
+        let chord = specs.find(|spec| spec.id == UNITS).and_then(|s| s.chord);
+        let shown = UnitsShown {
+            tooltip: tooltip(&name, chord),
+            name,
+            list_name: text(&TextKey::message("frame-units-list"), &[]),
+            faces: Units::ALL.map(|unit| word("gauge-unit", unit)),
+            shown: Units::ALL.iter().position(|u| *u == units).unwrap_or(0),
+            run: show(self.session.units_turn()),
+            list: Units::ALL
+                .map(|unit| Item::Run {
+                    title: word("units", unit),
+                    run: show(unit),
+                    chord: None,
+                    checked: Some(unit == units),
+                    enabled: true,
+                })
+                .to_vec(),
+        };
+        toolbar.push((UNITS_FIELD, ToolbarEntry::Units(shown)));
+        toolbar.push((ZOOM_FIELD, ToolbarEntry::Zoom));
+        let page = (view.filter(|view| view.document().is_some()))
+            .map(|view| PageShown {
+                document: view.document(),
+                page: view.page(),
+                pages: view.pages(),
+            })
+            .unwrap_or_default();
+        // The sort is stable: after Previous Page, whose order they have.
+        if page.pages > 1 {
+            let pages = [("pages", page.pages.to_string())];
+            let count = text(&TextKey::message("frame-pages"), &pages);
+            toolbar.push((PAGE_FIELD, ToolbarEntry::Page));
+            toolbar.push((PAGE_FIELD, ToolbarEntry::Count(count)));
+        }
+        // Within one place a switch's buttons stand by their rank.
+        toolbar.sort_by_key(|(place, entry)| {
+            let rank = match entry {
+                ToolbarEntry::Button(item) => item.rank,
+                _ => 0,
+            };
+            (place.group, place.order, rank)
+        });
+        // A switch of one button says nothing.
+        let switch = |entry: &ToolbarEntry| match entry {
+            ToolbarEntry::Button(item) => item.switch.clone(),
+            _ => None,
+        };
+        let switches: Vec<_> = (toolbar.iter())
+            .filter_map(|(_, entry)| switch(entry))
+            .collect();
+        toolbar.retain(|(_, entry)| {
+            switch(entry).is_none_or(|name| switches.iter().filter(|of| **of == name).count() > 1)
+        });
+        // A group's name leaves with its last button.
+        let buttons: Vec<_> = (toolbar.iter())
+            .filter(|(_, entry)| matches!(entry, ToolbarEntry::Button(_)))
+            .map(|(place, _)| place.group)
+            .collect();
+        toolbar.retain(|(place, entry)| {
+            !matches!(entry, ToolbarEntry::Name(_)) || buttons.contains(&place.group)
+        });
+
+        let arrangement = self
+            .session
+            .arrangement(window)
+            .cloned()
+            .unwrap_or_else(|| self.session.start_arrangement().clone());
+        let panels = self.session.offered_panels();
+        let has_document = self
+            .session
+            .view(window)
+            .is_some_and(|view| view.document().is_some());
+        let check = (self.session.view(window)).and_then(ifpdf_view_commands::View::check);
+        let shown = |id: &'static str, folded: bool| {
+            let content = self
+                .registrar
+                .find_panel(id)
+                .map(|panel| panel.content(&PanelView::new(&self.session, window).of(id)))
+                .unwrap_or(Content::List(Vec::new()));
+            let spec = panels.iter().find(|spec| spec.id == id);
+            PanelShown {
+                id,
+                title: text(&TextKey::panel_title(id), &[]),
+                folded,
+                // With no document open the full mode adds nothing: no More.
+                //
+                full_mode: has_document && spec.is_some_and(|spec| spec.full_mode),
+                full: arrangement.section(id).is_some_and(|s| s.full),
+                content,
+                help: match check {
+                    Some(check) if id == ifpdf_view_commands::QUALITY => {
+                        format!("check:{check}")
+                    }
+                    _ => format!("panel:{id}"),
+                },
+                window: (spec.and_then(|spec| spec.window))
+                    .filter(|command| self.session.offers(command)),
+            }
+        };
+        let holding = self.session.holding(window);
+        let drawers = visible_drawers(panels.iter().copied(), holding, self.session.debug_panel());
+        let strip = drawers
+            .iter()
+            .filter_map(|spec| match spec.place {
+                PanelPlace::Drawer(icon) => Some(StripItem {
+                    id: spec.id,
+                    icon,
+                    title: text(&TextKey::panel_title(spec.id), &[]),
+                    open: arrangement.drawer.as_deref() == Some(spec.id),
+                    run: Invocation {
+                        id: WINDOW_DRAWER.as_str().to_string(),
+                        settings: json!({ "id": spec.id }),
+                    },
+                }),
+                _ => None,
+            })
+            .collect();
+        let drawer = drawers
+            .iter()
+            .find(|spec| arrangement.drawer.as_deref() == Some(spec.id))
+            .map(|spec| shown(spec.id, false));
+        let sections = if arrangement.side {
+            visible_sections(&arrangement, panels.iter().copied(), holding)
+                .into_iter()
+                .map(|spec| {
+                    let folded = arrangement.section(spec.id).is_some_and(|s| s.folded);
+                    shown(spec.id, folded)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let tool = self.tools.get(&window);
+        let tool_view = ToolView::new(&self.session, window);
+        let options = tool.and_then(|tool| tool.options(&tool_view));
+        let pointed = tool.filter(|tool| !matches!(tool.aim(&tool_view), Aim::Never));
+        let deeper = pointed.map(|tool| {
+            let (id, on) = (tool.spec().id, self.session.deeper_on(tool.spec().id));
+            let tip = text(&TextKey::message("deeper-zoom-tip"), &[]);
+            ToolbarItem {
+                icon: DEEPER_ICON,
+                title: tip.clone(),
+                tooltip: tip,
+                run: Invocation {
+                    id: TOOL_DEEPER.as_str().to_string(),
+                    settings: json!({ "tool": id, "on": !on }),
+                },
+                twice: None,
+                current: on,
+                enabled: true,
+                switch: None,
+                rank: 0,
+            }
+        });
+        FrameShown {
+            title,
+            status: self.shown(window).status,
+            toolbar,
+            zoom: self.zoom(window),
+            page,
+            tool: text(&TextKey::tool_title(current), &[]),
+            help: format!("tool:{current}"),
+            options,
+            mode: self.session.mode_options(window),
+            deeper,
+            strip,
+            drawer,
+            heading: self.headings.get(&window).copied(),
+            sections,
+            arrangement,
+            menus: crate::menu::model(self, window, platform),
+            picker: self
+                .pickers
+                .get(&window)
+                .map(|picker| picker.shown().clone()),
+            tool_menu: self.menus.get(&window).map(|menu| menu.shown.clone()),
+            language,
+        }
+    }
+
+    /// What the zoom field of `window` shows.
+    fn zoom(&self, window: WindowId) -> ZoomShown {
+        let texts = self.registrar.text_tables();
+        let language = self.session.language();
+        let view = self.session.view(window);
+        let text = view
+            .filter(|view| view.page_size().is_some())
+            .map(|view| zoom_text(texts, &language, view.percent()))
+            .unwrap_or_default();
+        let zoom = view.map_or(Zoom::Fit, |view| view.zoom());
+        let ppi = view.map_or(ifpdf_view_commands::display::ASSUMED, |view| {
+            view.display_ppi()
+        });
+        let display = view.map_or(1.0, |view| view.area().scale);
+        let mode = |id: CommandId, on: bool| Item::Run {
+            title: texts
+                .get(&language, &TextKey::command_title(id), &[])
+                .unwrap_or_else(|| id.as_str().to_string()),
+            run: Invocation::bare(id.as_str()),
+            chord: None,
+            checked: Some(on),
+            enabled: true,
+        };
+        let mut list = vec![
+            mode(ZOOM_FIT, zoom == Zoom::Fit),
+            mode(ZOOM_NATURAL, matches!(zoom, Zoom::Natural(_))),
+            mode(ZOOM_PIXELS, matches!(zoom, Zoom::Pixels(_))),
+            Item::Separator,
+        ];
+        for percent in ZOOM_PERCENTS {
+            let percent = f64::from(percent);
+            let scale = percent / 100.0 * ppi / ifpdf_view_commands::display::ASSUMED;
+            // A row never does other than it says: none past the zoom limits.
+            if !(MIN_LEVEL..=MAX_LEVEL).contains(&(scale * display)) {
+                continue;
+            }
+            let title = zoom_text(texts, &language, percent);
+            let checked = matches!(zoom, Zoom::Scale(_)) && title == text;
+            list.push(Item::Run {
+                title,
+                run: Invocation {
+                    id: ZOOM_SET.as_str().to_string(),
+                    settings: json!({ "percent": percent }),
+                },
+                chord: None,
+                checked: Some(checked),
+                enabled: true,
+            });
+        }
+        ZoomShown { text, list }
+    }
+
+    /// What the main view of `window` shows.
+    pub(crate) fn shown(&self, window: WindowId) -> Shown {
+        let Some(view) = self.session.view(window) else {
+            return Shown::default();
+        };
+        let texts = self.registrar.text_tables();
+        let language = self.session.language();
+        let text = |id: &str, args: &[(&'static str, String)]| {
+            texts
+                .get(&language, &TextKey::message(id), args)
+                .unwrap_or_default()
+        };
+        let message = view
+            .message()
+            .map(|error| texts.error(&language, error))
+            .unwrap_or_default();
+        let document = view.document().is_some();
+        let mut status = Vec::new();
+        if document {
+            status.push(text(
+                "status-page",
+                &[
+                    ("page", view.page().to_string()),
+                    ("pages", view.pages().to_string()),
+                ],
+            ));
+            // What the engine left out of the page, pointing to Messages.
+            if let Some(part) = self.session.omitted_status(window) {
+                status.push(crate::content::text_in(texts, &language, &part));
+            }
+            if view.page_size().is_some() {
+                status.push(zoom_text(texts, &language, view.percent()));
+            }
+            // A display reported without a usable size.
+            if view.measure() == Some(ifpdf_view_commands::display::Measure::Unknown) {
+                status.push(text("status-display-unknown", &[]));
+            }
+            // The picture's state, in the order of its stored form: the side, the mirror
+            // image, then the turn of that picture.
+            let orientation = view.orientation();
+            if orientation.back() {
+                status.push(text("status-back", &[]));
+            }
+            if orientation.mirrored() {
+                status.push(text("status-mirrored", &[]));
+            }
+            if orientation.turns() != 0 {
+                let degrees = 90 * u32::from(orientation.turns());
+                status.push(text("status-turned", &[("degrees", degrees.to_string())]));
+            }
+            if view.shown().is_some() {
+                status.push(text("status-preview", &[]));
+                // The inks' state, its parts said one after another.
+                let inks: String = view
+                    .inks_status()
+                    .iter()
+                    .map(|(id, args)| text(id, args))
+                    .collect();
+                if !inks.is_empty() {
+                    status.push(inks);
+                }
+                // The layers' state, after the inks'.
+                if let Some((id, args)) = self.session.layers_status(window) {
+                    status.push(text(id, &args));
+                }
+            }
+            // The quality control tool that is on: why the page is dimmed, its first
+            // tile pictures, drawn before the whole image is shown, included.
+            if let Some(part) = self.session.check_status(window) {
+                status.push(crate::content::text_in(texts, &language, &part));
+            }
+            // Barcodes, where the check on does not say it: the command's search, the frame
+            // with its pop-ups off.
+            if let Some(part) = self.session.codes_status(window) {
+                status.push(crate::content::text_in(texts, &language, &part));
+            }
+            // Beside it, for it goes together with any: Simulate Seamless Print.
+            if let Some(part) = self.session.repeat_status(window) {
+                status.push(crate::content::text_in(texts, &language, &part));
+            }
+        }
+        if view.opening() {
+            status.push(text("status-opening", &[]));
+        }
+        if let Some(id) = view.draw_status() {
+            status.push(text(id, &[]));
+        }
+        // The new version that waits for the person's word: no window says it.
+        if let Some((id, args)) = self.session.update_ready() {
+            status.push(text(id, &args));
+        }
+        if document && !message.is_empty() {
+            status.push(message.clone());
+        }
+        // The word of a save that succeeded, where its failure would stand; with no
+        // document too, for the timing log is saved without one.
+        if let Some(name) = self.session.saved_word(window) {
+            status.push(saved_text(texts, &language, name));
+        }
+        let tool = self.tools.get(&window);
+        let tool_view = ToolView::new(&self.session, window);
+        let mut overlay = ifpdf_view_commands::Overlay::default();
+        // The page's triangle of omissions and its wrench of repairs, whatever tool is on.
+        //
+        self.session.omitted_overlay(window, &mut overlay);
+        if let Some(check) = self.session.check(window) {
+            check.overlay(&PanelView::new(&self.session, window), &mut overlay);
+        }
+        if let Some(tool) = tool {
+            tool.overlay(&tool_view, &mut overlay);
+        }
+        self.session.objects_overlay(window, &mut overlay);
+        self.session.guest_marks(window, &mut overlay);
+        // Under another tool the Tape Measure set aside draws a line in progress's first end, the
+        // Size Gauge a band in progress's first line; hidden while its extension is off, and there
+        // again once it is on.
+        for id in [ifpdf_view_commands::TAPE, ifpdf_view_commands::GAUGE] {
+            if tool.is_none_or(|tool| tool.spec().id != id)
+                && self.session.offers(id)
+                && let Some(aside) = self.kept.get(&(window, id))
+            {
+                aside.overlay(&tool_view, &mut overlay);
+            }
+        }
+        let popup = tool.and_then(|tool| tool.popup(&tool_view));
+        let tags = tool.and_then(|tool| tool.tags(&tool_view));
+        Shown {
+            page_number: view.page(),
+            device: view
+                .page_boxes()
+                .and_then(|boxes| boxes.as_ref().ok().map(|boxes| boxes.device)),
+            overlay: overlay.marks,
+            popup,
+            tags,
+            signs: self.session.omitted_boxes(window),
+            // The box stays clear of the pointer's own place, not of the one brought.
+            deeper: self.session.deeper(window).map(|mut deeper| {
+                if let Some(brought) = self.lent.get(&window).and_then(|lent| lent.brought) {
+                    deeper.pointer = Some(brought.stood);
+                }
+                deeper
+            }),
+            look: crate::pointer::look(self.shape(window), self.platform),
+            preparing: self.session.preparing(window),
+            document,
+            status: status.join("   "),
+            message,
+            pictures: self.session.pictures(window),
+            ppi: view.ppi(),
+            scale: view.scale(),
+            origin: view.origin(),
+            orientation: view.orientation(),
+            page: view.page_size(),
+            stage: view.copies(),
+            seams: self.session.seams(window),
+            seam_places: self.session.seam_places(window).unwrap_or_default(),
+            seam_cut: self.session.seam_cut(window),
+            side: self.session.side_held(window),
+            lit: self.session.side_lit(window),
+            area: (view.area().width, view.area().height, view.area().scale),
+            boxes: view
+                .boxes_shown()
+                .then(|| {
+                    view.page_boxes()
+                        .and_then(|boxes| boxes.as_ref().ok().copied())
+                })
+                .flatten(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// a path that is not Unicode, for a window with no document: no panic, and the
+    /// window's message is `open.path`.
+    #[cfg(unix)]
+    #[test]
+    fn path_not_unicode() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{Registrar, ViewExtension};
+        use ifpdf_view_drawing::EngineRender;
+
+        use super::{OpenFrom, Shell};
+
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(EngineRender), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        shell.open_path(
+            window,
+            Path::new(OsStr::from_bytes(b"\xff.pdf")),
+            OpenFrom::Drop,
+        );
+        shell.settle();
+        let view = shell.session().view(window).expect("the window has a view");
+        assert_eq!(view.message().map(|error| error.code), Some("open.path"));
+        assert!(view.document().is_none());
+    }
+
+
+
+
+    #[test]
+    fn a_command_with_nothing_to_act_on_is_gray() {
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{Invocation, Origin, Registrar, ViewExtension};
+        use ifpdf_view_drawing::EngineRender;
+        use ifpdf_view_extension as wire;
+        use serde_json::json;
+
+        use super::{OpenFrom, Shell, ToolbarEntry};
+        use crate::menu::{Item, Platform, model};
+
+        /// Reads a format of one black page.
+        struct Flat;
+        impl wire::Guest for Flat {
+            fn declare(&self) -> wire::Declaration {
+                let format = wire::FormatDecl {
+                    id: "sample.flat".to_string(),
+                    name: "Flat".to_string(),
+                    extensions: vec!["flat".to_string()],
+                    starts: Vec::new(),
+                    gives: wire::Gives::Pages,
+                };
+                wire::Declaration {
+                    about: wire::About {
+                        id: "sample".to_string(),
+                        ..Default::default()
+                    },
+                    formats: vec![format],
+                    ..Default::default()
+                }
+            }
+            fn handle(
+                &mut self,
+                reach: &mut dyn wire::Reach,
+                request: wire::Request,
+            ) -> Result<wire::Response, wire::Failure> {
+                match request {
+                    wire::Request::Describe { .. } => {
+                        let ink = wire::SheetInk {
+                            name: "Black".to_string(),
+                            cmyk: None,
+                        };
+                        let page = wire::Sheet {
+                            name: None,
+                            size: [4.0; 2],
+                            bleed: None,
+                            trim: None,
+                            inks: vec![0],
+                        };
+                        let sheets = wire::Sheets {
+                            pages: vec![page],
+                            inks: vec![ink],
+                        };
+                        let pages = wire::Described::Pages(sheets);
+                        Ok(wire::Response::Described(pages))
+                    }
+                    wire::Request::Draw { region, .. } => {
+                        let [left, top, right, bottom] = region;
+                        let samples = (right - left) * (bottom - top);
+                        reach.plate(0, vec![255; samples as usize])?;
+                        Ok(wire::Response::Done)
+                    }
+                    _ => Ok(wire::Response::Done),
+                }
+            }
+        }
+
+        /// The menus' and the toolbar's commands that are gray, a submenu's too.
+        fn gray(shell: &Shell, window: ifpdf_view_commands::WindowId) -> Vec<String> {
+            fn of(items: &[Item], gray: &mut Vec<String>) {
+                for item in items {
+                    match item {
+                        Item::Run {
+                            run,
+                            enabled: false,
+                            ..
+                        } if run.id != "tool.pick" => {
+                            gray.push(format!("{} {}", run.id, run.settings));
+                        }
+                        Item::Submenu { items, .. } => of(items, gray),
+                        _ => {}
+                    }
+                }
+            }
+            let mut gray = Vec::new();
+            for menu in model(shell, window, Platform::Linux) {
+                of(&menu.items, &mut gray);
+            }
+            for (_, entry) in shell.frame(window, Platform::Linux).toolbar {
+                if let ToolbarEntry::Button(item) = entry
+                    && !item.enabled
+                    && item.run.id != "tool.pick"
+                {
+                    gray.push(format!("the button {}", item.run.id));
+                }
+            }
+            gray.sort();
+            gray
+        }
+
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        registrar
+            .guest_made(Origin::BuiltIn, Arc::new(|| Box::new(Flat)))
+            .expect("the reader registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(EngineRender), None, None)
+            .expect("the shell starts");
+        shell.set_map(false);
+        let window = shell.open_window();
+        let before = gray(&shell, window);
+        let path = std::env::temp_dir().join(format!("ifpdf-gray-{}.flat", std::process::id()));
+        std::fs::write(&path, b"flat").expect("the file is written");
+        shell.open_path(window, &path, OpenFrom::Drop);
+        shell.settle();
+        let _ = std::fs::remove_file(&path);
+        let commands = ["view.smoothing", "view.wireframe"];
+        let mut expected: Vec<String> = (commands.iter())
+            .flat_map(|id| [format!("{id} {{}}"), format!("the button {id}")])
+            .chain(["off", "2x2", "4x4"].map(|mode| {
+                let settings = json!({ "mode": mode });
+                format!("view.smoothing.set {settings}")
+            }))
+            .chain(before)
+            .collect();
+        expected.sort();
+        assert_eq!(gray(&shell, window), expected);
+
+        let state = |shell: &Shell| {
+            let view = shell.session().view(window).expect("the window");
+            (view.smoothing(), view.mode(), view.message().cloned())
+        };
+        let as_opened = state(&shell);
+        assert_eq!(as_opened.2, None);
+        for id in ["view.smoothing", "view.wireframe"] {
+            let registry = shell.registrar().registry();
+            let spec = (registry.specs()).find(|spec| spec.id.as_str() == id);
+            let chord = spec.and_then(|spec| spec.chord).expect("its key");
+            let event = ifpdf_view_commands::KeyEvent {
+                key: chord.key,
+                mods: chord.mods,
+                text: String::new(),
+            };
+            shell.key(window, chord, &event);
+            shell.settle();
+            assert_eq!(state(&shell), as_opened, "{id} by its key");
+        }
+        let settings = json!({ "mode": "off" });
+        let id = "view.smoothing.set".to_string();
+        shell.run(window, Invocation { id, settings });
+        assert_eq!(state(&shell), as_opened);
+    }
+
+    /// a module's mode is a button of the modes' switch, between View's own; its other
+    /// buttons, at the switch's place and at the next, do not cut the switch in two.
+    #[test]
+    fn a_modules_mode_stands_in_the_switch() {
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{Registrar, ViewExtension};
+        use ifpdf_view_extension as wire;
+        use serde_json::json;
+
+        use super::{Platform, Shell, ToolbarEntry};
+        use crate::view::tests::Stub;
+
+        struct Shop;
+
+        impl wire::Guest for Shop {
+            fn declare(&self) -> wire::Declaration {
+                let button = |id: &str, order| wire::CommandDecl {
+                    id: id.to_string(),
+                    settings: json!({ "type": "object" }),
+                    output: json!({ "type": "object" }),
+                    toolbar: Some(wire::Button {
+                        place: wire::ToolbarPlace {
+                            group: 1,
+                            order,
+                            apart: false,
+                            yields: 1,
+                        },
+                        icon: wire::Icon::default(),
+                    }),
+                    ..Default::default()
+                };
+                wire::Declaration {
+                    about: wire::About {
+                        id: "shop".to_string(),
+                        name: "command-shop-mode".to_string(),
+                        ..Default::default()
+                    },
+                    commands: vec![button("shop.beside", 14), button("shop.next", 15)],
+                    modes: vec![wire::ModeDecl {
+                        id: "shop.mode".to_string(),
+                        ..Default::default()
+                    }],
+                    treats: vec![wire::Field::Outlines],
+                    ..Default::default()
+                }
+            }
+            fn handle(
+                &mut self,
+                _reach: &mut dyn wire::Reach,
+                _request: wire::Request,
+            ) -> Result<wire::Response, wire::Failure> {
+                Ok(wire::Response::Done)
+            }
+        }
+
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        registrar
+            .guest_module(Arc::new(|| Box::new(Shop)))
+            .expect("the module registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        let toolbar: Vec<_> = (shell.frame(window, Platform::Linux).toolbar.into_iter())
+            .map(|(_, entry)| match entry {
+                ToolbarEntry::Button(item) => (item.run.id, item.switch.is_some()),
+                _ => (String::new(), false),
+            })
+            .collect();
+        for own in ["shop.beside", "shop.next"] {
+            assert!(toolbar.iter().any(|(id, _)| id == own), "{own}");
+        }
+        let first = (toolbar.iter().position(|(_, switch)| *switch)).expect("the switch");
+        let switch: Vec<&str> = (toolbar[first..].iter())
+            .take_while(|(_, switch)| *switch)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(switch, ["view.preview", "shop.mode", "view.wireframe"]);
+        let all = toolbar.iter().filter(|(_, switch)| *switch).count();
+        assert_eq!(all, switch.len(), "side by side");
+    }
+
+    /// a curve file dropped while Simulate Flexo is the tool runs
+    /// `flexo.curve`, in capitals too; from the command line, or with the tool off, `file.open`,
+    /// as does a PDF dropped with the tool on.
+    #[test]
+    fn a_curve_file_dropped() {
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{FLEXO, Invocation, Registrar, ViewExtension};
+        use ifpdf_view_document::testing::made_csv;
+        use serde_json::json;
+
+        use super::{OpenFrom, Shell};
+        use crate::view::tests::{File, Stub, three_pages};
+
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        let pdf = File::new("curve-drop", &three_pages());
+        shell.open_path(window, pdf.path(), OpenFrom::CommandLine);
+        shell.settle();
+        let folder = std::env::temp_dir().join(format!("ifpdf-134-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let [lower, upper] = ["press.csv", "LOUD.CSV"].map(|name| {
+            let path = folder.join(name);
+            std::fs::write(&path, made_csv()).expect("written");
+            path
+        });
+        let pick = |shell: &mut Shell, on: bool| {
+            let settings = json!({ "id": FLEXO, "on": on });
+            let id = "check.pick".to_string();
+            shell.run(window, Invocation { id, settings });
+        };
+        // What a drop or an opening of `path` from `from` ran: what ends at once is not seen
+        // (an opening may end in the poll of its own run).
+        let dropped = |shell: &mut Shell, path: &std::path::Path, from: OpenFrom| {
+            shell.ran.clear();
+            shell.open_paths(window, &[path.to_path_buf()], from);
+            shell.settle();
+            std::mem::take(&mut shell.ran)
+        };
+        let text = |path: &std::path::Path| path.to_str().expect("a Unicode path").to_string();
+        let loaded = |path: &std::path::Path| {
+            let settings = json!({ "path": text(path) });
+            let id = "flexo.curve".to_string();
+            vec![Invocation { id, settings }]
+        };
+        let opened = |path: &std::path::Path| vec![Invocation::open_path(&text(path))];
+        pick(&mut shell, true);
+        assert_eq!(dropped(&mut shell, &lower, OpenFrom::Drop), loaded(&lower));
+        assert_eq!(dropped(&mut shell, &upper, OpenFrom::Drop), loaded(&upper));
+        let command_line = dropped(&mut shell, &lower, OpenFrom::CommandLine);
+        assert_eq!(command_line, opened(&lower), "from the command line");
+        shell.open_path(window, pdf.path(), OpenFrom::CommandLine);
+        shell.settle();
+        pick(&mut shell, true);
+        let pdf_dropped = dropped(&mut shell, pdf.path(), OpenFrom::Drop);
+        assert_eq!(pdf_dropped, opened(pdf.path()), "a PDF");
+        pick(&mut shell, false);
+        let off = dropped(&mut shell, &lower, OpenFrom::Drop);
+        assert_eq!(off, opened(&lower), "the tool off");
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// pointer events in the timing log. With the Hand, a press, three moves and
+    /// a release over the page, ten moves with no button, then a press: five lines for the
+    /// drag, then the last press's with `moves` 10; only the moves carry `a` (the pan each
+    /// made); every `handler_ms` at least 0, the moves' over 0.
+    #[test]
+    fn pointer_events_of_a_drag_are_logged() {
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{
+            Button, Invocation, Mods, PointerEvent, PointerKind, Registrar, SurfacePoint,
+            ViewExtension,
+        };
+        use serde_json::json;
+
+        use super::{Input, OpenFrom, Shell};
+        use crate::view::tests::{File, Stub, three_pages};
+
+        let file = File::new("pointer-log", &three_pages());
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        shell.input(
+            window,
+            Input::Area {
+                width: 800.0,
+                height: 600.0,
+                scale: 1.0,
+            },
+        );
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        shell.run(
+            window,
+            Invocation {
+                id: "view.zoom.set".to_string(),
+                settings: json!({ "scale": 4.0 }),
+            },
+        );
+        shell.run(
+            window,
+            Invocation {
+                id: "tool.pick".to_string(),
+                settings: json!({ "id": "view.hand" }),
+            },
+        );
+        shell.settle();
+        assert_eq!(shell.session().tool(window), Some("view.hand"));
+        let send = |shell: &mut Shell, kind, button, x: f64| {
+            let event = PointerEvent {
+                kind,
+                button,
+                mods: Mods::default(),
+                surface: SurfacePoint { x, y: 300.0 },
+                page: None,
+            };
+            shell.input(window, Input::Pointer(event));
+        };
+        let primary = Some(Button::Primary);
+        send(&mut shell, PointerKind::Down, primary, 400.0);
+        for step in 1..=3 {
+            send(
+                &mut shell,
+                PointerKind::Move,
+                None,
+                400.0 - 20.0 * f64::from(step),
+            );
+        }
+        send(&mut shell, PointerKind::Up, primary, 340.0);
+        for step in 0..10 {
+            send(&mut shell, PointerKind::Move, None, 300.0 + f64::from(step));
+        }
+        send(&mut shell, PointerKind::Down, primary, 310.0);
+        let lines: Vec<_> = shell
+            .session()
+            .timing()
+            .events()
+            .into_iter()
+            .filter(|event| event.name == "pointer")
+            .collect();
+        let kinds: Vec<&str> = lines.iter().filter_map(|e| e.text("kind")).collect();
+        assert_eq!(kinds, ["down", "move", "move", "move", "up", "down"]);
+        for (line, kind) in lines.iter().zip(&kinds) {
+            assert_eq!(line.get("a").is_some(), *kind == "move", "{line:?}");
+            let handler = line.ms("handler_ms").expect("handler_ms");
+            assert!(handler >= 0.0, "{line:?}");
+            if *kind == "move" {
+                assert!(handler > 0.0, "{line:?}");
+            }
+        }
+        assert_eq!(lines[5].int("moves"), Some(10));
+        assert!(lines[..5].iter().all(|line| line.get("moves").is_none()));
+    }
+
+    /// the zoom field's data on the stub: at a display scale of 2 (the rows past the
+    /// zoom limit left out, the text the status line's), the marks after Natural Size and
+    /// after a row's pick; a new window at scale 1 with no document.
+    #[test]
+    fn the_zoom_field_data() {
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{
+            Invocation, Language, Registrar, TextKey, ViewExtension, ZOOM_FIT, ZOOM_NATURAL,
+            ZOOM_PIXELS,
+        };
+
+        use super::{Input, OpenFrom, Shell, ZoomShown};
+        use crate::menu::{Item, Platform};
+        use crate::view::tests::{File, Stub, three_pages};
+
+        let file = File::new("zoom-data", &three_pages());
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let title = |shell: &Shell, id: ifpdf_view_commands::CommandId| {
+            shell
+                .texts()
+                .get(&Language::ENGLISH, &TextKey::command_title(id), &[])
+                .expect("the title exists")
+        };
+        let modes = [ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS].map(|id| title(&shell, id));
+        // The list's titles, "-" for the separator, and the checked rows' titles.
+        let rows = |zoom: &ZoomShown| -> Vec<String> {
+            zoom.list
+                .iter()
+                .map(|item| match item {
+                    Item::Run { title, .. } => title.clone(),
+                    _ => "-".to_string(),
+                })
+                .collect()
+        };
+        let checked = |zoom: &ZoomShown| -> Vec<String> {
+            zoom.list
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Run {
+                        title,
+                        checked: Some(true),
+                        ..
+                    } => Some(title.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let window = shell.open_window();
+        shell.input(
+            window,
+            Input::Area {
+                width: 800.0,
+                height: 600.0,
+                scale: 2.0,
+            },
+        );
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        let zoom = shell.frame(window, Platform::Linux).zoom;
+        let status = shell.shown(window).status;
+        assert_eq!(
+            status.split("   ").nth(1),
+            Some(zoom.text.as_str()),
+            "the field's text is the status line's zoom part: {status}"
+        );
+        let list = rows(&zoom);
+        assert_eq!(list[..4], [&modes[..], &["-".to_string()]].concat());
+        assert_eq!(list.len(), 4 + 8, "eight percentages at scale 2: {list:?}");
+        assert_eq!(list.last().map(String::as_str), Some("3200 %"));
+        assert_eq!(checked(&zoom), [modes[0].clone()]);
+
+        shell.run(window, Invocation::bare(ZOOM_NATURAL.as_str()));
+        shell.settle();
+        let zoom = shell.frame(window, Platform::Linux).zoom;
+        assert_eq!(zoom.text, "100 %");
+        assert_eq!(
+            checked(&zoom),
+            [modes[1].clone()],
+            "Natural Size, not 100 %"
+        );
+
+        let four = zoom
+            .list
+            .iter()
+            .find_map(|item| match item {
+                Item::Run { title, run, .. } if title == "400 %" => Some(run.clone()),
+                _ => None,
+            })
+            .expect("a 400 % row");
+        shell.run(window, four);
+        shell.settle();
+        let zoom = shell.frame(window, Platform::Linux).zoom;
+        assert_eq!(zoom.text, "400 %");
+        assert_eq!(checked(&zoom), ["400 %"]);
+
+        let other = shell.open_window();
+        let zoom = shell.frame(other, Platform::Linux).zoom;
+        assert_eq!(zoom.text, "");
+        let list = rows(&zoom);
+        assert_eq!(list[..4], [&modes[..], &["-".to_string()]].concat());
+        assert_eq!(list.len(), 4 + 9, "nine percentages at scale 1: {list:?}");
+        assert_eq!(checked(&zoom), [modes[0].clone()]);
+    }
+
+    use std::sync::Arc;
+
+    use ifpdf_view_commands::{
+        Button, Chord, Invocation, Key, KeyEvent, Mods, NavigatorAct, PointerEvent, PointerKind,
+        Registrar, Shape, SurfacePoint, ViewExtension, WindowId,
+    };
+    use serde_json::{Value, json};
+
+    use super::{Input, OpenFrom, Shell, Turn};
+    use crate::view::tests::{File, Stub, three_pages};
+
+    /// A shell with the three pages open in a window of 800 × 600 at display scale 1.
+    fn real_size_shell(
+        name: &str,
+    ) -> (
+        Shell,
+        ifpdf_view_commands::WindowId,
+        crate::view::tests::File,
+    ) {
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{Registrar, ViewExtension};
+
+        use super::{Input, OpenFrom};
+        use crate::view::tests::{File, Stub, three_pages};
+
+        let file = File::new(name, &three_pages());
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        let area = Input::Area {
+            width: 800.0,
+            height: 600.0,
+            scale: 1.0,
+        };
+        shell.input(window, area);
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        (shell, window, file)
+    }
+
+
+
+
+    #[test]
+    fn the_same_files_again() {
+        use ifpdf_view_commands::Invocation;
+        use ifpdf_view_commands::reopen::Reopen;
+        use serde_json::json;
+
+        use super::{Input, OpenFrom};
+
+        let area = || Input::Area {
+            width: 800.0,
+            height: 600.0,
+            scale: 1.0,
+        };
+        let look = |shell: &Shell, window| {
+            let view = shell.session().view(window).expect("a view");
+            let middle = view.page_point([400.0, 300.0]).expect("a page");
+            (
+                view.document_name().map(str::to_string),
+                view.page(),
+                view.orientation(),
+                view.scale(),
+                middle.map(|at| (at * 100.0).round()),
+            )
+        };
+        let (mut shell, back, one) = real_size_shell("again-one");
+        let front = shell.open_window();
+        let two = crate::view::tests::File::new("again-two", &crate::view::tests::three_pages());
+        shell.input(front, area());
+        shell.open_path(front, two.path(), OpenFrom::CommandLine);
+        shell.settle();
+        for (id, settings) in [
+            ("view.page.next", json!({})),
+            ("view.turn.clockwise", json!({})),
+            ("view.zoom.set", json!({ "percent": 300.0 })),
+        ] {
+            let id = id.to_string();
+            shell
+                .try_run(front, Invocation { id, settings })
+                .expect("runs");
+        }
+        shell.session.pan(front, -37.0, 21.0);
+        shell.set_front(front);
+        let kept = shell.session().windows_to_reopen(1000);
+        let folder = std::env::temp_dir().join(format!("ifpdf-view-again-{}", std::process::id()));
+        kept.write(&folder).expect("written");
+        let read = Reopen::claim(&folder, 1001).expect("read");
+        std::fs::remove_dir_all(&folder).ok();
+        assert_eq!(read, kept);
+        let looks = [look(&shell, front), look(&shell, back)];
+        assert_ne!(looks[0].1, looks[1].1, "two different places");
+
+        let again = |windows: usize| {
+            let (mut shell, window, _file) = real_size_shell("again-start");
+            shell.close_window(window);
+            let windows: Vec<_> = (0..windows).map(|_| shell.open_window()).collect();
+            for window in &windows {
+                shell.input(*window, area());
+            }
+            shell.reopen(&windows, &read);
+            shell.settle();
+            let looks: Vec<_> = windows.iter().map(|window| look(&shell, *window)).collect();
+            let told = shell
+                .session()
+                .view(windows[0])
+                .and_then(|view| view.message().cloned());
+            (looks, told)
+        };
+        let gone = |name: &str| {
+            Some(ifpdf_view_commands::Error::new("reopen.gone").arg("files", name.to_string()))
+        };
+        let name = one
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("a name");
+        assert_eq!(again(2), (looks.to_vec(), None));
+        assert_eq!(again(1), (looks[..1].to_vec(), gone(name)));
+        std::fs::remove_file(one.path()).expect("deleted");
+        assert_eq!(again(1), (looks[..1].to_vec(), gone(name)));
+    }
+
+
+    fn display(wide: bool) -> ifpdf_view_commands::Display {
+        let (name, logical, reported) = if wide {
+            ("Wide", [5120.0, 1440.0], [1204.1, 338.7])
+        } else {
+            ("Built-in", [1496.0, 967.0], [345.4, 223.3])
+        };
+        ifpdf_view_commands::Display {
+            name: name.to_string(),
+            logical,
+            reported: Some(reported),
+        }
+    }
+
+    /// every place that shows the zoom says the percent of the real size, a row
+    /// and a typed percent go as percents, 100 % is Natural Size, and a move across displays lays
+    /// the view out once.
+    #[test]
+    fn the_percent_is_of_the_real_size() {
+        use ifpdf_view_commands::timing::Value;
+        use ifpdf_view_commands::{
+            Content, Invocation, NAVIGATOR, PanelView, Text, ZOOM_NATURAL, ZOOM_SET, Zoom,
+        };
+        use serde_json::json;
+
+        use crate::menu::{Item, Platform};
+
+        let (mut shell, window, _file) = real_size_shell("real-size");
+        shell.set_display(window, Some(display(true)));
+        shell.run(window, Invocation::bare(ZOOM_NATURAL.as_str()));
+        shell.settle();
+        let scale = |shell: &Shell| shell.session().view(window).expect("a view").scale();
+        assert!((scale(&shell) - 1.5).abs() < 1e-3, "{}", scale(&shell));
+        let navigator = |shell: &Shell| {
+            let registrar = shell.registrar();
+            let mut panels = registrar.panels();
+            let (_, panel) = panels
+                .find(|(_, panel)| panel.spec().id == NAVIGATOR)
+                .expect("the navigator");
+            let cx = PanelView::new(shell.session(), window);
+            match panel.content(&cx) {
+                Content::List(items) => match items.last() {
+                    Some(Content::ZoomRow {
+                        text: Text::Message { args, .. },
+                        ..
+                    }) => args[0].1.clone(),
+                    other => panic!("a zoom row: {other:?}"),
+                },
+                other => panic!("a list: {other:?}"),
+            }
+        };
+        let zoom = shell.frame(window, Platform::Linux).zoom;
+        let status = shell.shown(window).status;
+        assert_eq!(status.split("   ").nth(1), Some("100 %"), "{status}");
+        assert_eq!(zoom.text, "100 %");
+        assert_eq!(navigator(&shell), "100");
+        let row = shell
+            .session()
+            .timing()
+            .last(window)
+            .expect("an action row");
+        assert_eq!(row.zoom.round(), 100.0, "the Timing panel's row");
+        let events = shell.session().timing().events();
+        let last = events.iter().rev().find(|event| event.name == "view");
+        let zoom_of = |event: &ifpdf_view_commands::timing::Event| match event.get("zoom") {
+            Some(Value::Num(zoom)) => *zoom,
+            other => panic!("a zoom: {other:?}"),
+        };
+        assert_eq!(zoom_of(last.expect("a view event")).round(), 100.0);
+
+        let row = |zoom: &super::ZoomShown, title: &str| {
+            zoom.list.iter().find_map(|item| match item {
+                Item::Run { title: t, run, .. } if t == title => Some(run.clone()),
+                _ => None,
+            })
+        };
+        let two = row(&zoom, "200 %").expect("a 200 % row");
+        assert_eq!(two.settings, json!({ "percent": 200.0 }));
+        shell.run(window, two);
+        shell.settle();
+        assert!((scale(&shell) - 3.0).abs() < 1e-3, "{}", scale(&shell));
+        let set = |percent: f64| Invocation {
+            id: ZOOM_SET.as_str().to_string(),
+            settings: json!({ "percent": percent }),
+        };
+        shell.run(window, set(50.0));
+        shell.settle();
+        assert!((scale(&shell) - 0.75).abs() < 1e-3, "{}", scale(&shell));
+        shell.run(window, set(100.0));
+        shell.settle();
+        let view = shell.session().view(window).expect("a view");
+        assert_eq!(view.zoom(), Zoom::Natural(None));
+
+        let areas = |shell: &Shell| {
+            let events = shell.session().timing().events();
+            events.iter().filter(|event| event.name == "area").count()
+        };
+        let before = areas(&shell);
+        shell.set_place(window, 800.0, 600.0, 2.0, Some(display(false)));
+        shell.settle();
+        assert_eq!(areas(&shell), before + 1, "one layout");
+        let natural = 1496.0 * 25.4 / 345.4 / 72.0;
+        assert!((scale(&shell) - natural).abs() < 1e-9, "{}", scale(&shell));
+        assert_eq!(shell.frame(window, Platform::Linux).zoom.text, "100 %");
+        let three = Invocation {
+            id: ZOOM_SET.as_str().to_string(),
+            settings: json!({ "scale": 3.0 }),
+        };
+        shell.run(window, three);
+        shell.settle();
+        let zoom = shell.frame(window, Platform::Linux).zoom;
+        assert_eq!(zoom.text, "196 %");
+        assert!(row(&zoom, "1600 %").is_some(), "level 48.9");
+        assert!(row(&zoom, "3200 %").is_none(), "level 97.8");
+    }
+
+    /// "Display size unknown" after the zoom part for a display reported without
+    /// a usable size, and only then.
+    #[test]
+    fn the_display_size_unknown_is_said() {
+        let (mut shell, window, _file) = real_size_shell("size-unknown");
+        let word = "Display size unknown";
+        assert!(!shell.shown(window).status.contains(word), "no display");
+        let unsized_display = ifpdf_view_commands::Display {
+            reported: None,
+            ..display(true)
+        };
+        shell.set_display(window, Some(unsized_display.clone()));
+        let status = shell.shown(window).status;
+        let parts: Vec<&str> = status.split("   ").collect();
+        assert_eq!(parts.get(2), Some(&word), "after the zoom part: {status}");
+        shell.set_display(window, None);
+        assert!(!shell.shown(window).status.contains(word), "none reported");
+        let size =
+            serde_json::json!({ "display": unsized_display, "drawn": 100.0, "length": 98.0 });
+        shell.set_display(window, Some(unsized_display));
+        let run = ifpdf_view_commands::Invocation {
+            id: ifpdf_view_commands::APP_DISPLAY_SIZE.as_str().to_string(),
+            settings: size,
+        };
+        shell.run(window, run);
+        assert!(!shell.shown(window).status.contains(word), "a width kept");
+        let view = shell.session().view(window).expect("a view");
+        assert_eq!(
+            view.measure(),
+            Some(ifpdf_view_commands::display::Measure::Ruler)
+        );
+    }
+
+    /// the status bar tells a save that succeeded by the file's name, without a document
+    /// and with one, until the next command of the person's: a row under the pointer runs none. A
+    /// command between a failed save and the next one leaves the failure to be taken back.
+    #[test]
+    fn the_status_tells_a_save() {
+        let file = File::new("152-save", &three_pages());
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        let log = |name: &str| {
+            let name = format!("152-{name}-{}.jsonl", std::process::id());
+            (std::env::temp_dir().join(&name), format!("Saved: {name}"))
+        };
+        let save = |shell: &mut Shell, to: &std::path::Path| {
+            let settings = json!({ "path": to.to_str().expect("a path of Unicode") });
+            let id = "log.save".to_string();
+            shell.run(window, Invocation { id, settings });
+            while shell.session().saving() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                shell.poll();
+            }
+        };
+        let zoom = || Invocation {
+            id: "view.zoom.set".to_string(),
+            settings: json!({ "scale": 2.0 }),
+        };
+        let last = |shell: &Shell| {
+            let status = shell.shown(window).status;
+            status.split("   ").last().unwrap_or_default().to_string()
+        };
+
+        let (path, word) = log("without");
+        save(&mut shell, &path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(last(&shell), word, "without a document");
+
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        save(&mut shell, file.path());
+        let shown = shell.shown(window);
+        assert!(!shown.message.is_empty(), "the open file is refused");
+        assert!(!shown.status.contains("Saved"), "{}", shown.status);
+        shell.input(window, Input::Run(zoom()));
+        let (path, word) = log("with");
+        save(&mut shell, &path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(shell.shown(window).message, "", "the failure taken back");
+        assert_eq!(last(&shell), word, "with a document");
+        shell.input(window, Input::Hover(zoom()));
+        assert_eq!(last(&shell), word, "under the pointer");
+        shell.input(window, Input::Run(zoom()));
+        let status = shell.shown(window).status;
+        assert!(!status.contains("Saved"), "after a command: {status}");
+    }
+
+    /// the session's measuring flag follows the window's tool, whatever
+    /// Alt says: set with the Tape Measure, clear with the Hand, Alt held with the Hand or not.
+    #[test]
+    fn measuring_follows_the_tool() {
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{Invocation, Mods, Registrar, ViewExtension};
+        use serde_json::json;
+
+        use super::{OpenFrom, Shell};
+        use crate::view::tests::{File, Stub, three_pages};
+
+        let file = File::new("measuring", &three_pages());
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        let pick = |shell: &mut Shell, id: &str| {
+            shell.run(
+                window,
+                Invocation {
+                    id: "tool.pick".to_string(),
+                    settings: json!({ "id": id }),
+                },
+            );
+        };
+        pick(&mut shell, "view.tape");
+        assert!(shell.session().measuring(window), "the Tape Measure");
+        pick(&mut shell, "view.hand");
+        assert!(!shell.session().measuring(window), "the Hand");
+        let alt = Mods {
+            alt: true,
+            ..Mods::NONE
+        };
+        shell.modifiers(window, alt);
+        assert!(!shell.session().measuring(window), "Alt with the Hand");
+        shell.modifiers(window, Mods::NONE);
+        pick(&mut shell, "view.tape");
+        assert!(shell.session().measuring(window), "the Tape Measure again");
+    }
+
+    const NONE: Mods = Mods::NONE;
+    const SHIFT: Mods = Mods {
+        shift: true,
+        ..Mods::NONE
+    };
+    const PRIMARY: Option<Button> = Some(Button::Primary);
+    const SECONDARY: Option<Button> = Some(Button::Secondary);
+    const MIDDLE: Option<Button> = Some(Button::Middle);
+
+    /// a line in progress of the Tape Measure, set aside under another tool, is drawn while
+    /// its extension is on alone, and is found again once it is switched on.
+    #[test]
+    fn a_tool_set_aside_is_hidden_with_its_extension() {
+        let file = File::new("152-aside", &three_pages());
+        let mut rig = Rig::new(&file, "view.tape");
+        rig.click(NONE, [300.0, 200.0]);
+        rig.run("tool.pick", json!({ "id": "view.hand" }));
+        let marks = |rig: &Rig| rig.shell.shown(rig.window).overlay;
+        let aside = marks(&rig);
+        assert!(!aside.is_empty(), "the first end under the Hand");
+        rig.run("tool.pick", json!({ "id": "view.tape" }));
+        let tape = rig.shell.session().owner("view.tape").expect("its owner");
+        rig.run("app.extension", json!({ "id": tape, "on": false }));
+        assert!(marks(&rig).is_empty(), "its extension is off");
+        rig.run("app.extension", json!({ "id": tape, "on": true }));
+        assert!(marks(&rig) == aside, "the first end again");
+    }
+
+    /// Two places of the surface, apart by the rounding of the page's points alone.
+    #[track_caller]
+    fn near(a: [f64; 2], b: [f64; 2]) {
+        assert!(
+            (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6,
+            "{a:?} is not {b:?}"
+        );
+    }
+
+    /// A window at 400 %, page 1 wider and higher than the area, `tool` in hand with its
+    /// switch on: the box is 4 times, so a step is a quarter of a pixel.
+    struct Rig {
+        shell: Shell,
+        window: WindowId,
+    }
+
+    impl Rig {
+        fn new(file: &File, tool: &str) -> Rig {
+            let mut registrar = Registrar::new();
+            registrar
+                .add(&ViewExtension)
+                .expect("View's extension registers");
+            let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+                .expect("the shell starts");
+            let window = shell.open_window();
+            let area = Input::Area {
+                width: 800.0,
+                height: 600.0,
+                scale: 1.0,
+            };
+            shell.input(window, area);
+            shell.open_path(window, file.path(), OpenFrom::CommandLine);
+            shell.settle();
+            let mut rig = Rig { shell, window };
+            rig.run("view.zoom.set", json!({ "scale": 4.0 }));
+            rig.run("gauge.snap", json!({ "on": false }));
+            rig.switch(tool);
+            rig.run("tool.pick", json!({ "id": tool }));
+            rig
+        }
+
+        fn run(&mut self, id: &str, settings: Value) {
+            let id = id.to_string();
+            self.shell.run(self.window, Invocation { id, settings });
+            self.shell.settle();
+        }
+
+        fn switch(&mut self, tool: &str) {
+            self.run("tool.deeper", json!({ "tool": tool, "on": true }));
+        }
+
+        fn send(&mut self, kind: PointerKind, button: Option<Button>, mods: Mods, at: [f64; 2]) {
+            let event = PointerEvent {
+                kind,
+                button,
+                mods,
+                surface: SurfacePoint { x: at[0], y: at[1] },
+                page: None,
+            };
+            self.shell.input(self.window, Input::Pointer(event));
+        }
+
+        fn go(&mut self, at: [f64; 2]) {
+            self.send(PointerKind::Move, None, NONE, at);
+        }
+
+        fn click(&mut self, mods: Mods, at: [f64; 2]) {
+            self.send(PointerKind::Down, PRIMARY, mods, at);
+            self.send(PointerKind::Up, PRIMARY, mods, at);
+        }
+
+        fn arrows(&mut self, key: Key, mods: Mods, times: usize) {
+            for _ in 0..times {
+                let event = KeyEvent {
+                    key,
+                    mods,
+                    text: String::new(),
+                };
+                let taken = self.shell.key(self.window, Chord { key, mods }, &event);
+                assert!(taken, "the box's {key:?}");
+            }
+        }
+
+        /// Where the box's point shows.
+        fn aim(&self) -> [f64; 2] {
+            let shown = self.shell.session().deeper(self.window).expect("the box");
+            assert_eq!(shown.times, 4);
+            shown.at
+        }
+
+        /// Where the point of page 1 shows.
+        fn surface(&self, x: f64, y: f64) -> [f64; 2] {
+            let view = self.shell.session().view(self.window).expect("a view");
+            let shown = view.shown_point(x, y).expect("of the page");
+            view.area_point(shown).expect("shown")
+        }
+
+        /// The place a run's settings name by the fields `x` and `y`.
+        fn place(&self, run: &Value, x: &str, y: &str) -> [f64; 2] {
+            let of = |key: &str| run[key].as_f64().expect("a number");
+            self.surface(of(x), of(y))
+        }
+
+        /// The settings of the runs of `id` from the run number `from` on.
+        fn since(&self, from: usize, id: &str) -> Vec<Value> {
+            (self.shell.ran[from..].iter())
+                .filter(|run| run.id == id)
+                .map(|run| run.settings.clone())
+                .collect()
+        }
+
+        /// The settings of the last run, which is of `id`.
+        #[track_caller]
+        fn last(&self, id: &str) -> Value {
+            let run = self.shell.ran.last().expect("a run");
+            assert_eq!(run.id, id);
+            run.settings.clone()
+        }
+
+        /// The ends of the line the tool draws.
+        fn drawn(&self) -> [[f64; 2]; 2] {
+            let overlay = self.shell.shown(self.window).overlay;
+            let [from, to] = overlay
+                .iter()
+                .find_map(|mark| match mark.shape {
+                    Shape::Line(from, to) => Some([from, to]),
+                    _ => None,
+                })
+                .expect("a line is drawn");
+            [self.surface(from[0], from[1]), self.surface(to[0], to[1])]
+        }
+
+        /// The two places of a `tape.set` or a `gauge.set`.
+        fn ends(&self, run: &Value) -> [[f64; 2]; 2] {
+            [
+                self.place(run, "from_x", "from_y"),
+                self.place(run, "to_x", "to_y"),
+            ]
+        }
+    }
+
+    /// the arrows move the point of the three tools, and what is put is what the
+    /// box shows.
+    #[test]
+    fn the_arrows_move_the_point() {
+        let file = File::new("nudges", &three_pages());
+        let start = [400.0, 300.0];
+        let moved = |[x, y]: [f64; 2], dx: f64, dy: f64| [x + dx, y + dy];
+
+        // Nothing begun: the steps move the aim alone, a shake keeps it, a click puts it, and a
+        // move of 5 gives the pointer back.
+        for tool in ["view.tape", "view.gauge", "view.meter"] {
+            let mut rig = Rig::new(&file, tool);
+            rig.go(start);
+            let before = rig.aim();
+            let ran = rig.shell.ran.len();
+            rig.arrows(Key::Right, NONE, 3);
+            rig.arrows(Key::Up, NONE, 1);
+            assert_eq!(rig.shell.ran.len(), ran, "{tool}: nothing ran");
+            let aim = rig.aim();
+            near(aim, moved(before, 0.75, -0.25));
+            rig.go([401.0, 301.0]);
+            assert_eq!(rig.aim(), aim, "{tool}: a shake");
+            rig.click(NONE, [401.0, 301.0]);
+            match tool {
+                "view.tape" => {
+                    rig.go([405.0, 300.0]);
+                    near(rig.aim(), [405.0, 300.0]);
+                    assert_eq!(rig.drawn()[0], aim, "the first end");
+                }
+                "view.gauge" => {
+                    rig.go([405.0, 300.0]);
+                    near(rig.aim(), [405.0, 300.0]);
+                    rig.go([405.0, 360.0]);
+                    rig.click(NONE, [405.0, 360.0]);
+                    let run = rig.last("gauge.set");
+                    assert_eq!(rig.ends(&run)[0], aim, "the first line");
+                }
+                _ => {
+                    let run = rig.last("meter.point");
+                    assert_eq!(rig.place(&run, "x", "y"), aim, "the point");
+                    rig.go([405.0, 300.0]);
+                    near(rig.aim(), [405.0, 300.0]);
+                }
+            }
+        }
+
+        // The Tape Measure: the line in progress goes with the arrows, and Shift holds.
+        let mut rig = Rig::new(&file, "view.tape");
+        rig.go(start);
+        rig.click(NONE, start);
+        rig.go([460.0, 320.0]);
+        rig.arrows(Key::Left, NONE, 2);
+        let aim = rig.aim();
+        near(aim, [459.5, 320.0]);
+        assert_eq!(rig.drawn()[1], aim, "the drawn line ends at the aim");
+        rig.send(PointerKind::Move, None, SHIFT, [461.0, 320.0]);
+        let end = rig.aim();
+        assert!(
+            (end[1] - start[1]).abs() < 1e-6 && end[0] > 430.0,
+            "on the ray: {end:?}"
+        );
+        rig.click(SHIFT, [461.0, 320.0]);
+        let line = rig.last("tape.set");
+        assert_eq!(rig.ends(&line)[1], end);
+        near(rig.ends(&line)[0], start);
+        // A held end, the pointer 5 beside it: the end goes by the step from its own place.
+        let pointer = moved(end, 5.0, 0.0);
+        rig.go(pointer);
+        rig.arrows(Key::Down, NONE, 1);
+        let stepped = rig.last("tape.set");
+        near(rig.ends(&stepped)[1], moved(end, 0.0, 0.25));
+        assert_eq!(rig.ends(&stepped)[0], rig.ends(&line)[0]);
+        assert_eq!(rig.aim(), rig.ends(&stepped)[1]);
+        rig.send(PointerKind::Down, PRIMARY, NONE, pointer);
+        rig.arrows(Key::Right, NONE, 4);
+        rig.send(PointerKind::Up, PRIMARY, NONE, pointer);
+        near(rig.ends(&rig.last("tape.set"))[1], moved(end, 1.0, 0.25));
+
+        // The Size Gauge, no size set: a band 2 pixels high.
+        let mut rig = Rig::new(&file, "view.gauge");
+        rig.go(start);
+        let first = rig.aim();
+        rig.click(NONE, start);
+        rig.arrows(Key::Down, NONE, 8);
+        let second = rig.aim();
+        near(second, moved(start, 0.0, 2.0));
+        rig.click(NONE, start);
+        let ends = rig.ends(&rig.last("gauge.set"));
+        assert_eq!(ends, [first, second]);
+
+        // A higher one, its second line clicked where its handle then stands.
+        let mut rig = Rig::new(&file, "view.gauge");
+        rig.go(start);
+        rig.click(NONE, start);
+        rig.go([48.0, 200.0]);
+        rig.click(NONE, [48.0, 200.0]);
+        let band = rig.ends(&rig.last("gauge.set"));
+        let handle = (rig.shell.shown(rig.window).overlay.iter())
+            .find_map(|mark| match mark.shape {
+                Shape::Ring { at } => Some(at),
+                _ => None,
+            })
+            .expect("the handle");
+        assert!(
+            (handle[0] - 48.0).hypot(handle[1] - 200.0) < 8.0,
+            "{handle:?}"
+        );
+        rig.arrows(Key::Down, NONE, 1);
+        let line = rig.ends(&rig.last("gauge.set"));
+        assert_eq!(line[0], band[0], "that line alone moves");
+        near(line[1], moved(band[1], 0.0, 0.25));
+        // By the right button and away from the handle: the line a pixel lower, no menu.
+        let on = [200.0, line[1][1]];
+        rig.go(on);
+        rig.send(PointerKind::Down, SECONDARY, NONE, on);
+        rig.arrows(Key::Down, NONE, 4);
+        rig.send(PointerKind::Up, SECONDARY, NONE, on);
+        assert!(!rig.shell.menus.contains_key(&rig.window), "no menu");
+        let dragged = rig.ends(&rig.last("gauge.set"));
+        // The line is level: its height alone says where it lies.
+        near([0.0, dragged[1][1]], [0.0, line[1][1] + 1.0]);
+        near(dragged[0], line[0]);
+        // From inside the band: both lines a step.
+        rig.go([200.0, 250.0]);
+        rig.arrows(Key::Up, NONE, 1);
+        let whole = rig.ends(&rig.last("gauge.set"));
+        near(whole[0], moved(dragged[0], 0.0, -0.25));
+        near(whole[1], moved(dragged[1], 0.0, -0.25));
+        // A drag by 40 takes the band by 40, and a move of 1 after it is a shake.
+        rig.send(PointerKind::Down, PRIMARY, NONE, [200.0, 250.0]);
+        rig.go([200.0, 290.0]);
+        rig.send(PointerKind::Up, PRIMARY, NONE, [200.0, 290.0]);
+        let carried = rig.ends(&rig.last("gauge.set"));
+        near(carried[0], moved(whole[0], 0.0, 40.0));
+        near(carried[1], moved(whole[1], 0.0, 40.0));
+        let aim = rig.aim();
+        rig.go([200.0, 291.0]);
+        assert_eq!(rig.aim(), aim, "a shake after the drag");
+
+        // A set size: the line in reach takes the band whole.
+        let mut rig = Rig::new(&file, "view.gauge");
+        rig.run("gauge.show", json!({ "size": 5.0 }));
+        rig.go(start);
+        rig.click(NONE, start);
+        let band = rig.ends(&rig.last("gauge.set"));
+        rig.go([200.0, band[1][1]]);
+        rig.arrows(Key::Down, NONE, 1);
+        let stepped = rig.ends(&rig.last("gauge.set"));
+        near(stepped[0], moved(band[0], 0.0, 0.25));
+        near(stepped[1], moved(band[1], 0.0, 0.25));
+
+        // The Inkspector: the held point in reach goes, the second one.
+        let mut rig = Rig::new(&file, "view.meter");
+        rig.go(start);
+        rig.click(NONE, start);
+        rig.go([440.0, 300.0]);
+        rig.click(SHIFT, [440.0, 300.0]);
+        rig.arrows(Key::Down, NONE, 1);
+        let point = rig.last("meter.point");
+        assert_eq!(point["place"], json!(2));
+        near(rig.place(&point, "x", "y"), [440.0, 300.25]);
+        // Beyond reach the arrows go on past it, and Shift takes nothing.
+        let ran = rig.shell.ran.len();
+        rig.go([447.0, 300.25]);
+        for step in 1..=8 {
+            rig.arrows(Key::Left, NONE, 1);
+            near(rig.aim(), [447.0 - 0.25 * f64::from(step), 300.25]);
+        }
+        rig.go([436.0, 300.25]);
+        rig.arrows(Key::Right, SHIFT, 1);
+        near(rig.aim(), [436.25, 300.25]);
+        assert_eq!(rig.since(ran, "meter.point"), Vec::<Value>::new());
+        // An area's corner goes, the opposite one stays.
+        rig.run("meter.mode", json!({ "mode": "area" }));
+        rig.go(start);
+        rig.send(PointerKind::Down, PRIMARY, NONE, start);
+        rig.go([440.0, 330.0]);
+        rig.send(PointerKind::Up, PRIMARY, NONE, [440.0, 330.0]);
+        rig.arrows(Key::Left, NONE, 1);
+        let area = rig.last("meter.area");
+        near(rig.place(&area, "left", "bottom"), start);
+        near(rig.place(&area, "right", "top"), [439.75, 330.0]);
+        // And one drawn by the arrows alone, 2 pixels by 2.
+        rig.go([300.0, 200.0]);
+        rig.send(PointerKind::Down, PRIMARY, NONE, [300.0, 200.0]);
+        rig.arrows(Key::Right, NONE, 8);
+        rig.arrows(Key::Down, NONE, 8);
+        let ran = rig.shell.ran.len();
+        rig.send(PointerKind::Up, PRIMARY, NONE, [300.0, 200.0]);
+        assert_eq!(rig.since(ran, "meter.area").len(), 1, "an area is put");
+        let area = rig.last("meter.area");
+        let [a, b] = [
+            rig.place(&area, "left", "bottom"),
+            rig.place(&area, "right", "top"),
+        ];
+        near([(a[0] - b[0]).abs(), (a[1] - b[1]).abs()], [2.0, 2.0]);
+
+        // The lent Hand after the arrows pans by its own way alone.
+        let mut rig = Rig::new(&file, "view.tape");
+        rig.go(start);
+        rig.arrows(Key::Right, NONE, 5);
+        let was = rig.surface(100.0, 300.0);
+        rig.send(PointerKind::Down, MIDDLE, NONE, start);
+        rig.go([360.0, 260.0]);
+        rig.send(PointerKind::Up, MIDDLE, NONE, [360.0, 260.0]);
+        near(rig.surface(100.0, 300.0), moved(was, -40.0, -40.0));
+
+        // Another tool ends the place brought: its aim is at the pointer.
+        let mut rig = Rig::new(&file, "view.tape");
+        rig.switch("view.gauge");
+        rig.go(start);
+        rig.arrows(Key::Right, NONE, 5);
+        rig.run("tool.pick", json!({ "id": "view.gauge" }));
+        let aim = rig.aim();
+        near(aim, start);
+        rig.click(NONE, start);
+        rig.go([400.0, 340.0]);
+        rig.click(NONE, [400.0, 340.0]);
+        assert_eq!(rig.ends(&rig.last("gauge.set"))[0], aim);
+    }
+
+    /// What is given to a window of [`Rig`]: a move, whose round may wait, or anything else.
+    enum Given {
+        Move(Input),
+        Other(Input),
+    }
+
+    fn pointer_at(kind: PointerKind, button: Option<Button>, [x, y]: [f64; 2]) -> Input {
+        Input::Pointer(PointerEvent {
+            kind,
+            button,
+            mods: NONE,
+            surface: SurfacePoint { x, y },
+            page: None,
+        })
+    }
+
+    /// Twenty moves from `from` by `step` each.
+    fn twenty(from: [f64; 2], step: [f64; 2]) -> Vec<Given> {
+        let at = |n: usize| [0, 1].map(|axis| from[axis] + step[axis] * n as f64);
+        let moves = (1..=20).map(|n| pointer_at(PointerKind::Move, None, at(n)));
+        moves.map(Given::Move).collect()
+    }
+
+    fn pressed(down: bool, at: [f64; 2]) -> Given {
+        let kind = if down {
+            PointerKind::Down
+        } else {
+            PointerKind::Up
+        };
+        Given::Other(pointer_at(kind, PRIMARY, at))
+    }
+
+    /// The toolkit's number of the window the moves come in.
+    const DRAGGED: u64 = 1;
+
+    impl Rig {
+        /// A round as the application makes it: the poll, and what its refresh asks of the shell.
+        fn round(&mut self) {
+            self.shell.poll();
+            self.shell.aimed(self.window);
+        }
+
+        /// A turn of the loop, as the application takes it.
+        fn turn(&mut self, turn: Turn) {
+            if self.shell.due(turn) {
+                self.round();
+            }
+        }
+
+        /// The round the moves owe, if they do: one for them all.
+        fn owed_round(&mut self) {
+            if self.shell.owes().is_some() {
+                let rounds = self.shell.rounds;
+                self.round();
+                assert_eq!(self.shell.rounds, rounds + 1, "one round after the moves");
+                assert_eq!(self.shell.owes(), None);
+            }
+        }
+
+        /// Plays `script`, each move with a round of its own, or, where they `wait`, one round for the
+        /// moves in a row; the marks drawn when each run of moves is over and at the end.
+        fn play(&mut self, script: Vec<Given>, wait: bool) -> Vec<Vec<ifpdf_view_commands::Mark>> {
+            let mut drawn = Vec::new();
+            let mut moves = false;
+            for given in script {
+                match given {
+                    Given::Move(input) if wait => {
+                        let rounds = self.shell.rounds;
+                        self.shell.moved(DRAGGED, self.window, input);
+                        assert_eq!(self.shell.rounds, rounds, "no round at a move");
+                        assert!(self.shell.owes().is_some(), "it is owed");
+                        moves = true;
+                    }
+                    Given::Move(input) => {
+                        self.shell.input(self.window, input);
+                        self.round();
+                        moves = true;
+                    }
+                    Given::Other(input) => {
+                        self.owed_round();
+                        if std::mem::take(&mut moves) {
+                            drawn.push(self.shell.shown(self.window).overlay);
+                        }
+                        self.shell.input(self.window, input);
+                        self.round();
+                    }
+                }
+            }
+            self.owed_round();
+            self.shell.settle();
+            drawn.push(self.shell.shown(self.window).overlay);
+            drawn
+        }
+
+        fn origin(&self) -> [f64; 2] {
+            let view = self.shell.session().view(self.window).expect("a view");
+            view.origin()
+        }
+    }
+
+    /// moves that wait for one round do what they do with a round each, in their
+    /// order: the commands run, the view's place and the marks drawn are the same.
+    #[test]
+    fn moves_that_share_a_round_do_the_same() {
+        let file = File::new("moves", &three_pages());
+        let start = [400.0, 300.0];
+        let switched = |on: bool| {
+            Given::Other(Input::Run(Invocation {
+                id: "tool.deeper".to_string(),
+                settings: json!({ "tool": "view.tape", "on": on }),
+            }))
+        };
+        let hand = || {
+            let mut rig = Rig::new(&file, "view.tape");
+            rig.run("tool.pick", json!({ "id": "view.hand" }));
+            rig
+        };
+
+        // 100 past the limit of the pan and back: the way past it is no way back.
+        let mut rig = hand();
+        let from = rig.origin();
+        rig.run("view.pan", json!({ "dx": 1e6 }));
+        let past = rig.origin()[0] - from[0] + 100.0;
+        let far = [start[0] + past, start[1]];
+        let step = past / 20.0;
+        let over = || {
+            let mut script = vec![pressed(true, start)];
+            script.extend(twenty(start, [step, 0.0]));
+            script.extend(twenty(far, [-step, 0.0]));
+            script.push(pressed(false, start));
+            script
+        };
+        let mut rig = hand();
+        rig.play(over(), true);
+        near(rig.origin(), [from[0] - 100.0, from[1]]);
+
+        // A line of the Tape Measure: with the switch of the deeper zoom on its box asks for the
+        // round, with it off the tool's answer does.
+        let line = || {
+            let mut script = vec![pressed(true, start), pressed(false, start)];
+            script.extend(twenty(start, [3.0, 1.0]));
+            script.push(switched(false));
+            script.extend(twenty([460.0, 320.0], [2.0, -4.0]));
+            script.extend([
+                pressed(true, [500.0, 240.0]),
+                pressed(false, [500.0, 240.0]),
+            ]);
+            script
+        };
+        // The densitometer's point is carried by a command at each move, which reads it back.
+        let point = || {
+            let mut script = vec![pressed(true, start)];
+            script.extend(twenty(start, [2.0, 3.0]));
+            script.push(pressed(false, [440.0, 360.0]));
+            script
+        };
+        // The Navigator asks from the view as it is.
+        let centers = || {
+            let to = |n: i32| NavigatorAct::Center([150.0 + 5.0 * f64::from(n), 200.0]);
+            let moves = (1..=20).map(|n| Given::Move(Input::Navigate(to(n))));
+            moves.collect::<Vec<Given>>()
+        };
+        type Case<'a> = (
+            &'a str,
+            &'a dyn Fn() -> Rig,
+            &'a dyn Fn() -> Vec<Given>,
+            &'a str,
+        );
+        let cases: [Case<'_>; 4] = [
+            ("the Hand", &hand, &over, "view.pan"),
+            (
+                "the Tape Measure",
+                &|| Rig::new(&file, "view.tape"),
+                &line,
+                "tape.set",
+            ),
+            (
+                "the Densitometer",
+                &|| Rig::new(&file, "view.meter"),
+                &point,
+                "meter.live",
+            ),
+            ("the Navigator", &hand, &centers, "view.pan"),
+        ];
+        for (name, rig, script, command) in cases {
+            let [each, one] = [false, true].map(|wait| {
+                let mut rig = rig();
+                let ran = rig.shell.ran.len();
+                let drawn = rig.play(script(), wait);
+                assert!(!rig.since(ran, command).is_empty(), "{name}: {command}");
+                (rig.shell.ran.clone(), rig.origin(), drawn)
+            });
+            assert_eq!(each.0, one.0, "{name}: the commands");
+            assert_eq!(each.1, one.1, "{name}: the place");
+            assert!(each.2 == one.2, "{name}: the marks");
+        }
+
+        // A hover that nothing took owes nothing: each would ask for a redraw.
+        let mut rig = hand();
+        let hover = pointer_at(PointerKind::Move, None, start);
+        rig.shell.moved(DRAGGED, rig.window, hover);
+        assert_eq!(rig.shell.owes(), None);
+    }
+
+    /// the rounds of a drag stand before the redraw's time, two a frame at most, and what
+    /// is left over is the next frame's; a redraw that no round went before makes its own.
+    #[test]
+    fn a_drags_rounds_stand_before_the_redraw() {
+        let file = File::new("rounds", &three_pages());
+        let start = [400.0, 300.0];
+        // The moves of each turn of the loop between two redraws: a mouse of 125 a second at 60 Hz,
+        // one of 1000, and one whose moves all came while the frame before was drawn.
+        for turns in [&[1, 1][..], &[1; 17], &[17]] {
+            let mut rig = Rig::new(&file, "view.tape");
+            rig.run("tool.pick", json!({ "id": "view.hand" }));
+            rig.send(PointerKind::Down, PRIMARY, NONE, start);
+            let from = rig.origin();
+            let mut way = 0.0;
+            for _ in 0..5 {
+                let before = rig.shell.rounds;
+                for moves in turns {
+                    for _ in 0..*moves {
+                        way += 1.0;
+                        let at = [start[0] + way, start[1]];
+                        let input = pointer_at(PointerKind::Move, None, at);
+                        rig.shell.moved(DRAGGED, rig.window, input);
+                    }
+                    rig.turn(Turn::Idle);
+                }
+                let ahead = rig.shell.rounds - before;
+                assert_eq!(ahead, turns.len().min(2), "{turns:?}: ahead of the redraw");
+                // Another window's redraw, before the dragged one's in the same turn, is no frame
+                // of the drag's.
+                for window in [DRAGGED + 1, DRAGGED] {
+                    rig.turn(Turn::Redraw(window));
+                    assert_eq!(rig.shell.rounds - before, ahead, "{turns:?}: at the redraw");
+                    rig.shell.drawn(window);
+                }
+            }
+            // The moves over, the next frame has them all.
+            rig.turn(Turn::Idle);
+            assert_eq!(rig.shell.owes(), None, "{turns:?}");
+            near(rig.origin(), [from[0] + way, from[1]]);
+        }
+
+        // The redraw comes in the very turn of the move: its frame shows it.
+        let mut rig = Rig::new(&file, "view.tape");
+        rig.run("tool.pick", json!({ "id": "view.hand" }));
+        rig.send(PointerKind::Down, PRIMARY, NONE, start);
+        let move_to = pointer_at(PointerKind::Move, None, [410.0, 300.0]);
+        rig.shell.moved(DRAGGED, rig.window, move_to);
+        rig.turn(Turn::Redraw(DRAGGED));
+        assert_eq!(rig.shell.owes(), None);
+    }
+
+    /// the arrows are the box's while it shows, and only then.
+    #[test]
+    fn the_arrows_are_the_boxs_while_it_shows() {
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{
+            Chord, Invocation, Key, KeyEvent, Mods, PointerEvent, PointerKind, Registrar,
+            SurfacePoint, ViewExtension,
+        };
+        use masonry_winit::winit::keyboard::{Key as WinitKey, NamedKey};
+        use serde_json::{Value, json};
+
+        use super::{Input, OpenFrom, Shell};
+        use crate::platform::alt_hold::{KEY_MENU, SYSTEM_COMMAND};
+        use crate::view::tests::{File, Stub, three_pages};
+
+        let file = File::new("arrows", &three_pages());
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        shell.input(
+            window,
+            Input::Area {
+                width: 800.0,
+                height: 600.0,
+                scale: 1.0,
+            },
+        );
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        let run = |shell: &mut Shell, id: &str, settings: Value| {
+            let id = id.to_string();
+            shell.run(window, Invocation { id, settings });
+            shell.settle();
+        };
+        let send = |shell: &mut Shell, kind, button, mods, [x, y]: [f64; 2]| {
+            let event = PointerEvent {
+                kind,
+                button,
+                mods,
+                surface: SurfacePoint { x, y },
+                page: None,
+            };
+            shell.input(window, Input::Pointer(event));
+        };
+        // An arrow as app.rs hands it on: the hold hears of the key first.
+        let arrow = |shell: &mut Shell, key, mods| {
+            (shell.alt_hold(window)).pressed(&WinitKey::Named(NamedKey::ArrowLeft));
+            let event = KeyEvent {
+                key,
+                mods,
+                text: String::new(),
+            };
+            shell.key(window, Chord { key, mods }, &event)
+        };
+        let aim = |shell: &Shell| shell.session().deeper(window).map(|deeper| deeper.at);
+        let pointer = |shell: &Shell| {
+            let view = shell.session().view(window).expect("a view");
+            view.pointer_at().expect("the pointer").0
+        };
+        let places = |shell: &Shell, from: usize| -> Vec<String> {
+            (shell.ran[from..].iter())
+                .filter(|run| run.id.starts_with("view.place."))
+                .map(|run| run.id.clone())
+                .collect()
+        };
+        let alt = Mods {
+            alt: true,
+            ..Mods::NONE
+        };
+        let moves = PointerKind::Move;
+
+        // Alt held, the switch off: Alt with Left moves the aim, and no Previous View runs; the
+        // menu's message is still the window's.
+        run(&mut shell, "tool.pick", json!({ "id": "view.tape" }));
+        shell.modifiers(window, alt);
+        send(&mut shell, moves, None, alt, [400.0, 300.0]);
+        let before = aim(&shell).expect("the box");
+        let ran = shell.ran.len();
+        assert!(arrow(&mut shell, Key::Left, alt));
+        let after = aim(&shell).expect("the box");
+        assert!(after[0] < before[0] && after[1] == before[1], "{after:?}");
+        assert_eq!(places(&shell, ran), Vec::<String>::new());
+        assert!((shell.alt_hold(window)).takes(SYSTEM_COMMAND, KEY_MENU, 0));
+
+        // Half a pixel inside the page's left edge the arrows stop at it.
+        let view = shell.session().view(window).expect("a view");
+        let edge = view.shown_point(0.0, 200.0).expect("on page 1");
+        let left = view.area_point(edge).expect("in the area")[0];
+        send(&mut shell, moves, None, alt, [left + 0.5, 300.0]);
+        let ran = shell.ran.len();
+        for _ in 0..8 {
+            assert!(arrow(&mut shell, Key::Left, alt));
+            assert!(
+                aim(&shell).expect("the box")[0] >= left - 1e-6,
+                "off the page"
+            );
+        }
+        assert!(aim(&shell).expect("the box")[0] < left + 0.5);
+        assert_eq!(places(&shell, ran), Vec::<String>::new());
+        assert!((shell.alt_hold(window)).takes(SYSTEM_COMMAND, KEY_MENU, 0));
+        // The same once a line is begun there: eight out and one back, a step back.
+        let primary = Some(ifpdf_view_commands::Button::Primary);
+        send(
+            &mut shell,
+            PointerKind::Down,
+            primary,
+            alt,
+            [left + 0.5, 300.0],
+        );
+        send(
+            &mut shell,
+            PointerKind::Up,
+            primary,
+            alt,
+            [left + 0.5, 300.0],
+        );
+        for _ in 0..8 {
+            assert!(arrow(&mut shell, Key::Left, alt));
+        }
+        let out = aim(&shell).expect("the box");
+        assert!(arrow(&mut shell, Key::Right, alt));
+        let step = 1.0 / f64::from(shell.session().deeper(window).expect("the box").times);
+        let back = aim(&shell).expect("the box");
+        assert!((back[0] - out[0] - step).abs() < 1e-9, "{out:?} {back:?}");
+
+        // A set size's upright lines, the second a quarter of a pixel inside the area's right
+        // edge: the arrows stay the box's though it closed, and no Next View runs.
+        run(&mut shell, "view.zoom.set", json!({ "scale": 4.0 }));
+        run(&mut shell, "tool.pick", json!({ "id": "view.gauge" }));
+        run(&mut shell, "gauge.snap", json!({ "on": false }));
+        run(
+            &mut shell,
+            "gauge.show",
+            json!({ "upright": true, "size": 20.0 }),
+        );
+        send(&mut shell, moves, None, alt, [400.0, 300.0]);
+        let off = aim(&shell).expect("the box")[0] - 400.0;
+        send(&mut shell, moves, None, alt, [800.0 - 0.25 - off, 300.0]);
+        assert_eq!(shell.session().deeper(window).expect("the box").times, 4);
+        let ran = shell.ran.len();
+        for _ in 0..3 {
+            assert!(arrow(&mut shell, Key::Right, alt));
+        }
+        assert_eq!(aim(&shell), None, "the box closed");
+        assert_eq!(places(&shell, ran), Vec::<String>::new());
+
+        // The switch on: a plain arrow moves the aim, Alt with one is Previous View, and with
+        // Primary an arrow never moves the pointer.
+        shell.modifiers(window, Mods::NONE);
+        run(&mut shell, "view.zoom.set", json!({ "scale": 1.0 }));
+        run(&mut shell, "tool.pick", json!({ "id": "view.tape" }));
+        let on = json!({ "tool": "view.tape", "on": true });
+        run(&mut shell, "tool.deeper", on);
+        send(&mut shell, moves, None, Mods::NONE, [400.0, 300.0]);
+        let before = aim(&shell).expect("the box");
+        assert!(arrow(&mut shell, Key::Left, Mods::NONE));
+        assert!(aim(&shell).expect("the box")[0] < before[0]);
+        let stood = pointer(&shell);
+        let primary = Mods {
+            primary: true,
+            ..Mods::NONE
+        };
+        for key in [Key::Left, Key::Right, Key::Up, Key::Down] {
+            arrow(&mut shell, key, primary);
+            assert_eq!(pointer(&shell), stood, "{key:?} with Primary");
+        }
+        shell.modifiers(window, alt);
+        let ran = shell.ran.len();
+        assert!(arrow(&mut shell, Key::Left, alt));
+        assert_eq!(places(&shell, ran), ["view.place.previous"]);
+
+        // No box: a plain arrow is nobody's, Alt with one is Previous View.
+        shell.modifiers(window, Mods::NONE);
+        send(
+            &mut shell,
+            PointerKind::Leave,
+            None,
+            Mods::NONE,
+            [400.0, 300.0],
+        );
+        assert_eq!(aim(&shell), None);
+        assert!(!arrow(&mut shell, Key::Left, Mods::NONE));
+        shell.modifiers(window, alt);
+        let ran = shell.ran.len();
+        assert!(arrow(&mut shell, Key::Left, alt));
+        assert_eq!(places(&shell, ran), ["view.place.previous"]);
+    }
+
+
+
+    #[test]
+    fn the_caches_take_the_stored_bounds() {
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{Arrangement, Registrar, ViewExtension};
+
+        use super::Shell;
+        use crate::store::Store;
+        use crate::view::tests::Stub;
+
+        let folder = std::env::temp_dir().join(format!("ifpdf-view-bounds-{}", std::process::id()));
+        std::fs::remove_dir_all(&folder).ok();
+        let store = Store::at(&folder.join("arrangement"));
+        store
+            .write(&Arrangement {
+                tile_memory_mib: 2048,
+                tile_disk_gib: 16,
+                ..Arrangement::defaults(&[])
+            })
+            .expect("the arrangement is written");
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, Some(store))
+            .expect("the shell starts");
+        shell.set_tile_folder(Some(&folder.join("tiles")));
+        let cache = shell.session().tile_cache();
+        assert_eq!(cache.stats().bound, 2 << 30);
+        assert_eq!(cache.store().expect("the store opens").bound(), 16 << 30);
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// a document at rest while the memory is short has its drawing around the
+    /// window waiting; the report that it is free again begins it, with no other event.
+    #[test]
+    fn work_goes_on_when_the_memory_is_free_again() {
+        use ifpdf_view_commands::{Invocation, Pressure, ZOOM_SET};
+        use serde_json::json;
+
+        let folder = std::env::temp_dir().join(format!("ifpdf-view-free-{}", std::process::id()));
+        std::fs::remove_dir_all(&folder).ok();
+        let (mut shell, window, _file) = real_size_shell("memory-free");
+        shell.session.set_rest(std::time::Duration::ZERO);
+        shell.on_pressure(Pressure::Warning);
+        shell.set_tile_folder(Some(&folder));
+        // A page larger than the window: it has a rest around what shows.
+        let id = ZOOM_SET.as_str().to_string();
+        let settings = json!({ "scale": 8.0 });
+        shell.run(window, Invocation { id, settings });
+        shell.settle();
+        let begun = |shell: &Shell| shell.session().around_running(window);
+        assert!(
+            !shell.poll() && !begun(&shell),
+            "it waits, all else is done"
+        );
+        shell.on_pressure(Pressure::Normal);
+        assert!(begun(&shell), "begun by the report alone");
+        shell.settle();
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// the shell gives the session its store's folder, and none
+    /// without a store; the availability begins by the same.
+    #[test]
+    fn the_settings_folder_is_the_stores() {
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, Mutex};
+
+        use ifpdf_view_commands::{AbsentRow, Availability, Registrar, Unavailable, ViewExtension};
+
+        use super::Shell;
+        use crate::store::Store;
+        use crate::view::tests::Stub;
+
+        /// The folder each `begins` was given.
+        #[derive(Default)]
+        struct Begun(Mutex<Vec<Option<PathBuf>>>);
+
+        impl Availability for Begun {
+            fn begins(&self, settings_folder: Option<&Path>) {
+                (self.0.lock().expect("whole")).push(settings_folder.map(ToOwned::to_owned));
+            }
+
+            fn unavailable(&self, _: &str) -> Option<Unavailable> {
+                None
+            }
+
+            fn absent(&self) -> Vec<AbsentRow> {
+                Vec::new()
+            }
+
+            fn revision(&self) -> u64 {
+                0
+            }
+        }
+
+        let folder = std::env::temp_dir().join(format!("ifpdf-view-own-{}", std::process::id()));
+        let given = |store: Option<Store>| {
+            let begun = Arc::new(Begun::default());
+            let mut registrar = Registrar::new();
+            registrar
+                .add(&ViewExtension)
+                .expect("View's extension registers");
+            (registrar.availability(begun.clone())).expect("the first");
+            let shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, store)
+                .expect("the shell starts");
+            let own = shell.session().settings_folder().map(ToOwned::to_owned);
+            let begun = std::mem::take(&mut *begun.0.lock().expect("whole"));
+            (own, begun)
+        };
+        let own = Some(folder.clone());
+        assert_eq!(given(Some(Store::at(&folder))), (own.clone(), vec![own]));
+        assert_eq!(given(None), (None, vec![None]));
+    }
+
+    /// a first run, with nothing stored, takes this machine's Memory Cache as any other:
+    /// under Unlimited each poll gives the tiles what the documents' kept stores leave of the half.
+    #[test]
+    fn a_first_run_shares_unlimited() {
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{Registrar, ViewExtension};
+
+        use super::Shell;
+        use crate::view::tests::Stub;
+
+        const GIB: u64 = 1 << 30;
+        let half = ifpdf_host::physical_memory().map(|memory| memory / 2);
+        let unlimited = half.filter(|half| *half > 4 * GIB);
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        shell.set_tile_folder(None);
+        let cache = shell.session().tile_cache().clone();
+        assert_eq!(cache.bound(), unlimited.unwrap_or(GIB));
+        cache.set_bound(3 * GIB);
+        shell.poll();
+        assert_eq!(cache.bound(), unlimited.unwrap_or(3 * GIB), "at each poll");
+    }
+
+    /// closing a document through `Shell::new_with_reclaim` wakes the shell so
+    /// `Shell::poll` runs `collect` on the UI thread, polled only once a wake has come;
+    /// a worker, neither this thread nor the one that freed the document, runs it too.
+    #[test]
+    fn reclaim_runs_on_ui_thread_after_document_close() {
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
+
+        use ifpdf_view_commands::{Registrar, ViewExtension};
+
+        use super::{Input, OpenFrom, Shell};
+        use crate::view::tests::{File, Stub, three_pages};
+
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        let file = File::new("reclaim-ui", &three_pages());
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum On {
+            Interface,
+            Freed,
+            Worker,
+        }
+        let main_thread = std::thread::current().id();
+        let (seen_tx, seen_rx) = mpsc::channel::<On>();
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let wake = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        let collect = Arc::new(move || {
+            let thread = std::thread::current();
+            let _ = seen_tx.send(match thread.name() {
+                _ if thread.id() == main_thread => On::Interface,
+                Some("document freed") => On::Freed,
+                _ => On::Worker,
+            });
+        });
+
+        let mut shell = Shell::new_with_reclaim(
+            "ifPDF View",
+            registrar,
+            Arc::new(Stub),
+            Some(wake),
+            None,
+            Some(collect),
+        )
+        .expect("the shell starts");
+        let window = shell.open_window();
+        shell.input(
+            window,
+            Input::Area {
+                width: 800.0,
+                height: 600.0,
+                scale: 1.0,
+            },
+        );
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        while seen_rx.try_recv().is_ok() {}
+        while wake_rx.try_recv().is_ok() {}
+
+        shell.close_window(window);
+
+        let deadline = Instant::now() + TIMEOUT;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let mut seen = Vec::new();
+        while !seen.contains(&On::Interface) {
+            wake_rx
+                .recv_timeout(left())
+                .expect("the freed document should wake the shell");
+            shell.poll();
+            seen.extend(seen_rx.try_iter());
+        }
+        while !seen.contains(&On::Worker) {
+            let on = seen_rx.recv_timeout(left());
+            seen.push(on.expect("a worker should run collect after document close"));
+        }
+    }
+
+    /// A module's extension of one tool in Rust, whose click opens
+    /// a menu; it counts its calls. It cannot be used while `held`. Its attendant asks for `asks`
+    /// at its next turn and for `always` at every one; `holds` makes that turn hold it back; every
+    /// turn answers the time `wakes`. `woken` counts the wakes of the loop.
+    #[derive(Default)]
+    struct Tally {
+        calls: std::sync::atomic::AtomicUsize,
+        held: std::sync::atomic::AtomicBool,
+        holds: std::sync::atomic::AtomicBool,
+        asks: std::sync::Mutex<Option<ifpdf_view_commands::Invocation>>,
+        always: std::sync::Mutex<Option<ifpdf_view_commands::Invocation>>,
+        wakes: std::sync::Mutex<Option<std::time::Instant>>,
+        woken: std::sync::atomic::AtomicUsize,
+    }
+
+    /// The tally's panel, with a window of its own.
+    const SHEET: &str = "tally.sheet";
+
+    /// The tally's attendant.
+    struct Watch(std::sync::Arc<Tally>);
+
+    impl ifpdf_view_commands::Attendant for Watch {
+        fn turn(
+            &mut self,
+            cx: &mut ifpdf_view_commands::Attending<'_>,
+        ) -> ifpdf_view_commands::Turn {
+            use std::sync::atomic::Ordering;
+            let window = cx.session().windows().first().copied();
+            let asked = self.0.asks.lock().expect("whole").take();
+            let always = self.0.always.lock().expect("whole").clone();
+            for run in asked.into_iter().chain(always) {
+                cx.request(ifpdf_view_commands::WindowRequest::Run { window, run });
+            }
+            let changed = self.0.holds.swap(false, Ordering::SeqCst);
+            if changed {
+                self.0.held.store(true, Ordering::SeqCst);
+            }
+            ifpdf_view_commands::Turn {
+                changed,
+                wake_at: *self.0.wakes.lock().expect("whole"),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// The tally's tool.
+    struct Mark(std::sync::Arc<Tally>);
+
+    impl Mark {
+        const ID: &str = "tally.mark";
+
+        fn called(&self) {
+            (self.0.calls).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl ifpdf_view_commands::Tool for Mark {
+        fn spec(&self) -> ifpdf_view_commands::ToolSpec {
+            ifpdf_view_commands::ToolSpec {
+                id: Mark::ID,
+                chord: None,
+                icon: ifpdf_view_commands::Icon::NONE,
+                toolbar: None,
+                shape: ifpdf_view_commands::PointerShape::Cross,
+            }
+        }
+
+        fn pointer(
+            &mut self,
+            _: &mut ifpdf_view_commands::ToolContext<'_>,
+            e: &ifpdf_view_commands::PointerEvent,
+        ) -> ifpdf_view_commands::Reply {
+            use ifpdf_view_commands::{Invocation, MenuEntry, PointerKind, Reply, Text};
+            self.called();
+            if e.kind != PointerKind::Up {
+                return Reply::Handled;
+            }
+            Reply::Menu(vec![MenuEntry::Run {
+                label: Text::Plain("Mark".to_string()),
+                run: Invocation::bare(ifpdf_view_commands::PAGE_NEXT.as_str()),
+                checked: None,
+                swatch: None,
+            }])
+        }
+
+        fn overlay(
+            &self,
+            _: &ifpdf_view_commands::ToolView<'_>,
+            _: &mut ifpdf_view_commands::Overlay,
+        ) {
+            self.called();
+        }
+    }
+
+    impl ifpdf_view_commands::Availability for Tally {
+        fn unavailable(&self, _: &str) -> Option<ifpdf_view_commands::Unavailable> {
+            let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
+            held.then(|| ifpdf_view_commands::Unavailable {
+                reason: ifpdf_view_commands::Text::Plain("counted out".to_string()),
+                action: None,
+            })
+        }
+
+        fn absent(&self) -> Vec<ifpdf_view_commands::AbsentRow> {
+            Vec::new()
+        }
+
+        fn revision(&self) -> u64 {
+            u64::from(self.held.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    /// A guest that only declares.
+    struct Named(ifpdf_view_extension::Declaration);
+
+    impl ifpdf_view_extension::Guest for Named {
+        fn declare(&self) -> ifpdf_view_extension::Declaration {
+            self.0.clone()
+        }
+
+        fn handle(
+            &mut self,
+            _: &mut dyn ifpdf_view_extension::Reach,
+            request: ifpdf_view_extension::Request,
+        ) -> Result<ifpdf_view_extension::Response, ifpdf_view_extension::Failure> {
+            use ifpdf_view_extension::{Request, Response, Text, WindowContent};
+            Ok(match request {
+                Request::Panel { .. } => Response::Content(None),
+                Request::Window { .. } => Response::Window(Box::new(WindowContent {
+                    title: Text::Plain("Sheet".to_string()),
+                    picture: None,
+                    above: None,
+                    beside: None,
+                    status: None,
+                })),
+                _ => Response::Done,
+            })
+        }
+    }
+
+    /// A shell with the tally, a window of three pages in it, and what picks the tally's tool.
+    fn tallied(
+        tally: &std::sync::Arc<Tally>,
+        name: &str,
+    ) -> (
+        super::Shell,
+        ifpdf_view_commands::WindowId,
+        crate::view::tests::File,
+        ifpdf_view_commands::Invocation,
+    ) {
+        use std::sync::Arc;
+
+        use ifpdf_view_commands::{Registrar, ViewExtension};
+        use ifpdf_view_extension as wire;
+
+        use super::{Input, OpenFrom, Shell};
+        use crate::view::tests::{File, Stub, three_pages};
+
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut declaration = wire::Declaration::default();
+        declaration.about.id = "tally".to_string();
+        declaration.about.name = "tally-name".to_string();
+        declaration.about.about = "tally-name".to_string();
+        declaration.texts = vec![wire::TextTable {
+            language: "en".to_string(),
+            ftl: "tally-name = Tally\ntool-tally-mark = Count\npanel-tally-sheet = Sheet\n\
+                  command-tally-window = Sheet in Its Own Window\n"
+                .to_string(),
+        }];
+        let command = "tally.window".to_string();
+        declaration.commands = vec![wire::CommandDecl {
+            id: command.clone(),
+            settings: serde_json::json!({ "type": "object" }),
+            output: serde_json::json!({ "type": "object" }),
+            ..Default::default()
+        }];
+        declaration.panels = vec![wire::PanelDecl {
+            id: SHEET.to_string(),
+            place: wire::PanelPlace::Side,
+            contexts: Vec::new(),
+            full_mode: false,
+            title: "panel-tally-sheet".to_string(),
+            window: Some(wire::OwnWindow { command }),
+        }];
+        declaration.settings_tabs = vec![wire::SettingsTabDecl {
+            id: "tally.tab".to_string(),
+            title: "tally-name".to_string(),
+        }];
+        let own = Arc::clone(tally);
+        registrar
+            .guest_module_with(
+                Arc::new(move || Box::new(Named(declaration.clone()))),
+                Box::new(move |r| {
+                    r.attendant(Box::new(Watch(own.clone())))?;
+                    r.tool(Box::new(move || Box::new(Mark(own.clone()))))
+                }),
+            )
+            .expect("the module registers");
+        registrar.availability(tally.clone()).expect("the first");
+
+        let file = File::new(name, &three_pages());
+        let woken = Arc::clone(tally);
+        let wake: super::Wake = Arc::new(move || {
+            (woken.woken).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), Some(wake), None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        let area = Input::Area {
+            width: 800.0,
+            height: 600.0,
+            scale: 1.0,
+        };
+        shell.input(window, area);
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        let pick = ifpdf_view_commands::Invocation {
+            id: "tool.pick".to_string(),
+            settings: serde_json::json!({ "id": Mark::ID }),
+        };
+        (shell, window, file, pick)
+    }
+
+    /// a command an attendant asks for is run by the poll of its turn, the
+    /// tool it picks in hand; a help scene waits for the file it opens; one asked for at every turn
+    /// runs once a poll, and the next poll is due at once.
+    #[test]
+    fn a_command_an_attendant_asks_for_runs_in_its_round() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use ifpdf_view_commands::{Invocation, PAGE_NEXT};
+
+        use crate::view::tests::{File, three_pages};
+
+        let tally = Arc::new(Tally::default());
+        let (mut shell, window, _file, pick) = tallied(&tally, "asked-for");
+        let ask = |run| *tally.asks.lock().expect("whole") = Some(run);
+        ask(pick);
+        assert!(shell.poll(), "a command ran");
+        let in_hand = shell.tools.get(&window).map(|tool| tool.spec().id);
+        assert_eq!(in_hand, Some(Mark::ID));
+
+        let document = |shell: &super::Shell| shell.session.view(window)?.document();
+        let (before, second) = (document(&shell), File::new("asked-too", &three_pages()));
+        ask(Invocation {
+            id: "file.open".to_string(),
+            settings: serde_json::json!({ "path": second.path() }),
+        });
+        assert!(shell.settle_unless(&|| false));
+        assert!(document(&shell) != before, "it is waited for");
+
+        *tally.always.lock().expect("whole") = Some(Invocation::bare(PAGE_NEXT.as_str()));
+        assert!(shell.poll(), "a command ran");
+        let page = shell.session.view(window).map(|view| view.page());
+        assert_eq!(page, Some(2), "one a poll");
+        let due = shell.take_wake().is_some_and(|at| at <= Instant::now());
+        assert!(due, "the next poll follows at once");
+    }
+
+
+
+
+    #[test]
+    fn a_tool_of_an_extension_that_went_is_out_of_hand_at_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use ifpdf_view_commands::{Button, HAND, Mods, PointerEvent, PointerKind, SurfacePoint};
+
+        use super::{Input, Shell};
+
+        let tally = Arc::new(Tally::default());
+        let (mut shell, window, _file, pick) = tallied(&tally, "went-off");
+        shell.run(window, pick);
+        let send = |shell: &mut Shell, kind| {
+            let event = PointerEvent {
+                kind,
+                button: (kind != PointerKind::Move).then_some(Button::Secondary),
+                mods: Mods::NONE,
+                surface: SurfacePoint { x: 400.0, y: 300.0 },
+                page: None,
+            };
+            shell.input(window, Input::Pointer(event));
+        };
+        let in_hand = |shell: &Shell| shell.tools.get(&window).map(|tool| tool.spec().id);
+        send(&mut shell, PointerKind::Down);
+        send(&mut shell, PointerKind::Up);
+        shell.settle();
+        assert_eq!(in_hand(&shell), Some(Mark::ID));
+        assert!(shell.menus.contains_key(&window), "its menu");
+
+        tally.holds.store(true, Ordering::SeqCst);
+        assert!(shell.poll(), "shown anew");
+        assert_eq!(in_hand(&shell), Some(HAND));
+        assert!(!shell.menus.contains_key(&window), "its menu closed");
+        let calls = tally.calls.load(Ordering::SeqCst);
+        send(&mut shell, PointerKind::Move);
+        shell.shown(window);
+        assert_eq!(tally.calls.load(Ordering::SeqCst), calls, "called again");
+    }
+
+
+
+
+    #[test]
+    fn a_focus_and_a_close_bring_the_round_an_attendant_waits_for() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        use ifpdf_view_commands::{RunContext, WindowRequest};
+
+        let tally = Arc::new(Tally::default());
+        let (mut shell, window, _file, _) = tallied(&tally, "waited-for");
+        *tally.wakes.lock().expect("whole") = Some(Instant::now() + Duration::from_secs(3600));
+        assert!(shell.focused(window), "a round learns the time");
+
+        let mut cx = RunContext::new(&mut shell.session, Some(window), &shell.jobs);
+        let (panel, on) = (SHEET, true);
+        cx.request(WindowRequest::PanelWindow { window, panel, on });
+        shell.settle();
+        assert!(shell.session.panel_window(window, SHEET));
+        let woken = tally.woken.load(Ordering::SeqCst);
+        shell.panel_window_closed(window, SHEET);
+        assert!(
+            tally.woken.load(Ordering::SeqCst) > woken,
+            "a round tells the panel's"
+        );
+        shell.settle();
+
+        let woken = tally.woken.load(Ordering::SeqCst);
+        shell.close_window(window);
+        assert!(
+            tally.woken.load(Ordering::SeqCst) > woken,
+            "a round tells the news"
+        );
+    }
+
+    /// the Settings window says its tab after every round, and the loop is woken only
+    /// where that leaves news: once for a tab of an attendant, not for the same one again while its
+    /// news waits, once as the window closes.
+    #[test]
+    fn a_settings_tab_wakes_the_loop_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use ifpdf_view_commands::SettingsTab;
+
+        let tally = Arc::new(Tally::default());
+        let (mut shell, ..) = tallied(&tally, "a-tab");
+        shell.settle();
+        let wakes = |shell: &mut super::Shell, tab| {
+            let before = tally.woken.load(Ordering::SeqCst);
+            shell.settings_shown(tab);
+            tally.woken.load(Ordering::SeqCst) - before
+        };
+        let tab = Some(SettingsTab::Module("tally.tab"));
+        assert_eq!(wakes(&mut shell, tab), 1, "a tab opened");
+        assert_eq!(wakes(&mut shell, tab), 0, "the same tab");
+        shell.poll();
+        assert_eq!(wakes(&mut shell, tab), 0, "told");
+        assert_eq!(wakes(&mut shell, None), 1, "the window closed");
+        shell.poll();
+        assert_eq!(
+            wakes(&mut shell, Some(SettingsTab::View)),
+            0,
+            "nobody's tab"
+        );
+    }
+}

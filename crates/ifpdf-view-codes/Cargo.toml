@@ -1,0 +1,21 @@
+[package]
+name = "ifpdf-view-codes"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Barcodes (`view.barcodes`), a built-in extension on View's interface:
+# the interface and the reader of codes alone, no
+# crate of View with a session, no engine crate. What a guest of
+# Barcodes shares with View's own is public here.
+[dependencies]
+ifpdf-view-barcodes = { path = "../ifpdf-view-barcodes" }
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+ifpdf-view-barcodes = { path = "../ifpdf-view-barcodes", features = ["testing"] }

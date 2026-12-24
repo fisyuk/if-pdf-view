@@ -1,0 +1,1046 @@
+//! Plates, composites and the trial on the engine.
+//!
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+use ifpdf_host::Cancel;
+use ifpdf_preview::PreviewOptions;
+use ifpdf_render::{Options, Profiles};
+use ifpdf_view_document::testing::{names_pdf, pages_pdf, separation};
+use ifpdf_view_document::{Document, inks};
+use ifpdf_view_drawing::{
+    Beneath, CUT_PAGE_BYTES, Composite, DrawError, EngineRender, Field, InkKind, KEPT_BYTES, Kept,
+    PlatesRequest, ROUGH_K, Region, Render, ShownInk, ShownInks, Substrate, Tile, TileCache,
+    ViewImage, apply_trial, blend, fetch, lookup, render_missing, trial_split,
+};
+use ifpdf_view_drawing::{TILE_SIDE, tile_cells, tile_region};
+
+/// The overprint state of every fill below: nonzero overprint mode, so a fill leaves the plates
+/// it does not name (ISO 32000-2:2020, 8.6.7).
+const OVERPRINT: &str = "/ExtGState << /GS0 << /Type /ExtGState /OP true /op true /OPM 1 >> >>";
+
+
+fn spots() -> String {
+    format!(
+        "/ColorSpace << /S1 {} /S2 {} >>",
+        separation("S1", [0.0, 0.5, 1.0, 0.0]),
+        separation("S2", [0.9, 0.0, 0.2, 0.1]),
+    )
+}
+
+/// A fill of `paint` over the rectangle of raster pixels `x`, `y`, `w`, `h` at 72 ppi on a page
+/// `height` points high (the raster's y runs down, the page's up).
+fn fill(paint: &str, [x, y, w, h]: [f32; 4], height: f32) -> String {
+    format!("{paint} {x} {} {w} {h} re f\n", height - y - h)
+}
+
+fn request(page: usize, region: Region, max_k: u8) -> PlatesRequest {
+    PlatesRequest {
+        page,
+        ppi: 72,
+        region,
+        max_k,
+        kept: None,
+        cancel: Cancel::new(),
+        drawn: ifpdf_view_drawing::Drawn::default(),
+        spots: None,
+        ceiling: 4,
+        rough: false,
+    }
+}
+
+fn whole(raster: (u32, u32)) -> Region {
+    Region {
+        x: 0,
+        y: 0,
+        width: raster.0,
+        height: raster.1,
+    }
+}
+
+/// Every ink of `names` shown in its own color.
+fn all(names: &[&str]) -> ShownInks {
+    ShownInks {
+        inks: names
+            .iter()
+            .map(|name| ShownInk {
+                name: (*name).to_string(),
+                color: None,
+                kind: InkKind::Normal,
+                opacity: 0,
+            })
+            .collect(),
+        black: false,
+        back: false,
+        substrate: Substrate::default(),
+    }
+}
+
+/// The composites of `tiles` with `shown`, each placed into one image of the whole raster.
+fn image(
+    document: &Document,
+    page: usize,
+    raster: (u32, u32),
+    tiles: &[Tile],
+    shown: &ShownInks,
+) -> ViewImage {
+    let mut image = ViewImage::new(page, 72, Field::page(raster), whole(raster));
+    for tile in tiles {
+        let composite = EngineRender
+            .composite(document, tile, shown)
+            .expect("the composite");
+        image.place(&composite);
+    }
+    image
+}
+
+fn pixel(image: &ViewImage, x: u32, y: u32) -> [u8; 4] {
+    let at = (y as usize * image.region.width as usize + x as usize) * 4;
+    image.rgba[at..at + 4].try_into().expect("a pixel")
+}
+
+/// The value of plate `name` at raster pixel (x, y), 0 when no tile there has it.
+fn plate(tiles: &[Tile], name: &str, x: u32, y: u32) -> u8 {
+    tiles
+        .iter()
+        .find(|tile| {
+            let r = tile.region;
+            (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)
+        })
+        .and_then(|tile| {
+            let at = (y - tile.region.y) as usize * tile.region.width as usize
+                + (x - tile.region.x) as usize;
+            tile.plate(name).map(|plate| plate.samples[at])
+        })
+        .unwrap_or(0)
+}
+
+/// Each raster pixel with every plate of `name` 0 satisfies `same`.
+fn outside(tiles: &[Tile], names: &[&str], raster: (u32, u32), mut same: impl FnMut(u32, u32)) {
+    for y in 0..raster.1 {
+        for x in 0..raster.0 {
+            if names.iter().all(|name| plate(tiles, name, x, y) == 0) {
+                same(x, y);
+            }
+        }
+    }
+}
+
+/// The engine renderer, recording the region of each `plates` call.
+struct Recording {
+    regions: Mutex<Vec<Region>>,
+}
+
+impl Render for Recording {
+    fn plates(&self, document: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+        self.regions
+            .lock()
+            .expect("the record")
+            .push(request.region);
+        EngineRender.plates(document, request)
+    }
+
+    fn composite(
+        &self,
+        document: &Document,
+        tile: &Tile,
+        shown: &ifpdf_view_drawing::ShownInks,
+    ) -> Result<ifpdf_view_drawing::Composite, DrawError> {
+        EngineRender.composite(document, tile, shown)
+    }
+
+    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
+        EngineRender.swatch(document, equivalent)
+    }
+
+    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        EngineRender.from_lab(document, lab)
+    }
+
+    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        EngineRender.to_lab(document, rgb)
+    }
+
+    fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+        EngineRender.size(document, page)
+    }
+
+    fn raster(&self, document: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+        EngineRender.raster(document, page, ppi)
+    }
+}
+
+
+
+fn t_d1_pdf() -> Vec<u8> {
+    let height = 560.0;
+    let mut content = String::from("/GS0 gs\n");
+    content += &fill("0.6 0 0 0 k", [100.5, 300.3, 700.0, 240.0], height);
+    content += &fill("0 0.8 0 0 k", [900.25, 50.5, 180.0, 480.0], height);
+    content += &fill("0 0 1 0 k", [10.0, 10.0, 1080.0, 40.0], height);
+    content += &fill("0 0 0 0.5 k", [480.5, 480.5, 64.0, 64.0], height);
+    content += &fill("/S1 cs 1 scn", [300.7, 200.2, 300.0, 300.0], height);
+    content += &fill("/S2 cs 0.7 scn", [950.3, 400.4, 140.0, 140.0], height);
+    let resources = format!("<< {} {OVERPRINT} >>", spots());
+    pages_pdf(1100.0, height, &[(resources, content.into_bytes())])
+}
+
+/// the left column fetched, then the whole page (a second `plates` call, of columns 1–4 of 256);
+/// every tile's composite with every ink shown, placed into one image, is the engine's preview
+/// of the whole page, byte for byte.
+#[test]
+fn the_composite_of_all_inks_is_the_preview() {
+    let document = Document::open(t_d1_pdf()).expect("the page opens");
+    let raster = EngineRender.raster(&document, 1, 72).expect("the raster");
+    assert_eq!(raster, (1100, 560));
+    // 5 × 3 cells of 256.
+    assert_eq!(tile_cells(whole(raster), raster).expect("cells").len(), 15);
+    let recording = Recording {
+        regions: Mutex::new(Vec::new()),
+    };
+    let cache = TileCache::new(1 << 30, None);
+
+
+    let left = Region {
+        x: 0,
+        y: 0,
+        width: TILE_SIDE * 300 / 512,
+        height: 560,
+    };
+    let first = fetch(&cache, &recording, &document, &request(1, left, 4)).expect("the column");
+    assert_eq!(first.len(), 3);
+    let tiles =
+        fetch(&cache, &recording, &document, &request(1, whole(raster), 4)).expect("the page");
+    assert_eq!(tiles.len(), 15);
+    let regions = recording.regions.lock().expect("the record").clone();
+    assert_eq!(
+        regions,
+        [
+            Region {
+                x: 0,
+                y: 0,
+                width: TILE_SIDE,
+                height: 560
+            },
+            Region {
+                x: TILE_SIDE,
+                y: 0,
+                width: 1100 - TILE_SIDE,
+                height: 560
+            }
+        ]
+    );
+    let tiles: Vec<Tile> = tiles.iter().map(|tile| (**tile).clone()).collect();
+    assert!(
+        tiles.iter().all(|tile| tile.key.k == 4),
+        "k 4 on every tile"
+    );
+    let names: Vec<&str> = tiles[0]
+        .plates
+        .iter()
+        .map(|plate| plate.name.as_str())
+        .collect();
+    assert_eq!(names, ["Cyan", "Magenta", "Yellow", "Black", "S1", "S2"]);
+    let shown = image(&document, 1, raster, &tiles, &all(&names));
+
+    let page = document
+        .engine()
+        .expect("a PDF")
+        .page(1)
+        .expect("page 1")
+        .expect("page 1");
+    let mut render = Options::new(72);
+    render.resolution = None;
+    render.page_box = ifpdf_model::BoxKind::Crop;
+    render.profiles = Profiles::default();
+    let options = PreviewOptions {
+        render,
+        ..PreviewOptions::default()
+    };
+    let preview =
+        ifpdf_preview::preview_max_k(document.engine().expect("a PDF"), &page, &options, 4)
+            .expect("the preview");
+    assert_eq!((preview.width, preview.height, preview.k), (1100, 560, 4));
+    let rgb: Vec<u8> = shown
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|[r, g, b, _]| [*r, *g, *b])
+        .collect();
+    let differ = rgb
+        .iter()
+        .zip(&preview.rgb)
+        .position(|(ours, engine)| ours != engine);
+    assert_eq!(
+        differ.map(|at| (at / 3 % 1100, at / 3 / 1100)),
+        None,
+        "the first pixel that differs"
+    );
+    assert_eq!(rgb.len(), preview.rgb.len());
+}
+
+
+
+const OWN: [(&str, [f32; 4]); 6] = [
+    ("1 0 0 0 k", [40.0, 40.0, 60.0, 60.0]),
+    ("0 1 0 0 k", [140.0, 40.0, 60.0, 60.0]),
+    ("0 0 1 0 k", [240.0, 40.0, 60.0, 60.0]),
+    ("0 0 0 1 k", [340.0, 40.0, 60.0, 60.0]),
+    ("/S1 cs 1 scn", [420.0, 40.0, 60.0, 60.0]),
+    ("/S2 cs 1 scn", [490.0, 140.0, 60.0, 60.0]),
+];
+const OVERLAP: [f32; 4] = [480.0, 480.0, 60.0, 60.0];
+const HALF: [f32; 4] = [40.0, 300.0, 60.0, 60.0];
+
+const TRIAL: [f32; 4] = [140.0, 300.0, 60.0, 60.0];
+const INKS: [&str; 6] = ["Cyan", "Magenta", "Yellow", "Black", "S1", "S2"];
+
+/// The center of a square.
+fn center([x, y, w, h]: [f32; 4]) -> (u32, u32) {
+    ((x + w / 2.0) as u32, (y + h / 2.0) as u32)
+}
+
+
+fn squares_pdf() -> Vec<u8> {
+    let height = 560.0;
+    let mut content = String::from("/GS0 gs\n");
+    for (paint, square) in OWN {
+        content += &fill(paint, square, height);
+    }
+    content += &fill("1 0 0 0 k", OVERLAP, height);
+    content += &fill("/S1 cs 1 scn", OVERLAP, height);
+    content += &fill("/S1 cs 0.5 scn", HALF, height);
+    let mut second = content.clone();
+    second += &fill("0.2 0 0 0 k", TRIAL, height);
+    second += &fill("/S1 cs 0.5 scn", TRIAL, height);
+    let resources = format!("<< {} {OVERPRINT} >>", spots());
+    pages_pdf(
+        600.0,
+        height,
+        &[
+            (resources.clone(), content.into_bytes()),
+            (resources, second.into_bytes()),
+        ],
+    )
+}
+
+fn page_tiles(document: &Document, page: usize) -> ((u32, u32), Vec<Tile>) {
+    let raster = EngineRender.raster(document, page, 72).expect("the raster");
+    let tiles = EngineRender
+        .plates(document, &request(page, whole(raster), 4))
+        .expect("the plates");
+    assert_eq!(tiles.len(), 9, "3 × 3 tiles of 256");
+    (raster, tiles)
+}
+
+/// which inks a composite shows (hidden, alone, alone in black, a display color), and the
+/// display's Lab.
+#[test]
+fn the_shown_inks_of_a_composite() {
+    let document = Document::open(squares_pdf()).expect("the squares open");
+    let (raster, tiles) = page_tiles(&document, 1);
+    let every = image(&document, 1, raster, &tiles, &all(&INKS));
+    let paper = [255, 255, 255, 255];
+    let cyan = pixel(&every, center(OWN[0].1).0, center(OWN[0].1).1);
+    let s1 = center(OWN[4].1);
+    let overlap = center(OVERLAP);
+    let half = center(HALF);
+    assert_ne!(cyan, paper);
+    assert_eq!(plate(&tiles, "S1", overlap.0, overlap.1), 255);
+    assert!((100..=155).contains(&plate(&tiles, "S1", half.0, half.1)));
+
+
+    let hidden = image(
+        &document,
+        1,
+        raster,
+        &tiles,
+        &all(&["Cyan", "Magenta", "Yellow", "Black", "S2"]),
+    );
+    assert_eq!(pixel(&hidden, s1.0, s1.1), paper);
+    assert_eq!(pixel(&hidden, half.0, half.1), paper);
+    assert_eq!(pixel(&hidden, overlap.0, overlap.1), cyan);
+    outside(&tiles, &["S1"], raster, |x, y| {
+        assert_eq!(
+            pixel(&hidden, x, y),
+            pixel(&every, x, y),
+            "S1 hidden at {x}, {y}"
+        );
+    });
+
+    // Cyan alone: only its square and the overlap inked.
+    let alone = image(&document, 1, raster, &tiles, &all(&["Cyan"]));
+    assert_eq!(pixel(&alone, overlap.0, overlap.1), cyan);
+    outside(&tiles, &["Cyan"], raster, |x, y| {
+        assert_eq!(pixel(&alone, x, y), paper, "Cyan alone at {x}, {y}");
+    });
+
+    // Cyan alone in black: 255 − v everywhere.
+    let black = image(
+        &document,
+        1,
+        raster,
+        &tiles,
+        &ShownInks {
+            black: true,
+            ..all(&["Cyan"])
+        },
+    );
+    for y in 0..raster.1 {
+        for x in 0..raster.0 {
+            let gray = 255 - plate(&tiles, "Cyan", x, y);
+            assert_eq!(
+                pixel(&black, x, y),
+                [gray, gray, gray, 255],
+                "black at {x}, {y}"
+            );
+        }
+    }
+
+
+    let red = [255, 0, 0];
+    let mut colored = all(&INKS);
+    colored.inks[4].color = Some(red);
+    let recolored = image(&document, 1, raster, &tiles, &colored);
+    let over = |backdrop: [u8; 4], v: u8| {
+        let [r, g, b, _] = backdrop;
+        [
+            blend(r, v, red[0]),
+            blend(g, v, red[1]),
+            blend(b, v, red[2]),
+            255,
+        ]
+    };
+    for (at, backdrop) in [(s1, paper), (half, paper), (overlap, cyan)] {
+        let v = plate(&tiles, "S1", at.0, at.1);
+        assert_eq!(
+            pixel(&recolored, at.0, at.1),
+            over(backdrop, v),
+            "S1 at {at:?}"
+        );
+    }
+    outside(&tiles, &["S1"], raster, |x, y| {
+        assert_eq!(
+            pixel(&recolored, x, y),
+            pixel(&every, x, y),
+            "S1 red at {x}, {y}"
+        );
+    });
+
+
+    colored.inks[4].color = None;
+    assert_eq!(image(&document, 1, raster, &tiles, &colored), every);
+
+    // Lab, D50: red lies at +a, blue at −b; a round trip moves a color by at most 1.
+    let [r, g, _] = EngineRender
+        .from_lab(&document, [50.0, 60.0, 0.0])
+        .expect("Lab");
+    assert!(r > g, "(50, 60, 0) gives R {r} > G {g}");
+    let [r, _, b] = EngineRender
+        .from_lab(&document, [50.0, 0.0, -60.0])
+        .expect("Lab");
+    assert!(b > r, "(50, 0, −60) gives B {b} > R {r}");
+    for color in [[200, 40, 30], [30, 120, 200]] {
+        let lab = EngineRender.to_lab(&document, color).expect("to Lab");
+        let back = EngineRender.from_lab(&document, lab).expect("from Lab");
+        for (one, other) in back.iter().zip(color) {
+            assert!(one.abs_diff(other) <= 1, "{color:?} → {lab:?} → {back:?}");
+        }
+    }
+}
+
+
+
+#[test]
+fn a_plate_is_named_as_its_ink() {
+    let document = Document::open(names_pdf()).expect("names_pdf opens");
+    let listed = inks(
+        document
+            .info(&ifpdf_host::Cancel::new())
+            .inks()
+            .expect("the inks"),
+    );
+    let tiles = EngineRender
+        .plates(
+            &document,
+            &request(
+                1,
+                Region {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+                1,
+            ),
+        )
+        .expect("page 1");
+    let names: Vec<&str> = tiles[0]
+        .plates
+        .iter()
+        .map(|plate| plate.name.as_str())
+        .collect();
+    assert!(names.contains(&"Grün"), "the plates {names:?}");
+    assert!(listed.iter().any(|ink| ink.name == "Grün"));
+}
+
+
+
+#[test]
+fn the_trial_is_the_change() {
+    let document = Document::open(squares_pdf()).expect("the squares open");
+    let (raster, tiles) = page_tiles(&document, 2);
+    let green = [0, 160, 0];
+    let mut shown = all(&INKS);
+    shown.inks[4].color = Some(green);
+    let (base_set, fold) = trial_split(&shown, "Cyan").expect("Cyan is shown");
+    let bases: Vec<Composite> = tiles
+        .iter()
+        .map(|tile| {
+            EngineRender
+                .composite(&document, tile, &base_set)
+                .expect("a base")
+        })
+        .collect();
+
+
+
+    let at = center(TRIAL);
+    let vc = plate(&tiles, "Cyan", at.0, at.1);
+    let vs = plate(&tiles, "S1", at.0, at.1);
+    assert!(vc > 0 && vs > 0, "both inks at the square's center");
+    let mut base_image = ViewImage::new(2, 72, Field::page(raster), whole(raster));
+    for base in &bases {
+        base_image.place(base);
+    }
+    let backdrop = pixel(&base_image, at.0, at.1);
+    let g = (0..=255u8)
+        .find(|g| {
+            let cyan = [255, *g, 0];
+            (0..3).any(|c| {
+                let first = blend(blend(backdrop[c], vc, cyan[c]), vs, green[c]);
+                let second = blend(blend(backdrop[c], vs, green[c]), vc, cyan[c]);
+                first != second
+            })
+        })
+        .expect("a g where the orders differ");
+    let tried = [255, g, 0];
+
+    let width = raster.0;
+    let mut applied = vec![0u8; (raster.0 * raster.1 * 4) as usize];
+    let folded: Vec<(&str, [u8; 3])> = fold
+        .iter()
+        .map(|name| {
+            let color = if name == "Cyan" {
+                tried
+            } else {
+                shown
+                    .inks
+                    .iter()
+                    .find(|ink| &ink.name == name)
+                    .and_then(|ink| ink.color)
+                    .expect("a folded ink has a color")
+            };
+            (name.as_str(), color)
+        })
+        .collect();
+    let band_bytes = (width * TILE_SIDE * 4) as usize;
+    for (index, band) in applied.chunks_mut(band_bytes).enumerate() {
+        let origin = (0, index as u32 * TILE_SIDE);
+        for (tile, base) in tiles.iter().zip(&bases) {
+            let beneath = Beneath {
+                share: None,
+                substrate: &Substrate::default(),
+                back: false,
+            };
+            apply_trial(base, tile, &folded, &beneath, band, origin, width);
+        }
+    }
+    let mut changed = shown.clone();
+    changed.inks[0].color = Some(tried);
+    let composed = image(&document, 2, raster, &tiles, &changed);
+    let differ = applied
+        .chunks(4)
+        .zip(composed.rgba.chunks(4))
+        .position(|(one, other)| one != other);
+    assert_eq!(
+        differ.map(|at| (at as u32 % width, at as u32 / width)),
+        None,
+        "the first pixel that differs, g {g}"
+    );
+
+    assert_eq!(
+        tile_region(1, raster.1 / TILE_SIDE, raster).height,
+        48,
+        "the last band of rows"
+    );
+
+
+    let hidden = all(&["Cyan", "Magenta", "Yellow", "Black", "S2"]);
+    assert_eq!(trial_split(&hidden, "S1"), None);
+    assert_eq!(trial_split(&all(&["Cyan"]), "S1"), None);
+    let black = ShownInks {
+        black: true,
+        ..all(&["Cyan"])
+    };
+    assert_eq!(trial_split(&black, "Cyan"), None);
+}
+
+
+
+
+fn spot_count_pdf() -> Vec<u8> {
+    let resources = format!(
+        "<< /ColorSpace << /S1 {} /S2 {} /All {} >> >>",
+        separation("S1", [0.0, 0.5, 1.0, 0.0]),
+        separation("S2", [0.9, 0.0, 0.2, 0.1]),
+        separation("All", [1.0, 1.0, 1.0, 1.0]),
+    );
+    let one = fill("/S1 cs 1 scn", [10.0, 10.0, 40.0, 40.0], 100.0)
+        + &fill("/S2 cs 1 scn", [50.0, 50.0, 40.0, 40.0], 100.0);
+    let two = fill("/S1 cs 1 scn", [10.0, 10.0, 40.0, 40.0], 100.0)
+        + &fill("/All cs 1 scn", [50.0, 50.0, 40.0, 40.0], 100.0);
+    pages_pdf(
+        100.0,
+        100.0,
+        &[
+            (resources.clone(), one.into_bytes()),
+            (resources, two.into_bytes()),
+        ],
+    )
+}
+
+/// the census's count against the engine's planes. Defects: View's rule and the engine's
+/// planes disagree, so a call refuses; the retry is missing.
+#[test]
+fn the_census_count_is_the_engines_spot_ceiling() {
+    let document = Document::open(spot_count_pdf()).expect("the pages open");
+    let info = document.info(&Cancel::new());
+    let listed = inks(info.inks().expect("the inks"));
+    let at = |page: usize, spots: Option<usize>| {
+        let raster = EngineRender
+            .raster(&document, page, 72)
+            .expect("the raster");
+        PlatesRequest {
+            spots,
+            ..request(page, whole(raster), 1)
+        }
+    };
+    let process: BTreeSet<&str> = listed
+        .iter()
+        .filter(|ink| ink.kind == ifpdf_view_document::InkKind::Process)
+        .map(|ink| ink.name.as_str())
+        .collect();
+    // 1. At each page's count, the inner call gives that page's spot planes.
+    let mut at_count = Vec::new();
+    for page in [1, 2] {
+        let count = info.spot_planes(page);
+        let tiles = EngineRender
+            .plates_once(&document, &at(page, count))
+            .unwrap_or_else(|error| panic!("page {page} at {count:?}: {error:?}"));
+        let planes: BTreeSet<&str> = tiles[0]
+            .plates
+            .iter()
+            .map(|plate| plate.name.as_str())
+            .filter(|name| !process.contains(name))
+            .collect();
+        let spots: BTreeSet<&str> = listed
+            .iter()
+            .filter(|ink| ink.kind == ifpdf_view_document::InkKind::Spot && ink.on_page(page))
+            .map(|ink| ink.name.as_str())
+            .collect();
+        assert_eq!(planes, spots, "page {page}'s spot planes at {count:?}");
+        at_count.push(tiles);
+    }
+    // 2. Under page 1's count the inner call refuses, naming the ceiling.
+    let count = info.spot_planes(1).expect("page 1's count");
+    let under = Some(count - 1);
+    let Err(DrawError::Refused { code, message }) =
+        EngineRender.plates_once(&document, &at(1, under))
+    else {
+        panic!("under the count: no refusal");
+    };
+    assert_eq!(code, "render.limit");
+    assert!(
+        message.contains(&format!("spots: need {count}, limit {}", count - 1)),
+        "{message}"
+    );
+    // 3. The call with the retry gives the plates at the count: it ran once more at `None`.
+    let retried = EngineRender
+        .plates(&document, &at(1, under))
+        .expect("the retry");
+    assert_eq!(retried, at_count[0], "the plates of the retry");
+}
+
+/// the tiles of a finer level at k 1 reduced to a level 2 or 4 times coarser are
+/// the engine's own pass there at `max_k` 2 or 4, every plate and the raster's edges too, also
+/// where the two rasters' tops stand a pixel or two apart.
+#[test]
+fn finer_tiles_reduce_to_the_engines_own_pass() {
+    for (height, from, ceiling) in [(40.2, 288, 2), (40.3, 288, 2), (40.2, 576, 4)] {
+        let mut content = String::from("/GS0 gs\n");
+        for n in 0..12 {
+            let (x, width) = (2.0 + 4.7 * f64::from(n), 0.1 + 0.11 * f64::from(n));
+            content += &format!("0 0.3 1 0.1 K {width} w {x} 0 m {} {height} l S\n", x + 3.3);
+        }
+        content += "/S1 cs 0.8 scn 7 3 31.3 21.7 re f\n";
+        content += "q 21 0 0 17 35.3 20.4 cm BI /W 4 /H 3 /CS /CMYK /BPC 8 /F /AHx ID\n";
+        content += &(0..48)
+            .map(|n| format!("{:02x}", n * 37 % 256))
+            .collect::<String>();
+        content += ">\nEI Q\n";
+        let resources = format!("<< {OVERPRINT} {} >>", spots());
+        let pdf = pages_pdf(60.0, height, &[(resources, content.into_bytes())]);
+        let document = Document::open(pdf).expect("the page opens");
+        let raster = |ppi| EngineRender.raster(&document, 1, ppi).expect("a raster");
+        let of = |ppi, max_k| PlatesRequest {
+            ppi,
+            ceiling: max_k,
+            ..request(1, whole(raster(ppi)), max_k)
+        };
+        let cache = TileCache::new(u64::MAX, None);
+        let held = fetch(&cache, &EngineRender, &document, &of(from, 1)).expect("finer tiles");
+        assert!(held.iter().all(|tile| tile.key.k == 1));
+        let own = EngineRender
+            .plates(&document, &of(144, ceiling))
+            .expect("the own pass");
+        let cells: Vec<(u32, u32)> = (own.iter())
+            .map(|tile| (tile.key.column, tile.key.row))
+            .collect();
+        let layers = ifpdf_view_drawing::Drawn::default();
+        let (made, _) = ifpdf_view_drawing::finer(
+            &cache,
+            &EngineRender,
+            &document,
+            (1, 144),
+            &layers,
+            (ceiling, false),
+            (&cells, cells.len()),
+        )
+        .expect("the stand-ins");
+        assert_eq!((made.len(), own.len()), (1, 1));
+        let (made, own) = (made[0].reduce(), &own[0]);
+        assert_eq!((own.key.k, made.region), (ceiling, own.region));
+        assert_eq!(own.plates.len(), 5);
+        assert!(
+            own.plates
+                .iter()
+                .all(|plate| plate.samples.iter().any(|v| *v > 0))
+        );
+        for plate in &own.plates {
+            let made = made.plate(&plate.name).expect("the plate");
+            let pairs = made.samples.iter().zip(&plate.samples);
+            let differ = pairs.filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "{height} pt, {from} ppi, {}", plate.name);
+        }
+    }
+}
+
+/// a rough picture of a window and the exact one after it, on one document, cache and kept
+/// store: the rough tiles stand apart from the exact ones, leave no note, and the engine puts no
+/// page record of theirs into the store (its `rough_window`); the exact tiles and notes are those
+/// of a document never asked rough, with smoothing Off and on. What a rough tile holds is compared
+/// with nothing. Defect: the request's `rough` not reaching the engine, or reaching an exact call.
+#[test]
+fn the_exact_picture_after_a_rough_one_is_the_engines_own() {
+    use ifpdf_view_document::testing::{layers_heavy_pdf, omissions_pdf};
+    let cells = [(1, 1), (2, 1), (1, 2), (2, 2)];
+    for (pdf, page, ppi, noted) in [
+        (omissions_pdf(), 2, 1152, true),
+        (layers_heavy_pdf(), 1, 288, false),
+    ] {
+        for ceiling in [1, 2] {
+            let pass = |rough: bool| {
+                let document = Document::open(pdf.clone()).expect("the page opens");
+                let raster = EngineRender.raster(&document, page, ppi).expect("a raster");
+                let kept = Kept::new(&document, u64::MAX);
+                let cache = TileCache::new(u64::MAX, None);
+                let of = |max_k, rough| PlatesRequest {
+                    ppi,
+                    ceiling,
+                    kept: Some(kept.clone()),
+                    rough,
+                    ..request(page, whole(raster), max_k)
+                };
+                let call = |request: &PlatesRequest| {
+                    render_missing(&cache, &EngineRender, &document, request, &cells)
+                        .expect("the tiles")
+                        .0
+                };
+                let drawn = ifpdf_view_drawing::Drawn::default();
+                let records = || (kept.stats().pages, kept.stats().prepared_held);
+                if rough {
+                    let tiles = call(&of(1, true));
+                    assert_eq!(tiles.len(), cells.len());
+                    assert!(tiles.iter().all(|tile| tile.key.k == ROUGH_K));
+                    assert_eq!(cache.notes(&document, page, &drawn), None, "no note");
+                    assert_eq!(records(), (0, 0), "page {page}: no page record");
+                }
+                let exact = of(ceiling, false);
+                let (found, _) = lookup(&cache, &EngineRender, &document, &exact, &cells, None)
+                    .expect("the lookup");
+                assert!(found.is_empty(), "a rough tile taken for an exact one");
+                let tiles = call(&exact);
+                assert_ne!(records(), (0, 0), "page {page}: the exact call's record");
+                (tiles, cache.notes(&document, page, &drawn))
+            };
+            let (tiles, notes) = pass(true);
+            let (own, own_notes) = pass(false);
+            assert!(tiles.iter().all(|tile| tile.key.k == ceiling));
+            assert!(tiles == own, "page {page}, ceiling {ceiling}: the plates");
+            assert_eq!(notes, own_notes, "page {page}, ceiling {ceiling}");
+            assert_eq!(
+                own_notes.is_some_and(|notes| !notes.omissions().is_empty()),
+                noted
+            );
+        }
+    }
+}
+
+/// every first call at a new scale takes the page's ink list from the document's store
+/// (the engine's `census_hits`), the rough one, the exact one and the smoothed one, which the
+/// engine draws at twice the ppi, and one under the census's spot ceiling too. Defect: a scale set
+/// by `Options::resolution`, or an option of View's that changes with the scale and is part of the
+/// list's key; the content is then read once more at every zoom, and every picture stays right.
+#[test]
+fn a_new_scale_takes_the_pages_ink_list() {
+    let document = Document::open(names_pdf()).expect("names_pdf opens");
+    let kept = Kept::with_cut_pages(&document, KEPT_BYTES, CUT_PAGE_BYTES);
+    let mut hits = Vec::new();
+    for (ppi, max_k, rough, spots) in [
+        (72, 1, false, None),
+        (144, 1, true, None),
+        (144, 1, false, Some(2)),
+        (144, 2, false, Some(2)),
+        (1152, 1, true, Some(2)),
+    ] {
+        let raster = EngineRender.raster(&document, 1, ppi).expect("a raster");
+        let request = PlatesRequest {
+            ppi,
+            ceiling: 2,
+            kept: Some(kept.clone()),
+            rough,
+            spots,
+            ..request(1, tile_region(0, 0, raster), max_k)
+        };
+        EngineRender
+            .plates(&document, &request)
+            .expect("the plates");
+        hits.push(kept.census_hits());
+    }
+    assert_eq!(hits, [0, 1, 2, 3, 4]);
+}
+
+/// the engine's record of `omissions_pdf`'s six pages through the
+/// window's own call: an Image and an Annotation left
+/// out of pages 2 and 3, each carried by a note of its page; page 1's fill, drawn by the engine's
+/// repair since its 0.5.0 (a note, no record), a DeviceN `[/All]` fill drawn as a Separation, an
+/// image on a layer that is off and a clean page have none, and none of them is of a kind the
+/// engine does not draw yet.
+///
+///
+///
+///
+#[test]
+fn the_notes_tell_what_the_engine_left_out() {
+    use ifpdf_view_drawing::{Kind, RepairReason};
+    let document = Document::open(ifpdf_view_document::testing::omissions_pdf()).unwrap();
+    for page in 1..=6 {
+        let raster = EngineRender.raster(&document, page, 72).unwrap();
+        let (_, notes) = (EngineRender)
+            .plates_noted(&document, &request(page, whole(raster), 1))
+            .expect("the plates");
+        let kinds: Vec<Kind> = notes.omissions().iter().map(|o| o.kind()).collect();
+        let want: &[Kind] = match page {
+            2 => &[Kind::Image],
+            3 => &[Kind::Annotation],
+            _ => &[],
+        };
+        assert_eq!(kinds, want, "page {page}: {notes:?}");
+        assert!(notes.more().is_empty(), "page {page}: {notes:?}");
+        for omission in notes.omissions() {
+            assert!(!omission.not_drawn_yet(), "page {page}: {omission:?}");
+            assert!(
+                (notes.notes().iter()).any(|note| notes.carried(note)
+                    && note.code() == omission.code()
+                    && note.text() == omission.text()),
+                "page {page}: no note carries {omission:?}"
+            );
+        }
+        if page == 1 {
+            let [repair] = notes.repairs() else {
+                panic!("page 1: {notes:?}");
+            };
+            assert_eq!(repair.kind(), Kind::Fill, "{repair:?}");
+            assert_eq!(repair.reason(), RepairReason::ColorSpace, "{repair:?}");
+            assert_eq!(repair.bounds(), Some([10.0, 10.0, 90.0, 90.0]));
+            assert!(
+                matches!(repair.place(), (Some(_), Some(_))),
+                "the operator's place: {repair:?}"
+            );
+            assert!(
+                (notes.notes().iter()).any(|note| notes.repaired(note)),
+                "no note carries {repair:?}"
+            );
+        }
+        if page == 6 {
+            assert!(notes.repairs().is_empty(), "page 6: {notes:?}");
+        }
+    }
+}
+
+/// an image lost when it is opened, under a `gs` the engine skips. The
+/// call of a window it does not touch gives its repair, for the window never opened it; the call
+/// of the whole page its omission, with the same operator and box, and no such repair. In their
+/// union the omission stands alone. Defect: a box or an
+/// operator's place the engine writes otherwise in its two sets, which would leave the object
+/// both drawn and missing.
+#[test]
+fn a_repair_gives_way_to_the_omission_of_its_object() {
+    use ifpdf_view_drawing::{Kind, PageNotes, RepairReason};
+    let document = Document::open(ifpdf_view_document::testing::repairs_pdf()).unwrap();
+    let raster = EngineRender.raster(&document, 1, 1152).unwrap();
+    assert_eq!(raster, (1600, 1600));
+    let noted = |region: Region| {
+        let request = PlatesRequest {
+            ppi: 1152,
+            ..request(1, region, 1)
+        };
+        (EngineRender.plates_noted(&document, &request))
+            .expect("the plates")
+            .1
+    };
+    let state = |notes: &PageNotes| {
+        (notes.repairs().iter())
+            .filter(|repair| repair.reason() == RepairReason::GraphicsState)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    let corner = noted(Region {
+        x: 0,
+        y: 1024,
+        width: 512,
+        height: 576,
+    });
+    assert!(corner.omissions().is_empty(), "the window: {corner:?}");
+    let [repair] = &state(&corner)[..] else {
+        panic!("the window: {corner:?}");
+    };
+    assert_eq!(repair.kind(), Kind::Image, "{repair:?}");
+
+    let page = noted(whole(raster));
+    let [omission] = page.omissions() else {
+        panic!("the page: {page:?}");
+    };
+    assert!(state(&page).is_empty(), "the page: {page:?}");
+    assert!(omission.whole(), "{omission:?}");
+    assert_eq!(
+        (omission.kind(), omission.place(), omission.bounds()),
+        (repair.kind(), repair.place(), repair.bounds())
+    );
+
+    let mut union = corner.clone();
+    assert!(union.union(&page));
+    assert_eq!(union.omissions(), page.omissions());
+    for defect in union.defects() {
+        let reason = union.repairs()[defect.first()].reason();
+        assert_eq!(
+            defect.objects().is_empty(),
+            reason == RepairReason::GraphicsState,
+            "{reason:?}: {defect:?}"
+        );
+    }
+}
+
+/// the pages the engine refused before its 0.5.0 for an object it does not draw yet
+/// come through the window's own call drawn, each with a record of that object: page 1's by the
+/// engine's new reason id, page 2's by the warning code born with it under another reason.
+/// Defects: View's code constant not the engine's (page 2's row would get the text of a defect
+/// of the file), a page the engine draws now still reaching View as an error at the seam.
+#[test]
+fn pages_the_engine_does_not_draw_in_full_now_draw_with_a_record() {
+    use ifpdf_view_drawing::{Kind, NOT_DRAWN_YET_CODE, Reason};
+    let document = Document::open(ifpdf_view_document::testing::unmodeled_pdf()).unwrap();
+    let noted = |page: usize| {
+        let raster = EngineRender.raster(&document, page, 72).unwrap();
+        let (_, notes) = (EngineRender)
+            .plates_noted(&document, &request(page, whole(raster), 1))
+            .unwrap_or_else(|error| panic!("page {page}: {error:?}"));
+        notes
+    };
+
+    let notes = noted(1);
+    let [image] = notes.omissions() else {
+        panic!("page 1: {notes:?}");
+    };
+    assert_eq!(image.kind(), Kind::Image, "{image:?}");
+    assert_eq!(image.reason(), Reason::Unmodeled, "{image:?}");
+    assert!(image.not_drawn_yet(), "{image:?}");
+    assert_eq!(image.bounds(), Some([50.0, 10.0, 90.0, 50.0]));
+
+    let notes = noted(2);
+    let [annotation] = notes.omissions() else {
+        panic!("page 2: {notes:?}");
+    };
+    assert_eq!(annotation.kind(), Kind::Annotation, "{annotation:?}");
+    assert_eq!(
+        annotation.reason_id(),
+        "annotation_appearance",
+        "{annotation:?}"
+    );
+    assert_eq!(annotation.code(), NOT_DRAWN_YET_CODE, "{annotation:?}");
+    assert!(annotation.not_drawn_yet(), "{annotation:?}");
+    assert!(
+        (notes.notes().iter()).any(|note| notes.carried(note) && note.code() == NOT_DRAWN_YET_CODE),
+        "page 2: no note carries the record: {notes:?}"
+    );
+}
+
+
+
+fn turned_shading_pdf() -> Vec<u8> {
+    let resources = "<< /Shading << /B << /ShadingType 2 /Coords [0 0 576 576] \
+         /ColorSpace /DeviceCMYK /BBox [100 60 420 566] /Extend [true true] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0 0] /C1 [0 1 0.5 0] /N 1 >> \
+         >> >> >>";
+    let content = "q 100 100 m 300 560 l 500 90 l h W n 0.8 0.6 -0.6 0.8 200 -100 cm /B sh Q";
+    pages_pdf(576.0, 576.0, &[(resources.into(), content.into())])
+}
+
+
+
+
+
+#[test]
+fn the_tiles_of_a_turned_shading_are_the_whole_page() {
+    let document = Document::open(turned_shading_pdf()).expect("the document opens");
+    let ppi = 144;
+    let raster = EngineRender
+        .raster(&document, 1, ppi)
+        .expect("the page's raster");
+    let of = |region| PlatesRequest {
+        ppi,
+        ..request(1, region, 1)
+    };
+    let page = EngineRender
+        .plates_threads(&document, &of(whole(raster)), 2)
+        .expect("the whole page");
+    assert!(
+        (page.iter().flat_map(|tile| &tile.plates))
+            .any(|plate| plate.samples.iter().any(|v| *v > 0)),
+        "the shading is drawn"
+    );
+    for tile in &page {
+        let own = EngineRender
+            .plates(&document, &of(tile.region))
+            .expect("the tile");
+        assert!(
+            own.as_slice() == std::slice::from_ref(tile),
+            "the tile at {:?} is not that place of the page",
+            tile.region
+        );
+    }
+}

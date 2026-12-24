@@ -1,0 +1,4 @@
+l07.pdf
+  A layout of 24 blocks of 5 x 5 copies of one label, in 4 x 6 blocks, made for these
+  tests. Committed byte for byte as exported.
+  SHA-256 beb45969160ede36c56411317360cbe1febd7534cc84926c41e5ac0ca0765cc3

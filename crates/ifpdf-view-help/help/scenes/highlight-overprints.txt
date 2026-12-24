@@ -1,0 +1,9 @@
+# Highlight Overprints on the label: its inks over the white underprint.
+sample label
+window 1000 640
+run check.pick {"id":"view.overlap","on":true}
+crop window
+callout 1 check view.overlap
+callout 2 page 90.7 90.7
+alt en Highlight Overprints is on (1): the whole label is marked red (2), where its inks lie over the white underprint.
+alt ru Включён «Оверпринт» (1): вся этикетка отмечена красным (2) — там, где краски лежат поверх белой подложки.

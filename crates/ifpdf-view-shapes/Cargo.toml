@@ -1,0 +1,11 @@
+[package]
+name = "ifpdf-view-shapes"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No dependency: no engine crate and no other crate of View, so an extension holds its values.
+#
+[dependencies]

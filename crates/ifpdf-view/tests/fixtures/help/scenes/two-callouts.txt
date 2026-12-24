@@ -1,0 +1,8 @@
+# Two callouts on the label sample: the status line and the options bar.
+sample label
+window 800 500
+crop window
+callout 1 status
+callout 2 options
+alt en The status line and the options bar, each with its number.
+alt ru Строка состояния и панель параметров, каждая со своим номером.

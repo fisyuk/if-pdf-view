@@ -1,0 +1,1246 @@
+//! Help › Report a Problem…: the report of a problem, its draft, its commands, its zip and its
+//! sending to the report service.
+
+pub mod send;
+pub mod zip;
+
+use std::any::Any;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::Error;
+use crate::extension::{Invocation, Registrar};
+use crate::jobs::{Job, JobError, JobHandle, Jobs};
+use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
+use crate::session::open_files::write_whole;
+use crate::session::{AppWindow, RunContext, Session, WindowId, WindowRequest};
+use crate::timing::stamp;
+use crate::view::DocumentId;
+use zip::{Method, Zip, ZipError};
+
+/// The report service's limits, its "MB" and "KB" read as 10^6 and 10^3
+/// bytes, the smaller reading, so View's limits hold under either.
+pub mod limits {
+    /// The report file, the `log` part of a sending and the saved zip alike: "a zip of at most
+    /// 20 MB in all" (the contract's text on the report file); its logs go whole within it.
+    pub const ZIP: usize = 20_000_000;
+    /// `report.json` alone: "that one entry is at most 256 KB".
+    pub const REPORT_JSON: usize = 256_000;
+    /// One picture: 10 MB.
+    pub const PICTURE: usize = 10_000_000;
+    /// The pictures of one report.
+    pub const PICTURES: usize = 5;
+    /// `report.json`'s `version`, in characters.
+    pub const VERSION: usize = 64;
+    /// `report.json`'s `system`, in characters.
+    pub const SYSTEM: usize = 200;
+}
+
+/// `report.json`'s `format`.
+pub const FORMAT: &str = "ifpdf-report/1";
+/// The contract's `product` of View, the one without a service.
+pub const PRODUCT: &str = "view";
+
+/// `help.report`: Help › Report a Problem….
+pub const HELP_REPORT: CommandId = CommandId::new("help.report");
+/// `report.edit`: sets the draft's fields.
+pub const REPORT_EDIT: CommandId = CommandId::new("report.edit");
+/// `report.retake`: a new snapshot of the reported window.
+pub const REPORT_RETAKE: CommandId = CommandId::new("report.retake");
+/// `report.picture`: one of the person's pictures joins the draft.
+pub const REPORT_PICTURE: CommandId = CommandId::new("report.picture");
+/// `report.save`: the saved zip, the file for the site's upload page.
+pub const REPORT_SAVE: CommandId = CommandId::new("report.save");
+/// `report.send`: sends the report, or resumes the PDF's interrupted upload.
+pub const REPORT_SEND: CommandId = CommandId::new("report.send");
+/// `report.stop`: ends a sending of the report, or cancels the PDF's upload.
+pub const REPORT_STOP: CommandId = CommandId::new("report.stop");
+
+/// The type of a report (the contract's `type`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportKind {
+    #[default]
+    Bug,
+    Feature,
+    Question,
+}
+
+impl ReportKind {
+    /// The contract's `type`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReportKind::Bug => "bug",
+            ReportKind::Feature => "feature",
+            ReportKind::Question => "question",
+        }
+    }
+}
+
+/// A picture's kind, by its first bytes, whatever its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureKind {
+    Png,
+    Jpeg,
+}
+
+impl PictureKind {
+    /// PNG's signature `89 50 4E 47 0D 0A 1A 0A` (ISO/IEC 15948:2004, 5.2), or a JPEG's SOI
+    /// marker followed by another marker, `FF D8 FF` (ITU-T T.81, B.1.1.3 and B.2.1).
+    pub fn of(bytes: &[u8]) -> Option<PictureKind> {
+        if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            Some(PictureKind::Png)
+        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            Some(PictureKind::Jpeg)
+        } else {
+            None
+        }
+    }
+
+    /// The extension of its entry in the saved zip.
+    pub fn extension(self) -> &'static str {
+        match self {
+            PictureKind::Png => "png",
+            PictureKind::Jpeg => "jpg",
+        }
+    }
+
+    /// Its media type, of its part in a sending.
+    pub fn media_type(self) -> &'static str {
+        match self {
+            PictureKind::Png => "image/png",
+            PictureKind::Jpeg => "image/jpeg",
+        }
+    }
+}
+
+/// A picture of the person's, as read at `report.picture`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    /// Its file's name, without its folder.
+    pub name: String,
+    pub kind: PictureKind,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// Where the report stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum State {
+    #[default]
+    Idle,
+    /// Saved as the file of this name.
+    Saved(String),
+    Sending,
+    /// The service's number and the report's private link; `opens` when the link's origin is
+    /// the service's or the page's.
+    Sent {
+        number: u64,
+        link: String,
+        opens: bool,
+    },
+    Failed(Error),
+}
+
+/// Where the PDF's own upload stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Pdf {
+    #[default]
+    None,
+    Uploading {
+        part: u32,
+        parts: u32,
+    },
+    Interrupted {
+        received: u32,
+        parts: u32,
+        error: Error,
+    },
+    Received,
+    Canceled,
+    Failed(Error),
+}
+
+/// What `report.json` says of the program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Facts {
+    /// The contract's `product`.
+    pub product: &'static str,
+    /// `<version> (<build>, <commit 12>)`, the absent ones left out.
+    pub version: String,
+    /// The system, its version and the architecture.
+    pub system: String,
+}
+
+impl Default for Facts {
+    /// What the build knows: the crate's version and commit, the system's name without its
+    /// version; the application gives its own (`Session::set_report_facts`).
+    fn default() -> Facts {
+        let commit = option_env!("IFPDF_VIEW_COMMIT").map(|commit| commit.chars().take(12));
+        let version = match commit {
+            Some(commit) => format!(
+                "{} ({})",
+                env!("CARGO_PKG_VERSION"),
+                commit.collect::<String>()
+            ),
+            None => env!("CARGO_PKG_VERSION").to_string(),
+        };
+        let system = match std::env::consts::OS {
+            "macos" => "macOS",
+            "windows" => "Windows",
+            "linux" => "Linux",
+            other => other,
+        };
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            other => other,
+        };
+        Facts {
+            product: PRODUCT,
+            version,
+            system: format!("{system}, {arch}"),
+        }
+    }
+}
+
+/// The draft of a report, one per application: it lives until it is Sent with the PDF
+/// settled, or the quit; closing the window keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Draft {
+    pub kind: ReportKind,
+    pub title: String,
+    pub description: String,
+    /// Whether the reported window's file goes, by its own upload: off at first, and off again
+    /// whenever the reported window or its document changes.
+    pub attach: bool,
+    /// Whether the snapshot goes: on at first.
+    pub snapshot: bool,
+    /// The snapshot's PNG, once taken.
+    pub shot: Option<Arc<Vec<u8>>>,
+    pub pictures: Vec<Picture>,
+    pub state: State,
+    pub pdf: Pdf,
+    reported: Option<WindowId>,
+    document: Option<DocumentId>,
+    facts: Facts,
+}
+
+impl Default for Draft {
+    fn default() -> Draft {
+        Draft {
+            kind: ReportKind::Bug,
+            title: String::new(),
+            description: String::new(),
+            attach: false,
+            snapshot: true,
+            shot: None,
+            pictures: Vec::new(),
+            state: State::Idle,
+            pdf: Pdf::None,
+            reported: None,
+            document: None,
+            facts: Facts::default(),
+        }
+    }
+}
+
+impl Draft {
+    /// The reported window: the one `help.report` ran for.
+    pub fn reported(&self) -> Option<WindowId> {
+        self.reported
+    }
+
+    /// What `report.json` says of the program.
+    pub fn facts(&self) -> &Facts {
+        &self.facts
+    }
+
+    /// Whether the draft is closed to edits: a sending, or a PDF upload not ended.
+    pub fn busy(&self) -> bool {
+        self.state == State::Sending
+            || matches!(self.pdf, Pdf::Uploading { .. } | Pdf::Interrupted { .. })
+    }
+}
+
+/// The reported window's file, as the Report window names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReportFile {
+    /// No reported window.
+    NoWindow,
+    /// A reported window with no document.
+    NoDocument,
+    /// A document from a host: no path on a disk.
+    Host,
+    /// The document's file.
+    Path(PathBuf),
+}
+
+/// A report's entries: each name and its bytes, in their order.
+pub type Entries = Vec<(&'static str, Vec<u8>)>;
+
+/// The first `n` characters of `text`.
+fn cut(text: &str, n: usize) -> String {
+    text.chars().take(n).collect()
+}
+
+/// `report.json`: UTF-8 JSON with the contract's four keys; with `words`, the saved zip's
+/// form, also `type`, `title` and `description`, from which the contract's web form fills its
+/// fields (a sending gives them as the request's fields alone).
+pub fn report_json(facts: &Facts, words: Option<(ReportKind, &str, &str)>) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Json<'a> {
+        format: &'a str,
+        product: &'a str,
+        version: String,
+        system: String,
+        #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+        kind: Option<ReportKind>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<&'a str>,
+    }
+    let json = Json {
+        format: FORMAT,
+        product: facts.product,
+        version: cut(&facts.version, limits::VERSION),
+        system: cut(&facts.system, limits::SYSTEM),
+        kind: words.map(|(kind, _, _)| kind),
+        title: words.map(|(_, title, _)| title),
+        description: words.map(|(_, _, description)| description),
+    };
+    serde_json::to_vec(&json).unwrap_or_default()
+}
+
+/// The note that ends a description cut for `report.json`: the
+/// editorial mark of an omission, the same in every language.
+pub const CUT: &str = "\n[…]";
+
+/// The description as the saved zip's `report.json` holds it with `kind` and `title`: whole
+/// while `report.json` stays within [`limits::REPORT_JSON`]; else its longest beginning, cut at
+/// a character's end, that fits with [`CUT`] after it.
+pub fn fitted(facts: &Facts, kind: ReportKind, title: &str, description: &str) -> String {
+    let size = |description: &str| report_json(facts, Some((kind, title, description))).len();
+    if size(description) <= limits::REPORT_JSON {
+        return description.to_string();
+    }
+    let ends: Vec<usize> = description.char_indices().map(|(at, _)| at).collect();
+    // An empty description over the bound: the title alone passes it, nothing to cut here.
+    let Some(most) = ends.len().checked_sub(1) else {
+        return String::new();
+    };
+    let cut = |n: usize| {
+        let end = ends.get(n).copied().unwrap_or_default();
+        format!("{}{CUT}", description.get(..end).unwrap_or_default())
+    };
+    // The most characters that fit: `low` fits (none, at the least), more than `high` do not.
+    let (mut low, mut high) = (0, most);
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if size(&cut(mid)) <= limits::REPORT_JSON {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    cut(low)
+}
+
+/// `report.large`: a zip of `size` bytes over [`limits::ZIP`].
+fn large(size: usize) -> Error {
+    Error::new("report.large")
+        .arg("size", size)
+        .arg("limit", limits::ZIP)
+}
+
+/// A zip's error as a report's: it cannot happen with the report's names and sizes.
+fn zip_error(error: ZipError) -> Error {
+    Error::new("report.write").arg("reason", format!("{error:?}"))
+}
+
+/// The entries zipped, each by Deflate.
+fn zipped(entries: &[(&'static str, Vec<u8>)], at: SystemTime) -> Result<Vec<u8>, Error> {
+    let mut zip = Zip::new(at);
+    for (name, bytes) in entries {
+        zip.add(name, bytes, Method::Deflate).map_err(zip_error)?;
+    }
+    zip.finish().map_err(zip_error)
+}
+
+/// The log zip, the report file: `report.json`, then the report's `entries` (a
+/// [`crate::timing::ReportJob`]'s), each whole; with them its entries, which the saved zip
+/// begins with. The contract bounds the report file at 20 MB, not its logs: over
+/// [`limits::ZIP`], `report.large` naming the size.
+pub fn log_zip(
+    facts: &Facts,
+    mut entries: Entries,
+    at: SystemTime,
+) -> Result<(Entries, Vec<u8>), Error> {
+    entries.insert(0, ("report.json", report_json(facts, None)));
+    let zip = zipped(&entries, at)?;
+    if zip.len() > limits::ZIP {
+        return Err(large(zip.len()));
+    }
+    Ok((entries, zip))
+}
+
+/// What the saved zip takes of the draft, on the interface thread.
+pub struct Saved {
+    facts: Facts,
+    kind: ReportKind,
+    title: String,
+    description: String,
+    /// The snapshot's PNG, when the snapshot is on and taken.
+    shot: Option<Arc<Vec<u8>>>,
+    pictures: Vec<Picture>,
+}
+
+impl Saved {
+    /// What `draft` gives the saved zip.
+    pub fn of(draft: &Draft) -> Saved {
+        Saved {
+            facts: draft.facts.clone(),
+            kind: draft.kind,
+            title: draft.title.clone(),
+            description: fitted(&draft.facts, draft.kind, &draft.title, &draft.description),
+            shot: draft.shot.clone().filter(|_| draft.snapshot),
+            pictures: draft.pictures.clone(),
+        }
+    }
+
+    /// The saved zip: the log zip's entries, its `report.json` with the three fields, then
+    /// `snapshot.png`, then `picture-<n>.<ext>`, these two stored as they are; over
+    /// [`limits::ZIP`], `report.large` naming the size.
+    pub fn zip(&self, entries: Entries, at: SystemTime) -> Result<Vec<u8>, Error> {
+        let (mut entries, _) = log_zip(&self.facts, entries, at)?;
+        let words = (self.kind, self.title.as_str(), self.description.as_str());
+        if let Some((_, json)) = entries.first_mut() {
+            *json = report_json(&self.facts, Some(words));
+        }
+        let mut zip = Zip::new(at);
+        for (name, bytes) in &entries {
+            zip.add(name, bytes, Method::Deflate).map_err(zip_error)?;
+        }
+        if let Some(shot) = &self.shot {
+            zip.add("snapshot.png", shot, Method::Store)
+                .map_err(zip_error)?;
+        }
+        for (n, picture) in self.pictures.iter().enumerate() {
+            let name = format!("picture-{}.{}", n + 1, picture.kind.extension());
+            zip.add(&name, &picture.bytes, Method::Store)
+                .map_err(zip_error)?;
+        }
+        let zip = zip.finish().map_err(zip_error)?;
+        if zip.len() > limits::ZIP {
+            return Err(large(zip.len()));
+        }
+        Ok(zip)
+    }
+}
+
+/// A call of the PDF's upload.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// `GET <url>`: the parts the service holds, to resume.
+    Held,
+    Part(u32),
+    Complete,
+}
+
+/// The PDF's upload in the session, from the report's answer until it settles.
+struct PdfUpload {
+    client: send::Client,
+    upload: send::Upload,
+    /// The reported document's file and its size at Send.
+    path: PathBuf,
+    size: u64,
+    /// The parts still to go, in order.
+    missing: Vec<u32>,
+    /// The running call; its result alone moves the upload on.
+    step: Option<(Step, JobHandle)>,
+}
+
+/// The report in the session: its draft and the jobs of its saved zips, held as the log's
+/// saves are, so a quit waits for them; where a report goes, its sending and the PDF's upload,
+/// which a quit waits for not.
+#[derive(Default)]
+pub(crate) struct Report {
+    pub(crate) draft: Draft,
+    /// The report service; `None`: no Send.
+    service: Option<send::Service>,
+    /// The upload page; `None`: the application's site names it.
+    page: Option<&'static str>,
+    /// The application's name, of the `User-Agent`.
+    name: String,
+    /// Each saved zip's job with its file's name.
+    saves: Vec<(String, JobHandle)>,
+    /// The report's sending: its job and the PDF given at Send, its file and size. Stop drops
+    /// it: a result that comes later has no one to take it.
+    sending: Option<(JobHandle, Option<(PathBuf, u64)>)>,
+    upload: Option<PdfUpload>,
+}
+
+impl Report {
+    /// Whether a saved zip is being written.
+    pub(crate) fn saving(&self) -> bool {
+        !self.saves.is_empty()
+    }
+
+    /// The PDF being sent or uploaded: read again at each part.
+    pub(crate) fn files(&self) -> impl Iterator<Item = PathBuf> {
+        let sending = (self.sending.as_ref()).and_then(|(_, pdf)| Some(pdf.as_ref()?.0.clone()));
+        let upload = self.upload.as_ref().map(|pdf| pdf.path.clone());
+        sending.into_iter().chain(upload)
+    }
+
+    /// Takes the ended jobs at a poll: the saves, the sending, the upload's call.
+    pub(crate) fn poll(&mut self, jobs: &Jobs) -> bool {
+        let saved = self.poll_saves();
+        let sent = self.poll_sending(jobs);
+        saved | sent | self.poll_upload(jobs)
+    }
+
+    /// The ended saves: the draft's state becomes `Saved` or `Failed`.
+    fn poll_saves(&mut self) -> bool {
+        let mut changed = false;
+        for (name, handle) in std::mem::take(&mut self.saves) {
+            let Some(result) = handle.try_result() else {
+                self.saves.push((name, handle));
+                continue;
+            };
+            self.draft.state = match result {
+                Ok(_) => State::Saved(name),
+                Err(error) => State::Failed(error.to_error()),
+            };
+            changed = true;
+        }
+        changed
+    }
+
+    /// The sending's end: `Sent`, then the PDF's upload when the answer gives one of the
+    /// service's origin; or `Failed`, the draft kept.
+    fn poll_sending(&mut self, jobs: &Jobs) -> bool {
+        let Some(result) = self.sending.as_ref().and_then(|(job, _)| job.try_result()) else {
+            return false;
+        };
+        let pdf = self.sending.take().and_then(|(_, pdf)| pdf);
+        let answer = result.map_err(|error| error.to_error()).and_then(|answer| {
+            answer
+                .downcast::<(send::Client, send::Answer)>()
+                .map(|answer| *answer)
+                .map_err(|_| Error::new("job.panicked").arg("message", "no answer"))
+        });
+        let (client, answer) = match answer {
+            Ok(answer) => answer,
+            Err(error) => {
+                self.draft.state = State::Failed(error);
+                return true;
+            }
+        };
+        let origin = self.service.map(|service| service.origin).unwrap_or("");
+        let opens = send::same_origin(&answer.status_url, origin)
+            || self
+                .page
+                .is_some_and(|page| send::same_origin(&answer.status_url, page));
+        self.draft.state = State::Sent {
+            number: answer.number,
+            link: answer.status_url,
+            opens,
+        };
+        match (pdf, answer.pdf_upload) {
+            (None, _) => {}
+            (Some(_), None) => self.draft.pdf = Pdf::Failed(Error::new("report.room")),
+            (Some(_), Some(upload)) if !send::same_origin(&upload.url, origin) => {
+                self.draft.pdf = Pdf::Failed(send::foreign_upload());
+            }
+            (Some((path, size)), Some(upload)) => {
+                let parts = u64::from(upload.parts);
+                let fits = upload.part_size > 0
+                    && parts.saturating_mul(upload.part_size) >= size
+                    && parts.saturating_sub(1).saturating_mul(upload.part_size) < size;
+                if fits {
+                    self.upload = Some(PdfUpload {
+                        client,
+                        missing: (1..=upload.parts).collect(),
+                        upload,
+                        path,
+                        size,
+                        step: None,
+                    });
+                    self.next_step(jobs);
+                } else {
+                    self.draft.pdf = Pdf::Failed(send::unfit_upload());
+                }
+            }
+        }
+        self.settle();
+        true
+    }
+
+    /// Starts the upload's next call: the first missing part, or `complete`.
+    fn next_step(&mut self, jobs: &Jobs) {
+        let step = match self.upload.as_ref().map(|up| up.missing.first()) {
+            Some(Some(n)) => Step::Part(*n),
+            Some(None) => Step::Complete,
+            None => return,
+        };
+        self.start(step, jobs);
+    }
+
+    /// Starts one call of the upload on a job of its own; `pdf` `Uploading`.
+    fn start(&mut self, step: Step, jobs: &Jobs) {
+        let Some(up) = self.upload.as_mut() else {
+            return;
+        };
+        let (client, upload, path, size) = (
+            up.client.clone(),
+            up.upload.clone(),
+            up.path.clone(),
+            up.size,
+        );
+        let handle = jobs.spawn(Job::new(move |stop| {
+            let done: Result<Box<dyn Any + Send>, Error> = match step {
+                Step::Held => send::received(&client, &upload).map(|held| Box::new(held) as _),
+                Step::Part(n) => send::put_part(&client, &upload, &path, size, n, stop)
+                    .map(|()| Box::new(()) as _),
+                Step::Complete => send::complete(&client, &upload).map(|()| Box::new(()) as _),
+            };
+            done.map_err(JobError::Failed)
+        }));
+        up.step = Some((step, handle));
+        let parts = up.upload.parts;
+        let done = parts.saturating_sub(u32::try_from(up.missing.len()).unwrap_or(parts));
+        let part = match step {
+            Step::Part(n) => n,
+            Step::Held | Step::Complete => (done + 1).min(parts),
+        };
+        self.draft.pdf = Pdf::Uploading { part, parts };
+    }
+
+    /// The upload's call ended: the next one, `Received`, or `Interrupted`; `401`, `409`,
+    /// `422` or the upload expired, `Failed`.
+    fn poll_upload(&mut self, jobs: &Jobs) -> bool {
+        let Some(up) = self.upload.as_mut() else {
+            return false;
+        };
+        let Some(result) = up.step.as_ref().and_then(|(_, job)| job.try_result()) else {
+            return false;
+        };
+        let Some((step, _)) = up.step.take() else {
+            return false;
+        };
+        match result {
+            Ok(held) => match step {
+                Step::Held => {
+                    let held = held.downcast::<Vec<u32>>().map(|held| *held);
+                    let held = held.unwrap_or_default();
+                    up.missing = (1..=up.upload.parts)
+                        .filter(|n| !held.contains(n))
+                        .collect();
+                    self.next_step(jobs);
+                }
+                Step::Part(n) => {
+                    up.missing.retain(|m| *m != n);
+                    self.next_step(jobs);
+                }
+                Step::Complete => {
+                    self.upload = None;
+                    self.draft.pdf = Pdf::Received;
+                    self.settle();
+                }
+            },
+            Err(error) => {
+                let error = error.to_error();
+                let now = crate::timing::utc(SystemTime::now());
+                if send::fatal(&error) || send::expired(&up.upload.expires, &now) {
+                    self.upload = None;
+                    self.draft.pdf = Pdf::Failed(error);
+                    self.settle();
+                } else {
+                    let parts = up.upload.parts;
+                    let missing = u32::try_from(up.missing.len()).unwrap_or(parts);
+                    self.draft.pdf = Pdf::Interrupted {
+                        received: parts.saturating_sub(missing),
+                        parts,
+                        error,
+                    };
+                }
+            }
+        }
+        true
+    }
+
+    /// Sent with the PDF settled clears the draft: the type, the words, the pictures and
+    /// `attach` to their first values, the snapshot dropped for a new one; the state and `pdf`
+    /// stay, so the number and the private link stay in view.
+    fn settle(&mut self) {
+        let draft = &mut self.draft;
+        let settled = !matches!(draft.pdf, Pdf::Uploading { .. } | Pdf::Interrupted { .. });
+        if matches!(draft.state, State::Sent { .. }) && settled {
+            draft.kind = ReportKind::default();
+            draft.title.clear();
+            draft.description.clear();
+            draft.pictures.clear();
+            draft.attach = false;
+            draft.shot = None;
+        }
+    }
+
+    /// `report.stop`: a sending's job stopped, its body ending at its next read (bytes
+    /// already handed to the socket still go), the state `Failed` "stopped" at once and the late
+    /// answer dropped; the PDF's upload, its running call stopped the same way, canceled by a
+    /// `DELETE` of a job of its own, `Canceled` at once. Nothing waits.
+    fn stop(&mut self, jobs: &Jobs) {
+        if let Some((job, _)) = self.sending.take() {
+            job.stop();
+            self.draft.state = State::Failed(Error::new("job.stopped"));
+        }
+        if let Some(up) = self.upload.take() {
+            if let Some((_, job)) = &up.step {
+                job.stop();
+            }
+            let PdfUpload { client, upload, .. } = up;
+            // Its failure is ignored: the service drops an expired upload.
+            let _ = jobs.spawn(Job::new(move |_| {
+                let _ = send::cancel(&client, &upload);
+                Ok(Box::new(()))
+            }));
+            self.draft.pdf = Pdf::Canceled;
+            self.settle();
+        }
+    }
+}
+
+/// A `report.picture` refusal of the file `name` for `reason`.
+fn refused(name: &str, reason: &str) -> Error {
+    Error::new("report.picture")
+        .arg("name", name)
+        .arg("reason", reason)
+        .arg(
+            "limit",
+            match reason {
+                "count" => limits::PICTURES,
+                _ => limits::PICTURE,
+            },
+        )
+}
+
+/// One of the person's pictures, read from `path` and checked: a PNG or a JPEG by its
+/// first bytes, at most [`limits::PICTURE`] bytes; the error names the file, never its folder.
+fn read_picture(path: &Path) -> Result<Picture, Error> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            let limit = u64::try_from(limits::PICTURE).unwrap_or(u64::MAX);
+            file.take(limit + 1).read_to_end(&mut bytes)
+        })
+        .map_err(|_| refused(&name, "read"))?;
+    if bytes.len() > limits::PICTURE {
+        return Err(refused(&name, "size"));
+    }
+    let kind = PictureKind::of(&bytes).ok_or_else(|| refused(&name, "kind"))?;
+    Ok(Picture {
+        name,
+        kind,
+        bytes: Arc::new(bytes),
+    })
+}
+
+impl Session {
+    /// The report's draft.
+    pub fn report_draft(&self) -> &Draft {
+        self.draft()
+    }
+
+    /// Where a report goes, given by the application at its start: the report service
+    /// (`None`: no Send), the upload page (`None`: the application's site) and the
+    /// application's name, of the `User-Agent`.
+    pub fn set_reports(
+        &mut self,
+        service: Option<send::Service>,
+        page: Option<&'static str>,
+        name: &str,
+    ) {
+        let report = self.report_mut();
+        report.service = service;
+        report.page = page;
+        report.name = name.to_string();
+    }
+
+    /// The report service, if any.
+    pub fn report_service(&self) -> Option<send::Service> {
+        self.report_ref().service
+    }
+
+    /// The upload page, if the application names one.
+    pub fn report_page(&self) -> Option<&'static str> {
+        self.report_ref().page
+    }
+
+    /// The saved zip of the draft into `path`, on a job the report holds.
+    fn save_report(&mut self, path: PathBuf, jobs: &Jobs) -> Result<(), Error> {
+        let job = self.report_job(self.draft().reported, false)?;
+        let saved = Saved::of(self.draft());
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let at = SystemTime::now();
+        let open = self.open_files();
+        let handle = jobs.spawn(Job::new(move |_| {
+            let zip = job
+                .entries()
+                .and_then(|entries| saved.zip(entries, at))
+                .map_err(JobError::Failed)?;
+            // The save dialog has asked about replacing.
+            write_whole(&open, &path, &zip, "report.write").map_err(JobError::Failed)?;
+            Ok(Box::new(()))
+        }));
+        self.report_mut().saves.push((name, handle));
+        Ok(())
+    }
+
+    /// `report.send`: nothing while the report or the PDF is sending; the PDF's
+    /// interrupted upload resumed; else the checks before anything connects, then the sending
+    /// on a job.
+    fn send_report(&mut self, jobs: &Jobs) -> Result<(), Error> {
+        self.report_settle();
+        let report = self.report_mut();
+        match report.draft.pdf {
+            Pdf::Interrupted { .. } => {
+                report.start(Step::Held, jobs);
+                return Ok(());
+            }
+            Pdf::Uploading { .. } => return Ok(()),
+            _ if report.draft.state == State::Sending => return Ok(()),
+            _ => {}
+        }
+        let service = report.service.ok_or_else(|| Error::new("report.service"))?;
+        let draft = self.draft();
+        let title = send::fields(&draft.title, &draft.description)?;
+        let pdf = match draft.reported.filter(|_| draft.attach) {
+            Some(window) => {
+                let path = self.attach_path(window)?;
+                let size = std::fs::metadata(&path)
+                    .map_err(|_| Error::new("report.attach"))?
+                    .len();
+                if size == 0 || size > send::limits::PDF {
+                    return Err(Error::new("report.large")
+                        .arg("size", size)
+                        .arg("limit", send::limits::PDF));
+                }
+                Some((path, size))
+            }
+            None => None,
+        };
+        let job = self.report_job(draft.reported, false)?;
+        let facts = draft.facts.clone();
+        let words = (draft.kind, title, draft.description.clone());
+        let shot = draft.shot.clone().filter(|_| draft.snapshot);
+        let pictures = draft.pictures.clone();
+        let user_agent = send::user_agent(&self.report_ref().name, &facts.version, &facts.system);
+        let pdf_fields = pdf.as_ref().map(|(path, size)| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            (size.to_string(), cut(&name, send::limits::PDF_NAME))
+        });
+        let at = SystemTime::now();
+        let handle = jobs.spawn(Job::new(move |stop| {
+            let entries = job.entries().map_err(JobError::Failed)?;
+            let (_, log) = log_zip(&facts, entries, at).map_err(JobError::Failed)?;
+            let (kind, title, description) = words;
+            let mut parts = vec![
+                send::Part::field("product", service.product),
+                send::Part::field("type", kind.as_str()),
+                send::Part::field("title", title),
+                send::Part::field("description", description),
+                send::Part::field("version", cut(&facts.version, limits::VERSION)),
+                send::Part::field("system", cut(&facts.system, limits::SYSTEM)),
+                send::Part::file(
+                    "log",
+                    "report.zip".to_string(),
+                    "application/zip",
+                    send::Bytes::Owned(log),
+                ),
+            ];
+            if let Some(shot) = shot {
+                let bytes = send::Bytes::Shared(shot);
+                parts.push(send::Part::file(
+                    "snapshot",
+                    "snapshot.png".to_string(),
+                    "image/png",
+                    bytes,
+                ));
+            }
+            for picture in pictures {
+                let kind = picture.kind.media_type();
+                let bytes = send::Bytes::Shared(picture.bytes);
+                parts.push(send::Part::file("picture", picture.name, kind, bytes));
+            }
+            if let Some((size, name)) = pdf_fields {
+                parts.push(send::Part::field("pdf_size", size));
+                parts.push(send::Part::field("pdf_name", name));
+            }
+            let client = send::agent(service.origin);
+            let answer = send::post_report(&client, &service, &user_agent, parts, stop)
+                .map_err(JobError::Failed)?;
+            Ok(Box::new((client, answer)))
+        }));
+        let report = self.report_mut();
+        report.sending = Some((handle, pdf));
+        report.draft.state = State::Sending;
+        report.draft.pdf = Pdf::None;
+        Ok(())
+    }
+
+    /// What `report.json` says of the program, as the application knows it: its version with
+    /// the build and the commit, the system with its version and the architecture.
+    pub fn set_report_facts(&mut self, version: String, system: String) {
+        let facts = &mut self.draft_mut().facts;
+        facts.version = version;
+        facts.system = system;
+    }
+
+    /// A snapshot of `window` drawn for the report: kept when `window` is still the
+    /// reported one, else dropped.
+    pub fn set_report_snapshot(&mut self, window: WindowId, png: Vec<u8>) {
+        let draft = self.draft_mut();
+        if draft.reported == Some(window) && !draft.busy() {
+            draft.shot = Some(Arc::new(png));
+        }
+    }
+
+    /// The reported window's file as the Report window names it, the window as it is now.
+    pub fn report_file(&self) -> ReportFile {
+        let reported = (self.draft().reported).filter(|window| self.windows().contains(window));
+        let Some(window) = reported else {
+            return ReportFile::NoWindow;
+        };
+        if self.shown_document(window).is_none() {
+            return ReportFile::NoDocument;
+        }
+        match self.attach_path(window) {
+            Ok(path) => ReportFile::Path(path),
+            Err(_) => ReportFile::Host,
+        }
+    }
+
+    /// Makes `reported` the draft's reported window: another window, or another document
+    /// in it, turns `attach` off; another window drops the snapshot. The window whose new
+    /// snapshot the draft needs, if any.
+    fn report_to(&mut self, reported: Option<WindowId>) -> Option<WindowId> {
+        let document = reported.and_then(|window| self.shown_document(window));
+        let draft = self.draft_mut();
+        if draft.busy() || (draft.reported == reported && draft.document == document) {
+            return None;
+        }
+        let other = draft.reported != reported;
+        draft.reported = reported;
+        draft.document = document;
+        draft.attach = false;
+        if !other {
+            return None;
+        }
+        draft.shot = None;
+        reported.filter(|_| draft.snapshot)
+    }
+
+    /// The draft's reported window as it is now: closed, none; its document changed,
+    /// `attach` off.
+    fn report_settle(&mut self) {
+        let reported = self
+            .draft()
+            .reported
+            .filter(|window| self.windows().contains(window));
+        let document = reported.and_then(|window| self.shown_document(window));
+        let draft = self.draft_mut();
+        if draft.busy() {
+            return;
+        }
+        if draft.reported != reported || draft.document != document {
+            draft.attach = false;
+        }
+        draft.reported = reported;
+        draft.document = document;
+    }
+}
+
+/// `help.report`: shows the Report window for the window it ran in; from an application
+/// window, for the document window last in front.
+struct ShowReport;
+
+impl Command for ShowReport {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(HELP_REPORT).menu(MenuPlace::new(MenuId::Help, 2, 0))
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _settings: NoSettings) -> Result<NoOutput, Error> {
+        let ran_in = cx.window();
+        let session = cx.session();
+        let reported = session.reported_window(ran_in);
+        if let Some(window) = session.report_to(reported) {
+            cx.request(WindowRequest::Snapshot(window));
+        }
+        cx.request(WindowRequest::Show(AppWindow::Report));
+        Ok(NoOutput {})
+    }
+}
+
+/// The settings of `report.edit`: the fields to set; the others stay. The words are kept as
+/// typed, their limits checked at Send; only a description that would take the saved
+/// zip's `report.json` past its bound is cut, by [`fitted`], and the window shows the cut.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EditSettings {
+    #[serde(default)]
+    pub kind: Option<ReportKind>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether the reported window's file goes.
+    #[serde(default)]
+    pub attach: Option<bool>,
+    /// Whether the snapshot goes.
+    #[serde(default)]
+    pub snapshot: Option<bool>,
+    /// The picture to remove, from 1.
+    #[serde(default)]
+    pub drop: Option<usize>,
+}
+
+/// `report.edit`: closed while the report or its PDF is sending.
+struct Edit;
+
+impl Command for Edit {
+    type Settings = EditSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(REPORT_EDIT)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: EditSettings) -> Result<NoOutput, Error> {
+        let session = cx.session();
+        session.report_settle();
+        if session.draft().busy() {
+            return Ok(NoOutput {});
+        }
+        let reported = session.draft().reported;
+        if let Some(n) = settings.drop
+            && (n == 0 || n > session.draft().pictures.len())
+        {
+            return Err(Error::new("command.settings")
+                .arg("id", REPORT_EDIT.as_str())
+                .arg("reason", format!("there is no picture {n}")));
+        }
+        if settings.attach == Some(true) {
+            let window = reported.ok_or_else(|| Error::new("report.attach"))?;
+            session.attach_path(window)?;
+        }
+        let draft = session.draft_mut();
+        let shoot = settings.snapshot == Some(true) && !draft.snapshot && draft.shot.is_none();
+        if let Some(kind) = settings.kind {
+            draft.kind = kind;
+        }
+        if let Some(title) = settings.title {
+            draft.title = title;
+        }
+        if let Some(description) = settings.description {
+            draft.description = description;
+        }
+        draft.description = fitted(&draft.facts, draft.kind, &draft.title, &draft.description);
+        if let Some(attach) = settings.attach {
+            draft.attach = attach;
+        }
+        if let Some(snapshot) = settings.snapshot {
+            draft.snapshot = snapshot;
+        }
+        if let Some(n) = settings.drop {
+            draft.pictures.remove(n - 1);
+        }
+        // A Sent state is shown until the next edit.
+        if matches!(draft.state, State::Sent { .. }) {
+            draft.state = State::Idle;
+            draft.pdf = Pdf::None;
+        }
+        if let Some(window) = reported.filter(|_| shoot) {
+            cx.request(WindowRequest::Snapshot(window));
+        }
+        Ok(NoOutput {})
+    }
+}
+
+/// `report.retake`: a new snapshot of the reported window, by the Window.
+struct Retake;
+
+impl Command for Retake {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(REPORT_RETAKE)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _settings: NoSettings) -> Result<NoOutput, Error> {
+        let session = cx.session();
+        session.report_settle();
+        let draft = session.draft();
+        if let Some(window) = draft.reported.filter(|_| !draft.busy()) {
+            cx.request(WindowRequest::Snapshot(window));
+        }
+        Ok(NoOutput {})
+    }
+}
+
+/// The settings of `report.picture` and `report.save`: the file's path, or none (the Window
+/// asks by the system's dialog).
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PathSettings {
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// The window a report's dialog belongs to: the one the command ran in, else the reported one.
+fn dialog_window(cx: &mut RunContext<'_>, id: CommandId) -> Result<WindowId, Error> {
+    let ran_in = cx.window();
+    ran_in
+        .or_else(|| cx.session().draft().reported)
+        .ok_or_else(|| Error::new("command.window").arg("id", id.as_str()))
+}
+
+/// `report.picture`: closed while the report or its PDF is sending.
+struct AddPicture;
+
+impl Command for AddPicture {
+    type Settings = PathSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(REPORT_PICTURE)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: PathSettings) -> Result<NoOutput, Error> {
+        let Some(path) = settings.path else {
+            let window = dialog_window(cx, REPORT_PICTURE)?;
+            cx.request(WindowRequest::OpenFile {
+                window,
+                invocation: Invocation::bare(REPORT_PICTURE.as_str()),
+                key: "path",
+                extensions: &["png", "jpg", "jpeg"],
+            });
+            return Ok(NoOutput {});
+        };
+        let draft = cx.session().draft_mut();
+        if draft.busy() {
+            return Ok(NoOutput {});
+        }
+        let path = PathBuf::from(path);
+        if draft.pictures.len() >= limits::PICTURES {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            return Err(refused(&name, "count"));
+        }
+        let picture = read_picture(&path)?;
+        draft.pictures.push(picture);
+        Ok(NoOutput {})
+    }
+}
+
+/// `report.save`.
+struct SaveReport;
+
+impl Command for SaveReport {
+    type Settings = PathSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(REPORT_SAVE)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: PathSettings) -> Result<NoOutput, Error> {
+        cx.session().report_settle();
+        match settings.path {
+            Some(path) => {
+                let (session, jobs) = cx.session_and_jobs();
+                session.save_report(PathBuf::from(path), jobs)?;
+            }
+            None => {
+                let window = dialog_window(cx, REPORT_SAVE)?;
+                cx.request(WindowRequest::SaveFile {
+                    window,
+                    invocation: Invocation::bare(REPORT_SAVE.as_str()),
+                    key: "path",
+                    name: format!("ifpdf-view-report-{}.zip", stamp(SystemTime::now())),
+                });
+            }
+        }
+        Ok(NoOutput {})
+    }
+}
+
+/// `report.send`: its one caller in View is the Report window's Send (or Resume).
+struct SendReport;
+
+impl Command for SendReport {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(REPORT_SEND)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _settings: NoSettings) -> Result<NoOutput, Error> {
+        let (session, jobs) = cx.session_and_jobs();
+        session.send_report(jobs)?;
+        Ok(NoOutput {})
+    }
+}
+
+/// `report.stop`.
+struct StopReport;
+
+impl Command for StopReport {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(REPORT_STOP)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _settings: NoSettings) -> Result<NoOutput, Error> {
+        let (session, jobs) = cx.session_and_jobs();
+        session.report_mut().stop(jobs);
+        Ok(NoOutput {})
+    }
+}
+
+/// Registers the report's commands: none with an MCP tool or a chord.
+pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
+    r.command(ShowReport)?;
+    r.command(Edit)?;
+    r.command(Retake)?;
+    r.command(AddPicture)?;
+    r.command(SaveReport)?;
+    r.command(SendReport)?;
+    r.command(StopReport)
+}
+
+#[cfg(test)]
+#[path = "problem/zip_tests.rs"]
+mod zip_tests;
+
+#[cfg(test)]
+#[path = "problem_tests.rs"]
+pub(crate) mod tests;

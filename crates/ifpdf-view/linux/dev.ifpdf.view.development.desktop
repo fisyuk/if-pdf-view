@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ifPDF View
+Exec=ifpdf-view %F
+TryExec=ifpdf-view
+Terminal=false
+MimeType=application/pdf;
+Categories=Graphics;Viewer;

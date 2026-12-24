@@ -1,0 +1,1907 @@
+//! Tiles of plates and their cache:
+//! 512 × 512 device pixels of one ppi on the page raster's grid, every plate at 8 bits,
+//! kept in memory by the file's hash, least recently used first, the tiles a window holds pinned;
+//! behind it the disk store.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use ifpdf_host::Cancel;
+use ifpdf_view_document::Document;
+
+use crate::field::{Field, Repeat};
+use crate::notes::PageNotes;
+use crate::store::{StoredLevel, TileStore};
+use crate::{DrawError, Kept, Region, Render, TILE_SIDE, refused};
+
+/// The bound of the memory cache in bytes.
+pub const TILE_CACHE_BYTES: u64 = 1 << 30;
+
+
+
+
+pub const PREVIEW_OPTIONS: u64 = 0x0001_5247_4250_0001;
+
+/// The layers a page is drawn with, View's own, mapped to
+/// the engine's `ifpdf_render::LayerChoice` by [`crate::EngineRender`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LayerChoice {
+    /// The file as printed: the engine's reading of `/D` and the Print event's `/AS`.
+    #[default]
+    Document,
+    /// No optional content: every layer drawn (ISO 32000-2:2020, §8.11.4.2).
+    Absent,
+    /// The given states of OCGs by `[number, generation]` over the print state.
+    States(Vec<([u32; 2], bool)>),
+}
+
+impl LayerChoice {
+    /// The engine's choice for this one: the pictures' ([`crate::EngineRender`]) and the painted
+    /// geometry's ([`crate::Painted`]).
+    pub(crate) fn engine(&self) -> ifpdf_model::LayerChoice {
+        match self {
+            LayerChoice::Document => ifpdf_model::LayerChoice::Document,
+            LayerChoice::Absent => ifpdf_model::LayerChoice::Absent,
+            LayerChoice::States(states) => {
+                ifpdf_model::LayerChoice::States(states.iter().copied().collect())
+            }
+        }
+    }
+
+    /// The value of [`TileKey::options`] for this choice: `Document` keeps [`PREVIEW_OPTIONS`];
+    /// any other the first 8 bytes, big-endian, of SHA-256 over `PREVIEW_OPTIONS` as 8 bytes
+    /// big-endian, then `A`, or `S` and per pair, sorted by id, the number and generation as 4
+    /// bytes big-endian each and the state as a byte. Stable across processes.
+    pub fn options(&self) -> u64 {
+        let mut bytes = PREVIEW_OPTIONS.to_be_bytes().to_vec();
+        match self {
+            LayerChoice::Document => return PREVIEW_OPTIONS,
+            LayerChoice::Absent => bytes.push(b'A'),
+            LayerChoice::States(states) => {
+                bytes.push(b'S');
+                let mut sorted = states.clone();
+                sorted.sort_unstable();
+                for ([number, generation], on) in sorted {
+                    bytes.extend_from_slice(&number.to_be_bytes());
+                    bytes.extend_from_slice(&generation.to_be_bytes());
+                    bytes.push(u8::from(on));
+                }
+            }
+        }
+        let hash = ifpdf_view_document::sha256(&bytes);
+        let mut head = [0; 8];
+        head.copy_from_slice(hash.get(..8).unwrap_or(&[0; 8]));
+        u64::from_be_bytes(head)
+    }
+}
+
+/// Which filter images go through: View's own of `ifpdf_render::ImageFilter`, mapped by
+/// [`crate::EngineRender`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageFilter {
+    /// As the file asks (`/Interpolate`): the engine's default.
+    #[default]
+    Document,
+    /// No filter: each painted pixel of an image takes one sample, for the tools that read
+    /// samples.
+    Off,
+}
+
+/// How a page is drawn: its layers and the filter of its images. Part of every tile's key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Drawn {
+    pub layers: LayerChoice,
+    pub images: ImageFilter,
+}
+
+impl Drawn {
+    /// The value of [`TileKey::options`]: under [`ImageFilter::Document`] that of the layers
+    /// ([`LayerChoice::options`]), so every tile kept on disk stays good; under
+    /// [`ImageFilter::Off`] the first 8 bytes, big-endian, of SHA-256 over that value as 8 bytes
+    /// big-endian, then `I`. Stable across processes.
+    pub fn options(&self) -> u64 {
+        let layers = self.layers.options();
+        match self.images {
+            ImageFilter::Document => layers,
+            ImageFilter::Off => {
+                let mut bytes = layers.to_be_bytes().to_vec();
+                bytes.push(b'I');
+                let hash = ifpdf_view_document::sha256(&bytes);
+                let mut head = [0; 8];
+                head.copy_from_slice(hash.get(..8).unwrap_or(&[0; 8]));
+                u64::from_be_bytes(head)
+            }
+        }
+    }
+}
+
+/// The k of a rough tile's key: the engine never takes it, so whoever asks a tile by its
+/// k, 1 or the ppi's full one, gets an exact one; below every k, so that an exact tile takes a
+/// rough one's place.
+pub const ROUGH_K: u8 = 0;
+
+/// A tile: the document's bytes, the options, the page, the ppi, the anti-aliasing factor the
+/// engine took ([`ROUGH_K`] for a rough tile) and the tile's place on the ppi's grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TileKey {
+    /// [`Document::hash`].
+    pub hash: [u8; 32],
+    pub options: u64,
+    /// The page, from 1.
+    pub page: usize,
+    pub ppi: u32,
+    pub k: u8,
+    pub column: u32,
+    pub row: u32,
+}
+
+/// One plate of a tile: its colorant name (the engine's text of the PDF name,
+/// `ifpdf_info::name`), its CMYK equivalent (frac 0…32760, as `ifpdf_render::Plane::equivalent`)
+/// and its 8-bit samples, row by row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plate {
+    pub name: String,
+    pub equivalent: Option<[u16; 4]>,
+    pub samples: Vec<u8>,
+}
+
+/// The plates of one tile: every plate of the page in the region, from one engine call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tile {
+    pub key: TileKey,
+    /// The rectangle of the page raster at the key's ppi the plates cover.
+    pub region: Region,
+    pub plates: Vec<Plate>,
+}
+
+impl Tile {
+    /// The bytes of the samples.
+    pub fn bytes(&self) -> u64 {
+        self.plates
+            .iter()
+            .map(|plate| u64::try_from(plate.samples.len()).unwrap_or(u64::MAX))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The plate of the colorant `name`.
+    pub fn plate(&self, name: &str) -> Option<&Plate> {
+        self.plates.iter().find(|plate| plate.name == name)
+    }
+}
+
+/// What to fetch: a region of the raster of a page at `ppi`, anti-aliased with k up to `max_k`,
+/// with the store of the document and the cancel flag of the job that runs it.
+#[derive(Clone, Debug)]
+pub struct PlatesRequest {
+    /// The page, from 1.
+    pub page: usize,
+    pub ppi: u32,
+    /// The rectangle of the page raster at `ppi`; [`fetch`] widens it to the tile grid.
+    pub region: Region,
+    pub max_k: u8,
+    pub kept: Option<Kept>,
+    pub cancel: Cancel,
+    /// How the page is drawn: its layers and the filter of its images.
+    pub drawn: Drawn,
+    /// The call's spot ceiling: the page's spot planes by the census
+    /// (`FileInfo::spot_planes`), `None` for the engine's own. It changes no output, so it
+    /// enters no key of View's.
+    pub spots: Option<usize>,
+    /// The smoothing ceiling of the window that asks: the
+    /// `max_k` of its full pass, 1, 2 or 4. A request below it is quick ([`Self::quick`]); a
+    /// full one finds its tiles through the ppi's k under this ceiling.
+    pub ceiling: u8,
+    /// The first picture alone: one sample a pixel that may miss fine details, sooner
+    /// than the exact one. Its tiles are kept in memory only, at [`ROUGH_K`], its notes dropped;
+    /// the exact tiles are asked after it. Only with `max_k` 1.
+    pub rough: bool,
+}
+
+impl PlatesRequest {
+    /// Whether the request is a quick pass: `max_k` below its ceiling, or a rough one
+    /// under any ceiling. A quick request keys its tiles by k 1, a rough one by
+    /// [`ROUGH_K`], and never writes them to disk.
+    pub fn quick(&self) -> bool {
+        self.rough || self.max_k < self.ceiling
+    }
+
+    /// The key of the k of the request's ppi under its ceiling.
+    fn ppi_key(&self, hash: [u8; 32]) -> PpiKey {
+        (
+            hash,
+            self.drawn.options(),
+            self.page,
+            self.ppi,
+            self.ceiling,
+        )
+    }
+}
+
+/// The cache's counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheStats {
+    pub tiles: usize,
+    pub bytes: u64,
+    /// The bytes of the tiles a window holds.
+    pub pinned: u64,
+    pub bound: u64,
+}
+
+/// A ppi of a page of a document under options and a smoothing ceiling: the key of its k.
+///
+type PpiKey = ([u8; 32], u64, usize, u32, u8);
+
+struct Entry {
+    tile: Arc<Tile>,
+    bytes: u64,
+    used: u64,
+}
+
+/// A page of a document under options.
+type PageKey = ([u8; 32], u64, usize);
+
+struct Inner {
+    tiles: HashMap<TileKey, Entry>,
+    /// The keys of `tiles` by their use time, the least recently used first: each use has a time of
+    /// its own.
+    ///
+    order: BTreeMap<u64, TileKey>,
+    /// Every tile a caller may hold: those handed out since [`TileCache::stats`] last looked and
+    /// those it found held then. Any other is held by the cache alone.
+    out: HashSet<TileKey>,
+    /// The documents closed and not opened again ([`TileCache::forget`]).
+    closed: HashSet<[u8; 32]>,
+    ks: HashMap<PpiKey, u8>,
+    /// The greatest ppi ever put of a page ([`TileCache::finest`]).
+    finest: HashMap<PageKey, u32>,
+    bytes: u64,
+    bound: u64,
+    clock: u64,
+}
+
+/// The engine's notes of the pages drawn so far, by page key:
+/// the union of every call's and of every tile read from disk, never evicted.
+#[derive(Default)]
+struct Notes {
+    pages: HashMap<PageKey, Arc<PageNotes>>,
+    /// As `Inner`'s, under this lock.
+    closed: HashSet<[u8; 32]>,
+    /// Counts the sets that gained a note ([`TileCache::notes_changes`]).
+    changes: u64,
+}
+
+/// The memory cache of tiles, one per process; a clone shares it.
+#[derive(Clone)]
+pub struct TileCache {
+    inner: Arc<Mutex<Inner>>,
+    notes: Arc<Mutex<Notes>>,
+    store: Option<TileStore>,
+}
+
+impl std::fmt::Debug for TileCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TileCache").field(&self.stats()).finish()
+    }
+}
+
+impl TileCache {
+    /// A cache of at most `bytes` of tiles no window holds, over `store` when given.
+    pub fn new(bytes: u64, store: Option<TileStore>) -> TileCache {
+        TileCache {
+            inner: Arc::new(Mutex::new(Inner {
+                tiles: HashMap::new(),
+                order: BTreeMap::new(),
+                out: HashSet::new(),
+                closed: HashSet::new(),
+                ks: HashMap::new(),
+                finest: HashMap::new(),
+                bytes: 0,
+                bound: bytes,
+                clock: 0,
+            })),
+            notes: Arc::default(),
+            store,
+        }
+    }
+
+    fn notes_lock(&self) -> MutexGuard<'_, Notes> {
+        self.notes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Merges `notes` into the set of a page key and gives the set now: the
+    /// notes a tile of that key is written with.
+    fn merge_notes(&self, key: PageKey, notes: &PageNotes) -> Arc<PageNotes> {
+        let mut map = self.notes_lock();
+        if map.closed.contains(&key.0) {
+            return Arc::new(notes.clone());
+        }
+        let known = map.pages.contains_key(&key);
+        let set = map.pages.entry(key).or_default();
+        // The contract's common case, the same notes again: one comparison, no copy.
+        if known && **set == *notes {
+            return Arc::clone(set);
+        }
+        let mut merged = PageNotes::clone(set);
+        let gained = merged.union(notes);
+        if gained {
+            *set = Arc::new(merged);
+        }
+        let set = Arc::clone(set);
+        if gained || !known {
+            map.changes += 1;
+        }
+        set
+    }
+
+    /// The engine's notes of a page of a document under the options of `drawn`, known once a
+    /// tile of it was drawn or read from disk; `None` before.
+    pub fn notes(&self, document: &Document, page: usize, drawn: &Drawn) -> Option<Arc<PageNotes>> {
+        let key = (document.hash(), drawn.options(), page);
+        self.notes_lock().pages.get(&key).cloned()
+    }
+
+    /// The notes of every known page of a document under the options of `drawn`, by page.
+    pub fn drawn_notes(&self, document: &Document, drawn: &Drawn) -> Vec<(usize, Arc<PageNotes>)> {
+        let (hash, options) = (document.hash(), drawn.options());
+        let mut pages: Vec<(usize, Arc<PageNotes>)> = (self.notes_lock().pages.iter())
+            .filter(|((of, with, _), _)| (*of, *with) == (hash, options))
+            .map(|((_, _, page), notes)| (*page, Arc::clone(notes)))
+            .collect();
+        pages.sort_unstable_by_key(|(page, _)| *page);
+        pages
+    }
+
+    /// How many times a page's set gained a note or became known since the cache was made: a
+    /// change tells the panels to read the notes again.
+    pub fn notes_changes(&self) -> u64 {
+        self.notes_lock().changes
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The disk store behind the cache.
+    pub fn store(&self) -> Option<&TileStore> {
+        self.store.as_ref()
+    }
+
+    /// The tile of `key`, now the most recently used.
+    pub fn get(&self, key: &TileKey) -> Option<Arc<Tile>> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let entry = inner.tiles.get_mut(key)?;
+        inner.clock += 1;
+        inner.order.remove(&entry.used);
+        inner.order.insert(inner.clock, *key);
+        inner.out.insert(*key);
+        entry.used = inner.clock;
+        Some(Arc::clone(&entry.tile))
+    }
+
+    /// Whether the tile of `key` is in memory, its recency left as it is: a readout's check
+    /// keeps no tile from eviction.
+    pub fn contains(&self, key: &TileKey) -> bool {
+        self.lock().tiles.contains_key(key)
+    }
+
+    /// The greatest ppi a tile of the page was ever put at, or is held at k 1 in the disk store:
+    /// whether there may be finer ones than a ppi's, for the
+    /// cost of one look. After an eviction it may be of a tile let go.
+    pub fn finest(&self, document: &Document, page: usize, drawn: &Drawn) -> Option<u32> {
+        let key = (document.hash(), drawn.options(), page);
+        let memory = self.lock().finest.get(&key).copied();
+        let disk = self.store.as_ref().and_then(|store| store.finest_k1(key));
+        memory.max(disk)
+    }
+
+    /// The tiles in memory of a page finer than `ppi`, up to `last`, each with the count of its
+    /// plates, their recency left as it is; the `rough` ones too when asked. It goes over the whole cache: never on the interface
+    /// thread.
+    pub(crate) fn finer_than(
+        &self,
+        (hash, options, page): PageKey,
+        ppi: u32,
+        last: u64,
+        rough: bool,
+    ) -> Vec<(TileKey, usize)> {
+        let of = |key: &TileKey| {
+            (key.hash, key.options, key.page) == (hash, options, page)
+                && key.ppi > ppi
+                && u64::from(key.ppi) <= last
+                && (rough || key.k != ROUGH_K)
+        };
+        let inner = self.lock();
+        let tiles = inner.tiles.iter().filter(|(key, _)| of(key));
+        tiles
+            .map(|(key, entry)| (*key, entry.tile.plates.len()))
+            .collect()
+    }
+
+    /// The tile of `key`, its recency left as it is.
+    pub(crate) fn peek(&self, key: &TileKey) -> Option<Arc<Tile>> {
+        let mut inner = self.lock();
+        let tile = inner.tiles.get(key).map(|entry| Arc::clone(&entry.tile))?;
+        inner.out.insert(*key);
+        Some(tile)
+    }
+
+    /// Puts `tile`, the most recently used, then evicts the least recently used tiles no window
+    /// holds until the bytes are within the bound or none such is left. The returned `Arc` holds
+    /// the tile. A tile of a closed document is its caller's alone ([`TileCache::forget`]).
+    pub fn put(&self, tile: Tile) -> Arc<Tile> {
+        let bytes = tile.bytes();
+        let key = tile.key;
+        let tile = Arc::new(tile);
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        if inner.closed.contains(&key.hash) {
+            return tile;
+        }
+        inner.clock += 1;
+        let finest = inner
+            .finest
+            .entry((key.hash, key.options, key.page))
+            .or_default();
+        *finest = key.ppi.max(*finest);
+        let entry = Entry {
+            tile: Arc::clone(&tile),
+            bytes,
+            used: inner.clock,
+        };
+        inner.order.insert(inner.clock, key);
+        inner.out.insert(key);
+        if let Some(old) = inner.tiles.insert(key, entry) {
+            inner.order.remove(&old.used);
+            inner.bytes = inner.bytes.saturating_sub(old.bytes);
+        }
+        inner.bytes = inner.bytes.saturating_add(bytes);
+        let gone = evict(inner, inner.bound);
+        drop(guard);
+        let_go(gone);
+        tile
+    }
+
+    /// Sets the bound of the tiles no window holds and evicts down to it at once.
+    ///
+    pub fn set_bound(&self, bytes: u64) {
+        let_go(self.set_bound_later(bytes).0);
+    }
+
+    /// Sets the bound of the tiles no window holds and returns the evicted tiles for the caller
+    /// to drop.
+    pub fn set_bound_later(&self, bytes: u64) -> Dropped {
+        let mut inner = self.lock();
+        inner.bound = bytes;
+        Dropped(evict(&mut inner, bytes))
+    }
+
+    /// Evicts down to `bytes` once, the bound left as it is.
+    ///
+    pub fn shrink(&self, bytes: u64) {
+        let_go(self.shrink_later(bytes).0);
+    }
+
+    /// Evicts down to `bytes` once and returns the evicted tiles for the caller to drop.
+    ///
+    pub fn shrink_later(&self, bytes: u64) -> Dropped {
+        Dropped(evict(&mut self.lock(), bytes))
+    }
+
+    /// The bound now: one look, where [`TileCache::stats`] goes over the tiles handed out.
+    pub fn bound(&self) -> u64 {
+        self.lock().bound
+    }
+
+    /// Drops every tile no window holds.
+    ///
+    pub fn trim(&self) {
+        let_go(self.trim_later().0);
+    }
+
+    /// Removes every tile no window holds and returns them for the caller to drop.
+    pub fn trim_later(&self) -> Dropped {
+        self.shrink_later(0)
+    }
+
+    /// The document of `hash` is open: its tiles are kept (again, [`TileCache::forget`]).
+    pub fn admit(&self, hash: &[u8; 32]) {
+        self.lock().closed.remove(hash);
+        self.notes_lock().closed.remove(hash);
+    }
+
+    /// Drops everything of the document of `hash`, whose last window closed: its tiles,
+    /// the held ones freed by their holders, and what is known of its pages. A draw still in
+    /// flight then keeps what it draws to itself, until [`TileCache::admit`]. The disk store's
+    /// files stay.
+    pub fn forget(&self, hash: &[u8; 32]) {
+        let_go(self.forget_later(hash).0);
+    }
+
+    /// Removes everything of the document of `hash` from the cache and returns its tiles for the
+    /// caller to drop.
+    pub fn forget_later(&self, hash: &[u8; 32]) -> Dropped {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.closed.insert(*hash);
+        inner.ks.retain(|key, _| key.0 != *hash);
+        inner.finest.retain(|key, _| key.0 != *hash);
+        inner.out.retain(|key| key.hash != *hash);
+        let (tiles, bytes) = (&mut inner.tiles, &mut inner.bytes);
+        let mut gone = Vec::new();
+        inner.order.retain(|_, key| {
+            if key.hash != *hash {
+                return true;
+            }
+            if let Some(entry) = tiles.remove(key) {
+                *bytes = bytes.saturating_sub(entry.bytes);
+                gone.push(entry.tile);
+            }
+            false
+        });
+        drop(guard);
+        let mut notes = self.notes_lock();
+        notes.closed.insert(*hash);
+        notes.pages.retain(|key, _| key.0 != *hash);
+        Dropped(gone)
+    }
+
+    /// The counts now.
+    pub fn stats(&self) -> CacheStats {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let (tiles, mut pinned) = (&inner.tiles, 0u64);
+        inner.out.retain(|key| {
+            let held = tiles.get(key).filter(|entry| held(entry));
+            pinned = pinned.saturating_add(held.map_or(0, |entry| entry.bytes));
+            held.is_some()
+        });
+        CacheStats {
+            tiles: inner.tiles.len(),
+            bytes: inner.bytes,
+            pinned,
+            bound: inner.bound,
+        }
+    }
+
+    /// The k of a ppi under a ceiling: 1 under ceiling 1, which keeps no record;
+    /// else memory's, else the disk store's record (then kept in memory).
+    fn ppi_k(&self, key: PpiKey) -> Option<u8> {
+        let (hash, options, page, ppi, ceiling) = key;
+        if ceiling <= 1 {
+            return Some(1);
+        }
+        if let Some(k) = self.lock().ks.get(&key) {
+            return Some(*k);
+        }
+        let k = self
+            .store
+            .as_ref()?
+            .ppi_k(&hash, options, page, ppi, ceiling)?;
+        Some(self.keep_k(key, k))
+    }
+
+    /// The k of a ppi under a ceiling as memory knows it, with no disk read: 1
+    /// under ceiling 1.
+    fn memory_k(&self, key: PpiKey) -> Option<u8> {
+        if key.4 <= 1 {
+            return Some(1);
+        }
+        self.lock().ks.get(&key).copied()
+    }
+
+    /// Records the k of a ppi under a ceiling the first time; ceiling 1 records none (its k
+    /// is 1).
+    fn set_ppi_k(&self, key: PpiKey, k: u8) -> u8 {
+        if key.4 <= 1 {
+            return 1;
+        }
+        self.keep_k(key, k)
+    }
+
+    /// Keeps the k of a ppi the first time, of a closed document none.
+    fn keep_k(&self, key: PpiKey, k: u8) -> u8 {
+        let mut inner = self.lock();
+        if inner.closed.contains(&key.0) {
+            return k;
+        }
+        *inner.ks.entry(key).or_insert(k)
+    }
+}
+
+/// Whether anyone but the cache holds the tile.
+fn held(entry: &Entry) -> bool {
+    Arc::strong_count(&entry.tile) > 1
+}
+
+/// Removes the least recently used tiles no one holds until the bytes are within `bound`, and
+/// gives them: freed by [`let_go`], outside the cache's lock.
+fn evict(inner: &mut Inner, bound: u64) -> Vec<Arc<Tile>> {
+    let mut over = inner.bytes.saturating_sub(bound);
+    let mut victims = Vec::new();
+    for (used, key) in &inner.order {
+        if over == 0 {
+            break;
+        }
+        if let Some(entry) = inner.tiles.get(key).filter(|entry| !held(entry)) {
+            over = over.saturating_sub(entry.bytes);
+            victims.push((*used, *key));
+        }
+    }
+    let mut gone = Vec::with_capacity(victims.len());
+    for (used, key) in victims {
+        inner.order.remove(&used);
+        if let Some(entry) = inner.tiles.remove(&key) {
+            inner.bytes = inner.bytes.saturating_sub(entry.bytes);
+            gone.push(entry.tile);
+        }
+    }
+    gone
+}
+
+/// The most tiles freed on the caller's thread: 64 MB of four plates.
+pub const FREED_AT_ONCE: usize = 256;
+
+/// Tiles removed from a [`TileCache`] for the caller to drop.
+#[derive(Default)]
+pub struct Dropped(Vec<Arc<Tile>>);
+
+impl Dropped {
+    /// Whether no tiles were removed.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// How many tiles were removed.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// Frees the tiles the cache let go of; many, on a thread of their own: the interface asks for
+/// some of these, and freeing 64 GB takes about half a second.
+fn let_go(tiles: Vec<Arc<Tile>>) {
+    if tiles.len() > FREED_AT_ONCE {
+        // Where no thread starts, the tiles are freed here with the closure.
+        let freed = std::thread::Builder::new().name("tiles freed".to_string());
+        freed.spawn(move || drop(tiles)).ok();
+    }
+}
+
+/// The region of the tile at `column`, `row` of a raster of `raster` pixels.
+pub fn tile_region(column: u32, row: u32, raster: (u32, u32)) -> Region {
+    let x = column.saturating_mul(TILE_SIDE);
+    let y = row.saturating_mul(TILE_SIDE);
+    Region {
+        x,
+        y,
+        width: TILE_SIDE.min(raster.0.saturating_sub(x)),
+        height: TILE_SIDE.min(raster.1.saturating_sub(y)),
+    }
+}
+
+/// The tiles, as (column, row), of a raster of `raster` pixels that meet `region`, row by row;
+/// a region outside the raster is refused (`draw.region`).
+pub fn tile_cells(region: Region, raster: (u32, u32)) -> Result<Vec<(u32, u32)>, DrawError> {
+    let right = region.x.saturating_add(region.width).min(raster.0);
+    let bottom = region.y.saturating_add(region.height).min(raster.1);
+    if region.x >= right || region.y >= bottom {
+        return Err(refused(
+            "draw.region",
+            format!("the region {region:?} is outside the raster {raster:?}"),
+        ));
+    }
+    let columns = region.x / TILE_SIDE..=(right - 1) / TILE_SIDE;
+    let rows = region.y / TILE_SIDE..=(bottom - 1) / TILE_SIDE;
+    Ok(rows
+        .flat_map(|row| columns.clone().map(move |column| (column, row)))
+        .collect())
+}
+
+/// The bounding box of the tiles `cells` of a raster of `raster` pixels.
+fn bounds(cells: &[(u32, u32)], raster: (u32, u32)) -> Option<Region> {
+    let left = cells.iter().map(|(column, _)| *column).min()?;
+    let right = cells.iter().map(|(column, _)| *column).max()?;
+    let top = cells.iter().map(|(_, row)| *row).min()?;
+    let bottom = cells.iter().map(|(_, row)| *row).max()?;
+    let first = tile_region(left, top, raster);
+    let last = tile_region(right, bottom, raster);
+    Some(Region {
+        x: first.x,
+        y: first.y,
+        width: last.x + last.width - first.x,
+        height: last.y + last.height - first.y,
+    })
+}
+
+/// The pixels of a ground: the whole page at a coarse ppi,
+/// drawn under the tiles not yet in.
+pub const GROUND_PIXELS: u64 = 1 << 20;
+/// The longest side of a ground in pixels: a page longer than 64:1 stays within the atlas.
+pub const GROUND_SIDE: u32 = 8192;
+
+/// The largest ppi, at least 1, whose ground has at most [`GROUND_PIXELS`] pixels and sides of at
+/// most [`GROUND_SIDE`]: the page's raster, or with a `repeat` of it the field, three frames
+/// by three, or one across an axis that does not repeat.
+/// From ⌊72 · √(`GROUND_PIXELS` / (w · h))⌋ of its sides in points, stepped down while the raster
+/// exceeds either bound. On the calling thread, once per page and repeat.
+pub fn ground_ppi(
+    render: &dyn Render,
+    document: &Document,
+    page: usize,
+    repeat: Option<&Repeat>,
+) -> Result<u32, DrawError> {
+    let size = render.size(document, page)?;
+    let [width, height] = repeat.map_or(size, |repeat| {
+        let [left, top, right, bottom] = repeat.frame;
+        let copies = repeat
+            .repeats
+            .map(|repeats| if repeats { 3.0 } else { 1.0 });
+        [copies[0] * (right - left), copies[1] * (bottom - top)]
+    });
+    let start = 72.0 * (GROUND_PIXELS as f64 / (width * height)).sqrt();
+    // No side over its bound: a long thin frame would be stepped down to it for long.
+    let start = match repeat {
+        Some(_) => start.min(72.0 * f64::from(GROUND_SIDE) / width.max(height)),
+        None => start,
+    };
+    let mut ppi = if start.is_finite() {
+        start.floor().clamp(1.0, f64::from(u32::MAX)) as u32
+    } else {
+        1
+    };
+    while ppi > 1 {
+        let sheet = render.raster(document, page, ppi)?;
+        let field = repeat.and_then(|repeat| Field::repeat(sheet, size, repeat, ppi));
+        let (w, h) = field.map_or(sheet, |field| field.raster);
+        if u64::from(w) * u64::from(h) <= GROUND_PIXELS && w.max(h) <= GROUND_SIDE {
+            break;
+        }
+        ppi -= 1;
+    }
+    Ok(ppi)
+}
+
+/// The cells `cells` center-out from `visible`: those meeting the visible region first, then
+/// the others; each group by the squared distance from the cell's center to the visible
+/// region's center (raster pixels, the cell's full side), ties by row, then column.
+pub fn center_out(cells: &[(u32, u32)], visible: Region) -> Vec<(u32, u32)> {
+    // Doubled coordinates keep the centers whole.
+    let center = (
+        2 * i64::from(visible.x) + i64::from(visible.width),
+        2 * i64::from(visible.y) + i64::from(visible.height),
+    );
+    let side = i64::from(TILE_SIDE);
+    let order = |&(column, row): &(u32, u32)| {
+        let (x, y) = (i64::from(column) * side, i64::from(row) * side);
+        let meets = x < i64::from(visible.x) + i64::from(visible.width)
+            && x + side > i64::from(visible.x)
+            && y < i64::from(visible.y) + i64::from(visible.height)
+            && y + side > i64::from(visible.y);
+        let (dx, dy) = (2 * x + side - center.0, 2 * y + side - center.1);
+        (!meets, dx * dx + dy * dy, row, column)
+    };
+    let mut ordered = cells.to_vec();
+    ordered.sort_by_key(order);
+    ordered
+}
+
+/// The cells `cells` grouped by blocks of `side` pixels,
+/// the blocks center-out from `visible` as
+/// [`center_out`] orders cells (those meeting it first, then by distance), each block's cells
+/// center-out. A block of [`TILE_SIDE`] is one cell.
+pub fn blocks(cells: &[(u32, u32)], visible: Region, side: u32) -> Vec<Vec<(u32, u32)>> {
+    let per = (side / TILE_SIDE).max(1);
+    let mut grouped: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
+    for &(column, row) in cells {
+        grouped
+            .entry((column / per, row / per))
+            .or_default()
+            .push((column, row));
+    }
+    let center = (
+        2 * i64::from(visible.x) + i64::from(visible.width),
+        2 * i64::from(visible.y) + i64::from(visible.height),
+    );
+    let side = i64::from(per * TILE_SIDE);
+    let order = |&(column, row): &(u32, u32)| {
+        let (x, y) = (i64::from(column) * side, i64::from(row) * side);
+        let meets = x < i64::from(visible.x) + i64::from(visible.width)
+            && x + side > i64::from(visible.x)
+            && y < i64::from(visible.y) + i64::from(visible.height)
+            && y + side > i64::from(visible.y);
+        let (dx, dy) = (2 * x + side - center.0, 2 * y + side - center.1);
+        (!meets, dx * dx + dy * dy, row, column)
+    };
+    let mut keys: Vec<(u32, u32)> = grouped.keys().copied().collect();
+    keys.sort_by_key(order);
+    keys.into_iter()
+        .filter_map(|key| grouped.remove(&key))
+        .map(|group| center_out(&group, visible))
+        .collect()
+}
+
+/// The pixels of the bounding box of `cells` on a raster of `raster` pixels: what one engine
+/// call over them asks.
+pub fn cells_area(cells: &[(u32, u32)], raster: (u32, u32)) -> u64 {
+    bounds(cells, raster).map_or(0, |b| u64::from(b.width) * u64::from(b.height))
+}
+
+/// What [`lookup`] gives: the tiles found and the cells missing.
+pub type Found = (Vec<Arc<Tile>>, Vec<(u32, u32)>);
+
+/// The tiles `cells` of a request found without the engine: the
+/// tiles in memory, then those the disk store reads; and the cells still missing, in their order.
+/// A quick request ([`PlatesRequest::quick`]) keys its tiles by k 1 and reads the disk for them;
+/// a full one uses the ppi's k under its ceiling, the one the engine took at the ppi's first
+/// full request under that ceiling (all missing before it), 1 under ceiling 1. A
+/// `fresh` set takes from memory only the tiles whose key it
+/// holds, at the k memory knows, and reads nothing on disk; `None` takes every tile. A rough
+/// request takes a cell's rough tile, in memory only, where its exact one is found nowhere.
+/// The returned `Arc`s are the caller's pins.
+pub fn lookup(
+    cache: &TileCache,
+    render: &dyn Render,
+    document: &Document,
+    request: &PlatesRequest,
+    cells: &[(u32, u32)],
+    fresh: Option<&HashSet<TileKey>>,
+) -> Result<Found, DrawError> {
+    let raster = render.raster(document, request.page, request.ppi)?;
+    let hash = document.hash();
+    let quick = request.quick();
+    let k = if quick {
+        Some(1)
+    } else if fresh.is_some() {
+        cache.memory_k(request.ppi_key(hash))
+    } else {
+        cache.ppi_k(request.ppi_key(hash))
+    };
+    let mut found = Vec::with_capacity(cells.len());
+    let mut missing = Vec::new();
+    let Some(k) = k else {
+        return Ok((found, cells.to_vec()));
+    };
+    for &(column, row) in cells {
+        let key = TileKey {
+            hash,
+            options: request.drawn.options(),
+            page: request.page,
+            ppi: request.ppi,
+            k,
+            column,
+            row,
+        };
+        let kept = |key: &TileKey| match fresh {
+            Some(fresh) => fresh.contains(key).then(|| cache.get(key)).flatten(),
+            None => cache.get(key),
+        };
+        let rough = TileKey { k: ROUGH_K, ..key };
+        if let Some(tile) = kept(&key) {
+            found.push(tile);
+        } else if let Some((tile, notes)) = fresh
+            .is_none()
+            .then(|| cache.store().and_then(|store| store.read(&key, raster)))
+            .flatten()
+        {
+            // No picture without its notes: a tile from disk brings its page's.
+            cache.merge_notes((hash, key.options, key.page), &notes);
+            found.push(cache.put(tile));
+        } else if let Some(tile) = request.rough.then(|| kept(&rough)).flatten() {
+            found.push(tile);
+        } else {
+            missing.push((column, row));
+        }
+    }
+    Ok((found, missing))
+}
+
+/// The tiles in memory of `cells` at a page's ppi and its k under `ceiling` as memory knows it,
+/// those whose key is `wanted`: no disk read and
+/// no engine, so the interface thread may ask. The returned `Arc`s are the caller's pins.
+pub fn in_memory(
+    cache: &TileCache,
+    document: &Document,
+    (page, ppi): (usize, u32),
+    ceiling: u8,
+    drawn: &Drawn,
+    cells: &[(u32, u32)],
+    mut wanted: impl FnMut(&TileKey) -> bool,
+) -> Vec<Arc<Tile>> {
+    let hash = document.hash();
+    let options = drawn.options();
+    let Some(k) = cache.memory_k((hash, options, page, ppi, ceiling)) else {
+        return Vec::new();
+    };
+    cells
+        .iter()
+        .filter_map(|&(column, row)| {
+            let key = TileKey {
+                hash,
+                options,
+                page,
+                ppi,
+                k,
+                column,
+                row,
+            };
+            wanted(&key).then(|| cache.get(&key)).flatten()
+        })
+        .collect()
+}
+
+/// The tiles `cells` of a request by one [`Render::plates`] call over their bounding box:
+/// cut, put and handed to the store as [`fetch`] does; with the time of that call alone (not
+/// the lookup, not the store). No cell: no call. A rough call's tiles are put at [`ROUGH_K`], its
+/// notes dropped: the exact call gives them.
+pub fn render_missing(
+    cache: &TileCache,
+    render: &dyn Render,
+    document: &Document,
+    request: &PlatesRequest,
+    cells: &[(u32, u32)],
+) -> Result<(Vec<Arc<Tile>>, Duration), DrawError> {
+    let raster = render.raster(document, request.page, request.ppi)?;
+    let Some(region) = bounds(cells, raster) else {
+        return Ok((Vec::new(), Duration::ZERO));
+    };
+    if crate::canceled(&request.cancel) {
+        return Err(DrawError::Canceled);
+    }
+    let hash = document.hash();
+    let ppi_key = request.ppi_key(hash);
+    let quick = request.quick();
+    let k = if quick { Some(1) } else { cache.ppi_k(ppi_key) };
+    let asked = PlatesRequest {
+        region,
+        max_k: k.unwrap_or(request.max_k),
+        ..request.clone()
+    };
+    let started = Instant::now();
+    let (rendered, notes) = render.plates_noted(document, &asked)?;
+    let took = started.elapsed();
+    let page = (hash, request.drawn.options(), request.page);
+    let notes = (!request.rough).then(|| cache.merge_notes(page, &notes));
+    let wanted: HashSet<(u32, u32)> = cells.iter().copied().collect();
+    let mut tiles = Vec::with_capacity(cells.len());
+    for mut tile in rendered {
+        if !wanted.contains(&(tile.key.column, tile.key.row)) {
+            continue;
+        }
+        if request.rough {
+            tile.key.k = ROUGH_K;
+        }
+        let ppi_k = if quick {
+            1
+        } else {
+            cache.set_ppi_k(ppi_key, tile.key.k)
+        };
+        let tile = cache.put(tile);
+        if !quick
+            && tile.key.k == ppi_k
+            && let (Some(store), Some(notes)) = (cache.store(), &notes)
+        {
+            store.write(Arc::clone(&tile), Arc::clone(notes), request.ceiling);
+        }
+        tiles.push(tile);
+    }
+    Ok((tiles, took))
+}
+
+/// The tiles of a request (run in the plates job, never on the interface thread): [`lookup`],
+/// then the bounding box of the still missing ones by one [`render_missing`] call. The
+/// returned `Arc`s are the caller's pins.
+pub fn fetch(
+    cache: &TileCache,
+    render: &dyn Render,
+    document: &Document,
+    request: &PlatesRequest,
+) -> Result<Vec<Arc<Tile>>, DrawError> {
+    let raster = render.raster(document, request.page, request.ppi)?;
+    let cells = tile_cells(request.region, raster)?;
+    let (mut found, missing) = lookup(cache, render, document, request, &cells, None)?;
+    let (rendered, _) = render_missing(cache, render, document, request, &missing)?;
+    found.extend(rendered);
+    Ok(found)
+}
+
+/// What one ring call did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AroundCall {
+    /// The cells asked of the engine: the piece's cells with no tile at the ppi's full k under
+    /// the request's ceiling, nor at k 1, in memory or on disk.
+    pub asked: usize,
+    /// The tiles queued for the store's writer and those not queued (the wait stopped, the
+    /// writer gone).
+    pub written: usize,
+    pub unwritten: usize,
+    /// The bytes of the tiles queued.
+    pub bytes: u64,
+    /// No call made: the asked cells' tiles would pass the bytes left under the disk cap.
+    pub capped: bool,
+    /// The `Render::plates` call's time; zero with no call.
+    pub engine: Duration,
+    /// The time spent in the store's `write_waiting` and its wait for the queue's level after
+    /// it.
+    pub write_wait: Duration,
+}
+
+/// One ring call: the `cells` of a piece with
+/// no tile at the ppi's full k under the request's ceiling, nor at k 1, in memory
+/// ([`TileCache::contains`], no recency bump) or on disk, by [`render_k1`]. No store: no call.
+pub fn render_around(
+    cache: &TileCache,
+    render: &dyn Render,
+    document: &Document,
+    request: &PlatesRequest,
+    cells: &[(u32, u32)],
+    share: (usize, u64),
+) -> Result<AroundCall, DrawError> {
+    let Some(store) = cache.store() else {
+        return Ok(AroundCall::default());
+    };
+    let hash = document.hash();
+    let full = cache.ppi_k(request.ppi_key(hash));
+    let options = request.drawn.options();
+    let present = |(column, row): (u32, u32), k: u8| {
+        let key = TileKey {
+            hash,
+            options,
+            page: request.page,
+            ppi: request.ppi,
+            k,
+            column,
+            row,
+        };
+        cache.contains(&key) || store.has(&key)
+    };
+    let missing: Vec<(u32, u32)> = cells
+        .iter()
+        .copied()
+        .filter(|&cell| !(full.is_some_and(|k| present(cell, k)) || present(cell, 1)))
+        .collect();
+    render_k1(cache, render, document, request, &missing, share)
+}
+
+/// One level call: the `cells` of a block not held on disk
+/// at k 1, as the store's index in memory has them ([`TileStore::cells_k1`], no file checked),
+/// by [`render_k1`]; a cell held only at the full k is drawn again at k 1. No store: no call.
+pub fn render_level(
+    cache: &TileCache,
+    render: &dyn Render,
+    document: &Document,
+    request: &PlatesRequest,
+    cells: &[(u32, u32)],
+    share: (usize, u64),
+) -> Result<AroundCall, DrawError> {
+    let Some(store) = cache.store() else {
+        return Ok(AroundCall::default());
+    };
+    let held = store.cells_k1(&StoredLevel {
+        hash: document.hash(),
+        options: request.drawn.options(),
+        page: request.page,
+        ppi: request.ppi,
+    });
+    let missing: Vec<(u32, u32)> = cells
+        .iter()
+        .copied()
+        .filter(|cell| !held.contains(cell))
+        .collect();
+    render_k1(cache, render, document, request, &missing, share)
+}
+
+/// The call the ring and the level share: the cells `missing` by one
+/// [`Render::plates`] call at k 1 over their bounding box, each wanted cell's tile handed to the
+/// store's waiting write as smoothing Off writes it: no `cache.put`, no ppi's k. Before the
+/// call, the asked cells' tiles (each 256² bytes per plate, `plates` plates) must fit in `room`
+/// bytes, else no call (`capped`). Before it returns it waits until the store's unhandled
+/// messages are back to their count at its start. No store or no cell: no call.
+pub fn render_k1(
+    cache: &TileCache,
+    render: &dyn Render,
+    document: &Document,
+    request: &PlatesRequest,
+    missing: &[(u32, u32)],
+    (plates, room): (usize, u64),
+) -> Result<AroundCall, DrawError> {
+    let mut done = AroundCall::default();
+    let Some(store) = cache.store() else {
+        return Ok(done);
+    };
+    let level = store.pending();
+    let raster = render.raster(document, request.page, request.ppi)?;
+    let Some(region) = bounds(missing, raster) else {
+        return Ok(done);
+    };
+    let side = u64::from(TILE_SIDE);
+    let bytes = u64::try_from(missing.len() * plates.max(1)).unwrap_or(u64::MAX) * side * side;
+    if bytes > room {
+        done.capped = true;
+        return Ok(done);
+    }
+    if crate::canceled(&request.cancel) {
+        return Err(DrawError::Canceled);
+    }
+    let asked = PlatesRequest {
+        region,
+        max_k: 1,
+        rough: false,
+        ..request.clone()
+    };
+    let hash = document.hash();
+    let started = Instant::now();
+    let (rendered, notes) = render.plates_noted(document, &asked)?;
+    done.engine = started.elapsed();
+    let notes = cache.merge_notes((hash, request.drawn.options(), request.page), &notes);
+    done.asked = missing.len();
+    let wanted: HashSet<(u32, u32)> = missing.iter().copied().collect();
+    let tiles: Vec<Arc<Tile>> = rendered
+        .into_iter()
+        .filter(|tile| wanted.contains(&(tile.key.column, tile.key.row)))
+        .map(Arc::new)
+        .collect();
+    let sizes: Vec<u64> = tiles.iter().map(|tile| tile.bytes()).collect();
+    let writing = Instant::now();
+    let queued = store.write_waiting(tiles, &notes, 1, &request.cancel);
+    done.written = queued.written;
+    done.unwritten = queued.unwritten;
+    done.bytes = sizes.iter().take(queued.written).sum();
+    store.wait_until(level, &request.cancel);
+    done.write_wait = writing.elapsed();
+    Ok(done)
+}
+
+/// The cells of `cells` with no tile at the request's ppi's full k under its ceiling in memory
+/// nor in the disk store ([`TileStore::has`], not read): what a full call over them would ask
+/// the engine. No k known at the ppi yet: every
+/// cell. In their order.
+pub fn lacking(
+    cache: &TileCache,
+    document: &Document,
+    request: &PlatesRequest,
+    cells: &[(u32, u32)],
+) -> Vec<(u32, u32)> {
+    let hash = document.hash();
+    let Some(k) = cache.ppi_k(request.ppi_key(hash)) else {
+        return cells.to_vec();
+    };
+    let options = request.drawn.options();
+    let present = |(column, row): (u32, u32)| {
+        let key = TileKey {
+            hash,
+            options,
+            page: request.page,
+            ppi: request.ppi,
+            k,
+            column,
+            row,
+        };
+        cache.contains(&key) || cache.store().is_some_and(|store| store.has(&key))
+    };
+    cells
+        .iter()
+        .copied()
+        .filter(|cell| !present(*cell))
+        .collect()
+}
+
+/// What one map call did.
+#[derive(Clone, Debug, Default)]
+pub struct MapCall {
+    /// The cells asked of the engine: those of the piece [`lacking`].
+    pub asked: usize,
+    /// The tiles queued for the store's writer and those not queued (the wait stopped, the
+    /// writer gone).
+    pub written: usize,
+    pub unwritten: usize,
+    /// The bytes of the tiles queued.
+    pub bytes: u64,
+    /// No call made: the asked cells' tiles would pass both the pins' bytes and the disk's
+    /// bytes left.
+    pub capped: bool,
+    /// The `Render::plates` call's time; zero with no call.
+    pub engine: Duration,
+    /// The tiles also put in the cache, the map's pins, in the order of the cells asked.
+    pub pinned: Vec<Arc<Tile>>,
+}
+
+thread_local! {
+    /// Set on a worker while [`render_map`]'s engine call runs.
+    static MAP_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is inside [`render_map`]'s engine call: a [`Render`] wrapper tells the
+/// map's calls from the lens's at the same ppi by it (`tile_time`'s columns).
+pub fn in_map_call() -> bool {
+    MAP_CALL.with(std::cell::Cell::get)
+}
+
+/// One map call: the `cells` of a piece
+/// [`lacking`] at the ppi's full k, by one [`Render::plates`] call over their bounding box at
+/// that k (the request's `max_k` when the ppi has none yet, then recorded as
+/// [`render_missing`] records it). The first tiles, in the order of `cells`, whose bytes fit in
+/// `pin` are put in the cache and returned, the map's pins; the rest go to the store alone, so
+/// that no tile more pushes out the view's. When the asked cells' tiles (each 256² bytes per
+/// plate, `plates` plates) fit in `room`, every tile, the pinned ones too, is handed to the
+/// store's waiting write at the request's ceiling, with the ppi's k record, and before it
+/// returns it waits until the store's unhandled messages are back to their count at its start;
+/// else none is written. Fitting neither `room` (or with no store) nor `pin`: no call
+/// (`capped`).
+pub fn render_map(
+    cache: &TileCache,
+    render: &dyn Render,
+    document: &Document,
+    request: &PlatesRequest,
+    cells: &[(u32, u32)],
+    (plates, pin, room): (usize, u64, u64),
+) -> Result<MapCall, DrawError> {
+    let mut done = MapCall::default();
+    let store = cache.store();
+    let level = store.map(TileStore::pending);
+    let raster = render.raster(document, request.page, request.ppi)?;
+    let missing = lacking(cache, document, request, cells);
+    let Some(region) = bounds(&missing, raster) else {
+        return Ok(done);
+    };
+    let side = u64::from(TILE_SIDE);
+    let bytes = u64::try_from(missing.len() * plates.max(1)).unwrap_or(u64::MAX) * side * side;
+    let writes = store.is_some() && bytes <= room;
+    if !writes && bytes > pin {
+        done.capped = true;
+        return Ok(done);
+    }
+    if crate::canceled(&request.cancel) {
+        return Err(DrawError::Canceled);
+    }
+    let hash = document.hash();
+    let ppi_key = request.ppi_key(hash);
+    let asked = PlatesRequest {
+        region,
+        max_k: cache.ppi_k(ppi_key).unwrap_or(request.max_k),
+        rough: false,
+        ..request.clone()
+    };
+    let started = Instant::now();
+    MAP_CALL.with(|call| call.set(true));
+    let noted = render.plates_noted(document, &asked);
+    MAP_CALL.with(|call| call.set(false));
+    let (rendered, notes) = noted?;
+    done.engine = started.elapsed();
+    let notes = cache.merge_notes((hash, request.drawn.options(), request.page), &notes);
+    done.asked = missing.len();
+    let mut made: HashMap<(u32, u32), Tile> = rendered
+        .into_iter()
+        .map(|tile| ((tile.key.column, tile.key.row), tile))
+        .collect();
+    let mut left = pin;
+    let mut tiles = Vec::with_capacity(missing.len());
+    for cell in &missing {
+        let Some(tile) = made.remove(cell) else {
+            continue;
+        };
+        // A tile at another k than the ppi's would never be met: as `render_missing`, none kept.
+        if tile.key.k != cache.set_ppi_k(ppi_key, tile.key.k) {
+            continue;
+        }
+        let size = tile.bytes();
+        let tile = if size <= left {
+            left -= size;
+            let tile = cache.put(tile);
+            done.pinned.push(Arc::clone(&tile));
+            tile
+        } else {
+            Arc::new(tile)
+        };
+        tiles.push(tile);
+    }
+    if let Some(store) = store.filter(|_| writes) {
+        let sizes: Vec<u64> = tiles.iter().map(|tile| tile.bytes()).collect();
+        let queued = store.write_waiting(tiles, &notes, request.ceiling, &request.cancel);
+        done.written = queued.written;
+        done.unwritten = queued.unwritten;
+        done.bytes = sizes.iter().take(queued.written).sum();
+        if let Some(level) = level {
+            store.wait_until(level, &request.cancel);
+        }
+    }
+    Ok(done)
+}
+
+/// Whether a need of the cells `cells` asks the quick k = 1 tiles first:
+/// only when no tile of it at the ppi's k under the request's ceiling is in memory or on
+/// disk (a file drawn before at that ppi draws from there at once; a ppi's k record alone, its
+/// tiles evicted, is not drawn). A `fresh` set counts only its tiles in memory and tests
+/// nothing on disk, as [`lookup`] does.
+pub fn quick_first(
+    cache: &TileCache,
+    document: &Document,
+    request: &PlatesRequest,
+    cells: &[(u32, u32)],
+    fresh: Option<&HashSet<TileKey>>,
+) -> bool {
+    let hash = document.hash();
+    let k = match fresh {
+        Some(_) => cache.memory_k(request.ppi_key(hash)),
+        None => cache.ppi_k(request.ppi_key(hash)),
+    };
+    let Some(k) = k else {
+        return true;
+    };
+    let drawn = (cells.iter()).any(|&(column, row)| {
+        let key = TileKey {
+            hash,
+            options: request.drawn.options(),
+            page: request.page,
+            ppi: request.ppi,
+            k,
+            column,
+            row,
+        };
+        match fresh {
+            Some(fresh) => fresh.contains(&key) && cache.get(&key).is_some(),
+            None => cache.get(&key).is_some() || cache.store().is_some_and(|store| store.has(&key)),
+        }
+    });
+    !drawn
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::{Composite, ShownInks};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A counting stub: tiles of `planes` planes of value 7, a raster of 2048 × 2048, each call
+    /// with the page's `notes`.
+    pub(crate) struct Counting {
+        pub calls: AtomicUsize,
+        pub planes: usize,
+        pub notes: PageNotes,
+    }
+
+    impl Counting {
+        pub(crate) fn new(planes: usize) -> Counting {
+            Counting {
+                calls: AtomicUsize::new(0),
+                planes,
+                notes: PageNotes::default(),
+            }
+        }
+
+        pub(crate) fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Render for Counting {
+        fn plates_noted(
+            &self,
+            document: &Document,
+            request: &PlatesRequest,
+        ) -> Result<(Vec<Tile>, PageNotes), DrawError> {
+            Ok((self.plates(document, request)?, self.notes.clone()))
+        }
+
+        fn plates(
+            &self,
+            document: &Document,
+            request: &PlatesRequest,
+        ) -> Result<Vec<Tile>, DrawError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let raster = (2048, 2048);
+            let k = request.max_k.clamp(1, 4);
+            Ok(tile_cells(request.region, raster)?
+                .into_iter()
+                .map(|(column, row)| {
+                    let region = tile_region(column, row, raster);
+                    let pixels = (region.width * region.height) as usize;
+                    Tile {
+                        key: TileKey {
+                            hash: document.hash(),
+                            options: request.drawn.options(),
+                            page: request.page,
+                            ppi: request.ppi,
+                            k,
+                            column,
+                            row,
+                        },
+                        region,
+                        plates: (0..self.planes)
+                            .map(|index| Plate {
+                                name: format!("P{index}"),
+                                equivalent: Some([32760, 0, 0, 0]),
+                                samples: vec![7; pixels],
+                            })
+                            .collect(),
+                    }
+                })
+                .collect())
+        }
+
+        fn composite(
+            &self,
+            _: &Document,
+            tile: &Tile,
+            _: &ShownInks,
+        ) -> Result<Composite, DrawError> {
+            Ok(Composite::of(tile, Vec::new()))
+        }
+
+        fn swatch(&self, _: &Document, _: [u16; 4]) -> Result<[u8; 3], DrawError> {
+            Ok([0; 3])
+        }
+
+        fn from_lab(&self, _: &Document, _: [f32; 3]) -> Result<[u8; 3], DrawError> {
+            Ok([0; 3])
+        }
+
+        fn to_lab(&self, _: &Document, _: [u8; 3]) -> Result<[f32; 3], DrawError> {
+            Ok([0.0; 3])
+        }
+
+        fn size(&self, _: &Document, _: usize) -> Result<[f64; 2], DrawError> {
+            Ok([2048.0, 2048.0])
+        }
+
+        fn raster(&self, _: &Document, _: usize, _: u32) -> Result<(u32, u32), DrawError> {
+            Ok((2048, 2048))
+        }
+    }
+
+    /// A tiny document of its own bytes: `seed` changes the bytes and so the hash.
+    pub(crate) fn document(seed: u8) -> Document {
+        let mut bytes = ifpdf_view_document::testing::names_pdf();
+        bytes.extend_from_slice(&[b'%', seed, b'\n']);
+        Document::open(bytes).expect("names_pdf opens")
+    }
+
+    pub(crate) fn need(column: u32, row: u32, columns: u32, rows: u32) -> PlatesRequest {
+        PlatesRequest {
+            page: 1,
+            ppi: 72,
+            region: Region {
+                x: column * TILE_SIDE,
+                y: row * TILE_SIDE,
+                width: columns * TILE_SIDE,
+                height: rows * TILE_SIDE,
+            },
+            max_k: 4,
+            kept: None,
+            drawn: Drawn::default(),
+            cancel: Cancel::new(),
+            spots: None,
+            ceiling: 4,
+            rough: false,
+        }
+    }
+
+    const ONE_TILE: u64 = (TILE_SIDE * TILE_SIDE) as u64;
+
+    /// a key holds the file's hash; the least recently used tile goes first; tiles a
+    /// window holds stay, past the bound, until let go.
+    #[test]
+    fn the_cache_keys_bounds_and_pins() {
+        let render = Counting::new(1);
+        let one = document(1);
+        let cache = TileCache::new(TILE_CACHE_BYTES, None);
+        let held = fetch(&cache, &render, &one, &need(0, 0, 2, 1)).unwrap();
+        assert_eq!(
+            fetch(&cache, &render, &one, &need(0, 0, 2, 1))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(render.calls(), 1);
+        drop(held);
+        let two = document(2);
+        fetch(&cache, &render, &two, &need(0, 0, 2, 1)).unwrap();
+        assert_eq!(render.calls(), 2, "another file's tiles are its own");
+
+        let render = Counting::new(1);
+        let cache = TileCache::new(3 * ONE_TILE, None);
+        for column in 0..4 {
+            fetch(&cache, &render, &one, &need(column, 0, 1, 1)).unwrap();
+        }
+        assert_eq!(render.calls(), 4);
+        assert_eq!(cache.stats().tiles, 3);
+        assert_eq!(cache.stats().bytes, 3 * ONE_TILE);
+        fetch(&cache, &render, &one, &need(3, 0, 1, 1)).unwrap();
+        assert_eq!(render.calls(), 4, "the newest stays");
+        fetch(&cache, &render, &one, &need(0, 0, 1, 1)).unwrap();
+        assert_eq!(render.calls(), 5, "the least recently used was evicted");
+
+        let render = Counting::new(2);
+        let cache = TileCache::new(3 * 2 * ONE_TILE, None);
+        let held = fetch(&cache, &render, &one, &need(0, 0, 3, 2)).unwrap();
+        assert_eq!(held.len(), 6);
+        assert_eq!(render.calls(), 1);
+        let again = fetch(&cache, &render, &one, &need(0, 0, 3, 2)).unwrap();
+        assert_eq!(render.calls(), 1, "a held need stays whole");
+        let stats = cache.stats();
+        assert!(stats.pinned > stats.bound, "{stats:?}");
+        drop((held, again));
+        fetch(&cache, &render, &one, &need(3, 0, 1, 1)).unwrap();
+        let stats = cache.stats();
+        assert!(stats.bytes <= stats.bound, "{stats:?}");
+    }
+
+
+
+
+    #[test]
+    fn a_rough_tile_is_never_an_exact_one() {
+        let one = document(1);
+        let folder = std::env::temp_dir().join(format!("ifpdf-view-rough-{}", std::process::id()));
+        for ceiling in [1, 2] {
+            std::fs::remove_dir_all(&folder).ok();
+            let store = TileStore::open(&folder, u64::MAX).unwrap();
+            let cache = TileCache::new(u64::MAX, Some(store.clone()));
+            let render = Counting::new(1);
+            let exact = PlatesRequest {
+                max_k: ceiling,
+                ceiling,
+                ..need(0, 0, 2, 1)
+            };
+            let rough = PlatesRequest {
+                max_k: 1,
+                rough: true,
+                ..exact.clone()
+            };
+            let ks = |request: &PlatesRequest, cache: &TileCache| -> Vec<u8> {
+                let tiles = fetch(cache, &render, &one, request).unwrap();
+                tiles.iter().map(|tile| tile.key.k).collect()
+            };
+            let level = StoredLevel {
+                hash: one.hash(),
+                options: exact.drawn.options(),
+                page: exact.page,
+                ppi: exact.ppi,
+            };
+            assert_eq!(ks(&rough, &cache), [ROUGH_K; 2]);
+            assert_eq!(ks(&rough, &cache), [ROUGH_K; 2]);
+            assert_eq!(render.calls(), 1, "a rough request finds its own tiles");
+            store.settle();
+            assert!(store.cells_k1(&level).is_empty(), "nothing on disk");
+            assert_eq!(store.used(), 0, "nothing on disk");
+            assert_eq!(cache.notes(&one, 1, &exact.drawn), None, "no note");
+
+            assert_eq!(ks(&exact, &cache), [ceiling; 2]);
+            assert_eq!(render.calls(), 2, "an exact request finds no rough tile");
+            assert!(cache.notes(&one, 1, &exact.drawn).is_some());
+            store.settle();
+            if ceiling == 1 {
+                let disk = TileCache::new(u64::MAX, Some(store.clone()));
+                assert_eq!(ks(&rough, &cache), [1; 2], "exact, from memory");
+                assert_eq!(ks(&rough, &disk), [1; 2], "exact, from the disk");
+                assert_eq!(render.calls(), 2);
+            }
+        }
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// `set_bound` below the bytes evicts the unheld tiles, the least
+    /// recently used first, down to it at once; the held tiles stay.
+    #[test]
+    fn a_bound_set_evicts_at_once() {
+        let render = Counting::new(1);
+        let one = document(1);
+        let cache = TileCache::new(TILE_CACHE_BYTES, None);
+        let held = fetch(&cache, &render, &one, &need(0, 0, 2, 1)).unwrap();
+        for column in 0..4 {
+            fetch(&cache, &render, &one, &need(column, 1, 1, 1)).unwrap();
+        }
+        assert_eq!(cache.stats().tiles, 6);
+        cache.set_bound(4 * ONE_TILE);
+        let stats = cache.stats();
+        assert_eq!((stats.tiles, stats.bytes), (4, 4 * ONE_TILE), "{stats:?}");
+        assert_eq!(stats.pinned, 2 * ONE_TILE);
+        let calls = render.calls();
+        fetch(&cache, &render, &one, &need(0, 0, 2, 1)).unwrap();
+        fetch(&cache, &render, &one, &need(2, 1, 2, 1)).unwrap();
+        assert_eq!(render.calls(), calls, "the held and the newest stay");
+        fetch(&cache, &render, &one, &need(0, 1, 1, 1)).unwrap();
+        assert_eq!(render.calls(), calls + 1, "the oldest went");
+        drop(held);
+    }
+
+
+
+    #[test]
+    fn contains_leaves_the_recency() {
+        let (a, b) = (small(0), small(1));
+        let cache = TileCache::new(a.bytes() + b.bytes(), None);
+        let keys = (a.key, b.key);
+        drop((cache.put(a), cache.put(b)));
+        assert!(cache.contains(&keys.0));
+        drop(cache.put(small(2)));
+        assert!(
+            !cache.contains(&keys.0) && cache.contains(&keys.1),
+            "the oldest went"
+        );
+    }
+
+    /// A small tile of column `column`.
+    fn small(column: u32) -> Tile {
+        Tile {
+            key: TileKey {
+                hash: [0; 32],
+                options: 0,
+                page: 1,
+                ppi: 72,
+                k: 1,
+                column,
+                row: 0,
+            },
+            region: Region {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+            plates: vec![Plate {
+                name: String::new(),
+                equivalent: None,
+                samples: vec![0; 16],
+            }],
+        }
+    }
+
+    /// 65,536 small unheld tiles cut to an
+    /// eighth by `set_bound`.
+    #[test]
+    #[ignore = "a probe, run by hand with --release"]
+    fn e1_the_memory_cut() {
+        let cache = TileCache::new(u64::MAX, None);
+        for column in 0..65_536 {
+            cache.put(small(column));
+        }
+        let started = Instant::now();
+        cache.set_bound(cache.stats().bytes / 8);
+        let took = started.elapsed();
+        println!("the memory cache: 65536 tiles cut to an eighth in {took:?}");
+        assert_eq!(cache.stats().tiles, 8_192);
+    }
+
+    /// 1,000 puts into
+    /// a full cache of 65,536 small tiles, each evicting one; `TileCache::new` and `put` alone.
+    #[test]
+    #[ignore = "a probe, run by hand with --release"]
+    fn e1_puts_into_a_full_cache() {
+        let cache = TileCache::new(65_536 * 16, None);
+        for column in 0..65_536 {
+            cache.put(small(column));
+        }
+        let started = Instant::now();
+        for column in 65_536..66_536 {
+            cache.put(small(column));
+        }
+        let took = started.elapsed();
+        println!("1000 puts into a full cache of 65536 in {took:?}");
+        assert_eq!(cache.stats().tiles, 65_536);
+    }
+
+    ///
+    /// 1,000 puts of tiles twice the small one's size into a full cache of 65,536 small tiles,
+    /// each evicting two; `TileCache::new` and `put` alone.
+    #[test]
+    #[ignore = "a probe, run by hand with --release"]
+    fn e1_puts_of_twice_the_size() {
+        let cache = TileCache::new(65_536 * 16, None);
+        for column in 0..65_536 {
+            cache.put(small(column));
+        }
+        let started = Instant::now();
+        for column in 65_536..66_536 {
+            let mut tile = small(column);
+            tile.plates[0].samples = vec![0; 32];
+            cache.put(tile);
+        }
+        let took = started.elapsed();
+        println!("1000 puts of twice the size, two victims each, in {took:?}");
+        assert_eq!(cache.stats().tiles, 65_536 - 1_000, "two victims a put");
+    }
+
+    /// a ppi keeps one full k per ceiling. A ceiling-2 fetch after a ceiling-4
+    /// one at the same ppi asks the engine once at `max_k` 2 (the stub's tiles carry the
+    /// `max_k` asked as their k); ceiling 4 again finds its k 4 tiles.
+    #[test]
+    fn a_ppi_keeps_a_k_per_ceiling() {
+        let render = Counting::new(1);
+        let one = document(1);
+        let cache = TileCache::new(TILE_CACHE_BYTES, None);
+        let four = need(0, 0, 2, 1);
+        let two = PlatesRequest {
+            max_k: 2,
+            ceiling: 2,
+            ..four.clone()
+        };
+        let first = fetch(&cache, &render, &one, &four).unwrap();
+        assert!(first.iter().all(|tile| tile.key.k == 4));
+        assert_eq!(render.calls(), 1);
+        let second = fetch(&cache, &render, &one, &two).unwrap();
+        assert_eq!(render.calls(), 2, "ceiling 2 asks the engine itself");
+        assert_eq!(second.len(), 2);
+        assert!(
+            second.iter().all(|tile| tile.key.k == 2),
+            "ceiling 2 is served k 2 tiles, asked at max_k 2"
+        );
+        let third = fetch(&cache, &render, &one, &four).unwrap();
+        assert_eq!(render.calls(), 2, "ceiling 4's k 4 tiles are found");
+        assert!(third.iter().all(|tile| tile.key.k == 4));
+    }
+
+    /// the layer choice in the tiles' key, no engine.
+    #[test]
+    fn the_layer_choice_keys_the_tiles() {
+        use super::{Drawn, ImageFilter, LayerChoice, PREVIEW_OPTIONS};
+        assert_eq!(LayerChoice::Document.options(), PREVIEW_OPTIONS);
+        // `printf '\x00\x01\x52\x47\x42\x50\x00\x01S\x00\x00\x00\x05\x00\x00\x00\x00\x01' |
+        // shasum -a 256`, its first 8 bytes.
+        assert_eq!(
+            LayerChoice::States(vec![([5, 0], true)]).options(),
+            0x237f_3f1c_961f_7c76
+        );
+        let one = LayerChoice::States(vec![([5, 0], true), ([10, 0], false)]);
+        let other = LayerChoice::States(vec![([10, 0], false), ([5, 0], true)]);
+        assert_eq!(one.options(), other.options());
+        assert_ne!(LayerChoice::Absent.options(), PREVIEW_OPTIONS);
+        // the filter of images in the key. The default keeps every tile on
+        // disk; `Off` is a key of its own over the file's layers and over `Absent`.
+        assert_eq!(Drawn::default().options(), PREVIEW_OPTIONS);
+        for layers in [LayerChoice::Document, LayerChoice::Absent] {
+            let document = Drawn {
+                layers: layers.clone(),
+                images: ImageFilter::Document,
+            };
+            let off = Drawn {
+                layers,
+                images: ImageFilter::Off,
+            };
+            assert_eq!(document.options(), document.layers.options());
+            assert_ne!(off.options(), document.options(), "{:?}", off.layers);
+        }
+    }
+
+    /// a need of 7 × 3 cells seen through its middle row's 5 cells: the visible cells
+    /// first (the middle, its neighbors, the ends), then the margin cells.
+    #[test]
+    fn center_out_puts_the_visible_cells_first() {
+        let side = TILE_SIDE;
+        let cells = tile_cells(
+            Region {
+                x: 0,
+                y: 0,
+                width: 7 * side,
+                height: 3 * side,
+            },
+            (7 * side, 3 * side),
+        )
+        .unwrap();
+        let visible = Region {
+            x: side,
+            y: side,
+            width: 5 * side,
+            height: side,
+        };
+        let ordered = center_out(&cells, visible);
+        assert_eq!(
+            ordered[..5],
+            [(3, 1), (2, 1), (4, 1), (1, 1), (5, 1)],
+            "the visible cells first, center-out"
+        );
+        assert_eq!(ordered.len(), cells.len());
+        assert!(
+            ordered[5..]
+                .iter()
+                .all(|&(column, row)| row != 1 || column == 0 || column == 6),
+            "then the margin cells"
+        );
+    }
+
+    /// A painter that must not be called: every tile comes from the disk.
+    struct Panics;
+
+    impl Render for Panics {
+        fn plates(&self, _: &Document, _: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+            panic!("the engine called for a tile on disk")
+        }
+
+        fn composite(&self, _: &Document, _: &Tile, _: &ShownInks) -> Result<Composite, DrawError> {
+            panic!("no composite")
+        }
+
+        fn swatch(&self, _: &Document, _: [u16; 4]) -> Result<[u8; 3], DrawError> {
+            panic!("no swatch")
+        }
+
+        fn from_lab(&self, _: &Document, _: [f32; 3]) -> Result<[u8; 3], DrawError> {
+            panic!("no color")
+        }
+
+        fn to_lab(&self, _: &Document, _: [u8; 3]) -> Result<[f32; 3], DrawError> {
+            panic!("no color")
+        }
+
+        fn size(&self, _: &Document, _: usize) -> Result<[f64; 2], DrawError> {
+            Ok([2048.0, 2048.0])
+        }
+
+        fn raster(&self, _: &Document, _: usize, _: u32) -> Result<(u32, u32), DrawError> {
+            Ok((2048, 2048))
+        }
+    }
+
+    /// a page's notes, omissions and repairs come back
+    /// with its tiles from the disk in a new process's cache, equal to the engine's, so the engine's
+    /// next call of the same set leaves it as it is. Defect: the mark "Drawn with omissions"
+    /// vanishing after a relaunch; the set not written with the tile, a field lost by the encoder or
+    /// the decoder, or not merged by `lookup`; bounds that do not come back bit for bit, which would
+    /// double every omission and every repair at the next call.
+    #[test]
+    fn the_notes_come_back_with_the_tiles_from_disk() {
+        use crate::{Kind, Omission, Repair};
+        let folder = std::env::temp_dir().join(format!("ifpdf-view-notes-{}", std::process::id()));
+        std::fs::remove_dir_all(&folder).ok();
+        let (one, request) = (document(73), need(0, 0, 2, 1));
+        let mut render = Counting::new(2);
+        render.notes = PageNotes::new([
+            crate::PageNote::new("test.lost", "the object is not drawn", Some([12, 0])),
+            crate::PageNote::new("test.other", "read as empty", None),
+        ])
+        .with_omissions(
+            [
+                Omission::new(
+                    Kind::Image,
+                    "image_data",
+                    "test.lost",
+                    "the object is not drawn",
+                )
+                .with_clause("test clause 7.4")
+                .with_bounds([10.1, 20.2, 30.3, 40.4])
+                .with_object([12, 0])
+                .at([15, 1], 120)
+                .in_part(),
+                Omission::new(Kind::Annotation, "annotation_rect", "test.lost", "no place"),
+            ],
+            [("font".to_string(), 3)],
+        )
+        .with_repairs(
+            [
+                Repair::new(Kind::Text, "text_state", "test.other", "read as empty")
+                    .with_clause("test clause 9.3")
+                    .with_bounds([0.1, -1e39, 0.3, 1e300])
+                    .with_object([14, 2])
+                    .at([15, 1], 160)
+                    .caused([16, 3], 17),
+                Repair::new(Kind::Fill, "operands", "test.other", "no field"),
+            ],
+            [("operands".to_string(), 4)],
+        );
+        let store = TileStore::open(&folder, crate::TILE_DISK_BYTES).unwrap();
+        let first = TileCache::new(1 << 30, Some(store.clone()));
+        fetch(&first, &render, &one, &request).unwrap();
+        store.settle();
+        let drawn = Drawn::default();
+        let noted = first.notes(&one, 1, &drawn).expect("the notes of the call");
+        assert_eq!(*noted, render.notes);
+
+        let store = TileStore::open(&folder, crate::TILE_DISK_BYTES).unwrap();
+        let second = TileCache::new(1 << 30, Some(store.clone()));
+        let tiles = fetch(&second, &Panics, &one, &request).unwrap();
+        assert_eq!((tiles.len(), store.reads()), (2, 2), "the tiles from disk");
+        assert_eq!(second.notes(&one, 1, &drawn), Some(Arc::clone(&noted)));
+
+        // The engine's next call of a region not in the store gives the same set: no change.
+        let calls = render.calls();
+        fetch(&second, &render, &one, &need(2, 0, 2, 1)).unwrap();
+        assert_eq!(
+            render.calls(),
+            calls + 1,
+            "the region not in the store is drawn"
+        );
+        assert_eq!(second.notes(&one, 1, &drawn), Some(noted));
+        std::fs::remove_dir_all(&folder).ok();
+    }
+}

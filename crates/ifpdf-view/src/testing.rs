@@ -1,0 +1,2032 @@
+//! The document window with no display: what View's own tests of the window stand on, and by its
+//! public methods a program's tests of what its extensions put into the window.
+//!
+
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ifpdf_view_commands::{
+    AppWindow, Button, CLOSE_WINDOW, Chord, Error, Invocation, Key, KeyEvent, Registrar, Session,
+    Texts, WindowId, WindowRequest, key_text,
+};
+use ifpdf_view_drawing::{EngineRender, Render};
+use masonry::accesskit::Action;
+use masonry::core::keyboard::{Code, Key as Logical, KeyState};
+use masonry::core::pointer::{
+    PointerButtonEvent, PointerEvent, PointerGesture, PointerGestureEvent, PointerState,
+    PointerUpdate,
+};
+use masonry::core::{
+    FromDynWidget, KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetId, WidgetMut,
+    WidgetRef, WidgetTag,
+};
+use masonry::dpi::PhysicalPosition;
+use masonry::kurbo::{Point, Rect, Vec2};
+use masonry::theme::default_property_set;
+use masonry_testing::{PRIMARY_MOUSE, TestHarness, TestHarnessParams};
+use serde_json::Value;
+
+use crate::App;
+use crate::content::Bound;
+use crate::frame::{self, FrameRoot, FrameState, SIDE_SCROLL, Spot, frame, input_of, refresh};
+use crate::menu::Platform;
+use crate::panel_window::{self, PanelRoot};
+use crate::settings_window::{self, SettingsRoot};
+use crate::shell::{FrameShown, Input, OpenFrom, Shell};
+use crate::store::Store;
+use crate::view::{self, Tree};
+use crate::widgets::amount::{Amount, Typed};
+use crate::widgets::picture::PictureView;
+use crate::widgets::zoom_field::{Listed, ZoomField, ZoomList};
+
+impl frame::Focus for TestHarness<FrameRoot> {
+    fn focus(&mut self, id: WidgetId) -> bool {
+        self.try_get_widget_with_id(id).is_some() && self.render_root().focus_on(Some(id))
+    }
+
+    fn open_list(&mut self, id: WidgetId) {
+        self.process_access_event(frame::expand(id));
+    }
+
+    fn show_widget(&mut self, id: WidgetId) {
+        self.process_access_event(frame::asked(Action::ScrollIntoView, id));
+    }
+}
+
+impl Tree for TestHarness<FrameRoot> {
+    fn edit<W: Widget + FromDynWidget + ?Sized, R>(
+        &mut self,
+        tag: WidgetTag<W>,
+        f: impl FnOnce(WidgetMut<'_, W>) -> R,
+    ) -> R {
+        self.edit_widget(tag, f)
+    }
+
+    fn focus_fallback<W: Widget + FromDynWidget + ?Sized>(&mut self, tag: WidgetTag<W>) {
+        self.set_focus_fallback(tag);
+    }
+
+    fn edit_id<R>(
+        &mut self,
+        id: WidgetId,
+        f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
+    ) -> Option<R> {
+        self.try_get_widget_with_id(id)?;
+        Some(self.edit_widget_with_id(id, f))
+    }
+
+    fn focus_text(&mut self, id: WidgetId) -> bool {
+        if self.try_get_widget_with_id(id).is_none() || !self.render_root().focus_on(Some(id)) {
+            return false;
+        }
+        self.edit_widget_with_id(id, |mut area| crate::view::select_all(area.downcast()));
+        true
+    }
+
+    fn focused(&self) -> Option<WidgetId> {
+        self.focused_widget_id()
+    }
+
+    fn pressed(&self) -> Option<WidgetId> {
+        self.pointer_capture_target_id()
+    }
+}
+
+impl Tree for TestHarness<PanelRoot> {
+    fn edit<W: Widget + FromDynWidget + ?Sized, R>(
+        &mut self,
+        tag: WidgetTag<W>,
+        f: impl FnOnce(WidgetMut<'_, W>) -> R,
+    ) -> R {
+        self.edit_widget(tag, f)
+    }
+
+    fn edit_id<R>(
+        &mut self,
+        id: WidgetId,
+        f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
+    ) -> Option<R> {
+        self.try_get_widget_with_id(id)?;
+        Some(self.edit_widget_with_id(id, f))
+    }
+
+    fn pressed(&self) -> Option<WidgetId> {
+        self.pointer_capture_target_id()
+    }
+}
+
+impl Tree for TestHarness<SettingsRoot> {
+    fn edit<W: Widget + FromDynWidget + ?Sized, R>(
+        &mut self,
+        tag: WidgetTag<W>,
+        f: impl FnOnce(WidgetMut<'_, W>) -> R,
+    ) -> R {
+        self.edit_widget(tag, f)
+    }
+
+    fn edit_id<R>(
+        &mut self,
+        id: WidgetId,
+        f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
+    ) -> Option<R> {
+        self.try_get_widget_with_id(id)?;
+        Some(self.edit_widget_with_id(id, f))
+    }
+
+    fn focused(&self) -> Option<WidgetId> {
+        self.focused_widget_id()
+    }
+
+    fn focus_text(&mut self, id: WidgetId) -> bool {
+        self.render_root().focus_text(id)
+    }
+}
+
+impl frame::Focus for TestHarness<SettingsRoot> {
+    fn focus(&mut self, id: WidgetId) -> bool {
+        self.render_root().focus(id)
+    }
+
+    fn open_list(&mut self, id: WidgetId) {
+        self.process_access_event(frame::expand(id));
+    }
+
+    fn show_widget(&mut self, id: WidgetId) {
+        self.process_access_event(frame::asked(Action::ScrollIntoView, id));
+    }
+}
+
+/// A document window with no display. It stands for a program: an [`App`], registered as the
+/// program registers it. The frame is made as on Linux, so its pictures are the same everywhere.
+///
+/// It never reads or writes what the user has: the settings, the arrangement, the recent files,
+/// the tiles kept on the disk, the timing logs and the outside extensions, though the program's
+/// id be that of an installed View. What a program keeps on the disk, a bench keeps in a folder of
+/// its own under the system's temporary one; it is empty at the start and goes with the bench.
+pub struct Bench {
+    pub(crate) harness: TestHarness<FrameRoot>,
+    pub(crate) shell: Shell,
+    pub(crate) window: WindowId,
+    pub(crate) state: FrameState,
+    /// The panels' own windows, as [`Session::panel_window`] said after the last act.
+    panels: Vec<Panel>,
+    /// The document windows but this one ([`Bench::go_to`]).
+    behind: Vec<Behind>,
+    settings: Option<Settings>,
+    /// What was asked of the program's window since [`Bench::asked`].
+    asked: Vec<WindowRequest>,
+    size: (u32, u32),
+    scale: f64,
+    /// After the shell, which writes there until it is dropped; none: nothing is kept.
+    _folder: Option<Own>,
+}
+
+/// A panel's own window with no display, beside the document window's.
+struct Panel {
+    harness: TestHarness<PanelRoot>,
+    state: panel_window::State,
+}
+
+/// A document window behind the one the calls go on in: the bench's fields of the same names.
+struct Behind {
+    harness: TestHarness<FrameRoot>,
+    window: WindowId,
+    state: FrameState,
+    panels: Vec<Panel>,
+}
+
+/// The settings window with no display.
+struct Settings {
+    harness: TestHarness<SettingsRoot>,
+    state: settings_window::State,
+}
+
+/// The settings window ([`Bench::settings`]) at its size in the program, on the display of the
+/// document window. A call panics once it is closed.
+pub struct SettingsBench<'a> {
+    bench: &'a mut Bench,
+}
+
+/// The own window of a panel ([`Bench::panel_window`]), at its first size, on the display of the
+/// document window. A call panics once the window is closed.
+pub struct PanelBench<'a> {
+    bench: &'a mut Bench,
+    panel: &'static str,
+}
+
+/// A widget of a window; gone once what holds it is built anew.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Found {
+    widget: WidgetId,
+    /// Where it is pressed.
+    share: [f64; 2],
+    /// The row or the place of the open list `widget` that is meant, not all of it.
+    part: Option<Listed>,
+}
+
+impl Found {
+    #[cfg(test)]
+    pub(crate) fn widget(self) -> WidgetId {
+        self.widget
+    }
+
+    fn new(widget: WidgetId) -> Found {
+        let (share, part) = ([0.5, 0.5], None);
+        Found {
+            widget,
+            share,
+            part,
+        }
+    }
+
+    /// The same widget, pressed at a place in shares of its sides, 0, 0 its top left corner; without
+    /// this call the middle. Every call of the pointer starts there.
+    pub fn at(self, share: [f64; 2]) -> Found {
+        Found { share, ..self }
+    }
+}
+
+/// The calls that are the same in the document window, a panel's own and the settings window.
+macro_rules! acts {
+    () => {
+        /// At the place found, by the primary button. Every call of the pointer panics where the
+        /// widget is not what stands there: scrolled out of its panel, or covered.
+        #[track_caller]
+        pub fn click(&mut self, at: Found) {
+            self.click_by(at, Button::Primary, false);
+        }
+
+        /// `click` by another button or with Shift.
+        #[track_caller]
+        pub fn click_by(&mut self, at: Found, button: Button, shift: bool) {
+            let place = self.reach(at);
+            press_at(self.harness(), place, button, shift, 1);
+            self.settle();
+        }
+
+        /// A click and a press counted second.
+        #[track_caller]
+        pub fn double_click(&mut self, at: Found) {
+            let place = self.reach(at);
+            for count in [1, 2] {
+                press_at(self.harness(), place, Button::Primary, false, count);
+                self.settle();
+            }
+        }
+
+        /// The pointer moved to the place found, nothing pressed.
+        #[track_caller]
+        pub fn hover(&mut self, at: Found) {
+            self.reach(at);
+            self.settle();
+        }
+
+        /// From the place found by `by` logical pixels, right and down, in one step.
+        #[track_caller]
+        pub fn drag(&mut self, from: Found, by: [f64; 2]) {
+            let place = self.reach(from);
+            drag_from(self.harness(), place, Vec2::new(by[0], by[1]));
+            self.settle();
+        }
+
+        /// Pressed at the place found, moved by each step in turn and settled after each, so that
+        /// what the extension answers stands before the next one; then let go.
+        #[track_caller]
+        pub fn drag_by(&mut self, from: Found, steps: &[[f64; 2]], button: Button, shift: bool) {
+            let mut place = self.reach(from);
+            down_at(self.harness(), place, button, shift, 1);
+            for [right, down] in steps {
+                place += Vec2::new(*right, *down);
+                let harness = self.harness();
+                let current = mouse(harness, place, Some(button), shift, 1);
+                harness.process_pointer_event(PointerEvent::Move(PointerUpdate {
+                    pointer: PRIMARY_MOUSE,
+                    current,
+                    coalesced: Vec::new(),
+                    predicted: Vec::new(),
+                }));
+                self.settle();
+            }
+            up_at(self.harness(), place, button, shift, 1);
+            self.settle();
+        }
+
+        /// The button pressed at the place found and held: what a test runs meanwhile, a command
+        /// that brings another picture, stands before [`let_go`](Self::let_go). The bench keeps
+        /// nothing between the two.
+        #[track_caller]
+        pub fn hold(&mut self, at: Found, button: Button, shift: bool) {
+            let place = self.reach(at);
+            down_at(self.harness(), place, button, shift, 1);
+            self.settle();
+        }
+
+        /// The button of a [`hold`](Self::hold) let go at the place found, the pointer moved there.
+        #[track_caller]
+        pub fn let_go(&mut self, at: Found, button: Button, shift: bool) {
+            let place = self.reach(at);
+            up_at(self.harness(), place, button, shift, 1);
+            self.settle();
+        }
+
+        /// The wheel turned over the place found: what is under it moves by `by` logical pixels,
+        /// so a page moves up by a negative second one.
+        #[track_caller]
+        pub fn wheel(&mut self, at: Found, by: [f64; 2]) {
+            self.reach(at);
+            self.harness().mouse_wheel(Vec2::new(by[0], by[1]));
+            self.settle();
+        }
+
+        /// Two fingers on a trackpad: the factor's change, 0.1 for 10 % larger.
+        #[track_caller]
+        pub fn pinch(&mut self, at: Found, by: f64) {
+            let place = self.reach(at);
+            let harness = self.harness();
+            let state = mouse(harness, place, None, false, 0);
+            harness.process_pointer_event(PointerEvent::Gesture(PointerGestureEvent {
+                pointer: PRIMARY_MOUSE,
+                gesture: PointerGesture::Pinch(by as f32),
+                state,
+            }));
+            self.settle();
+        }
+
+        /// Text, or a key with no modifier, to what has the focus.
+        pub fn type_text(&mut self, text: &str) {
+            self.harness().keyboard_type_chars(text);
+            self.settle();
+        }
+
+        pub fn key(&mut self, key: Key) {
+            self.key_by(key, false);
+        }
+
+        /// `key` with Shift.
+        pub fn key_by(&mut self, key: Key, shift: bool) {
+            let (code, logical) = pressed(key, shift);
+            for event in strokes(code, &logical, shift) {
+                self.key_event(event);
+            }
+        }
+
+        /// The fields whose list runs `id` with `settings` by a row or a place, from the top down,
+        /// the list open or not: a field typed into, as its text area, or a choice.
+        pub fn with_list(&self, id: &str, settings: &Value) -> Vec<Found> {
+            with_list(self.tree(), id, settings)
+        }
+
+        /// Opens the list of the field `at` by its arrow; `find` then gives its rows and places. An
+        /// open one stays. Panics where the field has no list or an empty one.
+        #[track_caller]
+        pub fn open_list(&mut self, at: Found) {
+            let (field, open) = arrow_of(self.tree(), at)
+                .unwrap_or_else(|| panic!("{} has no list, or an empty one", self.name(at)));
+            if !open {
+                self.click(field);
+            }
+        }
+
+        /// How many images a picture has taken since it was built. Each goes to the graphics card
+        /// anew; a guest that answers with the image it answered with before adds none.
+        pub fn images(&mut self, picture: Found) -> usize {
+            let widget = self.harness().get_widget_with_id(picture.widget);
+            let picture = widget.downcast::<PictureView>().expect("a picture");
+            picture.inner().made
+        }
+
+        /// The pointer moved to the place found; where that is. The widget, or one inside it, is
+        /// what the toolkit finds there.
+        #[track_caller]
+        fn reach(&mut self, at: Found) -> Point {
+            let harness = self.harness();
+            assert!(
+                harness.try_get_widget_with_id(at.widget).is_some(),
+                "the widget is gone, what held it is built anew: find it again"
+            );
+            let sides = sides(harness, at);
+            let [across, down] = at.share;
+            let place = sides.origin() + Vec2::new(across * sides.width(), down * sides.height());
+            harness.mouse_move(place);
+            let widget = harness.get_widget_with_id(at.widget);
+            if !widget.ctx().has_hovered() {
+                let what = self.name(at);
+                panic!("{what} is not what stands at {place}: scrolled out, or covered");
+            }
+            place
+        }
+    };
+}
+
+/// A folder of a bench's own, deleted with it.
+pub(crate) struct Own(PathBuf);
+
+impl Own {
+    fn new() -> Own {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let number = LAST.fetch_add(1, Ordering::Relaxed);
+        let name = format!("ifpdf-view-bench-{}-{number}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        // A process of the same number before this one may have been killed.
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("the bench's folder");
+        Own(folder)
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Bench {
+    /// `size` in logical pixels, on a display of `scale`. Panics with the refusal of the start.
+    pub fn new(app: App, size: (u32, u32), scale: f64) -> Bench {
+        if let Some(error) = app.refused {
+            panic!("the start is refused: {error}");
+        }
+        let (name, render) = (app.identity.name, Arc::new(EngineRender));
+        bench_at(&name, app.registrar, render, size, scale, Some(Own::new()))
+    }
+
+    pub fn session(&self) -> &Session {
+        self.shell.session()
+    }
+
+    pub fn window(&self) -> WindowId {
+        self.window
+    }
+
+    pub fn open(&mut self, file: &Path) {
+        let path = file.to_str().expect("a Unicode path");
+        self.shell.run(self.window, Invocation::open_path(path));
+        self.settle();
+    }
+
+    /// The files of one drop on the window.
+    pub fn drop_files(&mut self, files: &[PathBuf]) {
+        self.shell.open_paths(self.window, files, OpenFrom::Drop);
+        self.settle();
+    }
+
+    pub fn run(&mut self, id: &str, settings: Value) {
+        let id = id.to_string();
+        let input = Input::Run(Invocation { id, settings });
+        self.shell.input(self.window, input);
+        self.settle();
+    }
+
+    /// What was asked of the program's window since the last question, in order, what the bench does
+    /// itself included: it shows the settings window. No dialog opens and no address is browsed; a
+    /// test runs the invocation of an [`WindowRequest::OpenFile`] or a [`WindowRequest::SaveFile`]
+    /// with a path of its own, as the dialog would.
+    pub fn asked(&mut self) -> Vec<WindowRequest> {
+        take_asked(self);
+        std::mem::take(&mut self.asked)
+    }
+
+    /// Another document window, empty, as `window.new` makes it; the calls go on in it.
+    pub fn new_window(&mut self) -> WindowId {
+        let window = self.shell.open_window();
+        let (harness, state) = document_window(self.shell.texts(), self.size, self.scale);
+        self.behind.push(Behind {
+            harness,
+            window,
+            state,
+            panels: Vec::new(),
+        });
+        self.go_to(window);
+        window
+    }
+
+    /// Brings a document window to the front; the calls go on in it.
+    #[track_caller]
+    pub fn go_to(&mut self, window: WindowId) {
+        if window != self.window {
+            let at = self.behind.iter().position(|other| other.window == window);
+            self.swap(at.expect("a document window of this bench"));
+        }
+        self.shell.set_front(window);
+        self.shell.focused(window);
+        self.settle();
+    }
+
+    /// The window `at` of those behind in the place of the one the calls go on in.
+    fn swap(&mut self, at: usize) {
+        let other = &mut self.behind[at];
+        std::mem::swap(&mut self.harness, &mut other.harness);
+        std::mem::swap(&mut self.window, &mut other.window);
+        std::mem::swap(&mut self.state, &mut other.state);
+        std::mem::swap(&mut self.panels, &mut other.panels);
+    }
+
+    /// Until no job runs, no command waits and no widget acts. Every call here ends so.
+    pub fn settle(&mut self) {
+        apply(self);
+        pump(self);
+        self.shell.save_arrangement();
+    }
+
+    /// The widgets that run `id` with `settings`, those of one section from the top down: a
+    /// button, a row by its click, a swatch, a field, a slider, a graph by a mark. Where what is
+    /// typed or dragged goes in at a key of its own, that key is not compared. A field is found as
+    /// its text area, so a click puts the focus into it. Where the list of a field is open and a row
+    /// or a place of it runs just this, that one alone: a row out of sight is scrolled to before
+    /// the press. A closed choice runs nothing itself: [`Bench::with_list`].
+    pub fn find(&self, id: &str, settings: &Value) -> Vec<Found> {
+        let bound = self.state.bound.iter();
+        let bound = bound.map(|(_, widget, bound)| (*widget, bound));
+        found(&self.harness, bound, id, settings)
+    }
+
+    /// The widgets that run `id` with `settings` as the pointer comes onto them ([`Bench::hover`]),
+    /// those of one section from the top down. [`Bench::find`] does not give them for it.
+    pub fn find_hover(&self, id: &str, settings: &Value) -> Vec<Found> {
+        let bound = self.state.bound.iter();
+        let bound = bound.map(|(_, widget, bound)| (*widget, bound));
+        found_hover(&self.harness, bound, id, settings)
+    }
+
+    /// The document's area.
+    pub fn document(&self) -> Found {
+        Found::new(self.harness.get_widget(view::SURFACE).id())
+    }
+
+    /// A picture of a panel, in its section or drawer; it has no command to be found by. Panics
+    /// where none shows.
+    #[track_caller]
+    pub fn picture(&self, panel: &str, id: &str) -> Found {
+        let bound = self.state.bound.iter();
+        picture_in(bound.map(|(_, widget, bound)| (*widget, bound)), panel, id)
+    }
+
+    /// The panel's own window; none while it is closed.
+    pub fn panel_window(&mut self, panel: &str) -> Option<PanelBench<'_>> {
+        let open = self.panels.iter().find(|open| open.state.panel == panel)?;
+        let panel = open.state.panel;
+        Some(PanelBench { bench: self, panel })
+    }
+
+    /// The settings window, opened by `app.settings`; none while it is closed.
+    pub fn settings(&mut self) -> Option<SettingsBench<'_>> {
+        self.settings
+            .is_some()
+            .then_some(SettingsBench { bench: self })
+    }
+
+    acts!();
+
+    /// A key's press or release by the application's road (`app.rs`, `takes_key` and `Signal::Key`):
+    /// what the field in use gives away runs as a chord, the rest goes to the widgets.
+    pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
+        let bound = |chord| frame::bound_chord(&self.shell, chord);
+        match frame::takes_key(&self.state, &event, bound) {
+            Some((chord, key)) => frame::run_taken(
+                &mut self.harness,
+                &self.state,
+                &mut self.shell,
+                self.window,
+                chord,
+                &key,
+            ),
+            None => give(&mut self.harness, event),
+        }
+        self.settle();
+    }
+
+    /// A chord a field of Settings or of a panel's own window gave away, by the application's road
+    /// (`app.rs`, `Signal::Key`): the text typed is run, then the chord; whether it closes that window.
+    fn app_chord(&mut self, typed: Option<Invocation>, chord: Chord, key: &KeyEvent) -> bool {
+        if let Some(run) = typed {
+            self.shell.run(self.window, run);
+        }
+        let registry = self.shell.registrar().registry();
+        let closes = registry
+            .by_chord(chord)
+            .is_some_and(|spec| spec.id == CLOSE_WINDOW);
+        if !closes {
+            self.shell.key(self.window, chord, key);
+        }
+        closes
+    }
+
+    /// The commands the window ran since the last question: by a widget, a key, a file or the bench.
+    pub fn ran(&mut self) -> Vec<Invocation> {
+        std::mem::take(&mut self.shell.ran)
+    }
+
+    pub fn message(&self) -> Option<Error> {
+        self.session().view(self.window)?.message().cloned()
+    }
+
+    /// The window, or a section of the side panel, against `<folder>/screenshots/<name>.png`.
+    /// `folder` is the caller's `env!("CARGO_MANIFEST_DIR")`. A section that is not wholly in
+    /// sight in the side panel panics: the window is too low for it. A picture that differs, or
+    /// has no stored one, panics and leaves `<name>.new.png` beside it;
+    /// `MASONRY_TEST_BLESS=1` in the environment writes it.
+    #[track_caller]
+    pub fn compare(&mut self, folder: &str, name: &str) {
+        self.harness.check_render_snapshot(folder, name, false);
+    }
+
+    #[track_caller]
+    pub fn compare_section(&mut self, panel: &str, folder: &str, name: &str) {
+        let side = rect(self, self.harness.get_widget(SIDE_SCROLL).id());
+        let root = self.harness.render_root();
+        let place = frame::spot_rect(root, &self.state, Spot::Section(panel));
+        let place = place.unwrap_or_else(|| panic!("the side panel shows no section `{panel}`"));
+        // The toolkit lays out in whole pixels of the display; the rest is the numbers' own.
+        assert!(
+            side.inflate(0.01, 0.01).contains_rect(place),
+            "the section `{panel}` is not wholly in sight, {place:?} of {side:?}: the window is too low"
+        );
+        let now = Picture::of(&mut self.harness, place);
+        now.check(&Path::new(folder).join("screenshots"), name);
+    }
+
+    fn harness(&mut self) -> &mut TestHarness<FrameRoot> {
+        &mut self.harness
+    }
+
+    fn tree(&self) -> &TestHarness<FrameRoot> {
+        &self.harness
+    }
+
+    /// What a widget is, for a refusal to say.
+    fn name(&self, at: Found) -> String {
+        let bound = self.state.bound.iter();
+        let bound = bound.map(|(_, widget, bound)| (*widget, bound));
+        named(&self.harness, bound, at).unwrap_or_else(|| "the document".to_string())
+    }
+}
+
+impl PanelBench<'_> {
+    acts!();
+
+    /// As [`Bench::find`], in the row across the top and the column.
+    pub fn find(&self, id: &str, settings: &Value) -> Vec<Found> {
+        let own = self.own();
+        found(&own.harness, own.state.bound(), id, settings)
+    }
+
+    /// As [`Bench::find_hover`], in the row across the top and the column: by what the row says it
+    /// runs, for in this window the pointer over a row runs nothing.
+    pub fn find_hover(&self, id: &str, settings: &Value) -> Vec<Found> {
+        let own = self.own();
+        found_hover(&own.harness, own.state.bound(), id, settings)
+    }
+
+    /// A picture of the window. Panics where it shows none of that id.
+    #[track_caller]
+    pub fn picture(&self, id: &str) -> Found {
+        picture_in(self.own().state.bound(), self.panel, id)
+    }
+
+    /// The window against `<folder>/screenshots/<name>.png`, as [`Bench::compare`].
+    #[track_caller]
+    pub fn compare(&mut self, folder: &str, name: &str) {
+        self.harness().check_render_snapshot(folder, name, false);
+    }
+
+    /// As [`Bench::key_event`]: the key of a list opens that of the field in use. The release after
+    /// a press that closed the window comes to nobody.
+    pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
+        let mut panels = self.bench.panels.iter();
+        if event.state == KeyState::Up && !panels.any(|own| own.state.panel == self.panel) {
+            return;
+        }
+        let own = (self.bench.panels.iter_mut()).find(|open| open.state.panel == self.panel);
+        let own = own.expect("the panel's own window is closed");
+        let shell = &mut self.bench.shell;
+        let bound = |chord| frame::bound_chord(shell, chord);
+        let Some((chord, key)) = panel_window::gives_key(&own.state, &event, bound) else {
+            give(&mut own.harness, event);
+            return self.settle();
+        };
+        if let Some(field) = panel_window::takes_key(&own.state, chord) {
+            own.harness.process_access_event(frame::expand(field));
+            return self.settle();
+        }
+        let typed = panel_window::closing(&mut own.harness, &own.state, shell.session());
+        if self.bench.app_chord(typed, chord, &key) {
+            let (bench, panel) = (&mut *self.bench, self.panel);
+            PanelBench { bench, panel }.close();
+        }
+        self.settle();
+    }
+
+    /// Its widgets and its state.
+    #[cfg(test)]
+    pub(crate) fn parts(&mut self) -> (&mut TestHarness<PanelRoot>, &panel_window::State) {
+        let own = (self.bench.panels.iter_mut()).find(|open| open.state.panel == self.panel);
+        let own = own.expect("the panel's own window is closed");
+        (&mut own.harness, &own.state)
+    }
+
+    /// What the window runs as it closes.
+    #[cfg(test)]
+    pub(crate) fn closing(&mut self) -> Option<Invocation> {
+        let own = (self.bench.panels.iter_mut()).find(|open| open.state.panel == self.panel);
+        let own = own.expect("the panel's own window is closed");
+        let session = self.bench.shell.session();
+        panel_window::closing(&mut own.harness, &own.state, session)
+    }
+
+    /// Closed by the person: the panel shows in its place again.
+    pub fn close(self) {
+        let window = self.bench.window;
+        self.bench.shell.panel_window_closed(window, self.panel);
+        self.bench.settle();
+    }
+
+    fn own(&self) -> &Panel {
+        let own = (self.bench.panels.iter()).find(|open| open.state.panel == self.panel);
+        own.expect("the panel's own window is closed")
+    }
+
+    fn tree(&self) -> &TestHarness<PanelRoot> {
+        &self.own().harness
+    }
+
+    fn harness(&mut self) -> &mut TestHarness<PanelRoot> {
+        let own = (self.bench.panels.iter_mut()).find(|open| open.state.panel == self.panel);
+        &mut own.expect("the panel's own window is closed").harness
+    }
+
+    fn settle(&mut self) {
+        self.bench.settle();
+    }
+
+    fn name(&self, at: Found) -> String {
+        let own = self.own();
+        named(&own.harness, own.state.bound(), at).expect("a widget of this window")
+    }
+}
+
+impl SettingsBench<'_> {
+    acts!();
+
+    /// As [`Bench::find`], in the tab that shows.
+    pub fn find(&self, id: &str, settings: &Value) -> Vec<Found> {
+        let own = self.own();
+        found(&own.harness, own.state.bound(), id, settings)
+    }
+
+    /// The button of a tab: `view`, `log`, `language`, `memory`, `methods`, `extensions`, or a
+    /// module's id. Panics where the window has no such tab.
+    #[track_caller]
+    pub fn tab(&self, id: &str) -> Found {
+        let row = self.own().harness.get_widget(settings_window::TABS);
+        let button = row.inner().button(id);
+        Found::new(button.unwrap_or_else(|| panic!("the settings window has no tab `{id}`")))
+    }
+
+    /// What shows of the tab's content against `<folder>/screenshots/<name>.png`, as
+    /// [`Bench::compare_section`].
+    #[track_caller]
+    pub fn compare(&mut self, folder: &str, name: &str) {
+        let harness = self.harness();
+        let place = rect_in(harness, harness.get_widget(settings_window::SCROLL).id());
+        let now = Picture::of(harness, place);
+        now.check(&Path::new(folder).join("screenshots"), name);
+    }
+
+    /// Its widgets and its state, for a test of its own functions.
+    #[cfg(test)]
+    pub(crate) fn parts(&mut self) -> (&mut TestHarness<SettingsRoot>, &settings_window::State) {
+        let own = self.bench.settings.as_mut();
+        let own = own.expect("the settings window is closed");
+        (&mut own.harness, &own.state)
+    }
+
+    /// After what a test did to [`SettingsBench::parts`] itself.
+    #[cfg(test)]
+    pub(crate) fn settle_all(&mut self) {
+        self.settle();
+    }
+
+    /// Closes it as its close button does.
+    pub fn close(self) {
+        self.bench.settings = None;
+        self.bench.shell.settings_shown(None);
+        self.bench.settle();
+    }
+
+    fn own(&self) -> &Settings {
+        let own = self.bench.settings.as_ref();
+        own.expect("the settings window is closed")
+    }
+
+    fn tree(&self) -> &TestHarness<SettingsRoot> {
+        &self.own().harness
+    }
+
+    /// As [`PanelBench::key_event`]; a press that closes the window has no release here.
+    pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
+        let own = self.bench.settings.as_mut();
+        let own = own.expect("the settings window is closed");
+        let shell = &mut self.bench.shell;
+        let bound = |chord| frame::bound_chord(shell, chord);
+        let Some((chord, key)) = settings_window::gives_key(&own.state, &event, bound) else {
+            give(&mut own.harness, event);
+            return self.settle();
+        };
+        if let Some(field) = settings_window::takes_key(&own.state, chord) {
+            own.harness.process_access_event(frame::expand(field));
+            return self.settle();
+        }
+        let typed = settings_window::closing(&mut own.harness, &own.state);
+        if self.bench.app_chord(typed, chord, &key) {
+            SettingsBench { bench: self.bench }.close();
+        }
+        self.settle();
+    }
+
+    fn harness(&mut self) -> &mut TestHarness<SettingsRoot> {
+        let own = self.bench.settings.as_mut();
+        &mut own.expect("the settings window is closed").harness
+    }
+
+    fn settle(&mut self) {
+        self.bench.settle();
+    }
+
+    fn name(&self, at: Found) -> String {
+        let own = self.own();
+        named(&own.harness, own.state.bound(), at).unwrap_or_else(|| "a tab's button".to_string())
+    }
+}
+
+impl Settings {
+    fn new(scale: f64) -> Settings {
+        let (root, state) = settings_window::root(std::time::Instant::now());
+        let (wide, high) = settings_window::SIZE;
+        let mut params = TestHarnessParams::default();
+        params.window_size = (wide as u32, high as u32).into();
+        params.scale_factor = scale;
+        params.background_color = settings_window::WINDOW;
+        let harness = TestHarness::create_with(default_property_set(), root, params);
+        Settings { harness, state }
+    }
+}
+
+impl Panel {
+    fn new(window: WindowId, panel: &'static str, scale: f64) -> Panel {
+        let (root, state) = panel_window::root(window, panel);
+        let (wide, high) = panel_window::SIZE;
+        let mut params = TestHarnessParams::default();
+        params.window_size = (wide as u32, high as u32).into();
+        params.scale_factor = scale;
+        params.background_color = panel_window::WINDOW;
+        params.max_screenshot_size = 512 * TestHarnessParams::KIBIBYTE;
+        let harness = TestHarness::create_with(default_property_set(), root, params);
+        Panel { harness, state }
+    }
+}
+
+/// A document window's frame with no display, made for Linux, `size` logical pixels on a display of
+/// `scale`.
+fn document_window(
+    texts: &Texts,
+    size: (u32, u32),
+    scale: f64,
+) -> (TestHarness<FrameRoot>, FrameState) {
+    let (root, state) = frame(texts, Platform::Linux);
+    let mut params = TestHarnessParams::default();
+    params.window_size = size.into();
+    params.scale_factor = scale;
+    params.max_screenshot_size = 256 * TestHarnessParams::KIBIBYTE;
+    let harness = TestHarness::create_with(default_property_set(), root, params);
+    (harness, state)
+}
+
+/// A key no field gave away, by the application's road (`app.rs`, `window_event`): a chord types
+/// nothing in a text field, the rest goes to the widgets.
+fn give<R: Widget>(harness: &mut TestHarness<R>, event: KeyboardEvent) {
+    if !(crate::keys::types_nothing(&event) && crate::keys::in_text(harness.render_root())) {
+        harness.process_text_event(TextEvent::Keyboard(event));
+    }
+}
+
+/// The fields with a list, or that could have one, that show in a window.
+fn fields<R: Widget>(harness: &TestHarness<R>) -> Vec<WidgetRef<'_, ZoomField>> {
+    let (mut under, mut fields) = (vec![harness.root_widget().as_dyn()], Vec::new());
+    while let Some(widget) = under.pop() {
+        if widget.ctx().is_stashed() {
+            continue;
+        }
+        under.extend(widget.children());
+        fields.extend(widget.downcast::<ZoomField>());
+    }
+    fields
+}
+
+fn runs_just(run: &Invocation, id: &str, settings: &Value) -> bool {
+    run.id == id && run.settings == *settings
+}
+
+/// The row or the place of an open list that runs just this.
+fn in_open_list<R: Widget>(harness: &TestHarness<R>, id: &str, settings: &Value) -> Option<Found> {
+    fields(harness).into_iter().find_map(|field| {
+        let list = field.inner().list()?;
+        let mut parts = field.inner().listed().into_iter();
+        let (part, _) = parts.find(|(_, run)| runs_just(run, id, settings))?;
+        Some(Found {
+            part: Some(part),
+            ..Found::new(list)
+        })
+    })
+}
+
+/// The fields whose list has a row or a place that runs just this, from the top down.
+fn with_list<R: Widget>(harness: &TestHarness<R>, id: &str, settings: &Value) -> Vec<Found> {
+    let fields = fields(harness).into_iter().filter(|field| {
+        let mut parts = field.inner().listed().into_iter();
+        parts.any(|(_, run)| runs_just(&run, id, settings))
+    });
+    let fields = fields.map(|field| field.inner().text_area().unwrap_or(field.id()));
+    from_the_top(harness, fields.map(Found::new).collect())
+}
+
+/// The arrow of the field `at`, by itself or by its text area, and whether its list is open; none
+/// where it has no list or an empty one.
+fn arrow_of<R: Widget>(harness: &TestHarness<R>, at: Found) -> Option<(Found, bool)> {
+    let is = |field: &WidgetRef<'_, ZoomField>| {
+        field.id() == at.widget || field.inner().text_area() == Some(at.widget)
+    };
+    let field = fields(harness).into_iter().find(is)?;
+    let arrow = (field.inner().arrow()).filter(|_| !field.inner().listed().is_empty())?;
+    Some((
+        Found::new(field.id()).at(arrow),
+        field.inner().list().is_some(),
+    ))
+}
+
+/// Where the widget found stands in the window; a part of a list after the list is scrolled to it.
+fn sides<R: Widget>(harness: &mut TestHarness<R>, at: Found) -> Rect {
+    let Some(part) = at.part else {
+        return rect_in(harness, at.widget);
+    };
+    harness.edit_widget_with_id(at.widget, |mut list| {
+        ZoomList::scroll_to(&mut list.downcast::<ZoomList>(), part);
+    });
+    let list = harness.get_widget_with_id(at.widget);
+    let part = (list.downcast::<ZoomList>()).and_then(|list| list.inner().listed(part));
+    let part = part.expect("the list has other rows now: find it again");
+    list.ctx().window_transform().transform_rect_bbox(part)
+}
+
+fn from_the_top<R: Widget>(harness: &TestHarness<R>, mut found: Vec<Found>) -> Vec<Found> {
+    let corner = |at: &Found| rect_in(harness, at.widget).origin();
+    found.sort_by(|a, b| {
+        let (a, b) = (corner(a), corner(b));
+        a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
+    });
+    found
+}
+
+/// The row of an open list that runs just this, or the widgets of `bound` that run `id` with
+/// `settings`, from the top down.
+fn found<'a, R: Widget>(
+    harness: &TestHarness<R>,
+    bound: impl Iterator<Item = (WidgetId, &'a Bound)>,
+    id: &str,
+    settings: &Value,
+) -> Vec<Found> {
+    let runs = |bound: &Bound| {
+        let same = |(run, key): (&Invocation, Option<&str>)| {
+            run.id == id && without(&run.settings, key) == without(settings, key)
+        };
+        runs(bound).into_iter().any(same)
+    };
+    if let Some(row) = in_open_list(harness, id, settings) {
+        return vec![row];
+    }
+    let found = bound
+        .filter(|(_, bound)| runs(bound))
+        .map(|(widget, bound)| Found::new(acting(harness, widget, bound)));
+    from_the_top(harness, found.collect())
+}
+
+/// The widgets of `bound` that run just this as the pointer comes onto them, from the top down.
+fn found_hover<'a, R: Widget>(
+    harness: &TestHarness<R>,
+    bound: impl Iterator<Item = (WidgetId, &'a Bound)>,
+    id: &str,
+    settings: &Value,
+) -> Vec<Found> {
+    let found = bound
+        .filter(|(_, bound)| hovers(bound).is_some_and(|run| runs_just(run, id, settings)))
+        .map(|(widget, _)| Found::new(widget));
+    from_the_top(harness, found.collect())
+}
+
+/// The picture `id` of `panel` in `bound`.
+#[track_caller]
+fn picture_in<'a>(
+    mut bound: impl Iterator<Item = (WidgetId, &'a Bound)>,
+    panel: &str,
+    id: &str,
+) -> Found {
+    let is = |bound: &Bound| matches!(bound, Bound::Picture { panel: of, id: own } if of == panel && own == id);
+    let picture = bound.find(|(_, bound)| is(bound));
+    let (widget, _) = picture.unwrap_or_else(|| panic!("no picture `{id}` of `{panel}` shows"));
+    Found::new(widget)
+}
+
+/// What the widget found is by its binding in `bound`.
+fn named<'a, R: Widget>(
+    harness: &TestHarness<R>,
+    mut bound: impl Iterator<Item = (WidgetId, &'a Bound)>,
+    at: Found,
+) -> Option<String> {
+    if at.part.is_some() {
+        return Some("a row of an open list".to_string());
+    }
+    let (_, bound) = bound.find(|(widget, bound)| acting(harness, *widget, bound) == at.widget)?;
+    if let Bound::Pick = bound {
+        return Some("a choice".to_string());
+    }
+    if let Bound::Picture { panel, id } = bound {
+        return Some(format!("the picture `{id}` of `{panel}`"));
+    }
+    let own = runs(bound).into_iter().next().map(|(run, _)| run);
+    let run = own.or_else(|| hovers(bound))?;
+    Some(format!(
+        "the widget that runs `{}` with {}",
+        run.id, run.settings
+    ))
+}
+
+/// The widget of a binding that takes the click: a field's text area, for a field is bound by its
+/// whole line, whose center may be its name.
+fn acting<R: Widget>(harness: &TestHarness<R>, widget: WidgetId, bound: &Bound) -> WidgetId {
+    let whole = harness.get_widget_with_id(widget);
+    let area = match bound {
+        Bound::Amount { .. } | Bound::Count { .. } => {
+            whole.downcast::<Amount>().map(|field| field.inner().area())
+        }
+        Bound::Field { .. } => whole.downcast::<Typed>().map(|field| field.inner().area()),
+        Bound::Entry { .. } => whole
+            .downcast::<ZoomField>()
+            .and_then(|field| field.inner().text_area()),
+        _ => None,
+    };
+    area.unwrap_or(widget)
+}
+
+/// What a widget runs by its own click, typing or drag, each with the key what is typed or
+/// dragged goes in at.
+fn runs(bound: &Bound) -> Vec<(&Invocation, Option<&str>)> {
+    match bound {
+        Bound::Run(run)
+        | Bound::Twice { run, .. }
+        | Bound::Swatch(run)
+        | Bound::Split(run)
+        | Bound::Row { run: Some(run), .. } => vec![(run, None)],
+        Bound::Field { run, key }
+        | Bound::Amount { run, key, .. }
+        | Bound::Count { run, key, .. }
+        | Bound::Entry { run, key, .. }
+        | Bound::Slide(run, key, _) => vec![(run, Some(key))],
+        Bound::Graph(marks) => marks.iter().map(|(run, key)| (run, Some(&**key))).collect(),
+        Bound::Row { run: None, .. }
+        | Bound::ToolMenu(_)
+        | Bound::Width(_)
+        | Bound::Menu
+        | Bound::Picker
+        | Bound::Sortable(_)
+        | Bound::Meter
+        | Bound::Cells
+        | Bound::Note
+        | Bound::Tip
+        | Bound::Navigate
+        | Bound::Picture { .. }
+        | Bound::Stepped(..)
+        | Bound::Pick
+        | Bound::Choice => Vec::new(),
+    }
+}
+
+/// What a widget runs as the pointer comes onto it.
+fn hovers(bound: &Bound) -> Option<&Invocation> {
+    match bound {
+        Bound::Row {
+            hover: Some(hover), ..
+        } => Some(&hover.enter),
+        _ => None,
+    }
+}
+
+/// `settings` with nothing at `key`.
+fn without(settings: &Value, key: Option<&str>) -> Value {
+    let mut settings = settings.clone();
+    if let (Some(all), Some(key)) = (settings.as_object_mut(), key) {
+        all.remove(key);
+    }
+    settings
+}
+
+/// A key as the system gives it: its place on the US layout and what it types or is named there.
+fn pressed(key: Key, shift: bool) -> (Code, Logical) {
+    let name = format!("{key:?}");
+    let name = match key {
+        Key::Left | Key::Right | Key::Up | Key::Down => format!("Arrow{name}"),
+        _ if name.len() == 1 => format!("Key{name}"),
+        _ => name,
+    };
+    let typed = match key {
+        Key::Space => " ".to_string(),
+        _ => key_text(key, Platform::Linux).to_lowercase(),
+    };
+    let logical = if typed.chars().count() == 1 {
+        Logical::Character(if shift { shifted(&typed) } else { typed })
+    } else {
+        Logical::Named(name.parse().expect("a key's name"))
+    };
+    (name.parse().expect("a key's code"), logical)
+}
+
+/// What a key that types `typed` types with Shift on the US layout.
+fn shifted(typed: &str) -> String {
+    let mut signs = "0123456789-=[],./".chars().zip(")!@#$%^&*(_+{}<>?".chars());
+    let sign = signs.find(|(plain, _)| typed.starts_with(*plain));
+    sign.map_or_else(|| typed.to_uppercase(), |(_, sign)| sign.to_string())
+}
+
+/// A picture of a section, without its opacity.
+#[derive(PartialEq)]
+struct Picture {
+    size: [u32; 2],
+    rgb: Vec<u8>,
+}
+
+impl Picture {
+    /// What stands in `place` of a window.
+    fn of<R: Widget>(harness: &mut TestHarness<R>, place: Rect) -> Picture {
+        let scale = harness.render_root().scale_factor();
+        let picture = harness.render();
+        let (wide, high) = (picture.width() as usize, picture.height() as usize);
+        let pixels = |from: f64, to: f64, most: usize| {
+            let [from, to] = [(from * scale).floor(), (to * scale).ceil()];
+            (from.max(0.0) as usize)..(to as usize).min(most)
+        };
+        let (columns, rows) = (
+            pixels(place.x0, place.x1, wide),
+            pixels(place.y0, place.y1, high),
+        );
+        let mut now = Picture {
+            size: [columns.len() as u32, rows.len() as u32],
+            rgb: Vec::with_capacity(3 * columns.len() * rows.len()),
+        };
+        for row in rows {
+            let line = &picture.as_raw()[4 * (row * wide + columns.start)..][..4 * columns.len()];
+            let line = line.as_chunks::<4>().0.iter().flat_map(|pixel| &pixel[..3]);
+            now.rgb.extend(line);
+        }
+        now
+    }
+
+    /// Against `<folder>/<name>.png`, by the rules of the harness's own check.
+    #[track_caller]
+    fn check(&self, folder: &Path, name: &str) {
+        let file = |end: &str| folder.join(format!("{name}{end}"));
+        let (stored, new) = (file(".png"), file(".new.png"));
+        let before = Picture::read(&stored);
+        let same = before.as_ref() == Some(self);
+        let bless = std::env::var_os("MASONRY_TEST_BLESS").is_some_and(|value| !value.is_empty());
+        std::fs::create_dir_all(folder).expect("the pictures' folder");
+        if !same && !bless {
+            self.write(&new);
+            let why = match before {
+                Some(_) => "differs from the stored one",
+                None => "has no stored one",
+            };
+            panic!("the picture `{name}` {why}: see {}", new.display());
+        }
+        if !same {
+            self.write(&stored);
+        }
+        let _ = std::fs::remove_file(new);
+    }
+
+    /// `None`: no such file.
+    fn read(file: &Path) -> Option<Picture> {
+        let bytes = std::fs::read(file).ok()?;
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::normalize_to_color8());
+        let mut reader = decoder.read_info().expect("a stored PNG");
+        let mut data = vec![0; reader.output_buffer_size().expect("its size")];
+        let info = reader.next_frame(&mut data).expect("its picture");
+        let samples = info.color_type.samples();
+        let pixels = data[..info.buffer_size()].chunks_exact(samples);
+        // An optimizer may have left the gray alone.
+        let rgb = pixels.flat_map(|pixel| match pixel {
+            [gray] | [gray, _] => [*gray; 3],
+            pixel => [pixel[0], pixel[1], pixel[2]],
+        });
+        Some(Picture {
+            size: [info.width, info.height],
+            rgb: rgb.collect(),
+        })
+    }
+
+    fn write(&self, file: &Path) {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, self.size[0], self.size[1]);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("a picture's head");
+        writer.write_image_data(&self.rgb).expect("its pixels");
+        writer.finish().expect("its end");
+        std::fs::write(file, bytes).expect("the picture is written");
+    }
+}
+
+/// The shell of `registrar`, its window and the frame in a harness of `size` logical pixels on a
+/// display of `scale`, the frame made for Linux; what a program keeps on the disk, in `folder`.
+pub(crate) fn bench_at(
+    name: &str,
+    registrar: Registrar,
+    render: Arc<dyn Render>,
+    size: (u32, u32),
+    scale: f64,
+    folder: Option<Own>,
+) -> Bench {
+    assert!(
+        std::env::var("SKIP_RENDER_TESTS").map_or(true, |value| value.is_empty()),
+        "SKIP_RENDER_TESTS is set: the harness would skip the picture silently"
+    );
+    let at = |inside: &str| folder.as_ref().map(|own| own.0.join(inside));
+    let store = at("settings").map(|folder| Store::at(&folder));
+    let mut shell = Shell::new(name, registrar, render, None, store).expect("the shell starts");
+    if folder.is_some() {
+        shell.set_tile_folder(at("tiles").as_deref());
+        shell.set_log_folder(at("logs"));
+        shell.set_recent_file(at("recent.json"));
+    }
+    shell.set_map(false);
+    shell.set_platform(Platform::Linux);
+    let window = shell.open_window();
+    let (harness, state) = document_window(shell.texts(), size, scale);
+    let mut bench = Bench {
+        harness,
+        shell,
+        window,
+        state,
+        panels: Vec::new(),
+        behind: Vec::new(),
+        settings: None,
+        asked: Vec::new(),
+        size,
+        scale,
+        _folder: folder,
+    };
+    pump(&mut bench);
+    bench
+}
+
+/// The application's round (`app.rs`, `on_action`): one widget's action at a time, its input
+/// given to the shell and the frame refreshed before the next; the root's text events after;
+/// until no widget acts.
+pub(crate) fn apply(bench: &mut Bench) {
+    loop {
+        let mut acted = false;
+        if let Some((action, widget)) = bench.harness.pop_action_erased() {
+            acted = true;
+            let input = input_of(&bench.state, widget, action);
+            frame::into_view(&mut bench.harness, &bench.state);
+            if let Some(input) = input {
+                bench.shell.input(bench.window, input);
+            }
+        } else {
+            while let Some(event) = bench.harness.pop_root_text_event() {
+                acted = true;
+                view::text_event(&mut bench.shell, bench.window, &event);
+            }
+        }
+        bench.shell.aimed(bench.window);
+        bench.shell.settle();
+        let shown = bench.shell.shown(bench.window);
+        view::refresh(&mut bench.harness, &shown, bench.shell.texts());
+        let data = data(bench);
+        let left = refresh(
+            &mut bench.harness,
+            bench.shell.texts(),
+            &data,
+            &mut bench.state,
+        );
+        if let Some(leave) = left {
+            acted = true;
+            bench.shell.input(bench.window, Input::Hover(leave));
+        }
+        if !acted {
+            return;
+        }
+    }
+}
+
+/// The driver's round, settled, until no widget acts.
+pub(crate) fn pump(bench: &mut Bench) {
+    loop {
+        bench.shell.aimed(bench.window);
+        bench.shell.settle();
+        take_asked(bench);
+        // Every window's widgets: what one's act changed is to stand in the others.
+        let mut acted = round(bench) | own_windows(bench);
+        for at in 0..bench.behind.len() {
+            bench.swap(at);
+            acted |= round(bench) | own_windows(bench);
+            bench.swap(at);
+        }
+        if !settings_round(bench) && !acted {
+            return;
+        }
+    }
+}
+
+/// What the commands asked of the program's window, kept for [`Bench::asked`]; the settings window
+/// made where it is asked to show.
+fn take_asked(bench: &mut Bench) {
+    for request in bench.shell.take_requests() {
+        if request == WindowRequest::Show(AppWindow::Settings) {
+            let scale = bench.scale;
+            bench.settings.get_or_insert_with(|| Settings::new(scale));
+        }
+        bench.asked.push(request);
+    }
+}
+
+/// The application's round of the settings window (`app.rs`, `app_action` and `refresh_apps`): one
+/// widget's action, then the window refreshed. Whether a widget acted or another tab shows, whose
+/// news an attendant is yet to have.
+fn settings_round(bench: &mut Bench) -> bool {
+    let Some(own) = &mut bench.settings else {
+        return false;
+    };
+    let action = own.harness.pop_action_erased();
+    let acted = action.is_some();
+    if let Some((action, widget)) = action {
+        let run = settings_window::act(&mut own.state, widget, action);
+        settings_window::into_view(own.harness.render_root(), &mut own.state);
+        if let Some(run) = run {
+            bench.shell.run(bench.window, run);
+        }
+    }
+    let shown = bench.shell.session().settings_shown();
+    settings_window::round(&mut own.harness, &mut own.state, &mut bench.shell);
+    acted || bench.shell.session().settings_shown() != shown
+}
+
+/// The panels' own windows as the session has them: one widget's action given to the shell, as the
+/// application gives it before any window changes; then the windows made or dropped, each brought to
+/// what its guest shows, for the application refreshes every window before the next action. Whether a
+/// widget acted, one of a window as it is now where none had.
+fn own_windows(bench: &mut Bench) -> bool {
+    let acted = panel_action(bench);
+    let (window, scale) = (bench.window, bench.scale);
+    let (session, texts) = (bench.shell.session(), bench.shell.texts());
+    let open = |panel: &str| session.panel_window(window, panel);
+    (bench.panels).retain(|own| open(own.state.panel));
+    for spec in session.panels().iter().filter(|spec| open(spec.id)) {
+        if !bench.panels.iter().any(|own| own.state.panel == spec.id) {
+            bench.panels.push(Panel::new(window, spec.id, scale));
+        }
+    }
+    for Panel { harness, state } in &mut bench.panels {
+        let content = session.window_content(window, state.panel);
+        panel_window::refresh(harness, state, session, texts, content);
+    }
+    acted || panel_action(bench)
+}
+
+/// The next action of a widget of the panels' own windows given to the shell; whether there was one.
+fn panel_action(bench: &mut Bench) -> bool {
+    let window = bench.window;
+    let acted = bench.panels.iter_mut().find_map(|own| {
+        let (action, widget) = own.harness.pop_action_erased()?;
+        let input = panel_window::act(&own.state, widget, action);
+        panel_window::into_view(own.harness.render_root(), &own.state);
+        Some(input)
+    });
+    let Some(input) = acted else {
+        return false;
+    };
+    if let Some(input) = input {
+        bench.shell.input(window, input);
+    }
+    true
+}
+
+/// What the session shows brought to the widgets, and what they ask to the session; whether a
+/// widget acted.
+pub(crate) fn round(bench: &mut Bench) -> bool {
+    if let Some(text) = bench.shell.take_copy() {
+        frame::copy(&mut bench.harness, text);
+    }
+    view::refresh(
+        &mut bench.harness,
+        &bench.shell.shown(bench.window),
+        bench.shell.texts(),
+    );
+    let data = data(bench);
+    let left = refresh(
+        &mut bench.harness,
+        bench.shell.texts(),
+        &data,
+        &mut bench.state,
+    );
+    let mut acted = false;
+    // As the application: a row under the pointer that went away runs its `leave`.
+    if let Some(leave) = left {
+        acted = true;
+        bench.shell.input(bench.window, Input::Hover(leave));
+    }
+    while let Some((action, widget)) = bench.harness.pop_action_erased() {
+        acted = true;
+        let input = input_of(&bench.state, widget, action);
+        frame::into_view(&mut bench.harness, &bench.state);
+        if let Some(input) = input {
+            bench.shell.input(bench.window, input);
+        }
+    }
+    while let Some(event) = bench.harness.pop_root_text_event() {
+        acted = true;
+        view::text_event(&mut bench.shell, bench.window, &event);
+    }
+    acted
+}
+
+pub(crate) fn data(bench: &Bench) -> FrameShown {
+    bench.shell.frame(bench.window, Platform::Linux)
+}
+
+/// A widget's rectangle in the window.
+pub(crate) fn rect(bench: &Bench, widget: WidgetId) -> Rect {
+    rect_in(&bench.harness, widget)
+}
+
+/// The rows of a column stand one under another, the last line of every text in a row over the next
+/// row's top, and some text among them has lines: a label given too little height draws its
+/// lines out of its box.
+#[cfg(test)]
+pub(crate) fn rows_apart<R: Widget>(
+    harness: &TestHarness<R>,
+    column: WidgetTag<masonry::widgets::Flex>,
+) {
+    use masonry::widgets::Label;
+
+    fn lowest(row: WidgetRef<'_, dyn Widget>, wraps: &mut bool) -> f64 {
+        let mut low = f64::NEG_INFINITY;
+        if row.downcast::<Label>().is_some() {
+            let own = row.ctx().border_box();
+            let own = row.ctx().window_transform().transform_rect_bbox(own);
+            let last = row.ctx().last_baseline();
+            *wraps |= last > row.ctx().first_baseline();
+            low = own.y0 + last;
+        }
+        let under = row.children().into_iter().map(|row| lowest(row, wraps));
+        under.fold(low, f64::max)
+    }
+    let rows = harness.get_widget(column).children();
+    let mut wraps = false;
+    let mut above = f64::NEG_INFINITY;
+    for row in rows {
+        let own = rect_in(harness, row.id());
+        assert!(
+            above <= own.y0,
+            "a row ends at {above}, the next begins at {}",
+            own.y0
+        );
+        above = lowest(row, &mut wraps).max(own.y1);
+    }
+    assert!(wraps, "a text of more lines than one");
+}
+
+fn rect_in<R: Widget>(harness: &TestHarness<R>, widget: WidgetId) -> Rect {
+    let widget = harness.get_widget_with_id(widget);
+    let whole = widget.ctx().border_box();
+    widget.ctx().window_transform().transform_rect_bbox(whole)
+}
+
+/// A click on the widget's center.
+#[cfg(test)]
+pub(crate) fn press(bench: &mut Bench, widget: WidgetId) {
+    let center = rect(bench, widget).center();
+    bench.harness.mouse_move(center);
+    press_at(&mut bench.harness, center, Button::Primary, false, 1);
+}
+
+/// The mouse at `at`, logical pixels, with `held` down, its press the `count`th in a row.
+fn mouse<R: Widget>(
+    harness: &mut TestHarness<R>,
+    at: Point,
+    held: Option<Button>,
+    shift: bool,
+    count: u8,
+) -> PointerState {
+    let scale_factor = harness.render_root().scale_factor();
+    let mut state = PointerState {
+        position: PhysicalPosition::new(at.x * scale_factor, at.y * scale_factor),
+        scale_factor,
+        count,
+        ..PointerState::default()
+    };
+    if shift {
+        state.modifiers = Modifiers::SHIFT;
+    }
+    if let Some(button) = held {
+        state.buttons.insert(toolkits(button));
+    }
+    state
+}
+
+fn toolkits(button: Button) -> PointerButton {
+    match button {
+        Button::Primary => PointerButton::Primary,
+        Button::Secondary => PointerButton::Secondary,
+        Button::Middle => PointerButton::Auxiliary,
+    }
+}
+
+fn button_event(button: Button, state: PointerState) -> PointerButtonEvent {
+    PointerButtonEvent {
+        pointer: PRIMARY_MOUSE,
+        button: Some(toolkits(button)),
+        state,
+    }
+}
+
+/// A press at `at`, where the pointer is, and its release.
+fn press_at<R: Widget>(
+    harness: &mut TestHarness<R>,
+    at: Point,
+    button: Button,
+    shift: bool,
+    count: u8,
+) {
+    down_at(harness, at, button, shift, count);
+    up_at(harness, at, button, shift, count);
+}
+
+/// A button's press at `at`, where the pointer is.
+fn down_at<R: Widget>(
+    harness: &mut TestHarness<R>,
+    at: Point,
+    button: Button,
+    shift: bool,
+    count: u8,
+) {
+    let down = mouse(harness, at, Some(button), shift, count);
+    harness.process_pointer_event(PointerEvent::Down(button_event(button, down)));
+}
+
+/// Its release.
+fn up_at<R: Widget>(
+    harness: &mut TestHarness<R>,
+    at: Point,
+    button: Button,
+    shift: bool,
+    count: u8,
+) {
+    let up = mouse(harness, at, None, shift, count);
+    harness.process_pointer_event(PointerEvent::Up(button_event(button, up)));
+}
+
+/// A drag from the widget's center by `by` logical pixels.
+#[cfg(test)]
+pub(crate) fn drag(bench: &mut Bench, widget: WidgetId, by: Vec2) {
+    let center = rect(bench, widget).center();
+    bench.harness.mouse_move(center);
+    drag_from(&mut bench.harness, center, by);
+}
+
+/// A drag by the primary button from `at`, where the pointer is, in one step.
+fn drag_from<R: Widget>(harness: &mut TestHarness<R>, at: Point, by: Vec2) {
+    harness.mouse_button_press(Some(PointerButton::Primary));
+    harness.mouse_move(at + by);
+    harness.mouse_button_release(Some(PointerButton::Primary));
+}
+
+/// A key pressed and released with no modifier: its physical code and what it types or is named.
+#[cfg(test)]
+pub(crate) fn key(bench: &mut Bench, code: Code, logical: &Logical) {
+    for event in strokes(code, logical, false) {
+        bench.key_event(event);
+    }
+}
+
+/// A key's press and its release.
+fn strokes(code: Code, logical: &Logical, shift: bool) -> [KeyboardEvent; 2] {
+    let modifiers = if shift {
+        Modifiers::SHIFT
+    } else {
+        Modifiers::default()
+    };
+    [KeyState::Down, KeyState::Up].map(|state| KeyboardEvent {
+        state,
+        code,
+        key: logical.clone(),
+        modifiers,
+        ..KeyboardEvent::default()
+    })
+}
+
+/// A made-up module for this crate's own tests: `acme.numbers` with a tool, commands with keys and
+/// places in the menus, a panel with a window of its own and a tab of the Settings window, and who
+/// says what the program leaves out of it.
+#[cfg(test)]
+pub(crate) mod acme {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use ifpdf_view_commands::{
+        AbsentRow, Attendant, Attending, Availability, Chord, Invocation, Key, Mods, Registrar,
+        Turn, Unavailable, ViewExtension, WindowRequest,
+    };
+    use ifpdf_view_extension as wire;
+    use masonry::accesskit::{Action, ActionRequest, NodeId, TreeId};
+    use masonry::core::keyboard::{Code, Key as Logical};
+    use masonry::core::{KeyboardEvent, Modifiers, Widget, WidgetId};
+    use masonry_testing::TestHarness;
+    use serde_json::json;
+
+    use crate::widgets::zoom_field::ZoomField;
+
+    pub(crate) const ID: &str = "acme.numbers";
+    pub(crate) const PANEL: &str = "acme.board";
+    /// The command with a menu place and a key ([`chord`]).
+    pub(crate) const LIST: &str = "acme.list";
+    /// The command of the panel's own window.
+    pub(crate) const WINDOW: &str = "acme.window";
+    pub(crate) const TOOL: &str = "acme.count";
+
+    const TEXTS: &str = "acme-name = Numbers
+acme-about = Counts
+acme-tab = Numbers
+panel-acme-board = Board
+tool-acme-count = Count
+command-acme-list = List
+    .description = Lists the numbers.
+command-acme-window = Board Window
+    .description = Shows the board in its own window.
+";
+
+    const MODS: Mods = Mods {
+        primary: true,
+        shift: true,
+        alt: true,
+        control: false,
+    };
+
+    /// The key of [`LIST`].
+    pub(crate) fn chord() -> Chord {
+        Chord::new(MODS, Key::F8)
+    }
+
+    /// [`LIST`] with `on`: what the rows of every list of the module run, the first `true`.
+    pub(crate) fn listed(on: bool) -> Invocation {
+        Invocation {
+            id: LIST.to_string(),
+            settings: json!({ "on": on }),
+        }
+    }
+
+    /// A field typed into, with a list of two rows or with none.
+    fn field(list: bool) -> wire::Content {
+        let text = |text: &str| wire::Text::Plain(text.to_string());
+        let run = |settings| wire::Invocation {
+            id: LIST.to_string(),
+            settings,
+        };
+        let row = |on: bool| wire::EntryRow {
+            label: text(if on { "On" } else { "Off" }),
+            note: None,
+            chosen: on,
+            run: run(listed(on).settings),
+        };
+        wire::Content::Entry {
+            label: text("Numbers"),
+            list: text("Numbers"),
+            value: text("12"),
+            takes: wire::Takes::Words,
+            rows: Vec::from_iter(list.then(|| vec![row(true), row(false)])),
+            tabs: None,
+            run: run(json!({})),
+            key: "on".to_string(),
+            wide: false,
+            entered: None,
+            focus: false,
+        }
+    }
+
+    /// What a screen reader is told of the field `id`: whether its list is open, and which of
+    /// expanding, collapsing and pressing it takes.
+    pub(crate) fn told<R: Widget>(
+        harness: &mut TestHarness<R>,
+        id: WidgetId,
+    ) -> (Option<bool>, [bool; 3]) {
+        harness.redraw();
+        let tree = harness.access_tree();
+        let node = (tree.state()).node_by_tree_local_id(NodeId::from(id), TreeId::ROOT);
+        let node = node.expect("an accessibility node");
+        let data = node.data();
+        let takes = [Action::Expand, Action::Collapse, Action::Click];
+        (
+            data.is_expanded(),
+            takes.map(|action| data.supports_action(action)),
+        )
+    }
+
+    /// What a screen reader hears of the choice `id`: its value, and whether its list is open.
+    pub(crate) fn heard<R: Widget>(harness: &mut TestHarness<R>, id: WidgetId) -> (String, bool) {
+        let (open, _) = told(harness, id);
+        let tree = harness.access_tree();
+        let node = (tree.state()).node_by_tree_local_id(NodeId::from(id), TreeId::ROOT);
+        let value = node.expect("a node").value().expect("a value");
+        (value, open.expect("a state"))
+    }
+
+    /// What a screen reader asks of the field `id`.
+    pub(crate) fn ask<R: Widget>(harness: &mut TestHarness<R>, id: WidgetId, action: Action) {
+        harness.process_access_event(ActionRequest {
+            action,
+            ..crate::frame::expand(id)
+        });
+    }
+
+    /// Whether the list of the field `id` is open, and whether a text is half typed in it.
+    pub(crate) fn state<R: Widget>(harness: &TestHarness<R>, id: WidgetId) -> (bool, bool) {
+        let field = harness.get_widget_with_id(id);
+        let field = field.downcast::<ZoomField>().expect("a field");
+        (field.inner().list().is_some(), field.inner().typing())
+    }
+
+    /// Alt+Down, that opens a field's list.
+    pub(crate) fn alt_down() -> Chord {
+        let alt = Mods {
+            alt: true,
+            ..Mods::NONE
+        };
+        Chord::new(alt, Key::Down)
+    }
+
+    /// A press of `text`'s key with Primary held.
+    pub(crate) fn primary(code: Code, text: &str) -> KeyboardEvent {
+        KeyboardEvent {
+            code,
+            key: Logical::Character(text.into()),
+            modifiers: if cfg!(target_os = "macos") {
+                Modifiers::META
+            } else {
+                Modifiers::CONTROL
+            },
+            ..KeyboardEvent::default()
+        }
+    }
+
+    /// The guest; the own window of its panel is asked for by its command and opened by its
+    /// attendant.
+    #[derive(Default)]
+    pub(crate) struct Numbers(Arc<AtomicBool>, Beside);
+
+    /// The column of the panel's own window, where a test gives one.
+    pub(crate) type Beside = Arc<Mutex<Option<Vec<wire::Content>>>>;
+
+    struct Opens(Arc<AtomicBool>);
+
+    impl Attendant for Opens {
+        fn turn(&mut self, cx: &mut Attending<'_>) -> Turn {
+            if self.0.swap(false, Ordering::SeqCst) {
+                let window = cx.session().windows()[0];
+                let (panel, on) = (PANEL, true);
+                cx.request(WindowRequest::PanelWindow { window, panel, on });
+            }
+            Turn::default()
+        }
+    }
+
+    impl wire::Guest for Numbers {
+        fn declare(&self) -> wire::Declaration {
+            let table = |language: &str| wire::TextTable {
+                language: language.to_string(),
+                ftl: TEXTS.to_string(),
+            };
+            let chord = |key: &str| {
+                Some(wire::Chord {
+                    mods: wire::Mods {
+                        primary: MODS.primary,
+                        shift: MODS.shift,
+                        alt: MODS.alt,
+                        control: MODS.control,
+                    },
+                    key: key.to_string(),
+                })
+            };
+            let command = |id: &str, key: &str, order: u16| wire::CommandDecl {
+                id: id.to_string(),
+                settings: json!({
+                    "type": "object",
+                    "properties": { "on": { "type": "boolean" } },
+                }),
+                output: json!({ "type": "object" }),
+                menu: Some(wire::MenuPlace {
+                    menu: wire::Menu::Tools,
+                    group: 90,
+                    order,
+                }),
+                chord: chord(key),
+                ..Default::default()
+            };
+            wire::Declaration {
+                about: wire::About {
+                    id: ID.to_string(),
+                    version: "1.0".to_string(),
+                    author: "Acme".to_string(),
+                    name: "acme-name".to_string(),
+                    about: "acme-about".to_string(),
+                },
+                texts: vec![table("en"), table("ru")],
+                commands: vec![command(LIST, "F8", 1), command(WINDOW, "F9", 2)],
+                tools: vec![wire::ToolDecl {
+                    id: TOOL.to_string(),
+                    ..Default::default()
+                }],
+                panels: vec![wire::PanelDecl {
+                    id: PANEL.to_string(),
+                    place: wire::PanelPlace::Side,
+                    contexts: Vec::new(),
+                    full_mode: false,
+                    title: "panel-acme-board".to_string(),
+                    window: Some(wire::OwnWindow {
+                        command: WINDOW.to_string(),
+                    }),
+                }],
+                settings_tabs: vec![wire::SettingsTabDecl {
+                    id: ID.to_string(),
+                    title: "acme-tab".to_string(),
+                }],
+                ..Default::default()
+            }
+        }
+
+        fn handle(
+            &mut self,
+            _reach: &mut dyn wire::Reach,
+            request: wire::Request,
+        ) -> Result<wire::Response, wire::Failure> {
+            use wire::{Content, Request, Response, Text};
+            let lines = |content: Vec<Content>| Response::Content(Some(Content::List(content)));
+            Ok(match request {
+                Request::Run { command, .. } => {
+                    self.0.fetch_or(command == WINDOW, Ordering::SeqCst);
+                    Response::Output(json!({}))
+                }
+                Request::Panel { .. } => lines(vec![
+                    Content::Label(Text::Key("acme-about".to_string())),
+                    field(true),
+                ]),
+                Request::Options { .. } => lines(vec![field(true), field(false)]),
+                Request::Overlay { .. } => Response::Marks(Vec::new()),
+                Request::Popup { .. } => Response::Popup(None),
+                Request::Tags { .. } => Response::Tags(Vec::new()),
+                Request::Shape { .. } => Response::Shape(wire::PointerShape::Cross),
+                Request::SettingsTab { .. } => {
+                    let option = |on: bool| wire::PickOption {
+                        name: Text::Plain(if on { "On" } else { "Off" }.to_string()),
+                        note: Text::Plain(String::new()),
+                        enabled: true,
+                        run: wire::Invocation {
+                            id: LIST.to_string(),
+                            settings: listed(on).settings,
+                        },
+                    };
+                    let choice = Content::Pick {
+                        label: Text::Plain("Numbers".to_string()),
+                        options: vec![option(true), option(false)],
+                        chosen: 0,
+                    };
+                    let choice = Content::Setting {
+                        label: Text::Plain("Numbers".to_string()),
+                        control: Box::new(choice),
+                        note: None,
+                    };
+                    lines(vec![field(true), choice])
+                }
+                Request::Window { .. } => Response::Window(Box::new(wire::WindowContent {
+                    title: Text::Key("acme-name".to_string()),
+                    picture: None,
+                    above: None,
+                    beside: Some(Content::List({
+                        let given = self.1.lock().expect("no panic held it");
+                        given.clone().unwrap_or_else(|| vec![field(true)])
+                    })),
+                    status: None,
+                })),
+                _ => Response::Done,
+            })
+        }
+    }
+
+    /// What the program says of the module now.
+    #[derive(Default)]
+    pub(crate) struct Says {
+        pub(crate) withheld: Vec<&'static str>,
+        pub(crate) unlisted: Vec<&'static str>,
+        pub(crate) pages_of_view: Vec<&'static str>,
+        /// The built-in extensions it names as it registers.
+        pub(crate) built_in: Vec<&'static str>,
+        pub(crate) unavailable: Vec<&'static str>,
+    }
+
+    /// Why it says an extension cannot be used.
+    pub(crate) const WHY: &str = "Ask the board";
+
+    /// Who says it, at the test's word.
+    #[derive(Default)]
+    pub(crate) struct Provider(Mutex<Says>, AtomicU64);
+
+    impl Provider {
+        pub(crate) fn saying(says: Says) -> Arc<Provider> {
+            Arc::new(Provider(Mutex::new(says), AtomicU64::new(0)))
+        }
+
+        pub(crate) fn say(&self, says: Says) {
+            *self.0.lock().expect("no panic held it") = says;
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Availability for Provider {
+        fn unavailable(&self, id: &str) -> Option<Unavailable> {
+            let says = self.0.lock().expect("no panic held it");
+            says.unavailable.contains(&id).then(|| Unavailable {
+                reason: ifpdf_view_commands::Text::Plain(WHY.to_string()),
+                action: Some(ifpdf_view_commands::Action {
+                    label: ifpdf_view_commands::Text::Plain("Show the List".to_string()),
+                    run: listed(true),
+                }),
+            })
+        }
+
+        fn built_in(&self) -> Vec<&'static str> {
+            self.0.lock().expect("no panic held it").built_in.clone()
+        }
+
+        fn absent(&self) -> Vec<AbsentRow> {
+            Vec::new()
+        }
+
+        fn withheld(&self) -> Vec<&'static str> {
+            self.0.lock().expect("no panic held it").withheld.clone()
+        }
+
+        fn unlisted(&self) -> Vec<&'static str> {
+            self.0.lock().expect("no panic held it").unlisted.clone()
+        }
+
+        fn pages_of_view(&self) -> Vec<&'static str> {
+            let says = self.0.lock().expect("no panic held it");
+            says.pages_of_view.clone()
+        }
+
+        fn revision(&self) -> u64 {
+            self.1.load(Ordering::SeqCst)
+        }
+    }
+
+    /// View with the module and its provider.
+    pub(crate) fn registrar() -> (Registrar, Arc<Provider>) {
+        registrar_saying(Says::default())
+    }
+
+    /// [`registrar`], its provider saying `says` from the start.
+    pub(crate) fn registrar_saying(says: Says) -> (Registrar, Arc<Provider>) {
+        registrar_with(says, Beside::default())
+    }
+
+    /// [`registrar_saying`], `beside` the column of its panel's own window.
+    pub(crate) fn registrar_with(says: Says, beside: Beside) -> (Registrar, Arc<Provider>) {
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View registers");
+        let asked = Arc::<AtomicBool>::default();
+        let opens = Opens(Arc::clone(&asked));
+        let make = Arc::new(move || {
+            Box::new(Numbers(Arc::clone(&asked), Arc::clone(&beside))) as Box<dyn wire::Guest>
+        });
+        let own = Box::new(move |r: &mut _| Registrar::attendant(r, Box::new(opens)));
+        (registrar.guest_module_with(make, own)).expect("the module registers");
+        let provider = Provider::saying(says);
+        (registrar.availability(provider.clone())).expect("the first");
+        (registrar, provider)
+    }
+}

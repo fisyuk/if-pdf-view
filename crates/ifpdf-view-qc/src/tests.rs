@@ -1,0 +1,914 @@
+
+
+
+use std::sync::Arc;
+
+use ifpdf_host::Cancel;
+use ifpdf_view_document::Document;
+use ifpdf_view_document::testing::{
+    CSV_POINTS, MADE_POINTS, curve_file, made_csv, made_curve, mm, pages_pdf,
+};
+use ifpdf_view_drawing::{
+    Drawn, EngineRender, InkKind, PREVIEW_OPTIONS, Plate, PlatesRequest, Print, Region, Render,
+    ShownInk, ShownInks, TILE_SIDE, Tile, TileCache, TileKey, fetch, print, tile_region,
+};
+
+use super::*;
+
+/// each level reads apart and within half a tenth's step of its value; sums over many
+/// pixels in 64 bits; the file's 37 % and 50 % as their levels read.
+#[test]
+fn percent_rounds_half_up() {
+    let mut last = None;
+    for v in 0..=255u64 {
+        let t = tenths(v, 1);
+        assert!(
+            last.is_none_or(|last| t > last),
+            "v {v}: {t} after {last:?}"
+        );
+        assert!((t as f64 * 0.255 - v as f64).abs() <= 0.1275, "v {v}: {t}");
+        last = Some(t);
+    }
+    for n in [3u64, 1 << 24] {
+        for sum in [0, 1, n * 255 / 2, n * 255] {
+            let t = tenths(sum, n);
+            let off = (t as f64 * 0.255 * n as f64 - sum as f64).abs();
+            assert!(off <= 0.1275 * n as f64, "n {n}, Σ {sum}: {t}");
+        }
+    }
+    // Levels, not tints: the engine's plates give a file's tint p as v = ⌊s / 256⌋ of its 16-bit
+    // sample s, so 37 % is v = 94 and 50 % is v = 127 ("49.8"); v = 128, the level above,
+    // reads "50.2".
+    assert_eq!(percent(94, 1), "36.9");
+    assert_eq!(percent(128, 1), "50.2");
+}
+
+const PPI: u32 = 144;
+const RASTER: (u32, u32) = (1000, 700);
+
+
+fn c(x: u32, y: u32) -> u8 {
+    ((x + 2 * y) % 256) as u8
+}
+
+fn s(x: u32, y: u32) -> u8 {
+    255 - ((3 * x + y) % 256) as u8
+}
+
+fn t(x: u32, _: u32) -> u8 {
+    255 - (x % 256) as u8
+}
+
+/// A plate's value at raster pixel (x, y).
+type Value = fn(u32, u32) -> u8;
+
+const PLATES: [(&str, Value); 3] = [("C", c), ("S", s), ("T", t)];
+
+
+fn tiles() -> Vec<Arc<Tile>> {
+    let mut tiles = Vec::new();
+    for row in 0..RASTER.1.div_ceil(TILE_SIDE) {
+        for column in 0..RASTER.0.div_ceil(TILE_SIDE) {
+            let region = tile_region(column, row, RASTER);
+            let plates = PLATES
+                .iter()
+                .map(|(name, value)| Plate {
+                    name: (*name).to_string(),
+                    equivalent: None,
+                    samples: (region.y..region.y + region.height)
+                        .flat_map(|y| (region.x..region.x + region.width).map(move |x| (x, y)))
+                        .map(|(x, y)| value(x, y))
+                        .collect(),
+                })
+                .collect();
+            let key = TileKey {
+                hash: [0; 32],
+                options: PREVIEW_OPTIONS,
+                page: 1,
+                ppi: PPI,
+                k: 1,
+                column,
+                row,
+            };
+            tiles.push(Arc::new(Tile {
+                key,
+                region,
+                plates,
+            }));
+        }
+    }
+    tiles
+}
+
+fn inks() -> Vec<Ink> {
+    ["C", "S", "T"]
+        .map(|name| Ink {
+            name: name.to_string(),
+            counted: name != "T",
+        })
+        .to_vec()
+}
+
+/// The brute force over the formulas: the pixels whose centers lie in `rect`,
+/// each plate's sum, the counted total's sum and maximum.
+fn brute(rect: [f64; 4]) -> (u64, [u64; 3], u64, u32) {
+    let [a, b, c_, d] = rect;
+    let (x0, x1, y0, y1) = (a.min(c_), a.max(c_), b.min(d), b.max(d));
+    let (mut pixels, mut sums, mut total, mut most) = (0, [0u64; 3], 0, 0);
+    for y in 0..RASTER.1 {
+        for x in 0..RASTER.0 {
+            let center = |i: u32| (f64::from(i) + 0.5) * 72.0 / f64::from(PPI);
+            let (cx, cy) = (center(x), center(y));
+            if !(x0 <= cx && cx < x1 && y0 <= cy && cy < y1) {
+                continue;
+            }
+            pixels += 1;
+            let values = PLATES.map(|(_, value)| value(x, y));
+            for (sum, v) in sums.iter_mut().zip(values) {
+                *sum += u64::from(v);
+            }
+            let counted = u32::from(values[0]) + u32::from(values[1]);
+            total += u64::from(counted);
+            most = most.max(counted);
+        }
+    }
+    (pixels, sums, total, most)
+}
+
+fn sums_of(reading: &Reading) -> [u64; 3] {
+    ["C", "S", "T"].map(|name| reading.sums[name])
+}
+
+/// a pixel on each side of a tile seam, the point's pixel, areas across the tiles
+/// against the brute force, a rectangle under a pixel, one past the edge, two abutting, cancel.
+#[test]
+fn readings_over_tiles() {
+    let tiles = tiles();
+    let inks = inks();
+    let cancel = Cancel::new();
+    let center = |x: u32, y: u32| [x, y].map(|i| (f64::from(i) + 0.5) * 72.0 / f64::from(PPI));
+    for (x, y) in [(TILE_SIDE - 1, 0), (TILE_SIDE, 0)] {
+        let region = pixel_region(center(x, y), PPI, RASTER).expect("on the raster");
+        assert_eq!(
+            (region.x, region.y, region.width, region.height),
+            (x, y, 1, 1)
+        );
+        let reading = read(1, PPI, &tiles, region, &inks, &cancel).expect("read");
+        assert_eq!(reading.pixels, 1);
+        let values = PLATES.map(|(_, value)| u64::from(value(x, y)));
+        assert_eq!(sums_of(&reading), values, "({x}, {y})");
+        assert_eq!(reading.total_sum, values[0] + values[1]);
+        assert_eq!(u64::from(reading.total_max), values[0] + values[1]);
+    }
+    let pixel = |at: [f64; 2]| pixel_region(at, PPI, RASTER).map(|r| (r.x, r.y));
+    let scale = f64::from(PPI) / 72.0;
+    let at = [123.3, 45.6];
+    let want = at.map(|s| (s * scale).floor() as u32);
+    assert_eq!(pixel(at), Some((want[0], want[1])));
+    let far = [f64::from(RASTER.0) / scale, f64::from(RASTER.1) / scale];
+    assert_eq!(pixel(far), Some((RASTER.0 - 1, RASTER.1 - 1)));
+    assert_eq!(pixel([far[0] + 0.1, 1.0]), None);
+    assert_eq!(pixel([1.0, far[1] + 0.1]), None);
+    assert_eq!(pixel([-0.1, 1.0]), None);
+    assert_eq!(pixel([-1e-4, 1.0]).map(|p| p.0), Some(0));
+
+    let areas = [
+        [200.2, 150.3, 300.7, 260.1],
+        [300.7, 260.1, 200.2, 150.3],
+        [480.0, 340.0, 520.0, 360.0],
+        [0.0, 0.0, 500.0, 350.0],
+    ];
+    for rect in areas {
+        let region = area_region(rect, PPI, RASTER).expect("an area");
+        let reading = read(1, PPI, &tiles, region, &inks, &cancel).expect("read");
+        let (pixels, sums, total, most) = brute(rect);
+        assert_eq!(reading.pixels, pixels, "{rect:?}");
+        assert_eq!(sums_of(&reading), sums, "{rect:?}");
+        assert_eq!(reading.total_sum, total, "{rect:?}");
+        assert_eq!(reading.total_max, most, "{rect:?}");
+    }
+
+    let small = [100.1, 100.1, 100.3, 100.3];
+    assert_eq!(
+        area_region(small, PPI, RASTER),
+        pixel_region([100.2, 100.2], PPI, RASTER)
+    );
+    let past = area_region([480.0, 340.0, 520.0, 360.0], PPI, RASTER).expect("an area");
+    assert_eq!(past.x + past.width, RASTER.0);
+    assert_eq!(past.y + past.height, RASTER.1);
+    let left = area_region([10.0, 10.0, 20.25, 30.0], PPI, RASTER).expect("an area");
+    let right = area_region([20.25, 10.0, 30.0, 30.0], PPI, RASTER).expect("an area");
+    let both = area_region([10.0, 10.0, 30.0, 30.0], PPI, RASTER).expect("an area");
+    assert_eq!(left.x + left.width, right.x, "{left:?} {right:?}");
+    assert_eq!(left.width + right.width, both.width);
+
+    let canceled = Cancel::new();
+    canceled.cancel();
+    let region = area_region(areas[0], PPI, RASTER).expect("an area");
+    assert_eq!(
+        read(1, PPI, &tiles, region, &inks, &canceled),
+        Err(Canceled)
+    );
+}
+
+/// An A4 page's raster at a ppi, as the engine counts it (⌈side · ppi / 72⌉).
+fn a4(ppi: u32) -> (u32, u32) {
+    let side = |pt: f64| (pt * f64::from(ppi) / 72.0).ceil() as u32;
+    (side(595.276), side(841.89))
+}
+
+/// The bytes of the tiles of a region × plates, each tile as `tile_region` clips it.
+fn bytes(rect: [f64; 4], ppi: u32, plates: u64) -> u64 {
+    let raster = a4(ppi);
+    let region = area_region(rect, ppi, raster).expect("an area");
+    let first = (region.x / TILE_SIDE, region.y / TILE_SIDE);
+    let last = (
+        (region.x + region.width - 1) / TILE_SIDE,
+        (region.y + region.height - 1) / TILE_SIDE,
+    );
+    let mut pixels = 0u64;
+    for row in first.1..=last.1 {
+        for column in first.0..=last.0 {
+            let tile: Region = tile_region(column, row, raster);
+            pixels += u64::from(tile.width) * u64::from(tile.height);
+        }
+    }
+    pixels * plates
+}
+
+/// a small area keeps the setting; a whole A4 page of 68 plates drops to the largest ppi
+/// whose tiles fit.
+#[test]
+fn held_reading_is_capped() {
+    let square = [100.0, 100.0, 100.0 + 28.35, 100.0 + 28.35];
+    assert_eq!(held_ppi(square, 300, 7, a4), 300);
+    assert_eq!(held_ppi(square, 1200, 7, a4), 1200);
+    let page = [0.0, 0.0, 595.276, 841.89];
+    let ppi = held_ppi(page, 300, 68, a4);
+    assert!(ppi < 300, "{ppi}");
+    assert!(bytes(page, ppi, 68) <= METER_BYTES, "{ppi}");
+    assert!(bytes(page, ppi + 1, 68) > METER_BYTES, "{ppi}");
+}
+
+/// A tile of `width` × 1 pixels at the raster's corner with the given planes.
+fn strip(width: u32, planes: Vec<(String, Vec<u8>)>) -> Tile {
+    Tile {
+        key: TileKey {
+            hash: [0; 32],
+            options: PREVIEW_OPTIONS,
+            page: 1,
+            ppi: PPI,
+            k: 1,
+            column: 0,
+            row: 0,
+        },
+        region: Region {
+            x: 0,
+            y: 0,
+            width,
+            height: 1,
+        },
+        plates: planes
+            .into_iter()
+            .map(|(name, samples)| Plate {
+                name,
+                equivalent: None,
+                samples,
+            })
+            .collect(),
+    }
+}
+
+
+
+#[test]
+fn the_places_over_the_limit() {
+    let names = |count: usize| (0..count).map(|i| format!("P{i}")).collect::<Vec<String>>();
+    let what = |counted: Vec<String>, limit: u32| Over {
+        counted,
+        limit,
+        sums: None,
+    };
+    let planes = names(4)
+        .into_iter()
+        .zip([[255, 255], [255, 255], [255, 255], [0, 1]].map(Vec::from));
+    let edge = strip(2, planes.collect());
+    assert_eq!(over(&edge, &what(names(4), LIMIT[0])), [0, 255]);
+
+    let counted = what(vec!["C".to_string(), "S".to_string()], 100);
+    let (mut marked, mut all) = (0, 0);
+    for tile in tiles() {
+        let r = tile.region;
+        let want: Vec<u8> = (r.y..r.y + r.height)
+            .flat_map(|y| (r.x..r.x + r.width).map(move |x| (x, y)))
+            .map(|(x, y)| u32::from(c(x, y)) + u32::from(s(x, y)))
+            .map(|total| if 100 * total > 255 * 100 { 255 } else { 0 })
+            .collect();
+        marked += want.iter().filter(|v| **v == 255).count();
+        all += want.len();
+        assert!(over(&tile, &counted) == want, "the tile at {r:?}");
+    }
+    assert!(0 < marked && marked < all, "both sides: {marked} of {all}");
+
+    let full = names(258).into_iter().map(|name| (name, vec![255]));
+    let deep = strip(1, full.collect());
+    assert_eq!(over(&deep, &what(names(258), LIMIT[2])), [255]);
+}
+
+/// the masks by a page's sums against the definition worked out pixel by pixel:
+/// a pixel of the view is marked where a pixel of the measurement under it is over. On 2 × 2
+/// blocks of 512 with ragged far edges, at view ppis under, at and over the measurement's. With
+/// cells of one pixel the two are equal; with 3, which divides neither 512 nor the page, no place
+/// is missing and each mark more lies within a cell of one.
+#[test]
+fn the_sums_mark_every_place_under_a_pixel() {
+    const SIDE: u32 = 512;
+    let page: Vec<Tile> = tiles().iter().map(|tile| (**tile).clone()).collect();
+    let left_out = std::collections::BTreeSet::from(["T".to_string()]);
+    let sums = |cell: u32| {
+        let blocks = (0..2).flat_map(|row| (0..2).map(move |column| (column, row)));
+        let blocks = blocks.map(|(column, row)| {
+            let (x, y) = (column * SIDE, row * SIDE);
+            let region = Region {
+                x,
+                y,
+                width: SIDE.min(RASTER.0 - x),
+                height: SIDE.min(RASTER.1 - y),
+            };
+            block_sums(&page, region, cell, &left_out)
+        });
+        let sums = Sums::new((1, PPI), RASTER, SIDE, cell, blocks.collect());
+        Some(PageSums(Arc::new(sums.expect("every block is there"))))
+    };
+    let what = |limit: u32, sums: Option<PageSums>| Over {
+        counted: vec!["C".to_string(), "S".to_string()],
+        limit,
+        sums,
+    };
+    let bare = |ppi: u32, region: Region| {
+        let mut tile = strip(1, Vec::new());
+        (tile.key.ppi, tile.region) = (ppi, region);
+        tile
+    };
+    let total = |x: u32, y: u32| u32::from(c(x, y)) + u32::from(s(x, y));
+    // The view's pixels: few to the page, one to one, and many to a pixel of the measurement, there
+    // at the edge between two blocks and at the page's far corner, a pixel past it too.
+    let at = |ppi: u32, x: u32, y: u32, width: u32, height: u32| {
+        let (x, y) = (x * ppi / PPI, y * ppi / PPI);
+        (
+            ppi,
+            Region {
+                x,
+                y,
+                width,
+                height,
+            },
+        )
+    };
+    let views = [
+        at(50, 0, 0, 348, 244),
+        at(PPI, 0, 0, 1000, 700),
+        at(400, 480, 480, 300, 300),
+        at(400, 900, 600, 279, 279),
+    ];
+    // 2 pixels of 1000 are over 195 %, so that a place stands alone.
+    let limit = 195;
+    let over_at: Vec<bool> = (0..RASTER.1)
+        .flat_map(|y| (0..RASTER.0).map(move |x| (x, y)))
+        .map(|(x, y)| 100 * total(x, y) > 255 * limit)
+        .collect();
+    // Whether a pixel of the measurement is over among those under a view's, `more` around them.
+    let under = |ppi: u32, (x, y): (u32, u32), more: u32| {
+        let along = |at: u32, length: u32| {
+            let first = (at * PPI / ppi).min(length - 1);
+            let last = (((at + 1) * PPI).div_ceil(ppi) - 1).min(length - 1);
+            first.saturating_sub(more)..=(last + more).min(length - 1)
+        };
+        along(y, RASTER.1).any(|y| {
+            let row = (y * RASTER.0) as usize;
+            along(x, RASTER.0).any(|x| over_at[row + x as usize])
+        })
+    };
+    for cell in [1, 3] {
+        let sums = sums(cell);
+        for (ppi, r) in views {
+            let mask = over(&bare(ppi, r), &what(limit, sums.clone()));
+            assert_eq!(mask.len(), (r.width * r.height) as usize);
+            let (mut marked, mut more) = (0, 0);
+            let places =
+                (r.y..r.y + r.height).flat_map(|y| (r.x..r.x + r.width).map(move |x| (x, y)));
+            for (place, byte) in places.zip(&mask) {
+                let want = under(ppi, place, 0);
+                marked += usize::from(want);
+                let at = format!("cell {cell}, {ppi} ppi, {place:?}");
+                if *byte == 0 {
+                    assert!(!want, "{at}: a place is lost");
+                } else if !want {
+                    more += 1;
+                    assert!(
+                        cell > 1 && under(ppi, place, cell - 1),
+                        "{at}: no place near"
+                    );
+                }
+            }
+            assert!(0 < marked && marked < mask.len(), "{ppi} ppi: {marked}");
+            assert_eq!(more > 0, cell > 1, "cell {cell}, {ppi} ppi: {more} more");
+        }
+    }
+    // (205, 153) holds two full plates: at 200 % it is not over.
+    assert_eq!(total(205, 153), 510);
+    let whole = bare(views[0].0, views[0].1);
+    let marks = |limit: u32| over(&whole, &what(limit, sums(1))).contains(&255);
+    assert_eq!((marks(200), marks(199)), (false, true), "at the limit");
+    // A tile of another page is read by its own samples.
+    let mut other = page[0].clone();
+    other.key.page = 2;
+    let by = |sums: Option<PageSums>| over(&other, &what(limit, sums));
+    assert_eq!(by(sums(3)), by(None), "of another page");
+}
+
+/// `dot` of a tint is the sample the engine's plate holds for it: squares of
+/// DeviceCMYK cyan at every whole percent to 50 and at tints between them.
+#[test]
+fn the_dot_is_the_engines_sample() {
+    let tints: Vec<u32> = (1..=50)
+        .map(|percent| percent * 10)
+        .chain([3, 4, 15, 24, 88])
+        .collect();
+    // Squares of 8 mm, ten a row, in cells of 10 mm.
+    let corner = |index: usize| [(index % 10) as f32, (index / 10) as f32].map(|at| 10.0 * at);
+    let page = [100.0, 60.0];
+    let content: String = tints
+        .iter()
+        .enumerate()
+        .map(|(index, tenths)| {
+            let [left, top] = corner(index);
+            let tint = format!("{}.{:03}", tenths / 1000, tenths % 1000);
+            let (x, y) = (mm(left + 1.0), mm(page[1] - top - 9.0));
+            format!("{tint} 0 0 0 k {x} {y} {} {} re f\n", mm(8.0), mm(8.0))
+        })
+        .collect();
+    let pdf = pages_pdf(
+        mm(page[0]),
+        mm(page[1]),
+        &[("<< >>".to_string(), content.into_bytes())],
+    );
+    let document = Document::open(pdf).expect("the page opens");
+    let raster = EngineRender.raster(&document, 1, 72).expect("the raster");
+    let request = PlatesRequest {
+        page: 1,
+        ppi: 72,
+        region: Region {
+            x: 0,
+            y: 0,
+            width: raster.0,
+            height: raster.1,
+        },
+        max_k: 1,
+        kept: None,
+        cancel: Cancel::new(),
+        drawn: Drawn::default(),
+        spots: None,
+        ceiling: 1,
+        rough: false,
+    };
+    let cache = TileCache::new(1 << 30, None);
+    let tiles = fetch(&cache, &EngineRender, &document, &request).expect("the plates");
+    let cyan = [Ink {
+        name: "Cyan".to_string(),
+        counted: true,
+    }];
+    let off: Vec<(u32, u64, u8)> = tints
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tenths)| {
+            let center = corner(index).map(|at| f64::from(mm(at + 5.0)));
+            let region = pixel_region(center, 72, raster).expect("on the page");
+            let reading = read(1, 72, &tiles, region, &cyan, &Cancel::new()).expect("read");
+            let v = reading.sums.get("Cyan").copied().unwrap_or(0);
+            (v != u64::from(dot(*tenths))).then_some((*tenths, v, dot(*tenths)))
+        })
+        .collect();
+    assert!(off.is_empty(), "tenths, the engine's, `dot`'s: {off:?}");
+}
+
+
+
+#[test]
+fn the_places_with_a_weak_ink() {
+    // Cyan, Magenta, Yellow in percent, and whether the place is marked.
+    let cases = [
+        ([0, 0, 0], false),
+        ([1, 0, 0], true),
+        ([80, 1, 0], true),
+        ([1, 1, 0], true),
+        ([2, 0, 0], false),
+        ([30, 20, 10], false),
+    ];
+    let names = ["Cyan", "Magenta", "Yellow"].map(String::from);
+    let planes = names.iter().enumerate().map(|(ink, name)| {
+        let samples = cases.iter().map(|(tints, _)| dot(tints[ink] * 10));
+        (name.clone(), samples.collect())
+    });
+    let tile = strip(cases.len() as u32, planes.collect());
+    let marks = |tenths: u32| {
+        let inks = names.to_vec();
+        let what = Weak {
+            inks,
+            dot: dot(tenths),
+        };
+        Marks::Weak(what).mask(&tile)
+    };
+    let want = cases.map(|(_, marked)| if marked { 255 } else { 0 });
+    assert_eq!(marks(DOT[0]), want, "at 2 %");
+    assert_eq!(marks(0), [0; 6], "at 0 %");
+}
+
+/// the rule, a pixel a case: the number of the asked inks
+/// with a sample over 0, the least one too; 255 for 255 and more.
+#[test]
+fn the_places_where_inks_overlap() {
+    // The samples of Cyan, Magenta, Yellow and "S", which is not asked, and the number.
+    let cases = [
+        ([0, 0, 0, 0], 0),
+        ([255, 0, 0, 0], 1),
+        ([1, 255, 0, 0], 2),
+        ([0, 1, 1, 0], 2),
+        ([90, 128, 255, 0], 3),
+        ([0, 0, 200, 200], 1),
+    ];
+    let planes = ["Cyan", "Magenta", "Yellow", "S"].iter().enumerate();
+    let planes = planes.map(|(ink, name)| {
+        let samples = cases.iter().map(|(samples, _)| samples[ink]);
+        (name.to_string(), samples.collect())
+    });
+    let tile = strip(cases.len() as u32, planes.collect());
+    // "Black" has no plate in the tile.
+    let inks = ["Black", "Cyan", "Magenta", "Yellow"].map(String::from);
+    let what = Overlap {
+        inks: inks.to_vec(),
+    };
+    assert_eq!(Marks::Overlap(what).mask(&tile), cases.map(|(_, n)| n));
+
+    let names: Vec<String> = (0..300).map(|ink| format!("Ink {ink}")).collect();
+    let deep = strip(
+        1,
+        names.iter().map(|name| (name.clone(), vec![9])).collect(),
+    );
+    assert_eq!(overlap(&deep, &Overlap { inks: names }), [255], "300 inks");
+}
+
+/// Numbers in tenths of a percent.
+fn numbers([dot, prints, range]: [u32; 3]) -> Flexo {
+    Flexo::Numbers(Numbers { dot, prints, range })
+}
+
+
+
+#[test]
+fn the_print_of_a_sample() {
+    let file = [0, 10, 20, 30, 50, 100, 250, 500, 750];
+    let result = [0, 0, 50, 59, 78, 125, 266, 500, 750];
+    let table = numbers([20, 50, 500]).table();
+    for (tint, want) in file.into_iter().zip(result) {
+        let (out, want) = (table[usize::from(dot(tint))], dot(want));
+        assert!(out.abs_diff(want) <= 1, "{tint}: {out} for {want}");
+    }
+    let same = |table: &[u8; 256], from: u8| (from..=255).all(|v| table[usize::from(v)] == v);
+    assert!(same(&table, dot(500)), "from Gain up to on");
+    // The dot past both numbers: the range ends under it.
+    assert!(same(&numbers([500, 50, 400]).table(), dot(500)));
+    assert!(same(&numbers([0, 50, 500]).table(), 0), "no minimum dot");
+    // Prints at under the dot: the larger rules.
+    let over = numbers([60, 50, 500]).table();
+    assert_eq!(over[usize::from(dot(60))], dot(60));
+}
+
+/// an ink is lost on the print exactly where Highlight Break marks it at the same minimum
+/// dot, every sample of it beside a strong one that stays.
+#[test]
+fn lost_is_marked() {
+    let names = ["Cyan", "Black"].map(String::from);
+    let every = (0..=u8::MAX).collect::<Vec<u8>>();
+    let planes = names.iter().cloned().zip([every.clone(), vec![200; 256]]);
+    let tile = strip(256, planes.collect());
+    let ink = |name: &String| ShownInk {
+        name: name.clone(),
+        color: None,
+        kind: InkKind::Normal,
+        opacity: 0,
+    };
+    let shown = ShownInks {
+        inks: names.iter().map(ink).collect(),
+        ..ShownInks::default()
+    };
+    let made = Arc::new(Curve::read(&made_curve(3)).expect("a curve"));
+    let curved = |dot| {
+        Flexo::Curve(Curved {
+            curve: Arc::clone(&made),
+            compensated: true,
+            dot,
+            prints: None,
+        })
+    };
+    let ways = [[20, 50, 500], [4, 50, 500], [500, 50, 400]].map(numbers);
+    for of in ways.into_iter().chain([31, 50].map(curved)) {
+        let table = Arc::new(of.table());
+        let tables = names.iter().map(|name| (name.clone(), Arc::clone(&table)));
+        let by = Print {
+            tables: tables.collect(),
+        };
+        let out = print(&tile, &shown, &by).expect("the print differs");
+        let weak = weak(
+            &tile,
+            &Weak {
+                inks: names.to_vec(),
+                dot: dot(of.dot()),
+            },
+        );
+        let samples = &out.plate("Cyan").expect("shown").samples;
+        let lost = every
+            .iter()
+            .zip(samples)
+            .map(|(v, out)| *v > 0 && *out == 0);
+        let marked = weak.iter().map(|mark| *mark == 255);
+        assert!(lost.eq(marked), "at {}", of.dot());
+    }
+}
+
+/// A curve read, or the test fails with its refusal.
+fn curve(bytes: &[u8]) -> Curve {
+    Curve::read(bytes).unwrap_or_else(|refused| panic!("{refused:?}"))
+}
+
+/// Lines of text, a line a point.
+fn lines(points: &[[f64; 2]]) -> Vec<u8> {
+    points
+        .iter()
+        .map(|[x, y]| format!("{x};{y}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// the made file through both of its prints, at percents computed from its
+/// points and its compensation by hand; its first printing points.
+#[test]
+fn the_made_file_reads() {
+    let made = curve(&made_curve(3));
+    let at = [2.0, 5.0, 10.0, 20.0, 50.0, 75.0];
+    let points = [2.88, 7.2, 14.4, 25.05, 51.85, 72.45];
+    let compensated = [0.0, 4.97, 10.16, 20.5, 50.41, 75.12];
+    for (x, [plain, plates]) in at
+        .into_iter()
+        .zip(points.into_iter().zip(compensated).map(<[f64; 2]>::from))
+    {
+        for (out, want) in [
+            (made.on_print(x, false), plain),
+            (made.on_print(x, true), plates),
+        ] {
+            assert!((out - want).abs() <= 0.02, "{x}: {out} for {want}");
+        }
+    }
+    assert_eq!((made.first(false), made.first(true)), (0, 31));
+    assert!(made.compensates() && !made.newer() && !made.weakens());
+    assert_eq!(made.points(), MADE_POINTS);
+}
+
+/// the points under the least minimum dot are passed over, so neither a compensation that
+/// changes nothing nor a curve that prints its every tenth double has a first printing point.
+#[test]
+fn no_false_first_printing_point() {
+    let even = (0..256)
+        .map(|i| f64::from(i) * 100.0 / 255.0)
+        .collect::<Vec<f64>>();
+    let same = curve(&curve_file(
+        &[[0.0, 0.0], [50.0, 50.0], [100.0, 100.0]],
+        &even,
+        3,
+    ));
+    let mut tenths = (1..=20)
+        .map(|t| [f64::from(t) / 10.0, f64::from(t) / 5.0])
+        .collect::<Vec<_>>();
+    tenths.push([100.0, 100.0]);
+    let double = curve(&lines(&tenths));
+    for (name, of) in [("compensation", &same), ("tenths", &double)] {
+        assert_eq!([of.first(false), of.first(true)], [0, 0], "{name}");
+    }
+}
+
+/// the made CSV written in other ways is the same curve.
+#[test]
+fn a_csv_written_in_other_ways() {
+    let want = curve(&made_csv());
+    let by = |separator: &str, decimal: &str| {
+        let line = |[x, y]: [f64; 2]| format!("{x}{decimal}0{separator}{y}{decimal}0\n");
+        CSV_POINTS.map(line).concat()
+    };
+    let utf16 = |big: bool| {
+        let text = by(";", ".");
+        let units = std::iter::once(0xFEFF).chain(text.encode_utf16());
+        let pair = |u: u16| {
+            if big {
+                u.to_be_bytes()
+            } else {
+                u.to_le_bytes()
+            }
+        };
+        units.flat_map(pair).collect::<Vec<u8>>()
+    };
+    let mut shuffled = CSV_POINTS.to_vec();
+    shuffled.reverse();
+    shuffled.retain(|p| p[0] != 5.0);
+    shuffled.splice(2..2, [[5.0, 11.0], [5.0, 13.0]]);
+    let ways = [
+        ("tab", by("\t", ".").into_bytes()),
+        ("semicolon", by(";", ".").into_bytes()),
+        ("comma", by(",", ".").into_bytes()),
+        ("decimal comma", by(";", ",").into_bytes()),
+        (
+            "heading with a comma",
+            format!("File, print\n{}", by(";", ",")).into_bytes(),
+        ),
+        (
+            "percent signs",
+            CSV_POINTS
+                .map(|[x, y]| format!("{x} %;{y}%\n"))
+                .concat()
+                .into_bytes(),
+        ),
+        (
+            "byte order mark",
+            [&[0xEF, 0xBB, 0xBF][..], by(";", ".").as_bytes()].concat(),
+        ),
+        ("UTF-16 little end first", utf16(false)),
+        ("UTF-16 big end first", utf16(true)),
+        (
+            "CRLF, empty cells",
+            by(";", ".").replace('\n', ";;\r\n").into_bytes(),
+        ),
+        ("out of order, twice", lines(&shuffled)),
+    ];
+    for (name, bytes) in ways {
+        assert_eq!(Curve::read(&bytes).as_ref(), Ok(&want), "{name}");
+    }
+}
+
+/// a file of each kind of refusal, the near misses
+/// beside them.
+#[test]
+fn files_that_are_no_curve() {
+    let mut new_form = made_curve(3);
+    new_form[0x1FF] = 0x13;
+    let negative = curve_file(&[[0.0, 0.0], [-1.0, 5.0], [100.0, 100.0]], &[], 3);
+    let many = (0..=1001)
+        .map(|t| [f64::from(t) / 20.0, f64::from(t) / 20.0])
+        .collect::<Vec<_>>();
+    let refused = [
+        (b"1;3\n".repeat(300_000), Refused::Form),
+        (vec![0x31, 0x3B, 0x80, 0x0A], Refused::Form),
+        (new_form, Refused::Form),
+        (b"<?xml version=\"1.0\"?><curve/>".to_vec(), Refused::Xml),
+        (vec![0; 512], Refused::Short),
+        (b"File;Print\n1;3\n\n2;x\n".to_vec(), Refused::Line(4)),
+        (b"1;3\n101;5\n".to_vec(), Refused::Line(2)),
+        (b"1;3\n50;105.1\n".to_vec(), Refused::Line(2)),
+        (b"1;3\n2;-6\n".to_vec(), Refused::Line(2)),
+        (b"1;3\n2;6e0\n".to_vec(), Refused::Line(2)),
+        (b"1;3;4\n".to_vec(), Refused::Columns(1)),
+        (b"0;0\n0.5;0.6\n1;1\n".to_vec(), Refused::Fractions),
+        (negative, Refused::Damaged),
+        (b"0;0\n100;100\n".to_vec(), Refused::Points),
+        (lines(&many), Refused::Many),
+        (b"0;0\n60;0\n61;5\n".to_vec(), Refused::Nothing),
+    ];
+    for (bytes, want) in refused {
+        assert_eq!(Curve::read(&bytes), Err(want));
+    }
+    let print = curve(b"1;3\n50;105\n");
+    assert_eq!(
+        print.on_print(50.0, false),
+        100.0,
+        "105 on the print is 100"
+    );
+    assert!(
+        Curve::read(b"0;0\n0.5;0.6\n1.5;1.6\n").is_ok(),
+        "parts of 1.5"
+    );
+}
+
+/// the made file cut at every length, and each number of its two lists' heads at -1, the
+/// least and the greatest: a curve or a refusal, never the end of the program.
+#[test]
+fn broken_never_ends_the_program() {
+    let made = made_curve(3);
+    for length in 0..made.len() {
+        let _ = Curve::read(&made[..length]);
+    }
+    for at in (0x200..=0x214).step_by(4) {
+        for n in [-1, i32::MIN, i32::MAX] {
+            let mut broken = made.clone();
+            broken[at..at + 4].copy_from_slice(&n.to_be_bytes());
+            let _ = Curve::read(&broken);
+        }
+    }
+}
+
+/// a curve that mostly weakens the ink is told apart; a zero up to 3 % prints from 4.
+#[test]
+fn a_curve_that_weakens() {
+    let exchanged = CSV_POINTS.map(|[x, y]| [y, x]);
+    let gains = [[10.0, 10.0], [25.0, 17.0], [50.0, 20.0], [75.0, 15.0]];
+    assert!(!curve(&made_csv()).weakens());
+    assert!(curve(&lines(&exchanged)).weakens());
+    assert!(curve(&lines(&gains)).weakens());
+    let zero = curve(b"1;0\n2;0\n3;0\n4;9\n");
+    assert_eq!(zero.first(false), 40);
+}
+
+
+
+#[test]
+fn the_print_by_a_curve() {
+    let by = |prints| {
+        Flexo::Curve(Curved {
+            curve: Arc::new(curve(&made_csv())),
+            compensated: false,
+            dot: 30,
+            prints,
+        })
+        .table()
+    };
+    let check = |table: [u8; 256], rows: &[(u32, u32)]| {
+        for (tint, want) in rows {
+            let (out, want) = (table[usize::from(dot(10 * tint))], dot(10 * want));
+            assert!(out.abs_diff(want) <= 1, "{tint}: {out} for {want}");
+        }
+    };
+    let rows = [
+        (1, 0),
+        (2, 0),
+        (3, 8),
+        (5, 12),
+        (10, 20),
+        (25, 42),
+        (50, 70),
+        (75, 90),
+    ];
+    check(by(None), &rows);
+    check(by(Some(100)), &[(1, 0), (2, 0), (3, 10), (5, 12)]);
+}
+
+/// how far and which way the inks go. No pair ever stands further apart than D, in
+/// integers; from a pixel on every ink moves; D doubled goes the same way twice as far; the way is
+/// one at every zoom; another number, file or name has another.
+#[test]
+fn no_two_inks_further_apart_than_d() {
+    const INKS: [&str; 4] = ["Cyan", "Black", "PANTONE 485 C", "Лак"];
+    let apart = |microns: u32, file: u8, seed: u32| Apart {
+        microns,
+        document: [file; 32],
+        seed,
+    };
+    let mut ways = std::collections::HashSet::new();
+    for seed in 0..200 {
+        let [near, far] = [200, 400].map(|microns| apart(microns, 7, seed));
+        for ink in INKS {
+            for ppi in [264, 4608] {
+                let [x, y] = near.offset(ink, ppi).map(i128::from);
+                let d = 200 * i128::from(ppi);
+                // D in pixels is microns · ppi / 25400.
+                let twice = (2 * x).pow(2) + (2 * y).pow(2);
+                assert!(
+                    twice * 25_400 * 25_400 <= d * d,
+                    "{seed} {ink} {ppi}: {x}, {y}"
+                );
+                assert_ne!((x, y), (0, 0), "{seed} {ink} {ppi}: stands still");
+            }
+            assert_eq!((near.reach(252), near.offset(ink, 252)), (0, [0, 0]));
+            let deep = near.offset(ink, 4608);
+            let coarse = near.offset(ink, 264);
+            let same = |[a, b]: [f64; 2], most: f64| (a * a + b * b).sqrt() <= most;
+            let twice: [f64; 2] =
+                std::array::from_fn(|i| f64::from(far.offset(ink, 4608)[i] - 2 * deep[i]));
+            assert!(
+                same(twice, 3.0),
+                "{seed} {ink}: {twice:?} from twice as far"
+            );
+            let scaled: [f64; 2] =
+                std::array::from_fn(|i| f64::from(deep[i]) * 264.0 / 4608.0 - f64::from(coarse[i]));
+            assert!(
+                same(scaled, 1.0),
+                "{seed} {ink}: {scaled:?} at another zoom"
+            );
+            ways.insert(deep);
+        }
+    }
+    // 800 ways over a circle of about 114 pixels around.
+    assert!(ways.len() > 80, "{} ways", ways.len());
+    let of = |file, seed, ink| apart(200, file, seed).offset(ink, 4608);
+    let one = of(7, 0, INKS[0]);
+    assert_eq!(one, of(7, 0, INKS[0]), "the same three, the same way");
+    for other in [of(7, 1, INKS[0]), of(8, 0, INKS[0]), of(7, 0, INKS[1])] {
+        assert_ne!(one, other, "another number, file or ink");
+    }
+}

@@ -1,0 +1,4 @@
+# The files a test target reads: <target> <input> ...
+# app_icon draws the icon and compares it with the committed pictures and icon file of icons/
+# (tests/app_icon.rs: folder(), png_path(), ico_path()); it names no workspace crate and includes nothing.
+app_icon icons/

@@ -1,0 +1,21 @@
+---
+covers: cmd:substrate.kind
+related: inks, rotate-mirror-back-side
+words: substrate, paper, board, kraft, film, clear film, transparent, metallized, foil, paper white, media color
+---
+# Substrate
+
+Show the inks on the material they print on: paper or board, clear film or metallized film, in a color you choose.
+
+## How to use
+
+1. In the {panel:view.inks} section, click the Substrate row at the top of the list.
+2. Choose the kind: Paper or board, Clear film or Metallized film. Each kind comes in its default color.
+3. To match your material, set its color in RGB or in Lab; for clear film, the color is its tint.
+4. {cmd:substrate.reset} shows the inks on white paper again.
+
+## Good to know
+
+- The substrate's color is multiplied under the inks. Nothing in the document changes.
+- On the back side, the substrate is what lies behind the print: see {page:rotate-mirror-back-side}.
+- The status line tells when the substrate differs from white paper.

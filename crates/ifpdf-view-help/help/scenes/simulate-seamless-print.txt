@@ -1,0 +1,9 @@
+# Simulate Seamless Print on the pattern: the copies around it and the seam.
+sample seamless
+window 1000 640
+run repeat.on {"on":true}
+crop window
+callout 1 check repeat.on
+callout 2 page 291.97 150
+alt en With Simulate Seamless Print on by its icon (1) in Quality Control, a pattern repeats all around the page, and seam lines show where the copies meet (2).
+alt ru Включена «Имитация бесшовной печати» значком (1) в разделе «Контроль качества»: узор повторяется вокруг страницы, а линии шва показывают стыки копий (2).

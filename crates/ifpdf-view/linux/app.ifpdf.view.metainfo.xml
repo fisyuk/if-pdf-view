@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.ifpdf.view</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <name>ifPDF View</name>
+  <summary>View production PDF for print</summary>
+  <description>
+    <p>ifPDF View is a free, open-source viewer of PDF documents made for print production.</p>
+    <p>It is a native program for macOS, Windows and Linux.</p>
+  </description>
+  <url type="homepage">https://ifpdf.app</url>
+  <launchable type="desktop-id">app.ifpdf.view.desktop</launchable>
+  <provides>
+    <mediatype>application/pdf</mediatype>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-18" type="development"/>
+  </releases>
+</component>

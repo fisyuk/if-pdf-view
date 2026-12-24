@@ -1,0 +1,10 @@
+# The Inkspector's reading on the label's heavy patch.
+sample label
+window 1000 640
+run tool.pick {"id":"view.meter"}
+run meter.point {"page":1,"x":246,"y":91,"add":false}
+crop window
+callout 1 button view.meter
+callout 2 page 246 91
+alt en With the Inkspector picked (1), a point on the black patch of a label (2) has a box beside it listing each ink in percent and the total.
+alt ru Выбран «Инкспектор» (1): у точки на чёрной плашке этикетки (2) открыто окошко с каждой краской в процентах и их суммой.

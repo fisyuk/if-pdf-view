@@ -1,0 +1,32 @@
+---
+covers: check:view.overlap
+related: simulate-misregistration, tape-measure, inks
+words: overprint, overprinting, trapping, trap, spread, choke, ink overlap, knockout, multiple inks, overprint preview
+---
+# Highlight Overprints
+
+Marks the places where inks lie over each other, so every overprint and every trap of the page shows at once.
+
+{scene:highlight-overprints}
+
+## How to use
+
+1. In the {panel:view.quality} section, click {check:view.overlap} (1).
+2. The places where any number of inks lie over each other show in the mark color (2); the rest of the page fades.
+3. Click Add a number of inks to mark the places of exactly 2, 3 or 4 inks, or of four and more as "4+", each row in a color of its own.
+4. Close a row's eye to stop marking its places; click its color to choose any other.
+5. Zoom in on a trap and measure its width with {tool:view.tape}.
+
+## Settings
+
+| Setting | What it does | Range |
+|---|---|---|
+| Any number of inks | The first row: every place of two or more inks. | on, off |
+| Number of inks | A row's number of inks; its color stays when the number changes. | 2 to 999, or "4+" |
+| Fading | How much the rest of the artwork fades. | 0 to 100 % |
+
+## Good to know
+
+- The page is checked at the view's resolution, without edge smoothing. A line one pixel wide may be only a joint of two shapes or a narrow gap between them: zoom in, and a real overlap grows wider.
+- A pixel counts the ink of every shape that touches it, so a narrow line between two places may take the color of a greater number. Inside images and small letters a pixel may count fewer. Zoom in to tell.
+- Ink under 0.4 % does not count.

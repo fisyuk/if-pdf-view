@@ -1,0 +1,204 @@
+//! Commands of ifPDF View: the one registry of everything the application can do (principle 4),
+//! hot keys, the texts of the interface, the job layer for long work and the extension points
+//! through which View's own features and an extension register.
+//!
+//! It never depends on the toolkit (G1), so an extension's commands run on a server. It takes the
+//! host, document and drawing crates for the session's documents and pictures.
+//!
+//!
+//!
+//! - G1, the screen fence: only the Window crate `ifpdf-view` depends, in any way, on the
+//!   toolkit, windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`,
+//!   `vello*`, `muda`, `accesskit*`); every other crate builds and tests with no display.
+//! - G2, the contract stands alone: `ifpdf-view-host` depends on no engine crate and no other
+//!   crate of View.
+//! - G3, foreign types stay inside: no public item names a type of the toolkit, the graphics
+//!   layer or the platform; types of `serde`, `serde_json` and `schemars` are the allowed data
+//!   border.
+//! - G4, lints and panics: no `unsafe`; outside tests no `unwrap`, `expect`, `panic!` or
+//!   indexing that can panic; panics unwind, and the job and command borders catch them.
+//!
+//!
+//!
+//!
+//!
+//!
+
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+mod around;
+mod arrangement;
+mod availability;
+mod builtin;
+pub mod display;
+mod error;
+mod extension;
+mod frame_tool;
+mod gauge;
+mod guest;
+mod history;
+mod info;
+mod inks;
+pub mod jobs;
+mod keys;
+mod layers;
+pub mod log_rows;
+mod map;
+mod methods;
+pub mod milestones;
+mod navigator;
+mod panels;
+mod prepare;
+pub mod problem;
+pub mod recent;
+mod registry;
+pub mod reopen;
+mod session;
+mod split;
+mod substrate;
+mod tape;
+mod texts;
+pub mod units;
+pub mod updates;
+mod view;
+mod viewing;
+
+pub use around::{Around, RestOrder};
+pub use arrangement::{
+    ARRANGEMENT_RESET, Arrangement, DRAWER_WIDTH, LANGUAGES, PAGE_GO, PIECE_SIZES, SECTION_FOLD,
+    SECTION_FULL, SECTION_MOVE, SIDE_WIDTH, SectionState, TILE_DISK_GIB, TILE_MEMORY_MIB,
+    TOOL_PICK, WINDOW_DRAWER, WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR, WINDOW_WIDTH,
+    visible_drawers, visible_sections,
+};
+pub use availability::{AbsentRow, Action, Availability, Offer, Unavailable};
+pub use builtin::{
+    ABOUT, BUILT_IN, BuiltIn, CLOSE_WINDOW, ENGLISH_TEXTS, HELP_NEWS, HELP_SHORTCUTS, HELP_SHOW,
+    HelpSettings, MINIMIZE, NEW_WINDOW, QUIT, RUSSIAN_TEXTS, ViewExtension, ViewWithout,
+};
+pub use display::{APP_DISPLAY_SIZE, Display, DisplaySizeSettings, KeptDisplay};
+pub use error::{ERROR_CODES, Error};
+pub use ifpdf_view_codes::CodeState;
+pub use ifpdf_view_codes::barcodes::guest::BARCODE;
+
+
+use {
+    ifpdf_view_browse as _, ifpdf_view_codes as _, ifpdf_view_gauge as _, ifpdf_view_marks as _,
+    ifpdf_view_meter as _, ifpdf_view_modes as _, ifpdf_view_press as _, ifpdf_view_seamless as _,
+};
+
+pub use extension::{
+    Aim, BrailleCell, Button, CellLook, Check, CheckGroup, CheckSpec, Content, EntryRow, EntryTab,
+    EntryTabs, ExtSelection, Extension, Fact, Graph, GraphMark, Holding, Hover, Invocation,
+    KeyEvent, Lead, LengthField, Lines, Mark, MenuEntry, NOTE_FIELD, Overlay, PagePoint, PageRect,
+    PaletteGroup, PaletteItem, Panel, PanelContext, PanelPlace, PanelSpec, PanelView, PickOption,
+    PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply, Selection, SelectionKind,
+    Shape, Space, Style, SurfacePoint, Tag, Takes, Text, Tool, ToolContext, ToolFactory, ToolGate,
+    ToolSpec, ToolView, TreatmentPart, TreeItem, TreeNode,
+};
+pub use gauge::{
+    CAPITAL_SHARE, GAUGE, GAUGE_CLEAR, GAUGE_COLOR, GAUGE_DROP, GAUGE_FADING, GAUGE_KEEP,
+    GAUGE_NAME, GAUGE_SET, GAUGE_SHOW, KeptSize, X_SHARE, rest,
+};
+pub use guest::{GuestMaker, Hosted, Origin, OwnPart, SETTINGS_MAX};
+pub use info::{BOXES, INFO_WHOLE, InfoList, InfoState, UNITS};
+pub use inks::{
+    DisplayColor, INK_ALL, INK_ALONE, INK_ALONE_NEXT, INK_ALONE_PREVIOUS, INK_BLACK, INK_COLOR_LAB,
+    INK_COLOR_RESET, INK_COLOR_RGB, INK_KIND, INK_METHOD, INK_ORDER_MOVE, INK_ORDER_RESET,
+    INK_VISIBLE, Inks, ListedInk, ValueSource, host_places,
+};
+pub use keys::{Chord, Key, Mods, Platform, chord_text, key_text, primary_name};
+pub use layers::{
+    LAYER_ALL, LAYER_ALONE, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE, ViewLayers, path_text,
+};
+pub use methods::{KeptMethod, MethodKind, MethodName, built_in_methods};
+pub use navigator::{NAVIGATOR, Navigator, NavigatorAct};
+pub use panels::{
+    BOX_COLORS, DOCUMENT, FONTS, INK_DETAILS, INK_PICKER, INKS, LAYERS, MARK_PICKER, MESSAGES,
+    OBJECTS, PAGES, SUBSTRATE_PICKER, TIMING, TREE_CAP, source_words,
+};
+pub use prepare::{PREPARE_CALL_BYTES, PREPARE_CALLS, PREPARE_SIDE, Prepare};
+pub use recent::{RECENT_MOST, Recent, RecentChange};
+pub use registry::{
+    APPLICATION, Command, CommandId, Effect, Icon, MenuId, MenuPlace, NoOutput, NoSettings,
+    Registry, Spec, ToolbarPlace,
+};
+pub use session::attend::{Attendant, Attending, JobId, JobOf, JobWhen, News, Turn};
+pub use session::barcodes::{
+    BARCODES, BARCODES_COPY, BARCODES_LIST, BARCODES_POPUPS, BARCODES_ROWS, BARCODES_SHOW,
+};
+pub use session::breaks::{BREAK, BREAK_COLOR};
+pub use session::curve::{
+    CHECK_DOT, CURVE_EXTENSIONS, CurveNote, FLEXO_CURVE, FLEXO_PLATES, FLEXO_WAY, StoredCurve,
+};
+pub use session::debug::{APP_DEBUG, DEBUG, DebugSettings};
+pub use session::deeper::{
+    APP_DEEPER, APP_DEEPER_RETICLE, DEEPER_ICON, DEEPER_SIDE, DeeperShown, Reticle, TOOL_DEEPER,
+};
+pub use session::flexo::{FLEXO, FLEXO_GRAPH, FLEXO_PRINTS, FLEXO_RANGE};
+pub use session::held_frame::FrameState;
+pub use session::meter::{
+    Carried, Live, METER, METER_AREA, METER_CLEAR, METER_ICON, METER_LIVE, METER_MODE, METER_POINT,
+    METER_POINTS, METER_PPI_SET, MeterMark, MeterMode, MeterState, Reading,
+};
+pub use session::misregistration::{MISREGISTRATION, MISREGISTRATION_AGAIN, MISREGISTRATION_APART};
+pub use session::modes::{Mode, PREVIEW, WIREFRAME};
+pub use session::omitted::{
+    OMITTED_LIST, OMITTED_OTHERS, OMITTED_ROWS, OMITTED_SHOW, REPAIRED_LIST, REPAIRED_SHOW,
+};
+pub use session::open_files::OpenFiles;
+pub use session::overlaps::OVERLAP;
+pub use session::panel_window::WindowContent;
+pub use session::picture::{
+    PagePicture, PanelPicture, PictureAct, PictureDo, PictureOf, PictureSize,
+};
+pub use session::quality::{CHECK_PICK, COVERAGE, ColorPick, MarkColor, MarkPick, QUALITY};
+pub use session::repeat::{
+    INK_STEPS, OVERHANG, OWN_FRAMES, PLATE_TRIM, REPEAT_BY, REPEAT_COLOR, REPEAT_COPIES,
+    REPEAT_FAULTS, REPEAT_INK, REPEAT_LINES, REPEAT_ON, REPEAT_OVERHANG, REPEAT_OWN, REPEAT_SIZE,
+    REPEAT_STAGGER, REPEAT_STEP, REPEAT_TRIM, RepeatBox, RepeatCopies,
+};
+pub use session::settings::{
+    APP_CACHE_CLEAR, APP_CACHE_DISK, APP_CACHE_FREE, APP_CACHE_MEMORY, APP_EXTENSION,
+    APP_EXTENSIONS, APP_LANGUAGE, APP_PIECE, APP_SETTINGS, APP_WHEEL, DiskGib, LanguageChoice,
+    MemoryMib, PieceSize, Refused, SettingsTab, WheelDoes, WheelHeld, WheelSettings, gib_bytes,
+};
+pub use session::smoothing::{
+    APP_SMOOTHING, SMOOTHING, SMOOTHING_GROUP, SMOOTHING_SET, Smoothing, SmoothingMode,
+    SmoothingSetSettings, SmoothingSettings,
+};
+pub use session::timing;
+pub use session::{
+    AppWindow, Pressure, RunContext, Session, Source, WindowId, WindowRequest, path_refused,
+};
+pub use split::{CallMark, CallRule, Estimate};
+pub use substrate::{
+    SUBSTRATE_COLOR_LAB, SUBSTRATE_COLOR_RGB, SUBSTRATE_KIND, SUBSTRATE_RESET, ViewSubstrate,
+};
+pub use tape::{
+    Measure, TAPE, TAPE_CLEAR, TAPE_SET, TAPE_SHOW, angle_text, end_point, inside, measure,
+};
+pub use texts::{Language, TextKey, Texts};
+pub use units::Units;
+pub use view::{Area, DocumentId, DrawState, MAX_LEVEL, MIN_LEVEL, Orientation, View, Zoom};
+pub use viewing::{
+    AreaPoint, BACK, BackSettings, DRAW_STOP, FactorSettings, HAND, HAND_ICON, MAGNIFIER,
+    MAGNIFIER_ICON, MIRROR, MirrorSettings, NaturalSettings, OPEN, ORIENTATION_RESET, OpenSettings,
+    PAGE_FIELD, PAGE_FIRST, PAGE_LAST, PAGE_NEXT, PAGE_PREVIOUS, PAN, PLACE_NEXT, PLACE_PREVIOUS,
+    PanSettings, PpiSettings, RECENT_CLEAR, RectSettings, TURN_CLOCKWISE, TURN_COUNTERCLOCKWISE,
+    UNITS_FIELD, ZOOM_FIELD, ZOOM_FIT, ZOOM_IN, ZOOM_NATURAL, ZOOM_OUT, ZOOM_PIXELS, ZOOM_RECT,
+    ZOOM_SET, ZoomSetSettings,
+};
+
+#[cfg(test)]
+mod hang_tests;
+#[cfg(test)]
+mod open_files_tests;

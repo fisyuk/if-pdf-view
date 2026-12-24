@@ -1,0 +1,1977 @@
+//! The application's settings: `app.piece`,
+//! `app.language`, `app.cache.memory`, `app.cache.disk` and `app.cache.clear` (`app.smoothing`
+//! lives with the smoothing), each applied at once and written to the start arrangement and
+//! every frame's. No menu place; none is offered to the MCP server. `app.wheel` sets what the
+//! mouse wheel does alone, with Shift and with Primary: three
+//! words of the arrangement, read by [`Session::wheel_does`] where every tool's wheel goes
+//! (`viewing::wheel`), shown as the last three rows of the View tab.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use ifpdf_view_drawing::{Dropped, FREED_AT_ONCE};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::{Deserialize, Serialize};
+
+use serde_json::json;
+
+use super::{AppWindow, RunContext, Session, WindowId, WindowRequest};
+use crate::arrangement::{Arrangement, NO_TILE_MEMORY, TILE_DISK_GIB, TILE_MEMORY_MIB};
+use crate::availability::Lacking;
+use crate::display::{Display, Measure};
+use crate::extension::{LengthField, PickOption, Takes};
+use crate::guest::{Hosted, Origin};
+use crate::info::UNITS;
+use crate::methods::{MethodKind, MethodName, Methods, built_in_methods};
+use crate::registry::{Command, CommandId, Icon, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
+use crate::split::CallRule;
+use crate::texts::{Language, TextKey};
+use crate::units::Units;
+use crate::{Chord, Key, Mods};
+use crate::{Content, Error, Invocation, Registrar, Text};
+
+/// `app.settings`: the Settings window, Primary+Comma; `menu.rs` places it per platform.
+pub const APP_SETTINGS: CommandId = CommandId::new("app.settings");
+/// `app.extensions`: the Settings window at its Extensions tab.
+///
+pub const APP_EXTENSIONS: CommandId = CommandId::new("app.extensions");
+/// `app.extension`: an extension switched on or off, an application setting.
+pub const APP_EXTENSION: CommandId = CommandId::new("app.extension");
+/// `app.piece`: the setting Piece Size; redraws the window it runs in.
+pub const APP_PIECE: CommandId = CommandId::new("app.piece");
+/// `app.language`: the interface's language.
+pub const APP_LANGUAGE: CommandId = CommandId::new("app.language");
+/// `app.cache.memory`: the memory cache's bound.
+pub const APP_CACHE_MEMORY: CommandId = CommandId::new("app.cache.memory");
+/// `app.cache.disk`: the disk store's bound.
+pub const APP_CACHE_DISK: CommandId = CommandId::new("app.cache.disk");
+/// `app.wheel`: what the mouse wheel does with a modifier held or none.
+pub const APP_WHEEL: CommandId = CommandId::new("app.wheel");
+/// The commands of the library of printing methods.
+pub const APP_METHOD_ADD: CommandId = CommandId::new("app.method.add");
+pub const APP_METHOD_KIND: CommandId = CommandId::new("app.method.kind");
+pub const APP_METHOD_REMOVE: CommandId = CommandId::new("app.method.remove");
+/// `app.prepare`: "Prepare on Open", on or off; no menu
+/// place, no chord, no MCP tool.
+pub const APP_PREPARE: CommandId = CommandId::new("app.prepare");
+/// `app.cache.clear`: drops the drawn pieces no window shows, in memory and on disk.
+pub const APP_CACHE_CLEAR: CommandId = CommandId::new("app.cache.clear");
+/// `app.cache.free`: whether closing a document's last window drops its cached tiles.
+pub const APP_CACHE_FREE: CommandId = CommandId::new("app.cache.free");
+
+/// A Piece Size: Auto (the measured rule) or the side of one call's block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum PieceSize {
+    /// The split rule chooses per need from the page's measured cost.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// Blocks of 256.
+    #[serde(rename = "256")]
+    Side256,
+    /// Blocks of 512.
+    #[serde(rename = "512")]
+    Side512,
+    /// Blocks of 1024.
+    #[serde(rename = "1024")]
+    Side1024,
+}
+
+impl PieceSize {
+    /// The choices in the Settings window's order.
+    pub const ALL: [PieceSize; 4] = [
+        PieceSize::Auto,
+        PieceSize::Side256,
+        PieceSize::Side512,
+        PieceSize::Side1024,
+    ];
+
+    /// The stored value: 0 for Auto, else the side.
+    pub fn side(self) -> u32 {
+        match self {
+            PieceSize::Auto => 0,
+            PieceSize::Side256 => 256,
+            PieceSize::Side512 => 512,
+            PieceSize::Side1024 => 1024,
+        }
+    }
+
+    /// The choice of a stored value; any other is Auto.
+    pub fn of(side: u32) -> PieceSize {
+        PieceSize::ALL
+            .into_iter()
+            .find(|size| size.side() == side)
+            .unwrap_or_default()
+    }
+
+    /// The settings' name: `auto` or the side.
+    pub fn name(self) -> &'static str {
+        match self {
+            PieceSize::Auto => "auto",
+            PieceSize::Side256 => "256",
+            PieceSize::Side512 => "512",
+            PieceSize::Side1024 => "1024",
+        }
+    }
+}
+
+/// The settings of `app.prepare`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareSettings {
+    pub on: bool,
+}
+
+/// The settings of `app.method.add`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddMethodSettings {
+    pub name: String,
+    /// What the field's Enter adds; without it nothing is added.
+    #[serde(default)]
+    pub entered: bool,
+}
+
+/// The settings of `app.method.kind`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MethodKindSettings {
+    pub method: String,
+    pub kind: MethodKind,
+}
+
+/// The settings of `app.method.remove`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveMethodSettings {
+    pub method: String,
+}
+
+/// The settings of `app.cache.free`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FreeOnCloseSettings {
+    pub on: bool,
+}
+
+/// The settings of `app.piece`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PieceSettings {
+    pub size: PieceSize,
+}
+
+/// What is held while the mouse wheel turns: Primary, Shift with it or not, is
+/// `Primary`; Alt and Control change nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum WheelHeld {
+    #[default]
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "shift")]
+    Shift,
+    #[serde(rename = "primary")]
+    Primary,
+}
+
+impl WheelHeld {
+    /// The rows' order in Settings › View.
+    pub const ALL: [WheelHeld; 3] = [WheelHeld::None, WheelHeld::Shift, WheelHeld::Primary];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            WheelHeld::None => "none",
+            WheelHeld::Shift => "shift",
+            WheelHeld::Primary => "primary",
+        }
+    }
+
+    /// The row's first value: up and down, Shift left and right, Primary
+    /// zooms, as before.
+    pub fn first(self) -> WheelDoes {
+        match self {
+            WheelHeld::None => WheelDoes::UpDown,
+            WheelHeld::Shift => WheelDoes::LeftRight,
+            WheelHeld::Primary => WheelDoes::Zoom,
+        }
+    }
+}
+
+/// What a turn of the mouse wheel does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum WheelDoes {
+    #[default]
+    #[serde(rename = "up-down")]
+    UpDown,
+    #[serde(rename = "left-right")]
+    LeftRight,
+    #[serde(rename = "zoom")]
+    Zoom,
+}
+
+impl WheelDoes {
+    /// The options' order in each row.
+    pub const ALL: [WheelDoes; 3] = [WheelDoes::UpDown, WheelDoes::LeftRight, WheelDoes::Zoom];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            WheelDoes::UpDown => "up-down",
+            WheelDoes::LeftRight => "left-right",
+            WheelDoes::Zoom => "zoom",
+        }
+    }
+
+    /// The value of a stored word; another word, the row's first value: a word of a later build
+    /// must not refuse the whole form.
+    pub fn of(word: &str, held: WheelHeld) -> WheelDoes {
+        WheelDoes::ALL
+            .into_iter()
+            .find(|does| does.name() == word)
+            .unwrap_or(held.first())
+    }
+}
+
+/// The settings of `app.wheel`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WheelSettings {
+    pub held: WheelHeld,
+    pub does: WheelDoes,
+}
+
+/// An interface language.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum LanguageChoice {
+    #[default]
+    #[serde(rename = "en")]
+    English,
+    #[serde(rename = "ru")]
+    Russian,
+}
+
+impl LanguageChoice {
+    /// The choices in the Settings window's order.
+    pub const ALL: [LanguageChoice; 2] = [LanguageChoice::English, LanguageChoice::Russian];
+
+    /// The stored tag.
+    pub fn tag(self) -> &'static str {
+        match self {
+            LanguageChoice::English => "en",
+            LanguageChoice::Russian => "ru",
+        }
+    }
+
+    /// The choice's name in its own language, never translated.
+    pub fn own_name(self) -> &'static str {
+        match self {
+            LanguageChoice::English => "English",
+            LanguageChoice::Russian => "Русский",
+        }
+    }
+}
+
+/// The settings of `app.language`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LanguageSettings {
+    pub language: LanguageChoice,
+}
+
+/// A number of a fixed list, refused outside it by the schema and the reading.
+macro_rules! listed {
+    ($name:ident, $list:expr, $default:expr, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(try_from = "u32", into = "u32")]
+        pub struct $name(pub u32);
+
+        impl Default for $name {
+            fn default() -> $name {
+                $name($default)
+            }
+        }
+
+        impl TryFrom<u32> for $name {
+            type Error = String;
+
+            fn try_from(value: u32) -> Result<$name, String> {
+                if $list.contains(&value) {
+                    Ok($name(value))
+                } else {
+                    Err(format!("{value} is not one of {:?}", $list))
+                }
+            }
+        }
+
+        impl From<$name> for u32 {
+            fn from(value: $name) -> u32 {
+                value.0
+            }
+        }
+
+        impl JsonSchema for $name {
+            fn schema_name() -> Cow<'static, str> {
+                Cow::Borrowed(stringify!($name))
+            }
+
+            fn json_schema(_: &mut SchemaGenerator) -> Schema {
+                json_schema!({ "type": "integer", "enum": $list })
+            }
+        }
+    };
+}
+
+listed!(
+    MemoryMib,
+    TILE_MEMORY_MIB,
+    1024,
+    "A Memory Cache size in MiB."
+);
+listed!(DiskGib, TILE_DISK_GIB, 4, "A Disk Cache size in GiB.");
+
+/// The settings of `app.cache.memory`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySettings {
+    /// The size in MiB; 0: Unlimited, up to half of the machine's memory.
+    pub mib: MemoryMib,
+}
+
+/// The settings of `app.cache.disk`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiskSettings {
+    pub gib: DiskGib,
+}
+
+/// The Memory Cache of no size of its own: half of the machine's memory.
+const UNLIMITED: u32 = 0;
+/// The largest Memory Cache in MiB offered whatever the machine's memory.
+const MEMORY_ALWAYS: u32 = 4096;
+/// The default Memory Cache in MiB where Unlimited is not offered.
+const MEMORY_DEFAULT: u32 = 1024;
+/// What Unlimited leaves the tiles, in bytes, however much the kept stores hold: less would draw
+/// the shown page again and again.
+const TILES_LEAST: u64 = 1 << 30;
+
+/// The Memory Cache choices on a machine of `memory` bytes, the largest last: the sizes
+/// up to [`MEMORY_ALWAYS`]; a larger one under half of the memory; Unlimited where that half is
+/// over [`MEMORY_ALWAYS`].
+pub(crate) fn memory_offered(memory: Option<u64>) -> Vec<u32> {
+    let half = memory.map_or(0, |bytes| bytes / 2);
+    let under_half = |mib: u32| u64::from(mib) << 20 < half;
+    (TILE_MEMORY_MIB.into_iter())
+        .filter(|&mib| match mib {
+            UNLIMITED => under_half(MEMORY_ALWAYS),
+            size => size <= MEMORY_ALWAYS || under_half(size),
+        })
+        .collect()
+}
+
+/// The choice a stored `mib` works as on a machine of `memory` bytes: itself where it is offered,
+/// else the largest offered; with none made, Unlimited where it is offered, else
+/// [`MEMORY_DEFAULT`].
+pub(crate) fn memory_choice(mib: u32, memory: Option<u64>) -> u32 {
+    let offered = memory_offered(memory);
+    match offered.last() {
+        _ if offered.contains(&mib) => mib,
+        Some(&largest) if mib != NO_TILE_MEMORY || largest == UNLIMITED => largest,
+        _ => MEMORY_DEFAULT,
+    }
+}
+
+/// The memory cache's bound in bytes for a stored `mib` on a machine of `memory` bytes; for
+/// Unlimited, before the kept stores' share ([`Session::fit_tile_memory`]).
+pub(crate) fn memory_bound(mib: u32, memory: Option<u64>) -> u64 {
+    match memory_choice(mib, memory) {
+        UNLIMITED => memory.map_or(0, |bytes| bytes / 2),
+        size => u64::from(size) << 20,
+    }
+}
+
+/// The bytes of a bound in GiB.
+pub fn gib_bytes(gib: u32) -> u64 {
+    u64::from(gib) << 30
+}
+
+impl Session {
+    /// Changes the application settings by `set` in the start arrangement and every frame's,
+    /// marked for the store when one changed.
+    pub(crate) fn set_application(&mut self, set: impl Fn(&mut Arrangement)) {
+        let mut changed = false;
+        for arrangement in std::iter::once(&mut self.start)
+            .chain(self.frames.values_mut().map(|frame| &mut frame.arrangement))
+        {
+            let before = arrangement.clone();
+            set(arrangement);
+            changed |= *arrangement != before;
+        }
+        self.changed |= changed;
+        if changed {
+            self.remake_methods();
+        }
+    }
+
+    /// What the mouse wheel does with `held`, the stored setting's.
+    pub fn wheel_does(&self, held: WheelHeld) -> WheelDoes {
+        let start = &self.start;
+        let word = match held {
+            WheelHeld::None => &start.wheel,
+            WheelHeld::Shift => &start.wheel_shift,
+            WheelHeld::Primary => &start.wheel_primary,
+        };
+        WheelDoes::of(word, held)
+    }
+
+    /// The View tab's three rows of the wheel, after Reticle; the third's label and the note
+    /// under it name the primary modifier as the menus do.
+    fn wheel_rows(&self) -> Vec<Content> {
+        let primary = crate::keys::primary_name(crate::Platform::current()).to_string();
+        let with_key = |message: &str| Text::Message {
+            key: TextKey::message(message),
+            args: vec![("key", primary.clone())],
+        };
+        WheelHeld::ALL
+            .into_iter()
+            .map(|held| {
+                let label = match held {
+                    WheelHeld::None => key("settings-wheel"),
+                    WheelHeld::Shift => key("settings-wheel-shift"),
+                    WheelHeld::Primary => with_key("settings-wheel-primary"),
+                };
+                let options = WheelDoes::ALL
+                    .into_iter()
+                    .map(|does| {
+                        let words = json!({ "held": held.name(), "does": does.name() });
+                        let text = key(&format!("settings-wheel-{}", does.name()));
+                        (text, invocation(APP_WHEEL, words))
+                    })
+                    .collect();
+                let done = self.wheel_does(held);
+                let chosen = WheelDoes::ALL.iter().position(|does| *does == done);
+                Content::Setting {
+                    label: label.clone(),
+                    control: Box::new(Content::Choice {
+                        label,
+                        options,
+                        chosen,
+                    }),
+                    note: (held == WheelHeld::Primary).then(|| with_key("settings-note-wheel")),
+                }
+            })
+            .collect()
+    }
+
+    /// The interface's language, the stored setting's.
+    pub fn language(&self) -> Language {
+        if self.start.language == LanguageChoice::Russian.tag() {
+            Language::RUSSIAN
+        } else {
+            Language::ENGLISH
+        }
+    }
+
+    /// The unit of the lengths shown, the stored setting's.
+    pub fn units(&self) -> Units {
+        Units::of(&self.start.units)
+    }
+
+    /// Where a click on the toolbar's units goes: between millimeters and inches, and from points
+    /// to the last of the two in this run.
+    pub fn units_turn(&self) -> Units {
+        match self.units() {
+            Units::Millimeters => Units::Inches,
+            Units::Inches => Units::Millimeters,
+            Units::Points => self.units_back,
+        }
+    }
+
+    /// `view.units`: the setting and the unit of every open view.
+    pub(crate) fn set_units(&mut self, unit: Units) {
+        let before = self.units();
+        if before != Units::Points {
+            self.units_back = before;
+        }
+        self.set_application(|arrangement| arrangement.units = unit.short().to_string());
+        for view in self.views.values_mut() {
+            view.units = unit;
+        }
+    }
+
+    /// Whether the disk store's thread has work in hand (a Clear, a new bound, writes): the
+    /// Memory tab's in-use line may still change with no event of its own.
+    pub fn disk_settling(&self) -> bool {
+        self.cache
+            .store()
+            .is_some_and(ifpdf_view_drawing::TileStore::busy)
+    }
+
+    /// The stored Piece Size.
+    pub fn piece(&self) -> PieceSize {
+        PieceSize::of(self.start.piece)
+    }
+
+    /// The place of the stored Piece Size among [`piece_options`].
+    pub(crate) fn piece_chosen(&self) -> Option<usize> {
+        PieceSize::ALL.iter().position(|size| *size == self.piece())
+    }
+
+    /// `app.piece`: the setting and the rule of every next call; the window it runs in draws
+    /// its view again from scratch.
+    pub(crate) fn set_piece(&mut self, window: Option<WindowId>, size: PieceSize) {
+        self.call_rule = match size {
+            PieceSize::Auto => CallRule::Measured,
+            fixed => CallRule::Blocks(fixed.side()),
+        };
+        self.set_application(|arrangement| arrangement.piece = size.side());
+        if let Some(window) = window {
+            self.redraw(window);
+        }
+    }
+
+    /// `app.prepare`: "Prepare on Open" stored and applied: `Open` for on, `Rest` for off.
+    pub(crate) fn choose_prepare(&mut self, on: bool) {
+        self.set_application(|arrangement| arrangement.prepare = on);
+        self.set_prepare(if on {
+            crate::Prepare::Open
+        } else {
+            crate::Prepare::Rest
+        });
+    }
+
+    /// A Piece Size redraw: the smoothing switch's restart, the shown image dropped, the
+    /// window's kept composites dropped,
+    /// and the window's lookups limited to the tiles it receives
+    /// from now on; no cache is emptied.
+    pub(crate) fn redraw(&mut self, window: WindowId) {
+        self.restart_smoothing(window);
+        if let Some(view) = self.views.get_mut(&window) {
+            view.composites_kept.clear();
+            view.shown = None;
+            view.shown_key = None;
+            view.shown_treatment = None;
+            view.shown_quick = false;
+            view.fresh = Some(HashSet::new());
+            view.redraws += 1;
+        }
+    }
+
+    /// `app.cache.memory`: the memory cache's bound, applied at once.
+    pub(crate) fn set_tile_memory(&mut self, mib: u32) {
+        self.set_application(|arrangement| arrangement.tile_memory_mib = mib);
+        self.bound_tile_memory();
+    }
+
+    /// The memory cache bounded by the stored Memory Cache on this machine, or by its default: for
+    /// a cache just set too.
+    pub fn bound_tile_memory(&mut self) {
+        let (mib, memory) = (self.start.tile_memory_mib, self.machine_memory);
+        let bound = memory_bound(mib, memory);
+        self.unlimited = (memory_choice(mib, memory) == UNLIMITED).then_some(bound);
+        let bound = self.shared_bound(self.kept_held()).unwrap_or(bound);
+        let dropped = self.cache.set_bound_later(bound);
+        if !dropped.is_empty() {
+            let off = dropped.len() > FREED_AT_ONCE;
+            self.drop_and_reclaim(dropped, off);
+        }
+    }
+
+    /// Under Unlimited, the tiles' bound beside documents' kept stores holding `held`: they share
+    /// the half of the memory, the tiles never under [`TILES_LEAST`].
+    fn shared_bound(&self, held: u64) -> Option<u64> {
+        let half = self.unlimited?;
+        Some(half.saturating_sub(held).max(TILES_LEAST))
+    }
+
+    /// Gives the tiles their share of Unlimited ([`Session::shared_bound`]), at every poll. No
+    /// reclaim follows the tiles let go: with a full cache that would be a purge at each poll, in
+    /// the middle of the drawing, of memory the next tiles take again.
+    pub(crate) fn fit_tile_memory(&self, held: u64) {
+        if let Some(bound) = self.shared_bound(held)
+            && self.cache.bound() != bound
+        {
+            self.cache.set_bound(bound);
+        }
+    }
+
+    /// The contents of the documents left out of `shown`, but for one another document has.
+    pub(crate) fn closed_contents(&self, shown: &[crate::DocumentId]) -> HashSet<[u8; 32]> {
+        let hashes = |kept: bool| -> HashSet<[u8; 32]> {
+            (self.documents.iter())
+                .filter(|(id, _)| shown.contains(id) == kept)
+                .map(|(_, open)| open.document.hash())
+                .collect()
+        };
+        &hashes(false) - &hashes(true)
+    }
+
+    /// The memory cache lets go of the documents left out of `shown`, but for one whose
+    /// content another document has; the disk store keeps their tiles.
+    pub(crate) fn forget_tiles(&self, shown: &[crate::DocumentId]) -> Vec<Dropped> {
+        (self.closed_contents(shown).iter())
+            .map(|hash| self.cache.forget_later(hash))
+            .collect()
+    }
+
+    /// `app.cache.free`: whether a closed document's tiles leave the memory cache. Turned on, it
+    /// lets go at once of the tiles of the documents closed while it was off.
+    pub(crate) fn set_free_on_close(&mut self, on: bool) {
+        self.set_application(|arrangement| arrangement.free_on_close = on);
+        if !on {
+            return;
+        }
+        let open: HashSet<[u8; 32]> = (self.documents.values())
+            .map(|open| open.document.hash())
+            .collect();
+        let dropped: Vec<Dropped> = (std::mem::take(&mut self.closed_kept).difference(&open))
+            .map(|hash| self.cache.forget_later(hash))
+            .collect();
+        let tiles: usize = dropped.iter().map(Dropped::len).sum();
+        if tiles > 0 {
+            self.drop_and_reclaim(dropped, tiles > FREED_AT_ONCE);
+        }
+    }
+
+    /// `app.cache.disk`: the disk store's bound, applied at once by its thread.
+    pub(crate) fn set_tile_disk(&mut self, gib: u32) {
+        self.set_application(|arrangement| arrangement.tile_disk_gib = gib);
+        if let Some(store) = self.cache.store() {
+            store.set_bound(gib_bytes(gib));
+        }
+    }
+
+    /// `app.cache.clear`: drops every tile no window holds from memory and every file of the
+    /// disk store; what the windows show stays. The levels drawn ahead went with the
+    /// files: each window's are stopped and drawn again at rest, each document's
+    /// disk share counted from nothing.
+    pub(crate) fn clear_tile_caches(&mut self) {
+        let dropped = self.cache.trim_later();
+        let off = dropped.len() > FREED_AT_ONCE;
+        self.drop_and_reclaim(dropped, off);
+        if let Some(store) = self.cache.store() {
+            store.clear();
+        }
+        for window in self.windows.clone() {
+            self.stop_prepare(window);
+            if let Some(view) = self.views.get_mut(&window) {
+                view.prepare.done.clear();
+            }
+        }
+        for open in self.documents.values_mut() {
+            open.prepare_bytes = 0;
+            open.prepare_capped = false;
+        }
+    }
+}
+
+/// The settings of `app.settings`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TabSettings {
+    /// The tab to show: `view`, `log`, `language`, `memory`, `extensions` or the id of an
+    /// extension's; left out, the window opens on its first and keeps the one it shows.
+    #[serde(default)]
+    pub tab: Option<String>,
+}
+
+/// `app.settings`: no MCP tool, a window means nothing to an MCP client.
+struct ShowSettings;
+
+impl Command for ShowSettings {
+    type Settings = TabSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        // Its macOS place, after About; off macOS `menu.rs` puts it in Edit.
+        Spec::new(APP_SETTINGS)
+            .menu(MenuPlace::new(MenuId::Application, 1, 0))
+            .chord(Chord::new(Mods::PRIMARY, Key::Comma))
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: TabSettings) -> Result<NoOutput, Error> {
+        let session = cx.session();
+        let tab = (settings.tab.as_deref())
+            .map(|id| session.settings_tab(id))
+            .transpose()?;
+        session.asked_settings(tab);
+        cx.request(WindowRequest::Show(AppWindow::Settings));
+        Ok(NoOutput {})
+    }
+}
+
+/// `app.extensions`: right after Settings… (its macOS place; off macOS `menu.rs` puts it in Edit
+/// after Settings…). Not offered to MCP, since it opens a window.
+struct ShowExtensions;
+
+impl Command for ShowExtensions {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_EXTENSIONS).menu(MenuPlace::new(MenuId::Application, 1, 1))
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+        cx.session().asked_settings(Some(SettingsTab::Extensions));
+        cx.request(WindowRequest::Show(AppWindow::Settings));
+        Ok(NoOutput {})
+    }
+}
+
+/// The settings of `app.extension`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionSettings {
+    /// The extension's id.
+    pub id: String,
+    pub on: bool,
+}
+
+/// `app.extension`: an application setting, as `app.language` is; not offered to MCP.
+struct SwitchExtension;
+
+impl Command for SwitchExtension {
+    type Settings = ExtensionSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_EXTENSION)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, s: ExtensionSettings) -> Result<NoOutput, Error> {
+        for asked in cx.session().set_extension(&s.id, s.on)? {
+            cx.request(asked);
+        }
+        Ok(NoOutput {})
+    }
+}
+
+impl Session {
+    /// Switches the extension `id` on or off for every window and the next start. Off, its
+    /// tool in hand gives way to the Hand, its quality control tool on in a window goes off and
+    /// its work ends ([`Session::extension_ended`]), which gives what the windows are asked for.
+    /// Refuses an id [`Session::switchable`] does not know (`command.settings`) and one that cannot
+    /// be used now, whose switch stays as the user left it.
+    pub(crate) fn set_extension(
+        &mut self,
+        id: &str,
+        on: bool,
+    ) -> Result<Vec<WindowRequest>, Error> {
+        if !self.switchable(id) {
+            return Err(Error::new("command.settings")
+                .arg("id", APP_EXTENSION.as_str())
+                .arg("reason", format!("no extension “{id}” to switch")));
+        }
+        if self.unavailable(id).is_some() {
+            return Err(self.off_error(id));
+        }
+        Ok(self.turned(id, on, |session| {
+            session.set_application(|a| {
+                if on {
+                    a.extensions.remove(id);
+                } else {
+                    a.extensions.insert(id.to_string(), false);
+                }
+            });
+        }))
+    }
+
+    /// The extension `id` goes on or off by `change`, which makes
+    /// [`Session::extension_on`] answer so: the one path of its switch and of one that cannot be
+    /// used any more or can again. Gives what the windows are asked for.
+    pub(crate) fn turned(
+        &mut self,
+        id: &str,
+        on: bool,
+        change: impl FnOnce(&mut Session),
+    ) -> Vec<WindowRequest> {
+        let asked = match on {
+            true => Vec::new(),
+            false => self.extension_ended(id),
+        };
+        change(self);
+        self.tell_switches();
+        self.switch_reader(id);
+        if !on {
+            self.give_way(|owner| owner == id);
+        }
+        asked
+    }
+
+    /// What the extensions `gone` have in hand and on gives way in every window: a tool to the
+    /// Hand, a quality control tool goes off.
+    pub(crate) fn give_way(&mut self, gone: impl Fn(&str) -> bool) {
+        for window in self.windows.clone() {
+            let tool = self.tool(window).and_then(|tool| self.owner(tool));
+            if tool.is_some_and(&gone) {
+                let _ = self.pick_tool(window, crate::viewing::HAND);
+            }
+            let check = self.views.get(&window).and_then(|view| view.check);
+            if (check.and_then(|check| self.owner(check))).is_some_and(&gone) {
+                self.with_view(window, |view| view.check = None);
+                self.sync_over(window);
+            }
+        }
+    }
+
+    /// The windows once the switch of the extension `id` is told: on, a message that it is off goes
+    /// from every one, whatever it shows. The rest is of the files it reads.
+    /// Off, the reader's instances go, those drawing
+    /// as their calls end, and what is drawn stays; on, a view refused for it draws again, and what
+    /// was searched in vain is searched ([`Session::searched_anew`]).
+    fn switch_reader(&mut self, id: &str) {
+        let on = self.extension_on(id);
+        let off = |error: &Error| error.of_one_off() && error.get("id") == Some(id);
+        for window in self.windows.clone() {
+            let Some(view) = self.views.get_mut(&window) else {
+                continue;
+            };
+            view.message.take_if(|error| on && off(error));
+            let open = view.document.and_then(|id| self.documents.get(&id));
+            let Some(file) = open.and_then(|open| open.document.format()) else {
+                continue;
+            };
+            if file.extension() != id {
+                continue;
+            }
+            file.release();
+            view.ground.refused = None;
+            if matches!(&view.state, crate::DrawState::Refused(error) if off(error)) {
+                super::resume(view);
+            }
+            if on {
+                self.searched_anew(window);
+            }
+        }
+    }
+
+    /// Whether the switch acts on `id`: a registered guest's id; of the built-in extensions,
+    /// whose guests every program registers, those not left out.
+    /// "view", the core's owner, is no extension, so nothing switches the core off.
+    pub(crate) fn switchable(&self, id: &str) -> bool {
+        let built_in = |id: &str| crate::BUILT_IN.iter().any(|extension| extension.id == id);
+        self.guest(id).is_some() || (built_in(id) && !self.left_out(id))
+    }
+
+    /// The guest registered as `id`.
+    pub(crate) fn guest(&self, id: &str) -> Option<&Arc<Hosted>> {
+        self.listing.guests.iter().find(|guest| guest.id() == id)
+    }
+
+    /// The built-in extension `id` was left out of the program and no guest stands in its place
+    /// ([`crate::ViewWithout`]).
+    pub(crate) fn left_out(&self, id: &str) -> bool {
+        self.listing.left_out.contains(&id) && self.guest(id).is_none()
+    }
+
+    fn asked_settings(&mut self, tab: Option<SettingsTab>) {
+        self.settings_asked = (self.settings_asked.0 + 1, tab);
+    }
+
+    /// How many times `app.settings` or `app.extensions` showed the Settings window, and the tab
+    /// the last asked for: a window that has not seen this count shows that tab.
+    pub fn settings_asked(&self) -> (u64, Option<SettingsTab>) {
+        self.settings_asked
+    }
+
+    /// The tab the Settings window shows, View's own too; none while it is closed.
+    pub fn settings_shown(&self) -> Option<SettingsTab> {
+        self.settings_shown
+    }
+
+    /// The Window's way to say which tab its Settings window shows, none once that is closed; what
+    /// an attendant is told of it ([`crate::News::SettingsTab`]) follows from it.
+    pub fn set_settings_shown(&mut self, tab: Option<SettingsTab>) {
+        self.settings_shown = tab;
+    }
+
+    /// The tab shown, if the extension `id` declared it.
+    pub(crate) fn shown_tab_of(&self, id: &str) -> Option<&'static str> {
+        let SettingsTab::Module(tab) = self.settings_shown? else {
+            return None;
+        };
+        let (guest, tab) = self.tab_guest(tab)?;
+        (guest.id() == id).then_some(tab)
+    }
+
+    /// The tabs of the Settings window with their titles: View's own, then those of the extensions
+    /// that are on, in the order they registered. One stopped keeps its tab: there the user reads
+    /// why.
+    pub fn settings_tabs(&self) -> Vec<(SettingsTab, Text)> {
+        let own = self.own_tabs().map(|tab| (tab, tab.title()));
+        let on = (self.listing.guests.iter()).filter(|guest| self.extension_on(guest.id()));
+        let modules = on.flat_map(|guest| {
+            (guest.tabs().iter()).map(|(id, title)| (SettingsTab::Module(id), title.clone()))
+        });
+        own.chain(modules).collect()
+    }
+
+    /// View's own tabs; the updates' only with a source of them.
+    fn own_tabs(&self) -> impl Iterator<Item = SettingsTab> {
+        let updates = self.has_updates();
+        SettingsTab::ALL.into_iter().flat_map(move |tab| {
+            let after = (updates && tab == SettingsTab::Language).then_some(SettingsTab::Updates);
+            [Some(tab), after].into_iter().flatten()
+        })
+    }
+
+    /// The tab `id`, as `app.settings` asks for it: refused where there is none
+    /// (`command.settings`), or while its extension is off or cannot be used.
+    fn settings_tab(&self, id: &str) -> Result<SettingsTab, Error> {
+        if let Some(own) = self.own_tabs().find(|tab| tab.id() == id) {
+            return Ok(own);
+        }
+        let Some((tab, guest)) = self.asked_tab(id) else {
+            return Err(Error::new("command.settings")
+                .arg("id", APP_SETTINGS.as_str())
+                .arg("reason", format!("no tab “{id}”")));
+        };
+        match guest {
+            Some(guest) if !self.extension_on(guest.id()) => Err(self.off_error(guest.id())),
+            _ => Ok(tab),
+        }
+    }
+
+    /// The tab `id` whether it can be shown or not, with the guest it is of; one of View's own has
+    /// none.
+    fn asked_tab(&self, id: &str) -> Option<(SettingsTab, Option<&Arc<Hosted>>)> {
+        if let Some(own) = (SettingsTab::ALL.into_iter()).find(|tab| tab.id() == id) {
+            return Some((own, None));
+        }
+        let (guest, id) = self.tab_guest(id)?;
+        Some((SettingsTab::Module(id), Some(guest)))
+    }
+
+    /// The guest whose tab `id` is, with the id as it keeps it.
+    fn tab_guest(&self, id: &str) -> Option<(&Arc<Hosted>, &'static str)> {
+        (self.listing.guests.iter()).find_map(|guest| {
+            let (own, _) = guest.tabs().iter().find(|(own, _)| *own == id)?;
+            Some((guest, *own))
+        })
+    }
+
+    /// The registrar's way, with its points: each extension's icon, the guests, the refused,
+    /// the built-in extensions left out and who says what cannot be used.
+    pub(crate) fn set_listing(
+        &mut self,
+        icons: HashMap<&'static str, Icon>,
+        guests: Vec<Arc<Hosted>>,
+        refused: Vec<Refused>,
+        left_out: &'static [&'static str],
+        availability: Option<crate::availability::Provider>,
+    ) {
+        self.listing = Listing {
+            lacking: Lacking::default(),
+            icons,
+            guests,
+            refused,
+            left_out,
+        };
+        self.set_availability(availability);
+        self.tell_switches();
+    }
+
+    /// Tells each guest its switch, which the jobs of its formats' readers look at.
+    ///
+    pub(crate) fn tell_switches(&self) {
+        for guest in &self.listing.guests {
+            let id = guest.id();
+            guest.set_off((!self.extension_on(id)).then(|| self.off_error(id)));
+        }
+    }
+
+    /// The Extensions tab: the note, then a row of name and switch and a row of what it
+    /// does for each built-in extension registered, in the palette's order, a module's in the place
+    /// of the one it stands for; then a module's others in the order they registered, then what the
+    /// program lacks; under "Other extensions", only when there is one, each outside extension
+    /// registered, then each refused. A part of an extension has no row. What cannot be used says
+    /// why in place of what it does, over the button of its action.
+    fn extensions_content(&self) -> Vec<Content> {
+        let mut list = Vec::new();
+        let icon = |id: &str| self.listing.icons.get(id).copied().unwrap_or(Icon::NONE);
+        let rows = |id: &str, name: Text, credit: String, about: Text| {
+            if let Some(why) = self.unavailable(id) {
+                let switch = RowSwitch::Disabled(false);
+                let mut rows =
+                    self.extension_rows(id, icon(id), name, credit, why.reason.clone(), switch);
+                rows.extend(
+                    why.action
+                        .iter()
+                        .flat_map(|action| self.action_rows(action)),
+                );
+                return rows;
+            }
+            let line = self.stopped(id).unwrap_or(about);
+            let switch = RowSwitch::At(self.extension_on(id));
+            self.extension_rows(id, icon(id), name, credit, line, switch)
+        };
+        // A module's extension, or one from outside, whose credit names its version.
+        let of_module = |guest: &Hosted| {
+            let about = guest.about();
+            let text = |id: &str| Text::Key(TextKey::message(id));
+            let version = match guest.origin() {
+                Origin::Outside => format!("  ·  {}", about.version),
+                Origin::BuiltIn | Origin::Module => String::new(),
+            };
+            let credit = format!("{version}  ·  {}", about.author);
+            rows(guest.id(), text(&about.name), credit, text(&about.about))
+        };
+        let module = |guest: &&Arc<Hosted>| guest.origin() == Origin::Module;
+        for extension in &crate::BUILT_IN {
+            if !self.switchable(extension.id) {
+                continue;
+            }
+            if let Some(guest) = self.guest(extension.id).filter(module) {
+                list.extend(of_module(guest));
+                continue;
+            }
+            let [name, about] = [extension.title, extension.about].map(key);
+            let credit = format!("  ·  {VIEW_AUTHOR}");
+            list.extend(rows(extension.id, name, credit, about));
+        }
+        let own = |guest: &&Arc<Hosted>| crate::BUILT_IN.iter().any(|own| own.id == guest.id());
+        for guest in (self.listing.guests.iter()).filter(|guest| module(guest) && !own(guest)) {
+            list.extend(of_module(guest));
+        }
+        for absent in &self.listing.lacking.absent {
+            list.extend(self.extension_rows(
+                &absent.id,
+                icon(&absent.id),
+                absent.name.clone(),
+                format!("  ·  {}", absent.author),
+                absent.why.reason.clone(),
+                RowSwitch::Absent,
+            ));
+            let action = absent.why.action.iter();
+            list.extend(action.flat_map(|action| self.action_rows(action)));
+        }
+        let mut others = Vec::new();
+        let outside =
+            (self.listing.guests.iter()).filter(|guest| guest.origin() == Origin::Outside);
+        for guest in outside {
+            others.extend(of_module(guest));
+        }
+        for refused in &self.listing.refused {
+            let credit = [refused.version.as_deref(), refused.author.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(|part| format!("  ·  {part}"))
+                .collect();
+            // Its name is a foreign word, which may be another extension's id: no icon by it.
+            others.extend(self.extension_rows(
+                &refused.name,
+                Icon::NONE,
+                Text::Plain(refused.name.clone()),
+                credit,
+                refused.reason.clone(),
+                RowSwitch::Disabled(false),
+            ));
+        }
+        if !others.is_empty() {
+            list.push(Content::Part {
+                text: key("settings-extensions-other"),
+                mark: None,
+            });
+            list.extend(others);
+        }
+        vec![
+            Content::Note(key("settings-note-extensions")),
+            Content::List(list),
+        ]
+    }
+
+    /// The button under a row of the Extensions tab: what the user may do about it. Where the
+    /// extension it leads to is off, unavailable or stopped the button is dimmed, over what that
+    /// one refuses by: the extension of its command, or of the tab `app.settings` opens.
+    fn action_rows(&self, action: &crate::Action) -> Vec<Content> {
+        let leads_to = if action.run.id == APP_SETTINGS.as_str() {
+            serde_json::from_value(action.run.settings.clone())
+                .ok()
+                .and_then(|TabSettings { tab }| self.asked_tab(&tab?)?.1)
+        } else {
+            (self.owner(&action.run.id)).and_then(|id| self.guest(id))
+        };
+        let refusal = leads_to.and_then(|guest| guest.refusal());
+        let button = Content::Button {
+            label: action.label.clone(),
+            run: action.run.clone(),
+            enabled: refusal.is_none(),
+        };
+        let why = refusal.map(|error| {
+            let key = TextKey::error(error.code);
+            let args = error.args;
+            Content::Label(Text::Message { key, args })
+        });
+        (std::iter::once(button).chain(why))
+            .map(|item| tab_row(vec![blank_mark(), item], false))
+            .collect()
+    }
+
+    /// That the guest `id` is stopped for the session, what may be lost and the reason.
+    pub(crate) fn stopped(&self, id: &str) -> Option<Text> {
+        let guest = self.guest(id)?;
+        Some(Text::Message {
+            key: TextKey::message("settings-extension-stopped"),
+            args: vec![("reason", guest.stopped()?)],
+        })
+    }
+
+    /// An extension's two rows: its `icon`, its switch named by its name and `credit`; under
+    /// them `line`, what it does or why it cannot run, its first row dimmed then.
+    fn extension_rows(
+        &self,
+        id: &str,
+        icon: Icon,
+        name: Text,
+        credit: String,
+        line: Text,
+        switch: RowSwitch,
+    ) -> Vec<Content> {
+        let label = Text::Join(vec![name.clone(), Text::Plain(credit)]);
+        let named = match switch {
+            RowSwitch::Absent => Content::Label(label),
+            RowSwitch::At(on) | RowSwitch::Disabled(on) => Content::Toggle {
+                label,
+                on,
+                run: invocation(APP_EXTENSION, json!({ "id": id, "on": !on })),
+                enabled: matches!(switch, RowSwitch::At(_)),
+            },
+        };
+        let dimmed = !matches!(switch, RowSwitch::At(_));
+        vec![
+            tab_row(vec![Content::Mark { icon, label: name }, named], dimmed),
+            tab_row(vec![blank_mark(), Content::Label(line)], false),
+        ]
+    }
+}
+
+/// The switch of a row of the Extensions tab.
+#[derive(Clone, Copy)]
+enum RowSwitch {
+    /// It works, on or off.
+    At(bool),
+    /// Disabled: the extension cannot run, and its box is empty whatever the user's choice, which
+    /// stays.
+    Disabled(bool),
+    /// None: the program does not have the extension.
+    Absent,
+}
+
+/// A row of the Extensions tab.
+fn tab_row(items: Vec<Content>, dimmed: bool) -> Content {
+    Content::Row {
+        items,
+        selected: false,
+        dimmed,
+        tooltip: None,
+        run: None,
+        context: None,
+        tree: None,
+        hover: None,
+    }
+}
+
+/// The room of an icon in a row under one with an icon.
+fn blank_mark() -> Content {
+    Content::Mark {
+        icon: Icon::NONE,
+        label: Text::Plain(String::new()),
+    }
+}
+
+/// Who made a built-in extension.
+const VIEW_AUTHOR: &str = "ifPDF View";
+
+/// What the Extensions tab lists beside [`crate::BUILT_IN`].
+#[derive(Clone, Default)]
+pub(crate) struct Listing {
+    /// Each extension's icon: its first tool's, else its first quality control tool's.
+    icons: HashMap<&'static str, Icon>,
+    /// The registered guests; an outside one is a row of "Other extensions".
+    pub(crate) guests: Vec<Arc<Hosted>>,
+    /// The signed folders the loader refused.
+    refused: Vec<Refused>,
+    /// The built-in extensions left out of the program ([`crate::ViewWithout`]).
+    pub(crate) left_out: &'static [&'static str],
+    /// What the extensions not of View's lack now ([`crate::Availability`]).
+    pub(crate) lacking: Lacking,
+}
+
+/// A signed extension that cannot run, named by its manifest or, where that is not trusted
+/// or not read, by its folder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refused {
+    pub name: String,
+    pub version: Option<String>,
+    pub author: Option<String>,
+    /// Why it cannot run.
+    pub reason: Text,
+}
+
+/// `app.piece`.
+struct Piece;
+
+impl Command for Piece {
+    type Settings = PieceSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_PIECE)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: PieceSettings) -> Result<NoOutput, Error> {
+        let window = cx.window();
+        cx.session().set_piece(window, settings.size);
+        Ok(NoOutput {})
+    }
+}
+
+/// `app.prepare`.
+struct PrepareOnOpen;
+
+impl Command for PrepareOnOpen {
+    type Settings = PrepareSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_PREPARE)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: PrepareSettings) -> Result<NoOutput, Error> {
+        cx.session().choose_prepare(settings.on);
+        Ok(NoOutput {})
+    }
+}
+
+/// `app.language`.
+struct SetLanguage;
+
+impl Command for SetLanguage {
+    type Settings = LanguageSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_LANGUAGE)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: LanguageSettings) -> Result<NoOutput, Error> {
+        let tag = settings.language.tag();
+        cx.session()
+            .set_application(|arrangement| arrangement.language = tag.to_string());
+        Ok(NoOutput {})
+    }
+}
+
+/// `app.cache.memory`.
+struct CacheMemory;
+
+impl Command for CacheMemory {
+    type Settings = MemorySettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_CACHE_MEMORY)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: MemorySettings) -> Result<NoOutput, Error> {
+        cx.session().set_tile_memory(settings.mib.0);
+        Ok(NoOutput {})
+    }
+}
+
+/// `app.cache.disk`.
+struct CacheDisk;
+
+impl Command for CacheDisk {
+    type Settings = DiskSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_CACHE_DISK)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: DiskSettings) -> Result<NoOutput, Error> {
+        cx.session().set_tile_disk(settings.gib.0);
+        Ok(NoOutput {})
+    }
+}
+
+/// `app.wheel`.
+struct Wheel;
+
+impl Command for Wheel {
+    type Settings = WheelSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_WHEEL)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: WheelSettings) -> Result<NoOutput, Error> {
+        let word = settings.does.name().to_string();
+        cx.session().set_application(|arrangement| {
+            let row = match settings.held {
+                WheelHeld::None => &mut arrangement.wheel,
+                WheelHeld::Shift => &mut arrangement.wheel_shift,
+                WheelHeld::Primary => &mut arrangement.wheel_primary,
+            };
+            row.clone_from(&word);
+        });
+        Ok(NoOutput {})
+    }
+}
+
+/// Changes the library of printing methods by `change` in the application settings.
+fn change_methods(session: &mut Session, change: impl Fn(&mut Methods)) {
+    session.set_application(|arrangement| {
+        let mut methods = Methods::of(&arrangement.methods);
+        change(&mut methods);
+        arrangement.methods = methods.kept();
+    });
+}
+
+/// `app.method.add`.
+struct AddMethod;
+
+impl Command for AddMethod {
+    type Settings = AddMethodSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_METHOD_ADD)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: AddMethodSettings) -> Result<NoOutput, Error> {
+        if settings.entered {
+            change_methods(cx.session(), |methods| methods.add(&settings.name));
+        }
+        Ok(NoOutput {})
+    }
+}
+
+/// `app.method.kind`.
+struct SetMethodKind;
+
+impl Command for SetMethodKind {
+    type Settings = MethodKindSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_METHOD_KIND)
+    }
+
+    fn run(
+        &self,
+        cx: &mut RunContext<'_>,
+        settings: MethodKindSettings,
+    ) -> Result<NoOutput, Error> {
+        change_methods(cx.session(), |methods| {
+            if let Some(method) = methods.named(&settings.method) {
+                methods.set(&method, settings.kind);
+            }
+        });
+        Ok(NoOutput {})
+    }
+}
+
+/// `app.method.remove`.
+struct RemoveMethod;
+
+impl Command for RemoveMethod {
+    type Settings = RemoveMethodSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_METHOD_REMOVE)
+    }
+
+    fn run(
+        &self,
+        cx: &mut RunContext<'_>,
+        settings: RemoveMethodSettings,
+    ) -> Result<NoOutput, Error> {
+        change_methods(cx.session(), |methods| {
+            if let Some(method) = methods.named(&settings.method) {
+                methods.remove(&method);
+            }
+        });
+        Ok(NoOutput {})
+    }
+}
+
+/// `app.cache.free`.
+struct CacheFree;
+
+impl Command for CacheFree {
+    type Settings = FreeOnCloseSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_CACHE_FREE)
+    }
+
+    fn run(
+        &self,
+        cx: &mut RunContext<'_>,
+        settings: FreeOnCloseSettings,
+    ) -> Result<NoOutput, Error> {
+        cx.session().set_free_on_close(settings.on);
+        Ok(NoOutput {})
+    }
+}
+
+/// `app.cache.clear`.
+struct CacheClear;
+
+impl Command for CacheClear {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_CACHE_CLEAR)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+        cx.session().clear_tile_caches();
+        Ok(NoOutput {})
+    }
+}
+
+/// Registers the application's settings commands.
+pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
+    r.command(ShowSettings)?;
+    r.command(ShowExtensions)?;
+    r.command(SwitchExtension)?;
+    super::deeper::register(r)?;
+    r.command(Piece)?;
+    r.command(PrepareOnOpen)?;
+    r.command(AddMethod)?;
+    r.command(SetMethodKind)?;
+    r.command(RemoveMethod)?;
+    r.command(SetLanguage)?;
+    r.command(crate::display::DisplaySize)?;
+    r.command(CacheMemory)?;
+    r.command(CacheDisk)?;
+    r.command(CacheFree)?;
+    r.command(Wheel)?;
+    r.command(CacheClear)
+}
+
+/// A tab of the Settings window: the window's own view state, not a command; what the window
+/// offers is [`Session::settings_tabs`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    View,
+    Log,
+    Language,
+    /// The updates, only while the program has a source of them.
+    Updates,
+    Memory,
+    /// The library of printing methods.
+    Methods,
+    Extensions,
+    /// An extension's, by its id.
+    Module(&'static str),
+}
+
+impl SettingsTab {
+    /// View's own tabs in the window's order, but [`SettingsTab::Updates`], which not every
+    /// program has: it stands after the language.
+    pub const ALL: [SettingsTab; 6] = [
+        SettingsTab::View,
+        SettingsTab::Log,
+        SettingsTab::Language,
+        SettingsTab::Memory,
+        SettingsTab::Methods,
+        SettingsTab::Extensions,
+    ];
+
+    /// The tab's id, as `app.settings` takes it.
+    pub fn id(self) -> &'static str {
+        match self {
+            SettingsTab::View => "view",
+            SettingsTab::Log => "log",
+            SettingsTab::Language => "language",
+            SettingsTab::Updates => "updates",
+            SettingsTab::Memory => "memory",
+            SettingsTab::Methods => "methods",
+            SettingsTab::Extensions => "extensions",
+            SettingsTab::Module(id) => id,
+        }
+    }
+
+    /// The title of one of View's own.
+    fn title(self) -> Text {
+        key(&format!("settings-tab-{}", self.id()))
+    }
+}
+
+fn key(id: &str) -> Text {
+    Text::Key(TextKey::message(id))
+}
+
+fn invocation(id: CommandId, settings: serde_json::Value) -> Invocation {
+    Invocation {
+        id: id.as_str().to_string(),
+        settings,
+    }
+}
+
+/// A row of the form.
+fn setting(label: &str, control: Content, note: Option<Text>) -> Content {
+    Content::Setting {
+        label: key(label),
+        control: Box::new(control),
+        note,
+    }
+}
+
+/// A choice of `options`, each its text and its invocation, `chosen` by its place.
+fn choice(label: &str, options: Vec<(Text, Invocation)>, chosen: Option<usize>) -> Content {
+    Content::Choice {
+        label: key(label),
+        options,
+        chosen,
+    }
+}
+
+/// A choice of `options` from a list, each its text and its invocation, `chosen` by its place.
+fn pick(label: &str, options: Vec<(Text, Invocation)>, chosen: usize) -> Content {
+    let option = |(name, run)| PickOption {
+        name,
+        note: Text::Plain(String::new()),
+        enabled: true,
+        run,
+    };
+    Content::Pick {
+        label: key(label),
+        options: options.into_iter().map(option).collect(),
+        chosen,
+    }
+}
+
+/// The Edge Smoothing options, each its text and `command` with its mode: the Settings window's
+/// `app.smoothing`, the Debug drawer's `view.smoothing.set`.
+pub(crate) fn smoothing_options(command: CommandId) -> Vec<(Text, Invocation)> {
+    crate::SmoothingMode::ALL
+        .iter()
+        .map(|mode| {
+            let text = key(&format!("menu-smoothing-{}", mode.name()));
+            (text, invocation(command, json!({ "mode": mode.name() })))
+        })
+        .collect()
+}
+
+/// The place of `mode` among [`smoothing_options`].
+pub(crate) fn smoothing_chosen(mode: crate::SmoothingMode) -> Option<usize> {
+    crate::SmoothingMode::ALL
+        .iter()
+        .position(|each| *each == mode)
+}
+
+/// The Piece Size options, each its text and `app.piece` with its size.
+pub(crate) fn piece_options() -> Vec<(Text, Invocation)> {
+    PieceSize::ALL
+        .iter()
+        .map(|size| {
+            let text = match size {
+                PieceSize::Auto => key("settings-auto"),
+                other => Text::Plain(other.name().to_string()),
+            };
+            (text, invocation(APP_PIECE, json!({ "size": size.name() })))
+        })
+        .collect()
+}
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// A size in GiB, one decimal, with the language's decimal sign.
+fn gib(bytes: u64, language: &Language) -> String {
+    crate::log_rows::number(bytes as f64 / GIB, 1, language)
+}
+
+/// The longest of these lengths of the ruler's line that is at most `LINE_MOST` logical pixels.
+const LINE_MM: [f64; 3] = [100.0, 50.0, 25.0];
+/// The form's width while its scroll bar shows, less a little: 640 − 2 × 18 − 10 = 594.
+///
+const LINE_MOST: f64 = 590.0;
+
+impl Session {
+    /// The View tab's Display Size rows: the display's line;
+    /// with a display, the ruler's line and the length it measures, with the system's size again.
+    fn display_rows(&self, display: Option<&Display>) -> Vec<Content> {
+        let Some(display) = display else {
+            return vec![setting(
+                "settings-display",
+                Content::Label(key("settings-display-none")),
+                None,
+            )];
+        };
+        let kept = self.kept_displays();
+        let (ppi, measure) = crate::display::ppi(display, kept);
+        let whole = |mm: f64| format!("{}", mm.round());
+        let name = ("name", display.name.clone());
+        let line = match (measure, display.reported) {
+            (Measure::Ruler, _) => Text::Message {
+                key: TextKey::message("settings-display-ruler"),
+                args: vec![name, ("width", whole(display.logical[0] * 25.4 / ppi))],
+            },
+            (Measure::System, Some([width, height])) => Text::Message {
+                key: TextKey::message("settings-display-system"),
+                args: vec![name, ("width", whole(width)), ("height", whole(height))],
+            },
+            _ => Text::Message {
+                key: TextKey::message("settings-display-unknown"),
+                args: vec![name],
+            },
+        };
+        let mm = LINE_MM
+            .into_iter()
+            .find(|mm| mm * ppi / 25.4 <= LINE_MOST)
+            .unwrap_or(LINE_MM[2]);
+        let ruler = Content::Ruler {
+            length: mm * ppi / 25.4,
+            caption: Text::Message {
+                key: TextKey::message("settings-display-line"),
+                args: vec![("length", format!("{mm}"))],
+            },
+        };
+        // The field adds the length typed and its unit; the button runs it as it is.
+        let size = invocation(
+            crate::display::APP_DISPLAY_SIZE,
+            json!({ "display": display, "drawn": mm }),
+        );
+        let field = Content::Amount {
+            label: key("settings-display-measured"),
+            value: mm,
+            decimals: 1,
+            unit: key("gauge-unit-mm"),
+            tip: None,
+            run: size.clone(),
+            key: "length".to_string(),
+            enabled: true,
+            length: Some(LengthField {
+                shown: Units::Millimeters,
+                decimals: [1, 3, 1],
+                key: "unit".to_string(),
+            }),
+            check: None,
+        };
+        let reset = Content::Button {
+            label: key("settings-display-reset"),
+            run: size,
+            enabled: crate::display::kept_for(display, kept).is_some(),
+        };
+        vec![
+            setting("settings-display", Content::Label(line), None),
+            ruler,
+            // The field's name in the label column, said once (`content::build`).
+            Content::Setting {
+                label: key("settings-display-measured"),
+                control: Box::new(Content::List(vec![field, reset])),
+                note: Some(key("settings-note-display")),
+            },
+        ]
+    }
+
+    /// The content of a tab of the Settings window, from the stored settings: never a
+    /// window's own mode.
+    /// `display` is the Settings window's own, as the Window reports it,
+    /// for the View tab's Display Size. An extension's tab is its guest's answer
+    /// ([`Hosted::settings_tab`]), nothing while the extension is off.
+    pub fn settings_content(&self, tab: SettingsTab, display: Option<&Display>) -> Content {
+        let start = &self.start;
+        let rows = match tab {
+            SettingsTab::View => {
+                let stored =
+                    super::smoothing::Smoothing::stored(start.smoothing, start.smoothing_grid);
+                let smoothing = smoothing_options(super::smoothing::APP_SMOOTHING);
+                let mode = smoothing_chosen(stored.mode());
+                let pieces = piece_options();
+                let piece = self.piece_chosen();
+                let ppi = start.meter_ppi;
+                let units = Units::ALL.map(|unit| {
+                    let name = key(&format!("units-{}", unit.short()));
+                    (name, invocation(UNITS, json!({ "unit": unit })))
+                });
+                let unit = Units::ALL.iter().position(|unit| *unit == self.units());
+                let mut rows = vec![setting(
+                    "settings-units",
+                    choice("settings-units", units.to_vec(), unit),
+                    None,
+                )];
+                rows.extend(self.display_rows(display));
+                rows.extend([
+                    setting(
+                        "settings-smoothing",
+                        choice("settings-smoothing", smoothing, mode),
+                        Some(key("settings-note-smoothing")),
+                    ),
+                    setting(
+                        "settings-piece",
+                        choice("settings-piece", pieces, piece),
+                        Some(key("settings-note-piece")),
+                    ),
+                    setting(
+                        "settings-prepare",
+                        choice(
+                            "settings-prepare",
+                            [true, false]
+                                .map(|on| {
+                                    let name = if on { "on" } else { "off" };
+                                    let text = key(&format!("settings-prepare-{name}"));
+                                    (text, invocation(APP_PREPARE, json!({ "on": on })))
+                                })
+                                .to_vec(),
+                            Some(usize::from(!start.prepare)),
+                        ),
+                        Some(key("settings-note-prepare")),
+                    ),
+                    setting(
+                        "settings-ppi",
+                        Content::Field {
+                            label: Text::Plain(String::new()),
+                            value: json!(ppi),
+                            run: invocation(super::meter::METER_PPI_SET, json!({ "ppi": ppi })),
+                            key: "ppi".to_string(),
+                        },
+                        None,
+                    ),
+                    setting(
+                        "settings-deeper",
+                        self.deeper_options(),
+                        Some(key("deeper-zoom-note")),
+                    ),
+                    setting(
+                        "settings-reticle",
+                        self.reticle_options(),
+                        Some(key("reticle-note")),
+                    ),
+                ]);
+                rows.extend(self.wheel_rows());
+                rows
+            }
+            SettingsTab::Log => {
+                let on = start.keep_logs;
+                // Show Debug Panel under Keep Timing Logs.
+                let debug = start.debug_panel;
+                vec![
+                    setting(
+                        "settings-log",
+                        Content::Toggle {
+                            label: Text::Key(TextKey::command_title(super::timing::LOG_KEEP)),
+                            on,
+                            run: invocation(super::timing::LOG_KEEP, json!({ "on": !on })),
+                            enabled: true,
+                        },
+                        None,
+                    ),
+                    setting(
+                        "settings-debug",
+                        Content::Toggle {
+                            label: Text::Key(TextKey::command_title(super::debug::APP_DEBUG)),
+                            on: debug,
+                            run: invocation(super::debug::APP_DEBUG, json!({ "on": !debug })),
+                            enabled: true,
+                        },
+                        Some(key("settings-note-debug")),
+                    ),
+                ]
+            }
+            SettingsTab::Language => {
+                let options = LanguageChoice::ALL
+                    .iter()
+                    .map(|choice| {
+                        let run = invocation(APP_LANGUAGE, json!({ "language": choice.tag() }));
+                        (Text::Plain(choice.own_name().to_string()), run)
+                    })
+                    .collect();
+                let chosen = LanguageChoice::ALL
+                    .iter()
+                    .position(|choice| choice.tag() == start.language);
+                vec![setting(
+                    "settings-language",
+                    choice("settings-language", options, chosen),
+                    None,
+                )]
+            }
+            SettingsTab::Updates => vec![
+                self.checks_row(),
+                setting("update-last", Content::Label(self.last_check_text()), None),
+                // In the controls' column, under the last check.
+                Content::Setting {
+                    label: Text::Plain(String::new()),
+                    control: Box::new(Content::Button {
+                        label: key("update-check-now"),
+                        run: Invocation::bare(crate::updates::UPDATE_CHECK.as_str()),
+                        enabled: true,
+                    }),
+                    note: None,
+                },
+            ],
+            SettingsTab::Memory => {
+                let size = |n: u32, unit: &str| Text::Message {
+                    key: TextKey::message(unit),
+                    args: vec![("n", n.to_string())],
+                };
+                let offered = memory_offered(self.machine_memory);
+                let memory = offered
+                    .iter()
+                    .map(|&mib| {
+                        let text = match mib {
+                            UNLIMITED => key("settings-unlimited"),
+                            1..1024 => size(mib, "settings-mb"),
+                            _ => size(mib / 1024, "settings-gb"),
+                        };
+                        (text, invocation(APP_CACHE_MEMORY, json!({ "mib": mib })))
+                    })
+                    .collect();
+                let mib = memory_choice(start.tile_memory_mib, self.machine_memory);
+                let disk = TILE_DISK_GIB
+                    .iter()
+                    .map(|&gib| {
+                        let run = invocation(APP_CACHE_DISK, json!({ "gib": gib }));
+                        (size(gib, "settings-gb"), run)
+                    })
+                    .collect();
+                let language = self.language();
+                let in_memory = gib(self.cache.stats().bytes, &language);
+                let in_use = match self.cache.store() {
+                    Some(store) => Text::Message {
+                        key: TextKey::message("settings-in-use"),
+                        args: vec![
+                            ("memory", in_memory),
+                            ("disk", gib(store.used(), &language)),
+                        ],
+                    },
+                    None => Text::Message {
+                        key: TextKey::message("settings-in-use-memory"),
+                        args: vec![("memory", in_memory)],
+                    },
+                };
+                // Its line stands under every size where Unlimited is offered, so that nothing
+                // moves with the choice.
+                let unlimited = offered.contains(&UNLIMITED).then(|| {
+                    if mib != UNLIMITED {
+                        return Text::Plain(String::new());
+                    }
+                    let half = memory_bound(mib, self.machine_memory) as f64 / GIB;
+                    // A whole number of GB is said without a decimal.
+                    let whole = format!("{half:.1}").ends_with(".0");
+                    let places = usize::from(!whole);
+                    Text::Message {
+                        key: TextKey::message("settings-note-unlimited"),
+                        args: vec![("n", crate::log_rows::number(half, places, &language))],
+                    }
+                });
+                let at = |list: &[u32], value: u32| {
+                    list.iter().position(|item| *item == value).unwrap_or(0)
+                };
+                vec![
+                    setting(
+                        "settings-memory",
+                        pick("settings-memory", memory, at(&offered, mib)),
+                        unlimited,
+                    ),
+                    setting(
+                        "settings-disk",
+                        pick(
+                            "settings-disk",
+                            disk,
+                            at(&TILE_DISK_GIB, start.tile_disk_gib),
+                        ),
+                        Some(key("settings-note-disk")),
+                    ),
+                    setting(
+                        "settings-close",
+                        Content::Toggle {
+                            label: Text::Key(TextKey::command_title(APP_CACHE_FREE)),
+                            on: start.free_on_close,
+                            run: invocation(APP_CACHE_FREE, json!({ "on": !start.free_on_close })),
+                            enabled: true,
+                        },
+                        Some(key("settings-note-free-on-close")),
+                    ),
+                    Content::Setting {
+                        label: Text::Plain(String::new()),
+                        control: Box::new(Content::Button {
+                            label: key("settings-clear"),
+                            run: invocation(APP_CACHE_CLEAR, json!({})),
+                            enabled: true,
+                        }),
+                        note: Some(in_use),
+                    },
+                ]
+            }
+            SettingsTab::Methods => self.methods_content(),
+            SettingsTab::Extensions => self.extensions_content(),
+            SettingsTab::Module(id) => {
+                let guest = (self.tab_guest(id)).filter(|(guest, _)| self.extension_on(guest.id()));
+                return guest.map_or_else(
+                    || Content::List(Vec::new()),
+                    |(guest, id)| guest.settings_tab(self, id),
+                );
+            }
+        };
+        Content::List(rows)
+    }
+
+    /// The rows of the Printing Methods tab: the note, the field that adds a method,
+    /// the user's own, the names of open documents no entry has, then the built-ins.
+    fn methods_content(&self) -> Vec<Content> {
+        let library = self.library();
+        let add = Content::Entry {
+            label: key("settings-add-method-hint"),
+            list: key("settings-add-method-hint"),
+            value: Text::Plain(String::new()),
+            takes: Takes::Words,
+            rows: Vec::new(),
+            tabs: None,
+            run: invocation(APP_METHOD_ADD, json!({})),
+            key: "name".to_string(),
+            wide: true,
+            entered: Some("entered".to_string()),
+            focus: false,
+        };
+        let mut rows = vec![
+            Content::Note(key("settings-note-methods")),
+            setting("settings-add-method", add, None),
+        ];
+        let row = |method: &MethodName, removable: bool, note: Option<Text>| {
+            let brought = library.kind(method);
+            let options = MethodKind::ALL.map(|kind| {
+                let run = json!({ "method": method.id(), "kind": kind });
+                (key(kind.text_key()), invocation(APP_METHOD_KIND, run))
+            });
+            let chosen = MethodKind::ALL.iter().position(|kind| *kind == brought);
+            let mut control = Content::Choice {
+                label: method.text(),
+                options: options.to_vec(),
+                chosen,
+            };
+            if removable {
+                let remove = Content::Button {
+                    label: key("settings-method-remove"),
+                    run: invocation(APP_METHOD_REMOVE, json!({ "method": method.id() })),
+                    enabled: true,
+                };
+                control = Content::List(vec![control, remove]);
+            }
+            Content::Setting {
+                label: Text::Join(vec![method.text(), Text::Plain(":".to_string())]),
+                control: Box::new(control),
+                note,
+            }
+        };
+        let own = library.own().map(|name| MethodName::Own(name.to_string()));
+        rows.extend(own.map(|method| row(&method, true, None)));
+        rows.extend((self.named_in_documents().iter()).map(|method| {
+            let note = key("settings-note-method-named");
+            row(method, false, Some(note))
+        }));
+        rows.extend(built_in_methods().map(|id| row(&MethodName::BuiltIn(id), false, None)));
+        rows
+    }
+}

@@ -1,0 +1,36 @@
+start
+opening-a-file
+the-window
+navigate
+  hand-and-magnifier
+  zoom-and-pages
+  rotate-mirror-back-side
+  wireframe
+inks-and-layers
+  inks
+  substrate
+  layers
+file-information
+  document-and-pages
+  ink-details
+  fonts
+  messages
+  objects
+measure
+  inkspector
+  tape-measure
+  size-gauge
+  deeper-zoom
+quality-control
+  total-ink-coverage
+  highlight-break
+  highlight-overprints
+  barcodes
+  simulate-flexo
+  simulate-misregistration
+  simulate-seamless-print
+reference
+  settings
+  keyboard-shortcuts
+  all-commands
+  whats-new

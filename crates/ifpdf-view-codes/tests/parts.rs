@@ -1,0 +1,428 @@
+
+
+
+use std::collections::BTreeMap;
+
+use ifpdf_view_barcodes::testing::{How, Modules, Plate, WIDE, code, codes, draw, ean, read_code};
+use ifpdf_view_barcodes::{Answer, Bits, Code, Page, Place, Turned, Type, shape};
+use ifpdf_view_codes::barcodes::section::{Further, details, heading};
+use ifpdf_view_codes::barcodes::{
+    Again, AreaRead, Beside, Due, FrameAt, Frames, Look, Next, Record, Sight, Work, bits_dark_from,
+    look_dark_from, look_piece, own_piece, piece, work_of,
+};
+use ifpdf_view_extension as wire;
+use serde_json::json;
+use wire::{Answer as Told, Content, Failure, Query, Reach, Text};
+
+/// The side of a tile, as View hands the samples.
+const TILE: u32 = 256;
+
+/// The modules a nominal element is wide, its wide part [`WIDE`] of them.
+fn modules(element: &shape::Element) -> f64 {
+    element.narrow + element.wide * WIDE
+}
+
+/// what a measure needs of a symbol is there from outside: the bars and spaces of a linear
+/// code by its content as wide as the test codes have them (made by another program), EAN-13's
+/// guard bars where its make-up puts them,
+/// the cells of a matrix code, the bars of a Pharmacode, and
+/// the upright bits of a code drawn turned, along a line through its middle.
+#[test]
+fn a_symbol_is_built_from_outside() {
+    let mut seen = 0;
+    for sample in codes() {
+        match &sample.modules {
+            Modules::Bars(widths) if shape::is_linear(sample.kind) => {
+                let Some(elements) = shape::elements(sample.kind, &sample.text, widths) else {
+                    continue;
+                };
+                for (at, (element, width)) in elements.iter().zip(widths).enumerate() {
+                    let same = element.gap || (modules(element) - width).abs() < 1e-9;
+                    assert!(same, "{:?} {}: {at}", sample.kind, sample.text);
+                }
+                seen += 1;
+            }
+            Modules::Cells(rows) if !shape::is_linear(sample.kind) => {
+                let side = rows.len() as f64;
+                assert_eq!(shape::cells(side * 4.0, 4.01), side, "{:?}", sample.kind);
+                seen += 1;
+            }
+            _ => panic!("{:?}: bars or cells", sample.kind),
+        }
+    }
+    assert!(seen > 8, "{seen} symbols built");
+
+    let elements = shape::elements(Type::Ean13, "4006381333931", &[]).expect("an EAN-13");
+    let starts: Vec<f64> = (elements.iter())
+        .scan(0.0, |at, element| {
+            let from = *at;
+            *at += modules(element);
+            Some(from)
+        })
+        .collect();
+    assert_eq!(elements.iter().map(modules).sum::<f64>(), 95.0);
+    let guards = shape::guard_bars(Type::Ean13).iter().map(|at| starts[*at]);
+    let guards: Vec<f64> = guards.collect();
+    assert_eq!(guards, [0.0, 2.0, 46.0, 48.0, 92.0, 94.0]);
+
+    let (pharmacode, _) = ifpdf_view_barcodes::testing::pharmacode(1234, [1.0, 3.0, 2.0], 0.0, 0.0);
+    let Modules::Bars(widths) = &pharmacode.modules else {
+        panic!("bars");
+    };
+    let thick: Vec<bool> = widths.iter().step_by(2).map(|wide| *wide > 2.0).collect();
+    assert_eq!(shape::bars("1234"), Some(thick));
+
+    // Drawn at 30°, brought upright.
+    let mut plate = Plate {
+        width: 1024,
+        height: 1024,
+        ppi: 600.0,
+        samples: vec![0; 1024 * 1024],
+    };
+    let (sample, how) = (
+        code("4006381333931"),
+        How {
+            at: [18.0, 14.0],
+            module: 0.2,
+            height: 8.0,
+            angle: 30.0,
+            ..How::default()
+        },
+    );
+    draw(&mut plate, &sample, &how);
+    let mut bits = Bits::new(plate.width, plate.height);
+    for tile in 0..(plate.width / TILE) * (plate.height / TILE) {
+        let (column, row) = (tile % (plate.width / TILE), tile / (plate.width / TILE));
+        let from = (row * TILE * plate.width + column * TILE) as usize;
+        bits.set_tile(column, row, &plate.samples[from..], plate.width as usize);
+    }
+    let field = shape::Field {
+        bits: &bits,
+        area: [0, 0, plate.width, plate.height],
+        mm: 600.0 / 25.4,
+    };
+    let turned = Turned {
+        corners: (ifpdf_view_barcodes::testing::corners(&sample, &how))
+            .map(|corner| corner.map(|side| side * field.mm)),
+        turn: how.angle,
+        matrix: false,
+    };
+    let upright: shape::Upright = shape::draw(&field, &turned, 8.0, 8).expect("whole on the plate");
+    let middle = |corners: [[f64; 2]; 4]| {
+        [0, 1].map(|side| corners.iter().map(|corner| corner[side]).sum::<f64>() / 4.0)
+    };
+    let [x0, y0, x1, y1] = upright.area.map(i64::from);
+    // The line across it that goes through the middle of the code on its plate.
+    let away = |y: &i64| {
+        let near = |x: i64| {
+            let [on, code] = [upright.back([x as f64, *y as f64]), middle(turned.corners)];
+            (on[0] - code[0]).hypot(on[1] - code[1]) as i64
+        };
+        (x0..x1).map(near).min()
+    };
+    let through = (y0..y1).min_by_key(away).expect("a line");
+    let row: Vec<bool> = (x0..x1)
+        .map(|x| upright.bits.get(x, through) == Some(true))
+        .collect();
+    let bars = row.windows(2).filter(|two| !two[0] && two[1]).count();
+    assert_eq!(bars, elements.len().div_ceil(2), "the bars of the symbol");
+    assert_eq!(shape::module(&read("1", 0.0)), 1.0);
+}
+
+/// What the test's guest keeps beside a record: the widths it measured, by the code's content.
+#[derive(Default)]
+struct Widths(BTreeMap<String, f64>);
+
+impl Beside for Widths {
+    /// The least width that is not wrong.
+    type By = f64;
+    type Of = Option<f64>;
+    type Page = ();
+
+    fn of(&self, code: &Code) -> Option<f64> {
+        self.0.get(&code.text).copied()
+    }
+
+    fn better(new: &Option<f64>, known: &Option<f64>, _: &f64) -> bool {
+        new.is_some() && known.is_none()
+    }
+
+    fn wrong(of: &Option<f64>, by: &f64) -> bool {
+        of.is_some_and(|width| width < *by)
+    }
+}
+
+/// View's side of a table: the pixels of a page at a resolution.
+struct Table;
+
+impl Reach for Table {
+    fn ask(&mut self, query: Query) -> Result<Told, Failure> {
+        match query {
+            Query::Raster { ppi, .. } => Ok(Told::Raster(Some((10 * ppi, 8 * ppi)))),
+            Query::Canceled => Ok(Told::Canceled(false)),
+            _ => panic!("a query out of place"),
+        }
+    }
+}
+
+const PPI: u32 = 300;
+const PLATE: &str = "Black";
+const WINDOW: u64 = 1;
+const PAGE: usize = 1;
+
+fn corners(x: f64) -> [[f64; 2]; 4] {
+    [
+        [x, 400.0],
+        [x, 300.0],
+        [x + 200.0, 300.0],
+        [x + 200.0, 400.0],
+    ]
+}
+
+/// A code read at `x` pixels, turned by nothing.
+fn read(text: &str, x: f64) -> Code {
+    read_code(Type::Ean13, text, corners(x))
+}
+
+/// A place not read, at `x` pixels.
+fn place(x: f64) -> Place {
+    Place {
+        rect: [x, 300.0, x + 200.0, 400.0],
+        read: None,
+        again: 1200.0,
+        told: true,
+        corners: corners(x),
+        turn: 0.0,
+    }
+}
+
+/// An area read: one code and two places not read.
+fn area(within: Option<[f64; 4]>) -> AreaRead {
+    let mut read_so_far = AreaRead::new(PPI, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    read_so_far.within = within;
+    let answer = Answer {
+        codes: vec![read("4006381333931", 100.0)],
+        places: vec![place(600.0), place(1100.0)],
+        ..Answer::default()
+    };
+    read_so_far.take(PLATE, answer, Answer::default());
+    read_so_far
+}
+
+fn sight() -> Sight {
+    Sight {
+        window: WINDOW,
+        shows: None,
+        document: 7,
+        layers: 0,
+        kept: Default::default(),
+        inks: Vec::new(),
+        substrate: Default::default(),
+        unit: wire::Unit::Millimeters,
+    }
+}
+
+fn work(again: Again) -> Work {
+    let sight = sight();
+    Work {
+        document: sight.document,
+        layers: sight.layers,
+        again,
+        ppi: PPI,
+        raster: (0, 0),
+        frame: true,
+    }
+}
+
+/// The parts of a piece that say how it waits: what is left with it, and whether it waits for the
+/// memory.
+fn waits(piece: &wire::Piece) -> (usize, bool) {
+    match &piece.reader {
+        wire::Reader::Native { left, waits, .. } => (*left, *waits),
+        reader => panic!("{reader:?}"),
+    }
+}
+
+/// a guest with measures of its own reads a frame over a page it has read: the record it gives
+/// takes the place of a call for the region, and what is left is the looks its places are due; its
+/// pieces, a look's and one of its own, wait for no memory; what it kept beside the record tells its
+/// codes, with its own reason for wrong and its own lines before the turn and after it.
+#[test]
+fn a_guest_of_its_own_measures_stands_on_the_frames() {
+    let within = [0.0, 0.0, 1500.0, 600.0];
+    let (sight, at) = (
+        sight(),
+        FrameAt {
+            ppi: PPI,
+            within,
+            trim: None,
+        },
+    );
+    let mut frames = Frames::<Widths>::default();
+    let page = Record::new(area(Some(within)), Widths::default());
+    let mut next = frames.next(&sight, PAGE, &at, |_| Some(page));
+    let mut left = Vec::new();
+    while let Next::Look(due, count) = next {
+        assert!(due.first(), "a straight place that may be told");
+        let look = work(Again::Look(due.clone()));
+        let piece = look_piece(&mut Table, (WINDOW, PAGE), (look, count), &due).unwrap();
+        assert_eq!(waits(&piece), (count, false), "a look");
+        let asked = work_of(&piece).expect("its own input");
+        assert_eq!(asked.raster, (10 * piece.ppi, 8 * piece.ppi));
+        frames.read(WINDOW, (asked, PAGE), |record| {
+            record.read.looked += 1;
+            record.read.looks.push(Look {
+                plate: PLATE.to_string(),
+                place: due.rect,
+                corners: due.corners(due.rect),
+                told: due.first(),
+                answer: Answer::default(),
+            });
+        });
+        left.push(count);
+        next = frames.next(&sight, PAGE, &at, |_| panic!("it is in work"));
+    }
+    assert!(matches!(next, Next::Read), "no call for its region");
+    assert_eq!(left, [2, 1]);
+
+    // A piece of its own: what it measured is kept beside the record.
+    let own = work(Again::Own(wire::Native::new("the first code")));
+    let drawn = (2400, true, [100.0, 100.0, 300.0, 200.0]);
+    let key = "the first code".to_string();
+    let piece = own_piece(&mut Table, (WINDOW, PAGE), (own, 2), drawn, key).unwrap();
+    assert_eq!((waits(&piece), piece.red), ((2, false), true));
+    let asked = work_of(&piece).expect("its own input");
+    let Again::Own(input) = &asked.again else {
+        panic!("its own");
+    };
+    assert_eq!(input.of::<&str>(), Some(&"the first code"));
+    frames.read(WINDOW, (asked, PAGE), |record| {
+        record.beside.0.insert("4006381333931".to_string(), 0.2);
+    });
+    let held = wire::Held {
+        page: PAGE,
+        rect: [0.0; 4],
+        home: within.map(|side| side * 72.0 / f64::from(PPI)),
+        state: wire::HeldState::Read,
+        late: false,
+        percent: None,
+        failed: None,
+        showing: false,
+    };
+    for (least, wrong) in [(0.1, false), (0.3, true)] {
+        let told = frames.frame(&sight, &held, &least);
+        assert_eq!(told.beside, [Some(0.2)]);
+        assert_eq!(told.found.codes[0].wrong, wrong, "the least {least}");
+    }
+
+    let mut found = frames.frame(&sight, &held, &0.1).found.codes[0].clone();
+    found.turn = 30;
+    let line = |words: &str| Content::Label(Text::Plain(words.to_string()));
+    let further = Further {
+        before_turn: vec![line("before")],
+        after: vec![line("after")],
+    };
+    let lines = details(&found, further);
+    let turn = lines.iter().position(
+        |line| matches!(line, Content::Detail { name: Text::Key(key), .. } if key == "code-turned"),
+    );
+    let turn = turn.expect("the turn");
+    assert_eq!(lines[turn - 1], line("before"));
+    assert_eq!(lines[turn + 1..], [line("after")]);
+}
+
+/// of a page still being read the places not read are not told, and once it ended they are; the
+/// section's heading holds the button of whoever reads the page.
+#[test]
+fn a_page_not_ended_says_so() {
+    let record = Record::new(area(None), Widths::default());
+    let told = |ended| {
+        let told = record.told(vec![PLATE.to_string()], ended, &0.0);
+        (told.found.codes.len(), told.found.unread.len())
+    };
+    assert_eq!(
+        [told(false), told(true), told(false)],
+        [(1, 0), (1, 2), (1, 0)]
+    );
+
+    let button = wire::Invocation {
+        id: "codes.find".to_string(),
+        settings: json!({}),
+    };
+    let label = Text::Plain("Find".to_string());
+    let heading = heading(None, Some((label.clone(), button.clone())));
+    let Content::Heading { button: held, .. } = heading else {
+        panic!("a heading");
+    };
+    assert_eq!(held, Some((label, button)));
+}
+
+/// one piece brings all inks of a place, a code in 20 % of one and another in
+/// full ink of the next; a guest cuts each plate at half of its own ink, asked once a plate, and
+/// both codes are read, by the bits and by the second look.
+#[test]
+fn a_guest_gives_each_plate_of_a_piece_its_threshold() {
+    let inks = [
+        ("Varnish", "4006381333931", 51),
+        ("Black", "5901234123457", u8::MAX),
+    ];
+    let plates = inks.map(|(ink, text, full)| {
+        let mut plate = Plate::new([37.0, 19.0], 600.0);
+        draw(&mut plate, &ean(Type::Ean13, text), &How::default());
+        plate
+            .samples
+            .iter_mut()
+            .for_each(|at| *at = (*at).min(full));
+        wire::Plate {
+            ink: ink.to_string(),
+            width: plate.width,
+            height: plate.height,
+            samples: plate.samples.into(),
+        }
+    });
+    let [width, height] = [plates[0].width, plates[0].height];
+    let region = [0, 0, width, height];
+    let rect = region.map(f64::from);
+    let due = Due {
+        rect,
+        again: 600.0,
+        plates: (inks.iter())
+            .map(|(ink, ..)| (ink.to_string(), rect, true))
+            .collect(),
+        turned: None,
+    };
+    let mut work = work(Again::Look(due.clone()));
+    work.raster = (width, height);
+    let piece = piece(PAGE, region, wire::Reader::Codes);
+    let mut asked = Vec::new();
+    let mut half = |plate: &wire::Plate| {
+        asked.push(plate.ink.clone());
+        plate.samples.iter().max().copied().unwrap_or_default() / 2 + 1
+    };
+    let text = |answer: &Answer| {
+        let codes = answer.codes.iter().map(|code| code.text.clone());
+        codes.collect::<Vec<_>>()
+    };
+
+    let bits = bits_dark_from(&piece, &work, plates.clone(), &mut half);
+    for ((ink, bits), (name, code, _)) in bits.iter().zip(inks) {
+        let page = Page {
+            plates: &[],
+            frame: true,
+        };
+        let answer = ifpdf_view_barcodes::read(bits, page, region, 600.0, &|| false);
+        assert_eq!(
+            (ink.as_str(), text(&answer.expect("read"))),
+            (name, vec![code.to_string()])
+        );
+    }
+
+    let at = (&work, &due);
+    let looks = look_dark_from(&mut Table, &piece, at, plates.to_vec(), &mut half);
+    let looks: Vec<_> = (looks.iter())
+        .map(|look| (look.plate.as_str(), text(&look.answer)))
+        .collect();
+    let want = inks.map(|(ink, code, _)| (ink, vec![code.to_string()]));
+    assert_eq!(looks, want);
+    assert_eq!(asked, ["Varnish", "Black", "Varnish", "Black"]);
+}

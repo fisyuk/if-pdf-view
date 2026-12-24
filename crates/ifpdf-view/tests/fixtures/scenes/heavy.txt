@@ -1,0 +1,8 @@
+#
+sample label
+window 1100 700
+run check.pick {"id": "view.coverage", "on": true}
+crop window
+callout 1 check view.coverage
+callout 2 section view.quality
+callout 3 page 90 90

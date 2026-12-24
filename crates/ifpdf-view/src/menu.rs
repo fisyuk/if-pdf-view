@@ -1,0 +1,1766 @@
+//! The menu model, free of the toolkit: the menus of a window
+//! made from the registry of commands, the tools, the quality control tools and the panels, per
+//! platform. The in-window
+//! bar (`widgets::menu_bar`) draws it on Linux; on macOS and Windows `native` makes the native
+//! tree of it and `layer` draws that with the menu library.
+//!
+//! Menus in the order Application (macOS only), File, Edit, View, Document, Tools, Window, Help;
+//! a menu with no item is left out. Every command with a menu place is one item of its menu, by
+//! (group, order), a separator between groups. Off macOS the Application menu's group 0 ends the
+//! Help menu and its other groups end the File menu, each as a group of its own.
+//!
+//! Each system's published names: on macOS About, Hide and Quit carry the application's
+//! name; on Windows File ends with Exit; About carries the name everywhere. On macOS Toolbar and
+//! Side Panel stand in a group at the end of View, titled by their state with no check.
+
+use std::collections::BTreeMap;
+
+use ifpdf_view_commands::updates::UPDATE_CHECK;
+use ifpdf_view_commands::{
+    ABOUT, APP_EXTENSIONS, APP_SETTINGS, CHECK_PICK, Chord, Invocation, MenuId, QUIT, RECENT_CLEAR,
+    SECTION_FOLD, SECTION_FULL, SECTION_MOVE, SMOOTHING_GROUP, SMOOTHING_SET, SmoothingMode,
+    TOOL_PICK, TextKey, WINDOW_DRAWER, WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR, WindowId,
+    visible_drawers,
+};
+pub(crate) use ifpdf_view_commands::{Platform, chord_text};
+use serde_json::json;
+
+use crate::shell::Shell;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) mod layer;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) mod native;
+
+/// An item the system makes on macOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SystemItem {
+    Services,
+    Hide,
+    HideOthers,
+    ShowAll,
+    Minimize,
+    Zoom,
+    BringAllToFront,
+}
+
+impl SystemItem {
+    /// The message of its title.
+    fn message(self) -> &'static str {
+        match self {
+            SystemItem::Services => "menu-services",
+            SystemItem::Hide => "menu-hide",
+            SystemItem::HideOthers => "menu-hide-others",
+            SystemItem::ShowAll => "menu-show-all",
+            SystemItem::Minimize => "menu-minimize",
+            SystemItem::Zoom => "menu-zoom",
+            SystemItem::BringAllToFront => "menu-bring-all-to-front",
+        }
+    }
+}
+
+/// A system item with its title from the tables.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+pub(crate) struct System {
+    pub item: SystemItem,
+    pub title: String,
+}
+
+/// A menu of the bar.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Menu {
+    pub id: MenuId,
+    /// With `&` before the access key, for Windows' native bar.
+    pub title: String,
+    pub items: Vec<Item>,
+}
+
+/// An item of a menu.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Item {
+    Run {
+        title: String,
+        run: Invocation,
+        chord: Option<Chord>,
+        checked: Option<bool>,
+        /// Not enabled, it shows dimmed and runs nothing.
+        enabled: bool,
+    },
+    Submenu {
+        title: String,
+        items: Vec<Item>,
+    },
+    Separator,
+    System(System),
+}
+
+/// A title without the access key's mark.
+pub(crate) fn plain_title(title: &str) -> String {
+    title.replace('&', "")
+}
+
+/// Items by (group, order), then by the order they were made in.
+#[derive(Default)]
+struct Groups(BTreeMap<u16, Vec<(u16, usize, Item)>>);
+
+impl Groups {
+    fn add(&mut self, group: u16, order: u16, item: Item) {
+        let list = self.0.entry(group).or_default();
+        let seq = list.len();
+        list.push((order, seq, item));
+    }
+
+    /// The groups in order, each sorted.
+    fn into_groups(self) -> Vec<Vec<Item>> {
+        self.0
+            .into_values()
+            .map(|mut list| {
+                list.sort_by_key(|(order, seq, _)| (*order, *seq));
+                list.into_iter().map(|(_, _, item)| item).collect()
+            })
+            .collect()
+    }
+}
+
+/// Groups joined by separators.
+fn joined(groups: Vec<Vec<Item>>) -> Vec<Item> {
+    let mut items = Vec::new();
+    for group in groups.into_iter().filter(|group| !group.is_empty()) {
+        if !items.is_empty() {
+            items.push(Item::Separator);
+        }
+        items.extend(group);
+    }
+    items
+}
+
+fn run(id: &str, settings: serde_json::Value) -> Invocation {
+    Invocation {
+        id: id.to_string(),
+        settings,
+    }
+}
+
+/// The menus of `window` for `platform`.
+pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<Menu> {
+    let registrar = shell.registrar();
+    let session = shell.session();
+    let texts = registrar.text_tables();
+    let language = session.language();
+    let text = |key: &TextKey| {
+        texts
+            .get(&language, key, &[])
+            .unwrap_or_else(|| key.id.clone())
+    };
+    // A message that takes the application's name.
+    let named = |message: &str| {
+        let key = TextKey::message(message);
+        texts
+            .get(&language, &key, &[("app", shell.name().to_string())])
+            .unwrap_or(key.id)
+    };
+    let system = |item: SystemItem| {
+        Item::System(System {
+            item,
+            title: named(item.message()),
+        })
+    };
+    let arrangement = session.arrangement(window);
+    let current = session.tool(window).unwrap_or_default();
+    let mac = platform == Platform::MacOs;
+    let mut menus: Vec<(MenuId, Groups)> = [
+        MenuId::Application,
+        MenuId::File,
+        MenuId::Edit,
+        MenuId::View,
+        MenuId::Document,
+        MenuId::Tools,
+        MenuId::Window,
+        MenuId::Help,
+    ]
+    .into_iter()
+    .map(|id| (id, Groups::default()))
+    .collect();
+    let mut add = |menu: MenuId, group: u16, order: u16, item: Item| {
+        if let Some((_, groups)) = menus.iter_mut().find(|(id, _)| *id == menu) {
+            groups.add(group, order, item);
+        }
+    };
+
+
+
+    let mut settings = Vec::new();
+    for spec in registrar.registry().specs() {
+        let Some(place) = spec.menu else { continue };
+        if mac && spec.id == ifpdf_view_commands::MINIMIZE {
+            continue;
+        }
+        if !session.offers(spec.id.as_str()) {
+            continue;
+        }
+        let shown = match spec.id {
+            id if id == WINDOW_TOOLBAR => Some((arrangement.map(|a| a.toolbar), "toolbar")),
+            id if id == WINDOW_SIDE => Some((arrangement.map(|a| a.side), "side-panel")),
+            _ => None,
+        };
+        let checked = match shown {
+            Some((shown, _)) => shown,
+            None => crate::shell::orientation_check(session, window, spec.id).or_else(|| {
+                registrar
+                    .registry()
+                    .checked(spec.id.as_str(), session, window)
+            }),
+        };
+        let ready = (spec.id == UPDATE_CHECK).then(|| session.update_ready());
+        let title = match spec.id {
+            _ if let Some((_, args)) = ready.flatten() => {
+                let key = TextKey::message("menu-update");
+                texts.get(&language, &key, &args).unwrap_or(key.id)
+            }
+            id if id == ABOUT => named("menu-about"),
+            id if id == QUIT && platform == Platform::MacOs => named("menu-quit"),
+            id if id == QUIT && platform == Platform::Windows => named("menu-exit"),
+            _ => text(&TextKey::command_title(spec.id)),
+        };
+        let mut item = Item::Run {
+            title,
+            run: Invocation::bare(spec.id.as_str()),
+            chord: spec.chord,
+            checked,
+            enabled: session.command_available(window, spec.id.as_str()),
+        };
+        let mut place = (place.menu, place.group, place.order);
+        if spec.id == APP_SETTINGS || spec.id == APP_EXTENSIONS {
+            if mac {
+                settings.push(item);
+                continue;
+            }
+            place = (MenuId::Edit, 0, place.2);
+        }
+        // Off macOS About ends the Help menu, and the updates stand over it.
+        if !mac && spec.id == UPDATE_CHECK {
+            place.2 = 0;
+        }
+        if mac && let Some((shown, name)) = shown {
+            // at the end of View, titled by the state, no check.
+            let verb = if shown.unwrap_or(true) {
+                "hide"
+            } else {
+                "show"
+            };
+            if let Item::Run { title, checked, .. } = &mut item {
+                *title = text(&TextKey::message(format!("menu-{verb}-{name}")));
+                *checked = None;
+            }
+            place = (MenuId::View, u16::MAX, place.2);
+        }
+        add(place.0, place.1, place.2, item);
+    }
+    // the submenu Edge Smoothing, after Smooth Edges, from `view.smoothing.set`
+    // alone, the window's mode checked.
+    let mode = session.view(window).map(|view| view.smoothing().mode());
+    let smoothing = Item::Submenu {
+        title: text(&TextKey::message("menu-edge-smoothing")),
+        items: SmoothingMode::ALL
+            .into_iter()
+            .map(|each| Item::Run {
+                title: text(&TextKey::message(format!("menu-smoothing-{}", each.name()))),
+                run: run(SMOOTHING_SET.as_str(), json!({ "mode": each.name() })),
+                chord: None,
+                checked: Some(mode == Some(each)),
+                enabled: session.command_available(window, SMOOTHING_SET.as_str()),
+            })
+            .collect(),
+    };
+    add(MenuId::View, SMOOTHING_GROUP, 2, smoothing);
+    // Open Recent after Open…, the newest first, then Clear Menu; none listed, no
+    // submenu.
+    let recent = session.recent();
+    if !recent.is_empty() {
+        let mut items: Vec<Item> = recent
+            .titles()
+            .into_iter()
+            .map(|(title, path)| Item::Run {
+                title,
+                run: Invocation::open_path(&path),
+                chord: None,
+                checked: None,
+                enabled: true,
+            })
+            .collect();
+        items.push(Item::Separator);
+        items.push(Item::Run {
+            title: text(&TextKey::command_title(RECENT_CLEAR)),
+            run: Invocation::bare(RECENT_CLEAR.as_str()),
+            chord: None,
+            checked: None,
+            enabled: true,
+        });
+        let title = text(&TextKey::message("menu-open-recent"));
+        add(MenuId::File, 0, 1, Item::Submenu { title, items });
+    }
+    // a tool that a check's section holds is not listed; its check's item opens it.
+    let held = |id: &str| session.checks().any(|check| check.tool() == Some(id));
+    let tools = (registrar.tools()).filter(|(_, tool)| !held(tool.id) && session.offers(tool.id));
+    for (order, (_, tool)) in tools.enumerate() {
+        let item = Item::Run {
+            title: text(&TextKey::tool_title(tool.id)),
+            run: run(TOOL_PICK.as_str(), json!({ "id": tool.id })),
+            chord: tool.chord,
+            checked: Some(tool.id == current),
+            enabled: session.tool_available(window, tool.id),
+        };
+        add(MenuId::Tools, 0, order as u16, item);
+    }
+    // the quality control tools, in the palette's order.
+    let on = session.check(window).map(|check| check.spec().id);
+    for (order, check) in session.checks().enumerate() {
+        let id = check.spec().id;
+        let item = Item::Run {
+            title: text(&TextKey::check_menu(id)),
+            run: run(CHECK_PICK.as_str(), json!({ "id": id })),
+            chord: None,
+            checked: Some(on == Some(id)),
+            enabled: true,
+        };
+        add(MenuId::Tools, 1, order as u16, item);
+    }
+    let panels = session.offered_panels();
+    let debug = session.debug_panel();
+    for (order, drawer) in visible_drawers(panels.iter().copied(), session.holding(window), debug)
+        .into_iter()
+        .enumerate()
+    {
+        let open = arrangement.and_then(|a| a.drawer.as_deref()) == Some(drawer.id);
+        let item = Item::Run {
+            title: text(&TextKey::panel_title(drawer.id)),
+            run: run(WINDOW_DRAWER.as_str(), json!({ "id": drawer.id })),
+            chord: None,
+            checked: Some(open),
+            enabled: true,
+        };
+        add(MenuId::Window, 2, order as u16, item);
+    }
+    // Help's two report items run `log.report` with `attach` false and true,
+    // after "Save Timing Log…" (order 1) and before the setting (order 2).
+    for (title, attach) in [("menu-report-without", false), ("menu-report-with", true)] {
+        let item = Item::Run {
+            title: text(&TextKey::message(title)),
+            run: run(
+                ifpdf_view_commands::timing::LOG_REPORT.as_str(),
+                json!({ "attach": attach }),
+            ),
+            chord: None,
+            checked: None,
+            enabled: true,
+        };
+        add(MenuId::Help, 1, 1, item);
+    }
+    let sections: Vec<_> = (panels.iter().copied())
+        .filter(|spec| spec.is_side())
+        .collect();
+    let state = |id: &str| arrangement.and_then(|a| a.section(id));
+    for (order, section) in sections.iter().enumerate() {
+        let item = Item::Run {
+            title: text(&TextKey::panel_title(section.id)),
+            run: run(WINDOW_SECTION.as_str(), json!({ "id": section.id })),
+            chord: None,
+            checked: Some(state(section.id).is_some_and(|s| s.open)),
+            enabled: true,
+        };
+        add(MenuId::Window, 3, order as u16, item);
+    }
+    if !sections.is_empty() {
+        let submenu =
+            |title: &str, item: &dyn Fn(&str) -> (Invocation, Option<bool>)| Item::Submenu {
+                title: text(&TextKey::message(title)),
+                items: sections
+                    .iter()
+                    .map(|section| {
+                        let (run, checked) = item(section.id);
+                        Item::Run {
+                            title: text(&TextKey::panel_title(section.id)),
+                            run,
+                            chord: None,
+                            checked,
+                            enabled: true,
+                        }
+                    })
+                    .collect(),
+            };
+        let fold = submenu("menu-fold-section", &|id| {
+            let folded = state(id).is_some_and(|s| s.folded);
+            (
+                run(SECTION_FOLD.as_str(), json!({ "id": id })),
+                Some(folded),
+            )
+        });
+        let up = submenu("menu-move-section-up", &|id| {
+            (
+                run(SECTION_MOVE.as_str(), json!({ "id": id, "by": -1 })),
+                None,
+            )
+        });
+        let down = submenu("menu-move-section-down", &|id| {
+            (
+                run(SECTION_MOVE.as_str(), json!({ "id": id, "by": 1 })),
+                None,
+            )
+        });
+        add(MenuId::Window, 4, 0, fold);
+        add(MenuId::Window, 4, 1, up);
+        add(MenuId::Window, 4, 2, down);
+    }
+    // Every panel with a full mode, a drawer too.
+    let with_full: Vec<_> = panels.iter().filter(|spec| spec.full_mode).collect();
+    if !with_full.is_empty() {
+        let full = Item::Submenu {
+            title: text(&TextKey::command_title(SECTION_FULL)),
+            items: with_full
+                .iter()
+                .map(|panel| Item::Run {
+                    title: text(&TextKey::panel_title(panel.id)),
+                    run: run(SECTION_FULL.as_str(), json!({ "id": panel.id })),
+                    chord: None,
+                    checked: Some(state(panel.id).is_some_and(|s| s.full)),
+                    enabled: true,
+                })
+                .collect(),
+        };
+        add(MenuId::Window, 4, 3, full);
+    }
+
+    let mut groups: BTreeMap<String, Vec<Vec<Item>>> = BTreeMap::new();
+    let mut order = Vec::new();
+    for (id, list) in menus {
+        let key = format!("{id:?}");
+        order.push((id, key.clone()));
+        groups.insert(key, list.into_groups());
+    }
+    let mut take = |key: &str| groups.remove(key).unwrap_or_default();
+    let mut application = take("Application");
+    let mut file = take("File");
+    let mut help = take("Help");
+    let mut window_menu = take("Window");
+    if mac {
+        let about = if application.is_empty() {
+            Vec::new()
+        } else {
+            application.remove(0)
+        };
+        let rest: Vec<Item> = application.into_iter().flatten().collect();
+        application = vec![
+            about,
+            settings,
+            vec![system(SystemItem::Services)],
+            vec![
+                system(SystemItem::Hide),
+                system(SystemItem::HideOthers),
+                system(SystemItem::ShowAll),
+            ],
+            rest,
+        ];
+        let mut with_system = vec![vec![system(SystemItem::Minimize), system(SystemItem::Zoom)]];
+        with_system.append(&mut window_menu);
+        with_system.push(vec![system(SystemItem::BringAllToFront)]);
+        window_menu = with_system;
+    } else {
+        let mut groups = application.into_iter();
+        if let Some(first) = groups.next() {
+            help.push(first);
+        }
+        file.extend(groups);
+        application = Vec::new();
+    }
+    let mut out = Vec::new();
+    for (id, key) in order {
+        let list = match key.as_str() {
+            "Application" => std::mem::take(&mut application),
+            "File" => std::mem::take(&mut file),
+            "Help" => std::mem::take(&mut help),
+            "Window" => std::mem::take(&mut window_menu),
+            other => take(other),
+        };
+        let items = joined(list);
+        if items.is_empty() {
+            continue;
+        }
+        let title = match id {
+            MenuId::Application => shell.name().to_string(),
+            _ => text(&TextKey::message(format!("menu-{}", key.to_lowercase()))),
+        };
+        out.push(Menu { id, title, items });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ifpdf_view_commands::{
+        APP_EXTENSION, Chord, Invocation, Key, Language, MINIMIZE, MenuId, Mods, Origin, Registrar,
+        TOOL_PICK, TextKey, ViewExtension, WindowId,
+    };
+    use ifpdf_view_drawing::EngineRender;
+    use ifpdf_view_extension as wire;
+    use serde_json::json;
+
+    use super::{Item, Menu, Platform, System, SystemItem, chord_text, model};
+    use crate::frame::bound_chord;
+    use crate::shell::{Shell, ToolbarEntry};
+    use crate::view::tests::{File as PdfFile, three_pages};
+
+    fn shell() -> (Shell, WindowId) {
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(EngineRender), None, None)
+            .expect("the shell starts");
+        shell.set_map(false);
+        let window = shell.open_window();
+        (shell, window)
+    }
+
+    /// An item as a line: its title with its check, "-" for a separator.
+    fn line(item: &Item) -> String {
+        match item {
+            Item::Run { title, checked, .. } => match checked {
+                Some(true) => format!("{title} ✓"),
+                Some(false) => format!("{title} ·"),
+                None => title.clone(),
+            },
+            Item::Submenu { title, .. } => format!("{title} ›"),
+            Item::Separator => "-".to_string(),
+            Item::System(System { title, .. }) => title.clone(),
+        }
+    }
+
+    fn lines(items: &[Item]) -> Vec<String> {
+        items.iter().map(line).collect()
+    }
+
+    fn menu(menus: &[Menu], id: MenuId) -> &Menu {
+        menus
+            .iter()
+            .find(|menu| menu.id == id)
+            .unwrap_or_else(|| panic!("a menu {id:?}"))
+    }
+
+    /// after `app.language` "ru" every menu's title, off macOS the Edit
+    /// menu's Settings…, every toolbar button's and the zoom list's modes are the Russian
+    /// table's; after "en" the menus, the toolbar and the zoom list are the ones before.
+    #[test]
+    fn the_language_switch() {
+        let (mut shell, w) = shell();
+        let platforms = [Platform::MacOs, Platform::Windows, Platform::Linux];
+        let before = platforms.map(|platform| model(&shell, w, platform));
+        let frame = shell.frame(w, Platform::Linux);
+        let language = |shell: &mut Shell, tag: &str| {
+            let run = Invocation {
+                id: "app.language".to_string(),
+                settings: json!({ "language": tag }),
+            };
+            shell.run(w, run);
+            shell.settle();
+        };
+        language(&mut shell, "ru");
+        let texts = shell.registrar().text_tables();
+        let russian = |key: &TextKey| texts.get(&Language::RUSSIAN, key, &[]).expect("a text");
+        let title = |id: &str| {
+            let spec = (shell.registrar().registry().specs())
+                .find(|spec| spec.id.as_str() == id)
+                .expect("a command");
+            russian(&TextKey::command_title(spec.id))
+        };
+        for platform in platforms {
+            let menus = model(&shell, w, platform);
+            for menu in &menus {
+                if menu.id != MenuId::Application {
+                    let key = TextKey::message(format!("menu-{:?}", menu.id).to_lowercase());
+                    assert_eq!(menu.title, russian(&key), "{platform:?}");
+                }
+            }
+            // Off macOS the Edit menu's items, Settings… and Extensions….
+            if platform != Platform::MacOs {
+                let titles: Vec<&str> = (menu(&menus, MenuId::Edit).items.iter())
+                    .filter_map(|item| match item {
+                        Item::Run { title, .. } => Some(title.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let expected = [title("app.settings"), title("app.extensions")];
+                assert_eq!(titles, expected, "{platform:?}");
+            }
+        }
+        let now = shell.frame(w, Platform::Linux);
+        let mut buttons = 0;
+        for (_, entry) in &now.toolbar {
+            if let crate::shell::ToolbarEntry::Button(item) = entry {
+                let expected = match item.run.settings.get("id") {
+                    Some(tool) if item.run.id == "tool.pick" => {
+                        russian(&TextKey::tool_title(tool.as_str().unwrap()))
+                    }
+                    _ => title(&item.run.id),
+                };
+                assert_eq!(item.title, expected);
+                buttons += 1;
+            }
+        }
+        assert!(buttons > 0);
+        let modes: Vec<String> = (now.zoom.list.iter().take(3))
+            .map(|item| match item {
+                Item::Run { title, .. } => title.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let expected = ["view.zoom.fit", "view.zoom.natural", "view.zoom.pixels"].map(title);
+        assert_eq!(modes, expected);
+        language(&mut shell, "en");
+        assert_eq!(platforms.map(|platform| model(&shell, w, platform)), before);
+        let again = shell.frame(w, Platform::Linux);
+        assert_eq!((again.toolbar, again.zoom), (frame.toolbar, frame.zoom));
+    }
+
+    /// the model per platform: every command with a menu place one item, once; the
+    /// application menu on macOS, its items spread elsewhere; checks follow the window; each
+    /// platform's titles; on macOS Toolbar and Side Panel end View, titled by the state;
+    /// every system item titled from the tables.
+    #[test]
+    fn menus_per_platform() {
+        let (mut shell, w) = shell();
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+            let menus = model(&shell, w, platform);
+            let runs: Vec<&str> = menus
+                .iter()
+                .flat_map(|menu| &menu.items)
+                .filter_map(|item| match item {
+                    Item::Run { run, .. } if run.settings == json!({}) => Some(run.id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for spec in shell.registrar().registry().specs() {
+                let skipped = platform == Platform::MacOs && spec.id == MINIMIZE;
+                let expected = usize::from(spec.menu.is_some() && !skipped);
+                let count = runs.iter().filter(|id| **id == spec.id.as_str()).count();
+                assert_eq!(count, expected, "{platform:?}: {}", spec.id.as_str());
+            }
+            // Settings… after About on macOS; elsewhere in Edit, between File
+            // and View, with Primary+Comma; Extensions… right after it.
+            let edit = menus.iter().find(|menu| menu.id == MenuId::Edit);
+            if platform == Platform::MacOs {
+                assert!(edit.is_none(), "no Edit on macOS");
+            } else {
+                let edit = edit.expect("an Edit menu");
+                let items = lines(&edit.items);
+                assert_eq!(items, ["Settings…", "Extensions…"], "{platform:?}");
+                let chord = match &edit.items[..] {
+                    [Item::Run { chord, .. }, _] => chord.map(|chord| chord_text(chord, platform)),
+                    _ => None,
+                };
+                assert_eq!(chord.as_deref(), Some("Ctrl+,"), "{platform:?}");
+            }
+            for menu in &menus {
+                let items = lines(&menu.items);
+                assert_ne!(items.first().map(String::as_str), Some("-"));
+                assert_ne!(items.last().map(String::as_str), Some("-"));
+                assert!(
+                    !items
+                        .windows(2)
+                        .any(|pair| pair[0] == "-" && pair[1] == "-")
+                );
+            }
+        }
+
+        let mac = model(&shell, w, Platform::MacOs);
+        let ids: Vec<MenuId> = mac.iter().map(|menu| menu.id).collect();
+        use MenuId::*;
+        // the timing log's save gives macOS a Help menu; its setting has a check.
+        // the help's items come first.
+        assert_eq!(
+            ids,
+            [Application, File, View, Document, Tools, Window, Help]
+        );
+        assert_eq!(
+            lines(&menu(&mac, Help).items),
+            [
+                "ifPDF View Help",
+                "What's New",
+                "Keyboard Shortcuts",
+                "-",
+                "Save Timing Log…",
+                "Save Report without the File…",
+                "Save Report with the File…",
+                "Keep Timing Logs of Files ✓",
+                "-",
+                "Report a Problem…"
+            ]
+        );
+        assert_eq!(
+            lines(&menu(&mac, Application).items),
+            [
+                "About ifPDF View",
+                "-",
+                "Settings…",
+                "Extensions…",
+                "-",
+                "Services",
+                "-",
+                "Hide ifPDF View",
+                "Hide Others",
+                "Show All",
+                "-",
+                "Quit ifPDF View"
+            ]
+        );
+        let settings = menu(&mac, Application)
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Run { title, chord, .. } if title == "Settings…" => *chord,
+                _ => None,
+            });
+        let settings = settings.map(|chord| chord_text(chord, Platform::MacOs));
+        assert_eq!(settings.as_deref(), Some("⌘,"));
+        let window = lines(&menu(&mac, Window).items);
+        assert_eq!(window[..3], ["Minimize", "Zoom", "-"]);
+        assert_eq!(
+            window.last().map(String::as_str),
+            Some("Bring All to Front")
+        );
+        assert!(!window.iter().any(|line| line.starts_with("Toolbar")));
+        // no View panel has a full mode, so no Full Section.
+        assert!(!window.contains(&"Full Section ›".to_string()));
+        let view = lines(&menu(&mac, View).items);
+        assert_eq!(
+            view[view.len() - 6..],
+            [
+                "-",
+                "Page Boxes ·",
+                "Switch Units",
+                "-",
+                "Hide Toolbar",
+                "Hide Side Panel"
+            ]
+        );
+        // Every system item, once, with its table's title.
+        let texts = shell.registrar().text_tables();
+        let mut kinds = Vec::new();
+        for item in mac.iter().flat_map(|menu| &menu.items) {
+            if let Item::System(System { item, title }) = item {
+                let key = TextKey::message(item.message());
+                let app = [("app", "ifPDF View".to_string())];
+                assert_eq!(
+                    Some(title),
+                    texts.get(&Language::ENGLISH, &key, &app).as_ref()
+                );
+                kinds.push(*item);
+            }
+        }
+        use SystemItem as S;
+        let all = [
+            S::Services,
+            S::Hide,
+            S::HideOthers,
+            S::ShowAll,
+            S::Minimize,
+            S::Zoom,
+            S::BringAllToFront,
+        ];
+        assert_eq!(kinds, all);
+
+        for (platform, quit) in [(Platform::Windows, "Exit"), (Platform::Linux, "Quit")] {
+            let menus = model(&shell, w, platform);
+            let ids: Vec<MenuId> = menus.iter().map(|menu| menu.id).collect();
+            assert_eq!(ids, [File, Edit, View, Document, Tools, Window, Help]);
+            let last = |id| lines(&menu(&menus, id).items).last().cloned();
+            assert_eq!(last(Help).as_deref(), Some("About ifPDF View"));
+            assert_eq!(last(File).as_deref(), Some(quit), "{platform:?}");
+            let view = lines(&menu(&menus, View).items);
+            assert!(
+                !view.iter().any(|line| line.contains("Toolbar")),
+                "{platform:?}"
+            );
+            let first = lines(&menu(&menus, Window).items).first().cloned();
+            assert_eq!(first.as_deref(), Some("Minimize"));
+        }
+
+        let windows = model(&shell, w, Platform::Windows);
+        let linux = model(&shell, w, Platform::Linux);
+        for id in [View, Window] {
+            assert_eq!(menu(&windows, id), menu(&linux, id), "{id:?}");
+        }
+
+        let linux = model(&shell, w, Platform::Linux);
+        assert_eq!(
+            lines(&menu(&linux, Tools).items),
+            [
+                "Hand ✓",
+                "Magnifier ·",
+                "Inkspector ·",
+                "Tape Measure ·",
+                "Size Gauge ·",
+                "-",
+                "Total Ink Coverage ·",
+                "Highlight Break ·",
+                "Barcodes ·",
+                "Highlight Overprints ·",
+                "Simulate Flexo ·",
+                "Simulate Misregistration ·",
+                "-",
+                "Simulate Seamless Print ·",
+                "Seam Lines ·"
+            ]
+        );
+        // a quality control tool's item, checked after its own invocation.
+        let coverage = |shell: &Shell| {
+            let tools = model(shell, w, Platform::Linux);
+            match menu(&tools, Tools).items.iter().rev().nth(6) {
+                Some(Item::Run { run, checked, .. }) => (run.clone(), *checked),
+                item => panic!("the Tools menu's last item but six: {item:?}"),
+            }
+        };
+        let (pick, _) = coverage(&shell);
+        for on in [true, false] {
+            shell.run(w, pick.clone());
+            assert_eq!(coverage(&shell), (pick.clone(), Some(on)));
+        }
+        // the Magnifier's item shows its key Z (its button: the toolbar's list below).
+        let magnifier = menu(&linux, Tools)
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Run { title, chord, .. } if title == "Magnifier" => Some(*chord),
+                _ => None,
+            });
+        let z = magnifier
+            .flatten()
+            .map(|chord| chord_text(chord, Platform::Linux));
+        assert_eq!(z.as_deref(), Some("Z"));
+        // the Timing Log window's item with Primary+Shift+T.
+        let log = menu(&linux, Window)
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Run { title, chord, .. } if title == "Timing Log" => Some(*chord),
+                _ => None,
+            });
+        let log = log.flatten();
+        assert_eq!(
+            log,
+            Some(ifpdf_view_commands::Chord::new(
+                ifpdf_view_commands::Mods::PRIMARY.with(ifpdf_view_commands::Mods::SHIFT),
+                ifpdf_view_commands::Key::T
+            ))
+        );
+        assert_eq!(
+            lines(&menu(&linux, Window).items),
+            [
+                "Minimize",
+                "New Window",
+                "Timing Log",
+                "-",
+                "Toolbar ✓",
+                "Side Panel ✓",
+                "-",
+                "Objects ·",
+                "Pages ·",
+                "Document ·",
+                "Ink Details ·",
+                "Fonts ·",
+                "Messages ·",
+                "-",
+                "Navigator ✓",
+                "Quality Control ✓",
+                "Inks ✓",
+                "Layers ✓",
+                "-",
+                "Fold Section ›",
+                "Move Section Up ›",
+                "Move Section Down ›",
+                "-",
+                "Reset Arrangement"
+            ]
+        );
+        for item in &menu(&linux, Window).items {
+            if let Item::Submenu { title, items } = item {
+                let titles: Vec<String> = lines(items)
+                    .iter()
+                    .map(|line| line.trim_end_matches([' ', '✓', '·']).to_string())
+                    .collect();
+                // No Full Section: none of View's panels has a full mode.
+                assert_ne!(title, "Full Section");
+                assert_eq!(titles, ["Navigator", "Quality Control", "Inks", "Layers"]);
+            }
+        }
+        shell.run(
+            w,
+            Invocation {
+                id: "window.section".to_string(),
+                settings: json!({ "id": "view.inks", "open": false }),
+            },
+        );
+        let linux = model(&shell, w, Platform::Linux);
+        assert!(lines(&menu(&linux, Window).items).contains(&"Inks ·".to_string()));
+
+        // the View menu in the layout's order; Mirror and Back Side checked by the
+        // orientation, and highlighted on the toolbar by the same function. All Inks, a
+        // group of its own after Stop Drawing.
+        let view = |shell: &Shell| lines(&menu(&model(shell, w, Platform::Linux), View).items);
+        assert_eq!(
+            view(&shell),
+            [
+                "Fit to Window",
+                "Natural Size",
+                "Pixel for Pixel",
+                "-",
+                "Zoom In",
+                "Zoom Out",
+                "Previous View",
+                "Next View",
+                "-",
+                "Rotate Clockwise",
+                "Rotate Counterclockwise",
+                "Mirror ·",
+                "Back Side ·",
+                "Reset Orientation",
+                "-",
+                "Stop Drawing",
+                "Smooth Edges ✓",
+                "Edge Smoothing ›",
+                "-",
+                "Print View ✓",
+                "Wireframe ·",
+                "-",
+                "All Inks",
+                "Next Ink",
+                "Previous Ink",
+                "Layers as Printed",
+                "Show All Layers ·",
+                "-",
+                "Page Boxes ·",
+                "Switch Units"
+            ]
+        );
+        // Page Boxes (Primary+B) checked after `view.boxes`; Switch Units is Primary+U.
+        let chord_of = |title: &str| {
+            menu(&model(&shell, w, Platform::Linux), View)
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    Item::Run {
+                        title: t, chord, ..
+                    } if t == title => *chord,
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            chord_of("Page Boxes"),
+            Some(Chord::new(Mods::PRIMARY, Key::B))
+        );
+        assert_eq!(
+            chord_of("Switch Units"),
+            Some(Chord::new(Mods::PRIMARY, Key::U))
+        );
+        shell.run(
+            w,
+            Invocation {
+                id: "view.boxes".to_string(),
+                settings: json!({}),
+            },
+        );
+        assert!(view(&shell).contains(&"Page Boxes ✓".to_string()));
+        shell.run(
+            w,
+            Invocation {
+                id: "view.boxes".to_string(),
+                settings: json!({}),
+            },
+        );
+        let toolbar = |shell: &Shell| -> Vec<(u16, String, bool)> {
+            use crate::shell::ToolbarEntry;
+            (shell.frame(w, Platform::Linux).toolbar.into_iter())
+                .map(|(place, entry)| match entry {
+                    ToolbarEntry::Button(item) => {
+                        let id = match item.run.settings.get("id").and_then(|id| id.as_str()) {
+                            Some(tool) => format!("{}:{tool}", item.run.id),
+                            None => item.run.id,
+                        };
+                        (place.group, id, item.current)
+                    }
+                    ToolbarEntry::Name(name) => (place.group, name, false),
+                    ToolbarEntry::Zoom => (place.group, "the zoom field".to_string(), false),
+                    ToolbarEntry::Page => (place.group, "the page field".to_string(), false),
+                    ToolbarEntry::Count(count) => (place.group, count, false),
+                    ToolbarEntry::Units(_) => (place.group, "the units".to_string(), false),
+                })
+                .collect()
+        };
+        // With the document of three `pages`, the page field and the page count too.
+        let bar = |pages: bool, mirror: bool, back: bool| -> Vec<(u16, String, bool)> {
+            [
+                (0, "file.open", false),
+                (1, "Navigate", false),
+                (1, "tool.pick:view.hand", true),
+                (1, "tool.pick:view.magnifier", false),
+                (1, "view.zoom.fit", false),
+                (1, "view.zoom.natural", false),
+                (1, "view.zoom.pixels", false),
+                (1, "view.zoom.out", false),
+                (1, "the zoom field", false),
+                (1, "view.zoom.in", false),
+                (1, "view.page.previous", false),
+                (1, "the page field", false),
+                (1, "of 3", false),
+                (1, "view.page.next", false),
+                (1, "view.smoothing", true),
+                (1, "view.turn.clockwise", false),
+                (1, "view.mirror", mirror),
+                (1, "view.back", back),
+                (1, "view.preview", true),
+                (1, "view.wireframe", false),
+                (2, "Measure", false),
+                (2, "tool.pick:view.meter", false),
+                (2, "tool.pick:view.tape", false),
+                (2, "tool.pick:view.gauge", false),
+                (2, "the units", false),
+            ]
+            .into_iter()
+            .filter(|(_, id, _)| pages || !["the page field", "of 3"].contains(id))
+            .map(|(group, id, current)| (group, id.to_string(), current))
+            .collect()
+        };
+        assert_eq!(toolbar(&shell), bar(false, false, false));
+        let file = PdfFile::new("t-m1", &three_pages());
+        shell.run(
+            w,
+            Invocation::open_path(file.path().to_str().expect("a Unicode path")),
+        );
+        shell.settle();
+        shell.run(w, Invocation::bare("view.back"));
+        let lines = view(&shell);
+        assert!(lines.contains(&"Mirror ·".to_string()), "{lines:?}");
+        assert!(lines.contains(&"Back Side ✓".to_string()), "{lines:?}");
+        assert_eq!(toolbar(&shell), bar(true, false, true));
+        shell.run(w, Invocation::bare("view.mirror"));
+        let lines = view(&shell);
+        assert!(lines.contains(&"Mirror ✓".to_string()), "{lines:?}");
+        assert!(lines.contains(&"Back Side ✓".to_string()), "{lines:?}");
+        assert_eq!(toolbar(&shell), bar(true, true, true));
+        // The absolute settings change only what differs, by the state they name; the reset
+        // goes back upright and front.
+        let checks = |shell: &Shell| -> Vec<String> {
+            view(shell)
+                .into_iter()
+                .filter(|line| line.starts_with("Mirror") || line.starts_with("Back Side"))
+                .collect()
+        };
+        let steps = [
+            (
+                "view.back",
+                json!({ "back": false }),
+                ["Mirror ✓", "Back Side ·"],
+            ),
+            (
+                "view.mirror",
+                json!({ "mirrored": true }),
+                ["Mirror ✓", "Back Side ·"],
+            ),
+            (
+                "view.back",
+                json!({ "back": false }),
+                ["Mirror ✓", "Back Side ·"],
+            ),
+            (
+                "view.orientation.reset",
+                json!({}),
+                ["Mirror ·", "Back Side ·"],
+            ),
+        ];
+        for (id, settings, expected) in steps {
+            let invocation = Invocation {
+                id: id.to_string(),
+                settings: settings.clone(),
+            };
+            shell.run(w, invocation);
+            assert_eq!(checks(&shell), expected, "{id} {settings}");
+        }
+        assert_eq!(toolbar(&shell), bar(true, false, false));
+
+        shell.run(w, Invocation::bare("window.toolbar"));
+        let view = self::lines(&menu(&model(&shell, w, Platform::MacOs), View).items);
+        assert_eq!(view[view.len() - 2..], ["Show Toolbar", "Hide Side Panel"]);
+        let window = self::lines(&menu(&model(&shell, w, Platform::Windows), Window).items);
+        assert!(window.contains(&"Toolbar ·".to_string()));
+
+        let open = Chord::new(Mods::PRIMARY, Key::O);
+        let new = Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::N);
+        assert_eq!(chord_text(open, Platform::MacOs), "⌘O");
+        assert_eq!(chord_text(new, Platform::MacOs), "⇧⌘N");
+        assert_eq!(chord_text(open, Platform::Linux), "Ctrl+O");
+        assert_eq!(chord_text(new, Platform::Windows), "Ctrl+Shift+N");
+    }
+
+    /// Open Recent from `recent.json` shared by two shells: the order, a failed
+    /// opening not listed, one copy's files kept by the other, "&" whole on the Linux bar, no
+    /// path in a printed native id, an item opening its file, a gone file kept, the clearing, a
+    /// shell started after reading the file, and a failed write's change stored at exit.
+    #[test]
+    fn recent_files_in_the_file_menu() {
+        use std::path::Path;
+
+        use ifpdf_view_commands::{RECENT_CLEAR, Recent};
+
+        use super::native;
+        use crate::shell::OpenFrom;
+        use crate::widgets::menu_bar::{Row, bar_rows};
+
+        let folder = std::env::temp_dir().join(format!("ifpdf-view-t-r2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let x = folder.join("x").join("label.pdf");
+        let y = folder.join("y").join("label.pdf");
+        let tom = folder.join("Tom & Jerry.pdf");
+        for path in [&x, &y, &tom] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, three_pages()).unwrap();
+        }
+        let file = folder.join("recent.json");
+        let started = || {
+            let (mut shell, w) = shell();
+            shell.set_recent_file(Some(file.clone()));
+            (shell, w)
+        };
+        let (mut a, wa) = started();
+        let (mut b, wb) = started();
+        let text = |path: &Path| path.to_str().unwrap().to_string();
+        let open = |shell: &mut Shell, w, path: &Path| {
+            shell.open_path(w, path, OpenFrom::Dialog);
+            shell.settle();
+            shell.save_arrangement();
+        };
+        let stored = || Recent::from_json(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let file_menu =
+            |shell: &Shell, w, platform| menu(&model(shell, w, platform), MenuId::File).clone();
+        let recent_items = |menu: &Menu| match &menu.items[1] {
+            Item::Submenu { items, .. } => items.clone(),
+            other => panic!("not a submenu: {other:?}"),
+        };
+
+        open(&mut a, wa, &x);
+        open(&mut a, wa, &y);
+        open(&mut a, wa, &folder.join("missing.pdf"));
+        let linux = file_menu(&a, wa, Platform::Linux);
+        assert_eq!(lines(&linux.items[..2]), ["Open…", "Open Recent ›"]);
+        assert_eq!(
+            lines(&recent_items(&linux)),
+            ["label.pdf — y", "label.pdf — x", "-", "Clear Menu"],
+            "the newest first, the missing file not listed"
+        );
+        assert_eq!(stored().files(), [text(&y), text(&x)]);
+
+        let tree = native::tree(wa, &model(&a, wa, Platform::MacOs), Platform::MacOs);
+        let x_run = Invocation::open_path(&text(&x));
+        fn find<'a>(nodes: &'a [native::Node], run: &Invocation) -> Option<&'a str> {
+            nodes.iter().find_map(|node| match node {
+                native::Node::Item { id, run: own, .. } if own == run => Some(id.as_str()),
+                native::Node::Submenu { items, .. } => find(items, run),
+                _ => None,
+            })
+        }
+        let id = tree
+            .iter()
+            .find_map(|menu| find(&menu.items, &x_run))
+            .expect("the recent x item");
+        assert!(id.contains("label.pdf"), "the id holds the settings: {id}");
+        let printed = native::printed_id(id);
+        assert!(
+            printed.ends_with("file.open") && !printed.contains("label") && !printed.contains('{'),
+            "{printed}"
+        );
+
+        open(&mut b, wb, &tom);
+        assert_eq!(
+            stored().files(),
+            [text(&tom), text(&y), text(&x)],
+            "B's file first, A's two kept"
+        );
+        let rows = bar_rows(&file_menu(&b, wb, Platform::Linux).items, Platform::Linux);
+        let Row::Submenu { rows, .. } = &rows[1] else {
+            panic!("not a submenu: {:?}", rows[1]);
+        };
+        assert!(
+            matches!(&rows[0], Row::Run { title, .. } if title == "Tom & Jerry.pdf"),
+            "{:?}",
+            rows[0]
+        );
+
+        a.menu(wa, x_run.clone());
+        a.settle();
+        a.save_arrangement();
+        let view = a.session().view(wa).unwrap();
+        assert!(view.document().is_some() && view.message().is_none());
+        assert_eq!(a.ran.last(), Some(&x_run), "the item opens its file");
+        assert_eq!(stored().files()[0], text(&x), "x first");
+        assert_eq!(a.session().recent().files()[0], text(&x));
+
+        std::fs::remove_file(&x).unwrap();
+        a.menu(wa, x_run.clone());
+        a.settle();
+        a.save_arrangement();
+        let message = a.session().view(wa).unwrap().message().cloned();
+        assert!(
+            message
+                .as_ref()
+                .is_some_and(|error| error.args.iter().any(|(_, v)| v.contains("label.pdf"))),
+            "file.open's message with the name: {message:?}"
+        );
+        assert_eq!(
+            stored().files(),
+            [text(&x), text(&tom), text(&y)],
+            "x stays"
+        );
+
+        let (c, _) = started();
+        assert_eq!(
+            c.session().recent(),
+            &stored(),
+            "a shell started after reads the file"
+        );
+
+        a.run(wa, Invocation::bare(RECENT_CLEAR.as_str()));
+        a.save_arrangement();
+        let lines = lines(&file_menu(&a, wa, Platform::Linux).items);
+        assert!(!lines.contains(&"Open Recent ›".to_string()), "{lines:?}");
+        assert!(stored().is_empty());
+
+        // A write that fails keeps its change, and the exit tries it once more:
+        // a folder where the temporary file goes makes the write fail.
+        let temporary = folder.join(format!("recent.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        open(&mut a, wa, &y);
+        assert!(stored().is_empty(), "the write failed");
+        std::fs::remove_dir(&temporary).unwrap();
+        a.save_kept_recent();
+        assert_eq!(stored().files(), [text(&y)], "the exit's retry stores it");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+
+
+    struct Pin(Option<wire::ToolbarPlace>);
+
+    impl wire::Guest for Pin {
+        fn declare(&self) -> wire::Declaration {
+            wire::Declaration {
+                about: wire::About {
+                    id: "test.pin".to_string(),
+                    version: "1.0".to_string(),
+                    author: "Test".to_string(),
+                    name: "tool-view-tape".to_string(),
+                    about: "extension-view-tape-about".to_string(),
+                },
+                commands: Vec::new(),
+                tools: vec![wire::ToolDecl {
+                    id: "test.pin".to_string(),
+                    chord: Some(wire::Chord {
+                        mods: wire::Mods::default(),
+                        key: "F7".to_string(),
+                    }),
+                    icon: wire::Icon::default(),
+                    toolbar: self.0,
+                    shape: wire::PointerShape::Cross,
+                    aim: true,
+                    twice: None,
+                    ..Default::default()
+                }],
+                texts: Vec::new(),
+                ..Default::default()
+            }
+        }
+
+        fn handle(
+            &mut self,
+            _: &mut dyn wire::Reach,
+            _: wire::Request,
+        ) -> Result<wire::Response, wire::Failure> {
+            Ok(wire::Response::Output(json!({})))
+        }
+    }
+
+    /// a tool that cannot be taken is grayed where the window offers it: its Tools item
+    /// and its toolbar button are enabled as the session says, those of a module's guest whose
+    /// gate is closed not.
+    #[test]
+    fn a_tool_that_cannot_be_taken_is_grayed() {
+        use crate::shell::ToolbarEntry;
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let place = wire::ToolbarPlace {
+            group: 2,
+            order: 9,
+            apart: false,
+            yields: 0,
+        };
+        (registrar.guest_module_with(
+            Arc::new(move || Box::new(Pin(Some(place)))),
+            Box::new(|r| r.gate("test.pin", Arc::new(|_, _| false))),
+        ))
+        .expect("the module registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(EngineRender), None, None)
+            .expect("the shell starts");
+        shell.set_map(false);
+        let w = shell.open_window();
+        let session = shell.session();
+        let closed = "test.pin";
+        assert!(!session.tool_available(w, closed));
+        let menus = model(&shell, w, Platform::Linux);
+        let mut seen = 0;
+        for item in &menu(&menus, MenuId::Tools).items {
+            if let Item::Run { run, enabled, .. } = item
+                && run.id == TOOL_PICK.as_str()
+                && let Some(id) = run.settings.get("id").and_then(|id| id.as_str())
+            {
+                assert_eq!(*enabled, session.tool_available(w, id), "{id} in the menu");
+                seen += usize::from(id == closed);
+            }
+        }
+        assert_eq!(seen, 1, "it is listed, not hidden");
+        let mut buttons = 0;
+        for (_, entry) in shell.frame(w, Platform::Linux).toolbar {
+            if let ToolbarEntry::Button(item) = entry
+                && item.run.id == TOOL_PICK.as_str()
+                && let Some(id) = item.run.settings.get("id").and_then(|id| id.as_str())
+            {
+                assert_eq!(
+                    item.enabled,
+                    session.tool_available(w, id),
+                    "{id} on the bar"
+                );
+                buttons += usize::from(id == closed);
+            }
+        }
+        assert_eq!(buttons, 1, "its button stays, grayed");
+    }
+
+
+
+
+    #[test]
+    fn an_extension_off_leaves_the_window() {
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        (registrar.guest(Origin::BuiltIn, Box::new(Pin(None)))).expect("the pin registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(EngineRender), None, None)
+            .expect("the shell starts");
+        shell.set_map(false);
+        let w = shell.open_window();
+        let tape = json!({ "id": "view.tape" });
+        let offered = |shell: &Shell| {
+            let menus = model(shell, w, Platform::Linux);
+            let item = (menu(&menus, MenuId::Tools).items.iter()).any(|item| {
+                matches!(item, Item::Run { run, .. } if run.id == TOOL_PICK.as_str() && run.settings == tape)
+            });
+            let frame = shell.frame(w, Platform::Linux);
+            let button = (frame.toolbar.iter()).any(|(_, entry)| {
+                matches!(entry, ToolbarEntry::Button(button) if button.run.settings == tape)
+            });
+            let chord = bound_chord(shell, Chord::new(Mods::default(), Key::F7));
+            (item, button, chord)
+        };
+        assert_eq!(offered(&shell), (true, true, true), "on");
+        for id in ["view.tape", "test.pin"] {
+            let settings = json!({ "id": id, "on": false });
+            shell.run(
+                w,
+                Invocation {
+                    id: APP_EXTENSION.as_str().to_string(),
+                    settings,
+                },
+            );
+        }
+        assert_eq!(offered(&shell), (false, false, false), "off");
+
+        // The panels named by the Window menu, at any depth, by the strip and by the side panel.
+        fn named(items: &[Item], out: &mut Vec<String>) {
+            for item in items {
+                match item {
+                    Item::Run { run, .. } if run.id.starts_with("window.section") => {
+                        out.push(run.settings["id"].as_str().unwrap().to_string());
+                    }
+                    Item::Run { run, .. } if run.id == "window.drawer" => {
+                        out.push(run.settings["id"].as_str().unwrap().to_string());
+                    }
+                    Item::Submenu { items, .. } => named(items, out),
+                    _ => {}
+                }
+            }
+        }
+        let shows = |shell: &Shell| {
+            let mut out = Vec::new();
+            named(
+                &menu(&model(shell, w, Platform::Linux), MenuId::Window).items,
+                &mut out,
+            );
+            let frame = shell.frame(w, Platform::Linux);
+            out.extend(frame.strip.iter().map(|item| item.id.to_string()));
+            let shown = frame.sections.iter().chain(&frame.drawer);
+            out.extend(shown.map(|panel| panel.id.to_string()));
+            out
+        };
+        let all = [
+            ("view.navigator", &["view.navigator"][..]),
+            ("view.document", &["view.document", "view.fonts"]),
+        ];
+        let run = |shell: &mut Shell, id: &str, settings| {
+            let id = id.to_string();
+            shell.run(w, Invocation { id, settings });
+        };
+        run(&mut shell, "window.drawer", json!({ "id": "view.fonts" }));
+        for (extension, panels) in all {
+            let before = shows(&shell);
+            assert!(
+                panels
+                    .iter()
+                    .all(|id| before.iter().filter(|shown| shown == id).count() > 1),
+                "{extension}: {before:?}"
+            );
+            let app = APP_EXTENSION.as_str();
+            run(&mut shell, app, json!({ "id": extension, "on": false }));
+            let mut left = before.clone();
+            left.retain(|id| !panels.contains(&id.as_str()));
+            assert_eq!(shows(&shell), left, "{extension} off");
+            run(&mut shell, app, json!({ "id": extension, "on": true }));
+            assert_eq!(shows(&shell), before, "{extension} on again, as it was");
+        }
+    }
+
+    /// a command the program leaves out for a time has no menu item, its key does
+    /// nothing, and the header of a panel whose own window it opens has no button; all three are
+    /// back once it is.
+    #[test]
+    fn a_command_left_out_leaves_the_window() {
+        use crate::testing::acme;
+        let (registrar, provider) = acme::registrar();
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(EngineRender), None, None)
+            .expect("the shell starts");
+        shell.set_map(false);
+        let w = shell.open_window();
+        let offered = |shell: &Shell| {
+            let menus = model(shell, w, Platform::Linux);
+            let named = |id: &str| {
+                (menu(&menus, MenuId::Tools).items.iter())
+                    .any(|item| matches!(item, Item::Run { run, .. } if run.id == id))
+            };
+            let frame = shell.frame(w, Platform::Linux);
+            let panel = frame.sections.iter().find(|panel| panel.id == acme::PANEL);
+            let button = panel.expect("the module's section").window;
+            (
+                [acme::LIST, acme::WINDOW].map(named),
+                bound_chord(shell, acme::chord()),
+                button,
+            )
+        };
+        let all = ([true, true], true, Some(acme::WINDOW));
+        assert_eq!(offered(&shell), all);
+        provider.say(acme::Says {
+            withheld: vec![acme::LIST, acme::WINDOW],
+            ..Default::default()
+        });
+        shell.poll();
+        assert_eq!(offered(&shell), ([false, false], false, None));
+        provider.say(acme::Says::default());
+        shell.poll();
+        assert_eq!(offered(&shell), all);
+    }
+
+    /// Timing Summary shows with Debug alone, as the Debug drawer does: switched off, its
+    /// drawer that is open goes with its icon and its item of the Window menu, and an arrangement
+    /// saved with it open starts with no drawer.
+    #[test]
+    fn timing_summary_shows_with_debug() {
+        let id = ifpdf_view_commands::TIMING;
+        let shows = |shell: &Shell, w: WindowId| {
+            let frame = shell.frame(w, Platform::Linux);
+            let item = json!({ "id": id });
+            let listed = menu(&frame.menus, MenuId::Window)
+                .items
+                .iter()
+                .any(|entry| matches!(entry, Item::Run { run, .. } if run.settings == item));
+            let icon = frame.strip.iter().any(|item| item.id == id);
+            (icon, listed, frame.drawer.map(|drawer| drawer.id))
+        };
+        let run = |shell: &mut Shell, w: WindowId, id: &str, settings| {
+            let id = id.to_string();
+            shell.run(w, Invocation { id, settings });
+        };
+        let place = PdfFile::in_folder("timing summary", "page", &three_pages());
+        let folder = place.path().with_file_name("settings");
+        let start = || {
+            let store = Some(crate::store::Store::at(&folder));
+            let (mut shell, _) = named(&[], store);
+            let w = shell.open_window();
+            (shell, w)
+        };
+        let (mut shell, w) = start();
+        let (none, open) = ((false, false, None), (true, true, Some(id)));
+        assert_eq!(shows(&shell, w), none, "off at the defaults");
+        run(&mut shell, w, "app.debug", json!({ "on": true }));
+        assert_eq!(shows(&shell, w), (true, true, None));
+        run(&mut shell, w, "window.drawer", json!({ "id": id }));
+        assert_eq!(shows(&shell, w), open);
+        shell.save_arrangement();
+        let (kept, of) = start();
+        assert_eq!(shows(&kept, of), open, "kept with Debug on");
+        run(&mut shell, w, "app.debug", json!({ "on": false }));
+        assert_eq!(shows(&shell, w), none, "off again");
+        shell.save_arrangement();
+        let (mut kept, of) = start();
+        assert_eq!(shows(&kept, of), none, "kept open, Debug off");
+        run(&mut kept, of, "app.debug", json!({ "on": true }));
+        assert_eq!(shows(&kept, of), open);
+    }
+
+
+    const NAMED: [&str; 4] = [
+        "view.navigator",
+        "view.document",
+        "view.tape",
+        "view.barcodes",
+    ];
+
+    /// The traces of the extension `of` in what `window` shows now: its menus and frame on every
+    /// system, the chords, the tabs of Settings but Extensions, what the help lists; each of its
+    /// ids that any names.
+    fn traces(shell: &Shell, window: WindowId, of: &str) -> Vec<String> {
+        use ifpdf_view_commands::SettingsTab;
+        let (registrar, session) = (shell.registrar(), shell.session());
+        let registry = registrar.registry();
+        let mut ids = std::collections::BTreeSet::from([of.to_string()]);
+        ids.extend(
+            (registry.specs().map(|spec| spec.id.as_str()))
+                .filter(|id| registry.source(id) == Some(of))
+                .map(str::to_string),
+        );
+        let tools = registrar.tools().map(|(by, tool)| (by, tool.id));
+        let checks = registrar.checks().map(|(by, check)| (by, check.spec().id));
+        let panels = registrar.panels().map(|(by, panel)| (by, panel.spec().id));
+        let points = tools.chain(checks).chain(panels);
+        ids.extend(
+            points
+                .filter(|(by, _)| *by == of)
+                .map(|(_, id)| id.to_string()),
+        );
+
+        let mut shown = Vec::new();
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+            shown.push(format!("{:?}", model(shell, window, platform)));
+            let mut frame = shell.frame(window, platform);
+            // The arrangement as it is kept, for when the extension is back: nothing shows it.
+            frame.arrangement = ifpdf_view_commands::Arrangement::defaults(&[]);
+            shown.push(format!("{frame:?}"));
+        }
+        for (tab, _) in session.settings_tabs() {
+            if tab != SettingsTab::Extensions {
+                shown.push(format!("{:?}", session.settings_content(tab, None)));
+            }
+        }
+        let offer = session.offer();
+        let chords = (registry.specs().map(|spec| (spec.id.as_str(), spec.chord)))
+            .chain(registrar.tools().map(|(_, tool)| (tool.id, tool.chord)));
+        for (id, chord) in chords {
+            if offer.lists(id) || chord.is_some_and(|chord| bound_chord(shell, chord)) {
+                shown.push(format!("{id:?}"));
+            }
+        }
+        (ids.into_iter())
+            .filter(|id| {
+                let quoted = format!("{id:?}");
+                shown.iter().any(|shown| shown.contains(&quoted))
+            })
+            .collect()
+    }
+
+    /// The traces of `of` with each drawer open in turn and every section unfolded.
+    fn all_traces(shell: &mut Shell, window: WindowId, of: &str) -> Vec<String> {
+        let mut found = std::collections::BTreeSet::new();
+        found.extend(traces(shell, window, of));
+        let drawers: Vec<_> = (shell.frame(window, Platform::Linux).strip.iter())
+            .map(|item| item.run.clone())
+            .collect();
+        for drawer in drawers {
+            shell.run(window, drawer);
+            shell.settle();
+            found.extend(traces(shell, window, of));
+        }
+        found.into_iter().collect()
+    }
+
+    /// A PDF opened, with the drawer Document.
+    fn opened(shell: &mut Shell, w: WindowId, pdf: &PdfFile) {
+        let run = |shell: &mut Shell, id: &str, settings| {
+            let id = id.to_string();
+            shell.run(w, Invocation { id, settings });
+            shell.settle();
+        };
+        run(shell, "file.open", json!({ "path": pdf.path() }));
+        let frame = shell.frame(w, Platform::Linux);
+        if frame
+            .drawer
+            .is_none_or(|drawer| drawer.id != "view.document")
+        {
+            run(shell, "window.drawer", json!({ "id": "view.document" }));
+        }
+    }
+
+    /// A shell of View with the module of [`crate::testing::acme`], its provider naming [`NAMED`].
+    fn named(
+        unavailable: &[&'static str],
+        store: Option<crate::store::Store>,
+    ) -> (Shell, Arc<crate::testing::acme::Provider>) {
+        let (registrar, provider) = crate::testing::acme::registrar_saying(said(unavailable));
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(EngineRender), None, store)
+            .expect("the shell starts");
+        shell.set_map(false);
+        (shell, provider)
+    }
+
+    fn said(unavailable: &[&'static str]) -> crate::testing::acme::Says {
+        crate::testing::acme::Says {
+            built_in: NAMED.to_vec(),
+            unavailable: unavailable.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// One the program names that cannot be used is gone from the window at the next poll, wherever
+    /// it showed, a document and its drawer open. Back again, all is as it was.
+    #[test]
+    fn one_unavailable_leaves_no_trace() {
+        let pdf = PdfFile::in_folder("no trace", "page", &three_pages());
+        for of in NAMED {
+            let (mut shell, provider) = named(&[], None);
+            let w = shell.open_window();
+            opened(&mut shell, w, &pdf);
+            let before = all_traces(&mut shell, w, of);
+            // The Navigator's panel alone has an id, Document's are its own and Fonts.
+            let least = match of {
+                "view.navigator" => 1,
+                "view.document" => 2,
+                _ => 3,
+            };
+            assert!(before.len() >= least, "{of}: {before:?}");
+
+            provider.say(said(&[of]));
+            assert!(shell.poll(), "shown anew");
+            assert_eq!(traces(&shell, w, of), [""; 0], "{of}");
+            shell.settle();
+            assert_eq!(all_traces(&mut shell, w, of), [""; 0], "{of} settled");
+
+            provider.say(said(&[]));
+            shell.poll();
+            shell.settle();
+            assert_eq!(all_traces(&mut shell, w, of), before, "{of} is back");
+        }
+    }
+
+    /// One unavailable at the start is not in the first frame either, nor in any after it, with a
+    /// saved arrangement that has the drawer Document open and a file given at the start.
+    #[test]
+    fn one_unavailable_at_the_start_never_shows() {
+        let pdf = PdfFile::in_folder("first frame", "page", &three_pages());
+        let folder = pdf.path().with_file_name("settings");
+        let (mut shell, _) = named(&[], Some(crate::store::Store::at(&folder)));
+        let w = shell.open_window();
+        opened(&mut shell, w, &pdf);
+        shell.save_arrangement();
+
+        for unavailable in [&[][..], &NAMED] {
+            let store = Some(crate::store::Store::at(&folder));
+            let (mut shell, _) = named(unavailable, store);
+            let w = shell.open_window();
+            let seen = |shell: &Shell| -> Vec<String> {
+                (NAMED.iter()).flat_map(|of| traces(shell, w, of)).collect()
+            };
+            let drawer = |shell: &Shell| {
+                let frame = shell.frame(w, Platform::Linux);
+                frame.drawer.map(|drawer| drawer.id)
+            };
+            let mut found = seen(&shell);
+            let first = drawer(&shell);
+            shell.run(w, Invocation::open_path(&pdf.path().to_string_lossy()));
+            let start = std::time::Instant::now();
+            loop {
+                shell.poll();
+                found.extend(seen(&shell));
+                found.extend(drawer(&shell).map(str::to_string));
+                if !shell.session().busy() {
+                    break;
+                }
+                assert!(start.elapsed().as_secs() < 60, "the file is shown");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let section = (shell.frame(w, Platform::Linux).sections.iter())
+                .any(|section| section.id == "view.navigator");
+            if unavailable.is_empty() {
+                assert_eq!((first, section), (Some("view.document"), true), "kept");
+            } else {
+                assert_eq!((first, found, section), (None, vec![], false));
+            }
+        }
+    }
+
+
+
+
+    #[test]
+    fn a_viewing_mode_unavailable_leaves_no_trace() {
+        use ifpdf_view_commands::{KeyEvent, Mode};
+        let pdf = PdfFile::in_folder("no mode", "page", &three_pages());
+        let (by, of) = ("view.modes", "view.wireframe");
+        let says = |unavailable: &[&'static str]| crate::testing::acme::Says {
+            built_in: vec![by],
+            unavailable: unavailable.to_vec(),
+            ..Default::default()
+        };
+        let (registrar, provider) = crate::testing::acme::registrar_saying(says(&[by]));
+        let spec = (registrar.registry().specs()).find(|spec| spec.id.as_str() == of);
+        let chord = spec.and_then(|spec| spec.chord).expect("its key");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(EngineRender), None, None)
+            .expect("the shell starts");
+        shell.set_map(false);
+        let w = shell.open_window();
+        assert_eq!(traces(&shell, w, by), [""; 0], "{of}: the first frame");
+        shell.run(w, Invocation::open_path(&pdf.path().to_string_lossy()));
+        shell.settle();
+        let press = |shell: &mut Shell| {
+            let event = KeyEvent {
+                key: chord.key,
+                mods: chord.mods,
+                text: String::new(),
+            };
+            shell.key(w, chord, &event);
+            shell.settle();
+            shell.session().view(w).expect("the window").mode()
+        };
+        assert_eq!(press(&mut shell), Mode::Preview, "{of}: its key");
+        assert_eq!(all_traces(&mut shell, w, by), [""; 0], "{of}");
+
+        provider.say(says(&[]));
+        shell.poll();
+        assert_ne!(traces(&shell, w, by), [""; 0], "{of}: usable");
+        assert_eq!(press(&mut shell), Mode::Of(of), "{of}: on by its key");
+
+        provider.say(says(&[by]));
+        shell.poll();
+        shell.settle();
+        let mode = shell.session().view(w).expect("the window").mode();
+        assert_eq!(mode, Mode::Preview, "{of}: back in Print View");
+        assert_eq!(all_traces(&mut shell, w, by), [""; 0], "{of}: gone");
+    }
+}

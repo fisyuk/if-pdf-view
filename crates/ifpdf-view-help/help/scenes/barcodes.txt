@@ -1,0 +1,10 @@
+# The Barcode tool's frame around the EAN-13 of the sheet of codes.
+sample barcodes
+window 1000 700
+run tool.pick {"id":"view.barcode"}
+run barcodes.frame {"page":1,"left":28,"bottom":368,"right":147,"top":439}
+crop window
+callout 1 check view.barcodes
+callout 2 page 88 404
+alt en With Barcodes on in Quality Control (1), an EAN-13 code is framed on the page (2) and a box beside it gives its digits and a right check digit.
+alt ru Проверка «Штрихкоды» включена (1), код EAN-13 на странице обведён рамкой (2), а в окошке рядом — его цифры и верная контрольная цифра.

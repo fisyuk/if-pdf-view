@@ -1,0 +1,3217 @@
+//! The Settings window: an application window
+//! with the tab row (View's own and behind them the
+//! extensions', `Session::settings_tabs`) and the shown tab's form, the session's `Content` built by `content::build`. At every round the
+//! shown tab's content is built and compared with the last: a change of shape (another tab,
+//! another language, another list of options) builds the body again with its bindings; a change
+//! of values alone sets them in place (a choice's chosen option, a toggle's state, a field's
+//! value, a note's text), so the focus stays where it was. What is in hand stays: a change
+//! waits while the body is pressed, a list of it is open or a text half typed ([`refresh`]), and
+//! after the body is built anew the focus is on the control it was on, or on a field that asks for it
+//! as it appears. The tab is the window's own
+//! view state, as the log window's chips are: it opens on View and keeps its tab while open.
+
+use std::mem::{Discriminant, discriminant};
+use std::time::Instant;
+
+use ifpdf_view_commands::log_rows::EVERY;
+use ifpdf_view_commands::{
+    Chord, Content, Invocation, KeyEvent, Language, Session, SettingsTab, TextKey, Texts,
+};
+use masonry::accesskit::{Action, ActionRequest, Node, Role, TreeId};
+use masonry::app::RenderRoot;
+use masonry::core::keyboard::{Key, NamedKey};
+use masonry::core::{
+    AccessCtx, AccessEvent, ChildrenIds, CollectionWidget, ErasedAction, EventCtx, KeyboardEvent,
+    LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerButton, PointerEvent, PropertiesMut,
+    PropertiesRef, RegisterCtx, TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut,
+    WidgetPod, WidgetTag,
+};
+use masonry::imaging::Painter;
+use masonry::kurbo::{Axis, Point, Rect, RoundedRect, Size, Stroke};
+use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
+use masonry::peniko::Color;
+use masonry::properties::types::CrossAxisAlignment;
+use masonry::properties::{ContentColor, Padding};
+use masonry::widgets::{Checkbox, Flex, Label};
+use tracing::{Span, trace_span};
+
+use crate::content::{self, Bound};
+use crate::frame::{Focus, areas, closing_run, field_chord, typed_run};
+use crate::view::Tree;
+use crate::widgets::amount::{Amount, AmountAct, Typed};
+use crate::widgets::choice::Choice;
+use crate::widgets::menu_bar::Row;
+use crate::widgets::scroll::Scroll;
+use crate::widgets::zoom_field::{ZoomAct, ZoomField, opens_list};
+
+/// The window's first inner size and its least.
+///
+///
+///
+pub(crate) const SIZE: (f64, f64) = (640.0, 670.0);
+pub(crate) const MIN_SIZE: (f64, f64) = SIZE;
+
+/// The layout's colors.
+pub(crate) const WINDOW: Color = Color::from_rgb8(0x2a, 0x2a, 0x2a);
+const TEXT: Color = Color::from_rgb8(0xdd, 0xdd, 0xdd);
+const CURRENT: Color = Color::from_rgb8(0x3d, 0x5f, 0x9e);
+const CURRENT_TEXT: Color = Color::WHITE;
+const RULE: Color = Color::from_rgb8(0x3d, 0x3d, 0x3d);
+const HOVER: Color = Color::from_rgb8(0x35, 0x35, 0x35);
+
+/// The tab row's room around the tabs, a tab's height, its text's room on each side and the gap
+/// between tabs; the row's height with its rule (the layout's).
+const ROW_PAD_X: f64 = 12.0;
+const ROW_PAD_Y: f64 = 8.0;
+const TAB: f64 = 24.0;
+const TAB_PAD: f64 = 12.0;
+const TAB_GAP: f64 = 4.0;
+const ROW: f64 = 2.0 * ROW_PAD_Y + TAB + 1.0;
+/// The body's room and the gap between its rows.
+const BODY_PAD_X: f64 = 18.0;
+const BODY_PAD_Y: f64 = 14.0;
+const ROW_GAP: f64 = 10.0;
+
+pub(crate) const ROOT: WidgetTag<SettingsRoot> = WidgetTag::named("settings root");
+pub(crate) const TABS: WidgetTag<TabRow> = WidgetTag::named("settings tabs");
+pub(crate) const BODY: WidgetTag<Flex> = WidgetTag::named("settings body");
+/// The box the body scrolls in.
+pub(crate) const SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("settings scroll");
+
+/// A tab pressed: the tab to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TabPicked(pub(crate) SettingsTab);
+
+/// One tab of the row: it takes the focus; a click, or Space or Enter while it has the focus,
+/// shows its tab.
+pub(crate) struct Tab {
+    label: WidgetPod<Label>,
+    tab: SettingsTab,
+    text: String,
+    current: bool,
+}
+
+impl Tab {
+    fn new(tab: SettingsTab, text: String, current: bool) -> Tab {
+        let color = if current { CURRENT_TEXT } else { TEXT };
+        let label = NewWidget::new(Label::new(text.clone())).with_props(ContentColor::new(color));
+        Tab {
+            label: label.to_pod(),
+            tab,
+            text,
+            current,
+        }
+    }
+
+    fn set(this: &mut WidgetMut<'_, Tab>, text: &str, current: bool) {
+        if this.widget.text != text {
+            this.widget.text = text.to_string();
+            let mut label = this.ctx.get_mut(&mut this.widget.label);
+            Label::set_text(&mut label, text.to_string());
+        }
+        if this.widget.current != current {
+            this.widget.current = current;
+            let color = if current { CURRENT_TEXT } else { TEXT };
+            this.ctx
+                .get_mut(&mut this.widget.label)
+                .insert_prop(ContentColor::new(color));
+        }
+        this.ctx.request_render();
+    }
+}
+
+impl Widget for Tab {
+    type Action = TabPicked;
+
+    fn accepts_focus(&self) -> bool {
+        true
+    }
+
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        match event {
+            PointerEvent::Down(down) if down.button == Some(PointerButton::Primary) => {
+                ctx.request_focus();
+                ctx.capture_pointer();
+                ctx.request_render();
+            }
+            PointerEvent::Up(up) if up.button == Some(PointerButton::Primary) => {
+                if ctx.is_active() && ctx.is_hovered() {
+                    ctx.submit_action::<TabPicked>(TabPicked(self.tab));
+                }
+                ctx.request_render();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        if let TextEvent::Keyboard(key) = event
+            && key.state.is_up()
+            && (matches!(&key.key, Key::Character(c) if c == " ")
+                || key.key == Key::Named(NamedKey::Enter))
+        {
+            ctx.submit_action::<TabPicked>(TabPicked(self.tab));
+            ctx.set_handled();
+        }
+    }
+
+    fn on_access_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &AccessEvent,
+    ) {
+        if event.action == Action::Click {
+            ctx.submit_action::<TabPicked>(TabPicked(self.tab));
+        }
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        if matches!(
+            event,
+            Update::HoveredChanged(_) | Update::ActiveChanged(_) | Update::FocusChanged(_)
+        ) {
+            ctx.request_render();
+        }
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.label);
+    }
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        cross_length: Option<Length>,
+    ) -> Length {
+        match axis {
+            Axis::Horizontal => {
+                let auto: LenDef = len_req.into();
+                let context = LayoutSize::maybe(axis.cross(), cross_length);
+                let text = ctx.compute_length(&mut self.label, auto, context, axis, cross_length);
+                (text.get() + 2.0 * TAB_PAD).px()
+            }
+            Axis::Vertical => TAB.px(),
+        }
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        let text = ctx.compute_size(&mut self.label, SizeDef::fit(size), size.into());
+        ctx.run_layout(&mut self.label, text);
+        let at = Point::new(
+            ((size.width - text.width) / 2.0).max(0.0),
+            ((size.height - text.height) / 2.0).max(0.0),
+        );
+        ctx.place_child(&mut self.label, at);
+    }
+
+    fn paint(
+        &mut self,
+        ctx: &mut PaintCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        painter: &mut Painter<'_>,
+    ) {
+        let area = ctx.content_box();
+        let shape = RoundedRect::from_rect(area, 5.0);
+        if self.current {
+            painter.fill(shape, CURRENT).draw();
+        } else if ctx.is_hovered() {
+            painter.fill(shape, HOVER).draw();
+        }
+        if ctx.is_focus_target() {
+            let edge = RoundedRect::from_rect(area.inset(-1.0), 5.0);
+            painter.stroke(edge, &Stroke::new(1.5), TEXT).draw();
+        }
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::Tab
+    }
+
+    fn accessibility(
+        &mut self,
+        _ctx: &mut AccessCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        node: &mut Node,
+    ) {
+        node.set_label(self.text.clone());
+        node.set_selected(self.current);
+        node.add_action(Action::Click);
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.label.id()])
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("Tab", id = id.trace())
+    }
+}
+
+/// Where tabs of `widths` stand in a row `width` wide: each one's x and line. A tab that does not
+/// fit what is left of a line opens the next one.
+fn tab_places(widths: &[f64], width: f64) -> Vec<(f64, usize)> {
+    let (mut x, mut line) = (ROW_PAD_X, 0);
+    (widths.iter())
+        .map(|&w| {
+            if x > ROW_PAD_X && x + w > width - ROW_PAD_X {
+                (x, line) = (ROW_PAD_X, line + 1);
+            }
+            let at = (x, line);
+            x += w + TAB_GAP;
+            at
+        })
+        .collect()
+}
+
+/// The tab row: the tabs side by side, in further lines where they do not fit, a rule under them.
+pub(crate) struct TabRow {
+    /// The tabs offered, one a widget of `tabs`.
+    offered: Vec<SettingsTab>,
+    tabs: Vec<WidgetPod<Tab>>,
+}
+
+impl TabRow {
+    fn new(tabs: &[(SettingsTab, String)], current: SettingsTab) -> TabRow {
+        let (offered, tabs) = (tabs.iter())
+            .map(|(tab, title)| {
+                let widget = Tab::new(*tab, title.clone(), *tab == current);
+                (*tab, NewWidget::new(widget).to_pod())
+            })
+            .unzip();
+        TabRow { offered, tabs }
+    }
+
+    /// The button of the tab `id`, for the bench; none where it is not offered.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn button(&self, id: &str) -> Option<WidgetId> {
+        let at = self.offered.iter().position(|tab| tab.id() == id)?;
+        self.tabs.get(at).map(WidgetPod::id)
+    }
+
+    /// The tabs offered, their titles and the current one: a widget whose tab stays at its place is
+    /// kept, those from the first that differs on are made anew.
+    fn set(this: &mut WidgetMut<'_, TabRow>, tabs: &[(SettingsTab, String)], current: SettingsTab) {
+        let same = (this.widget.offered.iter().zip(tabs))
+            .take_while(|(had, (tab, _))| *had == tab)
+            .count();
+        this.widget.offered.truncate(same);
+        for gone in this.widget.tabs.split_off(same) {
+            this.ctx.remove_child(gone);
+        }
+        for (pod, (tab, title)) in this.widget.tabs.iter_mut().zip(tabs) {
+            Tab::set(&mut this.ctx.get_mut(pod), title, *tab == current);
+        }
+        let more = TabRow::new(tabs.get(same..).unwrap_or_default(), current);
+        this.widget.offered.extend(more.offered);
+        this.widget.tabs.extend(more.tabs);
+        this.ctx.children_changed();
+        this.ctx.request_layout();
+    }
+}
+
+impl Widget for TabRow {
+    type Action = ();
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        for tab in &mut self.tabs {
+            ctx.register_child(tab);
+        }
+    }
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        cross_length: Option<Length>,
+    ) -> Length {
+        match (axis, len_req) {
+            (Axis::Vertical, _) => {
+                let widths: Vec<f64> = (self.tabs.iter_mut())
+                    .map(|tab| {
+                        let (def, across) = (LenDef::MaxContent, Some(TAB.px()));
+                        ctx.compute_length(tab, def, LayoutSize::NONE, Axis::Horizontal, across)
+                            .get()
+                    })
+                    .collect();
+                let width = cross_length.map_or(f64::INFINITY, Length::get);
+                let last = tab_places(&widths, width)
+                    .last()
+                    .map_or(0, |&(_, line)| line);
+                (ROW + last as f64 * (TAB + TAB_GAP)).px()
+            }
+            (Axis::Horizontal, LenReq::FitContent(space)) => space,
+            _ => 0.0.px(),
+        }
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        let widths: Vec<f64> = (self.tabs.iter_mut())
+            .map(|tab| ctx.compute_size(tab, SizeDef::fit(size), size.into()).width)
+            .collect();
+        let places = tab_places(&widths, size.width);
+        for ((tab, width), (x, line)) in self.tabs.iter_mut().zip(widths).zip(places) {
+            ctx.run_layout(tab, Size::new(width, TAB));
+            let y = ROW_PAD_Y + line as f64 * (TAB + TAB_GAP);
+            ctx.place_child(tab, Point::new(x, y));
+        }
+    }
+
+    fn paint(
+        &mut self,
+        ctx: &mut PaintCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        painter: &mut Painter<'_>,
+    ) {
+        let size = ctx.content_box().size();
+        let rule = Rect::new(0.0, size.height - 1.0, size.width, size.height);
+        painter.fill_rect(rule, RULE);
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::TabList
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        self.tabs.iter().map(WidgetPod::id).collect()
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("TabRow", id = id.trace())
+    }
+}
+
+/// The window's root: the window's color, the tab row on top, the body under it.
+pub(crate) struct SettingsRoot {
+    tabs: WidgetPod<TabRow>,
+    body: WidgetPod<Scroll<Flex>>,
+}
+
+impl Widget for SettingsRoot {
+    type Action = ();
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.tabs);
+        ctx.register_child(&mut self.body);
+    }
+
+    fn measure(
+        &mut self,
+        _ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        _axis: Axis,
+        len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        match len_req {
+            LenReq::FitContent(space) => space,
+            _ => 0.0.px(),
+        }
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        let (context, width) = (size.into(), Some(size.width.px()));
+        let row = ctx
+            .compute_length(
+                &mut self.tabs,
+                LenDef::MinContent,
+                context,
+                Axis::Vertical,
+                width,
+            )
+            .get();
+        ctx.run_layout(&mut self.tabs, Size::new(size.width, row));
+        ctx.place_child(&mut self.tabs, Point::ORIGIN);
+        let body = Size::new(size.width, (size.height - row).max(0.0));
+        ctx.run_layout(&mut self.body, body);
+        ctx.place_child(&mut self.body, Point::new(0.0, row));
+    }
+
+    fn paint(
+        &mut self,
+        ctx: &mut PaintCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        painter: &mut Painter<'_>,
+    ) {
+        painter.fill_rect(ctx.content_box(), WINDOW);
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::GenericContainer
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.tabs.id(), self.body.id()])
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("SettingsRoot", id = id.trace())
+    }
+}
+
+/// What the window keeps beside its widgets: the tab asked, what the body shows (its tab, its
+/// language, its content), the body's bindings, when it repaints with no change of its own.
+#[derive(Default)]
+pub(crate) struct State {
+    tab: SettingsTab,
+    /// The display the window is on, as the Window reports it.
+    display: Option<ifpdf_view_commands::Display>,
+    shown: Option<(SettingsTab, Language, Content)>,
+    bound: Vec<(WidgetId, Bound)>,
+    repaint: Option<Instant>,
+    /// The field typed into that has the focus ([`takes_key`], [`gives_key`]).
+    field: Option<WidgetId>,
+    /// A field that took the focus, to be scrolled into view ([`into_view`]).
+    focused: Option<WidgetId>,
+    /// The session's count of shows of the window this one has seen.
+    asked: u64,
+    /// What the tab row shows.
+    tabs: Vec<(SettingsTab, String)>,
+    /// A change of the shown tab waits for a press to be let go or for a list to close, which may
+    /// bring no round of their own ([`wake`]).
+    waits: bool,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl State {
+    /// The body's widgets that act, each with its binding, for the bench.
+    pub(crate) fn bound(&self) -> impl Iterator<Item = (WidgetId, &Bound)> {
+        self.bound.iter().map(|(widget, bound)| (*widget, bound))
+    }
+}
+
+/// The window's root, opening on View; its tab row and the body are filled by the first `refresh`.
+/// Made at `now`, it asks its repaint (`fronted`).
+pub(crate) fn root(now: Instant) -> (NewWidget<SettingsRoot>, State) {
+    let row = NewWidget::new(TabRow::new(&[], SettingsTab::View)).with_tag(TABS);
+    let body = NewWidget::new(Flex::column().cross_axis_alignment(CrossAxisAlignment::Start))
+        .with_tag(BODY)
+        .with_props(Padding {
+            top: BODY_PAD_Y.px(),
+            bottom: BODY_PAD_Y.px(),
+            left: BODY_PAD_X.px(),
+            right: BODY_PAD_X.px(),
+        });
+    let root = SettingsRoot {
+        tabs: row.to_pod(),
+        body: NewWidget::new(Scroll::new(body)).with_tag(SCROLL).to_pod(),
+    };
+    let mut state = State::default();
+    fronted(&mut state, now);
+    (NewWidget::new(root).with_tag(ROOT), state)
+}
+
+/// The window made, focused or fronted at `now`: one repaint asked `EVERY` later, with no change
+/// of its own.
+///
+pub(crate) fn fronted(state: &mut State, now: Instant) {
+    state.repaint = Some(now + EVERY);
+}
+
+/// The window's repaint asked once it is due at `now` (`fronted`).
+pub(crate) fn repaint(tree: &mut impl Tree, state: &mut State, now: Instant) {
+    if state.repaint.is_some_and(|at| at <= now) {
+        state.repaint = None;
+        tree.edit(ROOT, |mut root| root.ctx.request_render());
+    }
+}
+
+/// The display the window is on, read by the Window: the View tab is built again at the next
+/// `refresh` where its content changed.
+pub(crate) fn set_display(state: &mut State, display: Option<ifpdf_view_commands::Display>) {
+    state.display = display;
+}
+
+/// The window's title in `language`.
+pub(crate) fn title(texts: &Texts, language: &Language) -> String {
+    (texts.get(language, &TextKey::message("settings-title"), &[])).unwrap_or_default()
+}
+
+/// The window's round after any other: it is refreshed and the tab it shows then told, for the news
+/// of a tab goes by what is seen.
+pub(crate) fn round(
+    tree: &mut (impl Tree + Focus),
+    state: &mut State,
+    shell: &mut crate::shell::Shell,
+) {
+    refresh(tree, state, shell.session(), shell.texts());
+    shell.settings_shown(Some(state.tab));
+}
+
+/// The window refreshed from the session: the shown tab's content built and compared with
+/// the last; the tab row set again where its tabs, their titles or the one shown changed. A shown
+/// tab that is offered no more gives way to View.
+///
+/// What is in hand stays, in the same tab and language. A change of shape waits, the window as it
+/// was with its bindings, while a widget of the body is pressed,
+/// a list of it is open or a text is half typed; a change of
+/// values waits for an open list alone, and a field with a typed text keeps it. The focus goes to
+/// the control at the same place of the body built anew, unless a field appears there that asks for
+/// it ([`appeared`]).
+pub(crate) fn refresh(
+    tree: &mut (impl Tree + Focus),
+    state: &mut State,
+    session: &Session,
+    texts: &Texts,
+) {
+    // The interface's language is the stored one also when this follows `app.language` before
+    // the driver's next round has set it.
+    let language = session.language();
+    content::set_language(language.clone());
+    // The tab a command asked for.
+    let (asked, tab) = session.settings_asked();
+    if asked != state.asked {
+        state.asked = asked;
+        state.tab = tab.unwrap_or(state.tab);
+    }
+    let tabs: Vec<_> = (session.settings_tabs().into_iter())
+        .map(|(tab, title)| (tab, content::text(texts, &title)))
+        .collect();
+    if !tabs.iter().any(|(tab, _)| *tab == state.tab) {
+        state.tab = SettingsTab::View;
+    }
+    let content = session.settings_content(state.tab, state.display.as_ref());
+    let last = state.shown.take();
+    let (same_tab, same_language) = match &last {
+        Some((tab, shown, _)) => (*tab == state.tab, *shown == language),
+        None => (false, false),
+    };
+    if !same_tab || state.tabs != tabs {
+        tree.edit(TABS, |mut row| TabRow::set(&mut row, &tabs, state.tab));
+        state.tabs = tabs;
+    }
+    // Another tab opens at its top, not at the last one's place.
+    if !same_tab {
+        tree.edit(SCROLL, |mut scroll| Scroll::to_top(&mut scroll));
+    }
+    state.waits = false;
+    let mut focused = None;
+    if let Some((tab, shown, old)) = last.filter(|_| same_tab && same_language) {
+        if old == content {
+            state.shown = Some((tab, shown, old));
+            return;
+        }
+        let hand = in_hand(tree, &state.bound);
+        if !hand.list
+            && blank(&old) == blank(&content)
+            && set_in_place(tree, &mut state.bound, texts, &old, &content)
+        {
+            state.shown = Some((tab, shown, content));
+            return;
+        }
+        if hand.pressed || hand.list || hand.typed {
+            // The end of an edit is an action of its own, and so a round.
+            state.waits = hand.pressed || hand.list;
+            state.shown = Some((tab, shown, old));
+            return;
+        }
+        focused = focused_control(tree, &state.bound, &controls(texts, &old, &state.bound));
+    }
+    let rows = match &content {
+        Content::List(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut bound = Vec::new();
+    tree.edit(BODY, |mut body| {
+        Flex::clear(&mut body);
+        for (at, row) in rows.iter().enumerate() {
+            if at > 0 {
+                Flex::add_fixed_spacer(&mut body, ROW_GAP.px());
+            }
+            Flex::add_fixed(&mut body, content::build(texts, row, false, &mut bound));
+        }
+    });
+    // The fields the tab had; another tab had none of them.
+    let had = if same_tab {
+        fields(&state.bound)
+    } else {
+        Vec::new()
+    };
+    if let Some(field) = appeared(&bound, &asking(texts, &content), had) {
+        for area in areas(tree, std::slice::from_ref(field)) {
+            tree.focus_text(area);
+        }
+    } else if let Some((control, before)) = focused {
+        refocus(
+            tree,
+            &bound,
+            &controls(texts, &content, &bound),
+            &control,
+            before,
+        );
+    }
+    state.field = state
+        .field
+        .filter(|field| bound.iter().any(|(id, _)| id == field));
+    state.bound = bound;
+    state.shown = Some((state.tab, language, content));
+}
+
+/// What of the body is in hand.
+#[derive(Clone, Copy, Default)]
+struct InHand {
+    /// A widget of it is pressed.
+    pressed: bool,
+    /// A list of a field of it is open.
+    list: bool,
+    /// A text is half typed in a field of it.
+    typed: bool,
+}
+
+fn in_hand(tree: &mut impl Tree, bound: &[(WidgetId, Bound)]) -> InHand {
+    let mut hand = InHand {
+        pressed: tree.edit(BODY, |body| body.ctx.has_active()),
+        ..InHand::default()
+    };
+    for (id, bound) in bound {
+        let of_field = tree.edit_id(*id, |mut field| match bound {
+            Bound::Amount { .. } => (false, field.downcast::<Amount>().widget.typing()),
+            Bound::Field { .. } => (false, field.downcast::<Typed>().widget.typing()),
+            Bound::Entry { .. } | Bound::Pick => {
+                let field = field.downcast::<ZoomField>();
+                (field.widget.list().is_some(), field.widget.typing())
+            }
+            _ => (false, false),
+        });
+        let (list, typed) = of_field.unwrap_or_default();
+        hand.list |= list;
+        hand.typed |= typed;
+    }
+    hand
+}
+
+/// What tells a control of the body from the others when the body is built anew: the kind of its
+/// binding and the command it runs, for a choice from a list that of the first row that runs one.
+type Control = (Discriminant<Bound>, Option<String>);
+
+/// The controls of `bound`, the bindings of `content`, in their order.
+fn controls(texts: &Texts, content: &Content, bound: &[(WidgetId, Bound)]) -> Vec<Control> {
+    let mut all = Vec::new();
+    slots(texts, content, &mut all);
+    let mut picks = all.iter().filter_map(|slot| match slot {
+        Slot::Pick(_, rows) => Some(rows.iter().find_map(|row| match row {
+            Row::Run { run, .. } => Some(run.id.clone()),
+            _ => None,
+        })),
+        _ => None,
+    });
+    (bound.iter())
+        .map(|(_, bound)| {
+            let command = match bound {
+                Bound::Pick => picks.next().flatten(),
+                Bound::Run(run)
+                | Bound::Field { run, .. }
+                | Bound::Amount { run, .. }
+                | Bound::Entry { run, .. } => Some(run.id.clone()),
+                _ => None,
+            };
+            (discriminant(bound), command)
+        })
+        .collect()
+}
+
+/// The control of `bound` with the focus, and how many alike stand before it.
+fn focused_control(
+    tree: &mut impl Tree,
+    bound: &[(WidgetId, Bound)],
+    controls: &[Control],
+) -> Option<(Control, usize)> {
+    let focused = tree.focused()?;
+    let at = bound.iter().position(|one| {
+        one.0 == focused || areas(tree, std::slice::from_ref(one)).contains(&focused)
+    })?;
+    let control = controls.get(at)?;
+    let before = controls.iter().take(at).filter(|one| *one == control);
+    Some((control.clone(), before.count()))
+}
+
+/// The focus given to the control of `bound` alike `control` with `before` such before it, as
+/// `frame::refresh` gives it back among text areas; to none where there is none or
+/// it is disabled.
+fn refocus(
+    tree: &mut (impl Tree + Focus),
+    bound: &[(WidgetId, Bound)],
+    controls: &[Control],
+    control: &Control,
+    before: usize,
+) {
+    let mut alike = bound
+        .iter()
+        .zip(controls)
+        .filter(|(_, one)| *one == control);
+    let Some((one, _)) = alike.nth(before) else {
+        return;
+    };
+    match areas(tree, std::slice::from_ref(one)).first() {
+        Some(area) => tree.focus_text(*area),
+        None => tree.focus(one.0),
+    };
+}
+
+/// What tells a field typed into from the others: what it runs, by the settings too, which name the
+/// row of a field that moves from one to another, and at which key.
+type Field = (Invocation, String);
+
+fn field(bound: &Bound) -> Option<Field> {
+    match bound {
+        Bound::Entry { run, key, .. } => Some((run.clone(), key.clone())),
+        _ => None,
+    }
+}
+
+/// The fields typed into of `bound`, in their order.
+fn fields(bound: &[(WidgetId, Bound)]) -> Vec<Field> {
+    (bound.iter())
+        .filter_map(|(_, bound)| field(bound))
+        .collect()
+}
+
+/// The fields of `content` that ask for the focus when they appear.
+fn asking(texts: &Texts, content: &Content) -> Vec<Field> {
+    let mut all = Vec::new();
+    slots(texts, content, &mut all);
+    (all.iter())
+        .filter_map(|slot| match slot {
+            Slot::Entry(_, bound, true) => field(bound),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first field of `bound` among those `asking` for the focus that was not among those the tab
+/// `had`; of alike ones the later are the new ones, as [`refocus`] counts them.
+fn appeared<'a>(
+    bound: &'a [(WidgetId, Bound)],
+    asking: &[Field],
+    mut had: Vec<Field>,
+) -> Option<&'a (WidgetId, Bound)> {
+    bound.iter().find(|(_, bound)| {
+        let Some(field) = field(bound) else {
+            return false;
+        };
+        match had.iter().position(|old| *old == field) {
+            Some(at) => {
+                had.swap_remove(at);
+                false
+            }
+            None => asking.contains(&field),
+        }
+    })
+}
+
+/// When the window asks a round with no event of its own: while the Memory tab is shown and the
+/// disk store's thread has work in hand (after a Clear or a new Disk Cache bound, or writes), a
+/// round every 250 ms, so that its in-use line follows the thread's count until it is idle;
+/// the same while a change waits for a press or an open list, a release beside the widget and
+/// a list closed by Escape bringing none; its repaint when one is asked (`fronted`).
+pub(crate) fn wake(state: &State, session: &Session, now: Instant) -> Option<Instant> {
+    let settling = state.tab == SettingsTab::Memory && session.disk_settling();
+    let again = (settling || state.waits).then(|| now + EVERY);
+    again.into_iter().chain(state.repaint).min()
+}
+
+/// What a widget's action asks: a tab pressed is shown at the next refresh and runs nothing; a
+/// bound widget's invocation (a field's with its entered text at its key).
+pub(crate) fn act(state: &mut State, widget: WidgetId, action: ErasedAction) -> Option<Invocation> {
+    let action = match action.downcast::<TabPicked>() {
+        Ok(picked) => {
+            state.tab = picked.0;
+            return None;
+        }
+        Err(action) => action,
+    };
+    let bound = (state.bound.iter())
+        .find(|(id, _)| *id == widget)
+        .map(|(_, bound)| bound.clone())?;
+    match bound {
+        Bound::Run(run) => Some(run),
+        Bound::Pick => match *action.downcast::<ZoomAct>().ok()? {
+            ZoomAct::List(run) => Some(run),
+            _ => None,
+        },
+        Bound::Entry { .. } => {
+            let (text, left) = match *action.downcast::<ZoomAct>().ok()? {
+                ZoomAct::Entered(text) => (text, false),
+                ZoomAct::Left(text) => {
+                    state.field = state.field.filter(|field| *field != widget);
+                    (text?, true)
+                }
+                ZoomAct::List(run) => return Some(run),
+                ZoomAct::Focused => {
+                    state.field = Some(widget);
+                    state.focused = Some(widget);
+                    return None;
+                }
+                ZoomAct::Escape | ZoomAct::Pressed => return None,
+            };
+            typed_run(bound, &text, left)
+        }
+        // Enter, and the focus leaving with a typed text, as in the frame; an
+        // amount's number, a length with its unit, the same way.
+        Bound::Field { .. } | Bound::Amount { .. } => {
+            match *action.downcast::<AmountAct>().ok()? {
+                AmountAct::Entered(text) => typed_run(bound, &text, false),
+                AmountAct::Left(text) => {
+                    state.field = state.field.filter(|field| *field != widget);
+                    typed_run(bound, &text?, true)
+                }
+                AmountAct::Focused => {
+                    state.field = Some(widget);
+                    state.focused = Some(widget);
+                    None
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// What the window runs as it closes, or at a chord its field in use gives away: the value typed
+/// and not taken yet, as at leaving its field.
+pub(crate) fn closing(tree: &mut impl Tree, state: &State) -> Option<Invocation> {
+    closing_run(tree, state.bound.iter().map(|(id, bound)| (*id, bound)))
+}
+
+/// The field whose list a key opens before the window's widgets see it: Alt+Down, with the focus in a
+/// field typed into. A choice takes the key itself.
+pub(crate) fn takes_key(state: &State, chord: Chord) -> Option<WidgetId> {
+    let entry = |field: &WidgetId| {
+        let mut bound = state.bound.iter();
+        bound.any(|(id, bound)| id == field && matches!(bound, Bound::Entry { .. }))
+    };
+    state.field.filter(|_| opens_list(chord)).filter(entry)
+}
+
+/// A key the window's field in use gives away before the window's widgets see it: the one that opens
+/// its list ([`takes_key`]), and a chord by the document window's rule ([`field_chord`]).
+pub(crate) fn gives_key(
+    state: &State,
+    event: &KeyboardEvent,
+    bound: impl Fn(Chord) -> bool,
+) -> Option<(Chord, KeyEvent)> {
+    state.field?;
+    (crate::keys::of(event).filter(|(chord, _)| takes_key(state, *chord).is_some()))
+        .or_else(|| field_chord(event, bound))
+}
+
+/// The field that took the focus scrolled into view: the toolkit asks the
+/// body's `Scroll` to pan only on a screen reader's request, not when Tab moves the focus, so the
+/// window asks it as a screen reader would.
+pub(crate) fn into_view(root: &mut RenderRoot, state: &mut State) {
+    if let Some(widget) = state.focused.take() {
+        root.handle_access_event(ActionRequest {
+            action: Action::ScrollIntoView,
+            target_tree: TreeId::ROOT,
+            target_node: widget.to_raw().into(),
+            data: None,
+        });
+    }
+}
+
+/// A value a bound widget shows, in the order `content::build` binds the widgets.
+#[derive(Clone, Debug, PartialEq)]
+enum Slot {
+    /// A choice's chosen option.
+    Chosen(Option<usize>),
+    /// A choice from a list: its words and its list's rows.
+    Pick(String, Vec<Row>),
+    /// What a segment or a button runs.
+    Run(Invocation),
+    /// A toggle's state and what it runs.
+    Toggle(bool, Invocation),
+    /// A field's text, what it runs and at which key.
+    Field(String, Invocation, String),
+    /// A note's or a warning's text.
+    Note(String),
+    /// An entry's given text, with what it runs ([`content::entry_bound`]), and whether it asks for
+    /// the focus.
+    Entry(String, Bound, bool),
+    /// What an amount's number runs, at which key, read how.
+    Amount(Bound),
+    /// A tip's (i).
+    Tip,
+    /// What a row runs, after its items' own.
+    Row(Bound),
+}
+
+impl Slot {
+    fn bound(self) -> Bound {
+        match self {
+            Slot::Chosen(_) => Bound::Choice,
+            Slot::Pick(..) => Bound::Pick,
+            Slot::Run(run) | Slot::Toggle(_, run) => Bound::Run(run),
+            Slot::Field(_, run, key) => Bound::Field { run, key },
+            Slot::Note(_) => Bound::Note,
+            Slot::Entry(_, bound, _) | Slot::Amount(bound) | Slot::Row(bound) => bound,
+            Slot::Tip => Bound::Tip,
+        }
+    }
+}
+
+/// The values of `content`'s bound widgets, in their binding order.
+fn slots(texts: &Texts, item: &Content, out: &mut Vec<Slot>) {
+    match item {
+        Content::List(items) => {
+            for item in items {
+                slots(texts, item, out);
+            }
+        }
+        Content::Setting { control, note, .. } => {
+            slots(texts, control, out);
+            if let Some(note) = note {
+                out.push(Slot::Note(content::text(texts, note)));
+            }
+        }
+        Content::Choice {
+            options, chosen, ..
+        } => {
+            out.push(Slot::Chosen(*chosen));
+            out.extend(options.iter().map(|(_, run)| Slot::Run(run.clone())));
+        }
+        Content::Pick {
+            options, chosen, ..
+        } => {
+            let (given, rows) = content::picked(texts, options, *chosen);
+            out.push(Slot::Pick(given, rows));
+        }
+        Content::Toggle { on, run, .. } => out.push(Slot::Toggle(*on, run.clone())),
+        // The Extensions tab's rows.
+        Content::Row {
+            items,
+            run,
+            context,
+            hover,
+            ..
+        } => {
+            for item in items {
+                slots(texts, item, out);
+            }
+            out.push(Slot::Row(Bound::Row {
+                run: run.clone(),
+                context: context.clone(),
+                hover: hover.clone(),
+            }));
+        }
+        Content::Field {
+            value, run, key, ..
+        } => {
+            let shown = match value {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            out.push(Slot::Field(shown, run.clone(), key.clone()));
+        }
+        Content::Button { run, .. } => out.push(Slot::Run(run.clone())),
+        Content::Note(note) | Content::Warning(note) => {
+            out.push(Slot::Note(content::text(texts, note)));
+        }
+        Content::Entry { value, focus, .. } => out.extend(
+            content::entry_bound(texts, item)
+                .map(|bound| Slot::Entry(content::text(texts, value), bound, *focus)),
+        ),
+        // In `content::build`'s order: the check's run, the tip, the number.
+        Content::Amount {
+            run,
+            key,
+            decimals,
+            length,
+            tip,
+            check,
+            ..
+        } => {
+            if let Some((_, Some(run))) = check {
+                out.push(Slot::Run(run.clone()));
+            }
+            if tip.is_some() {
+                out.push(Slot::Tip);
+            }
+            out.push(Slot::Amount(Bound::Amount {
+                run: run.clone(),
+                key: key.clone(),
+                decimals: *decimals,
+                length: (length.clone()).map(|field| (field, content::unit_words(texts))),
+            }));
+        }
+        _ => {}
+    }
+}
+
+/// `content` with its values blanked: equal blanks differ only in values set in place.
+fn blank(item: &Content) -> Content {
+    let none = || ifpdf_view_commands::Text::Plain(String::new());
+    let mut out = item.clone();
+    match &mut out {
+        Content::List(items) | Content::Row { items, .. } => {
+            for item in items.iter_mut() {
+                *item = blank(item);
+            }
+        }
+        Content::Setting { control, note, .. } => {
+            let blanked = blank(control);
+            **control = blanked;
+            if let Some(note) = note {
+                *note = none();
+            }
+        }
+        Content::Choice { chosen, .. } => *chosen = None,
+        Content::Pick { chosen, .. } => *chosen = 0,
+        Content::Toggle { on, run, .. } => {
+            *on = false;
+            run.settings = serde_json::Value::Null;
+        }
+        Content::Field { value, run, .. } => {
+            *value = serde_json::Value::Null;
+            run.settings = serde_json::Value::Null;
+        }
+        Content::Entry {
+            value, run, focus, ..
+        } => {
+            *value = none();
+            run.settings = serde_json::Value::Null;
+            *focus = false;
+        }
+        Content::Note(note) | Content::Warning(note) => *note = none(),
+        _ => {}
+    }
+    out
+}
+
+/// The changed values of `old` to `new` set in place and the bindings replaced (a toggle's and a
+/// field's invocation carry the value); `false`, nothing done, when the bindings do not match.
+fn set_in_place(
+    tree: &mut impl Tree,
+    bound: &mut [(WidgetId, Bound)],
+    texts: &Texts,
+    old: &Content,
+    new: &Content,
+) -> bool {
+    let (mut before, mut now) = (Vec::new(), Vec::new());
+    slots(texts, old, &mut before);
+    slots(texts, new, &mut now);
+    if before.len() != bound.len() || now.len() != bound.len() {
+        return false;
+    }
+    for ((id, binding), (before, now)) in bound.iter_mut().zip(before.into_iter().zip(now)) {
+        if before != now {
+            let id = *id;
+            match &now {
+                Slot::Chosen(chosen) => {
+                    tree.edit_id(id, |mut widget| {
+                        Choice::set_chosen(&mut widget.downcast::<Choice>(), *chosen);
+                    });
+                }
+                Slot::Pick(given, rows) => {
+                    let (given, rows) = (given.clone(), rows.clone());
+                    tree.edit_id(id, |mut widget| {
+                        ZoomField::set_chosen(&mut widget.downcast(), given, rows);
+                    });
+                }
+                Slot::Toggle(on, _) => {
+                    tree.edit_id(id, |mut widget| {
+                        Checkbox::set_checked(&mut widget.downcast::<Checkbox>(), *on);
+                    });
+                }
+                Slot::Field(text, ..) => {
+                    tree.edit_id(id, |mut widget| {
+                        Typed::set_given(&mut widget.downcast::<Typed>(), text);
+                    });
+                }
+                Slot::Entry(text, ..) => {
+                    tree.edit_id(id, |mut widget| {
+                        ZoomField::set_given(&mut widget.downcast::<ZoomField>(), text);
+                    });
+                }
+                Slot::Note(text) => {
+                    tree.edit_id(id, |mut widget| {
+                        Label::set_text(&mut widget.downcast::<Label>(), text.clone());
+                    });
+                }
+                Slot::Run(_) | Slot::Amount(_) | Slot::Tip | Slot::Row(_) => {}
+            }
+        }
+        *binding = now.bound();
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use ifpdf_view_commands::log_rows::EVERY;
+    use ifpdf_view_commands::{
+        AbsentRow, Action, Availability, Display, GuestMaker, Invocation, Origin, Refused,
+        Registrar, SettingsTab, Text, Unavailable, ViewExtension, WindowId,
+    };
+    use ifpdf_view_extension as wire;
+    use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
+    use masonry::core::{
+        KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetId, WidgetRef,
+    };
+    use masonry::kurbo::{Point, Vec2};
+    use masonry::theme::default_property_set;
+    use masonry::widgets::{Checkbox, Label};
+    use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
+    use serde_json::json;
+
+    use super::{
+        SCROLL, SettingsRoot, State, TABS, WINDOW, act, closing, fronted, into_view, refresh,
+        repaint, root, set_display, wake,
+    };
+    use crate::content::Bound;
+    use crate::shell::Shell;
+    use crate::view::tests::{File, Stub};
+    use crate::widgets::amount::{Amount, Typed};
+    use crate::widgets::choice::Segment;
+    use crate::widgets::elided::Elided;
+    use crate::widgets::ruler::Ruler;
+
+    /// A shell with one empty window (English, the defaults, no disk store) and the Settings
+    /// window at its first size, made at `made`, refreshed once; the harness has no display.
+    struct Bench {
+        harness: TestHarness<SettingsRoot>,
+        shell: Shell,
+        window: WindowId,
+        state: State,
+        made: Instant,
+    }
+
+    fn bench() -> Bench {
+        bench_on(None)
+    }
+
+    /// [`bench`] with the Settings window on `display`.
+    fn bench_on(display: Option<Display>) -> Bench {
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        bench_of(registrar, display)
+    }
+
+    /// The bench over `registrar`, the Settings window on `display`.
+    fn bench_of(registrar: Registrar, display: Option<Display>) -> Bench {
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        // What the Memory tab offers, and so its picture, follows the machine.
+        shell.set_machine_memory(128 << 30);
+        let window = shell.open_window();
+        let made = Instant::now();
+        let (root, mut state) = root(made);
+        set_display(&mut state, display);
+        let mut params = TestHarnessParams::default();
+        params.window_size = (super::SIZE.0 as u32, super::SIZE.1 as u32).into();
+        params.background_color = WINDOW;
+        params.max_screenshot_size = 256 * TestHarnessParams::KIBIBYTE;
+        let harness = TestHarness::create_with(default_property_set(), root, params);
+        let mut bench = Bench {
+            harness,
+            shell,
+            window,
+            state,
+            made,
+        };
+        round(&mut bench);
+        bench
+    }
+
+    /// The driver's round for the window: each widget's action mapped (a tab shown, an
+    /// invocation run), then the window refreshed; the invocations run.
+    fn round(bench: &mut Bench) -> Vec<Invocation> {
+        let mut ran = Vec::new();
+        while let Some((action, widget)) = bench.harness.pop_action_erased() {
+            let run = act(&mut bench.state, widget, action);
+            into_view(bench.harness.render_root(), &mut bench.state);
+            if let Some(run) = run {
+                ran.push(run.clone());
+                bench.shell.run(bench.window, run);
+            }
+        }
+        bench.shell.settle();
+        let (session, texts) = (bench.shell.session(), bench.shell.texts());
+        refresh(&mut bench.harness, &mut bench.state, session, texts);
+        ran
+    }
+
+    /// A click on the widget's center, then the round.
+    fn click(bench: &mut Bench, widget: WidgetId) -> Vec<Invocation> {
+        let widget = bench.harness.get_widget_with_id(widget);
+        let center = (widget.ctx().window_transform())
+            .transform_rect_bbox(widget.ctx().border_box())
+            .center();
+        bench.harness.mouse_move(center);
+        let button = Some(PointerButton::Primary);
+        bench.harness.mouse_button_press(button);
+        bench.harness.mouse_button_release(button);
+        round(bench)
+    }
+
+    /// The tab's widget.
+    fn tab(bench: &Bench, tab: SettingsTab) -> WidgetId {
+        let at = SettingsTab::ALL.iter().position(|other| *other == tab);
+        let row = bench.harness.get_widget(TABS).inner();
+        row.tabs[at.expect("a tab")].id()
+    }
+
+    /// The option shown as `text`, found in the widget tree (not by the window's bindings).
+    fn option(bench: &Bench, text: &str) -> WidgetId {
+        fn find(widget: WidgetRef<'_, dyn Widget>, text: &str) -> Option<WidgetId> {
+            if widget.downcast::<Segment>().is_some()
+                && (widget.children().into_iter()).any(|label| {
+                    label
+                        .downcast::<Label>()
+                        .is_some_and(|l| &**l.text() == text)
+                })
+            {
+                return Some(widget.id());
+            }
+            (widget.children().into_iter()).find_map(|child| find(child, text))
+        }
+        let root = bench.harness.root_widget();
+        find(root.as_dyn(), text).unwrap_or_else(|| panic!("an option {text}"))
+    }
+
+    fn run(id: &str, settings: serde_json::Value) -> Invocation {
+        Invocation {
+            id: id.to_string(),
+            settings,
+        }
+    }
+
+    /// the form in English at the defaults; the tab row,
+    /// the labels and the chosen option in Russian after a click on Русский, the texts built
+    /// right after `app.language` with no driver round between; a click maps to its invocation
+    /// also after a rebuild; Space on a focused option not chosen runs it and its change of
+    /// value keeps the focus.
+    ///
+    #[test]
+    fn the_settings_window() {
+        let mut bench = bench();
+        let widget = tab(&bench, SettingsTab::Memory);
+        click(&mut bench, widget);
+        assert_render_snapshot!(bench.harness, "settings_4_memory");
+        let widget = tab(&bench, SettingsTab::Language);
+        click(&mut bench, widget);
+        let russian = run("app.language", json!({ "language": "ru" }));
+        let widget = option(&bench, "Русский");
+        let ran = click(&mut bench, widget);
+        assert_eq!(ran, [russian], "a click on Русский runs its invocation");
+        let titled = |bench: &Bench, at: SettingsTab| {
+            let widget = bench.harness.get_widget_with_id(tab(bench, at));
+            let widget = widget.downcast::<super::Tab>().expect("a tab");
+            widget.inner().text.clone()
+        };
+        assert_eq!(
+            titled(&bench, SettingsTab::Language),
+            "Язык",
+            "the tab row in the language just chosen"
+        );
+        assert_render_snapshot!(bench.harness, "settings_3_language");
+
+        let widget = tab(&bench, SettingsTab::Language);
+        click(&mut bench, widget);
+        let english = run("app.language", json!({ "language": "en" }));
+        let widget = option(&bench, "English");
+        let ran = click(&mut bench, widget);
+        assert_eq!(
+            ran,
+            [english],
+            "after the rebuild a click maps to its invocation"
+        );
+        assert_eq!(titled(&bench, SettingsTab::Language), "Language");
+
+        let widget = tab(&bench, SettingsTab::View);
+
+        click(&mut bench, widget);
+        let piece = run("app.piece", json!({ "size": "256" }));
+        let option = option(&bench, "256");
+        assert!(bench.harness.render_root().focus_on(Some(option)));
+        for state in [KeyState::Down, KeyState::Up] {
+            bench
+                .harness
+                .process_text_event(TextEvent::Keyboard(KeyboardEvent {
+                    state,
+                    key: Key::Character(" ".into()),
+                    code: Code::Space,
+                    ..KeyboardEvent::default()
+                }));
+        }
+        let ran = round(&mut bench);
+        assert_eq!(ran, [piece], "Space on the focused option runs it");
+        assert_eq!(
+            bench.harness.focused_widget_id(),
+            Some(option),
+            "the option chosen in place keeps the focus"
+        );
+    }
+
+    /// The Memory tab's two choices from lists, in their order.
+    fn picks(bench: &Bench) -> [WidgetId; 2] {
+        let picks: Vec<WidgetId> = (bench.state.bound.iter())
+            .filter(|(_, bound)| *bound == Bound::Pick)
+            .map(|(widget, _)| *widget)
+            .collect();
+        picks.try_into().expect("Memory Cache and Disk Cache")
+    }
+
+    /// What a choice from a list says to a screen reader: its value, and whether it is expanded.
+    fn says(bench: &mut Bench, pick: WidgetId) -> (String, bool) {
+        use masonry::accesskit::{NodeId, TreeId};
+        bench.harness.redraw();
+        let tree = bench.harness.access_tree();
+        let node = (tree.state()).node_by_tree_local_id(NodeId::from(pick), TreeId::ROOT);
+        let node = node.expect("an accessibility node");
+        let expanded = node.data().is_expanded().expect("a state");
+        (node.value().expect("a value"), expanded)
+    }
+
+    /// A key pressed and let go, then the driver's round.
+    fn press(bench: &mut Bench, key: Key, code: Code) -> Vec<Invocation> {
+        for state in [KeyState::Down, KeyState::Up] {
+            bench
+                .harness
+                .process_text_event(TextEvent::Keyboard(KeyboardEvent {
+                    state,
+                    key: key.clone(),
+                    code,
+                    ..KeyboardEvent::default()
+                }));
+        }
+        round(bench)
+    }
+
+    /// Memory Cache and Disk Cache by the keys alone: Tab comes to the one and the other,
+    /// Space, Enter and Down open the list, the arrows and Enter pick, Escape closes. A screen
+    /// reader hears the choice, and with the list open that it is and each row marked; the focus
+    /// stays through every size and Unlimited.
+    #[test]
+    fn the_cache_lists_by_the_keys() {
+        let named = |key: NamedKey| Key::Named(key);
+        let space = || (Key::Character(" ".into()), Code::Space);
+        let enter = || (named(NamedKey::Enter), Code::Enter);
+        let down = || (named(NamedKey::ArrowDown), Code::ArrowDown);
+        let mut bench = bench();
+        let widget = tab(&bench, SettingsTab::Memory);
+        click(&mut bench, widget);
+        let [memory, disk] = picks(&bench);
+        assert!(bench.harness.render_root().focus_on(Some(memory)));
+        let unlimited = || "Unlimited".to_string();
+        assert_eq!(says(&mut bench, memory), (unlimited(), false));
+        let mut chosen = unlimited();
+        for (open, up, mib) in [
+            (space(), &["16 GB"][..], 16384),
+            (enter(), &["8 GB", "4 GB"], 4096),
+            (down(), &["2 GB"], 2048),
+            (space(), &["1 GB", "512 MB", "Unlimited"], 0),
+        ] {
+            assert_eq!(press(&mut bench, open.0, open.1), []);
+            assert_eq!(says(&mut bench, memory), (chosen, true));
+            for row in up {
+                press(&mut bench, named(NamedKey::ArrowUp), Code::ArrowUp);
+                assert_eq!(says(&mut bench, memory), (row.to_string(), true));
+            }
+            chosen = up[up.len() - 1].to_string();
+            let ran = press(&mut bench, enter().0, enter().1);
+            assert_eq!(ran, [run("app.cache.memory", json!({ "mib": mib }))]);
+            assert_eq!(says(&mut bench, memory), (chosen.clone(), false));
+            assert_eq!(bench.harness.focused_widget_id(), Some(memory));
+        }
+        press(&mut bench, space().0, space().1);
+        press(&mut bench, named(NamedKey::ArrowUp), Code::ArrowUp);
+        press(&mut bench, named(NamedKey::Escape), Code::Escape);
+        assert_eq!(says(&mut bench, memory), (unlimited(), false));
+        assert_eq!(bench.harness.focused_widget_id(), Some(memory));
+        tab_key(&mut bench);
+        assert_eq!(bench.harness.focused_widget_id(), Some(disk));
+        press(&mut bench, down().0, down().1);
+        press(&mut bench, down().0, down().1);
+        let ran = press(&mut bench, enter().0, enter().1);
+        assert_eq!(ran, [run("app.cache.disk", json!({ "gib": 16 }))]);
+        assert_eq!(says(&mut bench, disk), ("16 GB".to_string(), false));
+    }
+
+    /// in the Memory tab the row's label stands on one line with its checkbox's text.
+    /// Defect: the label 3 lower, as it stands beside a control of 26.
+    #[test]
+    fn a_checkbox_and_its_label_on_one_line() {
+        /// Every label, each with whether a checkbox holds it, its text and its baseline.
+        fn lines(
+            widget: WidgetRef<'_, dyn Widget>,
+            held: bool,
+            all: &mut Vec<(bool, String, f64)>,
+        ) {
+            if let Some(label) = widget.downcast::<Label>() {
+                let base = Point::new(0.0, label.ctx().first_baseline());
+                let at = label.ctx().window_transform() * base;
+                all.push((held, label.text().to_string(), at.y));
+            }
+            let held = widget.downcast::<Checkbox>().is_some();
+            for child in widget.children() {
+                lines(child, held, all);
+            }
+        }
+        let mut bench = bench();
+        let widget = tab(&bench, SettingsTab::Memory);
+        click(&mut bench, widget);
+        let mut all = Vec::new();
+        lines(bench.harness.root_widget().as_dyn(), false, &mut all);
+        let label = all.iter().find(|(_, text, _)| text == "On Close:");
+        let (_, _, label) = label.expect("the row's label");
+        let checks: Vec<_> = all.iter().filter(|(held, ..)| *held).collect();
+        assert_eq!(checks.len(), 1, "the tab's one checkbox: {checks:?}");
+        let check = checks[0].2;
+        assert!((label - check).abs() <= 0.5, "{label} and {check}");
+    }
+
+    /// the open list of Memory Cache; a click on a row runs it and closes the list.
+    #[test]
+    fn the_cache_list_by_the_pointer() {
+        let mut bench = bench();
+        let widget = tab(&bench, SettingsTab::Memory);
+        click(&mut bench, widget);
+        let [memory, _] = picks(&bench);
+        assert_eq!(click(&mut bench, memory), []);
+        assert_render_snapshot!(bench.harness, "settings_8_memory_open");
+        let field = placed(&bench, memory);
+        bench.harness.mouse_move((field.x0 + 40.0, field.y1 + 16.0));
+        let button = Some(PointerButton::Primary);
+        bench.harness.mouse_button_press(button);
+        bench.harness.mouse_button_release(button);
+        let ran = round(&mut bench);
+        assert_eq!(ran, [run("app.cache.memory", json!({ "mib": 512 }))]);
+        assert_eq!(says(&mut bench, memory), ("512 MB".to_string(), false));
+        assert_eq!(bench.harness.focused_widget_id(), Some(memory));
+    }
+
+    /// An outside extension as the loader gives one: its name, version, author, what it does
+    /// and a tool with an icon; it answers nothing.
+    struct Dots;
+
+    impl wire::Guest for Dots {
+        fn declare(&self) -> wire::Declaration {
+            let text = |text: &str| text.to_string();
+            wire::Declaration {
+                about: wire::About {
+                    id: text("sample"),
+                    version: text("0.1.0"),
+                    author: text("Example Author"),
+                    name: text("sample-name"),
+                    about: text("sample-about"),
+                },
+                commands: Vec::new(),
+                tools: vec![wire::ToolDecl {
+                    id: text("sample.dot"),
+                    chord: None,
+                    icon: wire::Icon(text("M12 7A5 5 0 1 0 12 17A5 5 0 1 0 12 7Z")),
+                    toolbar: None,
+                    shape: wire::PointerShape::Cross,
+                    aim: false,
+                    twice: None,
+                    ..Default::default()
+                }],
+                texts: vec![wire::TextTable {
+                    language: text("en"),
+                    ftl: text(
+                        "sample-name = Sample Dots\n\
+                         sample-about = Puts a dot where you click.\n\
+                         tool-sample-dot = Dot\n",
+                    ),
+                }],
+                ..Default::default()
+            }
+        }
+
+        fn handle(
+            &mut self,
+            _: &mut dyn wire::Reach,
+            _: wire::Request,
+        ) -> Result<wire::Response, wire::Failure> {
+            Ok(wire::Response::Done)
+        }
+    }
+
+    /// `app.extensions` shows the Extensions tab, in English
+    /// its rows apart and inside the window: the built-in extensions, then "Other
+    /// extensions" with a ready one, on, and a refused one given directly, its switch disabled.
+    #[test]
+    fn the_extensions_tab() {
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        (registrar.guest(Origin::Outside, Box::new(Dots))).expect("the outside one registers");
+        registrar.refused(Refused {
+            name: "Old Checker".to_string(),
+            version: Some("0.3.0".to_string()),
+            author: Some("Someone".to_string()),
+            reason: Text::Plain("Made for interface 0.3; View has 0.1.".to_string()),
+        });
+        let mut bench = bench_of(registrar, None);
+        bench
+            .shell
+            .run(bench.window, run("app.extensions", json!({})));
+        round(&mut bench);
+        assert_render_snapshot!(bench.harness, "settings_5_extensions");
+        // The form scrolls: the built-ins and the other group run under the window's
+        // bottom, and the wheel brings the last row whole into view.
+        let middle = (super::SIZE.0 / 2.0, super::SIZE.1 / 2.0);
+        bench.harness.mouse_move(middle);
+        bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
+        let body = bench.harness.get_widget(super::BODY);
+        let ends = (body.children().last())
+            .map(|list| {
+                (list.ctx().window_transform()).transform_rect_bbox(list.ctx().border_box())
+            })
+            .expect("the tab's rows")
+            .y1;
+        let bottom = super::SIZE.1 - super::BODY_PAD_Y;
+        assert!(ends <= bottom, "the rows end at {ends}, over {bottom}");
+        // In Russian, longer: no text of the tab may end in "…", its note, its descriptions and the
+        // reasons wrap.
+        (bench.shell).run(
+            bench.window,
+            run("app.language", json!({ "language": "ru" })),
+        );
+        round(&mut bench);
+        fn cut(widget: WidgetRef<'_, dyn Widget>) -> usize {
+            let own = usize::from(widget.downcast::<Elided>().is_some());
+            own + (widget.children().into_iter()).map(cut).sum::<usize>()
+        }
+        let body = bench.harness.get_widget(super::BODY);
+        assert_eq!(cut(body.as_dyn()), 0, "texts that would be cut");
+        bench.harness.mouse_wheel(Vec2::new(0.0, 10_000.0));
+        assert_render_snapshot!(bench.harness, "settings_5_extensions_russian");
+    }
+
+    /// A module's extension `id` named `name`, with a tool; it answers nothing.
+    struct Own(&'static str, &'static str);
+
+    impl wire::Guest for Own {
+        fn declare(&self) -> wire::Declaration {
+            let Own(id, name) = *self;
+            let mut declaration = Dots.declare();
+            declaration.about.id = id.to_string();
+            declaration.about.name = format!("{id}-name");
+            declaration.about.about = format!("{id}-about");
+            declaration.tools[0].id = format!("{id}.dot");
+            declaration.texts[0].ftl =
+                format!("{id}-name = {name}\n{id}-about = Puts a dot where you click.\n");
+            declaration
+        }
+
+        fn handle(
+            &mut self,
+            _: &mut dyn wire::Reach,
+            _: wire::Request,
+        ) -> Result<wire::Response, wire::Failure> {
+            Ok(wire::Response::Done)
+        }
+    }
+
+    /// Says that the extension "second" cannot be used and that the program lacks a third.
+    struct Lacks;
+
+    impl Lacks {
+        fn why(reason: &str, label: &str) -> Unavailable {
+            Unavailable {
+                reason: Text::Plain(reason.to_string()),
+                action: Some(Action {
+                    label: Text::Plain(label.to_string()),
+                    run: run("app.settings", json!({})),
+                }),
+            }
+        }
+    }
+
+    impl Availability for Lacks {
+        fn unavailable(&self, id: &str) -> Option<Unavailable> {
+            (id == "second").then(|| Lacks::why("Not ready yet.", "Open Settings"))
+        }
+
+        fn absent(&self) -> Vec<AbsentRow> {
+            vec![AbsentRow {
+                id: "third".to_string(),
+                name: Text::Plain("Third Dots".to_string()),
+                author: "Example Author".to_string(),
+                why: Lacks::why("Not in this program.", "Learn More"),
+            }]
+        }
+
+        fn revision(&self) -> u64 {
+            0
+        }
+    }
+
+    /// behind the built-in extensions a module's own, one of
+    /// them that cannot be used, its box empty and dimmed, and one the program
+    /// lacks, with no switch: the reason in place of what it does, the button of its action under it.
+    #[test]
+    fn a_modules_rows_of_the_extensions_tab() {
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View's extension registers");
+        for (id, name) in [("first", "First Dots"), ("second", "Second Dots")] {
+            let make: GuestMaker = Arc::new(move || Box::new(Own(id, name)));
+            registrar
+                .guest_module(make)
+                .expect("the module's registers");
+        }
+        (registrar.availability(Arc::new(Lacks))).expect("one a program");
+        let mut bench = bench_of(registrar, None);
+        (bench.shell).run(bench.window, run("app.extensions", json!({})));
+        round(&mut bench);
+        let middle = (super::SIZE.0 / 2.0, super::SIZE.1 / 2.0);
+        bench.harness.mouse_move(middle);
+        bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
+        assert_render_snapshot!(bench.harness, "settings_5_extensions_module");
+    }
+
+    /// The switch of the extension named `name` on the Extensions tab.
+    fn switch(bench: &Bench, name: &str) -> WidgetId {
+        fn find(widget: WidgetRef<'_, dyn Widget>, name: &str) -> Option<WidgetId> {
+            let named = |label: WidgetRef<'_, dyn Widget>| {
+                (label.downcast::<Label>()).is_some_and(|label| label.text().starts_with(name))
+            };
+            if widget.downcast::<masonry::widgets::Checkbox>().is_some()
+                && widget.children().into_iter().any(named)
+            {
+                return Some(widget.id());
+            }
+            (widget.children().into_iter()).find_map(|child| find(child, name))
+        }
+        let root = bench.harness.root_widget();
+        (root.children().into_iter())
+            .find_map(|child| find(child, name))
+            .expect("the extension's switch")
+    }
+
+    /// in the program a press and its release are two events, each with a round of its
+    /// own, by the mouse and by Space. The tab built its rows anew at every round, so the release
+    /// met a widget that never saw the press and no extension could be switched.
+    #[test]
+    fn an_extension_switches_by_a_press_and_a_release_in_two_rounds() {
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View's extension registers");
+        let mut bench = bench_of(registrar, None);
+        (bench.shell).run(bench.window, run("app.extensions", json!({})));
+        round(&mut bench);
+        let on = |bench: &Bench| bench.shell.session().offers("view.barcodes");
+        assert!(on(&bench), "on at first");
+
+        for wanted in [false, true] {
+            let at = bench.harness.get_widget_with_id(switch(&bench, "Barcodes"));
+            let center = (at.ctx().window_transform())
+                .transform_rect_bbox(at.ctx().border_box())
+                .center();
+            bench.harness.mouse_move(center);
+            round(&mut bench);
+            let button = Some(PointerButton::Primary);
+            bench.harness.mouse_button_press(button);
+            round(&mut bench);
+            bench.harness.mouse_button_release(button);
+            round(&mut bench);
+            assert_eq!(on(&bench), wanted, "by the mouse");
+        }
+        for wanted in [false, true] {
+            let at = switch(&bench, "Barcodes");
+            assert!(bench.harness.render_root().focus_on(Some(at)));
+            for state in [KeyState::Down, KeyState::Up] {
+                bench
+                    .harness
+                    .process_text_event(TextEvent::Keyboard(KeyboardEvent {
+                        state,
+                        key: Key::Character(" ".into()),
+                        code: Code::Space,
+                        ..KeyboardEvent::default()
+                    }));
+                round(&mut bench);
+            }
+            assert_eq!(on(&bench), wanted, "by Space");
+        }
+    }
+
+    /// a round that changes nothing builds no widget anew, on any tab.
+    #[test]
+    fn a_round_with_no_change_keeps_every_tab_s_widgets() {
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View's extension registers");
+        let mut bench = bench_of(registrar, None);
+        for shown in SettingsTab::ALL {
+            let at = tab(&bench, shown);
+            click(&mut bench, at);
+            let ids = |bench: &Bench| -> Vec<WidgetId> {
+                bench.state.bound.iter().map(|(id, _)| *id).collect()
+            };
+            let before = ids(&bench);
+            assert!(!before.is_empty(), "{shown:?}: a tab with nothing to press");
+            round(&mut bench);
+            assert_eq!(ids(&bench), before, "{shown:?}");
+        }
+    }
+
+    /// The text area of the View tab's Ink Meter Resolution field.
+    fn resolution(bench: &Bench) -> WidgetId {
+        let field = (bench.state.bound.iter())
+            .find(|(_, bound)| matches!(bound, Bound::Field { .. }))
+            .map(|(widget, _)| *widget)
+            .expect("the resolution field");
+        let field = bench.harness.get_widget_with_id(field);
+        let field = field.downcast::<Typed>().expect("a form's field");
+        field.inner().area()
+    }
+
+    /// The resolution field focused, its text selected, `text` typed, then `key`.
+    fn typed(bench: &mut Bench, text: &str, key: NamedKey, modifiers: Modifiers) {
+        let area = resolution(bench);
+        typed_in(bench, area, text, key, modifiers);
+    }
+
+    /// The text `area` focused, its text selected, `text` typed, the edit left open.
+    fn typed_open(bench: &mut Bench, area: WidgetId, text: &str) {
+        assert!(bench.harness.render_root().focus_on(Some(area)));
+        bench
+            .harness
+            .edit_widget_with_id(area, |mut area| crate::view::select_all(area.downcast()));
+        bench.harness.keyboard_type_chars(text);
+    }
+
+    /// [`typed_open`], then `key`.
+    fn typed_in(
+        bench: &mut Bench,
+        area: WidgetId,
+        text: &str,
+        key: NamedKey,
+        modifiers: Modifiers,
+    ) {
+        typed_open(bench, area, text);
+        let code = match key {
+            NamedKey::Enter => Code::Enter,
+            NamedKey::Escape => Code::Escape,
+            _ => Code::Tab,
+        };
+        for state in [KeyState::Down, KeyState::Up] {
+            bench
+                .harness
+                .process_text_event(TextEvent::Keyboard(KeyboardEvent {
+                    state,
+                    key: Key::Named(key),
+                    code,
+                    modifiers,
+                    ..KeyboardEvent::default()
+                }));
+        }
+    }
+
+    /// The resolution field's shown text.
+    fn shown(bench: &Bench) -> String {
+        text_in(bench, resolution(bench))
+    }
+
+    /// The text of the text area `area`.
+    fn text_in(bench: &Bench, area: WidgetId) -> String {
+        let area = bench.harness.get_widget_with_id(area);
+        let area = area.downcast::<masonry::widgets::TextArea<true>>();
+        area.expect("a text area")
+            .inner()
+            .text()
+            .into_iter()
+            .collect()
+    }
+
+    /// the window that closes runs what Tab runs of the value typed, and shows the
+    /// value in effect: the resolution, a form's text; the ruler's length, an amount with its unit.
+    /// Nothing of letters, with nothing typed, after Escape, and of a printing method's name, which
+    /// Enter alone adds. Defects: a kind of field left out; a half-typed method added.
+    #[test]
+    fn a_typed_value_is_taken_as_the_window_closes() {
+        let closes = |bench: &mut Bench| closing(&mut bench.harness, &bench.state);
+        let with_ruler = || {
+            let mut bench = bench();
+            set_display(&mut bench.state, Some(test_display(96.0)));
+            round(&mut bench);
+            bench
+        };
+        type Field = fn(&Bench) -> WidgetId;
+        let length: Field = |bench| measured(bench).expect("the length field");
+        for (field, text) in [(resolution as Field, "600"), (length, "4 in")] {
+            let mut tabbed = with_ruler();
+            let area = field(&tabbed);
+            typed_open(&mut tabbed, area, text);
+            tab_key(&mut tabbed);
+            let left = round(&mut tabbed);
+
+            let mut bench = with_ruler();
+            let area = field(&bench);
+            let given = text_in(&bench, area);
+            assert_eq!(closes(&mut bench), None, "{text}: nothing typed");
+            typed_open(&mut bench, area, text);
+            assert_eq!(Vec::from_iter(closes(&mut bench)), left, "{text}");
+            assert_eq!(left.len(), 1, "{text}: a value");
+            assert_eq!(text_in(&bench, area), given, "{text}: the value in effect");
+            typed_open(&mut bench, area, "wide");
+            assert_eq!(closes(&mut bench), None, "{text}: letters");
+            let escape = NamedKey::Escape;
+            typed_in(&mut bench, area, text, escape, Modifiers::empty());
+            assert_eq!(closes(&mut bench), None, "{text}: Escape");
+        }
+
+        let mut bench = bench();
+        let widget = tab(&bench, SettingsTab::Methods);
+        click(&mut bench, widget);
+        let field = method_field(&bench);
+        typed_open(&mut bench, field, "Other");
+        assert_eq!(closes(&mut bench), None, "a method's name");
+    }
+
+
+
+
+
+    #[test]
+    fn a_chord_from_a_field_of_settings() {
+        use crate::testing::acme::primary;
+        use crate::testing::bench_at;
+
+        let gives = |bench: &Bench, code, text, bound: bool| {
+            super::gives_key(&bench.state, &primary(code, text), |_| bound).is_some()
+        };
+        type Field = fn(&Bench) -> WidgetId;
+        let length: Field = |bench| measured(bench).expect("the length field");
+        for field in [resolution as Field, length] {
+            let mut bench = bench();
+            set_display(&mut bench.state, Some(test_display(96.0)));
+            round(&mut bench);
+            assert!(!gives(&bench, Code::KeyW, "w", true), "no field in use");
+            let area = field(&bench);
+            typed_open(&mut bench, area, "4");
+            round(&mut bench);
+            assert!(gives(&bench, Code::KeyW, "w", true));
+            assert!(!gives(&bench, Code::KeyW, "w", false), "nobody's");
+            assert!(!gives(&bench, Code::KeyX, "x", true), "the field's own");
+            tab_key(&mut bench);
+            round(&mut bench);
+            assert!(!gives(&bench, Code::KeyW, "w", true), "it is left");
+        }
+
+        let typed = || {
+            let mut registrar = Registrar::new();
+            registrar.add(&ViewExtension).expect("View registers");
+            let mut bench = bench_at("View", registrar, Arc::new(Stub), (900, 600), 1.0, None);
+            bench.run("app.settings", json!({ "tab": "view" }));
+            bench.ran();
+            let mut settings = bench.settings().expect("it is open");
+            let field = settings.find("meter.ppi", &json!({}))[0];
+            settings.click(field);
+            settings.type_text("5");
+            bench
+        };
+        let mut tabbed = typed();
+        tabbed
+            .settings()
+            .expect("open")
+            .key(ifpdf_view_commands::Key::Tab);
+        let left = tabbed.ran();
+        assert_eq!(left.len(), 1, "a value");
+        let mut bench = typed();
+        let mut settings = bench.settings().expect("it is open");
+        settings.key_event(primary(Code::KeyW, "w"));
+        assert_eq!(bench.ran(), left);
+        assert!(bench.settings().is_none(), "closed");
+    }
+
+    /// 600 typed in the View tab's Ink Meter Resolution field, then Return,
+    /// runs `meter.ppi` with the number 600, and the window's resolution is 600.
+    #[test]
+    fn a_typed_resolution_sets_the_meter() {
+        let mut bench = bench();
+        typed(&mut bench, "600", NamedKey::Enter, Modifiers::empty());
+        let ran = round(&mut bench);
+        assert_eq!(
+            ran,
+            [run("meter.ppi", json!({ "ppi": 600 }))],
+            "the typed resolution runs as a number"
+        );
+        let arrangement = (bench.shell.session())
+            .arrangement(bench.window)
+            .expect("the window's arrangement");
+        assert_eq!(arrangement.meter_ppi, 600);
+    }
+
+    /// Tab takes the typed resolution, the focus where Tab took it and
+    /// still there after the round; Escape drops a typed one and shows the value in effect. A half
+    /// typed one outlives another value of the field and other rows of the tab, which come with the
+    /// end of the edit.
+    #[test]
+    fn a_resolution_left_or_escaped() {
+        let mut bench = bench();
+        typed(&mut bench, "600", NamedKey::Tab, Modifiers::empty());
+        let next = bench.harness.focused_widget_id();
+        assert!(
+            next.is_some_and(|next| next != resolution(&bench)),
+            "{next:?}"
+        );
+        assert_eq!(round(&mut bench), [run("meter.ppi", json!({ "ppi": 600 }))]);
+        assert_eq!(bench.harness.focused_widget_id(), next, "the focus stays");
+        assert_eq!(shown(&bench), "600");
+        typed(&mut bench, "700", NamedKey::Escape, Modifiers::empty());
+        assert_eq!(round(&mut bench), [], "Escape");
+        assert_eq!(shown(&bench), "600");
+
+        let area = resolution(&bench);
+        typed_open(&mut bench, area, "700");
+        (bench.shell).run(bench.window, run("meter.ppi", json!({ "ppi": 450 })));
+        assert_eq!(round(&mut bench), []);
+        assert_eq!(shown(&bench), "700", "another value");
+        set_display(&mut bench.state, Some(test_display(96.0)));
+        assert_eq!(round(&mut bench), []);
+        assert_eq!(shown(&bench), "700", "other rows");
+        let ran = press(&mut bench, Key::Named(NamedKey::Escape), Code::Escape);
+        assert_eq!(ran, []);
+        assert_eq!(shown(&bench), "450", "the value in effect");
+        assert!(ruler(&bench).is_some(), "the rows of the display");
+    }
+
+
+
+
+    #[test]
+    fn the_window_repaints_after_its_making_and_a_focus() {
+        let mut bench = bench();
+        let root = masonry::accesskit::NodeId::from(bench.harness.root_id());
+        let painted = |bench: &mut Bench| {
+            let (_, update) = bench.harness.redraw();
+            update.nodes.iter().any(|(node, _)| *node == root)
+        };
+        let due = bench.made + EVERY;
+        let session = bench.shell.session();
+        assert_eq!(wake(&bench.state, session, bench.made), Some(due), "made");
+        painted(&mut bench);
+        repaint(
+            &mut bench.harness,
+            &mut bench.state,
+            due - Duration::from_millis(1),
+        );
+        assert!(!painted(&mut bench), "no repaint before it is due");
+        repaint(&mut bench.harness, &mut bench.state, due);
+        assert!(painted(&mut bench), "the repaint when due");
+        assert_eq!(wake(&bench.state, bench.shell.session(), due), None, "once");
+        let focused = due + Duration::from_secs(1);
+        fronted(&mut bench.state, focused);
+        let session = bench.shell.session();
+        assert_eq!(
+            wake(&bench.state, session, focused),
+            Some(focused + EVERY),
+            "focused"
+        );
+        repaint(&mut bench.harness, &mut bench.state, focused + EVERY);
+        assert!(painted(&mut bench), "the repaint after the focus");
+    }
+
+    /// The display "Test" at `ppi` pixels an inch: 1920 × 1080 over its millimeters.
+    fn test_display(ppi: f64) -> Display {
+        Display {
+            name: "Test".to_string(),
+            logical: [1920.0, 1080.0],
+            reported: Some([1920.0 * 25.4 / ppi, 1080.0 * 25.4 / ppi]),
+        }
+    }
+
+    /// Every label's text under `widget`, in the tree's order.
+    fn labels(widget: WidgetRef<'_, dyn Widget>, out: &mut Vec<String>) {
+        if let Some(label) = widget.downcast::<Label>() {
+            out.push(label.text().to_string());
+        }
+        if let Some(label) = widget.downcast::<Elided>() {
+            out.push(label.inner().text().to_string());
+        }
+        for child in widget.children() {
+            labels(child, out);
+        }
+    }
+
+    /// The label whose text is `text`.
+    fn labeled(bench: &Bench, text: &str) -> WidgetId {
+        fn find(widget: WidgetRef<'_, dyn Widget>, text: &str) -> Option<WidgetId> {
+            let mut own = Vec::new();
+            if widget.downcast::<Label>().is_some() || widget.downcast::<Elided>().is_some() {
+                labels(widget, &mut own);
+            }
+            if own.first().is_some_and(|own| own == text) {
+                return Some(widget.id());
+            }
+            (widget.children().into_iter()).find_map(|child| find(child, text))
+        }
+        let root = bench.harness.root_widget();
+        find(root.as_dyn(), text).unwrap_or_else(|| panic!("a label {text}"))
+    }
+
+    /// The labels of the form's row `at`.
+    fn row_texts(bench: &Bench, at: usize) -> Vec<String> {
+        let body = bench.harness.get_widget(super::BODY);
+        let mut out = Vec::new();
+        labels(body.children()[at], &mut out);
+        out
+    }
+
+    /// The form's ruler: the centers of its end marks apart, and its caption.
+    fn ruler(bench: &Bench) -> Option<(f64, String)> {
+        fn find(widget: WidgetRef<'_, dyn Widget>) -> Option<(f64, String)> {
+            if let Some(ruler) = widget.downcast::<Ruler>() {
+                let [left, right] = ruler.inner().marks();
+                let mut caption = Vec::new();
+                labels(widget, &mut caption);
+                return Some((right - left, caption.concat()));
+            }
+            widget.children().into_iter().find_map(find)
+        }
+        find(bench.harness.root_widget().as_dyn())
+    }
+
+    /// The text area of the ruler's length field.
+    fn measured(bench: &Bench) -> Option<WidgetId> {
+        let line = (bench.state.bound.iter())
+            .find(|(_, bound)| matches!(bound, Bound::Amount { .. }))
+            .map(|(widget, _)| *widget)?;
+        let line = bench.harness.get_widget_with_id(line);
+        Some(line.downcast::<Amount>().expect("an amount").inner().area())
+    }
+
+    /// What the control with the focus is bound to.
+    fn on_focus(bench: &Bench) -> Option<Bound> {
+        let focused = bench.harness.focused_widget_id()?;
+        let mut bound = bench.state.bound.iter();
+        (bound.find(|(widget, _)| *widget == focused)).map(|(_, bound)| bound.clone())
+    }
+
+    /// The Use the System's Size button: its widget and whether it is enabled.
+    fn system_size(bench: &Bench) -> (WidgetId, bool) {
+        let button = (bench.state.bound.iter())
+            .find(|(_, bound)| matches!(bound, Bound::Run(run) if run.id == "app.display.size"))
+            .map(|(widget, _)| *widget)
+            .expect("the button");
+        let enabled = !bench.harness.get_widget_with_id(button).ctx().is_disabled();
+        (button, enabled)
+    }
+
+    /// A widget's rectangle in the window.
+    fn placed(bench: &Bench, widget: WidgetId) -> masonry::kurbo::Rect {
+        let widget = bench.harness.get_widget_with_id(widget);
+        (widget.ctx().window_transform()).transform_rect_bbox(widget.ctx().border_box())
+    }
+
+    /// the Display Size rows of the Settings window's own
+    /// display, the ruler's line at its pixels per inch, the length typed and the system's size
+    /// again, one half typed while the display changes; the form scrolls to its last row and to a
+    /// field taking the focus.
+    #[test]
+    fn the_display_row() {
+        let mut bench = bench_on(Some(test_display(96.0)));
+        assert_eq!(
+            row_texts(&bench, 1),
+            ["Display Size:", "Test: 508 × 286 mm, as the system reports"]
+        );
+        // 100 mm at 96 pixels an inch.
+        let (apart, caption) = ruler(&bench).expect("the ruler");
+        assert!((apart - 100.0 * 96.0 / 25.4).abs() < 1e-9, "{apart}");
+        assert_eq!(caption, "100 mm");
+        assert_render_snapshot!(bench.harness, "settings_1_view");
+
+        assert!(!system_size(&bench).1, "no width kept");
+        let area = measured(&bench).expect("the length field");
+        typed_in(&mut bench, area, "98", NamedKey::Enter, Modifiers::empty());
+        let ran = round(&mut bench);
+        let [size] = ran.as_slice() else {
+            panic!("one run: {ran:?}")
+        };
+        assert_eq!(size.id, "app.display.size");
+        assert_eq!(size.settings["display"]["name"], "Test");
+        assert_eq!(size.settings["drawn"].as_f64(), Some(100.0));
+        assert_eq!(size.settings["length"].as_f64(), Some(98.0));
+        let row = row_texts(&bench, 1);
+        assert!(row[1].ends_with("mm wide, by your ruler"), "{row:?}");
+        let (button, enabled) = system_size(&bench);
+        assert!(enabled, "a width kept");
+        let ran = click(&mut bench, button);
+        let [size] = ran.as_slice() else {
+            panic!("one run: {ran:?}")
+        };
+        assert_eq!(size.id, "app.display.size");
+        assert_eq!(size.settings.get("length"), None, "{size:?}");
+        assert!(!system_size(&bench).1, "the width forgotten");
+
+        // A length half typed at the change of the display: the rows stay as they were until Tab
+        // takes it, for the display it was measured on; the focus stays where Tab brought it.
+        let area = measured(&bench).expect("the length field");
+        typed_open(&mut bench, area, "98");
+        set_display(&mut bench.state, Some(test_display(200.0)));
+        assert_eq!(round(&mut bench), []);
+        let (apart, caption) = ruler(&bench).expect("the ruler");
+        assert!((apart - 100.0 * 96.0 / 25.4).abs() < 1e-9, "{apart}");
+        assert_eq!(caption, "100 mm");
+        assert_eq!(text_in(&bench, area), "98");
+        tab_key(&mut bench);
+        let reached = on_focus(&bench);
+        assert!(reached.is_some(), "Tab reached a control");
+        let ran = round(&mut bench);
+        let [size] = ran.as_slice() else {
+            panic!("one run: {ran:?}")
+        };
+        assert_eq!(size.id, "app.display.size");
+        assert_eq!(size.settings["display"], json!(test_display(96.0)));
+        assert_eq!(size.settings["length"].as_f64(), Some(98.0));
+        assert_eq!(on_focus(&bench), reached, "the focus stays");
+
+        // 100 mm would be 787 at 200 pixels an inch: 50 mm.
+        let (apart, caption) = ruler(&bench).expect("the ruler");
+        assert!((apart - 50.0 * 200.0 / 25.4).abs() < 1e-9, "{apart}");
+        assert_eq!(caption, "50 mm");
+
+        set_display(&mut bench.state, None);
+        round(&mut bench);
+        assert_eq!(
+            row_texts(&bench, 1),
+            [
+                "Display Size:",
+                "The system names no display for this window."
+            ]
+        );
+        assert_eq!(ruler(&bench), None);
+        assert_eq!(measured(&bench), None);
+
+        // The form scrolls: the last row under the window's bottom, reached by the wheel.
+        set_display(&mut bench.state, Some(test_display(96.0)));
+        round(&mut bench);
+        let bottom = super::SIZE.1;
+        // The last row, the wheel's third, by its label: "Zoom" is an option of all
+        // three rows.
+        let primary = ifpdf_view_commands::primary_name(ifpdf_view_commands::Platform::current());
+        let cross = labeled(&bench, &format!("{primary} + Wheel:"));
+        let below = placed(&bench, cross).y1;
+        assert!(below > bottom, "the last row at {below}, in the window");
+        let middle = (super::SIZE.0 / 2.0, super::SIZE.1 / 2.0);
+        bench.harness.mouse_move(middle);
+        // The wheel turned toward the user: the content up.
+        bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
+        let reached = placed(&bench, cross).y1;
+        assert!(reached <= bottom, "the last row at {reached}");
+        bench.harness.mouse_wheel(Vec2::new(0.0, 10_000.0));
+        // In Russian, whose form is the taller, Tab into the Inkspector's field from the form's
+        // first control brings it into view.
+        bench.shell.run(
+            bench.window,
+            run("app.language", json!({ "language": "ru" })),
+        );
+        round(&mut bench);
+        let field = resolution(&bench);
+        let under = placed(&bench, field).y1;
+        assert!(under > bottom, "the field at {under}, in the window");
+        let first = option(&bench, "Миллиметры");
+        assert!(bench.harness.render_root().focus_on(Some(first)));
+        let mut tabs = 0;
+        while bench.harness.focused_widget_id() != Some(field) {
+            assert!(tabs < 40, "Tab reached no field");
+            tab_key(&mut bench);
+            tabs += 1;
+        }
+        round(&mut bench);
+        let shown = placed(&bench, field);
+        assert!(
+            shown.y0 >= 0.0 && shown.y1 <= bottom,
+            "the field at {shown:?}"
+        );
+        // Tab in the Memory tab, whose form fits, then the View tab.
+        let memory = tab(&bench, SettingsTab::Memory);
+        click(&mut bench, memory);
+        let first = (bench.state.bound.iter())
+            .find_map(|(widget, bound)| matches!(bound, Bound::Pick).then_some(*widget))
+            .expect("the Memory tab's first choice");
+        assert!(bench.harness.render_root().focus_on(Some(first)));
+        tab_key(&mut bench);
+        let view = tab(&bench, SettingsTab::View);
+        click(&mut bench, view);
+        let _ = bench.harness.render();
+        let scroll = bench.harness.get_widget(SCROLL);
+        let thumb = scroll.inner().thumb().expect("the bar");
+        assert!(thumb.y0.is_finite() && thumb.y1.is_finite(), "{thumb:?}");
+    }
+
+    /// Tab pressed and let go.
+    fn tab_key(bench: &mut Bench) {
+        for state in [KeyState::Down, KeyState::Up] {
+            bench
+                .harness
+                .process_text_event(TextEvent::Keyboard(KeyboardEvent {
+                    state,
+                    key: Key::Named(NamedKey::Tab),
+                    code: Code::Tab,
+                    ..KeyboardEvent::default()
+                }));
+        }
+    }
+
+    /// The box of the label that says `text`, in the window's coordinates.
+    fn label_box(bench: &Bench, text: &str) -> Option<masonry::kurbo::Rect> {
+        fn find(widget: WidgetRef<'_, dyn Widget>, text: &str) -> Option<WidgetId> {
+            if widget
+                .downcast::<Label>()
+                .is_some_and(|label| &**label.text() == text)
+            {
+                return Some(widget.id());
+            }
+            (widget.children().into_iter()).find_map(|child| find(child, text))
+        }
+        let found = find(bench.harness.root_widget().as_dyn(), text);
+        found.map(|id| placed(bench, id))
+    }
+
+    /// The text area of the field that adds a printing method.
+    fn method_field(bench: &Bench) -> WidgetId {
+        let mut bound = bench.state.bound.iter();
+        let found = bound.find(
+            |(_, bound)| matches!(bound, Bound::Entry { run, .. } if run.id == "app.method.add"),
+        );
+        let field = bench
+            .harness
+            .get_widget_with_id(found.expect("the field").0);
+        let field = field.downcast::<crate::widgets::zoom_field::ZoomField>();
+        let area = field.expect("a field").inner().text_area();
+        area.expect("its text area")
+    }
+
+    /// on Printing Methods a name typed and Enter gives its row under the
+    /// field, the field empty again; a name typed and left by a click on a choice adds nothing;
+    /// an own name of 64 wide letters wraps inside the label column.
+    #[test]
+    fn a_method_is_added_by_enter_alone() {
+        let mut bench = bench();
+        let widget = tab(&bench, SettingsTab::Methods);
+        click(&mut bench, widget);
+        let field = method_field(&bench);
+        typed_in(
+            &mut bench,
+            field,
+            "Stamp",
+            NamedKey::Enter,
+            Modifiers::empty(),
+        );
+        let added = json!({ "name": "Stamp", "entered": true });
+        assert_eq!(round(&mut bench), [run("app.method.add", added)]);
+        let (own, offset) = (label_box(&bench, "Stamp:"), label_box(&bench, "Offset:"));
+        let field = method_field(&bench);
+        assert!(own.expect("its row").y0 > placed(&bench, field).y1);
+        assert!(own.expect("its row").y1 < offset.expect("Offset").y0);
+        let shown = bench.harness.get_widget_with_id(field);
+        let shown = shown.downcast::<masonry::widgets::TextArea<true>>();
+        let shown: String = shown
+            .expect("a text area")
+            .inner()
+            .text()
+            .into_iter()
+            .collect();
+        assert_eq!(shown, "");
+
+        typed_open(&mut bench, field, "Other");
+        let widget = option(&bench, "Opaque");
+        click(&mut bench, widget);
+        assert_eq!(label_box(&bench, "Other:"), None, "a name not entered");
+
+        let wide = "W".repeat(64);
+        let added = json!({ "name": wide, "entered": true });
+        (bench
+            .shell
+            .try_run(bench.window, run("app.method.add", added)))
+        .expect("added");
+        round(&mut bench);
+        let long = label_box(&bench, &format!("{wide}:")).expect("its row");
+        let offset = label_box(&bench, "Offset:").expect("Offset");
+        // Both end at the column's right edge; the long one starts where the column does.
+        assert!((long.x1 - offset.x1).abs() < 0.5, "{long:?} {offset:?}");
+        assert!(long.x0 >= offset.x1 - 190.5, "{long:?} {offset:?}");
+        assert!(long.height() > 2.0 * offset.height(), "{long:?} {offset:?}");
+    }
+
+    /// the Printing Methods tab with the user's own method, a name of an open
+    /// document no entry has, and a built-in at Opaque.
+    #[test]
+    fn the_methods_tab_pictured() {
+        let mut bench = bench();
+        let file = File::new("methods", &ifpdf_view_document::testing::methods_pdf(true));
+        let path = file.path().to_str().expect("a Unicode path");
+        bench.shell.run(bench.window, Invocation::open_path(path));
+        for settings in [
+            run(
+                "app.method.add",
+                json!({ "name": "Stamp", "entered": true }),
+            ),
+            run(
+                "app.method.kind",
+                json!({ "method": "screen", "kind": "opaque" }),
+            ),
+        ] {
+            bench.shell.try_run(bench.window, settings).expect("done");
+        }
+        let widget = tab(&bench, SettingsTab::Methods);
+        click(&mut bench, widget);
+        let own = label_box(&bench, "Stamp:").expect("the user's own");
+        let remove = label_box(&bench, "Remove").expect("its button");
+        // The feet of two lines of one height, the room over the name in its box.
+        let off = own.y1 - remove.y1;
+        assert!(off.abs() < 1.0, "the name {off} off its button's");
+        assert!(label_box(&bench, "HotStamp:").is_some(), "of the document");
+        assert_render_snapshot!(bench.harness, "settings_9_methods");
+    }
+
+    /// The tabs of extensions: two of the tests' own, `first` and `second`, what each keeps
+    /// in the test's hand.
+    mod offered {
+        use std::sync::Mutex;
+        use std::sync::mpsc::{Receiver, channel};
+
+        use ifpdf_view_commands::jobs::Job;
+        use ifpdf_view_commands::{
+            Command, CommandId, Error, Extension, NoOutput, NoSettings, RunContext, Spec,
+        };
+        use serde_json::Value;
+
+        use super::super::{BODY, SIZE};
+        use super::*;
+        use crate::view::Tree;
+        use crate::widgets::zoom_field::ZoomField;
+
+        type Kept = Arc<Mutex<Value>>;
+
+        /// Its commands put their settings into what it keeps, and its tab shows that: a field beside
+        /// a button, a choice from a list, a toggle; at will a text said, a line, another choice
+        /// above them and another field.
+        struct Shelf(&'static str, Kept);
+
+        /// The commands of an extension: its field's, its button's, its list's, its toggle's, the
+        /// other field's and list's, and one that sets anything, the shell's.
+        const COMMANDS: [&str; 6] = ["name", "find", "size", "show", "other", "set"];
+
+        impl Shelf {
+            fn content(&self, kept: &Value) -> wire::Content {
+                use wire::Content as C;
+                let id = self.0;
+                let is = |key: &str| kept[key] == true;
+                let words = |key: &str| wire::Text::Key(format!("{id}-{key}"));
+                let run = |command: &str, settings| wire::Invocation {
+                    id: format!("{id}.{command}"),
+                    settings,
+                };
+                let setting = |label: &str, control, note| C::Setting {
+                    label: words(label),
+                    control: Box::new(control),
+                    note,
+                };
+                let entry = |command: &str, key: &str| C::Entry {
+                    label: words("hint"),
+                    list: words("hint"),
+                    value: wire::Text::Plain(kept[key].as_str().unwrap_or_default().to_string()),
+                    takes: wire::Takes::Words,
+                    rows: Vec::new(),
+                    tabs: None,
+                    run: run(command, json!({ "mark": kept["mark"] })),
+                    key: key.to_string(),
+                    wide: false,
+                    entered: is("enters").then(|| "entered".to_string()),
+                    focus: command == "other" && is("focus"),
+                };
+                let pick = |command: &str| C::Pick {
+                    label: words("size"),
+                    options: (["small", "large"].iter().enumerate())
+                        .map(|(at, name)| wire::PickOption {
+                            name: words(name),
+                            note: wire::Text::Plain(String::new()),
+                            enabled: true,
+                            run: run(command, json!({ "size": at })),
+                        })
+                        .collect(),
+                    chosen: usize::from(kept["size"] == 1),
+                };
+                let mut rows = Vec::new();
+                if let Some(said) = kept["said"].as_str() {
+                    rows.push(C::Note(wire::Text::Plain(said.to_string())));
+                }
+                if is("above") {
+                    rows.push(setting("other", pick("other"), None));
+                }
+                if is("line") {
+                    rows.push(C::Note(words("line")));
+                }
+                let find = C::Button {
+                    label: words("find"),
+                    run: run("find", json!({})),
+                    enabled: true,
+                };
+                let line = C::List(vec![entry("name", "text"), find]);
+                rows.push(setting("named", line, None));
+                if is("fields") {
+                    rows.push(setting("other", entry("other", "more"), None));
+                } else if is("opens") {
+                    rows.push(C::Note(words("other")));
+                }
+                // Two rows, each a button that puts the field in its place, its settings the row's.
+                for row in (0..2).filter(|_| kept["row"].is_u64()) {
+                    let settings = json!({ "row": row });
+                    let mut field = entry("other", "more");
+                    if let C::Entry { run, .. } = &mut field {
+                        run.settings = settings.clone();
+                    }
+                    let button = C::Button {
+                        label: words("find"),
+                        run: run("find", settings),
+                        enabled: true,
+                    };
+                    let open = kept["row"] == row;
+                    rows.push(setting("other", if open { field } else { button }, None));
+                }
+                rows.push(setting("size", pick("size"), None));
+                let show = C::Toggle {
+                    label: words("show"),
+                    on: is("on"),
+                    run: run("show", json!({ "on": !is("on") })),
+                    enabled: true,
+                };
+                rows.push(setting("shown", show, Some(words("note"))));
+                C::List(rows)
+            }
+        }
+
+        impl wire::Guest for Shelf {
+            fn declare(&self) -> wire::Declaration {
+                let id = self.0;
+                let [tab, russian] = match id {
+                    "first" => ["Names", "Имена"],
+                    _ => ["Sizes", "Размеры"],
+                };
+                let mut declaration = Own(id, tab).declare();
+                declaration.tools.clear();
+                declaration.texts[0].ftl += &format!(
+                    "{id}-tab = {tab}\n{id}-named = Name:\n{id}-hint = Any name\n{id}-find = Look Up\n\
+                     {id}-size = Size:\n{id}-small = Small\n{id}-large = Large\n\
+                     {id}-shown = Shown:\n{id}-show = Show the name on the shelf\n\
+                     {id}-note = The name stands under each size.\n{id}-other = Other:\n\
+                     {id}-line = One more line\nerror-{id}-shut = The shelf is shut.\n"
+                );
+                declaration.texts.push(wire::TextTable {
+                    language: "ru".to_string(),
+                    ftl: format!("{id}-tab = {russian}\n"),
+                });
+                let keys = [
+                    "text", "more", "mark", "entered", "size", "on", "line", "above", "fields",
+                    "row",
+                ];
+                let any: serde_json::Map<_, _> = keys
+                    .map(|key| (key.to_string(), json!({})))
+                    .into_iter()
+                    .collect();
+                declaration.commands = (COMMANDS.iter())
+                    .map(|command| wire::CommandDecl {
+                        id: format!("{id}.{command}"),
+                        settings: json!({ "type": "object", "properties": any }),
+                        output: json!({ "type": "object" }),
+                        ..Default::default()
+                    })
+                    .collect();
+                declaration.settings_tabs = vec![wire::SettingsTabDecl {
+                    id: format!("{id}.settings"),
+                    title: format!("{id}-tab"),
+                }];
+                declaration
+            }
+
+            fn handle(
+                &mut self,
+                _: &mut dyn wire::Reach,
+                request: wire::Request,
+            ) -> Result<wire::Response, wire::Failure> {
+                let mut kept = self.1.lock().unwrap().clone();
+                match request {
+                    wire::Request::Run {
+                        command, settings, ..
+                    } => {
+                        let given = settings.as_object().cloned().unwrap_or_default();
+                        let all = kept.as_object_mut().unwrap();
+                        if command.ends_with(".name") && all.get("adds") == Some(&json!(true)) {
+                            all.insert("line".to_string(), json!(true));
+                        }
+                        if command.ends_with(".find") && all.get("opens") == Some(&json!(true)) {
+                            all.insert("fields".to_string(), json!(true));
+                        }
+                        all.extend(given);
+                        *self.1.lock().unwrap() = kept;
+                        Ok(wire::Response::Output(json!({})))
+                    }
+                    wire::Request::SettingsTab { .. } => match kept["answer"].as_str() {
+                        Some("panic") => panic!("the shelf\nfell"),
+                        Some("fail") => Err(wire::Failure::new(format!("{}.shut", self.0))),
+                        Some("none") => Ok(wire::Response::Content(None)),
+                        Some(_) => Ok(wire::Response::Done),
+                        None => Ok(wire::Response::Content(Some(self.content(&kept)))),
+                    },
+                    _ => Ok(wire::Response::Done),
+                }
+            }
+        }
+
+        /// View with the two extensions, `first` keeping `kept`, and more by `add`; the window shows
+        /// the first's tab, its first repaint done.
+        fn shelves_with(
+            kept: Value,
+            add: impl FnOnce(&mut Registrar, &[Kept; 2]),
+        ) -> (Bench, [Kept; 2]) {
+            let mut registrar = Registrar::new();
+            (registrar.add(&ViewExtension)).expect("View's extension registers");
+            let hands = [kept, json!({})].map(|kept| Arc::new(Mutex::new(kept)));
+            for (id, kept) in ["first", "second"].into_iter().zip(&hands) {
+                let kept = Arc::clone(kept);
+                let make: GuestMaker = Arc::new(move || Box::new(Shelf(id, Arc::clone(&kept))));
+                registrar.guest_module(make).expect("the module registers");
+            }
+            add(&mut registrar, &hands);
+            let mut bench = bench_of(registrar, None);
+            let due = bench.made + EVERY;
+            repaint(&mut bench.harness, &mut bench.state, due);
+            at_tab(&mut bench, "first.settings");
+            (bench, hands)
+        }
+
+        fn shelves(kept: Value) -> Bench {
+            shelves_with(kept, |_, _| ()).0
+        }
+
+        /// The window asked for at a tab.
+        fn at_tab(bench: &mut Bench, id: &str) {
+            command(bench, "app.settings", json!({ "tab": id }));
+        }
+
+        /// A command the shell runs, as another window's or a job's end would, then a round.
+        fn command(bench: &mut Bench, id: &str, settings: Value) {
+            (bench.shell.try_run(bench.window, run(id, settings))).expect("the command runs");
+            assert_eq!(round(bench), [], "{id}: nothing of the window's own");
+        }
+
+        /// The button, toggle or field that runs `command`.
+        fn control(bench: &Bench, command: &str) -> WidgetId {
+            let mut bound = bench.state.bound.iter();
+            let found = bound.find(|(_, bound)| match bound {
+                Bound::Run(run) | Bound::Entry { run, .. } => run.id == command,
+                _ => false,
+            });
+            found.expect("the control").0
+        }
+
+        /// The choice from a list at the place `at` among the tab's, from the top.
+        fn list(bench: &Bench, at: usize) -> WidgetId {
+            let mut lists = (bench.state.bound.iter()).filter(|(_, bound)| *bound == Bound::Pick);
+            lists.nth(at).expect("the list").0
+        }
+
+        /// The text area of the field that runs `command`.
+        fn area(bench: &Bench, command: &str) -> WidgetId {
+            let field = bench.harness.get_widget_with_id(control(bench, command));
+            let field = field.downcast::<ZoomField>().expect("a field");
+            field.inner().text_area().expect("its text area")
+        }
+
+        /// What the field that runs `command` shows.
+        fn text_of(bench: &Bench, command: &str) -> String {
+            let area = bench.harness.get_widget_with_id(area(bench, command));
+            let area = area.downcast::<masonry::widgets::TextArea<true>>();
+            let area = area.expect("a text area");
+            area.inner().text().into_iter().collect()
+        }
+
+        /// `text` typed in the field of `command`, the edit left open, then a round.
+        fn half_typed(bench: &mut Bench, command: &str, text: &str) {
+            let area = area(bench, command);
+            assert!(bench.harness.render_root().focus_text(area));
+            bench.harness.keyboard_type_chars(text);
+            assert_eq!(round(bench), [], "nothing runs while it is typed");
+        }
+
+        /// The pointer brought to `at` and pressed, then a round.
+        fn pressed(bench: &mut Bench, at: masonry::kurbo::Point) -> Vec<Invocation> {
+            bench.harness.mouse_move(at);
+            (bench.harness).mouse_button_press(Some(PointerButton::Primary));
+            round(bench)
+        }
+
+        /// The pointer let go where it is, then a round.
+        fn let_go(bench: &mut Bench) -> Vec<Invocation> {
+            (bench.harness).mouse_button_release(Some(PointerButton::Primary));
+            round(bench)
+        }
+
+        /// The texts of every row of the body.
+        fn texts(bench: &Bench) -> Vec<String> {
+            fn labels(widget: WidgetRef<'_, dyn Widget>, out: &mut Vec<String>) {
+                if let Some(label) = widget.downcast::<Label>() {
+                    out.push(label.text().to_string());
+                }
+                for child in widget.children() {
+                    labels(child, out);
+                }
+            }
+            let mut out = Vec::new();
+            for row in bench.harness.get_widget(BODY).children() {
+                labels(row, &mut out);
+            }
+            out
+        }
+
+        fn lined(bench: &Bench) -> bool {
+            texts(bench).iter().any(|text| text == "One more line")
+        }
+
+        /// When the window wakes with nothing of its own, from now.
+        fn wakes(bench: &Bench) -> Option<Duration> {
+            let now = bench.made + Duration::from_secs(60);
+            wake(&bench.state, bench.shell.session(), now).map(|at| at - now)
+        }
+
+        /// The tabs' titles as the row shows them, and each one's box.
+        fn tab_row(bench: &Bench) -> (Vec<String>, Vec<masonry::kurbo::Rect>) {
+            let row = bench.harness.get_widget(TABS);
+            let tabs = row.children();
+            let title = |tab: &WidgetRef<'_, dyn Widget>| {
+                let label = tab.children().into_iter().next().expect("a label");
+                label
+                    .downcast::<Label>()
+                    .expect("a label")
+                    .text()
+                    .to_string()
+            };
+            let boxes = tabs.iter().map(|tab| placed(bench, tab.id()));
+            (tabs.iter().map(title).collect(), boxes.collect())
+        }
+
+        fn name(mark: Value, text: &str) -> Invocation {
+            run("first.name", json!({ "mark": mark, "text": text }))
+        }
+
+        /// the extensions' tabs stand behind View's in the order they registered, in
+        /// both languages; a tab's rows look as View's own, and a row of its list runs the guest's
+        /// command. An extension off takes its tab with it, the window then at View.
+        #[test]
+        fn a_tab_stands_behind_views_and_goes_with_its_extension() {
+            let mut bench = shelves(json!({ "size": 1 }));
+            let own = |titles: Vec<String>| titles.into_iter().skip(6).collect::<Vec<_>>();
+            for (language, titles) in [("ru", ["Имена", "Размеры"]), ("en", ["Names", "Sizes"])]
+            {
+                command(&mut bench, "app.language", json!({ "language": language }));
+                let (shown, boxes) = tab_row(&bench);
+                assert_eq!(own(shown), titles);
+                let row = bench.harness.get_widget(TABS).id();
+                let row = placed(&bench, row);
+                for tab in boxes {
+                    let inside = tab.x0 >= 0.0 && tab.x1 <= SIZE.0 && tab.y1 <= row.y1;
+                    assert!(inside, "{language}: {tab:?} in {row:?}");
+                }
+            }
+            assert_render_snapshot!(bench.harness, "settings_6_module");
+
+            let pick = list(&bench, 0);
+            assert_eq!(says(&mut bench, pick), ("Large".to_string(), false));
+            click(&mut bench, pick);
+            let field = placed(&bench, pick);
+            pressed(&mut bench, (field.x0 + 40.0, field.y1 + 16.0).into());
+            assert_eq!(
+                let_go(&mut bench),
+                [run("first.size", json!({ "size": 0 }))]
+            );
+            assert_eq!(says(&mut bench, pick), ("Small".to_string(), false));
+
+            let last = bench
+                .harness
+                .get_widget(TABS)
+                .children()
+                .last()
+                .map(|t| t.id());
+            click(&mut bench, last.expect("a tab"));
+            assert_eq!(bench.state.tab, SettingsTab::Module("second.settings"));
+            let off = json!({ "id": "second", "on": false });
+            command(&mut bench, "app.extension", off);
+            assert_eq!(own(tab_row(&bench).0), ["Names"]);
+            assert_eq!(bench.state.tab, SettingsTab::View);
+            assert!(
+                texts(&bench).iter().any(|text| text == "Units:"),
+                "View's rows"
+            );
+        }
+
+        /// A native command that starts a job, which waits at a gate and then says "done".
+        struct Works(Kept, Mutex<Option<Receiver<()>>>);
+
+        impl Command for Works {
+            type Settings = NoSettings;
+            type Output = NoOutput;
+
+            fn spec(&self) -> Spec {
+                Spec::new(CommandId::new("works.start"))
+            }
+
+            fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+                let kept = Arc::clone(&self.0);
+                let gate = self.1.lock().unwrap().take().expect("one job");
+                cx.spawn(Job::new(move |_| {
+                    let _ = gate.recv();
+                    kept.lock().unwrap()["said"] = json!("done");
+                    Ok(Box::new(()))
+                }));
+                Ok(NoOutput {})
+            }
+        }
+
+        struct Registers(Mutex<Option<Works>>);
+
+        impl Extension for Registers {
+            fn name(&self) -> &'static str {
+                "works"
+            }
+
+            fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+                r.command(self.0.lock().unwrap().take().expect("once"))
+            }
+        }
+
+        /// the end of a job a command started counts as a change at the shell's poll,
+        /// so the tab asked again says what the job left.
+        #[test]
+        fn the_end_of_a_job_reaches_the_tab() {
+            let (open, gate) = channel();
+            let (mut bench, _) = shelves_with(json!({ "said": "at work" }), |r, [kept, _]| {
+                let works = Works(Arc::clone(kept), Mutex::new(Some(gate)));
+                (r.add(&Registers(Mutex::new(Some(works))))).expect("the command registers");
+            });
+            command(&mut bench, "works.start", json!({}));
+            assert_eq!(texts(&bench).first().map(String::as_str), Some("at work"));
+            assert!(!bench.shell.poll(), "nothing changed yet");
+            open.send(()).expect("the job waits");
+            let started = Instant::now();
+            while !bench.shell.poll() {
+                assert!(started.elapsed() < Duration::from_secs(10), "no end seen");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (session, words) = (bench.shell.session(), bench.shell.texts());
+            refresh(&mut bench.harness, &mut bench.state, session, words);
+            assert_eq!(texts(&bench).first().map(String::as_str), Some("done"));
+        }
+
+        /// Says that "third" cannot be used, its button leading to the tab of "second".
+        struct Leads;
+
+        impl Availability for Leads {
+            fn unavailable(&self, id: &str) -> Option<Unavailable> {
+                (id == "third").then(|| Unavailable {
+                    reason: Text::Plain("Not ready yet.".to_string()),
+                    action: Some(Action {
+                        label: Text::Plain("Open Settings".to_string()),
+                        run: run("app.settings", json!({ "tab": "second.settings" })),
+                    }),
+                })
+            }
+
+            fn absent(&self) -> Vec<AbsentRow> {
+                Vec::new()
+            }
+
+            fn revision(&self) -> u64 {
+                0
+            }
+        }
+
+        /// the button of an extension that cannot be used opens the tab of another. A
+        /// failure of that one's own shows its words, and its content comes back; a panic and an
+        /// answer out of place stop it, its tab says so at once, and every other tab answers. A line
+        /// break in the panic's words is a space there.
+        #[test]
+        fn a_tab_that_fails_says_so_alone() {
+            for (answer, why) in [
+                ("panic", "the shelf fell"),
+                ("done", "an answer out of place to `settings_tab`"),
+            ] {
+                let why = format!(
+                    "Stopped for this session. What was not saved in this extension may be lost. \
+                     Reason: {why}"
+                );
+                let (mut bench, [_, second]) = shelves_with(json!({}), |r, _| {
+                    (r.guest_module(Arc::new(|| Box::new(Own("third", "Third Dots")))))
+                        .expect("the third registers");
+                    (r.availability(Arc::new(Leads))).expect("one a program");
+                });
+                command(&mut bench, "app.extensions", json!({}));
+                bench.harness.mouse_move((320.0, 300.0));
+                bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
+                let button = control(&bench, "app.settings");
+                let ran = click(&mut bench, button);
+                assert_eq!(ran.first().map(|run| run.id.as_str()), Some("app.settings"));
+                assert_eq!(bench.state.tab, SettingsTab::Module("second.settings"));
+                let whole = texts(&bench);
+                assert!(whole.contains(&"Name:".to_string()), "{whole:?}");
+
+                let say = |bench: &mut Bench, answer: Value| {
+                    second.lock().unwrap()["answer"] = answer;
+                    assert_eq!(round(bench), []);
+                    texts(bench)
+                };
+                assert_eq!(say(&mut bench, json!("fail")), ["The shelf is shut."]);
+                assert_eq!(say(&mut bench, Value::Null), whole, "it answers again");
+                assert_eq!(say(&mut bench, json!("none")), [""; 0], "nothing to show");
+                assert_eq!(say(&mut bench, json!(answer)), [why.as_str()]);
+                assert_eq!(say(&mut bench, Value::Null), [why], "for the session");
+
+                at_tab(&mut bench, "memory");
+                assert!(texts(&bench).contains(&"Memory Cache:".to_string()));
+                at_tab(&mut bench, "first.settings");
+                assert_eq!(texts(&bench), whole, "the other extension's");
+            }
+        }
+
+        /// The button of an extension that cannot be used, leading to the tab of another one: while
+        /// that one is off the button is dimmed, over the words `app.settings` refuses by, and a
+        /// press runs nothing; on, it opens the tab.
+        #[test]
+        fn a_button_to_the_tab_of_an_extension_that_is_off() {
+            let (mut bench, _) = shelves_with(json!({}), |r, _| {
+                (r.guest_module(Arc::new(|| Box::new(Own("third", "Third Dots")))))
+                    .expect("the third registers");
+                (r.availability(Arc::new(Leads))).expect("one a program");
+            });
+            command(&mut bench, "app.extensions", json!({}));
+            let turn = |bench: &mut Bench, on: bool| {
+                command(bench, "app.extension", json!({ "id": "second", "on": on }));
+                // Its tab comes or goes, and with it a line of the tabs over the rows: to their end.
+                bench.harness.mouse_move((320.0, 300.0));
+                bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
+                let button = control(bench, "app.settings");
+                let button = bench.harness.get_widget_with_id(button);
+                (button.id(), button.ctx().is_disabled())
+            };
+
+            let (button, dimmed) = turn(&mut bench, false);
+            assert!(dimmed, "the tab it opens is of an extension that is off");
+            let there = run("app.settings", json!({ "tab": "second.settings" }));
+            let refused = (bench.shell.try_run(bench.window, there.clone())).expect_err("off");
+            let language = bench.shell.session().language();
+            let words = bench.shell.texts().error(&language, &refused);
+            assert!(texts(&bench).contains(&words), "{words}");
+            assert_eq!(click(&mut bench, button), []);
+            assert_eq!(bench.state.tab, SettingsTab::Extensions);
+
+            let (button, dimmed) = turn(&mut bench, true);
+            assert!(!dimmed, "on");
+            assert!(!texts(&bench).contains(&words), "{words}");
+            assert_eq!(click(&mut bench, button), [there]);
+            assert_eq!(bench.state.tab, SettingsTab::Module("second.settings"));
+        }
+
+
+
+        #[test]
+        fn a_press_outlives_a_change_of_the_tab() {
+            let mut bench = shelves(json!({ "adds": true }));
+            half_typed(&mut bench, "first.name", "one");
+            let find = placed(&bench, control(&bench, "first.find")).center();
+            assert_eq!(pressed(&mut bench, find), [name(Value::Null, "one")]);
+            assert_eq!((lined(&bench), wakes(&bench)), (false, Some(EVERY)));
+            assert_eq!(let_go(&mut bench), [run("first.find", json!({}))]);
+            assert_eq!((lined(&bench), wakes(&bench)), (true, None));
+
+            // Let go beside the button: nothing runs, and no event but the wake brings the round.
+            command(&mut bench, "first.set", json!({ "line": false }));
+            half_typed(&mut bench, "first.name", "two");
+            assert_eq!(pressed(&mut bench, find), [name(Value::Null, "two")]);
+            bench.harness.mouse_move((600.0, 600.0));
+            assert_eq!((lined(&bench), wakes(&bench)), (false, Some(EVERY)));
+            assert_eq!(let_go(&mut bench), []);
+            assert_eq!((lined(&bench), wakes(&bench)), (true, None));
+        }
+
+
+        #[test]
+        fn a_text_is_taken_as_the_window_closes() {
+            let mut bench = shelves(json!({ "text": "old" }));
+            half_typed(&mut bench, "first.name", "new");
+            let run = closing(&mut bench.harness, &bench.state);
+            assert_eq!(run, Some(name(Value::Null, "new")));
+            assert_eq!(text_of(&bench, "first.name"), "old");
+        }
+
+        /// a text half typed outlives another value and other settings of its field,
+        /// which show when the edit ends, and holds a change of the tab's shape, for which nothing
+        /// wakes the program: each end of an edit is a round.
+        #[test]
+        fn a_half_typed_text_outlives_a_change_of_the_tab() {
+            let mut bench = shelves(json!({ "text": "old" }));
+            half_typed(&mut bench, "first.name", "half");
+            let field = area(&bench, "first.name");
+            let changed = json!({ "text": "given", "mark": 1 });
+            command(&mut bench, "first.set", changed);
+            assert_eq!(text_of(&bench, "first.name"), "half");
+            assert_eq!(bench.harness.focused_widget_id(), Some(field));
+            press(&mut bench, Key::Named(NamedKey::Escape), Code::Escape);
+            assert_eq!(text_of(&bench, "first.name"), "given");
+
+            half_typed(&mut bench, "first.name", "again");
+            command(&mut bench, "first.set", json!({ "line": true }));
+            assert_eq!(text_of(&bench, "first.name"), "again");
+            assert_eq!((lined(&bench), wakes(&bench)), (false, None));
+            let ran = press(&mut bench, Key::Named(NamedKey::Tab), Code::Tab);
+            assert_eq!(ran, [name(json!(1), "again")]);
+            assert!(lined(&bench), "the line comes");
+        }
+
+        /// an open list outlives a change of what is chosen and of the tab's shape, and
+        /// a row pressed and let go in two rounds runs its command.
+        #[test]
+        fn an_open_list_outlives_a_change_of_the_tab() {
+            let mut bench = shelves(json!({ "size": 0 }));
+            let pick = list(&bench, 0);
+            assert_eq!(click(&mut bench, pick), []);
+            for change in [json!({ "size": 1 }), json!({ "line": true })] {
+                command(&mut bench, "first.set", change);
+                assert!(says(&mut bench, pick).1, "the list stays");
+                assert_eq!((lined(&bench), wakes(&bench)), (false, Some(EVERY)));
+            }
+            let field = placed(&bench, pick);
+            let row = (field.x0 + 40.0, field.y1 + 16.0).into();
+            let mut ran = pressed(&mut bench, row);
+            ran.extend(let_go(&mut bench));
+            assert_eq!(ran, [run("first.size", json!({ "size": 0 }))]);
+            assert_eq!((lined(&bench), wakes(&bench)), (true, None));
+        }
+
+        /// after the body is built anew the focus is on the control it was on: the
+        /// button Tab came to, the field a click came to, the list of the same command.
+        #[test]
+        fn the_focus_outlives_a_tab_built_anew() {
+            let mut bench = shelves(json!({ "adds": true }));
+            half_typed(&mut bench, "first.name", "one");
+            let old = control(&bench, "first.find");
+            let ran = press(&mut bench, Key::Named(NamedKey::Tab), Code::Tab);
+            assert_eq!(ran, [name(Value::Null, "one")]);
+            let find = control(&bench, "first.find");
+            assert!(lined(&bench) && find != old, "built anew");
+            assert_eq!(bench.harness.focused_widget_id(), Some(find));
+            let ran = press(&mut bench, Key::Character(" ".into()), Code::Space);
+            assert_eq!(ran, [run("first.find", json!({}))]);
+
+            let mut bench = shelves(json!({ "adds": true, "fields": true, "more": "old" }));
+            half_typed(&mut bench, "first.name", "one");
+            let other = placed(&bench, control(&bench, "first.other")).center();
+            assert_eq!(pressed(&mut bench, other), [name(Value::Null, "one")]);
+            assert_eq!(let_go(&mut bench), []);
+            assert!(lined(&bench), "the line comes after the release");
+            let other = area(&bench, "first.other");
+            assert_eq!(bench.harness.focused_widget_id(), Some(other));
+            bench.harness.keyboard_type_chars("x");
+            assert_eq!(text_of(&bench, "first.other"), "x");
+
+            let mut bench = shelves(json!({}));
+            let pick = list(&bench, 0);
+            assert!(bench.harness.render_root().focus_on(Some(pick)));
+            command(&mut bench, "first.set", json!({ "above": true }));
+            let again = list(&bench, 1);
+            assert_ne!(again, pick, "built anew");
+            assert_eq!(bench.harness.focused_widget_id(), Some(again));
+        }
+
+        /// The first's tab with the other field, which asks for the focus, put in the place of a line
+        /// by a press on the button; it has the focus and its text "old" selected.
+        fn opened() -> Bench {
+            let mut bench = shelves(json!({ "opens": true, "focus": true, "more": "old" }));
+            let find = control(&bench, "first.find");
+            assert_eq!(click(&mut bench, find), [run("first.find", json!({}))]);
+            assert_eq!(round(&mut bench), []);
+            let other = area(&bench, "first.other");
+            assert_eq!(bench.harness.focused_widget_id(), Some(other));
+            bench
+        }
+
+        /// a field put in the place of a line by a press takes the focus with its text
+        /// selected, so what is typed at once and Enter run its command with the new text alone.
+        #[test]
+        fn a_field_that_appears_takes_the_focus() {
+            let mut bench = opened();
+            bench.harness.keyboard_type_chars("new");
+            assert_eq!(text_of(&bench, "first.other"), "new");
+            let ran = press(&mut bench, Key::Named(NamedKey::Enter), Code::Enter);
+            let settings = json!({ "mark": Value::Null, "more": "new" });
+            assert_eq!(ran, [run("first.other", settings)]);
+        }
+
+        /// such a field takes the focus once: with the tab built anew around it the
+        /// focus stays on the control Tab came to.
+        #[test]
+        fn a_field_that_stays_takes_no_focus() {
+            let mut bench = opened();
+            press(&mut bench, Key::Named(NamedKey::Tab), Code::Tab);
+            let (old, field) = (list(&bench, 0), control(&bench, "first.other"));
+            assert_eq!(bench.harness.focused_widget_id(), Some(old));
+            command(&mut bench, "first.set", json!({ "line": true }));
+            assert_ne!(control(&bench, "first.other"), field, "built anew");
+            let again = list(&bench, 0);
+            assert_eq!(bench.harness.focused_widget_id(), Some(again));
+        }
+
+        /// A field that moves to another row, the settings of its command alone telling the rows
+        /// apart, takes the focus there too.
+        #[test]
+        fn a_field_that_moves_to_another_row_takes_the_focus() {
+            let mut bench = shelves(json!({ "row": 2, "focus": true, "more": "old" }));
+            for row in 0..2 {
+                let open = run("first.find", json!({ "row": row }));
+                let mut bound = bench.state.bound.iter();
+                let button = bound.find(|(_, bound)| *bound == Bound::Run(open.clone()));
+                let button = button.expect("the row's button").0;
+                assert_eq!(click(&mut bench, button), [open]);
+                let other = area(&bench, "first.other");
+                assert_eq!(bench.harness.focused_widget_id(), Some(other), "row {row}");
+            }
+            bench.harness.keyboard_type_chars("new");
+            let ran = press(&mut bench, Key::Named(NamedKey::Enter), Code::Enter);
+            let settings = json!({ "row": 1, "more": "new" });
+            assert_eq!(ran, [run("first.other", settings)]);
+        }
+
+        /// a text half typed in another field keeps the focus and itself.
+        #[test]
+        fn a_field_that_appears_leaves_a_half_typed_text() {
+            let mut bench = shelves(json!({ "opens": true, "focus": true }));
+            half_typed(&mut bench, "first.name", "half");
+            let name = area(&bench, "first.name");
+            command(&mut bench, "first.set", json!({ "fields": true }));
+            assert_eq!(bench.harness.focused_widget_id(), Some(name));
+            assert_eq!(text_of(&bench, "first.name"), "half");
+        }
+
+        /// a field that asks to be told of Enter is run by it with a new text and with
+        /// the one shown, `true` at its key; the focus leaving it says nothing. One that does not
+        /// ask runs nothing at Enter with the text shown.
+        #[test]
+        fn a_field_is_told_that_enter_ended_it() {
+            let enters = |enters: bool, steps: &[(&str, NamedKey, Option<Invocation>)]| {
+                let mut bench = shelves(json!({ "enters": enters }));
+                for (text, key, ran) in steps {
+                    let area = area(&bench, "first.name");
+                    typed_in(&mut bench, area, text, *key, Modifiers::empty());
+                    let wanted: Vec<_> = ran.iter().cloned().collect();
+                    assert_eq!(round(&mut bench), wanted, "{text} {key:?} {enters}");
+                }
+            };
+            let told = |text: &str| {
+                let settings = json!({ "mark": Value::Null, "text": text, "entered": true });
+                Some(run("first.name", settings))
+            };
+            let (enter, tab) = (NamedKey::Enter, NamedKey::Tab);
+            let left = |text: &str| Some(name(Value::Null, text));
+            enters(
+                true,
+                &[
+                    ("one", enter, told("one")),
+                    ("one", enter, told("one")),
+                    ("two", tab, left("two")),
+                ],
+            );
+            enters(false, &[("one", enter, left("one")), ("one", enter, None)]);
+        }
+    }
+
+
+
+
+    #[test]
+    fn a_list_opens_by_its_key_and_by_a_screen_reader() {
+        use ifpdf_view_commands::{Chord, Key, Mods};
+        use masonry::accesskit::Action;
+
+        use super::takes_key;
+        use crate::frame::Focus as _;
+        use crate::testing::acme::{self, alt_down, ask, listed, state, told};
+        use crate::testing::bench_at;
+
+        let (registrar, _) = acme::registrar();
+        let mut bench = bench_at("Acme", registrar, Arc::new(Stub), (900, 600), 1.0, None);
+        bench.run("app.settings", json!({ "tab": acme::ID }));
+        bench.ran();
+        let row = listed(false);
+        let mut settings = bench.settings().expect("it is open");
+        let [typed, choice] = settings.with_list(&row.id, &row.settings)[..] else {
+            panic!("a field and a choice");
+        };
+        settings.click(typed);
+        settings.type_text("5");
+        let (harness, shown) = settings.parts();
+        let field = takes_key(shown, alt_down()).expect("the field in use");
+        assert_eq!(takes_key(shown, Chord::new(Mods::NONE, Key::Down)), None);
+        assert_eq!(state(harness, field), (false, true));
+        harness.open_list(field);
+        settings.settle_all();
+        let (harness, shown) = settings.parts();
+        assert_eq!(state(harness, field), (true, false), "the text is dropped");
+        assert_eq!(takes_key(shown, alt_down()), None, "the list has the keys");
+        settings.key(Key::Down);
+        settings.key(Key::Enter);
+        let (harness, shown) = settings.parts();
+        assert_eq!(state(harness, field), (false, false));
+        assert_eq!(takes_key(shown, alt_down()), None, "it is left");
+        assert_eq!(bench.ran(), [row]);
+
+        // The choice, its own key: Alt+Down opens, Escape closes, the focus stays.
+        let choice = choice.widget();
+        let mut settings = bench.settings().expect("it is open");
+        let (harness, _) = settings.parts();
+        assert!(harness.focus(choice));
+        let alt = KeyboardEvent {
+            code: Code::ArrowDown,
+            key: masonry::core::keyboard::Key::Named(NamedKey::ArrowDown),
+            modifiers: Modifiers::ALT,
+            ..KeyboardEvent::default()
+        };
+        harness.process_text_event(TextEvent::Keyboard(alt));
+        assert!(state(harness, choice).0);
+        settings.key(Key::Escape);
+        let (harness, _) = settings.parts();
+        assert!(!state(harness, choice).0);
+        assert_eq!(harness.focused_widget_id(), Some(choice));
+
+        for field in [field, choice] {
+            let (harness, _) = settings.parts();
+            let steps = [
+                (Action::Expand, true),
+                (Action::Expand, true),
+                (Action::Collapse, false),
+                (Action::Click, true),
+                (Action::Click, false),
+            ];
+            for (action, open) in steps {
+                ask(harness, field, action);
+                let takes = [!open, open, true];
+                assert_eq!(told(harness, field), (Some(open), takes), "{action:?}");
+            }
+            settings.settle_all();
+        }
+        assert_eq!(bench.ran(), []);
+    }
+}

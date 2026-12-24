@@ -1,0 +1,75 @@
+---
+covers: cmd:app.settings, cmd:app.extensions, cmd:app.extension, cmd:app.method.add, cmd:app.method.kind, cmd:app.method.remove, panel:view.timing, panel:view.debug
+related: zoom-and-pages, deeper-zoom, inkspector, inks
+words: preferences, options, settings, language, units, cache, memory, anti-aliasing, edge smoothing, timing log, report a problem, debug, display size, screen size, ruler, calibrate, DPI, extensions, plug-ins, plugins, add-ons, switch off a tool, hide a tool, hide a panel, turn off a panel, prepare on open, building tiles, tiles, render ahead, prerender, free memory, on close, close document, printing methods, ink kind, opaque ink
+---
+# Settings
+
+The Settings window holds the application's settings in tabs: View, Log, Language, Memory, Printing Methods and Extensions.
+
+## How to use
+
+1. Choose {menu:app.settings}.
+2. Click a tab and change a setting; it takes effect at once and is kept for the next launch.
+
+## Settings
+
+| Setting | What it does | Range |
+|---|---|---|
+| Units | The unit of lengths in every window. | Millimeters, Inches, Points |
+| Display Size | How large the display is, so that {cmd:view.zoom.natural} and 100 % show real size. The row names the display and what the system reports for it. Hold a ruler to the line drawn in the row, type the length it shows into the field and press {key:Enter}; Use the System's Size drops it again. Kept for this display alone, and used again when the window is on it. | a length in millimeters |
+| Edge Smoothing | The smoothing of edges, at once in every open window and in new ones; the toolbar's button switches it off and on in one window, and its tooltip names the window's mode. Off is the fastest, 4 × 4 the smoothest. | Off, 2 × 2, 4 × 4; 2 × 2 at first |
+| Piece Size | The side, in screen pixels, of the square one drawing call asks; Auto chooses per page by its measured cost. A choice redraws the view. | Auto, or a size in pixels |
+| Prepare on Open | Draws the whole page at 100 % or more before it opens, so that a zoom from the whole page to 100 % shows at once; until then the page waits dimmed under "Building tiles…", and Open Now opens it at once with what is ready. Off: the page opens sooner and its tiles are drawn while you look. See {page:opening-a-file}. | On, Off; On at first |
+| Inkspector Resolution, ppi | The resolution {tool:view.meter} reads at, and {check:view.coverage} checks the page at with At Inkspector resolution on. | 72 to 1200 ppi, 300 at first |
+| Deeper Zoom | How many times closer than the view {cmd:tool.deeper} shows. | 2, 4, 8; 4 at first |
+| Reticle | What marks the point in {cmd:tool.deeper}. | Chevron, Crosshair |
+| Wheel, Shift + Wheel, ⌘ + Wheel (Ctrl + Wheel on Windows and Linux) | What the mouse wheel does alone, with Shift and with Cmd or Ctrl: move the page up and down, move it left and right, or zoom. Affects a mouse wheel; a trackpad moves the page as before and zooms with Cmd or Ctrl, and on Windows follows these rows too. | Up and Down, Left and Right, Zoom; at first Up and Down, with Shift Left and Right, with Cmd or Ctrl Zoom |
+| Timing Log | Keeps a timing log of each file opened, for a report of a problem. | on, off |
+| Debug | Shows the {panel:view.timing} and {panel:view.debug} drawers in every document window; the switch is {cmd:app.debug}, on the Log tab. | on, off |
+| Interface Language | The language of the menus, panels, windows and this help. | English, Русский |
+| Memory Cache | How much memory drawn pieces may take: a page seen before comes back from there at once. Unlimited is up to half of this computer's memory; the line under it says how much that is. When the system runs short of memory, View gives back all but 1 GB at first, then what no window shows. | 512 MB, 1, 2, 4 GB; 8 and 16 GB where that is under half of the memory; Unlimited on a computer with more than 8 GB, and there at first, else 1 GB at first |
+| Disk Cache | How much disk space drawn pieces may take: a file opened again is drawn from there. Clear drops the pieces no window shows, in memory and on the disk. | 1, 4, 16, 64 GB; 4 GB at first |
+| On Close | What a closed document leaves in the memory cache: {cmd:app.cache.free} returns the memory of its drawn pieces to the system; switched off, they stay, so that the file opened again shows at once; switched on again, it also frees the pieces of the documents closed in the meantime. The document itself is freed either way. | on, off; on at first |
+| Printing Methods | What each printing method gives its spot inks on the screen; see below. | Not Set, Normal, Opaque; Not Set at first |
+| Extensions | Which tools, checks, viewing modes and panels are in the windows: a switch in each row. | on, off; on at first |
+
+## Printing Methods
+
+The Printing Methods tab lists View's methods — Offset, Gravure, Flexo, Letterpress, Screen Printing, Inkjet, UV Inkjet, Toner, Liquid Toner and Thermal Transfer — and your own. When a method's kind counts is told on the page {page:inks}.
+
+- Each method starts at Not Set, so no picture changes until you choose Normal or Opaque.
+- To add your own method, type its name into Add Method and press {key:Enter}; Remove takes it out again.
+- A method that an open document names and the list lacks has a row too; it is kept once you choose what it brings.
+- The list is kept for the next launch, and {cmd:window.arrangement.reset} leaves it as it is.
+
+## Extensions
+
+{menu:app.extensions} opens the Settings window at its Extensions tab. Each row has a name, a line on what it does and a switch:
+
+- the tools {tool:view.meter}, {tool:view.tape}, {tool:view.gauge} and {tool:view.magnifier};
+- the checks {check:view.coverage}, {check:view.break}, {check:view.barcodes}, {check:view.overlap}, {check:view.flexo}, {check:view.misregistration} and {cmd:repeat.on};
+- the viewing mode {page:wireframe};
+- the panels {panel:view.navigator} and {panel:view.document}.
+
+Some rows have one switch for two functions: {check:view.barcodes} with its frame tool; {panel:view.document} and {panel:view.fonts}.
+
+- What you switch off leaves every window at once: its menu items, its toolbar button, its icon in {panel:view.quality}, its section or drawer, and its keys.
+- A tool switched off while in your hand gives way to the {tool:view.hand}; a check switched off while on turns off; a window in a viewing mode you switch off goes back to {cmd:view.preview}.
+- Switched on again, it is back where it stood; a check or a viewing mode does not turn on by itself.
+- The switches are kept for the next launch, and {cmd:window.arrangement.reset} leaves them as they are.
+- An extension that stops on a failure stays stopped until View is closed. Its row here says so, warns that unsaved work in it may be lost and gives the reason. A message in the window says the same, for some extensions only when you next use them. If this repeats, switch it off.
+
+## Timings and reports
+
+- The {panel:view.timing} drawer, there only while {cmd:app.debug} is on, lists the latest actions in the window, newest first, with the time to the first picture, a covered screen and a sharp view.
+- {cmd:log.window} shows the timing log line by line, with a filter by kind; {cmd:log.save} saves it as a file, never over a file open in View.
+- When {cmd:log.report} or {cmd:log.save} succeeds, the status line says "Saved:" and the name of the file until your next command. A save that fails gives a message instead, and that message goes once a later save succeeds.
+- {cmd:log.report} saves a report of a problem as one zip file: the timing logs and a description of the system, with a copy of the file only when you ask for it. If the file is too large to go into a zip, save the report without it.
+- The timing logs hold times and numbers: no names, paths or text of your files.
+- The {panel:view.debug} drawer gives quick settings for testing: the edge smoothing of this window, the piece size, the ring drawn around the view at rest and its order, the Deeper Zoom Map, and the last action's times.
+
+## Good to know
+
+- A number or a length typed in a field is applied when the window closes, as when you leave the field; a text that is no value of the field is dropped. A name typed into Add Method is added only by {key:Enter}.
+- {cmd:window.close} and most other hot keys with Cmd or Ctrl work with the cursor in a field; copy, cut, paste and select all stay with the field.

@@ -1,0 +1,74 @@
+[package]
+name = "ifpdf-view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# A document window with no display (`testing::Bench`), for a program's tests of its extensions.
+#
+testing = ["dep:masonry_testing", "ifpdf-view-drawing/testing"]
+
+[dependencies]
+ifpdf-view-commands = { path = "../ifpdf-view-commands" }
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+ifpdf-view-drawing = { path = "../ifpdf-view-drawing" }
+ifpdf-view-help = { path = "../ifpdf-view-help" }
+ifpdf-view-updates = { path = "../ifpdf-view-updates" }
+image-webp = { workspace = true }
+imaging_vello = { workspace = true }
+imaging_vello_cpu = { workspace = true }
+imaging_wgpu = { workspace = true }
+log = { workspace = true }
+masonry = { workspace = true }
+masonry_testing = { workspace = true, optional = true }
+masonry_winit = { workspace = true }
+mimalloc = { workspace = true }
+png = { workspace = true }
+pollster = { workspace = true }
+rfd = { workspace = true }
+serde_json = { workspace = true }
+tiny-skia = { workspace = true }
+tracing = { workspace = true }
+ui-events-winit = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true }
+dispatch2 = { workspace = true }
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true }
+objc2-foundation = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+muda = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true }
+smithay-client-toolkit = { workspace = true }
+wayland-backend = { workspace = true }
+wayland-client = { workspace = true }
+zbus = { workspace = true }
+
+# The program's icon and version resources (`build.rs`); the table follows the build host.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = { workspace = true }
+
+[dev-dependencies]
+# The updates' tests sign their descriptions with a key of their own.
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+ifpdf-host = { workspace = true }
+# Itself with the bench, so that `tests/bench.rs` runs without a flag.
+ifpdf-view = { path = ".", features = ["testing"] }
+ifpdf-view-drawing = { path = "../ifpdf-view-drawing", features = ["testing"] }
+ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] }
+ifpdf-view-gauge = { path = "../ifpdf-view-gauge", features = ["testing"] }
+ifpdf-view-qc = { path = "../ifpdf-view-qc" }
+masonry_testing = { workspace = true }
+# The checksum of the package of the updates' tests.
+sha2 = { workspace = true }

@@ -1,0 +1,28 @@
+//! The answers to the built-in guests' own questions:
+//! native values of the types a guest shares with View, in `Arc`s, only what its rows read.
+
+use ifpdf_view_codes::barcodes::CodesAsk;
+use ifpdf_view_extension as wire;
+use ifpdf_view_marks::ask::CoverageAsk;
+
+use crate::session::{Session, WindowId};
+
+/// The answer to `question`; one of a type View does not know fails, which stops the guest.
+pub(super) fn answer(
+    id: &str,
+    session: &Session,
+    question: &wire::Native,
+) -> Result<wire::Answer, wire::Failure> {
+    if let Some(ask) = question.of::<CodesAsk>() {
+        let CodesAsk::Frame(window) = *ask;
+        let at = session.code_frame_at(WindowId(window));
+        return Ok(wire::Answer::Native(wire::Native::new(at)));
+    }
+    if let Some(CoverageAsk(window)) = question.of::<CoverageAsk>() {
+        let check = session.page_check(WindowId(*window));
+        return Ok(wire::Answer::Native(wire::Native::new(check)));
+    }
+    Err(wire::Failure::new(wire::STOPPED)
+        .arg("id", id)
+        .arg("reason", "a native question of an unknown type"))
+}
