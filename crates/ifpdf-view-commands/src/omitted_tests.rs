@@ -380,25 +380,18 @@ fn the_window_tells_what_was_left_out() {
     let pages = bench.content(crate::PAGES);
     let marked: Vec<(String, bool)> = (pages.iter())
         .filter_map(|content| match content {
-            Content::Button { label, run, .. } if run.id == crate::PAGE_GO.as_str() => {
-                Some((bench.say(label), false))
-            }
-            Content::Row { items, tooltip, .. } => {
-                let tip = tooltip.as_ref().map(|tip| bench.say(tip));
-                assert_eq!(
-                    tip.as_deref(),
-                    Some("Drawn with omissions: the objects are in Messages.")
-                );
-                assert!(matches!(items[1], Content::Mark { .. }));
-                Some((
-                    bench.say(match &items[0] {
-                        Content::Label(text) => text,
-                        other => panic!("{other:?}"),
-                    }),
-                    true,
-                ))
-            }
+            Content::Thumbnails(pages) => Some(pages),
             _ => None,
+        })
+        .flat_map(|pages| {
+            let signs = pages.signs.as_ref().expect("signs at the page shown");
+            assert_eq!(
+                bench.say(&signs.tip),
+                "Drawn with omissions: the objects are in Messages."
+            );
+            assert_eq!(signs.marks.len(), 1);
+            let all = 1..=pages.shapes.0.len();
+            all.map(|page| (format!("Page {page}"), page == pages.page))
         })
         .collect();
     let expected: Vec<(String, bool)> = (1..=6)
@@ -720,7 +713,7 @@ fn a_row_the_engine_does_not_draw_yet_says_so_under_it() {
 fn marked_pages(bench: &Bench) -> Vec<u64> {
     (bench.content(crate::PAGES).iter())
         .filter_map(|content| match content {
-            Content::Row { run, .. } => run.as_ref()?.settings["page"].as_u64(),
+            Content::Thumbnails(pages) => pages.signs.as_ref().map(|_| pages.page as u64),
             _ => None,
         })
         .collect()
@@ -1378,21 +1371,16 @@ fn the_wrench_stands_where_repaired_has_a_row() {
     let marked = |bench: &Bench| {
         let rows = bench.content(crate::PAGES).into_iter();
         rows.filter_map(|content| match content {
-            Content::Row {
-                items,
-                tooltip,
-                run,
-                ..
-            } => {
-                let marks: Vec<&str> = (items.iter())
-                    .filter_map(|item| match item {
-                        Content::Mark { icon, .. } if *icon == WRONG_ICON => Some("!"),
-                        Content::Mark { icon, .. } if *icon == REPAIRED_ICON => Some("~"),
+            Content::Thumbnails(pages) => {
+                let signs = pages.signs.as_ref()?;
+                let marks: Vec<&str> = (signs.marks.iter())
+                    .filter_map(|(icon, _)| match *icon {
+                        WRONG_ICON => Some("!"),
+                        REPAIRED_ICON => Some("~"),
                         _ => None,
                     })
                     .collect();
-                let page = run?.settings["page"].as_u64()?;
-                Some((page, marks.join(" "), bench.say(&tooltip?)))
+                Some((pages.page as u64, marks.join(" "), bench.say(&signs.tip)))
             }
             _ => None,
         })

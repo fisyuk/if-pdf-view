@@ -600,8 +600,12 @@ impl Session {
         self.overlay_mode().overlay()
     }
 
-    /// `app.overlay`: the setting, and every window by it at once.
+    /// `app.overlay`: the setting, and every window by it at once; the pages being drawn in small by
+    /// the other mode stop, and are asked by this one.
     pub(crate) fn choose_overlay(&mut self, mode: OverlayMode) {
+        if mode != self.overlay_mode() {
+            self.stop_thumbnails(|_, _| true);
+        }
         self.set_application(|arrangement| arrangement.overlay = mode.name().to_string());
         self.spread_overlay();
     }

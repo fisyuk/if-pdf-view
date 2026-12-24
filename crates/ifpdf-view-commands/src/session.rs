@@ -128,6 +128,8 @@ pub(crate) mod settings;
 pub(crate) mod smoothing;
 #[path = "sums.rs"]
 pub(crate) mod sums;
+#[path = "thumbnails.rs"]
+pub(crate) mod thumbnails;
 #[path = "timing.rs"]
 pub mod timing;
 #[path = "trial.rs"]
@@ -231,6 +233,10 @@ struct Open {
     layouts: HashMap<usize, objects::Kept>,
     /// The files each extension holds with it, by its id ([`Session::hold_files`]).
     held: HashMap<&'static str, Vec<PathBuf>>,
+    /// Each page's sides, read when Pages first shows them.
+    shapes: std::sync::OnceLock<Arc<thumbnails::Shapes>>,
+    /// Its pages in small.
+    small: thumbnails::Small,
 }
 
 /// What an opening job gives.
@@ -534,6 +540,10 @@ pub struct Session {
     closed_kept: HashSet<[u8; 32]>,
     /// The modules' own parts: their attendants, what is asked of the Window, which of them ended.
     attendance: attend::Attendance,
+    /// What the grids of the Pages drawers have in view.
+    near: HashMap<WindowId, thumbnails::Near>,
+    /// The drawing of the pages in small.
+    thumbnailing: thumbnails::Thumbnailing,
     /// The pictures of the panels: their sizes, the workers they are drawn on.
     pictures: picture::Pictures,
     /// The panels in their own windows.
@@ -632,6 +642,8 @@ impl Session {
             reclaim: None,
             closed_kept: HashSet::new(),
             attendance: attend::Attendance::default(),
+            near: HashMap::new(),
+            thumbnailing: thumbnails::Thumbnailing::default(),
             pictures: picture::Pictures::default(),
             panel_windows: Vec::new(),
         }
@@ -1043,6 +1055,7 @@ impl Session {
             .chain(self.deeper_wakes(now))
             .chain(search)
             .chain(self.check_wake(now))
+            .chain(self.thumbnails_wake(now))
             .chain(readers)
             .chain(self.frame_wakes(now))
             .chain(self.attendance_waits().then_some(now))
@@ -1093,6 +1106,7 @@ impl Session {
             self.stop_around_all();
             self.stop_prepare_all();
             self.stop_searches();
+            self.stop_thumbnails(|_, _| true);
         }
     }
 
@@ -1254,7 +1268,10 @@ impl Session {
         if rises {
             for open in self.documents.values_mut() {
                 open.codes.drop_kept();
+                open.small.drop_store();
             }
+            // Each in flight holds the store dropped; those in view are asked again without one.
+            self.stop_thumbnails(|_, _| true);
             self.check_pressed();
             self.readers.rest_all();
         }
@@ -1910,6 +1927,7 @@ impl Session {
         self.drop_waiting(id);
         self.forget_objects(id);
         self.pictures.forget(id);
+        self.near.remove(&id);
         self.panel_windows.retain(|(window, _)| *window != id);
         self.frames.remove(&id);
         (self.repaired.get_mut())
@@ -1963,6 +1981,7 @@ impl Session {
             || self.info_job.is_some()
             || !self.die_jobs.is_empty()
             || !self.overview_jobs.is_empty()
+            || self.thumbnailing.runs()
             || self.curve.busy()
     }
 
@@ -2543,6 +2562,7 @@ impl Session {
         self.settle_check();
         let running = self.running.len();
         changed |= self.schedule(jobs);
+        changed |= self.schedule_thumbnails();
         changed |= self.schedule_overviews(jobs);
         changed |= self.schedule_meter(jobs);
         changed |= self.schedule_frames(jobs);
@@ -2982,6 +3002,7 @@ impl Session {
     /// Shows an opened document in the window in place of the old one.
     fn install(&mut self, window: WindowId, opened: Opened, path: Option<PathBuf>) -> bool {
         self.release_map(window);
+        self.near.remove(&window);
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
@@ -3026,6 +3047,8 @@ impl Session {
                 dies: Vec::new(),
                 layouts: HashMap::new(),
                 held: HashMap::new(),
+                shapes: std::sync::OnceLock::new(),
+                small: thumbnails::Small::default(),
                 path,
                 file,
             },

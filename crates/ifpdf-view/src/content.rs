@@ -31,8 +31,8 @@ use std::sync::Arc;
 
 use ifpdf_view_commands::{
     BrailleCell, CellLook, CommandId, Content, EntryRow, EntryTabs, Fact, Icon, Invocation,
-    Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NOTE_FIELD, PickOption, Takes, Text,
-    TextKey, Texts, TreeNode, Units, ZOOM_IN, ZOOM_OUT,
+    Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NOTE_FIELD, PAGE_GO, PickOption, Takes,
+    Text, TextKey, Texts, TreeNode, Units, ZOOM_IN, ZOOM_OUT,
 };
 use masonry::TextAlign;
 use masonry::accesskit::{Node, Role};
@@ -68,6 +68,7 @@ use crate::widgets::picture::PictureView;
 use crate::widgets::section::{FOLDED, UNFOLDED};
 use crate::widgets::sortable::Sortable;
 use crate::widgets::swatch::Swatch;
+use crate::widgets::thumbnails::Grid;
 use crate::widgets::tip::{self, Side, Tip};
 use crate::widgets::tree::IconMark;
 use crate::widgets::zoom_field::{Tabs, ZoomField};
@@ -76,6 +77,8 @@ use crate::widgets::zoom_field::{Tabs, ZoomField};
 /// after them: "6400 %".
 const MINUS: Icon = Icon("M6 12H18");
 const PLUS: Icon = Icon("M6 12H18M12 6V18");
+/// A slider's width in a line.
+const RAIL: f64 = 88.0;
 const PERCENT: f64 = 52.0;
 /// The slot at the right end of a cut label, holding its control.
 const SLOT: f64 = 24.0;
@@ -122,6 +125,12 @@ pub(crate) enum Bound {
     /// The navigator's picture or its slider, set in place: the shell turns its act
     /// into a command on the view as it is.
     Navigate,
+    /// The pages in small, set in place: a press on one runs this with its number at
+    /// `page`.
+    Thumbnails(Invocation),
+    /// A slider of [`Content::Rail`], set in place: the knob's place runs the command
+    /// with the number between the two at the key.
+    Rail(Invocation, String, [f64; 2]),
     /// An extension's picture, by its panel and its own name.
     Picture { panel: String, id: String },
     /// A slider of [`Content::Slider`], set in place: the knob's place
@@ -182,6 +191,8 @@ impl Bound {
                 | Bound::Note
                 | Bound::Tip
                 | Bound::Navigate
+                | Bound::Thumbnails(_)
+                | Bound::Rail(..)
                 | Bound::Picture { .. }
                 | Bound::Slide(..)
                 | Bound::Graph(_)
@@ -212,6 +223,8 @@ impl Bound {
             | Bound::Field { run, .. }
             | Bound::Swatch(run)
             | Bound::Slide(run, ..)
+            | Bound::Thumbnails(run)
+            | Bound::Rail(run, ..)
             | Bound::Amount { run, .. }
             | Bound::Count { run, .. }
             | Bound::Entry { run, .. }
@@ -308,6 +321,17 @@ pub(crate) fn with_number(mut run: Invocation, key: String, number: f64) -> Opti
     };
     run.settings.as_object_mut()?.insert(key, value);
     Some(run)
+}
+
+/// The run of a slider between two numbers (`Bound::Rail`): even steps of the knob are even ratios
+/// of the number, a whole one.
+pub(crate) fn railed(
+    run: Invocation,
+    key: String,
+    [least, most]: [f64; 2],
+    at: f64,
+) -> Option<Invocation> {
+    with_number(run, key, (least * (most / least).powf(at)).round())
 }
 
 /// A tool's field's invocation with its typed `text` at `key` (`Bound::Entry`); `None` where the
@@ -924,6 +948,24 @@ pub(crate) fn build(
             bound.push((page.id(), Bound::Navigate));
             page.erased()
         }
+        Content::Thumbnails(pages) => {
+            // The name around the number: the grid says it of a page as its cell is made.
+            const NUMBER: &str = "\u{fffc}";
+            let name = Text::Message {
+                key: TextKey::message("panel-pages-page"),
+                args: vec![("n", NUMBER.to_string())],
+            };
+            let name = text(texts, &name);
+            let (before, after) = name.split_once(NUMBER).unwrap_or((&name, ""));
+            let name = [before, after].map(str::to_string);
+            let tip = pages.signs.as_ref().map(|signs| text(texts, &signs.tip));
+            let grid = NewWidget::new(Grid::new(pages.clone(), tip, name));
+            bound.push((
+                grid.id(),
+                Bound::Thumbnails(Invocation::bare(PAGE_GO.as_str())),
+            ));
+            grid.erased()
+        }
         Content::ZoomRow { at, text: zoom } => {
             let mut button = |id: CommandId, icon| {
                 let name = text(texts, &Text::Key(TextKey::command_title(id)));
@@ -990,6 +1032,19 @@ pub(crate) fn build(
                 .with_fixed(last)
                 .with_fixed(NewWidget::new(label));
             NewWidget::new(row).with_props(Gap::new(4.0.px())).erased()
+        }
+        Content::Rail {
+            label,
+            text: shown,
+            at,
+            run,
+            key,
+            range,
+        } => {
+            let slider = ZoomSlider::new(*at, text(texts, label), text(texts, shown));
+            let slider = NewWidget::new(slider.with_keys());
+            bound.push((slider.id(), Bound::Rail(run.clone(), key.clone(), *range)));
+            NewWidget::new(SizedBox::new(slider).width(RAIL.px())).erased()
         }
         Content::Stepped { amount, step } => {
             let built = build(texts, amount, row, bound);

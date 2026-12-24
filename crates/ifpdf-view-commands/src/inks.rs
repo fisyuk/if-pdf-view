@@ -109,6 +109,15 @@ pub(crate) fn shade_of(swatch: [u8; 3], substrate: &Substrate) -> Option<[u8; 3]
     shade(swatch, substrate.color)
 }
 
+/// The shade a page shows an ink in: an Opaque ink's grows with its opacity from the swatch.
+///
+fn shade_of_kind(swatch: [u8; 3], shade: [u8; 3], (kind, opacity): Pair) -> [u8; 3] {
+    match kind {
+        InkKind::Opaque => shaded(swatch, shade, opacity),
+        _ => shade,
+    }
+}
+
 /// Where the value of an ink that applies comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueSource {
@@ -658,14 +667,11 @@ impl Inks {
             .map(|(rgb, _)| rgb)
     }
 
-    /// The shade the page shows `ink` in: an Opaque ink's grows with its opacity from the swatch.
-    ///
+    /// The shade the page shows `ink` in ([`shade_of_kind`]).
     pub(crate) fn shade_drawn(&self, ink: &str, overlay: Overlay) -> Option<[u8; 3]> {
         let shade = self.shade_shown(ink, overlay)?;
-        match (self.value(ink, overlay), self.find(ink)?.swatch) {
-            ((InkKind::Opaque, opacity), Some(swatch)) => Some(shaded(swatch, shade, opacity)),
-            _ => Some(shade),
-        }
+        let swatch = self.find(ink)?.swatch.unwrap_or(shade);
+        Some(shade_of_kind(swatch, shade, self.value(ink, overlay)))
     }
 
     /// Lists `plates` (the inks in plate order) under the sources' values with the
@@ -853,6 +859,33 @@ impl Inks {
                 overlay,
                 ..ShownInks::default()
             },
+        }
+    }
+
+    /// The inks as the file has them, whatever the user changed: the source order,
+    /// each of the kind and the opacity the file gives it, read by the mode in force, in
+    /// its own color for them on white, none hidden.
+    pub fn filed(&self) -> ShownInks {
+        let white = Substrate::default();
+        let shown = |ink: &ListedInk| {
+            let method = self.file_method(&ink.name);
+            let (kind, opacity, _) = self.value_under(&ink.name, method.as_ref());
+            let (kind, opacity) = read((kind, opacity), self.overlay);
+            let near = |swatch| Some((swatch, shade_of(swatch, &white)?));
+            let shade = (ink.swatch.filter(|_| kind.shaded())).and_then(near);
+            ShownInk {
+                name: ink.name.clone(),
+                color: shade.map(|(swatch, shade)| shade_of_kind(swatch, shade, (kind, opacity))),
+                kind,
+                opacity,
+            }
+        };
+        ShownInks {
+            inks: (self.source.iter())
+                .filter_map(|name| self.find(name).map(shown))
+                .collect(),
+            overlay: self.overlay,
+            ..ShownInks::default()
         }
     }
 

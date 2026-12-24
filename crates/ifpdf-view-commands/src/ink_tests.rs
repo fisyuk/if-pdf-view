@@ -1378,12 +1378,12 @@ impl Latch {
 
 
 
-struct Sourced {
-    stub: Arc<Stub>,
-    gate: Option<Arc<Latch>>,
-    order: Option<FileOrder>,
+pub(super) struct Sourced {
+    pub(super) stub: Arc<Stub>,
+    pub(super) gate: Option<Arc<Latch>>,
+    pub(super) order: Option<FileOrder>,
 
-    values: Option<FileValues>,
+    pub(super) values: Option<FileValues>,
 }
 
 
@@ -1502,7 +1502,7 @@ pub(super) fn sourced_bench(
     bench
 }
 
-fn ready(session: &crate::Session, window: crate::WindowId) -> bool {
+pub(super) fn ready(session: &crate::Session, window: crate::WindowId) -> bool {
     session
         .view(window)
         .and_then(|view| view.document())

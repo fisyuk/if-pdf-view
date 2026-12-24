@@ -17,7 +17,6 @@ use ifpdf_view_drawing::{CHECKER_CELL, PageBoxes, SubstrateKind};
 
 use crate::Error;
 use crate::WindowId;
-use crate::arrangement::PAGE_GO;
 use crate::extension::{
     Content, Fact, Hover, Invocation, Lead, Panel, PanelSpec, PanelView, Registrar, Text, TreeItem,
 };
@@ -1554,33 +1553,38 @@ fn units_button(view: &View, rows: &mut Vec<Content>) {
     });
 }
 
-/// Pages: the current page, its size and boxes, the unit, the boxes' toggle; then a button per
-/// page, or a row with the mark of a page drawn with omissions; a click shows it.
+/// Pages: the current page, its size, unit and boxes, the boxes' toggle; then every page in small, a
+/// click on one shows it. Every page gives the same five items, its own rows in one of them,
+/// so that another page makes that one alone anew and never the grid.
 fn pages(cx: &PanelView<'_>) -> Content {
-    let mut rows = Vec::new();
-    if let Some(view) = view(cx).filter(|view| view.document().is_some()) {
-        rows.push(label(message(
+    let Some(view) = view(cx).filter(|view| view.document().is_some()) else {
+        return Content::List(Vec::new());
+    };
+    let mut own = Vec::new();
+    match view.page_boxes() {
+        Some(Ok(boxes)) => box_rows(view, boxes, &mut own),
+        Some(Err(error)) => {
+            own.push(label(message(
+                "pages-boxes-refused",
+                vec![(
+                    "reason",
+                    error.get("message").unwrap_or_default().to_string(),
+                )],
+            )));
+            units_button(view, &mut own);
+        }
+        None => units_button(view, &mut own),
+    }
+    let mut rows = vec![
+        label(message(
             "status-page",
             vec![
                 ("page", view.page().to_string()),
                 ("pages", view.pages().to_string()),
             ],
-        )));
-        match view.page_boxes() {
-            Some(Ok(boxes)) => box_rows(view, boxes, &mut rows),
-            Some(Err(error)) => {
-                rows.push(label(message(
-                    "pages-boxes-refused",
-                    vec![(
-                        "reason",
-                        error.get("message").unwrap_or_default().to_string(),
-                    )],
-                )));
-                units_button(view, &mut rows);
-            }
-            None => units_button(view, &mut rows),
-        }
-        rows.push(Content::Toggle {
+        )),
+        Content::List(own),
+        Content::Toggle {
             label: key("pages-show-boxes"),
             on: view.boxes_shown(),
             run: Invocation {
@@ -1588,29 +1592,25 @@ fn pages(cx: &PanelView<'_>) -> Content {
                 settings: json!({}),
             },
             enabled: true,
-        });
-        rows.push(label(key("pages-title-all")));
-    }
-    let count = view(cx).map_or(0, View::pages);
-    let omitted = cx.session().omitted(cx.window());
-    let repaired = cx.session().repaired(cx.window());
-    rows.extend((1..=count).map(|page| {
-        let label = message("panel-pages-page", vec![("n", page.to_string())]);
-        let marked = (omitted.as_ref()).and_then(|omitted| {
-            crate::session::omitted::marked_page(omitted, repaired.as_deref(), page, &label)
-        });
-        if let Some(marked) = marked {
-            return marked;
-        }
-        Content::Button {
-            label,
+        },
+    ];
+    if let Some(pages) = cx.session().thumbnails(cx.window()) {
+        let [_, least, most] = crate::THUMBNAIL_SIZE;
+        let rail = Content::Rail {
+            label: Text::Key(TextKey::command_title(crate::THUMBNAILS_SIZE)),
+            text: Text::Plain(format!("{} px", pages.size)),
+            at: (pages.size / least).ln() / (most / least).ln(),
             run: Invocation {
-                id: PAGE_GO.as_str().to_string(),
-                settings: json!({ "page": page }),
+                id: crate::THUMBNAILS_SIZE.as_str().to_string(),
+                settings: json!({}),
             },
-            enabled: true,
-        }
-    }));
+            key: "size".to_string(),
+            range: [least, most],
+        };
+        let title = label(key("pages-title-all"));
+        rows.push(Content::Line(Box::new(title), Box::new(rail)));
+        rows.push(Content::Thumbnails(pages));
+    }
     Content::List(rows)
 }
 
@@ -1850,6 +1850,10 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 ));
             }
             Content::Button { label, .. } => out.push(format!("{pad}[{}]", text(texts, label))),
+            Content::Thumbnails(pages) => out.extend((1..=pages.shapes.0.len()).map(|page| {
+                let label = message("panel-pages-page", vec![("n", page.to_string())]);
+                format!("{pad}[{}]", text(texts, &label))
+            })),
             Content::Tool { label, on, .. } => {
                 let pressed = if *on { "(*)" } else { "( )" };
                 out.push(format!("{pad}{pressed} {}", text(texts, label)));
@@ -1954,6 +1958,7 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 let [a, b] = ends.each_ref().map(|(name, _)| text(texts, name));
                 out.push(format!("{pad}[{a}] [{b}] {}", text(texts, at)));
             }
+            Content::Rail { text: at, .. } => out.push(format!("{pad}[{}]", text(texts, at))),
             Content::Stepped { amount, .. } => walk(texts, amount, indent, out),
             Content::Line(first, second) => {
                 walk(texts, first, indent, out);

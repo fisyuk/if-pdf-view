@@ -33,6 +33,7 @@ pub(crate) mod scroll;
 pub(crate) mod section;
 pub(crate) mod sortable;
 pub(crate) mod swatch;
+pub(crate) mod thumbnails;
 pub(crate) mod tip;
 pub(crate) mod tool_menu;
 pub(crate) mod toolbar;

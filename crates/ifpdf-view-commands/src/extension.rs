@@ -581,6 +581,9 @@ pub enum Content {
     /// The page in small with a frame around what the window shows,
     /// set in place: a drag in it outlives every change of its content.
     Navigator(crate::Navigator),
+    /// The pages of a document in small, set in place: a press on
+    /// one goes to it.
+    Thumbnails(crate::Thumbnails),
     /// A picture an extension draws, set in place as the
     /// navigator is; what the person does with it goes to [`crate::Attendant::picture`].
     Picture(crate::PanelPicture),
@@ -596,6 +599,17 @@ pub enum Content {
         run: Invocation,
         key: String,
         max: f64,
+    },
+    /// A slider in a line, set in place: its knob at `at`, 0 to 1; `label` and `text`
+    /// are its accessible name and value. A drag or its keys run `run` with the whole number
+    /// `range[0] × (range[1] / range[0])^place` at `key`.
+    Rail {
+        label: Text,
+        text: Text,
+        at: f64,
+        run: Invocation,
+        key: String,
+        range: [f64; 2],
     },
     /// An [`Content::Amount`] whose field steps the value in effect: with
     /// the focus in it, Up and Down by `step[0]`, with Shift by `step[1]`, each running the

@@ -54,7 +54,12 @@ pub(crate) struct Scroll<W: Widget + ?Sized> {
     shown: bool,
     /// Where in the thumb the pointer took hold, while it drags.
     grab: Option<f64>,
+    /// The widget inside told of every scroll and layout.
+    tell: Option<(WidgetId, Told)>,
 }
+
+/// What a scroll tells the widget inside: its own box in the window and its offset.
+pub(crate) type Told = fn(WidgetMut<'_, dyn Widget>, Rect, f64);
 
 impl<W: Widget + ?Sized> Scroll<W> {
     pub(crate) fn new(child: NewWidget<W>) -> Self {
@@ -65,6 +70,7 @@ impl<W: Widget + ?Sized> Scroll<W> {
             content: 0.0,
             shown: false,
             grab: None,
+            tell: None,
         }
     }
 
@@ -134,6 +140,19 @@ impl<W: Widget + FromDynWidget + ?Sized> Scroll<W> {
     /// Scrolls to the top.
     pub(crate) fn to_top(this: &mut WidgetMut<'_, Self>) {
         Scroll::to(this, 0.0);
+    }
+
+    /// Has `tell` told, now and after every scroll and layout: the toolkit composes no widget again
+    /// for the scroll of the one it stands in.
+    pub(crate) fn tell(this: &mut WidgetMut<'_, Self>, tell: Option<(WidgetId, Told)>) {
+        this.widget.tell = tell;
+        this.ctx.request_compose();
+    }
+
+    /// Scrolls down by `by`, as far as the content lets.
+    pub(crate) fn by(this: &mut WidgetMut<'_, Self>, by: f64) {
+        let y = this.widget.offset + by;
+        Scroll::to(this, y);
     }
 
     /// Scrolls so that the content's `y` stands at the top, or as near as the content's end lets.
@@ -333,6 +352,13 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
 
     fn compose(&mut self, ctx: &mut ComposeCtx<'_>) {
         ctx.set_child_scroll_translation(&mut self.child, Vec2::new(0.0, -self.offset));
+        if let Some((widget, told)) = self.tell {
+            let view = ctx
+                .window_transform()
+                .transform_rect_bbox(self.view.to_rect());
+            let offset = self.offset;
+            ctx.mutate_later(widget, move |widget| told(widget, view, offset));
+        }
     }
 
     fn paint(

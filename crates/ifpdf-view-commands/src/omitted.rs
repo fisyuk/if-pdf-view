@@ -30,6 +30,7 @@ use super::{Session, WindowId};
 use crate::arrangement::PAGE_GO;
 use crate::panels::{MESSAGES, WRONG_ICON};
 use crate::registry::{Command, CommandId, NoOutput, Spec};
+use crate::session::thumbnails::Signs;
 use crate::view::{DrawState, View, apply, invert};
 use crate::{
     Content, Error, Icon, Invocation, Mark, Overlay, PageRect, Registrar, RunContext, Shape, Space,
@@ -1104,15 +1105,13 @@ pub(crate) fn messages(omitted: &Omitted, repaired: Option<&Repaired>) -> Vec<Co
     out
 }
 
-/// The Pages row of `page` where a sign stands at it, the page shown alone: its label, the triangle,
-/// the wrench or both, the tooltip that says which; a click goes to the page. `None` for a page
-/// with neither.
+/// The signs of `page` in Pages, which stand at the page shown alone: the triangle, the wrench or
+/// both, and the tooltip that says which. `None` for a page with neither.
 pub(crate) fn marked_page(
     omitted: &Omitted,
     repaired: Option<&Repaired>,
     page: usize,
-    label: &Text,
-) -> Option<Content> {
+) -> Option<Signs> {
     let missing = omitted.marked(page);
     let mended = page == omitted.page && repaired.is_some_and(|repaired| !repaired.rows.is_empty());
     let tip = match (missing, mended) {
@@ -1121,17 +1120,15 @@ pub(crate) fn marked_page(
         (false, true) => "repaired-mark-tip",
         (false, false) => return None,
     };
-    let mark = |stands: bool, icon, label| {
-        stands.then(|| Content::Mark {
-            icon,
-            label: key(label),
-        })
-    };
-    let mut items = vec![Content::Label(label.clone())];
-    items.extend(mark(missing, WRONG_ICON, "omitted-mark"));
-    items.extend(mark(mended, REPAIRED_ICON, "repaired-mark"));
-    let go = run(PAGE_GO, json!({ "page": page }));
-    Some(row(items, false, Some(key(tip)), go))
+    let mark = |stands: bool, icon, label| stands.then(|| (icon, key(label)));
+    let marks = [
+        mark(missing, WRONG_ICON, "omitted-mark"),
+        mark(mended, REPAIRED_ICON, "repaired-mark"),
+    ];
+    Some(Signs {
+        marks: marks.into_iter().flatten().collect(),
+        tip: key(tip),
+    })
 }
 
 /// The settings of `omitted.show`.

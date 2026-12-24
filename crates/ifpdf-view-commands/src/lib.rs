@@ -75,9 +75,9 @@ mod viewing;
 pub use around::{Around, RestOrder};
 pub use arrangement::{
     ARRANGEMENT_RESET, Arrangement, DRAWER_WIDTH, LANGUAGES, PAGE_GO, PIECE_SIZES, SECTION_FOLD,
-    SECTION_FULL, SECTION_MOVE, SIDE_WIDTH, SectionState, TILE_DISK_GIB, TILE_MEMORY_MIB,
-    TOOL_PICK, WINDOW_DRAWER, WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR, WINDOW_WIDTH,
-    visible_drawers, visible_sections,
+    SECTION_FULL, SECTION_MOVE, SIDE_WIDTH, SectionState, THUMBNAIL_SIZE, THUMBNAILS_SIZE,
+    TILE_DISK_GIB, TILE_MEMORY_MIB, TOOL_PICK, WINDOW_DRAWER, WINDOW_SECTION, WINDOW_SIDE,
+    WINDOW_TOOLBAR, WINDOW_WIDTH, visible_drawers, visible_sections,
 };
 pub use availability::{AbsentRow, Action, Availability, Offer, Unavailable};
 pub use builtin::{
@@ -176,6 +176,7 @@ pub use session::smoothing::{
     APP_SMOOTHING, SMOOTHING, SMOOTHING_GROUP, SMOOTHING_SET, Smoothing, SmoothingMode,
     SmoothingSetSettings, SmoothingSettings,
 };
+pub use session::thumbnails::{Near, Shapes, Signs, Thumbnails};
 pub use session::timing;
 pub use session::{
     AppWindow, Pressure, RunContext, Session, Source, WindowId, WindowRequest, path_refused,

@@ -180,6 +180,10 @@ struct Call {
     spots: Option<usize>,
     /// Whether the request is rough.
     rough: bool,
+    /// The store it came with.
+    kept: Option<ifpdf_view_drawing::Kept>,
+    /// Whether it has the layers as the file has them.
+    plain: bool,
     /// The most strips the call may go in.
     strips: usize,
     /// The pool's worker the call holds: the next result it sends is the call's job's.
@@ -378,6 +382,8 @@ impl Render for Stub {
                 max_k: request.max_k,
                 spots: request.spots,
                 rough: request.rough,
+                kept: request.kept.clone(),
+                plain: request.drawn == ifpdf_view_drawing::Drawn::default(),
                 strips: ifpdf_view_drawing::work::strips_most(),
                 worker: std::thread::current().id(),
             });
@@ -8460,3 +8466,6 @@ fn a_file_too_long_is_refused_unread() {
     };
     assert_eq!(error.code, "open.pdf");
 }
+
+#[path = "thumbnails_tests.rs"]
+mod thumbnails;

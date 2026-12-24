@@ -7,16 +7,20 @@ use std::sync::Arc;
 
 use ifpdf_view_commands::{Navigator, NavigatorAct};
 use ifpdf_view_drawing::{ViewImage, overview};
-use masonry::accesskit::{Node, Role};
+use masonry::accesskit::{Action, Node, Role};
+use masonry::core::keyboard::{Key, NamedKey};
 use masonry::core::{
-    AccessCtx, ChildrenIds, CursorIcon, EventCtx, LayoutCtx, MeasureCtx, PaintCtx, PointerButton,
-    PointerEvent, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx, ScrollDelta, Update,
-    UpdateCtx, Widget, WidgetId, WidgetMut,
+    AccessCtx, AccessEvent, ChildrenIds, CursorIcon, EventCtx, LayoutCtx, MeasureCtx, PaintCtx,
+    PointerButton, PointerEvent, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx, ScrollDelta,
+    TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Affine, Axis, Circle, Join, Line, Point, Rect, Size, Stroke, Vec2};
+use masonry::kurbo::{
+    Affine, Axis, Circle, Join, Line, Point, Rect, RoundedRect, Size, Stroke, Vec2,
+};
 use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::peniko::Color;
+use masonry::theme::FOCUS_COLOR;
 use tracing::{Span, trace_span};
 
 use crate::surface::{
@@ -465,11 +469,30 @@ pub(crate) struct ZoomSlider {
     name: String,
     /// The zoom as a text, for a screen reader.
     percent: String,
+    /// Whether Tab comes to it and its own keys move it.
+    keys: bool,
 }
+
+/// How far a key or a screen reader moves the knob.
+const STEP: f64 = 0.05;
 
 impl ZoomSlider {
     pub(crate) fn new(at: f64, name: String, percent: String) -> ZoomSlider {
-        ZoomSlider { at, name, percent }
+        ZoomSlider {
+            at,
+            name,
+            percent,
+            keys: false,
+        }
+    }
+
+    pub(crate) fn with_keys(self) -> ZoomSlider {
+        ZoomSlider { keys: true, ..self }
+    }
+
+    fn slide(&self, ctx: &mut EventCtx<'_>, at: f64) {
+        ctx.submit_action::<NavigatorAct>(NavigatorAct::Slide(at.clamp(0.0, 1.0)));
+        ctx.set_handled();
     }
 
     /// Moves the knob; a drag goes on.
@@ -507,6 +530,52 @@ impl Widget for ZoomSlider {
         ctx.set_handled();
     }
 
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        let TextEvent::Keyboard(key) = event else {
+            return;
+        };
+        if !self.keys || !key.state.is_down() {
+            return;
+        }
+        let Key::Named(named) = &key.key else { return };
+        let to = match named {
+            NamedKey::ArrowRight | NamedKey::ArrowUp => self.at + STEP,
+            NamedKey::ArrowLeft | NamedKey::ArrowDown => self.at - STEP,
+            NamedKey::Home => 0.0,
+            NamedKey::End => 1.0,
+            _ => return,
+        };
+        self.slide(ctx, to);
+    }
+
+    fn on_access_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &AccessEvent,
+    ) {
+        match event.action {
+            Action::Increment if self.keys => self.slide(ctx, self.at + STEP),
+            Action::Decrement if self.keys => self.slide(ctx, self.at - STEP),
+            _ => {}
+        }
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _: &mut PropertiesMut<'_>, event: &Update) {
+        if let Update::FocusChanged(_) = event {
+            ctx.request_render();
+        }
+    }
+
+    fn accepts_focus(&self) -> bool {
+        self.keys
+    }
+
     fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}
 
     fn measure(
@@ -541,6 +610,10 @@ impl Widget for ZoomSlider {
         painter.stroke(gone, &Stroke::new(2.0), INK).draw();
         let knob = Circle::new((x, y), KNOB / 2.0);
         painter.fill(knob, INK).draw();
+        if ctx.is_focus_target() {
+            let ring = RoundedRect::from_rect(size.to_rect().inset(-1.0), 4.0);
+            painter.stroke(ring, &Stroke::new(2.0), FOCUS_COLOR).draw();
+        }
     }
 
     fn accessibility_role(&self) -> Role {
@@ -553,6 +626,10 @@ impl Widget for ZoomSlider {
         node.set_max_numeric_value(1.0);
         node.set_numeric_value(self.at);
         node.set_value(self.percent.clone());
+        if self.keys {
+            node.add_action(Action::Increment);
+            node.add_action(Action::Decrement);
+        }
     }
 
     fn children_ids(&self) -> ChildrenIds {

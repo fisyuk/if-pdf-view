@@ -375,6 +375,10 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
             NavigatorAct::Slide(at) => content::with_number(run, key, at * max).map(Input::Run),
             _ => None,
         },
+        Bound::Rail(run, key, range) => match *action.downcast::<NavigatorAct>().ok()? {
+            NavigatorAct::Slide(at) => content::railed(run, key, range, at).map(Input::Run),
+            _ => None,
+        },
         Bound::Graph(marks) => {
             let act = action.downcast::<GraphAct>().ok()?;
             let (run, key) = marks.into_iter().nth(act.mark)?;

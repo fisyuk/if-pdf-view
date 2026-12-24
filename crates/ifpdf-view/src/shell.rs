@@ -100,6 +100,9 @@ pub(crate) enum Input {
     Picker(PickerInput),
     /// An act in the navigator.
     Navigate(NavigatorAct),
+    /// What the grid of the Pages drawer has in view: no act of
+    /// the person's, so no command.
+    Near(ifpdf_view_commands::Near),
     /// An act on an extension's picture `id` of `panel`.
     Picture {
         panel: String,
@@ -711,6 +714,12 @@ impl Shell {
     pub(crate) fn panel_window_closed(&mut self, window: WindowId, panel: &'static str) {
         self.session.panel_window_closed(window, panel);
         self.wake_if_due();
+    }
+
+    /// The session, for what a test sets in it.
+    #[cfg(test)]
+    pub(crate) fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
     }
 
     pub(crate) fn session(&self) -> &Session {
@@ -1448,6 +1457,10 @@ impl Shell {
                 if let Some(run) = run {
                     self.run(window, run);
                 }
+            }
+            Input::Near(near) => {
+                self.session.set_near(window, near);
+                self.poll();
             }
             Input::Picture {
                 panel,

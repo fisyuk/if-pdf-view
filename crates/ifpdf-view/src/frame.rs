@@ -28,7 +28,7 @@ use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
     Chord, Content, Graph, HELP_SHOW, INK_PICKER, Invocation, Key, KeyEvent, MARK_PICKER, Mods,
     Navigator, NavigatorAct, PAGE_GO, PanelPicture, SECTION_FOLD, SECTION_FULL, SUBSTRATE_PICKER,
-    Takes, Texts, ToolbarPlace, WINDOW_SECTION, WINDOW_WIDTH, ZOOM_SET,
+    Takes, Texts, Thumbnails, ToolbarPlace, WINDOW_SECTION, WINDOW_WIDTH, ZOOM_SET,
 };
 use masonry::accesskit::{Action, ActionRequest, Node, Role, TreeId};
 use masonry::core::keyboard::Key as Logical;
@@ -66,10 +66,11 @@ use crate::widgets::navigator::{NavigatorView, ZoomSlider};
 use crate::widgets::options::{Item, Options, Parts};
 use crate::widgets::picker::{Picker, PickerLive, PickerTexts};
 use crate::widgets::picture::PictureView;
-use crate::widgets::scroll::Scroll;
+use crate::widgets::scroll::{self, Scroll};
 use crate::widgets::section;
 use crate::widgets::sortable::{DropArea, Dropped};
 use crate::widgets::swatch::SwatchPressed;
+use crate::widgets::thumbnails::{Act, Grid};
 use crate::widgets::tip::{Side, Tip};
 use crate::widgets::tool_menu::{Closed, ToolMenu};
 use crate::widgets::toolbar::{self, Toolbar};
@@ -218,10 +219,11 @@ impl Widget for FrameRoot {
         action: &ErasedAction,
         source: WidgetId,
     ) {
-        if action.is::<ButtonPress>()
-            && self.released.take() == Some(source)
-            && ctx.has_focus_target()
-        {
+        let pressed = match action.downcast_ref::<Act>() {
+            Some(Act::Go { cell, .. }) => Some(*cell),
+            _ => action.is::<ButtonPress>().then_some(source),
+        };
+        if pressed.is_some() && self.released.take() == pressed && ctx.has_focus_target() {
             ctx.resign_focus();
         }
         hold_click(&self.clicked, ctx, action, source);
@@ -493,6 +495,10 @@ pub(crate) struct FrameState {
     waits: bool,
     /// The language the frame's texts are in.
     language: ifpdf_view_commands::Language,
+    /// The grid of the Pages drawer its scroll tells, and the document and the page the drawer was
+    /// brought to last.
+    pages: Option<WidgetId>,
+    followed: Option<(ifpdf_view_commands::DocumentId, usize)>,
     /// The row the pointer came onto last and its `leave`: the toolkit
     /// tells a removed widget nothing, so a refresh that leaves the row out runs the `leave`.
     hovered: RefCell<Option<(WidgetId, Invocation)>>,
@@ -596,6 +602,8 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         waits: false,
         focused: Cell::new(None),
         given_back: Cell::new(None),
+        pages: None,
+        followed: None,
         hovered: RefCell::new(None),
     };
     (NewWidget::new(root).with_tag(ROOT), state)
@@ -801,6 +809,44 @@ fn scroll_to_heading(tree: &mut impl Tree, drawer: Option<&PanelShown>, heading:
     });
     if let Some(y) = y {
         tree.edit(DRAWER_SCROLL, |mut scroll| Scroll::to(&mut scroll, y));
+    }
+}
+
+/// Keeps the place in the list of the pages, an edit after the drawer's own and the
+/// root's, whose passes laid the grid out: where the grid or the rows above it changed, one page
+/// stays where it stood in the view; then the page shown is brought into view where the drawer has
+/// just opened with it or it is another than before.
+fn keep_pages(tree: &mut impl Tree, state: &mut FrameState) {
+    let grid = (state.drawer.all())
+        .find_map(|(id, bound)| matches!(bound, Bound::Thumbnails(_)).then_some(id));
+    if grid != state.pages {
+        state.pages = grid;
+        state.followed = None;
+        let told: scroll::Told = |mut grid, view, offset| {
+            Grid::told(&mut grid.downcast::<Grid>(), view, offset);
+        };
+        tree.edit(DRAWER_SCROLL, |mut scroll| {
+            Scroll::tell(&mut scroll, grid.map(|grid| (grid, told)));
+        });
+    }
+    let Some(grid) = grid else { return };
+    let scroll = |tree: &mut _, by: f64| {
+        if by != 0.0 {
+            Tree::edit(tree, DRAWER_SCROLL, |mut scroll| {
+                Scroll::by(&mut scroll, by)
+            });
+        }
+    };
+    let kept = tree.edit_id(grid, |mut grid| grid.downcast::<Grid>().widget.kept());
+    if let Some(by) = kept.flatten() {
+        scroll(tree, by);
+    }
+    let shown = tree.edit_id(grid, |mut grid| grid.downcast::<Grid>().widget.shown_page());
+    if let Some((shown, by)) = shown.flatten()
+        && state.followed != Some(shown)
+    {
+        state.followed = Some(shown);
+        scroll(tree, by);
     }
 }
 
@@ -1197,6 +1243,7 @@ pub(crate) fn refresh(
     tree.edit(ROOT, |mut root| {
         FrameRoot::set(&mut root, a.toolbar, drawer, side)
     });
+    keep_pages(tree, state);
     if held != Some(Part::Drawer)
         && last
             .as_ref()
@@ -2354,6 +2401,12 @@ pub(crate) fn input_of(
             if secondary { context } else { run }.map(Input::Run)
         }
         Some(Bound::Navigate) => Some(Input::Navigate(*action.downcast().ok()?)),
+        Some(Bound::Thumbnails(run)) => match *action.downcast::<Act>().ok()? {
+            Act::Go { page, .. } => {
+                content::with_number(run, "page".to_string(), page as f64).map(Input::Run)
+            }
+            Act::Near(near) => Some(Input::Near(near)),
+        },
         Some(Bound::Picture { panel, id }) => Some(Input::Picture {
             panel,
             id,
@@ -2362,6 +2415,10 @@ pub(crate) fn input_of(
         }),
         Some(Bound::Slide(run, key, max)) => match *action.downcast::<NavigatorAct>().ok()? {
             NavigatorAct::Slide(at) => content::with_number(run, key, at * max).map(Input::Run),
+            _ => None,
+        },
+        Some(Bound::Rail(run, key, range)) => match *action.downcast::<NavigatorAct>().ok()? {
+            NavigatorAct::Slide(at) => content::railed(run, key, range, at).map(Input::Run),
             _ => None,
         },
         Some(Bound::Graph(runs)) => {
@@ -2654,6 +2711,8 @@ pub(crate) enum Shows {
     Note(String),
     Tip(String),
     Navigator(Navigator),
+    /// The pages in small, with the tooltip of the signs at the one shown.
+    Thumbnails(Thumbnails, Option<String>),
     /// The slider's place and the zoom as a text.
     Slider(f64, String),
     /// An extension's picture and its name.
@@ -2673,6 +2732,9 @@ pub(crate) fn show(mut widget: WidgetMut<'_, dyn Widget>, now: Shows) {
         Shows::Tip(text) => Tip::set(&mut widget.downcast::<Tip>(), text),
         Shows::Navigator(now) => {
             NavigatorView::set(&mut widget.downcast::<NavigatorView>(), now);
+        }
+        Shows::Thumbnails(now, tip) => {
+            Grid::set(&mut widget.downcast::<Grid>(), now, tip);
         }
         Shows::Slider(at, text) => {
             ZoomSlider::set(&mut widget.downcast::<ZoomSlider>(), at, text);
@@ -2710,10 +2772,18 @@ pub(crate) fn shows(texts: &Texts, item: &Content, out: &mut Vec<Shows>) {
             out.extend(tip.iter().map(|tip| Shows::Tip(content::text(texts, tip))));
         }
         Content::Navigator(page) => out.push(Shows::Navigator(page.clone())),
+        Content::Thumbnails(pages) => {
+            let tip = pages.signs.as_ref();
+            let tip = tip.map(|signs| content::text(texts, &signs.tip));
+            out.push(Shows::Thumbnails(pages.clone(), tip));
+        }
         Content::ZoomRow { at, text } | Content::Slider { at, text, .. } => {
             let text = content::text(texts, text);
             out.push(Shows::Slider(*at, text.clone()));
             out.push(Shows::Note(text));
+        }
+        Content::Rail { at, text, .. } => {
+            out.push(Shows::Slider(*at, content::text(texts, text)));
         }
         Content::Picture(shown) => {
             out.push(Shows::Picture(
@@ -2788,7 +2858,14 @@ pub(crate) fn blank(item: &Content) -> Content {
             }
         }
         Content::Navigator(page) => *page = Navigator::default(),
-        Content::ZoomRow { at, text } | Content::Slider { at, text, .. } => {
+        // Another document's pages are another grid.
+        Content::Thumbnails(pages) => {
+            (pages.size, pages.page, pages.signs) = (0.0, 0, None);
+            pages.pictures.clear();
+        }
+        Content::ZoomRow { at, text }
+        | Content::Slider { at, text, .. }
+        | Content::Rail { at, text, .. } => {
             (*at, *text) = (0.0, none());
         }
         // Its panel and its own name are what its widget is.
@@ -2848,8 +2925,9 @@ mod tests {
         MARK_PICKER, MESSAGES, MISREGISTRATION, MenuId, Mods, NoOutput, NoSettings, OVERLAP,
         PAGE_GO, PanSettings, Panel, PanelContext, PanelSpec, PanelView, PickOption, PieceSize,
         PointerEvent, PointerKind, QUALITY, Registrar, Reply, RunContext, SECTION_FULL,
-        SettingsTab, Spec, TOOL_PICK, Text, Tool, ToolContext, ToolSpec, ToolView, ToolbarPlace,
-        TreeItem, TreeNode, ViewExtension, WINDOW_DRAWER, WINDOW_SECTION, WINDOW_WIDTH,
+        SettingsTab, Spec, THUMBNAILS_SIZE, TOOL_PICK, Text, Tool, ToolContext, ToolSpec, ToolView,
+        ToolbarPlace, TreeItem, TreeNode, ViewExtension, WINDOW_DRAWER, WINDOW_SECTION,
+        WINDOW_WIDTH,
     };
     use ifpdf_view_commands::{
         CLOSE_WINDOW, INK_ALL, INK_ALONE, INK_ALONE_NEXT, MIRROR, PAGE_NEXT, PAGE_PREVIOUS,
@@ -2884,9 +2962,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CENTER, DRAWER, DRAWER_SCROLL, FrameRoot, FrameState, MENUS, OPTIONS, OPTIONS_ROW, PAGE,
-        Part, SIDE, SIDE_SCROLL, STATUS_LINE, STRIP, TOOLBAR_ROW, ZOOM, bound_chord, input_of,
-        nearer, refresh, stand_alike, takes_key,
+        CENTER, DRAWER, DRAWER_SCROLL, FrameRoot, FrameState, Grid, MENUS, OPTIONS, OPTIONS_ROW,
+        PAGE, Part, SIDE, SIDE_SCROLL, STATUS_LINE, STRIP, TOOLBAR_ROW, ZOOM, bound_chord,
+        input_of, nearer, refresh, stand_alike, takes_key,
     };
     use crate::app::own::{Echo, Frame, Told};
     use crate::content::Bound;
@@ -3372,6 +3450,20 @@ mod tests {
         assert_eq!(pressed(&bench), ["view.preview"]);
     }
 
+    /// The grid of the Pages drawer.
+    fn grid(bench: &Bench) -> WidgetId {
+        let bound = bench.state.drawer.all();
+        let grid = |(id, bound)| matches!(bound, Bound::Thumbnails(_)).then_some(id);
+        { bound }.find_map(grid).expect("the grid of the pages")
+    }
+
+    /// The cell of a page in it.
+    fn page_cell(bench: &Bench, page: usize) -> WidgetId {
+        let grid = bench.harness.get_widget_with_id(grid(bench));
+        let grid = grid.downcast::<Grid>().expect("a grid");
+        grid.inner().cell(page).expect("a cell of the page")
+    }
+
     /// a document in the frame; the title follows it; the strip's Pages opens the drawer,
     /// its "Page 3" shows page 3, the strip's Objects reads it.
     #[test]
@@ -3386,7 +3478,7 @@ mod tests {
         let pages = bound(&bench, Part::Strip, id, settings);
         click(&mut bench, pages);
         assert_render_snapshot!(bench.harness, "frame_3_pages");
-        let page_3 = bound(&bench, Part::Drawer, PAGE_GO.as_str(), json!({ "page": 3 }));
+        let page_3 = page_cell(&bench, 3);
         click(&mut bench, page_3);
         let status = data(&bench).status;
         assert!(status.starts_with("Page 3 of 3"), "status: {status}");
@@ -3561,8 +3653,8 @@ mod tests {
             (bench.shell.session().view(bench.window)).map(|view| view.smoothing().mode().name());
         assert_eq!(mode, Some("4x4"), "this window's mode");
 
-        // (c) In a low window, where both outgrow it: Debug scrolled down, Pages opens at its
-        // top.
+        // (c) In a low window, where both outgrow it: Debug scrolled down, Pages opens at the page
+        // shown, whatever Debug's offset was.
         let mut low = self::bench(Arc::new(Stub), 1200, 300);
         open(&mut low, &file);
         run(&mut low, "app.debug", json!({ "on": true }));
@@ -3580,7 +3672,10 @@ mod tests {
             shown.y0 - rect(low, drawer).y0
         };
         assert!(offset(&mut low, "view.debug", -100.0) > 0.0, "scrolled");
-        assert_eq!(offset(&mut low, "view.pages", 0.0), 0.0, "at its top");
+        offset(&mut low, "view.pages", 0.0);
+        let shown = rect(&low, low.harness.get_widget(DRAWER_SCROLL).id());
+        let one = rect(&low, page_cell(&low, 1));
+        assert_eq!(one.y1, shown.y1, "brought up by the least");
         assert!(
             offset(&mut low, "view.pages", -100.0) > 0.0,
             "Pages scrolls"
@@ -3620,22 +3715,23 @@ mod tests {
         let tag = |part: Part| if part == Part::Drawer { DRAWER } else { SIDE };
         let top =
             |bench: &Bench, part: Part| rect(bench, bench.harness.get_widget(tag(part)).id()).y0;
+        // Every page in one row, whole in view: following the page shown moves nothing.
+        let size = json!({ "size": 48 });
+        run(&mut bench, THUMBNAILS_SIZE.as_str(), size);
         // The button brought by the wheel to a place with room to scroll both ways, then clicked.
         let click_shown = |bench: &mut Bench, part: Part| {
-            let label = match part {
-                Part::Drawer => format!("Page {}", page(bench).0),
-                _ => "A button".to_string(),
+            let shown = page(bench).0;
+            let control = |bench: &Bench| match part {
+                Part::Drawer => page_cell(bench, shown),
+                _ => label_id(bench, tag(part), "A button"),
             };
-            let button = label_id(bench, tag(part), &label);
+            let button = control(bench);
             let at = rect(bench, button).center();
-            bench.harness.mouse_move(Point::new(at.x, 240.0));
-            bench.harness.mouse_wheel(Vec2::new(0.0, 240.0 - at.y));
+            let to = if part == Part::Drawer { 160.0 } else { 240.0 };
+            bench.harness.mouse_move(Point::new(at.x, to));
+            bench.harness.mouse_wheel(Vec2::new(0.0, to - at.y));
             click(bench, button);
-            assert_eq!(
-                label_id(bench, tag(part), &label),
-                button,
-                "nothing rebuilt"
-            );
+            assert_eq!(control(bench), button, "nothing rebuilt");
             top(bench, part)
         };
         for part in [Part::Drawer, Part::Sections] {
@@ -3655,6 +3751,9 @@ mod tests {
                 assert_eq!(now, (then, place), "{part:?}, {named:?}");
             }
         }
+        // Page 1 and 2 in a row, 3 under them: the drawer has room to scroll down.
+        let size = json!({ "size": 96 });
+        run(&mut bench, THUMBNAILS_SIZE.as_str(), size);
         // The arrows: the Hand moves the page.
         run(&mut bench, TOOL_PICK.as_str(), json!({ "id": "view.hand" }));
         run(&mut bench, ZOOM_NATURAL.as_str(), json!({}));
@@ -3666,7 +3765,7 @@ mod tests {
         // Tab to the next page's button and back to this one's.
         bench.harness.press_tab_key(false);
         bench.harness.press_tab_key(true);
-        let this = bound(&bench, Part::Drawer, PAGE_GO.as_str(), json!({ "page": 1 }));
+        let this = page_cell(&bench, 1);
         assert_eq!(bench.harness.focused_widget_id(), Some(this));
         press(&mut bench, Code::Enter, NamedKey::Enter);
         press(&mut bench, Code::PageDown, NamedKey::PageDown);
@@ -18413,5 +18512,289 @@ mod tests {
 
         let none = None::<(&mut TestHarness<FrameRoot>, &FrameState)>;
         assert_eq!(super::help_context(none, None), ifpdf_view_help::START);
+    }
+
+    /// The pages in small.
+    mod thumbnails {
+        use std::sync::Mutex;
+
+        use ifpdf_view_document::Document;
+        use ifpdf_view_document::testing::boxed_pages_pdf;
+        use ifpdf_view_drawing::{
+            Composite, DrawError, Kind, Omission, PageBoxes, PageNotes, PlatesRequest, ShownInks,
+            Tile,
+        };
+        use masonry::accesskit::{Action, ActionRequest, TreeId};
+
+        use super::*;
+
+        /// The stub's pictures at the sizes the engine reads in the document; the pages asked for,
+        /// each with its ppi.
+        #[derive(Default)]
+        struct Paged {
+            asked: Mutex<Vec<(usize, u32)>>,
+            /// The page that comes with an object left out.
+            left_out: Option<usize>,
+        }
+
+        impl Render for Paged {
+            fn plates_noted(
+                &self,
+                d: &Document,
+                r: &PlatesRequest,
+            ) -> Result<(Vec<Tile>, PageNotes), DrawError> {
+                let fill = || Omission::new(Kind::Fill, "operands", "test.lost", "not drawn");
+                let left_out = (self.left_out == Some(r.page)).then(fill);
+                let notes = PageNotes::default().with_omissions(left_out, []);
+                Ok((self.plates(d, r)?, notes))
+            }
+
+            fn plates(&self, d: &Document, r: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+                let mut asked = self.asked.lock().expect("whole");
+                asked.push((r.page, r.ppi));
+                drop(asked);
+                let raster = self.raster(d, r.page, r.ppi)?;
+                ifpdf_view_drawing::testing::plates(d.hash(), raster, r)
+            }
+
+            fn composite(
+                &self,
+                d: &Document,
+                t: &Tile,
+                s: &ShownInks,
+            ) -> Result<Composite, DrawError> {
+                Stub.composite(d, t, s)
+            }
+
+            fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
+                Stub.swatch(d, e)
+            }
+
+            fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+                Stub.from_lab(d, lab)
+            }
+
+            fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+                Stub.to_lab(d, rgb)
+            }
+
+            fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+                EngineRender.size(d, page)
+            }
+
+            fn raster(&self, d: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+                EngineRender.raster(d, page, ppi)
+            }
+
+            fn boxes(&self, d: &Document, page: usize) -> Result<PageBoxes, DrawError> {
+                EngineRender.boxes(d, page)
+            }
+        }
+
+        /// A document with a page for each of `pages`, its boxes and turn as they are written.
+        fn paged(name: &str, pages: impl IntoIterator<Item = String>) -> File {
+            let page = |keys: String| (keys, "<< >>".to_string(), Vec::new());
+            let pages: Vec<_> = pages.into_iter().map(page).collect();
+            File::new(name, &boxed_pages_pdf(&pages))
+        }
+
+        /// 40 A4 pages, page 30 turned and with a bleed and a trim box.
+        fn forty() -> File {
+            let page = |page| match page {
+                30 => "/MediaBox [0 0 595 842] /BleedBox [10 10 585 832] \
+                       /TrimBox [20 20 575 822] /Rotate 90"
+                    .to_string(),
+                _ => "/MediaBox [0 0 595 842]".to_string(),
+            };
+            paged("thumbnails-forty", (1..=40).map(page))
+        }
+
+        /// The Pages drawer of the file, its pictures come.
+        fn pages(render: Arc<dyn Render>, file: &File, height: u32) -> Bench {
+            let mut bench = bench(render, 1200, height);
+            open(&mut bench, file);
+            let drawer = json!({ "id": "view.pages", "open": true });
+            run(&mut bench, WINDOW_DRAWER.as_str(), drawer);
+            rested(&mut bench);
+            bench
+        }
+
+        /// The driver's rounds till no job runs.
+        fn rested(bench: &mut Bench) {
+            loop {
+                bench.shell.poll();
+                if !round(bench) && !bench.shell.session().busy() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        /// The part of the drawer in view, and a page's cell, in the window.
+        fn stands(bench: &Bench, page: usize) -> (Rect, Rect) {
+            let view = rect(bench, bench.harness.get_widget(DRAWER_SCROLL).id());
+            (view, rect(bench, page_cell(bench, page)))
+        }
+
+        /// two in a row in the drawer as it opens; the page shown is brought into view when it
+        /// changes and left alone else; a click leaves the cell under the pointer, though the rows
+        /// above are others with another page.
+        #[test]
+        fn the_list_follows_the_page_and_keeps_its_place() {
+            let mut bench = pages(Arc::new(Paged::default()), &forty(), 750);
+            let grid_1 = grid(&bench);
+            assert!(
+                bench
+                    .harness
+                    .get_widget(DRAWER_SCROLL)
+                    .inner()
+                    .thumb()
+                    .is_some()
+            );
+            let [one, two, three] = [1, 2, 3].map(|page| stands(&bench, page).1);
+            assert!(one.y0 == two.y0 && one.x1 <= two.x0, "{one:?} {two:?}");
+            assert!(three.y0 >= one.y1, "two in a row: {three:?}");
+
+            run(&mut bench, "view.page.go", json!({ "page": 30 }));
+            rested(&mut bench);
+            let (view, cell) = stands(&bench, 30);
+            assert!(
+                view.y0 <= cell.y0 && cell.y1 <= view.y1,
+                "{cell:?} in {view:?}"
+            );
+
+            // Scrolled away: the pictures come, the drawer stays.
+            bench.harness.mouse_move(view.center());
+            bench.harness.mouse_wheel(Vec2::new(0.0, 1500.0));
+            let top = |bench: &Bench| rect(bench, bench.harness.get_widget(DRAWER).id()).y0;
+            let away = top(&bench);
+            assert!(away > view.y1 - cell.y1 - 1500.0);
+            rested(&mut bench);
+            assert_eq!(top(&bench), away, "left where it was scrolled to");
+
+            run(&mut bench, "view.page.go", json!({ "page": 28 }));
+            rested(&mut bench);
+            bench.harness.mouse_move(view.center());
+            bench.harness.mouse_wheel(Vec2::new(0.0, -200.0));
+            rested(&mut bench);
+            for page in [30, 28] {
+                let (view, before) = stands(&bench, page);
+                assert!(view.y0 <= before.y0 && before.y1 <= view.y1, "page {page}");
+                let cell = page_cell(&bench, page);
+                click(&mut bench, cell);
+                rested(&mut bench);
+                let shown = bench.shell.session().view(bench.window).expect("a view");
+                assert_eq!(shown.page(), page);
+                assert_eq!(grid(&bench), grid_1, "the same grid");
+                let (_, after) = stands(&bench, page);
+                assert!(
+                    (after.y0 - before.y0).abs() <= 1.0,
+                    "{before:?} to {after:?}"
+                );
+            }
+        }
+
+        /// the slider at All pages, dragged to its end in one drag: the same widget all
+        /// along, no focus taken, no picture asked before the rest; by the keys and by a screen
+        /// reader, in the focus, a step less.
+        #[test]
+        fn the_slider_sets_the_size() {
+            let render = Arc::new(Paged::default());
+            let mut bench = pages(render.clone(), &forty(), 750);
+            let rest = std::time::Duration::from_secs(3600);
+            bench.shell.session_mut().set_rest(rest);
+            let slider = |bench: &Bench| {
+                let mut bound = bench.state.drawer.all();
+                let rail =
+                    bound.find_map(|(id, bound)| matches!(bound, Bound::Rail(..)).then_some(id));
+                rail.expect("a slider")
+            };
+            let size = |bench: &Bench| {
+                let arrangement = bench.shell.session().arrangement(bench.window);
+                arrangement.expect("an arrangement").thumbnail_size
+            };
+            let rail = slider(&bench);
+            assert_eq!(size(&bench), 96.0);
+            let focused = bench.harness.focused_widget_id();
+            let asked = render.asked.lock().expect("whole").len();
+            let at = rect(&bench, rail);
+            bench.harness.mouse_move(at.center());
+            bench
+                .harness
+                .mouse_button_press(Some(PointerButton::Primary));
+            pump(&mut bench);
+            let middle = size(&bench);
+            assert!(
+                (97.0..=99.0).contains(&middle),
+                "the root of 48 × 202: {middle}"
+            );
+            for x in [at.x1 - 20.0, at.x1 - 10.0, at.x1 + 30.0] {
+                bench.harness.mouse_move(Point::new(x, at.center().y));
+                pump(&mut bench);
+                assert_eq!(slider(&bench), rail, "the widget stays");
+            }
+            bench
+                .harness
+                .mouse_button_release(Some(PointerButton::Primary));
+            pump(&mut bench);
+            assert_eq!(size(&bench), 202.0);
+            let [one, two] = [1, 2].map(|page| stands(&bench, page).1);
+            assert!(two.y0 >= one.y1, "one in a row: {one:?} {two:?}");
+            assert_eq!(
+                render.asked.lock().expect("whole").len(),
+                asked,
+                "none asked"
+            );
+            assert_eq!(bench.harness.focused_widget_id(), focused, "no focus taken");
+
+            for _ in 0..200 {
+                if bench.harness.focused_widget_id() == Some(rail) {
+                    break;
+                }
+                bench.harness.press_tab_key(false);
+            }
+            assert_eq!(
+                bench.harness.focused_widget_id(),
+                Some(rail),
+                "Tab comes to it"
+            );
+            for state in [KeyState::Down, KeyState::Up] {
+                let event = KeyboardEvent {
+                    state,
+                    code: Code::ArrowLeft,
+                    key: Logical::Named(NamedKey::ArrowLeft),
+                    ..KeyboardEvent::default()
+                };
+                (bench.harness).process_text_event(TextEvent::Keyboard(event));
+            }
+            pump(&mut bench);
+            let by_key = size(&bench);
+            assert!(by_key < 202.0, "Left: {by_key}");
+            bench.harness.process_access_event(ActionRequest {
+                action: Action::Decrement,
+                target_tree: TreeId::ROOT,
+                target_node: rail.into(),
+                data: None,
+            });
+            pump(&mut bench);
+            assert!(size(&bench) < by_key, "a screen reader's Decrement");
+        }
+
+        /// Five pages of other shapes, the second shown and left with a sign: the numbers on one
+        /// line a row, the highlight around the picture, the number and the sign.
+        #[test]
+        fn mixed_pages() {
+            let sides = [[595, 842], [842, 595], [200, 1000], [300, 300], [1200, 200]];
+            let page = |[width, height]: [i32; 2]| format!("/MediaBox [0 0 {width} {height}]");
+            let file = paged("thumbnails-mixed", sides.map(page));
+            let render = Paged {
+                left_out: Some(2),
+                ..Paged::default()
+            };
+            let mut bench = pages(Arc::new(render), &file, 750);
+            run(&mut bench, "view.page.go", json!({ "page": 2 }));
+            rested(&mut bench);
+            assert_render_snapshot!(bench.harness, "drawer_pages_mixed");
+        }
     }
 }

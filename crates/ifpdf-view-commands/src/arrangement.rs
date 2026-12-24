@@ -32,6 +32,8 @@ pub const SECTION_MOVE: CommandId = CommandId::new("window.section.move");
 pub const WINDOW_WIDTH: CommandId = CommandId::new("window.width");
 pub const ARRANGEMENT_RESET: CommandId = CommandId::new("window.arrangement.reset");
 pub const SECTION_FULL: CommandId = CommandId::new("window.section.full");
+/// The size of the pictures in Pages.
+pub const THUMBNAILS_SIZE: CommandId = CommandId::new("view.thumbnails.size");
 
 /// The version of the stored form.
 const VERSION: u32 = 1;
@@ -39,6 +41,10 @@ const VERSION: u32 = 1;
 pub const DRAWER_WIDTH: [f64; 3] = [240.0, 160.0, 480.0];
 /// The side panel's width: default, least, most; logical pixels.
 pub const SIDE_WIDTH: [f64; 3] = [280.0, 200.0, 480.0];
+/// The width of a page's picture in Pages: default, least, most; logical pixels.
+/// In the drawer's default width with its bar the first gives
+/// two in a row, the least three, the most one.
+pub const THUMBNAIL_SIZE: [f64; 3] = [96.0, 48.0, 202.0];
 
 /// A section of the side panel in the user's order; or the entry of a drawer with a full mode,
 /// for its `full` alone: no section.
@@ -361,6 +367,13 @@ pub struct Arrangement {
         skip_serializing_if = "is_deeper_map_default"
     )]
     pub deeper_map: bool,
+    /// The width of a page's picture in Pages, logical pixels ([`THUMBNAIL_SIZE`]); absent, the
+    /// default. Stored only while not the default.
+    #[serde(
+        default = "thumbnail_size_default",
+        skip_serializing_if = "is_thumbnail_size_default"
+    )]
+    pub thumbnail_size: f64,
     /// The greatest distance between any two inks in Simulate Misregistration, in micrometers:
     /// at most 10000; out of range or absent, 200.
     ///
@@ -568,6 +581,10 @@ fn is_piece_default(piece: &u32) -> bool {
 
 fn is_deeper_map_default(on: &bool) -> bool {
     *on == deeper_map_default()
+}
+
+fn is_thumbnail_size_default(size: &f64) -> bool {
+    *size == thumbnail_size_default()
 }
 
 fn is_around_default(around: &String) -> bool {
@@ -856,6 +873,10 @@ fn deeper_map_default() -> bool {
     true
 }
 
+fn thumbnail_size_default() -> f64 {
+    THUMBNAIL_SIZE[0]
+}
+
 fn around_default() -> String {
     crate::Around::default().name().to_string()
 }
@@ -985,6 +1006,7 @@ impl Arrangement {
             deeper: deeper_default(),
             deeper_reticle: reticle_default(),
             deeper_map: deeper_map_default(),
+            thumbnail_size: thumbnail_size_default(),
             misregistration: misregistration_default(),
             repeat_by: repeat_by_default(),
             seam_lines: seam_lines_default(),
@@ -1053,6 +1075,7 @@ impl Arrangement {
         }
         self.drawer_width = clamp(self.drawer_width, DRAWER_WIDTH);
         self.side_width = clamp(self.side_width, SIDE_WIDTH);
+        self.thumbnail_size = clamp(self.thumbnail_size, THUMBNAIL_SIZE);
         let [_, least, most] = ifpdf_view_qc::METER_PPI;
         self.meter_ppi = self.meter_ppi.clamp(least, most);
         let [_, least, most] = ifpdf_view_qc::LIMIT;
@@ -1354,6 +1377,13 @@ struct WidthSettings {
 
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ThumbnailSettings {
+    /// The width of a page's picture, logical pixels, 48 to 202.
+    size: f64,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct NoSettings {}
 
 /// A command on the window it runs in; headless it changes nothing.
@@ -1407,7 +1437,7 @@ impl Session {
     }
 }
 
-/// Registers the eleven commands of the frame.
+/// Registers the twelve commands of the frame.
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     let window = |group, order| MenuPlace::new(MenuId::Window, group, order);
     r.command(OnWindow::<IdSettings> {
@@ -1544,6 +1574,14 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             })
         },
     })?;
+    r.command(OnWindow::<ThumbnailSettings> {
+        spec: Spec::new(THUMBNAILS_SIZE),
+        act: |s, _, settings| {
+            let size = clamp(settings.size, THUMBNAIL_SIZE);
+            s.set_application(|a| a.thumbnail_size = size);
+            Ok(())
+        },
+    })?;
     r.command(OnWindow::<NoSettings> {
         spec: Spec::new(ARRANGEMENT_RESET).menu(window(5, 0)),
         act: |s, w, _| {
@@ -1599,6 +1637,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     deeper: a.deeper,
                     deeper_reticle: std::mem::take(&mut a.deeper_reticle),
                     deeper_map: a.deeper_map,
+                    thumbnail_size: a.thumbnail_size,
                     misregistration: a.misregistration,
                     repeat_by: std::mem::take(&mut a.repeat_by),
                     seam_lines: a.seam_lines,
@@ -1825,6 +1864,7 @@ mod tests {
             ]),
         );
         object.insert("misregistration".into(), json!(10_001));
+        object.insert("thumbnail_size".into(), json!(500.0));
         // Gain up to under Prints at: neither is taken.
         object.insert("flexo_prints".into(), json!(400));
         object.insert("flexo_range".into(), json!(300));
@@ -1887,6 +1927,7 @@ mod tests {
             assert_eq!(read.coverage_limit, 320, "{name}");
         }
         assert_eq!(odd.misregistration, 200, "over 10 mm");
+        assert_eq!(odd.thumbnail_size, 202.0, "over the most");
         let far = Arrangement {
             flexo_range: 1001,
             ..odd
@@ -1960,6 +2001,8 @@ mod tests {
             ("tool.deeper", json!({ "tool": "view.tape", "on": true })),
             ("app.deeper", json!({ "times": 2 })),
             ("app.deeper.reticle", json!({ "reticle": "crosshair" })),
+            // Under the least, taken as the least.
+            ("view.thumbnails.size", json!({ "size": 1 })),
             ("repeat.by", json!({ "frame": "bleed" })),
             ("repeat.on", json!({ "on": true })),
             ("repeat.lines", json!({ "on": false })),
@@ -2033,6 +2076,8 @@ mod tests {
         assert_eq!(frame.methods, library, "kept by Reset Layout");
         assert_eq!(beside.methods, library, "every frame's");
         assert_eq!(settings(frame), (512, "ru".to_string(), 2048, 16, true));
+        let sizes = [frame, beside].map(|a| a.thumbnail_size);
+        assert_eq!(sizes, [48.0; 2], "every frame's, kept by Reset Layout");
         // Highlight Break's look, Total ink coverage's and Highlight Overprints' settings are
         // their extensions' entries; the minimum dot is the press's.
         assert_eq!(frame.minimum_dot, 30);
@@ -2207,6 +2252,7 @@ mod tests {
                 "deeper",
                 "deeper_reticle",
                 "deeper_map",
+                "thumbnail_size",
                 "repeat_by",
                 "seam_lines",
                 "layout_faults",
@@ -2441,6 +2487,12 @@ mod tests {
                 json!({ "on": false }),
                 json!({ "on": true }),
                 ("deeper_map", json!(false)),
+            ),
+            (
+                "view.thumbnails.size",
+                json!({ "size": 48 }),
+                json!({ "size": 96 }),
+                ("thumbnail_size", json!(48.0)),
             ),
             (
                 "repeat.by",

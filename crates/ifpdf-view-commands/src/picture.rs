@@ -154,6 +154,12 @@ impl Pictures {
             .or_insert_with(|| Jobs::with_hooks(1, wake.clone(), None, collect.clone()))
     }
 
+    /// `threads` workers for the pages in small, woken and collected as a picture's worker is.
+    ///
+    pub(super) fn workers(&self, threads: usize) -> Jobs {
+        Jobs::with_hooks(threads, self.wake.clone(), None, self.collect.clone())
+    }
+
     /// A document window is closed: its frames are stopped, its sizes go.
     pub(super) fn forget(&mut self, window: WindowId) {
         self.workers.remove(&window);

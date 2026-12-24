@@ -45,6 +45,7 @@ use crate::store::Store;
 use crate::view::{self, Tree};
 use crate::widgets::amount::{Amount, Typed};
 use crate::widgets::picture::PictureView;
+use crate::widgets::thumbnails::Grid;
 use crate::widgets::zoom_field::{Listed, ZoomField, ZoomList};
 
 impl frame::Focus for TestHarness<FrameRoot> {
@@ -1013,7 +1014,14 @@ fn found<'a, R: Widget>(
     }
     let found = bound
         .filter(|(_, bound)| runs(bound))
-        .map(|(widget, bound)| Found::new(acting(harness, widget, bound)));
+        .filter_map(|(widget, bound)| match bound {
+            Bound::Thumbnails(_) => {
+                let page = settings.get("page")?.as_u64()?;
+                let grid = harness.get_widget_with_id(widget).downcast::<Grid>()?;
+                grid.inner().cell(page as usize).map(Found::new)
+            }
+            _ => Some(Found::new(acting(harness, widget, bound))),
+        });
     from_the_top(harness, found.collect())
 }
 
@@ -1097,7 +1105,10 @@ fn runs(bound: &Bound) -> Vec<(&Invocation, Option<&str>)> {
         | Bound::Amount { run, key, .. }
         | Bound::Count { run, key, .. }
         | Bound::Entry { run, key, .. }
-        | Bound::Slide(run, key, _) => vec![(run, Some(key))],
+        | Bound::Slide(run, key, _)
+        | Bound::Rail(run, key, _) => vec![(run, Some(key))],
+        // Of a page's cell its number is what goes in.
+        Bound::Thumbnails(run) => vec![(run, Some("page"))],
         Bound::Graph(marks) => marks.iter().map(|(run, key)| (run, Some(&**key))).collect(),
         Bound::Row { run: None, .. }
         | Bound::ToolMenu(_)

@@ -3961,6 +3961,45 @@ fn cells_region(cells: &[(u32, u32)], raster: (u32, u32)) -> Option<Region> {
     })
 }
 
+/// The end of a composite job at a tile refused.
+pub(super) fn refused_tile(error: DrawError) -> JobError {
+    match error {
+        DrawError::Canceled => JobError::Stopped,
+        error => JobError::Failed(draw_error(&error)),
+    }
+}
+
+/// One tile as the page shows it, in the window or in small: on the substrate where it
+/// `lays`, by `simulate` where the Simulation mode mixes its levels, else covered by
+/// `covering` and composed of `composed`; and the covered tile, where anything covers. A trial's
+/// base and one ink in black do not lay: neither has levels here.
+pub(super) fn compose_tile(
+    render: &dyn Render,
+    document: &Document,
+    printed: &Tile,
+    (covering, composed): (&ShownInks, &ShownInks),
+    lays: bool,
+) -> Result<(Composite, Option<Covered>), JobError> {
+    if lays
+        && let Some(composite) =
+            simulate(render, document, printed, covering).map_err(refused_tile)?
+    {
+        return Ok((composite, None));
+    }
+    let covered = cover(printed, covering);
+    let laid = covered.as_ref().map_or(printed, |c| c.tile());
+    let mut composite = (render.composite(document, laid, composed)).map_err(refused_tile)?;
+    if lays {
+        let beneath = Beneath {
+            share: covered.as_ref().and_then(Covered::share),
+            substrate: &covering.substrate,
+            back: covering.back,
+        };
+        on_substrate(&mut composite.rgba, printed.region, &beneath);
+    }
+    Ok((composite, covered))
+}
+
 /// The composite job: the part of each cell with its inks where they stand, where the window's tool
 /// shifts them by `moves`, else the tile itself, or for a stand-in, chosen here, the finer
 /// tiles reduced; as the print has it, where the tool prints;
@@ -4052,13 +4091,9 @@ pub(super) fn composite_job(
                                 .and_then(|treatment| treatment.print.as_ref())
                                 .and_then(|by| print(tile, &shown.covering, &by.print))
                                 .map_or_else(|| Arc::clone(tile), Arc::new);
-                            let failed = |error: DrawError| match error {
-                                DrawError::Canceled => JobError::Stopped,
-                                error => JobError::Failed(draw_error(&error)),
-                            };
-                            // The Simulation mode's composite, on its substrate, where the tile
-                            // has a need of it; else the simple mode's.
-                            let lit = if keep {
+                            // The Simulation mode's levels of a base, where the tile has a need of
+                            // them; else the tile as `compose_tile` has it.
+                            let leveled = if keep {
                                 let Shown {
                                     covering,
                                     composed,
@@ -4068,29 +4103,16 @@ pub(super) fn composite_job(
                                 trial_levels(
                                     &**render, document, &printed, covering, composed, fold,
                                 )
-                                .map_err(failed)?
-                                .map(|(last, covered, levels)| (last, covered, Some(levels)))
+                                .map_err(refused_tile)?
                             } else {
-                                simulate(&**render, document, &printed, &shown.covering)
-                                    .map_err(failed)?
-                                    .map(|composite| (composite, None, None))
+                                None
                             };
-                            let (mut composite, covered, levels) = match lit {
-                                Some(lit) => lit,
+                            let (mut composite, covered, levels) = match leveled {
+                                Some((last, covered, levels)) => (last, covered, Some(levels)),
                                 None => {
-                                    let covered = cover(&printed, &shown.covering);
-                                    let laid = covered.as_ref().map_or(&*printed, |c| c.tile());
-                                    let mut composite = render
-                                        .composite(document, laid, &shown.composed)
-                                        .map_err(failed)?;
-                                    if lays {
-                                        let beneath = Beneath {
-                                            share: covered.as_ref().and_then(Covered::share),
-                                            substrate: &shown.covering.substrate,
-                                            back: shown.covering.back,
-                                        };
-                                        on_substrate(&mut composite.rgba, tile.region, &beneath);
-                                    }
+                                    let inks = (&shown.covering, &shown.composed);
+                                    let (composite, covered) =
+                                        compose_tile(&**render, document, &printed, inks, lays)?;
                                     (composite, covered, None)
                                 }
                             };
