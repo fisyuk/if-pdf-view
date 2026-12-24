@@ -1840,9 +1840,13 @@ impl SizeGauge {
         let degrees = Content::Entry {
             label: key("gauge-degrees"),
             list: key("gauge-degrees"),
-            value: Text::Plain(state.angle.map_or_else(String::new, |angle| {
-                format!("{}°", angle_text(angle, false))
-            })),
+            value: state.angle.map_or_else(
+                || Text::Plain(String::new()),
+                |angle| {
+                    let value = angle_text(angle, false);
+                    Text::message("number-degrees", vec![("value", value)])
+                },
+            ),
             takes: Takes::Angle {
                 empty: run(GAUGE_SHOW, json!({ "take": true })),
             },

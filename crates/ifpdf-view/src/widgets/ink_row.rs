@@ -470,6 +470,7 @@ impl Widget for Meter {
     ) {
         let (text, area) = &self.shown;
         let label = match area {
+            Some(area) if text.is_empty() => area.clone(),
             Some(area) => format!("{area} {text}"),
             None => text.clone(),
         };

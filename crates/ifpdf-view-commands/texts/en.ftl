@@ -499,7 +499,7 @@ omitted-count = { $number ->
     }
 omitted-none-short = None
 omitted-waiting-short = Waiting…
-omitted-note = What the engine left out of the part of the page the window shows: a row per object, and why; an object whose place is unknown always has its row. A plus after the number says that there may be more, whose places are unknown. A click on a row shows the object; while Messages is open, the objects of the rows shown are framed on the page. The engine's own words for the page are under Engine notes.
+omitted-note = What the engine left out of the part of the page the window shows: a row per object, and why; an object whose place is unknown always has its row. A plus after the number says that there may be more, whose places are unknown. A click on a row shows the object; while Messages is open, the objects of the rows shown are outlined on the page. The engine's own words for the page are under Engine notes.
 omitted-object = Object { $number } { $generation }
 omitted-others = Engine notes
 omitted-unknown = The page is not drawn yet.
@@ -562,7 +562,7 @@ repaired-count = { $number ->
         [one] 1 defect
        *[other] { $number } defects
     }
-repaired-note = Objects the file gives against the standard: the engine skipped or replaced what is broken and drew them. The file itself is not changed. A row per defect, with the number of its objects in the part of the page the window shows; a plus after the number says that there may be more, whose places are unknown. A click on a row shows the objects of the defect. While Messages is open, the objects of a row are framed on the page with a dashed line; where there are more than 25, or not all their places are known, after a click on the row.
+repaired-note = Objects the file gives against the standard: the engine skipped or replaced what is broken and drew them. The file itself is not changed. A row per defect, with the number of its objects in the part of the page the window shows; a plus after the number says that there may be more, whose places are unknown. A click on a row shows the objects of the defect. While Messages is open, the objects of a row are outlined on the page with a dashed line; where there are more than 25, or not all their places are known, after a click on the row.
 repaired-mark = Drawn with repairs
 repaired-mark-tip = Drawn with repairs: the defects are in Messages.
 omitted-repaired-mark-tip = Drawn with omissions and repairs: both are in Messages.
@@ -579,6 +579,10 @@ repaired-reason-image-dict = An entry of the image dictionary was read another w
 repaired-reason-image-data = The image data is broken; it was completed or read another way, and a part of the image may be wrong.
 repaired-reason-shading = The shading's data or function is broken and it was drawn as far as it goes, or a value in its dictionary has a wrong length and was read another way.
 repaired-reason-annotation = The annotation's appearance lacks a required entry or has it broken; it was drawn all the same.
+# A number that is a whole text: the language gives it its sign.
+number-plain = { $value }
+number-percent = { $value } %
+number-degrees = { $value }°
 length-size-mm = { $w } × { $h } mm
 length-size-in = { $w } × { $h } in
 length-size-pt = { $w } × { $h } pt
@@ -1084,7 +1088,7 @@ inks-substrate = Substrate: { $kind ->
     [metallized] { substrate-metallized }
    *[paper] { substrate-paper }
 }
-inks-substrate-tip = What the inks are printed on; on the back side, what lies behind the print
+inks-substrate-tip = What the inks are printed on
 substrate-paper = Paper or board
 substrate-clear = Clear film
 substrate-metallized = Metallized film

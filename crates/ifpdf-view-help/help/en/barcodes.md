@@ -28,10 +28,10 @@ Reads the barcodes you frame on the page, each printing ink by itself, and tells
 
 - Read at any angle: EAN, UPC, ITF, Code 128 with GS1-128 and its parts named, Code 39, Pharmacode, Data Matrix and QR. A Pharmacode has no start or end, so both its readings are shown, each with the arrow of its direction.
 - Every printing ink is looked at by itself, hidden ones too, so a code in a spot ink is found. Not found: a code whose bars are weaker than 50 %.
-- A code whose check digit or character does not match is wrong: a red frame, its row first with a warning mark, the count in the heading. With several codes in a frame, a short pop-up shows only the wrong lines.
+- A code whose check digit or character does not match is wrong: a red outline, its row first with a warning mark, the count in the heading. With several codes in a frame, a short pop-up shows only the wrong lines.
 - A place that looks like a code and could not be read says so.
 - A code is read, not measured: its size, height, quiet zones and contrast are not checked.
 - A control character in a content is shown by its name, as ‹GS› for the group separator; Copy puts the character itself on the clipboard.
 - The status line counts the codes read; with Pop-ups off it also tells the state of the frame held, such as "Barcode: none found".
-- With another tool picked, the section and its list stay, and the frames leave the page; Frame, or a click on a row, brings them back.
+- With another tool picked, the section and its list stay, and the frame and outlines leave the page; Frame, or a click on a row, brings them back.
 - The codes read are those inside the frame.

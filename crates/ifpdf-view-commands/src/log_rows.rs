@@ -598,7 +598,7 @@ impl Render<'_> {
         } else {
             &text
         };
-        localized(text, self.language)
+        self.language.numbers(text)
     }
 
     /// A duration: under 0.1 s in ms with one decimal, else in seconds with two.
@@ -620,15 +620,7 @@ impl Render<'_> {
 
 /// A number with `places` decimals in `language`'s form: a decimal comma in Russian.
 pub fn number(value: f64, places: usize, language: &Language) -> String {
-    localized(&format!("{value:.places$}"), language)
-}
-
-fn localized(text: &str, language: &Language) -> String {
-    if *language == Language::RUSSIAN {
-        text.replace('.', ",")
-    } else {
-        text.to_string()
-    }
+    language.numbers(&format!("{value:.places$}"))
 }
 
 /// The window's rows.

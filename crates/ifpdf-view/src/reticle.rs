@@ -9,13 +9,30 @@
 //! It stands upright on the screen whatever the view's turn and whatever the line's angle.
 //! `examples/stack_atlas.rs` takes this very file, so nothing here is named by `crate::`.
 
-use ifpdf_view_commands::Units;
+use ifpdf_view_commands::{Language, Units};
 use masonry::core::BrushIndex;
 use masonry::imaging::Painter;
 use masonry::imaging::record::Glyph;
 use masonry::kurbo::{Affine, BezPath, Cap, Join, PathEl, Point, Rect, Stroke, Vec2};
 use masonry::parley::{Layout, PositionedLayoutItem};
 use masonry::peniko::{Color, Fill, FontData, Style};
+
+thread_local! {
+    /// The interface's language, for the sign of the numbers: `content::set_language` gives it, for
+    /// nothing here may name `crate::content`.
+    static LANGUAGE: std::cell::RefCell<Language> =
+        const { std::cell::RefCell::new(Language::ENGLISH) };
+}
+
+/// Sets the language of the numbers of the marks made from now on.
+pub(crate) fn set_language(language: Language) {
+    LANGUAGE.set(language);
+}
+
+/// The number `text` with the language's decimal sign.
+fn signed(text: &str) -> String {
+    LANGUAGE.with_borrow(|language| language.numbers(text))
+}
 
 /// What stands in the middle, the choice of the settings, for every tool.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -508,7 +525,8 @@ fn step_of(scale: f64, unit: Units) -> Option<(f64, u64, i32)> {
         .find(|(step, ..)| step.is_finite() && *step >= STEP)
 }
 
-/// `digits` times that power of ten, with no zeros at the end of a fraction.
+/// `digits` times that power of ten, with no zeros at the end of a fraction and the decimal sign of
+/// the interface's language.
 fn decimal(mut digits: u64, mut power: i32) -> String {
     while power < 0 && digits != 0 && digits.is_multiple_of(10) {
         digits /= 10;
@@ -520,7 +538,7 @@ fn decimal(mut digits: u64, mut power: i32) -> String {
     }
     let text = format!("{digits:0>wide$}", wide = places + 1);
     let (whole, part) = text.split_at(text.len() - places);
-    format!("{whole}.{part}")
+    signed(&format!("{whole}.{part}"))
 }
 
 /// The curve of the type sizes by a capital's height, where a power of two gives one.
@@ -550,7 +568,7 @@ fn type_sizes(marks: &mut Marks, scale: f64, unit: &str) {
         line(&mut marks.strokes, point, point - Vec2::new(0.0, TICK));
         marks.texts.push(Word {
             // Halves and quarters of whole numbers: exact.
-            text: (size * times).to_string(),
+            text: signed(&(size * times).to_string()),
             size: SIZE_TEXT,
             spot: Spot::Here(point - Vec2::new(0.0, SIZE_OVER)),
         });
@@ -780,6 +798,23 @@ mod tests {
                 assert!((52.0 - mark.y - high).abs() < 1e-9, "{size} pt at {zoom}");
             }
         }
+
+        // in Russian both kinds of numbers have the comma.
+        set_language(Language::RUSSIAN);
+        let russian = marks(
+            scale_at(4.0 * 3.2),
+            Units::Inches,
+            Sight::Chevron,
+            None,
+            WORDS,
+        );
+        set_language(Language::ENGLISH);
+        let numbers: Vec<&str> = (russian.texts.iter())
+            .map(|word| word.text.as_str())
+            .filter(|text| text.starts_with(|c: char| c.is_ascii_digit()))
+            .collect();
+        let due = ["0,05", "0,05", "3", "2,5", "2", "1,5", "1"];
+        assert_eq!(numbers, due, "{:?}", russian.texts);
 
         for sight in SIGHTS {
             for wrong in [0.0, -1.0, f64::NAN, f64::INFINITY] {

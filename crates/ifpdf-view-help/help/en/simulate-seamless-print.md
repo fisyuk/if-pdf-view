@@ -1,7 +1,7 @@
 ---
-covers: cmd:repeat.on, cmd:repeat.lines, cmd:repeat.stagger
+covers: cmd:repeat.on, cmd:repeat.lines, cmd:repeat.stagger, cmd:repeat.faults, cmd:repeat.size, cmd:repeat.ink, cmd:repeat.step
 related: opening-a-file, inks, tape-measure
-words: seamless, step and repeat, repeat, wallpaper, continuous pattern, cylinder, sleeve, gravure, flexo, seam, tiling, staggered cut, nesting, labels, die line, plate trim, overhang
+words: seamless, step and repeat, repeat, wallpaper, continuous pattern, cylinder, sleeve, gravure, flexo, seam, tiling, staggered cut, nesting, labels, die line, plate trim, overhang, layout faults, frame by ink, custom frame
 ---
 # Simulate Seamless Print
 
@@ -12,25 +12,36 @@ Shows the page among copies of itself, edge to edge, as it prints round a cylind
 ## How to use
 
 1. Choose {menu:repeat.on}, or click its icon (1) in the {panel:view.quality} section.
-2. Under Repeat by, choose the box whose edges meet: Trim box at first, or Bleed box, Crop box, Media box, or Custom to drag the sides of a frame of your own.
-3. Under Copies, choose All around, Left and right, or Above and below for a roll that repeats one way.
-4. Turn on Plate trim to cut the plate's technical margins before the copies meet, or Overhang to lay artwork that reaches past the frame onto its neighbor's empty place, each by side: Left and right, Top and bottom.
-5. Turn on Staggered cut to cut each copy by a die line in steps that lock into each other; choose the die line's ink under Die line.
-6. The seam lines show where the copies meet (2); {cmd:repeat.lines} hides or shows them.
+2. Under Repeat by, choose the box whose edges meet: Trim box at first, or Bleed box, Crop box, Media box, Custom for a frame of your own, or By ink… for a frame taken from an ink.
+3. With Custom, drag the frame's sides in the window, or type its Width and Height, which are set about the frame's middle. File's Box goes back to a box of the file.
+4. With By ink…, choose the ink under Ink (technical inks come first), then Bounding box or Shape under Frame.
+5. With Shape, the copies are cut by the ink's outline. In Step width and Step height, set the step from the start of one copy to the start of the next; at the shape's own width or height the copies touch.
+6. Under Copies, choose All around, Left and right, or Above and below for a roll that repeats one way.
+7. Turn on Plate trim to cut the plate's technical margins before the copies meet, or Overhang to step the copies closer by the amount, so that each overlaps its neighbor; each by side: Left and right, Top and bottom.
+8. Turn on Staggered cut to cut each copy by a die line in steps that lock into each other; choose the die line's ink under Die line.
+9. The seam lines show where the copies meet (2); {cmd:repeat.lines} hides or shows them.
 
 ## Settings
 
 | Setting | What it does | Range |
 |---|---|---|
-| Repeat by | The box whose edges meet. | Trim box, Bleed box, Crop box, Media box, Custom |
+| Repeat by | The box whose edges meet. | Trim box, Bleed box, Crop box, Media box, Custom, By ink… |
+| Width, Height | The size of Custom's frame, set about its middle. | 5 mm or more each way, inside the crop box |
+| Ink, Frame | With By ink…, the ink the frame is taken from, and whether its box or its shape is used. | Bounding box, Shape |
+| Step width, Step height | With Shape, the step from the start of one copy to the start of the next; at the shape's own width or height the copies touch. | from half the shape's side to twice it |
 | Copies | The sides the copies meet on. | All around, Left and right, Above and below |
 | Plate trim | How much of the plate's margin is cut, by side. | 0, or 1 to 50 mm; 2 at first |
-| Overhang | How far artwork past the frame may reach onto the neighbor. | 0, or 1 to 50 mm; 2 at first |
+| Overhang | How much closer the copies step, so that each overlaps its neighbor. | 0, or 1 to 50 mm; 2 at first |
 | Staggered cut | Cut by a die line of a technical ink. | on, off |
 | Seam lines | The lines where the copies meet; beside the checkbox, one swatch opens the color picker for their color. | on, off; any color, red at first |
+| Layout faults | Marks where two copies draw at one place and, in a paler tint, where a cut leaves a gap, in the color of the seam lines. | on, off; on at first |
 
 ## Good to know
 
 - A gap narrower than one or two screen pixels shows only when you zoom in on the seam.
-- The die line's ink must be marked Technical in the {panel:view.inks} section; with a staggered cut, Plate trim and Overhang give way to it.
+- The die line's ink must be marked Technical in the {panel:view.inks} section. With Staggered cut, Plate trim gives way to it; Overhang acts under the cut too.
+- Overhang does nothing on a side where the plate is trimmed or where the copies do not meet.
+- Plate trim is not there with a frame of your own or with By ink…. With Shape there is neither Overhang nor Staggered cut.
+- Layout faults shows only while Overhang or Staggered cut is on, or with Shape chosen. It is apart from the seam lines and takes their color from the same swatch.
+- Where the ink has no closed shape on the page, the page repeats by the ink's box, and a line says so.
 - {tool:view.tape}, {tool:view.meter} and {panel:view.navigator} work across the seam.

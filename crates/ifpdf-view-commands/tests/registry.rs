@@ -467,6 +467,105 @@ fn settings_are_checked_against_the_schema() {
     assert_eq!(output, json!({ "percent": 200 }));
 }
 
+/// every number a Russian message shows is in `NUMBER()`, which gives it the comma.
+/// By the text of the table: an argument right before a unit; the arguments with decimals that no
+/// unit follows, listed here (but `panel-timing-times`, which `the_timing_drawer_rows` reads); and
+/// no two numbers are parted by a comma, which would run them together.
+#[test]
+fn every_russian_number_has_the_comma() {
+    const UNITS: [&str; 14] = [
+        "мм²",
+        "мм",
+        "пт²",
+        "пт",
+        "дюйм²",
+        "\"",
+        "%",
+        "°",
+        "×",
+        "мс",
+        "кБ",
+        "МБ",
+        "ГБ",
+        "lpi",
+    ];
+    // Of each message, or of its three in the units ("*"), the numbers with no unit after them.
+    let unitless: [(&str, &[&str]); 19] = [
+        ("margins-across-*", &["left"]),
+        ("margins-down-*", &["top"]),
+        ("objects-at-*", &["x"]),
+        ("tape-from-*", &["x"]),
+        ("tape-to-*", &["x"]),
+        ("gauge-height-near-*", &["d"]),
+        ("gauge-width-near-*", &["d"]),
+        ("gauge-slant-near-*", &["d"]),
+        ("status-misregistration", &["d"]),
+        ("status-misregistration-small", &["d"]),
+        ("error-misregistration-apart", &["most"]),
+        ("error-flexo-prints", &["least", "most"]),
+        ("error-flexo-range", &["least"]),
+        ("error-flexo-first", &["least"]),
+        ("error-repeat-amount", &["least", "most"]),
+        ("error-repeat-own", &["least"]),
+        ("error-repeat-step", &["least", "most"]),
+        ("source-file-value", &["value"]),
+        ("source-host-value", &["value"]),
+    ];
+    let ftl = include_str!("../texts/ru.ftl");
+    // Each message's text, its blanks dropped inside the braces.
+    let mut messages: std::collections::BTreeMap<&str, String> = Default::default();
+    let mut id = "";
+    for line in ftl.lines().filter(|line| !line.starts_with('#')) {
+        let text = match line.split_once('=') {
+            Some((name, text)) if !line.starts_with(' ') => {
+                id = name.trim();
+                text
+            }
+            _ => line,
+        };
+        let text = text.trim_end().replace("{ ", "{").replace(" }", "}");
+        messages.entry(id).or_default().push_str(&(text + "\n"));
+    }
+    let before_a_unit = |rest: &str| {
+        let rest = rest.strip_prefix([' ', '\u{a0}']).unwrap_or(rest);
+        let unit = |unit: &&str| {
+            let after = rest.strip_prefix(*unit);
+            after.is_some_and(|after| !after.starts_with(char::is_alphanumeric))
+        };
+        // Seconds end the line: elsewhere "с" is the word "with".
+        UNITS.iter().any(unit) || rest.lines().next() == Some("с")
+    };
+    let mut wrong = Vec::new();
+    for (id, text) in &messages {
+        for part in text.split("{$").skip(1) {
+            let (name, rest) = part.split_once('}').unwrap_or((part, ""));
+            // A selector (`{$number -> …`) shows no number itself.
+            if !name.contains("->") && before_a_unit(rest) {
+                wrong.push(format!("{id}: ${name} before a unit"));
+            }
+        }
+        if text.contains(")}, {NUMBER(") {
+            wrong.push(format!("{id}: a comma between two numbers"));
+        }
+    }
+    for (message, arguments) in unitless {
+        let ids = match message.strip_suffix('*') {
+            Some(start) => ["mm", "in", "pt"]
+                .map(|unit| format!("{start}{unit}"))
+                .to_vec(),
+            None => vec![message.to_string()],
+        };
+        for (id, argument) in (ids.iter()).flat_map(|id| arguments.iter().map(move |a| (id, a))) {
+            let text = messages.get(id.as_str()).map_or("", String::as_str);
+            let told = text.contains(&format!("{{NUMBER(${argument})}}"));
+            if !told || text.contains(&format!("{{${argument}}}")) {
+                wrong.push(format!("{id}: ${argument}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not in NUMBER(): {wrong:#?}");
+}
+
 /// every built-in command, tool, panel and error code of the crate and every message of
 /// the frame has its texts in English and Russian.
 #[test]
@@ -837,6 +936,9 @@ fn every_text_is_in_english_and_russian() {
         "box-unset-crop",
         "section-more",
         "section-less",
+        "number-plain",
+        "number-percent",
+        "number-degrees",
         "length-size-mm",
         "length-size-in",
         "length-size-pt",

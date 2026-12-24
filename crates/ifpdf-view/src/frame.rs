@@ -3655,8 +3655,6 @@ mod tests {
         assert_eq!(bench.shell.session().piece(), PieceSize::Auto);
         assert!(disabled(&mut bench), "the defaults again");
         run(&mut bench, "app.language", json!({ "language": "ru" }));
-        // The readouts follow the language within their 250 ms.
-        std::thread::sleep(std::time::Duration::from_millis(260));
         pump(&mut bench);
         assert!(labels(&bench, DRAWER).contains(&"Действий пока нет".to_string()));
         fits_the_drawer(&mut bench);
@@ -7054,7 +7052,7 @@ mod tests {
         run(&mut bench, "app.language", json!({ "language": "ru" }));
         fits_the_panel(&mut bench);
         run(&mut bench, "view.units", json!({ "unit": "in" }));
-        assert_eq!(area_text(&bench, amount(&bench).1), "0.0157");
+        assert_eq!(area_text(&bench, amount(&bench).1), "0,0157");
         fits_the_panel(&mut bench);
     }
 
@@ -7081,6 +7079,64 @@ mod tests {
         assert_eq!(area_text(&bench, amount(&bench).1), shown);
         assert_eq!(entered(&mut bench, "1/4"), [], "a fraction in millimeters");
         assert_eq!(area_text(&bench, amount(&bench).1), shown);
+    }
+
+    /// in a Russian window no number has a point: four places, each another road of a
+    /// number to the screen, of a message of the meter's pop-up, a number field, a tool's field of
+    /// degrees and the picker's Lab. And no value there is read out with a space at its end.
+    #[test]
+    fn no_point_in_a_russian_window() {
+        fn shows_commas(bench: &Bench, root: WidgetId, place: &str) {
+            type Area = masonry::widgets::TextArea<true>;
+            let fields = under::<Area>(bench, root);
+            let mut texts = labels_under(bench, root);
+            texts.extend(fields.into_iter().map(|area| area_text(bench, area)));
+            let signed = |text: &String, sign: char| {
+                let text: Vec<char> = text.chars().collect();
+                (text.windows(3))
+                    .any(|w| w[0].is_ascii_digit() && w[1] == sign && w[2].is_ascii_digit())
+            };
+            assert!(texts.iter().any(|t| signed(t, ',')), "{place}: {texts:?}");
+            assert!(!texts.iter().any(|t| signed(t, '.')), "{place}: {texts:?}");
+        }
+        let (mut bench, _file) = inks_bench(1200, 750);
+        run(&mut bench, "app.language", json!({ "language": "ru" }));
+
+        let swatch = swatch_of(&bench, "PANTONE 485 C");
+        click(&mut bench, swatch);
+        in_picker(&mut bench, LAB.0, LAB.1);
+        let (picker, _) = bench.state.picker.expect("the picker is open");
+        shows_commas(&bench, picker, "the picker");
+        named(&mut bench, NamedKey::Escape);
+
+        let meter = json!({ "id": "view.meter" });
+        run(&mut bench, TOOL_PICK.as_str(), meter);
+        let area = json!({ "page": 1, "left": 0, "bottom": 0, "right": 150, "top": 150 });
+        run(&mut bench, "meter.area", area);
+        let surface = bench.harness.get_widget(crate::view::SURFACE).id();
+        shows_commas(&bench, surface, "the ink meter");
+        bench.harness.redraw();
+        let tree = bench.harness.access_tree().state();
+        let (mut nodes, mut read) = (vec![tree.root()], 0);
+        while let Some(node) = nodes.pop() {
+            if let Some(label) = node.label() {
+                assert!(!label.ends_with(' '), "{label:?}");
+                read += usize::from(label.contains("мм²"));
+            }
+            nodes.extend(node.children());
+        }
+        assert!(read > 0, "the pop-up's areas are read");
+
+        let pick = json!({ "id": MISREGISTRATION, "on": true });
+        run(&mut bench, CHECK_PICK.as_str(), pick);
+        let (line, _) = amount(&bench);
+        shows_commas(&bench, line, "Simulate Misregistration");
+
+        let gauge = json!({ "id": "view.gauge" });
+        run(&mut bench, TOOL_PICK.as_str(), gauge);
+        run(&mut bench, "gauge.show", json!({ "angle": 12.5 }));
+        let degrees = gauge_field(&mut bench, "градусы");
+        shows_commas(&bench, degrees, "the size gauge");
     }
 
     /// The graph of Simulate Flexo and the place in the window of a percent in the file and on
@@ -12111,7 +12167,7 @@ mod tests {
         let strip = bound(&bench, Part::Strip, WINDOW_DRAWER.as_str(), details);
         click(&mut bench, strip);
         narrow(&mut bench);
-        let solidity = drawer_labels(&bench, &|text| text.starts_with("0.5 · "));
+        let solidity = drawer_labels(&bench, &|text| text.starts_with("0,5 · "));
         let remark = drawer_labels(&bench, &|text| text == "к триадной краске не применяется");
         let ([(_, solidity)], [(_, remark)]) = (solidity.as_slice(), remark.as_slice()) else {
             panic!("{solidity:?} {remark:?}");

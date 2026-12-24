@@ -21,7 +21,7 @@ Marks the places where an ink is there but weaker than the minimum dot, the weak
 
 | Setting | What it does | Range |
 |---|---|---|
-| Highlight break under | The minimum dot: every ink weaker than it is marked; 0 marks nothing, except with an .acv curve (see Good to know). | 0, or 0.4 to 50 %; 2 at first |
+| Highlight break under | The minimum dot: every ink weaker than it is marked. Under 0.8 % nothing is marked, except with an .acv curve (see Good to know). | 0, or 0.4 to 50 %; 2 at first |
 | Mark in | The color of the marks: the swatch left of Fading, which opens the color picker. | any color; red at first |
 | Fading | How pale the page around the marks is: 0 keeps its colors, 100 makes a white sheet. | 0 to 100 %, 75 at first |
 

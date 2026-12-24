@@ -5145,6 +5145,7 @@ fn the_timing_drawer_rows() {
             seconds(pan.sharp),
             seconds(pan.shown)
         )
+        .replace('.', ",")
     );
     assert_eq!(english[3], "repeated: 5");
     assert_eq!(russian[3], "повторов: 5");
@@ -6034,13 +6035,20 @@ fn the_settings_tabs_follow_the_session() {
     };
     let in_use = rows.iter().find_map(|row| match row {
         Content::Setting {
-            note: Some(Text::Message { args, .. }),
+            note: Some(Text::Message { key, args }),
             ..
-        } if args[0].0 == "memory" => Some(args.clone()),
+        } if args[0].0 == "memory" => Some((key, args)),
         _ => None,
     });
-    let memory = in_use.expect("the in-use line")[0].1.clone();
-    assert!(memory.contains(',') && !memory.contains('.'), "{memory}");
+    let (key, args) = in_use.expect("the in-use line");
+    let texts = bench.registrar.text_tables();
+    let line = (texts.get(&crate::Language::RUSSIAN, key, args)).expect("a Russian text");
+    // The line has a comma and a period of its own: the sign is the one between two digits.
+    let sign = |sign: char| {
+        let digits: Vec<char> = line.chars().collect();
+        (digits.windows(3)).any(|w| w[0].is_ascii_digit() && w[1] == sign && w[2].is_ascii_digit())
+    };
+    assert!(sign(',') && !sign('.'), "{line}");
 }
 
 /// the setting Show Debug Panel. At the defaults the visible drawers hold neither
@@ -6157,7 +6165,7 @@ fn the_debug_defaults() {
 /// the Debug drawer's readouts. (a) Live: while A's zoom draws, line 5's calls
 /// equal the action's `job.end` lines with `engine_ms` so far; (b) drained, the lines are the
 /// row's, Timing Summary's and the log's; (c) a window B on the same file, Off and zoomed, reads
-/// its own action and mode while A reads A's; (d) the kept readouts take the language's form.
+/// its own action and mode while A reads A's; (d) the kept readouts read in Russian have the comma.
 #[test]
 fn the_debug_readouts() {
     use crate::extension::{Content, Text};
@@ -6169,7 +6177,7 @@ fn the_debug_readouts() {
     let w = bench.window;
     // The lines' builder, read in English.
     let english = |bench: &Bench, window: WindowId| -> Vec<String> {
-        let readouts = crate::session::debug::readouts(&bench.session, window, &Language::ENGLISH);
+        let readouts = crate::session::debug::readouts(&bench.session, window);
         crate::panels::lines(bench.registrar.text_tables(), &Content::List(readouts))
     };
     let engine_calls = |bench: &Bench, a: i64| {
@@ -6286,8 +6294,7 @@ fn the_debug_readouts() {
         "no quick pass: {b_lines:#?}"
     );
 
-    // (d) The kept readouts, through the panel's content, read before and after a language
-    // change with no new action.
+    // (d) The kept readouts, through the panel's content, in Russian with no new action.
     fn resolve(texts: &crate::Texts, language: &Language, text: &Text) -> String {
         match text {
             Text::Key(key) => texts.get(language, key, &[]).expect("a text"),
@@ -6309,19 +6316,14 @@ fn the_debug_readouts() {
         }
         other => panic!("a list: {other:?}"),
     };
-    let before = first_piece(&bench);
-    assert!(before.contains('.'), "built in English: {before}");
-    bench.run("app.language", json!({ "language": "ru" }));
-    std::thread::sleep(Duration::from_millis(260));
-    let after = first_piece(&bench);
+    let russian = first_piece(&bench);
     assert!(
-        after.contains(',') && !after.contains('.'),
-        "the language's form: {after}"
+        russian.contains(',') && !russian.contains('.'),
+        "the language's form: {russian}"
     );
 
 
 
-    bench.run("app.language", json!({ "language": "en" }));
     let store = ifpdf_view_drawing::TileStore::open(&folder.0.join("tiles"), 1 << 30).unwrap();
     (bench.session).set_tile_cache(ifpdf_view_drawing::TileCache::new(1 << 30, Some(store)));
     bench.session.set_rest_order(crate::RestOrder::Sharp);

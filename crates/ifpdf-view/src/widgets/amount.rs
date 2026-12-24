@@ -25,7 +25,7 @@ use masonry::properties::{ContentColor, Padding};
 use masonry::widgets::{Label, TextAction, TextArea, TextInput};
 use tracing::{Span, trace_span};
 
-use crate::content::SECONDARY;
+use crate::content::{SECONDARY, language};
 use crate::widgets::elided::{Elided, TextCtx, widest};
 use crate::widgets::tip::{self, Tip};
 
@@ -77,14 +77,16 @@ fn field(decimals: u8) -> f64 {
 }
 
 /// A value as its field shows it: at most one digit after a point, a whole one without it; of two
-/// `decimals` or more all of them, for there the zeros say how fine it is.
+/// `decimals` or more all of them, for there the zeros say how fine it is. With the decimal
+/// sign of the interface's language; [`number`] reads both back.
 pub(crate) fn shown(value: f64, decimals: u8) -> String {
     let text = format!("{value:.*}", usize::from(decimals));
-    if decimals < 2 && text.contains('.') {
-        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    let text = if decimals < 2 && text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
     } else {
-        text
-    }
+        &text
+    };
+    language().numbers(text)
 }
 
 /// What the field says to the frame.

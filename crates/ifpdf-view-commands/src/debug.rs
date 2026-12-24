@@ -17,7 +17,7 @@ use super::{RunContext, Session, WindowId};
 use crate::around::{Around, RestOrder};
 use crate::registry::{Command, CommandId, NoOutput, NoSettings, Spec};
 use crate::split::CallMark;
-use crate::texts::{Language, TextKey};
+use crate::texts::TextKey;
 use crate::timing::Summary;
 use crate::{Content, Error, Icon, Invocation, Panel, PanelSpec, PanelView, Registrar, Text};
 
@@ -220,8 +220,8 @@ pub(crate) fn panel() -> Box<dyn Panel> {
     Box::new(DebugPanel::default())
 }
 
-/// A window's readouts with the log's generation and the language they were built at, and when.
-type Kept = (u64, Language, Instant, Vec<Content>);
+/// A window's readouts with the log's generation they were built at, and when.
+type Kept = (u64, Instant, Vec<Content>);
 
 /// The Debug drawer: its controls built from the session at every call, its readouts kept per
 /// window.
@@ -246,17 +246,16 @@ impl Panel for DebugPanel {
 }
 
 impl DebugPanel {
-    /// The window's readouts, built again only when the window's log or the interface's
-    /// language moved and 250 ms passed since the last build; readouts held while either moved
-    /// ask the window's loop to wake when those 250 ms end.
+    /// The window's readouts, built again only when the window's log moved and 250 ms passed since
+    /// the last build; readouts held while it moved ask the window's loop to wake when those
+    /// 250 ms end.
     fn kept_readouts(&self, cx: &PanelView<'_>) -> Vec<Content> {
         let (session, window) = (cx.session(), cx.window());
         let generation = session.timing().generation(window);
-        let language = session.language();
         let now = Instant::now();
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((built, tongue, at, readouts)) = kept.get(&window) {
-            let moved = *built != generation || *tongue != language;
+        if let Some((built, at, readouts)) = kept.get(&window) {
+            let moved = *built != generation;
             if !moved || now.duration_since(*at) < EVERY {
                 if moved {
                     session.timing().ask_wake(*at + EVERY);
@@ -264,10 +263,10 @@ impl DebugPanel {
                 return readouts.clone();
             }
         }
-        let readouts = readouts(session, window, &language);
+        let readouts = readouts(session, window);
         let open = session.windows();
         kept.retain(|kept, _| open.contains(kept));
-        kept.insert(window, (generation, language, now, readouts.clone()));
+        kept.insert(window, (generation, now, readouts.clone()));
         readouts
     }
 }
@@ -281,16 +280,16 @@ fn message(id: &str, args: Vec<(&'static str, String)>) -> Text {
 
 /// The eight readouts, always eight: the window's newest action row's line, its
 /// first piece, screen and sharp, its calls and their engine time, the split rule's choice per
-/// pass; seconds with two decimals in `language`'s form, "—" for a value not met, "…" for one
+/// pass; seconds with two decimals, "—" for a value not met, "…" for one
 /// the open action may still meet; with no row every value "—"; then the session's ring
 /// readouts of the window, the last pan's served count and the last rest's ring.
-pub(crate) fn readouts(session: &Session, window: WindowId, language: &Language) -> Vec<Content> {
+pub(crate) fn readouts(session: &Session, window: WindowId) -> Vec<Content> {
     let row = session.timing().last(window);
     let open = row.is_some_and(|row| row.outcome.is_none());
     let seconds = |ms: Option<f64>| match ms {
         Some(ms) => message(
             "panel-timing-seconds",
-            vec![("value", crate::log_rows::number(ms / 1000.0, 2, language))],
+            vec![("value", format!("{:.2}", ms / 1000.0))],
         ),
         None if open => Text::Plain("…".to_string()),
         None => Text::Plain(NONE.to_string()),

@@ -598,6 +598,8 @@ thread_local! {
 
 /// Sets the interface's language for the widgets built from now on.
 pub(crate) fn set_language(language: Language) {
+    // The sight's numbers take it from here: that file names nothing of the crate.
+    crate::reticle::set_language(language.clone());
     LANGUAGE.with(|current| *current.borrow_mut() = language);
 }
 

@@ -327,10 +327,12 @@ pub(crate) fn hsv_of(rgb: [u8; 3], hue: f64) -> [f64; 3] {
     [h, s, max]
 }
 
-/// A Lab value at one decimal, as a field shows it (no "-0.0").
+/// A Lab value at one decimal, as a field shows it (no "-0.0"), with the sign of the interface's
+/// language.
 fn one_decimal(value: f32) -> String {
     let rounded = (value * 10.0).round() / 10.0;
-    format!("{:.1}", if rounded == 0.0 { 0.0 } else { rounded })
+    let text = format!("{:.1}", if rounded == 0.0 { 0.0 } else { rounded });
+    content::language().numbers(&text)
 }
 
 impl PickerState {

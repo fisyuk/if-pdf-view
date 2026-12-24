@@ -22,5 +22,5 @@ The {panel:view.quality} section of the side panel holds the checks: tools that 
 
 - At most one check is on at a time, and none turns on by itself.
 - The "?" on the section's header opens the page of the check that is on.
-- {check:view.barcodes} holds its frame tool: opening it puts the tool in your hand, and closing it, or turning another check on, gives back the tool you had before. With another tool picked, the section stays open and its frames leave the page.
+- {check:view.barcodes} holds its frame tool: opening it puts the tool in your hand, and closing it, or turning another check on, gives back the tool you had before. With another tool picked, the section stays open and its frame and outlines leave the page.
 - A check switched off under {menu:app.extensions} is not in the section or the Tools menu until you switch it on there again; {page:settings} tells more.

@@ -103,7 +103,8 @@ pub fn in_unit(id: &str, unit: Units, args: Vec<(&'static str, String)>) -> Text
 }
 
 /// A length of `points` in `unit`: mm and pt with 2 decimals, in with 3; the decimal separator
-/// is a point in every language. The interface's own ([`ifpdf_view_extension::length`]), which
+/// is a point in every language, and the texts give the language's sign
+/// ([`crate::Language::numbers`]). The interface's own ([`ifpdf_view_extension::length`]), which
 /// the extensions use.
 pub fn length(points: f64, unit: Units) -> String {
     shared::length(points, shared_unit(unit))
@@ -194,7 +195,8 @@ mod tests {
         assert_eq!(english(solid, 150, Units::Inches), "4.000 in²");
         assert_eq!(english(solid, 150, Units::Points), "20736.00 pt²");
         // The Russian case: the units
-        // come from the Russian texts, the plain ones in a caption likewise.
+        // come from the Russian texts, the plain ones in a caption likewise, and so does the comma, by
+        // `NUMBER`, with every zero kept.
         let at = |unit| {
             in_unit(
                 "meter-area",
@@ -212,9 +214,9 @@ mod tests {
                 russian(&at(Units::Points)),
             ],
             [
-                "645.16 мм²",
-                "1.000 дюйм²",
-                "5184.00 пт²",
+                "645,16 мм²",
+                "1,000 дюйм²",
+                "5184,00 пт²",
                 "Область w × h мм",
                 "Область w × h\"",
                 "Область w × h пт",

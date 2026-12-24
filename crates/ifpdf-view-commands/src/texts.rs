@@ -28,6 +28,25 @@ impl Language {
     pub fn tag(&self) -> &str {
         &self.0
     }
+
+    /// `text` with the numbers in it as the language writes them: every point between two digits
+    /// a comma in Russian, nothing changed in English. Given its own answer it changes nothing.
+    /// The texts' function `NUMBER` ([`Texts::add`]), and that of the numbers the widgets write.
+    pub fn numbers(&self, text: &str) -> String {
+        if *self != Language::RUSSIAN {
+            return text.to_string();
+        }
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let mut before = None;
+        let mut chars = text.chars().peekable();
+        let mut written = String::with_capacity(text.len());
+        while let Some(c) = chars.next() {
+            let sign = c == '.' && digit(before) && digit(chars.peek().copied());
+            written.push(if sign { ',' } else { c });
+            before = Some(c);
+        }
+        written
+    }
 }
 
 /// A message of the texts and, if set, one of its attributes. A Fluent id holds no dot.
@@ -125,7 +144,9 @@ impl Texts {
     }
 
     /// Adds the Fluent table `ftl` of `language` brought by `source`; refuses a table that does
-    /// not parse and a message id already present, naming both sources.
+    /// not parse and a message id already present, naming both sources. A message writes an
+    /// argument that is a number as `NUMBER($x)`: the argument has a point in every language, its
+    /// text the language's sign ([`Language::numbers`]), its digits and zeros as they are.
     pub fn add(&mut self, source: &str, language: &Language, ftl: &str) -> Result<(), Error> {
         let tag = language.tag();
         let syntax = |reason: String| {
@@ -142,6 +163,15 @@ impl Texts {
                 .map_err(|_| Error::new("text.language").arg("language", tag))?;
             let mut bundle = FluentBundle::new_concurrent(vec![locale]);
             bundle.set_use_isolating(false);
+            let own = language.clone();
+            bundle
+                .add_function("NUMBER", move |values, _| match values.first() {
+                    Some(FluentValue::String(text)) => own.numbers(text).into(),
+                    Some(FluentValue::Number(number)) => own.numbers(&number.as_string()).into(),
+                    Some(other) => other.clone(),
+                    None => FluentValue::Error,
+                })
+                .map_err(|error| syntax(error.to_string()))?;
             let table = Table {
                 bundle,
                 sources: BTreeMap::new(),

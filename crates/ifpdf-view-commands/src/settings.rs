@@ -1700,9 +1700,9 @@ pub(crate) fn piece_options() -> Vec<(Text, Invocation)> {
 
 const GIB: f64 = (1u64 << 30) as f64;
 
-/// A size in GiB, one decimal, with the language's decimal sign.
-fn gib(bytes: u64, language: &Language) -> String {
-    crate::log_rows::number(bytes as f64 / GIB, 1, language)
+/// A size in GiB, one decimal, a point in every language: the texts give the language's sign.
+fn gib(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / GIB)
 }
 
 /// The longest of these lengths of the ruler's line that is at most `LINE_MOST` logical pixels.
@@ -1956,15 +1956,11 @@ impl Session {
                         (size(gib, "settings-gb"), run)
                     })
                     .collect();
-                let language = self.language();
-                let in_memory = gib(self.cache.stats().bytes, &language);
+                let in_memory = gib(self.cache.stats().bytes);
                 let in_use = match self.cache.store() {
                     Some(store) => Text::Message {
                         key: TextKey::message("settings-in-use"),
-                        args: vec![
-                            ("memory", in_memory),
-                            ("disk", gib(store.used(), &language)),
-                        ],
+                        args: vec![("memory", in_memory), ("disk", gib(store.used()))],
                     },
                     None => Text::Message {
                         key: TextKey::message("settings-in-use-memory"),
@@ -1983,7 +1979,7 @@ impl Session {
                     let places = usize::from(!whole);
                     Text::Message {
                         key: TextKey::message("settings-note-unlimited"),
-                        args: vec![("n", crate::log_rows::number(half, places, &language))],
+                        args: vec![("n", format!("{half:.places$}"))],
                     }
                 });
                 let at = |list: &[u32], value: u32| {

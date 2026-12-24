@@ -57,6 +57,21 @@ fn plain(text: impl Into<String>) -> Text {
     Text::Plain(text.into())
 }
 
+/// The message `id` of the number `value`, which the language gives its sign.
+fn number(id: &str, value: String) -> Text {
+    Text::message(id, vec![("value", value)])
+}
+
+/// [`percent`] alone, as a column of percents has it: "36.9", "36,9" in Russian.
+fn percent_number(sum: u64, pixels: u64) -> Text {
+    number("number-plain", percent(sum, pixels))
+}
+
+/// [`percent`] with its sign: "36.9 %", "36,9 %" in Russian.
+fn percent_text(sum: u64, pixels: u64) -> Text {
+    number("number-percent", percent(sum, pixels))
+}
+
 /// The kind of the listed ink `name` as it applies; Normal for one not listed.
 fn kind(inks: &[ListedInk], name: &str) -> InkKind {
     (inks.iter().find(|ink| ink.name == name)).map_or(InkKind::Normal, |ink| ink.kind)
@@ -193,7 +208,7 @@ impl OnPrint {
 
     /// The percent of `name` on the print, "…" while there is none.
     fn ink(&self, inks: &[ListedInk], name: &str, sum: u64) -> Text {
-        let of = |common| plain(percent(self.sample(common, inks, name, sum), 1));
+        let of = |common| percent_number(self.sample(common, inks, name, sum), 1);
         self.0.table.as_deref().map_or_else(|| plain("…"), of)
     }
 
@@ -203,7 +218,7 @@ impl OnPrint {
             let counted =
                 (reading.sums.iter()).filter(|(name, _)| kind(inks, name) != InkKind::Technical);
             let samples = counted.map(|(name, sum)| self.sample(common, inks, name, *sum));
-            plain(percent(samples.sum(), 1))
+            percent_number(samples.sum(), 1)
         };
         self.0.table.as_deref().map_or_else(|| plain("…"), of)
     }
@@ -343,7 +358,7 @@ pub fn points_block(
         let counted = kind(inks, name) != InkKind::Technical;
         let values = cells(
             &|reading| match reading.sums.get(name) {
-                Some(sum) => in_parentheses(plain(percent(*sum, reading.pixels)), counted),
+                Some(sum) => in_parentheses(percent_number(*sum, reading.pixels), counted),
                 None => plain(""),
             },
             &|print, reading| match reading.sums.get(name) {
@@ -360,7 +375,7 @@ pub fn points_block(
     rows.push(popup_row(vec![
         Content::Label(key("meter-total-short")),
         cells(
-            &|reading| plain(percent(reading.total_sum, reading.pixels)),
+            &|reading| percent_number(reading.total_sum, reading.pixels),
             &|print, reading| print.total(inks, reading),
         ),
     ]));
@@ -391,7 +406,7 @@ pub fn area_block(
         .collect();
     for (name, sum) in above.iter().take(POPUP_INKS) {
         let counted = kind(inks, name) != InkKind::Technical;
-        let pct = plain(format!("{} %", percent(*sum, reading.pixels)));
+        let pct = percent_text(*sum, reading.pixels);
         let covered = covered(*sum, reading.ppi, unit);
         rows.push(popup_row(vec![
             ink_label(inks, name),
@@ -425,19 +440,18 @@ fn total_rows(unit: Unit, reading: &Values) -> Vec<Content> {
         tree: None,
         hover: None,
     };
-    let pct = |sum, pixels| plain(format!("{} %", percent(sum, pixels)));
     let area = covered(reading.total_sum, reading.ppi, unit);
     vec![
         // No percent: the area stays in the column of the inks' areas.
         row("meter-total-area", plain(""), Some(area)),
         row(
             "meter-total-mean",
-            pct(reading.total_sum, reading.pixels),
+            percent_text(reading.total_sum, reading.pixels),
             None,
         ),
         row(
             "meter-total-max",
-            pct(u64::from(reading.total_max), 1),
+            percent_text(u64::from(reading.total_max), 1),
             None,
         ),
     ]

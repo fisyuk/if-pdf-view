@@ -17,5 +17,5 @@ Turn the view of the page, see it as a mirror image, or look at the sheet from i
 ## Good to know
 
 - The status line says when the view is turned, mirrored or shown from the back.
-- On the back side, the substrate you set is what lies behind the print: see {page:substrate}.
+- On the back side, paper, board and metallized film still show as the ground under the inks, and the tint of a clear film lies over the whole print, an opaque white included: see {page:substrate}.
 - All of them are in the View menu: {menu:view.back}.

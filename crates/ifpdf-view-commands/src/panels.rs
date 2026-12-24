@@ -302,7 +302,8 @@ pub fn source_words(source: ValueSource, opacity: Option<u8>) -> Text {
     }
 }
 
-/// `value` with at most `places` decimals, trailing zeros dropped; a point in every language.
+/// `value` with at most `places` decimals, trailing zeros dropped; a point in every language, and
+/// the texts give the language's sign.
 fn decimal(value: f64, places: usize) -> String {
     let text = format!("{value:.places$}");
     if text.contains('.') {
@@ -535,7 +536,7 @@ impl InkFacts<'_> {
                 lines.push(line(
                     key("ink-details-solidity"),
                     Text::Join(vec![
-                        plain(decimal(*value, 3)),
+                        message("number-plain", vec![("value", decimal(*value, 3))]),
                         plain(" · "),
                         place(*origin),
                     ]),
@@ -682,7 +683,7 @@ fn degrees(angle: f64) -> Text {
 }
 
 /// A ruling to one decimal, in lines per inch, by the text `ink-details-ruling-value`:
-/// "133.3 lpi" in both languages.
+/// "133.3 lpi", "133,3 lpi" in Russian.
 fn lpi(ruling: f64) -> Text {
     message(
         "ink-details-ruling-value",
@@ -1493,7 +1494,7 @@ fn box_rows(view: &View, boxes: &PageBoxes, rows: &mut Vec<Content>) {
     if boxes.user_unit != 1.0 {
         rows.push(value(
             "pages-user-unit",
-            plain(format!("{}", boxes.user_unit)),
+            message("number-plain", vec![("value", boxes.user_unit.to_string())]),
         ));
     }
     units_button(view, rows);
