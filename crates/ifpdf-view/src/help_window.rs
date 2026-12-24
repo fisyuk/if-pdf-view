@@ -22,7 +22,7 @@ use masonry::core::{
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, Circle, Point, Rect, Size, Stroke};
 use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
-use masonry::parley::{Cluster, FontContext, FontWeight, Layout, LayoutContext};
+use masonry::parley::{Cluster, FontContext, FontWeight, Layout, LayoutContext, LineHeight};
 use masonry::peniko::{Brush, Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use masonry::properties::{ContentColor, Padding};
 use masonry::theme::{self, TEXT_COLOR};
@@ -61,6 +61,9 @@ const TITLE_SIZE: f32 = 22.0;
 const HEADING_SIZE: f32 = 16.0;
 const TEXT_SIZE: f32 = 13.0;
 const BADGE_SIZE: f32 = 11.0;
+/// The line height of the page's texts, of their size (report 1018). The contents, the bar and a
+/// callout's number keep the toolkit's.
+const PAGE_LINE: f32 = 1.5;
 /// A callout's badge: its radius, its white line.
 const BADGE: f64 = 10.0;
 const BADGE_LINE: f64 = 1.5;
@@ -274,6 +277,7 @@ impl Badge {
             bold: true,
             brush: WHITE_BRUSH,
             quiet: true,
+            line: None,
         };
         let (number, _) = rich(font, cx, &[Run::bold(number.to_string())], style, None);
         Badge { number }
@@ -304,6 +308,8 @@ pub(crate) struct Sheet {
     /// What a screen reader names it, and its whole text.
     name: String,
     role: Role,
+    /// Its texts' line height, of their size; none, the toolkit's.
+    line: Option<f32>,
     laid: Option<Sheet_>,
     /// The link under the press being held, as [`Sheet::link_at`] has it.
     pressed: Option<(Range<usize>, String)>,
@@ -316,6 +322,7 @@ impl Sheet {
             pictures: Vec::new(),
             name,
             role,
+            line: (role == Role::Document).then_some(PAGE_LINE),
             laid: None,
             pressed: None,
         }
@@ -376,13 +383,16 @@ impl Sheet {
                         bold: *bold,
                         brush: *brush,
                         quiet: *quiet,
+                        line: self.line,
                     };
                     let (layout, links) = rich(font, cx, runs, style, Some(room));
                     let height = f64::from(layout.height());
                     if let Some(marker) = marker {
                         let marker = [Run::plain(marker.clone())];
                         let (mark, _) = rich(font, cx, &marker, style, None);
-                        let at = Point::new(x - f64::from(mark.width()) - PAD, y + pad);
+                        // On the baseline of the item's first line, whatever fonts the two take.
+                        let top = y + pad + baseline(&layout) - baseline(&mark);
+                        let at = Point::new(x - f64::from(mark.width()) - PAD, top);
                         sheet.texts.push(Laid {
                             at,
                             layout: mark,
@@ -413,6 +423,7 @@ impl Sheet {
                         bold: *head,
                         brush: TEXT_BRUSH,
                         quiet: false,
+                        line: self.line,
                     };
                     let mut tallest: f64 = 0.0;
                     for (n, cell) in cells.iter().enumerate() {
@@ -481,6 +492,7 @@ impl Sheet {
                                 bold: false,
                                 brush: SECONDARY_BRUSH,
                                 quiet: true,
+                                line: self.line,
                             };
                             let words = [Run::plain(unavailable.clone())];
                             let (layout, _) = rich(font, cx, &words, style, None);
@@ -536,6 +548,14 @@ struct Style {
     bold: bool,
     brush: usize,
     quiet: bool,
+    /// The line height, of the size; none, the toolkit's.
+    line: Option<f32>,
+}
+
+/// The baseline of a layout's first line, from its top.
+fn baseline(layout: &Layout<BrushIndex>) -> f64 {
+    let first = layout.lines().next();
+    first.map_or(0.0, |line| f64::from(line.metrics().baseline))
 }
 
 /// Runs laid out in `width`: bold runs bold, links blue and underlined (unless quiet); with the
@@ -553,6 +573,10 @@ fn rich(
     let mut builder = cx.ranged_builder(font, &text, 1.0, true);
     for property in styles.inner().values() {
         builder.push_default(property.to_owned());
+    }
+    if let Some(line) = style.line {
+        let line = LineHeight::FontSizeRelative(line);
+        builder.push_default(StyleProperty::LineHeight(line));
     }
     builder.push_default(StyleProperty::Brush(BrushIndex(style.brush)));
     if style.bold {
@@ -1392,8 +1416,8 @@ mod tests {
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
 
     use super::{
-        HelpRoot, Item, Made, Open, PAGE, Sheet, Shown, State, TEXT_SIZE, act, go, refresh, root,
-        show,
+        HelpRoot, INDENT, Item, Made, Open, PAGE, Sheet, Shown, State, TEXT_SIZE, act, baseline,
+        go, refresh, root, show,
     };
     use crate::help_pictures::{Asked, Cache, Runner};
     use crate::scene::Picture;
@@ -1718,12 +1742,39 @@ mod tests {
         );
     }
 
+    /// Report 1018: a list's number and its bullet stand on the baseline of their item's first
+    /// line, a line of one or the first of several.
+    #[test]
+    fn a_marker_stands_on_its_items_baseline() {
+        let long = "Every ink of the page, its name and its color, is in the panel Inks.";
+        let item = |words: &str, marker: &str| {
+            Item::text(vec![Run::plain(words)], TEXT_SIZE, 4.0)
+                .indent(INDENT)
+                .marker(Some(marker.to_string()))
+        };
+        let mut sheet = Sheet::new("lists".to_string(), Role::Document);
+        sheet.items = vec![item("Inks", "1."), item(long, "2."), item(long, "•")];
+        let root = NewWidget::new(sheet);
+        let harness = TestHarness::create_with_size(default_property_set(), root, (320, 200));
+        let root = harness.root_widget();
+        let laid = root.inner().laid.as_ref().expect("the sheet is laid out");
+        // A marker is laid before its item.
+        let lines: Vec<usize> = (laid.texts.chunks(2))
+            .map(|pair| pair[1].layout.len())
+            .collect();
+        assert_eq!(lines, [1, 2, 2], "lines of each item");
+        for pair in laid.texts.chunks(2) {
+            let [mark, words] = [0, 1].map(|n| pair[n].at.y + baseline(&pair[n].layout));
+            assert!((mark - words).abs() < 0.01, "{mark} beside {words}");
+        }
+    }
+
     /// a link opens its page where it stands and nowhere else. Two links stand one under
-    /// the other, a third in the second line of its paragraph; a link's place is the layout's own
+    /// the other, one in each line of a wrapped paragraph; a link's place is the layout's own
     /// selection of its words.
     #[test]
     fn a_link_is_where_it_stands() {
-        let words = "Every ink of the page, its name and its color, is in the panel ";
+        let words = " of the page, its name and its color, is in the panel ";
         let mut sheet = Sheet::new("links".to_string(), Role::Document);
         sheet.items = vec![
             Item::text(
@@ -1733,7 +1784,11 @@ mod tests {
             ),
             Item::text(vec![Run::link("Start", "start")], TEXT_SIZE, 12.0),
             Item::text(
-                vec![Run::plain(words), Run::link("Inks", "inks")],
+                vec![
+                    Run::link("Every ink", "ink"),
+                    Run::plain(words),
+                    Run::link("Inks", "inks"),
+                ],
                 TEXT_SIZE,
                 12.0,
             ),
@@ -1744,9 +1799,9 @@ mod tests {
         let sheet = root.inner();
         let laid = sheet.laid.as_ref().expect("the sheet is laid out");
         let (places, lines): (Vec<Rect>, Vec<(usize, usize)>) = (laid.texts.iter())
-            .map(|text| {
+            .flat_map(|text| text.links.iter().map(move |link| (text, &link.0)))
+            .map(|(text, range)| {
                 let layout = &text.layout;
-                let range = &text.links[0].0;
                 let [start, end] = [range.start, range.end]
                     .map(|index| Cursor::from_byte_index(layout, index, Affinity::Downstream));
                 let (words, line) = Selection::new(start, end).geometry(layout)[0];
@@ -1756,15 +1811,16 @@ mod tests {
             .unzip();
         assert_eq!(
             lines,
-            [(1, 1), (1, 1), (2, 2)],
+            [(1, 1), (1, 1), (1, 2), (2, 2)],
             "each link's line, of how many"
         );
-        let [upper, lower, inks] = [places[0], places[1], places[2]];
+        let [upper, lower, first, inks] = [places[0], places[1], places[2], places[3]];
         let x = lower.center().x;
         assert!((upper.x0..upper.x1).contains(&x), "the two overlap across");
         let points = [
             ("the upper link", upper.center(), Some("tape-measure")),
             ("the lower link", lower.center(), Some("start")),
+            ("the first line's link", first.center(), Some("ink")),
             ("the second line's link", inks.center(), Some("inks")),
             ("above the first", Point::new(x, upper.y0 / 2.0), None),
             ("between", Point::new(x, upper.y1.midpoint(lower.y0)), None),
