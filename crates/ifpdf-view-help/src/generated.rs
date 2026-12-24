@@ -1,7 +1,9 @@
 //! The pages made whole from the registry: Keyboard Shortcuts and All
 //! Commands. The `also` chords of a command are shown nowhere, as `Spec` says.
 
-use ifpdf_view_commands::{HelpTextStep, Key, MenuId, Spec, TextKey, chord_text, key_text};
+use ifpdf_view_commands::{
+    HELP_COPY, HELP_SELECT_ALL, HelpTextStep, Key, MenuId, Spec, TextKey, chord_text, key_text,
+};
 
 use crate::page::Block;
 use crate::render::{MENUS, command_title, item_title, menu_path, menu_title, place};
@@ -155,23 +157,30 @@ pub(crate) fn keyboard_shortcuts(cx: &Context<'_>, by: Menus) -> Vec<Block<Span>
     out
 }
 
-/// The keys of the size of the help's text, which work in the Help window alone.
+/// The keys of the help's text, its size and its selection, which work in the Help window alone.
 fn help_keys(cx: &Context<'_>) -> Block<Span> {
-    let row = |step: HelpTextStep| {
+    let row = |name: &str, chord| {
+        let key = chord_text(chord, cx.platform);
+        vec![cell(cx.message(name)), key_cell(key)]
+    };
+    let steps = HelpTextStep::ALL.into_iter().filter_map(|step| {
         let name = match step {
             HelpTextStep::Larger => "help-text-larger",
             HelpTextStep::Smaller => "help-text-smaller",
             HelpTextStep::Usual => "help-text-usual",
         };
-        let key = chord_text(*step.chords().first()?, cx.platform);
-        Some(vec![cell(cx.message(name)), key_cell(key)])
-    };
+        Some(row(name, *step.chords().first()?))
+    });
+    let selection = [
+        row("help-select-all", HELP_SELECT_ALL),
+        row("help-copy", HELP_COPY),
+    ];
     Block::Table {
         heads: vec![
             cell(cx.message("help-column-description")),
             cell(cx.message("help-column-key")),
         ],
-        rows: HelpTextStep::ALL.into_iter().filter_map(row).collect(),
+        rows: steps.chain(selection).collect(),
     }
 }
 

@@ -87,6 +87,7 @@ mod frame;
 #[cfg(test)]
 mod hang_tests;
 mod help_pictures;
+mod help_select;
 mod help_window;
 mod keys;
 mod log_window;

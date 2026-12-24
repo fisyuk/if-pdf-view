@@ -1691,6 +1691,8 @@ help-forward = Forward
 help-text-larger = Larger text
 help-text-smaller = Smaller text
 help-text-usual = Default text size
+help-select-all = Select all
+help-copy = Copy
 help-search = Search help
 help-no-results = Nothing found
 

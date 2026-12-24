@@ -239,6 +239,11 @@ impl fmt::Display for Chord {
     }
 }
 
+/// The keys of the text of the Help window's page, which are no commands: a selection is a widget's
+/// own, as in a text field. The window goes by them and the page Keyboard Shortcuts lists them.
+pub const HELP_SELECT_ALL: Chord = Chord::new(Mods::PRIMARY, Key::A);
+pub const HELP_COPY: Chord = Chord::new(Mods::PRIMARY, Key::C);
+
 /// The system the menus and the help are made for: a runtime value, so every system builds and
 /// tests every platform's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

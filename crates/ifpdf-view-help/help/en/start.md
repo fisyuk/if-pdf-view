@@ -1,6 +1,6 @@
 ---
 related: opening-a-file, the-window, quality-control
-words: welcome, overview, getting started, viewer, preflight, text size, font size
+words: welcome, overview, getting started, viewer, preflight, text size, font size, copy text, select text
 ---
 # Start
 
@@ -19,3 +19,5 @@ ifPDF View shows a production PDF for print and checks it: its inks and layers, 
 - {cmd:help.show} opens the page of what you work with: the panel that has the focus, the Quality Control check that is on, or the current tool. Called from the Settings window, it opens the page {page:settings}. The "?" button on a section header, a drawer's title line and, where there is room, the tool options bar does the same for its part of the window.
 - The help follows the interface language. Switch it with EN | RU at the top of this window; search finds English trade terms in both languages.
 - The Larger text and Smaller text buttons at the top of this window change the size of the help text, from 100 to 200 %; the size is kept after you quit. In this window the keys of {cmd:view.zoom.in}, {cmd:view.zoom.out} and {cmd:view.zoom.fit} change the size of this text instead: {page:keyboard-shortcuts} lists them under Help Window.
+- To copy from a help page or from the search results, select the text by dragging over it, then press the keys of Copy; the keys of Select all select the whole page. A double-click selects a word, a triple-click a paragraph, a list item or a table cell, and a click with Shift held extends the selection; a drag past the top or bottom edge scrolls the page. {page:keyboard-shortcuts} lists the keys of both commands under Help Window; while the cursor is in the search field, they act on the field.
+- A list item copied together with other text keeps its bullet or number, tabs separate the cells of a table, and pictures are not copied.

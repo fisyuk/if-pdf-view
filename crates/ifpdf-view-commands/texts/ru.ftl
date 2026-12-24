@@ -1691,6 +1691,8 @@ help-forward = Вперёд
 help-text-larger = Увеличить текст
 help-text-smaller = Уменьшить текст
 help-text-usual = Обычный размер текста
+help-select-all = Выделить всё
+help-copy = Копировать
 help-search = Поиск в справке
 help-no-results = Ничего не найдено
 

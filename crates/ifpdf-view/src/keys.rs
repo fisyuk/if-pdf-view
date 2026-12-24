@@ -41,13 +41,36 @@ pub(crate) fn types_nothing(event: &KeyboardEvent) -> bool {
     !types && !edits
 }
 
+/// Which letter of select all, copy, cut and paste a key press is, whatever is held with it: by the
+/// character A, C, V or X in either case and, where the layout gives a character outside ASCII, by
+/// the key at that place, so a chord is the same under a Russian layout; the toolkit goes by the
+/// character alone. An ASCII character counts as itself: a layout may have a full stop on the key V.
+pub(crate) fn letter(event: &KeyboardEvent) -> Option<Key> {
+    if event.state != KeyState::Down {
+        return None;
+    }
+    let Logical::Character(text) = &event.key else {
+        return None;
+    };
+    if !text.is_ascii() {
+        return key(event).filter(|key| matches!(key, Key::A | Key::C | Key::V | Key::X));
+    }
+    match text.to_ascii_lowercase().as_str() {
+        "a" => Some(Key::A),
+        "c" => Some(Key::C),
+        "v" => Some(Key::V),
+        "x" => Some(Key::X),
+        _ => None,
+    }
+}
+
 /// Whether the widget that has the keys is a text field's, in any window.
 pub(crate) fn in_text(root: &RenderRoot) -> bool {
     let focused = root.focused_widget().and_then(|id| root.get_widget(id));
     focused.is_some_and(|widget| widget.downcast::<TextArea<true>>().is_some())
 }
 
-fn mods(modifiers: Modifiers) -> Mods {
+pub(crate) fn mods(modifiers: Modifiers) -> Mods {
     let (primary, control) = if cfg!(target_os = "macos") {
         (modifiers.meta(), modifiers.ctrl())
     } else {

@@ -23,29 +23,15 @@ pub(crate) enum Asked {
     Paste,
 }
 
-/// What a key pressed with Ctrl asks: by the character C, X or V in either case and, where the
-/// layout gives a character outside ASCII, by the key at that place, so a chord is the same under
-/// a Russian layout; the toolkit goes by the character alone. An ASCII character counts as itself:
-/// a layout may have a full stop on the key V.
+/// What a key pressed with Ctrl asks, by [`crate::keys::letter`].
 pub(crate) fn asked(event: &KeyboardEvent) -> Option<Asked> {
-    if event.state != KeyState::Down || !event.modifiers.ctrl() {
+    if !event.modifiers.ctrl() {
         return None;
     }
-    let Logical::Character(text) = &event.key else {
-        return None;
-    };
-    if !text.is_ascii() {
-        return match crate::keys::of(event)?.1.key {
-            Key::C => Some(Asked::Copy),
-            Key::X => Some(Asked::Cut),
-            Key::V => Some(Asked::Paste),
-            _ => None,
-        };
-    }
-    match text.to_ascii_lowercase().as_str() {
-        "c" => Some(Asked::Copy),
-        "x" => Some(Asked::Cut),
-        "v" => Some(Asked::Paste),
+    match crate::keys::letter(event)? {
+        Key::C => Some(Asked::Copy),
+        Key::X => Some(Asked::Cut),
+        Key::V => Some(Asked::Paste),
         _ => None,
     }
 }

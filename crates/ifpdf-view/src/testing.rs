@@ -1578,7 +1578,7 @@ fn button_event(button: Button, state: PointerState) -> PointerButtonEvent {
 }
 
 /// A press at `at`, where the pointer is, and its release.
-fn press_at<R: Widget>(
+pub(crate) fn press_at<R: Widget>(
     harness: &mut TestHarness<R>,
     at: Point,
     button: Button,
@@ -1590,7 +1590,7 @@ fn press_at<R: Widget>(
 }
 
 /// A button's press at `at`, where the pointer is.
-fn down_at<R: Widget>(
+pub(crate) fn down_at<R: Widget>(
     harness: &mut TestHarness<R>,
     at: Point,
     button: Button,
@@ -1602,7 +1602,7 @@ fn down_at<R: Widget>(
 }
 
 /// Its release.
-fn up_at<R: Widget>(
+pub(crate) fn up_at<R: Widget>(
     harness: &mut TestHarness<R>,
     at: Point,
     button: Button,

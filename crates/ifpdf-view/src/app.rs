@@ -2421,6 +2421,14 @@ impl Driver {
         let TextEvent::Keyboard(key) = event else {
             return;
         };
+        if self.kinds.fields(id) == Fields::Help
+            && let Some(own) = crate::help_window::key(ctx.render_root(id), key)
+        {
+            if let Some(text) = own.copy {
+                self.copy(id, text, ctx);
+            }
+            return;
+        }
         let Some((chord, key)) = crate::keys::of(key) else {
             return;
         };

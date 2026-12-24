@@ -7,9 +7,9 @@ use std::sync::{Arc, LazyLock};
 
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
-    AbsentRow, Availability, HelpTextStep, INKS, Key, Language, MAGNIFIER, Offer, Platform,
-    Registrar, RunContext, Session, TAPE, Text, TextKey, Unavailable, ViewExtension, ZOOM_IN,
-    chord_text, key_text,
+    AbsentRow, Availability, HELP_COPY, HELP_SELECT_ALL, HelpTextStep, INKS, Key, Language,
+    MAGNIFIER, Offer, Platform, Registrar, RunContext, Session, TAPE, Text, TextKey, Unavailable,
+    ViewExtension, ZOOM_IN, chord_text, key_text,
 };
 use ifpdf_view_extension as wire;
 use ifpdf_view_help::site::{self, Drawn, Pictures, Stamp};
@@ -398,13 +398,15 @@ fn generated() {
             .flatten()
             .map(|row| row[1].iter().filter(|span| span.key).count())
             .sum();
-        assert_eq!(marked, shown.len() + 4 + 3, "{platform:?}: a mark per key");
+        assert_eq!(marked, shown.len() + 4 + 5, "{platform:?}: a mark per key");
         let mut rows = tables(&blocks);
-        let own: Vec<String> = (rows.split_off(rows.len() - 3).into_iter())
+        let own: Vec<String> = (rows.split_off(rows.len() - 5).into_iter())
             .map(|row| row[1].clone())
             .collect();
-        let steps = HelpTextStep::ALL.map(|step| chord_text(step.chords()[0], platform));
-        assert_eq!(own, steps, "{platform:?}: the Help window's keys");
+        let steps = HelpTextStep::ALL.map(|step| step.chords()[0]);
+        let chords = steps.into_iter().chain([HELP_SELECT_ALL, HELP_COPY]);
+        let chords: Vec<String> = chords.map(|chord| chord_text(chord, platform)).collect();
+        assert_eq!(own, chords, "{platform:?}: the Help window's keys");
         let (arrows, chords): (Vec<_>, Vec<_>) = rows
             .into_iter()
             .partition(|row| row[0] == cx.message("help-keys-point"));

@@ -12,21 +12,26 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::{
-    HELP_TEXT, HELP_TEXT_SIZE, HelpTextStep, Icon, Invocation, Language, Offer, Platform,
-    Registrar, Session, TextKey, Texts, chord_text,
+    Chord, HELP_COPY, HELP_SELECT_ALL, HELP_TEXT, HELP_TEXT_SIZE, HelpTextStep, Icon, Invocation,
+    Language, Offer, Platform, Registrar, Session, TextKey, Texts, chord_text,
 };
 use ifpdf_view_help::{Block, Context, Help, Page, Span as Run};
 use masonry::accesskit::{self, Node, NodeId, Role};
+use masonry::app::RenderRoot;
 use masonry::core::{
-    AccessCtx, BrushIndex, ChildrenIds, ErasedAction, EventCtx, LayoutCtx, MeasureCtx, NewWidget,
-    PaintCtx, PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx,
-    StyleProperty, StyleSet, Widget, WidgetId, WidgetMut, WidgetPod, WidgetTag, render_text,
+    AccessCtx, BrushIndex, ChildrenIds, CursorIcon, ErasedAction, EventCtx, KeyboardEvent,
+    LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerButton, PointerButtonEvent, PointerEvent,
+    PointerState, PointerUpdate, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx,
+    StyleProperty, StyleSet, Update, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod, WidgetTag,
+    render_text,
 };
+use masonry::dpi::LogicalPosition;
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, Circle, Point, Rect, Size, Stroke};
 use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
 use masonry::parley::{
-    Cluster, FontContext, FontWeight, Layout, LayoutContext, LineHeight, OverflowWrap,
+    Affinity, Cluster, Cursor, FontContext, FontWeight, Layout, LayoutContext, LineHeight,
+    OverflowWrap, Selection as Bounds,
 };
 use masonry::peniko::{Brush, Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use masonry::properties::{ContentColor, Padding};
@@ -37,11 +42,13 @@ use tracing::{Span, trace_span};
 
 use crate::content::SECONDARY;
 use crate::help_pictures::{Asked, Cache, Runner};
+use crate::help_select::{self, Measure, Selection, Spot, Taken, Words};
 use crate::scene::Picture;
 use crate::settings_window::WINDOW;
 use crate::view::Tree;
 use crate::widgets::icon::{CURRENT, IconButton, Pressed};
 use crate::widgets::scroll::Scroll;
+use crate::widgets::sortable::THRESHOLD;
 use crate::widgets::tip::Side;
 
 /// The window's first size and its least.
@@ -81,6 +88,14 @@ const BADGE: f64 = 10.0;
 const BADGE_LINE: f64 = 1.5;
 /// The height of a picture that will not draw.
 const UNAVAILABLE: f64 = 80.0;
+/// A drag past the box's upper or lower edge scrolls the page so fast, logical pixels a second, and
+/// so much faster for each pixel past it. The edge is this far inside the box, or in a window on the
+/// whole screen nothing would lie past it.
+const PULL: f64 = 200.0;
+const PULL_MORE: f64 = 10.0;
+const EDGE: f64 = 2.0;
+/// The longest time one step of that scroll makes up for, seconds.
+const PULL_STEP: f64 = 0.05;
 /// How often the window asks a round while a picture draws.
 const POLL: Duration = Duration::from_millis(100);
 
@@ -256,8 +271,20 @@ impl Item {
     }
 }
 
-/// A text laid: where, its layout, its links' byte ranges and pages.
+/// Which text of the sheet a laid one is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// The item's words, or those of its cell.
+    Words { item: usize, cell: usize },
+    /// The mark of a list's item.
+    Mark { item: usize },
+    /// No text of the page: "Picture unavailable".
+    Nothing,
+}
+
+/// A text laid: which, where, its layout, its links' byte ranges and pages.
 struct Laid {
+    of: Of,
     at: Point,
     layout: Layout<BrushIndex>,
     links: Vec<(Range<usize>, String)>,
@@ -299,6 +326,15 @@ impl Sheet_ {
         let (from, to) = (*self.edges.get(stretch)?, *self.edges.get(stretch + 1)?);
         let share = (y - from) / (to - from);
         Some(Place { stretch, share })
+    }
+
+    /// The item `y` from the top stands in; above it, below it or between two, the next one, with
+    /// `false`.
+    fn item(&self, y: f64) -> (usize, bool) {
+        // The top margin, then the gap above each item and the item, then the bottom margin.
+        let stretch = self.edges.partition_point(|edge| *edge <= y).max(1) - 1;
+        let inside = stretch >= 2 && stretch % 2 == 0 && stretch + 2 < self.edges.len();
+        (stretch.saturating_sub(1) / 2, inside)
     }
 
     /// How far `place` is from the top.
@@ -351,10 +387,25 @@ impl Badge {
     }
 }
 
+/// The press being held in a sheet.
+struct Held {
+    /// Where in the window the press fell, and where the pointer is.
+    at: Point,
+    pointer: Point,
+    /// The link it opens when let go, as [`Sheet::link_at`] has it.
+    link: Option<(Range<usize>, String)>,
+    /// Whether it went [`THRESHOLD`] away: a drag for good, which opens nothing.
+    dragged: bool,
+}
+
 /// A column of texts, table rows and pictures, its links pressed by the pointer; the page and the
-/// contents are each one, in a scroll.
+/// contents are each one, in a scroll. The page's words are selected too.
 pub(crate) struct Sheet {
     items: Vec<Item>,
+    /// The words of the page's texts, in the order of reading; of the contents, none.
+    texts: Vec<Words>,
+    /// What is selected of them: empty after a mere press, none before one on this page.
+    selection: Option<Selection>,
     /// The scene and the accessibility node of every picture, in the items' order. Beside the
     /// items, which are built anew at each show: a node that changes loses a screen reader's place.
     pictures: Vec<(String, NodeId)>,
@@ -366,22 +417,47 @@ pub(crate) struct Sheet {
     /// How many times larger than usual its texts and the gaps above them are.
     size: f64,
     laid: Option<Sheet_>,
-    /// The link under the press being held, as [`Sheet::link_at`] has it.
-    pressed: Option<(Range<usize>, String)>,
+    /// Its own height, as laid out.
+    tall: f64,
+    held: Option<Held>,
+    /// The scroll the page stands in; its box in the window and its offset, as it told last.
+    scroll: Option<WidgetId>,
+    seen: Option<(Rect, f64)>,
 }
 
 impl Sheet {
     fn new(name: String, role: Role) -> Sheet {
         Sheet {
             items: Vec::new(),
+            texts: Vec::new(),
+            selection: None,
             pictures: Vec::new(),
             name,
             role,
             line: (role == Role::Document).then_some(PAGE_LINE),
             size: 1.0,
             laid: None,
-            pressed: None,
+            tall: 0.0,
+            held: None,
+            scroll: None,
+            seen: None,
         }
+    }
+
+    /// Takes `items`; the selection and the held press go with a page of other texts.
+    fn hold(&mut self, items: Vec<Item>) {
+        let texts = if self.role == Role::Document {
+            words(&items)
+        } else {
+            Vec::new()
+        };
+        if self.texts != texts {
+            self.selection = None;
+            self.held = None;
+        }
+        self.texts = texts;
+        self.items = items;
+        self.laid = None;
     }
 
     fn set(this: &mut WidgetMut<'_, Sheet>, items: Vec<Item>, name: String, size: f64) {
@@ -398,10 +474,9 @@ impl Sheet {
                 (scene.clone(), id)
             })
             .collect();
-        this.widget.items = items;
+        this.widget.hold(items);
         this.widget.name = name;
         this.widget.size = size;
-        this.widget.laid = None;
         this.ctx.request_layout();
         this.ctx.request_render();
         this.ctx.request_accessibility_update();
@@ -426,7 +501,7 @@ impl Sheet {
         };
         let mut y = MARGIN;
         sheet.edges.extend([0.0, y]);
-        for item in &self.items {
+        for (n, item) in self.items.iter().enumerate() {
             let (Item::Text { before, .. }
             | Item::Row { before, .. }
             | Item::Picture { before, .. }) = item;
@@ -464,6 +539,7 @@ impl Sheet {
                         let top = y + pad + baseline(&layout) - baseline(&mark);
                         let at = Point::new(x - f64::from(mark.width()) - PAD, top);
                         sheet.texts.push(Laid {
+                            of: Of::Mark { item: n },
                             at,
                             layout: mark,
                             links: Vec::new(),
@@ -475,6 +551,7 @@ impl Sheet {
                         sheet.grounds.push((rect, *color));
                     }
                     sheet.texts.push(Laid {
+                        of: Of::Words { item: n, cell: 0 },
                         at: Point::new(x, y + pad),
                         layout,
                         links,
@@ -491,12 +568,18 @@ impl Sheet {
                         line: self.line,
                     };
                     let mut tallest: f64 = 0.0;
-                    for (n, cell) in cells.iter().enumerate() {
+                    for (k, cell) in cells.iter().enumerate() {
                         let room = (column - 2.0 * CELL.0).max(10.0);
                         let (layout, links) = rich(font, cx, cell, style, Some(room));
                         tallest = tallest.max(f64::from(layout.height()));
-                        let at = Point::new(MARGIN + n as f64 * column + CELL.0, y + CELL.1);
-                        sheet.texts.push(Laid { at, layout, links });
+                        let at = Point::new(MARGIN + k as f64 * column + CELL.0, y + CELL.1);
+                        let of = Of::Words { item: n, cell: k };
+                        sheet.texts.push(Laid {
+                            of,
+                            at,
+                            layout,
+                            links,
+                        });
                     }
                     let bottom = y + tallest + 2.0 * CELL.1;
                     if *head {
@@ -562,6 +645,7 @@ impl Sheet {
                                 rect.center().y - f64::from(layout.height()) / 2.0,
                             );
                             sheet.texts.push(Laid {
+                                of: Of::Nothing,
                                 at,
                                 layout,
                                 links: Vec::new(),
@@ -602,6 +686,223 @@ impl Sheet {
                 .cloned()
         })
     }
+
+    /// The words of item `item` at `at`, laid: in a table's row the cell of that column.
+    fn text_at(&self, item: usize, at: Point) -> Option<&Laid> {
+        let laid = self.laid.as_ref()?;
+        let texts = (laid.texts.iter())
+            .filter(|text| matches!(text.of, Of::Words { item: of, .. } if of == item));
+        let mut found = None;
+        for text in texts {
+            if found.is_none() || text.at.x - CELL.0 <= at.x {
+                found = Some(text);
+            }
+        }
+        found
+    }
+
+    /// What of the page is under `at` by `measure`; an empty stretch by the character, and between
+    /// two texts, where it is the start of the next one; past the last, its end.
+    fn under(&self, at: Point, measure: Measure) -> Option<Range<Spot>> {
+        let (item, inside) = self.laid.as_ref()?.item(at.y);
+        let text = inside.then(|| self.text_at(item, at)).flatten();
+        let Some((text, words)) = text.and_then(|text| Some((text, self.words(text)?))) else {
+            let next = self.texts.partition_point(|text| text.item < item);
+            let spot = match self.texts.get(next) {
+                Some(text) => text.spot(0),
+                None => self.texts.last()?.spot(usize::MAX),
+            };
+            return Some(spot..spot);
+        };
+        let x = (at.x - text.at.x) as f32;
+        let last = (text.layout.height() - 0.5).max(0.0);
+        let y = ((at.y - text.at.y) as f32).clamp(0.0, last);
+        let bytes = match measure {
+            Measure::Character => {
+                let index = Cursor::from_point(&text.layout, x, y).index();
+                index..index
+            }
+            Measure::Word => Bounds::word_from_point(&text.layout, x, y).text_range(),
+            Measure::Whole => 0..usize::MAX,
+        };
+        Some(words.spot(bytes.start)..words.spot(bytes.end))
+    }
+
+    /// The words a laid text shows.
+    fn words(&self, text: &Laid) -> Option<&Words> {
+        let Of::Words { item, cell } = text.of else {
+            return None;
+        };
+        let place = |text: &Words| (text.item, text.cell);
+        let n = self.texts.binary_search_by_key(&(item, cell), place).ok()?;
+        self.texts.get(n)
+    }
+
+    /// Where in the sheet the pointer is, brought to the nearest edge of the scroll's box: nothing
+    /// is selected that was not seen. `None` in no scroll.
+    fn inside(&self, pointer: Point) -> Option<Point> {
+        let (view, offset) = self.seen?;
+        let x = pointer.x.clamp(view.x0, view.x1.max(view.x0));
+        let y = pointer.y.clamp(view.y0, (view.y1 - 1.0).max(view.y0));
+        Some(Point::new(x - view.x0, y - view.y0 + offset))
+    }
+
+    /// The left button pressed on the page, the `count`th time in a row.
+    fn press(&mut self, pointer: Point, at: Point, count: u8, shift: bool) {
+        if count > 1 && self.selection.is_none() {
+            // The first press of the series fell on another page.
+            return;
+        }
+        let measure = match count {
+            2 => Measure::Word,
+            3 => Measure::Whole,
+            _ => Measure::Character,
+        };
+        let Some(under) = self.under(at, measure) else {
+            return;
+        };
+        let first = measure == Measure::Character;
+        let goes_on = match &mut self.selection {
+            Some(selection) if first && shift => {
+                selection.reach(under);
+                true
+            }
+            selection => {
+                *selection = Some(Selection::new(measure, under));
+                false
+            }
+        };
+        self.held = Some(Held {
+            at: pointer,
+            pointer,
+            link: self.link_at(at).filter(|_| first && !goes_on),
+            dragged: false,
+        });
+    }
+
+    /// The selection goes on to `at`; whether it is another.
+    fn reach(&mut self, at: Point) -> bool {
+        let Some(measure) = self.selection.as_ref().map(Selection::measure) else {
+            return false;
+        };
+        let under = self.under(at, measure);
+        let selection = self.selection.as_mut().zip(under);
+        selection.is_some_and(|(selection, under)| selection.reach(under))
+    }
+
+    /// How fast the drag scrolls the page down now, logical pixels a second; none with the pointer
+    /// not past an edge, or no page left that way.
+    fn pull(&self) -> Option<f64> {
+        let held = self.held.as_ref().filter(|held| held.dragged)?;
+        let (view, offset) = self.seen?;
+        let above = view.y0 + EDGE - held.pointer.y;
+        let below = held.pointer.y - (view.y1 - EDGE);
+        let speed = |past: f64| PULL + PULL_MORE * past;
+        if above > 0.0 && offset > 0.0 {
+            Some(-speed(above))
+        } else if below > 0.0 && offset + view.height() + 0.01 < self.tall {
+            Some(speed(below))
+        } else {
+            None
+        }
+    }
+
+    /// Told by the scroll around it of its box and offset: a drag goes on over what moved under the
+    /// pointer, whoever scrolled it.
+    fn told(mut sheet: WidgetMut<'_, dyn Widget>, view: Rect, offset: f64) {
+        let mut sheet = sheet.downcast::<Sheet>();
+        sheet.widget.seen = Some((view, offset));
+        let held = sheet.widget.held.as_ref().filter(|held| held.dragged);
+        let Some(pointer) = held.map(|held| held.pointer) else {
+            return;
+        };
+        let at = sheet.widget.inside(pointer);
+        if at.is_some_and(|at| sheet.widget.reach(at)) {
+            sheet.ctx.request_paint_only();
+        }
+        if sheet.widget.pull().is_some() {
+            sheet.ctx.request_anim_frame();
+        }
+    }
+
+    /// What is taken of the page.
+    fn taken(&self) -> Vec<Taken> {
+        let selection = self.selection.as_ref();
+        selection.map_or_else(Vec::new, |selection| {
+            help_select::taken(&self.texts, selection)
+        })
+    }
+
+    /// The text of the selection; none when it takes nothing.
+    fn copied(&self) -> Option<String> {
+        let text = help_select::copied(&self.texts, &self.taken());
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// The boxes the selection is drawn as: of the taken stretches and marks, those that are copied.
+    fn selected(&self) -> Vec<Rect> {
+        let mut boxes = Vec::new();
+        let Some(laid) = &self.laid else {
+            return boxes;
+        };
+        let taken = self.taken();
+        let mut taken = taken.iter().peekable();
+        for text in &laid.texts {
+            let Some(next) = taken.peek() else {
+                break;
+            };
+            match text.of {
+                Of::Mark { item } if item == next.item && next.mark => {
+                    let layout = &text.layout;
+                    let size = Size::new(f64::from(layout.width()), f64::from(layout.height()));
+                    boxes.push(Rect::from_origin_size(text.at, size));
+                }
+                Of::Words { item, cell } if (item, cell) == (next.item, next.cell) => {
+                    let end = |byte, side| Cursor::from_byte_index(&text.layout, byte, side);
+                    let start = end(next.bytes.start, Affinity::Downstream);
+                    let end = end(next.bytes.end, Affinity::Upstream);
+                    Bounds::new(start, end).geometry_with(&text.layout, |line, _| {
+                        let line = Rect::new(line.x0, line.y0, line.x1, line.y1);
+                        boxes.push(line + text.at.to_vec2());
+                    });
+                    taken.next();
+                }
+                _ => {}
+            }
+        }
+        boxes
+    }
+}
+
+/// The words of the texts of `items`, in the order of reading; a picture has none.
+fn words(items: &[Item]) -> Vec<Words> {
+    let mut texts = Vec::new();
+    for (item, line) in items.iter().enumerate() {
+        match line {
+            Item::Text { runs, marker, .. } => texts.push(Words {
+                item,
+                cell: 0,
+                words: ifpdf_view_help::spans_text(runs),
+                mark: marker.clone(),
+            }),
+            Item::Row { cells, .. } => {
+                texts.extend(cells.iter().enumerate().map(|(cell, runs)| Words {
+                    item,
+                    cell,
+                    words: ifpdf_view_help::spans_text(runs),
+                    mark: None,
+                }));
+            }
+            Item::Picture { .. } => {}
+        }
+    }
+    texts
+}
+
+/// Where in the window the pointer is, logical pixels.
+fn pointer(ctx: &EventCtx<'_>, state: &PointerState) -> Point {
+    let LogicalPosition { x, y } = state.position.to_logical(ctx.scale_factor());
+    Point::new(x, y)
 }
 
 /// How a text is laid: its size, weight, brush, and whether its links look as links.
@@ -688,23 +989,115 @@ impl Widget for Sheet {
         _props: &mut PropertiesMut<'_>,
         event: &PointerEvent,
     ) {
+        // The left button, or none named, as a touch; any other does nothing here.
+        let left =
+            |button: Option<PointerButton>| matches!(button, None | Some(PointerButton::Primary));
         match event {
-            PointerEvent::Down(down) => {
-                let at = ctx.local_position(down.state.position);
-                self.pressed = self.link_at(at);
-                if self.pressed.is_some() {
+            PointerEvent::Down(down) if left(down.button) => {
+                let pointer = pointer(ctx, &down.state);
+                let at = ctx.to_local(pointer);
+                self.held = None;
+                if self.role == Role::Document {
+                    let shift = down.state.modifiers.shift();
+                    self.press(pointer, at, down.state.count, shift);
+                    ctx.request_paint_only();
+                } else if let Some(link) = self.link_at(at) {
+                    self.held = Some(Held {
+                        at: pointer,
+                        pointer,
+                        link: Some(link),
+                        dragged: false,
+                    });
+                }
+                if self.held.is_some() {
                     ctx.capture_pointer();
                 }
             }
-            PointerEvent::Up(PointerButtonEvent { state, .. }) if ctx.is_active() => {
+            PointerEvent::Move(PointerUpdate { current: state, .. })
+                if ctx.is_active() && self.role == Role::Document =>
+            {
+                let pointer = pointer(ctx, state);
+                let Some(held) = &mut self.held else {
+                    return;
+                };
+                held.pointer = pointer;
+                held.dragged |= (pointer - held.at).hypot() > THRESHOLD;
+                if !held.dragged {
+                    return;
+                }
+                let at = self.inside(pointer);
+                if self.reach(at.unwrap_or_else(|| ctx.to_local(pointer))) {
+                    ctx.request_paint_only();
+                }
+                if self.pull().is_some() {
+                    ctx.request_anim_frame();
+                }
+            }
+            PointerEvent::Up(PointerButtonEvent { button, state, .. })
+                if ctx.is_active() && left(*button) =>
+            {
                 // Let go over another link, it opens nothing, as a `Link`.
                 let at = ctx.local_position(state.position);
-                let pressed = self.pressed.take();
-                if let Some(link) = pressed.filter(|link| self.link_at(at).as_ref() == Some(link)) {
+                let link = (self.held.take())
+                    .filter(|held| !held.dragged)
+                    .and_then(|held| held.link);
+                if let Some(link) = link.filter(|link| self.link_at(at).as_ref() == Some(link)) {
                     ctx.submit_action::<Open>(Open(link.1));
                 }
             }
             _ => {}
+        }
+    }
+
+    fn on_anim_frame(
+        &mut self,
+        ctx: &mut UpdateCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        interval: u64,
+    ) {
+        let (Some(scroll), Some(speed)) = (self.scroll, self.pull()) else {
+            return;
+        };
+        let by = speed * Duration::from_nanos(interval).as_secs_f64().min(PULL_STEP);
+        ctx.mutate_later(scroll, move |mut scroll| {
+            Scroll::by(&mut scroll.downcast::<Scroll<Sheet>>(), by);
+        });
+        ctx.request_anim_frame();
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        match event {
+            // The one time the toolkit tells what a widget stands in.
+            Update::WidgetAdded if self.role == Role::Document => {
+                self.scroll = ctx.nearest_ancestor::<Scroll<Sheet>>().map(|(_, id)| id);
+                let own = ctx.widget_id();
+                if let Some(scroll) = self.scroll {
+                    ctx.mutate_later(scroll, move |mut scroll| {
+                        let mut scroll = scroll.downcast::<Scroll<Sheet>>();
+                        Scroll::tell(&mut scroll, Some((own, Sheet::told)));
+                    });
+                }
+            }
+            // The one end of every held press: let go, the window left, another button let go.
+            Update::ActiveChanged(false) => self.held = None,
+            _ => {}
+        }
+    }
+
+    /// A text cursor over a text of the page and during a drag; over a link the arrow, as over a
+    /// `Link`.
+    fn get_cursor(&self, ctx: &QueryCtx<'_>, pos: Point) -> CursorIcon {
+        let at = ctx.to_local(pos);
+        let on_text = || {
+            let place = self.laid.as_ref().map(|laid| laid.item(at.y));
+            place.is_some_and(|(item, inside)| inside && self.text_at(item, at).is_some())
+        };
+        let dragged = self.held.as_ref().is_some_and(|held| held.dragged);
+        let page = self.role == Role::Document;
+        if dragged || (page && self.link_at(at).is_none() && on_text()) {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Default
         }
     }
 
@@ -733,6 +1126,7 @@ impl Widget for Sheet {
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
         let (font, layout) = ctx.text_contexts();
         self.lay(font, layout, size.width);
+        self.tall = size.height;
     }
 
     fn paint(
@@ -746,6 +1140,9 @@ impl Widget for Sheet {
         };
         for (rect, color) in &laid.grounds {
             painter.fill_rect(*rect, *color);
+        }
+        for rect in self.selected() {
+            painter.fill_rect(rect, CURRENT);
         }
         for (from, to) in &laid.rules {
             let line = masonry::kurbo::Line::new(*from + (0.0, 0.5), *to + (0.0, 0.5));
@@ -1542,6 +1939,38 @@ pub(crate) fn ask_size(state: &State, step: HelpTextStep) -> Option<Invocation> 
     })
 }
 
+/// What a key of the window's own ([`key`]) asks further.
+pub(crate) struct Own {
+    /// The text to put on the clipboard.
+    pub copy: Option<String>,
+}
+
+/// A key press that no widget of the window took: all of the page selected, or the text of the
+/// selection given to be copied; none for any other, and while a text field has the keys, also when
+/// it lets one go by, as when an input method composes. A held key copies once, as in a field.
+pub(crate) fn key(root: &mut RenderRoot, event: &KeyboardEvent) -> Option<Own> {
+    let chord = Chord::new(
+        crate::keys::mods(event.modifiers),
+        crate::keys::letter(event)?,
+    );
+    if crate::keys::in_text(root) {
+        return None;
+    }
+    let copy = match chord {
+        HELP_SELECT_ALL => {
+            root.edit_widget_with_tag(PAGE, |mut sheet| {
+                sheet.widget.selection = help_select::all(&sheet.widget.texts);
+                sheet.ctx.request_paint_only();
+            });
+            None
+        }
+        HELP_COPY if event.repeat => None,
+        HELP_COPY => root.edit_widget_with_tag(PAGE, |sheet| sheet.widget.copied()),
+        _ => return None,
+    };
+    Some(Own { copy })
+}
+
 /// A press or a typed key of the window's own: back, forward, `EN | RU`, a link, the search; the
 /// command a button of the text's size asks for.
 pub(crate) fn act(
@@ -1605,13 +2034,14 @@ mod tests {
     use std::time::Instant;
 
     use ifpdf_view_commands::{
-        HELP_TEXT_SIZE, Invocation, Language, Platform, Registrar, ViewExtension,
+        Button, HELP_TEXT_SIZE, Invocation, Language, Platform, Registrar, ViewExtension,
     };
     use ifpdf_view_help::{Help, Span as Run};
     use masonry::accesskit::{Role, TreeId};
+    use masonry::core::keyboard::{Code, Key as Logical, KeyState};
     use masonry::core::{
-        BrushIndex, ErasedAction, FromDynWidget, NewWidget, PointerButton, Widget, WidgetMut,
-        WidgetTag,
+        BrushIndex, ErasedAction, FromDynWidget, KeyboardEvent, Modifiers, NewWidget,
+        PointerButton, Widget, WidgetMut, WidgetTag,
     };
     use masonry::kurbo::{Point, Rect, Vec2};
     use masonry::parley::{Affinity, Cursor, Layout, Selection};
@@ -1620,14 +2050,15 @@ mod tests {
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
 
     use super::{
-        BACK, CELL, CONTENTS_SCROLL, CONTENTS_SHEET, ENGLISH, FORWARD, HEADING_SIZE, HelpRoot,
-        INDENT, Item, LARGER, MARGIN, Made, Open, PAGE, PAGE_SCROLL, RUSSIAN, SEARCH_FIELD,
-        SMALLER, Sheet, Shown, State, TEXT_SIZE, act, baseline, go, refresh, root, show, text,
+        BACK, BAR, CELL, CONTENTS_SCROLL, CONTENTS_SHEET, ENGLISH, FORWARD, HEADING_SIZE, HelpRoot,
+        INDENT, Item, LARGER, MARGIN, Made, Of, Open, PAGE, PAGE_SCROLL, RUSSIAN, SEARCH_FIELD,
+        SMALLER, Sheet, Shown, State, TEXT_SIZE, act, baseline, go, key, refresh, root, show, text,
     };
     use crate::help_pictures::{Asked, Cache, Runner};
     use crate::scene::Picture;
     use crate::settings_window::WINDOW;
     use crate::shell::Shell;
+    use crate::testing::{down_at, press_at, up_at};
     use crate::view::tests::Stub;
     use crate::widgets::icon::{IconButton, Pressed};
     use crate::widgets::scroll::Scroll;
@@ -1684,10 +2115,9 @@ mod tests {
         }
     }
 
-    /// the page of every block kind, English, Linux, 900 × 600; its picture kept, so its
-    /// two callouts' badges stand at their points.
-    #[test]
-    fn help_1_page() {
+    /// The page of every block kind, English, Linux, 900 × 600; its picture kept, so its two
+    /// callouts' badges stand at their points.
+    fn pictured() -> TestHarness<HelpRoot> {
         let mut registrar = Registrar::new();
         registrar
             .add(&ViewExtension)
@@ -1728,7 +2158,32 @@ mod tests {
             1.0,
         );
         assert_eq!(state.page, "blocks", "the page covering the tool");
+        harness
+    }
+
+    /// the page as it opens.
+    #[test]
+    fn help_1_page() {
+        let mut harness = pictured();
         assert_render_snapshot!(harness, "help_1_page");
+    }
+
+    /// a selection from the paragraph to the note, its ground over the head's
+    /// and the note's and under the texts, a list's marks in it.
+    #[test]
+    fn help_2_selected() {
+        let mut harness = pictured();
+        let note = items(&mut harness, |item| {
+            matches!(
+                item,
+                Item::Text {
+                    ground: Some(_),
+                    ..
+                }
+            )
+        })[0];
+        select(&mut harness, (1, 0, 0), (note, 0, usize::MAX));
+        assert_render_snapshot!(harness, "help_2_selected");
     }
 
     /// The window of `help` in English, `size` logical pixels, not opened at a page yet; the
@@ -1766,6 +2221,79 @@ mod tests {
             .add(&ViewExtension)
             .expect("View's extension registers");
         Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None).expect("the shell starts")
+    }
+
+    /// The window of the fixture at its page of every block kind.
+    fn blocks(shell: &Shell, size: (u32, u32)) -> (TestHarness<HelpRoot>, State) {
+        let (mut harness, mut state) = window(shell, fixture(), size);
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        let session = shell.session();
+        go(
+            &mut harness,
+            &mut state,
+            session,
+            registrar,
+            texts,
+            "blocks",
+            1.0,
+        );
+        (harness, state)
+    }
+
+    /// The page's items that are `such`.
+    fn items(harness: &mut TestHarness<HelpRoot>, such: impl Fn(&Item) -> bool) -> Vec<usize> {
+        harness.edit_widget(PAGE, |sheet| {
+            let items = sheet.widget.items.iter().enumerate();
+            items
+                .filter(|(_, item)| such(item))
+                .map(|(n, _)| n)
+                .collect()
+        })
+    }
+
+    /// The words of a text of the page.
+    fn words_of(harness: &mut TestHarness<HelpRoot>, item: usize, cell: usize) -> String {
+        harness.edit_widget(PAGE, |sheet| {
+            let mut texts = sheet.widget.texts.iter();
+            let text = texts.find(|text| (text.item, text.cell) == (item, cell));
+            text.expect("a text there").words.clone()
+        })
+    }
+
+    /// Where in the window the cursor stands before byte `byte` of a text of the page (item, cell,
+    /// byte), by the layout's own geometry.
+    fn point(
+        harness: &mut TestHarness<HelpRoot>,
+        (item, cell, byte): (usize, usize, usize),
+    ) -> Point {
+        harness.edit_widget(PAGE, |sheet| {
+            let laid = sheet.widget.laid.as_ref().expect("the sheet is laid out");
+            let mut texts = laid.texts.iter();
+            let text = texts.find(|text| text.of == Of::Words { item, cell });
+            let text = text.expect("a text there");
+            let cursor = Cursor::from_byte_index(&text.layout, byte, Affinity::Downstream);
+            let line = cursor.geometry(&text.layout, 0.0);
+            let at = Point::new(line.x0, line.y0.midpoint(line.y1));
+            sheet.ctx.to_window(at + text.at.to_vec2())
+        })
+    }
+
+    /// The left button pressed at one place of the page, dragged to another and let go.
+    fn select(
+        harness: &mut TestHarness<HelpRoot>,
+        from: (usize, usize, usize),
+        to: (usize, usize, usize),
+    ) {
+        let (from, to) = (point(harness, from), point(harness, to));
+        harness.mouse_move(from);
+        down_at(harness, from, Button::Primary, false, 1);
+        harness.mouse_move(to);
+        up_at(harness, to, Button::Primary, false, 1);
+    }
+
+    /// What Copy would give.
+    fn copied(harness: &mut TestHarness<HelpRoot>) -> Option<String> {
+        harness.edit_widget(PAGE, |sheet| sheet.widget.copied())
     }
 
     /// The text's size set by its command, then a round.
@@ -1930,11 +2458,11 @@ mod tests {
     fn a_word_wider_than_its_column_breaks() {
         let cells = ["Overprinting", "PANTONE", "misregistration", "Trim"];
         let mut sheet = Sheet::new("table".to_string(), Role::Document);
-        sheet.items = vec![Item::Row {
+        sheet.hold(vec![Item::Row {
             cells: cells.map(|word| vec![Run::plain(word)]).to_vec(),
             head: false,
             before: 0.0,
-        }];
+        }]);
         let root = NewWidget::new(sheet);
         let harness = TestHarness::create_with_size(default_property_set(), root, (320, 200));
         let root = harness.root_widget();
@@ -2257,7 +2785,7 @@ mod tests {
                 .marker(Some(marker.to_string()))
         };
         let mut sheet = Sheet::new("lists".to_string(), Role::Document);
-        sheet.items = vec![item("Inks", "1."), item(long, "2."), item(long, "•")];
+        sheet.hold(vec![item("Inks", "1."), item(long, "2."), item(long, "•")]);
         let root = NewWidget::new(sheet);
         let harness = TestHarness::create_with_size(default_property_set(), root, (320, 200));
         let root = harness.root_widget();
@@ -2280,7 +2808,7 @@ mod tests {
     fn a_link_is_where_it_stands() {
         let words = " of the page, its name and its color, is in the panel ";
         let mut sheet = Sheet::new("links".to_string(), Role::Document);
-        sheet.items = vec![
+        sheet.hold(vec![
             Item::text(
                 vec![Run::link("Tape Measure", "tape-measure")],
                 TEXT_SIZE,
@@ -2296,7 +2824,7 @@ mod tests {
                 TEXT_SIZE,
                 12.0,
             ),
-        ];
+        ]);
         let root = NewWidget::new(sheet);
         let mut harness = TestHarness::create_with_size(default_property_set(), root, (320, 200));
         let root = harness.root_widget();
@@ -2351,5 +2879,282 @@ mod tests {
             let opened = harness.pop_action::<Open>().map(|(Open(page), _)| page);
             assert_eq!(opened.as_deref(), page, "{pressed:?} to {released:?}");
         }
+
+        // up to 4 px from its press a link opens; a drag opens nothing, also
+        // when it comes back, nor does a press with Shift, which takes up to the link.
+        let selected = |harness: &mut TestHarness<Sheet>| {
+            harness.edit_root_widget(|sheet| sheet.widget.copied())
+        };
+        let opened = |harness: &mut TestHarness<Sheet>| {
+            harness.pop_action::<Open>().map(|(Open(page), _)| page)
+        };
+        let start = lower.center();
+        for (away, let_go, page) in [(3.0, 3.0, Some("start")), (6.0, 0.0, None)] {
+            harness.mouse_move(start);
+            down_at(&mut harness, start, Button::Primary, false, 1);
+            harness.mouse_move(start + (away, 0.0));
+            let end = start + (let_go, 0.0);
+            harness.mouse_move(end);
+            up_at(&mut harness, end, Button::Primary, false, 1);
+            assert_eq!(opened(&mut harness).as_deref(), page, "{away} px away");
+        }
+        let before = Point::new(upper.x0, upper.center().y);
+        let end = Point::new(lower.x1, start.y);
+        press_at(&mut harness, before, Button::Primary, false, 1);
+        press_at(&mut harness, end - (1.0, 0.0), Button::Primary, true, 1);
+        assert_eq!(
+            selected(&mut harness).as_deref(),
+            Some("Tape Measure\nStart")
+        );
+        let _ = opened(&mut harness);
+        press_at(&mut harness, start, Button::Primary, true, 1);
+        assert_eq!(opened(&mut harness), None, "with Shift");
+
+        // A later press of a series whose first opened another page finds no selection there.
+        harness.edit_root_widget(|mut sheet| {
+            let link = Item::text(vec![Run::link("Another page", "another")], TEXT_SIZE, 0.0);
+            Sheet::set(&mut sheet, vec![link], String::new(), 1.0);
+        });
+        let link = upper.center();
+        for count in [2, 4] {
+            press_at(&mut harness, link, Button::Primary, false, count);
+            let after = (opened(&mut harness), selected(&mut harness));
+            assert_eq!(after, (None, None), "press {count}");
+        }
+        press_at(&mut harness, link, Button::Primary, false, 1);
+        assert_eq!(opened(&mut harness).as_deref(), Some("another"));
+    }
+
+    /// what a press and a drag take, by the places of the layout.
+    #[test]
+    fn a_press_and_a_drag_select() {
+        let shell = shell();
+        let (mut harness, _state) = blocks(&shell, (1000, 1000));
+        let harness = &mut harness;
+        let paragraph = words_of(harness, 1, 0);
+        let rows = items(harness, |item| {
+            matches!(item, Item::Row { head: false, .. })
+        });
+        let cell = words_of(harness, rows[0], 1);
+        select(harness, (1, 0, 2), (rows[0], 1, 3));
+        let text = copied(harness).expect("a selection");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], &paragraph[2..]);
+        let first = words_of(harness, rows[0], 0);
+        assert_eq!(lines[lines.len() - 1], format!("{first}\t{}", &cell[..3]));
+
+        // The word "paragraph", from a place in it; the whole of it by a third press.
+        let press = |harness: &mut TestHarness<HelpRoot>, byte, shift, count| {
+            let at = point(harness, (1, 0, byte));
+            harness.mouse_move(at);
+            press_at(harness, at, Button::Primary, shift, count);
+            copied(harness)
+        };
+        let word = 2..11;
+        assert_eq!(&paragraph[word.clone()], "paragraph");
+        assert_eq!(press(harness, 5, false, 1), None);
+        assert_eq!(press(harness, 5, false, 2).as_deref(), Some("paragraph"));
+        assert_eq!(
+            press(harness, 0, true, 1).as_deref(),
+            Some(&paragraph[..11])
+        );
+        assert_eq!(press(harness, 5, false, 3), Some(paragraph.clone()));
+        assert_eq!(press(harness, 5, false, 1), None);
+        let on = press(harness, 20, true, 1);
+        assert_eq!(on.as_deref(), Some(&paragraph[5..20]), "after a click");
+
+        // Any other button leaves the selection, and ends a drag when let go.
+        let at = point(harness, (rows[0], 0, 0));
+        press_at(harness, at, Button::Secondary, false, 1);
+        assert_eq!(copied(harness), on);
+        let [from, to, then] = [2, 11, 20].map(|byte| point(harness, (1, 0, byte)));
+        down_at(harness, from, Button::Primary, false, 1);
+        harness.mouse_move(to);
+        press_at(harness, to, Button::Secondary, false, 1);
+        harness.mouse_move(then);
+        assert_eq!(copied(harness).as_deref(), Some("paragraph"));
+
+        // Between the paragraph and the heading under it.
+        let [low, high] = [(1, 0, paragraph.len()), (2, 0, 0)].map(|place| point(harness, place));
+        let gap = Point::new(low.x, low.y.midpoint(high.y));
+        for count in [1, 2, 3] {
+            press_at(harness, gap, Button::Primary, false, count);
+            assert_eq!(copied(harness), None, "press {count} in a gap");
+        }
+    }
+
+    /// the selection and a drag in progress stay at another size of the text
+    /// and when a picture becomes "Picture unavailable"; another page has none.
+    #[test]
+    fn a_selection_is_of_the_words() {
+        let mut shell = shell();
+        let (mut harness, mut state) = blocks(&shell, (1000, 2000));
+        let last = *items(&mut harness, |_| true).last().expect("items");
+        let end = words_of(&mut harness, last, 0).len();
+        let [from, to] = [(1, 0, 2), (last, 0, end)].map(|place| point(&mut harness, place));
+        harness.mouse_move(from);
+        down_at(&mut harness, from, Button::Primary, false, 1);
+        harness.mouse_move(to);
+        let text = copied(&mut harness).expect("a selection");
+        assert!(text.ends_with(&words_of(&mut harness, last, 0)), "{text}");
+        let boxes = |harness: &mut TestHarness<HelpRoot>| {
+            harness.edit_widget(PAGE, |sheet| sheet.widget.selected().last().copied())
+        };
+
+        (state.pictures).insert("two-callouts".to_string(), Shown::Unavailable);
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        show(&mut harness, &mut state, registrar, texts, false);
+        // The drag goes on from where the page moved to, and back over the same place.
+        let short = point(&mut harness, (last, 0, end - 1));
+        harness.mouse_move(short);
+        assert_ne!(copied(&mut harness).as_ref(), Some(&text), "the drag stays");
+        let to = point(&mut harness, (last, 0, end));
+        harness.mouse_move(to);
+        assert_eq!(copied(&mut harness).as_ref(), Some(&text));
+        up_at(&mut harness, to, Button::Primary, false, 1);
+        resize(&mut shell, (&mut harness, &mut state), 200);
+        assert_eq!(copied(&mut harness).as_ref(), Some(&text), "at 200 %");
+        let to = point(&mut harness, (last, 0, 0));
+        let drawn = boxes(&mut harness).expect("it is drawn");
+        let top = harness.edit_widget(PAGE, |sheet| sheet.ctx.to_local(to));
+        assert!(
+            (drawn.y0..drawn.y1).contains(&top.y),
+            "{drawn:?} at {top:?}"
+        );
+
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        go(
+            &mut harness,
+            &mut state,
+            shell.session(),
+            registrar,
+            texts,
+            "second",
+            1.0,
+        );
+        assert_eq!(copied(&mut harness), None, "another page");
+    }
+
+    /// Primary alone with A and with C, by the character or the key's place,
+    /// when no text field has the keys.
+    #[test]
+    fn the_keys_of_the_page() {
+        let shell = shell();
+        let (mut harness, _state) = blocks(&shell, (1000, 1000));
+        let primary = if cfg!(target_os = "macos") {
+            Modifiers::META
+        } else {
+            Modifiers::CONTROL
+        };
+        // Whether the key is the window's own, and the text it copies.
+        let press =
+            |harness: &mut TestHarness<HelpRoot>, (text, code): (&str, Code), modifiers, repeat| {
+                let event = KeyboardEvent {
+                    state: KeyState::Down,
+                    key: Logical::Character(text.into()),
+                    code,
+                    modifiers,
+                    repeat,
+                    ..KeyboardEvent::default()
+                };
+                key(harness.render_root(), &event).map(|own| own.copy)
+            };
+        let (a, c) = (("a", Code::KeyA), ("c", Code::KeyC));
+        let title = words_of(&mut harness, 0, 0);
+        for (a, c) in [(a, c), (("ф", Code::KeyA), ("с", Code::KeyC))] {
+            let at = point(&mut harness, (0, 0, 0));
+            press_at(&mut harness, at, Button::Primary, false, 1);
+            let nothing = press(&mut harness, c, primary, false);
+            assert_eq!(nothing, Some(None), "after a click");
+            assert_eq!(press(&mut harness, a, primary, false), Some(None));
+            let text = press(&mut harness, c, primary, false).flatten();
+            let text = text.expect("the page");
+            assert!(text.starts_with(&format!("{title}\nA paragraph")), "{text}");
+            assert_eq!(press(&mut harness, c, primary, true), Some(None), "held");
+        }
+        let shift = primary | Modifiers::SHIFT;
+        assert_eq!(press(&mut harness, ("A", Code::KeyA), shift, false), None);
+
+        harness.mouse_move_to_unchecked(SEARCH_FIELD);
+        harness.mouse_button_press(Some(PointerButton::Primary));
+        harness.mouse_button_release(Some(PointerButton::Primary));
+        for of in [a, c] {
+            assert_eq!(press(&mut harness, of, primary, false), None, "the field's");
+        }
+        let at = point(&mut harness, (0, 0, 0));
+        harness.mouse_move(at);
+        press_at(&mut harness, at, Button::Primary, false, 1);
+        assert_eq!(press(&mut harness, a, primary, false), Some(None));
+    }
+
+    /// a drag past the box's edge scrolls the page with the pointer at rest,
+    /// the selection's end going on in what is shown; the wheel moves it too; let go, nothing does.
+    #[test]
+    fn a_drag_past_the_edge_scrolls() {
+        let shell = shell();
+        let (mut harness, _state) = blocks(&shell, (1000, 300));
+        let harness = &mut harness;
+        // The offset, how much is copied, and whether the last line taken is one of those shown.
+        let now = |harness: &mut TestHarness<HelpRoot>| {
+            let offset = harness.edit_widget(PAGE_SCROLL, |scroll| scroll.widget.offset());
+            let boxes = harness.edit_widget(PAGE, |sheet| sheet.widget.selected());
+            let copied = copied(harness).map_or(0, |text| text.len());
+            let height = 300.0 - BAR;
+            let shown = offset..offset + height;
+            let last = boxes.last().is_none_or(|line| shown.contains(&line.y0));
+            assert!(last, "{boxes:?} in {shown:?}");
+            (offset, copied)
+        };
+        let from = point(harness, (1, 0, 2));
+        harness.mouse_move(from);
+        down_at(harness, from, Button::Primary, false, 1);
+        harness.mouse_move(Point::new(from.x + 200.0, 310.0));
+        let (top, seen) = now(harness);
+        assert_eq!(top, 0.0);
+        harness.animate_ms(0);
+        harness.animate_ms(20);
+        // 12 px past the edge, which is 2 px inside the box.
+        let (offset, _) = now(harness);
+        assert!(
+            (offset - (200.0 + 10.0 * 12.0) * 0.02).abs() < 0.01,
+            "{offset}"
+        );
+        // Not so far as the picture, over which an end stays at the note's.
+        for _ in 0..2 {
+            harness.animate_ms(50);
+        }
+        let (scrolled, more) = now(harness);
+        assert!(scrolled > offset && more > seen, "{scrolled}, {more}");
+        harness.mouse_wheel(Vec2::new(0.0, -60.0));
+        let wheeled = now(harness);
+        assert!(wheeled.0 > scrolled && wheeled.1 > more, "{wheeled:?}");
+        let past = Point::new(from.x + 200.0, 310.0);
+        up_at(harness, past, Button::Primary, false, 1);
+        harness.animate_ms(50);
+        assert_eq!(now(harness), wheeled, "let go");
+        // Another button let go ends a drag too: no letting go of the left one comes after it.
+        harness.edit_widget(PAGE_SCROLL, |mut scroll| Scroll::to_top(&mut scroll));
+        harness.mouse_move(from);
+        down_at(harness, from, Button::Primary, false, 1);
+        harness.mouse_move(past);
+        harness.animate_ms(0);
+        let held = now(harness);
+        press_at(harness, past, Button::Secondary, false, 1);
+        harness.animate_ms(50);
+        assert_eq!(now(harness), held, "the other button let go");
+
+        harness.edit_widget(PAGE_SCROLL, |mut scroll| Scroll::to_top(&mut scroll));
+        let from = point(harness, (1, 0, 11));
+        harness.mouse_move(from);
+        down_at(harness, from, Button::Primary, false, 1);
+        harness.mouse_move(Point::new(from.x, 1.0));
+        let title = words_of(harness, 0, 0);
+        assert_eq!(copied(harness), Some(format!("{title}\nA paragraph")));
+        // Held above the box of a page scrolled down.
+        harness.edit_widget(PAGE_SCROLL, |mut scroll| Scroll::to(&mut scroll, 60.0));
+        harness.animate_ms(0);
+        harness.animate_ms(20);
+        let offset = harness.edit_widget(PAGE_SCROLL, |scroll| scroll.widget.offset());
+        assert!(offset < 60.0, "{offset}");
     }
 }
