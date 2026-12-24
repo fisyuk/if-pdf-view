@@ -1979,6 +1979,7 @@ impl Shell {
                 let opening = self.picker_openings;
                 if let Some(picker) = PickerState::open(&self.session, window, ink, *top, opening) {
                     self.session.trial_start(window, ink);
+                    self.session.trial_opacity(window, picker.trying());
                     self.pickers.insert(window, picker);
                 }
             }
@@ -2051,7 +2052,7 @@ impl Shell {
         self.close_stale();
         let asked = self.requests.len();
         let mut changed = self.session.poll(&self.jobs);
-        let ran = self.after_poll();
+        let mut ran = self.after_poll();
         changed |= ran || self.requests.len() > asked;
         // The picker closes as Cancel once its window's trial is gone (an opening ended it); the
         // substrate's, which has no trial, once an opening starts; a mark's once its row
@@ -2070,8 +2071,18 @@ impl Shell {
             }
         });
         // What was not picked in an ink's picker is read anew.
+        let mut tried = false;
         for (window, picker) in &mut self.pickers {
-            changed |= picker.refresh(session, *window);
+            changed |= picker.refresh(&self.session, *window);
+            tried |= self.session.trial_opacity(*window, picker.trying());
+        }
+        // Another number tried, or none where the extension of its field has stopped: the picture
+        // is the next poll's, and no job is left to bring one.
+        if tried {
+            let asked = self.requests.len();
+            changed |= self.session.poll(&self.jobs);
+            ran |= self.after_poll();
+            changed |= ran || self.requests.len() > asked;
         }
         let running = self.started.len();
         self.started.retain(|job| match job.try_result() {

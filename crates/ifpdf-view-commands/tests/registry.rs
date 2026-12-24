@@ -652,6 +652,7 @@ fn every_text_is_in_english_and_russian() {
         "status-inks-alone-black",
         "status-inks-recolored",
         "status-inks-kinds",
+        "status-inks-opacity",
         "status-inks-order",
         "status-inks-substrate",
         "menu-file",

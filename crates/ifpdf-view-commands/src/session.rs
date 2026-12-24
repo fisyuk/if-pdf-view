@@ -2231,6 +2231,7 @@ impl Session {
             trial.bases.clear();
             trial.folds.clear();
             trial.owns.clear();
+            trial.own_folds.clear();
             trial.spare = None;
         }
         view.state = DrawState::Idle;

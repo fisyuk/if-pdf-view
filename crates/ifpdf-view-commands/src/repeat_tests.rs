@@ -2052,4 +2052,23 @@ fn two_neighbors_drawing_deep_are_marked() {
     };
     assert_eq!(sums.get("Far"), Some(&255), "{sums:?}");
     assert_eq!(sums.get("Cyan"), Some(&255), "{sums:?}");
+
+    // A trial's pictures have the marks too: of a color, then of the ink's own.
+    let own = bench.view().inks().own_color("Cyan").0.expect("a swatch");
+    bench.run(
+        "ink.color.rgb",
+        json!({ "ink": "Cyan", "r": 0, "g": 90, "b": 40 }),
+    );
+    settle(&mut bench);
+    let recolored = shown(&bench);
+    bench.session.trial_start(bench.window, "Cyan");
+    for tried in [[200, 120, 0], own] {
+        (bench.session).trial_color(bench.window, crate::DisplayColor::Rgb(tried));
+        settle(&mut bench);
+        let now = shown(&bench);
+        assert!(now.rgba != recolored.rgba, "{tried:?}: another picture");
+        let now = places_of(&bench, &now, OVERHANG_PAGE);
+        let lost = marked.iter().filter(|place| !now.contains(place)).count();
+        assert_eq!(lost, 0, "{tried:?}: of {} marked", marked.len());
+    }
 }

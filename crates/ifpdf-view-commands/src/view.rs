@@ -771,7 +771,7 @@ pub struct View {
     pub(crate) substrate: ViewSubstrate,
     /// The trial of a display color in the open picker.
     pub(crate) trial: Option<Trial>,
-    /// Raised by `trial_start` and `trial_end`.
+    /// Raised by `trial_start` and `trial_end`, and as a number begins or ends to be tried.
     pub(crate) trial_generation: u64,
     /// The time the shown image's tiles took in their plates job, and its composites in theirs.
     pub(crate) plates_time: Option<std::time::Duration>,
@@ -1059,10 +1059,32 @@ impl View {
 
     /// [`View::shown_inks`] read in `overlay`.
     pub(crate) fn shown_inks_in(&self, overlay: Overlay) -> ShownInks {
-        let mut shown = self.inks.shown_in(overlay);
+        self.shown_of(&self.inks, overlay)
+    }
+
+    /// The list of a composite that shows `inks` in this view.
+    fn shown_of(&self, inks: &crate::inks::Inks, overlay: Overlay) -> ShownInks {
+        let mut shown = inks.shown_in(overlay);
         shown.back = self.orientation.back();
         shown.substrate = self.substrate.drawn();
         shown
+    }
+
+    /// What the page would show after OK of the trial in the open picker,
+    /// and whether the ink tried has a shade then: a copy of the window's inks
+    /// with the number tried set as its effect sets it, then the color as its command does. None
+    /// without a trial.
+    pub(crate) fn tried_inks(&self) -> Option<(ShownInks, bool)> {
+        let trial = self.trial.as_ref()?;
+        let mut inks = std::borrow::Cow::Borrowed(&self.inks);
+        if trial.opacity.is_some() {
+            inks.to_mut().set_opacity(&trial.ink, trial.opacity);
+        }
+        if let Some(color) = trial.color {
+            crate::inks::set_color(inks.to_mut(), trial.ink.clone(), color);
+        }
+        let shaded = inks.shade_shown(&trial.ink, inks.overlay).is_some();
+        Some((self.shown_of(&inks, inks.overlay), shaded))
     }
 
     /// The inks that judge a place empty under Overhang: the

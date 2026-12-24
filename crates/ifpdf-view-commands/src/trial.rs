@@ -51,6 +51,8 @@ pub(crate) struct Fold {
     /// The levels over the base in the Simulation mode, where the tile has them.
     pub levels: Option<TrialLevels>,
     pub marked: Option<(Vec<u8>, Look)>,
+    /// The mask of the layout's faults and their look, where the tile has any.
+    pub faults: Option<(Vec<u8>, Look)>,
     pub fade: Option<u8>,
     pub outlines: Option<Vec<u8>>,
 }
@@ -62,13 +64,18 @@ pub(crate) struct Trial {
     pub ink: String,
     /// The newest color tried; `None` until the first change.
     pub color: Option<DisplayColor>,
+    /// The percent tried: the ink is then Semi-opaque.
+    pub opacity: Option<u8>,
     /// The bases by tile, at the view's composite and trial generations.
     pub bases: HashMap<TileKey, Arc<Composite>>,
     /// The fold's planes by tile, covered by the full shown list, and the tile's mask
     /// of the marked places, for the apply.
     pub folds: HashMap<TileKey, Arc<Fold>>,
-    /// The composites with the ink's change cleared, for a trial at its own color.
+    /// The bases of a trial that leaves the ink no color: of all the inks, this one uncolored.
     pub owns: HashMap<TileKey, Arc<Composite>>,
+    /// What the apply takes of a tile over `owns`: their levels hold the ink, those of `bases`
+    /// do not.
+    pub own_folds: HashMap<TileKey, Arc<Fold>>,
     /// The trial's image not shown, drawn into by the next apply.
     pub spare: Option<ViewImage>,
     /// An apply job is in flight.
@@ -101,6 +108,35 @@ impl Session {
             trial.color = Some(color);
             super::resume(view);
         }
+    }
+
+    /// The number in the picker's field: the percent OK would
+    /// give the ink now, none while the picker has no field. Whether that is another than before.
+    /// The bases of one number serve every other, and not the ink with none: a first number and
+    /// the end of them begin the trial's bases anew.
+    pub fn trial_opacity(&mut self, window: WindowId, percent: Option<u8>) -> bool {
+        let before = match self.views.get(&window).and_then(|view| view.trial.as_ref()) {
+            Some(trial) if trial.opacity != percent => trial.opacity,
+            _ => return false,
+        };
+        let anew = before.is_some() != percent.is_some();
+        if anew {
+            self.end_trial_jobs(window);
+        }
+        if let Some(view) = self.views.get_mut(&window)
+            && let Some(trial) = &mut view.trial
+        {
+            trial.opacity = percent;
+            if anew {
+                trial.bases.clear();
+                trial.folds.clear();
+                trial.owns.clear();
+                trial.own_folds.clear();
+                view.trial_generation += 1;
+            }
+            super::resume(view);
+        }
+        true
     }
 
     /// Cancel, or after OK's command: the trial ends. The kept composites, when of the current

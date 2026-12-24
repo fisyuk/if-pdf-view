@@ -464,6 +464,8 @@ pub(crate) struct FrameState {
     side_rect: Rc<Cell<Rect>>,
     /// The open color picker's root and first field.
     picker: Option<(WidgetId, Option<WidgetId>)>,
+    /// Whether the picker's field of an ink's opacity has the focus.
+    picker_percent: Rc<Cell<bool>>,
     /// The color picker opened, its first field not yet focused (the subwindow is added after
     /// the refresh that makes it).
     picker_focus: bool,
@@ -590,6 +592,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         sections: Vec::new(),
         side_rect,
         picker: None,
+        picker_percent: Rc::default(),
         picker_focus: false,
         menu: None,
         menu_focus: false,
@@ -1514,7 +1517,20 @@ fn picker_live(texts: &Texts, shown: &PickerShown) -> PickerLive {
         sources: shown.sources.each_ref().map(text),
         method: text(&shown.method),
         methods: shown.methods.iter().map(text).collect(),
+        tip: (shown.entry.as_ref())
+            .and_then(|entry| entry.tip.as_ref())
+            .map(|tip| {
+                (
+                    content::text(
+                        texts,
+                        &ifpdf_view_commands::Text::Key(key("picker-opacity")),
+                    ),
+                    text(tip),
+                )
+            }),
         opacity: match shown.opacity {
+            // The unit after the number's field.
+            Some(Some(_)) if shown.entry.is_some() => "%".to_string(),
             Some(Some(percent)) => text(&ifpdf_view_commands::Text::Message {
                 key: key("picker-opacity-value"),
                 args: vec![("percent", percent.to_string())],
@@ -1588,7 +1604,8 @@ fn refresh_picker(
                 opacity_label: text("picker-opacity"),
                 live: picker_live(texts, new),
             };
-            let picker = Picker::new(new.clone(), texts, state.side_rect.clone());
+            let (side, percent) = (state.side_rect.clone(), state.picker_percent.clone());
+            let picker = Picker::new(new.clone(), texts, side, percent);
             let first = picker.first_field();
             let widget = NewWidget::new(picker);
             state.picker = Some((widget.id(), first));
@@ -1603,6 +1620,10 @@ fn refresh_picker(
             state.picker_focus = true;
         }
         (Some(old), Some(new)) if old != new => {
+            // The field in use leaves the Opacity row: the first one takes the focus.
+            if new.entry.is_none() && state.picker_percent.replace(false) {
+                state.picker_focus = true;
+            }
             if let Some((id, _)) = state.picker {
                 tree.edit_id(id, |mut picker| {
                     Picker::set(&mut picker.downcast(), new.clone(), picker_live(texts, new))
@@ -1618,6 +1639,7 @@ fn refresh_picker(
             state.bound.retain(|(part, _, _)| *part != Part::Picker);
             state.picker = None;
             state.picker_focus = false;
+            state.picker_percent.set(false);
         }
         _ => {}
     }
@@ -2511,16 +2533,18 @@ pub(crate) fn typed_run(bound: Bound, text: &str, left: bool) -> Option<Invocati
 
 /// A key the field in use would type that runs as a chord instead:
 /// only while a field has the focus and no picker is
-/// open; a chord by [`field_chord`]. Alt+Down in the zoom field or a tool's or a panel's own is
+/// open, but for the steps of an ink's opacity in the picker; a chord by [`field_chord`]. Alt+Down in the zoom field or a tool's or a panel's own is
 /// taken too: it opens the field's list.
 pub(crate) fn takes_key(
     state: &FrameState,
     event: &KeyboardEvent,
     bound: impl Fn(Chord) -> bool,
 ) -> Option<(Chord, KeyEvent)> {
-    if state.field.get().is_none() || state.picker.is_some() {
-        return None;
+    if state.picker.is_some() {
+        let step = crate::keys::of(event).filter(|(chord, _)| step_chord(*chord));
+        return step.filter(|_| state.picker_percent.get());
     }
+    state.field.get()?;
     if let Some(step) = stepped(state, event) {
         return Some(step);
     }
@@ -2566,9 +2590,14 @@ fn stepped(state: &FrameState, event: &KeyboardEvent) -> Option<(Chord, KeyEvent
     let steps =
         (state.bound.iter()).any(|(_, b, bound)| *b == id && matches!(bound, Bound::Stepped(..)));
     let (chord, key) = crate::keys::of(event)?;
+    (steps && step_chord(chord)).then_some((chord, key))
+}
+
+/// Up or Down, with Shift or not.
+fn step_chord(chord: Chord) -> bool {
     let mods = chord.mods;
     let arrow = matches!(chord.key, Key::Up | Key::Down);
-    (steps && arrow && !mods.primary && !mods.alt && !mods.control).then_some((chord, key))
+    arrow && !mods.primary && !mods.alt && !mods.control
 }
 
 /// The value in effect of a stepped field moved by one step: Up adds,
@@ -2612,6 +2641,17 @@ pub(crate) fn run_taken(
     chord: Chord,
     event: &KeyEvent,
 ) {
+    if let Some((id, _)) = state.picker {
+        let take =
+            |mut picker: WidgetMut<'_, dyn Widget>| Picker::take_percent(&mut picker.downcast());
+        let step = PickerInput::OpacityStep {
+            up: chord.key == Key::Up,
+            greater: chord.mods.shift,
+            text: tree.edit_id(id, take).flatten(),
+        };
+        shell.input(window, Input::Picker(step));
+        return;
+    }
     if opens_list(chord)
         && let Some(id) = list_field(state)
     {
@@ -12854,6 +12894,414 @@ mod tests {
         assert_eq!(data(&bench).picker.expect("open").kind, Normal);
         let kinds = steps(&mut bench, &[down, down, up]);
         assert_eq!(kinds, [Opaque, Technical, Opaque]);
+    }
+
+
+
+    struct Dye {
+        /// The inks it was asked a field of.
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+        /// It answers with a command that is not its own, which stops it.
+        wrong: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Dye {
+        const BARE: &str = "Magenta";
+        const SET: &str = "dye.set";
+    }
+
+    impl ifpdf_view_extension::Guest for Dye {
+        fn declare(&self) -> ifpdf_view_extension::Declaration {
+            use ifpdf_view_extension as wire;
+            wire::Declaration {
+                about: wire::About {
+                    id: "dye".to_string(),
+                    name: "command-dye-set".to_string(),
+                    ..Default::default()
+                },
+                opacity: true,
+                commands: vec![wire::CommandDecl {
+                    id: Dye::SET.to_string(),
+                    settings: json!({
+                        "type": "object",
+                        "properties": { "ink": {}, "percent": {} },
+                    }),
+                    output: json!({ "type": "object" }),
+                    ..Default::default()
+                }],
+                texts: vec![wire::TextTable {
+                    language: "en".to_string(),
+                    ftl: "command-dye-set = Dye\n    .description = Set how much an ink covers.\n"
+                        .to_string(),
+                }],
+                ..Default::default()
+            }
+        }
+
+        fn handle(
+            &mut self,
+            _: &mut dyn ifpdf_view_extension::Reach,
+            request: ifpdf_view_extension::Request,
+        ) -> Result<ifpdf_view_extension::Response, ifpdf_view_extension::Failure> {
+            use ifpdf_view_extension as wire;
+            Ok(match request {
+                wire::Request::Run { settings, .. } => wire::Response::Ran {
+                    output: json!({}),
+                    effects: vec![wire::Effect::Opacity {
+                        ink: settings["ink"].as_str().unwrap_or_default().to_string(),
+                        percent: settings["percent"].as_u64().map(|percent| percent as u8),
+                    }],
+                },
+                wire::Request::InkOpacity { ink, percent, .. } => {
+                    self.asked.lock().unwrap().push(ink.clone());
+                    let wrong = self.wrong.load(std::sync::atomic::Ordering::Relaxed);
+                    let amount = wire::Content::Amount {
+                        label: wire::Text::Plain(String::new()),
+                        value: f64::from(percent),
+                        decimals: 0,
+                        unit: wire::Text::Plain(String::new()),
+                        tip: Some(wire::Text::Key("command-dye-set".to_string())),
+                        run: wire::Invocation {
+                            id: if wrong { "ink.kind" } else { Dye::SET }.to_string(),
+                            settings: json!({ "ink": ink }),
+                        },
+                        key: "percent".to_string(),
+                        enabled: true,
+                        length: None,
+                        check: None,
+                    };
+                    wire::Response::Content((ink != Dye::BARE).then(|| wire::Content::Stepped {
+                        amount: Box::new(amount),
+                        step: [1.0, 10.0],
+                    }))
+                }
+                _ => wire::Response::Done,
+            })
+        }
+    }
+
+    /// A bench of the inks sample with [`Dye`].
+    struct Dyed {
+        bench: Bench,
+        _file: File,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+        wrong: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Dyed {
+        /// White at `source` of 255 by the file, or with none.
+        fn new(source: Option<u8>) -> Dyed {
+            let file = File::new("inks", &ifpdf_view_document::testing::inks_pdf());
+            let value = source.map_or(Applied::Absent, |opacity| {
+                Applied::Applied((FileKind::Normal, opacity))
+            });
+            let stub = SourcedStub {
+                cyan: None,
+                white: Some((value, "Letterpress")),
+            };
+            let (asked, wrong) = (Arc::default(), Arc::default());
+            let told = (Arc::clone(&asked), Arc::clone(&wrong));
+            let dye = move || -> Box<dyn ifpdf_view_extension::Guest> {
+                let (asked, wrong) = told.clone();
+                Box::new(Dye { asked, wrong })
+            };
+            let mut registrar = Registrar::new();
+            registrar.add(&ViewExtension).expect("View's extension");
+            registrar.guest_module(Arc::new(dye)).expect("the dye");
+            let size = (1200, 750);
+            let stub = Arc::new(stub);
+            let mut bench = testing::bench_at("ifPDF View", registrar, stub, size, 1.0, None);
+            open(&mut bench, &file);
+            Dyed {
+                bench,
+                _file: file,
+                asked,
+                wrong,
+            }
+        }
+
+        /// The extension sets White's own percent.
+        fn own(&mut self, percent: u8) {
+            let settings = json!({ "ink": "White", "percent": percent });
+            run(&mut self.bench, Dye::SET, settings);
+        }
+
+        /// The extension answers wrong and is stopped, with no round of the program.
+        fn stop(&self) {
+            self.wrong.store(true, std::sync::atomic::Ordering::Relaxed);
+            let session = self.bench.shell.session();
+            assert_eq!(session.opacity_field(self.bench.window, "White"), None);
+            assert_eq!(session.opacity_by(self.bench.window), None, "stopped");
+        }
+
+        fn percent_area(&self) -> WidgetId {
+            let (id, _) = self.bench.state.picker.expect("the picker is open");
+            let widget = self.bench.harness.get_widget_with_id(id);
+            let picker = widget.downcast::<Picker>().expect("a picker");
+            picker.inner().percent_area().expect("the field")
+        }
+
+        /// The field's text typed anew, not yet applied.
+        fn typed(&mut self, text: &str) {
+            in_picker(&mut self.bench, 156.0, 316.0);
+            let area = self.percent_area();
+            assert_eq!(self.bench.harness.focused_widget_id(), Some(area));
+            (self.bench.harness).edit_widget_with_id(area, |mut area| {
+                crate::view::select_all(area.downcast());
+            });
+            if text.is_empty() {
+                named(&mut self.bench, NamedKey::Backspace);
+            } else {
+                type_text(&mut self.bench, text);
+            }
+        }
+
+        /// The field's text typed and applied by leaving it.
+        fn applied(&mut self, text: &str) {
+            self.typed(text);
+            named(&mut self.bench, NamedKey::Tab);
+        }
+
+        /// Up or Down in the field, by the application's road; the number then.
+        fn step(&mut self, key: NamedKey, modifiers: Modifiers) -> Option<u8> {
+            let code = match key {
+                NamedKey::ArrowUp => Code::ArrowUp,
+                _ => Code::ArrowDown,
+            };
+            for state in [KeyState::Down, KeyState::Up] {
+                self.bench.key_event(KeyboardEvent {
+                    state,
+                    code,
+                    key: Logical::Named(key),
+                    modifiers,
+                    ..KeyboardEvent::default()
+                });
+            }
+            pump(&mut self.bench);
+            let shown = data(&self.bench).picker.expect("the picker is open");
+            let text = shown.entry.expect("the field").text;
+            assert_eq!(area_text(&self.bench, self.percent_area()), text);
+            assert_eq!(text.parse().ok(), shown.opacity.flatten());
+            shown.opacity.flatten()
+        }
+
+        /// The Opacity row: its number, whether it is a field, its source.
+        fn row(&self) -> (Option<u8>, bool, String) {
+            let shown = data(&self.bench).picker.expect("the picker is open");
+            let source = sources(&self.bench)[0].clone();
+            (shown.opacity.flatten(), shown.entry.is_some(), source)
+        }
+
+        /// Whether the Kind list has Semi-opaque.
+        fn offers(&self) -> bool {
+            let shown = data(&self.bench).picker.expect("the picker is open");
+            shown.kinds.contains(&ShownKind::SemiOpaque)
+        }
+
+        fn image(&self) -> Vec<u8> {
+            let view = self.bench.shell.session().view(self.bench.window);
+            let shown = view.expect("a view").shown().expect("an image");
+            shown.rgba.to_vec()
+        }
+
+        fn open(&mut self) {
+            open_picker_of(&mut self.bench, "White");
+        }
+
+        /// What OK sends.
+        #[track_caller]
+        fn ok(&mut self) -> Vec<Invocation> {
+            // The Simple mode's box has no Opacity row: its buttons are higher.
+            let up = picker_box(&self.bench).height() - 22.0;
+            in_picker(&mut self.bench, OK.0, up);
+            assert!(data(&self.bench).picker.is_none(), "OK closes");
+            ran(&mut self.bench)
+        }
+    }
+
+    /// the ink's window where an extension lets the percent be set: the row's number
+    /// and source, and what OK sends.
+    #[test]
+    fn an_own_opacity_in_the_picker() {
+        let field = |percent: u8, source: &str| (Some(percent), true, source.to_string());
+        let value = |percent: Option<u8>, source: &str| (percent, false, source.to_string());
+        let (file, changed) = ("from the file", "changed");
+        let set = |percent: u8| invocation(Dye::SET, json!({ "ink": "White", "percent": percent }));
+        let kind = |kind: &str| invocation("ink.kind", json!({ "ink": "White", "kind": kind }));
+
+        // The file's 30 %.
+        let mut dyed = Dyed::new(Some(77));
+        dyed.open();
+        assert_eq!(dyed.row(), field(30, file));
+        assert_eq!(dyed.ok(), []);
+        dyed.open();
+        dyed.applied("30");
+        assert_eq!(dyed.row(), field(30, file));
+        assert_eq!(dyed.ok(), []);
+        dyed.open();
+        dyed.applied("60");
+        assert_eq!(dyed.row(), field(60, changed));
+        assert_eq!(dyed.ok(), [set(60)]);
+        // One's own 60 % over it.
+        dyed.open();
+        assert_eq!(dyed.row(), field(60, changed));
+        assert_eq!(dyed.ok(), []);
+        dyed.open();
+        dyed.applied("30");
+        assert_eq!(dyed.row(), field(30, file));
+        assert_eq!(dyed.ok(), [kind("semi-opaque")]);
+        dyed.own(60);
+        dyed.open();
+        in_picker(&mut dyed.bench, RESET.0, RESET.1);
+        assert_eq!(dyed.row(), field(30, file));
+        assert_eq!(dyed.ok().first(), Some(&kind("semi-opaque")));
+        // Another kind picked: the number typed goes.
+        dyed.open();
+        dyed.applied("60");
+        pick_kind(&mut dyed.bench, "opaque");
+        assert_eq!(dyed.row(), value(None, changed));
+        pick_kind(&mut dyed.bench, "semi-opaque");
+        assert_eq!(dyed.row(), field(30, file));
+        for wrong in ["0", "100", ""] {
+            dyed.applied(wrong);
+            let entry = data(&dyed.bench).picker.expect("open").entry;
+            let entry = entry.expect("the field");
+            assert_eq!((entry.text.as_str(), entry.invalid), (wrong, true));
+            in_picker(&mut dyed.bench, OK.0, OK.1);
+            assert!(data(&dyed.bench).picker.is_some(), "{wrong:?}: it stays");
+            assert_eq!(ran(&mut dyed.bench), [], "{wrong:?}");
+        }
+        // The steps, from the number typed; the greater one with Shift.
+        dyed.typed("30");
+        let (up, down) = (NamedKey::ArrowUp, NamedKey::ArrowDown);
+        let (none, shift) = (Modifiers::empty(), Modifiers::SHIFT);
+        for (typed, key, with, number) in [
+            (None, up, none, 31),
+            (None, down, none, 30),
+            (None, up, shift, 40),
+            (None, down, shift, 30),
+            (Some("95"), up, shift, 99),
+            (None, up, none, 99),
+            (Some("5"), down, shift, 1),
+            (None, down, none, 1),
+        ] {
+            if let Some(typed) = typed {
+                dyed.typed(typed);
+            }
+            assert_eq!(dyed.step(key, with), Some(number), "{typed:?}, {key:?}");
+        }
+        in_picker(&mut dyed.bench, CANCEL.0, CANCEL.1);
+
+        // No source.
+        let mut dyed = Dyed::new(None);
+        dyed.open();
+        assert_eq!(dyed.row().0, None);
+        pick_kind(&mut dyed.bench, "semi-opaque");
+        assert_eq!(dyed.row(), field(50, changed));
+        assert_eq!(dyed.ok(), [set(50)]);
+        let mode = |mode: &str| json!({ "mode": mode });
+        for (percent, reads) in [(40, ShownKind::Normal), (60, ShownKind::Opaque)] {
+            dyed.own(percent);
+            run(&mut dyed.bench, "app.overlay", mode("simple"));
+            dyed.open();
+            let shown = data(&dyed.bench).picker.expect("open");
+            assert_eq!((shown.kind, shown.opacity), (reads, None), "{percent}");
+            assert!(!dyed.offers(), "{percent}, Simple");
+            assert_eq!(dyed.ok(), [], "{percent}");
+            run(&mut dyed.bench, "app.overlay", mode("simulation"));
+            let view = dyed.bench.shell.session().view(dyed.bench.window);
+            assert_eq!(view.expect("a view").inks().opacity("White"), percent);
+        }
+        // One's own 60 %, the extension stopped.
+        dyed.stop();
+        dyed.open();
+        assert_eq!(dyed.row(), value(Some(60), changed));
+        assert_eq!(dyed.ok(), []);
+        dyed.open();
+        in_picker(&mut dyed.bench, RESET.0, RESET.1);
+        let shown = data(&dyed.bench).picker.expect("open");
+        assert_eq!((shown.kind, dyed.offers()), (ShownKind::Normal, false));
+        assert_eq!(dyed.ok().first(), Some(&kind("normal")));
+    }
+
+    /// a number typed and applied is tried on the page, and Cancel gives the picture
+    /// back; an extension stopped meanwhile takes its field and the number with it, in one round of
+    /// the idle program; it is asked once for an open window, one that answers nothing too.
+    #[test]
+    fn an_own_opacity_tried() {
+        let asked = |dyed: &Dyed| std::mem::take(&mut *dyed.asked.lock().unwrap());
+        for source in [Some(77), None] {
+            let mut dyed = Dyed::new(source);
+            // White is painted on the second page.
+            run(&mut dyed.bench, PAGE_GO.as_str(), json!({ "page": 2 }));
+            ran(&mut dyed.bench);
+            let first = dyed.image();
+            dyed.open();
+            if source.is_none() {
+                pick_kind(&mut dyed.bench, "semi-opaque");
+            }
+            dyed.applied("60");
+            let tried = dyed.image();
+            assert!(tried != first, "{source:?}: tried");
+            in_picker(&mut dyed.bench, CANCEL.0, CANCEL.1);
+            assert!(dyed.image() == first, "{source:?}: Cancel");
+            assert_eq!(ran(&mut dyed.bench), []);
+            assert_eq!(asked(&dyed), ["White"], "{source:?}: asked once");
+
+            dyed.open();
+            if source.is_none() {
+                pick_kind(&mut dyed.bench, "semi-opaque");
+            }
+            dyed.applied("60");
+            dyed.typed("70");
+            assert!(dyed.image() == tried, "{source:?}: not applied");
+            dyed.stop();
+            dyed.bench.shell.poll();
+            assert!(dyed.image() == first, "{source:?}: stopped");
+            let percent = source.map(|_| 30);
+            let row = dyed.row();
+            assert_eq!((row.0, row.1), (percent, false), "{source:?}");
+            assert_eq!(dyed.offers(), source.is_some(), "{source:?}");
+            pump(&mut dyed.bench);
+            named(&mut dyed.bench, NamedKey::Escape);
+            assert!(data(&dyed.bench).picker.is_none(), "{source:?}: Escape");
+        }
+        let mut dyed = Dyed::new(None);
+        open_picker_of(&mut dyed.bench, Dye::BARE);
+        assert!(!dyed.offers());
+        pick_kind(&mut dyed.bench, "opaque");
+        pump(&mut dyed.bench);
+        assert_eq!(asked(&dyed), [Dye::BARE], "nothing is an answer");
+    }
+
+    /// Tab goes the fields, Kind, the percent's field while it is there, the method.
+    /// The picture `inks_16_own_opacity`: the row's parts beside each other.
+    #[test]
+    fn an_own_opacity_by_tab() {
+        let mut dyed = Dyed::new(Some(77));
+        dyed.open();
+        let first = dyed.bench.harness.focused_widget_id();
+        for _ in 0..4 {
+            named(&mut dyed.bench, NamedKey::Tab);
+        }
+        let focused = dyed.bench.harness.focused_widget_id();
+        assert_eq!(focused, Some(dyed.percent_area()), "after Kind");
+        named(&mut dyed.bench, NamedKey::Tab);
+        let method = methods(&dyed.bench).0;
+        named(&mut dyed.bench, NamedKey::ArrowDown);
+        assert_ne!(methods(&dyed.bench).0, method, "then the method");
+        named(&mut dyed.bench, NamedKey::ArrowUp);
+        named(&mut dyed.bench, NamedKey::Tab);
+        assert_eq!(dyed.bench.harness.focused_widget_id(), first, "round");
+        assert_render_snapshot!(dyed.bench.harness, "inks_16_own_opacity");
+        for _ in 0..3 {
+            named(&mut dyed.bench, NamedKey::Tab);
+        }
+        named(&mut dyed.bench, NamedKey::ArrowUp);
+        assert_eq!(dyed.row().0, None, "Opaque");
+        named(&mut dyed.bench, NamedKey::Tab);
+        named(&mut dyed.bench, NamedKey::ArrowDown);
+        assert_ne!(methods(&dyed.bench).0, method, "past the field");
     }
 
     /// the method list: the wheel reaches its last row, which opens the Printing Methods

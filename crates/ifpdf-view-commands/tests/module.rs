@@ -1576,3 +1576,174 @@ fn a_program_asks_before_it_writes_over_an_open_file() {
     let refused = Error::new("save.open").arg("name", "label.pdf");
     assert_eq!(asked.join().expect("it answers"), [Err(refused), Ok(())]);
 }
+
+/// An extension that lets an ink's opacity be set: a field for every ink but [`BARE`], its command
+/// with the effect.
+struct Tint {
+    declaration: wire::Declaration,
+    /// The command of the field it answers with.
+    runs: &'static str,
+    /// The inks it was asked of, each with the percent told.
+    asked: Asked,
+}
+
+type Asked = Arc<Mutex<Vec<(String, u8)>>>;
+
+/// The ink [`Tint`] has no field for.
+const BARE: &str = "Magenta";
+const TINT: &str = "shop.tint.set";
+
+impl wire::Guest for Tint {
+    fn declare(&self) -> wire::Declaration {
+        self.declaration.clone()
+    }
+
+    fn handle(
+        &mut self,
+        _: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        use wire::{Request, Response};
+        Ok(match request {
+            Request::Run { settings, .. } => Response::Ran {
+                output: json!({}),
+                effects: vec![wire::Effect::Opacity {
+                    ink: settings["ink"].as_str().unwrap_or_default().to_string(),
+                    percent: settings["percent"].as_u64().map(|percent| percent as u8),
+                }],
+            },
+            Request::InkOpacity { ink, percent, .. } => {
+                let mut asked = self.asked.lock().unwrap();
+                asked.push((ink.clone(), percent));
+                let amount = wire::Content::Amount {
+                    label: wire::Text::Plain(String::new()),
+                    value: f64::from(percent),
+                    decimals: 0,
+                    unit: wire::Text::Plain(String::new()),
+                    tip: Some(wire::Text::Key("shop-name".to_string())),
+                    run: wire::Invocation {
+                        id: self.runs.to_string(),
+                        settings: json!({ "ink": ink }),
+                    },
+                    key: "percent".to_string(),
+                    enabled: true,
+                    length: None,
+                    check: None,
+                };
+                Response::Content((ink != BARE).then(|| wire::Content::Stepped {
+                    amount: Box::new(amount),
+                    step: [1.0, 5.0],
+                }))
+            }
+            _ => Response::Done,
+        })
+    }
+}
+
+/// Its maker, declaring the field for an opacity as `opens` says.
+fn tint(opens: bool, runs: &'static str) -> (GuestMaker, Asked) {
+    let asked = Asked::default();
+    let told = asked.clone();
+    let make = move || -> Box<dyn wire::Guest> {
+        Box::new(Tint {
+            declaration: wire::Declaration {
+                opacity: opens,
+                commands: vec![wire::CommandDecl {
+                    settings: json!({
+                        "type": "object",
+                        "properties": { "ink": {}, "percent": {} },
+                    }),
+                    ..command(TINT)
+                }],
+                ..shop("shop.tint")
+            },
+            runs,
+            asked: told.clone(),
+        })
+    };
+    (Arc::new(make), asked)
+}
+
+/// the door for an own opacity of an ink from the extension's side: who is asked
+/// for the field, with what, and what an answer or an effect out of place does.
+#[test]
+fn an_extension_sets_an_inks_opacity() {
+    const INK: &str = "Cyan";
+    let open = |name: &str, made: Option<GuestMaker>| {
+        let mut bench = bench(&[], &[]);
+        if let Some(made) = made {
+            bench.r.guest_module(made).expect("the module registers");
+            (bench.r.give_points(&mut bench.session)).expect("the points hold");
+        }
+        bench.open(name);
+        bench.until("the inks listed", |bench| {
+            let view = bench.session.view(bench.window).unwrap();
+            view.inks().find(INK).is_some()
+        });
+        bench
+    };
+    let field = |bench: &Bench, ink: &str| bench.session.opacity_field(bench.window, ink);
+    let drawn = |bench: &Bench| {
+        let shown = bench.session.shown_inks(bench.window);
+        let ink = shown.inks.iter().find(|ink| ink.name == INK);
+        ink.map(|ink| (ink.kind, ink.opacity)).expect("shown")
+    };
+    let set = |bench: &mut Bench, percent: Value| {
+        bench.run(TINT, json!({ "ink": INK, "percent": percent }))
+    };
+    let opaque = |opacity| (ifpdf_view_drawing::InkKind::Opaque, opacity);
+
+    assert_eq!(field(&open("tint-none", None), INK), None, "nobody to ask");
+
+    let (made, asked) = tint(true, TINT);
+    let mut bench = open("tint", Some(made));
+    let source = drawn(&bench);
+    set(&mut bench, json!(60)).expect("set");
+    assert_eq!(drawn(&bench), opaque(153));
+    let given = field(&bench, INK).expect("a field");
+    assert_eq!(
+        (given.run.id.as_str(), given.key.as_str(), given.step),
+        (TINT, "percent", [1.0, 5.0])
+    );
+    assert_eq!(given.run.settings, json!({ "ink": INK }));
+    assert_eq!(field(&bench, BARE), None, "no field for this ink");
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(INK.to_string(), 60), (BARE.to_string(), 0)]
+    );
+    set(&mut bench, Value::Null).expect("the source's again");
+    assert_eq!(drawn(&bench), source);
+    let unlisted = bench.run(TINT, json!({ "ink": "No such", "percent": 60 }));
+    assert_eq!(unlisted.expect_err("refused").code, "ink.unknown");
+    assert_eq!(bench.stopped("shop.tint"), None);
+    let second = bench.r.guest_module(Arc::new(|| {
+        Box::new(Shop(wire::Declaration {
+            opacity: true,
+            texts: Vec::new(),
+            ..shop("shop.other")
+        }))
+    }));
+    let second = second.expect_err("a second owner");
+    assert_eq!(
+        (second.code, second.get("name"), second.get("first")),
+        ("point.taken", Some("opacity"), Some("shop.tint"))
+    );
+
+    for (name, opens, percent) in [
+        ("tint-0", true, 0),
+        ("tint-100", true, 100),
+        ("tint-undeclared", false, 60),
+    ] {
+        let mut bench = open(name, Some(tint(opens, TINT).0));
+        let before = drawn(&bench);
+        set(&mut bench, json!(percent)).expect_err(name);
+        assert!(bench.stopped("shop.tint").is_some(), "{name}");
+        assert_eq!(drawn(&bench), before, "{name}");
+        assert_eq!(field(&bench, INK), None, "{name}");
+    }
+
+    let bench = open("tint-foreign", Some(tint(true, "ink.kind").0));
+    assert_eq!(field(&bench, INK), None);
+    let why = bench.stopped("shop.tint").expect("stopped");
+    assert!(why.contains("ink.kind"), "{why}");
+}

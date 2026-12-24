@@ -203,6 +203,11 @@ pub(crate) fn percent(opacity: u8) -> u8 {
     ((u32::from(opacity) * 100 + 127) / 255) as u8
 }
 
+/// The opacity (0–255) of a percent; [`percent`] of it is the same percent.
+pub fn opacity_at(percent: u8) -> u8 {
+    ((u32::from(percent.min(100)) * 255 + 50) / 100) as u8
+}
+
 /// Whether two values are one: the kind and the percent.
 fn same(a: Pair, b: Pair) -> bool {
     a.0 == b.0 && percent(a.1) == percent(b.1)
@@ -244,8 +249,8 @@ pub struct Inks {
     pub(crate) alone: Option<String>,
     pub(crate) black: bool,
     pub(crate) colors: BTreeMap<String, DisplayColor>,
-    /// The user's kinds, by ink name; the source's kind is not stored.
-    pub(crate) kinds: BTreeMap<String, InkKind>,
+    /// The user's values, by ink name, as they were given; the source's value is not stored.
+    pub(crate) kinds: BTreeMap<String, Pair>,
     /// The user's moves in turn: the ink, then the ink it follows, `None` for first.
     pub(crate) moves: Vec<(String, Option<String>)>,
     /// How the values are read: the session's, the same in every
@@ -379,9 +384,27 @@ impl Inks {
         self.methods.named(named)
     }
 
-    /// The user's own kind, also one that equals its source's and reads as that.
-    pub fn user_kind(&self, ink: &str) -> Option<InkKind> {
+    /// The user's own kind as the mode in force reads his value, also one that equals its source's
+    /// and reads as that.
+    pub fn user_kind(&self, ink: &str) -> Option<ShownKind> {
+        let (kind, opacity) = read(self.user_value(ink)?, self.overlay);
+        Some(ShownKind::of(kind, opacity))
+    }
+
+    /// The user's own value, a kind and an opacity (0–255), as it was given.
+    pub fn user_value(&self, ink: &str) -> Option<(InkKind, u8)> {
         self.kinds.get(ink).copied()
+    }
+
+    /// Gives `ink` an opacity of the user's own, 1 to 99 percent; `None`, or the percent its source
+    /// gives it, leaves the source's value.
+    pub(crate) fn set_opacity(&mut self, ink: &str, percent: Option<u8>) {
+        let given = read(self.given_value(ink), Overlay::Simulation);
+        let own = percent.map(|percent| (InkKind::Opaque, opacity_at(percent)));
+        match own.filter(|own| !same(*own, given)) {
+            Some(own) => self.kinds.insert(ink.to_string(), own),
+            None => self.kinds.remove(ink),
+        };
     }
 
     /// The kind and the opacity as the source gives them, and the source, with `method` as the
@@ -426,14 +449,14 @@ impl Inks {
     /// The kind and the opacity of `ink` that apply, read in `overlay`.
     pub(crate) fn value(&self, ink: &str, overlay: Overlay) -> Pair {
         read(
-            self.own_value(ink).unwrap_or(self.given_value(ink)),
+            self.user_value(ink).unwrap_or(self.given_value(ink)),
             overlay,
         )
     }
 
-    /// The user's own value: the kind by hand with that kind's own opacity.
-    fn own_value(&self, ink: &str) -> Option<Pair> {
-        self.kinds.get(ink).map(|kind| (*kind, kind.opacity()))
+    /// The opacity of `ink` in percent, as the mode in force reads it.
+    pub fn opacity(&self, ink: &str) -> u8 {
+        percent(self.value(ink, self.overlay).1)
     }
 
     /// The sources' value of `ink`, its method's among them, as they give it.
@@ -460,10 +483,20 @@ impl Inks {
         (ShownKind::of(kind, opacity), source)
     }
 
-    /// The rows of the Kind list with `method` as the ink's own (`None`: Not Set): Semi-opaque
-    /// only where the sources give the ink 1–99 % and the mode reads it so.
-    pub fn kind_choices(&self, ink: &str, method: Option<&MethodName>) -> Vec<ShownKind> {
-        let semi = self.shown_kind_under(ink, method).0 == ShownKind::SemiOpaque;
+    /// The kinds the picker's list offers `ink`, `method` pending, in the order of
+    /// [`ShownKind::ALL`]: Semi-opaque where the `door` is open, an extension letting its percent be
+    /// set, or where a percent is there without it: the user's
+    /// own, unless `reset`, or the sources'. Never in the simple mode, which reads none.
+    pub fn kind_choices(
+        &self,
+        ink: &str,
+        method: Option<&MethodName>,
+        door: bool,
+        reset: bool,
+    ) -> Vec<ShownKind> {
+        let semi = Some(ShownKind::SemiOpaque);
+        let own = (!reset).then(|| self.user_kind(ink)).flatten();
+        let semi = door || own == semi || Some(self.shown_kind_under(ink, method).0) == semi;
         (ShownKind::ALL.into_iter())
             .filter(|&kind| semi || kind != ShownKind::SemiOpaque)
             .collect()
@@ -472,7 +505,7 @@ impl Inks {
     /// Whether the user's value of `ink` is other than its source's as both are read in `overlay`.
     /// In Simulation the reading is the value itself, by kind and percent.
     fn differs(&self, ink: &str, overlay: Overlay) -> bool {
-        self.own_value(ink)
+        self.user_value(ink)
             .is_some_and(|own| !same(read(own, overlay), read(self.given_value(ink), overlay)))
     }
 
@@ -534,25 +567,18 @@ impl Inks {
         (source, opacity)
     }
 
-    /// What `ink` has in the mode in force with `method` as its own, after `ink.kind` with `kind` or
-    /// with no such command: its opacity in percent, its source, and the number the source's words
-    /// carry, as [`Inks::kind_source`] gives it. A value by hand equal to its source's, by the kind
-    /// and the percent, reads as that.
+    /// What `ink` has in the mode in force with `method` as its own and `own` as the user's value,
+    /// `None` for the source's: its opacity in percent, its source, and the number the source's
+    /// words carry, as [`Inks::kind_source`] gives it. A value of the user's equal to its source's,
+    /// by the kind and the percent, reads as that.
     pub fn value_after(
         &self,
         ink: &str,
         method: Option<&MethodName>,
-        kind: Option<ShownKind>,
+        own: Option<(InkKind, u8)>,
     ) -> (u8, ValueSource, Option<u8>) {
         let (given, opacity, source) = self.value_under(ink, method);
         let under = read((given, opacity), self.overlay);
-        let own = match kind {
-            // Semi-opaque drops the user's own kind: the source's value is the ink's.
-            Some(ShownKind::SemiOpaque) => None,
-            Some(kind) => (kind != ShownKind::of(under.0, under.1))
-                .then(|| (kind.ink_kind(), kind.ink_kind().opacity())),
-            None => self.own_value(ink),
-        };
         let has = own.map_or(under, |own| read(own, self.overlay));
         if !same(has, under) {
             return (percent(has.1), ValueSource::Changed, None);
@@ -597,10 +623,18 @@ impl Inks {
         self.file.is_none() || self.host.is_none()
     }
 
-    /// Whether any ink's value differs from its source's in the mode in force.
+    /// Whether any ink's kind, as the mode in force shows it, is other than its source's.
     pub fn kinds_changed(&self) -> bool {
         let mut own = self.kinds.keys();
-        own.any(|ink| self.differs(ink, self.overlay))
+        own.any(|ink| self.shown_kind(ink) != self.source_kind(ink))
+    }
+
+    /// Whether any ink has its source's kind in the mode in force and another opacity.
+    pub fn opacities_changed(&self) -> bool {
+        let mut own = self.kinds.keys();
+        own.any(|ink| {
+            self.differs(ink, self.overlay) && self.shown_kind(ink) == self.source_kind(ink)
+        })
     }
 
     /// Whether a value of `source` applies and makes a difference. `File` or `Host`: a kind not
@@ -751,10 +785,9 @@ impl Inks {
         if !self.pending() {
             // An ink with a method keeps a kind equal to its source's: the library may change.
             let mut kinds = std::mem::take(&mut self.kinds);
-            kinds.retain(|ink, kind| {
-                let own = (*kind, kind.opacity());
+            kinds.retain(|ink, own| {
                 let given = read(self.given_value(ink), Overlay::Simulation);
-                self.method(ink).is_some() || !same(own, given)
+                self.method(ink).is_some() || !same(*own, given)
             });
             self.kinds = kinds;
         }
@@ -925,6 +958,7 @@ impl Inks {
         } else if !self.hidden.is_empty()
             || !self.colors.is_empty()
             || self.kinds_changed()
+            || self.opacities_changed()
             || self.order_changed()
             || substrate
             || self.values_from(ValueSource::File)
@@ -957,6 +991,9 @@ impl Inks {
         if self.kinds_changed() {
             parts.push(("status-inks-kinds", Vec::new()));
         }
+        if self.opacities_changed() {
+            parts.push(("status-inks-opacity", Vec::new()));
+        }
         if self.order_changed() {
             parts.push(("status-inks-order", Vec::new()));
         }
@@ -979,7 +1016,7 @@ impl Inks {
     }
 
     /// Refuses an ink not listed (`ink.unknown`).
-    fn known(&self, ink: &str) -> Result<(), Error> {
+    pub(crate) fn known(&self, ink: &str) -> Result<(), Error> {
         if self.find(ink).is_some() {
             Ok(())
         } else {
@@ -1372,7 +1409,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             // has the source's opacity again.
             let kind = ShownKind::from(s.kind);
             if kind == ShownKind::SemiOpaque {
-                // There is no percent of one's own: only the source's can be brought back.
+                // The command has no percent: it brings back the source's alone.
                 if inks.source_kind_in(&s.ink, Overlay::Simulation) != kind {
                     return Err(Error::new("ink.semi.refused").arg("ink", s.ink));
                 }
@@ -1380,7 +1417,8 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             } else if kind == inks.source_kind(&s.ink) {
                 inks.kinds.remove(&s.ink);
             } else {
-                inks.kinds.insert(s.ink, kind.ink_kind());
+                let kind = kind.ink_kind();
+                inks.kinds.insert(s.ink, (kind, kind.opacity()));
             }
             Ok(())
         },
@@ -1444,7 +1482,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
 }
 
 /// Sets `ink`'s display color; its own color clears the change.
-fn set_color(inks: &mut Inks, ink: String, color: DisplayColor) {
+pub(crate) fn set_color(inks: &mut Inks, ink: String, color: DisplayColor) {
     if inks.own(&ink, &color) {
         inks.colors.remove(&ink);
     } else {

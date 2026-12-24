@@ -625,6 +625,7 @@ status-inks-alone = { $ink } alone
 status-inks-alone-black = { $ink } alone, in black
 status-inks-recolored = , ink colors changed
 status-inks-kinds = , ink kinds changed
+status-inks-opacity = , ink opacity changed
 status-inks-order = , print order changed
 status-inks-substrate = , substrate changed
 status-inks-file = , ink values from the file

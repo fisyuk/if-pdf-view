@@ -49,6 +49,10 @@
 //! the Kind list has Semi-opaque after Opaque where the
 //! ink's sources give 1–99 %, five rows then; the Opacity row has a number for Semi-opaque alone,
 //! else it keeps its place with its name dimmed, an en dash and no source.
+//!
+//! where an extension lets the number be set the row has
+//! a fourth field for it, 56 × 24 at x 128, "%" after it, then the mark of the extension's note.
+//! Tab reaches it after Kind; Up and Down step it, taken before its text area by the frame.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -66,7 +70,7 @@ use masonry::core::{
 use masonry::dpi::{LogicalPosition, PhysicalPosition};
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, BezPath, Circle, Point, Rect, RoundedRect, Size, Stroke, Vec2};
-use masonry::layout::{AsUnit, LenReq, Length};
+use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
 use masonry::peniko::{Color, Gradient};
 use masonry::properties::ContentColor;
 use masonry::widgets::{Button, ButtonPress, Label, TextAction, TextArea, TextInput};
@@ -75,9 +79,10 @@ use tracing::{Span, trace_span};
 use super::elided::Elided;
 use super::icon::{CURRENT, INK};
 use super::swatch::{CHOICE, Swatch, SwatchPressed};
+use super::tip::{self, Tip};
 use crate::content::SECONDARY;
 use crate::frame::HAIRLINE;
-use crate::picker::{FIELD, Form, Model, PickerInput, PickerShown, rgb_of};
+use crate::picker::{FIELD, Form, Model, OPACITY, PickerInput, PickerShown, rgb_of};
 
 /// The box's size and the room kept from the side panel.
 pub(crate) const BOX: Size = Size::new(384.0, 400.0);
@@ -114,6 +119,9 @@ const METHOD_ROWS: usize = 11;
 
 const OPACITY_ROW: (f64, f64) = METHOD_ROW;
 const OPACITY_ROOM: f64 = 28.0;
+/// That row's field, and what is left before "%" and before the note's mark.
+const PERCENT: Rect = Rect::new(128.0, 304.0, 184.0, 328.0);
+const AFTER: f64 = 6.0;
 /// A wheel notch's travel, the scrolled columns' (`widgets/scroll.rs`).
 const WHEEL: f64 = 120.0;
 
@@ -326,8 +334,11 @@ pub(crate) struct PickerLive {
     pub method: String,
     /// The method list's rows.
     pub methods: Vec<String>,
-    /// The opacity OK would leave, with its unit; empty without its row.
+    /// The opacity OK would leave, with its unit, the unit alone after a field; empty without its
+    /// row.
     pub opacity: String,
+    /// The row's name and the note of the field's extension.
+    pub tip: Option<(String, String)>,
 }
 
 /// The index of the pending kind among the kinds' names.
@@ -645,6 +656,15 @@ enum Drag {
     Hue,
 }
 
+/// What Tab stops at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// A field, by its place among them.
+    Field(usize),
+    Kind,
+    Method,
+}
+
 pub(crate) struct Picker {
     shown: PickerShown,
     /// The side panel in the window, its left edge the boundary's, as the frame last laid it out.
@@ -659,7 +679,11 @@ pub(crate) struct Picker {
     areas: Vec<WidgetId>,
     focused: Option<usize>,
     /// The fields' texts edited and not yet applied.
-    edits: [Option<String>; 3],
+    edits: [Option<String>; 4],
+    /// Whether the Opacity row's field has the focus: the frame takes Up and Down then.
+    in_percent: Rc<Cell<bool>>,
+    /// The mark with the note of that field's extension.
+    tip: Option<WidgetPod<Tip>>,
     /// Reset, Cancel, OK.
     buttons: Vec<WidgetPod<Button>>,
     drag: Option<Drag>,
@@ -700,7 +724,14 @@ fn letters(model: Model) -> [&'static str; 3] {
 }
 
 impl Picker {
-    pub(crate) fn new(shown: PickerShown, texts: PickerTexts, side: Rc<Cell<Rect>>) -> Picker {
+    pub(crate) fn new(
+        shown: PickerShown,
+        texts: PickerTexts,
+        side: Rc<Cell<Rect>>,
+        in_percent: Rc<Cell<bool>>,
+    ) -> Picker {
+        in_percent.set(false);
+        let percent = shown.entry.as_ref().map(|entry| entry.text.clone());
         let [new, current, reset, cancel, ok, rgb, lab] = texts.words;
         let kinds = texts.kinds;
         let places = texts.places;
@@ -752,6 +783,7 @@ impl Picker {
         let fields = shown
             .fields
             .iter()
+            .chain([&percent.unwrap_or_default()])
             .map(|text| {
                 let area = NewWidget::new(TextArea::new_editable(text));
                 areas.push(area.id());
@@ -799,6 +831,8 @@ impl Picker {
             areas,
             focused: None,
             edits: Default::default(),
+            in_percent,
+            tip: (texts.live.tip).map(|(name, note)| NewWidget::new(Tip::new(name, note)).to_pod()),
             buttons,
             drag: None,
             rows,
@@ -825,7 +859,28 @@ impl Picker {
         if old.method != shown.method {
             Elided::set_text(&mut this.ctx.get_mut(&mut this.widget.method), live.method);
         }
-        if old.opacity != shown.opacity {
+        if old.entry != shown.entry {
+            match &shown.entry {
+                Some(entry) if old.entry.as_ref().is_some_and(|old| old.text == entry.text) => {}
+                Some(entry) => {
+                    if let Some(pod) = this.widget.fields.get_mut(OPACITY) {
+                        PickerField::set_text(&mut this.ctx.get_mut(pod), &entry.text);
+                    }
+                }
+                None => this.widget.edits[OPACITY] = None,
+            }
+            let note = |shown: &PickerShown| shown.entry.as_ref().and_then(|at| at.tip.clone());
+            if note(&old) != note(&shown) {
+                if let Some(pod) = this.widget.tip.take() {
+                    this.ctx.remove_child(pod);
+                }
+                let tip = live.tip.map(|(name, note)| Tip::new(name, note));
+                this.widget.tip = tip.map(|tip| NewWidget::new(tip).to_pod());
+                this.ctx.children_changed();
+            }
+            this.ctx.request_layout();
+        }
+        if old.opacity != shown.opacity || old.entry.is_some() != shown.entry.is_some() {
             if let Some(pod) = this.widget.rows.get_mut(6) {
                 Label::set_text(&mut this.ctx.get_mut(pod), live.opacity);
             }
@@ -892,9 +947,26 @@ impl Picker {
         this.ctx.request_paint_only();
     }
 
+    /// The text typed in the Opacity row's field and not yet applied, taken: the field shows the
+    /// percent in effect again.
+    pub(crate) fn take_percent(this: &mut WidgetMut<'_, Self>) -> Option<String> {
+        let edit = this.widget.edits[OPACITY].take()?;
+        let text = this.widget.shown.entry.as_ref()?.text.clone();
+        if let Some(pod) = this.widget.fields.get_mut(OPACITY) {
+            PickerField::set_text(&mut this.ctx.get_mut(pod), &text);
+        }
+        Some(edit)
+    }
+
     /// The first field's text area: it has the focus when the picker opens.
     pub(crate) fn first_field(&self) -> Option<WidgetId> {
         self.areas.first().copied()
+    }
+
+    /// The Opacity row's text area.
+    #[cfg(test)]
+    pub(crate) fn percent_area(&self) -> Option<WidgetId> {
+        self.areas.get(OPACITY).copied()
     }
 
     /// The box's top left in the window, at the last layout.
@@ -938,6 +1010,17 @@ impl Picker {
         };
         let y = self.shown.top.min(most - size.height);
         Point::new(x, y.max(least))
+    }
+
+    /// What Tab goes round: the color's fields, the Kind button, the Opacity row's field
+    /// and the method button, those there are.
+    fn stops(&self) -> Vec<Stop> {
+        let geometry = geometry(&self.shown);
+        let mut stops: Vec<Stop> = (0..OPACITY).map(Stop::Field).collect();
+        stops.extend(geometry.kinds.then_some(Stop::Kind));
+        stops.extend((self.shown.entry.as_ref()).map(|_| Stop::Field(OPACITY)));
+        stops.extend(geometry.order.then_some(Stop::Method));
+        stops
     }
 
     fn press(&mut self, ctx: &mut EventCtx<'_>, at: Point, drag: bool) {
@@ -1110,28 +1193,30 @@ impl Widget for Picker {
             }
             Key::Named(NamedKey::Tab) => {
                 if down {
-                    // The fields, then the Kind button and the method button
-                    // where there are, round.
-                    let geometry = geometry(&self.shown);
-                    let buttons = usize::from(geometry.kinds) + usize::from(geometry.order);
-                    let round = self.areas.len() + buttons;
-                    let last = round - 1;
+                    let stops = self.stops();
                     let back = key.modifiers.shift();
                     let at = match (self.focused, self.kind_focus, self.method_focus) {
-                        (Some(at), _, _) => Some(at),
-                        (None, true, _) => Some(3),
-                        (None, false, true) => Some(4),
+                        (Some(at), _, _) => Some(Stop::Field(at)),
+                        (None, true, _) => Some(Stop::Kind),
+                        (None, false, true) => Some(Stop::Method),
                         (None, false, false) => None,
                     };
+                    let at = at.and_then(|at| stops.iter().position(|stop| *stop == at));
+                    let last = stops.len() - 1;
                     let next = match (at, back) {
                         (None, false) => 0,
                         (None, true) => last,
-                        (Some(at), false) => (at + 1) % round,
-                        (Some(at), true) => (at + last) % round,
+                        (Some(at), false) => (at + 1) % stops.len(),
+                        (Some(at), true) => (at + last) % stops.len(),
                     };
-                    self.kind_focus = next == 3;
-                    self.method_focus = next == 4;
-                    match self.areas.get(next) {
+                    let next = stops.get(next).copied().unwrap_or(Stop::Field(0));
+                    self.kind_focus = next == Stop::Kind;
+                    self.method_focus = next == Stop::Method;
+                    let area = match next {
+                        Stop::Field(at) => self.areas.get(at),
+                        Stop::Kind | Stop::Method => None,
+                    };
+                    match area {
                         Some(&area) => ctx.set_focus(area),
                         None => ctx.request_focus(),
                     }
@@ -1156,6 +1241,7 @@ impl Widget for Picker {
             match act {
                 FieldAct::Focused => {
                     self.focused = Some(index);
+                    self.in_percent.set(index == OPACITY);
                     self.kind_focus = false;
                     self.method_focus = false;
                     None
@@ -1169,6 +1255,9 @@ impl Widget for Picker {
                 FieldAct::Left => {
                     if self.focused == Some(index) {
                         self.focused = None;
+                    }
+                    if index == OPACITY {
+                        self.in_percent.set(false);
                     }
                     let edit = self.edits.get_mut(index).and_then(Option::take);
                     edit.map(|text| PickerInput::Text { index, text })
@@ -1231,6 +1320,9 @@ impl Widget for Picker {
         for square in &mut self.ready {
             ctx.register_child(square);
         }
+        if let Some(tip) = &mut self.tip {
+            ctx.register_child(tip);
+        }
         ctx.register_child(&mut self.name);
         for source in &mut self.sources {
             ctx.register_child(source);
@@ -1289,6 +1381,13 @@ impl Widget for Picker {
             ctx.run_layout(field, Size::new(56.0, FIELD_ROW.1 - FIELD_ROW.0));
             ctx.place_child(field, Point::new(x, FIELD_ROW.0) + o);
         }
+        let entered = self.shown.entry.is_some();
+        if let Some(field) = self.fields.get_mut(OPACITY) {
+            ctx.set_stashed(field, !entered);
+            if entered {
+                put!(*field, PERCENT);
+            }
+        }
         let (top, bottom) = geometry.buttons;
         for (at, (button, (x0, x1))) in self.buttons.iter_mut().zip(BUTTONS).enumerate() {
             let hidden = at == 0 && !geometry.kinds;
@@ -1323,8 +1422,13 @@ impl Widget for Picker {
                 METHOD_ROW.1,
             )),
             Rect::new(12.0, OPACITY_ROW.0 + 4.0, KIND.x0 - 4.0, OPACITY_ROW.1),
-            // Under the kind's name.
-            Rect::new(name.x0, OPACITY_ROW.0 + 4.0, name.x1, OPACITY_ROW.1),
+            // Under the kind's name, or after the field.
+            Rect::new(
+                if entered { PERCENT.x1 + AFTER } else { name.x0 },
+                OPACITY_ROW.0 + 4.0,
+                name.x1,
+                OPACITY_ROW.1,
+            ),
         ];
         // The substrate's picker and a mark's: no rows of an ink's; the substrate's kind's name cut
         // with "…".
@@ -1336,6 +1440,20 @@ impl Widget for Picker {
             if !hidden {
                 put!(*row, rect);
             }
+        }
+        // After the "%", not after the row's name: a long name would push it over the field.
+        if let Some(tip) = &mut self.tip
+            && let Some(percent) = self.rows.get_mut(6)
+        {
+            let x = PERCENT.x1 + AFTER;
+            let row = Size::new(name.x1 - x, OPACITY_ROW.1 - OPACITY_ROW.0);
+            let percent = ctx.compute_size(percent, SizeDef::fit(row), row.into());
+            let y = OPACITY_ROW.0 + (row.height - tip::SIDE) / 2.0;
+            let at = Point::new(x + percent.width + AFTER, y);
+            put!(
+                *tip,
+                Rect::from_origin_size(at, Size::new(tip::SIDE, tip::SIDE))
+            );
         }
         ctx.set_stashed(&mut self.name, !substrate);
         if substrate {
@@ -1466,6 +1584,10 @@ impl Widget for Picker {
                 painter.stroke(rect, &Stroke::new(1.5), WRONG).draw();
             }
         }
+        if self.shown.entry.as_ref().is_some_and(|entry| entry.invalid) {
+            let rect = at(PERCENT).inflate(1.5, 1.5);
+            painter.stroke(rect, &Stroke::new(1.5), WRONG).draw();
+        }
         // The Kind button: a 1-px border and "▾"; the arrows, dim at the ends.
         let arrow = |rect: Rect, up: bool, half: f64| {
             let c = rect.center();
@@ -1535,6 +1657,7 @@ impl Widget for Picker {
         ids.extend(self.buttons.iter().map(WidgetPod::id));
         ids.extend(self.rows.iter().map(WidgetPod::id));
         ids.extend(self.ready.iter().map(WidgetPod::id));
+        ids.extend(self.tip.iter().map(WidgetPod::id));
         ids.push(self.name.id());
         ids.extend(self.sources.iter().map(WidgetPod::id));
         ids.push(self.method.id());

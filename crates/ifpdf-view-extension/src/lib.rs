@@ -24,7 +24,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 8);
+pub const INTERFACE: (u16, u16) = (0, 9);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -207,6 +207,11 @@ pub struct Declaration {
     /// extension.
     #[serde(default)]
     pub sizes: bool,
+    /// It lets an ink's opacity be set: the field for the number stands in the ink's window
+    /// ([`Request::InkOpacity`]), and its commands may set it ([`Effect::Opacity`]). Refused of an
+    /// outside extension, and of the second one that declares it.
+    #[serde(default)]
+    pub opacity: bool,
     /// Its tabs of the Settings window ([`Request::SettingsTab`]), behind View's own and those of
     /// the extensions registered before it; an id outside the form or taken is refused at
     /// registration, as is any of an outside extension.
@@ -1497,6 +1502,17 @@ pub enum Request {
     /// the one in effect in the window: within that command's run, so what it saves is kept.
     /// Answered by [`Response::Done`].
     SizeTaken { window: u64, id: Option<String> },
+    /// The field for the opacity of `ink` in its window ([`Declaration::opacity`]), `percent` what
+    /// the ink has, 0 to 100.
+    ///
+    ///
+    ///
+    ///
+    InkOpacity {
+        window: u64,
+        ink: String,
+        percent: u8,
+    },
     /// What the file of `length` bytes holds, `format` one the extension declared
     /// ([`Declaration::formats`]): the first request to an instance made for one open file, once,
     /// its bytes by [`Reach::read`]; answered by [`Response::Described`].
@@ -1620,6 +1636,11 @@ pub enum Effect {
     /// The given size `id`, or none, is the one in effect in the window: told to each extension that
     /// gives sizes ([`Request::SizeTaken`]). An outside extension is stopped for asking.
     SizeTaken { id: Option<String> },
+    /// Give `ink` of the window the opacity `percent`, 1 to 99, or with none the value its source
+    /// gives it. Of the extension that declared [`Declaration::opacity`] alone; another number, or
+    /// another extension asking, stops the one that asks. An ink the window does not list is the
+    /// failure `ink.unknown`.
+    Opacity { ink: String, percent: Option<u8> },
 }
 
 /// The guest to View, during a call.

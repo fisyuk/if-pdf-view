@@ -615,6 +615,7 @@ status-inks-alone = { $ink } отдельно
 status-inks-alone-black = { $ink } отдельно, чёрным
 status-inks-recolored = , цвета красок изменены
 status-inks-kinds = , виды красок изменены
+status-inks-opacity = , укрывистость красок изменена
 status-inks-order = , порядок печати изменён
 status-inks-substrate = , материал изменён
 status-inks-file = , значения красок из файла

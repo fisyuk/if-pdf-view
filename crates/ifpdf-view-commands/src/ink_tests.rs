@@ -2015,7 +2015,7 @@ fn semi_opaque_is_the_sources_alone() {
     let (mut bench, _stub) = opacities(1.0, 0.3, &folder);
     let has_row = |bench: &Bench, ink: &str| {
         let inks = bench.view().inks();
-        let choices = inks.kind_choices(ink, inks.method(ink).as_ref());
+        let choices = inks.kind_choices(ink, inks.method(ink).as_ref(), false, false);
         choices.contains(&crate::ShownKind::SemiOpaque)
     };
     let kind = |kind: &str, ink: &str| json!({ "ink": ink, "kind": kind });
@@ -2153,6 +2153,58 @@ fn a_partial_opacity_in_both_modes() {
     }
 }
 
+/// an opacity of the user's own in both modes: the pair is kept through a switch,
+/// the status line goes by what the mode shows, and one equal to the source's is not kept.
+#[test]
+fn an_own_opacity_in_both_modes() {
+    use crate::ShownKind::{Opaque, SemiOpaque};
+    let folder = Folder::new("ink-own-opacity");
+    let (mut bench, stub) = opacities(1.0, 0.3, &folder);
+    let mode = |bench: &mut Bench, mode: &str| {
+        bench.run("app.overlay", json!({ "mode": mode }));
+        bench.drain(&stub);
+    };
+    let set = |bench: &mut Bench, ink: &str, percent: u8| {
+        let mut inks = bench.session.take_inks(bench.window).expect("a document");
+        inks.set_opacity(ink, Some(percent));
+        bench.session.put_inks(bench.window, inks, true);
+        bench.drain(&stub);
+    };
+    let shown = |bench: &Bench, ink: &str| {
+        let inks = bench.view().inks();
+        (inks.shown_kind(ink), inks.opacity(ink))
+    };
+    // What the status line says is changed: the kinds, the opacity.
+    let said = |bench: &Bench| {
+        let status = status(bench);
+        [", ink kinds changed", ", ink opacity changed"].map(|words| status.contains(words))
+    };
+
+    set(&mut bench, PANTONE, 60);
+    assert_eq!(shown(&bench, PANTONE), (SemiOpaque, 60));
+    assert_eq!(said(&bench), [false, true]);
+    mode(&mut bench, "simple");
+    assert_eq!(shown(&bench, PANTONE), (Opaque, 100));
+    assert_eq!(said(&bench), [true, false]);
+    mode(&mut bench, "simulation");
+    assert_eq!(shown(&bench, PANTONE), (SemiOpaque, 60), "kept");
+
+    let semi = json!({ "ink": PANTONE, "kind": "semi-opaque" });
+    bench.run("ink.kind", semi);
+    assert_eq!(shown(&bench, PANTONE), (SemiOpaque, 30));
+    assert_eq!(bench.view().inks().user_kind(PANTONE), None);
+    set(&mut bench, PANTONE, 30);
+    assert_eq!(bench.view().inks().user_kind(PANTONE), None, "the source's");
+    assert_eq!(said(&bench), [false, false]);
+
+    set(&mut bench, "Cyan", 60);
+    assert_eq!(said(&bench), [true, false], "over no source");
+    bench.run("ink.kind", json!({ "ink": "Cyan", "kind": "normal" }));
+    assert_eq!(said(&bench), [false, false]);
+    set(&mut bench, "White", 60);
+    assert_eq!(said(&bench), [true, false], "over a source's 100 %");
+}
+
 /// the mode of the application: both open windows compose again with no plate call, it
 /// is Simulation where nothing is stored, and the choice outlives a restart.
 #[test]
@@ -2234,6 +2286,40 @@ impl Render for Counted {
     }
 }
 
+/// A page of 200 × 200 pt, unsmoothed: a build of three inks on its left half, `over` it, all
+/// overprinted, with the color spaces `W`, a White without an equivalent, and `S`, [`PANTONE`]; the
+/// host gives one of them its opacity.
+fn over_a_build(
+    folder: &Folder,
+    over: &str,
+    (ink, class, opacity): (&str, InkClass, f64),
+) -> (Bench, Arc<Counted>) {
+    let space = |name: &str, solid: &str| {
+        format!(
+            "[/Separation /{name} /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] \
+             /C1 [{solid}] /N 1 >>]"
+        )
+    };
+    let resources = format!(
+        "<< /ExtGState << /O << /OP true /op true /OPM 1 >> >> /ColorSpace << /W {} /S {} >> >>",
+        space("White", "0 0 0 0"),
+        space("PANTONE#20485#20C", "0 0.95 1 0")
+    );
+    let content = format!("/O gs 0.6 0.4 0.2 0 k 0 0 100 200 re f {over}");
+    let pdf = pages_pdf(200.0, 200.0, &[(resources, content.into_bytes())]);
+    let render = Arc::new(Counted::default());
+    let mut bench = Bench::new(render.clone(), 2);
+    bench.session.set_area(bench.window, 400.0, 400.0, 1.0);
+    let host = ifpdf_view_host::memory::MemoryHost::new();
+    host.set_inks(vec![defined(ink, class, Some(opacity), None)]);
+    bench.session.set_resources(Arc::new(host));
+    bench.run("view.smoothing.set", json!({ "mode": "off" }));
+    points(&mut bench);
+    bench.open(&folder.file("build.pdf", &pdf));
+    settle(&mut bench);
+    (bench, render)
+}
+
 /// colors tried over the levels of a White of 60 %, on a page of 200 × 200 pt with a
 /// build of three inks on its left half and a White over its middle, solid above and a tint below,
 /// all overprinted; unsmoothed, so that no pixel is an edge's. The trial's picture is the one OK
@@ -2241,27 +2327,9 @@ impl Render for Counted {
 #[test]
 fn a_trial_over_levels() {
     let folder = Folder::new("ink-opacity-trial");
-    let resources = "<< /ExtGState << /O << /OP true /op true /OPM 1 >> >> /ColorSpace << /W \
-        [/Separation /White /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] \
-        /C1 [0 0 0 0] /N 1 >>] >> >>";
-    let content = "/O gs 0.6 0.4 0.2 0 k 0 0 100 200 re f \
-        /W cs 1 scn 50 100 100 60 re f 0.5 scn 50 40 100 60 re f";
-    let pdf = pages_pdf(
-        200.0,
-        200.0,
-        &[(resources.to_string(), content.as_bytes().to_vec())],
-    );
-    let render = Arc::new(Counted::default());
-    let mut bench = Bench::new(render.clone(), 2);
+    let white = "/W cs 1 scn 50 100 100 60 re f 0.5 scn 50 40 100 60 re f";
+    let (mut bench, render) = over_a_build(&folder, white, ("White", InkClass::White, 0.6));
     let w = bench.window;
-    bench.session.set_area(w, 400.0, 400.0, 1.0);
-    let host = ifpdf_view_host::memory::MemoryHost::new();
-    host.set_inks(vec![defined("White", InkClass::White, Some(0.6), None)]);
-    bench.session.set_resources(Arc::new(host));
-    bench.run("view.smoothing.set", json!({ "mode": "off" }));
-    points(&mut bench);
-    bench.open(&folder.file("white.pdf", &pdf));
-    settle(&mut bench);
     assert_eq!(
         drawn(&bench, "White"),
         (InkKind::Opaque, 153, Some([242; 3]))
@@ -2306,14 +2374,9 @@ fn a_trial_over_levels() {
     let own = own.expect("a shade");
     let reset = to(&mut bench, own);
     assert_eq!(alone(&reset), [242; 3], "the shade of 60 %");
-    let once = render.calls();
-    assert!(
-        once[0] == stand[0] && once[1] > stand[1],
-        "its own composites"
-    );
     assert!(to(&mut bench, [0, 160, 90]).rgba == green.rgba);
     assert!(to(&mut bench, own).rgba == reset.rgba);
-    assert_eq!(render.calls(), once, "once");
+    assert_eq!(render.calls(), stand, "its own color is a move too");
     let green = to(&mut bench, [0, 160, 90]);
     ok(
         &mut bench,
@@ -2366,6 +2429,93 @@ fn a_trial_over_levels() {
         "ink.color.rgb",
         color("Cyan", [90, 0, 160]),
     );
+}
+
+/// a number tried ends in the picture OK gives, byte for byte, from three starts: a
+/// solid White of 100 %, whose tiles have no levels until then; one that is Normal by hand; and a
+/// spot ink with neither a display color nor a shade, which stands in the engine's sum but while
+/// a color is tried.
+#[test]
+fn a_number_tried_is_what_ok_gives() {
+    let folder = Folder::new("ink-own-opacity-trial");
+    let shown = |bench: &Bench| Arc::clone(bench.view().shown().expect("an image"));
+    let color = |bench: &mut Bench, rgb: [u8; 3]| {
+        bench
+            .session
+            .trial_color(bench.window, DisplayColor::Rgb(rgb));
+        settle(bench);
+        shown(bench)
+    };
+    let number = |bench: &mut Bench, percent: u8| {
+        bench.session.trial_opacity(bench.window, Some(percent));
+        settle(bench);
+        shown(bench)
+    };
+    let set = |bench: &mut Bench, ink: &str, percent: u8| {
+        let mut inks = bench.session.take_inks(bench.window).expect("a document");
+        inks.set_opacity(ink, Some(percent));
+        bench.session.put_inks(bench.window, inks, true);
+    };
+    let ok = |bench: &mut Bench, ink: &str, percent: u8, tried: &ViewImage| {
+        set(bench, ink, percent);
+        bench.run("ink.color.reset", json!({ "ink": ink }));
+        bench.session.trial_end(bench.window);
+        settle(bench);
+        assert!(shown(bench).rgba == tried.rgba, "{ink}: what OK gives");
+    };
+    let solid = |space: &str| format!("/{space} cs 1 scn 50 40 100 120 re f");
+
+    // The White of 100 %, recolored.
+    let white = ("White", InkClass::White, 1.0);
+    let (mut bench, render) = over_a_build(&folder, &solid("W"), white);
+    let recolored = json!({ "ink": "White", "r": 250, "g": 200, "b": 80 });
+    bench.run("ink.color.rgb", recolored);
+    settle(&mut bench);
+    let full = shown(&bench);
+    bench.session.trial_start(bench.window, "White");
+    settle(&mut bench);
+    let sixty = number(&mut bench, 60);
+    assert!(sixty.rgba != full.rgba);
+    let stand = render.calls();
+    let other = color(&mut bench, [0, 160, 90]);
+    let own = bench.view().inks().own_color("White").0.expect("a shade");
+    let reset = color(&mut bench, own);
+    assert!(sixty.rgba != other.rgba && other.rgba != reset.rgba);
+    let forty = number(&mut bench, 40);
+    assert!(forty.rgba != reset.rgba);
+    assert_eq!(render.calls(), stand, "a move composes nothing");
+    ok(&mut bench, "White", 40, &forty);
+    // The number in force shows the picture in force.
+    let now = shown(&bench);
+    bench.session.trial_start(bench.window, "White");
+    let tried = number(&mut bench, 40);
+    assert!(Arc::ptr_eq(&now, &tried), "the composites in force");
+
+    // The White of 100 %, Normal by hand.
+    let (mut bench, _) = over_a_build(&folder, &solid("W"), white);
+    bench.run("ink.kind", json!({ "ink": "White", "kind": "normal" }));
+    settle(&mut bench);
+    bench.session.trial_start(bench.window, "White");
+    settle(&mut bench);
+    let sixty = number(&mut bench, 60);
+    ok(&mut bench, "White", 60, &sixty);
+
+    // The spot ink.
+    let spot = (PANTONE, InkClass::Spot, 1.0);
+    let (mut bench, render) = over_a_build(&folder, &solid("S"), spot);
+    assert_eq!(drawn(&bench, PANTONE), (InkKind::Opaque, 255, None));
+    bench.session.trial_start(bench.window, PANTONE);
+    settle(&mut bench);
+    let sixty = number(&mut bench, 60);
+    let stand = render.calls();
+    let other = color(&mut bench, [0, 160, 90]);
+    assert!(sixty.rgba != other.rgba);
+    let own = bench.view().inks().own_color(PANTONE).0.expect("a swatch");
+    assert!(color(&mut bench, own).rgba == sixty.rgba, "back over owns");
+    let forty = number(&mut bench, 40);
+    assert!(forty.rgba != sixty.rgba);
+    assert_eq!(render.calls(), stand, "a move composes nothing");
+    ok(&mut bench, PANTONE, 40, &forty);
 }
 
 /// Ink Details, a block an ink.

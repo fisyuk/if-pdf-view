@@ -39,7 +39,7 @@ use crate::around::{
     sharp_seconds,
 };
 use crate::info::InfoState;
-use crate::inks::{DisplayColor, ListedInk, shade_of};
+use crate::inks::{ListedInk, shade_of};
 use crate::jobs::{Job, JobError, JobResult, Jobs, panic_message};
 use crate::map::{MAP_KEPT_BYTES, MAP_PIN_BYTES, MAP_SIDE, map_plan, nearest_cells, nearest_first};
 use crate::prepare::{Ended, PREPARE_DISK_SHARE, PREPARE_KEPT_BYTES, Prepare};
@@ -61,7 +61,7 @@ pub(crate) enum Purpose {
     Shown,
     /// A trial's base.
     Base,
-    /// The shown inks with the tried ink's change cleared: a trial at the ink's own color.
+    /// The base of a trial that leaves the ink tried no color: all the inks, this one uncolored.
     Own,
     /// The ground's tiles at the shown inks.
     Ground,
@@ -70,6 +70,11 @@ pub(crate) enum Purpose {
 }
 
 impl Purpose {
+    /// A base of a trial: the move finishes it.
+    fn keeps(self) -> bool {
+        matches!(self, Purpose::Base | Purpose::Own)
+    }
+
     /// Its code in the timing log.
     pub(crate) fn code(self) -> &'static str {
         match self {
@@ -87,10 +92,16 @@ impl Purpose {
 pub(crate) enum What {
     /// The composites at a composite generation.
     Shown(u64),
-    /// The own composites of a trial: composite and trial generations.
-    Own(u64, u64),
-    /// A trial's color over its bases: composite and trial generations, the color.
-    Trial(u64, u64, DisplayColor),
+    /// A trial's picture: composite and trial generations, the ink tried.
+    Trial(u64, u64, Tried),
+}
+
+/// What the ink tried has in the list of a trial's picture: with
+/// a color it is folded over the trial's `bases`, without one it is in the sum of its `owns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tried {
+    color: Option<[u8; 3]>,
+    opacity: u8,
 }
 
 /// The shown image's key: its need and what it holds.
@@ -282,6 +293,7 @@ fn raise_generation(view: &mut View) {
         trial.bases.clear();
         trial.folds.clear();
         trial.owns.clear();
+        trial.own_folds.clear();
     }
 }
 
@@ -2164,8 +2176,8 @@ impl Session {
     }
 
     /// Starts the composite job the window's held tiles need, if none is in flight: during a
-    /// trial the bases first, then the own composites or the shown ones the trial shows. The
-    /// stand-ins of what is seen go after the own tiles and before the quick ones, for they are
+    /// trial its bases, those the wanted picture goes over first, and the shown ones where the
+    /// trial shows them. The stand-ins of what is seen go after the own tiles and before the quick ones, for they are
     /// nearer the own ones; the margin's after both.
     pub(super) fn schedule_composites(&mut self, window: WindowId, jobs: &Jobs) -> bool {
         let Some(view) = self.views.get(&window) else {
@@ -2250,36 +2262,37 @@ impl Session {
             };
             Some((purpose, shown.clone(), shown.clone(), asked, Vec::new()))
         };
-        let mut wanted: Option<Wanted> = None;
-        if let Some(trial) = &view.trial
-            && let Some((base, fold)) = trial_split(&shown, &trial.ink)
+        let mut wanted: Option<Wanted> = if let Some(trial) = &view.trial
+            && let Some((tried, shaded)) = view.tried_inks()
+            && let Some((base, fold)) = trial_split(&tried, &trial.ink)
         {
-            let bases = missing(&trial.bases);
-            if !bases.is_empty() {
-                let bases = Asked::Held(bases);
-                wanted = Some((Purpose::Base, shown.clone(), base, bases, fold));
-            } else {
-                match Self::want(view) {
-                    What::Own(..) => {
-                        let owns = missing(&trial.owns);
-                        if !owns.is_empty() {
-                            let mut own = shown.clone();
-                            for ink in &mut own.inks {
-                                if ink.name == trial.ink {
-                                    ink.color = view.inks.shade_drawn(&ink.name, shown.overlay);
-                                }
-                            }
-                            let owns = Asked::Held(owns);
-                            wanted = Some((Purpose::Own, own.clone(), own, owns, Vec::new()));
-                        }
-                    }
-                    What::Shown(_) => wanted = shown_next(),
-                    What::Trial(..) => {}
+            let bases = || {
+                let tiles = Some(missing(&trial.bases)).filter(|tiles| !tiles.is_empty())?;
+                let (base, fold) = (base.clone(), fold.clone());
+                Some((Purpose::Base, tried.clone(), base, Asked::Held(tiles), fold))
+            };
+            let owns = || {
+                let tiles = Some(missing(&trial.owns)).filter(|tiles| !tiles.is_empty())?;
+                let mut own = tried.clone();
+                for ink in own.inks.iter_mut().filter(|ink| ink.name == trial.ink) {
+                    ink.color = None;
                 }
+                let tiles = Asked::Held(tiles);
+                Some((Purpose::Own, own.clone(), own, tiles, Vec::new()))
+            };
+            // Both kinds are made for a number of an ink without a shade alone: one with a shade
+            // has a color at every number.
+            let both = trial.opacity.is_some() && !shaded;
+            match Self::want(view) {
+                What::Trial(_, _, Tried { color: None, .. }) if both => owns().or_else(bases),
+                What::Trial(_, _, Tried { color: None, .. }) => bases().or_else(owns),
+                What::Trial(..) => bases(),
+                What::Shown(_) => bases().or_else(shown_next),
             }
+            .or_else(|| both.then(owns).flatten())
         } else {
-            wanted = shown_next();
-        }
+            shown_next()
+        };
         // Then the ground's tiles, at the shown inks only.
         if wanted.is_none()
             && matches!(Self::want(view), What::Shown(_))
@@ -2442,15 +2455,18 @@ impl Session {
                 };
                 if composed.purpose == Purpose::Base {
                     trial.base_time = Some(composed.took);
-                    for (key, fold) in composed.folds {
-                        if held.contains(&key) {
-                            trial.folds.insert(key, Arc::new(fold));
-                        }
-                    }
-                    &mut trial.bases
-                } else {
-                    &mut trial.owns
                 }
+                let (map, folds) = if composed.purpose == Purpose::Base {
+                    (&mut trial.bases, &mut trial.folds)
+                } else {
+                    (&mut trial.owns, &mut trial.own_folds)
+                };
+                let kept = composed.folds.into_iter();
+                folds.extend(
+                    kept.filter(|(key, _)| held.contains(key))
+                        .map(|(key, fold)| (key, Arc::new(fold))),
+                );
+                map
             }
         };
         let shown = composed.purpose == Purpose::Shown;
@@ -2514,29 +2530,30 @@ impl Session {
         true
     }
 
-    /// What the window's image should hold now: the shown composites, or during a trial with a
-    /// color the trial's color over its bases, or at the ink's own color the composites that
-    /// show it (the shown ones when the ink has no display color, else the own ones).
+    /// What the window's image should hold now: the shown composites, or during a trial whose list
+    /// of inks is another than the page's the trial's picture.
     pub(super) fn want(view: &View) -> What {
         let shown = What::Shown(view.composite_generation);
         let Some(trial) = &view.trial else {
             return shown;
         };
-        let Some(color) = &trial.color else {
+        if trial.color.is_none() && trial.opacity.is_none() {
+            return shown;
+        }
+        let Some((tried, _)) = view.tried_inks() else {
             return shown;
         };
-        if trial_split(&view.shown_inks(), &trial.ink).is_none() {
+        if trial_split(&tried, &trial.ink).is_none() || tried == view.shown_inks() {
             return shown;
         }
-        if view.inks.own(&trial.ink, color) {
-            if view.inks.color(&trial.ink).is_some() {
-                What::Own(view.composite_generation, view.trial_generation)
-            } else {
-                shown
-            }
-        } else {
-            What::Trial(view.composite_generation, view.trial_generation, *color)
-        }
+        let ink = tried.inks.iter().find(|ink| ink.name == trial.ink);
+        ink.map_or(shown, |ink| {
+            let tried = Tried {
+                color: ink.color,
+                opacity: ink.opacity,
+            };
+            What::Trial(view.composite_generation, view.trial_generation, tried)
+        })
     }
 
     /// The image the held tiles have still to give the window, every cell's tile there: none for
@@ -2587,15 +2604,11 @@ impl Session {
         let due = Self::image_due(view);
         let map = match Self::want(view) {
             What::Shown(_) => &view.composites,
-            What::Own(..) => match &view.trial {
-                Some(trial) => &trial.owns,
-                None => return changed,
-            },
-            What::Trial(_, _, color) => {
+            What::Trial(_, _, tried) => {
                 let Some(key) = due else {
                     return changed;
                 };
-                return self.start_apply(window, key, color, jobs) || changed;
+                return self.start_apply(window, key, tried, jobs) || changed;
             }
         };
         if let Some(key) = due
@@ -2771,19 +2784,15 @@ impl Session {
         })
     }
 
-    /// Starts the apply job of a trial's color when every held tile has its base and none is in
-    /// flight: it draws into the trial's image not shown.
-    fn start_apply(
-        &mut self,
-        window: WindowId,
-        key: ShownKey,
-        color: DisplayColor,
-        jobs: &Jobs,
-    ) -> bool {
+    /// Starts the apply job of a trial's picture when every held tile has its base of the kind the
+    /// ink `tried` goes over and none is in flight: it draws into the trial's image not shown.
+    fn start_apply(&mut self, window: WindowId, key: ShownKey, tried: Tried, jobs: &Jobs) -> bool {
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
-        let shown = view.shown_inks();
+        let Some((shown, _)) = view.tried_inks() else {
+            return false;
+        };
         let colors: Vec<(String, [u8; 3])> = shown
             .inks
             .iter()
@@ -2798,33 +2807,32 @@ impl Session {
         let Some(trial) = &mut view.trial else {
             return false;
         };
-        if trial.applying || !parts.done(&trial.bases) {
+        let (bases, folds, fold) = if tried.color.is_some() {
+            let Some((_, fold)) = trial_split(&shown, &trial.ink) else {
+                return false;
+            };
+            (&trial.bases, &trial.folds, fold)
+        } else {
+            (&trial.owns, &trial.own_folds, Vec::new())
+        };
+        if trial.applying || !parts.done(bases) {
             return false;
         }
-        let Some((_, fold)) = trial_split(&shown, &trial.ink) else {
-            return false;
-        };
         let (substrate, back) = (shown.substrate, shown.back);
         let opacities: Vec<(String, u8)> = (shown.inks.into_iter())
             .map(|ink| (ink.name, ink.opacity))
             .collect();
         // A cell of which nothing can be shown has no base; a base always has its fold.
         let pair = |cell: &PictureCell| {
-            let (fold, base) = (trial.folds.get(&cell.key)?, trial.bases.get(&cell.key)?);
+            let (fold, base) = (folds.get(&cell.key)?, bases.get(&cell.key)?);
             Some((Arc::clone(fold), Arc::clone(base)))
         };
         let pairs: Vec<_> = parts.shown().filter_map(pair).collect();
         let fold: Vec<(String, [u8; 3])> = fold
             .into_iter()
             .map(|name| {
-                let rgb = if name == trial.ink {
-                    color.rgb()
-                } else {
-                    colors
-                        .iter()
-                        .find(|(ink, _)| *ink == name)
-                        .map_or([255; 3], |(_, rgb)| *rgb)
-                };
+                let own = colors.iter().find(|(ink, _)| *ink == name);
+                let rgb = own.map_or([255; 3], |(_, rgb)| *rgb);
                 (name, rgb)
             })
             .collect();
@@ -3322,6 +3330,7 @@ fn keep_held(view: &mut View) {
         keep(&mut trial.bases, &held, k);
         keep(&mut trial.folds, &held, k);
         keep(&mut trial.owns, &held, k);
+        keep(&mut trial.own_folds, &held, k);
     }
 }
 
@@ -4010,7 +4019,8 @@ pub(super) fn compose_tile(
 /// places, by the tile's own planes, marked last, the tiles split by
 /// scoped threads over the job's grant from the process's budget; a stop is seen between
 /// tiles. A base job keeps each tile's fold planes, with their share, beside its base, and the
-/// tile's mask, its base left unmarked for the apply to mark. In a mode with outlines they
+/// tile's mask, its base left unmarked for the apply to mark; so are the layout's faults.
+/// In a mode with outlines they
 /// are laid last, a base keeping them for the apply; a refused query
 /// of a cell's leaves it without them, told. With the timing log on (`timed`),
 /// its threads read their priority classes until the log's `threads` line is written.
@@ -4040,7 +4050,7 @@ pub(super) fn composite_job(
         let grant = budget.job(budget.threads());
         let taken = ifpdf_view_drawing::work::last_grant();
         let per = cells.len().div_ceil(grant.threads().max(1)).max(1);
-        let keep = purpose == Purpose::Base;
+        let keep = purpose.keeps();
         let lays = !keep && !shown.covering.black;
         // under a repeat, the outlines of each page raster cell the field reads,
         // made once over the job's grant, then read through the field as the planes are.
@@ -4143,14 +4153,15 @@ pub(super) fn composite_job(
                             let faulty = (treatment.and_then(|of| of.repeat.as_ref()))
                                 .and_then(|repeat| repeat.faults)
                                 .zip(moves);
-                            if !keep && let Some((color, moves)) = faulty {
-                                let mask = moves.faults(part, &shown.printing);
-                                if mask.iter().any(|byte| *byte != 0) {
-                                    let look = fault_look(color);
-                                    let Region { x, y, width, .. } = tile.region;
-                                    let rgba = &mut composite.rgba;
-                                    mark_over(tile.region, &mask, &look, rgba, (x, y), width);
-                                }
+                            let faults = faulty
+                                .map(|(color, moves)| {
+                                    (moves.faults(part, &shown.printing), fault_look(color))
+                                })
+                                .filter(|(mask, _)| mask.iter().any(|byte| *byte != 0));
+                            if !keep && let Some((mask, look)) = &faults {
+                                let Region { x, y, width, .. } = tile.region;
+                                let rgba = &mut composite.rgba;
+                                mark_over(tile.region, mask, look, rgba, (x, y), width);
                             }
                             // the outlines over all, in the page raster's
                             // pixels; a base keeps them for the apply.
@@ -4181,6 +4192,7 @@ pub(super) fn composite_job(
                                 },
                                 levels,
                                 marked,
+                                faults,
                                 fade,
                                 outlines,
                             });
@@ -4246,8 +4258,8 @@ pub(super) fn composite_job(
 /// split by scoped threads over the job's grant from the process's budget, each band
 /// the `apply_trial` of every tile meeting it, or of one with levels their `apply_levels` by the
 /// `opacities` of the inks, on `substrate` by each tile's share,
-/// then, with a marking, the tile's places marked over it, and in a mode its outlines.
-///
+/// then, with a marking, the tile's places marked over it, the layout's faults,
+/// and in a mode its outlines.
 fn apply_bands(
     image: &mut ViewImage,
     pairs: &[(Arc<Fold>, Arc<Composite>)],
@@ -4300,7 +4312,7 @@ fn apply_bands(
                         if let Some(artwork) = kept.fade {
                             fade_over(region, artwork, band, (origin.0, top), width);
                         }
-                        if let Some((mask, look)) = &kept.marked {
+                        for (mask, look) in kept.marked.iter().chain(&kept.faults) {
                             mark_over(region, mask, look, band, (origin.0, top), width);
                         }
                         // the outlines last, as the composite job lays them.

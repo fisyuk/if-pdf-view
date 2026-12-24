@@ -364,7 +364,7 @@ fn a_guest_meets_every_refusal_of_the_registrar() {
             ("name", title),
         )
     });
-    let cases: [Case; 18] = [
+    let cases: [Case; 19] = [
         (
             "an outside id under `view.`",
             Origin::Outside,
@@ -456,6 +456,16 @@ fn a_guest_meets_every_refusal_of_the_registrar() {
             with_table("probe", "de", "probe-big = Big\n"),
             "extension.outside",
             ("name", "de"),
+        ),
+        (
+            "the opacity of an ink, a native one's alone",
+            Origin::Outside,
+            wire::Declaration {
+                opacity: true,
+                ..declaration("probe", &[], &[])
+            },
+            "extension.outside",
+            ("name", "opacity"),
         ),
         (
             "a second owner of the repeat",

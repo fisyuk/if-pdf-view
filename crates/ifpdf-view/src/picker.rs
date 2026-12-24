@@ -13,15 +13,25 @@
 //! one click that closes it; any other at OK, no live trial. What it sets, it is told
 //! (`Session::mark_pick`). opened from the
 //! options bar's swatch, it stands under the swatch ([`PickerShown::corner`]).
+//! the pending percent of a Semi-opaque ink, a field
+//! where an extension lets it be set; the number is tried as the color is, and OK gives it by the
+//! command that extension named.
 
 use ifpdf_view_commands::{
     APP_SETTINGS, DisplayColor, INK_COLOR_LAB, INK_COLOR_RGB, INK_KIND, INK_METHOD, INK_ORDER_MOVE,
-    Inks, Invocation, MARK_PICKER, MarkColor, MarkPick, MethodName, SUBSTRATE_COLOR_LAB,
-    SUBSTRATE_COLOR_RGB, SUBSTRATE_KIND, SUBSTRATE_RESET, Session, ShownKind, Text, TextKey,
-    ValueSource, ViewSubstrate, WindowId, source_words,
+    Inks, Invocation, MARK_PICKER, MarkColor, MarkPick, MethodName, OpacityField,
+    SUBSTRATE_COLOR_LAB, SUBSTRATE_COLOR_RGB, SUBSTRATE_KIND, SUBSTRATE_RESET, Session, ShownKind,
+    Text, TextKey, ValueSource, ViewSubstrate, WindowId, opacity_at, source_words,
 };
-use ifpdf_view_drawing::{Overlay, SubstrateKind};
+use ifpdf_view_drawing::{InkKind, Overlay, SubstrateKind};
 use serde_json::json;
+
+use crate::content;
+
+/// The place of the Opacity row's field among the picker's: after the three of the color.
+pub(crate) const OPACITY: usize = 3;
+/// The percent of an ink that has none, picked Semi-opaque.
+const HALF: u8 = 50;
 
 /// The color field's sides and the hue strip's height, logical pixels.
 pub(crate) const FIELD: (f64, f64) = (200.0, 160.0);
@@ -104,6 +114,13 @@ pub(crate) enum PickerInput {
     Method(usize),
     /// Up (`false`) or Down (`true`) on the focused method button: the pending method stepped.
     MethodStep(bool),
+    /// Up or Down in the Opacity row's field, by the greater step or not: from the `text` typed and
+    /// not yet applied, where it is a number, else from the pending one.
+    OpacityStep {
+        up: bool,
+        greater: bool,
+        text: Option<String>,
+    },
     /// A press elsewhere while the list is open, or Escape: the list closed.
     CloseList,
     /// ▲ or ▼: the pending place one earlier or later.
@@ -138,6 +155,9 @@ pub(crate) struct PickerShown {
     /// Of an ink's picker in the Simulation mode, the Opacity row: the percent OK would leave of
     /// a Semi-opaque kind, else no number; its source is the kind's.
     pub opacity: Option<Option<u8>>,
+    /// The field that stands in that row for its number, where the kind is Semi-opaque and an
+    /// extension lets the number be set.
+    pub entry: Option<OpacityEntry>,
     /// Whether the Kind list is open.
     pub listing: bool,
     /// The pending place in the print order, 1-based, of `count` listed inks.
@@ -158,6 +178,16 @@ pub(crate) struct PickerShown {
     pub method_listing: bool,
 }
 
+/// The Opacity row's field.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OpacityEntry {
+    pub text: String,
+    /// The text is no number from 1 to 99: outlined red, OK does nothing.
+    pub invalid: bool,
+    /// The note of the extension that lets the number be set.
+    pub tip: Option<Text>,
+}
+
 /// The command a run of [`MARK_PICKER`] names, a swatch's: the color's command with its settings
 /// but the color; `None` for any other run.
 pub(crate) fn mark_command(run: &Invocation) -> Option<Invocation> {
@@ -173,11 +203,6 @@ pub(crate) fn mark_command(run: &Invocation) -> Option<Invocation> {
 /// No source: the substrate's or a mark's picker, or a picker before its sources are known.
 fn no_sources() -> [Text; 3] {
     std::array::from_fn(|_| no_text())
-}
-
-/// The user's own kind of `ink` as the screen names it: the kind by hand at its own opacity.
-fn own_kind(inks: &Inks, ink: &str) -> Option<ShownKind> {
-    (inks.user_kind(ink)).map(|kind| ShownKind::of(kind, kind.opacity()))
 }
 
 /// The empty text.
@@ -208,6 +233,43 @@ enum MethodPick {
     File,
 }
 
+/// What the picker keeps of an ink's percent.
+#[derive(Default)]
+struct Number {
+    /// The extension the field was asked of; none while there was nobody to ask. The answer is
+    /// kept as it is, a field or nothing, until another would answer.
+    asked: Option<&'static str>,
+    field: Option<OpacityField>,
+    /// The percent typed or stepped to.
+    typed: Option<u8>,
+    /// A text applied that is no percent.
+    wrong: Option<String>,
+}
+
+impl Number {
+    /// Nothing typed any more.
+    fn forget(&mut self) {
+        self.typed = None;
+        self.wrong = None;
+    }
+}
+
+/// What OK gives an ink's kind and percent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sent {
+    /// By `ink.kind`.
+    Kind(ShownKind),
+    /// A percent of one's own, by the extension's command.
+    Percent(u8),
+}
+
+/// The percent a text of the Opacity row's field says: a whole number from 1 to 99, for 0 is
+/// Normal and 100 Opaque.
+fn percent_of(text: &str) -> Option<u8> {
+    let number = text.trim().parse::<u8>().ok();
+    number.filter(|number| (1..=99).contains(number))
+}
+
 /// The picker of one window.
 pub(crate) struct PickerState {
     shown: PickerShown,
@@ -226,6 +288,7 @@ pub(crate) struct PickerState {
     choices: Vec<MethodName>,
     /// The substrate's picker: the substrate when it opened.
     substrate: Option<ViewSubstrate>,
+    number: Number,
 }
 
 /// The sRGB of a hue (degrees), saturation and value, each channel rounded.
@@ -307,6 +370,7 @@ impl PickerState {
                 kind,
                 kinds: Vec::new(),
                 opacity: None,
+                entry: None,
                 listing: false,
                 place,
                 count: list.len(),
@@ -325,6 +389,7 @@ impl PickerState {
             method_last: false,
             choices: Vec::new(),
             substrate: None,
+            number: Number::default(),
         };
         match display {
             Some(DisplayColor::Lab { lab, .. }) => picker.shown.fields = lab.map(one_decimal),
@@ -345,6 +410,11 @@ impl PickerState {
             return false;
         };
         let before = self.shown.clone();
+        let by = session.opacity_by(window);
+        if self.number.asked != by {
+            self.number.asked = by;
+            self.number.field = session.opacity_field(window, &self.shown.ink);
+        }
         let choices = session.method_choices(window);
         let ink = &self.shown.ink;
         let list = inks.list();
@@ -352,19 +422,35 @@ impl PickerState {
         let count = list.len();
         let pending = self.pending_method(inks);
         let kind = self.pending_kind(inks);
+        let semi = kind == ShownKind::SemiOpaque;
+        if !semi || self.number.field.is_none() {
+            self.number.forget();
+        }
         if let Some(at) = at {
             self.shown.count = count;
             self.shown.place = self.picked_place.unwrap_or(at + 1).min(count);
         }
         self.shown.kind = kind;
-        self.shown.kinds = inks.kind_choices(ink, pending.as_ref());
+        self.shown.kinds = self.kind_choices(inks);
         // The value OK would leave: by the command it sends, else the one the ink has.
-        let sent = self.sent_kind(inks);
         let ink = &self.shown.ink;
-        let (percent, source, opacity) = inks.value_after(ink, pending.as_ref(), sent);
+        let after = match self.sent(inks) {
+            // Semi-opaque drops the user's own value: the source's is the ink's.
+            Some(Sent::Kind(ShownKind::SemiOpaque)) => None,
+            Some(Sent::Kind(kind)) => Some((kind.ink_kind(), kind.ink_kind().opacity())),
+            Some(Sent::Percent(percent)) => Some((InkKind::Opaque, opacity_at(percent))),
+            None => inks.user_value(ink),
+        };
+        let (percent, source, opacity) = inks.value_after(ink, pending.as_ref(), after);
         let of_kind = source_words(source, opacity);
-        let number = (kind == ShownKind::SemiOpaque).then_some(percent);
+        let number = semi.then_some(percent);
         self.shown.opacity = (inks.overlay() == Overlay::Simulation).then_some(number);
+        let Number { field, wrong, .. } = &self.number;
+        self.shown.entry = field.as_ref().filter(|_| semi).map(|field| OpacityEntry {
+            text: wrong.clone().unwrap_or_else(|| percent.to_string()),
+            invalid: wrong.is_some(),
+            tip: field.tip.clone(),
+        });
         let file = inks.file_method(ink);
         let of_method = match (pending == file, &file) {
             (true, Some(_)) => ValueSource::File,
@@ -408,7 +494,7 @@ impl PickerState {
     /// the sources give under the pending method.
     fn pending_kind(&self, inks: &Inks) -> ShownKind {
         let ink = &self.shown.ink;
-        let own = (!self.reset).then(|| own_kind(inks, ink)).flatten();
+        let own = (!self.reset).then(|| inks.user_kind(ink)).flatten();
         let hand = self.picked_kind.or(own);
         let pending = self.pending_method(inks);
         let (under, source) = inks.shown_kind_under(ink, pending.as_ref());
@@ -416,28 +502,61 @@ impl PickerState {
             && source == ValueSource::Method
             && !matches!(hand, Some(ShownKind::Technical | ShownKind::Varnish)))
         .then_some(under);
-        // Semi-opaque is the source's alone: a pick stands while the source still gives it.
-        let picked = (self.picked_kind)
-            .filter(|&kind| kind != ShownKind::SemiOpaque || under == ShownKind::SemiOpaque);
+        // A pick of Semi-opaque stands while the list has it.
+        let picked = (self.picked_kind).filter(|kind| self.kind_choices(inks).contains(kind));
         match picked {
             Some(picked) if !(self.method_last && brought.is_some()) => picked,
             _ => brought.or(own).unwrap_or(under),
         }
     }
 
-    /// The kind OK sends by `ink.kind`: the pending one, where it is not the one the ink then has,
-    /// or where Reset finds a kind of the user's own, one hidden under an equal source too.
-    fn sent_kind(&self, inks: &Inks) -> Option<ShownKind> {
+    /// The kinds the list offers now.
+    fn kind_choices(&self, inks: &Inks) -> Vec<ShownKind> {
+        let method = self.pending_method(inks);
+        let door = self.number.field.is_some();
+        inks.kind_choices(&self.shown.ink, method.as_ref(), door, self.reset)
+    }
+
+    /// The percent pending of a Semi-opaque kind, the first that
+    /// applies: the one typed; the user's own in force, unless Reset was pressed; the sources'
+    /// under the pending method; a half.
+    fn pending_percent(&self, inks: &Inks) -> u8 {
         let ink = &self.shown.ink;
-        let own = own_kind(inks, ink);
+        let method = self.pending_method(inks);
+        let semi = ShownKind::SemiOpaque;
+        let own = (!self.reset && inks.user_kind(ink) == Some(semi))
+            .then(|| inks.user_value(ink))
+            .flatten();
+        let has = own.is_some() || inks.shown_kind_under(ink, method.as_ref()).0 == semi;
+        let below = || has.then(|| inks.value_after(ink, method.as_ref(), own).0);
+        self.number.typed.or_else(below).unwrap_or(HALF)
+    }
+
+    /// What OK sends of the pending kind and percent: nothing
+    /// where the ink then has them, unless Reset finds a value of the user's own, one hidden under
+    /// an equal source too; a percent other than the sources' is the extension's to set.
+    fn sent(&self, inks: &Inks) -> Option<Sent> {
+        let ink = &self.shown.ink;
+        let own = inks.user_value(ink);
         // Where OK sends no `ink.method`, the pending method is the ink's.
-        let under = || {
-            inks.shown_kind_under(ink, self.pending_method(inks).as_ref())
-                .0
-        };
+        let method = self.pending_method(inks);
+        let under = inks.shown_kind_under(ink, method.as_ref()).0;
+        let has = inks.user_kind(ink).unwrap_or(under);
         let kind = self.pending_kind(inks);
-        let has = own.unwrap_or_else(under);
-        (kind != has || (self.reset && own.is_some())).then_some(kind)
+        let percent = (kind == ShownKind::SemiOpaque).then(|| self.pending_percent(inks));
+        let is = |own| percent.is_none_or(|it| it == inks.value_after(ink, method.as_ref(), own).0);
+        if kind == has && is(own) && !(self.reset && own.is_some()) {
+            return None;
+        }
+        Some(match percent {
+            Some(percent) if under != kind || !is(None) => Sent::Percent(percent),
+            _ => Sent::Kind(kind),
+        })
+    }
+
+    /// The percent the page tries: the pending one while its field is in the row.
+    pub(crate) fn trying(&self) -> Option<u8> {
+        self.shown.entry.as_ref().and(self.shown.opacity.flatten())
     }
 
     /// The substrate's picker in `window`, its row's top at `top`; `None` with no
@@ -471,6 +590,7 @@ impl PickerState {
                 kind: ShownKind::Normal,
                 kinds: Vec::new(),
                 opacity: None,
+                entry: None,
                 listing: false,
                 place: 0,
                 count: 0,
@@ -489,6 +609,7 @@ impl PickerState {
             method_last: false,
             choices: Vec::new(),
             substrate: Some(substrate),
+            number: Number::default(),
         };
         match substrate.color {
             DisplayColor::Lab { lab, .. } => picker.shown.fields = lab.map(one_decimal),
@@ -524,6 +645,7 @@ impl PickerState {
                 kind: ShownKind::Normal,
                 kinds: Vec::new(),
                 opacity: None,
+                entry: None,
                 listing: false,
                 place: 0,
                 count: 0,
@@ -542,6 +664,7 @@ impl PickerState {
             method_last: false,
             choices: Vec::new(),
             substrate: None,
+            number: Number::default(),
         };
         picker.fields_of_new(session, window);
         Some(picker)
@@ -668,6 +791,9 @@ impl PickerState {
     ) -> Step {
         let step = self.step(session, window, input);
         self.refresh(session, window);
+        if self.shown.form == Form::Ink {
+            session.trial_opacity(window, self.trying());
+        }
         step
     }
 
@@ -725,6 +851,7 @@ impl PickerState {
                 self.picked_kind = None;
                 self.reset = true;
                 self.method_last = false;
+                self.number.forget();
                 let Some(inks) = session.view(window).map(|view| view.inks()) else {
                     return Step::Stay;
                 };
@@ -785,6 +912,19 @@ impl PickerState {
                 };
                 if Some(to) != self.shown.marked {
                     self.pick_method(to);
+                }
+            }
+            PickerInput::OpacityStep { up, greater, text } => {
+                if let Some(inks) = session.view(window).map(|view| view.inks())
+                    && let Some(OpacityField { step, .. }) = &self.number.field
+                {
+                    let typed = text.as_deref().and_then(percent_of);
+                    let from = typed.unwrap_or_else(|| self.pending_percent(inks));
+                    let [small, great] = *step;
+                    let by = if greater { great } else { small };
+                    let to = f64::from(from) + if up { by } else { -by };
+                    self.number.typed = Some(to.round().clamp(1.0, 99.0) as u8);
+                    self.number.wrong = None;
                 }
             }
             PickerInput::SubstrateKind(kind) => {
@@ -856,6 +996,10 @@ impl PickerState {
     /// A field's text applied: RGB directly, Lab by the session's `from_lab` of the three; the
     /// field and the strip move to the result. A text not a number in range is marked.
     fn apply_text(&mut self, session: &mut Session, window: WindowId, index: usize, text: String) {
+        if index == OPACITY {
+            self.apply_percent(text);
+            return;
+        }
         let Some(field) = self.shown.fields.get_mut(index) else {
             return;
         };
@@ -875,6 +1019,24 @@ impl PickerState {
         };
         self.changed = true;
         self.trial(session, window, color);
+    }
+
+    /// The Opacity row's text applied, while its field is there: a percent is pending, any other
+    /// text marked, the percent before it still tried.
+    fn apply_percent(&mut self, text: String) {
+        let Some(entry) = &self.shown.entry else {
+            return;
+        };
+        if entry.text == text {
+            return;
+        }
+        match percent_of(&text) {
+            Some(percent) => {
+                self.number.typed = Some(percent);
+                self.number.wrong = None;
+            }
+            None => self.number.wrong = Some(text),
+        }
     }
 
     /// OK, by the picker's form.
@@ -901,13 +1063,13 @@ impl PickerState {
     }
 
     /// An ink's OK: nothing while a field is wrong; else, in order, `ink.method` if a method was
-    /// picked, or Reset pressed, and it is not the ink's; `ink.kind` if the pending kind is not the
-    /// one the ink then has, or Reset finds a kind of the user's own, one hidden under an equal
-    /// source too (the own color the color compares with follows it); the model's command with
+    /// picked, or Reset pressed, and it is not the ink's; `ink.kind`, or the extension's command
+    /// with the percent, as [`PickerState::sent`] says (the own color the color compares with
+    /// follows it); the model's command with
     /// the fields if the color changed; `ink.order.move` if the picked place is not the ink's;
     /// nothing changed: closes, runs nothing.
     fn ink_ok(&mut self, session: &Session, window: WindowId) -> Step {
-        let Some(values) = self.parsed() else {
+        let Some(values) = self.parsed().filter(|_| self.number.wrong.is_none()) else {
             return Step::Stay;
         };
         let Some(inks) = session.view(window).map(|view| view.inks()) else {
@@ -922,18 +1084,24 @@ impl PickerState {
                 settings: json!({ "ink": ink, "method": pending.as_ref().map(MethodName::id) }),
             });
         }
-        if let Some(kind) = self.sent_kind(inks) {
-            let kind = match kind {
-                ShownKind::Normal => "normal",
-                ShownKind::Opaque => "opaque",
-                ShownKind::SemiOpaque => "semi-opaque",
-                ShownKind::Technical => "technical",
-                ShownKind::Varnish => "varnish",
-            };
-            runs.push(Invocation {
-                id: INK_KIND.as_str().to_string(),
-                settings: json!({ "ink": ink, "kind": kind }),
-            });
+        match (self.sent(inks), &self.number.field) {
+            (Some(Sent::Kind(kind)), _) => {
+                let kind = match kind {
+                    ShownKind::Normal => "normal",
+                    ShownKind::Opaque => "opaque",
+                    ShownKind::SemiOpaque => "semi-opaque",
+                    ShownKind::Technical => "technical",
+                    ShownKind::Varnish => "varnish",
+                };
+                runs.push(Invocation {
+                    id: INK_KIND.as_str().to_string(),
+                    settings: json!({ "ink": ink, "kind": kind }),
+                });
+            }
+            (Some(Sent::Percent(percent)), Some(OpacityField { run, key, .. })) => runs.extend(
+                content::with_number(run.clone(), key.clone(), f64::from(percent)),
+            ),
+            _ => {}
         }
         if self.changed {
             runs.push(self.color_run(&ink, values));
@@ -1046,7 +1214,7 @@ impl PickerState {
 mod tests {
     use ifpdf_view_commands::ShownKind;
 
-    use super::{Form, Model, PickerShown, PickerState, no_sources, no_text};
+    use super::{Form, Model, Number, PickerShown, PickerState, no_sources, no_text};
 
     /// A Lab picker whose fields hold `fields`.
     fn lab(fields: [&str; 3]) -> PickerState {
@@ -1065,6 +1233,7 @@ mod tests {
                 kind: ShownKind::Normal,
                 kinds: Vec::new(),
                 opacity: None,
+                entry: None,
                 listing: false,
                 place: 1,
                 count: 1,
@@ -1083,6 +1252,7 @@ mod tests {
             method_last: false,
             choices: Vec::new(),
             substrate: None,
+            number: Number::default(),
         }
     }
 

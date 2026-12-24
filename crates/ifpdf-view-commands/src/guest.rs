@@ -106,6 +106,17 @@ pub(crate) fn view_names() -> BTreeSet<&'static str> {
     names
 }
 
+/// The field an extension gives for an ink's opacity ([`wire::Request::InkOpacity`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpacityField {
+    /// What sets the number, put at `key`.
+    pub run: Invocation,
+    pub key: String,
+    pub tip: Option<Text>,
+    /// The steps of Up and Down, without and with Shift.
+    pub step: [f64; 2],
+}
+
 /// A registered guest: its declaration's identity, the guest behind its lock and whether it is
 /// stopped.
 pub struct Hosted {
@@ -138,6 +149,10 @@ pub struct Hosted {
     marks: bool,
     /// It gives the Size Gauge sizes ([`wire::Declaration::sizes`]).
     sizes: bool,
+    /// It lets an ink's opacity be set ([`wire::Declaration::opacity`]).
+    opacity: bool,
+    /// The ids of its commands.
+    commands: Vec<String>,
     /// Its tabs of the Settings window ([`wire::Declaration::settings_tabs`]): their ids and titles.
     tabs: Vec<(&'static str, Text)>,
     /// The calls that may have changed its state: what its finders' pop-ups depend on.
@@ -270,8 +285,9 @@ impl Hosted {
     /// guest's alone (an outside one has no network) and of an address [`browsable`], in the
     /// window the command ran in; so is running a command of View's, one [`runnable`]; the
     /// clipboard and a place shown are a native guest's alone, a place of a page the document
-    /// has, its tool the guest's own; a check put on is a native guest's alone, its own. A
-    /// refused effect stops the guest.
+    /// has, its tool the guest's own; a check put on is a native guest's alone, its own; an
+    /// ink's opacity is of the guest that declared it, 1 to 99 percent. A refused effect stops
+    /// the guest; an ink not listed stops nothing.
     fn effects(
         &self,
         cx: &mut RunContext<'_>,
@@ -285,6 +301,7 @@ impl Hosted {
         let mut shown = Vec::new();
         let mut checked = Vec::new();
         let mut taken = Vec::new();
+        let mut opacities = Vec::new();
         for effect in effects {
             let refused = match (&effect, self.origin) {
                 (wire::Effect::Copy { .. }, Origin::Outside) => {
@@ -365,6 +382,25 @@ impl Hosted {
                         window.ok_or_else(|| Error::new("command.window").arg("id", id))?;
                     taken.push((window, size));
                 }
+                wire::Effect::Opacity { ink, percent } => {
+                    let refused = if !self.opacity {
+                        Some("an ink's opacity, which it does not declare")
+                    } else if percent.is_some_and(|percent| !(1..=99).contains(&percent)) {
+                        Some("an opacity of an ink outside 1 to 99 percent")
+                    } else {
+                        None
+                    };
+                    if let Some(refused) = refused {
+                        self.stop(refused.to_string());
+                        return Err(self.stopped_error());
+                    }
+                    let window =
+                        window.ok_or_else(|| Error::new("command.window").arg("id", id))?;
+                    if let Some(view) = cx.session().view(window) {
+                        view.inks().known(&ink)?;
+                    }
+                    opacities.push((window, ink, percent));
+                }
                 wire::Effect::Browse { address } => {
                     let refused = match (self.origin, browsable(&address, Browses::Guest)) {
                         (Origin::Outside, _) => "an outside extension asks to browse",
@@ -397,7 +433,96 @@ impl Hosted {
         for (window, size) in taken {
             self.tell_taken(cx, window, &size);
         }
+        for (window, ink, percent) in opacities {
+            if let Some(mut inks) = cx.session().take_inks(window) {
+                let before = inks.clone();
+                inks.set_opacity(&ink, percent);
+                let changed = inks != before;
+                cx.session().put_inks(window, inks, changed);
+            }
+        }
         Ok(())
+    }
+
+    /// The field it gives for the opacity of `ink`, which has `percent`
+    /// ([`wire::Request::InkOpacity`]); none where it gives none or its call fails. An answer out of
+    /// place, a command it does not declare or a text not its own stop it.
+    fn opacity_field(
+        &self,
+        session: &Session,
+        window: WindowId,
+        ink: &str,
+        percent: u8,
+    ) -> Option<OpacityField> {
+        let mut reach = Look {
+            id: self.id,
+            session,
+        };
+        let request = wire::Request::InkOpacity {
+            window: window.0,
+            ink: ink.to_string(),
+            percent,
+        };
+        let content = match self.call(&mut reach, request) {
+            Ok(wire::Response::Content(content)) => content?,
+            Ok(_) => {
+                self.wrong("ink_opacity");
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(extension = self.id, %error, "extension's opacity field failed");
+                return None;
+            }
+        };
+        match self.opacity_of(content) {
+            Ok(field) => field,
+            Err(reason) => {
+                self.stop(reason);
+                None
+            }
+        }
+    }
+
+    /// What View takes of a field for an ink's opacity: none of an amount not enabled.
+    fn opacity_of(&self, content: wire::Content) -> Result<Option<OpacityField>, String> {
+        let wrong = || "an answer out of place to `ink_opacity`".to_string();
+        let wire::Content::Stepped { amount, step } = content else {
+            return Err(wrong());
+        };
+        let wire::Content::Amount {
+            decimals,
+            tip,
+            run,
+            key,
+            enabled,
+            ..
+        } = *amount
+        else {
+            return Err(wrong());
+        };
+        if !enabled {
+            return Ok(None);
+        }
+        let steps = step.iter().all(|step| step.is_finite() && *step >= 1.0);
+        if decimals != 0 || !steps || !run.settings.is_object() {
+            return Err(wrong());
+        }
+        // Not by [`Hosted::invocation`], which lets a native guest run anything.
+        if !self.commands.contains(&run.id) {
+            return Err(format!(
+                "`{}`, no command it declares, for an ink's opacity",
+                run.id
+            ));
+        }
+        Ok(Some(OpacityField {
+            run: Invocation {
+                id: run.id,
+                settings: run.settings,
+            },
+            key,
+            tip: tip.map(|tip| self.text(tip)).transpose()?,
+            step,
+        }))
     }
 
     /// Tells each other extension that gives sizes, and is on, which given size a command took for
@@ -2210,6 +2335,8 @@ fn built_in_hosted(guest: Box<dyn Guest>) -> (Arc<Hosted>, wire::Declaration) {
         read: Mutex::default(),
         marks: false,
         sizes: false,
+        opacity: false,
+        commands: Vec::new(),
         tabs: Vec::new(),
         changes: Default::default(),
         icons: Default::default(),
@@ -2716,6 +2843,9 @@ impl Registrar {
             if declaration.sizes {
                 return Err(outside("sizes"));
             }
+            if declaration.opacity {
+                return Err(outside("opacity"));
+            }
         }
         // The names of its own tables, and the codes it may fail with.
         let mut own_names = BTreeSet::new();
@@ -2772,6 +2902,10 @@ impl Registrar {
             read: Mutex::default(),
             marks: declaration.marks,
             sizes: declaration.sizes,
+            opacity: declaration.opacity,
+            commands: (declaration.commands.iter())
+                .map(|c| c.id.clone())
+                .collect(),
             tabs: (declaration.settings_tabs.iter())
                 .map(|tab| {
                     let title = Text::Key(TextKey::message(&tab.title));
@@ -3094,6 +3228,14 @@ impl Registrar {
                 .arg("id", name)
                 .arg("reason", reason));
         }
+        let first = (self.guests().iter()).find(|hosted| hosted.opacity);
+        if let Some(first) = first.filter(|_| declaration.opacity) {
+            return Err(Error::new("point.taken")
+                .arg("point", "field")
+                .arg("name", "opacity")
+                .arg("first", first.id)
+                .arg("second", name));
+        }
         let mut fields = Vec::new();
         for own in declaration
             .treats
@@ -3194,6 +3336,30 @@ impl Registrar {
 }
 
 impl Session {
+    /// The extension that would answer for the field of an ink's opacity in `window` now:
+    /// the one that declared it, while it is on and not stopped
+    /// and the window's inks are read in Simulation.
+    pub fn opacity_by(&self, window: WindowId) -> Option<&'static str> {
+        self.opacity_guest(window).map(|hosted| hosted.id)
+    }
+
+    fn opacity_guest(&self, window: WindowId) -> Option<&Arc<Hosted>> {
+        let simulation =
+            self.view(window)?.inks().overlay() == ifpdf_view_drawing::Overlay::Simulation;
+        (self.listing.guests.iter())
+            .find(|hosted| hosted.opacity)
+            .filter(|hosted| simulation && hosted.stopped().is_none())
+            .filter(|hosted| self.extension_on(hosted.id))
+    }
+
+    /// The field for the opacity of `ink`, asked of [`Session::opacity_by`]; none where there is
+    /// nobody to ask or it gives none.
+    pub fn opacity_field(&self, window: WindowId, ink: &str) -> Option<OpacityField> {
+        let hosted = self.opacity_guest(window)?;
+        let percent = self.view(window)?.inks().opacity(ink);
+        hosted.opacity_field(self, window, ink, percent)
+    }
+
     /// Tells the session's guests a window's news: a new
     /// document, another page, another frame, the window closed. A native guest hears it on or
     /// off, as View's own state did; an outside one only while on.

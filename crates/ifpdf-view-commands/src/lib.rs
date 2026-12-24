@@ -108,12 +108,12 @@ pub use gauge::{
     CAPITAL_SHARE, GAUGE, GAUGE_CLEAR, GAUGE_COLOR, GAUGE_DROP, GAUGE_FADING, GAUGE_KEEP,
     GAUGE_NAME, GAUGE_SET, GAUGE_SHOW, KeptSize, X_SHARE, rest,
 };
-pub use guest::{GuestMaker, Hosted, Origin, OwnPart, SETTINGS_MAX};
+pub use guest::{GuestMaker, Hosted, OpacityField, Origin, OwnPart, SETTINGS_MAX};
 pub use info::{BOXES, INFO_WHOLE, InfoList, InfoState, UNITS};
 pub use inks::{
     DisplayColor, INK_ALL, INK_ALONE, INK_ALONE_NEXT, INK_ALONE_PREVIOUS, INK_BLACK, INK_COLOR_LAB,
     INK_COLOR_RESET, INK_COLOR_RGB, INK_KIND, INK_METHOD, INK_ORDER_MOVE, INK_ORDER_RESET,
-    INK_VISIBLE, Inks, ListedInk, ShownKind, ValueSource, host_places,
+    INK_VISIBLE, Inks, ListedInk, ShownKind, ValueSource, host_places, opacity_at,
 };
 pub use keys::{Chord, Key, Mods, Platform, chord_text, key_text, primary_name};
 pub use layers::{
