@@ -5,4 +5,4 @@ crop toolbar
 callout 1 button view.hand
 callout 2 button view.magnifier
 alt en The toolbar with the Hand button pressed (1) and the Magnifier button beside it (2).
-alt ru Панель инструментов: нажата кнопка «Рука» (1), рядом — кнопка «Лупа» (2).
+alt ru Панель инструментов: нажата кнопка «Рука» (1), рядом кнопка «Масштаб» (2).

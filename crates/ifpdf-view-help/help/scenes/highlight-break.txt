@@ -7,4 +7,4 @@ crop window
 callout 1 check view.break
 callout 2 page 99 56.7
 alt en Highlight Break is on (1): on two vignettes, blue and black, the lightest steps are marked red (2) and the rest of the page fades.
-alt ru Включён «Обрыв» (1): на двух растяжках, синей и чёрной, самые светлые ступени отмечены красным (2), остальное бледнеет.
+alt ru Включена проверка «Обрыв в светах» (1): на синем и чёрном градиентах самые светлые ступени отмечены красным (2), остальное изображение приглушено.

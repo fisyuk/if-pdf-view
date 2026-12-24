@@ -7,4 +7,4 @@ crop window
 callout 1 button view.meter
 callout 2 page 246 91
 alt en With the Inkspector picked (1), a point on the black patch of a label (2) has a box beside it listing each ink in percent and the total.
-alt ru Выбран «Инкспектор» (1): у точки на чёрной плашке этикетки (2) открыто окошко с каждой краской в процентах и их суммой.
+alt ru Выбран «Инкспектор» (1): рядом с точкой на чёрной плашке этикетки (2) окошко с процентами каждой краски и их суммой.

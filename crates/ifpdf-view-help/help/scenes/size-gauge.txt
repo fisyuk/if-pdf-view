@@ -7,4 +7,4 @@ crop window
 callout 1 button view.gauge
 callout 2 page 150 147.4
 alt en With the Size Gauge picked (1), a band between two lines spans a black rule (2), and its label reads a height of 1.98 mm.
-alt ru Выбран «Калибр» (1): полоса между двумя линиями охватывает чёрную линейку (2), а подпись показывает высоту 1.98 мм.
+alt ru Выбран «Калибр» (1): полоса совпадает по высоте с чёрной линейкой (2), в подписи указана высота 1.98 мм.

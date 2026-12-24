@@ -7,4 +7,4 @@ crop window
 callout 1 button view.tape
 callout 2 page 82.2 238.1
 alt en With the Tape Measure picked (1), a line runs across a panel of a flat carton from its start (2), and a box reads 49.99 mm and an angle of 0°.
-alt ru Выбрана «Рулетка» (1): через грань развёртки коробки проведена линия от начальной точки (2), а подпись показывает 49.99 мм и угол 0°.
+alt ru Выбрана «Рулетка» (1): через панель развёртки коробки проведена линия от начальной точки (2), в подписи 49.99 мм и угол 0°.

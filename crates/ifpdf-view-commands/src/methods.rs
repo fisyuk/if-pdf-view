@@ -367,7 +367,7 @@ mod tests {
         let mut methods = Methods::default();
         methods.add("stamp");
         let before = methods.kept();
-        for name in ["offset", "ОФСЕТ", " Flexo ", "Rotogravure", "", "Stamp"] {
+        for name in ["offset", "ОФСЕТНАЯ", " Flexo ", "Rotogravure", "", "Stamp"] {
             methods.add(name);
             assert_eq!(methods.kept(), before, "{name:?}");
         }

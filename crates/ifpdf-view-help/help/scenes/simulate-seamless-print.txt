@@ -6,4 +6,4 @@ crop window
 callout 1 check repeat.on
 callout 2 page 291.97 150
 alt en With Simulate Seamless Print on by its icon (1) in Quality Control, a pattern repeats all around the page, and seam lines show where the copies meet (2).
-alt ru Включена «Имитация бесшовной печати» значком (1) в разделе «Контроль качества»: узор повторяется вокруг страницы, а линии шва показывают стыки копий (2).
+alt ru Включена «Имитация бесшовной печати» (1): узор повторяется вокруг страницы, линии стыка показывают, где сходятся копии (2).

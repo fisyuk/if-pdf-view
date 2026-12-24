@@ -6,6 +6,6 @@ kind: fixed
 
 ifPDF View needs macOS 11 or later. It asked for macOS 26 before, and macOS refused to open it on most Intel Macs, which cannot be updated that far.
 
-## ru: ifPDF View открывается на macOS старше 26
+## ru: ifPDF View работает в macOS 11 и новее
 
-ifPDF View работает на macOS 11 и новее. Раньше программа требовала macOS 26, и система не открывала её на большинстве Mac с Intel: до этой версии их не обновить.
+Раньше программе требовалась macOS 26, и на большинстве Mac с Intel она не запускалась: до этой версии их не обновить.

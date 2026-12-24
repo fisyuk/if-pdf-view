@@ -1133,8 +1133,8 @@ fn assert_report_taken(error: &crate::Error, code: &str, words: [&str; 2]) {
         (
             "ru",
             crate::RUSSIAN_TEXTS,
-            "сообщение получено",
-            "не приняла сообщение",
+            "отчёт получен",
+            "не принял отчёт",
         ),
     ];
     for ((tag, table, received, refused), words) in languages.into_iter().zip(words) {

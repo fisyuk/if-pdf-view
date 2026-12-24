@@ -5139,7 +5139,7 @@ fn the_timing_drawer_rows() {
     assert_eq!(
         russian[2],
         format!(
-            "первый кусок {} · экран {} · резко {} · показано {} с",
+            "первый фрагмент {} · всё окно {} · чётко {} · на экране {} с",
             seconds(pan.first),
             seconds(pan.screen),
             seconds(pan.sharp),
@@ -5147,7 +5147,7 @@ fn the_timing_drawer_rows() {
         )
     );
     assert_eq!(english[3], "repeated: 5");
-    assert_eq!(russian[3], "повторы: 5");
+    assert_eq!(russian[3], "повторов: 5");
     let rows =
         |lines: &[String], title: &str| lines.iter().filter(|l| l.starts_with(title)).count();
     assert_eq!(

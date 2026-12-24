@@ -7,4 +7,4 @@ crop window
 callout 1 check view.barcodes
 callout 2 page 88 404
 alt en With Barcodes on in Quality Control (1), an EAN-13 code is framed on the page (2) and a box beside it gives its digits and a right check digit.
-alt ru Проверка «Штрихкоды» включена (1), код EAN-13 на странице обведён рамкой (2), а в окошке рядом — его цифры и верная контрольная цифра.
+alt ru Включена проверка «Штрихкоды» (1): код EAN-13 на странице обведён рамкой (2), в окошке рядом его цифры и верная контрольная цифра.

@@ -1341,7 +1341,7 @@ mod tests {
         );
         for (language, modes, whole) in [
             (Language::ENGLISH, "2 × 2 · pieces 512", "whole"),
-            (Language::RUSSIAN, "2 × 2 · куски 512", "целиком"),
+            (Language::RUSSIAN, "2 × 2 · фрагменты 512", "целиком"),
         ] {
             let shown = shown_texts(&rows, texts, &language);
             assert!(shown[0].details.contains(modes), "{:?}", shown[0]);
@@ -1474,7 +1474,7 @@ mod tests {
         plain.take(0, vec![at(30.0, sharp)]);
         for (language, what) in [
             (Language::ENGLISH, "all sharp"),
-            (Language::RUSSIAN, "всё чётко"),
+            (Language::RUSSIAN, "чётко полностью"),
         ] {
             assert_eq!(shown_texts(&plain, texts, &language)[0].what, what);
         }

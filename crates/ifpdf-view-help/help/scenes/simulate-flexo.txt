@@ -6,4 +6,4 @@ crop window
 callout 1 check view.flexo
 callout 2 page 99 56.7
 alt en Simulate Flexo is on (1): two vignettes, blue and black, show their highlights as printed (2), and a graph in the side panel shows the dot gain.
-alt ru Включена «Имитация флексопечати» (1): на двух растяжках света видны как на оттиске (2), а график в боковой панели показывает растискивание.
+alt ru Включена «Имитация флексопечати» (1): света двух градиентов показаны как на оттиске (2), на графике видно растискивание.

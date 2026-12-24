@@ -1134,7 +1134,7 @@ fn the_frame_alone_speaks_of_what_a_frame_reads() {
         })
     };
     let english = "Frame a barcode on the page to read its type, its content and its check digit.";
-    let russian = "Обведите штрихкод на странице рамкой, чтобы прочитать его тип, содержимое и \
+    let russian = "Считывает штрихкод, обведённый рамкой на странице: показывает его тип, данные и \
         контрольную цифру.";
     for (tag, words, ink) in [("en", english, "ink"), ("ru", russian, "краск")] {
         let [about, list] = told(&own, tag);

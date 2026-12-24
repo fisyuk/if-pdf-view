@@ -1190,7 +1190,7 @@ fn site_pages() {
     let russian = format!(
         r#"<h2 id="zoom-press">Масштаб: Нажмите</h2>
 <p>Нажмите <strong>Увеличить (<span class="mac"><kbd>⌘=</kbd></span><span class="pc"><kbd>Ctrl+=</kbd></span>) и <span class="mac"><kbd>Return</kbd></span><span class="pc"><kbd>Enter</kbd></span></strong> для &lt;1:1&gt; &amp; <span class="mac">ifPDF View › Завершить ifPDF View</span><span class="pc">Файл › Выход / Файл › Выйти</span>.</p>
-<ul><li>Лупа</li><li>Краски и Сумма красок</li></ul>
+<ul><li>Масштаб</li><li>Краски и Сумма красок</li></ul>
 <ol><li>См. <a href="/ru/view/help/start">Начало</a>.</li><li>См. <a href="/ru/view/whats-new">Что нового</a>.</li></ol>
 <h2 id="zoom-press-2">Масштаб: Нажмите</h2>
 <table><thead><tr><th>А</th><th>B</th></tr></thead><tbody><tr><td>&quot;a&quot;</td><td><strong>b</strong></td></tr></tbody></table>
@@ -1346,7 +1346,7 @@ fn site_data() {
             "id": "zoom", "title": "Масштаб",
             "words": ["увеличить", "Zoom", "magnify", "enlarge", "Zoom: Press", "Zoom: Press"],
             "text": format!(
-                "Масштаб: Нажмите Нажмите Увеличить (⌘= / Ctrl+=) и Return / Enter для <1:1> & {}. Лупа \
+                "Масштаб: Нажмите Нажмите Увеличить (⌘= / Ctrl+=) и Return / Enter для <1:1> & {}. Масштаб \
                  Краски и Сумма красок См. Начало. См. Что нового. Масштаб: Нажмите А B \"a\" b \
                  Заметка.",
                 quit(["ifPDF View › Завершить ifPDF View", "Файл › Выход", "Файл › Выйти"])

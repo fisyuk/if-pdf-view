@@ -3286,7 +3286,7 @@ mod tests {
         assert_render_snapshot!(bench.harness, "frame_6_russian");
         assert_eq!(
             names(&bench),
-            ["Масштаб", "Уровни масштаба"],
+            ["Масштаб", "Выбрать масштаб"],
             "named in Russian"
         );
         run(&mut bench, "app.language", json!({ "language": "en" }));
@@ -4593,7 +4593,7 @@ mod tests {
         assert_render_snapshot!(bench.harness, "omitted_2_notes_narrow");
 
         run(&mut bench, "app.language", json!({ "language": "ru" }));
-        let words = drawer_labels(&bench, &|text| text == "Замечания движка");
+        let words = drawer_labels(&bench, &|text| text == "Технические замечания");
         let count = drawer_labels(&bench, &|text| text == "2");
         let ([(_, words)], [(_, count)]) = (words.as_slice(), count.as_slice()) else {
             panic!("the heading's words {words:?} and count {count:?}");
@@ -5726,7 +5726,7 @@ mod tests {
         let ink = "PANTONE 485 C";
         let totals = [
             ("en", [ink, "Total, all layers", "Total, max"]),
-            ("ru", [ink, "Сумма, все слои", "Сумма, наибольшая, %"]),
+            ("ru", [ink, "Сумма, все слои", "Сумма, максимум"]),
         ];
         for (language, names) in totals {
             run(&mut bench, "app.language", json!({ "language": language }));
@@ -10565,7 +10565,7 @@ mod tests {
         run(&mut bench, "app.language", json!({ "language": "ru" }));
         run(&mut bench, "gauge.show", json!({ "rule": INCH }));
         let field = gauge_fields(&bench)[0];
-        assert_eq!(entry_text(&bench, field), "1/16 дюйм");
+        assert_eq!(entry_text(&bench, field), "1/16\"");
         let at = rect(&bench, field);
         click_at(&mut bench, (at.x0 + 20.0, at.center().y));
         type_text(&mut bench, "1/8 дюйм");
@@ -11937,8 +11937,8 @@ mod tests {
             fits_the_drawer(bench);
         };
         narrow(&mut bench);
-        // Under: each "Вид" a row of its own, its value from its left edge under it.
-        let kinds = drawer_labels(&bench, &|text| text == "Вид");
+        // Under: each "Вид краски" a row of its own, its value from its left edge under it.
+        let kinds = drawer_labels(&bench, &|text| text == "Вид краски");
         let line = kinds[0].1.height();
         let technical = drawer_labels(&bench, &|text| text == "Техническая");
         assert_eq!(technical.len(), 2, "Cyan and Die cut");

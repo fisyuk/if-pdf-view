@@ -73,11 +73,11 @@ VIAddVersionKey /LANG=1049 "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 LangString TextRun ${LANG_ENGLISH} "Run ${NAME}"
 LangString TextRun ${LANG_RUSSIAN} "Запустить ${NAME}"
 LangString TextOpen ${LANG_ENGLISH} "${NAME} is open. Close its windows, then press Retry."
-LangString TextOpen ${LANG_RUSSIAN} "${NAME} открыт. Закройте его окна и попробуйте ещё раз."
+LangString TextOpen ${LANG_RUSSIAN} "Программа ${NAME} открыта. Закройте её окна и попробуйте ещё раз."
 LangString TextClass ${LANG_ENGLISH} "PDF document"
 LangString TextClass ${LANG_RUSSIAN} "Документ PDF"
 LangString TextAbout ${LANG_ENGLISH} "A viewer of production PDF for print, with quality control."
-LangString TextAbout ${LANG_RUSSIAN} "Просмотр производственного PDF для печати с контролем качества."
+LangString TextAbout ${LANG_RUSSIAN} "Просмотр производственных PDF с контролем качества перед печатью."
 
 ; Tells the shell that file associations changed: SHChangeNotify(SHCNE_ASSOCCHANGED 0x08000000,
 ; SHCNF_IDLIST 0 | SHCNF_FLUSH 0x1000, NULL, NULL)

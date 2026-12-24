@@ -6,4 +6,4 @@ crop window
 callout 1 check view.coverage
 callout 2 page 246 91
 alt en Total Ink Coverage is on (1): on a label the black patch over the limit of 300 % is marked red (2), and the rest of the page fades.
-alt ru Включена «Сумма красок» (1): на этикетке чёрная плашка выше предела 300 % отмечена красным (2), остальное бледнеет.
+alt ru Включена проверка «Сумма красок» (1): чёрная плашка этикетки, где лимит 300 % превышен, отмечена красным (2), остальное изображение приглушено.
