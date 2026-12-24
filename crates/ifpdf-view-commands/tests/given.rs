@@ -1,5 +1,6 @@
 //! A file that goes to a command, by public items alone: a
-//! module's extension whose format takes `.plan` and gives it to the module's own command.
+//! module's extension whose format takes `.plan` and gives it to the module's own command; and the
+//! same ending with two uses, its formats in extensions of their own.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -7,20 +8,41 @@ use std::sync::{Arc, Mutex};
 
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
-    AbsentRow, Availability, Error, GuestMaker, Recent, Registrar, RunContext, Session, Source,
-    Text, Unavailable, ViewExtension, WindowId,
+    AbsentRow, Availability, Error, GuestMaker, Origin, Recent, Registrar, RunContext, Session,
+    Source, Text, Unavailable, ViewExtension, WindowId,
 };
 use ifpdf_view_document::testing::info_pdf;
 use ifpdf_view_extension as wire;
 use serde_json::{Value, json};
 
 const PLANS: &str = "works.plans";
+/// The extensions of [`two_uses`]: the format of the command, and the two that open.
+const LOADS: &str = "loads";
+const FIRST: &str = "first";
+const SECOND: &str = "second";
 
 /// The files the command was given: each one's name and the document shown then.
 type Ran = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
 /// The module's guest: `works.load` notes its file and refuses it with no document to load it on.
-struct Plans(Ran);
+/// Its format too, where it `declares` it.
+struct Plans {
+    ran: Ran,
+    declares: bool,
+}
+
+/// The format of `.plan` whose files go to `works.load`.
+fn to_command() -> wire::FormatDecl {
+    wire::FormatDecl {
+        id: "works.plan".to_string(),
+        name: "Plan".to_string(),
+        extensions: vec!["plan".to_string()],
+        starts: Vec::new(),
+        gives: wire::Gives::Command {
+            id: "works.load".to_string(),
+        },
+    }
+}
 
 impl wire::Guest for Plans {
     fn declare(&self) -> wire::Declaration {
@@ -47,15 +69,7 @@ impl wire::Guest for Plans {
                 output: json!({ "type": "object" }),
                 ..Default::default()
             }],
-            formats: vec![wire::FormatDecl {
-                id: "works.plan".to_string(),
-                name: "Plan".to_string(),
-                extensions: vec!["plan".to_string()],
-                starts: Vec::new(),
-                gives: wire::Gives::Command {
-                    id: "works.load".to_string(),
-                },
-            }],
+            formats: self.declares.then(to_command).into_iter().collect(),
             ..Default::default()
         }
     }
@@ -79,10 +93,77 @@ impl wire::Guest for Plans {
             panic!("the document's name");
         };
         let none = shown.is_none();
-        (self.0.lock().unwrap()).push((file.into_owned(), shown));
+        (self.ran.lock().unwrap()).push((file.into_owned(), shown));
         match none {
             true => Err(wire::Failure::new("works.none")),
             false => Ok(wire::Response::Output(json!({ "of": "no one" }))),
+        }
+    }
+}
+
+/// An extension with a format of `.plan` that opens, its one page empty, or, [`LOADS`], with the
+/// module's format and `loads.break`, which panics.
+struct Uses(&'static str);
+
+impl wire::Guest for Uses {
+    fn declare(&self) -> wire::Declaration {
+        let loads = self.0 == LOADS;
+        let start = wire::Start {
+            at: 0,
+            bytes: b"a plan".to_vec(),
+        };
+        let opens = wire::FormatDecl {
+            id: format!("{}.plan", self.0),
+            name: "Plan as pages".to_string(),
+            starts: (self.0 == FIRST).then_some(start).into_iter().collect(),
+            gives: wire::Gives::Pages,
+            ..to_command()
+        };
+        let breaks = wire::CommandDecl {
+            id: "loads.break".to_string(),
+            settings: json!({ "type": "object", "properties": {} }),
+            output: json!({ "type": "object" }),
+            ..Default::default()
+        };
+        wire::Declaration {
+            about: wire::About {
+                id: self.0.to_string(),
+                version: "1.0".to_string(),
+                ..Default::default()
+            },
+            commands: loads.then_some(breaks).into_iter().collect(),
+            formats: vec![if loads { to_command() } else { opens }],
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        _: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        match request {
+            wire::Request::Run { .. } => panic!("the command breaks"),
+            wire::Request::Describe { .. } => {
+                let page = wire::Sheet {
+                    name: None,
+                    size: [4.0; 2],
+                    bleed: None,
+                    trim: None,
+                    inks: vec![0],
+                };
+                let ink = wire::SheetInk {
+                    name: "Black".to_string(),
+                    cmyk: None,
+                };
+                Ok(wire::Response::Described(wire::Described::Pages(
+                    wire::Sheets {
+                        pages: vec![page],
+                        inks: vec![ink],
+                    },
+                )))
+            }
+            _ => Ok(wire::Response::Done),
         }
     }
 }
@@ -218,9 +299,42 @@ fn bench(name: &str, module: bool) -> Bench {
     it
 }
 
-/// View with the module's extension and who says whether it can be used, or without both, and a
-/// folder with two PDFs, a broken one, two plans and the file `kept`; it is the settings folder too.
+/// View with the module's extension and who says whether it can be used, or without both.
 fn bench_by(name: &str, by: Option<Arc<dyn Availability>>) -> Bench {
+    bench_of(name, |r, ran| {
+        if let Some(by) = by {
+            let of = Arc::clone(ran);
+            let make: GuestMaker = Arc::new(move || {
+                let (ran, declares) = (Arc::clone(&of), true);
+                Box::new(Plans { ran, declares })
+            });
+            r.guest_module(make).expect("the module registers");
+            r.availability(by).expect("the first");
+        }
+    })
+}
+
+/// View where `.plan` has two uses, each part in an extension of its own: the module with its command
+/// alone, the format that gives to it, and two that open, of which the first is also told by the
+/// bytes `a.plan` begins with.
+fn two_uses(name: &str) -> Bench {
+    bench_of(name, |r, ran| {
+        let of = Arc::clone(ran);
+        let make: GuestMaker = Arc::new(move || {
+            let (ran, declares) = (Arc::clone(&of), false);
+            Box::new(Plans { ran, declares })
+        });
+        r.guest_module(make).expect("the module registers");
+        for id in [LOADS, FIRST, SECOND] {
+            (r.guest_made(Origin::BuiltIn, Arc::new(move || Box::new(Uses(id)))))
+                .expect("the extension registers");
+        }
+    })
+}
+
+/// View with what `add` registers, and a folder with two PDFs, a broken one, two plans and the file
+/// `kept`; it is the settings folder too.
+fn bench_of(name: &str, add: impl FnOnce(&mut Registrar, &Ran)) -> Bench {
     let folder =
         std::env::temp_dir().join(format!("ifpdf-view-given-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("a scratch folder");
@@ -239,12 +353,7 @@ fn bench_by(name: &str, by: Option<Arc<dyn Availability>>) -> Bench {
     let mut r = Registrar::new();
     r.add(&ViewExtension).expect("View registers");
     let ran = Ran::default();
-    if let Some(by) = by {
-        let of = Arc::clone(&ran);
-        let make: GuestMaker = Arc::new(move || Box::new(Plans(Arc::clone(&of))));
-        r.guest_module(make).expect("the module registers");
-        r.availability(by).expect("the first");
-    }
+    add(&mut r, &ran);
     let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
     session.set_settings_folder(Some(folder.clone()));
     r.give_points(&mut session).expect("the points hold");
@@ -273,6 +382,13 @@ impl Bench {
     fn give(&mut self, name: &str) -> Result<Value, Error> {
         let path = self.path(name);
         self.run("file.open", json!({ "path": path.to_str().unwrap() }))
+    }
+
+    /// Switches extensions.
+    fn switch(&mut self, ids: &[&str], on: bool) {
+        for id in ids {
+            (self.run("app.extension", json!({ "id": id, "on": on }))).expect("the switch");
+        }
     }
 
     /// What whoever polls the session runs after it.
@@ -386,6 +502,82 @@ fn a_file_runs_its_command_on_its_own_document() {
         it.session.set_recent(stored);
         assert_eq!(it.recent(), listed);
     }
+    // One that a format opens too, on or off, is a document's.
+    let mut it = two_uses("recent-two");
+    for on in [true, false] {
+        it.switch(&[FIRST, SECOND], on);
+        let stored = Recent::from_json(&stored).expect("the list reads");
+        it.session.set_recent(stored);
+        assert_eq!(it.recent(), ["a.plan", "b.pdf"], "on: {on}");
+    }
+}
+
+/// where one format gives `.plan` to a command and others open it, the way the file comes
+/// and the switches, as they are when it comes, say which: with a document shown, brought to it
+/// (`onto_document`) and by itself. The last state is a fault, not a switch: a file brought to a
+/// document never takes its place for it.
+#[test]
+fn an_ending_with_two_uses_goes_by_its_way_and_the_switches() {
+    #[derive(Clone, Copy, Debug)]
+    enum Goes {
+        Command,
+        Opens,
+        /// The error and the extension it names.
+        Refused(&'static str, &'static str),
+    }
+    use Goes::{Command, Opens, Refused};
+    const EVERY: [&str; 4] = [PLANS, LOADS, FIRST, SECOND];
+    let off = |id| Refused("extension.off", id);
+    // What is off, and where the file goes brought to the document, then by itself.
+    let rows: [(&[&str], Option<Goes>, Goes); 6] = [
+        (&[], Some(Command), Opens),
+        (&[FIRST, SECOND], Some(Command), Command),
+        (&[LOADS], Some(Opens), Opens),
+        (&[PLANS], Some(Opens), Opens),
+        (&[FIRST, SECOND, LOADS], Some(off(LOADS)), off(FIRST)),
+        (&[FIRST], None, Opens),
+    ];
+    let mut it = two_uses("table");
+    let comes = |it: &mut Bench, onto: bool, goes: Goes, row: &str| {
+        it.give("one.pdf").expect("the PDF opens");
+        it.settle();
+        assert_eq!((it.shown(), it.message()), (Some("one.pdf"), None), "{row}");
+        let path = it.path("a.plan");
+        let mut settings = json!({ "path": path.to_str().unwrap() });
+        if onto {
+            settings["onto_document"] = json!(true);
+        }
+        let given = it.run("file.open", settings);
+        it.settle();
+        let refused = given.err().or(it.message());
+        let refused = refused.map(|e| (e.code, e.get("id").map(str::to_string)));
+        let on_one = ("a.plan".to_string(), Some("one.pdf".to_string()));
+        let (shown, ran, error) = match goes {
+            Command => ("one.pdf", vec![on_one], None),
+            Opens => ("a.plan", vec![], None),
+            Refused(code, id) => ("one.pdf", vec![], Some((code, Some(id.to_string())))),
+        };
+        assert_eq!(refused, error, "{row}");
+        assert_eq!((it.shown(), it.ran()), (Some(shown), ran), "{row}");
+    };
+    for (out, onto, by_itself) in rows {
+        it.switch(&EVERY, true);
+        it.switch(out, false);
+        if let Some(goes) = onto {
+            comes(&mut it, true, goes, &format!("{out:?} off, onto"));
+        }
+        comes(
+            &mut it,
+            false,
+            by_itself,
+            &format!("{out:?} off, by itself"),
+        );
+    }
+
+    it.switch(&EVERY, true);
+    it.run("loads.break", json!({})).expect_err("it panics");
+    let stopped = Refused("extension.stopped", LOADS);
+    comes(&mut it, true, stopped, "stopped, onto");
 }
 
 /// what refuses a file, asked when its command is to run and no sooner: its extension switched
@@ -428,6 +620,22 @@ fn a_file_is_refused_when_its_command_is_to_run() {
             ("open.command", Some("a.plan"))
         );
         assert_eq!((it.shown(), it.ran()), (None, vec![]));
+    }
+
+    // A host's file with two uses is a document: refused, where it is, by a format that opens.
+    let mut it = two_uses("handle");
+    let handle = (it.session.disk().handle(&it.path("a.plan"))).expect("a handle");
+    for (on, shown, refused) in [
+        (true, Some("a.plan"), None),
+        (false, Some("a.plan"), Some(("extension.off", Some(FIRST)))),
+    ] {
+        it.switch(&[FIRST, SECOND], on);
+        (it.run("file.open", json!({ "handle": handle.as_str() }))).expect("an opening begins");
+        it.settle();
+        let message = it.message();
+        let message = message.as_ref().map(|error| (error.code, error.get("id")));
+        assert_eq!(message, refused, "on: {on}");
+        assert_eq!((it.shown(), it.ran()), (shown, vec![]), "on: {on}");
     }
 
     let mut it = bench("none", false);

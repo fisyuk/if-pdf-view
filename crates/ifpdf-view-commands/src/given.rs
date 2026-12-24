@@ -1,7 +1,9 @@
 //! A file that goes to a command: `file.open` of a name whose
 //! format gives [`ifpdf_view_extension::Gives::Command`] opens no document, but runs that command
 //! with the file's path: inside the same call, or, given while the window's document opens, once
-//! that document shows ([`Registry::run_asked`]).
+//! that document shows ([`Registry::run_asked`]). Where another format opens files of that name too,
+//! the way the file comes decides, and which of the two is on:
+//! [`Session::goes_to_command`] and [`Session::opens`].
 
 use super::{Session, WindowId};
 use crate::guest::Format;
@@ -37,10 +39,42 @@ impl Session {
         self.formats_known().find(|format| format.takes(name))
     }
 
-    /// Whether a file of this name goes to a command and opens no document: by its extension, any
-    /// case.
+    /// Whether any format that opens files of this name has its extension on; `None` where no
+    /// format that opens names it.
+    fn opener_on(&self, name: &str) -> Option<bool> {
+        let mut openers = (self.formats_known())
+            .filter(|format| format.opens_named(name))
+            .peekable();
+        openers.peek()?;
+        Some(openers.any(|format| self.extension_on(format.extension())))
+    }
+
+    /// Whether a file can go to the command of `format`: the format's extension is on and the
+    /// command is offered. One stopped after a fault counts as on: its file is refused there with
+    /// the reason, and never opens in place of the document.
+    fn command_on(&self, format: &Format) -> bool {
+        self.extension_on(format.extension())
+            && format.command().is_some_and(|command| self.offers(command))
+    }
+
+    /// Whether a file of this name brought to a window's document goes to a command: by its
+    /// extension, any case. One that a format opens too does not while the command's side alone is
+    /// off.
     pub fn goes_to_command(&self, name: &str) -> bool {
-        self.given_to(name).is_some()
+        self.given_to(name).is_some_and(|format| {
+            self.opener_on(name)
+                .is_none_or(|on| !on || self.command_on(format))
+        })
+    }
+
+    /// Whether a file of this name that comes by itself opens as a document: any but one that goes
+    /// to a command. One with both uses goes there only while every format that opens it is off and
+    /// the command's side is on.
+    pub fn opens(&self, name: &str) -> bool {
+        self.given_to(name).is_none_or(|format| {
+            self.opener_on(name)
+                .is_some_and(|on| on || !self.command_on(format))
+        })
     }
 
     /// The opening of a window ended: its waiting file is ready where the document shows, dropped
@@ -63,11 +97,15 @@ impl Session {
 }
 
 impl RunContext<'_> {
-    /// Takes the file at `path`, whose name goes to a command, for `window`: it waits while the
-    /// window's document opens, else stays here for [`Registry::run_json`] to run its command.
-    /// Whether it goes to one.
-    pub(crate) fn give(&mut self, window: WindowId, path: &str) -> bool {
-        let Some(format) = self.session.given_to(path).cloned() else {
+    /// Takes the file at `path` for `window`, if it goes to a command, brought to the window's
+    /// document (`onto_document`) or by itself: it waits while the window's document opens, else
+    /// stays here for [`Registry::run_json`] to run its command. Whether it goes to one.
+    pub(crate) fn give(&mut self, window: WindowId, path: &str, onto_document: bool) -> bool {
+        let goes = match onto_document {
+            true => self.session.goes_to_command(path),
+            false => !self.session.opens(path),
+        };
+        let Some(format) = self.session.given_to(path).filter(|_| goes).cloned() else {
             return false;
         };
         let path = path.to_string();

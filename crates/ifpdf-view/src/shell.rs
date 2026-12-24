@@ -1041,6 +1041,12 @@ impl Shell {
     /// Opens a path in `window` by `file.open` with `path`; the registration with the disk host
     /// happens in the opening job. A path that is not valid Unicode is refused with `open.path`.
     pub(crate) fn open_path(&mut self, window: WindowId, path: &Path, from: OpenFrom) {
+        self.bring_path(window, path, from, false);
+    }
+
+    /// [`Shell::open_path`] of a file that comes by itself, or is brought to the window's document
+    /// (`onto_document`).
+    fn bring_path(&mut self, window: WindowId, path: &Path, from: OpenFrom, onto_document: bool) {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1051,7 +1057,11 @@ impl Shell {
                 self.to_screen
                     .insert(window, (name.clone(), Instant::now(), reads));
                 self.openings.insert(window, (from, name, Instant::now()));
-                self.run(window, Invocation::open_path(text));
+                let invocation = match onto_document {
+                    true => Invocation::open_onto_document(text),
+                    false => Invocation::open_path(text),
+                };
+                self.run(window, invocation);
             }
             None => {
                 tracing::warn!(source = from.name(), file = %name, "opening refused: the path is not Unicode");
@@ -1097,12 +1107,21 @@ impl Shell {
     pub(crate) fn open_paths(&mut self, window: WindowId, paths: &[PathBuf], from: OpenFrom) {
         // A document and a file that goes to a command, given together, are a pair:
         // the first document among them opens, then the first such file goes to its
-        // command, which acts on it.
+        // command, which acts on it. A file with both uses is the document only where no other is
+        // and the group is not dropped on one.
         let session = &self.session;
         let command = |p: &&PathBuf| session.goes_to_command(&p.to_string_lossy());
-        let document = paths.iter().find(|p| !command(p));
-        let given = (paths.iter().find(command)).filter(|_| document.is_some());
+        let both = |p: &&PathBuf| command(p) && session.opens(&p.to_string_lossy());
+        let shows = |view: &ifpdf_view_commands::View| view.document().is_some() || view.opening();
+        let onto = from == OpenFrom::Drop && session.view(window).is_some_and(shows);
+        let plain = paths.iter().find(|p| !command(p));
+        let document = plain.or_else(|| paths.iter().find(|p| !onto && both(p)));
+        let given = (paths.iter())
+            .find(|p| command(p) && (plain.is_some() || !both(p)))
+            .filter(|_| document.is_some());
         let first = document.or_else(|| paths.first());
+        let first_onto = document.is_none() && first.as_ref().is_some_and(both);
+        let given_onto = given.as_ref().is_some_and(both);
         if let Some(first) = first {
             let check = self
                 .session
@@ -1113,11 +1132,11 @@ impl Shell {
                 Some(run) => {
                     self.run(window, run);
                 }
-                None => self.open_path(window, first, from),
+                None => self.bring_path(window, first, from, first_onto),
             }
         }
         if let Some(given) = given {
-            self.open_path(window, given, from);
+            self.bring_path(window, given, from, given_onto);
         }
         let taken = |p: &&PathBuf| Some(*p) == first || Some(*p) == given;
         for path in paths.iter().filter(|p| !taken(p)) {
@@ -3079,6 +3098,157 @@ mod tests {
         let off = dropped(&mut shell, &lower, OpenFrom::Drop);
         assert_eq!(off, opened(&lower), "the tool off");
         std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// what runs for files that come together, by where they come from and what the window
+    /// shows, `.both` with a command and a reader, `.plan` with a command alone.
+    #[test]
+    fn a_file_with_two_uses_among_those_that_come() {
+        use std::path::PathBuf;
+        use std::sync::{Arc, RwLock};
+
+        use ifpdf_view_commands::{Invocation, Origin, Registrar, ViewExtension};
+        use ifpdf_view_extension as wire;
+        use serde_json::json;
+
+        use super::OpenFrom::{CommandLine, Drop};
+        use super::Shell;
+        use crate::view::tests::{File, Stub, three_pages};
+
+        /// Both formats and the command; its reader waits while the lock is held.
+        struct Pair(Arc<RwLock<()>>);
+        impl wire::Guest for Pair {
+            fn declare(&self) -> wire::Declaration {
+                let format = |id: &str, extensions: &[&str], gives| wire::FormatDecl {
+                    id: id.to_string(),
+                    name: "Sample".to_string(),
+                    extensions: extensions.iter().map(|e| e.to_string()).collect(),
+                    starts: Vec::new(),
+                    gives,
+                };
+                let id = "sample.load".to_string();
+                let load = wire::CommandDecl {
+                    id: id.clone(),
+                    settings: json!({
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } },
+                    }),
+                    output: json!({ "type": "object" }),
+                    ..Default::default()
+                };
+                wire::Declaration {
+                    about: wire::About {
+                        id: "sample".to_string(),
+                        ..Default::default()
+                    },
+                    commands: vec![load],
+                    formats: vec![
+                        format(
+                            "sample.plan",
+                            &["plan", "both"],
+                            wire::Gives::Command { id },
+                        ),
+                        format("sample.both", &["both"], wire::Gives::Pages),
+                    ],
+                    ..Default::default()
+                }
+            }
+            fn handle(
+                &mut self,
+                _: &mut dyn wire::Reach,
+                request: wire::Request,
+            ) -> Result<wire::Response, wire::Failure> {
+                match request {
+                    wire::Request::Run { .. } => Ok(wire::Response::Output(json!({}))),
+                    wire::Request::Describe { .. } => {
+                        let _free = self.0.read();
+                        Err(wire::Failure::new("none"))
+                    }
+                    _ => Ok(wire::Response::Done),
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Shows {
+            Nothing,
+            Document,
+            Opening,
+        }
+        // The files of the rows are not there: what runs is told by their names alone.
+        let alone = |name: &str| Invocation::open_path(name);
+        let onto = |name: &str| Invocation {
+            id: "file.open".to_string(),
+            settings: json!({ "path": name, "onto_document": true }),
+        };
+        let (both, plan) = ("b.both", "d.plan");
+        let rows = [
+            (Drop, Shows::Nothing, vec![both], vec![alone(both)]),
+            (Drop, Shows::Document, vec![both], vec![onto(both)]),
+            (Drop, Shows::Opening, vec![both], vec![onto(both)]),
+            (CommandLine, Shows::Document, vec![both], vec![alone(both)]),
+            (
+                CommandLine,
+                Shows::Nothing,
+                vec![both, "a.pdf"],
+                vec![alone("a.pdf"), onto(both)],
+            ),
+            (
+                Drop,
+                Shows::Nothing,
+                vec![plan, both, "c.both"],
+                vec![alone(both), alone(plan)],
+            ),
+            (
+                Drop,
+                Shows::Document,
+                vec![both, "c.both"],
+                vec![onto(both)],
+            ),
+        ];
+
+        let lock = Arc::new(RwLock::new(()));
+        let of = Arc::clone(&lock);
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View's extension registers");
+        registrar
+            .guest_made(
+                Origin::BuiltIn,
+                Arc::new(move || Box::new(Pair(Arc::clone(&of)))),
+            )
+            .expect("the formats register");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let pdf = File::new("two-uses", &three_pages());
+        let held = pdf.path().with_extension("both");
+        std::fs::write(&held, b"held").expect("written");
+        for (from, shows, files, runs) in rows {
+            let row = format!("{from:?}, {shows:?}, {files:?}");
+            let window = shell.open_window();
+            let holds = lock.write().expect("the lock");
+            match shows {
+                Shows::Nothing => {}
+                Shows::Document => {
+                    shell.open_path(window, pdf.path(), CommandLine);
+                    shell.settle();
+                }
+                Shows::Opening => shell.open_path(window, &held, CommandLine),
+            }
+            let view = shell.session().view(window).expect("the window");
+            let stands = (view.document().is_some(), view.opening());
+            let meant = (
+                matches!(shows, Shows::Document),
+                matches!(shows, Shows::Opening),
+            );
+            assert_eq!(stands, meant, "{row}");
+            shell.ran.clear();
+            let files: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
+            shell.open_paths(window, &files, from);
+            assert_eq!(shell.ran, runs, "{row}");
+            drop(holds);
+            shell.settle();
+        }
+        std::fs::remove_file(&held).ok();
     }
 
     /// pointer events in the timing log. With the Hand, a press, three moves and

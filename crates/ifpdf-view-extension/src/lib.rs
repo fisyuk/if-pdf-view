@@ -35,6 +35,25 @@
 //! two formats name the extension, the first registered whose extension is switched on is asked, and it
 //! alone. The extension `pdf` cannot be declared.
 //!
+//! Of several formats that open a file with no PDF header, one whose extension is switched off or
+//! stopped is passed over; where no other claims the file, it is refused with the reason.
+//!
+//! **One extension of a name with two uses.** A format that gives to a command ([`Gives::Command`])
+//! and one that opens may name the same extension, in one guest or in two; two that give to a
+//! command may not, and the second is refused at registration. The name alone decides then, before a
+//! byte is read, a file with a PDF's header too, and a format that opens counts by its extensions
+//! even where it declares leading bytes:
+//!
+//! | The file comes | Both on | Every one that opens off | The command's off | Both off |
+//! |---|---|---|---|---|
+//! | onto a document: dropped on a window that shows or opens one | the command | the command | opens | refused, the command's off |
+//! | by itself: File > Open, the command line, the system, a drop on an empty window | opens | the command | opens | refused, the one that opens off |
+//!
+//! Off is switched off by the person or unavailable in the program; the command's side is on where
+//! the extension of the format and that of the command both are. One stopped after a fault counts as
+//! on, and the file is refused there with the reason. A file with a PDF's header that comes by itself
+//! and has no format to ask is not refused: it opens as the PDF it is.
+//!
 //! ## What a call may do
 //!
 //! | | `TakesPdf` | `Make` |
@@ -3249,7 +3268,8 @@ pub enum HeldState {
 /// shown (plain text), the file name extensions it is told by (lowercase, no dot), the leading
 /// bytes it is told by, any one of them, and what its files hold. View gives it a file that
 /// begins as a PDF only where it says so ([`Gives::Pdf`]). A format whose files go to a command is told
-/// by its extensions alone.
+/// by its extensions alone; one that opens may name the same extension, another that goes to a command
+/// may not (the crate's page, "Which files come").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FormatDecl {
@@ -3279,7 +3299,8 @@ pub enum Gives {
     Pages,
     /// No document: View runs the command `id` with `{ "path": <the file> }` in the window the
     /// file came to. A built-in extension's or a module's
-    /// alone.
+    /// alone. Where a format that opens names the extension too, the way the file comes decides,
+    /// and which of the two is on (the crate's page, "Which files come").
     Command { id: String },
     /// A PDF the extension makes of the file ([`Request::Make`]). A built-in extension's or a
     /// module's alone.

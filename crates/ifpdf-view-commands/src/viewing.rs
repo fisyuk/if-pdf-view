@@ -99,6 +99,11 @@ pub struct OpenSettings {
     pub path: Option<String>,
     #[serde(default)]
     pub handle: Option<String>,
+    /// The file at `path` is brought to the window's document. It matters only for a file that a
+    /// command can take: that command then runs on the document. Any other file opens in place of
+    /// the document, as without it.
+    #[serde(default)]
+    pub onto_document: bool,
 }
 
 /// The settings of natural size and pixel for pixel.
@@ -441,7 +446,9 @@ impl Command for OpenFile {
             .ok_or_else(|| Error::new("command.window").arg("id", OPEN.as_str()))?;
         let source = match (settings.path, settings.handle) {
             // A file that goes to a command opens no document: the registry runs the command next.
-            (Some(path), _) if cx.give(window, &path) => return Ok(NoOutput {}),
+            (Some(path), _) if cx.give(window, &path, settings.onto_document) => {
+                return Ok(NoOutput {});
+            }
             (Some(path), _) => Source::Path(PathBuf::from(path)),
             (None, Some(handle)) => Source::Handle(ifpdf_view_host::Handle::new(handle)),
             (None, None) => {

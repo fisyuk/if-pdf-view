@@ -43,7 +43,7 @@ pub(crate) use border::Border;
 use border::Stop;
 use check::{GuestCheck, GuestField, GuestMode, own_field};
 use finder::GuestFinder;
-pub(crate) use format::{Format, QUESTION_MOST, asked, claims};
+pub(crate) use format::{Format, QUESTION_MOST, asked, claims, command_alone};
 use panel::GuestPanel;
 pub use query::Before;
 #[cfg(test)]

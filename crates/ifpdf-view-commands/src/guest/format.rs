@@ -101,6 +101,16 @@ pub(crate) fn claims<'f>(
     })
 }
 
+/// Whether a file of this name has no way but a command among `formats`: one gives it to a command
+/// and none opens it, on or off.
+pub(crate) fn command_alone<'f>(
+    formats: impl Iterator<Item = &'f Format> + Clone,
+    name: &str,
+) -> bool {
+    (formats.clone()).any(|format| format.takes(name))
+        && !(formats.clone()).any(|format| format.opens_named(name))
+}
+
 /// The one of `formats` to ask whether it makes the document of a file with a PDF's header:
 /// the first asked about PDFs at all that names the file's
 /// extension and whose own extension is on, and it alone; none while a late call of it runs. With no
@@ -157,13 +167,13 @@ pub(super) fn refused(decl: &wire::FormatDecl, origin: Origin) -> Option<String>
     }
 }
 
-/// Why `decl` cannot stand beside `other`: both name an extension whose files go to a command by
-/// one of them.
+/// Why `decl` cannot stand beside `other`: both give the files of one extension to a command, so a
+/// file brought to a document would have two answers. One that opens them stands beside either.
 pub(super) fn disputed(decl: &wire::FormatDecl, other: &wire::FormatDecl) -> Option<String> {
     let command = |decl: &wire::FormatDecl| matches!(decl.gives, Gives::Command { .. });
     let both = (decl.extensions.iter())
         .find(|extension| other.extensions.contains(extension))
-        .filter(|_| command(decl) || command(other))?;
+        .filter(|_| command(decl) && command(other))?;
     let (id, first) = (&decl.id, &other.id);
     Some(format!(
         "the format `{id}` names the extension `{both}` of the format `{first}`"
@@ -235,13 +245,24 @@ impl Format {
         }
     }
 
-    /// Whether a file of this name goes to its command: by its extension, any case.
-    pub(crate) fn takes(&self, name: &str) -> bool {
+    /// Whether it names the extension of the file `name`, in any case.
+    fn names(&self, name: &str) -> bool {
         let extension = std::path::Path::new(name).extension();
-        self.command().is_some()
-            && extension.is_some_and(|extension| {
-                (self.decl.extensions.iter()).any(|own| extension.eq_ignore_ascii_case(own))
-            })
+        extension.is_some_and(|extension| {
+            (self.decl.extensions.iter()).any(|own| extension.eq_ignore_ascii_case(own))
+        })
+    }
+
+    /// Whether it gives files of this name to a command: by its extension, any case. Where such a
+    /// file goes, [`crate::Session::goes_to_command`] and [`crate::Session::opens`] say.
+    pub(crate) fn takes(&self, name: &str) -> bool {
+        self.command().is_some() && self.names(name)
+    }
+
+    /// Whether it opens files of this name: by its extension, any case, whatever leading bytes it
+    /// declares.
+    pub(crate) fn opens_named(&self, name: &str) -> bool {
+        self.opens() && self.names(name)
     }
 
     /// Why nothing may be asked of its extension now: off, or stopped.

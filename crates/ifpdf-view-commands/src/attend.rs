@@ -1063,7 +1063,8 @@ impl Session {
 
 impl Registry {
     /// Runs what waited for the session's poll: the files whose document shows, each by the command
-    /// it goes to ([`crate::Session::goes_to_command`]), then the commands asked for by
+    /// it goes to ([`crate::Session::goes_to_command`] for one brought to a document,
+    /// [`crate::Session::opens`] for one that came by itself), then the commands asked for by
     /// [`WindowRequest::Run`] since the last call, in order; whether it ran any. What else was
     /// asked of the Window, and what these commands ask and start, goes to `cx`; a `Run` they ask
     /// for waits for the next call. Whoever polls the session calls it after the poll, with a

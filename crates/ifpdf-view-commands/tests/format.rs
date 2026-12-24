@@ -1369,8 +1369,8 @@ impl wire::Guest for Declares {
     }
 }
 
-/// the formats that would lead a file nowhere, or name one of
-/// another format's, stop the start. A row: whose the formats are, each with its extension, its
+/// the formats that would lead a file nowhere, or to two
+/// commands, stop the start. A row: whose the formats are, each with its extension, its
 /// leading byte and where its files go, and why the start is refused.
 #[test]
 fn a_format_that_leads_nowhere_is_refused() {
@@ -1403,14 +1403,11 @@ fn a_format_that_leads_nowhere_is_refused() {
             Some("the extension `pdf`"),
         ),
         (Module, vec![read("pdf")], Some("the extension `pdf`")),
+        (Module, vec![plan("sample.take"), read("plan")], None),
+        (Module, vec![read("plan"), plan("sample.take")], None),
         (
             Module,
-            vec![plan("sample.take"), read("plan")],
-            Some("the extension `plan`"),
-        ),
-        (
-            Module,
-            vec![read("plan"), plan("sample.take")],
+            vec![plan("sample.take"), plan("sample.take")],
             Some("the extension `plan`"),
         ),
         (Module, vec![plan("sample.gone")], Some("nobody registered")),

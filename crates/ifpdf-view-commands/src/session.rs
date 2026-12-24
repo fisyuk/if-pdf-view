@@ -705,9 +705,10 @@ impl Session {
     }
 
     /// The recent files as the store holds them after this run's changes, but for those that
-    /// go to a command: such a file opens no document, so nothing lists it.
+    /// have no way but a command: such a file opens no document, so nothing lists it. One that a
+    /// format opens too stays, that format on or off.
     pub fn set_recent(&mut self, mut recent: crate::Recent) {
-        recent.keep(|file| !self.goes_to_command(file));
+        recent.keep(|file| !crate::guest::command_alone(self.formats_known(), file));
         self.recent = recent;
     }
 
@@ -1524,7 +1525,7 @@ impl Session {
 
     /// The formats without those whose files go to a command the program leaves out
     /// ([`crate::Availability::withheld`]): such a file is one View does not know.
-    pub(crate) fn formats_known(&self) -> impl Iterator<Item = &crate::guest::Format> {
+    pub(crate) fn formats_known(&self) -> impl Iterator<Item = &crate::guest::Format> + Clone {
         (self.formats.iter()).filter(|format| {
             format
                 .command()
@@ -3895,8 +3896,9 @@ fn open_job(
         Source::Handle(handle) => handle,
     };
     let info = disk.describe(&handle).map_err(host)?;
-    // A file that goes to a command opens no document, and a host has no path to give the command.
-    if (formats.iter()).any(|format| format.takes(&info.display_name)) {
+    // A file with no way but a command opens no document, and a host has no path to give the
+    // command.
+    if crate::guest::command_alone(formats.iter(), &info.display_name) {
         let refused = Error::new("open.command").arg("name", &info.display_name);
         return Err(JobError::Failed(refused));
     }
@@ -3940,14 +3942,23 @@ fn open_job(
         let name = (info.display_name, handle);
         return opened(name, document, Vec::new(), limit, stop);
     }
-    let format = crate::guest::claims(decls, name, &bytes).and_then(|at| opens.get(at));
-    let document = match format {
+    // The format is one that can be asked; only where none of those claims the file is it one that
+    // is off or stopped, whose refusal says so.
+    let claimed = |among: &[&crate::guest::Format]| {
+        let decls = among.iter().map(|format| format.decl());
+        let at = crate::guest::claims(decls, name, &bytes)?;
+        among.get(at).map(|format| (*format).clone())
+    };
+    let can: Vec<_> = (opens.iter().copied())
+        .filter(|format| format.refusal().is_none())
+        .collect();
+    let document = match claimed(&can).or_else(|| claimed(&opens)) {
         Some(format) if format.gives_pdf() => {
             return Ok(Box::new(Making {
                 name: info.display_name,
                 handle,
-                settings: of(format),
-                format: (**format).clone(),
+                settings: of(&format),
+                format,
                 bytes: Arc::new(bytes),
             }));
         }

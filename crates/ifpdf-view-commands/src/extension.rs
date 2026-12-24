@@ -55,6 +55,15 @@ impl Invocation {
             settings: serde_json::json!({ "path": path }),
         }
     }
+
+    /// [`Invocation::open_path`] of a file brought to the window's document: the Window gives it for
+    /// one that both a command takes and a format opens.
+    pub fn open_onto_document(path: &str) -> Invocation {
+        Invocation {
+            id: crate::OPEN.as_str().to_string(),
+            settings: serde_json::json!({ "path": path, "onto_document": true }),
+        }
+    }
 }
 
 /// A point of a page in its default user space, in points. While Simulate Seamless Print is on it
