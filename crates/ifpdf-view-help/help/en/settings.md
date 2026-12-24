@@ -65,6 +65,7 @@ Some rows have one switch for two functions: {check:view.barcodes} with its fram
 
 - The {panel:view.timing} drawer, there only while {cmd:app.debug} is on, lists the latest actions in the window, newest first, with the time to the first picture, a covered screen and a sharp view.
 - {cmd:log.window} shows the timing log line by line, with a filter by kind; {cmd:log.save} saves it as a file, never over a file open in View.
+- The timing log also notes how each sending from the {cmd:help.report} window ended, for the report and for its PDF, and why when it failed. These lines hold none of the report's words and no email address.
 - When {cmd:log.report} or {cmd:log.save} succeeds, the status line says "Saved:" and the name of the file until your next command. A save that fails gives a message instead, and that message goes once a later save succeeds.
 - {cmd:log.report} saves a report of a problem as one zip file: the timing logs and a description of the system, with a copy of the file only when you ask for it. If the file is too large to go into a zip, save the report without it.
 - The timing logs hold times and numbers: no names, paths or text of your files.

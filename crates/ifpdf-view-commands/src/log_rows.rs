@@ -226,6 +226,24 @@ impl Row {
                 }
             }
             "refused" => r.get("log-row-refused", &[("code", text("code"))]),
+            // A sending's end, one message for each outcome.
+            name @ ("report.end" | "report.pdf.end") => {
+                let what = if name == "report.end" {
+                    "report"
+                } else {
+                    "pdf"
+                };
+                r.get(
+                    &format!("log-row-{what}-{}", text("outcome")),
+                    &[
+                        ("number", int("number")),
+                        ("status", int("status")),
+                        ("error", text("error")),
+                        ("reason", text("reason")),
+                        ("code", text("code")),
+                    ],
+                )
+            }
             // The wait's end by its cause, one message each, as `action.end`'s.
             "prepared" => match event.text("cause").unwrap_or_default() {
                 cause @ ("done" | "capped" | "user" | "closed") => {
@@ -456,6 +474,12 @@ impl Row {
                 push_time(r, &mut parts, event, "woke_ms", "log-part-woke");
                 if let Some(moves) = event.int("moves") {
                     parts.push(r.get("log-part-moves", &[("moves", moves.to_string())]));
+                }
+            }
+            // A failed upload that Send can resume; one that is over says nothing more.
+            "report.pdf.end" => {
+                if matches!(event.get("given_up"), Some(Value::Bool(false))) {
+                    parts.push(r.get("log-part-resumable", &[]));
                 }
             }
             "renderer" => {
@@ -796,7 +820,7 @@ impl LogRows {
             name => {
                 let kind = match name {
                     "log" | "window" | "refused" | "prepared" | "document" | "dropped"
-                    | "renderer" => Kind::Actions,
+                    | "renderer" | "report.end" | "report.pdf.end" => Kind::Actions,
                     "threads" => Kind::Engine,
                     "need" | "placed" => Kind::Tiles,
                     "frame" | "refresh" => Kind::Frames,
@@ -1289,6 +1313,30 @@ mod tests {
             let end = wa("action.end").with("outcome", outcome);
             table.push((at(31.0 + i as f64, end), Some(Kind::Actions)));
         }
+        for (i, outcome) in ["sent", "refused", "network", "failed", "stopped"]
+            .into_iter()
+            .enumerate()
+        {
+            let end = Event::new("report.end").with("outcome", outcome);
+            table.push((at(41.0 + i as f64, end), Some(Kind::Actions)));
+        }
+        // An upload that failed says whether it was given up: only the network's here was not.
+        for (i, (outcome, given_up)) in [
+            ("complete", None),
+            ("refused", Some(true)),
+            ("network", Some(false)),
+            ("failed", Some(true)),
+            ("canceled", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut end = Event::new("report.pdf.end").with("outcome", outcome);
+            if let Some(given_up) = given_up {
+                end = end.with("given_up", given_up);
+            }
+            table.push((at(51.0 + i as f64, end), Some(Kind::Actions)));
+        }
         table
     }
 
@@ -1408,6 +1456,8 @@ mod tests {
             .find(|row| row.what == "windows now drawn by the processor")
             .expect("the renderer's change");
         assert_eq!(renderer.details, "failed: SetDIBitsToDevice (8)");
+        let resumable = english.iter().filter(|row| row.details == "can be resumed");
+        assert_eq!(resumable.count(), 1, "the upload not given up");
 
         // A job's lasts "…" until its `job.end`; milestones of one action at one `t` one row.
         let mut rows = all();

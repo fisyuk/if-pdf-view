@@ -179,6 +179,25 @@ impl Bench {
     }
 }
 
+/// The Timing Log's lines of the ends of the sendings, each without its time.
+fn ends(session: &crate::Session) -> Vec<serde_json::Value> {
+    (session.timing().events().iter())
+        .filter(|event| matches!(event.name, "report.end" | "report.pdf.end"))
+        .map(|event| {
+            let mut text = String::new();
+            event.write(&mut text);
+            let mut line: serde_json::Value = serde_json::from_str(&text).expect("a JSON line");
+            line.as_object_mut().expect("an object").remove("t");
+            line
+        })
+        .collect()
+}
+
+/// The line of a report sent with the number `number`.
+fn sent_line(number: u64) -> serde_json::Value {
+    serde_json::json!({ "event": "report.end", "outcome": "sent", "number": number })
+}
+
 /// A file of `bytes` in a scratch place of the test's own.
 fn scratch_file(name: &str, bytes: &[u8]) -> Scratch {
     let file = Scratch::new(name);
@@ -968,6 +987,10 @@ fn t11_the_report_and_its_pdf() {
     };
     assert_eq!(draft.state, sent, "the number and the link stay");
     assert!(draft.title.is_empty() && draft.pictures.is_empty() && !draft.attach);
+    let complete = serde_json::json!(
+        { "event": "report.pdf.end", "number": 1234, "outcome": "complete" }
+    );
+    assert_eq!(ends(&bench.session), [sent_line(1234), complete]);
 }
 
 
@@ -1005,6 +1028,13 @@ fn t11_the_pdf_resumes() {
     };
     bench.until(interrupted);
     assert!(bench.session.report_draft().busy(), "the draft waits");
+    let Pdf::Interrupted { error, .. } = &bench.session.report_draft().pdf else {
+        unreachable!("waited for it");
+    };
+    let not_reached = serde_json::json!({
+        "event": "report.pdf.end", "number": 1234, "outcome": "network",
+        "reason": error.get("reason"), "given_up": false
+    });
     bench
         .run("report.send", serde_json::json!({}))
         .expect("resume");
@@ -1035,13 +1065,21 @@ fn t11_the_pdf_resumes() {
         .flat_map(|put| put.body.clone())
         .collect();
     assert!(joined == pdf, "the parts joined are the file");
+    let complete = serde_json::json!(
+        { "event": "report.pdf.end", "number": 1234, "outcome": "complete" }
+    );
+    assert_eq!(
+        ends(&bench.session),
+        [sent_line(1234), not_reached, complete],
+        "a part that goes again is no end"
+    );
 }
 
 
 
 #[test]
 fn t11_refusals_keep_the_draft() {
-    use super::State;
+    use super::{State, send};
     let count = std::sync::atomic::AtomicUsize::new(0);
     let stub = Stub::new(
         move |_| match count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
@@ -1084,6 +1122,33 @@ fn t11_refusals_keep_the_draft() {
         ("report.refused", "201".into())
     );
     assert_eq!(errors[3].code, "report.network");
+
+    // A failure that is neither: the body over the contract's limit, before anything connects.
+    let window = bench.window;
+    let over = usize::try_from(send::limits::BODY).expect("a size") + 1;
+    let snapshot = picture_bytes(true, over);
+    bench.session.set_report_snapshot(window, snapshot);
+    bench
+        .run("report.send", serde_json::json!({}))
+        .expect("report.send");
+    bench.until(|session| matches!(session.report_draft().state, State::Failed(_)));
+    let refused = |status: u64, word: &str| {
+        serde_json::json!({
+            "event": "report.end", "outcome": "refused", "status": status, "error": word
+        })
+    };
+    let expected = [
+        refused(413, "too_large"),
+        refused(429, "rate_limited"),
+        refused(201, "other"),
+        serde_json::json!(
+            { "event": "report.end", "outcome": "network", "reason": errors[3].get("reason") }
+        ),
+        serde_json::json!(
+            { "event": "report.end", "outcome": "failed", "code": "report.large" }
+        ),
+    ];
+    assert_eq!(ends(&bench.session), expected);
 }
 
 
@@ -1176,6 +1241,11 @@ fn no_room_for_the_pdf() {
     };
     let words = ["no room for the PDF", "нет места для PDF"];
     assert_report_taken(error, "report.room", words);
+    let given_up = serde_json::json!({
+        "event": "report.pdf.end", "number": 1234, "outcome": "failed",
+        "code": "report.room", "given_up": true
+    });
+    assert_eq!(ends(&bench.session), [sent_line(1234), given_up]);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(stub.seen().len(), 1, "nothing is uploaded");
 }
@@ -1275,6 +1345,11 @@ fn an_upload_refused_after_the_report() {
         };
         assert!(!draft.busy(), "the upload ended");
         assert_report_taken(error, "report.upload", [WORDS, WORDS]);
+        let given_up = serde_json::json!({
+            "event": "report.pdf.end", "number": 1234, "outcome": "refused",
+            "status": status, "error": code, "given_up": true
+        });
+        assert_eq!(ends(&bench.session).last(), Some(&given_up), "{refused:?}");
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(stub.seen().len(), calls, "{refused:?}: nothing after");
     }
@@ -1354,6 +1429,8 @@ fn t12_no_service_and_stop() {
         stopped,
         "the late answer is dropped"
     );
+    let line = serde_json::json!({ "event": "report.end", "outcome": "stopped" });
+    assert_eq!(ends(&bench.session), [line]);
 
     let gate = std::sync::Arc::new(Gate::default());
     let held = std::sync::Arc::clone(&gate);
@@ -1398,7 +1475,81 @@ fn t12_no_service_and_stop() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(deleted(&stub).as_deref(), Some("Bearer t0ken"));
+    let canceled = serde_json::json!(
+        { "event": "report.pdf.end", "number": 1234, "outcome": "canceled" }
+    );
+    assert_eq!(ends(&bench.session), [sent_line(1234), canceled]);
     gate.open();
+}
+
+/// The Timing Log's lines of a sending hold none of the person's words or names, none of the
+/// private link, the token or the service's words, and of the contract's `error` word only
+/// lower-case letters, digits and `_`, at most 40 characters.
+#[test]
+fn the_log_holds_no_private_words() {
+    use super::{Pdf, State};
+    // A word of the contract's form, and whether it is kept.
+    let cases = [
+        ("Zanzibar Word".to_string(), false),
+        ("a".repeat(41), false),
+        ("b_9".repeat(13) + "z", true),
+    ];
+    for (word, keeps) in cases {
+        let given = word.clone();
+        let stub = Stub::new(move |request| match request.method.as_str() {
+            "POST" if request.path == "/v1/reports" => {
+                let origin = format!("http://{}", request.header("host").unwrap_or_default());
+                answer_201(
+                    &format!("{origin}/r/1234/k3y-zanzibar"),
+                    &format!("{origin}/v1/uploads/u"),
+                )
+            }
+            "PUT" => {
+                let json = serde_json::json!({
+                    "error": given, "field": "zanzibar-field",
+                    "message": "Zanzibar message to jane@zanzibar.example"
+                });
+                Reply::Answer(409, "", json.to_string())
+            }
+            _ => upload_reply(request),
+        });
+        let (mut bench, files, _) = sending_bench(&stub, true);
+        let words = serde_json::json!({
+            "title": "Zanzibar title", "description": "Zanzibar, jane@zanzibar.example"
+        });
+        bench.run("report.edit", words).expect("report.edit");
+        bench
+            .run("report.send", serde_json::json!({}))
+            .expect("report.send");
+        bench.until(|session| matches!(session.report_draft().pdf, Pdf::Failed(_)));
+        assert!(matches!(
+            bench.session.report_draft().state,
+            State::Sent { .. }
+        ));
+        let lines = ends(&bench.session);
+        assert_eq!(lines.len(), 2);
+        let kept = if keeps { word.as_str() } else { "other" };
+        assert_eq!(lines[1]["error"], kept, "{word}");
+        let log = bench.session.timing().snapshot().text();
+        let mut private = vec![
+            "zanzibar".to_string(),
+            "Zanzibar".to_string(),
+            "t0ken".to_string(),
+            "/r/1234".to_string(),
+            "/v1/uploads".to_string(),
+            stub.origin.to_string(),
+        ];
+        if !keeps {
+            private.push(word);
+        }
+        for file in &files {
+            let name = file.0.file_name().expect("a name").to_string_lossy();
+            private.push(name.into_owned());
+        }
+        for private in private {
+            assert!(!log.contains(&private), "{private} in the log: {log}");
+        }
+    }
 }
 
 /// `report.stop` once `drain` has read the body's first 64 KB, then the stub drains it: fewer

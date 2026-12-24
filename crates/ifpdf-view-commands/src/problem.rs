@@ -19,7 +19,7 @@ use crate::jobs::{Job, JobError, JobHandle, Jobs};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
 use crate::session::open_files::write_whole;
 use crate::session::{AppWindow, RunContext, Session, WindowId, WindowRequest};
-use crate::timing::stamp;
+use crate::timing::{Event, Timing, Value, stamp};
 use crate::view::DocumentId;
 use zip::{Method, Zip, ZipError};
 
@@ -459,6 +459,8 @@ struct PdfUpload {
     /// The reported document's file and its size at Send.
     path: PathBuf,
     size: u64,
+    /// The report's number, for the upload's line of the Timing Log.
+    number: u64,
     /// The parts still to go, in order.
     missing: Vec<u32>,
     /// The running call; its result alone moves the upload on.
@@ -499,10 +501,10 @@ impl Report {
     }
 
     /// Takes the ended jobs at a poll: the saves, the sending, the upload's call.
-    pub(crate) fn poll(&mut self, jobs: &Jobs) -> bool {
+    pub(crate) fn poll(&mut self, jobs: &Jobs, log: &mut Timing) -> bool {
         let saved = self.poll_saves();
-        let sent = self.poll_sending(jobs);
-        saved | sent | self.poll_upload(jobs)
+        let sent = self.poll_sending(jobs, log);
+        saved | sent | self.poll_upload(jobs, log)
     }
 
     /// The ended saves: the draft's state becomes `Saved` or `Failed`.
@@ -524,7 +526,7 @@ impl Report {
 
     /// The sending's end: `Sent`, then the PDF's upload when the answer gives one of the
     /// service's origin; or `Failed`, the draft kept.
-    fn poll_sending(&mut self, jobs: &Jobs) -> bool {
+    fn poll_sending(&mut self, jobs: &Jobs, log: &mut Timing) -> bool {
         let Some(result) = self.sending.as_ref().and_then(|(job, _)| job.try_result()) else {
             return false;
         };
@@ -538,10 +540,14 @@ impl Report {
         let (client, answer) = match answer {
             Ok(answer) => answer,
             Err(error) => {
+                log.push(failed(Event::new("report.end"), &error));
                 self.draft.state = State::Failed(error);
                 return true;
             }
         };
+        let number = answer.number;
+        let line = Event::new("report.end").with("outcome", "sent");
+        log.push(line.with("number", number));
         let origin = self.service.map(|service| service.origin).unwrap_or("");
         let opens = send::same_origin(&answer.status_url, origin)
             || self
@@ -552,11 +558,12 @@ impl Report {
             link: answer.status_url,
             opens,
         };
-        match (pdf, answer.pdf_upload) {
-            (None, _) => {}
-            (Some(_), None) => self.draft.pdf = Pdf::Failed(Error::new("report.room")),
+        // The error of a PDF that was to go and whose upload cannot begin.
+        let given_up = match (pdf, answer.pdf_upload) {
+            (None, _) => None,
+            (Some(_), None) => Some(Error::new("report.room")),
             (Some(_), Some(upload)) if !send::same_origin(&upload.url, origin) => {
-                self.draft.pdf = Pdf::Failed(send::foreign_upload());
+                Some(send::foreign_upload())
             }
             (Some((path, size)), Some(upload)) => {
                 let parts = u64::from(upload.parts);
@@ -570,13 +577,21 @@ impl Report {
                         upload,
                         path,
                         size,
+                        number,
                         step: None,
                     });
                     self.next_step(jobs);
+                    None
                 } else {
-                    self.draft.pdf = Pdf::Failed(send::unfit_upload());
+                    Some(send::unfit_upload())
                 }
             }
+        };
+        if let Some(error) = given_up {
+            // Not the service's refusal: the code alone.
+            let line = pdf_ended(number).with("outcome", "failed");
+            log.push(line.with("code", error.code).with("given_up", true));
+            self.draft.pdf = Pdf::Failed(error);
         }
         self.settle();
         true
@@ -624,7 +639,7 @@ impl Report {
 
     /// The upload's call ended: the next one, `Received`, or `Interrupted`; `401`, `409`,
     /// `422` or the upload expired, `Failed`.
-    fn poll_upload(&mut self, jobs: &Jobs) -> bool {
+    fn poll_upload(&mut self, jobs: &Jobs, log: &mut Timing) -> bool {
         let Some(up) = self.upload.as_mut() else {
             return false;
         };
@@ -649,6 +664,7 @@ impl Report {
                     self.next_step(jobs);
                 }
                 Step::Complete => {
+                    log.push(pdf_ended(up.number).with("outcome", "complete"));
                     self.upload = None;
                     self.draft.pdf = Pdf::Received;
                     self.settle();
@@ -657,7 +673,10 @@ impl Report {
             Err(error) => {
                 let error = error.to_error();
                 let now = crate::timing::utc(SystemTime::now());
-                if send::fatal(&error) || send::expired(&up.upload.expires, &now) {
+                let given_up = send::fatal(&error) || send::expired(&up.upload.expires, &now);
+                let line = failed(pdf_ended(up.number), &error);
+                log.push(line.with("given_up", given_up));
+                if given_up {
                     self.upload = None;
                     self.draft.pdf = Pdf::Failed(error);
                     self.settle();
@@ -695,15 +714,17 @@ impl Report {
     /// already handed to the socket still go), the state `Failed` "stopped" at once and the late
     /// answer dropped; the PDF's upload, its running call stopped the same way, canceled by a
     /// `DELETE` of a job of its own, `Canceled` at once. Nothing waits.
-    fn stop(&mut self, jobs: &Jobs) {
+    fn stop(&mut self, jobs: &Jobs, log: &mut Timing) {
         if let Some((job, _)) = self.sending.take() {
             job.stop();
+            log.push(Event::new("report.end").with("outcome", "stopped"));
             self.draft.state = State::Failed(Error::new("job.stopped"));
         }
         if let Some(up) = self.upload.take() {
             if let Some((_, job)) = &up.step {
                 job.stop();
             }
+            log.push(pdf_ended(up.number).with("outcome", "canceled"));
             let PdfUpload { client, upload, .. } = up;
             // Its failure is ignored: the service drops an expired upload.
             let _ = jobs.spawn(Job::new(move |_| {
@@ -714,6 +735,46 @@ impl Report {
             self.settle();
         }
     }
+}
+
+/// The Timing Log's line of the end of the PDF's upload, a sending of its own, of the report
+/// `number`.
+fn pdf_ended(number: u64) -> Event {
+    Event::new("report.pdf.end").with("number", number)
+}
+
+/// `line` of a sending that failed: `refused` with the HTTP status and the contract's `error`
+/// word, `network` with the error's kind, else `failed` with its code alone. Nothing else of the
+/// error goes in: its `field` and `message` are the service's words.
+fn failed(line: Event, error: &Error) -> Event {
+    let status = error.get("status").and_then(|s| s.parse::<u64>().ok());
+    match (error.code, status) {
+        ("report.refused" | "report.upload", Some(status)) => line
+            .with("outcome", "refused")
+            .with("status", status)
+            .with("error", Value::Text(word(error.get("error")))),
+        ("report.network", _) => {
+            let reason = error.get("reason").unwrap_or_default().to_string();
+            line.with("outcome", "network")
+                .with("reason", Value::Text(reason))
+        }
+        (code, _) => line.with("outcome", "failed").with("code", code),
+    }
+}
+
+/// The contract's `error` word, which comes from outside: kept when it is 1 to 40 of `a`–`z`,
+/// digits and `_`, else `other`.
+fn word(error: Option<&str>) -> String {
+    let fits = |word: &str| {
+        (1..=40).contains(&word.len())
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    error
+        .filter(|word| fits(word))
+        .unwrap_or("other")
+        .to_string()
 }
 
 /// A `report.picture` refusal of the file `name` for `reason`.
@@ -1221,7 +1282,8 @@ impl Command for StopReport {
 
     fn run(&self, cx: &mut RunContext<'_>, _settings: NoSettings) -> Result<NoOutput, Error> {
         let (session, jobs) = cx.session_and_jobs();
-        session.report_mut().stop(jobs);
+        let (report, log) = session.report_and_log();
+        report.stop(jobs, log);
         Ok(NoOutput {})
     }
 }

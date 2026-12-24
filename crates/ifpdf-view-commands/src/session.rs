@@ -1205,6 +1205,11 @@ impl Session {
         &mut self.report
     }
 
+    /// The report with the Timing Log, which takes a line at each end of its sending.
+    pub(crate) fn report_and_log(&mut self) -> (&mut crate::problem::Report, &mut Timing) {
+        (&mut self.report, &mut self.timing)
+    }
+
     pub(crate) fn report_ref(&self) -> &crate::problem::Report {
         &self.report
     }
@@ -2549,7 +2554,7 @@ impl Session {
         changed |= self.apply_info();
         changed |= self.apply_dies();
         changed |= self.poll_saves();
-        changed |= self.report.poll(jobs);
+        changed |= self.report.poll(jobs, &mut self.timing);
         let language = self.language();
         changed |= self.updates.poll(jobs, language.tag());
         changed |= self.check_by_itself(jobs);

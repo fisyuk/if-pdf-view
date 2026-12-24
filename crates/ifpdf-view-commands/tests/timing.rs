@@ -239,6 +239,16 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("extension", &["ext", "call"]),
     ("held", &["ext", "bytes"]),
     ("renderer", &["renderer", "was", "why", "os_error"]),
+    (
+        "report.end",
+        &["outcome", "number", "status", "error", "reason", "code"],
+    ),
+    (
+        "report.pdf.end",
+        &[
+            "number", "outcome", "status", "error", "reason", "code", "given_up",
+        ],
+    ),
     ("dropped", &["lines"]),
 ];
 
