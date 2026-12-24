@@ -35,6 +35,7 @@
 //!
 
 use ifpdf_view_commands::{Chord, Icon, Invocation, Key, Mods};
+use masonry::TextAlign;
 use masonry::accesskit::{Action, Node, Role};
 use masonry::core::keyboard::KeyState;
 use masonry::core::{
@@ -205,7 +206,7 @@ impl ZoomField {
         Self::make(name, Some(list), top, Of::Zoom, String::new(), Vec::new())
     }
 
-    /// The page field named `name`, on the zoom field's line.
+    /// The page field named `name`, on the zoom field's line, its number in the middle of it.
     pub(crate) fn page(name: &str, top: f64) -> Self {
         ZoomField {
             digits: Some(DIGITS),
@@ -310,8 +311,15 @@ impl ZoomField {
         given: String,
         rows: Vec<Row>,
     ) -> Self {
-        // What is typed may be longer than the field: one line, cut at its edge.
-        let area = NewWidget::new(TextArea::new_editable(&given).with_word_wrap(false));
+        let area = TextArea::new_editable(&given);
+        let area = if of == Of::Page {
+            // A text is centered in the width it wraps in: without wrapping there is none.
+            area.with_text_alignment(TextAlign::Center)
+        } else {
+            // What is typed may be longer than the field: one line, cut at its edge.
+            area.with_word_wrap(false)
+        };
+        let area = NewWidget::new(area);
         let id = area.id();
         let input = TextInput::from_text_area(area).with_clip(true);
         // The zoom field and the page field are never empty, so they say nothing in gray.

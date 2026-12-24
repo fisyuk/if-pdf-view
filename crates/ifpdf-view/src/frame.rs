@@ -2853,6 +2853,7 @@ mod tests {
     use crate::widgets::elided::{Elided, lay_text};
     use crate::widgets::icon::IconButton;
     use imaging_wgpu::{TextureRenderer as _, TextureViewTarget, wgpu};
+    use masonry::accesskit::{NodeId, TreeId};
     use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
     use masonry::core::pointer::{
         PointerButtonEvent, PointerEvent as Pointer, PointerState, PointerUpdate,
@@ -12794,6 +12795,21 @@ mod tests {
         };
         let button = |bench: &Bench, id: &str| bound(bench, Part::Toolbar, id, json!({}));
         let go = |page: usize| invocation(PAGE_GO.as_str(), json!({ "page": page }));
+        // How far the middle of the drawn text, of `chars` characters, is from the field's: by the
+        // places of the carets before and after it.
+        let off_middle = |bench: &mut Bench, chars: usize| {
+            bench.harness.redraw();
+            let field = rect(bench, bench.harness.get_widget(PAGE).id());
+            let area = NodeId::from(bench.harness.get_widget(PAGE).inner().area());
+            let node = (bench.harness.access_tree().state())
+                .node_by_tree_local_id(area, TreeId::ROOT)
+                .expect("the text area's node");
+            let caret = |at| {
+                let at = node.text_position_from_global_usv_index(at);
+                at.expect("a place").to_degenerate_range().bounding_boxes()[0].x0
+            };
+            ((caret(0) + caret(chars)) / 2.0 - field.center().x).abs()
+        };
         // A bench with `typed` in the field, not yet applied.
         let typed = |typed: &str| {
             let (mut bench, file) = zoom_bench("page-field");
@@ -12835,6 +12851,27 @@ mod tests {
             width(&bench) > narrow,
             "three digits take more than {narrow}"
         );
+        // The number stands in the middle of a field of five digits, shown and typed. No
+        // round of the driver here: it would bring back the three pages of the document.
+        (shown.page.page, shown.page.pages) = (1, 11599);
+        refresh(
+            &mut bench.harness,
+            bench.shell.texts(),
+            &shown,
+            &mut bench.state,
+        );
+        let wide = width(&bench);
+        assert_eq!(text(&bench), "1");
+        let off = off_middle(&mut bench, 1);
+        assert!(off <= 1.0, "\"1\" is {off} off the middle");
+        let at = into(&bench);
+        bench.harness.mouse_move(at);
+        (bench.harness).mouse_button_press(Some(PointerButton::Primary));
+        (bench.harness).mouse_button_release(Some(PointerButton::Primary));
+        bench.harness.keyboard_type_chars("115");
+        assert_eq!((text(&bench).as_str(), width(&bench)), ("115", wide));
+        let off = off_middle(&mut bench, 3);
+        assert!(off <= 1.0, "\"115\" is {off} off the middle");
 
         // 2: Enter goes to the typed page, and so does leaving the field.
         let (mut bench, _file) = typed("3");
