@@ -2492,6 +2492,56 @@ mod tests {
         within(&open);
     }
 
+    /// The widgets from `widget` down to the label that says `text`, the label last.
+    fn path_to(widget: WidgetRef<'_, dyn Widget>, text: &str) -> Option<Vec<WidgetId>> {
+        if widget
+            .downcast::<Label>()
+            .is_some_and(|label| &**label.text() == text)
+        {
+            return Some(vec![widget.id()]);
+        }
+        let mut path = (widget.children().into_iter()).find_map(|child| path_to(child, text))?;
+        path.insert(0, widget.id());
+        Some(path)
+    }
+
+    /// in Russian, at the window's 640, the two names of electrophotography wrap in their
+    /// column, read only and with the choices: no name's box crosses the column's right edge, and
+    /// the row is as high as its name. Catches a name on one line under its value.
+    #[test]
+    fn a_long_name_of_a_setting_wraps_in_its_column() {
+        for (open, mut bench) in [(false, bench()), (true, methods_bench())] {
+            let russian = run("app.language", json!({ "language": "ru" }));
+            bench.shell.run(bench.window, russian);
+            round(&mut bench);
+            let widget = tab(&bench, SettingsTab::Methods);
+            click(&mut bench, widget);
+            let names =
+                ["сухой", "жидкий"].map(|kind| format!("Электрофотографическая, {kind} тонер:"));
+            // The label, its line, the column, the row.
+            let rows = names.map(|name| {
+                let root = bench.harness.root_widget();
+                let path = path_to(root.as_dyn(), &name).unwrap_or_else(|| panic!("{name}"));
+                let at = path.len() - 1;
+                [path[at], path[at - 2], path[at - 3]]
+            });
+            bench.state.focused = Some(rows[1][2]);
+            into_view(bench.harness.render_root(), &mut bench.state);
+            for row in rows {
+                let [name, column, row] = row.map(|widget| placed(&bench, widget));
+                assert!((column.width() - 190.0).abs() < 0.5, "{column:?}");
+                assert!(
+                    name.x1 <= column.x1 + 0.5 && name.x0 >= column.x0 - 0.5,
+                    "open {open}: {name:?} {column:?}"
+                );
+                assert!(name.y1 <= row.y1 + 0.5, "open {open}: {name:?} {row:?}");
+            }
+            if !open {
+                assert_render_snapshot!(bench.harness, "settings_11_methods_russian");
+            }
+        }
+    }
+
     /// Semi-opaque of a method and its number, by the keys' road: each step runs from
     /// the value in effect, stops at the end of the range and changes the number in place, the
     /// focus in the same field; a number outside runs nothing; one typed and not entered goes with

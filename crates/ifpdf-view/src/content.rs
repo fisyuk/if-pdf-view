@@ -43,10 +43,10 @@ use masonry::core::{
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Rect, Size};
-use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
+use masonry::layout::{AsUnit, Dim, LayoutSize, LenDef, LenReq, Length};
 use masonry::parley::{OverflowWrap, StyleProperty};
 use masonry::properties::types::{CrossAxisAlignment, MainAxisAlignment};
-use masonry::properties::{Background, ContentColor, Gap, LineBreaking, Padding};
+use masonry::properties::{Background, ContentColor, Dimensions, Gap, LineBreaking, Padding};
 use masonry::theme::ZYNC_800;
 use masonry::widgets::{Button, Checkbox, CheckboxToggled, Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
@@ -860,20 +860,15 @@ pub(crate) fn build(
             let line = Flex::row()
                 .main_axis_alignment(MainAxisAlignment::End)
                 .cross_axis_alignment(CrossAxisAlignment::Start);
-            // A name of the user's or a file's may be longer than the column: it wraps in it,
-            // inside a word too.
-            let line = if matches!(label, Text::Join(parts) if matches!(parts.first(), Some(Text::Plain(_))))
-            {
-                let anywhere = StyleProperty::OverflowWrap(OverflowWrap::Anywhere);
-                let name = Label::new(shown)
-                    .with_style(anywhere)
-                    .with_text_alignment(TextAlign::End);
-                let name =
-                    NewWidget::new(name).with_props((LineBreaking::WordWrap, style.0, style.1));
-                line.with(name, 1.0)
-            } else {
-                line.with_fixed(NewWidget::new(Label::new(shown)).with_props(style))
-            };
+            // A name longer than the column wraps in it, inside a word too.
+            let anywhere = StyleProperty::OverflowWrap(OverflowWrap::Anywhere);
+            let name = Label::new(shown)
+                .with_style(anywhere)
+                .with_text_alignment(TextAlign::End);
+            // As wide as the name itself where it fits, else as the column.
+            let fit = Dimensions::width(Dim::FitContent);
+            let props = (LineBreaking::WordWrap, fit, style.0, style.1);
+            let line = line.with_fixed(NewWidget::new(name).with_props(props));
             let column = SizedBox::new(NewWidget::new(line)).width(SETTING_COLUMN.px());
             let row = matches!(control.as_ref(), Content::List(_));
             let control = match control.as_ref() {
