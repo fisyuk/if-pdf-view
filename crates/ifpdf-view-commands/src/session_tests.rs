@@ -1237,6 +1237,7 @@ fn opened(path: &Path, name: &str) -> Box<Opened> {
         handle: ifpdf_view_host::Handle::new(name),
         document,
         kept,
+        remarks: Vec::new(),
     })
 }
 
@@ -8461,7 +8462,13 @@ fn a_file_too_long_is_refused_unread() {
     let stop = JobStop::new();
     stop.stop();
     let source = super::Source::Path(path.clone());
-    let opened = super::open_job(&super::DiskHost::new(), (&[], &readers), source, 0, &stop);
+    let opened = super::open_job(
+        &super::DiskHost::new(),
+        (&[], &readers, &std::collections::HashMap::new()),
+        source,
+        0,
+        &stop,
+    );
     std::fs::remove_file(&path).expect("the file goes");
     let Err(crate::jobs::JobError::Failed(error)) = opened else {
         panic!("refused, not stopped");

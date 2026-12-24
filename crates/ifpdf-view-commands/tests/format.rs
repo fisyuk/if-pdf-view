@@ -19,6 +19,7 @@ mod counting;
 use counting::Trial;
 
 mod sheet;
+mod wrapped;
 #[path = "../src/problem/zip_tests.rs"]
 mod zip_tests;
 
@@ -71,12 +72,21 @@ struct Bench {
 
 impl Bench {
     fn new(name: &str, make: GuestMaker) -> Bench {
+        Bench::of(name, Origin::BuiltIn, make)
+    }
+
+    /// With a module's extension, whose texts are its own: the toy that gives PDFs.
+    fn wrapped(name: &str, switches: &Arc<wrapped::Switches>) -> Bench {
+        Bench::of(name, Origin::Module, wrapped::maker(switches))
+    }
+
+    fn of(name: &str, origin: Origin, make: GuestMaker) -> Bench {
         let mut registrar = Registrar::new();
         registrar
             .add(&ViewExtension)
             .expect("View's extension registers");
         registrar
-            .guest_made(Origin::BuiltIn, make)
+            .guest_made(origin, make)
             .expect("the reader registers");
         let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
         registrar
@@ -106,6 +116,24 @@ impl Bench {
         let mut cx = RunContext::new(&mut self.session, Some(window), &self.jobs);
         (self.registrar.registry().run_json(&mut cx, id, settings))
             .unwrap_or_else(|error| panic!("{id}: {error}"));
+    }
+
+    /// The document `window` shows.
+    fn shown(&self, window: WindowId) -> Option<&ifpdf_view_document::Document> {
+        let id = self.session.view(window)?.document()?;
+        self.session.document(id)
+    }
+
+    /// What the section `id` says in `window`.
+    fn section(&self, window: WindowId, id: &str) -> Content {
+        let panel = self.registrar.find_panel(id).expect("the section");
+        panel.content(&PanelView::new(&self.session, window))
+    }
+
+    /// Switches the extension under test.
+    fn switch(&mut self, on: bool) {
+        let settings = json!({ "id": "sample", "on": on });
+        self.run(self.window, "app.extension", settings);
     }
 
     /// Writes `bytes` as the file `name` and opens it in `window`.
@@ -1216,29 +1244,42 @@ fn a_reader_at_rest_is_let_go_in_time() {
 
 /// what names the file goes by the file's own SHA-256, not by the key of its tiles,
 /// which has its reader in it. A report takes the file and finds it the one opened; an own frame
-/// is kept for the file.
+/// is kept for the file. So of a file a PDF was made of, whose log has the length of both.
 #[test]
 fn a_file_is_told_by_its_own_hash() {
     let make = counted(&Arc::default(), &Arc::default());
-    let mut first = Bench::new("told", make);
+    told_by_its_own_hash(Bench::new("told", make), "Sheet", &sheet_file(), None);
+    let (pdf, bench) = (pdf_file(), Bench::wrapped("told-made", &Arc::default()));
+    told_by_its_own_hash(bench, "Wrapped", &wrapped::wrap(&pdf), Some(pdf.len()));
+}
+
+fn told_by_its_own_hash(mut first: Bench, extension: &str, bytes: &[u8], made: Option<usize>) {
     let w = first.window;
-    let bytes = sheet_file();
-    first.open(w, "a.Sheet", &bytes);
+    first.open(w, &format!("a.{extension}"), bytes);
     first.settle();
+    let attached = format!("document.{}", extension.to_lowercase());
     let hex = |hash: [u8; 32]| -> String { hash.iter().map(|b| format!("{b:02x}")).collect() };
 
     let report = first.folder.join("report.zip");
     let settings = json!({ "path": report.to_str().expect("a path"), "attach": true });
     first.run(w, "log.report", settings);
     first.until("the report is written", |_| report.is_file());
-    assert_eq!(zip_tests::system_list(&report)[0], "document.sheet");
+    assert_eq!(zip_tests::system_list(&report)[0], attached);
     let about = zip_tests::system_unzip(&report, "about.txt");
     let about = String::from_utf8(about).expect("about.txt");
     assert!(
-        about.contains("document.sheet: attached, its SHA-256 matches"),
+        about.contains(&format!("{attached}: attached, its SHA-256 matches")),
         "{about}"
     );
-    assert!(zip_tests::system_unzip(&report, "document.sheet") == bytes);
+    assert!(zip_tests::system_unzip(&report, &attached) == bytes);
+    let log = zip_tests::system_unzip(&report, "file-log.jsonl");
+    let log = String::from_utf8(log).expect("the file's log");
+    let line = (log.lines())
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a line of JSON"))
+        .find(|line| line["event"] == "document")
+        .expect("its document line");
+    assert_eq!(line["bytes"], bytes.len(), "{line}");
+    assert_eq!(line.get("made_bytes"), made.map(|n| json!(n)).as_ref());
 
     let rect = json!({ "page": 1, "left": 10, "bottom": 10, "right": 100, "top": 100 });
     first.run(w, "repeat.own", json!({ "rect": rect }));
@@ -1246,7 +1287,7 @@ fn a_file_is_told_by_its_own_hash() {
         serde_json::from_str::<serde_json::Value>(&first.session.start_arrangement().to_json());
     assert_eq!(
         kept.expect("JSON")["own_frames"][0]["document"],
-        hex(ifpdf_view_document::sha256(&bytes))
+        hex(ifpdf_view_document::sha256(bytes))
     );
     first.run(w, "repeat.on", json!({ "on": false }));
 }
@@ -1292,9 +1333,17 @@ impl wire::Guest for Declares {
 #[test]
 fn a_format_that_leads_nowhere_is_refused() {
     use Origin::{BuiltIn, Module, Outside};
-    type Format = (&'static str, &'static [u8], Option<&'static str>);
-    let plan = |to| -> Format { ("plan", b"", Some(to)) };
-    let read = |extension| -> Format { (extension, b"", None) };
+    // Its extension, none where empty, its leading byte, and where its files go.
+    type Format = (&'static str, &'static [u8], To);
+    #[derive(Clone, Copy, Debug)]
+    enum To {
+        Pages,
+        Command(&'static str),
+        Pdf { from_pdf: bool },
+    }
+    let plan = |to| -> Format { ("plan", b"", To::Command(to)) };
+    let read = |extension| -> Format { (extension, b"", To::Pages) };
+    let made = |extension, from_pdf| -> Format { (extension, b"P", To::Pdf { from_pdf }) };
     let to_command = "gives its files to a command";
     let rows: Vec<(Origin, Vec<Format>, Option<&str>)> = vec![
         (Module, vec![plan("sample.take")], None),
@@ -1303,12 +1352,12 @@ fn a_format_that_leads_nowhere_is_refused() {
         (Outside, vec![plan("sample.take")], Some(to_command)),
         (
             Module,
-            vec![("plan", b"P", Some("sample.take"))],
+            vec![("plan", b"P", To::Command("sample.take"))],
             Some(to_command),
         ),
         (
             Module,
-            vec![("pdf", b"", Some("sample.take"))],
+            vec![("pdf", b"", To::Command("sample.take"))],
             Some("the extension `pdf`"),
         ),
         (Module, vec![read("pdf")], Some("the extension `pdf`")),
@@ -1325,12 +1374,18 @@ fn a_format_that_leads_nowhere_is_refused() {
         (Module, vec![plan("sample.gone")], Some("nobody registered")),
         (Module, vec![plan("sample.look")], Some("takes no `path`")),
         (Module, vec![plan("file.open")], Some("opens files itself")),
+        (Module, vec![made("", false), made("art", true)], None),
+        (Outside, vec![made("art", false)], Some("gives a PDF")),
+        (Module, vec![made("", true)], Some("names no extension")),
     ];
     let started = |origin: Origin, formats: &[Format]| {
         let decl = |(at, (extension, start, to)): (usize, &Format)| wire::FormatDecl {
             id: format!("sample.{at}"),
             name: "Sample".to_string(),
-            extensions: vec![(*extension).to_string()],
+            extensions: (!extension.is_empty())
+                .then(|| (*extension).to_string())
+                .into_iter()
+                .collect(),
             starts: (!start.is_empty())
                 .then(|| wire::Start {
                     at: 0,
@@ -1338,9 +1393,11 @@ fn a_format_that_leads_nowhere_is_refused() {
                 })
                 .into_iter()
                 .collect(),
-            gives: to.map_or(wire::Gives::Pages, |id| wire::Gives::Command {
-                id: id.to_string(),
-            }),
+            gives: match *to {
+                To::Pages => wire::Gives::Pages,
+                To::Command(id) => wire::Gives::Command { id: id.to_string() },
+                To::Pdf { from_pdf } => wire::Gives::Pdf { from_pdf },
+            },
         };
         let formats: Vec<_> = formats.iter().enumerate().map(decl).collect();
         let make: GuestMaker = Arc::new(move || Box::new(Declares(formats.clone())));
@@ -1355,7 +1412,7 @@ fn a_format_that_leads_nowhere_is_refused() {
         let row = format!("{origin:?}, {formats:?}");
         match (started(origin, &formats), refused) {
             (Ok(session), None) => {
-                let command = formats.iter().any(|(_, _, to)| to.is_some());
+                let command = (formats.iter()).any(|(_, _, to)| matches!(to, To::Command(_)));
                 assert_eq!(session.goes_to_command("a.plan"), command, "{row}");
             }
             (Err(error), Some(refused)) => {
@@ -1365,5 +1422,497 @@ fn a_format_that_leads_nowhere_is_refused() {
             }
             (started, _) => panic!("{row}: {:?}", started.err()),
         }
+    }
+}
+
+/// a file a PDF is made of shows what that PDF shows, under the key of its tiles; the window,
+/// Recent Files and the next start name the file itself, and there is no path for a changed PDF.
+#[test]
+fn a_wrapped_pdf_is_its_pdf() {
+    let mut bench = Bench::wrapped("wrapped", &Arc::default());
+    let (of_file, of_pdf) = (bench.window, bench.window());
+    let pdf = pdf_file();
+    bench.open(of_file, "same.wrapped", &wrapped::wrap(&pdf));
+    bench.settle();
+    let tiles = bench.tiles(of_file);
+    bench.open(of_pdf, "same.pdf", &pdf);
+    bench.settle();
+    assert_eq!(tiles, bench.tiles(of_pdf));
+    let view = |window| bench.session.view(window).expect("the window");
+    let inks = |window| format!("{:?}", view(window).inks().list());
+    assert_eq!(inks(of_file), inks(of_pdf));
+    let hash = |window| bench.shown(window).expect("a document").hash();
+    assert_eq!(hash(of_file), hash(of_pdf));
+
+    let formats: Vec<_> = bench.session.formats().map(|(name, _)| name).collect();
+    assert_eq!(formats, ["Wrapped PDF", "Asked PDF"]);
+    assert_eq!(view(of_file).document_name(), Some("same.wrapped"));
+    let file = bench.folder.join("same.wrapped");
+    let id = view(of_file).document().expect("a document");
+    assert_eq!(bench.session.source_path(id), Some(&*file));
+    assert_eq!(bench.session.document_path(id), None);
+    let recent = bench.session.recent().files();
+    assert_eq!(recent.last().map(String::as_str), file.to_str());
+    let kept = bench.session.windows_to_reopen(0).windows;
+    assert!(
+        kept.iter()
+            .any(|window| window.file.as_ref() == Some(&file))
+    );
+}
+
+/// what a maker gives that is no PDF, a failure and a broken answer each keep the file from
+/// opening with a message of its own; the window's document stands, and the next file opens.
+#[test]
+fn what_is_given_is_checked() {
+    use wrapped::{Making, give, remark};
+    fn making(
+        making: impl Fn(&mut dyn wire::Reach) -> Result<wire::Response, wire::Failure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Making {
+        Arc::new(making)
+    }
+    let pdf = pdf_file();
+    // The standard security handler (ISO 32000-2, 7.6.4) with a password nobody gave.
+    let zeros = "0".repeat(64);
+    let encrypt = format!(
+        "trailer\n<< /Encrypt << /Filter /Standard /V 2 /R 3 /Length 128 /P -4 /O <{zeros}> \
+         /U <{zeros}> >> /ID [<00> <00>] "
+    );
+    let text = String::from_utf8(pdf.clone()).expect("a PDF of ASCII");
+    let encrypted = text.replace("trailer\n<< ", &encrypt).into_bytes();
+    let given = |bytes: Vec<u8>| {
+        let reason = ifpdf_view_document::Document::open(bytes.clone()).err();
+        let reason = reason.expect("no PDF to the engine").to_string();
+        let gives = making(move |reach| give(reach, &bytes, 0));
+        (gives, "format.pdf", reason)
+    };
+    let torn = |name: &'static str| {
+        making(move |_| {
+            let failure = wire::Failure::new("sample.torn").arg(name, 7);
+            Err(failure.arg("reason", "its own words"))
+        })
+    };
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let (whole, ends, breaks) = (pdf.clone(), pdf.clone(), Arc::clone(&switches));
+    let rows: Vec<(&str, (Making, &str, String))> = vec![
+        ("nothing", given(Vec::new())),
+        ("no PDF", given(b"no PDF at all".to_vec())),
+        ("a PDF cut off", given(pdf[..40].to_vec())),
+        ("an encrypted PDF", given(encrypted)),
+        (
+            "an own code",
+            (
+                making(|_| Err(wire::Failure::new("sample.torn").arg("n", 7))),
+                "sample.torn",
+                String::new(),
+            ),
+        ),
+        (
+            "an own code, an argument nobody named",
+            (
+                torn("nobody_named"),
+                "format.failed",
+                "its own words".to_string(),
+            ),
+        ),
+        (
+            "a read past the end",
+            (
+                making(|reach| {
+                    reach.read(0, 1 << 40, 1)?;
+                    unreachable!("nothing is there")
+                }),
+                "format.failed",
+                "1 bytes at 1099511627776 of a file of".to_string(),
+            ),
+        ),
+        (
+            "a panic",
+            (
+                making(|_| panic!("the maker breaks")),
+                "format.failed",
+                "the maker breaks".to_string(),
+            ),
+        ),
+        (
+            "a panic as the instance goes",
+            (
+                making(move |reach| {
+                    breaks.breaks.store(true, Ordering::SeqCst);
+                    give(reach, &ends, 0)
+                }),
+                "format.failed",
+                "the maker's end breaks".to_string(),
+            ),
+        ),
+        (
+            "another answer",
+            (
+                making(|_| Ok(wire::Response::Done)),
+                "format.failed",
+                "out of place".to_string(),
+            ),
+        ),
+        (
+            "a part too long",
+            (
+                making(|reach| {
+                    reach.give(&vec![0; (16 << 20) + 1])?;
+                    unreachable!("it is refused")
+                }),
+                "format.failed",
+                "a part of 16777217 bytes".to_string(),
+            ),
+        ),
+        (
+            "a remark, an argument nobody named",
+            (
+                making(move |reach| {
+                    give(reach, &whole, 0)?;
+                    let remarks = vec![remark("nobody_named", 1)];
+                    Ok(wire::Response::Made { remarks })
+                }),
+                "format.failed",
+                "nobody_named".to_string(),
+            ),
+        ),
+    ];
+    let mut bench = Bench::wrapped("given", &switches);
+    let (w, file) = (bench.window, wrapped::wrap(&pdf));
+    for (what, (making, code, reason)) in rows {
+        *switches.making.lock().unwrap() = None;
+        bench.open(w, "good.wrapped", &file);
+        bench.settle();
+        assert_eq!(bench.message(), None, "before {what}");
+        let document = |bench: &Bench| bench.session.view(w).and_then(|view| view.document());
+        let good = document(&bench);
+        assert!(good.is_some(), "before {what}");
+        *switches.making.lock().unwrap() = Some(making);
+        bench.open(w, "bad.wrapped", &file);
+        bench.settle();
+        let error = bench.message().unwrap_or_else(|| panic!("{what}: opened"));
+        assert_eq!(error.code, code, "{what}: {error}");
+        match code {
+            "sample.torn" => assert_eq!(error.get("n"), Some("7"), "{what}"),
+            "format.pdf" => {
+                assert_eq!(error.get("name"), Some("bad.wrapped"), "{what}");
+                assert_eq!(error.get("reason"), Some(&*reason), "{what}");
+            }
+            _ => {
+                let told = error.get("reason").unwrap_or_default();
+                assert!(told.contains(&reason), "{what}: {told}");
+            }
+        }
+        assert_eq!(document(&bench), good, "{what}: the earlier document");
+    }
+}
+
+/// a maker that computes, asking nothing, sees each of the three ends of its call by
+/// [`wire::Stopped`], from a thread of its own: the person's Stop, which frees the window at once, the
+/// extension's switch, and the end of the call itself. An opening ended by the switch says so, though
+/// the extension be on again by then; a failure keeps its own words.
+#[test]
+fn a_stop_reaches_a_making_that_computes() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ends {
+        Stop,
+        Off,
+        OffAndOn,
+        Fails,
+    }
+    let pdf = pdf_file();
+    for ends in [Ends::Stop, Ends::Off, Ends::OffAndOn, Ends::Fails] {
+        let switches: Arc<wrapped::Switches> = Arc::default();
+        let mut bench = Bench::wrapped(&format!("computes-{ends:?}"), &switches);
+        let w = bench.window;
+        let [sees, returns]: [Arc<AtomicBool>; 2] = Default::default();
+        let (seen, may_return, given) = (Arc::clone(&sees), Arc::clone(&returns), pdf.clone());
+        switches.makes(move |reach| {
+            let (stopped, seen) = (reach.stopped(), Arc::clone(&seen));
+            std::thread::spawn(move || {
+                while !stopped.is_set() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                seen.store(true, Ordering::SeqCst);
+            });
+            if ends == Ends::Fails {
+                return Err(wire::Failure::new("sample.torn").arg("n", 7));
+            }
+            while !may_return.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            wrapped::give(reach, &given, 0)
+        });
+        bench.open(w, "a.wrapped", &wrapped::wrap(&pdf));
+        let began = Arc::clone(&switches);
+        bench.until("the making begins", |_| {
+            began.made.load(Ordering::SeqCst) > 0
+        });
+        let opening = |session: &Session| session.view(w).expect("the window").opening();
+        let saw = |_: &Session| sees.load(Ordering::SeqCst);
+        match ends {
+            Ends::Stop => {
+                bench.session.stop_drawing(w);
+                bench.session.poll(&bench.jobs);
+                assert!(!opening(&bench.session), "free while the call goes on");
+            }
+            Ends::Off | Ends::OffAndOn => bench.switch(false),
+            Ends::Fails => {}
+        }
+        bench.until(&format!("{ends:?} is seen"), saw);
+        if ends == Ends::OffAndOn {
+            bench.switch(true);
+        }
+        returns.store(true, Ordering::SeqCst);
+        bench.settle();
+        let message = bench.message();
+        let code = message.as_ref().map(|error| error.code);
+        let expected = match ends {
+            Ends::Stop => None,
+            Ends::Off => Some("extension.off"),
+            Ends::OffAndOn => Some("format.failed"),
+            Ends::Fails => Some("sample.torn"),
+        };
+        assert_eq!(code, expected, "{ends:?}: {message:?}");
+        assert!(bench.shown(w).is_none(), "{ends:?}");
+    }
+}
+
+/// a file stopped once it is read, before the session has looked, is not made into a PDF.
+#[test]
+fn a_file_stopped_as_its_reading_ends_is_not_made() {
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let mut bench = Bench::wrapped("read", &switches);
+    let (ended, ends) = std::sync::mpsc::channel();
+    let wake = move || {
+        let _ = ended.send(());
+    };
+    bench.jobs = Jobs::new(2, Some(Arc::new(wake)));
+    let w = bench.window;
+    bench.open(w, "a.wrapped", &wrapped::wrap(&pdf_file()));
+    // No poll until the reading has ended: the session does not know it yet.
+    ends.recv_timeout(Duration::from_secs(60))
+        .expect("the reading ends");
+    bench.session.stop_drawing(w);
+    bench.settle();
+    assert_eq!(switches.made.load(Ordering::SeqCst), 0);
+    assert!(bench.shown(w).is_none());
+}
+
+/// as many makings at work as the pool has workers leave the drawing its workers.
+#[test]
+fn makings_leave_the_drawing_free() {
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let returns: Arc<AtomicBool> = Arc::default();
+    let pdf = pdf_file();
+    let (may_return, given) = (Arc::clone(&returns), pdf.clone());
+    switches.makes(move |reach| {
+        while !may_return.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wrapped::give(reach, &given, 0)
+    });
+    let mut bench = Bench::wrapped("free", &switches);
+    let makings = [bench.window, bench.window()];
+    for (n, window) in makings.into_iter().enumerate() {
+        bench.open(window, &format!("{n}.wrapped"), &wrapped::wrap(&pdf));
+    }
+    let began = Arc::clone(&switches);
+    bench.until("both are at work", |_| {
+        began.made.load(Ordering::SeqCst) == makings.len()
+    });
+    let other = bench.window();
+    bench.open(other, "plain.pdf", &pdf);
+    bench.until("the PDF is drawn", |session| {
+        let view = session.view(other).expect("the window");
+        *view.state() == DrawState::Idle && view.shown().is_some()
+    });
+    let drawn = bench.tiles(other);
+    returns.store(true, Ordering::SeqCst);
+    bench.settle();
+    for window in makings {
+        assert_eq!(bench.tiles(window), drawn);
+    }
+}
+
+/// no save replaces the file a PDF is made of, neither while it is made nor after.
+#[test]
+fn no_save_replaces_the_source_of_a_made_pdf() {
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let returns: Arc<AtomicBool> = Arc::default();
+    let pdf = pdf_file();
+    let (may_return, given) = (Arc::clone(&returns), pdf.clone());
+    switches.makes(move |reach| {
+        while !may_return.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wrapped::give(reach, &given, 0)
+    });
+    let mut bench = Bench::wrapped("save", &switches);
+    let (w, source) = (bench.window, wrapped::wrap(&pdf));
+    bench.open(w, "a.wrapped", &source);
+    let file = bench.folder.join("a.wrapped");
+    let began = Arc::clone(&switches);
+    bench.until("the making begins", |_| {
+        began.made.load(Ordering::SeqCst) > 0
+    });
+    for when in ["while it is made", "after"] {
+        bench.run(w, "log.save", json!({ "path": file.to_str().unwrap() }));
+        bench.until(&format!("the save's answer {when}"), |session| {
+            session.view(w).is_some_and(|view| view.message().is_some())
+        });
+        let refused = Error::new("save.open").arg("name", "a.wrapped");
+        assert_eq!(bench.message(), Some(refused), "{when}");
+        returns.store(true, Ordering::SeqCst);
+        bench.settle();
+        assert!(bench.shown(w).is_some(), "{when}");
+    }
+    assert!(std::fs::read(&file).expect("the source") == source);
+}
+
+/// the first hundred remarks of a making stand in Messages in their order, before what the
+/// engine left out of the page, and go with the document.
+#[test]
+fn remarks_stand_in_messages() {
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let mut bench = Bench::wrapped("remarks", &switches);
+    let (w, plain) = (bench.window, bench.window());
+    let pdf = ifpdf_view_document::testing::omissions_pdf();
+    let given = pdf.clone();
+    switches.makes(move |reach| wrapped::give(reach, &given, wire::REMARKS_MAX + 1));
+    bench.open(w, "a.wrapped", &wrapped::wrap(&pdf));
+    bench.open(plain, "a.pdf", &pdf);
+    bench.settle();
+    let rows = |bench: &Bench, window| match bench.section(window, "view.messages") {
+        Content::List(rows) => rows
+            .iter()
+            .map(|row| format!("{row:?}"))
+            .collect::<Vec<_>>(),
+        content => panic!("{content:?}"),
+    };
+    let (told, left_out) = (rows(&bench, w), rows(&bench, plain));
+    assert!(!left_out.is_empty());
+    let (remarks, rest) = told.split_at(wire::REMARKS_MAX);
+    for (n, row) in (1..).zip(remarks) {
+        let of = format!("\"{n}\"");
+        assert!(
+            row.contains("sample-remark") && row.contains(&of),
+            "{n}: {row}"
+        );
+    }
+    assert_eq!(rest, left_out);
+    bench.open(w, "b.pdf", &pdf);
+    bench.settle();
+    assert_eq!(rows(&bench, w), left_out);
+}
+
+/// Document has the size and the format of the file, says of a PDF's version and claim that
+/// they are not in it, and lists what the PDF made of it holds.
+#[test]
+fn a_made_pdf_in_the_document_section() {
+    let mut bench = Bench::wrapped("section", &Arc::default());
+    let (of_file, of_pdf) = (bench.window, bench.window());
+    let pdf = pdf_file();
+    let file = wrapped::wrap(&pdf);
+    bench.open(of_file, "a.wrapped", &file);
+    bench.open(of_pdf, "a.pdf", &pdf);
+    bench.settle();
+    let rows = |window| match bench.section(window, "view.document") {
+        Content::List(rows) => rows
+            .iter()
+            .map(|row| format!("{row:?}"))
+            .collect::<Vec<_>>(),
+        content => panic!("{content:?}"),
+    };
+    let (made, plain) = (rows(of_file), rows(of_pdf));
+    let size = format!(
+        "{:?}",
+        ifpdf_view_commands::units::file_size(file.len() as u64)
+    );
+    let row = |rows: &[String], label: &str| {
+        let at = rows.iter().position(|row| row.contains(label));
+        at.unwrap_or_else(|| panic!("{label}: {rows:?}"))
+    };
+    assert!(made[row(&made, "info-size")].contains(&size));
+    assert!(made[row(&made, "info-format")].contains("\"Wrapped PDF\""));
+    let absent = made.iter().filter(|row| row.contains("info-not-in-format"));
+    assert_eq!(absent.count(), 2);
+    let lists = |rows: &[String]| rows[row(rows, "info-claim") + 1..].to_vec();
+    assert_eq!(lists(&made), lists(&plain));
+    assert!(made.iter().any(|row| row.contains("DeviceCMYK")));
+}
+
+/// a file with a PDF's header is asked about once, and only under the name a format with
+/// `from_pdf` declares, its extension on; a yes makes its document, all else opens the PDF as it is.
+/// The making is told the extension's settings, whichever way the file came to it.
+#[test]
+fn a_pdf_is_asked_about_by_its_declared_name() {
+    struct Row {
+        name: &'static str,
+        takes: bool,
+        on: bool,
+        fails: bool,
+        /// Whether the file begins as a PDF: else it is the wrapped one, told by its leading bytes.
+        header: bool,
+        asked: usize,
+        made: bool,
+    }
+    let row = |name, takes, asked, made| Row {
+        name,
+        takes,
+        on: true,
+        fails: false,
+        header: true,
+        asked,
+        made,
+    };
+    let rows = [
+        row("a.asked", true, 1, true),
+        row("capitals.ASKED", true, 1, true),
+        row("a.asked", false, 1, false),
+        row("a.other", true, 0, false),
+        row("a.pdf", true, 0, false),
+        row("a.wrapped", true, 0, false),
+        Row {
+            on: false,
+            ..row("a.asked", true, 0, false)
+        },
+        Row {
+            header: false,
+            ..row("a.asked", true, 0, true)
+        },
+        Row {
+            fails: true,
+            ..row("a.asked", true, 1, false)
+        },
+    ];
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let mut bench = Bench::wrapped("asked", &switches);
+    let (w, plain) = (bench.window, bench.window());
+    let pdf = pdf_file();
+    bench.open(plain, "plain.pdf", &pdf);
+    bench.settle();
+    for (n, row) in rows.iter().enumerate() {
+        let what = format!("row {n}, {}", row.name);
+        let mut start = bench.session.start_arrangement().clone();
+        let settings = json!({ "takes": row.takes });
+        (start.extension_settings).insert("sample".to_string(), settings.clone());
+        bench.session.set_start_arrangement(start);
+        bench.switch(row.on);
+        *switches.settings.lock().unwrap() = None;
+        switches.fails.store(row.fails, Ordering::SeqCst);
+        let before = switches.asked.load(Ordering::SeqCst);
+        let wrapped = (!row.header).then(|| wrapped::wrap(&pdf));
+        bench.open(w, row.name, wrapped.as_ref().unwrap_or(&pdf));
+        bench.settle();
+        let asked = switches.asked.load(Ordering::SeqCst) - before;
+        assert_eq!(asked, row.asked, "{what}");
+        let shown = bench.shown(w).expect("a document");
+        assert_eq!(shown.made().is_some(), row.made, "{what}");
+        let told = switches.settings.lock().unwrap().clone();
+        assert_eq!(told, row.made.then_some(settings), "{what}");
+        assert_eq!(bench.tiles(w), bench.tiles(plain), "{what}");
     }
 }

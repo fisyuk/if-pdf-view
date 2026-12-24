@@ -37,6 +37,9 @@
 //!
 //!
 //!
+//!
+//! a PDF an extension made of a file ([`Document::open_made`]) is a PDF like any other;
+//! [`Document::made`] tells what of.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -60,6 +63,7 @@ mod ink_list;
 mod ink_methods;
 mod inks;
 mod layers;
+mod made;
 mod screens;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -71,6 +75,7 @@ pub use ifpdf_conform::{Carrier, Claim};
 pub use ifpdf_info as info;
 pub use inks::{Ink, InkKind, PROCESS, inks};
 pub use layers::{Layer, Layers, Node};
+pub use made::MadeOf;
 pub use screens::{Dot, ScreenLabel, Screens};
 pub use values::{
     Applied, FileInk, FileKind, FileOrder, FileValues, Origin, Reading, source_order,
@@ -81,9 +86,13 @@ pub use values::{
 pub struct Document {
     pub(crate) kind: Kind,
     bytes: u64,
+    /// The length of the PDF: of a made one not the file's.
+    pdf_bytes: u64,
     file_hash: [u8; 32],
     hash: [u8; 32],
     hash_time: Duration,
+    /// What a made PDF was made of.
+    made: Option<Arc<MadeOf>>,
 }
 
 /// What holds the document. The engine's is in an `Arc`: the engine's page store kept between
@@ -100,22 +109,43 @@ impl Document {
     /// (`ifpdf_preview`, its file opening), so the picture is that preview of the same file
     /// wherever the preview's default limits let it open. Such a document is never written.
     pub fn open(bytes: Vec<u8>) -> Result<Document, ifpdf_model::Error> {
+        Document::read(ifpdf_model::Bytes::from(bytes))
+    }
+
+    /// [`Document::open`] of bytes another thread may still read, with no copy of them.
+    pub fn open_shared(bytes: Arc<Vec<u8>>) -> Result<Document, ifpdf_model::Error> {
+        Document::read(ifpdf_model::Bytes::from_owner(bytes))
+    }
+
+    /// The document of `pdf`, which an extension made of the file `made` tells of: opened as any PDF
+    /// is, and [`Document::bytes`] and [`Document::file_hash`] are that file's.
+    pub fn open_made(pdf: Vec<u8>, made: MadeOf) -> Result<Document, ifpdf_model::Error> {
+        let opened = Document::open(pdf)?;
+        Ok(Document {
+            bytes: made.bytes,
+            file_hash: made.hash,
+            hash_time: opened.hash_time.saturating_add(made.hash_time),
+            made: Some(Arc::new(made)),
+            ..opened
+        })
+    }
+
+    fn read(bytes: ifpdf_model::Bytes) -> Result<Document, ifpdf_model::Error> {
         let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let limits = limits(bytes.len());
         let started = Instant::now();
         let hash = sha256(&bytes);
         let hash_time = started.elapsed();
-        let engine = ifpdf_model::Document::open_gs_reading(
-            ifpdf_model::Bytes::from(bytes),
-            &limits,
-            ifpdf_model::Repair::off(),
-        )?;
+        let engine =
+            ifpdf_model::Document::open_gs_reading(bytes, &limits, ifpdf_model::Repair::off())?;
         Ok(Document {
             kind: Kind::Pdf(Arc::new(engine)),
             bytes: length,
+            pdf_bytes: length,
             file_hash: hash,
             hash,
             hash_time,
+            made: None,
         })
     }
 
@@ -132,9 +162,11 @@ impl Document {
         Document {
             kind: Kind::Format(file),
             bytes,
+            pdf_bytes: 0,
             file_hash,
             hash,
             hash_time,
+            made: None,
         }
     }
 
@@ -145,25 +177,29 @@ impl Document {
         }
     }
 
-    /// The length of the bytes the document was opened from.
+    /// The length of the file the person opened: of a made PDF that of its source, not of the PDF
+    /// ([`Document::made_bytes`]).
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
 
     /// The SHA-256 of the bytes the document was opened from, for a file that is not a PDF with its
-    /// reader's in it ([`format_hash`]): the cache of its plates is keyed by it, so another file's
-    /// tiles are never shown for this one. What names the file itself is [`Document::file_hash`].
+    /// reader's in it ([`format_hash`]), for a made PDF that of the PDF: the cache of its plates is
+    /// keyed by it, so another file's tiles are never shown for this one. What names the file itself is
+    /// [`Document::file_hash`].
     pub fn hash(&self) -> [u8; 32] {
         self.hash
     }
 
-    /// The SHA-256 of the bytes the document was opened from, whatever opened it: what tells
-    /// whether a file is the one opened. A PDF's [`Document::hash`] is the same.
+    /// The SHA-256 of the file the person opened, whatever opened it, of a made PDF that of its
+    /// source: what tells whether a file is the one opened. Of a PDF opened as such
+    /// [`Document::hash`] is the same.
     pub fn file_hash(&self) -> [u8; 32] {
         self.file_hash
     }
 
-    /// How long [`Document::hash`] took in the opening.
+    /// How long [`Document::hash`] took in the opening, of a made PDF with
+    /// [`Document::file_hash`].
     pub fn hash_time(&self) -> Duration {
         self.hash_time
     }
@@ -177,7 +213,18 @@ impl Document {
         }
     }
 
-    /// The file a format's reader opened; none for a PDF.
+    /// What the PDF was made of by an extension; none for a file opened as it is. For what tells of
+    /// the file alone: a tool, a color view or a check draws and reads a made PDF as any other.
+    pub fn made(&self) -> Option<&MadeOf> {
+        self.made.as_deref()
+    }
+
+    /// The length of a made PDF; none for a file opened as it is.
+    pub fn made_bytes(&self) -> Option<u64> {
+        self.made.as_ref().map(|_| self.pdf_bytes)
+    }
+
+    /// The file a format's reader opened; none for a PDF, a made one too.
     pub fn format(&self) -> Option<&Arc<dyn FormatFile>> {
         match &self.kind {
             Kind::Pdf(_) => None,

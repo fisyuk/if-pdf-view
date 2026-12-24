@@ -189,7 +189,8 @@ pub trait Documents: Send + Sync {
     ) -> Result<Vec<u8>, HostError>;
 
     /// A new version of `doc`: the bytes of `base` followed by `addition` (C2); `base` not
-    /// current is [`HostError::Changed`], and nothing is written.
+    /// current is [`HostError::Changed`], and nothing is written. Never of a document whose PDF an
+    /// extension made of `doc`: the offsets of the addition would be of another file.
     fn append(
         &self,
         doc: &Handle,
@@ -210,7 +211,8 @@ const LINKS: usize = 16;
 /// attempt. The builder's own error is returned as it is, at once; the loop's refusals come as
 /// `E::from(HostError)`. So a remark made on one document never lands on a replaced one, and a
 /// host that keeps writing ends the loop with [`HostError::Changed`] after `attempts` builds.
-/// `attempts` 0 is [`HostError::Changed`] with no build.
+/// `attempts` 0 is [`HostError::Changed`] with no build. Never for a document whose PDF an extension
+/// made, as [`Documents::append`].
 pub fn append_rebuilt<E: From<HostError>>(
     docs: &dyn Documents,
     doc: &Handle,

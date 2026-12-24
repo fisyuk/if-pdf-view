@@ -27,7 +27,6 @@ use ifpdf_view_drawing::{
 use ifpdf_view_host::disk::DiskHost;
 use ifpdf_view_host::{Documents, Handle, HostError, InkDefinition, Resources, Stop};
 
-use crate::Error;
 use crate::around::{Around, RestOrder};
 use crate::arrangement::Arrangement;
 use crate::display::Display;
@@ -45,6 +44,7 @@ use crate::view::{
     DocumentId, DrawState, Ground, Held, Keep, Need, Orientation, Overview, View, Zoom, asked,
     contains,
 };
+use crate::{Error, Text};
 
 /// The commands the registry refuses while their window waits for its level, beside the
 /// view's own changes (zoom, pan, page, turn) the session refuses itself: the layers and inks
@@ -200,6 +200,8 @@ struct Open {
     path: Option<PathBuf>,
     /// The file no save replaces: the disk host's, whether a path or a handle opened it.
     file: Option<PathBuf>,
+    /// What the maker of a made PDF says of it, the first [`ifpdf_view_extension::REMARKS_MAX`].
+    remarks: Vec<Text>,
     /// The ring's calls' growth of the kept store, summed since the opening.
     around_grown: u64,
     /// The bytes of the ring's tiles queued to disk since the opening.
@@ -246,7 +248,23 @@ pub(crate) struct Opened {
     pub handle: Handle,
     pub document: Document,
     pub kept: Kept,
+    /// What the maker of a made PDF says of it.
+    pub remarks: Vec<Text>,
 }
+
+/// What an opening job gives in place of [`Opened`] where a PDF is to be made of the file: what the
+/// job apart from the workers that draw makes it of.
+struct Making {
+    name: String,
+    handle: Handle,
+    format: crate::guest::Format,
+    bytes: Arc<Vec<u8>>,
+    /// The settings of the format's extension as the opening began.
+    settings: serde_json::Value,
+}
+
+/// The settings of the extensions that make PDFs, by the extension.
+type MakerSettings = HashMap<&'static str, serde_json::Value>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -1498,7 +1516,7 @@ impl Session {
     /// extensions it names. A file that goes to a command opens no document.
     pub fn formats(&self) -> impl Iterator<Item = (&str, &[String])> {
         (self.formats.iter())
-            .filter(|format| format.pages())
+            .filter(|format| format.opens())
             .filter(|format| self.extension_on(format.extension()))
             .map(|format| (&*format.decl().name, &*format.decl().extensions))
     }
@@ -2119,8 +2137,14 @@ impl Session {
         let limit = self.kept_limit;
         let readers = Arc::clone(&self.readers);
         let formats: Vec<_> = self.formats_known().cloned().collect();
+        let of_makers = &self.start_arrangement().extension_settings;
+        let settings: MakerSettings = (formats.iter())
+            .filter(|format| format.gives_pdf())
+            .map(crate::guest::Format::extension)
+            .map(|id| (id, of_makers.get(id).cloned().unwrap_or_default()))
+            .collect();
         let handle = jobs.spawn(Job::new(move |stop| {
-            open_job(&disk, (&formats, &readers), source, limit, stop)
+            open_job(&disk, (&formats, &readers, &settings), source, limit, stop)
         }));
         let log = self.job_spawned(Some(window), "opening", Vec::new());
         self.running.push(Running {
@@ -2528,7 +2552,10 @@ impl Session {
                     self.apply_composite(job.window, job.generation, job.trial, result)
                 }
                 Kind::Apply => self.apply_applied(job.window, result),
-                Kind::Opening => self.apply_opening(job.window, job.generation, result),
+                Kind::Opening => match making_of(result) {
+                    Ok(making) => self.start_making(job.window, job.generation, making, jobs),
+                    Err(result) => self.apply_opening(job.window, job.generation, result),
+                },
                 Kind::Meter => {
                     let changed = self.apply_meter(job.window, job.generation, result);
                     if changed {
@@ -2947,6 +2974,44 @@ impl Session {
         }
     }
 
+    /// What the maker of the PDF `window` shows says of it, first to last; nothing of a file that is
+    /// one itself.
+    pub(crate) fn remarks(&self, window: WindowId) -> &[Text] {
+        let id = self.views.get(&window).and_then(|view| view.document);
+        id.and_then(|id| self.documents.get(&id))
+            .map_or(&[], |open| &open.remarks)
+    }
+
+    /// Starts the second job of an opening, which makes the PDF of the file read by the first, apart
+    /// from the workers that draw: of the same window, kind and generation, so what ends an opening
+    /// ends it, and the opening's file stays the window's until it is over. Of an opening stopped or
+    /// replaced since, or of a window gone, what was read is dropped.
+    fn start_making(
+        &mut self,
+        window: WindowId,
+        generation: u64,
+        making: Making,
+        jobs: &Jobs,
+    ) -> bool {
+        let current = self.views.get(&window).map(|view| view.opening_generation);
+        if current != Some(generation) {
+            return false;
+        }
+        let limit = self.kept_limit;
+        let handle = jobs.spawn_apart(Job::new(move |stop| make_job(making, limit, stop)));
+        let log = self.job_spawned(Some(window), "opening", Vec::new());
+        self.running.push(Running {
+            window,
+            kind: Kind::Opening,
+            generation,
+            trial: 0,
+            handle,
+            log,
+        });
+        self.stages.spawned = true;
+        false
+    }
+
     /// Applies a finished opening if its generation is the window's current one: the view shows
     /// the new document at page 1, fit, with no picture, and the picture generation is raised.
     pub(crate) fn apply_opening(
@@ -3057,6 +3122,7 @@ impl Session {
                 small: thumbnails::Small::default(),
                 path,
                 file,
+                remarks: opened.remarks,
             },
         );
         self.info.insert(id, InfoState::Reading);
@@ -3803,10 +3869,15 @@ pub fn path_refused(path: &Path) -> Error {
 /// path with the disk host, the read (stopped through the host's `Stop`), the engine's open (not
 /// interruptible: a stop during it takes effect when it returns) or that of the reader of the
 /// format the file is of `formats`, one of the
-/// session's `readers`, and the document's store.
+/// session's `readers`, and the document's store. Of a format that gives a PDF it ends with the
+/// [`Making`], for the job that makes it.
 fn open_job(
     disk: &DiskHost,
-    (formats, readers): (&[crate::guest::Format], &Arc<crate::guest::Readers>),
+    (formats, readers, settings): (
+        &[crate::guest::Format],
+        &Arc<crate::guest::Readers>,
+        &MakerSettings,
+    ),
     source: Source,
     limit: u64,
     stop: &JobStop,
@@ -3844,8 +3915,8 @@ fn open_job(
         let error = Error::new("open.pdf").arg("name", name);
         JobError::Failed(error.arg("reason", reason))
     };
-    let pages: Vec<_> = formats.iter().filter(|format| format.pages()).collect();
-    let decls = pages.iter().map(|format| format.decl());
+    let opens: Vec<_> = formats.iter().filter(|format| format.opens()).collect();
+    let decls = opens.iter().map(|format| format.decl());
     // A PDF the engine would refuse by its length alone is refused before it is read; the format of
     // such a file is told by its head.
     let head = match crate::guest::Format::head_length(decls.clone(), info.length) {
@@ -3858,21 +3929,90 @@ fn open_job(
         return Err(no_pdf(&error));
     }
     let bytes = read(info.length).map_err(host)?;
-    let format = crate::guest::claims(decls, name, &bytes).and_then(|at| pages.get(at));
+    let of = |format: &crate::guest::Format| {
+        let settings = settings.get(format.extension()).cloned();
+        settings.unwrap_or_default()
+    };
+    // A PDF of a name some format asks about: that format makes its document, or the engine opens it.
+    if let Some(format) = crate::guest::asked(&opens, name, &bytes) {
+        let (bytes, settings) = (Arc::new(bytes), of(format));
+        if format.takes_pdf(&bytes, &settings, crate::guest::QUESTION_MOST, stop)? {
+            return Ok(Box::new(Making {
+                name: info.display_name,
+                handle,
+                format: format.clone(),
+                bytes,
+                settings,
+            }));
+        }
+        let document = Document::open_shared(bytes).map_err(|error| no_pdf(&error))?;
+        let name = (info.display_name, handle);
+        return opened(name, document, Vec::new(), limit, stop);
+    }
+    let format = crate::guest::claims(decls, name, &bytes).and_then(|at| opens.get(at));
     let document = match format {
+        Some(format) if format.gives_pdf() => {
+            return Ok(Box::new(Making {
+                name: info.display_name,
+                handle,
+                settings: of(format),
+                format: (**format).clone(),
+                bytes: Arc::new(bytes),
+            }));
+        }
         Some(format) => format.open(bytes, readers, stop)?,
         None => Document::open(bytes).map_err(|error| no_pdf(&error))?,
     };
+    opened(
+        (info.display_name, handle),
+        document,
+        Vec::new(),
+        limit,
+        stop,
+    )
+}
+
+/// The end of an opening: the document with its store.
+fn opened(
+    (name, handle): (String, Handle),
+    document: Document,
+    remarks: Vec<Text>,
+    limit: u64,
+    stop: &JobStop,
+) -> JobResult {
     if stop.is_stopped() {
         return Err(JobError::Stopped);
     }
     let kept = Kept::with_cut_pages(&document, limit, CUT_PAGE_BYTES);
     Ok(Box::new(Opened {
-        name: info.display_name,
+        name,
         handle,
         document,
         kept,
+        remarks,
     }))
+}
+
+/// The second job of an opening whose format gives a PDF.
+fn make_job(making: Making, limit: u64, stop: &JobStop) -> JobResult {
+    let Making {
+        name,
+        handle,
+        format,
+        bytes,
+        settings,
+    } = making;
+    let (document, remarks) = format.make(&name, bytes, &settings, stop)?;
+    opened((name, handle), document, remarks, limit, stop)
+}
+
+/// The making an opening job ended with, or its result.
+fn making_of(result: JobResult) -> Result<Making, JobResult> {
+    match result.map(|value| value.downcast::<Making>()) {
+        Ok(Ok(making)) => Ok(*making),
+        Ok(Err(value)) => Err(Ok(value)),
+        Err(error) => Err(Err(error)),
+    }
 }
 
 /// What a command asks of the Window.

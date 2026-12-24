@@ -1398,7 +1398,8 @@ fn not_checked(label: &str, value: String) -> Content {
     )
 }
 
-/// Messages: the window's last message; with a document, then what the engine left out of the
+/// Messages: the window's last message; with a document, then what the maker of a made PDF says of
+/// it, what the engine left out of the
 /// part of the page the window shows and what it repaired there;
 /// with neither, "No messages".
 fn messages(cx: &PanelView<'_>) -> Content {
@@ -1409,6 +1410,8 @@ fn messages(cx: &PanelView<'_>) -> Content {
             args: error.args.clone(),
         }));
     }
+    let remarks = cx.session().remarks(cx.window()).iter();
+    rows.extend(remarks.cloned().map(Content::Label));
     match cx.session().omitted(cx.window()) {
         Some(omitted) => {
             let repaired = cx.session().repaired(cx.window());

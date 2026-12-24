@@ -1969,6 +1969,12 @@ impl Session {
                 .with("inks", view.inks.list().len())
                 .with("layers", view.layers.changes.len())
                 .with("hash_ms", open.document.hash_time());
+            if let (Some(made), Some(bytes)) = (open.document.made(), open.document.made_bytes()) {
+                event = event
+                    .with("made", Value::Text(made.id.clone()))
+                    .with("made_bytes", bytes)
+                    .with("make_ms", made.time);
+            }
         }
         self.timing.push(event);
         if let Some(a) = a {
@@ -3877,9 +3883,10 @@ fn fill_report(job: &ReportJob, sink: &mut Sink<'_>) -> Result<(), Error> {
 const EXTENSION_MAX: usize = 16;
 
 /// The attachment's name, never the file's own: `document.pdf` for a PDF, for another
-/// format's file `document` with the extension of its `path` where that is a plain word.
+/// format's file, one a PDF was made of among them, `document` with the extension of its
+/// `path` where that is a plain word.
 fn attached_name(path: &Path, document: &ifpdf_view_document::Document) -> String {
-    if document.format().is_none() {
+    if document.format().is_none() && document.made().is_none() {
         return "document.pdf".to_string();
     }
     let plain = |word: &&str| {

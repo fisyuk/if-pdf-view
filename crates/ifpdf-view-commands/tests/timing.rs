@@ -93,7 +93,19 @@ const FIELDS: &[(&str, &[&str])] = &[
     (
         "document",
         &[
-            "w", "a", "doc", "hash", "bytes", "pages", "inks", "layers", "hash_ms", "code",
+            "w",
+            "a",
+            "doc",
+            "hash",
+            "bytes",
+            "pages",
+            "inks",
+            "layers",
+            "hash_ms",
+            "code",
+            "made",
+            "made_bytes",
+            "make_ms",
         ],
     ),
     (

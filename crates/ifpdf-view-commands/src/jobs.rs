@@ -4,6 +4,9 @@
 //! registers with [`JobStop::on_stop`] what stopping must set (the engine's cancel flag of a
 //! render, the host's stop flag of a read), so one stop reaches every flag, and this crate
 //! depends on neither.
+//!
+//! Beside the workers that draw stands a lane apart ([`Jobs::spawn_apart`]) for work that would hold
+//! them long: the makings of PDFs.
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
@@ -159,6 +162,25 @@ struct Live {
     closed: bool,
 }
 
+/// The most threads of the lane apart: one heavy file does not hold up the rest, and the memory of a
+/// making counts twice at most.
+const APART: usize = 2;
+
+/// The stack of a thread that calls an extension's maker of PDFs: an overflow is no panic, but ends
+/// the program, and the default is 2 MiB (<https://doc.rust-lang.org/std/thread/#stack-size>).
+pub(crate) const STACK: usize = 8 << 20;
+
+/// The lane apart: its queue, and the threads that run it, which end when nothing is queued.
+#[derive(Default)]
+struct Apart {
+    tasks: VecDeque<Task>,
+    /// The threads that have not decided to end.
+    threads: usize,
+    /// The stops of the jobs that run.
+    running: Vec<JobStop>,
+    closed: bool,
+}
+
 struct Queue {
     tasks: VecDeque<Task>,
     closed: bool,
@@ -216,8 +238,10 @@ impl ReclaimHandle {
 /// its stop.
 pub struct Jobs {
     shared: Arc<Shared>,
+    apart: Arc<Mutex<Apart>>,
     live: Arc<Mutex<Live>>,
     wake: Option<Wake>,
+    collect: Option<Wake>,
 }
 
 impl Jobs {
@@ -270,10 +294,16 @@ impl Jobs {
                 work(&shared, &live, wake.as_deref(), collect.as_deref());
             });
         }
-        Jobs { shared, live, wake }
+        Jobs {
+            shared,
+            apart: Arc::default(),
+            live,
+            wake,
+            collect,
+        }
     }
 
-    /// The pool's workers.
+    /// The pool's workers, those of the lane apart not among them: they draw nothing.
     pub fn workers(&self) -> usize {
         self.shared.workers
     }
@@ -294,17 +324,73 @@ impl Jobs {
         ReclaimHandle(Arc::clone(&self.shared))
     }
 
+    /// A job's stop, its key among the live ones.
+    fn enter(&self) -> (JobStop, u64) {
+        let stop = JobStop::new();
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = live.next;
+        live.next += 1;
+        live.stops.insert(key, stop.clone());
+        (stop, key)
+    }
+
+    /// Gives a job to the lane apart: at most [`APART`] of them run at once, on threads of its own
+    /// with a stack of [`STACK`], and none keeps a worker of the pool from drawing. A thread is made as
+    /// a job comes and ends when nothing is queued: what a job made on it is not left with a thread
+    /// that sleeps, whose memory no [`ReclaimHandle`] asks for. Where the system gives no thread and
+    /// none runs, the handle answers as for a worker that ended.
+    pub fn spawn_apart(&self, job: Job) -> JobHandle {
+        let (stop, key) = self.enter();
+        let (sender, result) = mpsc::channel();
+        let handle = JobHandle {
+            stop: stop.clone(),
+            result,
+        };
+        let mut lane = self.apart.lock().unwrap_or_else(PoisonError::into_inner);
+        if lane.closed {
+            return handle;
+        }
+        lane.tasks.push_back((job, stop, sender, key));
+        if lane.threads >= APART {
+            if lane.running.iter().filter(|stop| stop.is_stopped()).count() >= APART {
+                tracing::warn!("a making waits: those stopped before it have not returned");
+            }
+            return handle;
+        }
+        let (apart, live) = (Arc::clone(&self.apart), Arc::clone(&self.live));
+        let (wake, collect) = (self.wake.clone(), self.collect.clone());
+        // The handle is dropped: the thread is detached and ends when nothing is queued.
+        let started = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || work_apart(&apart, &live, wake.as_deref(), collect.as_deref()));
+        match started {
+            Ok(_) => lane.threads += 1,
+            Err(error) => {
+                tracing::warn!(%error, "no thread for a making");
+                if lane.threads == 0 {
+                    let tasks = std::mem::take(&mut lane.tasks);
+                    drop(lane);
+                    self.unrun(tasks);
+                }
+            }
+        }
+        handle
+    }
+
+    /// Drops jobs no thread will run. The loop is woken, for no worker is there to do it.
+    fn unrun(&self, tasks: VecDeque<Task>) {
+        for (_, _, _, key) in &tasks {
+            let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            live.stops.remove(key);
+        }
+        drop(tasks);
+        call(self.wake.as_deref());
+    }
+
     /// Gives a job to the pool.
     pub fn spawn(&self, job: Job) -> JobHandle {
-        let stop = JobStop::new();
+        let (stop, key) = self.enter();
         let (sender, result) = mpsc::channel();
-        let key = {
-            let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-            let key = live.next;
-            live.next += 1;
-            live.stops.insert(key, stop.clone());
-            key
-        };
         let mut q = self
             .shared
             .queue
@@ -320,7 +406,7 @@ impl Jobs {
 
 impl Drop for Jobs {
     fn drop(&mut self) {
-        let tasks = {
+        let mut tasks = {
             let mut q = self
                 .shared
                 .queue
@@ -330,6 +416,11 @@ impl Drop for Jobs {
             self.shared.wake_workers.notify_all();
             std::mem::take(&mut q.tasks)
         };
+        {
+            let mut lane = self.apart.lock().unwrap_or_else(PoisonError::into_inner);
+            lane.closed = true;
+            tasks.append(&mut lane.tasks);
+        }
         let stops: Vec<JobStop> = {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             live.closed = true;
@@ -341,10 +432,7 @@ impl Drop for Jobs {
         for (job, _, result, _) in tasks {
             drop(job);
             let _ = result.send(Err(JobError::Stopped));
-            if let Some(wake) = &self.wake {
-                // A panicking hook must not end the drop.
-                let _ = catch_unwind(AssertUnwindSafe(&**wake));
-            }
+            call(self.wake.as_deref());
         }
     }
 }
@@ -398,33 +486,70 @@ fn work(
                     run_collect(shared, collect, Some(round));
                 }
             }
-            Action::Run((Job(run), stop, result, key)) => {
-                let closed = live.lock().unwrap_or_else(PoisonError::into_inner).closed;
-                let outcome = if closed || stop.is_stopped() {
-                    drop(run);
-                    Err(JobError::Stopped)
-                } else {
-                    catch_unwind(AssertUnwindSafe(|| run(&stop))).unwrap_or_else(|payload| {
-                        Err(JobError::Panicked(panic_message(payload.as_ref())))
-                    })
-                };
-                drop(stop);
-                live.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .stops
-                    .remove(&key);
-                let abandoned = result.send(outcome).is_err();
+            Action::Run(task) => {
+                let abandoned = !run(task, live);
                 if abandoned && let Some(collect) = collect {
                     let round = shared.begin_collects();
                     seen_collect = round.unwrap_or(seen_collect);
                     run_collect(shared, collect, round);
                 }
-                if let Some(wake) = wake {
-                    // A panicking hook must not end the worker.
-                    let _ = catch_unwind(AssertUnwindSafe(wake));
-                }
+                call(wake);
             }
         }
+    }
+}
+
+
+fn run((Job(run), stop, result, key): Task, live: &Mutex<Live>) -> bool {
+    let closed = live.lock().unwrap_or_else(PoisonError::into_inner).closed;
+    let outcome = if closed || stop.is_stopped() {
+        drop(run);
+        Err(JobError::Stopped)
+    } else {
+        catch_unwind(AssertUnwindSafe(|| run(&stop)))
+            .unwrap_or_else(|payload| Err(JobError::Panicked(panic_message(payload.as_ref()))))
+    };
+    drop(stop);
+    live.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .stops
+        .remove(&key);
+    result.send(outcome).is_ok()
+}
+
+/// Calls a hook of the pool, if it has one: one that panics ends neither a thread nor the drop.
+fn call(hook: Option<&(dyn Fn() + Send + Sync)>) {
+    if let Some(hook) = hook {
+        let _ = catch_unwind(AssertUnwindSafe(hook));
+    }
+}
+
+/// A thread of the lane apart. After each job it wakes the loop and only then collects: on a heap of
+/// a gigabyte that takes a quarter of a second, which nobody should wait for. It decides to end under
+/// the queue's lock, so no job stays behind it.
+fn work_apart(
+    apart: &Mutex<Apart>,
+    live: &Mutex<Live>,
+    wake: Option<&(dyn Fn() + Send + Sync)>,
+    collect: Option<&(dyn Fn() + Send + Sync)>,
+) {
+    loop {
+        let task = {
+            let mut lane = apart.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(task) = lane.tasks.pop_front() else {
+                lane.threads = lane.threads.saturating_sub(1);
+                return;
+            };
+            lane.running.push(task.1.clone());
+            task
+        };
+        let stop = task.1.clone();
+        run(task, live);
+        (apart.lock().unwrap_or_else(PoisonError::into_inner).running)
+            .retain(|running| !Arc::ptr_eq(&running.0, &stop.0));
+        drop(stop);
+        call(wake);
+        call(collect);
     }
 }
 
@@ -441,12 +566,14 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
     use std::thread::ThreadId;
     use std::time::{Duration, Instant};
 
-    use super::{Job, Jobs};
+    use super::{Job, JobError, Jobs};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -553,5 +680,131 @@ mod tests {
         drop(jobs);
         handle.reclaim();
         assert!(collect_rx.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    /// Told on a channel as the thread that set it ends.
+    struct Ends(mpsc::Sender<ThreadId>);
+
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+
+    thread_local! {
+        static ENDS: RefCell<Option<Ends>> = const { RefCell::new(None) };
+    }
+
+    /// of three jobs apart two run and the third waits for
+    /// one to end; with nothing queued the threads end, and a job given then still runs. Each result
+    /// wakes the loop before the thread collects.
+    #[test]
+    fn two_run_apart_and_the_next_waits() {
+        let (wakes, collects) = (Arc::new(AtomicUsize::new(0)), AtomicUsize::new(0));
+        let early = Arc::new(AtomicUsize::new(0));
+        let wake: super::Wake = {
+            let wakes = Arc::clone(&wakes);
+            Arc::new(move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let collect: super::Wake = {
+            let early = Arc::clone(&early);
+            Arc::new(move || {
+                let nth = collects.fetch_add(1, Ordering::SeqCst) + 1;
+                if wakes.load(Ordering::SeqCst) < nth {
+                    early.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let jobs = Jobs::with_hooks(1, Some(wake), None, Some(collect));
+        let (started, starts) = mpsc::channel::<usize>();
+        let (ended, ends) = mpsc::channel::<ThreadId>();
+        let job = |at: usize| {
+            let (started, ended) = (started.clone(), ended.clone());
+            let (go, wait) = mpsc::channel::<()>();
+            let handle = jobs.spawn_apart(Job::new(move |_| {
+                ENDS.with(|own| _ = own.borrow_mut().get_or_insert_with(|| Ends(ended)));
+                let _ = started.send(at);
+                let _ = wait.recv_timeout(TIMEOUT);
+                Ok(Box::new(at))
+            }));
+            (handle, go)
+        };
+        let ((first, go_first), (second, go_second), (third, go_third)) = (job(1), job(2), job(3));
+        let run: HashSet<usize> = (0..2)
+            .map(|_| starts.recv_timeout(TIMEOUT).expect("two run"))
+            .collect();
+        assert_eq!(run, HashSet::from([1, 2]));
+        assert!(
+            starts.recv_timeout(Duration::from_millis(50)).is_err(),
+            "a third runs beside two"
+        );
+        go_first.send(()).expect("the first waits");
+        assert_eq!(starts.recv_timeout(TIMEOUT), Ok(3), "the third runs");
+        for go in [go_second, go_third] {
+            go.send(()).expect("it waits");
+        }
+        for handle in [first, second, third] {
+            assert!(handle.wait().is_ok());
+        }
+        let threads: HashSet<ThreadId> = (0..2)
+            .map(|_| ends.recv_timeout(TIMEOUT).expect("a thread ends"))
+            .collect();
+        assert_eq!(threads.len(), 2);
+
+        let (late, go) = job(4);
+        go.send(()).expect("it waits");
+        assert!(late.wait().is_ok(), "a job after the last thread ended");
+        ends.recv_timeout(TIMEOUT).expect("its thread ends");
+        assert_eq!(early.load(Ordering::SeqCst), 0, "a collect before the wake");
+    }
+
+    /// dropping the pool stops what runs apart and answers
+    /// what is queued there, which never runs, and waits for neither.
+    #[test]
+    fn a_dropped_pool_ends_the_lane_apart() {
+        let jobs = Jobs::new(1, None);
+        let (told, tells) = mpsc::channel::<&str>();
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let told = told.clone();
+            let (go, wait) = mpsc::channel::<()>();
+            let handle = jobs.spawn_apart(Job::new(move |stop| {
+                let _ = told.send("runs");
+                let start = Instant::now();
+                while !stop.is_stopped() && start.elapsed() < TIMEOUT {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let _ = told.send(if stop.is_stopped() { "stopped" } else { "late" });
+                let _ = wait.recv_timeout(TIMEOUT);
+                Ok(Box::new(()))
+            }));
+            held.push((handle, go));
+        }
+        for _ in 0..2 {
+            assert_eq!(tells.recv_timeout(TIMEOUT), Ok("runs"));
+        }
+        let third = jobs.spawn_apart(Job::new(move |_| {
+            let _ = told.send("the third runs");
+            Ok(Box::new(()))
+        }));
+        drop(jobs);
+        assert!(
+            matches!(third.try_result(), Some(Err(JobError::Stopped))),
+            "the queued one is answered by the drop"
+        );
+        for _ in 0..2 {
+            assert_eq!(tells.recv_timeout(TIMEOUT), Ok("stopped"));
+        }
+        for (handle, go) in held {
+            go.send(()).expect("it still holds");
+            assert!(handle.wait().is_ok());
+        }
+        assert_eq!(
+            tells.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the third never runs"
+        );
     }
 }

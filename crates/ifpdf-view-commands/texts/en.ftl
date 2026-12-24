@@ -1123,6 +1123,7 @@ error-attendant-stopped = “{ $id }” is stopped for this session: { $reason }
 error-extension-outside = The extension “{ $id }” declares “{ $name }”, outside what it may name.
 error-extension-failed = The extension “{ $id }” failed: { $reason }.
 error-format-failed = The file cannot be read as “{ $format }”: { $reason }.
+error-format-pdf = The PDF made of “{ $name }” as “{ $format }” cannot be opened: { $reason }.
 error-text-syntax = A text table of { $source } ({ $language }) does not parse: { $reason }.
 error-text-language = “{ $language }” is not a language tag.
 error-text-taken = The text “{ $id }” ({ $language }) of { $second } is already brought by { $first }.

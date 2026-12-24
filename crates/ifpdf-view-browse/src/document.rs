@@ -340,7 +340,9 @@ fn space_node(space: &ifpdf_view_extension::ColorSpace, pages: usize) -> TreeNod
 
 /// The rows of a read information after its states: `pages`, the document's pages. Of a file
 /// that is not a PDF, its format and its page's name; what a PDF alone has is not in that format.
-///
+/// Of a file a PDF was made of, its format, and in place
+/// of the version and the claim of a PDF that is no file the same words; the lists are the made PDF's,
+/// which is what the window shows.
 fn document_rows(facts: &FileFacts, pages: usize, whole: &Whole, rows: &mut Vec<Content>) {
     rows.push(value("info-size", units::file_size(facts.bytes)));
     if let Some(format) = &facts.format {
@@ -360,8 +362,16 @@ fn document_rows(facts: &FileFacts, pages: usize, whole: &Whole, rows: &mut Vec<
         }
         return;
     }
-    rows.push(value("info-version", version_text(facts)));
-    rows.push(value("info-claim", claim_text(facts)));
+    if let Some(made) = &facts.made {
+        rows.push(value("info-format", plain(made.clone())));
+        rows.push(Content::Rule);
+        for of_a_pdf in ["info-version", "info-claim"] {
+            rows.push(value(of_a_pdf, key("info-not-in-format")));
+        }
+    } else {
+        rows.push(value("info-version", version_text(facts)));
+        rows.push(value("info-claim", claim_text(facts)));
+    }
     rows.push(Content::Rule);
     match &facts.intents {
         Part::Refused(reason) => rows.push(value("info-intent", refused(reason))),

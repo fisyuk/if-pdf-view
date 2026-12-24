@@ -6,6 +6,7 @@
 
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ifpdf_view_extension as wire;
@@ -28,33 +29,40 @@ pub(crate) struct Stopped {
 
 /// Whether something is stopped for the session: one for every part of an extension.
 #[derive(Clone, Default)]
-pub(crate) struct Stop(Arc<Mutex<Option<Stopped>>>);
+pub(crate) struct Stop(Arc<Reason>);
+
+/// Why something is stopped, once it is.
+#[derive(Default)]
+struct Reason {
+    stopped: Mutex<Option<Stopped>>,
+    /// Beside the reason, for a look that takes no lock: set after it and under its lock, so whoever
+    /// sees it finds the reason.
+    is: AtomicBool,
+}
 
 impl Stop {
     pub(crate) fn get(&self) -> Option<Stopped> {
-        self.0
-            .lock()
+        (self.0.stopped.lock())
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
+    /// A look, with no lock: a maker's threads take it as they compute.
     pub(crate) fn is(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+        self.0.is.load(Ordering::Acquire)
     }
 
     /// Stops `id` for the session, the first reason and its call kept: the log line has the whole
     /// reason, what is kept and shown is cut to one short line ([`wire::cut_reason`]).
     pub(crate) fn set(&self, id: &str, call: &str, reason: String) {
-        let mut stopped = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut stopped = (self.0.stopped.lock()).unwrap_or_else(PoisonError::into_inner);
         if stopped.is_none() {
             tracing::warn!(extension = id, call, %reason, "extension stopped");
             *stopped = Some(Stopped {
                 reason: wire::cut_reason(&reason),
                 call: call.to_string(),
             });
+            self.0.is.store(true, Ordering::Release);
         }
     }
 

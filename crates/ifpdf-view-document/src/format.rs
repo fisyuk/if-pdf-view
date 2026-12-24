@@ -217,6 +217,7 @@ impl Document {
                 name: file.format().to_string(),
                 pages: file.pages().iter().map(|page| page.name.clone()).collect(),
             }),
+            made: None,
         }
     }
 }

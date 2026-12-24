@@ -11,6 +11,103 @@
 //! on no crate of View, no engine crate and no toolkit; it builds for `wasm32-unknown-unknown`.
 //! Its types are owned; every struct refuses unknown fields; every request and every query is a
 //! variant of one enum, so a new one is an addition.
+//!
+//! # The files of a format
+//!
+//! An extension that declares a file format ([`FormatDecl`]) says by [`Gives`] what View does with
+//! its files. There are three ways:
+//!
+//! - [`Gives::Pages`]: the extension draws the pages itself ([`Request::Describe`],
+//!   [`Request::Draw`]).
+//! - [`Gives::Command`]: no document; the file's path goes to a command. A native extension's alone.
+//! - [`Gives::Pdf`]: the extension makes a PDF of the file and gives View its bytes
+//!   ([`Request::Make`], [`Reach::give`]). View opens them as it opens any PDF, so every tool, color
+//!   view and check works on it with nothing more from the extension. The document keeps the name,
+//!   the path and the place in Recent Files of the file the person opened, the *source*. A native
+//!   extension's alone.
+//!
+//! ## Which files come
+//!
+//! A file with no PDF header comes by its leading bytes ([`FormatDecl::starts`]), else, to a format
+//! that declares none, by the extension of its name. One with a PDF's header (`%PDF-` in the first
+//! 1024 bytes) comes only to a format that says `from_pdf`, by the extension of its name in any letter
+//! case, and with the question [`Request::TakesPdf`] first; the leading bytes play no part in it. Where
+//! two formats name the extension, the first registered whose extension is switched on is asked, and it
+//! alone. The extension `pdf` cannot be declared.
+//!
+//! ## What a call may do
+//!
+//! | | `TakesPdf` | `Make` |
+//! |---|---|---|
+//! | [`Reach::read`] of the file 0, at most 16 MiB a call | yes | yes |
+//! | [`Query::Settings`], as they stood when the opening began, `null` where none are saved | yes | yes |
+//! | [`Query::Canceled`], [`Reach::stopped`] | yes | yes |
+//! | [`Reach::give`] | no | yes |
+//! | any other query | no | no |
+//!
+//! Each call gets an instance of its own from the extension's maker, dropped as the call returns, on
+//! a thread apart from those that draw, with a stack of 8 MiB. A panic breaks the file alone, but an
+//! overflow of the stack or an abort ends the whole program with every open document: a reader that
+//! recurses bounds its depth.
+//!
+//! `TakesPdf` has 2 seconds. No answer by then, a failure, a panic or an answer of another kind all mean
+//! "open it as the PDF it is"; after a silence the format is not asked again until the late call
+//! returns. `Make` has no time limit; two makings run at once and the next waits.
+//!
+//! The person's Stop, the window closed, another file opened in it, the extension switched off and
+//! the program's end set the stop. An extension that computes looks at [`Stopped`] often enough, from
+//! any of its threads, and returns: once the stop is set every call of [`Reach`] fails with [`ENDED`]
+//! and whatever is returned is dropped. It is also set as the call returns or panics, so a thread of
+//! the extension that still computes then sees it and ends.
+//!
+//! ## The PDF
+//!
+//! - Its bytes come one after another, their number unknown until the end; nothing given can be
+//!   changed. [`Response::Made`] says that the PDF is whole.
+//! - At most 2 GiB, View's bound for any PDF: the first byte over it ends the call.
+//! - It must be a PDF View opens: not encrypted, and with a correct cross-reference. View repairs
+//!   nothing.
+//! - Made twice from the same file and settings it should be the same bytes (no date, no random
+//!   `/ID`): View keeps drawn pages by the SHA-256 of the made PDF.
+//! - View makes it again at every opening and keeps no made PDF on disk.
+//!
+//! ## What goes wrong
+//!
+//! | What happens | What the person sees |
+//! |---|---|
+//! | A failure whose key is a code of the extension's own (an `error-<code>` message of its tables) | that message |
+//! | Any other failure: a refusal of [`Reach`] passed on with `?`, a code of View's, an own code with an argument name the tables do not hold | the file cannot be read as the format, with the failure's argument `reason` |
+//! | A panic, an answer of another kind, a part over 16 MiB, a remark with an argument name the tables do not hold, the extension switched off and on again during the call | the same, with View's reason |
+//! | Over 2 GiB, nothing given, no PDF, cut off, encrypted | the PDF made of the file cannot be opened, with the reason |
+//!
+//! Any of these ends the opening of that file alone. What the person should know of a PDF that was
+//! made goes back as the remarks of [`Response::Made`]: the section Messages shows the first
+//! [`REMARKS_MAX`] as long as the document is open.
+//!
+//! ## An example
+//!
+//! A format whose file is a PDF behind eight bytes of its own:
+//!
+//! ```
+//! use ifpdf_view_extension::{Failure, Reach, Request, Response};
+//!
+//! fn handle(reach: &mut dyn Reach, request: Request) -> Result<Response, Failure> {
+//!     let Request::Make { length, .. } = request else {
+//!         return Err(Failure::new("extension.failed").arg("reason", "not asked for"));
+//!     };
+//!     let mut at = 8;
+//!     while at < length {
+//!         let part = (length - at).min(1 << 20) as u32;
+//!         let bytes = reach.read(0, at, part)?;
+//!         reach.give(&bytes)?;
+//!         at += u64::from(part);
+//!     }
+//!     Ok(Response::Made { remarks: Vec::new() })
+//! }
+//! ```
+//!
+//! An extension that computes on several threads takes `let stop = reach.stopped();` once, gives each
+//! thread a clone, and calls `read` and `give` from the thread it was called on.
 
 #![forbid(unsafe_code)]
 
@@ -24,7 +121,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 10);
+pub const INTERFACE: (u16, u16) = (0, 11);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -54,8 +151,8 @@ pub trait Reach {
     fn ask(&mut self, query: Query) -> Result<Answer, Failure>;
 
     /// `length` bytes at `at` of the file a format's reader reads ([`Request::Describe`],
-    /// [`Request::Draw`]), at most 16 MiB: `file` is 0, the file opened. Past its end is a failure,
-    /// as is any other call.
+    /// [`Request::Draw`], [`Request::TakesPdf`], [`Request::Make`]), at most 16 MiB: `file` is 0, the
+    /// file opened. Past its end is a failure, as is any other call.
     fn read(&mut self, file: u32, at: u64, length: u32) -> Result<Vec<u8>, Failure> {
         let _ = (file, at, length);
         Err(Failure::new("extension.failed").arg("reason", "no file in this call"))
@@ -66,6 +163,47 @@ pub trait Reach {
     fn plate(&mut self, ink: u32, samples: Vec<u8>) -> Result<(), Failure> {
         let _ = (ink, samples);
         Err(Failure::new("extension.failed").arg("reason", "no plate in this call"))
+    }
+
+    /// The next bytes of the PDF, in order, at most 16 MiB a call. Only in [`Request::Make`].
+    fn give(&mut self, bytes: &[u8]) -> Result<(), Failure> {
+        let _ = bytes;
+        Err(Failure::new("extension.failed").arg("reason", "no PDF in this call"))
+    }
+
+    /// A look at the call's stop that any thread of the extension may keep and ask. Only in
+    /// [`Request::TakesPdf`] and [`Request::Make`]: in any other call it is never set, and
+    /// [`Query::Canceled`] tells.
+    fn stopped(&self) -> Stopped {
+        Stopped::never()
+    }
+}
+
+/// A look at the stop of a call ([`Reach::stopped`]). Cheap to clone, `Send` and `Sync`.
+#[derive(Clone)]
+pub struct Stopped(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl Stopped {
+    /// Whether the call is to end. Once set it stays set. A look is a few atomic reads: threads do
+    /// not wait in it for one another.
+    pub fn is_set(&self) -> bool {
+        (self.0)()
+    }
+
+    /// For a [`Reach`] of your own, in the extension's tests.
+    pub fn new(look: Arc<dyn Fn() -> bool + Send + Sync>) -> Stopped {
+        Stopped(look)
+    }
+
+    /// One that is never set.
+    pub fn never() -> Stopped {
+        Stopped(Arc::new(|| false))
+    }
+}
+
+impl std::fmt::Debug for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Stopped").field(&self.is_set()).finish()
     }
 }
 
@@ -140,9 +278,9 @@ pub fn cut_reason(words: &str) -> String {
 /// way.
 pub const STOPPED: &str = "extension.stopped";
 
-/// The key of a failure with which [`Reach`] ends the call of a format's reader: the drawing was
-/// canceled, or the reader went over a limit. An outside reader's call ends there; a built-in one
-/// gives the failure back.
+/// The key of a failure with which [`Reach`] ends the call of a format's reader: the drawing or the
+/// making of a PDF was canceled, or the reader went over a limit. An outside reader's call ends
+/// there; a built-in one gives the failure back.
 pub const ENDED: &str = "format.ended";
 
 /// Who an extension is, in its declaration: its name and what it does are text keys of its own
@@ -1541,6 +1679,12 @@ pub enum Request {
         region: [u32; 4],
         inks: usize,
     },
+    /// Whether the extension takes this file, which has a PDF's header: to a format with
+    /// [`Gives::Pdf`]'s `from_pdf` alone. Answered by [`Response::TakesPdf`] within 2 seconds.
+    TakesPdf { format: String, length: u64 },
+    /// Make the PDF of the file, its bytes given by [`Reach::give`]: to a format with [`Gives::Pdf`].
+    /// Answered by [`Response::Made`].
+    Make { format: String, length: u64 },
 }
 
 /// The guest's answer to a request.
@@ -1614,6 +1758,14 @@ pub enum Response {
     Described(Described),
     /// What a job of a [`Reader::Native`] piece read: a built-in extension's alone.
     Native(Native),
+    /// Of [`Request::TakesPdf`]. `true`: View asks for [`Request::Make`]. `false`: View opens the file
+    /// as the PDF it is.
+    TakesPdf(bool),
+    /// Of [`Request::Make`]: the PDF is given whole. What the person should know of it, at most
+    /// [`REMARKS_MAX`], in the order shown.
+    Made {
+        remarks: Vec<Text>,
+    },
 }
 
 /// What a command asks View to do once it has run, in the window it ran in.
@@ -1667,7 +1819,8 @@ pub enum Query {
     /// The hint of the deeper zoom for `tool` (its switch, its key), `key` its message when it
     /// is off; answered by [`Answer::Text`].
     Hint { tool: String, key: String },
-    /// The extension's own settings; answered by [`Answer::Settings`], `null` when none.
+    /// The extension's own settings; answered by [`Answer::Settings`], `null` when none. In
+    /// [`Request::TakesPdf`] and [`Request::Make`] as they stood when the opening began.
     Settings,
     /// Keep the extension's own settings (at most 64 KiB of JSON); only during a command's run.
     Save { settings: Value },
@@ -2798,6 +2951,11 @@ pub struct FileFacts {
     /// The format of a file that is not a PDF: what only a PDF has is then empty.
     #[serde(default)]
     pub format: Option<FormatFacts>,
+    /// The name of the format of the file a PDF was made of ([`Gives::Pdf`]): `bytes` is that file's,
+    /// `version`, `header`, `claims` and `given` speak of a file the person does not have, and the
+    /// lists are of the made PDF.
+    #[serde(default)]
+    pub made: Option<String>,
 }
 
 /// A file that is not a PDF: its format's name ([`FormatDecl::name`]) and the shown page's name.
@@ -3019,8 +3177,9 @@ pub enum HeldState {
 
 /// A file format an extension reads: its id, its name as it is
 /// shown (plain text), the file name extensions it is told by (lowercase, no dot), the leading
-/// bytes it is told by, any one of them, and what its files hold. View never gives it a file that
-/// begins as a PDF. A format whose files go to a command is told by its extensions alone.
+/// bytes it is told by, any one of them, and what its files hold. View gives it a file that
+/// begins as a PDF only where it says so ([`Gives::Pdf`]). A format whose files go to a command is told
+/// by its extensions alone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FormatDecl {
@@ -3052,6 +3211,15 @@ pub enum Gives {
     /// file came to. A built-in extension's or a module's
     /// alone.
     Command { id: String },
+    /// A PDF the extension makes of the file ([`Request::Make`]). A built-in extension's or a
+    /// module's alone.
+    Pdf {
+        /// It is also asked about files that have a PDF's header (`%PDF-` in the first 1024 bytes), by
+        /// the extension of the file's name alone ([`Request::TakesPdf`]): it then declares at least one
+        /// extension.
+        #[serde(default)]
+        from_pdf: bool,
+    },
 }
 
 /// What a file holds, as [`Gives`] says.
@@ -3064,6 +3232,8 @@ pub enum Described {
 /// The most pages and inks of a file ([`Sheets`]).
 pub const PAGES_MAX: usize = 10_000;
 pub const INKS_MAX: usize = 64;
+/// The most remarks of a made PDF View shows ([`Response::Made`]).
+pub const REMARKS_MAX: usize = 100;
 /// The longest name of a page, an ink or a format, bytes of UTF-8.
 pub const NAME_MAX: usize = 255;
 

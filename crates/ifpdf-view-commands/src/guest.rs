@@ -43,7 +43,7 @@ pub(crate) use border::Border;
 use border::Stop;
 use check::{GuestCheck, GuestField, GuestMode, own_field};
 use finder::GuestFinder;
-pub(crate) use format::{Format, claims};
+pub(crate) use format::{Format, QUESTION_MOST, asked, claims};
 use panel::GuestPanel;
 pub use query::Before;
 #[cfg(test)]
@@ -164,6 +164,8 @@ pub struct Hosted {
     /// What refuses it while it is off ([`Session::extension_on`]), for the jobs of its formats'
     /// readers.
     off: Mutex<Option<Error>>,
+    /// Beside `off`, for a look that takes no lock: stored after it and under its lock.
+    is_off: std::sync::atomic::AtomicBool,
     /// The SHA-256 of an outside guest's component; zeros for a native one.
     component: [u8; 32],
 }
@@ -228,7 +230,16 @@ impl Hosted {
 
     /// The switch as the session has it: off with the refusal `off`.
     pub(crate) fn set_off(&self, off: Option<Error>) {
-        *self.off.lock().unwrap_or_else(PoisonError::into_inner) = off;
+        let mut held = self.off.lock().unwrap_or_else(PoisonError::into_inner);
+        let is = off.is_some();
+        *held = off;
+        (self.is_off).store(is, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether nothing may be asked of it now, with no lock: what the threads of a maker ask as they
+    /// compute. Who saw it finds why by [`Hosted::refusal`].
+    fn refuses(&self) -> bool {
+        self.is_off.load(std::sync::atomic::Ordering::Acquire) || self.stopped.is()
     }
 
     /// Its finders' searches of a window's pages that ended are due again.
@@ -648,6 +659,14 @@ impl Hosted {
             }
         }
         error
+    }
+
+    /// A failure that is of the guest's own words: its code of its own tables (a native guest may name
+    /// View's codes too, which are none of its own), its argument names those a text of its may use.
+    fn own_error(&self, failure: &wire::Failure) -> Option<Error> {
+        let own = self.codes.own(&failure.key);
+        let error = own.then(|| self.error(failure.clone()))?;
+        (error.code == failure.key).then_some(error)
     }
 
     /// A guest's invocation as View's: the one check of what a guest may run, at every place a
@@ -2137,6 +2156,11 @@ impl ErrorCodes {
         self.texts.extend(texts.map(str::to_string));
     }
 
+    /// Whether its own tables hold the message of `key`.
+    fn own(&self, key: &str) -> bool {
+        key.starts_with(&self.prefix) && self.texts.contains(&TextKey::error(key).id)
+    }
+
     /// The code a failure's key is, if it is one of the guest's. A text takes one spelling of its
     /// code: at most as many strings are kept as there are texts.
     fn get(&self, key: &str) -> Option<&'static str> {
@@ -2145,10 +2169,10 @@ impl ErrorCodes {
         {
             return Some(code);
         }
-        let name = TextKey::error(key).id;
-        if !key.starts_with(&self.prefix) || !self.texts.contains(&name) {
+        if !self.own(key) {
             return None;
         }
+        let name = TextKey::error(key).id;
         let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
         let code = *told.entry(name).or_insert_with(|| keep(key.to_string()));
         (code == key).then_some(code)
@@ -2315,6 +2339,7 @@ fn formats_of<'d>(
         hosted: Arc::clone(hosted),
         decl: decl.clone(),
         make: Arc::clone(make),
+        late: Arc::default(),
     })
 }
 
@@ -2351,6 +2376,7 @@ fn built_in_hosted(guest: Box<dyn Guest>) -> (Arc<Hosted>, wire::Declaration) {
         icons: Default::default(),
         before: None,
         off: Mutex::default(),
+        is_off: Default::default(),
         component: [0; 32],
     });
     (hosted, declaration)
@@ -2925,6 +2951,7 @@ impl Registrar {
             icons: Default::default(),
             before,
             off: Mutex::default(),
+            is_off: Default::default(),
             component,
         });
         for run in declaration.tools.iter().filter_map(|t| t.twice.clone()) {

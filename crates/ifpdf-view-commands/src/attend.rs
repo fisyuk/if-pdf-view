@@ -543,8 +543,19 @@ impl Session {
         self.documents.get(&id).map(|open| &open.document)
     }
 
-    /// Where the document `id` was opened from; none for one a host gave.
+    /// The file of the document `id`: a place its bytes were read from, where a changed PDF may be
+    /// written back. None for one a host gave, and none for a PDF an extension made
+    /// ([`Document::made`]): no file holds it, and [`Session::source_path`] is another file, never a
+    /// place for a PDF.
     pub fn document_path(&self, id: DocumentId) -> Option<&Path> {
+        let open = self.documents.get(&id)?;
+        (open.document.made().is_none()).then_some(open.path.as_deref())?
+    }
+
+    /// The file the person opened as the document `id`, of a PDF an extension made too; none for one
+    /// a host gave. For a name, a folder, a file of the caller's own beside it: no PDF is written there,
+    /// for of a made document it holds something else ([`Session::document_path`]).
+    pub fn source_path(&self, id: DocumentId) -> Option<&Path> {
         self.documents.get(&id)?.path.as_deref()
     }
 

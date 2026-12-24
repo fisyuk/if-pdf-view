@@ -167,7 +167,7 @@ impl Session {
     fn window_as_is(&self, window: WindowId) -> Option<KeptWindow> {
         let view = self.view(window)?;
         let opens = view.opening().then(|| self.opening_path(window)).flatten();
-        let shown = || self.document_path(view.document()?);
+        let shown = || self.source_path(view.document()?);
         Some(KeptWindow {
             place: self.reopening_ref().places.get(&window).copied(),
             spot: view.spot().filter(|_| opens.is_none()),
@@ -281,7 +281,7 @@ impl Session {
             let document = view.document()?;
             let inks = &view.inks;
             let substrate = view.substrate() != ViewSubstrate::default();
-            let host = self.document_path(document).is_none();
+            let host = self.source_path(document).is_none();
             let lost = [
                 count("update-lost-kinds", inks.own_values()),
                 count("update-lost-hidden", inks.hidden.len()),

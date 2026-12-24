@@ -3,26 +3,30 @@
 //! the guest made for this file alone, a share of the session's ([`Readers`]), each told `Describe`
 //! once, their answers checked, their calls cancelable. What a reader does wrong breaks the file, never the extension: the file
 //! may be the cause. A format whose files go to a command reads nothing.
-//!
+//! One that gives a PDF is asked to make it once at each opening,
+//! by an instance of its own.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
+use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::{
-    Document, FormatError, FormatFile, FormatInk, FormatPage, format_hash, sha256,
+    Document, FormatError, FormatFile, FormatInk, FormatPage, LONGEST_PDF, MadeOf, format_hash,
+    length_refused, sha256,
 };
 use ifpdf_view_drawing::canceled;
 use ifpdf_view_extension as wire;
-use ifpdf_view_extension::{Gives, Guest, INKS_MAX, NAME_MAX, PAGES_MAX, Reach};
+use ifpdf_view_extension::{Gives, Guest, INKS_MAX, NAME_MAX, PAGES_MAX, REMARKS_MAX, Reach};
+use serde_json::Value;
 
 use super::readers::{Place, Readers, Share};
 use super::{GuestMaker, Hosted, Origin};
-use crate::Error;
-use crate::jobs::{JobError, JobStop, panic_message};
+use crate::jobs::{JobError, JobStop, STACK, panic_message};
+use crate::{Error, Text};
 
-/// The most bytes a call of `read` gives the reader of a document.
+/// The most bytes a call of `read` gives the reader of a document, and a call of `give` takes.
 const READ_MAX: u32 = 16 << 20;
 /// The shortest and the longest side of a page, points.
 const SIDE_MIN: f64 = 0.01;
@@ -34,36 +38,60 @@ const HEADER_WINDOW: usize = 1024;
 /// declared [`wire::Start::at`] has no bound of its own.
 const HEAD_MOST: u64 = 1 << 20;
 
+/// How long an opening waits for a format's word on a PDF's file ([`Format::takes_pdf`]): the answer
+/// needs a setting and a little of a file in memory, some milliseconds; the rest is room for a loaded
+/// machine, and the most a broken extension holds back a PDF.
+pub(crate) const QUESTION_MOST: Duration = Duration::from_secs(2);
+
 /// A format as registered: its extension's guest, its declaration and what makes an instance.
 #[derive(Clone)]
 pub(crate) struct Format {
     pub(super) hosted: Arc<Hosted>,
     pub(super) decl: wire::FormatDecl,
     pub(super) make: GuestMaker,
+    /// The calls of [`Format::takes_pdf`] nobody waits for any more, each as long as its thread runs:
+    /// while one does, the format is asked about no file. The clones share them.
+    pub(super) late: Arc<Mutex<Vec<Weak<()>>>>,
+}
+
+/// What an opening that asks a format of a PDF's file hears first.
+enum Told {
+    /// Its answer, or why there is none.
+    Answer(Result<bool, String>),
+    Stopped,
+}
+
+/// Whether the bytes have a PDF's header where the engine takes one ([`HEADER_WINDOW`]).
+fn has_header(bytes: &[u8]) -> bool {
+    let header = b"%PDF-";
+    let mut heads = bytes.windows(header.len()).take(HEADER_WINDOW);
+    heads.any(|head| head == header)
+}
+
+/// The extension of the file `name`, lowercased, as a format declares it.
+fn extension_of(name: &str) -> Option<String> {
+    (std::path::Path::new(name).extension())
+        .map(|extension| extension.to_string_lossy().to_lowercase())
 }
 
 /// The one of `formats` a file is, by its name and its bytes: none where nothing is
-/// registered, with no byte looked at, or where the bytes have a PDF's header where the engine takes
-/// one ([`HEADER_WINDOW`]), whatever the name; else
-/// the first whose leading bytes the file has; else the first that declares none and names the
-/// file's extension.
+/// registered, with no byte looked at, or where the bytes have a PDF's header ([`has_header`]),
+/// whatever the name ([`asked`] is the way of such a file to a format); else the first whose leading
+/// bytes the file has; else the first that declares none and names the file's extension.
 pub(crate) fn claims<'f>(
     formats: impl Iterator<Item = &'f wire::FormatDecl> + Clone,
     name: &str,
     bytes: &[u8],
 ) -> Option<usize> {
     formats.clone().next()?;
-    let header = b"%PDF-";
-    let mut heads = bytes.windows(header.len()).take(HEADER_WINDOW);
-    if heads.any(|head| head == header) {
+    if has_header(bytes) {
         return None;
     }
     let begins = |start: &wire::Start| {
         let at = usize::try_from(start.at).unwrap_or(usize::MAX);
         (bytes.get(at..)).is_some_and(|rest| rest.starts_with(&start.bytes))
     };
-    let named = (std::path::Path::new(name).extension())
-        .map(|extension| extension.to_string_lossy().to_lowercase());
+    let named = extension_of(name);
     let by_bytes = (formats.clone()).position(|format| format.starts.iter().any(begins));
     by_bytes.or_else(|| {
         let named = named?;
@@ -72,12 +100,31 @@ pub(crate) fn claims<'f>(
     })
 }
 
+/// The one of `formats` to ask whether it makes the document of a file with a PDF's header:
+/// the first asked about PDFs at all that names the file's
+/// extension and whose own extension is on, and it alone; none while a late call of it runs. With no
+/// format asked about PDFs neither the name nor a byte is looked at.
+pub(crate) fn asked<'f>(formats: &[&'f Format], name: &str, bytes: &[u8]) -> Option<&'f Format> {
+    let from_pdf = |format: &Format| format.decl.gives == Gives::Pdf { from_pdf: true };
+    if !formats.iter().any(|format| from_pdf(format)) || !has_header(bytes) {
+        return None;
+    }
+    let named = extension_of(name)?;
+    (formats.iter().copied())
+        .filter(|format| from_pdf(format) && format.decl.extensions.contains(&named))
+        .find(|format| !format.hosted.refuses())
+        .filter(|format| !format.silent())
+}
+
 /// Why a declaration of a format is refused, its id apart: a name that is no name, neither an
-/// extension nor a leading byte, the extension `pdf`; and, where its files go to a command, an
+/// extension nor a leading byte, the extension `pdf`; where its files go to a command, an
 /// outside guest, which could do nothing with a path and would learn the user's folders by it, or
-/// a leading byte, since none of such a file is read.
+/// a leading byte, since none of such a file is read; and, where it gives a PDF, an outside guest,
+/// whose limits no making fits, or one asked about PDFs by
+/// no extension.
 pub(super) fn refused(decl: &wire::FormatDecl, origin: Origin) -> Option<String> {
     let command = matches!(decl.gives, Gives::Command { .. });
+    let pdf = matches!(decl.gives, Gives::Pdf { .. });
     let word = |extension: &String| {
         let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
         !extension.is_empty() && extension.chars().all(plain)
@@ -95,6 +142,12 @@ pub(super) fn refused(decl: &wire::FormatDecl, origin: Origin) -> Option<String>
         Some(format!("the format `{id}` {reason}"))
     } else if command && !decl.starts.is_empty() {
         let reason = "gives its files to a command and names a leading byte";
+        Some(format!("the format `{id}` {reason}"))
+    } else if pdf && !origin.native() {
+        let reason = "gives a PDF, which no outside extension may";
+        Some(format!("the format `{id}` {reason}"))
+    } else if decl.gives == (Gives::Pdf { from_pdf: true }) && decl.extensions.is_empty() {
+        let reason = "is asked about PDFs and names no extension";
         Some(format!("the format `{id}` {reason}"))
     } else {
         (decl.extensions.iter())
@@ -130,7 +183,7 @@ impl Format {
         formats: impl Iterator<Item = &'f wire::FormatDecl>,
         length: u64,
     ) -> u64 {
-        if ifpdf_view_document::length_refused(length).is_none() {
+        if length_refused(length).is_none() {
             return 0;
         }
         // The window's last header, whole.
@@ -149,7 +202,7 @@ impl Format {
         length: u64,
         head: &[u8],
     ) -> Option<String> {
-        ifpdf_view_document::length_refused(length)
+        length_refused(length)
             .filter(|_| claims(formats, name, head).is_none())
             .map(|error| error.to_string())
     }
@@ -163,16 +216,21 @@ impl Format {
         &self.decl
     }
 
-    /// Whether its files hold pages: a document.
-    pub(crate) fn pages(&self) -> bool {
-        self.decl.gives == Gives::Pages
+    /// Whether its files open as a document: their pages, or the PDF made of them.
+    pub(crate) fn opens(&self) -> bool {
+        self.command().is_none()
+    }
+
+    /// Whether a PDF is made of its files.
+    pub(crate) fn gives_pdf(&self) -> bool {
+        matches!(self.decl.gives, Gives::Pdf { .. })
     }
 
     /// The command its files go to, if they go to one.
     pub(crate) fn command(&self) -> Option<&str> {
         match &self.decl.gives {
             Gives::Command { id } => Some(id),
-            Gives::Pages => None,
+            Gives::Pages | Gives::Pdf { .. } => None,
         }
     }
 
@@ -256,10 +314,196 @@ impl Format {
                     file, length, file_hash, hash, hash_time,
                 ))
             }
-            // Ended by its job's stop, or by the extension gone off meanwhile.
-            Err(End::Canceled) => Err(self.hosted.refusal().map_or(JobError::Stopped, refused)),
+            Err(End::Canceled) => Err(self.canceled(stop)),
             Err(End::Broken(reason)) => Err(refused(self.failed(&reason))),
         }
+    }
+
+    /// The error of a call that ended canceled. [`JobError::Stopped`], of which the window says
+    /// nothing, only where the job itself was stopped; else the extension went off, and where it is on
+    /// again by now the words say so.
+    fn canceled(&self, stop: &JobStop) -> JobError {
+        if stop.is_stopped() {
+            return JobError::Stopped;
+        }
+        let again = || self.failed("the extension was switched off meanwhile");
+        JobError::Failed(self.hosted.refusal().unwrap_or_else(again))
+    }
+
+    /// Whether a call nobody waits for still runs.
+    fn silent(&self) -> bool {
+        let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        late.retain(|call| call.strong_count() > 0);
+        !late.is_empty()
+    }
+
+    /// Whether the extension makes the document of the file `bytes`, which is a PDF itself.
+    /// It is asked on a thread of its own, for a native
+    /// call cannot be ended from outside, and waited for `limit` at most. A failure, a panic, another
+    /// answer, silence and no thread to be had are a no, the reason in the log: no extension keeps a
+    /// PDF from opening. The one error is [`JobError::Stopped`], at once as the job is stopped.
+    pub(crate) fn takes_pdf(
+        &self,
+        bytes: &Arc<Vec<u8>>,
+        settings: &Value,
+        limit: Duration,
+        stop: &JobStop,
+    ) -> Result<bool, JobError> {
+        let (tell, told) = mpsc::channel();
+        let cancel = Cancel::new();
+        stop.on_stop({
+            let (tell, cancel) = (tell.clone(), cancel.clone());
+            move || {
+                cancel.cancel();
+                let _ = tell.send(Told::Stopped);
+            }
+        });
+        let running = Arc::new(());
+        let late = Arc::downgrade(&running);
+        // The thread may outlive the job, so all it uses is its own.
+        let body = {
+            let (format, bytes, settings) = (self.clone(), Arc::clone(bytes), settings.clone());
+            let cancel = cancel.clone();
+            move || {
+                let _running = running;
+                let answer = catch_unwind(AssertUnwindSafe(|| {
+                    format.asks_pdf(&bytes, &settings, &cancel)
+                }));
+                let answer = answer.unwrap_or_else(|payload| Err(panic_message(payload.as_ref())));
+                let _ = tell.send(Told::Answer(answer));
+            }
+        };
+        let thread = std::thread::Builder::new()
+            .name("format-question".to_string())
+            .stack_size(STACK);
+        let told = match thread.spawn(body) {
+            Ok(_) => told.recv_timeout(limit),
+            Err(error) => Ok(Told::Answer(Err(error.to_string()))),
+        };
+        let reason = match told {
+            Ok(Told::Answer(Ok(takes))) => return Ok(takes),
+            Ok(Told::Stopped) => return Err(JobError::Stopped),
+            Ok(Told::Answer(Err(reason))) => reason,
+            Err(_) => {
+                (self.late.lock())
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(late);
+                cancel.cancel();
+                format!("no answer in {limit:?}")
+            }
+        };
+        tracing::warn!(format = %self.decl.id, %reason, "asked about a PDF, no answer: it opens as it is");
+        Ok(false)
+    }
+
+    /// The call of [`Format::takes_pdf`], by an instance of its own.
+    fn asks_pdf(&self, bytes: &[u8], settings: &Value, cancel: &Cancel) -> Result<bool, String> {
+        let mut guest = (self.make)();
+        let request = wire::Request::TakesPdf {
+            format: self.decl.id.clone(),
+            length: bytes.len() as u64,
+        };
+        let mut reach = FileReach::new(&self.hosted, bytes, cancel);
+        reach.settings = Some(settings);
+        match reach.call(guest.as_mut(), request) {
+            Ok(wire::Response::TakesPdf(takes)) => Ok(takes),
+            Ok(_) => Err("an answer out of place to `takes_pdf`".to_string()),
+            Err(End::Broken(reason)) => Err(reason),
+            Err(End::Canceled) => Err("it was canceled, or its extension switched off".to_string()),
+        }
+    }
+
+    /// The PDF the extension makes of the file `name` of `bytes`, opened, with its remarks:
+    /// an instance of its own, told `Make`, `settings` its
+    /// extension's as the opening began. Refused with the extension off or stopped.
+    pub(crate) fn make(
+        &self,
+        name: &str,
+        bytes: Arc<Vec<u8>>,
+        settings: &Value,
+        stop: &JobStop,
+    ) -> Result<(Document, Vec<Text>), JobError> {
+        if let Some(error) = self.hosted.refusal() {
+            return Err(JobError::Failed(error));
+        }
+        let cancel = Cancel::new();
+        let flag = cancel.clone();
+        stop.on_stop(move || flag.cancel());
+        let failed = |reason: &str| JobError::Failed(self.failed(&wire::cut_reason(reason)));
+        let started = Instant::now();
+        let mut guest = catch_unwind(AssertUnwindSafe(|| (self.make)()))
+            .map_err(|payload| failed(&panic_message(payload.as_ref())))?;
+        let request = wire::Request::Make {
+            format: self.decl.id.clone(),
+            length: bytes.len() as u64,
+        };
+        let mut reach = FileReach::new(&self.hosted, &bytes, &cancel);
+        reach.settings = Some(settings);
+        reach.given = Some(Given::within(LONGEST_PDF));
+        let outcome = reach.answer(guest.as_mut(), request);
+        let given = reach.given.take().unwrap_or_default();
+        // The stop is set before the instance goes: its threads may be waited for there.
+        drop(reach);
+        let gone = catch_unwind(AssertUnwindSafe(move || drop(guest)));
+        let remarks = match outcome {
+            Err(end) => return Err(self.unmade(name, end, given.over, stop)),
+            Ok(Err(failure)) => {
+                let own = self.hosted.own_error(&failure).map(JobError::Failed);
+                return Err(own.unwrap_or_else(|| failed(&reason_of(&failure))));
+            }
+            Ok(Ok(wire::Response::Made { remarks })) => {
+                // After a failure the first reason stays.
+                gone.map_err(|payload| failed(&panic_message(payload.as_ref())))?;
+                remarks
+            }
+            Ok(Ok(_)) => return Err(failed("an answer out of place to `make`")),
+        };
+        let dropped = remarks.len().saturating_sub(REMARKS_MAX);
+        if dropped > 0 {
+            tracing::warn!(format = %self.decl.id, dropped, "more remarks than are shown");
+        }
+        let remarks = (remarks.into_iter().take(REMARKS_MAX))
+            .map(|remark| self.hosted.text(remark))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|reason| failed(&reason))?;
+        let time = started.elapsed();
+        let started = Instant::now();
+        let made = MadeOf {
+            id: self.decl.id.clone(),
+            format: self.decl.name.clone(),
+            bytes: bytes.len() as u64,
+            hash: sha256(&bytes),
+            hash_time: started.elapsed(),
+            time,
+        };
+        // The source goes before the PDF is read, which takes memory of its own.
+        drop(bytes);
+        let document = Document::open_made(given.whole(), made)
+            .map_err(|error| JobError::Failed(self.no_pdf(name, &error)))?;
+        Ok((document, remarks))
+    }
+
+    /// The error of a making of the file `name` that `end` ended, `over` where the guest would have
+    /// given more than a PDF may have ([`Given::over`]).
+    fn unmade(&self, name: &str, end: End, over: bool, stop: &JobStop) -> JobError {
+        match end {
+            End::Canceled => self.canceled(stop),
+            End::Broken(_) if over => {
+                let longest = u64::try_from(LONGEST_PDF).unwrap_or(u64::MAX);
+                let reason = length_refused(longest.saturating_add(1));
+                let reason = reason.map(|error| error.to_string()).unwrap_or_default();
+                JobError::Failed(self.no_pdf(name, &reason))
+            }
+            End::Broken(reason) => JobError::Failed(self.failed(&reason)),
+        }
+    }
+
+    /// The error of the file `name` whose PDF cannot be opened.
+    fn no_pdf(&self, name: &str, reason: &dyn std::fmt::Display) -> Error {
+        Error::new("format.pdf")
+            .arg("name", name)
+            .arg("format", &self.decl.name)
+            .arg("reason", reason)
     }
 
     /// The error of a file the reader failed on.
@@ -282,6 +526,13 @@ impl End {
     fn broken(reason: impl AsRef<str>) -> End {
         End::Broken(wire::cut_reason(reason.as_ref()))
     }
+}
+
+/// Why a reader failed, in its own words: the failure's argument `reason`, else the whole failure.
+fn reason_of(failure: &wire::Failure) -> String {
+    (failure.args.iter())
+        .find(|(name, _)| name == "reason")
+        .map_or_else(|| failure.to_string(), |(_, value)| value.clone())
 }
 
 /// A draw refused for `error`.
@@ -434,45 +685,151 @@ impl FormatFile for ReaderFile {
     }
 }
 
-/// What a reader reaches during a call: the file's bytes, the plates it hands over, and the job's
-/// cancel flag and the extension's switch, looked at in every call.
+/// Whether a call is to end, for any thread of the extension ([`wire::Stopped`]): a look sets the
+/// flag where the job's cancel is set, or the extension is off or stopped. Once set it stays, so an
+/// answer of an extension switched off and on again meanwhile, its work perhaps ended halfway, is not
+/// taken. Set too as the call ends, for the threads that still compute: not the cancel, by which every
+/// failure would read as canceled.
+struct CallStop {
+    set: AtomicBool,
+    cancel: Cancel,
+    hosted: Arc<Hosted>,
+}
+
+impl CallStop {
+    fn look(&self) -> bool {
+        if self.is() {
+            return true;
+        }
+        let ends = canceled(&self.cancel) || self.hosted.refuses();
+        if ends {
+            self.set();
+        }
+        ends
+    }
+
+    /// Whether a look has set it, with no new look.
+    fn is(&self) -> bool {
+        self.set.load(Ordering::Acquire)
+    }
+
+    fn set(&self) {
+        self.set.store(true, Ordering::Release);
+    }
+}
+
+/// The PDF as it is given, part after part.
+#[derive(Default)]
+struct Given {
+    bytes: Vec<u8>,
+    /// The most bytes it may have.
+    most: usize,
+    /// The guest would have gone over it.
+    over: bool,
+}
+
+impl Given {
+    fn within(most: usize) -> Given {
+        Given {
+            most,
+            ..Given::default()
+        }
+    }
+
+    /// Takes a part, or says why the call ends here.
+    fn take(&mut self, part: &[u8]) -> Result<(), String> {
+        if part.len() > READ_MAX as usize {
+            return Err(format!("a part of {} bytes, over {READ_MAX}", part.len()));
+        }
+        let whole = self.bytes.len().saturating_add(part.len());
+        if whole > self.most {
+            self.over = true;
+            return Err(format!("a PDF of over {} bytes", self.most));
+        }
+        if self.bytes.try_reserve(part.len()).is_err() {
+            return Err(format!("no memory for a PDF of {whole} bytes"));
+        }
+        self.bytes.extend_from_slice(part);
+        Ok(())
+    }
+
+    /// Its bytes, slack over an eighth of them given back: by a copy, for the allocator may keep a
+    /// block it is asked to shrink as it is. Where
+    /// there is no memory for the copy the slack stays.
+    fn whole(self) -> Vec<u8> {
+        let given = self.bytes;
+        let mut exact = Vec::new();
+        let slack = given.capacity() - given.len() > given.len() / 8;
+        if !slack || exact.try_reserve_exact(given.len()).is_err() {
+            return given;
+        }
+        exact.extend_from_slice(&given);
+        exact
+    }
+}
+
+/// What a reader reaches during a call: the file's bytes, the plates or the PDF it hands over, its
+/// extension's settings, and the call's stop, looked at in every call.
 struct FileReach<'c> {
-    hosted: &'c Hosted,
+    stop: Arc<CallStop>,
     bytes: &'c [u8],
-    cancel: &'c Cancel,
     /// The inks of the page drawn, the bytes of a plate, and the plates handed over; none while it
     /// describes.
     inks: &'c [usize],
     samples: usize,
     plates: Vec<Option<Vec<u8>>>,
+    /// The extension's settings as the opening began, while it is asked for a PDF or about one: such a
+    /// call alone may ask for them, and look at the stop from any thread.
+    settings: Option<&'c Value>,
+    /// The PDF, while it is made.
+    given: Option<Given>,
     /// Why the call ends here: a limit gone over.
     broken: Option<String>,
-    /// The guest was told of the cancel, or of its switch gone off.
-    canceled: bool,
+}
+
+impl Drop for FileReach<'_> {
+    fn drop(&mut self) {
+        self.stop.set();
+    }
 }
 
 impl<'c> FileReach<'c> {
-    fn new(hosted: &'c Hosted, bytes: &'c [u8], cancel: &'c Cancel) -> Self {
+    fn new(hosted: &Arc<Hosted>, bytes: &'c [u8], cancel: &Cancel) -> Self {
         FileReach {
-            hosted,
+            stop: Arc::new(CallStop {
+                set: AtomicBool::new(false),
+                cancel: cancel.clone(),
+                hosted: Arc::clone(hosted),
+            }),
             bytes,
-            cancel,
             inks: &[],
             samples: 0,
             plates: Vec::new(),
+            settings: None,
+            given: None,
             broken: None,
-            canceled: false,
         }
     }
 
-    /// One request to `guest`: its answer, or how the call ended. A cancel is no fault of the
-    /// file, whatever the guest made of it; one that comes too late changes no answer.
+    /// One request to `guest` ([`FileReach::answer`]), its failure a fault of the file.
     fn call(
         &mut self,
         guest: &mut dyn Guest,
         request: wire::Request,
     ) -> Result<wire::Response, End> {
-        if canceled(self.cancel) {
+        self.answer(guest, request)?
+            .map_err(|failure| End::broken(reason_of(&failure)))
+    }
+
+    /// One request to `guest`: its answer or its failure, or how the call ended. A cancel is no fault
+    /// of the file, whatever the guest made of it; one that comes too late changes no answer.
+    fn answer(
+        &mut self,
+        guest: &mut dyn Guest,
+        request: wire::Request,
+    ) -> Result<Result<wire::Response, wire::Failure>, End> {
+        let cancel = self.stop.cancel.clone();
+        if canceled(&cancel) {
             return Err(End::Canceled);
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| guest.handle(self, request)));
@@ -480,14 +837,10 @@ impl<'c> FileReach<'c> {
             return Err(End::broken(reason));
         }
         match outcome {
-            _ if self.canceled => Err(End::Canceled),
-            Ok(Ok(response)) => Ok(response),
-            _ if canceled(self.cancel) => Err(End::Canceled),
-            Ok(Err(failure)) => Err(End::broken(
-                (failure.args.iter())
-                    .find(|(name, _)| name == "reason")
-                    .map_or_else(|| failure.to_string(), |(_, value)| value.clone()),
-            )),
+            _ if self.stop.is() => Err(End::Canceled),
+            Ok(Ok(response)) => Ok(Ok(response)),
+            _ if canceled(&cancel) => Err(End::Canceled),
+            Ok(Err(failure)) => Ok(Err(failure)),
             Err(payload) => Err(End::broken(panic_message(payload.as_ref()))),
         }
     }
@@ -505,8 +858,8 @@ impl<'c> FileReach<'c> {
 
     /// Refuses a call that has ended.
     fn goes_on(&mut self) -> Result<(), wire::Failure> {
-        self.canceled |= canceled(self.cancel) || self.hosted.refusal().is_some();
-        match self.broken.is_some() || self.canceled {
+        let ends = self.stop.look();
+        match self.broken.is_some() || ends {
             true => Err(self.ended()),
             false => Ok(()),
         }
@@ -521,8 +874,9 @@ fn no(reason: impl std::fmt::Display) -> wire::Failure {
 impl Reach for FileReach<'_> {
     fn ask(&mut self, query: wire::Query) -> Result<wire::Answer, wire::Failure> {
         self.goes_on()?;
-        match query {
-            wire::Query::Canceled => Ok(wire::Answer::Canceled(false)),
+        match (query, self.settings) {
+            (wire::Query::Canceled, _) => Ok(wire::Answer::Canceled(false)),
+            (wire::Query::Settings, Some(settings)) => Ok(wire::Answer::Settings(settings.clone())),
             _ => Err(no("a format's reader asks for no window")),
         }
     }
@@ -563,6 +917,25 @@ impl Reach for FileReach<'_> {
         };
         self.broken = Some(wrong);
         Err(self.ended())
+    }
+
+    fn give(&mut self, bytes: &[u8]) -> Result<(), wire::Failure> {
+        self.goes_on()?;
+        let Some(given) = &mut self.given else {
+            return Err(no("no PDF in this call"));
+        };
+        given.take(bytes).map_err(|reason| {
+            self.broken = Some(reason);
+            self.ended()
+        })
+    }
+
+    fn stopped(&self) -> wire::Stopped {
+        if self.settings.is_none() {
+            return wire::Stopped::never();
+        }
+        let stop = Arc::clone(&self.stop);
+        wire::Stopped::new(Arc::new(move || stop.look()))
     }
 }
 
@@ -642,6 +1015,127 @@ fn page_of(sheet: wire::Sheet, inks: usize) -> Result<FormatPage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guest::{built_in_hosted, formats_of};
+
+    type Answer = Result<wire::Response, wire::Failure>;
+    type Says = Arc<dyn Fn(&mut dyn Reach) -> Answer + Send + Sync>;
+
+    /// A guest with one format that is asked about PDFs, and what it answers.
+    struct Asked(Says);
+
+    impl Guest for Asked {
+        fn declare(&self) -> wire::Declaration {
+            let mut one = format("test.one", &["one"], &[]);
+            one.gives = Gives::Pdf { from_pdf: true };
+            wire::Declaration {
+                about: wire::About {
+                    id: "test".to_string(),
+                    ..Default::default()
+                },
+                formats: vec![one],
+                ..Default::default()
+            }
+        }
+
+        fn handle(&mut self, reach: &mut dyn Reach, _: wire::Request) -> Answer {
+            (self.0)(reach)
+        }
+    }
+
+    fn says(answer: impl Fn(&mut dyn Reach) -> Answer + Send + Sync + 'static) -> Format {
+        let answer: Says = Arc::new(answer);
+        let make: GuestMaker = Arc::new(move || Box::new(Asked(Arc::clone(&answer))));
+        let (hosted, declaration) = built_in_hosted(make());
+        (formats_of(&hosted, &declaration, &make).next()).expect("its format")
+    }
+
+    /// the part that takes a PDF over its bound is refused as it comes, nothing of it kept, and
+    /// the call ends there, whatever the guest answers.
+    #[test]
+    fn a_pdf_over_the_bound_ends_the_call() {
+        let format = says(|reach| {
+            assert_eq!(reach.give(&[1; 1024]), Ok(()));
+            assert!(reach.give(&[2]).is_err());
+            assert!(reach.read(0, 0, 1).is_err(), "the call is over");
+            Ok(wire::Response::Made {
+                remarks: Vec::new(),
+            })
+        });
+        let mut reach = FileReach::new(&format.hosted, b"one", &Cancel::new());
+        reach.given = Some(Given::within(1024));
+        let request = wire::Request::Make {
+            format: format.decl.id.clone(),
+            length: 3,
+        };
+        let outcome = reach.answer((format.make)().as_mut(), request);
+        let given = reach.given.take().expect("the PDF");
+        assert_eq!(given.bytes, [1; 1024]);
+        let end = outcome.expect_err("the call ended");
+        let error = (format.unmade("a.wrapped", end, given.over, &JobStop::new())).to_error();
+        assert_eq!(error.code, "format.pdf");
+        // The words for a file of that length, whoever made it.
+        let words = length_refused(LONGEST_PDF as u64 + 1).expect("over the bound");
+        assert_eq!(error.get("reason"), Some(&*words.to_string()));
+    }
+
+    /// a panic, an answer out of place and silence are a no. While the silent call runs the
+    /// format is asked about no file, and once it is over it is again; a stop ends the wait.
+    #[test]
+    fn a_silent_format_is_not_asked_again() {
+        // Long enough that no loaded machine comes near it: what ends such a call is its answer.
+        const LONG: Duration = Duration::from_secs(60);
+        let pdf = Arc::new(b"%PDF-1.7".to_vec());
+        let takes = |format: &Format, limit, stop: &JobStop| {
+            (format.takes_pdf(&pdf, &Value::Null, limit, stop)).map_err(|error| match error {
+                JobError::Stopped => "stopped",
+                _ => "failed",
+            })
+        };
+        let never = JobStop::new();
+        let yes = says(|_| Ok(wire::Response::TakesPdf(true)));
+        assert_eq!(takes(&yes, LONG, &never), Ok(true));
+        let panics = says(|_| panic!("the question breaks"));
+        assert_eq!(takes(&panics, LONG, &never), Ok(false));
+        let other = says(|_| Ok(wire::Response::Done));
+        assert_eq!(takes(&other, LONG, &never), Ok(false));
+
+        let holds = Arc::new(AtomicBool::new(true));
+        let held = Arc::clone(&holds);
+        let (began, begins) = mpsc::channel();
+        let began = Mutex::new(began);
+        let silent = says(move |_| {
+            let _ = began.lock().unwrap().send(());
+            while held.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(wire::Response::TakesPdf(true))
+        });
+        let is_asked = |format: &Format| asked(&[format], "a.one", &pdf).is_some();
+        // A stop ends the wait at once and leaves the format as it was.
+        let stop = JobStop::new();
+        std::thread::scope(|scope| {
+            let stop = &stop;
+            scope.spawn(move || {
+                begins.recv().expect("the call begins");
+                stop.stop();
+            });
+            assert_eq!(takes(&silent, LONG, stop), Err("stopped"));
+        });
+        assert!(is_asked(&silent));
+
+        let started = Instant::now();
+        let limit = Duration::from_millis(50);
+        assert_eq!(takes(&silent, limit, &never), Ok(false));
+        assert!(started.elapsed() < LONG);
+        assert!(!is_asked(&silent), "while its late call runs");
+        assert!(!is_asked(&silent.clone()), "a clone is the same format");
+        holds.store(false, Ordering::SeqCst);
+        while !is_asked(&silent) {
+            assert!(started.elapsed() < LONG, "asked again once it is over");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(takes(&silent, LONG, &never), Ok(true));
+    }
 
     fn format(id: &str, extensions: &[&str], starts: &[(u32, &[u8])]) -> wire::FormatDecl {
         wire::FormatDecl {

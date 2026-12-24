@@ -693,6 +693,7 @@ fn facts(file: &FileInfo, page: usize) -> wire::FileFacts {
             name: format.name.clone(),
             page: (page.checked_sub(1)).and_then(|index| format.pages.get(index)?.clone()),
         }),
+        made: file.made.clone(),
     }
 }
 

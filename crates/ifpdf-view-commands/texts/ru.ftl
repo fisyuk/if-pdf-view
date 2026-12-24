@@ -1119,6 +1119,7 @@ error-attendant-stopped = «{ $id }» не работает до перезап�
 error-extension-outside = Расширение «{ $id }» использует имя «{ $name }», на которое не имеет права.
 error-extension-failed = Ошибка расширения «{ $id }»: { $reason }.
 error-format-failed = Не удалось прочитать файл в формате «{ $format }»: { $reason }.
+error-format-pdf = Не удалось открыть PDF, созданный из файла «{ $name }» (формат «{ $format }»): { $reason }.
 error-text-syntax = Ошибка в файле текстов из { $source } ({ $language }): { $reason }.
 error-text-language = Неизвестный код языка: «{ $language }».
 error-text-taken = Текст «{ $id }» ({ $language }) из { $second } уже есть в { $first }.

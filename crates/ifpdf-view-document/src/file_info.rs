@@ -72,6 +72,9 @@ pub struct FileInfo {
     pub screens: Screens,
     /// The format of a file that is not a PDF; its lists are then empty.
     pub format: Option<FormatInfo>,
+    /// The name of the format of the file a PDF was made of ([`Document::made`]): `bytes` is that
+    /// file's, all else the PDF's.
+    pub made: Option<String>,
 }
 
 impl FileInfo {
@@ -240,8 +243,9 @@ impl Document {
         // the features with every layer shown, for `filters_images`; the second run of
         // `forms_hidden` gives them too.
         request.features_shown = true;
-        // The opening's own hash of the same bytes, so the engine does not take it again.
-        request.file_sha256 = Some(self.file_hash);
+        // The opening's own hash of the same bytes, so the engine does not take it again: of a made
+        // PDF not the file's.
+        request.file_sha256 = Some(self.hash);
         let mut report =
             info::info_request(engine, &request, cancel).map_err(|e| Refused::info(&e));
         let (values, screens) = match &mut report {
@@ -286,6 +290,7 @@ impl Document {
             report,
             intents_refused,
             format: None,
+            made: self.made().map(|made| made.format.clone()),
         }
     }
 }
@@ -340,7 +345,7 @@ mod tests {
         let length = bytes.len() as u64;
         let mut document = Document::open(bytes).expect("info_pdf opens");
         // A digest that is not the file's: the report carries the document's, not one of its own.
-        document.file_hash = [0xab; 32];
+        document.hash = [0xab; 32];
         let info = document.info(&Cancel::new());
         let report = info.report.as_ref().expect("the report stands");
         assert_eq!(report.data.file.sha256, "ab".repeat(32));
