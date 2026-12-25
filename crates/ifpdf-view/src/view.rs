@@ -454,6 +454,58 @@ pub(crate) mod tests {
         );
     }
 
+    /// The focused "Open…" button takes a release of Enter or Space with its press alone: the one
+    /// left by a file dialog, which closed on the press, asks for no second dialog.
+    #[test]
+    fn a_release_alone_opens_nothing() {
+        let enter = Key::Named(NamedKey::Enter);
+        let space = Key::Character(" ".into());
+        for (code, key) in [
+            (Code::Enter, &enter),
+            (Code::NumpadEnter, &enter),
+            (Code::Space, &space),
+        ] {
+            let mut bench = bench(Arc::new(EngineRender), 1.0);
+            bench.0.focus_on(OPEN_BUTTON);
+            let mut presses = crate::keys::Presses::default();
+            let once = vec![WindowRequest::ChooseFile(bench.2)];
+            // On X11 the first repeat of a key down as the focus came is not marked as one.
+            presses.held(&KeyboardEvent {
+                state: KeyState::Down,
+                code,
+                key: key.clone(),
+                ..KeyboardEvent::default()
+            });
+            let mut asks = |states: &[(KeyState, bool)]| {
+                for &(state, repeat) in states {
+                    let event = KeyboardEvent {
+                        state,
+                        code,
+                        key: key.clone(),
+                        repeat,
+                        ..KeyboardEvent::default()
+                    };
+                    if presses.passes(&event) {
+                        bench.0.process_text_event(TextEvent::Keyboard(event));
+                    }
+                }
+                pump(&mut bench);
+                bench.1.take_requests()
+            };
+            let (press, held, release) = (
+                (KeyState::Down, false),
+                (KeyState::Down, true),
+                (KeyState::Up, false),
+            );
+            let down = asks(&[press, held, release]);
+            assert_eq!(down, vec![], "{code:?} down as the focus came");
+            assert_eq!(asks(&[release]), vec![], "{code:?} released alone");
+            assert_eq!(asks(&[held, release]), vec![], "{code:?} held before");
+            assert_eq!(asks(&[press, held, release]), once, "{code:?}");
+            assert_eq!(asks(&[release]), vec![], "{code:?} released again");
+        }
+    }
+
     /// the document scenario through the shell and the harness with the stub.
     #[test]
     fn document_scenario() {

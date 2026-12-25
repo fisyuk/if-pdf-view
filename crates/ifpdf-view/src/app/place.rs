@@ -73,7 +73,7 @@ fn screens(window: &Window) -> Vec<Screen> {
 }
 
 /// A point of the system's space, in the form that goes to the system.
-fn point([x, y]: [f64; 2]) -> Position {
+pub(super) fn point([x, y]: [f64; 2]) -> Position {
     if POINTS {
         LogicalPosition::new(x, y).into()
     } else {
@@ -115,13 +115,10 @@ pub(super) fn place_of(window: &Window) -> WindowPlace {
     }
 }
 
-/// Puts `window` where `place` has it, while its title bar shows there on a display of today;
-/// where the system lets no program set it, nothing happens. The point set, in points on macOS
-/// and in physical pixels elsewhere; none where the window is left as it is.
-pub(super) fn put(window: &Window, place: &WindowPlace) -> Option<[f64; 2]> {
-    let at = back_to(place, &screens(window), POINTS)?;
-    window.set_outer_position(point(at));
-    Some(at)
+/// The [`point`] to set for a window that stood at `place`, while its title bar shows there on a
+/// display of today, which any `window` tells; none where it is left as the system has it.
+pub(super) fn back(window: &Window, place: &WindowPlace) -> Option<[f64; 2]> {
+    back_to(place, &screens(window), POINTS)
 }
 
 /// The inner size of a new document window made beside `front`, the document window in front, and
@@ -204,8 +201,8 @@ fn stands_beside(
     ([width, height], (!fills).then_some([x, y]))
 }
 
-/// How long after the first put a place is held.
-const HOLD: Duration = Duration::from_secs(2);
+/// How long after the first put a place is held, and the front window of a restart in front.
+pub(super) const HOLD: Duration = Duration::from_secs(2);
 /// How many times a held window is put again at most.
 const AGAIN: u8 = 4;
 /// How far from the asked point, in x or in y, a move carries a window away, in points; a
@@ -214,9 +211,12 @@ const AWAY: f64 = 100.0;
 
 /// A place just put, held while the system may move the window by itself: a window shown and
 /// then put across two displays is given to the one on which its greater part lies, a moment
-/// later.
+/// later, and one put while hidden is carried, as it is shown, into the area its display's bars
+/// leave free.
 pub(super) struct Held {
     asked: [f64; 2],
+    /// Put while hidden: the first move away is the system's, however near.
+    hidden: bool,
     since: Instant,
     again: u8,
 }
@@ -229,14 +229,16 @@ enum Step {
 }
 
 impl Held {
-    /// What [`put`] has `set` at `now`, held on macOS only.
-    pub(super) fn of(set: Option<[f64; 2]>, now: Instant) -> Option<Self> {
-        set.filter(|_| POINTS).map(|asked| Self::new(asked, now))
+    /// The point of [`back`], `set` at `now` on a window still `hidden` or not, held on macOS only.
+    pub(super) fn of(set: Option<[f64; 2]>, hidden: bool, now: Instant) -> Option<Self> {
+        set.filter(|_| POINTS)
+            .map(|asked| Self::new(asked, hidden, now))
     }
 
-    fn new(asked: [f64; 2], now: Instant) -> Self {
+    fn new(asked: [f64; 2], hidden: bool, now: Instant) -> Self {
         Self {
             asked,
+            hidden,
             since: now,
             again: 0,
         }
@@ -249,9 +251,10 @@ impl Held {
             Step::Over
         } else if off <= 1.0 {
             Step::Keep(self)
-        } else if off < AWAY || self.again == AGAIN {
+        } else if (off < AWAY && !self.hidden) || self.again == AGAIN {
             Step::Over
         } else {
+            self.hidden = false;
             self.again += 1;
             Step::Again(self)
         }
@@ -602,33 +605,36 @@ mod tests {
     fn a_window_carried_away_is_put_again() {
         let start = Instant::now();
         let now = start + Duration::from_millis(200);
-        let held = again(Held::new(ASKED, start), HOPS[0], now);
+        let held = again(Held::new(ASKED, false, start), HOPS[0], now);
         let held = again(held, HOPS[1], now);
         assert!(matches!(held.step(ASKED, now), Step::Keep(_)));
         // Far in one of x and y is away too.
-        again(Held::new(ASKED, start), [906.0, 402.0], now);
-        again(Held::new(ASKED, start), [2000.0, 102.0], now);
+        again(Held::new(ASKED, false, start), [906.0, 402.0], now);
+        again(Held::new(ASKED, false, start), [2000.0, 102.0], now);
     }
 
     #[test]
     fn a_small_step_ends_the_hold() {
         let start = Instant::now();
-        let held = Held::new(ASKED, start);
+        let held = Held::new(ASKED, false, start);
+        assert!(matches!(held.step([926.0, 110.0], start), Step::Over));
+        // But as a window put while hidden is shown: once.
+        let held = again(Held::new(ASKED, true, start), [926.0, 110.0], start);
         assert!(matches!(held.step([926.0, 110.0], start), Step::Over));
         // Within the tolerance of the point itself.
-        let held = Held::new(ASKED, start);
+        let held = Held::new(ASKED, false, start);
         assert!(matches!(held.step([906.5, 101.5], start), Step::Keep(_)));
     }
 
     #[test]
     fn the_fifth_hop_and_a_late_one_are_left_alone() {
         let start = Instant::now();
-        let mut held = Held::new(ASKED, start);
+        let mut held = Held::new(ASKED, false, start);
         for _ in 0..4 {
             held = again(held, HOPS[0], start);
         }
         assert!(matches!(held.step(HOPS[0], start), Step::Over));
-        let held = Held::new(ASKED, start);
+        let held = Held::new(ASKED, false, start);
         let late = start + Duration::from_secs(2);
         assert!(matches!(held.step(HOPS[0], late), Step::Over));
     }

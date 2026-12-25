@@ -1,7 +1,7 @@
 ---
 covers: cmd:window.toolbar, cmd:window.side, cmd:window.arrangement.reset, cmd:window.new
 related: hand-and-magnifier, quality-control, settings
-words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows
+words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows, restart, reopen windows
 ---
 # The Window
 
@@ -26,7 +26,8 @@ A document window: the toolbar on top, the drawers on the left, the side panel o
 - Each window has its own document, page, zoom, tool and panels, and the same file can be open in two of them. Menus, hot keys and the toolbar act on the window in front.
 - A new window is as large as the one you were in, a little lower and to the side where the screen has room. When that one is maximized or in full screen, the new one gets the usual size instead. On Linux with Wayland the system chooses its place.
 - A new window starts with the panels as you last arranged them, in whichever window that was.
-- When View restarts for an update, only the file of the window in front opens again, and a message names the others.
+- When View restarts or closes to install an update, every window with a file opens again with its size, its file, page and zoom, maximized or in full screen if it was, and the window that was in front is in front again. It also gets its place back, except on Linux with Wayland, where the system chooses it. An empty window does not come back.
+- A message names the files that are no longer there. If you start View with a file then, it opens in the window in front instead of the file that was there.
 
 ## Good to know
 

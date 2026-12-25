@@ -61,7 +61,46 @@ pub struct Reopen {
     pub windows: Vec<KeptWindow>,
 }
 
+/// What the next start makes of a [`Reopen`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Again {
+    /// The windows to make, the front one last, each with a file that is there. With none such, one
+    /// empty window at the front one's place, so never none.
+    pub windows: Vec<KeptWindow>,
+    /// The names of the files that are gone, the front window's first.
+    pub gone: Vec<String>,
+}
+
 impl Reopen {
+    /// What the next start makes of the list, `there` telling whether a file is still there.
+    pub fn again(self, there: impl Fn(&Path) -> bool) -> Again {
+        let place = self.windows.last().and_then(|kept| kept.place);
+        let with_files = self.windows.into_iter().filter(|kept| kept.file.is_some());
+        let (mut windows, lost): (Vec<_>, Vec<_>) =
+            with_files.partition(|kept| kept.file.as_deref().is_some_and(&there));
+        // One file of two windows is named once.
+        let mut files: Vec<PathBuf> = Vec::new();
+        for file in lost.into_iter().rev().filter_map(|kept| kept.file) {
+            if !files.contains(&file) {
+                tracing::info!(file = %file.display(), "did not open again");
+                files.push(file);
+            }
+        }
+        let gone = files.iter().map(|file| {
+            let name = file.file_name().unwrap_or(file.as_os_str());
+            name.to_string_lossy().into_owned()
+        });
+        let gone = gone.collect();
+        if windows.is_empty() {
+            windows.push(KeptWindow {
+                place,
+                file: None,
+                spot: None,
+            });
+        }
+        Again { windows, gone }
+    }
+
     /// Writes it into `folder` by a temporary file and a rename.
     pub fn write(&self, folder: &Path) -> io::Result<()> {
         std::fs::create_dir_all(folder)?;
@@ -416,9 +455,95 @@ mod tests {
             full_screen: false,
         };
         assert_eq!(read.windows[0].place, Some(place));
+        assert_eq!(read.clone().again(|_| true).windows, read.windows);
         place.scale = Some(2.0);
         read.windows[0].place = Some(place);
         let written = serde_json::to_string(&read).unwrap();
         assert!(written.contains(r#""scale":2.0"#), "{written}");
+    }
+
+    /// The windows the next start makes: one for each file that is there, in the kept order, two for
+    /// a file kept twice; none for an empty one; one empty window, at the front one's place, only
+    /// where no file is there. The files gone are named, the front window's first.
+    #[test]
+    fn a_window_for_each_file_that_is_there() {
+        let kept = |at: i32, file: Option<&str>| KeptWindow {
+            place: Some(WindowPlace {
+                position: Some([at, at]),
+                scale: None,
+                size: [800.0, 600.0],
+                maximized: false,
+                full_screen: false,
+            }),
+            file: file.map(Into::into),
+            spot: None,
+        };
+        let [a, b] = [1, 2].map(|at| kept(at, Some(["/x/a.pdf", "/x/b.pdf"][at as usize - 1])));
+        let lost = |at, name: &str| kept(at, Some(&format!("/gone/{name}")));
+        let empty = |at| kept(at, None);
+        let twice = KeptWindow {
+            place: empty(3).place,
+            ..a.clone()
+        };
+        let cases = [
+            (
+                "two files",
+                vec![a.clone(), b.clone()],
+                vec![a.clone(), b.clone()],
+                vec![],
+            ),
+            (
+                "the front one gone",
+                vec![a.clone(), lost(3, "c.pdf")],
+                vec![a.clone()],
+                vec!["c.pdf"],
+            ),
+            (
+                "one behind gone",
+                vec![lost(3, "c.pdf"), b.clone()],
+                vec![b.clone()],
+                vec!["c.pdf"],
+            ),
+            (
+                "all gone",
+                vec![lost(3, "c.pdf"), lost(4, "d.pdf")],
+                vec![empty(4)],
+                vec!["d.pdf", "c.pdf"],
+            ),
+            (
+                "an empty one in front",
+                vec![a.clone(), b.clone(), empty(5)],
+                vec![a.clone(), b.clone()],
+                vec![],
+            ),
+            (
+                "an empty one behind",
+                vec![empty(5), b.clone()],
+                vec![b],
+                vec![],
+            ),
+            (
+                "empty ones alone",
+                vec![empty(5), empty(6)],
+                vec![empty(6)],
+                vec![],
+            ),
+            (
+                "one file twice",
+                vec![a.clone(), twice.clone()],
+                vec![a, twice],
+                vec![],
+            ),
+        ];
+        for (name, windows, made, gone) in cases {
+            let list = Reopen {
+                version: VERSION,
+                at: 1000,
+                windows,
+            };
+            let again = list.again(|file| file.starts_with("/x"));
+            assert_eq!(again.windows, made, "{name}");
+            assert_eq!(again.gone, gone, "{name}");
+        }
     }
 }

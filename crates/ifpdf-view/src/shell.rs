@@ -1080,34 +1080,22 @@ impl Shell {
         }
     }
 
-    /// The windows of the last run opened again in `windows`, the front ones first: their files
-    /// at their places. A file that is gone, or has no window here, is named once in the front
+    /// The files of the last run's windows opened in `windows`, which are the ones made for them, in
+    /// their order, the front one last: each at its spot. The files gone are named once, in the front
     /// window.
     pub(crate) fn reopen(
         &mut self,
         windows: &[WindowId],
-        kept: &ifpdf_view_commands::reopen::Reopen,
+        again: &ifpdf_view_commands::reopen::Again,
     ) {
-        let mut gone = Vec::new();
-        let mut windows = windows.iter();
-        let first = windows.as_slice().first().copied();
-        for kept in kept.windows.iter().rev() {
-            let window = windows.next();
-            let Some(file) = &kept.file else { continue };
-            match window {
-                Some(window) if file.is_file() => {
-                    self.open_path(*window, file, OpenFrom::Reopen);
-                    self.session.restore(*window, kept);
-                }
-                _ => {
-                    tracing::info!(file = %file.display(), "did not open again");
-                    let name = file.file_name().unwrap_or(file.as_os_str());
-                    gone.push(name.to_string_lossy().into_owned());
-                }
+        for (window, kept) in windows.iter().zip(&again.windows) {
+            if let Some(file) = &kept.file {
+                self.open_path(*window, file, OpenFrom::Reopen);
+                self.session.restore(*window, kept);
             }
         }
-        if let Some(first) = first.filter(|_| !gone.is_empty()) {
-            self.session.tell_gone(first, &gone);
+        if let Some(front) = windows.last().filter(|_| !again.gone.is_empty()) {
+            self.session.tell_gone(*front, &again.gone);
             self.poll();
         }
     }
@@ -3521,6 +3509,7 @@ mod tests {
 
 
 
+
     #[test]
     fn the_same_files_again() {
         use ifpdf_view_commands::Invocation;
@@ -3546,11 +3535,15 @@ mod tests {
             )
         };
         let (mut shell, back, one) = real_size_shell("again-one");
-        let front = shell.open_window();
         let two = crate::view::tests::File::new("again-two", &crate::view::tests::three_pages());
-        shell.input(front, area());
-        shell.open_path(front, two.path(), OpenFrom::CommandLine);
-        shell.settle();
+        let [middle, front] = [(); 2].map(|()| {
+            let window = shell.open_window();
+            shell.input(window, area());
+            shell.open_path(window, two.path(), OpenFrom::CommandLine);
+            shell.settle();
+            window
+        });
+        let empty = shell.open_window();
         for (id, settings) in [
             ("view.page.next", json!({})),
             ("view.turn.clockwise", json!({})),
@@ -3562,44 +3555,50 @@ mod tests {
                 .expect("runs");
         }
         shell.session.pan(front, -37.0, 21.0);
-        shell.set_front(front);
+        for window in [back, middle, front, empty] {
+            shell.set_front(window);
+        }
         let kept = shell.session().windows_to_reopen(1000);
         let folder = std::env::temp_dir().join(format!("ifpdf-view-again-{}", std::process::id()));
         kept.write(&folder).expect("written");
         let read = Reopen::claim(&folder, 1001).expect("read");
         std::fs::remove_dir_all(&folder).ok();
         assert_eq!(read, kept);
-        let looks = [look(&shell, front), look(&shell, back)];
-        assert_ne!(looks[0].1, looks[1].1, "two different places");
+        let looks = [back, middle, front].map(|window| look(&shell, window));
+        assert_ne!(looks[1].1, looks[2].1, "two different places in one file");
 
-        let again = |windows: usize| {
+        let again = || {
+            let again = read.clone().again(std::path::Path::is_file);
             let (mut shell, window, _file) = real_size_shell("again-start");
             shell.close_window(window);
-            let windows: Vec<_> = (0..windows).map(|_| shell.open_window()).collect();
+            let windows = again.windows.iter().map(|_| shell.open_window());
+            let windows: Vec<_> = windows.collect();
             for window in &windows {
                 shell.input(*window, area());
             }
-            shell.reopen(&windows, &read);
+            shell.reopen(&windows, &again);
             shell.settle();
-            let looks: Vec<_> = windows.iter().map(|window| look(&shell, *window)).collect();
-            let told = shell
-                .session()
-                .view(windows[0])
-                .and_then(|view| view.message().cloned());
-            (looks, told)
+            let view = |window| shell.session().view(window).expect("a view");
+            let shown = windows.iter().filter(|w| view(**w).document().is_some());
+            let looks: Vec<_> = shown.map(|window| look(&shell, *window)).collect();
+            let told = windows
+                .iter()
+                .map(|window| view(*window).message().cloned());
+            (looks, told.collect::<Vec<_>>())
         };
-        let gone = |name: &str| {
-            Some(ifpdf_view_commands::Error::new("reopen.gone").arg("files", name.to_string()))
+        let gone = |files: &[&crate::view::tests::File]| {
+            let names = files.iter().map(|file| {
+                let name = file.path().file_name().expect("a name");
+                name.to_string_lossy().into_owned()
+            });
+            let names = names.collect::<Vec<_>>().join(", ");
+            Some(ifpdf_view_commands::Error::new("reopen.gone").arg("files", names))
         };
-        let name = one
-            .path()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("a name");
-        assert_eq!(again(2), (looks.to_vec(), None));
-        assert_eq!(again(1), (looks[..1].to_vec(), gone(name)));
+        assert_eq!(again(), (looks.to_vec(), vec![None; 3]));
         std::fs::remove_file(one.path()).expect("deleted");
-        assert_eq!(again(1), (looks[..1].to_vec(), gone(name)));
+        assert_eq!(again(), (looks[1..].to_vec(), vec![None, gone(&[&one])]));
+        std::fs::remove_file(two.path()).expect("deleted");
+        assert_eq!(again(), (Vec::new(), vec![gone(&[&two, &one])]));
     }
 
 

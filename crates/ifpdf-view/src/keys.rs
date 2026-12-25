@@ -4,7 +4,7 @@
 
 use ifpdf_view_commands::{Chord, Key, KeyEvent, Mods};
 use masonry::app::RenderRoot;
-use masonry::core::keyboard::{Code, Key as Logical, KeyState};
+use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
 use masonry::core::{KeyboardEvent, Modifiers};
 use masonry::widgets::TextArea;
 
@@ -21,6 +21,52 @@ pub(crate) fn of(event: &KeyboardEvent) -> Option<(Chord, KeyEvent)> {
         _ => String::new(),
     };
     Some((Chord::new(mods, key), KeyEvent { key, mods, text }))
+}
+
+/// The keys Enter and Space pressed in a window since it got the focus. The toolkit's button acts on
+/// their release alone, and a file dialog that closes on the press leaves the release to the window
+/// under it.
+#[derive(Default)]
+pub(crate) struct Presses {
+    seen: Vec<Code>,
+    /// Those down as the focus came ([`Presses::held`]).
+    before: Vec<Logical>,
+}
+
+impl Presses {
+    /// A key the system names as down while the window gets the focus. On X11 its next repeat comes
+    /// as a press like any other, so until its release it counts as no press. Kept by what the key
+    /// is, not by its place: winit names it on Windows by the virtual key, which both Enters share.
+    pub(crate) fn held(&mut self, event: &KeyboardEvent) {
+        if event.state == KeyState::Down && acts(event) {
+            self.before.push(event.key.clone());
+        }
+    }
+
+    /// Whether the widgets are to get this key: any but a release of Enter or Space whose press the
+    /// window has not seen. A repeat is of a press before it, so it is none itself.
+    pub(crate) fn passes(&mut self, event: &KeyboardEvent) -> bool {
+        if !acts(event) {
+            return true;
+        }
+        let at = self.seen.iter().position(|code| *code == event.code);
+        if event.state == KeyState::Down {
+            if at.is_none() && !event.repeat && !self.before.contains(&event.key) {
+                self.seen.push(event.code);
+            }
+            return true;
+        }
+        self.before.retain(|key| *key != event.key);
+        at.map(|at| self.seen.swap_remove(at)).is_some()
+    }
+}
+
+/// Whether the key is Enter or Space, as the toolkit's button knows them.
+fn acts(event: &KeyboardEvent) -> bool {
+    match &event.key {
+        Logical::Character(text) => text == " ",
+        key => *key == Logical::Named(NamedKey::Enter),
+    }
 }
 
 /// Whether a text field must not get the key: a press of a character with Ctrl or Cmd held is a
