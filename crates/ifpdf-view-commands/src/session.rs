@@ -446,6 +446,8 @@ pub struct Session {
     told_by: HashMap<WindowId, (&'static str, Error)>,
     /// The tab the Settings window shows, as it last said.
     pub(crate) settings_shown: Option<crate::SettingsTab>,
+    /// The lengths of a ruler taken for a display ([`Session::lengths_taken`]).
+    pub(crate) lengths_taken: u64,
     /// What the Extensions tab lists beside `BUILT_IN`: each extension's icon, the
     /// registered guests, the loader's refusals.
     pub(crate) listing: settings::Listing,
@@ -629,6 +631,7 @@ impl Session {
             settings_asked: (0, None),
             told_by: HashMap::new(),
             settings_shown: None,
+            lengths_taken: 0,
             listing: settings::Listing::default(),
             panels: Vec::new(),
             panel_sources: HashMap::new(),

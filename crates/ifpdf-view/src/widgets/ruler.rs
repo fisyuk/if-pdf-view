@@ -1,6 +1,7 @@
 //! The line of Settings › View that a ruler is held to: a
 //! hairline across, an end mark at each end with their centers `length` logical pixels apart, and
-//! the length's caption under its middle.
+//! the length's caption under its middle. It starts at the column of the form's values, or stands
+//! in the form's middle.
 
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
@@ -24,24 +25,32 @@ const LINE: Color = Color::from_rgb8(0xdd, 0xdd, 0xdd);
 pub(crate) struct Ruler {
     /// The centers of the end marks apart, logical pixels.
     length: f64,
+    /// Where the column of the values starts, and the room for a line it is asked for.
+    column: f64,
+    room: f64,
+    /// The line's left edge at the last layout.
+    at: f64,
     caption: WidgetPod<Label>,
 }
 
 impl Ruler {
-    pub(crate) fn new(length: f64, caption: NewWidget<Label>) -> Ruler {
+    pub(crate) fn new(length: f64, column: f64, room: f64, caption: NewWidget<Label>) -> Ruler {
         Ruler {
             length: if length.is_finite() {
                 length.max(0.0)
             } else {
                 0.0
             },
+            column,
+            room,
+            at: 0.0,
             caption: caption.to_pod(),
         }
     }
 
     /// The end marks' centers from the widget's left edge, logical pixels.
     pub(crate) fn marks(&self) -> [f64; 2] {
-        let first = STROKE / 2.0;
+        let first = self.at + STROKE / 2.0;
         [first, first + self.length]
     }
 }
@@ -79,7 +88,12 @@ impl Widget for Ruler {
         }
     }
 
-    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, _size: Size) {
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        self.at = if self.column + self.room + STROKE <= size.width {
+            self.column
+        } else {
+            ((size.width - self.length - STROKE) / 2.0).max(0.0)
+        };
         let pod = &mut self.caption;
         let width = ctx
             .compute_length(
@@ -100,7 +114,7 @@ impl Widget for Ruler {
             )
             .get();
         ctx.run_layout(pod, Size::new(width, height));
-        let middle = (STROKE + self.length) / 2.0;
+        let middle = self.at + (STROKE + self.length) / 2.0;
         ctx.place_child(pod, Point::new(middle - width / 2.0, MARK + GAP));
     }
 

@@ -18,8 +18,8 @@ use std::time::Instant;
 
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
-    APP_EXTENSION, APP_EXTENSIONS, APP_SETTINGS, Chord, Content, Invocation, KeyEvent, Language,
-    Session, SettingsPage, SettingsTab, TextKey, Texts,
+    APP_EXTENSION, APP_EXTENSIONS, APP_SETTINGS, Chord, Content, DISPLAY_CALIBRATE, DisplayShown,
+    Invocation, KeyEvent, Language, Session, SettingsPage, SettingsTab, TextKey, Texts,
 };
 use masonry::accesskit::{Action, ActionRequest, Node, Role, TreeId};
 use masonry::app::RenderRoot;
@@ -51,7 +51,6 @@ use crate::widgets::zoom_field::{ZoomAct, ZoomField, opens_list};
 
 /// The window's first inner size and its least: as wide as the row of tabs in Russian with the
 /// updates and one more tab, in one line.
-///
 ///
 ///
 pub(crate) const SIZE: (f64, f64) = (720.0, 670.0);
@@ -485,6 +484,14 @@ pub(crate) struct State {
     tab: SettingsTab,
     /// The display the window is on, as the Window reports it.
     display: Option<ifpdf_view_commands::Display>,
+    /// The View tab shows the ruler's line and its field, until Done, a length taken by
+    /// Enter or another tab.
+    measuring: bool,
+    /// The field that last took the focus was ended by Enter, not left, and Calibrate… was not
+    /// pressed since.
+    entered: bool,
+    /// The session's count of lengths taken this one has seen.
+    taken: u64,
     shown: Option<(SettingsTab, Language, Content)>,
     bound: Vec<(WidgetId, Bound)>,
     /// The head of the page of an extension's settings the body shows.
@@ -622,7 +629,15 @@ pub(crate) fn refresh(
         state.tab = SettingsTab::View;
     }
     let page = page.filter(|page| page.on);
-    let content = session.settings_content(state.tab, state.display.as_ref());
+    let taken = session.lengths_taken();
+    if taken != state.taken {
+        state.taken = taken;
+        state.measuring &= !state.entered;
+    }
+    state.measuring &= state.tab == SettingsTab::View;
+    let measuring = state.measuring;
+    let display = (state.display.as_ref()).map(|display| DisplayShown { display, measuring });
+    let content = session.settings_content(state.tab, display);
     let last = state.shown.take();
     let (same_tab, same_language) = match &last {
         Some((tab, shown, _)) => (*tab == state.tab, *shown == language),
@@ -999,6 +1014,11 @@ pub(crate) fn act(state: &mut State, widget: WidgetId, action: ErasedAction) -> 
         .find(|(id, _)| *id == widget)
         .map(|(_, bound)| bound.clone())?;
     match bound {
+        Bound::Run(run) if run.id == DISPLAY_CALIBRATE => {
+            state.measuring = run.settings.get("on").is_some_and(|on| on == true);
+            state.entered = false;
+            None
+        }
         Bound::Run(run) => Some(run),
         Bound::Pick => match *action.downcast::<ZoomAct>().ok()? {
             ZoomAct::List(run) => Some(run),
@@ -1025,12 +1045,16 @@ pub(crate) fn act(state: &mut State, widget: WidgetId, action: ErasedAction) -> 
         // amount's number, a length with its unit, the same way.
         Bound::Field { .. } | Bound::Amount { .. } => {
             match *action.downcast::<AmountAct>().ok()? {
-                AmountAct::Entered(text) => typed_run(bound, &text, false),
+                AmountAct::Entered(text) => {
+                    state.entered = true;
+                    typed_run(bound, &text, false)
+                }
                 AmountAct::Left(text) => {
                     state.field = state.field.filter(|field| *field != widget);
                     typed_run(bound, &text?, true)
                 }
                 AmountAct::Focused => {
+                    state.entered = false;
                     state.field = Some(widget);
                     state.focused = Some(widget);
                     None
@@ -1395,8 +1419,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        SCROLL, SettingsRoot, State, TABS, WINDOW, act, closing, fronted, into_view, refresh,
-        repaint, root, set_display, wake,
+        DISPLAY_CALIBRATE, SCROLL, SettingsRoot, State, TABS, WINDOW, act, closing, fronted,
+        into_view, refresh, repaint, root, set_display, wake,
     };
     use crate::content::Bound;
     use crate::frame::tests::{Dye, kept_methods};
@@ -1406,6 +1430,7 @@ mod tests {
     use crate::widgets::choice::Segment;
     use crate::widgets::elided::Elided;
     use crate::widgets::ruler::Ruler;
+    use crate::widgets::tree::IconMark;
 
     /// A shell with one empty window (English, the defaults, no disk store) and the Settings
     /// window at its first size, made at `made`, refreshed once; the harness has no display.
@@ -1432,6 +1457,11 @@ mod tests {
 
     /// The bench over `registrar`, the Settings window on `display`.
     fn bench_of(registrar: Registrar, display: Option<Display>) -> Bench {
+        bench_at(registrar, display, 1.0)
+    }
+
+    /// [`bench_of`] at `scale` device pixels a pixel.
+    fn bench_at(registrar: Registrar, display: Option<Display>, scale: f64) -> Bench {
         let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
             .expect("the shell starts");
         // What the Memory tab offers, and so its picture, follows the machine.
@@ -1442,6 +1472,7 @@ mod tests {
         set_display(&mut state, display);
         let mut params = TestHarnessParams::default();
         params.window_size = (super::SIZE.0 as u32, super::SIZE.1 as u32).into();
+        params.scale_factor = scale;
         params.background_color = WINDOW;
         params.max_screenshot_size = 256 * TestHarnessParams::KIBIBYTE;
         let harness = TestHarness::create_with(default_property_set(), root, params);
@@ -1479,8 +1510,7 @@ mod tests {
             }
         }
         bench.shell.settle();
-        let (session, texts) = (bench.shell.session(), bench.shell.texts());
-        refresh(&mut bench.harness, &mut bench.state, session, texts);
+        super::round(&mut bench.harness, &mut bench.state, &mut bench.shell);
         ran
     }
 
@@ -2170,6 +2200,7 @@ mod tests {
             let mut bench = bench();
             set_display(&mut bench.state, Some(test_display(96.0)));
             round(&mut bench);
+            measure(&mut bench);
             bench
         };
         type Field = fn(&Bench) -> WidgetId;
@@ -2222,6 +2253,7 @@ mod tests {
             let mut bench = bench();
             set_display(&mut bench.state, Some(test_display(96.0)));
             round(&mut bench);
+            measure(&mut bench);
             assert!(!gives(&bench, Code::KeyW, "w", true), "no field in use");
             let area = field(&bench);
             typed_open(&mut bench, area, "4");
@@ -2312,7 +2344,11 @@ mod tests {
         let ran = press(&mut bench, Key::Named(NamedKey::Escape), Code::Escape);
         assert_eq!(ran, []);
         assert_eq!(shown(&bench), "450", "the value in effect");
-        assert!(ruler(&bench).is_some(), "the rows of the display");
+        let row = row_texts(&bench, 2);
+        assert!(
+            row[1].starts_with("Test: "),
+            "the row of the display: {row:?}"
+        );
     }
 
 
@@ -2420,6 +2456,23 @@ mod tests {
         Some(line.downcast::<Amount>().expect("an amount").inner().area())
     }
 
+    /// The button Calibrate… of the row, Done while the display is measured: its widget and its text.
+    fn calibrate(bench: &Bench) -> (WidgetId, String) {
+        let button = (bench.state.bound.iter())
+            .find(|(_, bound)| matches!(bound, Bound::Run(run) if run.id == DISPLAY_CALIBRATE))
+            .map(|(widget, _)| *widget)
+            .expect("the button");
+        let mut text = Vec::new();
+        labels(bench.harness.get_widget_with_id(button), &mut text);
+        (button, text.concat())
+    }
+
+    /// The button pressed: what measures the display shows, or hides.
+    fn measure(bench: &mut Bench) {
+        let (button, _) = calibrate(bench);
+        assert_eq!(click(bench, button), [], "no command runs");
+    }
+
     /// What the control with the focus is bound to.
     fn on_focus(bench: &Bench) -> Option<Bound> {
         let focused = bench.harness.focused_widget_id()?;
@@ -2452,13 +2505,21 @@ mod tests {
         let mut bench = bench_on(Some(test_display(96.0)));
         assert_eq!(
             row_texts(&bench, 2),
-            ["Display Size:", "Test: 508 × 286 mm, as the system reports"]
+            [
+                "Display Size:",
+                "Test: 508 × 286 mm, as the system reports",
+                "Calibrate…"
+            ]
         );
+        assert_eq!((ruler(&bench), measured(&bench)), (None, None), "one row");
+        assert_render_snapshot!(bench.harness, "settings_1_view");
+        measure(&mut bench);
+        assert_eq!(calibrate(&bench).1, "Done");
         // 100 mm at 96 pixels an inch.
         let (apart, caption) = ruler(&bench).expect("the ruler");
         assert!((apart - 100.0 * 96.0 / 25.4).abs() < 1e-9, "{apart}");
         assert_eq!(caption, "100 mm");
-        assert_render_snapshot!(bench.harness, "settings_1_view");
+        assert_render_snapshot!(bench.harness, "settings_13_calibrating");
 
         assert!(!system_size(&bench).1, "no width kept");
         let area = measured(&bench).expect("the length field");
@@ -2473,6 +2534,8 @@ mod tests {
         assert_eq!(size.settings["length"].as_f64(), Some(98.0));
         let row = row_texts(&bench, 2);
         assert!(row[1].ends_with("mm wide, by your ruler"), "{row:?}");
+        assert_eq!((ruler(&bench), measured(&bench)), (None, None), "hidden");
+        measure(&mut bench);
         let (button, enabled) = system_size(&bench);
         assert!(enabled, "a width kept");
         let ran = click(&mut bench, button);
@@ -2546,6 +2609,8 @@ mod tests {
             run("app.language", json!({ "language": "ru" })),
         );
         round(&mut bench);
+        assert_eq!(calibrate(&bench).1, "Готово");
+        assert_render_snapshot!(bench.harness, "settings_13_calibrating_russian");
         let field = resolution(&bench);
         let under = placed(&bench, field).y1;
         assert!(under > bottom, "the field at {under}, in the window");
@@ -2577,6 +2642,185 @@ mod tests {
         let scroll = bench.harness.get_widget(SCROLL);
         let thumb = scroll.inner().thumb().expect("the bar");
         assert!(thumb.y0.is_finite() && thumb.y1.is_finite(), "{thumb:?}");
+    }
+
+    /// The widget of type `W` that stands first under the window's root.
+    fn first<W: Widget>(bench: &Bench) -> Option<WidgetId> {
+        fn find<W: Widget>(widget: WidgetRef<'_, dyn Widget>) -> Option<WidgetId> {
+            if widget.downcast::<W>().is_some() {
+                return Some(widget.id());
+            }
+            widget.children().into_iter().find_map(find::<W>)
+        }
+        find::<W>(bench.harness.root_widget().as_dyn())
+    }
+
+    /// The end marks' centers in the window.
+    fn line_ends(bench: &Bench) -> [f64; 2] {
+        let id = first::<Ruler>(bench).expect("the ruler");
+        let left = placed(bench, id).x0;
+        let ruler = bench.harness.get_widget_with_id(id);
+        let ruler = ruler.downcast::<Ruler>().expect("the ruler");
+        ruler.inner().marks().map(|x| left + x)
+    }
+
+    /// what measures the display is hidden by Done, by another tab and with the window, and
+    /// stays when a length is refused; it is no command of the registry and never stored.
+    #[test]
+    fn what_measures_the_display_shows_and_hides() {
+        let mut bench = bench_on(Some(test_display(96.0)));
+        let stored = |bench: &Bench| bench.shell.session().start_arrangement().to_json();
+        let before = stored(&bench);
+        let open = |bench: &Bench| {
+            let shown = ruler(bench).is_some();
+            assert_eq!(measured(bench).is_some(), shown, "the field with the line");
+            let word = if shown { "Done" } else { "Calibrate…" };
+            assert_eq!(calibrate(bench).1, word);
+            shown
+        };
+        assert!(!open(&bench));
+        measure(&mut bench);
+        assert!(open(&bench));
+        measure(&mut bench);
+        assert!(!open(&bench), "Done");
+
+        measure(&mut bench);
+        assert_eq!(stored(&bench), before, "never stored");
+        let area = measured(&bench).expect("the length field");
+        typed_in(&mut bench, area, "3", NamedKey::Enter, Modifiers::empty());
+        assert_eq!(round(&mut bench).len(), 1, "the length is asked");
+        assert_eq!(bench.shell.session().kept_displays(), [], "and refused");
+        assert!(open(&bench), "a length refused");
+        // One taken as the field is left stays to be checked by the line drawn anew.
+        let area = measured(&bench).expect("the length field");
+        typed_in(&mut bench, area, "98", NamedKey::Tab, Modifiers::empty());
+        round(&mut bench);
+        assert_eq!(bench.shell.session().kept_displays().len(), 1);
+        assert!(open(&bench), "a length left with the field");
+
+        for shown in [SettingsTab::Log, SettingsTab::View] {
+            let at = tab(&bench, shown);
+            click(&mut bench, at);
+        }
+        assert!(!open(&bench), "another tab");
+        // Only an Enter pressed since they opened hides them, not a length taken from elsewhere.
+        measure(&mut bench);
+        let area = measured(&bench).expect("the length field");
+        typed_in(&mut bench, area, "97", NamedKey::Enter, Modifiers::empty());
+        round(&mut bench);
+        assert!(!open(&bench), "a length taken by Enter");
+        measure(&mut bench);
+        let other = json!({ "display": test_display(120.0), "drawn": 100.0, "length": 99.0 });
+        bench
+            .shell
+            .run(bench.window, run("app.display.size", other));
+        round(&mut bench);
+        assert_eq!(bench.shell.session().kept_displays().len(), 2);
+        assert!(open(&bench), "a length taken from elsewhere");
+        let (root, state) = root(bench.made);
+        bench.harness =
+            TestHarness::create_with(default_property_set(), root, TestHarnessParams::default());
+        bench.state = state;
+        set_display(&mut bench.state, Some(test_display(96.0)));
+        round(&mut bench);
+        assert!(!open(&bench), "the window closed and opened again");
+        let mut specs = bench.shell.registrar().registry().specs();
+        assert!(specs.all(|spec| spec.id.as_str() != DISPLAY_CALIBRATE));
+    }
+
+    /// the line starts at the column of the values where 100 mm fits there, else it stands in
+    /// the middle of the form, 100 mm long as far as the form has room for it.
+    #[test]
+    fn the_line_stands_in_the_column_or_in_the_middle() {
+        for (ppi, mm, column) in [
+            (96.0, 100.0, true),
+            (130.0, 100.0, false),
+            (168.0, 100.0, false),
+            (200.0, 50.0, false),
+        ] {
+            let mut bench = bench_on(Some(test_display(ppi)));
+            measure(&mut bench);
+            let [left, right] = line_ends(&bench);
+            assert!((right - left - mm * ppi / 25.4).abs() < 1e-9, "{ppi}");
+            let form = placed(&bench, first::<Ruler>(&bench).expect("the ruler"));
+            if column {
+                let field = placed(&bench, first::<Amount>(&bench).expect("the field"));
+                assert_eq!(left - 0.5, field.x0, "{ppi}: the column of the values");
+            } else {
+                let middle = (left + right) / 2.0;
+                assert!((middle - form.center().x).abs() < 1e-9, "{ppi}: {middle}");
+            }
+            assert!(
+                left >= form.x0 && right <= form.x1,
+                "{ppi}: {left}, {right}"
+            );
+            if ppi == 130.0 {
+                assert_render_snapshot!(bench.harness, "settings_14_calibrating_middle");
+            }
+        }
+    }
+
+    /// the line on the screen is as long as reckoned, to the pixel, wherever it stands: the
+    /// marks' pixels of the picture, at the scales of usual displays.
+    #[test]
+    fn the_line_is_as_long_on_the_screen() {
+        for (ppi, scale) in [96.0, 130.0]
+            .into_iter()
+            .flat_map(|ppi| [1.0, 1.25, 2.0].map(|scale| (ppi, scale)))
+        {
+            let mut registrar = Registrar::new();
+            (registrar.add(&ViewExtension)).expect("View's extension registers");
+            let mut bench = bench_at(registrar, Some(test_display(ppi)), scale);
+            measure(&mut bench);
+            let line = placed(&bench, first::<Ruler>(&bench).expect("the ruler"));
+            let picture = bench.harness.render();
+            // A row of pixels through the marks, above the line.
+            let y = ((line.y0 + 3.0) * scale).round() as u32;
+            let ground = picture.get_pixel(0, y).0[0];
+            let lit: Vec<(f64, f64)> = ((line.x0 * scale) as u32..(line.x1 * scale) as u32)
+                .map(|x| {
+                    let light = picture.get_pixel(x, y).0[0].saturating_sub(ground);
+                    (f64::from(x), f64::from(light))
+                })
+                .filter(|(_, light)| *light > 0.0)
+                .collect();
+            let first = lit.first().expect("a mark").0;
+            let (left, right): (Vec<_>, Vec<_>) =
+                lit.iter().partition(|(x, _)| x - first < 10.0 * scale);
+            let center = |mark: &[(f64, f64)]| {
+                let all: f64 = mark.iter().map(|(_, light)| light).sum();
+                mark.iter().map(|(x, light)| x * light).sum::<f64>() / all
+            };
+            let long = center(&right) - center(&left);
+            let reckoned = 100.0 * ppi / 25.4 * scale;
+            assert!(
+                (long - reckoned).abs() < 0.5,
+                "{ppi} at {scale}: {long}, not {reckoned}"
+            );
+        }
+    }
+
+    /// the yellow triangle stands before the text of a display whose size the system does not
+    /// give, until a ruler gives it.
+    #[test]
+    fn a_display_of_no_size_has_the_triangle() {
+        let known = bench_on(Some(test_display(96.0)));
+        assert_eq!(first::<IconMark>(&known), None, "a size the system gives");
+        let mut bench = bench_on(Some(Display {
+            reported: None,
+            ..test_display(96.0)
+        }));
+        let text = "Test: the system gives no usable size; 72 pixels an inch assumed";
+        let mark = first::<IconMark>(&bench).expect("the triangle");
+        let (mark, said) = (placed(&bench, mark), placed(&bench, labeled(&bench, text)));
+        assert!(mark.x1 <= said.x0 && mark.y0 < said.y1 && said.y0 < mark.y1);
+        assert_render_snapshot!(bench.harness, "settings_15_display_unknown");
+        measure(&mut bench);
+        assert!(first::<IconMark>(&bench).is_some(), "while it is measured");
+        let area = measured(&bench).expect("the length field");
+        typed_in(&mut bench, area, "80", NamedKey::Enter, Modifiers::empty());
+        round(&mut bench);
+        assert_eq!(first::<IconMark>(&bench), None, "a size by the ruler");
     }
 
     /// Tab pressed and let go.

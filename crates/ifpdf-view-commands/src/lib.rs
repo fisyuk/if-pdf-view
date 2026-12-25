@@ -86,7 +86,9 @@ pub use builtin::{
     ABOUT, BUILT_IN, BuiltIn, CLOSE_WINDOW, ENGLISH_TEXTS, HELP_NEWS, HELP_SHORTCUTS, HELP_SHOW,
     HelpSettings, MINIMIZE, NEW_WINDOW, QUIT, RUSSIAN_TEXTS, ViewExtension, ViewWithout,
 };
-pub use display::{APP_DISPLAY_SIZE, Display, DisplaySizeSettings, KeptDisplay};
+pub use display::{
+    APP_DISPLAY_SIZE, DISPLAY_CALIBRATE, Display, DisplayShown, DisplaySizeSettings, KeptDisplay,
+};
 pub use error::{ERROR_CODES, Error};
 pub use ifpdf_view_codes::CodeState;
 pub use ifpdf_view_codes::barcodes::guest::BARCODE;

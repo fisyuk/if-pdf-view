@@ -31,6 +31,18 @@ pub struct Display {
     pub reported: Option<[f64; 2]>,
 }
 
+/// The display of the Settings window, for the View tab's Display Size, and whether the rows that
+/// measure it are open.
+#[derive(Clone, Copy, Debug)]
+pub struct DisplayShown<'a> {
+    pub display: &'a Display,
+    pub measuring: bool,
+}
+
+/// What the row's button Calibrate… runs with `on`, Done with `on` false: the Settings window's
+/// own, as a click on a tab is, and no command of the registry.
+pub const DISPLAY_CALIBRATE: &str = "settings.display.calibrate";
+
 /// Where a display's pixels per inch in effect come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Measure {
@@ -190,6 +202,12 @@ impl Session {
         &self.start_arrangement().displays
     }
 
+    /// How many lengths of a ruler were taken in this session: a window that typed one learns by it
+    /// that the length was not refused.
+    pub fn lengths_taken(&self) -> u64 {
+        self.lengths_taken
+    }
+
     /// Keeps the width of `display` a ruler gives: its width in effect × `length` / `drawn`, both in
     /// millimeters, in place of an earlier one; without `length` the kept width is dropped. Every
     /// view on a display of that key takes the new value at once.
@@ -218,6 +236,7 @@ impl Session {
                 reported: reported_or_none(display),
                 width,
             });
+            self.lengths_taken += 1;
         }
         self.set_application(|arrangement| arrangement.displays = list.clone());
         for window in self.windows().to_vec() {

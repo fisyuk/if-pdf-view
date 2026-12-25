@@ -984,6 +984,8 @@ fn every_text_is_in_english_and_russian() {
         "settings-display-ruler",
         "settings-display-unknown",
         "settings-display-none",
+        "settings-display-calibrate",
+        "settings-display-done",
         "settings-display-line",
         "settings-display-measured",
         "settings-display-reset",

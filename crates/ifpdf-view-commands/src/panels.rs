@@ -2125,7 +2125,9 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 out.push(format!("{pad}| {}", cells.join(" ")));
             }
             Content::Rule => out.push(format!("{pad}----")),
-            Content::Ruler { length, caption } => {
+            Content::Ruler {
+                length, caption, ..
+            } => {
                 out.push(format!("{pad}|-{length:.2}-| {}", text(texts, caption)));
             }
             Content::Braille { label, cells } => {

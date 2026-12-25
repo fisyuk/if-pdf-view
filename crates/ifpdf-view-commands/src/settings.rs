@@ -21,7 +21,7 @@ use serde_json::json;
 use super::{AppWindow, RunContext, Session, WindowId, WindowRequest};
 use crate::arrangement::{Arrangement, NO_TILE_MEMORY, TILE_DISK_GIB, TILE_MEMORY_MIB};
 use crate::availability::Lacking;
-use crate::display::{Display, Measure};
+use crate::display::{DisplayShown, Measure};
 use crate::extension::{LengthField, PickOption, Takes};
 use crate::guest::{Hosted, OpacityField, Origin};
 use crate::info::UNITS;
@@ -1895,10 +1895,12 @@ const LINE_MM: [f64; 3] = [100.0, 50.0, 25.0];
 const LINE_MOST: f64 = 670.0;
 
 impl Session {
-    /// The View tab's Display Size rows: the display's line;
-    /// with a display, the ruler's line and the length it measures, with the system's size again.
-    fn display_rows(&self, display: Option<&Display>) -> Vec<Content> {
-        let Some(display) = display else {
+    /// The View tab's Display Size: one row, the display with its
+    /// size, a triangle before it where that is not known, and the button Calibrate….
+    /// While it is measured the button is Done, and under the row stand the ruler's line and the
+    /// length it measures, with the system's size again.
+    fn display_rows(&self, shown: Option<DisplayShown<'_>>) -> Vec<Content> {
+        let Some(DisplayShown { display, measuring }) = shown else {
             return vec![setting(
                 "settings-display",
                 Content::Label(key("settings-display-none")),
@@ -1923,12 +1925,36 @@ impl Session {
                 args: vec![name],
             },
         };
+        // The text beside the triangle says what it warns of.
+        let triangle = (measure == Measure::Unknown).then(|| Content::Mark {
+            icon: crate::panels::WRONG_ICON,
+            label: Text::Plain(String::new()),
+            level: Level::Warning,
+        });
+        let button = Content::Button {
+            label: key(if measuring {
+                "settings-display-done"
+            } else {
+                "settings-display-calibrate"
+            }),
+            run: Invocation {
+                id: crate::display::DISPLAY_CALIBRATE.to_string(),
+                settings: json!({ "on": !measuring }),
+            },
+            enabled: true,
+        };
+        let items = triangle.into_iter().chain([Content::Whole(line), button]);
+        let row = setting("settings-display", Content::List(items.collect()), None);
+        if !measuring {
+            return vec![row];
+        }
         let mm = LINE_MM
             .into_iter()
             .find(|mm| mm * ppi / 25.4 <= LINE_MOST)
             .unwrap_or(LINE_MM[2]);
         let ruler = Content::Ruler {
             length: mm * ppi / 25.4,
+            room: LINE_MM[0] * ppi / 25.4,
             caption: Text::Message {
                 key: TextKey::message("settings-display-line"),
                 args: vec![("length", format!("{mm}"))],
@@ -1961,7 +1987,7 @@ impl Session {
             enabled: crate::display::kept_for(display, kept).is_some(),
         };
         vec![
-            setting("settings-display", Content::Label(line), None),
+            row,
             ruler,
             // The field's name in the label column, said once (`content::build`).
             Content::Setting {
@@ -1975,9 +2001,9 @@ impl Session {
     /// The content of a tab of the Settings window, from the stored settings: never a
     /// window's own mode.
     /// `display` is the Settings window's own, as the Window reports it,
-    /// for the View tab's Display Size. An extension's tab is its guest's answer
-    /// ([`Hosted::settings_tab`]), nothing while the extension is off.
-    pub fn settings_content(&self, tab: SettingsTab, display: Option<&Display>) -> Content {
+    /// for the View tab's Display Size, with whether it is being measured there. An extension's
+    /// tab is its guest's answer ([`Hosted::settings_tab`]), nothing while the extension is off.
+    pub fn settings_content(&self, tab: SettingsTab, display: Option<DisplayShown<'_>>) -> Content {
         let start = &self.start;
         let rows = match tab {
             SettingsTab::View => {

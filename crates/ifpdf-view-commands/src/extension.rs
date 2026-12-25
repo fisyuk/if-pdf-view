@@ -749,9 +749,11 @@ pub enum Content {
     /// A hairline across.
     Rule,
     /// The line a ruler is held to: an end mark at each end,
-    /// their centers `length` logical pixels apart, `caption` under its middle.
+    /// their centers `length` logical pixels apart, `caption` under its middle. It starts at the
+    /// column of a setting's values where that has `room` for a line, else it stands in the middle.
     Ruler {
         length: f64,
+        room: f64,
         caption: Text,
     },
     /// A part of a list: `text` in the secondary color, a

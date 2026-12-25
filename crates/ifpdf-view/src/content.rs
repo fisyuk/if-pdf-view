@@ -67,6 +67,7 @@ use crate::widgets::navigator::{NavigatorView, ZoomSlider};
 use crate::widgets::pair::Pair;
 use crate::widgets::palette::{self, Palette};
 use crate::widgets::picture::PictureView;
+use crate::widgets::ruler::Ruler;
 use crate::widgets::section::{FOLDED, UNFOLDED};
 use crate::widgets::sortable::Sortable;
 use crate::widgets::swatch::Swatch;
@@ -596,6 +597,11 @@ const SETTING_LABEL: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(
 const SETTING_NOTE: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(0x88, 0x88, 0x88);
 /// The width of a setting's label column.
 const SETTING_COLUMN: f64 = 190.0;
+/// Between a setting's label column and its values, beside the toolkit's gap on each side.
+const SETTING_APART: f64 = 12.0;
+/// Where the column of the values starts.
+const SETTING_VALUES: f64 =
+    SETTING_COLUMN + SETTING_APART + 2.0 * masonry::theme::DEFAULT_GAP.get();
 
 /// The column of the names beside their values: "Pharmacode" is 85 wide. That of the
 /// lines under an open row or of a hint is wider where a name of theirs is ([`Lines`]).
@@ -931,6 +937,9 @@ pub(crate) fn build(
                     }
                     NewWidget::new(line).erased()
                 }
+                Content::List(items) if items.iter().any(|i| matches!(i, Content::Whole(_))) => {
+                    setting_text(texts, items, bound)
+                }
                 // The label column names it; Tab comes to it, as to the other settings.
                 Content::Pick {
                     label,
@@ -952,7 +961,7 @@ pub(crate) fn build(
                 Flex::row()
                     .cross_axis_alignment(CrossAxisAlignment::Start)
                     .with_fixed(NewWidget::new(column))
-                    .with_fixed_spacer(12.0.px())
+                    .with_fixed_spacer(SETTING_APART.px())
                     .with(NewWidget::new(right), 1.0),
             )
             .erased()
@@ -1360,10 +1369,15 @@ pub(crate) fn build(
             cells.erased()
         }
         Content::Rule => NewWidget::new(Rule).erased(),
-        Content::Ruler { length, caption } => {
+        Content::Ruler {
+            length,
+            room,
+            caption,
+        } => {
             let caption = NewWidget::new(Label::new(text(texts, caption)))
                 .with_props(ContentColor::new(SETTING_NOTE));
-            NewWidget::new(crate::widgets::ruler::Ruler::new(*length, caption)).erased()
+            let ruler = Ruler::new(*length, SETTING_VALUES, *room, caption);
+            NewWidget::new(ruler).erased()
         }
         Content::Braille { label, cells } => {
             let letters = cells.iter().map(|cell| {
@@ -1949,6 +1963,35 @@ fn pick_field(
     let field = NewWidget::new(ZoomField::pick(name, given, rows));
     bound.push((field.id(), Bound::Pick));
     field.erased()
+}
+
+/// A setting's line that says a text ([`Content::Whole`]), wrapped, what else it holds at the text's
+/// first line: a mark before it, a button at the right end.
+fn setting_text(
+    texts: &Texts,
+    items: &[Content],
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Start);
+    for (at, item) in items.iter().enumerate() {
+        let built = build(texts, item, false, bound);
+        // The first line of a text at the middle of a button's 32, as the setting's label.
+        let top = match item {
+            Content::Whole(_) => 7.0,
+            Content::Mark { .. } => 8.0,
+            _ => 0.0,
+        };
+        let built = NewWidget::new(SizedBox::new(built)).with_props(Padding::top(top.px()));
+        if at > 0 {
+            let marked = matches!(items.get(at - 1), Some(Content::Mark { .. }));
+            line = line.with_fixed_spacer(if marked { 6.0 } else { SETTING_APART }.px());
+        }
+        line = match item {
+            Content::Whole(_) => line.with(built, 1.0),
+            _ => line.with_fixed(built),
+        };
+    }
+    NewWidget::new(line).with_props(Gap::ZERO).erased()
 }
 
 /// The same in the look of a setting's, which the label column names.
