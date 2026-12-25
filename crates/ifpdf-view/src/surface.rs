@@ -1373,30 +1373,51 @@ fn upright(corners: [Point; 4]) -> bool {
 
 /// The frames of the marks on the surface: the inner side of
 /// the strokes, the width of the one in the mark's color, on whole device pixels at display
-/// `scale` where upright, the color, and whether that stroke is dashed; only those
+/// `scale` where upright, the colors, and whether that stroke is dashed; only those
 /// that reach into `area`. A frame whose corners are not an upright rectangle on the device goes
-/// through them, its sides moved outward.
+/// through them, its sides moved outward. The whole frame of a level ([`Style::Sign`]) is in `area`
+/// where its object is, to within a pixel: its sides are moved in.
 fn mark_frames(
     marks: &[Mark],
     page: usize,
     device: Option<[f64; 6]>,
     map: Option<Affine>,
     (area, scale): (Rect, f64),
-) -> Vec<(Framed, f64, Color, bool)> {
+) -> Vec<(Framed, f64, Hues, bool)> {
     let round = |v: f64| (v * scale).round() / scale;
     let frame = |mark: &Mark| {
         let Shape::Frame { corners, strong } = &mark.shape else {
             return None;
         };
-        let ([r, g, b], dashed) = match mark.style {
-            Style::Color(color) => (color, false),
-            Style::Dashed(color) => (color, true),
+        let own = |[r, g, b]: [u8; 3]| Hues {
+            stroke: Color::from_rgb8(r, g, b),
+            round: Color::WHITE,
+            band: None,
+        };
+        let (hues, dashed) = match mark.style {
+            Style::Color(color) => (own(color), false),
+            Style::Dashed(color) => (own(color), true),
+            Style::Sign(level) => level_hues(level),
             _ => return None,
         };
+        let width = round(if *strong { 3.0 } else { 1.0 }).max(1.0 / scale);
         let map = mark_map(mark, page, device, map)?;
         let points = corners.map(|[x, y]| map * Point::new(x, y));
         let [a, b_, c, d] = points;
         let rect = Rect::from_points(a, c).union(Rect::from_points(b_, d));
+        // A level's frame of an object wholly in the area is wholly there: the area its inner side
+        // keeps to, on whole device pixels.
+        let within = matches!(mark.style, Style::Sign(_)) && {
+            let area = area.inflate(1.0, 1.0);
+            area.union(rect) == area
+        };
+        let out = width + 1.0_f64.max(1.0 / scale);
+        let kept = Rect::new(
+            ((area.x0 + out) * scale).ceil() / scale,
+            ((area.y0 + out) * scale).ceil() / scale,
+            ((area.x1 - out) * scale).floor() / scale,
+            ((area.y1 - out) * scale).floor() / scale,
+        );
         let small = rect.width().max(rect.height()) < FRAME_LEAST;
         let framed = if small || upright(points) {
             let rect = if small {
@@ -1404,13 +1425,23 @@ fn mark_frames(
             } else {
                 rect.inflate(FRAME_OUT, FRAME_OUT)
             };
-            Framed::Upright(Rect::new(
+            let rect = Rect::new(
                 round(rect.x0),
                 round(rect.y0),
                 round(rect.x1),
                 round(rect.y1),
-            ))
+            );
+            Framed::Upright(match within {
+                true => Rect::new(
+                    rect.x0.max(kept.x0).min(kept.x1 - FRAME_LEAST),
+                    rect.y0.max(kept.y0).min(kept.y1 - FRAME_LEAST),
+                    rect.x1.min(kept.x1).max(kept.x0 + FRAME_LEAST),
+                    rect.y1.min(kept.y1).max(kept.y0 + FRAME_LEAST),
+                ),
+                false => rect,
+            })
         } else {
+            // Never a level's: its sides run along the page's, and a page turns by quarters.
             Framed::Turned(outward(points, FRAME_OUT))
         };
         let reach = match framed {
@@ -1420,10 +1451,70 @@ fn mark_frames(
             }
         };
         let near = rect.is_finite() && reach.overlaps(area.inflate(4.0, 4.0));
-        let width = round(if *strong { 3.0 } else { 1.0 }).max(1.0 / scale);
-        near.then_some((framed, width, Color::from_rgb8(r, g, b), dashed))
+        near.then_some((framed, width, hues, dashed))
     };
     marks.iter().filter_map(frame).collect()
+}
+
+/// The colors of a frame.
+#[derive(Clone, Copy, Debug)]
+struct Hues {
+    stroke: Color,
+    /// The line round the stroke.
+    round: Color,
+    /// What a dashed stroke lies on.
+    band: Option<Color>,
+}
+
+/// The look of the frame of a level, and whether it is dashed: an error's is
+/// solid, a warning's dashed over a dark band, for yellow has no contrast to white; so the two differ
+/// not by color alone.
+fn level_hues(level: Level) -> (Hues, bool) {
+    let (stroke, round) = level_colors(level);
+    let dashed = level != Level::Error;
+    let band = dashed.then_some(round);
+    let hues = Hues {
+        stroke,
+        round,
+        band,
+    };
+    (hues, dashed)
+}
+
+/// Draws a frame of [`mark_frames`]: the line round it, then its stroke, a dashed one over its band.
+fn draw_frame(
+    painter: &mut Painter<'_>,
+    (inner, width, hues, dashed): (Framed, f64, Hues, bool),
+    (area, scale): (Rect, f64),
+) {
+    let round = 1.0_f64.max(1.0 / scale);
+    let around = (width + round / 2.0, round, hues.round, false);
+    let band = (hues.band).map(|band| (width / 2.0, width, band, false));
+    let stroke = (width / 2.0, width, hues.stroke, dashed);
+    for (out, width, color, dashed) in [Some(around), band, Some(stroke)].into_iter().flatten() {
+        if dashed {
+            let outline = match inner {
+                Framed::Upright(rect) => corners(rect.inflate(out, out)),
+                Framed::Turned(corners) => outward(corners, out),
+            };
+            for (line, stroke) in frame_dashes(outline, width, area) {
+                painter.stroke(&line, &stroke, color).draw();
+            }
+            continue;
+        }
+        let stroke = Stroke::new(width).with_join(Join::Miter);
+        match inner {
+            Framed::Upright(rect) => {
+                painter
+                    .stroke(rect.inflate(out, out), &stroke, color)
+                    .draw();
+            }
+            Framed::Turned(corners) => {
+                let line = closed(outward(corners, out));
+                painter.stroke(&line, &stroke, color).draw();
+            }
+        }
+    }
 }
 
 /// The dashes of a frame, 4 logical pixels on and 3 off.
@@ -1930,13 +2021,18 @@ fn sign(mark: &Mark) -> Option<(Color, Color)> {
     let Style::Sign(level) = mark.style else {
         return None;
     };
-    Some(match level {
+    Some(level_colors(level))
+}
+
+/// The color of a level at the page and the one round it.
+fn level_colors(level: Level) -> (Color, Color) {
+    match level {
         Level::Error => (Color::from_rgb8(220, 0, 0), Color::WHITE),
         Level::Warning | Level::Note => (
             Color::from_rgb8(255, 200, 0),
             Color::from_rgb8(0x20, 0x20, 0x20),
         ),
-    })
+    }
 }
 
 /// Draws the signs at the page: a filled outline with an edge of 1 inside it, so that a sign keeps
@@ -3463,36 +3559,8 @@ impl Widget for Surface {
                 overlay,
                 (area, scale),
             );
-            for (inner, width, color, dashed) in frames {
-                let white = 1.0_f64.max(1.0 / scale);
-                let rings = [
-                    (width + white / 2.0, white, Color::WHITE, false),
-                    (width / 2.0, width, color, dashed),
-                ];
-                for (out, width, color, dashed) in rings {
-                    if dashed {
-                        let outline = match inner {
-                            Framed::Upright(rect) => corners(rect.inflate(out, out)),
-                            Framed::Turned(corners) => outward(corners, out),
-                        };
-                        for (line, stroke) in frame_dashes(outline, width, area) {
-                            painter.stroke(&line, &stroke, color).draw();
-                        }
-                        continue;
-                    }
-                    let stroke = Stroke::new(width).with_join(Join::Miter);
-                    match inner {
-                        Framed::Upright(rect) => {
-                            painter
-                                .stroke(rect.inflate(out, out), &stroke, color)
-                                .draw();
-                        }
-                        Framed::Turned(corners) => {
-                            let line = closed(outward(corners, out));
-                            painter.stroke(&line, &stroke, color).draw();
-                        }
-                    }
-                }
+            for frame in frames {
+                draw_frame(painter, frame, (area, scale));
             }
             for rect in self.painted.marks.iter().filter_map(selection) {
                 let (line, width) = crisp_rect(rect.abs(), scale);
@@ -5231,6 +5299,43 @@ mod tests {
         for (a, b) in whole.iter().zip(&cut) {
             let apart = a.p0.distance(b.p0).max(a.p1.distance(b.p1));
             assert!(apart < 1e-6, "{a:?} and {b:?}");
+        }
+    }
+
+    /// the bold frame of an object as large as the area is wholly in it, its
+    /// strokes and the line round them; that of an object larger than the area goes round the object,
+    /// past the edges. Defect: a frame outside the window, so that a click seems to do nothing.
+    #[test]
+    fn the_frame_of_an_object_in_the_window_is_in_the_window() {
+        use super::{Framed, mark_frames};
+        use ifpdf_view_extension::Level;
+        use masonry::kurbo::Affine;
+        let area = Rect::new(0.0, 0.0, 400.0, 300.0);
+        // The outer edge of the frame of an object, its bounds in the area's own pixels.
+        let outer = |level, bounds: Rect| {
+            let (x0, x1) = (bounds.x0, bounds.x1);
+            let (bottom, top) = (300.0 - bounds.y1, 300.0 - bounds.y0);
+            let mark = Mark {
+                space: Space::Page(1),
+                shape: Shape::Frame {
+                    corners: [[x0, bottom], [x1, bottom], [x1, top], [x0, top]],
+                    strong: true,
+                },
+                style: Style::Sign(level),
+            };
+            let device = Some([1.0, 0.0, 0.0, -1.0, 0.0, 300.0]);
+            let frames = mark_frames(&[mark], 1, device, Some(Affine::IDENTITY), (area, 1.0));
+            let [(Framed::Upright(rect), width, _, _)] = frames[..] else {
+                panic!("one frame: {frames:?}");
+            };
+            rect.inflate(width + 1.0, width + 1.0)
+        };
+        for level in [Level::Error, Level::Warning] {
+            let whole = outer(level, area);
+            assert!(area.union(whole) == area, "{whole:?} in {area:?}");
+            let larger = Rect::new(-50.0, -50.0, 450.0, 350.0);
+            let past = outer(level, larger);
+            assert!(past.union(larger) == past, "{past:?} round {larger:?}");
         }
     }
 

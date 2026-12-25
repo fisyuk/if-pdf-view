@@ -427,6 +427,8 @@ pub enum Style {
     /// A sign of View's own at the page, in [`Space::Surface`]: a
     /// [`Shape::Polygon`] filled, its edge inside its outline, a [`Shape::Line`] a part of the mark
     /// on it; red and white of an error, yellow and dark of a warning. Not of the interface.
+    /// A [`Shape::Frame`] in [`Space::Page`] has the same colors: red over white of an error, yellow
+    /// dashes over dark of a warning, its sides kept in the window with the object.
     Sign(Level),
 }
 
@@ -475,7 +477,8 @@ pub enum Shape {
     /// A frame around a thing found on the page: 1 logical
     /// pixel wide, 3 while `strong`, in the mark's color, 1 of white beyond it, 2 outside the
     /// corners; a thing of less than 8 on its longer side has a square of 8 around its middle.
-    /// In [`Style::Color`], or dashed in [`Style::Dashed`], the white solid.
+    /// In [`Style::Color`], or dashed in [`Style::Dashed`], the white solid; or in
+    /// [`Style::Sign`], the stroke and the line beyond it in the colors of its level.
     Frame {
         corners: [[f64; 2]; 4],
         strong: bool,
@@ -771,6 +774,12 @@ pub enum Content {
     /// A text in the primary color, wrapped at the panel's width, a word wider than it broken inside,
     /// and never cut.
     Whole(Text),
+    /// The text of the row above it: a press on it runs `run`, what the row runs;
+    /// for a screen reader and the keyboard the row alone is the control.
+    Under {
+        text: Box<Content>,
+        run: Invocation,
+    },
     /// A [`Content::Note`] in the warning yellow.
     ///
     Warning(Text),
@@ -973,6 +982,24 @@ pub enum Content {
         control: Box<Content>,
         note: Option<Text>,
     },
+}
+
+impl Content {
+    /// This text as that of the row above it, which runs `run`.
+    pub(crate) fn under(self, run: &Invocation) -> Content {
+        Content::Under {
+            text: Box::new(self),
+            run: run.clone(),
+        }
+    }
+
+    /// The content itself: of a [`Content::Under`] its text.
+    pub fn told(&self) -> &Content {
+        match self {
+            Content::Under { text, .. } => text,
+            other => other,
+        }
+    }
 }
 
 /// A number field that takes a length: a number in `shown`, the unit of a bare number, or

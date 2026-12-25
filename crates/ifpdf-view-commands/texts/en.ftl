@@ -199,17 +199,19 @@ command-barcodes-rows = Show All Barcodes
 command-barcodes-copy = Copy a Barcode's Content
     .description = Put the content of a barcode on the clipboard.
 command-omitted-show = Show Object Not Drawn
-    .description = Go to the page of an object the engine left out and bring its place to the middle of the window.
+    .description = Go to an object the engine left out, and frame its place.
 command-omitted-list = List Objects Not Drawn
     .description = Give the objects the engine left out of a page, with their places and reasons, and its notes in its own words.
 command-omitted-others = Engine Notes
     .description = Show or hide the engine's notes in Messages.
 command-omitted-rows = Show All Rows
     .description = Show every row of the lists in Messages, or the first ones.
-command-repaired-show = Show Repaired Objects
-    .description = Go to the page of a defect the engine repaired and bring its objects into the window.
+command-repaired-show = Show Repaired Object
+    .description = Go to an object of a defect the engine repaired, and frame it; again, to the next one.
 command-repaired-list = List Repaired Objects
     .description = Give the objects of a page the engine drew with a repair, by defect, with their places and reasons.
+command-remarks-show = Show Object of a Message
+    .description = Go to the object an error or a warning about this file is about, and frame it; again, to the next one.
 command-repeat-on = Simulate Seamless Print
     .description = Show the page among copies of itself, as it prints round a cylinder or edge to edge.
 command-repeat-by = { command-repeat-on }: Frame
@@ -502,6 +504,11 @@ status-remark-both = Errors ({ $errors }) and warnings ({ $warnings }) about thi
 remarks-title = About This File
 remark-error = Error
 remark-warning = Warning
+place-at = { $at } of { $count }
+place-count = { $number ->
+        [one] 1 place
+       *[other] { $number } places
+    }
 remarks-mark = File with errors
 remarks-mark-tip = This file has errors: they are in Messages.
 remarks-warning-mark = File with warnings
@@ -513,11 +520,12 @@ omitted-count = { $number ->
     }
 omitted-none-short = None
 omitted-waiting-short = Waiting…
-omitted-note = What the engine left out of the part of the page the window shows: a row per object, and why; an object whose place is unknown always has its row. A plus after the number says that there may be more, whose places are unknown. A click on a row shows the object; while Messages is open, the objects of the rows shown are outlined on the page. The engine's own words for the page are under Engine notes.
+omitted-note = What the engine left out of the part of the page the window shows: a row per object, and why; an object whose place is unknown always has its row. A plus after the number says that there may be more, whose places are unknown. A click on a row shows the object; while Messages is open, the objects of the rows shown are outlined on the page. After a click the rows stay until you move the page yourself; a dimmed row has nothing in the window. The engine's own words for the page are under Engine notes.
 omitted-object = Object { $number } { $generation }
 omitted-others = Engine notes
 omitted-unknown = The page is not drawn yet.
 omitted-none = Everything the window shows is drawn.
+omitted-drawing = What the window shows is being drawn.
 omitted-all = All { $count }
 omitted-first = First { $count }
 omitted-mark = Drawn with omissions
@@ -576,7 +584,7 @@ repaired-count = { $number ->
         [one] 1 defect
        *[other] { $number } defects
     }
-repaired-note = Objects the file gives against the standard: the engine skipped or replaced what is broken and drew them. The file itself is not changed. A row per defect, with the number of its objects in the part of the page the window shows; a plus after the number says that there may be more, whose places are unknown. A click on a row shows the objects of the defect. While Messages is open, the objects of a row are outlined on the page with a dashed line; where there are more than 25, or not all their places are known, after a click on the row.
+repaired-note = Objects the file gives against the standard: the engine skipped or replaced what is broken and drew them. The file itself is not changed. A row per defect, with the number of its objects in the part of the page the window shows; a plus after the number says that there may be more, whose places are unknown. A click on a row shows an object of the defect, the next click the next one; the open row counts all of them on the page whose places are known. After a click the rows stay until you move the page yourself; a dimmed row has nothing in the window. While Messages is open, the objects of a row are outlined on the page with a dashed line; where there are more than 25, or not all their places are known, after a click on the row.
 repaired-mark = Drawn with repairs
 repaired-mark-tip = Drawn with repairs: the defects are in Messages.
 omitted-repaired-mark-tip = Drawn with omissions and repairs: both are in Messages.
@@ -1189,6 +1197,8 @@ error-barcodes-page = This document has no page { $page }.
 error-barcodes-row = The list of barcodes has no row { $row }.
 error-omitted-object = Page { $page } has no object { $at } in its list of objects not drawn.
 error-repaired-defect = The list of repairs on page { $page } has no defect { $at }.
+error-remarks-place = Message { $at } about this file has no place on a page.
+error-messages-place = There is no place { $place }: the message has { $count }.
 error-barcodes-frame-large = This frame is too large to be read. Drag a smaller frame.
 error-barcodes-outside = The frame lies outside the page.
 error-repeat-off = Seam lines are seen only with { command-repeat-on } on.

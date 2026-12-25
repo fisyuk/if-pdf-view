@@ -1,0 +1,414 @@
+//! The places of a row of Messages: a click on a row of "About This
+//! File", "Not Drawn" or "Repaired" brings one of them into the window and makes its frame the bold
+//! one, which blinks; the next click on the same row the next one, round. Here are the open row with
+//! its turn ([`Open`]), the move ([`Session::bring_place`]), the steps of the blinking ([`step`]) and
+//! `remarks.show`; what the three lists hold is `omitted.rs`'s and `remarks.rs`'s.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use ifpdf_view_drawing::Repair;
+use ifpdf_view_extension::Level;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::omitted::{Sight, at_least};
+use super::{Session, WindowId, meter};
+use crate::panels::MESSAGES;
+use crate::registry::CommandId;
+use crate::view::{View, apply, invert};
+use crate::{Content, Error, PageRect, Text, TextKey};
+
+/// `remarks.show`: an object an error or a warning about the file is about, shown.
+pub const REMARKS_SHOW: CommandId = CommandId::new("remarks.show");
+
+/// The blinking of the bold frame from the click: lit, then dark, so many times, then lit for good.
+const LIT: Duration = Duration::from_millis(350);
+const DARK: Duration = Duration::from_millis(250);
+const TIMES: u32 = 3;
+/// At most three flashes in any second (WCAG 2.2, 2.3.1), also of clicks one after another, each of
+/// which begins with a lit step: the period and the lit step are a third of a second or longer.
+const _: () = assert!(LIT.as_millis() >= 334 && LIT.as_millis() + DARK.as_millis() >= 334);
+
+/// An object of less on its longer side, logical pixels, is too small to be seen where it stands.
+const SMALL: f64 = 24.0;
+/// The least side, in points of the page shown, such an object is counted with, so that it comes
+/// with what is around it.
+const AROUND: f64 = 18.0;
+/// The part of the area an object larger than it is made to fill.
+const FILLED: f64 = 0.9;
+
+/// Whether the bold frame is lit `since` the click, and when after the click that changes next.
+pub(crate) fn step(since: Duration) -> (bool, Option<Duration>) {
+    let period = LIT + DARK;
+    let begins = (0..TIMES).map(|n| period * n);
+    let Some(began) = begins.take_while(|began| *began <= since).last() else {
+        return (true, None);
+    };
+    if since < began + LIT {
+        (true, Some(began + LIT))
+    } else if since < began + period {
+        (false, Some(began + period))
+    } else {
+        (true, None)
+    }
+}
+
+/// A row of the three lists of Messages, by its index from 0: in the page's list, or in
+/// [`Session::remarks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Opened {
+    Omission(usize),
+    Defect(usize),
+    Remark(usize),
+}
+
+/// The rows both lists of the page showed at the click on the open row, and where the click left the
+/// window: while it looks there they stay, so that the row stays under the pointer.
+#[derive(Debug)]
+pub(crate) struct Kept {
+    pub sight: Sight,
+    /// Indices in the page's omissions.
+    pub omissions: Vec<usize>,
+    /// Indices in the page's defects, each with whether its row had the line that not all the places
+    /// are known.
+    pub defects: Vec<(usize, bool)>,
+}
+
+/// The open row of Messages: one of the three lists, so opening one closes another's.
+#[derive(Clone, Debug)]
+pub(crate) struct Open {
+    pub row: Opened,
+    /// The key of the drawn options and the page a row of the page's lists is of.
+    options: u64,
+    page: usize,
+    /// The place in turn, from 0 in [`Places::list`].
+    pub at: usize,
+    pub clicked: Instant,
+    /// Whether its frame blinks: motion was not reduced at the click.
+    pub blinks: bool,
+    pub kept: Option<Arc<Kept>>,
+}
+
+impl Open {
+    /// Whether it is open while `view` shows what it shows: a remark's on every page, another's on
+    /// its own page under its options.
+    pub fn holds(&self, view: &View) -> bool {
+        matches!(self.row, Opened::Remark(_))
+            || self.options == view.drawn().options() && self.page == view.page
+    }
+}
+
+/// The places a row leads to, in the order of its turn, and whether there are more past them.
+pub(crate) struct Places {
+    pub list: Vec<PageRect>,
+    pub more: bool,
+}
+
+/// When each window's overlay was last asked for ([`Session::omitted_overlay`]).
+pub(crate) type Looked = Mutex<HashMap<WindowId, Instant>>;
+
+/// "2 of 5" of an open row whose turn is at `at`, from 0, of `count` places; `None` where there is
+/// but one.
+pub(crate) fn turn_note(at: usize, count: usize, more: bool) -> Option<Content> {
+    (count > 1 || count == 1 && more).then(|| {
+        Content::Note(Text::Message {
+            key: TextKey::message("place-at"),
+            args: vec![
+                ("at", (at + 1).to_string()),
+                ("count", at_least(count, more)),
+            ],
+        })
+    })
+}
+
+pub(crate) fn page_rect(page: usize, [left, bottom, right, top]: [f64; 4]) -> PageRect {
+    PageRect {
+        page,
+        left,
+        bottom,
+        right,
+        top,
+    }
+}
+
+/// The part of `rect`, of the page `view` shows, that the page shows: cut to the shown box as
+/// [`View::shown_point`] measures it, a line or a point staying one; the whole of it where it is off
+/// the page wholly or the page's boxes are not read. Bounds are taken before clipping: those of a
+/// background or a line far past the page must not shrink the page to a few pixels.
+pub(crate) fn part_shown(view: &View, rect: PageRect) -> PageRect {
+    let cut = || {
+        let [width, height] = view.page_size()?;
+        let whole = meter::shown_rect(view, rect)?;
+        let part = meter::cut(whole, [0.0, 0.0, width, height])?;
+        if part == whole {
+            return None;
+        }
+        let back = invert(view.device()?)?;
+        let [x0, y0, x1, y1] = part;
+        let ([ax, ay], [bx, by]) = (apply(back, [x0, y0]), apply(back, [x1, y1]));
+        let bounds = [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)];
+        Some(page_rect(rect.page, bounds))
+    };
+    cut().unwrap_or(rect)
+}
+
+impl Session {
+    /// Gives the session the system's word on motion, asked at each click on a row of Messages:
+    /// `true` where it is reduced. A session told nothing takes it for reduced, so that no test and
+    /// no headless run waits for a blink or takes a picture in the dark.
+    pub fn set_reduced_motion(&mut self, reduced: impl Fn() -> bool + Send + Sync + 'static) {
+        self.reduced_motion = Box::new(reduced);
+    }
+
+    /// The places of `row`, of `page` where the page's lists have it; `None` where there is no such
+    /// row, or a defect with no object left.
+    pub(crate) fn places(&self, window: WindowId, page: usize, row: Opened) -> Option<Places> {
+        let notes = || self.page_notes(window, page);
+        Some(match row {
+            Opened::Omission(at) => Places {
+                list: (notes()?.omissions().get(at)?.bounds().into_iter())
+                    .map(|bounds| page_rect(page, bounds))
+                    .collect(),
+                more: false,
+            },
+            Opened::Defect(at) => {
+                let notes = notes()?;
+                let defect = notes.defects().get(at)?;
+                if defect.objects().is_empty() {
+                    return None;
+                }
+                let repairs = defect.objects().iter();
+                Places {
+                    list: (repairs.filter_map(|&at| notes.repairs().get(at)))
+                        .filter_map(Repair::bounds)
+                        .map(|bounds| page_rect(page, bounds))
+                        .collect(),
+                    more: defect.cut(),
+                }
+            }
+            Opened::Remark(at) => {
+                let remark = self.remarks(window).get(at)?;
+                Places {
+                    list: remark.places.clone(),
+                    more: remark.more,
+                }
+            }
+        })
+    }
+
+    /// Whether the window has a document.
+    pub(crate) fn has_document(&self, window: WindowId) -> bool {
+        (self.views.get(&window)).is_some_and(|view| view.document.is_some())
+    }
+
+    /// A click on `row`, or its command: makes it the window's open one, goes to the page of the
+    /// place in turn and brings it ([`Session::bring_place`]), all one step of the history. In turn
+    /// is `place`, from 1, where it is given; else of the row open already the one after the last
+    /// shown, round; else the first that meets the part of the page in the window, or the first of
+    /// all. A row with no place goes to `page`, that of the page's lists it is of.
+    pub(crate) fn show_row(
+        &mut self,
+        window: WindowId,
+        page: usize,
+        row: Opened,
+        places: &Places,
+        place: Option<usize>,
+    ) -> Result<(), Error> {
+        let Some(view) = self.views.get(&window) else {
+            return Ok(());
+        };
+        let list = &places.list;
+        let (of_list, here) = (!matches!(row, Opened::Remark(_)), page == view.page);
+        let turn = (view.omitted.opened(view))
+            .filter(|open| open.row == row && (here || !of_list))
+            .map(|open| open.at);
+        let at = match (place, turn) {
+            (Some(place), _) => {
+                (place.checked_sub(1).filter(|at| *at < list.len())).ok_or_else(|| {
+                    Error::new("messages.place")
+                        .arg("place", place)
+                        .arg("count", at_least(list.len(), places.more))
+                })?
+            }
+            (None, Some(at)) if at + 1 < list.len() => at + 1,
+            (None, Some(_)) => 0,
+            (None, None) => {
+                let sight = Sight::of(view);
+                let meets = |place: &PageRect| {
+                    let bounds = [place.left, place.bottom, place.right, place.top];
+                    place.page == view.page && sight.meets(Some(bounds))
+                };
+                list.iter().position(meets).unwrap_or(0)
+            }
+        };
+        let kept = (of_list && here).then(|| self.rows_listed(window));
+        let shown = list.get(at).copied();
+        let to = shown.map_or(page, |place| place.page);
+        let from = self.spot(window);
+        // The moves below are one step: they write into a history that is dropped.
+        let history = (self.views.get_mut(&window)).map(|view| std::mem::take(&mut view.history));
+        self.go_to_page(window, |_, _| to);
+        if let Some(place) = shown {
+            self.bring_place(window, place);
+        }
+        let blinks = !(self.reduced_motion)();
+        if let (Some(view), Some(history)) = (self.views.get_mut(&window), history) {
+            view.history = history;
+            let sight = Sight::of(view);
+            view.omitted.open = Some(Open {
+                row,
+                options: view.drawn().options(),
+                page,
+                at,
+                clicked: Instant::now(),
+                blinks,
+                kept: kept.map(|(omissions, defects)| {
+                    Arc::new(Kept {
+                        sight,
+                        omissions,
+                        defects,
+                    })
+                }),
+            });
+        }
+        self.moved_from(window, from);
+        Ok(())
+    }
+
+    /// Brings `place`, on the page shown, into the window by as little as shows it: the
+    /// part of it the page shows, as it stands on the screen, stays where it is while it is whole in
+    /// the area and large enough to be seen; else it goes to the middle, the zoom unmoved; one too
+    /// small is brought nearer with what is around it, one larger than the area farther.
+    fn bring_place(&mut self, window: WindowId, place: PageRect) {
+        let Some(view) = self.views.get(&window) else {
+            return;
+        };
+        let ends = || {
+            let [left, top, right, bottom] = meter::shown_rect(view, part_shown(view, place))?;
+            Some([
+                view.area_point([left, top])?,
+                view.area_point([right, bottom])?,
+            ])
+        };
+        let Some(ends) = ends() else {
+            return;
+        };
+        let [x0, y0, x1, y1] = meter::bounds(&ends);
+        let (area, center) = (view.area(), view.center());
+        let sides = [x1 - x0, y1 - y0];
+        let middle = [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
+        let seen = sides[0].max(sides[1]) >= SMALL;
+        let inside = x0 >= -1.0 && y0 >= -1.0 && x1 <= area.width + 1.0 && y1 <= area.height + 1.0;
+        if seen && inside {
+            return;
+        }
+        let fill =
+            |sides: [f64; 2], part: f64| (area.width / sides[0]).min(area.height / sides[1]) * part;
+        let factor = if !seen {
+            let least = AROUND * view.scale();
+            // Not farther: the window may be nearer already.
+            Some(fill(sides.map(|side| side.max(least)), 0.5)).filter(|factor| *factor > 1.0 + 1e-6)
+        } else if sides[0] <= area.width && sides[1] <= area.height {
+            None
+        } else {
+            Some(fill(sides, FILLED))
+        };
+        match factor {
+            None => self.pan(window, center[0] - middle[0], center[1] - middle[1]),
+            Some(factor) => {
+                let [x, y] = middle;
+                let [w, h] = [center[0] / factor, center[1] / factor];
+                self.zoom_rect(window, [x - w, y - h, x + w, y + h]);
+            }
+        }
+    }
+
+    /// The bold frame of `window`: the open row, its level and the place in turn; `None` unless
+    /// Messages is its open drawer and the place is in sight on the page shown.
+    pub(crate) fn bold(&self, window: WindowId) -> Option<(&Open, Level, PageRect)> {
+        if !self.messages_open(window) {
+            return None;
+        }
+        let view = self.views.get(&window)?;
+        let open = view.omitted.opened(view)?;
+        let level = match open.row {
+            Opened::Omission(_) => Level::Error,
+            Opened::Defect(_) => Level::Warning,
+            Opened::Remark(at) => self.remarks(window).get(at)?.level,
+        };
+        let place = *(self.places(window, open.page, open.row)?.list).get(open.at)?;
+        let bounds = [place.left, place.bottom, place.right, place.top];
+        (place.page == view.page && Sight::of(view).meets(Some(bounds)))
+            .then_some((open, level, place))
+    }
+
+    /// Whether Messages is the open drawer of `window`.
+    pub(crate) fn messages_open(&self, window: WindowId) -> bool {
+        let arrangement = self.arrangement(window);
+        arrangement.and_then(|arrangement| arrangement.drawer.as_deref()) == Some(MESSAGES)
+    }
+
+    /// Whether the bold frame of the open row `open` is lit now; `window` has looked at it.
+    pub(crate) fn lit(&self, window: WindowId, open: &Open) -> bool {
+        let now = Instant::now();
+        self.looked().insert(window, now);
+        !open.blinks || step(now.saturating_duration_since(open.clicked)).0
+    }
+
+    fn looked(&self) -> std::sync::MutexGuard<'_, HashMap<WindowId, Instant>> {
+        self.looked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// When a bold frame lights or darkens next: the earliest, over the windows, of the first change
+    /// after the window's overlay was last asked for, one already past too. So a change that falls
+    /// between a round's drawing and its ask for the next wake is not lost, and the frame ends lit.
+    pub(crate) fn blink_wake(&self) -> Option<Instant> {
+        let of = |window: &WindowId| {
+            let (open, ..) = self.bold(*window).filter(|(open, ..)| open.blinks)?;
+            let looked = self.looked().get(window).copied();
+            let since = looked.map_or(Duration::ZERO, |at| {
+                at.saturating_duration_since(open.clicked)
+            });
+            Some(open.clicked + step(since).1?)
+        };
+        self.windows.iter().filter_map(of).min()
+    }
+
+    /// `remarks.show`: the object `place` of the remark `at`, both from 1 in the order of Messages
+    /// ([`Session::show_row`]). With no `at`, closes the open row; with no document, nothing; one the
+    /// list lacks, a note or a remark without places is `remarks.place`.
+    pub(crate) fn show_remark(
+        &mut self,
+        window: WindowId,
+        at: Option<usize>,
+        place: Option<usize>,
+    ) -> Result<(), Error> {
+        let Some(at) = at else {
+            self.with_view(window, |view| view.omitted.open = None);
+            return Ok(());
+        };
+        if !self.has_document(window) {
+            return Ok(());
+        }
+        let row = at.checked_sub(1).map(Opened::Remark);
+        let (row, places) = (row.and_then(|row| Some((row, self.places(window, 0, row)?))))
+            .filter(|(_, places)| !places.list.is_empty())
+            .ok_or_else(|| Error::new("remarks.place").arg("at", at))?;
+        self.show_row(window, 0, row, &places, place)
+    }
+}
+
+/// The settings of `remarks.show`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemarksShowSettings {
+    /// The message about the file, from 1 in the order Messages shows; left out, the open row is
+    /// closed.
+    #[serde(default)]
+    pub remark: Option<usize>,
+    /// The object, from 1 in the message's order; left out, the next one.
+    #[serde(default)]
+    pub place: Option<usize>,
+}

@@ -59,7 +59,7 @@ use crate::widgets::elided::Elided;
 use crate::widgets::graph::GraphView;
 use crate::widgets::icon::INK;
 use crate::widgets::icon::IconButton;
-use crate::widgets::ink_row::{Cells, FactRow, Facts, InkRow, Meter, Rule};
+use crate::widgets::ink_row::{Cells, FactRow, Facts, InkRow, Meter, Rule, UnderRow};
 use crate::widgets::link::Link;
 use crate::widgets::mark::KindMark;
 use crate::widgets::menu_bar::Row;
@@ -1465,6 +1465,19 @@ pub(crate) fn build(
                 .with_props((LineBreaking::WordWrap, ContentColor::new(color)));
             bound.push((label.id(), Bound::Note));
             label.erased()
+        }
+        Content::Under { text, run } => {
+            let text = build(texts, text, false, bound);
+            let under = NewWidget::new(UnderRow::new(text));
+            bound.push((
+                under.id(),
+                Bound::Row {
+                    run: Some(run.clone()),
+                    context: None,
+                    hover: None,
+                },
+            ));
+            under.erased()
         }
         Content::Whole(shown) => wrapped(texts, shown, masonry::theme::TEXT_COLOR).erased(),
         // Across the width it is offered, a flex row asking for all of it: the text cut before

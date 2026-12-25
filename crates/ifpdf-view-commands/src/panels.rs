@@ -1437,7 +1437,11 @@ fn messages(cx: &PanelView<'_>) -> Content {
             args: error.args.clone(),
         }));
     }
-    rows.extend(crate::remarks::messages(cx.session().remarks(cx.window())));
+    let turn = cx.session().remark_turn(cx.window());
+    rows.extend(crate::remarks::messages(
+        cx.session().remarks(cx.window()),
+        turn,
+    ));
     match cx.session().omitted(cx.window()) {
         Some(omitted) => {
             let repaired = cx.session().repaired(cx.window());
@@ -2190,6 +2194,7 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 let buttons: Vec<String> = buttons.collect();
                 out.push(format!("{pad}{indent}{}", buttons.join(" ")));
             }
+            Content::Under { text, .. } => walk(texts, text, indent, out),
             Content::Note(note) | Content::Whole(note) => {
                 out.push(format!("{pad}{}", text(texts, note)));
             }

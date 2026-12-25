@@ -736,6 +736,14 @@ impl Shell {
         self.session.set_report_snapshot(window, png);
     }
 
+    /// The system's word on motion: whether the frame of a click in Messages blinks.
+    pub(crate) fn set_reduced_motion(
+        &mut self,
+        reduced: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        self.session.set_reduced_motion(reduced);
+    }
+
     /// What a report says of the program.
     pub(crate) fn set_report_facts(&mut self, version: String, system: String) {
         self.session.set_report_facts(version, system);

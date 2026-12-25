@@ -2095,10 +2095,10 @@ const NOTE_OVER: f64 = 24.0;
 /// a row is its note too, but the next one is a text of its own and keeps the list's gap.
 /// A note after a tree is of the whole tree and not of its last row, so it keeps the gap as well.
 fn nearer(items: &[Content], at: usize) -> f64 {
-    let note = |item: &&Content| matches!(item, Content::Note(_));
+    let note = |item: &&Content| matches!(item.told(), Content::Note(_));
     let before = items.get(..at).unwrap_or_default();
     let notes = before.iter().rev().take_while(note).count();
-    let whole = matches!(before.last(), Some(Content::Whole(_)));
+    let whole = matches!(before.last().map(Content::told), Some(Content::Whole(_)));
     let under = notes + usize::from(whole);
     if !matches!(
         before.iter().rev().nth(under),
@@ -2107,7 +2107,7 @@ fn nearer(items: &[Content], at: usize) -> f64 {
         return 0.0;
     }
     let gap = DEFAULT_GAP.get();
-    match (items.get(at), under) {
+    match (items.get(at).map(Content::told), under) {
         (Some(Content::Note(_) | Content::Whole(_)), 0) => (ROW + LINE) / 2.0 + gap - NOTE_UNDER,
         (Some(Content::Note(_)), _) if !whole => gap,
         (Some(Content::Row { .. }), 1..) => (LINE + ROW) / 2.0 + gap - NOTE_OVER,
@@ -2826,6 +2826,7 @@ pub(crate) fn shows(texts: &Texts, item: &Content, out: &mut Vec<Shows>) {
             let cells = cells.iter().map(|cell| content::text(texts, cell));
             out.push(Shows::Cells(cells.collect()));
         }
+        Content::Under { text, .. } => shows(texts, text, out),
         Content::Note(note) | Content::Warning(note) => {
             out.push(Shows::Note(content::text(texts, note)));
         }
@@ -2912,6 +2913,7 @@ pub(crate) fn blank(item: &Content) -> Content {
             }
         }
         Content::Cells(cells) => cells.fill(none()),
+        Content::Under { text, .. } => **text = blank(text),
         Content::Note(note)
         | Content::Warning(note)
         | Content::Amount {
@@ -4705,10 +4707,24 @@ pub(crate) mod tests {
         bench
     }
 
+    /// A remark about the objects at `places` of page 1.
+    fn placed(
+        level: ifpdf_view_extension::Level,
+        text: &str,
+        places: &[[f64; 4]],
+    ) -> ifpdf_view_extension::Remark {
+        let of = |&rect| ifpdf_view_extension::PageRect { page: 1, rect };
+        ifpdf_view_extension::Remark {
+            places: places.iter().map(of).collect(),
+            ..about(level, text)
+        }
+    }
+
     fn about(level: ifpdf_view_extension::Level, text: &str) -> ifpdf_view_extension::Remark {
         ifpdf_view_extension::Remark {
             level,
             text: ifpdf_view_extension::Text::Plain(text.to_string()),
+            places: Vec::new(),
         }
     }
 
@@ -4767,14 +4783,20 @@ pub(crate) mod tests {
 
         let remarks = vec![
             Remark::from(Text::Plain("Made from 2 pages.".to_string())),
-            about(
+            placed(
                 Level::Warning,
                 "The font HolmGrotesk-Medium is taken from the system: its letters may differ.",
+                &[[12.0, 14.0, 40.0, 40.0]],
             ),
-            about(
+            placed(
                 Level::Error,
                 "The font AldermoorCondensed-ExtraBoldItalicDisplay is not on this computer: the \
                  text in it is set in another font, and its lines may break elsewhere.",
+                &[
+                    [10.0, 70.0, 40.0, 90.0],
+                    [44.0, 70.0, 62.0, 90.0],
+                    [66.0, 70.0, 90.0, 90.0],
+                ],
             ),
             about(
                 Level::Error,
@@ -4786,8 +4808,53 @@ pub(crate) mod tests {
         let mut bench = told_of(Arc::new(EngineRender), ((1200, 750), 1.0), pdf, remarks);
         let messages = json!({ "id": ifpdf_view_commands::MESSAGES, "open": true });
         run(&mut bench, "window.drawer", messages);
+        let show = json!({ "remark": 1, "place": 2 });
+        run(&mut bench, "remarks.show", show);
         pump(&mut bench);
         assert_render_snapshot!(bench.harness, "remarks_1_messages");
+    }
+
+    /// a press on the text of a remark with places is one on its row, and a
+    /// screen reader meets one row for the two. Defect: the line "Error" alone can be pressed; two
+    /// controls that do one thing.
+    #[test]
+    fn a_press_on_the_text_of_a_message_shows_its_place() {
+        use ifpdf_view_extension::Level;
+        use masonry::accesskit::{NodeId, Role, TreeId};
+
+        let text = "A picture was not found.";
+        let remarks = vec![placed(Level::Error, text, &[[10.0, 70.0, 40.0, 90.0]; 2])];
+        let pdf = ifpdf_view_document::testing::info_pdf();
+        let mut bench = told_of(Arc::new(EngineRender), ((1200, 750), 1.0), pdf, remarks);
+        let messages = json!({ "id": ifpdf_view_commands::MESSAGES, "open": true });
+        run(&mut bench, "window.drawer", messages);
+        pump(&mut bench);
+        let controls = |bench: &Bench| -> Vec<WidgetId> {
+            (bench.state.bound.iter())
+                .filter(|(_, _, bound)| {
+                    matches!(bound, Bound::Row { run: Some(run), .. } if run.id == "remarks.show")
+                })
+                .map(|(_, id, _)| *id)
+                .collect()
+        };
+        let [row, under] = controls(&bench)[..] else {
+            panic!("the row and its text");
+        };
+        assert_eq!(labels_under(&bench, under), [text]);
+        let _ = bench.harness.render();
+        let role = |id: WidgetId| {
+            let tree = bench.harness.access_tree().state();
+            let node = tree.node_by_tree_local_id(NodeId::from(id), TreeId::ROOT);
+            node.map(|node| node.role())
+        };
+        assert_eq!(role(row), Some(Role::Row));
+        assert_ne!(role(under), Some(Role::Row));
+
+        let place = rect(&bench, under).center();
+        press_at(&mut bench, place, PointerButton::Primary, false);
+        pump(&mut bench);
+        let row = controls(&bench)[0];
+        assert_eq!(labels_under(&bench, row), ["Error", "1 of 2"]);
     }
 
     /// with every panel closed, a warning about the file and an object drawn with a repair:

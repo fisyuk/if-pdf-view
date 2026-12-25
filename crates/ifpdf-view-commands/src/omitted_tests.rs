@@ -1,12 +1,13 @@
-//!
-//! what the engine left out of the part of the page the window
-//! shows and what it repaired there: Messages, Pages, the status part, the triangle, the wrench and
-//! the frames, `omitted.show` and `omitted.list`, `repaired.show` and `repaired.list`.
+
+
+
+
+
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{
@@ -15,10 +16,14 @@ use ifpdf_view_drawing::{
 };
 use serde_json::{Value, json};
 
+use ifpdf_view_extension::Level;
+
+use super::super::places::{page_rect, step};
 use super::super::{Session, WindowId};
 use super::REPAIRED_ICON;
 use crate::jobs::Jobs;
 use crate::panels::WRONG_ICON;
+use crate::remarks::Remark;
 use crate::session::tests::to_corner;
 use crate::view::DrawState;
 use crate::{
@@ -38,11 +43,19 @@ struct Noted {
     pages: HashMap<usize, PageNotes>,
     later: HashMap<usize, PageNotes>,
     turned: Arc<AtomicBool>,
+    /// The page's sides as shown, where not [`SIDE`].
+    sheet: Option<[f64; 2]>,
 }
 
-fn raster(ppi: u32) -> (u32, u32) {
-    let side = (SIDE * f64::from(ppi) / 72.0).ceil() as u32;
-    (side, side)
+impl Noted {
+    fn sides(&self) -> [f64; 2] {
+        self.sheet.unwrap_or([SIDE, SIDE])
+    }
+
+    fn pixels(&self, ppi: u32) -> (u32, u32) {
+        let [width, height] = (self.sides()).map(|side| (side * f64::from(ppi) / 72.0).ceil());
+        (width as u32, height as u32)
+    }
 }
 
 impl Render for Noted {
@@ -58,7 +71,7 @@ impl Render for Noted {
     }
 
     fn plates(&self, document: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
-        drawn::plates(document.hash(), raster(request.ppi), request)
+        drawn::plates(document.hash(), self.pixels(request.ppi), request)
     }
 
     fn composite(&self, _: &Document, tile: &Tile, i: &ShownInks) -> Result<Composite, DrawError> {
@@ -78,11 +91,11 @@ impl Render for Noted {
     }
 
     fn size(&self, _: &Document, _: usize) -> Result<[f64; 2], DrawError> {
-        Ok([SIDE, SIDE])
+        Ok(self.sides())
     }
 
     fn raster(&self, _: &Document, _: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
-        Ok(raster(ppi))
+        Ok(self.pixels(ppi))
     }
 }
 
@@ -198,14 +211,14 @@ impl Bench {
             other => panic!("not in a row: {other:?}"),
         };
         (self.content(crate::MESSAGES).iter())
+            .map(Content::told)
             .map(|content| match content {
-                Content::Label(text) => self.say(text),
+                Content::Label(text) | Content::Whole(text) => self.say(text),
                 Content::Heading { text, right, .. } => {
-                    format!(
-                        "# {} | {}",
-                        self.say(text),
-                        self.say(right.as_ref().unwrap())
-                    )
+                    let right = right
+                        .as_ref()
+                        .map(|right| format!(" | {}", self.say(right)));
+                    format!("# {}{}", self.say(text), right.unwrap_or_default())
                 }
                 Content::Row {
                     items, selected, ..
@@ -313,7 +326,7 @@ fn frames(marks: &[Mark]) -> Vec<(Space, [[f64; 2]; 4], bool)> {
     (marks.iter())
         .filter_map(|mark| match mark.shape {
             Shape::Frame { corners, strong } => {
-                assert_eq!(mark.style, Style::Color([220, 0, 0]));
+                assert_eq!(mark.style, Style::Sign(Level::Error));
                 Some((mark.space, corners, strong))
             }
             _ => None,
@@ -423,29 +436,22 @@ fn the_window_tells_what_was_left_out() {
     assert_eq!(
         frames(&bench.overlay()),
         [
-            (
-                Space::Page(3),
-                corners([-5000.0, -5000.0, 5000.0, 5000.0]),
-                false
-            ),
+            (Space::Page(3), corners([0.0, 0.0, 100.0, 100.0]), false),
             (Space::Page(3), corners([10.0, 10.0, 20.0, 20.0]), false),
         ]
     );
 
-    // `omitted.show` brings the object to the middle and makes its frame strong.
+    // `omitted.show` goes to the object, which is whole in sight at the fit, and makes its frame
+    // strong.
+    let stands = |bench: &Bench| {
+        let view = bench.session.view(window).unwrap();
+        (view.zoom(), view.scale(), view.origin())
+    };
+    let fit = stands(&bench);
     bench.run("omitted.show", json!({ "page": 2, "at": 1 }));
     bench.settle();
-    let view = bench.session.view(window).unwrap();
-    assert_eq!(view.page(), 2);
-    let middle = view
-        .shown_point(40.0, 40.0)
-        .and_then(|shown| view.area_point(shown))
-        .expect("the image's middle on the area");
-    let center = view.center();
-    assert!(
-        (middle[0] - center[0]).abs() <= 1.0 && (middle[1] - center[1]).abs() <= 1.0,
-        "the middle at {middle:?}, the area's at {center:?}"
-    );
+    assert_eq!(bench.session.view(window).unwrap().page(), 2);
+    assert_eq!(stands(&bench), fit);
     assert_eq!(
         frames(&bench.overlay()),
         [(Space::Page(2), corners([20.0, 30.0, 60.0, 50.0]), true)]
@@ -826,7 +832,11 @@ fn the_notice_follows_the_window() {
     assert!(drawing(&bench), "the window draws after the move");
     assert_eq!(
         bench.messages(),
-        ["# Not Drawn | Waiting…", "+ Engine notes (1)"]
+        [
+            "# Not Drawn | Waiting…",
+            "(What the window shows is being drawn.)",
+            "+ Engine notes (1)",
+        ]
     );
     bench.settle();
     assert_eq!(signs(&bench), (0, 0));
@@ -901,8 +911,8 @@ fn all_frames(marks: &[Mark]) -> Vec<(bool, [[f64; 2]; 4], bool)> {
     (marks.iter())
         .filter_map(|mark| match mark.shape {
             Shape::Frame { corners, strong } => {
-                let dashed = mark.style == Style::Dashed([214, 107, 0]);
-                assert!(dashed || mark.style == Style::Color([220, 0, 0]));
+                let dashed = mark.style == Style::Sign(Level::Warning);
+                assert!(dashed || mark.style == Style::Sign(Level::Error));
                 Some((dashed, corners, strong))
             }
             _ => None,
@@ -1158,8 +1168,8 @@ fn the_window_tells_what_was_repaired() {
     };
     bench.run("repaired.show", json!({ "page": 2, "defect": 2 }));
     bench.settle();
-    assert_eq!((of_c(&bench, bold), of_c(&bench, thin)), (30, 0));
-    assert_eq!(open(&bench), [">~ Text (30 objects)"]);
+    assert_eq!((of_c(&bench, bold), of_c(&bench, thin)), (1, 12));
+    assert_eq!(open(&bench), [">~ Text (1 of 30)"]);
     bench.run("omitted.show", json!({ "page": 2, "at": 1 }));
     bench.settle();
     assert_eq!((of_c(&bench, bold), of_c(&bench, thin)), (0, 0));
@@ -1193,14 +1203,14 @@ fn the_window_tells_what_was_repaired() {
         ]
     );
 
-    // `repaired.show` brings the box of all the objects of `A`, none of them in the window now.
+    // `repaired.show` brings the first of the objects of `A`, none of them in the window now.
     bench.run("repaired.show", json!({ "defect": 1 }));
     bench.settle();
     let view = bench.session.view(bench.window).unwrap();
     let middle = view
-        .shown_point(32.0, 86.0)
+        .shown_point(24.0, 93.0)
         .and_then(|shown| view.area_point(shown))
-        .expect("the middle of the three on the area");
+        .expect("the middle of the first on the area");
     let center = view.center();
     assert!(
         (middle[0] - center[0]).abs() <= 1.0 && (middle[1] - center[1]).abs() <= 1.0,
@@ -1268,6 +1278,367 @@ fn the_window_tells_what_was_repaired() {
         (&listed["known"], &listed["defects"]),
         (&json!(true), &json!([]))
     );
+
+    // From page 3 to a defect of page 2: the lists are page 2's by its window alone, and both its
+    // omissions are out of it.
+    bench.run("repaired.show", json!({ "page": 2, "defect": 2 }));
+    bench.settle();
+    assert_eq!(open(&bench), [">~ Text (1 of 30)"]);
+    assert_eq!(
+        bench.messages()[..2],
+        [
+            "# Not Drawn | None",
+            "(Everything the window shows is drawn.)"
+        ]
+    );
+}
+
+/// A level and the places of a remark: pages and bounds.
+type Placed<'a> = (Level, &'a [(usize, [f64; 4])]);
+
+/// The remarks about the file of `bench`'s window, each with its places.
+fn remark(bench: &mut Bench, remarks: &[Placed<'_>]) {
+    let open = bench.session.documents.values_mut().next();
+    open.expect("the document").remarks = (remarks.iter())
+        .map(|(level, places)| Remark {
+            level: *level,
+            text: Text::Plain("a remark".to_string()),
+            places: (places.iter().map(|(page, rect)| page_rect(*page, *rect))).collect(),
+            more: false,
+        })
+        .collect();
+}
+
+/// the places of a remark, on two pages, in turn: its page, "n
+/// of m" and the frames at each click, the turn begun anew at another row, a place named. Defects:
+/// all bold at once, a turn that sticks or carries over to another row, a remark that never leaves
+/// its page, a step that shows another object at each run.
+#[test]
+fn a_remark_shows_its_places_in_turn() {
+    let mut bench = Bench::new("turn", Noted::default());
+    let (one, two) = ([10.0, 10.0, 30.0, 30.0], [50.0, 10.0, 80.0, 40.0]);
+    let (third, warned) = ([60.0, 60.0, 80.0, 80.0], [20.0, 20.0, 40.0, 40.0]);
+    remark(
+        &mut bench,
+        &[
+            (Level::Error, &[(1, one), (1, two), (2, third)]),
+            (Level::Warning, &[(4, one), (2, warned)]),
+            (Level::Note, &[]),
+        ],
+    );
+    let drawer = json!({ "id": crate::MESSAGES, "open": true });
+    bench.run("window.drawer", drawer);
+    // A step: the settings, the page and the row then, the frames of that page, the bold one last.
+    let (thin, bold) = (false, true);
+    let mut step =
+        |settings: Value, page: usize, row: &str, expected: &[(bool, [f64; 4], bool)]| {
+            bench.run("remarks.show", settings);
+            bench.settle();
+            assert_eq!(bench.session.view(bench.window).unwrap().page(), page);
+            let selected: Vec<String> = (bench.messages().into_iter())
+                .filter(|line| line.starts_with('>'))
+                .collect();
+            assert_eq!(selected, [row]);
+            let expected: Vec<_> = (expected.iter())
+                .map(|(dashed, bounds, strong)| (*dashed, CORNERS(*bounds), *strong))
+                .collect();
+            assert_eq!(all_frames(&bench.overlay()), expected);
+        };
+    let first = json!({ "remark": 1 });
+    let on_two = [(true, warned, thin), (false, third, bold)];
+    step(
+        first.clone(),
+        1,
+        ">! Error (1 of 3)",
+        &[(false, two, thin), (false, one, bold)],
+    );
+    step(
+        first.clone(),
+        1,
+        ">! Error (2 of 3)",
+        &[(false, one, thin), (false, two, bold)],
+    );
+    step(first.clone(), 2, ">! Error (3 of 3)", &on_two);
+    // The other row: its second place alone is in the window.
+    step(
+        json!({ "remark": 2 }),
+        2,
+        ">! Warning (2 of 2)",
+        &[(false, third, thin), (true, warned, bold)],
+    );
+    step(first.clone(), 2, ">! Error (3 of 3)", &on_two);
+    step(
+        first.clone(),
+        1,
+        ">! Error (1 of 3)",
+        &[(false, two, thin), (false, one, bold)],
+    );
+    step(
+        json!({ "remark": 1, "place": 2 }),
+        1,
+        ">! Error (2 of 3)",
+        &[(false, one, thin), (false, two, bold)],
+    );
+    step(first, 2, ">! Error (3 of 3)", &on_two);
+    let mut refused = |settings: Value| {
+        (bench.try_run("remarks.show", settings))
+            .expect_err("no such place")
+            .code
+    };
+    assert_eq!(
+        refused(json!({ "remark": 1, "place": 4 })),
+        "messages.place"
+    );
+    assert_eq!(refused(json!({ "remark": 3 })), "remarks.place");
+}
+
+/// the row clicked stays under the pointer.
+///
+///
+///
+#[test]
+fn the_row_clicked_stays_where_it_is() {
+    let mut bench = Bench::new(
+        "stays",
+        Noted {
+            pages: mended(),
+            ..Noted::default()
+        },
+    );
+    bench.run(
+        "window.drawer",
+        json!({ "id": crate::MESSAGES, "open": true }),
+    );
+    bench.go(2);
+    let line = |bench: &Bench| {
+        let reason = |line: &String| line.starts_with("(The font");
+        let under = bench.messages().iter().position(reason);
+        under.expect("the reason under the row of C")
+    };
+    // The rows of "Not Drawn", each dimmed or not.
+    let dimmed = |bench: &Bench| {
+        let rows = bench.content(crate::MESSAGES).into_iter();
+        rows.skip(1)
+            .take_while(|content| !matches!(content, Content::Heading { .. }))
+            .filter_map(|content| match content {
+                Content::Row { dimmed, .. } => Some(dimmed),
+                _ => None,
+            })
+            .collect::<Vec<bool>>()
+    };
+    let stands = line(&bench);
+    assert_eq!(dimmed(&bench), [false, false]);
+    for turn in 1..=3 {
+        bench.run("repaired.show", json!({ "page": 2, "defect": 2 }));
+        assert_eq!(line(&bench), stands, "click {turn}");
+        let drawing = |bench: &Bench| {
+            *bench.session.view(bench.window).unwrap().state() == DrawState::Drawing
+        };
+        if !drawing(&bench) {
+            bench.session.poll(&bench.jobs);
+        }
+        assert_eq!(line(&bench), stands, "click {turn}, drawing");
+        if turn == 1 {
+            assert!(drawing(&bench), "the window draws after the zoom");
+            assert_eq!(bench.messages()[0], "# Not Drawn | Waiting…");
+        }
+        bench.settle();
+        assert_eq!(line(&bench), stands, "click {turn}, at rest");
+        assert_eq!(dimmed(&bench), [true, true]);
+        assert_eq!(bench.messages()[0], "# Not Drawn | None");
+        let told = status(&bench).expect("the defects in the window");
+        assert!(!told.contains("omissions"), "{told}");
+    }
+    bench.session.pan(bench.window, 5.0, 5.0);
+    bench.settle();
+    assert_eq!(dimmed(&bench), [false; 0]);
+    assert_eq!(
+        bench.messages()[1],
+        "(Everything the window shows is drawn.)"
+    );
+}
+
+/// the move that brings a place, on a page turned by `/Rotate 90`
+/// with its crop box off the origin, the window mirrored. The page shows 150 by 260 points, and user
+/// `[x, y]` at `[y - 30, x - 20]`. Defects: a zoom at every click, a page shrunk by a long line, a
+/// zoom to the limit at a point, sides compared in the page's own numbers.
+#[test]
+fn a_place_is_brought_by_as_little_as_shows_it() {
+    #[derive(Debug)]
+    enum Then {
+        /// The view does not move.
+        Stays,
+        /// It moves with its zoom, the place in the middle.
+        Moves,
+        /// The place in the middle and, of the area, the zoom that a length of the page in points
+        /// fills this part of.
+        Zooms([f64; 2], f64),
+    }
+    let around = [18.0, 18.0];
+    let cases: [(&str, [f64; 4], Option<f64>, Then); 7] = [
+        (
+            "whole in sight",
+            [120.0, 110.0, 140.0, 130.0],
+            Some(4.0),
+            Then::Stays,
+        ),
+        (
+            "past the edge",
+            [170.0, 105.0, 200.0, 135.0],
+            Some(4.0),
+            Then::Moves,
+        ),
+        (
+            "small",
+            [100.0, 80.0, 104.0, 84.0],
+            None,
+            Then::Zooms(around, 0.5),
+        ),
+        (
+            "larger",
+            [90.0, 75.0, 200.0, 135.0],
+            Some(4.0),
+            Then::Zooms([60.0, 110.0], 0.9),
+        ),
+        (
+            "a point",
+            [100.0, 80.0, 100.0, 80.0],
+            None,
+            Then::Zooms(around, 0.5),
+        ),
+        (
+            "a point near",
+            [100.0, 80.0, 100.0, 80.0],
+            Some(20.0),
+            Then::Moves,
+        ),
+        (
+            "a line past the page",
+            [-5000.0, 100.0, 5000.0, 100.0],
+            None,
+            Then::Stays,
+        ),
+    ];
+    let render = Noted {
+        sheet: Some([150.0, 260.0]),
+        ..Noted::default()
+    };
+    let file = ifpdf_view_document::testing::crop_rotated_pdf();
+    let mut bench = Bench::of("brought", Arc::new(render), &file);
+    bench.run("view.mirror", json!({}));
+    let stands = |bench: &Bench| {
+        let view = bench.session.view(bench.window).unwrap();
+        (view.scale(), view.origin())
+    };
+    for (what, bounds, zoom, then) in cases {
+        bench.run("view.zoom.fit", json!({}));
+        if let Some(scale) = zoom {
+            bench.run("view.zoom.set", json!({ "scale": scale }));
+        }
+        remark(&mut bench, &[(Level::Error, &[(1, bounds)])]);
+        let before = stands(&bench);
+        bench.run("remarks.show", json!({ "remark": 1 }));
+        let after = stands(&bench);
+        let view = bench.session.view(bench.window).unwrap();
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6 * b.abs().max(1.0);
+        let scale = match then {
+            Then::Stays => {
+                assert_eq!(after, before, "{what}");
+                continue;
+            }
+            Then::Moves => before.0,
+            Then::Zooms([width, height], part) => {
+                part * (view.area().width / width).min(view.area().height / height)
+            }
+        };
+        assert!(near(after.0, scale), "{what}: {} for {scale}", after.0);
+        let [left, bottom, right, top] = bounds;
+        let middle = view
+            .shown_point((left + right) / 2.0, (bottom + top) / 2.0)
+            .and_then(|shown| view.area_point(shown))
+            .expect("the place's middle on the area");
+        let center = view.center();
+        assert!(
+            (middle[0] - center[0]).abs() <= 1.0 && (middle[1] - center[1]).abs() <= 1.0,
+            "{what}: the middle at {middle:?}, the area's at {center:?}"
+        );
+    }
+}
+
+/// the steps of the blinking and the wakes they ask for. Defects:
+/// a window that keeps drawing after the end; a frame that ends dark because a change fell between
+/// the drawing and the ask, or between the asks of two windows; blinking against the system's
+/// setting.
+#[test]
+fn the_bold_frame_blinks_and_ends_lit() {
+    let ms = Duration::from_millis;
+    for (since, lit, next) in [
+        (0, true, Some(350)),
+        (349, true, Some(350)),
+        (350, false, Some(600)),
+        (599, false, Some(600)),
+        (600, true, Some(950)),
+        (949, true, Some(950)),
+        (950, false, Some(1200)),
+        (1200, true, Some(1550)),
+        (1550, false, Some(1800)),
+        (1799, false, Some(1800)),
+        (1800, true, None),
+        (60_000, true, None),
+    ] {
+        assert_eq!(step(ms(since)), (lit, next.map(ms)), "at {since} ms");
+    }
+
+    let mut bench = Bench::new("blinks", Noted::default());
+    remark(
+        &mut bench,
+        &[(Level::Error, &[(1, [10.0, 10.0, 60.0, 60.0])])],
+    );
+    let drawer = |open: bool| json!({ "id": crate::MESSAGES, "open": open });
+    bench.run("window.drawer", drawer(true));
+    // A click set `since` back in time; when it was.
+    let click = |bench: &mut Bench, since: Duration| {
+        bench.run("remarks.show", json!({ "remark": 1 }));
+        let clicked = Instant::now().checked_sub(since).expect("a time");
+        let view = bench.session.views.get_mut(&bench.window).unwrap();
+        view.omitted.open.as_mut().unwrap().clicked = clicked;
+        clicked
+    };
+    let bold = |bench: &Bench| frames(&bench.overlay()).len() == 1;
+
+    // The session still, as it is until told otherwise.
+    click(&mut bench, ms(400));
+    assert!(bold(&bench));
+    assert_eq!(bench.session.wake_at(), None);
+
+    bench.session.set_reduced_motion(|| false);
+    let clicked = click(&mut bench, ms(0));
+    assert!(bold(&bench));
+    assert_eq!(bench.session.wake_at(), Some(clicked + ms(350)));
+    let clicked = click(&mut bench, ms(400));
+    assert!(!bold(&bench));
+    assert_eq!(bench.session.wake_at(), Some(clicked + ms(600)));
+    bench.run("window.drawer", drawer(false));
+    assert_eq!(bench.session.wake_at(), None);
+    bench.run("window.drawer", drawer(true));
+    click(&mut bench, ms(1800));
+    assert!(bold(&bench));
+    assert_eq!(bench.session.wake_at(), None);
+
+    // The last change falls between the overlay and the ask, then behind another window's overlay.
+    let clicked = click(&mut bench, ms(1810));
+    let looked = |bench: &Bench, at: Instant| {
+        let mut looked = bench.session.looked.lock().unwrap();
+        looked.insert(bench.window, at);
+    };
+    looked(&bench, clicked + ms(1790));
+    let due = Some(clicked + ms(1800));
+    assert_eq!(bench.session.wake_at(), due);
+    let other = bench.session.open_window();
+    (bench.session).omitted_overlay(other, &mut Overlay::default());
+    assert_eq!(bench.session.wake_at(), due);
+    assert!(bold(&bench));
+    assert_eq!(bench.session.wake_at(), None);
 }
 
 
@@ -1358,6 +1729,7 @@ fn the_wrench_stands_where_repaired_has_a_row() {
         pages,
         later,
         turned: Arc::clone(&turned),
+        ..Noted::default()
     };
     let mut bench = Bench::new("wrench", render);
     let window = bench.window;

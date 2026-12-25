@@ -8,6 +8,7 @@ pub(crate) mod flatpak;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 pub(crate) mod memory;
+pub(crate) mod motion;
 pub(crate) mod package;
 pub(crate) mod pressure;
 #[cfg(target_os = "windows")]

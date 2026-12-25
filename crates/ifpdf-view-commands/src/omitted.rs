@@ -5,7 +5,8 @@
 //! while Messages is open; the marks "Drawn with omissions" and "Drawn with repairs" of the page
 //! shown, its triangle, which stands for the errors and warnings about the file too, and
 //! its wrench; and the commands `omitted.show`, `omitted.list`,
-//! `omitted.others`, `omitted.rows`, `repaired.show` and `repaired.list`.
+//! `omitted.others`, `omitted.rows`, `repaired.show` and `repaired.list`. Where a click on a row
+//! leads and its bold frame are `places.rs`'s.
 //!
 //! The sets are the cache's, by the window's document and its `Drawn::options()`
 //! ([`ifpdf_view_drawing::TileCache::notes`]): a page not drawn yet has none known and is never
@@ -28,13 +29,16 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::places::{
+    self, Kept, Open, Opened, Places, REMARKS_SHOW, RemarksShowSettings, page_rect,
+};
 use super::{Session, WindowId};
 use crate::arrangement::PAGE_GO;
-use crate::panels::{MESSAGES, WRONG_ICON};
+use crate::panels::WRONG_ICON;
 use crate::registry::{Command, CommandId, NoOutput, Spec};
 use crate::remarks::{self, REMARKS_TITLE};
 use crate::session::thumbnails::Signs;
-use crate::view::{DrawState, View, apply, invert};
+use crate::view::{DrawState, View, apply};
 use crate::{
     Content, Error, Icon, Invocation, Mark, Overlay, PageRect, Registrar, RunContext, Shape, Space,
     Style, Text, TextKey,
@@ -49,7 +53,7 @@ pub const OMITTED_OTHERS: CommandId = CommandId::new("omitted.others");
 /// `omitted.rows`: every row of the lists in Messages, or the first ones.
 pub const OMITTED_ROWS: CommandId = CommandId::new("omitted.rows");
 
-/// `repaired.show`: the objects of a defect the engine repaired shown.
+/// `repaired.show`: an object of a defect the engine repaired shown.
 pub const REPAIRED_SHOW: CommandId = CommandId::new("repaired.show");
 /// `repaired.list`: the objects of a page the engine drew with a repair, by defect.
 pub const REPAIRED_LIST: CommandId = CommandId::new("repaired.list");
@@ -66,10 +70,6 @@ const SIGN: f64 = 16.0;
 const OUTSIDE: f64 = 6.0;
 const INSIDE: f64 = 8.0;
 const BETWEEN: f64 = 4.0;
-/// The color of an object's frame: that of Barcodes' wrong codes.
-const FRAME: [u8; 3] = [220, 0, 0];
-/// The color of a repaired object's dashed frame: more than 3 to 1 on white.
-const REPAIRED: [u8; 3] = [214, 107, 0];
 /// The most objects of a defect in the window that are framed before its row is clicked.
 const CROWD: usize = 25;
 /// A wrench, our own: an object drawn with a repair.
@@ -180,21 +180,13 @@ fn sentences(causes: &[&Cause]) -> Text {
     Text::Join(parts)
 }
 
-/// The open row of the lists in Messages: one of either, by its index from 0 in the page's list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Opened {
-    Omission(usize),
-    Defect(usize),
-}
-
-/// A window's state of the lists in Messages: the notes unfolded, every row shown, and the open
-/// row (the key of the drawn options its list belongs to, its page and the row): opening one of
-/// either list closes the other's.
+/// A window's state of the lists in Messages: the notes unfolded, every row shown, and the open row,
+/// one of either list or of the remarks about the file: opening one closes another's.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OmittedShown {
     others: bool,
     all: bool,
-    open: Option<(u64, usize, Opened)>,
+    pub open: Option<Open>,
 }
 
 impl OmittedShown {
@@ -203,10 +195,9 @@ impl OmittedShown {
         if self.all { rows } else { rows.min(ROWS) }
     }
 
-    /// The open row, when it is of the set of the page `view` shows under its options.
-    fn opened(&self, view: &View) -> Option<Opened> {
-        let (options, page, row) = self.open?;
-        (options == view.drawn().options() && page == view.page).then_some(row)
+    /// The open row, when it is of what `view` shows ([`Open::holds`]).
+    pub fn opened(&self, view: &View) -> Option<&Open> {
+        self.open.as_ref().filter(|open| open.holds(view))
     }
 }
 
@@ -224,8 +215,11 @@ pub(crate) struct Omitted {
     /// Whether the window draws ([`DrawState::Drawing`]): a call in flight may still bring a
     /// record of the part shown.
     drawing: bool,
-    /// The row open in the window, when it is of the page's set.
-    open: Option<Opened>,
+    /// The row open in the window, when it is of what it shows, its turn's place among how many, and
+    /// whether there are more.
+    open: Option<(Opened, usize, Places)>,
+    /// The rows kept from the click on the open row, while the window looks where it left it.
+    kept: Option<Arc<Kept>>,
     shown: OmittedShown,
 }
 
@@ -248,14 +242,14 @@ impl Omitted {
         (count > 0).then(|| at_least(count, self.more()))
     }
 
-    /// The object rows of Messages in order: the records that meet in the engine's order, each
-    /// with its index in the page's whole list, then the page's `more` by reason, then the inks.
+    /// The object rows of Messages in order: the records listed ([`Omitted::listed`]), each with its
+    /// index in the page's whole list, then the page's `more` by reason, then the inks.
     fn rows(&self) -> Vec<Row<'_>> {
         let Some(notes) = self.notes.as_deref() else {
             return Vec::new();
         };
-        let mut rows: Vec<Row<'_>> = (self.met.iter())
-            .filter_map(|&index| Some(Row::Object(index, notes.omissions().get(index)?)))
+        let mut rows: Vec<Row<'_>> = (self.listed().into_iter())
+            .filter_map(|index| Some(Row::Object(index, notes.omissions().get(index)?)))
             .collect();
         for (reason, _) in notes.more() {
             let like = (notes.omissions().iter()).find(|omission| omission.reason_id() == reason);
@@ -269,6 +263,79 @@ impl Omitted {
     fn bound(&self, rows: usize) -> usize {
         self.shown.bound(rows)
     }
+
+    /// The omissions Messages lists: those kept from the click, whether they meet or not, then the
+    /// others that meet, in the engine's order.
+    fn listed(&self) -> Vec<usize> {
+        let mut listed = (self.kept.iter())
+            .flat_map(|kept| kept.omissions.iter().copied())
+            .collect::<Vec<_>>();
+        let known: HashSet<usize> = listed.iter().copied().collect();
+        listed.extend((self.met.iter().copied()).filter(|index| !known.contains(index)));
+        listed
+    }
+
+    /// The rows of "Repaired" Messages lists, of `repaired`: those kept from the click, then the
+    /// others that meet, then the reasons without a defect.
+    fn defects_listed<'a>(&self, repaired: &'a Repaired) -> Vec<Listed<'a>> {
+        let kept = self.kept.as_deref().map_or(&[][..], |kept| &kept.defects);
+        let meeting = |defect: usize| {
+            repaired.rows.iter().find_map(|row| match row {
+                RepairRow::Defect { at, met } if *at == defect => Some(&met[..]),
+                _ => None,
+            })
+        };
+        let of = |at: usize, line: Option<bool>| {
+            let defect = repaired.notes.defects().get(at)?;
+            let met = meeting(at);
+            // Dimmed, it is told of by all its objects on the page.
+            let told = met.unwrap_or(defect.objects());
+            if met.is_none() && told.is_empty() {
+                return None;
+            }
+            let unplaced = || {
+                let one = told.len() <= 1 && !(defect.cut() && told.len() == 1);
+                !one && (defect.cut() || repaired.at(told).any(|one| one.bounds().is_none()))
+            };
+            Some(Listed::Defect {
+                at,
+                told,
+                dimmed: met.is_none(),
+                unplaced: line.unwrap_or_else(unplaced),
+            })
+        };
+        let known: HashSet<usize> = kept.iter().map(|(at, _)| *at).collect();
+        let new = repaired.rows.iter().filter_map(|row| match row {
+            RepairRow::Defect { at, .. } if known.contains(at) => None,
+            RepairRow::Defect { at, .. } => of(*at, None),
+            RepairRow::Unlisted(why) => Some(Listed::Reason(*why)),
+        });
+        (kept.iter())
+            .filter_map(|(at, line)| of(*at, Some(*line)))
+            .chain(new)
+            .collect()
+    }
+
+    /// The place in turn of the open row, from 0, and its places, when `row` is it.
+    fn turn(&self, row: Opened) -> Option<(usize, &Places)> {
+        let (open, at, places) = self.open.as_ref()?;
+        (*open == row).then_some((*at, places))
+    }
+}
+
+/// A row of "Repaired" as Messages lists it.
+enum Listed<'a> {
+    /// A defect: its index from 0 in [`PageNotes::defects`]; the places in [`PageNotes::repairs`] of
+    /// the objects the row tells of, those that meet or, of a kept row with none, `dimmed`, all;
+    /// and whether the line that not all the places are known stands under it.
+    Defect {
+        at: usize,
+        told: &'a [usize],
+        dimmed: bool,
+        unplaced: bool,
+    },
+    /// [`RepairRow::Unlisted`].
+    Reason(RepairReason),
 }
 
 /// Where the window looks at its page: all that the one predicate of its notice reads of the view.
@@ -362,7 +429,7 @@ enum RepairRow {
 }
 
 /// A count as a text's `number`, with a plus where there may be more.
-fn at_least(count: usize, more: bool) -> String {
+pub(crate) fn at_least(count: usize, more: bool) -> String {
     format!("{count}{}", if more { "+" } else { "" })
 }
 
@@ -398,47 +465,63 @@ impl Repaired {
         (places.iter()).filter_map(|&place| self.notes.repairs().get(place))
     }
 
-    /// The dashed frames of the rows Messages shows. The objects of a defect are framed
-    /// together or not at all: the open one's, bold, and those of each other defect the engine
-    /// lists whole, whose places are all known and of which at most [`CROWD`] are in the window.
-    /// Two equal boxes of one weight are one frame.
-    fn frames(&self, omitted: &Omitted, overlay: &mut Overlay) {
-        let mut framed = HashSet::new();
-        for one in self.rows.iter().take(omitted.bound(self.rows.len())) {
-            let RepairRow::Defect { at, met } = one else {
+    /// The places of the objects of the rows Messages shows that are framed, in the window. The
+    /// objects of a defect are framed together or not at all: the open one's, but for the one in turn,
+    /// whose frame is the bold one, and those of each other defect the engine lists whole, whose
+    /// places are all known and of which at most [`CROWD`] are in the window.
+    fn framed(&self, omitted: &Omitted) -> Vec<[f64; 4]> {
+        let listed = omitted.defects_listed(self);
+        let mut framed = Vec::new();
+        for one in listed.iter().take(omitted.bound(listed.len())) {
+            let Listed::Defect {
+                at,
+                told,
+                dimmed: false,
+                ..
+            } = one
+            else {
                 continue;
             };
             let Some(defect) = self.notes.defects().get(*at) else {
                 continue;
             };
-            let open = omitted.open == Some(Opened::Defect(*at));
+            let turn = omitted.turn(Opened::Defect(*at)).map(|(at, _)| at);
             let whole = || {
                 !defect.cut()
-                    && met.len() <= CROWD
+                    && told.len() <= CROWD
                     && (self.at(defect.objects())).all(|repair| repair.bounds().is_some())
             };
-            if !open && !whole() {
+            if turn.is_none() && !whole() {
                 continue;
             }
-            for bounds in self.at(met).filter_map(Repair::bounds) {
-                if framed.insert((bounds.map(f64::to_bits), open)) {
-                    overlay.push(frame(omitted.page, bounds, open, Style::Dashed(REPAIRED)));
-                }
-            }
+            let placed = self.at(defect.objects()).filter_map(Repair::bounds);
+            framed.extend(
+                (placed.enumerate())
+                    .filter(|(at, bounds)| turn != Some(*at) && self.sight.meets(Some(*bounds)))
+                    .map(|(_, bounds)| bounds),
+            );
         }
+        framed
     }
 }
 
-/// The frame of an object's `bounds` on `page`, `strong` for the window's open one.
-fn frame(page: usize, bounds: [f64; 4], strong: bool, style: Style) -> Mark {
-    let [left, bottom, right, top] = bounds;
+/// The frame of the object at `place`, on the page `view` shows, in the colors of `level`; `strong`
+/// for the open row's in turn. It goes round the part of it the page shows.
+fn frame(view: &View, place: PageRect, strong: bool, level: Level) -> Mark {
+    let PageRect {
+        page,
+        left,
+        bottom,
+        right,
+        top,
+    } = places::part_shown(view, place);
     Mark {
         space: Space::Page(page),
         shape: Shape::Frame {
             corners: [[left, bottom], [right, bottom], [right, top], [left, top]],
             strong,
         },
-        style,
+        style: Style::Sign(level),
     }
 }
 
@@ -501,13 +584,22 @@ impl Session {
             Some(_) => colorless(&open.document, view.page, view),
             None => Vec::new(),
         };
+        let opened = view.omitted.opened(view);
+        let open = opened.and_then(|open| {
+            let places = self.places(window, view.page, open.row)?;
+            Some((open.row, open.at, places))
+        });
+        let kept = opened
+            .and_then(|open| open.kept.clone())
+            .filter(|kept| kept.sight == sight);
         Some(Omitted {
             page: view.page,
             notes,
             met,
             inks,
             drawing: *view.state() == DrawState::Drawing,
-            open: view.omitted.opened(view),
+            open,
+            kept,
             shown: view.omitted.clone(),
         })
     }
@@ -531,7 +623,7 @@ impl Session {
 
     /// The set of a page of the window's document under its options; `None` with no document
     /// or the page not drawn yet.
-    fn page_notes(&self, window: WindowId, page: usize) -> Option<Arc<PageNotes>> {
+    pub(super) fn page_notes(&self, window: WindowId, page: usize) -> Option<Arc<PageNotes>> {
         let view = self.views.get(&window)?;
         let open = view.document.and_then(|id| self.documents.get(&id))?;
         self.cache.notes(&open.document, page, &view.drawn())
@@ -646,9 +738,11 @@ impl Session {
 
     /// What the engine left out of the part of the page shown the window shows, on it: the
     /// signs at the page ([`Session::signs`]), the triangle and the wrench, 16 logical pixels in
-    /// [`Style::Sign`] of their level; and while Messages is the window's open drawer, the frames of the
-    /// repairs ([`Repaired::frames`]) and over them a frame of each object row Messages shows that
-    /// has bounds, strong for the window's open one, whatever tool is current.
+    /// [`Style::Sign`] of their level; and while Messages is the window's open drawer, whatever tool is
+    /// current, the frames of the objects of its rows in the window: yellow of the warnings about the
+    /// file and of the repairs ([`Repaired::framed`]), red over them of the errors about the file and
+    /// of each object row that has bounds, and last, bold, that of the open row's place in turn, not
+    /// there in a dark step of its blinking.
     pub fn omitted_overlay(&self, window: WindowId, overlay: &mut Overlay) {
         let [triangle, wrench] = self.signs(window);
         if let Some(Sign { at, level, .. }) = triangle {
@@ -679,30 +773,97 @@ impl Session {
                 style: Style::Sign(level),
             });
         }
-        let drawer =
-            (self.arrangement(window)).and_then(|arrangement| arrangement.drawer.as_deref());
-        if drawer != Some(MESSAGES) {
-            return;
-        }
-        // Messages' object rows are the records that meet before the page's `more`: the first
-        // rows shown are of them.
-        let Some(omitted) = self.omitted(window) else {
+        // Whether the bold frame is lit is asked at every look, with none too.
+        let bold = self.bold(window);
+        let lit = bold.is_some_and(|(open, ..)| self.lit(window, open));
+        let Some(view) = (self.views.get(&window)).filter(|_| self.messages_open(window)) else {
             return;
         };
-        let Some(notes) = omitted.notes.as_deref() else {
-            return;
-        };
-        if let Some(repaired) = self.repaired(window) {
-            repaired.frames(&omitted, overlay);
+        // Yellow, red over them, the bold one last; equal boxes of one level and weight are one.
+        let mut thin = self.remarks_framed(view, window);
+        if let Some(omitted) = self.omitted(window)
+            && let Some(notes) = omitted.notes.as_deref()
+        {
+            let page = omitted.page;
+            if let Some(repaired) = self.repaired(window) {
+                let framed = repaired.framed(&omitted).into_iter();
+                thin.extend(framed.map(|bounds| (Level::Warning, page_rect(page, bounds))));
+            }
+            // Messages' object rows are the records listed before the page's `more`: the first rows
+            // shown are of them.
+            let listed = omitted.listed();
+            let meets: HashSet<usize> = omitted.met.iter().copied().collect();
+            let bound = omitted.bound(listed.len() + notes.more().len());
+            let framed = (listed.into_iter().take(bound))
+                .filter(|index| meets.contains(index))
+                .filter(|index| omitted.turn(Opened::Omission(*index)).is_none())
+                .filter_map(|index| notes.omissions().get(index)?.bounds());
+            thin.extend(framed.map(|bounds| (Level::Error, page_rect(page, bounds))));
         }
-        let bound = omitted.bound(omitted.met.len() + notes.more().len());
-        for &index in omitted.met.iter().take(bound) {
-            let bounds = notes.omissions().get(index).and_then(Omission::bounds);
-            let strong = omitted.open == Some(Opened::Omission(index));
-            if let Some(bounds) = bounds {
-                overlay.push(frame(omitted.page, bounds, strong, Style::Color(FRAME)));
+        let mut drawn = HashSet::new();
+        for level in [Level::Warning, Level::Error] {
+            for (_, place) in thin.iter().filter(|(of, _)| *of == level) {
+                let sides = [place.left, place.bottom, place.right, place.top];
+                if drawn.insert((level == Level::Error, sides.map(f64::to_bits))) {
+                    overlay.push(frame(view, *place, false, level));
+                }
             }
         }
+        if let Some((_, level, place)) = bold.filter(|_| lit) {
+            overlay.push(frame(view, place, true, level));
+        }
+    }
+
+    /// The places of the remarks about the file that are framed on the page `window` shows, in sight,
+    /// but for the one in turn: by the rule of a defect ([`Repaired::framed`]), all of a remark or
+    /// none.
+    fn remarks_framed(&self, view: &View, window: WindowId) -> Vec<(Level, PageRect)> {
+        let sight = Sight::of(view);
+        let open = view.omitted.opened(view);
+        let mut framed = Vec::new();
+        for (index, remark) in self.remarks(window).iter().enumerate() {
+            let turn = open.filter(|open| open.row == Opened::Remark(index));
+            let met: Vec<(usize, PageRect)> = (remark.places.iter().copied().enumerate())
+                .filter(|(_, place)| {
+                    let sides = [place.left, place.bottom, place.right, place.top];
+                    place.page == view.page && sight.meets(Some(sides))
+                })
+                .collect();
+            if turn.is_none() && (remark.more || met.len() > CROWD) {
+                continue;
+            }
+            let others = met
+                .into_iter()
+                .filter(|(at, _)| turn.is_none_or(|open| open.at != *at));
+            framed.extend(others.map(|(_, place)| (remark.level, place)));
+        }
+        framed
+    }
+
+    /// The open row of `window` where it is a remark's: its index in [`Session::remarks`] and its place
+    /// in turn, both from 0.
+    pub(crate) fn remark_turn(&self, window: WindowId) -> Option<(usize, usize)> {
+        let view = self.views.get(&window)?;
+        view.omitted.opened(view).and_then(|open| match open.row {
+            Opened::Remark(index) => Some((index, open.at)),
+            _ => None,
+        })
+    }
+
+    /// The rows Messages lists of both lists of the page shown, for a click on one of them to keep.
+    pub(super) fn rows_listed(&self, window: WindowId) -> (Vec<usize>, Vec<(usize, bool)>) {
+        let Some(omitted) = self.omitted(window) else {
+            return (Vec::new(), Vec::new());
+        };
+        let defects = self.repaired(window).map_or_else(Vec::new, |repaired| {
+            let listed = omitted.defects_listed(&repaired).into_iter();
+            let defects = listed.filter_map(|one| match one {
+                Listed::Defect { at, unplaced, .. } => Some((at, unplaced)),
+                Listed::Reason(_) => None,
+            });
+            defects.collect()
+        });
+        (omitted.listed(), defects)
     }
 
     /// The page of a command on the lists: the window's by default; one the document lacks is the
@@ -718,8 +879,8 @@ impl Session {
     }
 
     /// `omitted.show`: goes to the page of the omission `at` (from 1) of a page's list, the
-    /// window's page by default, brings its place where known ([`brought`]) and makes it the
-    /// window's open one, all one step of the history, as `barcodes.show`. With no `at`, closes
+    /// window's page by default, brings its place where known and makes it the window's open one, all
+    /// one step of the history ([`Session::show_row`]). With no `at`, closes
     /// the open one; with no document, nothing; an `at` the list lacks is `omitted.object`.
     fn show_omitted(
         &mut self,
@@ -735,21 +896,22 @@ impl Session {
             return Ok(());
         }
         let page = self.omitted_page(window, page)?;
-        let bounds = (self.page_notes(window, page))
-            .and_then(|notes| Some(notes.omissions().get(at.checked_sub(1)?)?.bounds()))
+        let row = at.checked_sub(1).map(Opened::Omission);
+        let (row, places) = row
+            .and_then(|row| Some((row, self.places(window, page, row)?)))
             .ok_or_else(|| Error::new("omitted.object").arg("page", page).arg("at", at))?;
-        self.open_row(window, page, Opened::Omission(at - 1), bounds);
-        Ok(())
+        self.show_row(window, page, row, &places, None)
     }
 
-    /// `repaired.show`: as `omitted.show`, of the defect `at` (from 1) of a page's list: brings the
-    /// box around all its objects on the page with a place, not those in the window alone. An `at`
-    /// the list lacks, or one with no object left, is `repaired.defect`.
+    /// `repaired.show`: as `omitted.show`, of the defect `at` (from 1) of a page's list: brings one
+    /// of its objects with a place, `place` or the next in turn ([`Session::show_row`]). An `at` the
+    /// list lacks, or one with no object left, is `repaired.defect`.
     fn show_repaired(
         &mut self,
         window: WindowId,
         page: Option<usize>,
         at: Option<usize>,
+        place: Option<usize>,
     ) -> Result<(), Error> {
         let Some(at) = at else {
             self.with_view(window, |view| view.omitted.open = None);
@@ -759,87 +921,16 @@ impl Session {
             return Ok(());
         }
         let page = self.omitted_page(window, page)?;
-        let bounds = (self.page_notes(window, page))
-            .and_then(|notes| {
-                let objects = notes.defects().get(at.checked_sub(1)?)?.objects();
-                let boxes = (objects.iter()).filter_map(|&at| notes.repairs().get(at)?.bounds());
-                let around = boxes.reduce(|[l, b, r, t], [left, bottom, right, top]| {
-                    [l.min(left), b.min(bottom), r.max(right), t.max(top)]
-                });
-                (!objects.is_empty()).then_some(around)
-            })
+        let row = at.checked_sub(1).map(Opened::Defect);
+        let (row, places) = row
+            .and_then(|row| Some((row, self.places(window, page, row)?)))
             .ok_or_else(|| {
                 Error::new("repaired.defect")
                     .arg("page", page)
                     .arg("at", at)
             })?;
-        self.open_row(window, page, Opened::Defect(at - 1), bounds);
-        Ok(())
+        self.show_row(window, page, row, &places, place)
     }
-
-    /// Whether the window has a document.
-    fn has_document(&self, window: WindowId) -> bool {
-        (self.views.get(&window)).is_some_and(|view| view.document.is_some())
-    }
-
-    /// Goes to `page`, makes `row` of its lists the window's open one and brings `bounds` where
-    /// known ([`brought`]), all one step of the history.
-    fn open_row(&mut self, window: WindowId, page: usize, row: Opened, bounds: Option<[f64; 4]>) {
-        let from = self.spot(window);
-        // The moves below are one step: they write into a history that is dropped.
-        let history = (self.views.get_mut(&window)).map(|view| std::mem::take(&mut view.history));
-        if self
-            .views
-            .get(&window)
-            .is_some_and(|view| view.page != page)
-        {
-            self.go_to_page(window, |_, _| page);
-        }
-        self.with_view(window, |view| {
-            view.omitted.open = Some((view.drawn().options(), page, row));
-        });
-        let rect =
-            (bounds.zip(self.views.get(&window))).map(|(bounds, view)| brought(view, page, bounds));
-        if let Some(rect) = rect {
-            self.bring(window, rect);
-        }
-        if let (Some(view), Some(history)) = (self.views.get_mut(&window), history) {
-            view.history = history;
-        }
-        self.moved_from(window, from);
-    }
-}
-
-/// The rectangle `omitted.show` and `repaired.show` bring of `bounds` on `page`: the bounds cut to
-/// the shown box, as [`View::shown_point`] measures it, where the cut has area; the bounds
-/// otherwise.
-///
-fn brought(view: &View, page: usize, [left, bottom, right, top]: [f64; 4]) -> PageRect {
-    let whole = PageRect {
-        page,
-        left,
-        bottom,
-        right,
-        top,
-    };
-    let cut = || {
-        let [width, height] = view.page_size()?;
-        let [x0, y0, x1, y1] = super::meter::shown_rect(view, whole)?;
-        let [x0, y0, x1, y1] = [x0.max(0.0), y0.max(0.0), x1.min(width), y1.min(height)];
-        if !(x0 < x1 && y0 < y1) {
-            return None;
-        }
-        let back = invert(view.device()?)?;
-        let ([ax, ay], [bx, by]) = (apply(back, [x0, y0]), apply(back, [x1, y1]));
-        Some(PageRect {
-            page,
-            left: ax.min(bx),
-            bottom: ay.min(by),
-            right: ax.max(bx),
-            top: ay.max(by),
-        })
-    };
-    cut().unwrap_or(whole)
 }
 
 fn key(id: &str) -> Text {
@@ -860,11 +951,16 @@ fn run(id: CommandId, settings: serde_json::Value) -> Invocation {
     }
 }
 
-fn row(items: Vec<Content>, selected: bool, tooltip: Option<Text>, go: Invocation) -> Content {
+fn row(
+    items: Vec<Content>,
+    (selected, dimmed): (bool, bool),
+    tooltip: Option<Text>,
+    go: Invocation,
+) -> Content {
     Content::Row {
         items,
         selected,
-        dimmed: false,
+        dimmed,
         tooltip,
         run: Some(go),
         context: None,
@@ -909,15 +1005,22 @@ fn object_note(object: [u32; 2]) -> Content {
 
 /// The note under a row, over the drawer's whole width: our text `ours` of the reason, then the
 /// clause in parentheses where there is one; for a reason this View does not know, which has none,
-/// the engine's text `like` in place of ours, or nothing.
-fn reason(ours: Option<String>, clause: Option<&str>, like: Option<&str>) -> Option<Content> {
-    Some(Content::Note(match (ours, clause) {
+/// the engine's text `like` in place of ours, or nothing. A press on it is one on the row, which runs
+/// `go`.
+fn reason(
+    ours: Option<String>,
+    clause: Option<&str>,
+    like: Option<&str>,
+    go: &Invocation,
+) -> Option<Content> {
+    let text = match (ours, clause) {
         (None, _) => Text::Plain(like?.to_string()),
         (Some(ours), None) => key(&ours),
         (Some(ours), Some(clause)) => {
             Text::Join(vec![key(&ours), Text::Plain(format!(" ({clause})"))])
         }
-    }))
+    };
+    Some(Content::Note(text).under(go))
 }
 
 /// Our text of a reason of an omission; `None` for one this View does not know.
@@ -946,7 +1049,7 @@ fn rows_button(all: bool, rows: usize, out: &mut Vec<Content>) {
 }
 
 /// The object rows Messages shows, all of the page shown, each with its reason under it: the
-/// open one's alone is selected.
+/// open one's alone is selected, one kept with nothing in the window dimmed.
 fn object_rows(omitted: &Omitted, rows: &[Row<'_>], out: &mut Vec<Content>) {
     let page = omitted.page;
     let go = || run(PAGE_GO, json!({ "page": page }));
@@ -963,12 +1066,9 @@ fn object_rows(omitted: &Omitted, rows: &[Row<'_>], out: &mut Vec<Content>) {
                 }
                 let show = run(OMITTED_SHOW, json!({ "page": page, "at": index + 1 }));
                 let tip = Some(Text::Plain(omission.text().to_string()));
-                out.push(row(
-                    items,
-                    omitted.open == Some(Opened::Omission(index)),
-                    tip,
-                    show,
-                ));
+                let selected = omitted.turn(Opened::Omission(index)).is_some();
+                let dimmed = !omitted.met.contains(&index);
+                out.push(row(items, (selected, dimmed), tip, show.clone()));
                 // An object of a kind the engine does not draw yet is not the file's defect,
                 // whatever its reason id.
                 let why = match omission.not_drawn_yet() {
@@ -979,27 +1079,28 @@ fn object_rows(omitted: &Omitted, rows: &[Row<'_>], out: &mut Vec<Content>) {
                     omitted_reason(why),
                     omission.clause(),
                     Some(omission.text()),
+                    &show,
                 ));
             }
             Row::More(id, like) => {
                 out.push(row(
                     vec![triangle(), Content::Label(key("omitted-more"))],
-                    false,
+                    (false, false),
                     None,
                     go(),
                 ));
                 let like = like.map(Omission::text);
-                out.extend(reason(omitted_reason(Reason::of(id)), None, like));
+                out.extend(reason(omitted_reason(Reason::of(id)), None, like, &go()));
             }
             Row::Ink(ink) => {
                 let name = message("omitted-ink", &[("ink", ink.to_string())]);
                 out.push(row(
                     vec![triangle(), Content::Label(name)],
-                    false,
+                    (false, false),
                     None,
                     go(),
                 ));
-                out.push(Content::Note(key("omitted-ink-reason")));
+                out.push(Content::Note(key("omitted-ink-reason")).under(&go()));
             }
         }
     }
@@ -1009,18 +1110,28 @@ fn object_rows(omitted: &Omitted, rows: &[Row<'_>], out: &mut Vec<Content>) {
 /// The rows of "Repaired" that Messages shows: the wrench, the kinds of the objects in
 /// the window, or of all where none is, their number, and under it the reason; where the row has a
 /// number and not every object a place, that it is so. One object of a defect listed whole has its
-/// number in the file and "Place unknown" in place of the count.
-fn repaired_rows(omitted: &Omitted, repaired: &Repaired, out: &mut Vec<Content>) {
+/// number in the file and "Place unknown" in place of the count. The open row's count is the place in
+/// turn of all on the page; a kept one with nothing in the window is dimmed and tells of all.
+fn repaired_rows(
+    omitted: &Omitted,
+    repaired: &Repaired,
+    rows: &[Listed<'_>],
+    out: &mut Vec<Content>,
+) {
     let page = omitted.page;
-    let rows = &repaired.rows;
     for one in rows.iter().take(omitted.bound(rows.len())) {
-        let (at, met) = match one {
-            RepairRow::Defect { at, met } => (*at, met),
-            RepairRow::Unlisted(why) => {
+        let (at, met, dimmed, unplaced) = match one {
+            Listed::Defect {
+                at,
+                told,
+                dimmed,
+                unplaced,
+            } => (*at, *told, *dimmed, *unplaced),
+            Listed::Reason(why) => {
                 let items = vec![wrench(), Content::Label(key("omitted-no-place"))];
                 let go = run(PAGE_GO, json!({ "page": page }));
-                out.push(row(items, false, None, go));
-                out.extend(reason(repaired_reason(*why), None, None));
+                out.push(row(items, (false, false), None, go.clone()));
+                out.extend(reason(repaired_reason(*why), None, None, &go));
                 continue;
             }
         };
@@ -1049,8 +1160,10 @@ fn repaired_rows(omitted: &Omitted, repaired: &Repaired, out: &mut Vec<Content>)
             names.push(kind_name(kind));
         }
         let mut items = vec![wrench(), Content::Label(Text::Join(names))];
-        let mut unplaced = false;
-        match (&met[..], defect.cut()) {
+        let turn = omitted.turn(Opened::Defect(at));
+        let note = turn.and_then(|(at, all)| places::turn_note(at, all.list.len(), all.more));
+        match (met, defect.cut()) {
+            _ if note.is_some() => items.extend(note),
             ([], _) => items.push(Content::Note(key("omitted-no-place"))),
             ([_], false) => {
                 for repair in repaired.at(met) {
@@ -1066,17 +1179,15 @@ fn repaired_rows(omitted: &Omitted, repaired: &Repaired, out: &mut Vec<Content>)
                     "omitted-count",
                     &[("number", number)],
                 )));
-                unplaced = cut || repaired.at(met).any(|repair| repair.bounds().is_none());
             }
         }
         let show = run(REPAIRED_SHOW, json!({ "page": page, "defect": at + 1 }));
         let tip = Some(Text::Plain(first.text().to_string()));
-        let open = omitted.open == Some(Opened::Defect(at));
-        out.push(row(items, open, tip, show));
+        out.push(row(items, (turn.is_some(), dimmed), tip, show.clone()));
         let ours = repaired_reason(first.reason());
-        out.extend(reason(ours, first.clause(), Some(first.text())));
+        out.extend(reason(ours, first.clause(), Some(first.text()), &show));
         if unplaced {
-            out.push(Content::Note(key("repaired-unplaced")));
+            out.push(Content::Note(key("repaired-unplaced")).under(&show));
         }
     }
     rows_button(omitted.shown.all, rows.len(), out);
@@ -1125,18 +1236,23 @@ fn note_rows(omitted: &Omitted, notes: &PageNotes, out: &mut Vec<Content>) {
 
 /// Messages' lists under the window's last message: the heading with the
 /// number of the window's notice and the object rows; where the window has a repair, the heading
-/// with the count of its defects and their rows; the fold of the page shown's engine notes, their
+/// with the count of its defects and their rows, which stands as long as a row does; the fold of the page shown's engine notes, their
 /// number an item of its own after its words, so that a narrow drawer cuts the words alone.
 /// "None" only while the window does not draw: a call in flight may bring a record of the part
-/// shown, and what is not known is never shown as clean.
+/// shown, and what is not known is never shown as clean. With no row "Not Drawn" has a line at all
+/// times, so that no row under it moves as the window begins and ends drawing.
 pub(crate) fn messages(omitted: &Omitted, repaired: Option<&Repaired>) -> Vec<Content> {
     let rows = omitted.rows();
+    // Where nothing of a list is in the window.
+    let none = || match omitted.drawing {
+        true => key("omitted-waiting-short"),
+        false => key("omitted-none-short"),
+    };
     let right = match (&omitted.notes, omitted.number()) {
         (None, _) => key("omitted-waiting-short"),
         (Some(_), Some(number)) => message("omitted-count", &[("number", number)]),
         (Some(_), None) if omitted.more() => key("omitted-no-place"),
-        (Some(_), None) if omitted.drawing => key("omitted-waiting-short"),
-        (Some(_), None) => key("omitted-none-short"),
+        (Some(_), None) => none(),
     };
     let mut out = vec![Content::Heading {
         text: key(OMITTED_TITLE),
@@ -1148,20 +1264,25 @@ pub(crate) fn messages(omitted: &Omitted, repaired: Option<&Repaired>) -> Vec<Co
         out.push(Content::Note(key("omitted-unknown")));
         return out;
     };
-    if !omitted.any() && !omitted.drawing {
-        out.push(Content::Note(key("omitted-none")));
+    if rows.is_empty() {
+        out.push(Content::Note(key(match omitted.drawing {
+            true => "omitted-drawing",
+            false => "omitted-none",
+        })));
     }
     object_rows(omitted, &rows, &mut out);
-    if let Some((repaired, number)) =
-        repaired.and_then(|repaired| Some((repaired, repaired.number()?)))
-    {
+    let listed = repaired.map(|repaired| (repaired, omitted.defects_listed(repaired)));
+    if let Some((repaired, listed)) = listed.filter(|(_, listed)| !listed.is_empty()) {
+        let number = repaired.number();
         out.push(Content::Heading {
             text: key(REPAIRED_TITLE),
             tip: Some(key("repaired-note")),
-            right: Some(message("repaired-count", &[("number", number)])),
+            right: Some(number.map_or_else(none, |number| {
+                message("repaired-count", &[("number", number)])
+            })),
             button: None,
         });
-        repaired_rows(omitted, repaired, &mut out);
+        repaired_rows(omitted, repaired, &listed, &mut out);
     }
     let others = notes.notes().len();
     if others > 0 {
@@ -1254,6 +1375,10 @@ pub struct RepairedShowSettings {
     /// The defect, from 1 in the page's list; left out, the open row is closed.
     #[serde(default)]
     pub defect: Option<usize>,
+    /// The object, from 1 among those of the defect in `repaired.list` that have bounds; left out,
+    /// the next one.
+    #[serde(default)]
+    pub place: Option<usize>,
 }
 
 /// The settings of `omitted.others`.
@@ -1492,7 +1617,7 @@ where
     }
 }
 
-/// Registers the six commands.
+/// Registers the commands of the three lists.
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(OnOmitted::<OmittedShowSettings, NoOutput> {
         spec: Spec::new(OMITTED_SHOW),
@@ -1508,7 +1633,11 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     })?;
     r.command(OnOmitted::<RepairedShowSettings, NoOutput> {
         spec: Spec::new(REPAIRED_SHOW),
-        act: |s, w, of| s.show_repaired(w, of.page, of.defect).map(|()| NoOutput {}),
+        act: |s, w, of| (s.show_repaired(w, of.page, of.defect, of.place)).map(|()| NoOutput {}),
+    })?;
+    r.command(OnOmitted::<RemarksShowSettings, NoOutput> {
+        spec: Spec::new(REMARKS_SHOW),
+        act: |s, w, of| (s.show_remark(w, of.remark, of.place)).map(|()| NoOutput {}),
     })?;
     r.command(OnOmitted::<OmittedPageSettings, RepairedList> {
         spec: Spec::new(REPAIRED_LIST).mcp(),

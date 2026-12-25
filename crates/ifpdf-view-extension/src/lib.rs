@@ -97,17 +97,25 @@
 //! | A failure whose key is a code of the extension's own (an `error-<code>` message of its tables) | that message |
 //! | Any other failure: a refusal of [`Reach`] passed on with `?`, a code of View's, an own code with an argument name the tables do not hold | the file cannot be read as the format, with the failure's argument `reason` |
 //! | A panic, an answer of another kind, a part over 16 MiB, a remark with an argument name the tables do not hold, the extension switched off and on again during the call | the same, with View's reason |
+//! | A number of a [`Remark`]'s place that is not finite, from an outside extension: JSON has none (RFC 8259, section 6) | the same, with View's reason |
 //! | Over 2 GiB, nothing given, no PDF, cut off, encrypted | the PDF made of the file cannot be opened, with the reason |
+//! | A place on a page the made PDF has not, or wholly outside that page's crop box | the document, and the remark without that place |
 //!
-//! Any of these ends the opening of that file alone. What the person should know of a PDF that was
-//! made goes back as the remarks of [`Response::Made`], each a [`Remark`] of a [`Level`]. The
-//! document opens whatever they say: a file that must not open is a failure.
+//! Any of these but the last ends the opening of that file alone. What the person should know of a
+//! PDF that was made goes back as the remarks of [`Response::Made`], each a [`Remark`] of a
+//! [`Level`]. The document opens whatever they say: a file that must not open is a failure.
 //!
 //! | Level | Where the person sees it, as long as the document is open |
 //! |---|---|
 //! | [`Level::Note`] | the section Messages |
 //! | [`Level::Warning`] | Messages, the status line, and a yellow triangle at the page |
 //! | [`Level::Error`] | Messages, the status line, and a red triangle at the page |
+//!
+//! An error or a warning may name the places of the objects it is about ([`Remark::places`]). A click
+//! on it in Messages brings the first place into the window and frames it, in red or in yellow: the
+//! frame blinks three times and stays while Messages is open. The next click on the same row shows
+//! the next place, on whatever page it is, and after the last the first again; the row says "2 of 5".
+//! A row with no place runs nothing.
 //!
 //! The triangle stands on every page, at every zoom, with every panel closed, and nothing hides it;
 //! a press on it opens Messages. Where something of the page is not drawn it is red too: it has the
@@ -156,7 +164,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 14);
+pub const INTERFACE: (u16, u16) = (0, 15);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1838,6 +1846,31 @@ pub struct Remark {
     #[serde(default)]
     pub level: Level,
     pub text: Text,
+    /// Where the objects the remark is about stand, the main one first; none: no place is known.
+    /// One place for each object, not one box around several; the order is kept. Of an error or a
+    /// warning alone: those of a [`Level::Note`] are not used. View takes the first
+    /// [`PLACES_MAX`] and tells of more with a plus, "100+ places", so give them all or stop at one
+    /// more than that; of those taken it drops a page the PDF has not and a rectangle with no point
+    /// in the page's crop box, and the rest of the remark stays.
+    #[serde(default)]
+    pub places: Vec<PageRect>,
+}
+
+/// The most places of one remark View keeps.
+pub const PLACES_MAX: usize = 100;
+
+/// A rectangle on a page of the made PDF.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageRect {
+    /// From 1, in the made PDF, whatever the source calls the page.
+    pub page: usize,
+    /// Left, bottom, right, top in the page's default user space (ISO 32000-2, 8.3.2.3), as in
+    /// [`Effect::Show`]: not turned by `/Rotate`, not multiplied by `/UserUnit`, not counted from
+    /// the crop box. Corners in any order are put right; one with no width or no height is good, a
+    /// line or a point. Each a finite number: one that is not is for the extension to leave out,
+    /// for JSON has none and it breaks an outside extension's whole answer.
+    pub rect: [f64; 4],
 }
 
 /// A note.
@@ -1846,6 +1879,7 @@ impl From<Text> for Remark {
         Remark {
             level: Level::default(),
             text,
+            places: Vec::new(),
         }
     }
 }

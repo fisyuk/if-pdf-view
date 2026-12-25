@@ -63,6 +63,7 @@ pub(crate) const REFUSED_WAITING: &[&str] = &[
     "meter.point",
     "meter.area",
     "omitted.show",
+    "remarks.show",
     "repaired.show",
     "repeat.on",
     "tool.deeper",
@@ -115,6 +116,8 @@ pub(crate) mod panel_window;
 pub(crate) mod pass;
 #[path = "picture.rs"]
 pub(crate) mod picture;
+#[path = "places.rs"]
+pub(crate) mod places;
 #[path = "quality.rs"]
 pub(crate) mod quality;
 #[path = "repeat.rs"]
@@ -381,6 +384,10 @@ pub struct Session {
     /// The windows' repairs as last asked, each kept while its page's set and its sight hold.
     ///
     repaired: omitted::KeptRepaired,
+    /// When each window's overlay was last asked for.
+    looked: places::Looked,
+    /// The system's word on motion ([`Session::set_reduced_motion`]).
+    reduced_motion: Box<dyn Fn() -> bool + Send + Sync>,
     disk: Arc<DiskHost>,
     /// The library of printing methods of the application settings, given to
     /// every window's inks.
@@ -440,7 +447,7 @@ pub struct Session {
     /// The switches beside any quality control tool, by their extensions.
     switches: Vec<crate::extension::SwitchEntry>,
     /// The file formats the extensions read, in the order they registered.
-    formats: Vec<crate::guest::Format>,
+    pub(crate) formats: Vec<crate::guest::Format>,
     /// The instances of their readers, a quarter of the machine's memory for all open files.
     readers: Arc<crate::guest::Readers>,
     /// The finders registered: the core's, and the guests' once points are given.
@@ -582,6 +589,8 @@ impl Session {
             notes_seen: 0,
             methods: Arc::default(),
             repaired: omitted::KeptRepaired::default(),
+            looked: places::Looked::default(),
+            reduced_motion: Box::new(|| true),
             resources: Arc::clone(&disk) as Arc<dyn Resources>,
             disk,
             host_queue: Vec::new(),
@@ -1016,7 +1025,8 @@ impl Session {
         self.wakes(true)
     }
 
-    /// [`Session::wake_at`] but for the map's rest and the end of a format's reader at rest:
+    /// [`Session::wake_at`] but for the map's rest, the end of a format's reader at rest and a
+    /// blinking frame:
     /// `tile_time` never waits for either.
     pub fn wake_at_but_map(&self) -> Option<std::time::Instant> {
         self.wakes(false)
@@ -1077,6 +1087,8 @@ impl Session {
             .chain(self.check_wake(now))
             .chain(self.thumbnails_wake(now))
             .chain(readers)
+            // A measurement does not wait for the end of a blinking either.
+            .chain(self.blink_wake().filter(|_| with_map))
             .chain(self.frame_wakes(now))
             .chain(self.attendance_waits().then_some(now))
             .chain(self.attendance_wakes())
@@ -1514,22 +1526,23 @@ impl Session {
         self.modes = modes;
     }
 
-    /// The formats beside PDF that open now, their extensions on: each one's name and the file
-    /// extensions it names. A file that goes to a command opens no document.
+    /// The formats beside PDF that open now, their extensions on, but for those the program leaves
+    /// out ([`Session::formats_known`]): each one's name and the file extensions it names. A file
+    /// that goes to a command opens no document.
     pub fn formats(&self) -> impl Iterator<Item = (&str, &[String])> {
-        (self.formats.iter())
+        self.formats_known()
             .filter(|format| format.opens())
             .filter(|format| self.extension_on(format.extension()))
             .map(|format| (&*format.decl().name, &*format.decl().extensions))
     }
 
-    /// The formats without those whose files go to a command the program leaves out
-    /// ([`crate::Availability::withheld`]): such a file is one View does not know.
+    /// The formats without those the program leaves out
+    /// ([`crate::Availability::withheld_formats`]) and those whose files go to a command it leaves
+    /// out ([`crate::Availability::withheld`]): a file of such a format is one View does not know.
     pub(crate) fn formats_known(&self) -> impl Iterator<Item = &crate::guest::Format> + Clone {
         (self.formats.iter()).filter(|format| {
-            format
-                .command()
-                .is_none_or(|command| !self.withheld(command))
+            !self.withheld_format(&format.decl().id)
+                && (format.command()).is_none_or(|command| !self.withheld(command))
         })
     }
 
@@ -1956,6 +1969,9 @@ impl Session {
         self.panel_windows.retain(|(window, _)| *window != id);
         self.frames.remove(&id);
         (self.repaired.get_mut())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        (self.looked.get_mut())
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         self.opening_sources.remove(&id);
@@ -2990,7 +3006,10 @@ impl Session {
             return false;
         }
         let limit = self.kept_limit;
-        let handle = jobs.spawn_apart(Job::new(move |stop| make_job(making, limit, stop)));
+        let render = Arc::clone(&self.render);
+        let handle = jobs.spawn_apart(Job::new(move |stop| {
+            make_job(making, limit, render.as_ref(), stop)
+        }));
         let log = self.job_spawned(Some(window), "opening", Vec::new());
         self.running.push(Running {
             window,
@@ -3813,7 +3832,7 @@ fn refuse(view: &mut View, error: Error) {
 /// Calls the renderer on the interface thread (`size`, `raster`) under a panic border: a panic
 /// of the engine on a broken file is a `draw.page` refusal of the page, not the end of the
 /// process (principle 8).
-fn guarded<T>(call: impl FnOnce() -> Result<T, DrawError>) -> Result<T, DrawError> {
+pub(crate) fn guarded<T>(call: impl FnOnce() -> Result<T, DrawError>) -> Result<T, DrawError> {
     catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|payload| {
         Err(DrawError::Refused {
             code: "draw.page",
@@ -3996,7 +4015,7 @@ fn opened(
 }
 
 /// The second job of an opening whose format gives a PDF.
-fn make_job(making: Making, limit: u64, stop: &JobStop) -> JobResult {
+fn make_job(making: Making, limit: u64, render: &dyn Render, stop: &JobStop) -> JobResult {
     let Making {
         name,
         handle,
@@ -4004,7 +4023,7 @@ fn make_job(making: Making, limit: u64, stop: &JobStop) -> JobResult {
         bytes,
         settings,
     } = making;
-    let (document, remarks) = format.make(&name, bytes, &settings, stop)?;
+    let (document, remarks) = format.make(&name, bytes, &settings, render, stop)?;
     opened((name, handle), document, remarks, limit, stop)
 }
 

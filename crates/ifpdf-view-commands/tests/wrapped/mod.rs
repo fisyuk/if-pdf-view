@@ -63,6 +63,7 @@ pub fn told(level: wire::Level, n: usize) -> wire::Remark {
     wire::Remark {
         level,
         text: remark("n", n),
+        places: Vec::new(),
     }
 }
 

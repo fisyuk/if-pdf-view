@@ -1,7 +1,7 @@
 ---
 covers: panel:view.messages
 related: opening-a-file
-words: messages, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle
+words: messages, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, locate, highlight, frame, blinking
 ---
 # Messages
 
@@ -11,22 +11,29 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 
 1. Open {panel:view.messages} from the left edge when something did not happen as expected.
 2. Read the message. With none, the drawer says "No messages".
-3. Under "Not Drawn", read what the engine left out of the part of the page the window shows: a row per object, and why.
-4. Click a row to show the object; while the drawer is open, the objects of the rows are outlined on the page in solid red.
+3. Under "About This File", read the errors and warnings about the file, and its notes.
+4. Under "Not Drawn", read what the engine left out of the part of the page the window shows: a row per object, and why.
 5. Under "Repaired", read what the engine drew with a repair: a row per defect, with the kinds of its objects, their number and why.
-6. Click a row under "Repaired" to bring the objects of the defect into the window, in bold dashed orange outlines.
-7. Open Engine notes, the last row of the drawer, to read what the engine said of the page: its own words, unchanged, with their number. It is there only when the engine said something, and is closed at first.
+6. Click a row, or the text under it, to go to its object: a frame round it blinks three times and then stays.
+7. Click the same row again to go to the next object; the row says which one is shown, such as "2 of 3".
+8. Open Engine notes, the last row of the drawer, to read what the engine said of the page: its own words, unchanged, with their number. It is there only when the engine said something, and is closed at first.
 
 ## Good to know
 
 - A broken file or a page View cannot draw gives a message, never a crash.
+- A click does not move the page when the object is already whole in the window and big enough to see; otherwise the object is brought to the middle. The zoom changes only for an object too small to make out or larger than the window.
+- The frames are solid red for errors and "Not Drawn", dashed yellow on dark for warnings and "Repaired". They are on the page only while the drawer is open.
+- With reduced motion on in the system settings, the frame does not blink.
+- A row under "About This File" leads to an object only where the message has a place on a page. One with several objects says how many, such as "3 places".
+- After a click the rows of "Not Drawn" and "Repaired" stay where they are until you move the page yourself; a dimmed row has nothing in the window.
 - The message of a save that failed goes once a later save in the window succeeds; the status line then tells the name of the saved file.
 - A page with an object the engine does not draw yet is drawn without it. Its row says the object is in the file and only the screen lacks it; it is not a fault of the file.
 - "Not Drawn" lists only what the window shows, and always an object whose place is unknown. Zoom away from an object and its row goes; pan onto it and it returns.
 - A plus after the number beside "Not Drawn" says that there may be more objects, whose places are unknown: the engine lists only the first 1,024 it leaves out at a time and counts the rest. A row "There may be more" stands for them. Where the window shows none of the listed objects, "Place unknown" stands instead of the number.
 - "Repaired" holds objects the file gives against the standard: the engine skipped or replaced what is broken and drew them. The file itself is not changed. The list is there while the part of the page the window shows has a repair, and always for one whose place is unknown.
 - A plus after a row's number says that there may be more objects, whose places are unknown.
-- While the drawer is open, the objects of a "Repaired" row are outlined with a dashed line. Where there are more than 25 of them, or not all their places are known, they are outlined only after a click on the row.
+- While the drawer is open, the objects of a row are framed before any click. Those of a "Repaired" row or of a message about the file are framed only after a click where more than 25 of them are in the window or not all their places are known.
+- A row whose object has no known place moves and frames nothing.
 - An object that is not drawn at all is listed under "Not Drawn" alone.
 - A red warning triangle at the page's corner stands for what is not drawn, wholly or in part, a yellow wrench for what is drawn with a repair. Rest the pointer on a sign to read what it says; a screen reader finds the two as buttons.
 - A click on the triangle opens {panel:view.messages} at "Not Drawn", one on the wrench at "Repaired", also when the drawer is open and scrolled elsewhere.

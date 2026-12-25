@@ -383,8 +383,18 @@ pub(crate) fn shown_rect(view: &View, r: PageRect) -> Option<[f64; 4]> {
     Some(bounds(&corners))
 }
 
+/// `rect` cut to `ends`, both left, top, right, bottom: their closed intersection, so a line or a point
+/// inside stays one; `None` where they have no point in common. What only rounding keeps apart, within
+/// a millionth of a point, meets.
+pub(crate) fn cut(rect: [f64; 4], ends: [f64; 4]) -> Option<[f64; 4]> {
+    let [left, top] = [rect[0].max(ends[0]), rect[1].max(ends[1])];
+    let [right, bottom] = [rect[2].min(ends[2]), rect[3].min(ends[3])];
+    let meet = |from: f64, to: f64| from <= to + 1e-6;
+    (meet(left, right) && meet(top, bottom)).then(|| [left, top, right.max(left), bottom.max(top)])
+}
+
 /// The least rectangle (left, top, right, bottom) around `points`.
-fn bounds(points: &[[f64; 2]]) -> [f64; 4] {
+pub(crate) fn bounds(points: &[[f64; 2]]) -> [f64; 4] {
     let start = [
         f64::INFINITY,
         f64::INFINITY,

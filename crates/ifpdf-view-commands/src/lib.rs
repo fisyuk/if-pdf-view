@@ -165,6 +165,7 @@ pub use session::panel_window::WindowContent;
 pub use session::picture::{
     PagePicture, PanelPicture, PictureAct, PictureDo, PictureOf, PictureSize,
 };
+pub use session::places::REMARKS_SHOW;
 pub use session::quality::{CHECK_PICK, COVERAGE, ColorPick, MarkColor, MarkPick, QUALITY};
 pub use session::repeat::{
     INK_STEPS, OVERHANG, OWN_FRAMES, PLATE_TRIM, REPEAT_BY, REPEAT_COLOR, REPEAT_COPIES,

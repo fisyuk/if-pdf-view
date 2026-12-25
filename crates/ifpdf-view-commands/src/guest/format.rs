@@ -16,7 +16,7 @@ use ifpdf_view_document::{
     Document, FormatError, FormatFile, FormatInk, FormatPage, LONGEST_PDF, MadeOf, format_hash,
     length_refused, sha256,
 };
-use ifpdf_view_drawing::canceled;
+use ifpdf_view_drawing::{Render, canceled};
 use ifpdf_view_extension as wire;
 use ifpdf_view_extension::{Gives, Guest, INKS_MAX, NAME_MAX, PAGES_MAX, Reach};
 use serde_json::Value;
@@ -26,6 +26,7 @@ use super::{GuestMaker, Hosted, Origin};
 use crate::Error;
 use crate::jobs::{JobError, JobStop, STACK, panic_message};
 use crate::remarks::{self, Remark};
+use crate::session::guarded;
 
 /// The most bytes a call of `read` gives the reader of a document, and a call of `give` takes.
 const READ_MAX: u32 = 16 << 20;
@@ -438,12 +439,14 @@ impl Format {
     /// The PDF the extension makes of the file `name` of `bytes`, opened, with its remarks in the
     /// order every reader has them ([`remarks::kept`]):
     /// an instance of its own, told `Make`, `settings` its
-    /// extension's as the opening began. Refused with the extension off or stopped.
+    /// extension's as the opening began. Refused with the extension off or stopped. The remarks' places
+    /// that no page shows are dropped here, the pages' boxes read by `render`.
     pub(crate) fn make(
         &self,
         name: &str,
         bytes: Arc<Vec<u8>>,
         settings: &Value,
+        render: &dyn Render,
         stop: &JobStop,
     ) -> Result<(Document, Vec<Remark>), JobError> {
         if let Some(error) = self.hosted.refusal() {
@@ -485,12 +488,17 @@ impl Format {
         if dropped > 0 {
             tracing::warn!(format = %self.decl.id, dropped, "more remarks than are shown");
         }
-        let remarks = (remarks.into_iter())
+        let mut unshown = 0;
+        let mut remarks = (remarks.into_iter())
             .map(|remark| {
                 let text = self.hosted.text(remarks::clean(remark.text))?;
+                let (places, more, dropped) = remarks::placed(remark.level, remark.places);
+                unshown += dropped;
                 Ok(Remark {
                     level: remark.level,
                     text,
+                    places,
+                    more,
                 })
             })
             .collect::<Result<Vec<_>, String>>()
@@ -509,6 +517,13 @@ impl Format {
         drop(bytes);
         let document = Document::open_made(given.whole(), made)
             .map_err(|error| JobError::Failed(self.no_pdf(name, &error)))?;
+        let boxes = |page| guarded(|| render.boxes(&document, page)).ok();
+        let pages = document.page_count();
+        unshown += remarks::drop_unshown(&mut remarks, pages, boxes, || stop.is_stopped())
+            .ok_or(JobError::Stopped)?;
+        if unshown > 0 {
+            tracing::warn!(format = %self.decl.id, dropped = unshown, "places of remarks no page shows");
+        }
         Ok((document, remarks))
     }
 

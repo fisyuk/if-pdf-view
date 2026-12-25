@@ -21,6 +21,9 @@ const LOADS: &str = "loads";
 const FIRST: &str = "first";
 const SECOND: &str = "second";
 
+/// The name of the formats of [`Uses`] that open.
+const PLAN_PAGES: &str = "Plan as pages";
+
 /// The files the command was given: each one's name and the document shown then.
 type Ran = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
@@ -114,7 +117,7 @@ impl wire::Guest for Uses {
         };
         let opens = wire::FormatDecl {
             id: format!("{}.plan", self.0),
-            name: "Plan as pages".to_string(),
+            name: PLAN_PAGES.to_string(),
             starts: (self.0 == FIRST).then_some(start).into_iter().collect(),
             gives: wire::Gives::Pages,
             ..to_command()
@@ -168,9 +171,15 @@ impl wire::Guest for Uses {
     }
 }
 
-/// What the program lacks and whether it leaves the module's command out, as the test says.
+/// What the program lacks, whether it leaves the module's command out and which formats it leaves
+/// out, as the test says.
 #[derive(Default)]
-struct Lacks(Mutex<Option<&'static str>>, AtomicU64, AtomicBool);
+struct Lacks(
+    Mutex<Option<&'static str>>,
+    AtomicU64,
+    AtomicBool,
+    Mutex<Vec<&'static str>>,
+);
 
 impl Lacks {
     fn set(&self, id: Option<&'static str>) {
@@ -180,6 +189,11 @@ impl Lacks {
 
     fn leave_out(&self) {
         self.2.store(true, Ordering::SeqCst);
+        self.1.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn leave_formats(&self, ids: &[&'static str]) {
+        *self.3.lock().unwrap() = ids.to_vec();
         self.1.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -199,6 +213,10 @@ impl Availability for Lacks {
     fn withheld(&self) -> Vec<&'static str> {
         let out = self.2.load(Ordering::SeqCst);
         out.then_some("works.load").into_iter().collect()
+    }
+
+    fn withheld_formats(&self) -> Vec<&'static str> {
+        self.3.lock().unwrap().clone()
     }
 
     fn revision(&self) -> u64 {
@@ -256,6 +274,11 @@ impl Availability for Reads {
 
     fn withheld(&self) -> Vec<&'static str> {
         self.note("withheld");
+        Vec::new()
+    }
+
+    fn withheld_formats(&self) -> Vec<&'static str> {
+        self.note("withheld_formats");
         Vec::new()
     }
 
@@ -318,18 +341,43 @@ fn bench_by(name: &str, by: Option<Arc<dyn Availability>>) -> Bench {
 /// alone, the format that gives to it, and two that open, of which the first is also told by the
 /// bytes `a.plan` begins with.
 fn two_uses(name: &str) -> Bench {
-    bench_of(name, |r, ran| {
-        let of = Arc::clone(ran);
-        let make: GuestMaker = Arc::new(move || {
-            let (ran, declares) = (Arc::clone(&of), false);
-            Box::new(Plans { ran, declares })
-        });
-        r.guest_module(make).expect("the module registers");
-        for id in [LOADS, FIRST, SECOND] {
-            (r.guest_made(Origin::BuiltIn, Arc::new(move || Box::new(Uses(id)))))
-                .expect("the extension registers");
-        }
-    })
+    bench_of(name, |r, ran| add_two_uses(r, ran, Origin::BuiltIn))
+}
+
+/// The extensions of [`two_uses`], those of [`Uses`] registered as `origin` says.
+fn add_two_uses(r: &mut Registrar, ran: &Ran, origin: Origin) {
+    let of = Arc::clone(ran);
+    let make: GuestMaker = Arc::new(move || {
+        let (ran, declares) = (Arc::clone(&of), false);
+        Box::new(Plans { ran, declares })
+    });
+    r.guest_module(make).expect("the module registers");
+    for id in [LOADS, FIRST, SECOND] {
+        add_uses(r, id, origin);
+    }
+}
+
+/// The extension of [`Uses`] `id`, registered as `origin` says.
+fn add_uses(r: &mut Registrar, id: &'static str, origin: Origin) {
+    (r.guest_made(origin, Arc::new(move || Box::new(Uses(id))))).expect("the extension registers");
+}
+
+/// [`bench_of`], with [`Lacks`] to say what the program leaves out: from its first answer the
+/// formats `out`.
+fn bench_lacking(
+    name: &str,
+    out: &[&'static str],
+    add: impl FnOnce(&mut Registrar, &Ran),
+) -> Bench {
+    let lacks = Arc::<Lacks>::default();
+    lacks.leave_formats(out);
+    let by = lacks.clone();
+    let mut it = bench_of(name, |r, ran| {
+        add(r, ran);
+        r.availability(by).expect("the first");
+    });
+    it.lacks = lacks;
+    it
 }
 
 /// View with what `add` registers, and a folder with two PDFs, a broken one, two plans and the file
@@ -373,6 +421,11 @@ impl Bench {
     fn run(&mut self, id: &str, settings: Value) -> Result<Value, Error> {
         let mut cx = RunContext::new(&mut self.session, Some(self.window), &self.jobs);
         self.r.registry().run_json(&mut cx, id, settings)
+    }
+
+    /// Whether the open dialog lists the format `name`.
+    fn lists(&self, name: &str) -> bool {
+        self.session.formats().any(|(listed, _)| listed == name)
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -671,6 +724,97 @@ fn a_file_whose_command_is_left_out_is_one_view_does_not_know() {
     assert_eq!((it.shown(), it.ran()), (Some("one.pdf"), vec![]));
 }
 
+/// a format that opens files and is left out, told by its extension or by its leading
+/// bytes, makes its file one View does not know, its extension on or unavailable; the next revision
+/// without the name gives it back. One is named in the first answer, one at a later revision.
+#[test]
+fn a_format_left_out_is_one_view_does_not_know() {
+    for (id, format, file, first) in [
+        (FIRST, "first.plan", "a.bin", true),
+        (SECOND, "second.plan", "a.plan", false),
+    ] {
+        let out: &[&str] = if first { &[format] } else { &[] };
+        let mut it = bench_lacking(&format!("format-{id}"), out, |r, _| {
+            add_uses(r, id, Origin::Module)
+        });
+        std::fs::write(it.path("a.bin"), b"a plan").expect("the file is written");
+        if !first {
+            it.lacks.leave_formats(&[format]);
+            it.session.poll(&it.jobs);
+        }
+        assert!(!it.lists(PLAN_PAGES), "{id}");
+        for unavailable in [None, Some(id)] {
+            it.lacks.set(unavailable);
+            it.session.poll(&it.jobs);
+            it.give(file).expect("an opening begins");
+            it.settle();
+            let message = it.message().map(|error| error.code);
+            assert_eq!(message, Some("open.pdf"), "{id}, {unavailable:?}");
+            assert_eq!(it.shown(), None, "{id}, {unavailable:?}");
+        }
+        it.lacks.set(None);
+        it.lacks.leave_formats(&[]);
+        it.session.poll(&it.jobs);
+        assert!(it.lists(PLAN_PAGES), "{id}");
+        it.give(file).expect("an opening begins");
+        it.settle();
+        assert_eq!((it.shown(), it.message()), (Some(file), None), "{id}");
+    }
+}
+
+/// of an ending with two uses, either side can be left out, and the other has the file both
+/// ways it comes: brought to the document (`onto_document`) and by itself.
+#[test]
+fn either_use_of_an_ending_can_be_left_out() {
+    let mut it = bench_lacking("uses-left-out", &[], |r, ran| {
+        add_two_uses(r, ran, Origin::Module)
+    });
+    let on_one = ("a.plan".to_string(), Some("one.pdf".to_string()));
+    for (out, goes) in [
+        (&["first.plan", "second.plan"][..], true),
+        (&["works.plan"], false),
+    ] {
+        it.lacks.leave_formats(out);
+        it.session.poll(&it.jobs);
+        assert_eq!(it.session.goes_to_command("a.plan"), goes, "{out:?}");
+        for onto in [true, false] {
+            it.give("one.pdf").expect("the PDF opens");
+            it.settle();
+            let path = it.path("a.plan");
+            let mut settings = json!({ "path": path.to_str().unwrap() });
+            if onto {
+                settings["onto_document"] = json!(true);
+            }
+            it.run("file.open", settings).expect("the file is taken");
+            it.settle();
+            let (shown, ran) = match goes {
+                true => ("one.pdf", vec![on_one.clone()]),
+                false => ("a.plan", vec![]),
+            };
+            assert_eq!(it.message(), None, "{out:?}, {onto}");
+            assert_eq!(
+                (it.shown(), it.ran()),
+                (Some(shown), ran),
+                "{out:?}, {onto}"
+            );
+        }
+    }
+}
+
+/// a name of nobody and the format of a built-in extension are passed by.
+#[test]
+fn a_name_of_nobody_and_a_built_in_format_stay() {
+    let mut it = bench_lacking("built-in-format", &[], |r, _| {
+        add_uses(r, SECOND, Origin::BuiltIn)
+    });
+    it.lacks.leave_formats(&["second.plan", "nobody.plan"]);
+    it.session.poll(&it.jobs);
+    assert!(it.lists(PLAN_PAGES));
+    it.give("a.plan").expect("an opening begins");
+    it.settle();
+    assert_eq!((it.shown(), it.message()), (Some("a.plan"), None));
+}
+
 /// the files of the start come before the first poll, so they meet the provider's
 /// first answer, which is taken from what it read as it began.
 #[test]
@@ -696,11 +840,12 @@ fn a_file_of_the_start_meets_what_the_provider_read() {
 /// session again, or asked again at a new revision, it only answers.
 #[test]
 fn a_provider_begins_once_and_first() {
-    const ANSWERS: [&str; 6] = [
+    const ANSWERS: [&str; 7] = [
         "revision",
         "unavailable",
         "absent",
         "withheld",
+        "withheld_formats",
         "unlisted",
         "pages_of_view",
     ];

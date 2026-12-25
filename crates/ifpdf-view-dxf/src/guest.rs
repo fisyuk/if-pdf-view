@@ -118,6 +118,7 @@ fn remarks(drawing: &DxfDrawing) -> Vec<Remark> {
                 .map(|(name, value)| (name.to_string(), value.clone()))
                 .collect(),
         },
+        places: Vec::new(),
     };
     let count = |count: &usize| ("count", count.to_string());
     let named = |name: &String| ("name", name.clone());

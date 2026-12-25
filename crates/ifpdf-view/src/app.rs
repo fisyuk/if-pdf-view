@@ -334,6 +334,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     let about = crate::about_window::About::of_the_run(identity, None);
     let (version, system) = crate::report_window::facts(&about);
     shell.set_report_facts(version, system);
+    shell.set_reduced_motion(crate::platform::motion::asked());
     if let Some(updates) = updates {
         let system = crate::platform::system::name();
         shell.set_updates(ifpdf_view_commands::updates::Setup {

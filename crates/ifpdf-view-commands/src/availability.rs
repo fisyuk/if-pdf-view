@@ -50,6 +50,13 @@ pub trait Availability: Send + Sync {
         Vec::new()
     }
 
+    /// The formats left out for a time, by id ([`ifpdf_view_extension::FormatDecl::id`]): a file of
+    /// such a format's extension or leading bytes is one View does not know. Taken of any extension
+    /// but View's own.
+    fn withheld_formats(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
     /// The entries of What's New left out for a time, by their names among those a module adds to
     /// the help; View's own stay whatever is named.
     fn unlisted(&self) -> Vec<&'static str> {
@@ -165,6 +172,7 @@ impl Provider {
                 .collect(),
             absent: by.absent(),
             withheld: by.withheld(),
+            withheld_formats: by.withheld_formats(),
             unlisted: by.unlisted(),
             pages_of_view: by.pages_of_view(),
         }
@@ -185,6 +193,7 @@ pub(crate) struct Lacking {
 #[derive(Clone, Default)]
 struct LeftOut {
     withheld: BTreeSet<&'static str>,
+    withheld_formats: BTreeSet<&'static str>,
     unlisted: BTreeSet<&'static str>,
     pages_of_view: BTreeSet<&'static str>,
 }
@@ -194,6 +203,7 @@ struct Answers {
     unavailable: Vec<(&'static str, Option<Unavailable>)>,
     absent: Vec<AbsentRow>,
     withheld: Vec<&'static str>,
+    withheld_formats: Vec<&'static str>,
     unlisted: Vec<&'static str>,
     pages_of_view: Vec<&'static str>,
 }
@@ -226,10 +236,10 @@ impl Session {
         };
     }
 
-    /// What the answers leave out, but for the names passed by with a warning: a command that is
-    /// View's own, or of nobody, and an extension nobody registered. Whose a command is goes by its
-    /// owner, for a module's plain [`crate::Extension`] has no guest. Whose an entry is only the
-    /// help knows.
+    /// What the answers leave out, but for the names passed by with a warning: a command or a
+    /// format that is View's own, or of nobody, and an extension nobody registered. Whose a command
+    /// is goes by its owner, for a module's plain [`crate::Extension`] has no guest. Whose an entry
+    /// is only the help knows.
     fn left_out_of(&self, answers: &Answers) -> LeftOut {
         let taken = |point: &str, names: &[&'static str], known: &dyn Fn(&str) -> bool| {
             let names: BTreeSet<&'static str> = names.iter().copied().collect();
@@ -246,6 +256,9 @@ impl Session {
         };
         LeftOut {
             withheld: taken("withheld", &answers.withheld, &|id| self.withholdable(id)),
+            withheld_formats: taken("withheld_formats", &answers.withheld_formats, &|id| {
+                self.format_withholdable(id)
+            }),
             unlisted: answers.unlisted.iter().copied().collect(),
             pages_of_view: taken("pages_of_view", &answers.pages_of_view, &|id| {
                 self.registered.contains(&id)
@@ -261,6 +274,20 @@ impl Session {
                 || (self.guest(owner)).is_some_and(|guest| guest.origin() == Origin::BuiltIn)
         };
         self.commands.contains(id) && self.owner(id).is_some_and(|owner| !own(owner))
+    }
+
+    /// Whether `id` is a format a program may leave out: a registered one, but not of View's own,
+    /// which are the guests of [`Origin::BuiltIn`].
+    fn format_withholdable(&self, id: &str) -> bool {
+        (self.formats.iter())
+            .find(|format| format.decl().id == id)
+            .and_then(|format| self.guest(format.extension()))
+            .is_some_and(|guest| guest.origin() != Origin::BuiltIn)
+    }
+
+    /// The program leaves the format `id` out now ([`Availability::withheld_formats`]).
+    pub(crate) fn withheld_format(&self, id: &str) -> bool {
+        self.listing.lacking.left_out.withheld_formats.contains(id)
     }
 
     /// The program leaves the command `id` out now ([`Availability::withheld`]).

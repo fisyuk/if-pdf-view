@@ -267,6 +267,78 @@ impl Widget for InkRow {
     }
 }
 
+/// The text under a row: a left press on it is a click on the row. No control of
+/// its own for a screen reader: that is the row.
+pub(crate) struct UnderRow {
+    text: WidgetPod<dyn Widget>,
+}
+
+impl UnderRow {
+    pub(crate) fn new(text: NewWidget<dyn Widget>) -> Self {
+        UnderRow {
+            text: text.to_pod(),
+        }
+    }
+}
+
+impl Widget for UnderRow {
+    type Action = RowClick;
+
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        if let PointerEvent::Down(e) = event
+            && e.button == Some(PointerButton::Primary)
+        {
+            ctx.submit_action::<RowClick>(RowClick {
+                secondary: false,
+                control: e.state.modifiers.ctrl(),
+                hover: None,
+            });
+        }
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.text);
+    }
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        cross_length: Option<Length>,
+    ) -> Length {
+        let (auto, none) = (LenDef::from(len_req), LayoutSize::NONE);
+        ctx.compute_length(&mut self.text, auto, none, axis, cross_length)
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        ctx.run_layout(&mut self.text, size);
+        ctx.place_child(&mut self.text, Point::ORIGIN);
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::GenericContainer
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.text.id()])
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("UnderRow", id = id.trace())
+    }
+}
+
 /// A hairline across the panel, 9 high, the line in its
 /// middle.
 pub(crate) struct Rule;

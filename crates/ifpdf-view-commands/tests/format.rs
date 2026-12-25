@@ -1105,7 +1105,7 @@ fn an_ink_without_a_color_is_named_as_not_drawn() {
             };
             // What a row says, then the note right under it; a note under no row is not a row's.
             let mut row_before = false;
-            let said = items.iter().flat_map(|item| {
+            let said = items.iter().map(Content::told).flat_map(|item| {
                 let under = std::mem::replace(&mut row_before, matches!(item, Content::Row { .. }));
                 match item {
                     Content::Row { items, .. } => (items.iter())
@@ -1257,6 +1257,7 @@ fn a_file_is_told_by_its_own_hash() {
         let of = |level| wire::Remark {
             level,
             text: wire::Text::Plain(A_NAME.to_string()),
+            places: Vec::new(),
         };
         let levels = [
             wire::Level::Note,
@@ -1983,6 +1984,100 @@ fn remarks_stand_in_messages() {
     bench.open(w, "b.pdf", &pdf);
     bench.settle();
     assert_eq!(rows(&bench, w), left_out);
+}
+
+/// the places of the remarks of a making: 101 of one, and one good place,
+/// its corners in reverse, among five that lead nowhere; a note's are left out. Defects: a bad place
+/// that panics, fails the file or leads nowhere; a list cut told as whole.
+#[test]
+fn a_place_that_leads_nowhere_is_dropped() {
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let mut bench = Bench::wrapped("places", &switches);
+    let w = bench.window;
+    let pdf = ifpdf_view_document::testing::omissions_pdf();
+    let given = pdf.clone();
+    let place = |page: usize, rect: [f64; 4]| wire::PageRect { page, rect };
+    let good = [20.0, 20.0, 40.0, 50.0];
+    let remark = |level, n, places: &[wire::PageRect]| wire::Remark {
+        places: places.to_vec(),
+        ..wrapped::told(level, n)
+    };
+    let remarks = vec![
+        remark(wire::Level::Error, 1, &[place(1, good); 101]),
+        remark(
+            wire::Level::Warning,
+            2,
+            &[
+                place(0, good),
+                place(7, good),
+                place(2, [f64::NAN, 20.0, 40.0, 50.0]),
+                place(2, [20.0, 20.0, f64::INFINITY, 50.0]),
+                place(2, [200.0, 20.0, 300.0, 50.0]),
+                place(2, [40.0, 50.0, 20.0, 20.0]),
+            ],
+        ),
+        remark(wire::Level::Note, 3, &[place(1, good)]),
+    ];
+    switches.makes(move |reach| wrapped::give(reach, &given, remarks.clone()));
+    bench.open(w, "a.wrapped", &wrapped::wrap(&pdf));
+    bench.settle();
+    assert_eq!(bench.message(), None);
+    let Content::List(rows) = bench.section(w, "view.messages") else {
+        panic!("a list");
+    };
+    // The rows about the file, each with the number it runs with and its note, then the texts under
+    // them with theirs.
+    let number = |run: &ifpdf_view_commands::Invocation| {
+        assert_eq!(run.id, "remarks.show");
+        run.settings["remark"].as_u64()
+    };
+    let told: Vec<(Option<u64>, Option<String>)> = (rows.iter().skip(1))
+        .take_while(|row| !matches!(row, Content::Heading { .. }))
+        .map(|row| match row {
+            Content::Row { items, run, .. } => {
+                let note = items.iter().find_map(|item| match item {
+                    Content::Note(Text::Message { key, args }) => {
+                        let english = Language::ENGLISH;
+                        (bench.registrar.text_tables()).get(&english, key, args)
+                    }
+                    _ => None,
+                });
+                (run.as_ref().and_then(number), note)
+            }
+            Content::Under { run, .. } => (number(run), None),
+            Content::Whole(_) => (None, None),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let places = Some("100+ places".to_string());
+    assert_eq!(
+        told,
+        [
+            (Some(1), places),
+            (Some(1), None),
+            (Some(2), None),
+            (Some(2), None),
+            (None, None),
+        ]
+    );
+
+    bench.run(
+        w,
+        "window.drawer",
+        json!({ "id": "view.messages", "open": true }),
+    );
+    bench.run(w, "remarks.show", json!({ "remark": 2 }));
+    bench.settle();
+    assert_eq!(bench.session.view(w).expect("the window").page(), 2);
+    let mut overlay = ifpdf_view_commands::Overlay::default();
+    bench.session.omitted_overlay(w, &mut overlay);
+    let [left, bottom, right, top] = good;
+    let corners = [[left, bottom], [right, bottom], [right, top], [left, top]];
+    let bold = ifpdf_view_commands::Shape::Frame {
+        corners,
+        strong: true,
+    };
+    assert_eq!(overlay.marks.last().map(|mark| &mark.shape), Some(&bold));
 }
 
 /// Document has the size and the format of the file, says of a PDF's version and claim that
