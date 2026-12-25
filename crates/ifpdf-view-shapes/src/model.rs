@@ -4,14 +4,13 @@
 use std::fmt;
 
 use crate::flatten::{self, Budget};
-use crate::{geom, planar, rings};
+use crate::{geom, rings};
 
 /// Points in a millimeter: a point is 1/72 inch, an inch 25.4 mm.
 pub const POINTS_PER_MM: f64 = 72.0 / 25.4;
 
-/// Points within this distance are one point, and a point this near a segment splits it,
-/// mm.
-pub(crate) const SNAP_MM: f64 = 0.05;
+/// Points within this distance are one point, and a point this near a segment splits it, mm.
+pub const SNAP_MM: f64 = 0.05;
 /// Two edges within this distance of each other share a stretch; a line this near a stretch lies
 /// on it, mm.
 pub const SHARE_MM: f64 = 0.1;
@@ -29,11 +28,11 @@ pub const FLATNESS_MM: f64 = 0.01;
 pub const KEY_MM: f64 = 0.01;
 /// The largest coordinate taken, points (3.5 km): beyond it the input is broken.
 pub(crate) const MAX_COORDINATE: f64 = 1.0e7;
-/// The most segments after flattening a structure's dividing lines.
+/// The most segments the lines taken together may have after flattening.
 pub const MAX_SEGMENTS: usize = 1_000_000;
-/// The most edges after splitting the dividing lines at their crossings.
+/// The most edges after splitting the lines at their crossings.
 pub(crate) const MAX_EDGES: usize = 4_000_000;
-/// The most ring points in one call of [`Panel::from_rings`] or [`Structure::with_panels`].
+/// The most points the closed rings of one call may have, all together.
 pub const MAX_RING_POINTS: usize = 1_000_000;
 /// The work a search over pairs may do (principle 8), in pairs of boxes, points and lines
 /// examined: this many for each item searched (a segment, an edge, a ring point)...
@@ -502,7 +501,7 @@ impl Structure {
     /// The structure of a die drawn as lines: the lines that cut or fold divide the
     /// board into panels; every line stays in `lines`.
     pub fn from_lines(lines: Vec<Line>) -> Result<Structure, ShapeError> {
-        let panels = planar::panels_from_lines(&lines)?;
+        let panels = rings::panels_from_lines(&lines)?;
         Ok(Structure::new(lines, panels, PanelsFrom::FoundFromLines))
     }
 
@@ -583,21 +582,21 @@ pub fn coordinate_ok(p: Point) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.x.abs() <= MAX_COORDINATE && p.y.abs() <= MAX_COORDINATE
 }
 
+/// Every coordinate of the path within the bounds.
+pub(crate) fn check_path(path: &Path) -> Result<(), ShapeError> {
+    let ok = path.0.iter().all(|seg| match *seg {
+        Segment::MoveTo(p) | Segment::LineTo(p) => coordinate_ok(p),
+        Segment::CurveTo(a, b, c) => coordinate_ok(a) && coordinate_ok(b) && coordinate_ok(c),
+        Segment::Close => true,
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(ShapeError::Coordinate)
+    }
+}
+
 /// Every coordinate of every line within the bounds.
 pub(crate) fn check_lines(lines: &[Line]) -> Result<(), ShapeError> {
-    for line in lines {
-        for seg in &line.path.0 {
-            let ok = match *seg {
-                Segment::MoveTo(p) | Segment::LineTo(p) => coordinate_ok(p),
-                Segment::CurveTo(a, b, c) => {
-                    coordinate_ok(a) && coordinate_ok(b) && coordinate_ok(c)
-                }
-                Segment::Close => true,
-            };
-            if !ok {
-                return Err(ShapeError::Coordinate);
-            }
-        }
-    }
-    Ok(())
+    lines.iter().try_for_each(|line| check_path(&line.path))
 }

@@ -1,55 +1,151 @@
-//! Panels from the lines: the plane graph of the lines that cut or fold, its faces,
-//! and the pieces they make.
+//! The plane graph of lines: where they meet and cross, the faces they bound, the components those
+//! faces hold, and what lies on each side of every edge.
 
 use std::collections::HashMap;
 
 use crate::flatten::{self, Budget};
-use crate::geom::{self, Bbox, UnionFind, Work};
+use crate::geom::{self, Bbox, UnionFind, Work, clean_ring};
 use crate::model::{
-    Line, LineRole, MAX_EDGES, MAX_SEGMENTS, Panel, Point, Polygon, SNAP_MM, ShapeError,
-    check_lines, pt,
+    MAX_EDGES, MAX_SEGMENTS, Path, Point, Polygon, SNAP_MM, ShapeError, check_path, pt,
 };
-use crate::rings::clean_ring;
 
-/// A straight piece of a dividing line.
+/// The plane graph of a set of lines: the points where they meet,
+/// the edges between those points, the faces the edges bound, and the connected components of the
+/// edges that bound them.
+///
+/// **What counts.** Points of the lines within [`SNAP_MM`] of each other are one, a point this
+/// near a line splits it, and lines that cross split each other. An edge with one ring on both of
+/// its sides, a free end or a bridge between two rings, divides nothing: it stays in `edges`, but
+/// the faces, the components and the sides are those of the graph without such edges. So the ring
+/// of a face does not run along a free end, and two rings joined by a bridge are two components.
+///
+/// **The order** is a promise: the same lines in the same order give the same graph, so a caller
+/// may keep the index of a point, an edge, a face or a component. Each field states its own. In
+/// every ring no point is repeated next to itself, the last and the first included.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Graph {
+    /// The points, in the order the lines, walked as given, first reach them. Each stands at the
+    /// least, by x and then by y, of the points it joins, so it does not move when the lines come
+    /// in another order. A point may have no edge: a piece of a line whose two ends join leaves
+    /// one.
+    pub points: Vec<Point>,
+    /// The edges, in the order the lines first run along them. Lines that run over one another
+    /// share one edge.
+    pub edges: Vec<Edge>,
+    /// The bounded faces, by the lowest edge of their ring; of two faces with the same lowest
+    /// edge, the one on its left comes first.
+    pub faces: Vec<Face>,
+    /// The connected components, by the lowest edge of their outer ring; of two with the same
+    /// lowest edge, the one whose outer ring has it on its left comes first.
+    pub components: Vec<Component>,
+}
+
+/// An edge of a [`Graph`]: a straight piece between two of its points, not split further. Where
+/// points lie about [`SNAP_MM`] apart, a point of the graph may still lie on it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Edge {
+    /// The index in [`Graph::points`] of the end the lines reached first; always less than `b`.
+    pub a: usize,
+    /// The index of the other end.
+    pub b: usize,
+    /// The bits of every line that runs along the edge, joined; 0 where all of them are plain.
+    pub bits: u32,
+    /// What lies on the left, going from `a` to `b`.
+    pub left: Side,
+    /// What lies on the right, going from `a` to `b`.
+    pub right: Side,
+}
+
+/// What lies on one side of an [`Edge`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Side {
+    /// The bounded face of this index in [`Graph::faces`]; on the outer side of a component that
+    /// lies in a face, that face.
+    Face(usize),
+    /// The unbounded outside, and it alone.
+    Outside,
+    /// Nothing the graph names, by one of two causes. The edge has the same on both of its sides,
+    /// being a free end or a bridge: then both sides are `None`. Or a ring lies there that is
+    /// neither a face nor the outside of its component: such rings come where lines pass each
+    /// other nearer than [`SNAP_MM`], for a crossing that near to an end is not cut and the rings
+    /// overlap. Then `None` may stand on one side alone.
+    None,
+}
+
+/// A bounded face of a [`Graph`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Face {
+    /// The outline, counterclockwise. It begins with the lowest edge of the ring: from its `a`
+    /// where the face is on the edge's left, from its `b` where it is on the right.
+    pub ring: Polygon,
+    /// The components that lie in the face, by their index in [`Graph::components`], ascending.
+    /// Their outer rings are the holes of the face.
+    pub components: Vec<usize>,
+}
+
+/// A connected component of a [`Graph`]: edges joined to one another, the free ends and the
+/// bridges left out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Component {
+    /// The outer ring, clockwise. It begins with the lowest edge of the ring: from its `a` where
+    /// the outside of the component is on the edge's left, from its `b` where it is on the right.
+    /// Where points lie about [`SNAP_MM`] apart, the ring may be flat: it has no area, so no
+    /// direction, and no face in it.
+    pub ring: Polygon,
+    /// The face the component lies in, the smallest one around it; `None` in the unbounded
+    /// outside.
+    pub around: Option<usize>,
+}
+
+impl Graph {
+    /// The graph of `lines`, each a path and bits of the caller's own, which come back on the
+    /// edges the line runs along: the graph gives them no meaning, and a line of bits 0 is a line
+    /// like any other. Curves are flattened first.
+    ///
+    /// **The bounds.** Every coordinate of every line is checked before the first line is
+    /// flattened, so lines with both a bad coordinate and too many segments are refused as
+    /// [`ShapeError::Coordinate`]. [`ShapeError::TooLarge`] refuses more than [`MAX_SEGMENTS`]
+    /// segments after flattening, more than four million edges after splitting, and lines piled
+    /// over one another so that the search for the crossings and for the faces around the
+    /// components goes over the [`Work`] allowed for that many segments.
+    pub fn new<'a>(lines: impl IntoIterator<Item = (&'a Path, u32)>) -> Result<Graph, ShapeError> {
+        let lines: Vec<(&Path, u32)> = lines.into_iter().collect();
+        for (path, _) in &lines {
+            check_path(path)?;
+        }
+        let segs = pieces(&lines)?;
+        // One bound on the pairs both searches examine: the pieces' and the faces' (principle 8).
+        let mut work = Work::for_items(segs.len());
+        let too_large = || ShapeError::TooLarge {
+            segments: segs.len(),
+        };
+        let net = plane_graph(&segs, pt(SNAP_MM), &mut work)?;
+        divide(net, &mut work).ok_or_else(too_large)
+    }
+}
+
+/// A straight piece of a line, with the line's bits.
 struct Seg {
     a: Point,
     b: Point,
-    fold: bool,
+    bits: u32,
 }
 
-/// The plane graph: vertices, and edges as pairs of vertices with whether a fold line lies on
-/// them.
-struct Graph {
+/// The points and the edges as the search finds them: an edge is a pair of points and its bits,
+/// for its sides are known only once the faces are.
+struct Net {
     points: Vec<Point>,
-    edges: Vec<(usize, usize, bool)>,
+    edges: Vec<(usize, usize, u32)>,
 }
 
-pub(crate) fn panels_from_lines(lines: &[Line]) -> Result<Vec<Panel>, ShapeError> {
-    check_lines(lines)?;
-    let segs = pieces(lines)?;
-    // One bound on the pairs both searches examine: the pieces' and the faces' (principle 8).
-    let mut work = Work::for_items(segs.len());
-    let too_large = || ShapeError::TooLarge {
-        segments: segs.len(),
-    };
-    let graph = plane_graph(&segs, pt(SNAP_MM), &mut work)?;
-    panels(&graph, &mut work).ok_or_else(too_large)
-}
-
-/// The straight pieces of the lines that cut or fold, pieces of no length dropped.
-fn pieces(lines: &[Line]) -> Result<Vec<Seg>, ShapeError> {
+/// The straight pieces of the lines, pieces of no length dropped.
+fn pieces(lines: &[(&Path, u32)]) -> Result<Vec<Seg>, ShapeError> {
     let mut budget = Budget::new(MAX_SEGMENTS);
     let mut segs = Vec::new();
-    for line in lines {
-        let fold = match line.kind.role() {
-            LineRole::Mark => continue,
-            LineRole::Cut => false,
-            LineRole::Fold => true,
-        };
-        flatten::walk(&line.path, &mut budget, &mut |a, b| {
+    for &(path, bits) in lines {
+        flatten::walk(path, &mut budget, &mut |a, b| {
             if a != b {
-                segs.push(Seg { a, b, fold });
+                segs.push(Seg { a, b, bits });
             }
         })?;
     }
@@ -103,8 +199,8 @@ fn cuts(s: &Seg, t: &Seg, ends: [usize; 4], snap: f64, out: &mut Vec<(bool, f64,
 }
 
 /// The plane graph of the pieces: crossings and near ends split the pieces, points within
-/// `snap` are one, a piece over another is one edge (a fold edge if a fold piece is among them).
-fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Graph, ShapeError> {
+/// `snap` are one, a piece over another is one edge with the bits of both.
+fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Net, ShapeError> {
     let too_large = || ShapeError::TooLarge {
         segments: segs.len(),
     };
@@ -175,7 +271,7 @@ fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Graph, ShapeE
         grid.entry((cx, cy)).or_default().push(i);
     }
     // Each snapped set stands at its smallest point by (x, y): the same for any order of the
-    // lines, so a hinge key does not move when the drawing comes in another order.
+    // lines, so a point does not move when they come in another order.
     let mut least: HashMap<usize, Point> = HashMap::new();
     for (i, p) in points.iter().enumerate() {
         let root = uf.find(i);
@@ -200,7 +296,7 @@ fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Graph, ShapeE
     };
 
     let mut index: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut edges: Vec<(usize, usize, bool)> = Vec::new();
+    let mut edges: Vec<(usize, usize, u32)> = Vec::new();
     for (i, (s, list)) in segs.iter().zip(splits.iter_mut()).enumerate() {
         list.push((0.0, 2 * i));
         list.push((1.0, 2 * i + 1));
@@ -215,19 +311,19 @@ fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Graph, ShapeE
                 match index.get(&key) {
                     Some(&e) => {
                         if let Some(edge) = edges.get_mut(e) {
-                            edge.2 |= s.fold;
+                            edge.2 |= s.bits;
                         }
                     }
                     None => {
                         index.insert(key, edges.len());
-                        edges.push((key.0, key.1, s.fold));
+                        edges.push((key.0, key.1, s.bits));
                     }
                 }
             }
             prev = Some(v);
         }
     }
-    Ok(Graph {
+    Ok(Net {
         points: vertices,
         edges,
     })
@@ -241,7 +337,7 @@ struct Cycles {
 
 /// Half-edge `2e` runs from an edge's first vertex to its second, `2e + 1` back. Each cycle keeps
 /// its face on the left: a bounded face runs counterclockwise, a component's outside clockwise.
-fn trace(g: &Graph, alive: &[bool]) -> Cycles {
+fn trace(g: &Net, alive: &[bool]) -> Cycles {
     let n_half = g.edges.len() * 2;
     let ends = |h: usize| -> Option<(usize, usize)> {
         let &(u, v, _) = g.edges.get(h / 2)?;
@@ -305,26 +401,18 @@ fn trace(g: &Graph, alive: &[bool]) -> Cycles {
     Cycles { of_half, rings }
 }
 
-/// What lies on one side of a half-edge.
-#[derive(Clone, Copy, PartialEq)]
-enum Side {
-    Face(usize),
-    Unbounded,
-    None,
-}
-
-/// The panels of the plane graph; `None` when the search for the face around each component
-/// goes over its work.
-fn panels(g: &Graph, work: &mut Work) -> Option<Vec<Panel>> {
-    // Edges with one face on both sides divide nothing: free ends and bridges.
+/// The faces and the components of the plane graph, and the sides of its edges; `None` when the
+/// search for the face around each component goes over its work.
+fn divide(g: Net, work: &mut Work) -> Option<Graph> {
+    // Edges with one ring on both sides divide nothing: free ends and bridges.
     let mut alive = vec![true; g.edges.len()];
-    let first = trace(g, &alive);
+    let first = trace(&g, &alive);
     for (e, slot) in alive.iter_mut().enumerate() {
         if first.of_half.get(2 * e) == first.of_half.get(2 * e + 1) {
             *slot = false;
         }
     }
-    let cycles = trace(g, &alive);
+    let cycles = trace(&g, &alive);
     let ring_points = |ring: &[usize]| -> Vec<Point> {
         ring.iter()
             .filter_map(|&v| g.points.get(v).copied())
@@ -362,9 +450,9 @@ fn panels(g: &Graph, work: &mut Work) -> Option<Vec<Panel>> {
     let faces: Vec<usize> = (0..cycles.rings.len())
         .filter(|&c| !is_outside(c) && areas.get(c).is_some_and(|&a| a > 0.0))
         .collect();
-    let mut face_of_cycle: Vec<Side> = vec![Side::None; cycles.rings.len()];
+    let mut side_of_cycle: Vec<Side> = vec![Side::None; cycles.rings.len()];
     for (f, &c) in faces.iter().enumerate() {
-        if let Some(slot) = face_of_cycle.get_mut(c) {
+        if let Some(slot) = side_of_cycle.get_mut(c) {
             *slot = Side::Face(f);
         }
     }
@@ -429,80 +517,50 @@ fn panels(g: &Graph, work: &mut Work) -> Option<Vec<Panel>> {
     if found.is_err() {
         return None;
     }
-    let mut holes: Vec<Vec<usize>> = vec![Vec::new(); faces.len()];
-    for (o, &oc) in outsides.iter().enumerate() {
-        let side = match around.get(o).copied().flatten() {
-            Some(f) => {
-                if let Some(h) = holes.get_mut(f) {
-                    h.push(oc);
-                }
-                Side::Face(f)
-            }
-            None => Side::Unbounded,
-        };
-        if let Some(slot) = face_of_cycle.get_mut(oc) {
-            *slot = side;
+    let ring_of = |c: usize| {
+        let ring = cycles.rings.get(c).map_or(&[][..], |r| r);
+        Polygon(clean_ring(&ring_points(ring)))
+    };
+    let mut in_face: Vec<Vec<usize>> = vec![Vec::new(); faces.len()];
+    let mut components = Vec::with_capacity(outsides.len());
+    for (k, (&c, &around)) in outsides.iter().zip(around.iter()).enumerate() {
+        if let Some(list) = around.and_then(|f| in_face.get_mut(f)) {
+            list.push(k);
         }
+        if let Some(slot) = side_of_cycle.get_mut(c) {
+            *slot = around.map_or(Side::Outside, Side::Face);
+        }
+        components.push(Component {
+            ring: ring_of(c),
+            around,
+        });
     }
-
-    // Faces joined across fold edges make a piece; a piece with no edge on the unbounded face
-    // is dropped.
-    let mut piece = UnionFind::new(faces.len());
-    let mut on_outside = vec![false; faces.len()];
     let side = |h: usize| {
-        cycles
-            .of_half
-            .get(h)
-            .and_then(|&c| face_of_cycle.get(c))
+        (cycles.of_half.get(h))
+            .and_then(|&c| side_of_cycle.get(c))
             .copied()
             .unwrap_or(Side::None)
     };
-    for (e, &(_, _, fold)) in g.edges.iter().enumerate() {
-        if !alive.get(e).copied().unwrap_or(false) {
-            continue;
-        }
-        match (side(2 * e), side(2 * e + 1)) {
-            (Side::Face(a), Side::Face(b)) if fold => piece.union(a, b),
-            (Side::Face(a), Side::Unbounded) | (Side::Unbounded, Side::Face(a)) => {
-                if let Some(slot) = on_outside.get_mut(a) {
-                    *slot = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut kept = vec![false; faces.len()];
-    for f in 0..faces.len() {
-        if on_outside.get(f).copied().unwrap_or(false) {
-            let root = piece.find(f);
-            if let Some(slot) = kept.get_mut(root) {
-                *slot = true;
-            }
-        }
-    }
-    let mut panels = Vec::new();
-    for (f, &c) in faces.iter().enumerate() {
-        if !kept.get(piece.find(f)).copied().unwrap_or(false) {
-            continue;
-        }
-        let Some(ring) = cycles.rings.get(c) else {
-            continue;
-        };
-        let outline = clean_ring(&ring_points(ring));
-        let holes = holes
-            .get(f)
-            .map(|hs| {
-                hs.iter()
-                    .filter_map(|&h| cycles.rings.get(h))
-                    .map(|r| Polygon(clean_ring(&ring_points(r))))
-                    .collect()
-            })
-            .unwrap_or_default();
-        panels.push(Panel {
-            outline: Polygon(outline),
-            holes,
-            allow_bleed: None,
-        });
-    }
-    Some(panels)
+    // An edge taken out is in no cycle of the second run, so both of its sides are `None`.
+    let edges = (g.edges.iter().enumerate())
+        .map(|(e, &(a, b, bits))| Edge {
+            a,
+            b,
+            bits,
+            left: side(2 * e),
+            right: side(2 * e + 1),
+        })
+        .collect();
+    let faces = (faces.iter().zip(in_face))
+        .map(|(&c, components)| Face {
+            ring: ring_of(c),
+            components,
+        })
+        .collect();
+    Some(Graph {
+        points: g.points,
+        edges,
+        faces,
+        components,
+    })
 }

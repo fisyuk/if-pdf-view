@@ -1,20 +1,55 @@
-//! Panels from closed rings: outlines and the holes inside them.
+//! Panels: from closed rings, outlines and the holes inside them; and from the lines, the faces of
+//! their plane graph.
 
-use crate::geom::{self, Bbox, Work};
-use crate::model::{MAX_RING_POINTS, Panel, Point, Polygon, ShapeError, coordinate_ok};
+use crate::geom::{self, Bbox, UnionFind, Work, clean_ring};
+use crate::model::{
+    Line, LineRole, MAX_RING_POINTS, Panel, Point, Polygon, ShapeError, check_lines, coordinate_ok,
+};
+use crate::planar::{Graph, Side};
 
-/// The ring without a point repeated next to itself, its end included.
-pub(crate) fn clean_ring(ring: &[Point]) -> Vec<Point> {
-    let mut out: Vec<Point> = Vec::with_capacity(ring.len());
-    for p in ring {
-        if out.last() != Some(p) {
-            out.push(*p);
+/// The bit of a line that joins the panels on its two sides; one that parts them has none.
+const JOINS: u32 = 1;
+
+/// The panels the lines bound: the faces of the graph of the lines that cut or fold. Panels joined
+/// across fold edges make a piece, and a piece with no edge on the unbounded outside is dropped.
+pub(crate) fn panels_from_lines(lines: &[Line]) -> Result<Vec<Panel>, ShapeError> {
+    // The marks too, though they are no part of the graph.
+    check_lines(lines)?;
+    let graph = Graph::new(lines.iter().filter_map(|line| match line.kind.role() {
+        LineRole::Mark => None,
+        LineRole::Cut => Some((&line.path, 0)),
+        LineRole::Fold => Some((&line.path, JOINS)),
+    }))?;
+    let mut piece = UnionFind::new(graph.faces.len());
+    let mut on_outside = vec![false; graph.faces.len()];
+    for edge in &graph.edges {
+        match (edge.left, edge.right) {
+            (Side::Face(a), Side::Face(b)) if edge.bits & JOINS != 0 => piece.union(a, b),
+            (Side::Face(a), Side::Outside) | (Side::Outside, Side::Face(a)) => {
+                if let Some(slot) = on_outside.get_mut(a) {
+                    *slot = true;
+                }
+            }
+            _ => {}
         }
     }
-    while out.len() > 1 && out.first() == out.last() {
-        out.pop();
+    let mut kept = vec![false; graph.faces.len()];
+    for (f, _) in on_outside.iter().enumerate().filter(|(_, out)| **out) {
+        if let Some(slot) = kept.get_mut(piece.find(f)) {
+            *slot = true;
+        }
     }
-    out
+    let components = &graph.components;
+    Ok((graph.faces.iter().enumerate())
+        .filter(|(f, _)| kept.get(piece.find(*f)).copied().unwrap_or(false))
+        .map(|(_, face)| Panel {
+            outline: face.ring.clone(),
+            holes: (face.components.iter())
+                .filter_map(|&c| components.get(c).map(|c| c.ring.clone()))
+                .collect(),
+            allow_bleed: None,
+        })
+        .collect())
 }
 
 /// The ring turned to run counterclockwise (`ccw`) or clockwise.

@@ -1,8 +1,9 @@
-//! Lines and the panels they bound: the plain types of
-//! a drawing of lines ([`Line`], [`Panel`], [`Structure`]), the panels found from the lines or
-//! from closed rings, and the geometry they stand on. View's own tools and the extensions share it:
-//! the stepped cut of Simulate Seamless Print (`ifpdf_view_qc`,
-//! `die`) stands on it.
+//! The plane graph of lines ([`Graph`]): the points where they meet and cross, the edges between
+//! them, the faces they bound, the components those faces hold, and what lies on each side of an
+//! edge, in an order a caller may stand on. With it the plain types of a drawing of lines
+//! ([`Line`], [`Panel`], [`Structure`]) and the geometry under both. View's own tools and the
+//! extensions share it: the stepped cut of Simulate Seamless Print
+//! stands on it.
 //!
 //! Everything lies in a flat space of its own, in points as a PDF counts them (1/72 inch), y up;
 //! millimeters only where a rule is stated in them, converted by [`POINTS_PER_MM`]. No file is
@@ -37,3 +38,4 @@ pub use model::{
     PanelsFrom, Path, Point, Polygon, PrintSide, Segment, ShapeError, Step, Structure,
     StructureError,
 };
+pub use planar::{Component, Edge, Face, Graph, Side};

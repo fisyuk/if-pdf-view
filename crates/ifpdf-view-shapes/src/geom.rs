@@ -45,7 +45,7 @@ impl Bbox {
     }
 
     /// Whether this box holds the other one whole.
-    pub(crate) fn contains(&self, o: &Bbox) -> bool {
+    pub fn contains(&self, o: &Bbox) -> bool {
         self.x0 <= o.x0 && self.y0 <= o.y0 && self.x1 >= o.x1 && self.y1 >= o.y1
     }
 }
@@ -112,7 +112,7 @@ pub fn nearest_on_segment(p: Point, a: Point, b: Point) -> (f64, f64) {
 }
 
 /// The ring's signed area by the shoelace formula: positive counterclockwise.
-pub(crate) fn signed_area(ring: &[Point]) -> f64 {
+pub fn signed_area(ring: &[Point]) -> f64 {
     let Some(first) = ring.first() else {
         return 0.0;
     };
@@ -123,6 +123,20 @@ pub(crate) fn signed_area(ring: &[Point]) -> f64 {
         prev = *p;
     }
     sum / 2.0
+}
+
+/// The ring without a point repeated next to itself, its end included.
+pub fn clean_ring(ring: &[Point]) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::with_capacity(ring.len());
+    for p in ring {
+        if out.last() != Some(p) {
+            out.push(*p);
+        }
+    }
+    while out.len() > 1 && out.first() == out.last() {
+        out.pop();
+    }
+    out
 }
 
 /// Whether `p` lies inside the ring, by the crossings of a ray to +x.
@@ -448,19 +462,21 @@ pub fn sweep_two(
     }
 }
 
-/// A union-find over indexes; the root of a set is its lowest index.
-pub(crate) struct UnionFind {
+/// Sets of indexes that are joined one pair at a time; the root of a set is its lowest index.
+pub struct UnionFind {
     parent: Vec<usize>,
 }
 
 impl UnionFind {
-    pub(crate) fn new(n: usize) -> UnionFind {
+    /// The indexes `0..n`, each a set of its own.
+    pub fn new(n: usize) -> UnionFind {
         UnionFind {
             parent: (0..n).collect(),
         }
     }
 
-    pub(crate) fn find(&mut self, mut x: usize) -> usize {
+    /// The root of the set `x` is in. An index out of `0..n` is its own.
+    pub fn find(&mut self, mut x: usize) -> usize {
         loop {
             let p = self.parent.get(x).copied().unwrap_or(x);
             if p == x {
@@ -474,7 +490,8 @@ impl UnionFind {
         }
     }
 
-    pub(crate) fn union(&mut self, a: usize, b: usize) {
+    /// Joins the sets of `a` and `b`.
+    pub fn union(&mut self, a: usize, b: usize) {
         let (ra, rb) = (self.find(a), self.find(b));
         let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
         if let Some(slot) = self.parent.get_mut(hi) {

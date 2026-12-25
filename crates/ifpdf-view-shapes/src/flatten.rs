@@ -58,7 +58,7 @@ fn cubic(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
 }
 
 /// Counts the pieces of a path, making none.
-pub(crate) fn count(path: &Path, budget: &mut Budget) -> Result<(), ShapeError> {
+pub fn count(path: &Path, budget: &mut Budget) -> Result<(), ShapeError> {
     walk(path, budget, &mut |_, _| {})
 }
 

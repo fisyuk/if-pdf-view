@@ -217,7 +217,7 @@ pub(crate) enum DieRead {
     Failed(String),
 }
 
-/// An ink read, kept with its document; `shape`: with the structure, so for a cut too.
+/// An ink read, kept with its document; `shape`: with its shape, so for a cut too.
 #[derive(Clone, Debug)]
 pub(crate) struct KeptDie {
     pub page: usize,
@@ -226,8 +226,8 @@ pub(crate) struct KeptDie {
     pub read: DieRead,
 }
 
-/// What an ink is read for: a document's page (from 1) and ink, and whether for its shape (the
-/// structure built) or its box alone.
+/// What an ink is read for: a document's page (from 1) and ink, and whether for its shape or
+/// its box alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DieKey {
     pub document: DocumentId,
@@ -256,7 +256,7 @@ pub(crate) enum DieState {
     Cut,
     /// The die line is being read: the repeat goes by the frame.
     Reading,
-    /// It has no panel, or its outlines hold under half the frame's area: `repeat-die-open`.
+    /// It has no face, or its outlines hold under half the frame's area: `repeat-die-open`.
     Open,
     /// It cannot be read: why.
     Failed(String),
@@ -302,15 +302,15 @@ pub(crate) fn frame_inks(view: &View) -> Vec<String> {
     technical
 }
 
-/// The cut of a die's panels in the view's points, through the page's device map: `None` with no
+/// The cut of a die's faces in the view's points, through the page's device map: `None` with no
 /// edge left.
 fn cut_of(die: &DieCut, device: [f64; 6]) -> Option<Cut> {
-    let panels: Vec<CutPanel> = (die.panels.iter())
-        .map(|panel| CutPanel {
-            outline: (panel.outline.0.iter())
+    let panels: Vec<CutPanel> = (die.faces.iter())
+        .map(|face| CutPanel {
+            outline: (face.outline.0.iter())
                 .map(|point| apply(device, [point.x, point.y]))
                 .collect(),
-            holes: (panel.holes.iter())
+            holes: (face.holes.iter())
                 .map(|hole| {
                     (hole.0.iter())
                         .map(|point| apply(device, [point.x, point.y]))
@@ -702,7 +702,7 @@ impl Session {
     }
 
     /// The reading kept for the window's document, `page` and `ink`. For a `shape` ask, a shape or
-    /// a staggered cut, only one read with the structure serves; one read with it serves a box ask
+    /// a staggered cut, only one read with its shape serves; one read with it serves a box ask
     /// too.
     pub(crate) fn kept_die(
         &self,
@@ -717,7 +717,7 @@ impl Session {
         Some(&kept.find(serves)?.read)
     }
 
-    /// The cut kept for the window's document, page and `ink`, read with the structure;
+    /// The cut kept for the window's document, page and `ink`, read with its shape;
     /// none while it is read or where it gives none.
     pub(crate) fn kept_cut(&self, view: &View, ink: &str) -> Option<Arc<Cut>> {
         match self.kept_die(view, view.page, ink, true)? {
@@ -931,7 +931,7 @@ impl Session {
     /// Starts the reading each repeating window waits for, the frame's ink first, then the die
     /// line's, one at a time, and stops one no longer asked there: another page, ink or document,
     /// or the shape asked of a read for the box. Where both wait on one ink, one read
-    /// with the structure serves both.
+    /// with its shape serves both.
     pub(super) fn schedule_dies(&mut self, jobs: &Jobs) -> bool {
         for job in &self.die_jobs {
             if !self.views.contains_key(&job.window) {
@@ -1046,7 +1046,7 @@ impl Session {
 
     /// Keeps an ink read with its document by the page and ink it was read for, the last [`DIES`],
     /// and treats the document's windows again; a read for the box alone does not take the place
-    /// of one with the structure. A stopped reading is begun again by the next poll where it is
+    /// of one with its shape. A stopped reading is begun again by the next poll where it is
     /// still asked.
     pub(super) fn apply_die(
         &mut self,

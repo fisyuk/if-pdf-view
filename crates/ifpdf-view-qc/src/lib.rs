@@ -7,7 +7,7 @@
 //! Window show what it reads. And the print of the highlights by three numbers (`flexo.rs`) or by
 //! a curve of the press read from a file (`curve.rs`), as a table of samples; and how far each
 //! ink stands from its place when the inks do not meet
-//! (`misregistration.rs`). And the inside of a die line, the panels one technical ink's lines bound
+//! (`misregistration.rs`). And the inside of a die line, the faces an ink's lines bound
 //! on a page (`die.rs`). And where a line of the Size Gauge catches the artwork's edge, on the
 //! page's painted edges (`edge.rs`). And the tree of the forms placed on a page with their layout
 //! data, which the Objects drawer shows (`layout.rs`). And the total coverage of a whole page at
@@ -41,7 +41,7 @@ pub mod snap;
 mod sums;
 
 pub use curve::{CURVE_BYTES, Curve, Of, Refused};
-pub use die::{DIE_TOLERANCE, DieCut, DieError, die_cut};
+pub use die::{DIE_TOLERANCE, DieCut, DieError, DieFace, die_cut};
 pub use edge::{
     ALONG, BUDGET, HALF, LEAST, REACH, SAME, Strip, TOLERANCE, caught, normal, strip_box,
 };

@@ -1785,7 +1785,6 @@ fn near_pair(a: [f64; 2], b: [f64; 2]) -> bool {
 
 
 
-
 #[test]
 fn the_frame_by_an_ink() {
     use crate::session::repeat::InkState;

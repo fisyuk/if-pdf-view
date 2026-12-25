@@ -1,37 +1,47 @@
-//! The inside of a die line: the panels the lines of one
-//! technical ink bound on a page, read through the engine's painted geometry and found by the
-//! planar graph of `ifpdf_view_shapes`.
+//! The inside of a die line: the faces the lines of one technical ink bound on a page, read through
+//! the engine's painted geometry and found by the plane graph of lines of `ifpdf_view_shapes`.
 //!
-//! Every ring the ink paints, a fill's outline and holes and a stroke's path, open or closed,
-//! becomes a fold line (`LineKind::Creasing`): one ink may carry creases with the cuts, and as cut
-//! lines a panel bounded by creases alone would drop out as waste. A fold kind joins a ring nested
-//! in a panel to the panel around it, so a window comes back as a panel of its own; a plotter cuts
-//! every ring it is given, so a window's own face is dropped here: a panel with no hole whose
-//! outline is a hole of another. A ring that holds other panels is no window, and the panels in
-//! it are kept; the face of an outer ring that encloses every panel and holds more than windows is
-//! the sheet's (the sheet's edge drawn in the ink), dropped, so the cut follows the cartons on it.
+//!
+//! - Every ring the ink paints, a fill's outline and holes and a stroke's path, open or closed, is
+//!   a line of one graph, and all of them are plain: one ink may carry creases with the cuts, so
+//!   no line of it is told from another.
+//! - Faces join across every edge; a joined set none of whose edges has the unbounded outside on
+//!   its other side is no part of the cut. A side the graph names nothing on does not lead out.
+//! - A face's outline is its ring, its holes are the outer rings of the components in it. A
+//!   component is no carton by itself.
+//! - A window's own face is dropped, for a plotter cuts every ring it is given: a face with no
+//!   hole whose outline is a hole of another. A ring that holds other faces is no window, and the
+//!   faces in it are kept. The sheet's face is dropped too, the sheet's edge being drawn in the
+//!   ink: it encloses every other face and holds more than windows. So the cut follows the cartons
+//!   on the sheet.
 
 use std::fmt;
 
 use ifpdf_geometry::{Options, PageGeometry, Ring};
 use ifpdf_host::Cancel;
-use ifpdf_view_shapes::{
-    Line, LineKind, Panel, Path, Point, Polygon, Segment, ShapeError, Structure,
-};
+use ifpdf_view_shapes::geom::{Bbox, UnionFind, point_in_ring};
+use ifpdf_view_shapes::{Graph, Path, Point, Polygon, Segment, ShapeError, Side};
 
 /// The tolerance the die's curves are flattened to, in points: a third of a pixel at 4608 ppi.
 pub const DIE_TOLERANCE: f64 = 0.005;
 
-/// The inside of a die line on one page: its panels, in the page's default user space (points,
+/// The inside of a die line on one page: its faces, in the page's default user space (points,
 /// y up), neither the sheet's face nor a window's own face. The cut is their union, each outline
 /// less its holes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DieCut {
-    pub panels: Vec<Panel>,
+    pub faces: Vec<DieFace>,
     /// The box of every point of every ring the ink paints, a fill's outlines and holes and a
     /// stroke's paths, `[x0, y0, x1, y1]` in default user space; `None` where it paints none. A
     /// stroke's width is not in it.
     pub bounds: Option<[f64; 4]>,
+}
+
+/// A face the lines of a die bound: its outline, counterclockwise, and the holes in it, clockwise.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DieFace {
+    pub outline: Polygon,
+    pub holes: Vec<Polygon>,
 }
 
 /// Why a die line could not be read.
@@ -46,8 +56,8 @@ pub enum DieError {
     Page(usize),
     /// A name that is no PDF name's spelling: the refusal's text.
     Name(String),
-    /// The structure's refusal.
-    Structure(ShapeError),
+    /// The refusal of the plane graph of the ink's lines.
+    Shapes(ShapeError),
 }
 
 impl fmt::Display for DieError {
@@ -57,7 +67,7 @@ impl fmt::Display for DieError {
             DieError::Engine { code, text } => write!(f, "{text} ({code})"),
             DieError::Page(page) => write!(f, "there is no page {page}"),
             DieError::Name(text) => f.write_str(text),
-            DieError::Structure(error) => error.fmt(f),
+            DieError::Shapes(error) => error.fmt(f),
         }
     }
 }
@@ -78,7 +88,7 @@ fn refused(error: ifpdf_geometry::Error, cancel: &Cancel) -> DieError {
 
 /// The die line of `ink` (the View's name of an ink, `#xx` escapes read back to bytes) on `page`
 /// (from 1): every path painted in it, its optional content off included, its text, images and
-/// shadings skipped. With `shape` false its box alone: no structure is built, and no panel comes.
+/// shadings skipped. With `shape` false its box alone: no graph is built, and no face comes.
 pub fn die_cut(
     document: &ifpdf_model::Document,
     page: usize,
@@ -110,7 +120,7 @@ pub fn die_cut(
             }));
         }
         if shape {
-            lines.push(fold_line(ring));
+            lines.push(path_of(ring));
         }
     }
     if crate::stopped(cancel) {
@@ -118,22 +128,22 @@ pub fn die_cut(
     }
     if !shape {
         return Ok(DieCut {
-            panels: Vec::new(),
+            faces: Vec::new(),
             bounds,
         });
     }
-    let structure = Structure::from_lines(lines).map_err(DieError::Structure)?;
+    let graph = graph_of(&lines)?;
     if crate::stopped(cancel) {
         return Err(DieError::Canceled);
     }
     Ok(DieCut {
-        panels: drop_windows(structure.panels),
+        faces: drop_windows(faces_of(graph)),
         bounds,
     })
 }
 
-/// A ring of the engine as a fold line.
-fn fold_line(ring: &Ring) -> Line {
+/// A ring of the engine as a path.
+fn path_of(ring: &Ring) -> Path {
     let mut segments = Vec::with_capacity(ring.points.len() + 1);
     for (index, &[x, y]) in ring.points.iter().enumerate() {
         let point = Point { x, y };
@@ -146,53 +156,91 @@ fn fold_line(ring: &Ring) -> Line {
     if ring.closed {
         segments.push(Segment::Close);
     }
-    Line {
-        kind: LineKind::Creasing,
-        path: Path(segments),
-        ink: None,
-        layer: None,
-    }
+    Path(segments)
 }
 
-/// The panels less the sheet's face and each window's own face.
-fn drop_windows(panels: Vec<Panel>) -> Vec<Panel> {
-    let boxed: Vec<(&Panel, [f64; 4])> = (panels.iter())
-        .map(|panel| (panel, bounds(&panel.outline)))
+/// The plane graph of an ink's lines, all of them plain.
+fn graph_of(lines: &[Path]) -> Result<Graph, DieError> {
+    Graph::new(lines.iter().map(|line| (line, 0))).map_err(DieError::Shapes)
+}
+
+/// The faces of the graph an edge leads out of, straight or through their neighbors, each with the
+/// outer rings of its components for holes.
+fn faces_of(graph: Graph) -> Vec<DieFace> {
+    let mut joined = UnionFind::new(graph.faces.len());
+    let mut on_outside = vec![false; graph.faces.len()];
+    for edge in &graph.edges {
+        match (edge.left, edge.right) {
+            (Side::Face(a), Side::Face(b)) => joined.union(a, b),
+            (Side::Face(a), Side::Outside) | (Side::Outside, Side::Face(a)) => {
+                if let Some(slot) = on_outside.get_mut(a) {
+                    *slot = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut kept = vec![false; graph.faces.len()];
+    for (index, _) in on_outside.iter().enumerate().filter(|(_, out)| **out) {
+        if let Some(slot) = kept.get_mut(joined.find(index)) {
+            *slot = true;
+        }
+    }
+    // A component lies in one face at most, so its ring is moved, not copied.
+    let mut rings: Vec<Option<Polygon>> = (graph.components.into_iter())
+        .map(|component| Some(component.ring))
         .collect();
-    // A hole's own face: a panel with no hole whose outline has the hole's points and their count.
+    // The joined sets no edge leads out of are dropped, needless as it looks: on a clean drawing
+    // every face reaches the outside, but rings that overlap within the snap leave faces with no
+    // way to it, and artwork drawn in the ink has such rings.
+    (graph.faces.into_iter().enumerate())
+        .filter(|(index, _)| kept.get(joined.find(*index)).copied().unwrap_or(false))
+        .map(|(_, face)| DieFace {
+            outline: face.ring,
+            holes: (face.components.iter())
+                .filter_map(|&index| rings.get_mut(index).and_then(Option::take))
+                .collect(),
+        })
+        .collect()
+}
+
+/// The faces less the sheet's face and each window's own face.
+fn drop_windows(faces: Vec<DieFace>) -> Vec<DieFace> {
+    let boxed: Vec<(&DieFace, Bbox)> = (faces.iter())
+        .map(|face| (face, Bbox::of_points(&face.outline.0)))
+        .collect();
+    // A hole's own face: a face with no hole whose outline has the hole's points and their count.
     let own = |hole: &Polygon| -> Option<usize> {
-        let around = bounds(hole);
-        boxed.iter().position(|(panel, own)| {
+        let around = Bbox::of_points(&hole.0);
+        boxed.iter().position(|(face, own)| {
             *own == around
-                && panel.holes.is_empty()
-                && panel.outline.0.len() == hole.0.len()
-                && panel.outline.0.iter().all(|point| hole.0.contains(point))
+                && face.holes.is_empty()
+                && face.outline.0.len() == hole.0.len()
+                && face.outline.0.iter().all(|point| hole.0.contains(point))
         })
     };
-    let encloses = |index: usize, panel: &Panel| {
-        let holes: Vec<(&Polygon, [f64; 4])> = panel
-            .holes
-            .iter()
-            .map(|hole| (hole, bounds(hole)))
+    let encloses = |index: usize, face: &DieFace| {
+        let holes: Vec<(&Polygon, Bbox)> = (face.holes.iter())
+            .map(|hole| (hole, Bbox::of_points(&hole.0)))
             .collect();
         (boxed.iter().enumerate())
             .filter(|(other, _)| *other != index)
             .all(|(_, (other, inner))| {
                 (holes.iter())
-                    .any(|(hole, around)| within(*inner, *around) && in_hole(&other.outline, hole))
+                    .any(|(hole, around)| around.contains(inner) && in_hole(&other.outline, hole))
             })
     };
-    let sheet = (boxed.iter().enumerate()).position(|(index, (panel, _))| {
-        panel.holes.iter().any(|hole| own(hole).is_none()) && encloses(index, panel)
+    let sheet = (boxed.iter().enumerate()).position(|(index, (face, _))| {
+        face.holes.iter().any(|hole| own(hole).is_none()) && encloses(index, face)
     });
     let mut dropped: Vec<usize> = sheet.into_iter().collect();
-    for (index, (panel, _)) in boxed.iter().enumerate() {
+    for (index, (face, _)) in boxed.iter().enumerate() {
         if Some(index) != sheet {
-            dropped.extend(panel.holes.iter().filter_map(own));
+            dropped.extend(face.holes.iter().filter_map(own));
         }
     }
-    (panels.into_iter().enumerate())
-        .filter_map(|(index, panel)| (!dropped.contains(&index)).then_some(panel))
+    (faces.into_iter().enumerate())
+        .filter_map(|(index, face)| (!dropped.contains(&index)).then_some(face))
         .collect()
 }
 
@@ -200,57 +248,22 @@ fn drop_windows(panels: Vec<Panel>) -> Vec<Panel> {
 /// crossing count, for components do not cross; with none, the outline is the hole's own face.
 fn in_hole(outline: &Polygon, hole: &Polygon) -> bool {
     match (outline.0.iter()).find(|point| !hole.0.contains(point)) {
-        Some(point) => crossings(&hole.0, *point),
+        Some(point) => point_in_ring(*point, &hole.0),
         None => true,
     }
-}
-
-/// Whether `point` lies inside `ring` by the crossing count, half-open.
-pub(crate) fn crossings(ring: &[Point], point: Point) -> bool {
-    let mut inside = false;
-    let count = ring.len();
-    for index in 0..count {
-        let (Some(a), Some(b)) = (ring.get(index), ring.get((index + 1) % count)) else {
-            continue;
-        };
-        if (a.y > point.y) != (b.y > point.y) {
-            let x = a.x + (point.y - a.y) / (b.y - a.y) * (b.x - a.x);
-            if point.x < x {
-                inside = !inside;
-            }
-        }
-    }
-    inside
-}
-
-/// A ring's box: left, bottom, right, top.
-fn bounds(ring: &Polygon) -> [f64; 4] {
-    ring.0.iter().fold(
-        [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ],
-        |[l, b, r, t], p| [l.min(p.x), b.min(p.y), r.max(p.x), t.max(p.y)],
-    )
-}
-
-/// Whether box `inner` lies within box `outer`, edges included.
-fn within(inner: [f64; 4], outer: [f64; 4]) -> bool {
-    inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
 }
 
 #[cfg(test)]
 mod tests {
     //! the die of `staggered_pdf()` through the engine's walk,
-    //! `ink` and the structure's panels.
+    //! `ink` and the faces of the graph.
 
     use super::*;
     use ifpdf_view_document::Document;
     use ifpdf_view_document::testing::{
         STAGGERED_DIE, STAGGERED_PAGE, STAGGERED_TRIM, STAGGERED_WINDOW, staggered_pdf,
     };
+    use ifpdf_view_shapes::model::pt;
 
     fn read(page: usize, ink: &str) -> Result<DieCut, DieError> {
         let document = Document::open(staggered_pdf()).expect("the sample opens");
@@ -276,10 +289,10 @@ mod tests {
         bounds.is_some_and(|got| got.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6))
     }
 
-    /// page 1's die read for its box alone: no panel, the box of its outline,
+    /// page 1's die read for its box alone: no face, the box of its outline,
     /// the stroke's width not in it, y up.
     #[test]
-    fn the_box_alone_builds_no_structure() {
+    fn the_box_alone_builds_no_graph() {
         let document = Document::open(staggered_pdf()).expect("the sample opens");
         let cut = die_cut(
             document.engine().expect("a PDF"),
@@ -289,7 +302,7 @@ mod tests {
             &Cancel::new(),
         );
         let cut = cut.expect("page 1 reads");
-        assert!(cut.panels.is_empty(), "{cut:?}");
+        assert!(cut.faces.is_empty(), "{cut:?}");
         assert!(near(cut.bounds, die_box()), "{:?}", cut.bounds);
     }
 
@@ -302,11 +315,11 @@ mod tests {
         }
     }
 
-    /// Whether the cut holds `point`: a panel's outline does and none of its holes.
+    /// Whether the cut holds `point`: a face's outline does and none of its holes.
     fn holds(cut: &DieCut, point: Point) -> bool {
-        (cut.panels.iter()).any(|panel| {
-            crossings(&panel.outline.0, point)
-                && !panel.holes.iter().any(|hole| crossings(&hole.0, point))
+        (cut.faces.iter()).any(|face| {
+            point_in_ring(point, &face.outline.0)
+                && !face.holes.iter().any(|hole| point_in_ring(point, &hole.0))
         })
     }
 
@@ -379,8 +392,8 @@ mod tests {
     #[test]
     fn one_closed_path_in_a_hidden_layer_cuts_with_its_window_out() {
         let cut = read(1, "Die cut").expect("page 1 reads");
-        assert_eq!(cut.panels.len(), 1, "{cut:?}");
-        assert_eq!(cut.panels[0].holes.len(), 1, "the window");
+        assert_eq!(cut.faces.len(), 1, "{cut:?}");
+        assert_eq!(cut.faces[0].holes.len(), 1, "the window");
         assert!(near(cut.bounds, die_box()), "the box: {:?}", cut.bounds);
         compare(&cut, 1);
         let escaped = read(1, "Die#20cut").expect("the escaped name reads");
@@ -399,26 +412,21 @@ mod tests {
         let [l, t, r, b] = STAGGERED_TRIM;
         let (a, c) = (user(l, t), user(r, b));
         let frame = ((c.x - a.x) * (a.y - c.y)).abs();
-        let outlines: f64 = cut.panels.iter().map(|p| area(&p.outline)).sum();
-        assert!(!cut.panels.is_empty(), "the strip, the square, the window");
+        let outlines: f64 = cut.faces.iter().map(|f| area(&f.outline)).sum();
+        assert!(!cut.faces.is_empty(), "the strip, the square, the window");
         assert!(outlines < frame / 10.0, "{outlines} of {frame}");
     }
 
     /// A closed rectangle of the ink, in points.
-    fn rectangle(l: f64, b: f64, r: f64, t: f64) -> Line {
+    fn rectangle(l: f64, b: f64, r: f64, t: f64) -> Path {
         let at = |x, y| Point { x, y };
-        Line {
-            kind: LineKind::Creasing,
-            path: Path(vec![
-                Segment::MoveTo(at(l, b)),
-                Segment::LineTo(at(r, b)),
-                Segment::LineTo(at(r, t)),
-                Segment::LineTo(at(l, t)),
-                Segment::Close,
-            ]),
-            ink: None,
-            layer: None,
-        }
+        Path(vec![
+            Segment::MoveTo(at(l, b)),
+            Segment::LineTo(at(r, b)),
+            Segment::LineTo(at(r, t)),
+            Segment::LineTo(at(l, t)),
+            Segment::Close,
+        ])
     }
 
     #[test]
@@ -430,9 +438,9 @@ mod tests {
             [280.0, 120.0, 320.0, 160.0],
         );
         let lines = [sheet, a, b, window].map(|[l, b, r, t]| rectangle(l, b, r, t));
-        let structure = Structure::from_lines(lines.to_vec()).expect("the lines bound panels");
+        let graph = graph_of(&lines).expect("the lines bound faces");
         let cut = DieCut {
-            panels: drop_windows(structure.panels),
+            faces: drop_windows(faces_of(graph)),
             bounds: None,
         };
         let inside = |[l, b, r, t]: [f64; 4], x: f64, y: f64| x > l && x < r && y > b && y < t;
@@ -445,19 +453,37 @@ mod tests {
         }
         let corners = [sheet[0], sheet[2]];
         assert!(
-            (cut.panels.iter()).all(|panel| panel
-                .outline
-                .0
-                .iter()
-                .all(|p| !corners.contains(&p.x))),
+            (cut.faces.iter()).all(|face| face.outline.0.iter().all(|p| !corners.contains(&p.x))),
             "the sheet's ring is no outline: {cut:?}"
         );
     }
 
+    /// A line and a triangle that pass each other nearer than the snap: their rings overlap, and
+    /// the one face the graph has lies within them with no edge on the outside.
     #[test]
-    fn an_ink_not_painted_gives_no_panel_and_a_set_cancel_stops() {
+    fn a_face_no_edge_leads_out_of_is_not_cut() {
+        let at = |x, y| Point { x: pt(x), y: pt(y) };
+        let lines = [
+            Path(vec![
+                Segment::MoveTo(at(0.21, 0.08)),
+                Segment::LineTo(at(0.35, 0.37)),
+            ]),
+            Path(vec![
+                Segment::MoveTo(at(0.31, 0.21)),
+                Segment::LineTo(at(0.47, 0.42)),
+                Segment::LineTo(at(0.01, 0.0)),
+                Segment::Close,
+            ]),
+        ];
+        let graph = graph_of(&lines).expect("the lines make a graph");
+        assert_eq!(graph.faces.len(), 1, "{graph:?}");
+        assert_eq!(faces_of(graph), []);
+    }
+
+    #[test]
+    fn an_ink_not_painted_gives_no_face_and_a_set_cancel_stops() {
         let none = DieCut {
-            panels: Vec::new(),
+            faces: Vec::new(),
             bounds: None,
         };
         assert_eq!(read(1, "Yellow"), Ok(none));
