@@ -488,7 +488,8 @@ pub(crate) mod tests {
     }
 
     /// while the window waits for its level, the page at the fit dimmed under
-    /// the mark at 43 %, in English and in Russian, beside `document_1_fit`.
+    /// the mark at 43 %, in English and in Russian, beside `document_1_fit`; at 0 % its bar is an
+    /// empty groove.
     #[test]
     fn a_waiting_window_shows_the_mark() {
         let file = File::new("123-mark", &three_pages());
@@ -503,6 +504,10 @@ pub(crate) mod tests {
         shown.preparing = Some(0.43);
         refresh(&mut bench.0, &shown, bench.1.texts());
         assert_render_snapshot!(bench.0, "opening_1_mark");
+        shown.preparing = Some(0.0);
+        refresh(&mut bench.0, &shown, bench.1.texts());
+        assert_render_snapshot!(bench.0, "opening_3_mark_empty");
+        shown.preparing = Some(0.43);
         // The language the frame's refresh sets for the widgets built after it.
         crate::content::set_language(Language::RUSSIAN);
         refresh(&mut bench.0, &shown, bench.1.texts());

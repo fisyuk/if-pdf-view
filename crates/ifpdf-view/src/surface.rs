@@ -79,12 +79,13 @@ pub(crate) const SELECTION_TINT: f32 = 0.12;
 const BESIDE_GAP: f64 = 16.0;
 const BOX_ROOM: f64 = 4.0;
 /// The veil over the page while its window waits for its level, gray `#555` at 62 %;
-/// the mark's width and its bar's track and fill.
+/// the mark's width and its bar's track and fill. The track is the theme's empty
+/// groove, the one `ProgressBar` of the update window stands in: dark, so that 0 % looks empty.
 const VEIL: Color = Color::from_rgba8(0x55, 0x55, 0x55, 158);
 const MARK_WIDTH: f64 = 300.0;
 const MARK_BAR_WIDTH: f64 = 210.0;
 const MARK_BAR_HIGH: f64 = 8.0;
-const MARK_TRACK: Color = Color::from_rgb8(0xd9, 0xd8, 0xd4);
+const MARK_TRACK: Color = theme::ZYNC_900;
 const MARK_DONE: Color = Color::from_rgb8(0x3c, 0x6e, 0xc8);
 const BESIDE_BACK: Color = Color::from_rgb8(0x29, 0x29, 0x29);
 const BESIDE_EDGE: Color = Color::from_rgb8(0x4a, 0x4a, 0x4a);
