@@ -21,6 +21,7 @@ A document window: the toolbar on top, the drawers on the left, the side panel o
 
 - {cmd:window.toolbar} and {cmd:window.side} hide and show the toolbar and the side panel; {cmd:window.arrangement.reset} brings everything back to its first places.
 - When the window is too narrow for the whole toolbar, the buttons that turn and mirror the page, show its back side and switch the view mode leave it. Their commands stay in the View menu.
+- To change the width of a drawer or of the side panel, drag its edge next to the page: the edge follows the pointer and stops at the least and the greatest width. Press {key:Escape} while the mouse button is still held to get the former width back.
 - The arrangement of the panels and their widths is kept between launches.
 - A status line too long for the window ends in "…": rest the pointer on it to read the whole line.
 - The "?" button on a section header, a drawer's title line and, where there is room, the options bar opens its help page.

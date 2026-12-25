@@ -1,11 +1,12 @@
-//! The draggable boundary of a panel: 4 logical pixels wide, a hairline in it; a drag reports
-//! the distance moved at its release.
+//! The draggable boundary of a panel: 4 logical pixels wide, a hairline in it. It says where the
+//! pointer that pressed it goes; the frame moves it, so it holds no width and no place of its own.
 
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ChildrenIds, CursorIcon, EventCtx, LayoutCtx, MeasureCtx, PaintCtx, PointerButton,
     PointerEvent, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx, Widget, WidgetId,
 };
+use masonry::dpi::PhysicalPosition;
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Line, Point, Size, Stroke};
 use masonry::layout::{AsUnit, LenReq, Length};
@@ -13,25 +14,27 @@ use tracing::{Span, trace_span};
 
 use crate::frame::{BOUNDARY, HAIRLINE};
 
-/// The boundary was dragged by `0` logical pixels to the right (below 0: to the left).
+/// What the pointer does with the boundary, with its x in the window: the boundary moves under it,
+/// so a distance in the boundary's own coordinates would be wrong. The frame takes every one but a
+/// [`Dragged::Released`] that leaves a new width: that one goes on to the window, once a drag.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Dragged(pub f64);
+pub(crate) enum Dragged {
+    Pressed(f64),
+    Moved(f64),
+    Released(f64),
+    /// The system took the pointer away: the drag leaves nothing.
+    Canceled,
+}
 
 /// The boundary; `line` is the hairline's x in it.
 pub(crate) struct Handle {
     line: f64,
-    start: Option<f64>,
-    last: f64,
 }
 
 impl Handle {
     /// A boundary 4 wide.
     pub(crate) fn new(line: f64) -> Self {
-        Handle {
-            line,
-            start: None,
-            last: 0.0,
-        }
+        Handle { line }
     }
 }
 
@@ -44,28 +47,26 @@ impl Widget for Handle {
         _props: &mut PropertiesMut<'_>,
         event: &PointerEvent,
     ) {
-        match event {
+        let x =
+            |ctx: &EventCtx<'_>, at: PhysicalPosition<f64>| ctx.to_window(ctx.local_position(at)).x;
+        let said = match event {
             PointerEvent::Down(e) if e.button == Some(PointerButton::Primary) => {
                 ctx.capture_pointer();
-                let x = ctx.local_position(e.state.position).x;
-                self.start = Some(x);
-                self.last = x;
-                ctx.set_handled();
+                Dragged::Pressed(x(ctx, e.state.position))
             }
-            PointerEvent::Move(e) if self.start.is_some() => {
-                self.last = ctx.local_position(e.current.position).x;
-                ctx.set_handled();
+            _ if !ctx.is_pointer_capture_target() => return,
+            // Let go where no window heard of it: the toolkit still holds the pointer for the boundary.
+            PointerEvent::Move(e) if !e.current.buttons.contains(PointerButton::Primary) => {
+                ctx.release_pointer();
+                Dragged::Canceled
             }
-            PointerEvent::Up(e) => {
-                if let Some(start) = self.start.take() {
-                    let x = ctx.local_position(e.state.position).x;
-                    ctx.submit_action::<Dragged>(Dragged(x - start));
-                    ctx.set_handled();
-                }
-            }
-            PointerEvent::Cancel(_) => self.start = None,
-            _ => {}
-        }
+            PointerEvent::Move(e) => Dragged::Moved(x(ctx, e.current.position)),
+            PointerEvent::Up(e) => Dragged::Released(x(ctx, e.state.position)),
+            PointerEvent::Cancel(_) => Dragged::Canceled,
+            _ => return,
+        };
+        ctx.submit_action::<Dragged>(said);
+        ctx.set_handled();
     }
 
     fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}

@@ -98,7 +98,8 @@ pub(crate) enum Bound {
     Twice { run: Invocation, twice: Invocation },
     /// Run this invocation with the field's text at `key`.
     Field { run: Invocation, key: String },
-    /// Set the width of the drawer (`"drawer"`) or the side panel (`"side"`) by a drag.
+    /// Keep the width of the drawer (`"drawer"`) or the side panel (`"side"`) shown at the end of a
+    /// drag; until then the frame alone has it.
     Width(&'static str),
     /// Run the item picked from the in-window menu bar.
     Menu,

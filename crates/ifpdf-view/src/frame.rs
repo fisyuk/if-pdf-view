@@ -26,12 +26,13 @@ use std::time::Instant;
 
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
-    Chord, Content, Graph, HELP_SHOW, INK_PICKER, Invocation, Key, KeyEvent, MARK_PICKER, Mods,
-    Navigator, NavigatorAct, PAGE_GO, PanelPicture, SECTION_FOLD, SECTION_FULL, SUBSTRATE_PICKER,
-    Takes, Texts, Thumbnails, ToolbarPlace, WINDOW_SECTION, WINDOW_WIDTH, ZOOM_SET,
+    Chord, Content, DRAWER_WIDTH, Graph, HELP_SHOW, INK_PICKER, Invocation, Key, KeyEvent,
+    MARK_PICKER, Mods, Navigator, NavigatorAct, PAGE_GO, PanelPicture, SECTION_FOLD, SECTION_FULL,
+    SIDE_WIDTH, SUBSTRATE_PICKER, Takes, Texts, Thumbnails, ToolbarPlace, WINDOW_SECTION,
+    WINDOW_WIDTH, ZOOM_SET,
 };
 use masonry::accesskit::{Action, ActionRequest, Node, Role, TreeId};
-use masonry::core::keyboard::Key as Logical;
+use masonry::core::keyboard::{Code, Key as Logical, KeyState};
 use masonry::core::{
     AccessCtx, ActionCtx, ChildrenIds, CollectionWidget, ErasedAction, EventCtx, KeyboardEvent,
     LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerEvent, PropertiesMut, PropertiesRef,
@@ -120,6 +121,32 @@ pub(crate) fn columns(width: f64, drawer: Option<f64>, side: Option<f64>) -> (f6
     (d, s, (width - STRIP - d - s).max(0.0))
 }
 
+/// A panel's boundary while it is dragged. The width it gives is the frame's alone: the arrangement
+/// has it at the release.
+#[derive(Clone, Copy)]
+struct Drag {
+    /// The drawer's boundary, else the side panel's.
+    drawer: bool,
+    /// The drawn width at the press.
+    from: f64,
+    /// The pointer's x in the window at the press, and now.
+    pressed: f64,
+    at: f64,
+}
+
+impl Drag {
+    /// The width at the pointer, held to the panel's bounds; none where the pointer is at the press.
+    fn width(self) -> Option<f64> {
+        let by = self.at - self.pressed;
+        let (by, [_, least, most]) = if self.drawer {
+            (by, DRAWER_WIDTH)
+        } else {
+            (-by, SIDE_WIDTH)
+        };
+        (by != 0.0).then(|| (self.from + by).clamp(least, most))
+    }
+}
+
 /// The parts of the frame, each a child of the root.
 pub(crate) struct FrameRoot {
     bar: Option<WidgetPod<MenuBar>>,
@@ -139,8 +166,10 @@ pub(crate) struct FrameRoot {
     /// The stored widths of the open drawer and of the side panel with a visible section.
     drawer_width: Option<f64>,
     side_width: Option<f64>,
+    /// The boundary being dragged, shared with [`FrameState`]: Escape is the drag's then.
+    drag: Rc<Cell<Option<Drag>>>,
     /// The drawn widths of the drawer and the side panel at the last layout, shared with
-    /// [`FrameState`]: a boundary's drag starts from them.
+    /// [`FrameState`]: a boundary's drag starts from them and keeps them.
     drawn: Rc<Cell<(f64, f64)>>,
     /// The side panel in the window at the last layout, its left edge the boundary's: the
     /// color picker's place.
@@ -156,7 +185,8 @@ pub(crate) struct FrameRoot {
 }
 
 impl FrameRoot {
-    /// Brings the parts' places to the arrangement; the layout stashes the hidden parts.
+    /// Brings the parts' places to the arrangement; the layout stashes the hidden parts. A boundary
+    /// being dragged stays at the pointer, unless its panel went away: that ends the drag.
     pub(crate) fn set(
         this: &mut WidgetMut<'_, Self>,
         toolbar: bool,
@@ -170,10 +200,48 @@ impl FrameRoot {
         w.toolbar_shown = toolbar;
         w.drawer_width = drawer;
         w.side_width = side;
+        let gone = |drag: Drag| if drag.drawer { drawer } else { side }.is_none();
+        if w.drag.get().is_some_and(gone) {
+            w.drag.set(None);
+        }
         this.ctx.request_layout();
     }
 
-    /// The top of the body and the drawn widths, for a size.
+    /// Ends the drag of a boundary, the width as before the press.
+    fn stop_drag(this: &mut WidgetMut<'_, Self>) {
+        if this.widget.drag.take().is_some() {
+            this.ctx.request_layout();
+        }
+    }
+
+    /// What the pointer does with a boundary, the drawer's or the side panel's; whether the drag
+    /// ended with a width to keep. The drag then lasts until the window takes that width
+    /// ([`input_of`]), for a refresh may come before.
+    fn dragged(&self, ctx: &mut ActionCtx<'_>, drawer: bool, dragged: Dragged) -> bool {
+        let drag = match (self.drag.get(), dragged) {
+            (_, Dragged::Pressed(at)) => {
+                let (d, s) = self.drawn.get();
+                let from = if drawer { d } else { s };
+                Some(Drag {
+                    drawer,
+                    from,
+                    pressed: at,
+                    at,
+                })
+            }
+            (Some(drag), Dragged::Moved(at) | Dragged::Released(at)) => Some(Drag { at, ..drag }),
+            _ => None,
+        };
+        let released = matches!(dragged, Dragged::Released(_));
+        let drag = drag.filter(|drag| !released || drag.width().is_some());
+        if self.drag.replace(drag).is_some() {
+            ctx.request_layout();
+        }
+        released && drag.is_some()
+    }
+
+    /// The top of the body and the drawn widths, for a size: from the stored widths, but for that of
+    /// a boundary being dragged.
     fn places(&self, size: Size) -> (f64, (f64, f64, f64)) {
         let mut top = 0.0;
         if self.bar.is_some() {
@@ -182,7 +250,13 @@ impl FrameRoot {
         if self.toolbar_shown {
             top += TOOLBAR;
         }
-        (top, columns(size.width, self.drawer_width, self.side_width))
+        let (mut drawer, mut side) = (self.drawer_width, self.side_width);
+        if let Some(drag) = self.drag.get()
+            && let Some(width) = drag.width()
+        {
+            *(if drag.drawer { &mut drawer } else { &mut side }) = Some(width);
+        }
+        (top, columns(size.width, drawer, side))
     }
 }
 
@@ -212,6 +286,8 @@ impl Widget for FrameRoot {
     /// screen reader keeps it: Tab into a column leaves the keys there.
     ///
     /// A row's click is held back and said again.
+    ///
+    /// A boundary's drag stays here until the release that leaves a new width.
     fn on_action(
         &mut self,
         ctx: &mut ActionCtx<'_>,
@@ -219,6 +295,12 @@ impl Widget for FrameRoot {
         action: &ErasedAction,
         source: WidgetId,
     ) {
+        if let Some(dragged) = action.downcast_ref::<Dragged>() {
+            if !self.dragged(ctx, source == self.drawer_handle.id(), *dragged) {
+                ctx.set_handled();
+            }
+            return;
+        }
         let pressed = match action.downcast_ref::<Act>() {
             Some(Act::Go { cell, .. }) => Some(*cell),
             _ => action.is::<ButtonPress>().then_some(source),
@@ -457,6 +539,10 @@ pub(crate) struct FrameState {
     open: WidgetId,
     /// The drawn widths of the drawer and the side panel, as the root last laid them out.
     drawn: Rc<Cell<(f64, f64)>>,
+    /// The boundary being dragged, shared with the root, and whether an Escape ended a drag: its
+    /// repeats and its release are taken too.
+    drag: Rc<Cell<Option<Drag>>>,
+    escaped: Cell<bool>,
     /// The bindings of the open drawer, and of the side panel's sections, in their order.
     drawer: SectionBound,
     sections: Vec<SectionBound>,
@@ -522,6 +608,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
     let text = |id: &str| content::text(texts, &ifpdf_view_commands::Text::Key(key(id)));
     let (center, open, surface) = view::center(&text("view-empty"), &text("view-open"));
     let drawn = Rc::new(Cell::new((0.0, 0.0)));
+    let drag = Rc::new(Cell::new(None));
     let side_rect = Rc::new(Cell::new(Rect::ZERO));
     let clicked = Rc::new(Cell::new(None));
     let drawer_handle = NewWidget::new(Handle::new(BOUNDARY - 1.5));
@@ -575,6 +662,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         toolbar_shown: true,
         drawer_width: None,
         side_width: None,
+        drag: drag.clone(),
         drawn: drawn.clone(),
         side_rect: side_rect.clone(),
         released: None,
@@ -588,6 +676,8 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         bound,
         open,
         drawn,
+        drag,
+        escaped: Cell::new(false),
         drawer: SectionBound::default(),
         sections: Vec::new(),
         side_rect,
@@ -2338,14 +2428,12 @@ pub(crate) fn input_of(
             _ => None,
         },
         Some(Bound::Width(place)) => {
-            // From the drawn width: in a narrowed window the stored one is wider than what the
-            // boundary shows.
-            let dragged = action.downcast::<Dragged>().ok()?;
+            // The end of a drag. The width is the drawn one: in a narrowed window the stored one is
+            // wider than what the boundary shows.
+            action.downcast::<Dragged>().ok()?;
+            state.drag.take()?;
             let (drawer, side) = state.drawn.get();
-            let width = match place {
-                "drawer" => drawer + dragged.0,
-                _ => side - dragged.0,
-            };
+            let width = if place == "drawer" { drawer } else { side };
             Some(Input::Run(Invocation {
                 id: WINDOW_WIDTH.as_str().to_string(),
                 settings: json!({ "place": place, "width": width }),
@@ -2539,11 +2627,16 @@ pub(crate) fn typed_run(bound: Bound, text: &str, left: bool) -> Option<Invocati
 /// only while a field has the focus and no picker is
 /// open, but for the steps of an ink's opacity in the picker; a chord by [`field_chord`]. Alt+Down in the zoom field or a tool's or a panel's own is
 /// taken too: it opens the field's list.
+///
+/// Before all that, field or not, Escape while a panel's boundary is dragged ([`drag_key`]).
 pub(crate) fn takes_key(
     state: &FrameState,
     event: &KeyboardEvent,
     bound: impl Fn(Chord) -> bool,
 ) -> Option<(Chord, KeyEvent)> {
+    if let Some(taken) = drag_key(state, event) {
+        return Some(taken);
+    }
     if state.picker.is_some() {
         let step = crate::keys::of(event).filter(|(chord, _)| step_chord(*chord));
         return step.filter(|_| state.picker_percent.get());
@@ -2556,6 +2649,23 @@ pub(crate) fn takes_key(
         return list_field(state).map(|_| taken);
     }
     field_chord(event, bound)
+}
+
+/// Escape while a panel's boundary is dragged, which ends the drag ([`run_taken`]), then its repeats
+/// and its release, which do nothing: taken before the widgets, so the focus has no part in it.
+fn drag_key(state: &FrameState, event: &KeyboardEvent) -> Option<(Chord, KeyEvent)> {
+    if event.code != Code::Escape {
+        return None;
+    }
+    let first = event.state == KeyState::Down && !event.repeat;
+    let taken = state.drag.get().is_some() || state.escaped.get() && !first;
+    state.escaped.set(taken && event.state == KeyState::Down);
+    let key = KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+        text: String::new(),
+    };
+    taken.then(|| (Chord::new(Mods::NONE, Key::Escape), key))
 }
 
 /// The chord a field in use gives away in every window: a key down with Primary held, a character
@@ -2664,6 +2774,11 @@ pub(crate) fn run_taken(
     chord: Chord,
     event: &KeyEvent,
 ) {
+    // No field gives Escape away: it is a drag's ([`drag_key`]).
+    if chord.key == Key::Escape {
+        tree.edit(ROOT, |mut root| FrameRoot::stop_drag(&mut root));
+        return;
+    }
     if let Some((id, _)) = state.picker {
         let take =
             |mut picker: WidgetMut<'_, dyn Widget>| Picker::take_percent(&mut picker.downcast());
@@ -4191,6 +4306,284 @@ pub(crate) mod tests {
             (200.0, 200.0),
             "240 drawn, dragged left 40"
         );
+    }
+
+    /// The boundary of the drawer or the side panel.
+    fn boundary(bench: &Bench, place: &'static str) -> WidgetId {
+        let mut bound = bench.state.bound.iter();
+        let found = bound.find(|(_, _, bound)| *bound == Bound::Width(place));
+        found.map(|(_, widget, _)| *widget).expect("the boundary")
+    }
+
+    /// A press in the middle of a boundary; where it is.
+    fn press_boundary(bench: &mut Bench, place: &'static str) -> Point {
+        let at = rect(bench, boundary(bench, place)).center();
+        bench.harness.mouse_move(at);
+        bench
+            .harness
+            .mouse_button_press(Some(PointerButton::Primary));
+        pump(bench);
+        at
+    }
+
+    /// The pointer `dx` to the right of `from`; where the boundary's middle is after it.
+    fn pull_boundary(bench: &mut Bench, place: &'static str, from: Point, dx: f64) -> f64 {
+        bench.harness.mouse_move(from + Vec2::new(dx, 0.0));
+        pump(bench);
+        rect(bench, boundary(bench, place)).center().x
+    }
+
+    fn let_go(bench: &mut Bench) {
+        bench
+            .harness
+            .mouse_button_release(Some(PointerButton::Primary));
+        pump(bench);
+    }
+
+    fn kept_width(place: &str, width: f64) -> Invocation {
+        let settings = json!({ "place": place, "width": width });
+        invocation(WINDOW_WIDTH.as_str(), settings)
+    }
+
+    /// A window with the Pages drawer and the side panel open.
+    fn two_panels(width: u32, height: u32) -> Bench {
+        let mut bench = bench(Arc::new(EngineRender), width, height);
+        let pages = json!({ "id": "view.pages" });
+        run(&mut bench, WINDOW_DRAWER.as_str(), pages);
+        ran(&mut bench);
+        bench
+    }
+
+    /// while a boundary is dragged it stands at the pointer, the document has what is left,
+    /// and the arrangement is as before; the release keeps the width shown, once.
+    #[test]
+    fn a_dragged_boundary_follows_the_pointer() {
+        for (place, sign) in [("drawer", 1.0), ("side", -1.0)] {
+            let (mut bench, _file) = zoom_bench("boundary");
+            let pages = json!({ "id": "view.pages" });
+            run(&mut bench, WINDOW_DRAWER.as_str(), pages);
+            ran(&mut bench);
+            let before = data(&bench).arrangement;
+            let drawn = bench.state.drawn.get();
+            let from = press_boundary(&mut bench, place);
+            for by in [30.0, 75.0] {
+                let edge = pull_boundary(&mut bench, place, from, sign * by);
+                assert_eq!(edge, from.x + sign * by, "{place}: at the pointer");
+                let left = 1200.0 - super::STRIP - drawn.0 - drawn.1 - by;
+                let view = bench.shell.session().view(bench.window).expect("a view");
+                assert_eq!(view.area().width, left, "{place}: the document's area");
+                let options = rect(&bench, bench.harness.get_widget(OPTIONS_ROW).id());
+                assert_eq!(options.width(), left, "{place}: the tool options bar");
+                assert_eq!(data(&bench).arrangement, before, "{place}: nothing kept");
+                assert_eq!(ran(&mut bench), [], "{place}: nothing run");
+            }
+            let_go(&mut bench);
+            let (now, a) = (bench.state.drawn.get(), data(&bench).arrangement);
+            let (was, shown, kept) = match place {
+                "drawer" => (drawn.0, now.0, a.drawer_width),
+                _ => (drawn.1, now.1, a.side_width),
+            };
+            assert_eq!((shown, kept), (was + 75.0, was + 75.0), "{place}");
+            assert_eq!(ran(&mut bench), [kept_width(place, shown)], "{place}: once");
+            // Let go where it was pressed.
+            press_boundary(&mut bench, place);
+            let_go(&mut bench);
+            assert_eq!(ran(&mut bench), [], "{place}: a press alone");
+        }
+    }
+
+    /// a boundary dragged past a bound stops there; the pointer back, it is at it again.
+    #[test]
+    fn a_boundary_stops_at_its_bounds() {
+        for (place, sign, [_, least, most]) in [
+            ("drawer", 1.0, ifpdf_view_commands::DRAWER_WIDTH),
+            ("side", -1.0, ifpdf_view_commands::SIDE_WIDTH),
+        ] {
+            let mut bench = two_panels(1200, 750);
+            let (drawer, side) = bench.state.drawn.get();
+            let was = if place == "drawer" { drawer } else { side };
+            let from = press_boundary(&mut bench, place);
+            for (past, bound, back) in [(1000.0, most, 20.0), (-1000.0, least, -20.0)] {
+                let edge = pull_boundary(&mut bench, place, from, sign * past);
+                assert_eq!(edge, from.x + sign * (bound - was), "{place}: at {bound}");
+                let edge = pull_boundary(&mut bench, place, from, sign * back);
+                assert_eq!(edge, from.x + sign * back, "{place}: back from {bound}");
+            }
+        }
+    }
+
+    /// in a window too narrow for the stored widths a drag starts from the drawn one, stops
+    /// where the window's bounds hold the panel, and keeps what is drawn; the other panel's stored
+    /// width stays.
+    #[test]
+    fn a_boundary_dragged_in_a_narrow_window() {
+        for (place, sign) in [("drawer", 1.0), ("side", -1.0)] {
+            for by in [-40.0, 1000.0] {
+                let mut bench = two_panels(720, 480);
+                // The side panel yields first: beside a drawer at its widest it has nothing to give.
+                let other = if place == "drawer" { 480.0 } else { 200.0 };
+                for (panel, width) in [("drawer", other), ("side", 480.0)] {
+                    run(
+                        &mut bench,
+                        WINDOW_WIDTH.as_str(),
+                        json!({ "place": panel, "width": width }),
+                    );
+                }
+                ran(&mut bench);
+                let start = bench.state.drawn.get();
+                assert_eq!(
+                    start,
+                    if place == "drawer" {
+                        (240.0, 200.0)
+                    } else {
+                        (200.0, 240.0)
+                    }
+                );
+                let from = press_boundary(&mut bench, place);
+                let edge = pull_boundary(&mut bench, place, from, sign * by);
+                // Drawn at the window's bound already: it goes no wider.
+                let went = by.min(0.0);
+                assert_eq!(edge, from.x + sign * went, "{place} by {by}");
+                let_go(&mut bench);
+                let width = 240.0 + went;
+                assert_eq!(
+                    ran(&mut bench),
+                    [kept_width(place, width)],
+                    "{place} by {by}"
+                );
+                let a = data(&bench).arrangement;
+                let now = bench.state.drawn.get();
+                if place == "drawer" {
+                    assert_eq!((now.0, a.drawer_width, a.side_width), (width, width, 480.0));
+                } else {
+                    assert_eq!((now.1, a.side_width, a.drawer_width), (width, width, 200.0));
+                }
+                assert_eq!(rect(&bench, boundary(&bench, place)).center().x, edge);
+            }
+        }
+    }
+
+    /// Escape in a drag gives the former width back and is used up, the rest of the drag does
+    /// nothing, and the keys and a field typed into are as a press on the boundary alone leaves them.
+    #[test]
+    fn escape_ends_the_drag_of_a_boundary() {
+        for typed in [false, true] {
+            let after = |escape: bool| {
+                let (mut bench, _file) = zoom_bench("boundary-escape");
+                if typed {
+                    click_on(&mut bench, into_field);
+                    type_text(&mut bench, "200");
+                    assert_eq!(bench.state.field.get(), Some(bench.state.zoom));
+                }
+                let drawn = bench.state.drawn.get();
+                let from = press_boundary(&mut bench, "side");
+                if escape {
+                    assert_ne!(pull_boundary(&mut bench, "side", from, -50.0), from.x);
+                    // Held until it repeats.
+                    for (state, repeat) in [
+                        (KeyState::Down, false),
+                        (KeyState::Down, true),
+                        (KeyState::Up, false),
+                    ] {
+                        bench.key_event(KeyboardEvent {
+                            state,
+                            code: Code::Escape,
+                            repeat,
+                            ..KeyboardEvent::default()
+                        });
+                    }
+                    assert_eq!(bench.state.drawn.get(), drawn, "the former width");
+                    assert_eq!(pull_boundary(&mut bench, "side", from, -90.0), from.x);
+                }
+                let_go(&mut bench);
+                assert_eq!(bench.state.drawn.get(), drawn);
+                let commands = ran(&mut bench);
+                let focus = bench.harness.focused_widget_id();
+                let field = (bench.state.field.get(), field_text(&bench));
+                // The next Escape is the document's again.
+                key(&mut bench, Code::Escape);
+                let stop = Invocation::bare(ifpdf_view_commands::DRAW_STOP.as_str());
+                assert_eq!(ran(&mut bench), [stop]);
+                (commands, focus.is_some(), field.0.is_some(), field.1)
+            };
+            let pressed = after(false);
+            let zoomed = if typed { vec![zoom_set(200.0)] } else { vec![] };
+            assert_eq!(pressed.0, zoomed, "a press alone");
+            assert_eq!(after(true), pressed, "typed: {typed}");
+        }
+    }
+
+    /// a drag the system cancels, the window's focus lost, and one whose release no window
+    /// heard of, a move with no button held, give the former width back; nothing is kept, and the
+    /// next press away from the boundary does not move it.
+    #[test]
+    fn a_boundary_let_go_unheard() {
+        for canceled in [true, false] {
+            let mut bench = two_panels(1200, 750);
+            let drawn = bench.state.drawn.get();
+            let from = press_boundary(&mut bench, "side");
+            assert_ne!(pull_boundary(&mut bench, "side", from, -50.0), from.x);
+            if canceled {
+                let lost = TextEvent::WindowFocusChange(false);
+                bench.harness.process_text_event(lost);
+            } else {
+                let current = PointerState {
+                    position: PhysicalPosition::new(from.x - 60.0, from.y),
+                    ..PointerState::default()
+                };
+                let unheld = Pointer::Move(PointerUpdate {
+                    pointer: PRIMARY_MOUSE,
+                    current,
+                    coalesced: vec![],
+                    predicted: vec![],
+                });
+                bench.harness.process_pointer_event(unheld);
+            }
+            pump(&mut bench);
+            assert_eq!(bench.state.drawn.get(), drawn, "canceled: {canceled}");
+            assert_eq!(pull_boundary(&mut bench, "side", from, -90.0), from.x);
+            let primary = Some(PointerButton::Primary);
+            bench.harness.mouse_button_press(primary);
+            pump(&mut bench);
+            assert_eq!(pull_boundary(&mut bench, "side", from, -150.0), from.x);
+            let_go(&mut bench);
+            assert_eq!(ran(&mut bench), [], "canceled: {canceled}: nothing kept");
+        }
+    }
+
+    /// a refresh of the window in the middle of a drag, one that brings another stored width
+    /// too, leaves the boundary at the pointer; the drawer closed ends its drag, and opened again
+    /// under the same press it has the former width.
+    #[test]
+    fn a_refresh_during_the_drag_of_a_boundary() {
+        let mut bench = two_panels(1200, 750);
+        let former = bench.state.drawn.get().0;
+        let from = press_boundary(&mut bench, "drawer");
+        let edge = pull_boundary(&mut bench, "drawer", from, 50.0);
+        run(
+            &mut bench,
+            ifpdf_view_commands::WINDOW_TOOLBAR.as_str(),
+            json!({}),
+        );
+        assert_eq!(rect(&bench, boundary(&bench, "drawer")).center().x, edge);
+        run(
+            &mut bench,
+            WINDOW_WIDTH.as_str(),
+            json!({ "place": "side", "width": 300 }),
+        );
+        assert_eq!(bench.state.drawn.get(), (former + 50.0, 300.0));
+        ran(&mut bench);
+
+        let pages = json!({ "id": "view.pages" });
+        for _ in 0..2 {
+            run(&mut bench, WINDOW_DRAWER.as_str(), pages.clone());
+        }
+        ran(&mut bench);
+        assert_eq!(bench.state.drawn.get().0, former, "the drag is over");
+        pull_boundary(&mut bench, "drawer", from, 90.0);
+        let_go(&mut bench);
+        assert_eq!(bench.state.drawn.get().0, former);
+        assert_eq!(ran(&mut bench), [], "nothing kept");
     }
 
     /// A drawer with a full mode: none of View's has one. Full, a line far
