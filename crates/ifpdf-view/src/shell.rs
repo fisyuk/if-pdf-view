@@ -550,7 +550,7 @@ impl Shell {
         store: Option<Store>,
         collect: Option<Wake>,
     ) -> Result<Shell, Error> {
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 5));
         let mut session = Session::new(render);
         // The run's facts for the timing log: the threads' priority classes, the
         // workers' read as each starts, and the resident memory.

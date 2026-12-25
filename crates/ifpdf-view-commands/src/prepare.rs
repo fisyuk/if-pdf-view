@@ -19,7 +19,7 @@ pub(crate) const PREPARE_DISK_SHARE: u64 = 2;
 /// The most the level's calls at rest may grow a document's kept store, summed since its
 /// opening.
 pub(crate) const PREPARE_KEPT_BYTES: u64 = 100 << 20;
-/// How long a window waits before its mark shows: no sign for a shorter wait.
+/// How long a window waits at least before its mark shows: no sign for a shorter wait.
 pub(crate) const PREPARE_MARK: Duration = Duration::from_millis(300);
 
 /// The session's switch of the level ahead: `Off` in `Session::new`, no wait and no level
@@ -73,9 +73,13 @@ pub(crate) struct PrepareState {
     /// The level's plan stopped at the disk share: once its blocks are done, the document's
     /// level ends.
     pub capped: bool,
-    /// The wait's level: its cells planned at its first plan, and of those the cells not done.
+    /// The wait's level: its cells planned at its first plan (0: not planned yet), and of those
+    /// the cells not done.
     pub planned: usize,
     pub left: usize,
+    /// The cells of the need whose first picture was shown at that plan: what the wait had done
+    /// before its first block.
+    pub pictured: usize,
     /// The levels done, (page, ppi): planned with no block left, or ended by the share.
     pub done: HashSet<(usize, u32)>,
     /// How the last wait ended, for the timing log; `None` before any end.
@@ -91,14 +95,27 @@ impl PrepareState {
         self.capped = false;
     }
 
-    /// The share of the wait's cells done, 0 to 1.
+    /// The share of the wait's work done, 0 to 1: the first picture's cells and the level's done,
+    /// of the first picture's and the level's planned. Before the plan, 0.
     pub(crate) fn share(&self) -> f64 {
         if self.planned == 0 {
             return 0.0;
         }
         let done = self.planned.saturating_sub(self.left.min(self.planned));
-        done as f64 / self.planned as f64
+        (self.pictured + done) as f64 / (self.pictured + self.planned) as f64
     }
+}
+
+/// How a level's blocks share the machine with the views' own passes: the most of them
+/// in flight together, min(`pool` − 1, `fit`), at least 1, so that one worker of the job pool
+/// stays free and the passes lie within the level's memory too; and the threads each asks of the
+/// budget `threads` while a window's full pass and its blocks go side by side, an even share among
+/// as many calls as may go then, at least 1. `fit`: the calls whose working memory the level's
+/// share holds; `n`: the most blocks at once.
+pub(crate) fn beside(pool: usize, fit: usize, n: usize, threads: usize) -> (usize, usize) {
+    let bound = pool.saturating_sub(1).min(fit).max(1);
+    let calls = (n + 1).min(bound);
+    (bound, (threads / calls).max(1))
 }
 
 /// The device ppis of `L` and 2`L`. `L` is the smallest of 100 % × 2ⁿ (n ≥ 0) at least
@@ -254,6 +271,26 @@ mod tests {
             assert!(
                 a.0 < b.0 || (a.0 == b.0 && (a.1, a.2) < (b.1, b.2)),
                 "center-out: {a:?} before {b:?}"
+            );
+        }
+    }
+
+    /// the calls at once leave one worker free and stay within the memory, yet a small
+    /// machine always has room for one, or its wait would never end; the calls side by side share
+    /// the threads evenly, so that the pass is not left the least grant.
+    #[test]
+    fn the_blocks_and_the_pass_share_the_machine() {
+        for ((pool, fit, n, threads), expected) in [
+            ((5, 64, 3, 17), (4, 4)),
+            ((4, 64, 3, 17), (3, 5)),
+            ((5, 64, 3, 5), (4, 1)),
+            ((2, 64, 1, 1), (1, 1)),
+            ((1, 0, 1, 1), (1, 1)),
+        ] {
+            assert_eq!(
+                beside(pool, fit, n, threads),
+                expected,
+                "a pool of {pool}, memory for {fit}, {n} blocks, {threads} threads"
             );
         }
     }

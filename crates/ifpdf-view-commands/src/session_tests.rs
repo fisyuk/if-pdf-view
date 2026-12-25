@@ -186,8 +186,20 @@ struct Call {
     plain: bool,
     /// The most strips the call may go in.
     strips: usize,
+    /// The threads the call may ask of a budget without end: its job's share, at least a call's
+    /// least grant of 2.
+    want: usize,
     /// The pool's worker the call holds: the next result it sends is the call's job's.
     worker: std::thread::ThreadId,
+}
+
+/// The threads an engine call of this thread may ask of a budget without end; the thread's last
+/// grant, which the job reads after its call, is left unset, as the stub takes none.
+fn want_now(cancel: &Cancel) -> usize {
+    let budget = ifpdf_view_drawing::work::Budget::new(usize::MAX);
+    let want = budget.call(usize::MAX, cancel).threads();
+    let _ = ifpdf_view_drawing::work::last_grant();
+    want
 }
 
 /// A call of `composite` the stub records: the shown inks.
@@ -326,6 +338,11 @@ impl Stub {
         self.calls.lock().unwrap()[index].strips
     }
 
+    /// The threads call `index` may ask ([`want_now`]).
+    fn want(&self, index: usize) -> usize {
+        self.calls.lock().unwrap()[index].want
+    }
+
     /// The pool's worker call `index` holds.
     fn worker(&self, index: usize) -> std::thread::ThreadId {
         self.calls.lock().unwrap()[index].worker
@@ -385,6 +402,7 @@ impl Render for Stub {
                 kept: request.kept.clone(),
                 plain: request.drawn == ifpdf_view_drawing::Drawn::default(),
                 strips: ifpdf_view_drawing::work::strips_most(),
+                want: want_now(&request.cancel),
                 worker: std::thread::current().id(),
             });
             calls.len() as u8
@@ -574,27 +592,32 @@ impl Bench {
 
         session.set_call_rule(crate::CallRule::Whole);
         let window = session.open_window();
-        let woken = Arc::new(AtomicUsize::new(0));
-        let wake = Arc::clone(&woken);
-        let sent = Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let by = Arc::clone(&sent);
-        Bench {
+        let mut bench = Bench {
             session,
             registrar,
-            jobs: Jobs::new(
-                workers,
-                Some(Arc::new(move || {
-                    let mut sent = by.lock().unwrap_or_else(|e| e.into_inner());
-                    *sent.entry(std::thread::current().id()).or_insert(0) += 1;
-                    drop(sent);
-                    wake.fetch_add(1, Ordering::SeqCst);
-                })),
-            ),
+            jobs: Jobs::new(1, None),
             window,
-            sent,
-            woken,
+            sent: Arc::default(),
+            woken: Arc::default(),
             folder: None,
-        }
+        };
+        bench.pool_of(workers);
+        bench
+    }
+
+    /// Puts a pool of `workers` in place, before any job runs, whose wake counts the results as
+    /// [`Bench::release`] reads them.
+    fn pool_of(&mut self, workers: usize) {
+        let (by, wake) = (Arc::clone(&self.sent), Arc::clone(&self.woken));
+        self.jobs = Jobs::new(
+            workers,
+            Some(Arc::new(move || {
+                let mut sent = by.lock().unwrap_or_else(|e| e.into_inner());
+                *sent.entry(std::thread::current().id()).or_insert(0) += 1;
+                drop(sent);
+                wake.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
     }
 
     /// Opens the gate of the stub's call `index`, shut, waits until its job's result is sent and
@@ -7893,7 +7916,8 @@ fn an_attendants_job_goes_beside_a_level_and_its_wait() {
 
 /// with "Prepare on Open" the fit's calls come first, then the
 /// level's calls at once, `N` = min(`PREPARE_CALLS`, ⌊share / m(S)⌋) of them and never more,
-/// each at k 1 over its block; the window waits, its share rising with the blocks done; the
+/// each at k 1 over its block; the window waits, its share from the first picture's cells
+/// rising with the blocks done; the
 /// tiles on disk at k 1 and none in the memory cache; the wait ends at the poll of the last
 /// block's result.
 #[test]
@@ -7907,16 +7931,7 @@ fn the_level_draws_its_blocks_at_once_while_the_window_waits() {
         let (store, w) = (store.unwrap(), bench.window);
         let (low, _) = level_ppis(&bench);
         let raster = a4_raster(low);
-        let cells = tile_cells(
-            Region {
-                x: 0,
-                y: 0,
-                width: raster.0,
-                height: raster.1,
-            },
-            raster,
-        )
-        .unwrap();
+        let cells = a4_cells(low);
         assert!(cells.len() > calls, "{name}: more blocks than calls");
         assert!(bench.view().opening(), "{name}: the window waits");
         poll_but(&mut bench, &stub, low, |_, stub| {
@@ -7938,8 +7953,8 @@ fn the_level_draws_its_blocks_at_once_while_the_window_waits() {
         }
         assert_eq!(
             bench.session.preparing(w),
-            Some(0.0),
-            "{name}: nothing done yet"
+            Some(first_share(&bench)),
+            "{name}: the first picture alone done yet"
         );
         let shares = release_level(&mut bench, &stub, low, (cells.len(), most));
         let (last, waited) = shares.split_last().unwrap();
@@ -7993,6 +8008,227 @@ fn the_level_draws_its_blocks_at_once_while_the_window_waits() {
         );
         bench.drain(&stub);
     }
+}
+
+/// The cells of the whole A4 page at `ppi`.
+fn a4_cells(ppi: u32) -> Vec<(u32, u32)> {
+    let raster = a4_raster(ppi);
+    let whole = Region {
+        x: 0,
+        y: 0,
+        width: raster.0,
+        height: raster.1,
+    };
+    tile_cells(whole, raster).unwrap()
+}
+
+/// The share of a wait whose first picture, of the whole A4 page, is all that is done.
+fn first_share(bench: &Bench) -> f64 {
+    let pictured = a4_cells(bench.view().ppi()).len();
+    let level = a4_cells(level_ppis(bench).0).len();
+    pictured as f64 / (pictured + level) as f64
+}
+
+/// the level is planned and the mark comes at the poll that shows the first
+/// picture, not before, though no block may start: in a rest of an hour, and at a share of one call
+/// with the full pass in flight. A page that looks ready and ignores the hand has its mark.
+#[test]
+fn the_level_is_planned_at_the_first_picture() {
+    for (name, share, rest) in [
+        ("the-plan-in-a-rest", 64, 3600),
+        ("the-plan-with-no-slot", 1, 0),
+    ] {
+        let (mut bench, stub, _folder, _store) =
+            prepare_bench(name, crate::Prepare::Open, (520.0, share, true), |bench| {
+                bench.session.set_prepare_mark(Duration::ZERO);
+                bench.session.set_rest(Duration::from_secs(rest));
+            });
+        let (w, (low, _)) = (bench.window, level_ppis(&bench));
+        let expected = first_share(&bench);
+        assert!(expected > 0.0);
+        let start = crate::hang_tests::start();
+        loop {
+            let shown = bench.view().shown().is_some();
+            assert_eq!(
+                bench.session.preparing(w),
+                shown.then_some(expected),
+                "{name}: the picture shown: {shown}"
+            );
+            if shown {
+                break;
+            }
+            (0..stub.calls()).for_each(|i| stub.open(i));
+            start.check("the first picture is shown");
+            std::thread::sleep(Duration::from_millis(1));
+            bench.session.poll(&bench.jobs);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        for _ in 0..5 {
+            bench.session.poll(&bench.jobs);
+        }
+        let held = match rest {
+            0 => (0..stub.calls()).any(|i| stub.max_k(i) > 1 && stub.shut(i)),
+            _ => bench
+                .session
+                .session_rest()
+                .is_some_and(|at| at > std::time::Instant::now()),
+        };
+        assert!(held, "{name}: what holds the blocks back stands");
+        assert!(calls_at(&stub, (1, low)).is_empty(), "{name}: no block");
+        assert_eq!(
+            bench.session.preparing(w),
+            Some(expected),
+            "{name}: it waits"
+        );
+        bench.session.set_prepare(crate::Prepare::Off);
+        bench.session.set_rest(Duration::ZERO);
+        bench.drain(&stub);
+    }
+}
+
+/// Opens the gate of the first picture's plates once they come, polls until `held` says, the
+/// pass after it left at its gate; the index of the full pass's call once the picture is shown.
+fn first_picture(bench: &mut Bench, stub: &Stub) -> usize {
+    let (w, ppi) = (bench.window, bench.view().ppi());
+    stub.open_composites();
+    bench.poll_until(|_| {
+        (0..stub.calls()).for_each(|i| {
+            if stub.max_k(i) == 1 && stub.call(i).1 == ppi {
+                stub.open(i);
+            }
+        });
+        stub.open_composites();
+        (0..stub.calls()).any(|i| stub.max_k(i) > 1)
+    });
+    assert!(bench.session.view(w).is_some_and(|view| view.shown_quick));
+    let full = (0..stub.calls()).find(|i| stub.max_k(*i) > 1);
+    let full = full.expect("the full pass's call");
+    assert_eq!(stub.call(full).1, ppi, "the fit's");
+    full
+}
+
+/// a waiting window's level goes beside its full pass, whose gate
+/// stays shut throughout. (a) No level call before the first picture is on screen. (b) Then with
+/// the pass at most the pool less one worker, and at most what the level's memory holds, each
+/// asking its even share of the threads. (c) The
+/// wait ends with the last block, the pass still at its gate; it then smooths the picture. (d) After
+/// Open Now a zoom stops every call in flight and its own starts though none has returned: a
+/// worker was left for it. (e) After a resize no block starts while the old picture stands and the
+/// new first one is drawn; the full pass after it asks its even share, a block flying beside it.
+#[test]
+fn the_level_draws_beside_the_full_pass() {
+    let bench_of = |name: &str, workers: usize, share: u64| {
+        prepare_bench(name, crate::Prepare::Open, (520.0, share, true), |bench| {
+            bench.pool_of(workers);
+            bench.session.set_prepare_mark(Duration::ZERO);
+        })
+    };
+    let polls = |bench: &mut Bench| {
+        std::thread::sleep(Duration::from_millis(20));
+        for _ in 0..5 {
+            bench.session.poll(&bench.jobs);
+        }
+    };
+    for (name, workers, share, most) in [
+        ("the-level-beside-by-pool", 4, 64, 2),
+        ("the-level-beside-by-memory", 5, 2, 1),
+    ] {
+        let (mut bench, stub, _folder, _store) = bench_of(name, workers, share);
+        let (w, (low, _)) = (bench.window, level_ppis(&bench));
+        // (a)
+        stub.composites_gated.store(true, Ordering::SeqCst);
+        bench.poll_until(|_| stub.calls() > 0);
+        stub.open(0);
+        bench.poll_until(|_| stub.composites() > 0);
+        polls(&mut bench);
+        assert!(bench.view().shown().is_none(), "(a) {name}: no picture yet");
+        assert_eq!(
+            calls_at(&stub, (1, low)),
+            Vec::<usize>::new(),
+            "(a) {name}: no block before the first picture"
+        );
+        stub.composites_gated.store(false, Ordering::SeqCst);
+        let full = first_picture(&mut bench, &stub);
+        // (b)
+        bench.poll_until(|_| calls_at(&stub, (1, low)).len() >= most);
+        polls(&mut bench);
+        assert_eq!(
+            calls_at(&stub, (1, low)).len(),
+            most,
+            "(b) {name}: the blocks beside the pass"
+        );
+        let share = bench.session.prepare_beside().1.max(2);
+        for i in calls_at(&stub, (1, low)) {
+            assert_eq!(stub.want(i), share, "(b) {name}: block {i}'s threads");
+        }
+        // (c)
+        release_level(&mut bench, &stub, low, (a4_cells(low).len(), most));
+        assert!(!bench.view().opening(), "(c) {name}: the wait is over");
+        assert!(
+            stub.shut(full) && bench.view().shown_quick,
+            "(c) {name}: the pass goes on"
+        );
+        bench.session.set_prepare(crate::Prepare::Off);
+        stub.open(full);
+        let k = stub.max_k(full);
+        bench.poll_until(|s| s.view(w).is_some_and(|v| !v.shown_quick && v.shown_k == k));
+        bench.drain(&stub);
+    }
+
+    // (d)
+    let (mut bench, stub, _folder, _store) = bench_of("the-level-beside-a-zoom", 4, 64);
+    let (low, _) = level_ppis(&bench);
+    first_picture(&mut bench, &stub);
+    bench.poll_until(|_| calls_at(&stub, (1, low)).len() >= 2);
+    polls(&mut bench);
+    bench.run("view.draw.stop", json!({}));
+    assert!(!bench.view().opening(), "(d) Open Now ends the wait");
+    let flying: Vec<usize> = (0..stub.calls()).filter(|i| stub.shut(*i)).collect();
+    bench.run("view.zoom.set", json!({ "scale": 8.0 }));
+    let before = stub.calls();
+    bench.poll_until(|_| stub.calls() > before);
+    assert_eq!(stub.call(before).1, bench.view().ppi(), "(d) the zoom's");
+    assert!(
+        (flying.iter()).all(|i| stub.canceled(*i) && stub.shut(*i)),
+        "(d) every call in flight stopped, none returned"
+    );
+    bench.session.set_prepare(crate::Prepare::Off);
+    bench.drain(&stub);
+
+    // (e)
+    let (mut bench, stub, _folder, _store) = bench_of("the-level-beside-a-resize", 4, 64);
+    let (w, (low, _)) = (bench.window, level_ppis(&bench));
+    let full = first_picture(&mut bench, &stub);
+    bench.poll_until(|_| calls_at(&stub, (1, low)).len() >= 2);
+    let quick = stub.calls();
+    bench.session.set_area(w, 500.0, 500.0, 1.0);
+    bench.poll_until(|_| stub.calls() > quick);
+    assert_eq!(
+        (stub.call(quick).1, stub.max_k(quick)),
+        (bench.view().ppi(), 1),
+        "(e) the next call is the new first picture's, no block before it"
+    );
+    assert_eq!(level_ppis(&bench).0, low, "(e) the same level");
+    bench.release(&stub, full);
+    let block = calls_at(&stub, (1, low))[0];
+    bench.release(&stub, block);
+    polls(&mut bench);
+    assert!(bench.view().opening() && bench.view().shown_quick);
+    assert_eq!(
+        calls_at(&stub, (1, low)).len(),
+        2,
+        "(e) no block beside the new first picture"
+    );
+    bench.release(&stub, quick);
+    let pass = |stub: &Stub| (quick..stub.calls()).find(|i| stub.max_k(*i) > 1);
+    bench.poll_until(|_| pass(&stub).is_some() && calls_at(&stub, (1, low)).len() > 2);
+    assert_eq!(
+        pass(&stub).map(|i| stub.want(i)),
+        Some(bench.session.prepare_beside().1.max(2)),
+        "(e) the full pass's threads"
+    );
+    bench.session.set_prepare(crate::Prepare::Off);
+    bench.drain(&stub);
 }
 
 /// (c) no share in the mark's first `PREPARE_MARK`, the shell woken
@@ -8080,6 +8316,7 @@ fn the_wait_ends_by_esc_and_a_failed_block_and_refuses_moves() {
     poll_but(&mut bench, &stub, low, |_, stub| {
         !calls_at(stub, (1, low)).is_empty()
     });
+    let before = bench.view().prepare.share();
     stub.mode.store(6, Ordering::SeqCst);
     release_level(&mut bench, &stub, low, (1, 2));
     stub.mode.store(0, Ordering::SeqCst);
@@ -8088,7 +8325,7 @@ fn the_wait_ends_by_esc_and_a_failed_block_and_refuses_moves() {
         "(b) the wait goes on after a failed block"
     );
     assert!(
-        bench.view().prepare.share() > 0.0,
+        bench.view().prepare.share() > before,
         "(b) the failed block's cells counted"
     );
     release_level(&mut bench, &stub, low, (count - 2, 2));

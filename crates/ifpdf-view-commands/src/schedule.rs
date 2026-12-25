@@ -26,7 +26,7 @@ use ifpdf_view_drawing::{
     fade_over, faults, fetch, finer, ground_ppi, in_memory, lookup, mark_over, moved, on_substrate,
     outline_over, part, print, printed, printed_cells, quick_first, render_around, render_level,
     render_map, render_missing, simulate, tile_cells, tile_region, trial_levels, trial_split,
-    work::{Budget, Strips, with_strips},
+    work::{Budget, Strips, with_call_want, with_strips},
 };
 
 use super::geometry::Wire;
@@ -571,9 +571,11 @@ impl Session {
     }
 
     /// Starts the held pass's next call: its remaining cells sorted center-out from
-    /// the visible region now, the split rule's count of them.
+    /// the visible region now, the split rule's count of them. A full pass's call beside a level
+    /// call of its window asks its share of the threads, any other all of them.
     pub(super) fn start_next(&mut self, window: WindowId, visible: Region, jobs: &Jobs) {
         let (rule, strips) = (self.call_rule, self.strips);
+        let shared = (self.prepare_flying(Some(window)) > 0).then(|| self.prepare_beside().1);
         let Some(view) = self.views.get_mut(&window) else {
             return;
         };
@@ -633,6 +635,9 @@ impl Session {
             ("cells", Value::Cells(cells.clone())),
         ];
         let (page, ppi, drawn) = (need.page, need.ppi, need.drawn.clone());
+        let want = shared
+            .filter(|_| !need.quick(ceiling))
+            .unwrap_or(usize::MAX);
         let document = open.document.clone();
         let render = Arc::clone(&self.render);
         let cache = self.cache.clone();
@@ -654,8 +659,10 @@ impl Session {
             };
             let before = stats();
             let call_start = Instant::now();
-            let (answer, strips) = with_strips(most, || {
-                render_missing(&cache, render.as_ref(), &document, &request, &cells)
+            let (answer, strips) = with_call_want(want, || {
+                with_strips(most, || {
+                    render_missing(&cache, render.as_ref(), &document, &request, &cells)
+                })
             });
             let (tiles, time) = answer.map_err(|error| match error {
                 DrawError::Canceled => JobError::Stopped,
@@ -1271,23 +1278,43 @@ impl Session {
             .count()
     }
 
+    /// The views' own passes in flight not stopped, of any window.
+    fn passes_flying(&self) -> usize {
+        (self.running.iter())
+            .filter(|job| job.kind == Kind::Plates && job.log.stop.is_none())
+            .count()
+    }
+
+    /// Whether the full pass of a waiting window flies, the level's blocks going beside it:
+    /// its first picture shown, and the need in flight of its page and not quick. After a resize
+    /// the old picture stands while the new first one is drawn: that need is quick.
+    fn full_flies(view: &View) -> bool {
+        view.prepare.waits.is_some()
+            && view.shown_quick
+            && (view.in_flight.as_ref())
+                .is_some_and(|need| need.page == view.page && !need.quick(view.ceiling()))
+    }
+
     /// Whether a window's level may start a call now but for the session's rest:
-    /// it may run; the view asks nothing and shows its pass complete at its ceiling; no deeper
-    /// zoom goes first; no call of the total coverage's check flies; at rest no window waits, no
-    /// tool's search is due or runs, and that check, the ring and the map are done unless the level
-    /// goes first; fewer than `N` calls in flight.
+    /// it may run; the view asks nothing and shows its pass complete at its ceiling, or while it
+    /// waits its full pass flies; no deeper zoom goes first; no call of the total coverage's check
+    /// flies; at rest no window waits, no tool's search is due or runs, and that check, the ring
+    /// and the map are done unless the level goes first; fewer than `N` calls in flight, and with
+    /// the views' own passes fewer than the pool less one worker and the level's memory hold.
+    ///
     pub(super) fn prepare_ready(&self, window: WindowId) -> bool {
-        if !self.prepare_may(window)
-            || self.check_flying()
-            || !matches!(self.need(window), Ok(None))
-        {
+        if !self.prepare_may(window) || self.check_flying() {
             return false;
         }
         let Some(view) = self.views.get(&window) else {
             return false;
         };
-        let sharp = Self::held_now(view).is_some_and(|held| !held.quick);
-        if !(sharp && Self::whole_held(view)) || self.deeper_goes(window) {
+        let whole = || {
+            matches!(self.need(window), Ok(None))
+                && Self::held_now(view).is_some_and(|held| !held.quick)
+                && Self::whole_held(view)
+        };
+        if !(Self::full_flies(view) || whole()) || self.deeper_goes(window) {
             return false;
         }
         if view.prepare.waits.is_none() {
@@ -1312,12 +1339,15 @@ impl Session {
                 return false;
             }
         }
-        self.prepare_flying(None) < self.prepare_n()
+        let blocks = self.prepare_flying(None);
+        blocks < self.prepare_n() && blocks + self.passes_flying() < self.prepare_beside().0
     }
 
     /// Starts a window's level calls at the session's rest, up to `N` in the
     /// session: plans its next level where none is in hand, then spawns its blocks in order. A
-    /// wait whose level can no longer run ends first. `false` when none starts.
+    /// wait whose level can no longer run ends first. A waiting window's level is planned as soon
+    /// as a picture of its page is shown, whatever holds its calls back (a rest, another window's
+    /// calls): from then on its mark says why the page ignores the hand. `false` when none starts.
     pub(super) fn start_prepare(&mut self, window: WindowId, jobs: &Jobs) -> bool {
         let waits = (self.views.get(&window)).is_some_and(|view| view.prepare.waits.is_some());
         if waits && !self.prepare_may(window) {
@@ -1327,6 +1357,13 @@ impl Session {
                 .is_some_and(|open| open.prepare_capped);
             self.end_wait(window, if capped { Ended::Capped } else { Ended::Done });
             return false;
+        }
+        let pictured = (self.views.get(&window)).is_some_and(|view| {
+            view.prepare.planned == 0
+                && (view.shown_key.as_ref()).is_some_and(|key| key.page == view.page)
+        });
+        if waits && pictured {
+            self.prepare_plan(window);
         }
         let now = Instant::now();
         if self.session_rest().is_some_and(|at| now < at) {
@@ -1441,12 +1478,13 @@ impl Session {
             let plan =
                 crate::prepare::plan(raster, self.prepare_side, center, &held, cell_bytes, room);
             let cells: usize = plan.blocks.iter().map(|block| block.cells.len()).sum();
+            let pictured = Self::held_now(view).map_or(0, |held| held.need.cells().len());
             let Some(view) = self.views.get_mut(&window) else {
                 return false;
             };
             if waits {
                 if view.prepare.planned == 0 {
-                    view.prepare.planned = cells;
+                    (view.prepare.planned, view.prepare.pictured) = (cells, pictured);
                 }
                 view.prepare.left = cells;
             }
@@ -1459,9 +1497,10 @@ impl Session {
 
     /// Spawns a window's next block call: one `Render::plates` at `max_k` 1 over the
     /// block's cells not on disk at k 1 ([`render_level`]), its tiles to the disk store only,
-    /// its engine call asking ⌈B / N⌉ threads. `false` when none starts.
+    /// its engine call asking ⌈B / N⌉ threads, or its share beside the window's full pass.
+    /// `false` when none starts.
     fn prepare_spawn(&mut self, window: WindowId, jobs: &Jobs) -> bool {
-        let n = self.prepare_n();
+        let (n, shared) = (self.prepare_n(), self.prepare_beside().1);
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
@@ -1507,7 +1546,11 @@ impl Session {
         let render = Arc::clone(&self.render);
         let cache = self.cache.clone();
         let generation = view.prepare.generation;
-        let want = Budget::process().threads().div_ceil(n);
+        let want = if Self::full_flies(view) {
+            shared
+        } else {
+            Budget::process().threads().div_ceil(n)
+        };
         let cells = block.cells;
         let count = cells.len();
         let at = block.at;
@@ -1522,7 +1565,7 @@ impl Session {
                     .map_or(0, ifpdf_view_drawing::Kept::held)
             };
             let before = held();
-            let outcome = ifpdf_view_drawing::work::with_call_want(want, || {
+            let outcome = with_call_want(want, || {
                 render_level(
                     &cache,
                     render.as_ref(),

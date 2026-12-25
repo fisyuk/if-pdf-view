@@ -840,22 +840,38 @@ impl Session {
     }
 
     /// The most level calls at once: `N` = min(the calls, ⌊share / m(S)⌋, the pool's
-    /// workers less one), at least 1; the worker left runs the fit and the ring, and each call's
-    /// grant ⌈B / N⌉ is taken over this `N`, so the calls at once use every core (principle 10).
+    /// workers less one), at least 1; the worker left runs the fit and the ring, and a call with no
+    /// full pass beside it asks ⌈B / N⌉ threads over this `N`, so the calls at once use every core
+    /// (principle 10); beside one, [`Session::prepare_beside`].
     pub(crate) fn prepare_n(&self) -> usize {
-        let fit = self.prepare_share / crate::prepare::PREPARE_CALL_BYTES;
         self.prepare_calls
-            .min(usize::try_from(fit).unwrap_or(usize::MAX))
+            .min(self.prepare_fit())
             .min(self.pool.saturating_sub(1))
             .max(1)
     }
 
-    /// While `window` waits for its level, the share of `L`'s planned cells done, 0 to
-    /// 1; `None` with no wait and in the wait's first `PREPARE_MARK` (no sign for a short wait).
+    /// The calls whose working memory the level's share holds: ⌊share / m(S)⌋.
+    fn prepare_fit(&self) -> usize {
+        let fit = self.prepare_share / crate::prepare::PREPARE_CALL_BYTES;
+        usize::try_from(fit).unwrap_or(usize::MAX)
+    }
+
+    /// The most level calls and views' own passes in flight together, and the threads each asks
+    /// while a window's go side by side.
+    pub(crate) fn prepare_beside(&self) -> (usize, usize) {
+        let threads = ifpdf_view_drawing::work::Budget::process().threads();
+        crate::prepare::beside(self.pool, self.prepare_fit(), self.prepare_n(), threads)
+    }
+
+    /// While `window` waits for its level, the share of the wait's cells done, 0 to 1: the
+    /// first picture's, done from the start, and `L`'s planned ones. `None` with no wait, in the
+    /// wait's first `PREPARE_MARK` (no sign for a short wait) and until `L` is planned, at the poll
+    /// that shows the first picture: until then the window looks as at any opening.
     pub fn preparing(&self, window: WindowId) -> Option<f64> {
         let view = self.views.get(&window)?;
         let since = view.prepare.waits?;
-        (since.elapsed() >= self.prepare_mark).then(|| view.prepare.share())
+        (view.prepare.planned > 0 && since.elapsed() >= self.prepare_mark)
+            .then(|| view.prepare.share())
     }
 
     /// Ends `window`'s wait, if it waits: the window opens; its level goes on at rest.
