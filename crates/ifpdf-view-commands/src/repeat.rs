@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use ifpdf_host::Cancel;
-use ifpdf_view_drawing::{Cut, CutPanel, Field, InkKind, Repeat};
+use ifpdf_view_drawing::{Cut, CutFace, Field, InkKind, Repeat};
 use ifpdf_view_qc::{DieCut, DieError, die_cut, pixel_region};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -208,7 +208,7 @@ pub(crate) const DIES: usize = 8;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DieRead {
     /// The box of its paths in the view's points, `None` where it paints none; its cut in the
-    /// view's points, `None` with no panel or where it was read for the box alone.
+    /// view's points, `None` with no face or where it was read for the box alone.
     Read {
         bounds: Option<[f64; 4]>,
         cut: Option<Arc<Cut>>,
@@ -305,8 +305,8 @@ pub(crate) fn frame_inks(view: &View) -> Vec<String> {
 /// The cut of a die's faces in the view's points, through the page's device map: `None` with no
 /// edge left.
 fn cut_of(die: &DieCut, device: [f64; 6]) -> Option<Cut> {
-    let panels: Vec<CutPanel> = (die.faces.iter())
-        .map(|face| CutPanel {
+    let faces: Vec<CutFace> = (die.faces.iter())
+        .map(|face| CutFace {
             outline: (face.outline.0.iter())
                 .map(|point| apply(device, [point.x, point.y]))
                 .collect(),
@@ -319,7 +319,7 @@ fn cut_of(die: &DieCut, device: [f64; 6]) -> Option<Cut> {
                 .collect(),
         })
         .collect();
-    Cut::new(&panels)
+    Cut::new(&faces)
 }
 
 /// The window's technical inks, in the inks panel's order.
@@ -980,9 +980,9 @@ impl Session {
         changed
     }
 
-
-
-
+    /// Spawns the reading of `key`'s ink for the window: the engine's geometry, the box of its
+    /// paths and, for the shape, its faces, then both by the page's device map; stopped
+    /// through the engine's cancel flag.
     fn start_die(&mut self, window: WindowId, key: DieKey, jobs: &Jobs) -> bool {
         let Some(device) = self.views.get(&window).and_then(View::device) else {
             return false;

@@ -58,12 +58,16 @@ fn cubic(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
 }
 
 /// Counts the pieces of a path, making none.
+///
+/// Callers outside View use it.
 pub fn count(path: &Path, budget: &mut Budget) -> Result<(), ShapeError> {
     walk(path, budget, &mut |_, _| {})
 }
 
 /// The straight pieces of a path, each counted before it is made; pieces of no length are
 /// passed on too (the caller drops them).
+///
+/// Callers outside View use it.
 pub fn walk(
     path: &Path,
     budget: &mut Budget,

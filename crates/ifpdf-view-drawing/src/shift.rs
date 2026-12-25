@@ -891,7 +891,7 @@ mod tests {
     use super::*;
     use crate::compose::ShownInk;
     use crate::cover::InkKind;
-    use crate::cut::{Class, CutPanel};
+    use crate::cut::{Class, CutFace};
     use crate::tiles::{tile_cells, tile_region};
 
     /// The last cells are cut.
@@ -1450,7 +1450,7 @@ mod tests {
 
     /// Page 1's die, without its window, as [`scaled`] places it.
     fn scaled_die(frame: [f64; 4], scale: f64) -> Cut {
-        Cut::new(&[CutPanel {
+        Cut::new(&[CutFace {
             outline: scaled(&DIE, frame, scale),
             holes: Vec::new(),
         }])
@@ -1588,7 +1588,7 @@ mod tests {
         let window = |frame, scale| scaled(&WINDOW, frame, scale);
         for (scale, step, repeats, case) in cases {
             let outline = scaled(&DIE, frame, scale);
-            let cut = Cut::new(&[CutPanel {
+            let cut = Cut::new(&[CutFace {
                 outline: outline.clone(),
                 holes: vec![window(frame, scale)],
             }])
@@ -1703,7 +1703,7 @@ mod tests {
         };
         let frame = [100.0, 50.0, 300.0, 250.0];
         let (top, bottom) = (60.5 + 1e-9, 260.5 - 1e-9);
-        let cut = Cut::new(&[CutPanel {
+        let cut = Cut::new(&[CutFace {
             outline: vec![[100.0, top], [300.0, top], [300.0, bottom], [100.0, bottom]],
             holes: Vec::new(),
         }])
@@ -1734,7 +1734,7 @@ mod tests {
         let cyan = ["Cyan".to_string()];
         for step in [0.3, 0.7, 1.0, 1.2] {
             let down = step * 256.0;
-            let cut = Cut::new(&[CutPanel {
+            let cut = Cut::new(&[CutFace {
                 outline: vec![
                     [256.0, 384.0],
                     [384.0, 384.0],

@@ -1,26 +1,15 @@
-//! The order of the plane graph, on a figure worked out by hand. Then broken and piled-up input:
-//! the graph of lines and the panels found from rings, on
-//! shapes drawn here in mm and converted to points. The staggered cut of Simulate Seamless Print
-//! stands on the first; the second is public for the extensions.
+//! The order of the plane graph, on a figure worked out by hand. Then broken and piled-up input
+//! to the graph of lines, on shapes drawn here in mm and
+//! converted to points. The staggered cut of Simulate Seamless Print stands on it.
 
 use ifpdf_view_shapes::{
-    Component, Edge, Face, Graph, Line, LineKind, POINTS_PER_MM, Panel, Path, Point, Polygon,
-    Segment, ShapeError, Side, Structure,
+    Component, Edge, Face, Graph, POINTS_PER_MM, Path, Point, Polygon, Segment, ShapeError, Side,
 };
 
 fn p(x: f64, y: f64) -> Point {
     Point {
         x: x * POINTS_PER_MM,
         y: y * POINTS_PER_MM,
-    }
-}
-
-fn line(kind: LineKind, path: Vec<Segment>) -> Line {
-    Line {
-        kind,
-        path: Path(path),
-        ink: None,
-        layer: None,
     }
 }
 
@@ -35,22 +24,6 @@ fn poly(pts: &[(f64, f64)]) -> Vec<Segment> {
         });
     }
     path
-}
-
-fn ring(pts: &[(f64, f64)]) -> Polygon {
-    Polygon(pts.iter().map(|&(x, y)| p(x, y)).collect())
-}
-
-fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon {
-    ring(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
-}
-
-fn panel(outline: Polygon) -> Panel {
-    Panel {
-        outline,
-        holes: Vec::new(),
-        allow_bleed: None,
-    }
 }
 
 /// The graph of one path.
@@ -194,15 +167,13 @@ fn t7_broken_input() {
             Segment::LineTo(Point { x: bad, y: 0.0 }),
         ];
         assert_eq!(graph(l), Err(ShapeError::Coordinate));
-        let r = Polygon(vec![p(0.0, 0.0), p(10.0, 0.0), Point { x: 5.0, y: bad }]);
-        assert_eq!(
-            Panel::from_rings(vec![r.clone()]),
-            Err(ShapeError::Coordinate)
-        );
-        assert_eq!(
-            Structure::with_panels(vec![panel(r)], vec![]),
-            Err(ShapeError::Coordinate)
-        );
+        let r = vec![
+            Segment::MoveTo(p(0.0, 0.0)),
+            Segment::LineTo(p(10.0, 0.0)),
+            Segment::LineTo(Point { x: 5.0, y: bad }),
+            Segment::Close,
+        ];
+        assert_eq!(graph(r), Err(ShapeError::Coordinate));
     }
 
     let mut steps = vec![Segment::MoveTo(Point { x: 0.0, y: 0.0 })];
@@ -223,20 +194,15 @@ fn t7_broken_input() {
             Point { x: 9.0e6, y: 0.0 },
         ));
     }
-    let bomb = line(LineKind::Cutting, curves.clone());
-    assert!(matches!(
-        Structure::with_panels(vec![], vec![bomb]),
-        Err(ShapeError::TooLarge { .. })
-    ));
     assert!(matches!(graph(curves), Err(ShapeError::TooLarge { .. })));
 
     let empty = Graph::new([]).unwrap();
     assert!(empty.points.is_empty() && empty.faces.is_empty());
 
-    let bow = ring(&[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)]);
-    let two = ring(&[(0.0, 0.0), (10.0, 0.0)]);
-    let _ = Panel::from_rings(vec![bow.clone(), two.clone()]).unwrap();
-    let _ = Structure::with_panels(vec![panel(bow), panel(two)], vec![]).unwrap();
+    // A ring of two points and a self-crossing one are no error.
+    let mut flat = poly(&[(0.0, 0.0), (10.0, 0.0)]);
+    flat.push(Segment::Close);
+    let _ = graph(flat).unwrap();
     let mut drawn = poly(&[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)]);
     drawn.push(Segment::Close);
     let _ = graph(drawn).unwrap();
@@ -256,14 +222,11 @@ fn t8_piled_up_input() {
     }
     assert!(matches!(graph(stack), Err(ShapeError::TooLarge { .. })));
 
-    let nested: Vec<Polygon> = (0..4000)
-        .map(|i| {
-            let r = 1.0 + f64::from(i) * 0.2;
-            rect(-r, -r, r, r)
-        })
-        .collect();
-    assert!(matches!(
-        Panel::from_rings(nested),
-        Err(ShapeError::TooLarge { .. })
-    ));
+    let mut nested = Vec::new();
+    for i in 0..4000 {
+        let r = 1.0 + f64::from(i) * 0.2;
+        nested.extend(poly(&[(-r, -r), (r, -r), (r, r), (-r, r)]));
+        nested.push(Segment::Close);
+    }
+    assert!(matches!(graph(nested), Err(ShapeError::TooLarge { .. })));
 }

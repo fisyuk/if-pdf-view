@@ -31,10 +31,12 @@ impl Bbox {
         b
     }
 
+    /// Callers outside View use it.
     pub fn of_segment(a: Point, b: Point) -> Bbox {
         Bbox::of_points([a, b].iter())
     }
 
+    /// Callers outside View use it.
     pub fn expand(self, d: f64) -> Bbox {
         Bbox {
             x0: self.x0 - d,
@@ -50,6 +52,7 @@ impl Bbox {
     }
 }
 
+/// Callers outside View use it.
 pub fn sub(a: Point, b: Point) -> Point {
     Point {
         x: a.x - b.x,
@@ -57,6 +60,7 @@ pub fn sub(a: Point, b: Point) -> Point {
     }
 }
 
+/// Callers outside View use it.
 pub fn add(a: Point, b: Point) -> Point {
     Point {
         x: a.x + b.x,
@@ -64,6 +68,7 @@ pub fn add(a: Point, b: Point) -> Point {
     }
 }
 
+/// Callers outside View use it.
 pub fn scale(a: Point, s: f64) -> Point {
     Point {
         x: a.x * s,
@@ -71,14 +76,17 @@ pub fn scale(a: Point, s: f64) -> Point {
     }
 }
 
+/// Callers outside View use it.
 pub fn dot(a: Point, b: Point) -> f64 {
     a.x * b.x + a.y * b.y
 }
 
+/// Callers outside View use it.
 pub fn cross(a: Point, b: Point) -> f64 {
     a.x * b.y - a.y * b.x
 }
 
+/// Callers outside View use it.
 pub fn len(a: Point) -> f64 {
     a.x.hypot(a.y)
 }
@@ -88,12 +96,16 @@ pub fn dist(a: Point, b: Point) -> f64 {
 }
 
 /// The unit vector of `a`, or none for a vector of no length.
+///
+/// Callers outside View use it.
 pub fn unit(a: Point) -> Option<Point> {
     let l = len(a);
     (l > 0.0 && l.is_finite()).then(|| scale(a, 1.0 / l))
 }
 
 /// The vector turned a quarter counterclockwise.
+///
+/// Callers outside View use it.
 pub fn perp(a: Point) -> Point {
     Point { x: -a.y, y: a.x }
 }
@@ -112,6 +124,8 @@ pub fn nearest_on_segment(p: Point, a: Point, b: Point) -> (f64, f64) {
 }
 
 /// The ring's signed area by the shoelace formula: positive counterclockwise.
+///
+/// Callers outside View use it.
 pub fn signed_area(ring: &[Point]) -> f64 {
     let Some(first) = ring.first() else {
         return 0.0;
@@ -126,6 +140,8 @@ pub fn signed_area(ring: &[Point]) -> f64 {
 }
 
 /// The ring without a point repeated next to itself, its end included.
+///
+/// Callers outside View use it.
 pub fn clean_ring(ring: &[Point]) -> Vec<Point> {
     let mut out: Vec<Point> = Vec::with_capacity(ring.len());
     for p in ring {
@@ -177,12 +193,16 @@ fn proper(b: &Bbox) -> bool {
 
 /// The work a search over pairs may still do (principle 8): pairs of boxes, points and lines
 /// examined, against a bound set by the count of items searched.
+///
+/// Callers outside View use it.
 pub struct Work {
     done: usize,
     limit: usize,
 }
 
 /// A search went over its [`Work`].
+///
+/// Callers outside View use it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverWork;
 
@@ -382,6 +402,8 @@ impl Open {
 /// their left edges (the later box's rank, then the earlier's), given `work` to count its own;
 /// `f` returns false to stop. The boxes still open along x are indexed across y (`Open`):
 /// each step of the index and every box it examines counts against `work`.
+///
+/// Callers outside View use it.
 pub fn sweep_one(
     boxes: &[Bbox],
     work: &mut Work,
@@ -412,6 +434,8 @@ pub fn sweep_one(
 /// box opening meets the other list's open boxes in their order (a box of `a` opens first on a
 /// tie). Each list's open boxes are indexed across y (`Open`): each step of the index and
 /// every box it examines counts against `work`.
+///
+/// Callers outside View use it.
 pub fn sweep_two(
     a: &[Bbox],
     b: &[Bbox],
@@ -501,6 +525,8 @@ impl UnionFind {
 }
 
 /// The total length of a set of intervals, overlaps counted once.
+///
+/// Callers outside View use it.
 pub fn union_length(intervals: &mut [(f64, f64)]) -> f64 {
     intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut total = 0.0;

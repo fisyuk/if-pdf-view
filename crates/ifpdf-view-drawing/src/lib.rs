@@ -85,7 +85,7 @@ pub use cover::{
     CHECKER_CELL, CHECKER_DARK, CHECKER_LIGHT, Covered, InkKind, METALLIZED, SUBSTRATE_NEAR,
     SUBSTRATE_SHADE, SUBSTRATE_WHITE, Substrate, SubstrateKind, VARNISH_STRENGTH, cover, shade,
 };
-pub use cut::{CUT_NEAR, Class, Cut, CutEdge, CutPanel, CutPlace, Mask};
+pub use cut::{CUT_NEAR, Class, Cut, CutEdge, CutFace, CutPlace, Mask};
 pub use field::{Field, Repeat, Run};
 pub use finer::{FINER_BYTES, FINER_RATIO, Finer, finer};
 pub use geometry::{Painted, PaintedEdge, Strokes};

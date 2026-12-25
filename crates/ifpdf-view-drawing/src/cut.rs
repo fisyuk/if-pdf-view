@@ -1,9 +1,9 @@
 //! The staggered cut by a die line: the union of a die's
-//! panels in the view's points, and the class of each sheet pixel against it.
+//! faces in the view's points, and the class of each sheet pixel against it.
 //!
 //! Every ring is kept as its edges, less each edge that occurs twice either way (the same two
 //! points, in two rings or in one): such an edge lies inside the cut, a crease or a line between
-//! panels. It is exact, for the panels' rings are built from one graph's points and mapped by one
+//! faces. It is exact, for the faces' rings are built from one graph's points and mapped by one
 //! map. Even-odd over the edges left is the union's inside.
 
 use std::collections::HashMap;
@@ -20,10 +20,10 @@ const HALF_PIXEL: f64 = 1e-6;
 /// How far from a pixel the nearest one wholly inside the cut is looked for: the 5 × 5 around it.
 pub const CUT_NEAR: u32 = 2;
 
-/// A panel of a die in the view's points (x right, y down from the page's top left): its outline
+/// A face of a die in the view's points (x right, y down from the page's top left): its outline
 /// and its holes, each a closed ring, the first point not repeated.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CutPanel {
+pub struct CutFace {
     pub outline: Vec<[f64; 2]>,
     pub holes: Vec<Vec<[f64; 2]>>,
 }
@@ -37,7 +37,7 @@ pub struct CutEdge {
     pub outline: bool,
 }
 
-/// The union of a die's panels, its inside even-odd over its edges. Two cuts are equal by
+/// The union of a die's faces, its inside even-odd over its edges. Two cuts are equal by
 /// their [`Cut::id`]: a treatment is compared at every poll, and a die may have thousands of edges.
 #[derive(Clone, Debug)]
 pub struct Cut {
@@ -75,8 +75,8 @@ impl PartialEq for Cut {
 }
 
 impl Cut {
-    /// The cut of `panels`; `None` with no edge left.
-    pub fn new(panels: &[CutPanel]) -> Option<Cut> {
+    /// The cut of `faces`; `None` with no edge left.
+    pub fn new(faces: &[CutFace]) -> Option<Cut> {
         let mut hasher = DefaultHasher::new();
         let mut area = 0.0;
         let mut counted: HashMap<[u64; 4], (CutEdge, u32)> = HashMap::new();
@@ -110,9 +110,9 @@ impl Cut {
                 entry.1 += 1;
             }
         };
-        for panel in panels {
-            ring(&panel.outline, true);
-            for hole in &panel.holes {
+        for face in faces {
+            ring(&face.outline, true);
+            for hole in &face.holes {
                 ring(hole, false);
             }
         }
@@ -163,7 +163,7 @@ impl Cut {
         self.bounds
     }
 
-    /// The panels' outlines' area, holes not taken off, square points.
+    /// The faces' outlines' area, holes not taken off, square points.
     pub fn area(&self) -> f64 {
         self.area
     }
@@ -358,16 +358,16 @@ mod tests {
     }
 
     /// Page 1's ring with its window.
-    fn ring(shift: f64) -> Vec<CutPanel> {
-        vec![CutPanel {
+    fn ring(shift: f64) -> Vec<CutFace> {
+        vec![CutFace {
             outline: points(&DIE, shift),
             holes: vec![points(&WINDOW, shift)],
         }]
     }
 
-    /// Page 2's panels as the structure gives them: the outline's face with the strip
+    /// Page 2's faces as the graph gives them: the outline's face with the strip
     /// (x 12 to 15, y 30 to 36) and the square (x 15 to 21) carved out, the strip, the square.
-    fn panels(shift: f64) -> Vec<CutPanel> {
+    fn faces(shift: f64) -> Vec<CutFace> {
         let mut face: Vec<[f64; 2]> = DIE.to_vec();
         face.extend([
             [12.0, 36.0],
@@ -379,14 +379,14 @@ mod tests {
         ]);
         let strip = [[12.0, 30.0], [15.0, 30.0], [15.0, 36.0], [12.0, 36.0]];
         let square = [[15.0, 30.0], [21.0, 30.0], [21.0, 36.0], [15.0, 36.0]];
-        let panel = |ring: &[[f64; 2]], holes: Vec<Vec<[f64; 2]>>| CutPanel {
+        let cut_face = |ring: &[[f64; 2]], holes: Vec<Vec<[f64; 2]>>| CutFace {
             outline: points(ring, shift),
             holes,
         };
         vec![
-            panel(&face, vec![points(&WINDOW, shift)]),
-            panel(&strip, Vec::new()),
-            panel(&square, Vec::new()),
+            cut_face(&face, vec![points(&WINDOW, shift)]),
+            cut_face(&strip, Vec::new()),
+            cut_face(&square, Vec::new()),
         ]
     }
 
@@ -430,12 +430,12 @@ mod tests {
     }
 
     /// Every pixel within 6 of a corner of the die, the window, page 2's strip or its square, at
-    /// `ppi`, shifted by `dx` and `dy` pixels, classed by the cut of `panels` as by the reference
+    /// `ppi`, shifted by `dx` and `dy` pixels, classed by the cut of `faces` as by the reference
     /// on page 1's rings.
-    fn check(panels: &[CutPanel], rings: &[Vec<[f64; 2]>], ppi: f64, [dx, dy]: [f64; 2]) {
+    fn check(faces: &[CutFace], rings: &[Vec<[f64; 2]>], ppi: f64, [dx, dy]: [f64; 2]) {
         let per = ppi / 72.0;
         let place = CutPlace { per, down: dy };
-        let cut = Cut::new(panels).expect("edges");
+        let cut = Cut::new(faces).expect("edges");
         let carved = [
             [12.0, 30.0],
             [15.0, 30.0],
@@ -489,7 +489,7 @@ mod tests {
             let shift = dx * 72.0 / ppi;
             let rings: Vec<Vec<[f64; 2]>> = vec![points(&DIE, shift), points(&WINDOW, shift)];
             check(&ring(shift), &rings, ppi, [dx, dy]);
-            check(&panels(shift), &rings, ppi, [dx, dy]);
+            check(&faces(shift), &rings, ppi, [dx, dy]);
         }
     }
 }
