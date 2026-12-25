@@ -51,7 +51,8 @@ use tracing::{Span, trace_span};
 
 use crate::content::{self, Bound};
 use crate::menu::Platform;
-use crate::picker::{Form, PickerInput, PickerShown};
+use crate::open_picker::OpenPicker;
+use crate::picker::PickerInput;
 use crate::shell::{
     FrameShown, Input, MenuAt, PageShown, PanelShown, Shell, ToolbarEntry, UnitsShown,
 };
@@ -65,7 +66,7 @@ use crate::widgets::ink_row::{Cells, Meter, ROW, RowClick, hold_click};
 use crate::widgets::menu_bar::{MenuBar, Picked, Row, bar_menus, bar_rows};
 use crate::widgets::navigator::{NavigatorView, ZoomSlider};
 use crate::widgets::options::{Item, Options, Parts};
-use crate::widgets::picker::{Picker, PickerLive, PickerTexts};
+use crate::widgets::picker::Picker;
 use crate::widgets::picture::PictureView;
 use crate::widgets::scroll::{self, Scroll};
 use crate::widgets::section;
@@ -548,13 +549,8 @@ pub(crate) struct FrameState {
     sections: Vec<SectionBound>,
     /// The side panel's place, shared with the root.
     side_rect: Rc<Cell<Rect>>,
-    /// The open color picker's root and first field.
-    picker: Option<(WidgetId, Option<WidgetId>)>,
-    /// Whether the picker's field of an ink's opacity has the focus.
-    picker_percent: Rc<Cell<bool>>,
-    /// The color picker opened, its first field not yet focused (the subwindow is added after
-    /// the refresh that makes it).
-    picker_focus: bool,
+    /// The color picker, where it is open in this window.
+    pub(crate) picker: OpenPicker,
     /// The open tool menu, and whether it is yet to take the focus: as the picker's
     /// field, not in the pass that adds its subwindow.
     menu: Option<WidgetId>,
@@ -681,9 +677,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         drawer: SectionBound::default(),
         sections: Vec::new(),
         side_rect,
-        picker: None,
-        picker_percent: Rc::default(),
-        picker_focus: false,
+        picker: OpenPicker::default(),
         menu: None,
         menu_focus: false,
         zoom: zoom_id,
@@ -965,14 +959,8 @@ pub(crate) fn refresh(
         tree.edit(PAGE, |mut field| {
             ZoomField::set_names(&mut field, &text("frame-page"), "");
         });
-        if state.picker.take().is_some() {
-            tree.edit(ROOT, |mut root| {
-                if let Some(id) = root.ctx.get_attached_subwindow::<Picker>() {
-                    root.ctx.remove_subwindow(id);
-                }
-            });
-            state.bound.retain(|(part, _, _)| *part != Part::Picker);
-        }
+        state.picker.close(tree, ROOT);
+        state.bound.retain(|(part, _, _)| *part != Part::Picker);
     }
     let last = state.last.take();
     let changed = |part: &dyn Fn(&FrameShown) -> bool| last.as_ref().is_none_or(part);
@@ -1345,7 +1333,7 @@ pub(crate) fn refresh(
     {
         scroll_to_heading(tree, shown.drawer.as_ref(), heading);
     }
-    refresh_picker(tree, texts, last.as_ref(), shown, state);
+    refresh_picker(tree, texts, shown, state);
     refresh_menu(tree, texts, last.as_ref(), shown, state);
     let mut kept = shown.clone();
     if let Some(last) = &last {
@@ -1600,142 +1588,20 @@ fn refocus(tree: &mut (impl Tree + Focus), state: &FrameState, shown: &FrameShow
     }
 }
 
-/// The picker's texts that change while it is open.
-fn picker_live(texts: &Texts, shown: &PickerShown) -> PickerLive {
-    let text = |source: &ifpdf_view_commands::Text| content::text(texts, source);
-    PickerLive {
-        sources: shown.sources.each_ref().map(text),
-        method: text(&shown.method),
-        methods: shown.methods.iter().map(text).collect(),
-        tip: (shown.entry.as_ref())
-            .and_then(|entry| entry.tip.as_ref())
-            .map(|tip| {
-                (
-                    content::text(
-                        texts,
-                        &ifpdf_view_commands::Text::Key(key("picker-opacity")),
-                    ),
-                    text(tip),
-                )
-            }),
-        opacity: match shown.opacity {
-            // The unit after the number's field.
-            Some(Some(_)) if shown.entry.is_some() => "%".to_string(),
-            Some(Some(percent)) => text(&ifpdf_view_commands::Text::Message {
-                key: key("picker-opacity-value"),
-                args: vec![("percent", percent.to_string())],
-            }),
-            // The row stays where it has no number.
-            Some(None) => "–".to_string(),
-            None => String::new(),
-        },
+/// The color picker, its actions bound while it is open.
+fn refresh_picker(tree: &mut impl Tree, texts: &Texts, shown: &FrameShown, state: &mut FrameState) {
+    let before = state.picker.widget();
+    let side = &state.side_rect;
+    (state.picker).refresh(tree, ROOT, texts, shown.picker.as_ref(), side);
+    let now = state.picker.widget();
+    if now == before {
+        return;
     }
-}
-
-/// The color picker: opened as a subwindow attached to the root, brought to the Window's
-/// state, or closed; its first field focused, its text selected, once the subwindow is in.
-fn refresh_picker(
-    tree: &mut impl Tree,
-    texts: &Texts,
-    last: Option<&FrameShown>,
-    shown: &FrameShown,
-    state: &mut FrameState,
-) {
-    let old = last.and_then(|last| last.picker.as_ref());
-    match (old, &shown.picker) {
-        (old, Some(new)) if old.is_none_or(|old| old.opening != new.opening) => {
-            let text = |id: &str| content::text(texts, &ifpdf_view_commands::Text::Key(key(id)));
-            let words = ["new", "current", "reset", "cancel", "ok", "rgb", "lab"]
-                .map(|word| text(&format!("picker-{word}")));
-            // An ink's five kinds, or the substrate's three.
-            let (title, kinds) = match &new.form {
-                Form::Mark(pick) => (content::text(texts, &pick.title), Vec::new()),
-                Form::Substrate(_) => (
-                    text("picker-substrate"),
-                    ["paper", "clear", "metallized"]
-                        .map(|kind| text(&format!("substrate-{kind}")))
-                        .to_vec(),
-                ),
-                Form::Ink => (
-                    new.ink.clone(),
-                    ["normal", "opaque", "semi-opaque", "technical", "varnish"]
-                        .map(|kind| text(&format!("kind-{kind}")))
-                        .to_vec(),
-                ),
-            };
-            let count = new.count.to_string();
-            let places = (1..=new.count)
-                .map(|place| {
-                    let message = ifpdf_view_commands::Text::Message {
-                        key: key("picker-place"),
-                        args: vec![("place", place.to_string()), ("count", count.clone())],
-                    };
-                    content::text(texts, &message)
-                })
-                .collect();
-            let (row, ready) = match &new.form {
-                Form::Mark(pick) => {
-                    let row = text("picker-ready");
-                    let names = pick.ready().map(|(name, _)| content::text(texts, &name));
-                    let names = names.map(|name| format!("{row}: {name}")).collect();
-                    (row, names)
-                }
-                _ => (text("picker-kind"), Vec::new()),
-            };
-            let texts = PickerTexts {
-                title,
-                words,
-                kind: row,
-                ready,
-                order: text("picker-order"),
-                kinds,
-                places,
-                method_label: text("picker-method"),
-                opacity_label: text("picker-opacity"),
-                live: picker_live(texts, new),
-            };
-            let (side, percent) = (state.side_rect.clone(), state.picker_percent.clone());
-            let picker = Picker::new(new.clone(), texts, side, percent);
-            let first = picker.first_field();
-            let widget = NewWidget::new(picker);
-            state.picker = Some((widget.id(), first));
-            state.bound.retain(|(part, _, _)| *part != Part::Picker);
-            state.bound.push((Part::Picker, widget.id(), Bound::Picker));
-            // The picker is modal: a field's chords stop with it open.
-            state.field.set(None);
-            tree.edit(ROOT, |mut root| {
-                root.ctx
-                    .create_attached_subwindow(SubwindowType::Other, widget, Point::ZERO);
-            });
-            state.picker_focus = true;
-        }
-        (Some(old), Some(new)) if old != new => {
-            // The field in use leaves the Opacity row: the first one takes the focus.
-            if new.entry.is_none() && state.picker_percent.replace(false) {
-                state.picker_focus = true;
-            }
-            if let Some((id, _)) = state.picker {
-                tree.edit_id(id, |mut picker| {
-                    Picker::set(&mut picker.downcast(), new.clone(), picker_live(texts, new))
-                });
-            }
-        }
-        (Some(_), None) => {
-            tree.edit(ROOT, |mut root| {
-                if let Some(id) = root.ctx.get_attached_subwindow::<Picker>() {
-                    root.ctx.remove_subwindow(id);
-                }
-            });
-            state.bound.retain(|(part, _, _)| *part != Part::Picker);
-            state.picker = None;
-            state.picker_focus = false;
-            state.picker_percent.set(false);
-        }
-        _ => {}
-    }
-    let first = state.picker.and_then(|(_, first)| first);
-    if state.picker_focus && first.is_some_and(|first| tree.focus_text(first)) {
-        state.picker_focus = false;
+    state.bound.retain(|(part, _, _)| *part != Part::Picker);
+    if let Some(id) = now {
+        state.bound.push((Part::Picker, id, Bound::Picker));
+        // The picker is modal: a field's chords stop with it open.
+        state.field.set(None);
     }
 }
 
@@ -2461,6 +2327,7 @@ pub(crate) fn input_of(
                     command,
                     top,
                     corner,
+                    panel: None,
                 };
                 return Some(Input::Picker(open));
             }
@@ -2637,9 +2504,9 @@ pub(crate) fn takes_key(
     if let Some(taken) = drag_key(state, event) {
         return Some(taken);
     }
-    if state.picker.is_some() {
+    if state.picker.widget().is_some() {
         let step = crate::keys::of(event).filter(|(chord, _)| step_chord(*chord));
-        return step.filter(|_| state.picker_percent.get());
+        return step.filter(|_| state.picker.in_percent());
     }
     state.field.get()?;
     if let Some(step) = stepped(field_bound(state), event) {
@@ -2779,7 +2646,7 @@ pub(crate) fn run_taken(
         tree.edit(ROOT, |mut root| FrameRoot::stop_drag(&mut root));
         return;
     }
-    if let Some((id, _)) = state.picker {
+    if let Some(id) = state.picker.widget() {
         let take =
             |mut picker: WidgetMut<'_, dyn Widget>| Picker::take_percent(&mut picker.downcast());
         let step = PickerInput::OpacityStep {
@@ -7967,7 +7834,7 @@ pub(crate) mod tests {
         let swatch = swatch_of(&bench, "PANTONE 485 C");
         click(&mut bench, swatch);
         in_picker(&mut bench, LAB.0, LAB.1);
-        let (picker, _) = bench.state.picker.expect("the picker is open");
+        let picker = bench.state.picker.widget().expect("the picker is open");
         shows_commas(&bench, picker, "the picker");
         named(&mut bench, NamedKey::Escape);
 
@@ -12240,7 +12107,7 @@ pub(crate) mod tests {
 
     /// The open picker's box size, as its form makes it.
     fn picker_size(bench: &Bench) -> Size {
-        let (id, _) = bench.state.picker.expect("the picker is open");
+        let id = bench.state.picker.widget().expect("the picker is open");
         let widget = bench.harness.get_widget_with_id(id);
         widget
             .downcast::<Picker>()
@@ -12251,7 +12118,7 @@ pub(crate) mod tests {
 
     /// The open picker's box in the window.
     fn picker_box(bench: &Bench) -> Rect {
-        let (id, _) = bench.state.picker.expect("the picker is open");
+        let id = bench.state.picker.widget().expect("the picker is open");
         let widget = bench.harness.get_widget_with_id(id);
         let picker = widget.downcast::<Picker>().expect("a picker");
         let picker = picker.inner();
@@ -13258,7 +13125,7 @@ pub(crate) mod tests {
 
     /// The open substrate picker's title and its Kind button's text.
     fn substrate_picker(bench: &Bench) -> (String, String) {
-        let (id, _) = bench.state.picker.expect("the picker is open");
+        let id = bench.state.picker.widget().expect("the picker is open");
         let widget = bench.harness.get_widget_with_id(id);
         let picker = widget.downcast::<Picker>().expect("a picker");
         let (title, name) = picker.inner().title_and_name();
@@ -14245,7 +14112,12 @@ pub(crate) mod tests {
         }
 
         fn percent_area(&self) -> WidgetId {
-            let (id, _) = self.bench.state.picker.expect("the picker is open");
+            let id = self
+                .bench
+                .state
+                .picker
+                .widget()
+                .expect("the picker is open");
             let widget = self.bench.harness.get_widget_with_id(id);
             let picker = widget.downcast::<Picker>().expect("a picker");
             picker.inner().percent_area().expect("the field")
@@ -15784,7 +15656,7 @@ pub(crate) mod tests {
         let swatch = rect(&bench, swatch_of(&bench, "Magenta")).center();
         press_at(&mut bench, swatch, PointerButton::Primary, false);
         in_picker(&mut bench, 100.0, 100.0);
-        let picker = bench.state.picker.map(|(id, _)| id);
+        let picker = bench.state.picker.widget();
         assert_eq!(bench.harness.focused_widget_id(), picker, "the box's focus");
         ran(&mut bench);
         chord(&mut bench, Code::Digit5, "5", none);
@@ -16053,7 +15925,7 @@ pub(crate) mod tests {
         };
         bench.shell.input(bench.window, Input::Picker(open));
         pump(&mut bench);
-        assert!(bench.state.picker.is_some(), "the picker is open");
+        assert!(bench.state.picker.widget().is_some(), "the picker is open");
         assert!(!takes_open(&bench));
         // The picker's opening cleared `field`, and a click into the field does not give
         // it the focus back while the picker is open; set as if it did, the picker check alone
@@ -17529,7 +17401,7 @@ pub(crate) mod tests {
         };
         bench.shell.input(bench.window, Input::Picker(picker));
         pump(&mut bench);
-        assert!(bench.state.picker.is_some(), "the box is open");
+        assert!(bench.state.picker.widget().is_some(), "the box is open");
         let (size, layers) = same(&mut bench, 1.25);
         assert_eq!(size, (1200, 750));
         assert!(layers > 1, "the box has a layer of its own");

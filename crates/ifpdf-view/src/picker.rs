@@ -12,7 +12,8 @@
 //! a mark's picker, its ready colors, each set by
 //! one click that closes it; any other at OK, no live trial. What it sets, it is told
 //! (`Session::mark_pick`). opened from the
-//! options bar's swatch, it stands under the swatch ([`PickerShown::corner`]).
+//! options bar's swatch, it stands under the swatch ([`PickerShown::corner`]); so it does opened from
+//! a swatch of a panel's own window, in that window ([`PickerShown::own`]).
 //! the pending percent of a Semi-opaque ink, a field
 //! where an extension lets it be set; the number is tried as the color is, and OK gives it by the
 //! command that extension named.
@@ -68,11 +69,13 @@ pub(crate) enum PickerInput {
     },
     /// A mark's swatch clicked: the command that sets its color, without the color; `top` is its
     /// row's top in the window. From the options bar, `corner` is the swatch's lower left
-    /// in the window.
+    /// in the window. From a panel's own window, `panel`, both are of the swatch
+    /// in that window.
     OpenMark {
         command: Invocation,
         top: f64,
         corner: Option<[f64; 2]>,
+        panel: Option<&'static str>,
     },
     /// A ready color of a mark's picker clicked, by its place.
     Ready(usize),
@@ -139,6 +142,8 @@ pub(crate) struct PickerShown {
     /// Opened from the options bar's swatch: the swatch's lower left in the window, the box's top
     /// left then, moved only to stay inside the window.
     pub corner: Option<[f64; 2]>,
+    /// Opened from a panel's own window, where it stands then; none: in the document window.
+    pub own: Option<OwnSwatch>,
     /// The ink's color when the picker opened: the display color when changed, else its own.
     pub current: Option<[u8; 3]>,
     pub new: [u8; 3],
@@ -176,6 +181,15 @@ pub(crate) struct PickerShown {
     pub marked: Option<usize>,
     /// Whether the method list is open.
     pub method_listing: bool,
+}
+
+/// The swatch of a panel's own window that opened a mark's picker.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OwnSwatch {
+    pub panel: &'static str,
+    /// The color's command as the swatch names it ([`mark_command`]): the picker closes once no
+    /// swatch of the window does.
+    pub command: Invocation,
 }
 
 /// The Opacity row's field.
@@ -363,6 +377,7 @@ impl PickerState {
                 ink: ink.to_string(),
                 top,
                 corner: None,
+                own: None,
                 current,
                 new,
                 hsv: hsv_of(new, 0.0),
@@ -593,6 +608,7 @@ impl PickerState {
                 ink: String::new(),
                 top,
                 corner: None,
+                own: None,
                 current: Some(current),
                 new: current,
                 hsv: hsv_of(current, 0.0),
@@ -637,7 +653,7 @@ impl PickerState {
         session: &Session,
         window: WindowId,
         command: &Invocation,
-        (top, corner): (f64, Option<[f64; 2]>),
+        (top, corner, panel): (f64, Option<[f64; 2]>, Option<&'static str>),
         opening: u64,
     ) -> Option<PickerState> {
         let pick = session.mark_pick(command)?;
@@ -648,6 +664,10 @@ impl PickerState {
                 ink: String::new(),
                 top,
                 corner,
+                own: panel.map(|panel| OwnSwatch {
+                    panel,
+                    command: command.clone(),
+                }),
                 current: Some(color),
                 new: color,
                 hsv: hsv_of(color, 0.0),
@@ -1244,6 +1264,7 @@ mod tests {
                 ink: "Cyan".to_string(),
                 top: 0.0,
                 corner: None,
+                own: None,
                 current: None,
                 new: [255, 255, 255],
                 hsv: [0.0; 3],

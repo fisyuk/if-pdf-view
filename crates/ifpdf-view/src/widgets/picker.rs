@@ -32,7 +32,8 @@
 //!
 //! a mark's picker opened from the options
 //! bar's swatch stands with its top left at the swatch's lower left, moved only to stay 4 inside
-//! the window; it needs no side panel.
+//! the window; it needs no side panel. In a panel's own window a swatch opens it so too, but over the
+//! swatch where the window has no room under it and has over it.
 //!
 //! an ink's picker 384 × 400, its column of controls at
 //! x 128–256 and the sources at x 264–372. Between Kind and Print order (y 332–356, the buttons at
@@ -988,13 +989,19 @@ impl Picker {
     }
 
     /// The box in the window; from the options bar's swatch, at the swatch's lower
-    /// left, moved only to stay inside the window of `window`'s size.
+    /// left, moved only to stay inside the window of `window`'s size; in a
+    /// panel's own window first turned to the swatch's upper side where only there is room.
     fn place(&self, window: Size) -> Point {
         let side = self.side.get();
         let size = geometry(&self.shown).size;
         if let Some([x, y]) = self.shown.corner {
             let inside =
                 |from: f64, length: f64, room: f64| from.min(room - MARGIN - length).max(MARGIN);
+            let over = self.shown.top - size.height;
+            let turned = self.shown.own.is_some()
+                && y + size.height > window.height - MARGIN
+                && over >= MARGIN;
+            let y = if turned { over } else { y };
             return Point::new(
                 inside(x, size.width, window.width),
                 inside(y, size.height, window.height),

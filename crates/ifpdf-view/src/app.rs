@@ -2297,11 +2297,7 @@ impl Driver {
     /// The panels' own windows brought to what their guests show, their titles too.
     fn refresh_panels(&mut self, ctx: &mut DriverCtx<'_>) {
         for (id, state) in &mut self.panels {
-            let root = ctx.render_root(*id);
-            let (session, texts) = (self.shell.session(), self.shell.texts());
-            let content = session.window_content(state.window, state.panel);
-            let title = crate::panel_window::title(texts, &content);
-            crate::panel_window::refresh(root, state, session, texts, content);
+            let title = crate::panel_window::round(ctx.render_root(*id), state, &mut self.shell);
             if let Some(at) = crate::panel_window::wake(state, Instant::now()) {
                 self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
             }

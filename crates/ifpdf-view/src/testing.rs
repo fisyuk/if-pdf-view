@@ -119,8 +119,26 @@ impl Tree for TestHarness<PanelRoot> {
         Some(self.edit_widget_with_id(id, f))
     }
 
+    fn focus_text(&mut self, id: WidgetId) -> bool {
+        self.render_root().focus_text(id)
+    }
+
     fn pressed(&self) -> Option<WidgetId> {
         self.pointer_capture_target_id()
+    }
+}
+
+impl frame::Focus for TestHarness<PanelRoot> {
+    fn focus(&mut self, id: WidgetId) -> bool {
+        self.render_root().focus(id)
+    }
+
+    fn open_list(&mut self, id: WidgetId) {
+        self.process_access_event(frame::expand(id));
+    }
+
+    fn show_widget(&mut self, id: WidgetId) {
+        self.process_access_event(frame::asked(Action::ScrollIntoView, id));
     }
 }
 
@@ -1430,7 +1448,7 @@ fn settings_round(bench: &mut Bench) -> bool {
 fn own_windows(bench: &mut Bench) -> bool {
     let acted = panel_action(bench);
     let (window, scale) = (bench.window, bench.scale);
-    let (session, texts) = (bench.shell.session(), bench.shell.texts());
+    let session = bench.shell.session();
     let open = |panel: &str| session.panel_window(window, panel);
     (bench.panels).retain(|own| open(own.state.panel));
     for spec in session.panels().iter().filter(|spec| open(spec.id)) {
@@ -1439,8 +1457,7 @@ fn own_windows(bench: &mut Bench) -> bool {
         }
     }
     for Panel { harness, state } in &mut bench.panels {
-        let content = session.window_content(window, state.panel);
-        panel_window::refresh(harness, state, session, texts, content);
+        panel_window::round(harness, state, &mut bench.shell);
     }
     acted || panel_action(bench)
 }
@@ -1682,19 +1699,20 @@ fn strokes(code: Code, logical: &Logical, shift: bool) -> [KeyboardEvent; 2] {
 /// says what the program leaves out of it.
 #[cfg(test)]
 pub(crate) mod acme {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use ifpdf_view_commands::{
         AbsentRow, Attendant, Attending, Availability, Chord, Invocation, Key, Mods, Registrar,
-        Turn, Unavailable, ViewExtension, WindowRequest,
+        Turn, Unavailable, ViewExtension, WindowId, WindowRequest,
     };
     use ifpdf_view_extension as wire;
     use masonry::accesskit::{Action, ActionRequest, NodeId, TreeId};
     use masonry::core::keyboard::{Code, Key as Logical};
     use masonry::core::{KeyboardEvent, Modifiers, Widget, WidgetId};
     use masonry_testing::TestHarness;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use crate::widgets::zoom_field::ZoomField;
 
@@ -1705,6 +1723,8 @@ pub(crate) mod acme {
     /// The command of the panel's own window.
     pub(crate) const WINDOW: &str = "acme.window";
     pub(crate) const TOOL: &str = "acme.count";
+    /// The command that takes the color of one of the swatches ([`swatch`]) in its window.
+    pub(crate) const PAINT: &str = "acme.paint";
 
     const TEXTS: &str = "acme-name = Numbers
 acme-about = Counts
@@ -1715,6 +1735,8 @@ command-acme-list = List
     .description = Lists the numbers.
 command-acme-window = Board Window
     .description = Shows the board in its own window.
+command-acme-paint = Paint
+    .description = Paints a number.
 ";
 
     const MODS: Mods = Mods {
@@ -1762,6 +1784,44 @@ command-acme-window = Board Window
             wide: false,
             entered: None,
             focus: false,
+        }
+    }
+
+    /// A number's field, which runs [`LIST`].
+    pub(crate) fn number() -> wire::Content {
+        let text = |text: &str| wire::Text::Plain(text.to_string());
+        wire::Content::Count {
+            label: text("Numbers"),
+            value: "12".to_string(),
+            unit: text(""),
+            run: wire::Invocation {
+                id: LIST.to_string(),
+                settings: json!({}),
+            },
+            key: "on".to_string(),
+        }
+    }
+
+    /// The color of a swatch nobody painted.
+    pub(crate) const BLUE: [u8; 3] = [0, 70, 255];
+
+    /// What the swatch `n` runs: View's color picker for [`PAINT`].
+    pub(crate) fn picks(n: usize) -> Value {
+        json!({ "id": PAINT, "settings": { "n": n } })
+    }
+
+    /// The swatch `n`, for the column of the panel's own window; the guest gives it the color picked
+    /// in that window.
+    pub(crate) fn swatch(n: usize) -> wire::Content {
+        let run = wire::Invocation {
+            id: ifpdf_view_commands::MARK_PICKER.to_string(),
+            settings: picks(n),
+        };
+        wire::Content::Colors {
+            label: wire::Text::Plain(format!("Number {n}")),
+            before: None,
+            options: vec![(wire::Text::Plain("Color".to_string()), BLUE, run)],
+            chosen: 0,
         }
     }
 
@@ -1832,19 +1892,27 @@ command-acme-window = Board Window
 
     /// The guest; the own window of its panel is asked for by its command and opened by its
     /// attendant.
-    #[derive(Default)]
-    pub(crate) struct Numbers(Arc<AtomicBool>, Beside);
+    struct Numbers {
+        asked: Asked,
+        beside: Beside,
+        /// The colors picked: of the swatch in the document window.
+        painted: BTreeMap<(u64, u64), [u8; 3]>,
+    }
+
+    /// The document window whose own window of the panel is asked for.
+    type Asked = Arc<Mutex<Option<u64>>>;
 
     /// The column of the panel's own window, where a test gives one.
     pub(crate) type Beside = Arc<Mutex<Option<Vec<wire::Content>>>>;
 
-    struct Opens(Arc<AtomicBool>);
+    struct Opens(Asked);
 
     impl Attendant for Opens {
         fn turn(&mut self, cx: &mut Attending<'_>) -> Turn {
-            if self.0.swap(false, Ordering::SeqCst) {
-                let window = cx.session().windows()[0];
-                let (panel, on) = (PANEL, true);
+            if let Some(window) = self.0.lock().expect("no panic held it").take() {
+                let window = WindowId(window);
+                // Asked for again, it puts the panel back.
+                let (panel, on) = (PANEL, !cx.session().panel_window(window, PANEL));
                 cx.request(WindowRequest::PanelWindow { window, panel, on });
             }
             Turn::default()
@@ -1883,6 +1951,16 @@ command-acme-window = Board Window
                 chord: chord(key),
                 ..Default::default()
             };
+            let whole = json!({ "type": "integer" });
+            let paint = wire::CommandDecl {
+                id: PAINT.to_string(),
+                settings: json!({
+                    "type": "object",
+                    "properties": { "n": whole, "r": whole, "g": whole, "b": whole },
+                }),
+                output: json!({ "type": "object" }),
+                ..Default::default()
+            };
             wire::Declaration {
                 about: wire::About {
                     id: ID.to_string(),
@@ -1892,7 +1970,7 @@ command-acme-window = Board Window
                     about: "acme-about".to_string(),
                 },
                 texts: vec![table("en"), table("ru")],
-                commands: vec![command(LIST, "F8", 1), command(WINDOW, "F9", 2)],
+                commands: vec![command(LIST, "F8", 1), command(WINDOW, "F9", 2), paint],
                 tools: vec![wire::ToolDecl {
                     id: TOOL.to_string(),
                     ..Default::default()
@@ -1924,9 +2002,30 @@ command-acme-window = Board Window
             use wire::{Content, Request, Response, Text};
             let lines = |content: Vec<Content>| Response::Content(Some(Content::List(content)));
             Ok(match request {
-                Request::Run { command, .. } => {
-                    self.0.fetch_or(command == WINDOW, Ordering::SeqCst);
+                Request::Run {
+                    window,
+                    command,
+                    settings,
+                } => {
+                    if command == WINDOW {
+                        *self.asked.lock().expect("no panic held it") = window;
+                    }
+                    if let (PAINT, Some(window)) = (command.as_str(), window) {
+                        let of = |key: &str| settings[key].as_u64().expect("a number");
+                        let color = ["r", "g", "b"].map(|key| of(key) as u8);
+                        self.painted.insert((window, of("n")), color);
+                    }
                     Response::Output(json!({}))
+                }
+                Request::Pick { command, settings } if command == PAINT => {
+                    Response::Reply(wire::Reply::Pick {
+                        title: Text::Plain(format!("Number {}", settings["n"])),
+                        color: BLUE,
+                        run: wire::Invocation {
+                            id: PAINT.to_string(),
+                            settings,
+                        },
+                    })
                 }
                 Request::Panel { .. } => lines(vec![
                     Content::Label(Text::Key("acme-about".to_string())),
@@ -1959,13 +2058,27 @@ command-acme-window = Board Window
                     };
                     lines(vec![field(true), choice])
                 }
-                Request::Window { .. } => Response::Window(Box::new(wire::WindowContent {
+                Request::Window { window, .. } => Response::Window(Box::new(wire::WindowContent {
                     title: Text::Key("acme-name".to_string()),
-                    picture: None,
+                    picture: Some(Content::Picture {
+                        id: "board".to_string(),
+                        image: None,
+                        ratio: 1.0,
+                        name: Text::Key("acme-name".to_string()),
+                    }),
                     above: None,
                     beside: Some(Content::List({
-                        let given = self.1.lock().expect("no panic held it");
-                        given.clone().unwrap_or_else(|| vec![field(true)])
+                        let given = self.beside.lock().expect("no panic held it");
+                        let mut given = given.clone().unwrap_or_else(|| vec![field(true)]);
+                        for content in &mut given {
+                            let Content::Colors { options, .. } = content else {
+                                continue;
+                            };
+                            let n = options[0].2.settings["settings"]["n"].as_u64();
+                            let painted = n.and_then(|n| self.painted.get(&(window, n)));
+                            options[0].1 = painted.copied().unwrap_or(options[0].1);
+                        }
+                        given
                     })),
                     status: None,
                 })),
@@ -2055,10 +2168,14 @@ command-acme-window = Board Window
     pub(crate) fn registrar_with(says: Says, beside: Beside) -> (Registrar, Arc<Provider>) {
         let mut registrar = Registrar::new();
         registrar.add(&ViewExtension).expect("View registers");
-        let asked = Arc::<AtomicBool>::default();
+        let asked = Asked::default();
         let opens = Opens(Arc::clone(&asked));
         let make = Arc::new(move || {
-            Box::new(Numbers(Arc::clone(&asked), Arc::clone(&beside))) as Box<dyn wire::Guest>
+            Box::new(Numbers {
+                asked: Arc::clone(&asked),
+                beside: Arc::clone(&beside),
+                painted: BTreeMap::new(),
+            }) as Box<dyn wire::Guest>
         });
         let own = Box::new(move |r: &mut _| Registrar::attendant(r, Box::new(opens)));
         (registrar.guest_module_with(make, own)).expect("the module registers");

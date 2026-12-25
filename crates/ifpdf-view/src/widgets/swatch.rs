@@ -22,11 +22,13 @@ use super::icon::INK;
 use super::sortable::THRESHOLD;
 
 /// A press on a clickable swatch: the swatch's top in the window, and its lower left there, under
-/// which the options bar's swatch opens its picker.
+/// which the options bar's swatch opens its picker; the
+/// widget that had the focus, which the press takes away.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SwatchPressed {
     pub top: f64,
     pub corner: Point,
+    pub focused: Option<WidgetId>,
 }
 
 /// The square's side, logical pixels.
@@ -44,6 +46,8 @@ pub(crate) struct Swatch {
     clickable: bool,
     /// The window's y of a primary press not yet released nor dragged.
     pressed: Option<f64>,
+    /// The widget with the focus at that press.
+    focused: Option<WidgetId>,
     /// One of a choice of colors: its color's name and whether it is the chosen one.
     choice: Option<(String, bool)>,
 }
@@ -58,6 +62,7 @@ impl Swatch {
                 .collect(),
             clickable,
             pressed: None,
+            focused: None,
             choice: None,
         }
     }
@@ -101,6 +106,7 @@ impl Widget for Swatch {
                 ctx.capture_pointer();
                 let at = ctx.local_position(e.state.position);
                 self.pressed = Some(ctx.to_window(at).y);
+                self.focused = ctx.focus_target_id();
             }
             // A move past a drag's threshold started a drag: the press opens nothing, even when
             // let go back near it (after Escape).
@@ -127,7 +133,11 @@ impl Widget for Swatch {
                 if ctx.is_active() && ctx.is_hovered() {
                     let top = ctx.to_window(Point::ZERO).y;
                     let corner = ctx.to_window(Point::new(0.0, ctx.content_box().height()));
-                    ctx.submit_action::<SwatchPressed>(SwatchPressed { top, corner });
+                    ctx.submit_action::<SwatchPressed>(SwatchPressed {
+                        top,
+                        corner,
+                        focused: self.focused,
+                    });
                 }
                 ctx.set_handled();
             }

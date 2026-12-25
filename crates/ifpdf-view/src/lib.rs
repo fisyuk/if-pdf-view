@@ -93,6 +93,7 @@ mod keys;
 mod log_window;
 mod logo;
 mod menu;
+mod open_picker;
 mod panel_window;
 mod picker;
 mod platform;

@@ -30,14 +30,17 @@ use masonry::widgets::{Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
 use crate::content::{self, Bound};
-use crate::frame::{Focus, blank, closing_run, field_chord, show, shows, typed_run};
-use crate::shell::Input;
+use crate::frame::{Focus, areas, blank, closing_run, field_chord, show, shows, typed_run};
+use crate::open_picker::OpenPicker;
+use crate::picker::{PickerInput, mark_command};
+use crate::shell::{Input, Shell};
 use crate::view::Tree;
 use crate::widgets::amount::AmountAct;
 use crate::widgets::graph::GraphAct;
 use crate::widgets::ink_row::{RowClick, hold_click};
 use crate::widgets::picture::PictureView;
 use crate::widgets::scroll::Scroll;
+use crate::widgets::swatch::SwatchPressed;
 use crate::widgets::zoom_field::{ZoomAct, opens_list};
 
 /// The window's first size, logical pixels, and its least.
@@ -79,6 +82,11 @@ pub(crate) struct State {
     clicked: Rc<Cell<Option<WidgetId>>>,
     /// A part held as it is shown differs from what is to be shown ([`wake`]).
     waits: bool,
+    /// The color picker, where a swatch of this window opened it.
+    picker: OpenPicker,
+    /// Of the widgets that act, the field the focus left last, or the one the press on that swatch took
+    /// it from, which has it back as the picker closes.
+    before: Cell<Option<WidgetId>>,
 }
 
 /// The window's root: the row, the picture, the column and the status line, placed.
@@ -155,6 +163,8 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
         focused: Cell::new(None),
         clicked,
         waits: false,
+        picker: OpenPicker::default(),
+        before: Cell::new(None),
     };
     (NewWidget::new(root).with_tag(ROOT), state)
 }
@@ -162,6 +172,53 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
 /// The window's title as its panel gives it.
 pub(crate) fn title(texts: &Texts, content: &WindowContent) -> String {
     content::text(texts, &content.title)
+}
+
+/// The window brought to what its session window shows, the color picker opened from it too; its title
+/// now. The picker is closed as Cancel once no row has the swatch that opened it; closed, it leaves the
+/// focus where it was.
+pub(crate) fn round(
+    tree: &mut (impl Tree + Focus),
+    state: &mut State,
+    shell: &mut Shell,
+) -> String {
+    let (window, panel) = (state.window, state.panel);
+    let (session, texts) = (shell.session(), shell.texts());
+    let content = session.window_content(window, panel);
+    let title = title(texts, &content);
+    if state.language.as_ref() != Some(&session.language()) {
+        // Its texts are of the language it opened in.
+        state.picker.close(tree, ROOT);
+    }
+    let widgets = |state: &State| Vec::from_iter(state.bound().map(|(id, _)| id));
+    let old = widgets(state);
+    refresh(tree, state, session, texts, content);
+    // Its row may be built anew: a text typed or a color picked is shown so.
+    let new = widgets(state);
+    let at = (state.before.get()).and_then(|before| old.iter().position(|id| *id == before));
+    let at = at.filter(|_| old.len() == new.len());
+    let before = at.and_then(|at| new.get(at).copied());
+    state.before.set(before);
+    let own = |command: &Invocation| {
+        let opens = |bound: &Bound| matches!(bound, Bound::Swatch(run) if mark_command(run).as_ref() == Some(command));
+        state.bound().any(|(_, bound)| opens(bound))
+    };
+    let picker = shell.own_picker(window, panel);
+    if picker.is_some_and(|shown| !shown.own.as_ref().is_some_and(|by| own(&by.command))) {
+        shell.cancel_own_picker(window, panel);
+    }
+    let picker = shell.own_picker(window, panel);
+    let open = state.picker.widget().is_some();
+    (state.picker).refresh(tree, ROOT, shell.texts(), picker, &Rc::default());
+    if open && state.picker.widget().is_none() {
+        let before = state.before.take();
+        let own = (state.bound()).find(|(id, _)| Some(*id) == before);
+        if let Some(own) = own.map(|(id, bound)| (id, bound.clone())) {
+            let area = areas(tree, std::slice::from_ref(&own)).first().copied();
+            tree.focus(area.unwrap_or(own.0));
+        }
+    }
+    title
 }
 
 /// The window brought to `shown`: the picture set in place; the row and the column set in place where
@@ -270,9 +327,11 @@ pub(crate) fn refresh(
 }
 
 /// When the window is to be refreshed with no event, as [`crate::frame::wake`]: a press let go off its
-/// control runs nothing that would refresh it.
+/// control runs nothing that would refresh it. At once where the color picker's first field is yet to
+/// take the focus: nothing else brings a round before the first key, which would go nowhere.
 pub(crate) fn wake(state: &State, now: Instant) -> Option<Instant> {
-    state.waits.then(|| now + EVERY)
+    let focus = state.picker.waits().then_some(now);
+    focus.or_else(|| state.waits.then(|| now + EVERY))
 }
 
 /// The shown texts of `old` changed to `new` set in place; `false`
@@ -311,6 +370,13 @@ impl State {
         let picture = (self.picture.1.iter()).map(|bound| (self.picture.0, bound));
         let rows = self.above.iter().chain(&self.beside);
         picture.chain(rows.map(|(widget, bound)| (*widget, bound)))
+    }
+
+    /// The focus left the field `widget`.
+    fn left(&self, widget: WidgetId) {
+        self.field
+            .set(self.field.get().filter(|field| *field != widget));
+        self.before.set(Some(widget));
     }
 }
 
@@ -358,8 +424,11 @@ pub(crate) fn into_view(tree: &mut impl Focus, state: &State) {
 
 /// What a widget's action asks of the shell, in the session window: a picture's acts, and the kinds
 /// of content of a panel as [`crate::frame::input_of`] has them in a section, but for a row's hover; a
-/// swatch opens the color picker in the document window.
+/// swatch opens the color picker in this window, under itself, and what the picker does.
 pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Input> {
+    if state.picker.widget() == Some(widget) {
+        return Some(Input::Picker(*action.downcast::<PickerInput>().ok()?));
+    }
     let bound = (state.bound())
         .find(|(id, _)| *id == widget)
         .map(|(_, bound)| bound.clone())?;
@@ -388,9 +457,7 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
             match *action.downcast::<AmountAct>().ok()? {
                 AmountAct::Entered(text) => typed_run(bound, &text, false),
                 AmountAct::Left(text) => {
-                    state
-                        .field
-                        .set(state.field.get().filter(|field| *field != widget));
+                    state.left(widget);
                     typed_run(bound, &text?, true)
                 }
                 AmountAct::Focused => {
@@ -403,9 +470,7 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
         Bound::Entry { .. } => match *action.downcast::<ZoomAct>().ok()? {
             ZoomAct::Entered(text) => typed_run(bound, &text, false),
             ZoomAct::Left(text) => {
-                state
-                    .field
-                    .set(state.field.get().filter(|field| *field != widget));
+                state.left(widget);
                 typed_run(bound, &text?, true)
             }
             ZoomAct::List(run) => Some(run),
@@ -440,11 +505,16 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
             context.filter(|_| secondary).or(run).map(Input::Run)
         }
         Bound::Swatch(run) if run.id == MARK_PICKER => {
-            let command = crate::picker::mark_command(&run)?;
-            Some(Input::Picker(crate::picker::PickerInput::OpenMark {
-                command,
-                top: 0.0,
-                corner: None,
+            let pressed = action.downcast::<SwatchPressed>().ok()?;
+            // Where that is no widget that acts, it is the text area of the field left by the press.
+            let own = (pressed.focused).filter(|own| state.bound().any(|(id, _)| id == *own));
+            let left = state.before.get().filter(|_| pressed.focused.is_some());
+            state.before.set(own.or(left));
+            Some(Input::Picker(PickerInput::OpenMark {
+                command: mark_command(&run)?,
+                top: pressed.top,
+                corner: Some([pressed.corner.x, pressed.corner.y]),
+                panel: Some(state.panel),
             }))
         }
         Bound::Swatch(run) => Some(Input::Run(run)),
@@ -562,15 +632,22 @@ impl Widget for PanelRoot {
 mod tests {
     use std::sync::Arc;
 
-    use ifpdf_view_commands::Key;
+    use ifpdf_view_commands::{Content, Invocation, Key, MARK_PICKER, WindowId as SessionId};
     use masonry::core::keyboard::{Code, Key as Logical, NamedKey};
-    use masonry::core::{KeyboardEvent, Modifiers, WidgetId};
+    use masonry::core::{KeyboardEvent, Modifiers, PointerButton, Widget, WidgetId, WindowEvent};
+    use masonry::dpi::PhysicalSize;
+    use masonry::kurbo::{Rect, Size};
+    use masonry_testing::TestHarness;
     use serde_json::json;
 
-    use super::{gives_key, takes_key};
+    use super::{MIN_SIZE, areas, gives_key, takes_key};
     use crate::content::Bound;
+    use crate::open_picker::OpenPicker;
+    use crate::picker::PickerInput;
+    use crate::shell::Input;
     use crate::testing::acme::{self, alt_down, listed, state};
     use crate::testing::{Bench, bench_at};
+    use crate::widgets::picker::Picker;
 
 
 
@@ -755,7 +832,6 @@ mod tests {
     fn a_press_outlives_a_change_of_a_panels_own_window() {
         use crate::testing::acme::{Beside, LIST, Says, registrar_with};
         use ifpdf_view_extension as wire;
-        use masonry::core::PointerButton;
 
         // Not the number's key in its settings, by which the bench finds the number.
         let go = ifpdf_view_commands::Invocation {
@@ -864,20 +940,8 @@ mod tests {
     #[test]
     fn a_chord_from_a_field_of_a_panels_own_window() {
         use crate::testing::acme::{Beside, LIST, Says, primary, registrar_with};
-        use ifpdf_view_extension as wire;
 
-        let plain = |text: &str| wire::Text::Plain(text.to_string());
-        let number = wire::Content::Count {
-            label: plain("Numbers"),
-            value: "12".to_string(),
-            unit: plain(""),
-            run: wire::Invocation {
-                id: LIST.to_string(),
-                settings: json!({}),
-            },
-            key: "on".to_string(),
-        };
-        for column in [None, Some(vec![number])] {
+        for column in [None, Some(vec![acme::number()])] {
             let typed = || {
                 let beside: Beside = Arc::default();
                 beside.lock().expect("whole").clone_from(&column);
@@ -912,5 +976,359 @@ mod tests {
             assert_eq!(bench.ran(), left);
             assert!(bench.panel_window(acme::PANEL).is_none(), "closed");
         }
+    }
+
+    /// A bench whose panel is in its own window, the swatches `0..count` in its column.
+    fn swatches(count: usize) -> (Bench, acme::Beside) {
+        let beside = acme::Beside::default();
+        *beside.lock().expect("whole") = Some((0..count).map(acme::swatch).collect());
+        let (registrar, _) = acme::registrar_with(acme::Says::default(), Arc::clone(&beside));
+        let render = Arc::new(crate::view::tests::Stub);
+        let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+        bench.run(acme::WINDOW, json!({}));
+        bench.ran();
+        (bench, beside)
+    }
+
+    /// The panel's own window at `size`.
+    fn sized(bench: &mut Bench, size: Size) {
+        let size = PhysicalSize::new(size.width as u32, size.height as u32);
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        (own.parts().0).process_window_event(WindowEvent::Resize(size));
+        bench.settle();
+    }
+
+    /// The place of the swatch `n` in the panel's own window.
+    fn place(bench: &mut Bench, n: usize) -> Rect {
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        let swatch = own.find(MARK_PICKER, &acme::picks(n))[0];
+        let swatch = own.parts().0.get_widget_with_id(swatch.widget());
+        let whole = swatch.ctx().border_box();
+        swatch.ctx().window_transform().transform_rect_bbox(whole)
+    }
+
+    /// The swatch `n` of the panel's own window pressed.
+    fn press(bench: &mut Bench, n: usize) {
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        let swatch = own.find(MARK_PICKER, &acme::picks(n))[0];
+        own.click(swatch);
+    }
+
+    /// The box of the color picker `open` in the tree of its window.
+    fn boxed<R: Widget>(harness: &TestHarness<R>, open: &OpenPicker) -> Option<Rect> {
+        let widget = harness.get_widget_with_id(open.widget()?);
+        let picker = widget.downcast::<Picker>().expect("a picker");
+        let picker = picker.inner();
+        Some(Rect::from_origin_size(picker.origin(), picker.size()))
+    }
+
+    /// The boxes of the color picker in the document window and in the panel's own.
+    fn boxes(bench: &mut Bench) -> [Option<Rect>; 2] {
+        let document = boxed(&bench.harness, &bench.state.picker);
+        let own = bench.panel_window(acme::PANEL).and_then(|mut own| {
+            let (harness, shown) = own.parts();
+            boxed(harness, &shown.picker)
+        });
+        [document, own]
+    }
+
+    /// The box of the color picker in the panel's own window; the document's has none meanwhile.
+    fn open(bench: &mut Bench) -> Option<Rect> {
+        let [document, own] = boxes(bench);
+        assert_eq!(document, None, "in the document window");
+        own
+    }
+
+    /// A left click in the open picker's box, at a place of its own.
+    fn in_picker(bench: &mut Bench, (x, y): (f64, f64)) {
+        let at = open(bench).expect("the picker is open").origin() + (x, y);
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        let (harness, _) = own.parts();
+        harness.mouse_move(at);
+        harness.mouse_button_press(Some(PointerButton::Primary));
+        harness.mouse_button_release(Some(PointerButton::Primary));
+        bench.settle();
+    }
+
+    /// The middles of the buttons, in a mark's picker.
+    const CANCEL: (f64, f64) = (178.0, 334.0);
+    const OK: (f64, f64) = (248.0, 334.0);
+
+    /// The color the panel's own window of `window` has at the swatch `n`.
+    fn color(bench: &Bench, window: SessionId, n: usize) -> [u8; 3] {
+        let content = bench.session().window_content(window, acme::PANEL);
+        let Some(Content::List(rows)) = content.beside else {
+            panic!("a column");
+        };
+        let Content::Colors { options, .. } = &rows[n] else {
+            panic!("a swatch: {:?}", rows[n]);
+        };
+        options[0].1
+    }
+
+    /// What the picker runs for the swatch `n` given `color`.
+    fn paint(n: usize, [r, g, b]: [u8; 3]) -> Invocation {
+        Invocation {
+            id: acme::PAINT.to_string(),
+            settings: json!({ "n": n, "r": r, "g": g, "b": b }),
+        }
+    }
+
+    /// The color picker opens in the panel's own window, under the swatch pressed; where the window
+    /// has no room there, over it, else moved in; never over an edge, in the least window too.
+    #[test]
+    fn the_picker_stands_by_the_swatch_in_a_panels_own_window() {
+        let near = |a: f64, b: f64| (a - b).abs() <= 1.0;
+        let (mut bench, _) = swatches(40);
+        let swatch = place(&mut bench, 0);
+        press(&mut bench, 0);
+        let picker = open(&mut bench).expect("the picker is open");
+        assert!(near(picker.y0, swatch.y1), "{picker:?} under {swatch:?}");
+        in_picker(&mut bench, CANCEL);
+        assert_eq!(open(&mut bench), None);
+
+        let least = Size::from(MIN_SIZE);
+        sized(&mut bench, least);
+        let room = least.to_rect().inset(-4.0);
+        let seen = |at: &(usize, Rect)| at.1.y1 <= least.height;
+        let rows: Vec<_> = (0..40).map(|n| (n, place(&mut bench, n))).collect();
+        let (mut over, mut between) = (0, 0);
+        for (n, swatch) in rows.into_iter().take_while(seen) {
+            press(&mut bench, n);
+            let picker = open(&mut bench).expect("the picker is open");
+            let said = format!("{picker:?} by {swatch:?}");
+            assert_eq!(picker.intersect(room), picker, "{said}");
+            assert!(near(picker.x1, room.x1), "moved in: {said}");
+            if swatch.y1 + picker.height() <= room.y1 {
+                assert!(near(picker.y0, swatch.y1), "under: {said}");
+            } else if swatch.y0 - picker.height() >= room.y0 {
+                over += 1;
+                assert!(near(picker.y1, swatch.y0), "over: {said}");
+            } else {
+                between += 1;
+                assert!(near(picker.y1, room.y1), "moved in: {said}");
+            }
+            in_picker(&mut bench, CANCEL);
+        }
+        assert!(over > 0 && between > 0, "{over} over, {between} between");
+        assert_eq!(bench.ran(), []);
+    }
+
+    /// In a panel's own window the picker's keys and buttons do as in the document's: Tab goes round
+    /// its fields, digits go to them, Enter and OK take the color, Escape and Cancel leave it; no key
+    /// runs anything else, and the focus is where it was: nowhere, or in the field the press on the
+    /// swatch took it from, though a color taken builds its row anew.
+    #[test]
+    fn the_pickers_keys_and_buttons_in_a_panels_own_window() {
+        let (mut bench, beside) = swatches(2);
+        let rows = vec![acme::swatch(0), acme::swatch(1), acme::number()];
+        *beside.lock().expect("whole") = Some(rows);
+        bench.settle();
+        let window = bench.window();
+        let [_, g, b] = acme::BLUE;
+        let key = |bench: &mut Bench, key: Key| {
+            (bench.panel_window(acme::PANEL).expect("it is open")).key(key);
+        };
+        let focused = |bench: &mut Bench| {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            own.parts().0.focused_widget_id()
+        };
+        let digits = |bench: &mut Bench, text: &str| {
+            (bench.panel_window(acme::PANEL).expect("it is open")).type_text(text);
+        };
+        // The text area of the number's field, as the column has it now.
+        let field = |bench: &mut Bench| {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let row = own.find(acme::LIST, &json!({}))[0].widget();
+            let bound = Vec::from_iter(own.parts().1.bound().map(|(id, b)| (id, b.clone())));
+            let at = bound.iter().position(|(id, _)| *id == row);
+            let at = at.unwrap_or(bound.len() - 1);
+            areas(own.parts().0, &bound[at..=at])[0]
+        };
+        let number = |bench: &mut Bench| {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let number = own.find(acme::LIST, &json!({}))[0];
+            own.click(number);
+        };
+        number(&mut bench);
+        key(&mut bench, Key::Escape);
+        press(&mut bench, 1);
+        key(&mut bench, Key::Escape);
+        let now = (open(&mut bench), focused(&mut bench));
+        assert_eq!(now, (None, None), "the field had given it up");
+
+        number(&mut bench);
+        let before = focused(&mut bench);
+        assert_eq!(before, Some(field(&mut bench)));
+        press(&mut bench, 1);
+        let first = focused(&mut bench);
+        assert_ne!(first, before, "its first field");
+        digits(&mut bench, "116");
+        let mut round = vec![first];
+        for _ in 0..3 {
+            key(&mut bench, Key::Tab);
+            round.push(focused(&mut bench));
+        }
+        assert!(round[1] != first && round[2] != first && round[1] != round[2]);
+        assert_eq!(round[3], first, "Tab round its fields");
+        assert_eq!(bench.ran(), []);
+        key(&mut bench, Key::Enter);
+        let now = (open(&mut bench), focused(&mut bench));
+        assert_eq!(now, (None, Some(field(&mut bench))));
+        assert_eq!(bench.ran(), [paint(1, [116, g, b])], "Enter");
+        assert_eq!(color(&bench, window, 1), [116, g, b]);
+        assert_eq!(color(&bench, window, 0), acme::BLUE);
+
+        press(&mut bench, 0);
+        digits(&mut bench, "7");
+        key(&mut bench, Key::Escape);
+        let now = (open(&mut bench), focused(&mut bench));
+        assert_eq!(now, (None, Some(field(&mut bench))));
+        assert_eq!(bench.ran(), [], "Escape");
+
+        press(&mut bench, 0);
+        digits(&mut bench, "7");
+        in_picker(&mut bench, CANCEL);
+        assert_eq!((open(&mut bench), bench.ran()), (None, vec![]), "Cancel");
+        assert_eq!(focused(&mut bench), Some(field(&mut bench)));
+
+        press(&mut bench, 0);
+        digits(&mut bench, "7");
+        in_picker(&mut bench, OK);
+        let now = (open(&mut bench), focused(&mut bench));
+        assert_eq!(now, (None, Some(field(&mut bench))));
+        assert_eq!(bench.ran(), [paint(0, [7, g, b])], "OK");
+        assert_eq!(color(&bench, window, 0), [7, g, b]);
+    }
+
+    /// The picker of a panel's own window closes, no color taken, with that window, with its panel's
+    /// extension, with the document window and with the row of its swatch; another row's going leaves
+    /// it.
+    #[test]
+    fn the_picker_goes_with_its_swatch_and_its_window() {
+        let opened = || {
+            let (mut bench, beside) = swatches(2);
+            press(&mut bench, 1);
+            in_picker(&mut bench, (112.0, 116.0));
+            assert!(open(&mut bench).is_some(), "it is open");
+            (bench, beside)
+        };
+        let gone = |bench: &mut Bench, how: &str| {
+            assert_eq!(open(bench), None, "{how}");
+            let window = bench.window();
+            assert_eq!(bench.shell.own_picker(window, acme::PANEL), None, "{how}");
+            let ran = bench.ran();
+            assert!(ran.iter().all(|run| run.id != acme::PAINT), "{how}");
+        };
+
+        let (mut bench, _) = opened();
+        (bench.panel_window(acme::PANEL).expect("it is open")).close();
+        gone(&mut bench, "closed by the person");
+        bench.run(acme::WINDOW, json!({}));
+        assert!(bench.panel_window(acme::PANEL).is_some(), "open again");
+        gone(&mut bench, "and it stays closed");
+
+        let (mut bench, _) = opened();
+        bench.run(acme::WINDOW, json!({}));
+        assert!(bench.panel_window(acme::PANEL).is_none(), "put back");
+        gone(&mut bench, "the panel put back");
+
+        let (mut bench, _) = opened();
+        bench.run("app.extension", json!({ "id": acme::ID, "on": false }));
+        assert!(bench.panel_window(acme::PANEL).is_none(), "off");
+        gone(&mut bench, "its extension off");
+
+        let (mut bench, beside) = opened();
+        *beside.lock().expect("whole") = Some(vec![acme::swatch(1)]);
+        bench.settle();
+        assert!(open(&mut bench).is_some(), "another row went");
+        *beside.lock().expect("whole") = Some(vec![acme::swatch(0)]);
+        bench.settle();
+        gone(&mut bench, "its row went");
+
+        let (mut bench, _) = opened();
+        let window = bench.window();
+        bench.shell.close_window(window);
+        assert_eq!(bench.shell.own_picker(window, acme::PANEL), None);
+        assert!((bench.ran().iter()).all(|run| run.id != acme::PAINT));
+    }
+
+    /// One picker for a document window and its panels' own: open in either, it lets none open in the
+    /// other.
+    #[test]
+    fn one_picker_for_a_document_window_and_its_panels() {
+        let (mut bench, _) = swatches(2);
+        let window = bench.window();
+        let of_document = || {
+            Input::Picker(PickerInput::OpenMark {
+                command: Invocation {
+                    id: acme::PAINT.to_string(),
+                    settings: json!({ "n": 0 }),
+                },
+                top: 40.0,
+                corner: None,
+                panel: None,
+            })
+        };
+        press(&mut bench, 1);
+        let picker = open(&mut bench);
+        assert!(picker.is_some());
+        // Open in the panel's window, it holds back no ink key of the document's.
+        bench.key(Key::Digit0);
+        assert!(bench.ran().iter().any(|run| run.id == "ink.all"));
+        bench.shell.input(window, of_document());
+        bench.settle();
+        assert_eq!(open(&mut bench), picker, "still the first");
+        in_picker(&mut bench, CANCEL);
+
+        bench.shell.input(window, of_document());
+        bench.settle();
+        let picker = boxes(&mut bench);
+        assert!(matches!(picker, [Some(_), None]), "{picker:?}");
+        bench.key(Key::Digit0);
+        assert_eq!(bench.ran(), []);
+        press(&mut bench, 1);
+        assert_eq!(boxes(&mut bench), picker, "still the first");
+    }
+
+    /// With two document windows, each with the panel's own window and a picker open in it, a color
+    /// goes to the document of the panel it was picked in, whichever was in front last.
+    #[test]
+    fn a_color_goes_to_the_panels_own_document() {
+        let (mut bench, _) = swatches(1);
+        let first = bench.window();
+        press(&mut bench, 0);
+        let second = bench.new_window();
+        bench.run(acme::WINDOW, json!({}));
+        assert!(bench.panel_window(acme::PANEL).is_some());
+        press(&mut bench, 0);
+        let pick = |bench: &mut Bench, window: SessionId, front: SessionId, red: u8| {
+            bench.go_to(window);
+            bench.shell.set_front(front);
+            bench.shell.focused(front);
+            assert!(open(bench).is_some(), "each has its own");
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            own.type_text(&red.to_string());
+            own.key(Key::Enter);
+        };
+        let [_, g, b] = acme::BLUE;
+        pick(&mut bench, first, second, 7);
+        assert_eq!(color(&bench, first, 0), [7, g, b]);
+        assert_eq!(color(&bench, second, 0), acme::BLUE);
+        pick(&mut bench, second, first, 9);
+        assert_eq!(color(&bench, first, 0), [7, g, b]);
+        assert_eq!(color(&bench, second, 0), [9, g, b]);
+    }
+
+    /// The panel's own window with the picker open, in English and Russian.
+    #[test]
+    fn a_picture_of_the_picker_in_a_panels_own_window() {
+        let (mut bench, _) = swatches(6);
+        press(&mut bench, 1);
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        own.compare(env!("CARGO_MANIFEST_DIR"), "panel_window_1_picker");
+        bench.run("app.language", json!({ "language": "ru" }));
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        own.compare(env!("CARGO_MANIFEST_DIR"), "panel_window_2_picker_russian");
     }
 }

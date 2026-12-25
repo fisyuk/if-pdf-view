@@ -26,7 +26,7 @@ use ifpdf_view_drawing::{Render, TILE_CACHE_BYTES, TileCache, TileStore, ViewIma
 use serde_json::json;
 
 use crate::menu::{Item, Menu, Platform, chord_text, plain_title};
-use crate::picker::{Form, PickerInput, PickerShown, PickerState, Step};
+use crate::picker::{Form, OwnSwatch, PickerInput, PickerShown, PickerState, Step};
 use crate::platform::alt_hold::AltHold;
 use crate::pointer::Look;
 use crate::store::Store;
@@ -379,7 +379,7 @@ pub(crate) struct FrameShown {
     pub arrangement: Arrangement,
     /// The menus of the window, drawn by the in-window bar on Linux.
     pub menus: Vec<Menu>,
-    /// The window's open color picker.
+    /// The color picker open in the window, not in a panel's own.
     pub picker: Option<PickerShown>,
     /// The window's open tool menu.
     pub tool_menu: Option<MenuShown>,
@@ -489,7 +489,8 @@ pub(crate) struct Shell {
     /// The heading of Messages the last press of a sign at the page asked for, and the count of
     /// such presses, per window.
     headings: HashMap<WindowId, (&'static str, u64)>,
-    /// The open color picker per window and the count of openings.
+    /// The open color picker per document window, in it or in a panel's own window, and the count
+    /// of openings.
     pickers: HashMap<WindowId, PickerState>,
     picker_openings: u64,
     /// The open tool menu per window and the count of openings.
@@ -716,7 +717,27 @@ impl Shell {
     /// ([`Shell::close_window`]).
     pub(crate) fn panel_window_closed(&mut self, window: WindowId, panel: &'static str) {
         self.session.panel_window_closed(window, panel);
+        self.cancel_own_picker(window, panel);
         self.wake_if_due();
+    }
+
+    /// The color picker open in the own window of `panel`.
+    pub(crate) fn own_picker(&self, window: WindowId, panel: &str) -> Option<&PickerShown> {
+        let shown = self.pickers.get(&window)?.shown();
+        let own = shown.own.as_ref()?;
+        (own.panel == panel).then_some(shown)
+    }
+
+    /// Closes the color picker of the own window of `panel` as Cancel: a mark's, it has no trial.
+    pub(crate) fn cancel_own_picker(&mut self, window: WindowId, panel: &str) {
+        if self.own_picker(window, panel).is_some() {
+            self.pickers.remove(&window);
+        }
+    }
+
+    /// Whether a color picker is open over the document, not in a panel's own window.
+    fn picker_over(&self, window: WindowId) -> bool {
+        (self.pickers.get(&window)).is_some_and(|picker| picker.shown().own.is_none())
     }
 
     /// The session, for what a test sets in it.
@@ -1145,10 +1166,10 @@ impl Shell {
     /// A key the focused widget left: the command of its chord, else the tool it picks,
     /// else the active tool's. Escape goes to the active tool first and falls through to its chord
     /// when the tool ignores it.
-    /// While the window's color picker is open the inks' keys without a modifier do nothing: a
+    /// While the color picker is open in the window the inks' keys without a modifier do nothing: a
     /// number meant for its fields must not change the picture behind it.
     pub(crate) fn key(&mut self, window: WindowId, chord: Chord, event: &KeyEvent) -> bool {
-        if chord.mods == Mods::NONE && ink_key(chord.key) && self.pickers.contains_key(&window) {
+        if chord.mods == Mods::NONE && ink_key(chord.key) && self.picker_over(window) {
             return false;
         }
         let escape = event.key == ifpdf_view_commands::Key::Escape;
@@ -1537,9 +1558,9 @@ impl Shell {
 
     /// Plain Space down (`true`, its repeats never come here) or any Space up (`false`), as it
     /// reached the root: the hold of the lent Hand. No hold starts while the
-    /// window's color picker is open.
+    /// color picker is open in the window.
     pub(crate) fn space(&mut self, window: WindowId, down: bool) {
-        if down && self.pickers.contains_key(&window) {
+        if down && self.picker_over(window) {
             return;
         }
         let lent = self.lent.entry(window).or_default();
@@ -1613,7 +1634,7 @@ impl Shell {
         let tool = self.tools.get(&window)?;
         let lent = self.lent.get(&window);
         let asked = lent.is_some_and(|lent| lent.alt) || self.switched(window);
-        if !asked || self.hand_lent(window) || self.pickers.contains_key(&window) {
+        if !asked || self.hand_lent(window) || self.picker_over(window) {
             return None;
         }
         let view = self.session.view(window)?;
@@ -1954,7 +1975,7 @@ impl Shell {
 
     /// The color picker's input: an opening starts the window's trial; OK runs its
     /// commands in order, then ends the trial; Cancel
-    /// only ends it. One picker per window.
+    /// only ends it. One picker for a document window and the own windows of its panels.
     fn picker(&mut self, window: WindowId, input: PickerInput) {
         // The substrate's picker: no trial; OK runs its commands.
         if let PickerInput::OpenSubstrate { top } = &input {
@@ -1975,12 +1996,13 @@ impl Shell {
             command,
             top,
             corner,
+            panel,
         } = &input
         {
             if !self.pickers.contains_key(&window) {
                 self.picker_openings += 1;
                 let opening = self.picker_openings;
-                let at = (*top, *corner);
+                let at = (*top, *corner, *panel);
                 if let Some(picker) =
                     PickerState::open_mark(&self.session, window, command, at, opening)
                 {
@@ -2073,7 +2095,7 @@ impl Shell {
         changed |= ran || self.requests.len() > asked;
         // The picker closes as Cancel once its window's trial is gone (an opening ended it); the
         // substrate's, which has no trial, once an opening starts; a mark's once its row
-        // is gone or asks another number.
+        // is gone or asks another number, or the own window it stands in is.
         let session = &self.session;
         self.pickers.retain(|window, picker| {
             let view = session.view(*window);
@@ -2084,7 +2106,11 @@ impl Shell {
                 Form::Substrate(_) => {
                     view.is_some_and(|view| !view.opening() && view.document().is_some())
                 }
-                Form::Mark(pick) => view.is_some() && pick.holds(session),
+                Form::Mark(pick) => {
+                    let own = picker.shown().own.as_ref();
+                    let open = |own: &OwnSwatch| session.panel_window(*window, own.panel);
+                    view.is_some() && own.is_none_or(open) && pick.holds(session)
+                }
             }
         });
         // What was not picked in an ink's picker is read anew.
@@ -2502,10 +2528,10 @@ impl Shell {
             sections,
             arrangement,
             menus: crate::menu::model(self, window, platform),
-            picker: self
-                .pickers
-                .get(&window)
-                .map(|picker| picker.shown().clone()),
+            picker: (self.pickers.get(&window))
+                .map(PickerState::shown)
+                .filter(|shown| shown.own.is_none())
+                .cloned(),
             tool_menu: self.menus.get(&window).map(|menu| menu.shown.clone()),
             language,
         }
