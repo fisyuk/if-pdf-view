@@ -50,6 +50,8 @@ pub const APP_CACHE_MEMORY: CommandId = CommandId::new("app.cache.memory");
 pub const APP_CACHE_DISK: CommandId = CommandId::new("app.cache.disk");
 /// `app.wheel`: what the mouse wheel does with a modifier held or none.
 pub const APP_WHEEL: CommandId = CommandId::new("app.wheel");
+/// `app.files`: where a file opened from outside View opens.
+pub const APP_FILES: CommandId = CommandId::new("app.files");
 /// The commands of the library of printing methods.
 pub const APP_METHOD_ADD: CommandId = CommandId::new("app.method.add");
 pub const APP_METHOD_KIND: CommandId = CommandId::new("app.method.kind");
@@ -291,6 +293,45 @@ pub struct WheelSettings {
     pub does: WheelDoes,
 }
 
+/// The window a file opened from outside View takes: a double click on it, a drop on the
+/// program's icon, another program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum FilesIn {
+    /// An empty document window, else a new one.
+    #[default]
+    #[serde(rename = "new-window")]
+    NewWindow,
+    /// The document window in front, in place of its document.
+    #[serde(rename = "front-window")]
+    FrontWindow,
+}
+
+impl FilesIn {
+    /// The options' order in the row.
+    pub const ALL: [FilesIn; 2] = [FilesIn::NewWindow, FilesIn::FrontWindow];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FilesIn::NewWindow => "new-window",
+            FilesIn::FrontWindow => "front-window",
+        }
+    }
+
+    /// The value of a stored word; another word, the first value, as [`WheelDoes::of`].
+    pub fn of(word: &str) -> FilesIn {
+        let named = |one: &FilesIn| one.name() == word;
+        FilesIn::ALL.into_iter().find(named).unwrap_or_default()
+    }
+}
+
+/// The settings of `app.files`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FilesSettings {
+    #[serde(rename = "in")]
+    pub files_in: FilesIn,
+}
+
 /// An interface language.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum LanguageChoice {
@@ -521,6 +562,29 @@ impl Session {
                 }
             })
             .collect()
+    }
+
+    /// Where a file opened from outside View opens, the stored setting's.
+    pub fn files_in(&self) -> FilesIn {
+        FilesIn::of(&self.start.files_in)
+    }
+
+    /// The View tab's row of [`Session::files_in`], after Units. On macOS alone: elsewhere such a
+    /// file starts a program of its own, so there is nothing to choose.
+    fn files_row(&self) -> Option<Content> {
+        if crate::Platform::current() != crate::Platform::MacOs {
+            return None;
+        }
+        let options = FilesIn::ALL.map(|files_in| {
+            let text = key(&format!("settings-files-{}", files_in.name()));
+            (text, invocation(APP_FILES, json!({ "in": files_in })))
+        });
+        let chosen = FilesIn::ALL.iter().position(|one| *one == self.files_in());
+        Some(setting(
+            "settings-files",
+            choice("settings-files", options.to_vec(), chosen),
+            Some(key("settings-note-files")),
+        ))
     }
 
     /// The interface's language, the stored setting's.
@@ -1490,6 +1554,25 @@ impl Command for Wheel {
     }
 }
 
+/// `app.files`.
+struct OpenFilesIn;
+
+impl Command for OpenFilesIn {
+    type Settings = FilesSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_FILES)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: FilesSettings) -> Result<NoOutput, Error> {
+        let word = settings.files_in.name().to_string();
+        cx.session()
+            .set_application(|arrangement| arrangement.files_in.clone_from(&word));
+        Ok(NoOutput {})
+    }
+}
+
 /// `app.method.add`: refused where no extension opens the library ([`Session::methods_open`]); a
 /// name not entered is none either way.
 struct AddMethod;
@@ -1628,6 +1711,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(CacheDisk)?;
     r.command(CacheFree)?;
     r.command(Wheel)?;
+    r.command(OpenFilesIn)?;
     r.command(CacheClear)
 }
 
@@ -2044,6 +2128,7 @@ impl Session {
                         None,
                     ),
                 ];
+                rows.extend(self.files_row());
                 rows.extend(self.display_rows(display));
                 rows.extend([
                     setting(

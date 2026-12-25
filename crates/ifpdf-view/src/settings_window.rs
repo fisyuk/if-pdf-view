@@ -1599,7 +1599,7 @@ mod tests {
             "Вид",
             "the tab row in the language just chosen"
         );
-        assert_render_snapshot!(bench.harness, "settings_3_language");
+        assert_render_snapshot!(bench.harness, &of_view("settings_3_language"));
 
         let english = run("app.language", json!({ "language": "en" }));
         let widget = option(&bench, "English");
@@ -2275,7 +2275,7 @@ mod tests {
             let mut settings = bench.settings().expect("it is open");
             // The field stands below the window's edge.
             let over = settings.find("app.overlay", &json!({ "mode": "simple" }))[0];
-            settings.wheel(over, [0.0, -200.0]);
+            settings.wheel(over, [0.0, -300.0]);
             let field = settings.find("meter.ppi", &json!({}))[0];
             settings.click(field);
             settings.type_text("5");
@@ -2344,7 +2344,7 @@ mod tests {
         let ran = press(&mut bench, Key::Named(NamedKey::Escape), Code::Escape);
         assert_eq!(ran, []);
         assert_eq!(shown(&bench), "450", "the value in effect");
-        let row = row_texts(&bench, 2);
+        let row = row_texts(&bench, DISPLAY);
         assert!(
             row[1].starts_with("Test: "),
             "the row of the display: {row:?}"
@@ -2423,6 +2423,20 @@ mod tests {
         }
         let root = bench.harness.root_widget();
         find(root.as_dyn(), text).unwrap_or_else(|| panic!("a label {text}"))
+    }
+
+    /// The place of Display Size among the View tab's rows: on macOS "Open Files In" stands before
+    /// it.
+    const DISPLAY: usize = if cfg!(target_os = "macos") { 3 } else { 2 };
+
+    /// The picture `name` of the View tab: macOS, with one row more, has its own.
+    fn of_view(name: &str) -> String {
+        let own = if cfg!(target_os = "macos") {
+            "_macos"
+        } else {
+            ""
+        };
+        format!("{name}{own}")
     }
 
     /// The labels of the form's row `at`.
@@ -2504,7 +2518,7 @@ mod tests {
     fn the_display_row() {
         let mut bench = bench_on(Some(test_display(96.0)));
         assert_eq!(
-            row_texts(&bench, 2),
+            row_texts(&bench, DISPLAY),
             [
                 "Display Size:",
                 "Test: 508 × 286 mm, as the system reports",
@@ -2512,14 +2526,14 @@ mod tests {
             ]
         );
         assert_eq!((ruler(&bench), measured(&bench)), (None, None), "one row");
-        assert_render_snapshot!(bench.harness, "settings_1_view");
+        assert_render_snapshot!(bench.harness, &of_view("settings_1_view"));
         measure(&mut bench);
         assert_eq!(calibrate(&bench).1, "Done");
         // 100 mm at 96 pixels an inch.
         let (apart, caption) = ruler(&bench).expect("the ruler");
         assert!((apart - 100.0 * 96.0 / 25.4).abs() < 1e-9, "{apart}");
         assert_eq!(caption, "100 mm");
-        assert_render_snapshot!(bench.harness, "settings_13_calibrating");
+        assert_render_snapshot!(bench.harness, &of_view("settings_13_calibrating"));
 
         assert!(!system_size(&bench).1, "no width kept");
         let area = measured(&bench).expect("the length field");
@@ -2532,7 +2546,7 @@ mod tests {
         assert_eq!(size.settings["display"]["name"], "Test");
         assert_eq!(size.settings["drawn"].as_f64(), Some(100.0));
         assert_eq!(size.settings["length"].as_f64(), Some(98.0));
-        let row = row_texts(&bench, 2);
+        let row = row_texts(&bench, DISPLAY);
         assert!(row[1].ends_with("mm wide, by your ruler"), "{row:?}");
         assert_eq!((ruler(&bench), measured(&bench)), (None, None), "hidden");
         measure(&mut bench);
@@ -2576,7 +2590,7 @@ mod tests {
         set_display(&mut bench.state, None);
         round(&mut bench);
         assert_eq!(
-            row_texts(&bench, 2),
+            row_texts(&bench, DISPLAY),
             [
                 "Display Size:",
                 "The system names no display for this window."
@@ -2610,7 +2624,7 @@ mod tests {
         );
         round(&mut bench);
         assert_eq!(calibrate(&bench).1, "Готово");
-        assert_render_snapshot!(bench.harness, "settings_13_calibrating_russian");
+        assert_render_snapshot!(bench.harness, &of_view("settings_13_calibrating_russian"));
         let field = resolution(&bench);
         let under = placed(&bench, field).y1;
         assert!(under > bottom, "the field at {under}, in the window");
@@ -2755,7 +2769,7 @@ mod tests {
                 "{ppi}: {left}, {right}"
             );
             if ppi == 130.0 {
-                assert_render_snapshot!(bench.harness, "settings_14_calibrating_middle");
+                assert_render_snapshot!(bench.harness, &of_view("settings_14_calibrating_middle"));
             }
         }
     }
@@ -2814,7 +2828,7 @@ mod tests {
         let mark = first::<IconMark>(&bench).expect("the triangle");
         let (mark, said) = (placed(&bench, mark), placed(&bench, labeled(&bench, text)));
         assert!(mark.x1 <= said.x0 && mark.y0 < said.y1 && said.y0 < mark.y1);
-        assert_render_snapshot!(bench.harness, "settings_15_display_unknown");
+        assert_render_snapshot!(bench.harness, &of_view("settings_15_display_unknown"));
         measure(&mut bench);
         assert!(first::<IconMark>(&bench).is_some(), "while it is measured");
         let area = measured(&bench).expect("the length field");

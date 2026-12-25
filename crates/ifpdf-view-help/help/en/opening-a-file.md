@@ -10,7 +10,7 @@ Open a PDF to view and check it, or a DXF drawing to look at it and measure it.
 ## How to use
 
 1. Choose {menu:file.open} and pick a PDF or a DXF drawing. Or drag the file from the desktop onto the window. A PDF can also be opened with View from your system's file manager.
-2. The file replaces the document the window shows. To keep both, open {cmd:window.new} first.
+2. A file opened from View or dropped onto a window replaces the document the window shows. To keep both, open {cmd:window.new} first.
 3. To open a file you opened before, choose File › Open Recent and pick it from the list. {cmd:file.recent.clear} at the end of the list empties it.
 4. A large file shows its first page at once and grows sharper as it draws. {cmd:view.draw.stop} stops the drawing; the next change of the view draws again.
 
@@ -48,7 +48,7 @@ When {cmd:app.prepare} is on in {page:settings}, as it is at first, View draws t
 ## Good to know
 
 - Open Recent lists the last ten files you opened, the newest first, and keeps them between launches. A file that fails to open is not added. If a listed file was moved or deleted, it stays in the list, and choosing it gives a message. The menu shows only when the list is not empty.
-- With several windows, a file opened from your system's file manager goes to the window in front on macOS; on Windows and Linux it starts View once more, in a window of its own.
+- On macOS, a file opened from your system's file manager takes an empty window or a new one, and your document stays; to have it replace the document in the window in front, set Open Files In to Front Window in {page:settings}. On Windows and Linux such a file starts View once more, in a window of its own.
 - View never writes to the file it shows.
 - A file that cannot be opened gives a message in {panel:view.messages}, never a crash.
 - While a page waits for its tiles, a command that changes the view or acts on the page through a tool is refused with a message, and clicks and drags on the page do nothing. The menus, {page:settings}, other windows and closing the window work.

@@ -1336,7 +1336,9 @@ impl Driver {
     /// A request of a command, or of an application window's own act, done.
     fn ask(&mut self, request: WindowRequest, ctx: &mut DriverCtx<'_>) {
         match request {
-            WindowRequest::NewWindow => self.new_window(ctx),
+            WindowRequest::NewWindow => {
+                self.new_window(ctx);
+            }
             WindowRequest::Close(window) => {
                 if let Some(id) = self.masonry_window(window) {
                     send(&self.proxy, id, Signal::Close);
@@ -2052,23 +2054,60 @@ impl Driver {
 
     /// A new document window beside the front one, as large ([`place::beside`]); the system gives it
     /// the focus as it shows.
-    fn new_window(&mut self, ctx: &mut DriverCtx<'_>) {
-        let Some(front) = self.kinds.front() else {
-            return;
-        };
+    fn new_window(
+        &mut self,
+        ctx: &mut DriverCtx<'_>,
+    ) -> Option<(WindowId, ifpdf_view_commands::WindowId)> {
+        let front = self.kinds.front()?;
         let (size, at) = place::beside(ctx.window(front).handle());
         let attributes = document_attributes(&self.identity, size);
-        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-        let (id, _) = self.document_window(attributes, at, ctx);
+        let made = self.document_window(attributes, at, ctx);
         #[cfg(target_os = "linux")]
         self.asked.insert(
-            id,
+            made.0,
             Asked {
                 least: None,
                 size,
                 until: None,
             },
         );
+        Some(made)
+    }
+
+    /// Files opened from outside View, `front` the document window in front: there, or each in a window
+    /// of its own ([`Shell::parted`], [`Windows::for_files`]), which comes to the front, the last
+    /// one's staying there.
+    fn open_outside(&mut self, front: WindowId, paths: &[PathBuf], ctx: &mut DriverCtx<'_>) {
+        let from = OpenFrom::OpenUrls;
+        let parts = self.shell.parted(paths);
+        if parts.is_empty() {
+            if let Some(&window) = self.windows.get(&front) {
+                self.shell.open_paths(window, paths, from);
+            }
+            return;
+        }
+        let places = (self.kinds).for_files(parts.len(), |window| self.shell.is_empty(window));
+        for (place, files) in places.into_iter().zip(&parts) {
+            let taken = match place {
+                Some(id) => {
+                    let handle = ctx.window(id).handle();
+                    handle.set_minimized(false);
+                    handle.focus_window();
+                    self.windows.get(&id).map(|window| (id, *window))
+                }
+                None => self.new_window(ctx),
+            };
+            let Some((id, window)) = taken else {
+                return;
+            };
+            // The system's word comes later: the next new window stands beside this one.
+            self.set_front(id);
+            // Nor does the front one of the windows made again take the focus back.
+            if let Some((held, _)) = &mut self.front_held {
+                *held = id;
+            }
+            self.shell.open_paths(window, files, from);
+        }
     }
 
     /// The windows of the last run made again: from the back one, which `first`, the window of the
@@ -3369,6 +3408,7 @@ impl AppDriver for Driver {
                 }
                 Signal::Bind => self.bind(id, ctx),
                 Signal::Reopen(again) => self.reopen(id, &again, ctx),
+                Signal::Paths(paths, OpenFrom::OpenUrls) => self.open_outside(id, &paths, ctx),
                 Signal::Paths(paths, from) => {
                     if let Some(&window) = self.windows.get(&id) {
                         self.shell.open_paths(window, &paths, from);

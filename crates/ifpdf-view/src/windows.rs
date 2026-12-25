@@ -179,6 +179,24 @@ impl<W: Copy + Eq> Windows<W> {
         self.order.last().copied()
     }
 
+    /// The windows for `files` files opened from outside View, each to have one of its own, in the
+    /// order given: the `empty` document windows, the front one first, then by when each was last in
+    /// front; `None`, a new one, for every file after those.
+    pub(crate) fn for_files(
+        &self,
+        files: usize,
+        empty: impl Fn(SessionId) -> bool,
+    ) -> Vec<Option<W>> {
+        let free =
+            self.order.iter().rev().copied().filter(
+                |id| matches!(self.kind(*id), Some(Kind::Document(session)) if empty(session)),
+            );
+        free.map(Some)
+            .chain(std::iter::repeat(None))
+            .take(files)
+            .collect()
+    }
+
     /// The front document window's session window.
     pub(crate) fn front_session(&self) -> Option<SessionId> {
         match self.kind(self.front()?)? {
@@ -188,7 +206,8 @@ impl<W: Copy + Eq> Windows<W> {
     }
 
     /// The window a signal sent to `id` goes to. The files the system opens go to the front
-    /// document window, whichever they were sent to: the person looks at that one. A wake and the
+    /// document window, whichever they were sent to: the person looks at that one, and the setting
+    /// "Open Files In" is asked there (`Driver::open_outside`). A wake and the
     /// memory pressure are the whole application's, sent to the first window, a wake also to an
     /// event's own: they go to `id` while it is open, then to the front document window. `None`
     /// with none open. Any other signal is its window's alone.
@@ -561,6 +580,59 @@ mod tests {
             for signal in [Signal::Wake, Signal::Pressure(Pressure::Warning)] {
                 assert_eq!(windows.live(d1, &signal), Some(d1), "{step}: {signal:?}");
             }
+        }
+    }
+
+
+
+
+    #[test]
+    fn a_file_from_outside_takes_an_empty_window_or_a_new_one() {
+        let mut session = Session::new(Arc::new(crate::view::tests::Stub));
+        let sessions = [1_u32, 2, 3].map(|id| (id, session.open_window()));
+        let (settings, panel) = (4_u32, 5_u32);
+        // The focuses in turn, the empty windows, how many files, where each goes.
+        type Row<'a> = (&'a [u32], &'a [u32], usize, &'a [Option<u32>], &'a str);
+        let rows: [Row<'_>; 8] = [
+            (&[1, 2, 3], &[3, 1], 1, &[Some(3)], "the front one empty"),
+            (&[1, 2, 3], &[1], 1, &[Some(1)], "one behind"),
+            (&[1, 2, 3], &[1, 2], 1, &[Some(2)], "two behind"),
+            (&[1, 2, 3], &[], 1, &[None], "none"),
+            (
+                &[3, 2, settings],
+                &[2, 1],
+                1,
+                &[Some(2)],
+                "Settings in front",
+            ),
+            (
+                &[3, 2, panel],
+                &[1, 2],
+                1,
+                &[Some(1)],
+                "a panel of D1 in front",
+            ),
+            (&[1, 2, 3], &[2], 3, &[Some(2), None, None], "three files"),
+            (
+                &[2, 1, 3],
+                &[1, 2, 3],
+                2,
+                &[Some(3), Some(1)],
+                "more windows",
+            ),
+        ];
+        for (focuses, empty, files, places, row) in rows {
+            let mut windows = Windows::new();
+            for (id, session) in sessions {
+                windows.add(id, Kind::Document(session));
+            }
+            windows.add(settings, Kind::App(AppWindow::Settings));
+            windows.add(panel, Kind::Panel(sessions[0].1, "acme.board"));
+            for &focused in focuses {
+                windows.focus(focused);
+            }
+            let is_empty = |of| (sessions.iter()).any(|(id, one)| *one == of && empty.contains(id));
+            assert_eq!(windows.for_files(files, is_empty), places, "{row}");
         }
     }
 }

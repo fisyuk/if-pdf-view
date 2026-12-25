@@ -14,13 +14,13 @@ use ifpdf_view_commands::jobs::{JobHandle, Jobs, Wake};
 use ifpdf_view_commands::timing::Graphics;
 use ifpdf_view_commands::{
     Aim, Arrangement, BACK, Button, Chord, CommandId, Content, DEEPER_ICON, DeeperShown, Display,
-    DocumentId, Error, HAND, Icon, Invocation, Key, KeyEvent, Language, MAX_LEVEL, MIN_LEVEL,
-    MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD, PagePoint, PanelPlace,
-    PanelView, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply, RunContext,
-    SMOOTHING, Session, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey, Texts, Tool,
-    ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER, WindowId,
-    WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom, path_refused,
-    visible_drawers, visible_sections,
+    DocumentId, Error, FilesIn, HAND, Icon, Invocation, Key, KeyEvent, Language, MAX_LEVEL,
+    MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD, PagePoint,
+    PanelPlace, PanelView, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply,
+    RunContext, SMOOTHING, Session, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey,
+    Texts, Tool, ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER,
+    WindowId, WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom,
+    path_refused, visible_drawers, visible_sections,
 };
 use ifpdf_view_drawing::{Render, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage};
 use serde_json::json;
@@ -1121,6 +1121,34 @@ impl Shell {
         }
     }
 
+    /// Files opened together from outside View, parted among windows of their own by the setting "Open
+    /// Files In": each document alone, the first with the files that go to a command, its pair in
+    /// [`Shell::open_paths`]. No part where all go to the front window: by the setting, or with no
+    /// document among them, for a command acts on the one shown.
+    pub(crate) fn parted(&self, paths: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+        let session = &self.session;
+        if session.files_in() == FilesIn::FrontWindow {
+            return Vec::new();
+        }
+        let command = |p: &PathBuf| session.goes_to_command(&p.to_string_lossy());
+        let plain = paths.iter().any(|p| !command(p));
+        let (documents, commands): (Vec<_>, Vec<_>) = paths
+            .iter()
+            .cloned()
+            .partition(|p| !command(p) || (!plain && session.opens(&p.to_string_lossy())));
+        let mut parts: Vec<_> = documents.into_iter().map(|path| vec![path]).collect();
+        if let Some(first) = parts.first_mut() {
+            first.extend(commands);
+        }
+        parts
+    }
+
+    /// Whether a document window is empty: it shows no document, and none is being opened in it.
+    pub(crate) fn is_empty(&self, window: WindowId) -> bool {
+        let shows = |view: &ifpdf_view_commands::View| view.document().is_some() || view.opening();
+        !self.session.view(window).is_some_and(shows)
+    }
+
     /// Paths that came together open the first; the rest are logged and ignored. A path
     /// dropped on a window whose tool takes it runs what the tool asks instead.
     pub(crate) fn open_paths(&mut self, window: WindowId, paths: &[PathBuf], from: OpenFrom) {
@@ -1131,8 +1159,7 @@ impl Shell {
         let session = &self.session;
         let command = |p: &&PathBuf| session.goes_to_command(&p.to_string_lossy());
         let both = |p: &&PathBuf| command(p) && session.opens(&p.to_string_lossy());
-        let shows = |view: &ifpdf_view_commands::View| view.document().is_some() || view.opening();
-        let onto = from == OpenFrom::Drop && session.view(window).is_some_and(shows);
+        let onto = from == OpenFrom::Drop && !self.is_empty(window);
         let plain = paths.iter().find(|p| !command(p));
         let document = plain.or_else(|| paths.iter().find(|p| !onto && both(p)));
         let given = (paths.iter())
@@ -3316,6 +3343,9 @@ mod tests {
                 matches!(shows, Shows::Opening),
             );
             assert_eq!(stands, meant, "{row}");
+            // An opening in flight counts, else a second file from outside would replace it.
+            let empty = matches!(shows, Shows::Nothing);
+            assert_eq!(shell.is_empty(window), empty, "{row}");
             shell.ran.clear();
             let files: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
             shell.open_paths(window, &files, from);
@@ -3324,6 +3354,29 @@ mod tests {
             shell.settle();
         }
         std::fs::remove_file(&held).ok();
+
+        // From outside View, by "Open Files In": the files of each window, none for the front one.
+        type Parted<'a> = (&'a [&'a str], &'a [&'a [&'a str]]);
+        let rows: [Parted<'_>; 5] = [
+            (&["a.pdf", "c.pdf"], &[&["a.pdf"], &["c.pdf"]]),
+            (&[both, "a.pdf", "c.pdf"], &[&["a.pdf", both], &["c.pdf"]]),
+            (&[plan, both, "c.both"], &[&[both, plan], &["c.both"]]),
+            (&[both], &[&[both]]),
+            // It acts on the document in front.
+            (&[plan], &[]),
+        ];
+        let paths = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(PathBuf::from).collect() };
+        let window = shell.open_window();
+        for (word, apart) in [("new-window", true), ("front-window", false)] {
+            let id = "app.files".to_string();
+            let settings = json!({ "in": word });
+            shell.run(window, Invocation { id, settings });
+            for (files, windows) in rows {
+                let windows: Vec<_> = windows.iter().map(|names| paths(names)).collect();
+                let parts = if apart { windows } else { Vec::new() };
+                assert_eq!(shell.parted(&paths(files)), parts, "{word}, {files:?}");
+            }
+        }
     }
 
     /// pointer events in the timing log. With the Hand, a press, three moves and
