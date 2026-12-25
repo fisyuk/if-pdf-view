@@ -32,7 +32,7 @@ pub const FLEXO_PLATES: CommandId = CommandId::new("flexo.plates");
 pub const FLEXO_INK: CommandId = CommandId::new("flexo.ink");
 
 /// The extensions of a curve file, for the dialog and a drop, in capitals too.
-pub const CURVE_EXTENSIONS: [&str; 4] = ["dgc", "csv", "txt", "acv"];
+pub const CURVE_EXTENSIONS: [&str; 5] = ["dgc", "csv", "txt", "acv", "amp"];
 
 /// A curve loaded: its file's path, and the curve as it was read; the curve shown is this one,
 /// whatever the file holds now.
@@ -102,13 +102,17 @@ fn file_name(path: &Path) -> String {
     name.to_string_lossy().into_owned()
 }
 
-/// Reads at most one byte over the limit, so a larger file is refused by its size.
+/// Reads at most one byte over the limit, so a larger file is refused by its size. An `.amp` file
+/// is known by its extension, in capitals too; any other by its bytes.
 fn read_file(path: &Path) -> Outcome {
     let mut bytes = Vec::new();
     let file = std::fs::File::open(path).map_err(|_| None)?;
     let limit = u64::try_from(CURVE_BYTES).unwrap_or(u64::MAX) + 1;
     file.take(limit).read_to_end(&mut bytes).map_err(|_| None)?;
-    Curve::read(&bytes).map_err(Some)
+    let extension = path.extension();
+    let tables = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("amp"));
+    let read = if tables { Curve::read_amp } else { Curve::read };
+    read(&bytes).map_err(Some)
 }
 
 /// The refusal of `file`. The reason is the kind alone: the

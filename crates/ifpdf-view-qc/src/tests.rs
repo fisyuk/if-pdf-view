@@ -7,8 +7,8 @@ use std::sync::Arc;
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{
-    ACV_UNTOUCHED, CSV_POINTS, MADE_ACV, MADE_POINTS, acv_file, curve_file, made_acv, made_csv,
-    made_curve, mm, pages_pdf,
+    ACV_UNTOUCHED, CSV_POINTS, MADE_ACV, MADE_POINTS, acv_file, amp_file, amp_untouched,
+    curve_file, made_acv, made_amp, made_amp_tables, made_csv, made_curve, mm, pages_pdf,
 };
 use ifpdf_view_drawing::{
     Drawn, EngineRender, InkKind, PREVIEW_OPTIONS, Plate, PlatesRequest, Print, Region, Render,
@@ -737,6 +737,142 @@ fn the_made_acv_reads() {
     assert_eq!(curve(&made_acv(4)), made, "of version 4");
 }
 
+/// An `.amp` read, or the test fails with its refusal.
+fn tables_read(bytes: &[u8]) -> Curve {
+    Curve::read_amp(bytes).unwrap_or_else(|refused| panic!("{refused:?}"))
+}
+
+/// the made `.amp` file. By its tables, ink k of 255 is the value 255 − k; the
+/// common table leaves a value up to 240 and makes any over it 255, after the ink's own. Cyan's
+/// 204 is 204² / 255 = 163, ink 92; Magenta's 153 is 255 − 102² / 255 = 215, ink 40, its 193 is
+/// 240, ink 15, and its 195 is 241, over the common table's jump: none. Yellow's 125 and 135 are
+/// turned to 135 and 125, ink 120 and 130; Black's 100 stays, ink 155.
+#[test]
+fn the_made_amp_reads() {
+    let made = tables_read(&made_amp());
+    assert!(made.per_ink() && !made.past() && !made.compensates() && made.is_sound());
+    for (of, value, ink) in [
+        (Of::Cyan, 204.0, 92.0),
+        (Of::Magenta, 153.0, 40.0),
+        (Of::Magenta, 193.0, 15.0),
+        (Of::Magenta, 195.0, 0.0),
+        (Of::Yellow, 125.0, 120.0),
+        (Of::Yellow, 135.0, 130.0),
+        (Of::Black, 100.0, 155.0),
+    ] {
+        let out = made.on_print(of, of_255(255.0 - value), false);
+        assert!((out - of_255(ink)).abs() <= 0.02, "{of:?} {value}: {out}");
+    }
+    // The jump stays one: none below ink 15, then the file's own tint, at every ink.
+    for ink in 0..=255 {
+        let out = made.on_print(Of::Common, of_255(f64::from(ink)), false);
+        let want = if ink < 15 { 0.0 } else { f64::from(ink) };
+        assert!((out - of_255(want)).abs() <= 0.02, "ink {ink}: {out}");
+    }
+}
+
+/// on the page a cut-off of a table leaves no sample under it and keeps the first
+/// over it, whichever way the tenth of a percent nearest its step lies.
+#[test]
+fn a_cut_off_stays_one_on_the_page() {
+    for cut in [7, 10, 32, 203] {
+        let table = std::array::from_fn(|v| if v > 255 - cut { 255 } else { v as u8 });
+        let by = Flexo::Curve(Curved {
+            curve: Arc::new(tables_read(&amp_file(&[amp_untouched(), table]))),
+            compensated: false,
+            dot: 0,
+            prints: None,
+            inks: BTreeMap::new(),
+        });
+        let first = by.table("Cyan").iter().position(|out| *out > 0);
+        assert_eq!(first, Some(cut));
+    }
+}
+
+/// by the number of its tables a file is the file of five with the tables not named
+/// untouched; a later table that changes something is left out and said.
+#[test]
+fn an_amp_by_the_number_of_its_tables() {
+    let [common, cyan, magenta, yellow, _] = made_amp_tables();
+    let same = amp_untouched();
+    let black: [u8; 256] = std::array::from_fn(|v| (v / 2) as u8);
+    let five = |tables: [[u8; 256]; 5]| tables_read(&amp_file(&tables));
+    let few = [common, cyan, magenta, yellow, black];
+    for (count, want) in [
+        (1, [common, same, same, same, same]),
+        (2, [common, cyan, same, same, same]),
+        (4, [common, cyan, magenta, yellow, same]),
+    ] {
+        assert_eq!(tables_read(&amp_file(&few[..count])), five(want), "{count}");
+    }
+    let three = tables_read(&amp_file(&[cyan, magenta, yellow]));
+    assert_eq!(three, five([same, cyan, magenta, yellow, same]), "three");
+    for (sixth, past) in [(same, false), (cyan, true)] {
+        let six = [&few[..], &[sixth]].concat();
+        let read = tables_read(&amp_file(&six));
+        assert_eq!(read.past(), past);
+        for of in Of::PROCESS.into_iter().chain([Of::Common]) {
+            let table = |curve: &Curve| {
+                (0..=255)
+                    .map(|ink| curve.on_print(of, of_255(f64::from(ink)), false))
+                    .collect::<Vec<f64>>()
+            };
+            assert_eq!(table(&read), table(&five(few)), "{of:?}");
+        }
+    }
+    let nineteen = [&few[..], &[same; 14]].concat();
+    assert_eq!(tables_read(&amp_file(&nineteen)), five(few), "19");
+}
+
+/// the refusals of an `.amp` file.
+#[test]
+fn tables_that_are_no_curve() {
+    let [common, cyan, ..] = made_amp_tables();
+    let same = amp_untouched();
+    // Nothing prints under 61 %: every value over 100 becomes none.
+    let late: [u8; 256] = std::array::from_fn(|v| if v > 100 { 255 } else { v as u8 });
+    let only_sixth = [&[same; 5][..], &[cyan]].concat();
+    let whole = made_amp();
+    let refused = [
+        (Vec::new(), Refused::Damaged),
+        (whole[..255].to_vec(), Refused::Damaged),
+        ([&whole[..], &[0]].concat(), Refused::Damaged),
+        (amp_file(&[common; 20]), Refused::Damaged),
+        (amp_file(&[same]), Refused::Points),
+        (amp_file(&[same; 5]), Refused::Points),
+        (amp_file(&only_sixth), Refused::Points),
+        (amp_file(&[late]), Refused::Nothing),
+        (vec![0; (CURVE_BYTES / 256 + 1) * 256], Refused::Form),
+    ];
+    for (bytes, want) in refused {
+        assert_eq!(Curve::read_amp(&bytes), Err(want), "{} bytes", bytes.len());
+    }
+}
+
+/// bytes that begin as another form does are tables all the same.
+#[test]
+fn an_amp_that_begins_like_another_form() {
+    let begins = |first: &[u8], count: usize| {
+        let mut table = amp_untouched();
+        table[..first.len()].copy_from_slice(first);
+        let mut tables = vec![amp_untouched(); count];
+        tables[0] = table;
+        amp_file(&tables)
+    };
+    for (first, count) in [
+        (&[0, 4][..], 1),
+        (&[0, 5][..], 1),
+        (&[0xCC, 0xCF, 0xCB, 0xC0][..], 5),
+        (&[0, 0, 0, 0][..], 2),
+    ] {
+        let bytes = begins(first, count);
+        let read = tables_read(&bytes);
+        let out = read.on_print(Of::Common, 100.0, false);
+        let want = of_255(255.0 - f64::from(first[0]));
+        assert!((out - want).abs() <= 0.02, "{first:?}: {out}");
+    }
+}
+
 /// beyond a curve's first and last points it stays at their values, and where
 /// its spline runs over 255 it is cut: at the value 135 the one here comes to about 260.
 #[test]
@@ -934,6 +1070,16 @@ fn broken_never_ends_the_program() {
     let made = made_acv(4);
     for length in 0..made.len() {
         assert!(Curve::read(&made[..length]).is_err(), "cut at {length}");
+    }
+    // Cut at the end of a table, an `.amp` file is one of fewer tables.
+    let made = made_amp();
+    for length in 0..made.len() {
+        let whole = length > 0 && length % 256 == 0;
+        assert_eq!(
+            Curve::read_amp(&made[..length]).is_ok(),
+            whole,
+            "cut at {length}"
+        );
     }
 }
 

@@ -2,8 +2,8 @@
 //! the stub of `session_tests.rs`.
 
 use ifpdf_view_document::testing::{
-    ACV_UNTOUCHED, MADE_ACV, MADE_POINTS, acv_file, curve_file, inks_pdf, made_acv, made_csv,
-    made_curve,
+    ACV_UNTOUCHED, MADE_ACV, MADE_POINTS, acv_file, amp_file, curve_file, inks_pdf, made_acv,
+    made_amp, made_amp_tables, made_csv, made_curve,
 };
 use serde_json::json;
 
@@ -19,6 +19,7 @@ use super::flexo::at_a_wake;
 use super::inks::{PANTONE, opened, points};
 use super::over::{pick, section, shown, state};
 use super::{Bench, Folder};
+use crate::arrangement::Arrangement;
 use crate::{
     BREAK, CURVE_EXTENSIONS, Content, CurveNote, FLEXO, Graph, PanelView, QUALITY, WindowId,
     WindowRequest,
@@ -139,6 +140,38 @@ fn the_minimum_dot_of_a_curve() {
         50,
         "the same path loaded again: the curve's own"
     );
+}
+
+/// an `.amp` file is known by its extension, in capitals too; its curve is stored
+/// and comes back after a restart, and the look after the file says nothing of the untouched one.
+#[test]
+fn an_amp_after_a_restart() {
+    let folder = Folder::new("amp-after-a-restart");
+    let mut bench = flexo_bench(&folder);
+    let amp = folder.file("PRESS.AMP", &made_amp());
+    load(&mut bench, &amp);
+    assert_eq!(bench.view().message(), None);
+    let stored = bench.session.flexo_curve().expect("a curve").clone();
+    assert!(stored.curve.per_ink());
+    let kept = serde_json::to_string(bench.session.start_arrangement()).expect("written");
+
+    let stub = gated();
+    let mut bench = opened(&stub, &folder);
+    let start = Arrangement::from_json(&kept).expect("read").merge(&[]);
+    bench.session.set_start_arrangement(start);
+    assert_eq!(bench.session.flexo_curve(), Some(&stored));
+    points(&mut bench);
+    bench.run("check.pick", pick(FLEXO, true));
+    bench.drain(&stub);
+    settle(&mut bench);
+    assert_eq!(bench.session.curve_note(), None, "the look at the start");
+    // The look reads the same form: another jump in the file is told.
+    let mut tables = made_amp_tables();
+    tables[0][240] = 255;
+    std::fs::write(&amp, amp_file(&tables)).expect("written");
+    bench.session.focus_gained();
+    settle(&mut bench);
+    assert_eq!(bench.session.curve_note(), Some(CurveNote::Changed));
 }
 
 /// The table each ink of the window is printed by, as asked of its composites.

@@ -2445,6 +2445,38 @@ pub fn made_acv(version: u16) -> Vec<u8> {
     acv_file(version, &MADE_ACV)
 }
 
+/// A curve file of the `.amp` form: tables of
+/// 256 bytes one after another, no header; byte *v* of a table is the output for the value *v*.
+pub fn amp_file(tables: &[[u8; 256]]) -> Vec<u8> {
+    tables.concat()
+}
+
+/// A table of an `.amp` file that changes nothing.
+pub fn amp_untouched() -> [u8; 256] {
+    std::array::from_fn(|value| value as u8)
+}
+
+/// The tables of the made `.amp` file, nobody's press: the common one, then those of
+/// Cyan, Magenta, Yellow and Black. The common one prints a value up to 240 as it is and nothing
+/// above it: a jump from ink 15 of 255 to none. Cyan's makes more ink, v² / 255; Magenta's less,
+/// 255 − (255 − v)² / 255; Yellow's does not rise, the values 120 to 140 turned over; Black's
+/// changes nothing. Divisions drop the rest.
+pub fn made_amp_tables() -> [[u8; 256]; 5] {
+    let table = |of: fn(u32) -> u32| std::array::from_fn(|value| of(value as u32) as u8);
+    [
+        table(|v| if v > 240 { 255 } else { v }),
+        table(|v| v * v / 255),
+        table(|v| 255 - (255 - v) * (255 - v) / 255),
+        table(|v| if (120..=140).contains(&v) { 260 - v } else { v }),
+        amp_untouched(),
+    ]
+}
+
+/// The made `.amp` file: [`made_amp_tables`].
+pub fn made_amp() -> Vec<u8> {
+    amp_file(&made_amp_tables())
+}
+
 
 pub const EDGES_TEXT: &str = "nox fruit sugar 12 g, mixed juice, x-height";
 /// The font size of [`edges_pdf`]'s text: an x-height of 1.2 mm (3.4016 pt) by Helvetica's

@@ -3086,10 +3086,15 @@ mod tests {
         pick(&mut shell, true);
         assert_eq!(dropped(&mut shell, &lower, OpenFrom::Drop), loaded(&lower));
         assert_eq!(dropped(&mut shell, &upper, OpenFrom::Drop), loaded(&upper));
-        // Every kind the dialog offers, an `.acv` among them.
-        assert!(CURVE_EXTENSIONS.contains(&"acv"));
+        // Every kind the dialog offers, an `.acv` and an `.amp` among them.
+        assert!(
+            ["acv", "amp"]
+                .iter()
+                .all(|of| CURVE_EXTENSIONS.contains(of))
+        );
         let kinds = CURVE_EXTENSIONS.map(|of| format!("press.{of}"));
-        for name in ["PRESS.ACV".to_string()].into_iter().chain(kinds) {
+        let capitals = ["PRESS.ACV", "PRESS.AMP"].map(String::from);
+        for name in capitals.into_iter().chain(kinds) {
             let path = folder.join(&name);
             std::fs::write(&path, made_csv()).expect("written");
             assert_eq!(

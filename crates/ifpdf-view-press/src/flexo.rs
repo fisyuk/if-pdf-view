@@ -48,7 +48,7 @@ const DOT: [u32; 3] = [20, 4, 500];
 /// The most a tone of View's print takes, tenths of a percent: 100 %.
 const PERMILLE: u32 = 1000;
 /// The extensions of a curve file, as View's dialog takes them, in capitals too.
-const CURVE_EXTENSIONS: [&str; 4] = ["dgc", "csv", "txt", "acv"];
+const CURVE_EXTENSIONS: [&str; 5] = ["dgc", "csv", "txt", "acv", "amp"];
 
 /// Simulate Flexo: a plate cylinder with its halftone dots.
 const ICON: &str = "M6.5 6A2.5 6 0 0 0 6.5 18A2.5 6 0 0 0 6.5 6ZM6.5 6H17.5M6.5 18H17.5M17.5 6A2.5 \

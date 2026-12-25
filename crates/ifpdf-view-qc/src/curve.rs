@@ -3,6 +3,7 @@
 //! the `.dgc` form, the plates' compensation made from them.
 //!
 //!
+//!
 
 use ifpdf_view_document::PROCESS;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,9 @@ const LEAST: f64 = 0.4;
 const ACV: [[u8; 2]; 2] = [[0, 4], [0, 5]];
 const ACV_CURVES: usize = 19;
 const ACV_POINTS: std::ops::RangeInclusive<usize> = 2..=19;
+/// The `.amp` form: the most tables of a file, as many
+/// as the curves of an `.acv` file.
+const AMP_TABLES: usize = ACV_CURVES;
 /// The first bytes of the `.dgc` form.
 const SIGNATURE: [u8; 4] = [0xCC, 0xCF, 0xCB, 0xC0];
 /// The size of the short `.dgc` form.
@@ -61,8 +65,8 @@ impl Of {
 /// A curve of the press.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Curve {
-    /// Percents "in the file → on the print", to 0.0001, sorted, from 0 to 100; of an `.acv` file
-    /// its common curve at 256 even steps.
+    /// Percents "in the file → on the print", to 0.0001, sorted, from 0 to 100; of an `.acv` or
+    /// `.amp` file its common curve at 256 even steps.
     points: Vec<[f64; 2]>,
     /// What goes on the plate at 256 even steps, in percent; empty where the file has no
     /// compensation.
@@ -70,8 +74,8 @@ pub struct Curve {
     plates: Vec<f64>,
     /// Of a version over those known.
     newer: bool,
-    /// Of an `.acv` file the prints of Cyan, Magenta, Yellow and Black, each by its own curve and
-    /// then the common one, in percent at 256 even steps; empty of any other.
+    /// Of an `.acv` or `.amp` file the prints of Cyan, Magenta, Yellow and Black, each by its own
+    /// curve and then the common one, in percent at 256 even steps; empty of any other.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inks: Vec<Vec<f64>>,
     /// The file has a curve after the fifth that changes something: it names no ink and is left
@@ -95,7 +99,8 @@ pub enum Refused {
     Columns(usize),
     /// Parts of 1, not percents.
     Fractions,
-    /// A `.dgc` file whose numbers cannot be points.
+    /// A `.dgc` or `.acv` file whose numbers cannot be points, or an `.amp` file that is not 1 to
+    /// 19 whole tables.
     Damaged,
     /// No point but 0 and 100.
     Points,
@@ -106,20 +111,38 @@ pub enum Refused {
 }
 
 impl Curve {
-    /// The curve of a file's bytes, by its first bytes: the `.dgc` form, its short form, or text.
+    /// The curve of a file's bytes, by its first bytes: the `.dgc` form, its short form, the
+    /// `.acv` form or text. An `.amp` file has no first bytes of its own: [`Curve::read_amp`].
     pub fn read(bytes: &[u8]) -> Result<Curve, Refused> {
+        Curve::checked(bytes, |bytes| {
+            if bytes.starts_with(&SIGNATURE) {
+                dgc(bytes)
+            } else if bytes.len() == SHORT && bytes.starts_with(&[0; 4]) {
+                Err(Refused::Short)
+            } else if ACV.iter().any(|version| bytes.starts_with(version)) {
+                acv(bytes)
+            } else {
+                csv(&text(bytes)?)
+            }
+        })
+    }
+
+    /// The curves of an `.amp` file's bytes, which are tables whatever they begin with: the form is
+    /// known by the file's extension.
+    pub fn read_amp(bytes: &[u8]) -> Result<Curve, Refused> {
+        Curve::checked(bytes, amp)
+    }
+
+    /// What every form is held to: at most [`CURVE_BYTES`], read by `form`, printing from 50 % at
+    /// the latest.
+    fn checked(
+        bytes: &[u8],
+        form: impl FnOnce(&[u8]) -> Result<Curve, Refused>,
+    ) -> Result<Curve, Refused> {
         if bytes.len() > CURVE_BYTES {
             return Err(Refused::Form);
         }
-        let curve = if bytes.starts_with(&SIGNATURE) {
-            dgc(bytes)?
-        } else if bytes.len() == SHORT && bytes.starts_with(&[0; 4]) {
-            return Err(Refused::Short);
-        } else if ACV.iter().any(|version| bytes.starts_with(version)) {
-            acv(bytes)?
-        } else {
-            csv(&text(bytes)?)?
-        };
+        let curve = form(bytes)?;
         let nothing = |compensated| curve.least_first(compensated) > 500;
         if nothing(false) || (!curve.plates.is_empty() && nothing(true)) {
             return Err(Refused::Nothing);
@@ -208,7 +231,9 @@ impl Curve {
     /// The first printing point by the curve `of` in tenths of a percent, 0 where it prints from
     /// the start: the points under 0.4 % in the file are passed over; where the first after them
     /// print under 0.4 %, the file's percent of the first that prints. The compensated print's
-    /// points are its 256 steps, and so are an ink's. `u32::MAX` where nothing prints.
+    /// points are its 256 steps, and so are an ink's. To the nearest tenth, but of a file with a
+    /// curve per ink up, so that no sample under the step stays, and no further than the step's own
+    /// sample. `u32::MAX` where nothing prints.
     pub fn first(&self, of: Of, compensated: bool) -> u32 {
         if of == Of::None {
             return 0;
@@ -222,6 +247,11 @@ impl Curve {
         let mut asked = points.filter(|[x, _]| *x >= LEAST).enumerate();
         match asked.find(|(_, [_, y])| *y >= LEAST) {
             Some((0, _)) => 0,
+            Some((_, [x, _])) if self.per_ink() => {
+                let step = (x * 255.0 / 100.0).round() as u8;
+                let up = (x * 10.0 - 1e-6).ceil() as u32;
+                up - u32::from(crate::dot(up) > step)
+            }
             Some((_, [x, _])) => (x * 10.0).round() as u32,
             None => u32::MAX,
         }
@@ -410,26 +440,68 @@ fn acv(bytes: &[u8]) -> Result<Curve, Refused> {
     if !curves.iter().any(touched) {
         return Err(Refused::Points);
     }
-    curves.resize(5, vec![[0, 0], [255, 255]]);
-    let mut splines = curves.iter().map(|curve| Spline::new(curve));
-    let common = splines.next().ok_or(Refused::Damaged)?;
-    // The print of step k of 255: of the value 255 − k, the ink's own curve before the common one.
-    let print = |own: Option<&Spline>, step: usize| {
-        let value = 255.0 - step as f64;
-        let value = own.map_or(value, |own| own.at(value));
-        kept((255.0 - common.at(value)) / 255.0 * 100.0)
+    let splines: [Spline; 5] = std::array::from_fn(|at| {
+        let points = curves
+            .get(at)
+            .map_or(&[[0, 0], [255, 255]][..], Vec::as_slice);
+        Spline::new(points)
+    });
+    Ok(five(
+        splines.map(|spline| move |value| spline.at(value)),
+        past,
+    ))
+}
+
+/// The `.amp` form: no header, tables of 256 bytes one after another, byte *v* of a table
+/// the output for the value *v*; 255 is no ink, 0 full ink, as in `.acv`. One table is the common
+/// curve; three are Cyan's, Magenta's and Yellow's; otherwise the common one comes first, then
+/// Cyan's, Magenta's, Yellow's and Black's, as many as there are. A table need not rise.
+fn amp(bytes: &[u8]) -> Result<Curve, Refused> {
+    let (tables, rest) = bytes.as_chunks::<256>();
+    if !rest.is_empty() || !(1..=AMP_TABLES).contains(&tables.len()) {
+        return Err(Refused::Damaged);
+    }
+    let same: [u8; 256] = std::array::from_fn(|value| value as u8);
+    let curves = match tables {
+        [cyan, magenta, yellow] => [same, *cyan, *magenta, *yellow, same],
+        _ => std::array::from_fn(|at| tables.get(at).copied().unwrap_or(same)),
     };
-    Ok(Curve {
+    let past = tables.iter().skip(5).any(|table| *table != same);
+    if curves.iter().all(|table| *table == same) {
+        return Err(Refused::Points);
+    }
+    // A value is a whole number from 0 to 255 here: the step's, or a table's own output.
+    let at = |table: [u8; 256]| {
+        move |value: f64| {
+            table
+                .get(value as usize)
+                .map_or(value, |out| f64::from(*out))
+        }
+    };
+    Ok(five(curves.map(at), past))
+}
+
+/// The curve of five curves from a value to a value, 255 no ink and 0 full ink: the common one,
+/// then Cyan's, Magenta's, Yellow's and Black's. An ink prints by its own and then the common one.
+fn five<F: Fn(f64) -> f64>([common, own @ ..]: [F; 5], past: bool) -> Curve {
+    // The print of step k of 255: of the value 255 − k.
+    let print = |own: Option<&F>, step: usize| {
+        let value = 255.0 - step as f64;
+        let value = own.map_or(value, |own| own(value));
+        kept((255.0 - common(value)) / 255.0 * 100.0)
+    };
+    Curve {
         points: (0..STEPS)
             .map(|step| [kept(step as f64 * 100.0 / 255.0), print(None, step)])
             .collect(),
         plates: Vec::new(),
         newer: false,
-        inks: splines
-            .map(|own| (0..STEPS).map(|step| print(Some(&own), step)).collect())
+        inks: own
+            .iter()
+            .map(|own| (0..STEPS).map(|step| print(Some(own), step)).collect())
             .collect(),
         past,
-    })
+    }
 }
 
 /// A natural cubic spline through the points of an `.acv` curve, the inputs rising: the second
