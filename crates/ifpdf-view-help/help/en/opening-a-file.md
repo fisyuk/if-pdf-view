@@ -48,6 +48,7 @@ When {cmd:app.prepare} is on in {page:settings}, as it is at first, View draws t
 ## Good to know
 
 - Open Recent lists the last ten files you opened, the newest first, and keeps them between launches. A file that fails to open is not added. If a listed file was moved or deleted, it stays in the list, and choosing it gives a message. The menu shows only when the list is not empty.
+- With several windows, a file opened from your system's file manager goes to the window in front on macOS; on Windows and Linux it starts View once more, in a window of its own.
 - View never writes to the file it shows.
 - A file that cannot be opened gives a message in {panel:view.messages}, never a crash.
 - While a page waits for its tiles, a command that changes the view or acts on the page through a tool is refused with a message, and clicks and drags on the page do nothing. The menus, {page:settings}, other windows and closing the window work.

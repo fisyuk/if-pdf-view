@@ -63,7 +63,7 @@ mod place;
 pub(crate) enum Signal {
     /// A job's result was sent.
     Wake,
-    /// Learn the window's handle, so drops find it.
+    /// The first window is there ([`Driver::bind`]).
     Bind,
     /// The windows of the run that ended for an update.
     Reopen(Reopen),
@@ -206,11 +206,14 @@ pub(crate) fn send(proxy: &EventLoopProxy, window: WindowId, signal: Signal) {
     }
 }
 
-/// The window's first inner size; on Windows asked again after the bar's first install.
+/// A document window's inner size where no other window gives it ([`place::beside`]).
 const SIZE: LogicalSize<f64> = LogicalSize::new(1200.0, 750.0);
 
 /// The least size of a document window.
 const LEAST: LogicalSize<f64> = LogicalSize::new(720.0, 480.0);
+
+/// What a document window shows before its first frame.
+const BASE: Color = Color::from_rgb8(0x29, 0x29, 0x29);
 
 /// How long no move makes a view's rest, after which its work at rest starts: the sharp pass
 /// after a quick one, the ring around the view. The
@@ -240,6 +243,15 @@ fn sized(attributes: WindowAttributes, place: &WindowPlace) -> WindowAttributes 
         .with_inner_size(LogicalSize::new(width, height))
         .with_maximized(place.maximized)
         .with_fullscreen(full)
+}
+
+/// The attributes of a document window of an inner `size`: the first one's and every new one's.
+fn document_attributes(identity: &Identity, size: LogicalSize<f64>) -> WindowAttributes {
+    let attributes = Window::default_attributes()
+        .with_title(identity.name.as_str())
+        .with_inner_size(size)
+        .with_min_inner_size(LEAST);
+    with_identity(attributes, identity)
 }
 
 /// Runs the application: one window with the main view; the paths of the command line open in
@@ -373,26 +385,20 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             Reopen::claim(folder, now.map_or(0, |now| now.as_secs()))
         });
-    let title = identity.name.as_str();
     crate::content::set_language(shell.session().language());
     let (root, frame_state) = frame::frame(shell.texts(), platform);
-    let attributes = Window::default_attributes()
-        .with_title(title)
-        .with_inner_size(SIZE)
-        .with_min_inner_size(LEAST);
+    let attributes = document_attributes(identity, SIZE);
     // The front window's size: the program has one document window at its start.
     let place = (reopen.as_ref()).and_then(|reopen| reopen.windows.last()?.place);
     let attributes = match &place {
         Some(place) => sized(attributes, place),
         None => attributes,
     };
-    let attributes = with_identity(attributes, identity);
     // Hidden, so that the toolkit draws no first frame of its own before the renderer is
     // chosen: `Application::first_frames` draws it and shows the window.
     #[cfg(target_os = "windows")]
     let attributes = attributes.with_visible(false);
-    let window = NewWindow::new_with_id(main, attributes, root.erased())
-        .with_base_color(Color::from_rgb8(0x29, 0x29, 0x29));
+    let window = NewWindow::new_with_id(main, attributes, root.erased()).with_base_color(BASE);
     let session_window = shell.open_window();
     #[cfg(target_os = "macos")]
     crate::platform::macos::install(proxy.clone(), main);
@@ -602,8 +608,8 @@ impl Application {
         self.driver.in_text
     }
 
-    /// A window's new size, or the one it was made with where the compositor gave it less than its
-    /// least, once: GNOME answers a new window with a size short by the title bar the program
+    /// A window's new size, or the one it was made with where the compositor took from it, once
+    /// (`Driver::asked`): GNOME answers a new window with a size short by the title bar the program
     /// draws. Winit takes a size asked on Wayland
     /// at once and sends no `Resized` for it, so this one carries it.
     #[cfg(target_os = "linux")]
@@ -937,6 +943,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             // The front document window, on every system.
             if let Some(&id) = self.driver.handles.get(&handle) {
                 self.driver.kinds.focus(id);
+                if let Some(window) = self.driver.kinds.front_session() {
+                    self.driver.shell.set_front(window);
+                }
                 self.driver.fronted(id);
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1154,7 +1163,7 @@ struct Driver {
     /// The title each window shows.
     titles: HashMap<WindowId, String>,
     platform: Platform,
-    /// winit's windows to Masonry's, learned by `Signal::Bind`.
+    /// winit's windows to Masonry's, learned as each is made, the first one's by `Signal::Bind`.
     handles: HashMap<HandleId, WindowId>,
     proxy: EventLoopProxy,
     started: Instant,
@@ -1174,10 +1183,12 @@ struct Driver {
     has_surface: bool,
     /// The windows that got no picture and have asked for a new frame since their last good one.
     surface_asked: HashSet<WindowId>,
-    /// The least size and the size an application window was made with, until it is once given
-    /// back what the compositor took from it (`Signal::Sized`).
+    /// The least size, if it is to be held, and the size a window was made with, until its first
+    /// other size, which gives back what the compositor took from it (`Signal::Sized`): under the
+    /// least size any shortfall; for a new document window, which has none here, a title bar's
+    /// height alone, since where nothing was taken that other size is the person's own.
     #[cfg(target_os = "linux")]
-    asked: HashMap<WindowId, [LogicalSize<f64>; 2]>,
+    asked: HashMap<WindowId, (Option<LogicalSize<f64>>, LogicalSize<f64>)>,
     /// The answer to the last [`Signal::Sized`]: the size the window has instead.
     #[cfg(target_os = "linux")]
     grown: Option<PhysicalSize<u32>>,
@@ -1284,6 +1295,7 @@ impl Driver {
     /// A request of a command, or of an application window's own act, done.
     fn ask(&mut self, request: WindowRequest, ctx: &mut DriverCtx<'_>) {
         match request {
+            WindowRequest::NewWindow => self.new_window(ctx),
             WindowRequest::Close(window) => {
                 if let Some(id) = self.masonry_window(window) {
                     send(&self.proxy, id, Signal::Close);
@@ -1997,6 +2009,65 @@ impl Driver {
             .map(|(&id, _)| id)
     }
 
+    /// A new document window beside the front one, as large ([`place::beside`]), with the arrangement
+    /// of new windows; the system gives it the focus as it shows.
+    ///
+    /// Its handle is known at once, so that its first focus event finds the window and macOS's menus
+    /// take its model.
+    fn new_window(&mut self, ctx: &mut DriverCtx<'_>) {
+        let Some(front) = self.kinds.front() else {
+            return;
+        };
+        let (size, at) = place::beside(ctx.window(front).handle());
+        crate::content::set_language(self.shell.session().language());
+        let (root, state) = frame::frame(self.shell.texts(), self.platform);
+        let id = WindowId::next();
+        let attributes = document_attributes(&self.identity, size);
+        #[cfg(target_os = "windows")]
+        let attributes = self.hidden(id, attributes);
+        // GNOME's window manager passes over a place set on a hidden window.
+        #[cfg(target_os = "linux")]
+        let attributes = match at {
+            Some(at) => attributes.with_position(at),
+            None => attributes,
+        };
+        ctx.create_window(
+            NewWindow::new_with_id(id, attributes, root.erased()).with_base_color(BASE),
+        );
+        // While the toolkit keeps it hidden. Not by the attributes: on macOS winit divides their
+        // place by the main display's scale.
+        #[cfg(not(target_os = "linux"))]
+        if let Some(at) = at {
+            ctx.window(id).handle().set_outer_position(at);
+        }
+        let window = self.shell.open_window();
+        self.kinds.add(id, Kind::Document(window));
+        self.windows.insert(id, window);
+        self.frames.insert(id, state);
+        #[cfg(target_os = "linux")]
+        self.asked.insert(id, (None, size));
+        self.bind(id, ctx);
+    }
+
+    /// What a document window just made needs of its system window: its handle known, so that events
+    /// and drops find it, its least size on Linux, its menus.
+    fn bind(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
+        let handle = ctx.window(id).handle().id();
+        self.handles.insert(handle, id);
+        #[cfg(target_os = "linux")]
+        hold_least(ctx.window(id).handle(), LEAST);
+        #[cfg(target_os = "linux")]
+        if let Some(drops) = &self.drops {
+            use masonry_winit::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let window = ctx.window(id).handle().window_handle();
+            if let Ok(RawWindowHandle::Wayland(surface)) = window.map(|handle| handle.as_raw()) {
+                drops.bind(surface.surface, id);
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.install_menus(id, ctx);
+    }
+
     /// The own window of `panel` of `window`: brought to the front where it is open, else made, the
     /// first time 40 logical pixels right and down of the document window, after where it last was in
     /// this run.
@@ -2151,7 +2222,13 @@ impl Driver {
         self.pending.remove(&id);
         self.cells.remove(&id);
         self.titles.remove(&id);
+        self.cursor_shown.remove(&id);
+        self.surface_asked.remove(&id);
+        self.held.take_if(|(of, _)| *of == id);
+        #[cfg(target_os = "linux")]
+        self.asked.remove(&id);
         if let Some(window) = self.windows.remove(&id) {
+            self.panel_places.retain(|(of, _), _| *of != window);
             // Its bar removed before the window closes (Windows).
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             self.menus.close(window);
@@ -2411,7 +2488,10 @@ impl Driver {
         #[cfg(target_os = "linux")]
         self.asked.insert(
             id,
-            [(least_width, least_height), (width, height)].map(LogicalSize::from),
+            (
+                Some((least_width, least_height).into()),
+                (width, height).into(),
+            ),
         );
         if app == AppWindow::About {
             crate::about_window::dress(ctx.render_root(id));
@@ -2624,8 +2704,10 @@ impl Driver {
             .frame_drawn(window, times, parts, paint, atlas::take());
         // A redraw is no round of the driver: an open log window reads the `shown-*`
         // milestones and the action's end a frame logged by a wake-up within its 250 ms, not
-        // at the next event's round. A bare `frame` line asks none: every round redraws
-        // the document windows, so it would wake the loop four times a second while idle.
+        // at the next event's round. A bare `frame` line asks none: it tells of nothing new,
+        // and a window that redraws while idle would wake the loop four times a second. A round
+        // redraws only the windows whose picture changed: one at rest beside a dragged one draws
+        // no frame.
         let lines = (self.shell.session().timing().pushed()).saturating_sub(before);
         if lines > 1 && !self.kinds.apps().is_empty() {
             let at = Instant::now() + ifpdf_view_commands::log_rows::EVERY;
@@ -2836,9 +2918,6 @@ impl Driver {
         if let Ok(mut cell) = self.cell.lock() {
             *cell = id;
         }
-        if let Some(&window) = self.windows.get(&id) {
-            self.shell.set_front(window);
-        }
         #[cfg(target_os = "macos")]
         if let Some(window) = self.kinds.menu_window(id)
             && self.menus.is_installed(window)
@@ -2851,8 +2930,9 @@ impl Driver {
         }
     }
 
-    /// The window's menus installed (macOS: the first window's; Windows: each window's bar,
-    /// then the client brought back to its size, since winit counts the bar once it is set).
+    /// The menus of a document window installed: on macOS its model for the one menu bar; on Windows
+    /// its own bar, then the client brought back to the size it had, since winit counts the bar once
+    /// it is set.
     fn install_menus(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
         let Some(&window) = self.windows.get(&id) else {
             return;
@@ -2860,6 +2940,8 @@ impl Driver {
         if self.menus.is_installed(window) {
             return;
         }
+        #[cfg(target_os = "windows")]
+        let size = ctx.window(id).handle().inner_size();
         #[cfg(target_os = "windows")]
         {
             use masonry_winit::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -2874,7 +2956,7 @@ impl Driver {
         self.menus.update(window, &model);
         #[cfg(target_os = "windows")]
         if self.menus.is_installed(window) {
-            let _ = ctx.window(id).handle().request_inner_size(SIZE);
+            let _ = ctx.window(id).handle().request_inner_size(size);
         }
         #[cfg(target_os = "macos")]
         let _ = ctx;
@@ -3058,15 +3140,28 @@ impl AppDriver for Driver {
                 }
                 #[cfg(target_os = "linux")]
                 Signal::Sized(size) => {
-                    let window = ctx.window(id).handle();
-                    let short = |least: &LogicalSize<f64>| {
-                        let least = least.to_physical::<u32>(window.scale_factor());
-                        size.width < least.width || size.height < least.height
+                    let Some(&(least, asked)) = self.asked.get(&id) else {
+                        return;
                     };
-                    if self.asked.get(&id).is_some_and(|[least, _]| short(least))
-                        && let Some([_, asked]) = self.asked.remove(&id)
-                    {
-                        self.grown = window.request_inner_size(asked);
+                    let window = ctx.window(id).handle();
+                    let scale = window.scale_factor();
+                    let whole = asked.to_physical::<u32>(scale);
+                    // Its first other size settles it: a later one is the person's.
+                    if size != whole {
+                        self.asked.remove(&id);
+                        let short = if let Some(least) = least {
+                            let floor = least.to_physical::<u32>(scale);
+                            size.width < floor.width || size.height < floor.height
+                        } else {
+                            // Winit rounds each of the three to whole pixels by itself.
+                            let bar = window.outer_size().height.abs_diff(size.height);
+                            bar > 1
+                                && size.width == whole.width
+                                && (size.height + bar).abs_diff(whole.height) <= 1
+                        };
+                        if short {
+                            self.grown = window.request_inner_size(asked);
+                        }
                     }
                     return;
                 }
@@ -3119,26 +3214,7 @@ impl AppDriver for Driver {
                         root.handle_text_event(TextEvent::ClipboardPaste(text));
                     }
                 }
-                Signal::Bind => {
-                    let handle = ctx.window(id).handle().id();
-                    self.handles.insert(handle, id);
-                    #[cfg(target_os = "linux")]
-                    hold_least(ctx.window(id).handle(), LEAST);
-                    #[cfg(target_os = "linux")]
-                    if let Some(drops) = &self.drops {
-                        use masonry_winit::winit::raw_window_handle::{
-                            HasWindowHandle, RawWindowHandle,
-                        };
-                        let window = ctx.window(id).handle().window_handle();
-                        if let Ok(RawWindowHandle::Wayland(surface)) =
-                            window.map(|handle| handle.as_raw())
-                        {
-                            drops.bind(surface.surface, id);
-                        }
-                    }
-                    #[cfg(any(target_os = "macos", target_os = "windows"))]
-                    self.install_menus(id, ctx);
-                }
+                Signal::Bind => self.bind(id, ctx),
                 Signal::Reopen(reopen) => {
                     if let Some(place) = reopen.windows.last().and_then(|kept| kept.place) {
                         let set = place::put(ctx.window(id).handle(), &place);

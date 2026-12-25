@@ -1700,9 +1700,8 @@ impl Shell {
         }
     }
 
-    /// The window gained the system's focus: its document's kept store goes last.
-    /// Only macOS and Windows track the focused window (`app.rs`, `Driver::focus`).
-    #[cfg(any(target_os = "macos", target_os = "windows", test, feature = "testing"))]
+    /// The document window in front, by the system's focus: its document's kept store goes last.
+    ///
     pub(crate) fn set_front(&mut self, window: WindowId) {
         self.session.set_front(window);
     }

@@ -2,13 +2,18 @@
 //! space for all displays, and winit gives a place times one display's scale: a window's by the
 //! scale of its own display, a display's corner and size by that display's. So
 //! a place goes back to the system in points there, and in physical pixels elsewhere. There the
-//! system may also move a window just put by itself, so its place is [`Held`] for a moment.
+//! system may also move a window just put by itself, so its place is [`Held`] for a moment. A new
+//! document window's size and place beside the front one: [`beside`].
 
 use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::reopen::WindowPlace;
-use masonry_winit::winit::dpi::{LogicalPosition, PhysicalPosition, Position};
+use masonry_winit::winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, Position};
 use masonry_winit::winit::window::Window;
+
+use super::{LEAST, SIZE};
+use crate::panel_window::OFFSET;
+use crate::platform::display;
 
 /// Whether the system's space of places is one of points (macOS), not of physical pixels
 /// (Windows, X11; Wayland tells no place).
@@ -24,6 +29,56 @@ struct Screen {
     size: [u32; 2],
     scale: f64,
     main: bool,
+    /// How far the system's bars reach in from the left, top, right and bottom, in the units of the
+    /// system's space ([`display::bars`]).
+    bars: [f64; 4],
+}
+
+impl Screen {
+    /// The display in the system's space, of points if `points`, else of physical pixels.
+    fn area(&self, points: bool) -> Area {
+        let by = if points { self.scale } else { 1.0 };
+        [
+            self.corner.map(|v| f64::from(v) / by),
+            self.size.map(|v| f64::from(v) / by),
+        ]
+    }
+
+    /// The display without the system's bars, in the same space.
+    fn work(&self, points: bool) -> Area {
+        let [[x, y], [width, height]] = self.area(points);
+        let [left, top, right, bottom] = self.bars;
+        [
+            [x + left, y + top],
+            [width - left - right, height - top - bottom],
+        ]
+    }
+}
+
+/// The displays of today, asked anew each time.
+fn screens(window: &Window) -> Vec<Screen> {
+    let main = window.primary_monitor();
+    (window.available_monitors())
+        .map(|monitor| {
+            let (corner, size) = (monitor.position(), monitor.size());
+            Screen {
+                corner: [corner.x, corner.y],
+                size: [size.width, size.height],
+                scale: monitor.scale_factor(),
+                main: main.as_ref() == Some(&monitor),
+                bars: display::bars(&monitor),
+            }
+        })
+        .collect()
+}
+
+/// A point of the system's space, in the form that goes to the system.
+fn point([x, y]: [f64; 2]) -> Position {
+    if POINTS {
+        LogicalPosition::new(x, y).into()
+    } else {
+        PhysicalPosition::new(x.round() as i32, y.round() as i32).into()
+    }
 }
 
 /// Where `window` stands, in the form that goes back to the system.
@@ -64,28 +119,89 @@ pub(super) fn place_of(window: &Window) -> WindowPlace {
 /// where the system lets no program set it, nothing happens. The point set, in points on macOS
 /// and in physical pixels elsewhere; none where the window is left as it is.
 pub(super) fn put(window: &Window, place: &WindowPlace) -> Option<[f64; 2]> {
-    let main = window.primary_monitor();
-    let screens: Vec<Screen> = window
-        .available_monitors()
-        .map(|display| {
-            let (corner, size) = (display.position(), display.size());
-            Screen {
-                corner: [corner.x, corner.y],
-                size: [size.width, size.height],
-                scale: display.scale_factor(),
-                main: main.as_ref() == Some(&display),
-            }
-        })
-        .collect();
-    let [x, y] = back_to(place, &screens, POINTS)?;
-    let at: Position = if POINTS {
-        LogicalPosition::new(x, y).into()
-    } else {
-        // The kept whole numbers, unchanged.
-        PhysicalPosition::new(x as i32, y as i32).into()
+    let at = back_to(place, &screens(window), POINTS)?;
+    window.set_outer_position(point(at));
+    Some(at)
+}
+
+/// The inner size of a new document window made beside `front`, the document window in front, and
+/// where it is to stand; no place where the system chooses it ([`stands_beside`]). Windows keeps a
+/// minimized window off every display, with nothing inside, so one is taken like a maximized one.
+pub(super) fn beside(front: &Window) -> (LogicalSize<f64>, Option<Position>) {
+    let mut place = place_of(front);
+    place.maximized |= cfg!(target_os = "windows") && front.is_minimized() == Some(true);
+    let outer = front.outer_size().to_logical::<f64>(front.scale_factor());
+    let rim = [outer.width - place.size[0], outer.height - place.size[1]];
+    let ([width, height], at) = stands_beside(&place, rim, &screens(front), POINTS);
+    (LogicalSize::new(width, height), at.map(point))
+}
+
+/// The size and the place of a new window beside the one of `front`, whose frame is larger than its
+/// inside by `rim`: the title bar, on Windows the borders and the menu bar too. The size, inner and
+/// logical, is the front's, or [`SIZE`] where that one is maximized or full screen; each axis on
+/// which the frame would be larger than the work area of the front's display is cut to it, but not
+/// under [`LEAST`]. The place, in points if `points`, else in physical pixels, has the frame wholly
+/// in that area, each axis at the first of its steps that fits: [`OFFSET`] down, else the same
+/// height; [`OFFSET`] to the right, else to the left, else the same; else moved in just far enough.
+/// No place where the front has none, and nothing is cut then, or is maximized or full screen.
+fn stands_beside(
+    front: &WindowPlace,
+    rim: [f64; 2],
+    screens: &[Screen],
+    points: bool,
+) -> ([f64; 2], Option<[f64; 2]>) {
+    let fills = front.maximized || front.full_screen;
+    let size = if fills { SIZE.into() } else { front.size };
+    let Some(kept) = front.position else {
+        return (size, None);
     };
-    window.set_outer_position(at);
-    Some([x, y])
+    let own = front.scale.unwrap_or(1.0);
+    // The front's corner and center in the system's space, by the scale of its own.
+    let (corner, unit) = if points {
+        (kept.map(|v| f64::from(v) / own), 1.0)
+    } else {
+        (kept.map(f64::from), own)
+    };
+    let ([x, y], [across, down]) = (corner, rim);
+    let [width, height] = front.size;
+    let center_x = x + (width + across) * unit / 2.0;
+    let center_y = y + (height + down) * unit / 2.0;
+    let away = |screen: &&Screen| {
+        let [[left, top], [width, height]] = screen.area(points);
+        let off = |at: f64, start: f64, span: f64| (start - at).max(at - start - span).max(0.0);
+        off(center_x, left, width).hypot(off(center_y, top, height))
+    };
+    let nearest = (screens.iter()).min_by(|one, other| away(one).total_cmp(&away(other)));
+    let Some(screen) = nearest else {
+        return (size, None);
+    };
+    let [[left, top], [room_x, room_y]] = screen.work(points);
+    // A logical pixel there, in the units of the space.
+    let unit = if points { 1.0 } else { screen.scale };
+    // The size and the place along one axis, `rim` and `least` logical, by its `steps`.
+    let along = |at: f64, (size, rim, least): (f64, f64, f64), (start, span), steps: &[f64]| {
+        let room = span / unit - rim;
+        let size = if size > room { room.max(least) } else { size };
+        let last = start + span - (size + rim) * unit;
+        // Within half a unit: the sizes are whole pixels, the logical ones made of them are not.
+        let fits = |at: &f64| (start - 0.5..=last + 0.5).contains(at);
+        let step = (steps.iter()).map(|step| at + step * unit).find(fits);
+        (size, step.unwrap_or_else(|| at.min(last).max(start)))
+    };
+    let [width, height] = size;
+    let (width, x) = along(
+        x,
+        (width, across, LEAST.width),
+        (left, room_x),
+        &[OFFSET, -OFFSET, 0.0],
+    );
+    let (height, y) = along(
+        y,
+        (height, down, LEAST.height),
+        (top, room_y),
+        &[OFFSET, 0.0],
+    );
+    ([width, height], (!fills).then_some([x, y]))
 }
 
 /// How long after the first put a place is held.
@@ -176,16 +292,7 @@ fn back_to(place: &WindowPlace, screens: &[Screen], points: bool) -> Option<[f64
         .filter(|_| !place.maximized && !place.full_screen)?
         .map(f64::from);
     // Each display in the space of the point.
-    let areas: Vec<Area> = screens
-        .iter()
-        .map(|screen| {
-            let by = if points { screen.scale } else { 1.0 };
-            [
-                screen.corner.map(|v| f64::from(v) / by),
-                screen.size.map(|v| f64::from(v) / by),
-            ]
-        })
-        .collect();
+    let areas: Vec<Area> = screens.iter().map(|screen| screen.area(points)).collect();
     let at = if points {
         let scale = place
             .scale
@@ -238,7 +345,7 @@ mod tests {
 
     use ifpdf_view_commands::reopen::WindowPlace;
 
-    use super::{Held, Screen, Step, back_to};
+    use super::{Held, Screen, Step, back_to, stands_beside};
 
     /// A display given in the system's points, told as winit tells it on macOS.
     fn screen(corner: [i32; 2], size: [u32; 2], scale: u32, main: bool) -> Screen {
@@ -247,6 +354,7 @@ mod tests {
             size: size.map(|v| v * scale),
             scale: f64::from(scale),
             main,
+            bars: [0.0; 4],
         }
     }
 
@@ -338,11 +446,144 @@ mod tests {
                 size: [2992, 1934],
                 scale: 2.0,
                 main: false,
+                bars: [0.0; 4],
             },
         ];
         let back = |x| back_to(&place([x, 100], Some(2.0), WINDOW), &screens, false);
         assert_eq!(back(2700), Some([2700.0, 100.0]));
         assert_eq!(back(6000), None);
+    }
+
+    /// the new window's inner size and its frame's corner, by the front window's place
+    /// and the displays, in the system's points. The display is 1280 × 800 at scale 2, its menu bar
+    /// 30 high, its Dock 71, so that the work area is y 30 to 729; the title bar is 28.
+    #[test]
+    fn a_new_window_stands_beside_the_front_one() {
+        const RIM: [f64; 2] = [0.0, 28.0];
+        let bars = [0.0, 30.0, 0.0, 71.0];
+        let one = |bars| {
+            [Screen {
+                bars,
+                ..screen([0, 0], [1280, 800], 2, true)
+            }]
+        };
+        let main = one(bars);
+        let two = [main[0], screen([-1920, -300], [1920, 1080], 1, false)];
+        let front = |[x, y]: [i32; 2], size| place([x * 2, y * 2], Some(2.0), size);
+        let small = [800.0, 500.0];
+        let rows = [
+            (
+                "room on both axes",
+                &main[..],
+                front([100, 60], small),
+                small,
+                Some([140.0, 100.0]),
+            ),
+            (
+                "none to the right",
+                &main,
+                front([470, 60], small),
+                small,
+                Some([430.0, 100.0]),
+            ),
+            (
+                "none on either side",
+                &main,
+                front([20, 60], [1240.0, 500.0]),
+                [1240.0, 500.0],
+                Some([20.0, 100.0]),
+            ),
+            (
+                "none below, on the display either",
+                &one([0.0; 4]),
+                front([100, 250], small),
+                small,
+                Some([140.0, 250.0]),
+            ),
+            (
+                "room below on the display, not in its work area",
+                &main,
+                front([100, 190], small),
+                small,
+                Some([140.0, 190.0]),
+            ),
+            (
+                "the frame too tall for the step, its inside not",
+                &main,
+                front([100, 30], [800.0, 640.0]),
+                [800.0, 640.0],
+                Some([140.0, 30.0]),
+            ),
+            (
+                "a frame taller than the work area",
+                &main,
+                front([100, 60], [800.0, 750.0]),
+                [800.0, 671.0],
+                Some([140.0, 30.0]),
+            ),
+            (
+                "an area too low for the least size",
+                &one([0.0, 30.0, 0.0, 400.0]),
+                front([100, 60], small),
+                [800.0, 480.0],
+                Some([140.0, 30.0]),
+            ),
+            (
+                "the front over the right edge, its center on no display",
+                &main,
+                front([1000, 60], small),
+                small,
+                Some([480.0, 100.0]),
+            ),
+            (
+                "maximized",
+                &main,
+                WindowPlace {
+                    maximized: true,
+                    ..front([0, 30], [1280.0, 671.0])
+                },
+                [1200.0, 671.0],
+                None,
+            ),
+            (
+                "full screen",
+                &one([0.0; 4]),
+                WindowPlace {
+                    full_screen: true,
+                    ..front([0, 0], [1280.0, 800.0])
+                },
+                [1200.0, 750.0],
+                None,
+            ),
+            (
+                "a display left of and above the main one",
+                &two,
+                place([-1900, -280], Some(1.0), small),
+                small,
+                Some([-1860.0, -240.0]),
+            ),
+            (
+                "no place known",
+                &main,
+                WindowPlace {
+                    position: None,
+                    ..front([0, 0], [1500.0, 900.0])
+                },
+                [1500.0, 900.0],
+                None,
+            ),
+        ];
+        for (row, screens, front, size, at) in rows {
+            let new = stands_beside(&front, RIM, screens, true);
+            assert_eq!(new, (size, at), "{row}");
+        }
+        // The same in physical pixels, at scale 2: the step, the rim and the size are logical.
+        let pixels = [Screen {
+            bars: bars.map(|bar| bar * 2.0),
+            ..main[0]
+        }];
+        let new = stands_beside(&front([100, 60], [800.0, 750.0]), RIM, &pixels, false);
+        assert_eq!(new, ([800.0, 671.0], Some([280.0, 60.0])));
     }
 
     const ASKED: [f64; 2] = [906.0, 102.0];

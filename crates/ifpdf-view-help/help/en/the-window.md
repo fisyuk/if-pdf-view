@@ -1,7 +1,7 @@
 ---
-covers: cmd:window.toolbar, cmd:window.side, cmd:window.arrangement.reset
+covers: cmd:window.toolbar, cmd:window.side, cmd:window.arrangement.reset, cmd:window.new
 related: hand-and-magnifier, quality-control, settings
-words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard
+words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows
 ---
 # The Window
 
@@ -16,6 +16,17 @@ A document window: the toolbar on top, the drawers on the left, the side panel o
 3. The tool options bar, over the page: the current tool's settings and a hint on how to use it.
 4. The side panel (3): the sections {panel:view.navigator}, {panel:view.quality}, {panel:view.inks} and {panel:view.layers}. Fold a section by its header, close it with its ×, and move it up or down with {cmd:window.section.move}.
 5. The status line (4): the page, the zoom, what the screen shows and the state of the check that is on.
+
+## More Than One Window
+
+1. Choose {menu:window.new}: an empty window opens in front of the one you were in.
+2. In it, choose {menu:file.open} and pick a file, or drag one from the desktop onto the window.
+3. Close a window with {cmd:window.close}. Closing the last one ends View.
+
+- Each window has its own document, page, zoom, tool and panels, and the same file can be open in two of them. Menus, hot keys and the toolbar act on the window in front.
+- A new window is as large as the one you were in, a little lower and to the side where the screen has room. When that one is maximized or in full screen, the new one gets the usual size instead. On Linux with Wayland the system chooses its place.
+- A new window starts with the panels as you last arranged them, in whichever window that was.
+- When View restarts for an update, only the file of the window in front opens again, and a message names the others.
 
 ## Good to know
 

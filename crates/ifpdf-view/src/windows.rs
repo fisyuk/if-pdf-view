@@ -152,16 +152,29 @@ impl<W: Copy + Eq> Windows<W> {
             .collect()
     }
 
-    /// A window gained the focus: a document window becomes the front.
+    /// The document window of a session window.
+    fn document(&self, session: SessionId) -> Option<W> {
+        (self.kinds.iter())
+            .find(|(_, kind)| *kind == Kind::Document(session))
+            .map(|(id, _)| *id)
+    }
+
+    /// A window gained the focus: a document window becomes the front, by a panel's own window the
+    /// one the panel belongs to, where its commands run.
     pub(crate) fn focus(&mut self, id: W) {
         self.focused = Some(id);
-        if matches!(self.kind(id), Some(Kind::Document(_))) {
-            self.order.retain(|other| *other != id);
-            self.order.push(id);
+        let document = match self.kind(id) {
+            Some(Kind::Document(_)) => Some(id),
+            Some(Kind::Panel(session, _)) => self.document(session),
+            Some(Kind::App(_)) | None => None,
+        };
+        if let Some(document) = document {
+            self.order.retain(|other| *other != document);
+            self.order.push(document);
         }
     }
 
-    /// The front document window: the last document window focused.
+    /// The front document window: the last one focused, itself or by a panel's own window.
     pub(crate) fn front(&self) -> Option<W> {
         self.order.last().copied()
     }
@@ -174,19 +187,16 @@ impl<W: Copy + Eq> Windows<W> {
         }
     }
 
-    /// The window a signal sent to `id` goes to: `id` while it is open. The application's own
-    /// signals, a wake, the memory pressure and the files the system opens, are sent to the first
-    /// window, a wake also to an event's own: once that window is closed they go to the front
-    /// document window, `None` with none open. Any other signal is its window's alone.
+    /// The window a signal sent to `id` goes to. The files the system opens go to the front
+    /// document window, whichever they were sent to: the person looks at that one. A wake and the
+    /// memory pressure are the whole application's, sent to the first window, a wake also to an
+    /// event's own: they go to `id` while it is open, then to the front document window. `None`
+    /// with none open. Any other signal is its window's alone.
     pub(crate) fn live(&self, id: W, signal: &Signal) -> Option<W> {
-        let applications = matches!(
-            signal,
-            Signal::Wake | Signal::Pressure(_) | Signal::Paths(_, OpenFrom::OpenUrls)
-        );
-        if applications && self.kind(id).is_none() {
-            self.front()
-        } else {
-            Some(id)
+        match signal {
+            Signal::Paths(_, OpenFrom::OpenUrls) => self.front(),
+            Signal::Wake | Signal::Pressure(_) if self.kind(id).is_none() => self.front(),
+            _ => Some(id),
         }
     }
 
@@ -212,10 +222,7 @@ impl<W: Copy + Eq> Windows<W> {
     /// window.
     pub(crate) fn over(&self, session: SessionId) -> Option<W> {
         let runs = |id: &W| self.command(*id, "") == Route::Run(session);
-        self.focused.filter(runs).or_else(|| {
-            let document = |(_, kind): &&(W, Kind)| *kind == Kind::Document(session);
-            self.kinds.iter().find(document).map(|(id, _)| *id)
-        })
+        (self.focused.filter(runs)).or_else(|| self.document(session))
     }
 
     /// The session window whose model the macOS menu bar shows while `focused` is focused: its
@@ -525,5 +532,35 @@ mod tests {
         assert_eq!(live(&windows, &own), [Some(d1); 2]);
         windows.remove(d2);
         assert_eq!(live(&windows, &applications), [None; 3]);
+    }
+
+
+
+    #[test]
+    fn opened_files_go_to_the_document_window_in_front() {
+        let mut session = Session::new(Arc::new(crate::view::tests::Stub));
+        let (s1, s2) = (session.open_window(), session.open_window());
+        let (d1, d2, settings, panel) = (1_u32, 2_u32, 3_u32, 4_u32);
+        let mut windows = Windows::new();
+        windows.add(d1, Kind::Document(s1));
+        windows.add(d2, Kind::Document(s2));
+        windows.add(settings, Kind::App(AppWindow::Settings));
+        windows.add(panel, Kind::Panel(s1, "acme.board"));
+        // Each focus in turn, and where the files go after it.
+        let steps = [
+            (d2, d2, "D2 focused"),
+            (settings, d2, "Settings over D2"),
+            (d1, d1, "D1 focused again"),
+            (d2, d2, "D2 once more"),
+            (panel, d1, "a panel's own window of D1"),
+        ];
+        for (focused, front, step) in steps {
+            windows.focus(focused);
+            let files = Signal::Paths(Vec::new(), OpenFrom::OpenUrls);
+            assert_eq!(windows.live(d1, &files), Some(front), "{step}");
+            for signal in [Signal::Wake, Signal::Pressure(Pressure::Warning)] {
+                assert_eq!(windows.live(d1, &signal), Some(d1), "{step}: {signal:?}");
+            }
+        }
     }
 }

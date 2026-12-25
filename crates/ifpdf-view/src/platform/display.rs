@@ -116,6 +116,62 @@ fn description(
     }
 }
 
+/// How far the system's bars (the Dock and the menu bar, the taskbar) reach into `monitor` from its
+/// left, top, right and bottom, now: what is left is the display's work area. In points on macOS, in
+/// physical pixels on Windows, as the places of windows there. macOS gives the area by `NSScreen`'s
+/// `visibleFrame`, which is not to be kept
+/// (<https://developer.apple.com/documentation/appkit/nsscreen/visibleframe>); Windows by
+/// `MONITORINFO`'s `rcWork`
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-monitorinfo>).
+#[cfg(target_os = "macos")]
+pub(crate) fn bars(monitor: &MonitorHandle) -> [f64; 4] {
+    use masonry_winit::winit::platform::macos::MonitorHandleExtMacOS;
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSScreen;
+    let screen = (monitor.ns_screen())
+        // SAFETY: as in `system`.
+        .and_then(|screen| unsafe { Retained::retain(screen.cast::<NSScreen>()) });
+    let Some(screen) = screen else {
+        return [0.0; 4];
+    };
+    // Inside one frame, so that no y is turned over: there y goes up, from the bottom.
+    let (whole, work) = (screen.frame(), screen.visibleFrame());
+    [
+        work.origin.x - whole.origin.x,
+        (whole.origin.y + whole.size.height) - (work.origin.y + work.size.height),
+        (whole.origin.x + whole.size.width) - (work.origin.x + work.size.width),
+        work.origin.y - whole.origin.y,
+    ]
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn bars(monitor: &MonitorHandle) -> [f64; 4] {
+    use masonry_winit::winit::platform::windows::MonitorHandleExtWindows;
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: winit's monitor handle, and a local of the type and the size it states.
+    if unsafe { GetMonitorInfoW(monitor.hmonitor() as _, &mut info) } == 0 {
+        return [0.0; 4];
+    }
+    let (whole, work) = (info.rcMonitor, info.rcWork);
+    [
+        work.left - whole.left,
+        work.top - whole.top,
+        whole.right - work.right,
+        whole.bottom - work.bottom,
+    ]
+    .map(f64::from)
+}
+
+/// Linux tells none: the whole display.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn bars(_: &MonitorHandle) -> [f64; 4] {
+    [0.0; 4]
+}
+
 /// The display's own name and its size in millimeters, where the system gives them.
 #[cfg(target_os = "macos")]
 fn system(
