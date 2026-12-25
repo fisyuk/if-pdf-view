@@ -6,8 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use super::{
-    Arc, DxfDrawing, DxfError, DxfLayer, DxfNote, DxfPath, DxfUnit, LineGroup, Shown, Spline, Step,
+    Arc, Color, DxfDrawing, DxfError, DxfLayer, DxfNote, DxfPath, DxfUnit, LineGroup, Shown,
+    Spline, Step,
 };
+use crate::names::{self, Key, Page, Text, code_page, folded, key, readable};
 use ifpdf_view_shapes::flatten::Budget;
 use ifpdf_view_shapes::model::{MAX_SEGMENTS, Point, ShapeError};
 
@@ -43,13 +45,14 @@ impl Pair<'_> {
     }
 
     fn text(&self) -> String {
-        text(self.value)
+        names::read(self.value, None)
     }
 
-    /// The name of a layer, a line type or a block, or an entity's type, within [`MAX_NAME`].
-    fn name(&self) -> Result<String, DxfError> {
-        let name = self.text();
-        if name.len() > MAX_NAME && characters(&name) > MAX_NAME {
+    /// The name of a layer, a line type or a block in the drawing's code page, or an entity's type,
+    /// which goes by no page; within [`MAX_NAME`], an escape counted as the character it stands for.
+    fn name(&self, page: Option<Page>) -> Result<String, DxfError> {
+        let name = names::read(self.value, page);
+        if name.len() > MAX_NAME && readable(&name).chars().count() > MAX_NAME {
             return Err(DxfError::TooLarge);
         }
         Ok(name)
@@ -74,23 +77,15 @@ impl Pair<'_> {
                 line: self.line + 1,
             })
     }
-}
 
-/// A value as text: UTF-8 when it is valid, else byte by byte as Latin-1.
-fn text(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
+    /// The red, green and blue of a true color, blue its lowest byte; none when the value is no
+    /// such number: the color number holds then.
+    fn true_color(&self) -> Option<[u8; 3]> {
+        match u32::try_from(self.int().ok()?).ok()?.to_be_bytes() {
+            [0, rgb @ ..] => Some(rgb),
+            _ => None,
+        }
     }
-}
-
-/// The characters of a text, a `\U+XXXX` as the one it stands for.
-fn characters(text: &str) -> usize {
-    let escaped = text.split("\\U+").skip(1).filter(|rest| {
-        let digits = rest.as_bytes().get(..4);
-        digits.is_some_and(|d| d.iter().all(u8::is_ascii_hexdigit))
-    });
-    text.chars().count() - 6 * escaped.count()
 }
 
 /// The pairs of a file, comments (999) passed over.
@@ -145,14 +140,21 @@ impl<'a> Pairs<'a> {
     }
 }
 
-/// A layer, line type or block name kept once.
-type Name = u32;
+/// The number of a layer's or a line type's name, kept once: its place in [`Reader::names`].
+type Name = Key<u32>;
+
+impl Name {
+    fn at(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// An entity's own layer, color and line type, as written.
 #[derive(Clone, Copy)]
 struct Common {
     layer: Name,
     color: Option<i64>,
+    true_color: Option<[u8; 3]>,
     line_type: Option<Name>,
 }
 
@@ -190,10 +192,11 @@ struct Block {
 }
 
 struct TableLayer {
-    name: String,
+    name: Text<'static>,
     frozen: bool,
     color: Option<i64>,
-    line_type: Option<String>,
+    true_color: Option<[u8; 3]>,
+    line_type: Option<Text<'static>>,
 }
 
 /// An affine map: x' = a x + c y + e, y' = b x + d y + f.
@@ -280,17 +283,19 @@ fn z_sign(n: [f64; 3]) -> Option<f64> {
 }
 
 struct Reader {
-    names: Vec<String>,
-    by_name: HashMap<String, Name>,
+    names: Vec<Text<'static>>,
+    by_name: HashMap<Text<'static>, Name>,
     version: Option<String>,
+    /// The code page of the names that are not UTF-8.
+    page: Option<Page>,
     unit: Option<DxfUnit>,
     table: Vec<TableLayer>,
     /// Each LAYER table name's entry, and each ASCII-uppercased name's first entry.
-    table_exact: HashMap<String, usize>,
-    table_folded: HashMap<String, usize>,
+    table_exact: HashMap<Text<'static>, usize>,
+    table_folded: HashMap<Text<'static>, usize>,
     blocks: Vec<Block>,
-    block_by_name: HashMap<String, usize>,
-    block_names: Vec<String>,
+    block_by_name: HashMap<Text<'static>, usize>,
+    block_names: Vec<Text<'static>>,
     model: Vec<Ent>,
     /// Entities and segments read, before expanding.
     read_ents: usize,
@@ -321,6 +326,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
         names: Vec::new(),
         by_name: HashMap::new(),
         version: None,
+        page: None,
         unit: None,
         table: Vec::new(),
         table_exact: HashMap::new(),
@@ -370,12 +376,12 @@ pub(super) fn read(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
 
 impl Reader {
     fn name(&mut self, s: &str) -> Name {
-        if let Some(&n) = self.by_name.get(s) {
+        if let Some(&n) = self.by_name.get(&key(s)) {
             return n;
         }
-        let n = Name::try_from(self.names.len()).unwrap_or(Name::MAX);
-        self.names.push(s.to_string());
-        self.by_name.insert(s.to_string(), n);
+        let n = Key(u32::try_from(self.names.len()).unwrap_or(u32::MAX));
+        self.names.push(key(s).owned());
+        self.by_name.insert(key(s).owned(), n);
         n
     }
 
@@ -387,6 +393,7 @@ impl Reader {
                 0 if p.is(0, "ENDSEC") => return Ok(()),
                 9 => var = p.text(),
                 1 if var == "$ACADVER" => self.version = Some(p.text()),
+                3 if var == "$DWGCODEPAGE" => self.page = code_page(&p.text()),
                 70 if var == "$INSUNITS" => self.unit = DxfUnit::from_code(p.int()?),
                 _ => {}
             }
@@ -407,9 +414,10 @@ impl Reader {
                 return Err(DxfError::TooLarge);
             }
             let mut l = TableLayer {
-                name: String::new(),
+                name: key(""),
                 frozen: false,
                 color: None,
+                true_color: None,
                 line_type: None,
             };
             loop {
@@ -419,10 +427,11 @@ impl Reader {
                         pairs.push_back(q);
                         break;
                     }
-                    2 => l.name = q.name()?,
+                    2 => l.name = key(&q.name(self.page)?).owned(),
                     70 => l.frozen = q.int()? & 1 != 0,
                     62 => l.color = Some(q.int()?),
-                    6 => l.line_type = Some(q.name()?),
+                    420 => l.true_color = q.true_color(),
+                    6 => l.line_type = Some(key(&q.name(self.page)?).owned()),
                     _ => {}
                 }
             }
@@ -430,7 +439,7 @@ impl Reader {
                 let i = self.table.len();
                 self.table_exact.insert(l.name.clone(), i);
                 self.table_folded
-                    .entry(l.name.to_ascii_uppercase())
+                    .entry(folded(&l.name.0).owned())
                     .or_insert(i);
                 self.table.push(l);
             }
@@ -460,7 +469,7 @@ impl Reader {
                         pairs.push_back(q);
                         break;
                     }
-                    2 => name = q.name()?,
+                    2 => name = q.name(self.page)?,
                     10 => base.x = q.num()?,
                     20 => base.y = q.num()?,
                     70 => flags = q.int()?,
@@ -476,10 +485,10 @@ impl Reader {
                     break;
                 }
             }
-            let key = name.to_ascii_uppercase();
-            if !self.block_by_name.contains_key(&key) {
-                self.block_by_name.insert(key, self.blocks.len());
-                self.block_names.push(name);
+            let found = folded(&name);
+            if !self.block_by_name.contains_key(&found) {
+                self.block_by_name.insert(found.owned(), self.blocks.len());
+                self.block_names.push(key(&name).owned());
                 self.blocks.push(Block {
                     base,
                     external: flags & 4 != 0,
@@ -507,7 +516,7 @@ impl Reader {
             if p.code != 0 {
                 continue;
             }
-            let written = p.name()?;
+            let written = p.name(None)?;
             let ty = written.to_ascii_uppercase();
             if ty == "SEQEND" {
                 self.skip_entity(pairs)?;
@@ -547,6 +556,7 @@ impl Reader {
         let mut c = Common {
             layer: zero,
             color: None,
+            true_color: None,
             line_type: None,
         };
         let mut ext = DEFAULT_EXT;
@@ -580,9 +590,10 @@ impl Reader {
                 break;
             }
             match code {
-                8 => c.layer = self.name(&q.name()?),
+                8 => c.layer = self.name(&q.name(self.page)?),
                 62 => c.color = Some(q.int()?),
-                6 => c.line_type = Some(self.name(&q.name()?)),
+                420 => c.true_color = q.true_color(),
+                6 => c.line_type = Some(self.name(&q.name(self.page)?)),
                 210 => ext[0] = q.num()?,
                 220 => ext[1] = q.num()?,
                 230 => ext[2] = q.num()?,
@@ -644,7 +655,7 @@ impl Reader {
                     }
                 }
                 ("SPLINE", 11) => fit = true,
-                ("INSERT", 2) => ins.name = q.name()?,
+                ("INSERT", 2) => ins.name = q.name(self.page)?,
                 ("INSERT", 10) => ins.at.x = q.num()?,
                 ("INSERT", 20) => ins.at.y = q.num()?,
                 ("INSERT", 41) => ins.scale.x = q.num()?,
@@ -801,20 +812,22 @@ struct Walk<'r> {
     /// Each name's entry in the LAYER table.
     table_of: Vec<Option<usize>>,
     used_mask: Vec<bool>,
-    groups: Vec<LineGroup>,
-    group_of: HashMap<(Name, Option<u8>, String), usize>,
+    /// The groups with their entities and length.
+    groups: Vec<(Group<'r>, usize, f64)>,
+    group_of: HashMap<Group<'r>, usize>,
     used: Vec<Name>,
-    skipped: Vec<(String, usize)>,
+    skipped: Vec<(Text<'r>, usize)>,
     /// Each skipped entity type's place in `skipped`.
-    skipped_at: HashMap<String, usize>,
+    skipped_at: HashMap<Text<'r>, usize>,
     zero: usize,
     off_plane: usize,
     paper: usize,
     fit_only: usize,
     bad_spline: usize,
-    blocks: Vec<DxfNote>,
-    /// The block notes in `blocks`, by their kind and name.
-    noted: HashSet<(u8, String)>,
+    /// The blocks not drawn, each with its reason once.
+    blocks: Vec<(Undrawn, Text<'r>)>,
+    /// Those in `blocks`.
+    noted: HashSet<(Undrawn, Text<'r>)>,
     paths: Vec<DxfPath>,
     /// What the entity in hand is shown by.
     shown: Shown,
@@ -824,13 +837,24 @@ struct Walk<'r> {
     lengths: Budget,
 }
 
+/// What one group is of: the layer, the color number and the line type.
+type Group<'r> = (Name, Option<u8>, Text<'r>);
+
+/// Why a block is not drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Undrawn {
+    External,
+    Missing,
+    Cycle,
+}
+
 /// The context of a block's entities: the map to the world, the insert's color and line type, and
 /// what the insert is shown by.
 #[derive(Clone)]
-struct Ctx {
+struct Ctx<'r> {
     map: Map,
     color: Option<u8>,
-    line_type: Option<String>,
+    line_type: Option<Text<'r>>,
     shown: Shown,
     inside: bool,
     stack: Vec<usize>,
@@ -839,19 +863,14 @@ struct Ctx {
 impl Reader {
     /// The LAYER table entry of a name: the name's own, else the first of the name in another
     /// ASCII case.
-    fn table_index(&self, name: &str) -> Option<usize> {
+    fn table_index(&self, name: &Text) -> Option<usize> {
         (self.table_exact.get(name))
-            .or_else(|| self.table_folded.get(&name.to_ascii_uppercase()))
+            .or_else(|| self.table_folded.get(&folded(&name.0)))
             .copied()
     }
 
-    fn layer(&self, n: Name) -> Option<&TableLayer> {
-        let name = self.names.get(n as usize)?;
-        self.table.get(self.table_index(name)?)
-    }
-
     fn block(&self, name: &str) -> Option<usize> {
-        self.block_by_name.get(&name.to_ascii_uppercase()).copied()
+        self.block_by_name.get(&folded(name)).copied()
     }
 
     /// Entities and segments of each block, inserts expanded, saturating; a block inside
@@ -976,42 +995,50 @@ impl Reader {
             stack: Vec::new(),
         };
         w.walk(&self.model, &ctx)?;
+        // The names leave as plain texts here alone.
+        let groups = (w.groups.iter())
+            .map(|((layer, color, line_type), count, length)| {
+                let name =
+                    (w.table_layer(*layer).map(|l| &l.name)).or_else(|| self.names.get(layer.at()));
+                LineGroup {
+                    layer: name.map(|name| name.0.to_string()).unwrap_or_default(),
+                    color: *color,
+                    line_type: line_type.0.to_string(),
+                    count: *count,
+                    length: *length,
+                }
+            })
+            .collect();
         let mut layers: Vec<DxfLayer> = self
             .table
             .iter()
             .map(|t| DxfLayer {
-                name: t.name.clone(),
+                name: t.name.0.to_string(),
                 off: t.frozen || t.color.is_some_and(|c| c < 0),
             })
             .collect();
-        let mut listed: HashSet<&str> = self.table.iter().map(|t| t.name.as_str()).collect();
+        // The table's entries stand first in `layers`, in its order, so a name's entry there is its
+        // place; a used name with none gets the next one.
         for &n in &w.used {
-            if self.layer(n).is_none()
-                && let Some(name) = self.names.get(n as usize)
-                && listed.insert(name.as_str())
+            if let (Some(place @ None), Some(name)) =
+                (w.table_of.get_mut(n.at()), self.names.get(n.at()))
             {
+                *place = Some(layers.len());
                 layers.push(DxfLayer {
-                    name: name.clone(),
+                    name: name.0.to_string(),
                     off: false,
                 });
             }
         }
-        // Each name's place in `layers`: the table's entries stand first there, in its order.
-        let outside: HashMap<&str, usize> = (layers.iter().enumerate().skip(self.table.len()))
-            .map(|(i, l)| (l.name.as_str(), i))
-            .collect();
-        let places: Vec<usize> = (self.names.iter().zip(&w.table_of))
-            .map(|(name, at)| at.or_else(|| outside.get(name.as_str()).copied()))
-            .map(Option::unwrap_or_default)
-            .collect();
         for path in &mut w.paths {
-            path.shown.layer = places.get(path.shown.layer).copied().unwrap_or_default();
+            let place = w.table_of.get(path.shown.layer).copied().flatten();
+            path.shown.layer = place.unwrap_or_default();
         }
         let mut notes: Vec<DxfNote> = w
             .skipped
             .iter()
             .map(|(entity, count)| DxfNote::Skipped {
-                entity: entity.clone(),
+                entity: entity.0.to_string(),
                 count: *count,
             })
             .collect();
@@ -1030,11 +1057,18 @@ impl Reader {
         if w.bad_spline > 0 {
             notes.push(DxfNote::BadSpline(w.bad_spline));
         }
-        notes.extend(w.blocks);
+        notes.extend(w.blocks.into_iter().map(|(why, name)| {
+            let name = name.0.into_owned();
+            match why {
+                Undrawn::External => DxfNote::ExternalBlock(name),
+                Undrawn::Missing => DxfNote::MissingBlock(name),
+                Undrawn::Cycle => DxfNote::BlockCycle(name),
+            }
+        }));
         Ok(DxfDrawing {
             version: self.version.clone(),
             unit: self.unit,
-            groups: w.groups,
+            groups,
             layers,
             notes,
             paths: w.paths,
@@ -1074,7 +1108,7 @@ fn sweep(from: f64, to: f64, full: f64) -> f64 {
     if s > 0.0 && s < full { s } else { full }
 }
 
-impl Walk<'_> {
+impl<'r> Walk<'r> {
     fn count(&mut self, segs: usize) -> Result<(), DxfError> {
         self.ents = self.ents.saturating_add(1);
         self.segs = self.segs.saturating_add(segs);
@@ -1086,7 +1120,7 @@ impl Walk<'_> {
     }
 
     fn use_layer(&mut self, n: Name) {
-        if let Some(u) = self.used_mask.get_mut(n as usize)
+        if let Some(u) = self.used_mask.get_mut(n.at())
             && !*u
         {
             *u = true;
@@ -1094,12 +1128,12 @@ impl Walk<'_> {
         }
     }
 
-    fn table_layer(&self, n: Name) -> Option<&TableLayer> {
-        let i = (*self.table_of.get(n as usize)?)?;
+    fn table_layer(&self, n: Name) -> Option<&'r TableLayer> {
+        let i = (*self.table_of.get(n.at())?)?;
         self.r.table.get(i)
     }
 
-    /// The entity's color: its own, its block's, else its layer's.
+    /// The entity's color number: its own, its block's, else its layer's. The groups are made by it.
     fn color(&self, c: &Common, ctx: &Ctx) -> Option<u8> {
         match c.color {
             Some(k @ 1..=255) => u8::try_from(k).ok(),
@@ -1113,75 +1147,62 @@ impl Walk<'_> {
         u8::try_from(c).ok().filter(|&c| c >= 1)
     }
 
-    /// What the entity is shown by: on layer 0 inside a block, by the insert's layer.
+    /// What the entity is shown by: on layer 0 inside a block, by the insert's layer. A true color
+    /// is stronger than the number beside it, on the entity and on the layer.
     fn shown(&self, c: &Common, ctx: &Ctx) -> Shown {
-        let zero = self.r.names.get(c.layer as usize).is_some_and(|n| n == "0");
-        let layer = if ctx.inside && zero {
+        let zero = || (self.r.names.get(c.layer.at())).is_some_and(|name| *name == key("0"));
+        let layer = if ctx.inside && zero() {
             ctx.shown.layer
         } else {
-            c.layer as usize
+            c.layer.at()
         };
-        let color = match c.color {
-            Some(k @ 1..=255) => u8::try_from(k).ok(),
-            Some(0) => ctx.inside.then_some(ctx.shown.color).flatten(),
-            _ => Name::try_from(layer).ok().and_then(|n| self.layer_color(n)),
+        let color = match (c.true_color, c.color) {
+            (Some(rgb), _) => Some(Color::Rgb(rgb)),
+            (None, Some(k @ 1..=255)) => u8::try_from(k).ok().map(Color::Number),
+            (None, Some(0)) => ctx.inside.then_some(ctx.shown.color).flatten(),
+            _ => u32::try_from(layer).ok().map(Key).and_then(|n| {
+                let own = self.table_layer(n).and_then(|l| l.true_color);
+                own.map(Color::Rgb)
+                    .or_else(|| self.layer_color(n).map(Color::Number))
+            }),
         };
         Shown { layer, color }
     }
 
     /// The entity's line type: its own, its block's, else its layer's.
-    fn line_type(&self, c: &Common, ctx: &Ctx) -> String {
-        let own = c
-            .line_type
-            .and_then(|n| self.r.names.get(n as usize))
-            .cloned();
+    fn line_type(&self, c: &Common, ctx: &Ctx<'r>) -> Text<'r> {
+        let r = self.r;
+        let own = c.line_type.and_then(|n| r.names.get(n.at()));
         match own {
-            Some(t) if t.eq_ignore_ascii_case("BYBLOCK") && ctx.inside => {
-                ctx.line_type.clone().unwrap_or(t)
+            Some(t) if ctx.inside && folded(&t.0) == key("BYBLOCK") => {
+                (ctx.line_type.clone()).unwrap_or_else(|| t.borrowed())
             }
-            Some(t) if !t.eq_ignore_ascii_case("BYLAYER") => t,
-            _ => self
-                .table_layer(c.layer)
-                .and_then(|l| l.line_type.clone())
-                .unwrap_or_else(|| "CONTINUOUS".to_string()),
+            Some(t) if folded(&t.0) != key("BYLAYER") => t.borrowed(),
+            _ => (self.table_layer(c.layer))
+                .and_then(|l| l.line_type.as_ref())
+                .map_or(key("CONTINUOUS"), Text::borrowed),
         }
     }
 
-    fn group(&mut self, c: &Common, ctx: &Ctx) -> usize {
-        let key = (c.layer, self.color(c, ctx), self.line_type(c, ctx));
-        if let Some(&g) = self.group_of.get(&key) {
+    fn group(&mut self, c: &Common, ctx: &Ctx<'r>) -> usize {
+        let group = (c.layer, self.color(c, ctx), self.line_type(c, ctx));
+        if let Some(&g) = self.group_of.get(&group) {
             return g;
         }
         let g = self.groups.len();
-        let layer = self
-            .table_layer(c.layer)
-            .map(|l| l.name.clone())
-            .or_else(|| self.r.names.get(c.layer as usize).cloned())
-            .unwrap_or_default();
-        self.groups.push(LineGroup {
-            layer,
-            color: key.1,
-            line_type: key.2.clone(),
-            count: 0,
-            length: 0.0,
-        });
-        self.group_of.insert(key, g);
+        self.groups.push((group.clone(), 0, 0.0));
+        self.group_of.insert(group, g);
         g
     }
 
-    fn block_note(&mut self, note: DxfNote) {
-        let key = match &note {
-            DxfNote::ExternalBlock(name) => (0, name.clone()),
-            DxfNote::MissingBlock(name) => (1, name.clone()),
-            DxfNote::BlockCycle(name) => (2, name.clone()),
-            _ => return,
-        };
-        if self.noted.insert(key) {
+    fn block_note(&mut self, why: Undrawn, name: Text<'r>) {
+        let note = (why, name);
+        if self.noted.insert(note.clone()) {
             self.blocks.push(note);
         }
     }
 
-    fn walk(&mut self, ents: &[Ent], ctx: &Ctx) -> Result<(), DxfError> {
+    fn walk(&mut self, ents: &'r [Ent], ctx: &Ctx<'r>) -> Result<(), DxfError> {
         for e in ents {
             let c = match e {
                 Ent::Line(c, ..)
@@ -1202,15 +1223,15 @@ impl Walk<'_> {
             match e {
                 Ent::Skip(_, ty) => {
                     self.count(0)?;
-                    match self.skipped_at.get(ty) {
+                    match self.skipped_at.get(&key(ty)) {
                         Some(&i) => {
                             if let Some(s) = self.skipped.get_mut(i) {
                                 s.1 += 1;
                             }
                         }
                         None => {
-                            self.skipped_at.insert(ty.clone(), self.skipped.len());
-                            self.skipped.push((ty.clone(), 1));
+                            self.skipped_at.insert(key(ty), self.skipped.len());
+                            self.skipped.push((key(ty), 1));
                         }
                     }
                 }
@@ -1359,8 +1380,8 @@ impl Walk<'_> {
 
     fn tally(&mut self, g: usize, length: f64) {
         if let Some(gr) = self.groups.get_mut(g) {
-            gr.count += 1;
-            gr.length += length;
+            gr.1 += 1;
+            gr.2 += length;
         }
     }
 
@@ -1430,10 +1451,7 @@ impl Walk<'_> {
             steps.push(Step::Arc(arc));
         }
         let first = verts.first().map(|v| m.apply(v.0));
-        if let Some(gr) = self.groups.get_mut(g) {
-            gr.count += 1;
-            gr.length += length;
-        }
+        self.tally(g, length);
         // A step dropped has equal ends: the path stays whole from the first vertex.
         if let (Some(start), false) = (first, steps.is_empty()) {
             self.paths.push(DxfPath {
@@ -1446,22 +1464,22 @@ impl Walk<'_> {
         }
     }
 
-    fn insert(&mut self, c: &Common, ins: &Insert, ctx: &Ctx) -> Result<(), DxfError> {
+    fn insert(&mut self, c: &Common, ins: &'r Insert, ctx: &Ctx<'r>) -> Result<(), DxfError> {
         self.count(0)?;
-        let Some(k) = self.r.block(&ins.name) else {
-            self.block_note(DxfNote::MissingBlock(ins.name.clone()));
+        let r = self.r;
+        let Some(k) = r.block(&ins.name) else {
+            self.block_note(Undrawn::Missing, key(&ins.name));
             return Ok(());
         };
-        let Some(block) = self.r.blocks.get(k) else {
+        let (Some(block), Some(name)) = (r.blocks.get(k), r.block_names.get(k)) else {
             return Ok(());
         };
-        let name = self.r.block_names.get(k).cloned().unwrap_or_default();
         if block.external {
-            self.block_note(DxfNote::ExternalBlock(name));
+            self.block_note(Undrawn::External, name.borrowed());
             return Ok(());
         }
         if ctx.stack.contains(&k) || ctx.stack.len() >= MAX_DEPTH {
-            self.block_note(DxfNote::BlockCycle(name));
+            self.block_note(Undrawn::Cycle, name.borrowed());
             return Ok(());
         }
         let Some(o) = ocs(ins.ext) else {
@@ -1515,5 +1533,45 @@ impl Walk<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::names::COMPARED;
+
+    /// A layer per line, half of them in the LAYER table, an entity type, a missing block and an
+    /// empty block of their own, each inserted once: a name is found without a scan. By scans the
+    /// comparisons of names grow with the square of the names, millions here.
+    #[test]
+    fn a_name_is_found_without_a_scan() {
+        const N: usize = 2_000;
+        let all = |one: &dyn Fn(usize) -> String| (0..N).map(one).collect::<String>();
+        let table = all(&|i| format!("0\nLAYER\n2\nT{i}\n70\n0\n62\n7\n"));
+        let blocks = all(&|i| format!("0\nBLOCK\n2\nb{i}\n0\nENDBLK\n"));
+        let entities = all(&|i| {
+            let line = |layer| format!("0\nLINE\n8\n{layer}{i}\n20\n{i}\n11\n1\n21\n{i}\n");
+            let insert = |block| format!("0\nINSERT\n2\n{block}{i}\n");
+            line("T") + &line("u") + &format!("0\nX{i}\n8\n0\n") + &insert("M") + &insert("b")
+        });
+        let text = format!(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n{table}0\nENDTAB\n0\nENDSEC\n\
+             0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n"
+        );
+        let before = COMPARED.get();
+        let drawing = read(text.as_bytes()).expect("a drawing");
+        let compared = COMPARED.get() - before;
+        // The layers with 0, that of the inserts and the types; a note for each type and missing
+        // block.
+        let counts = (
+            drawing.layers.len(),
+            drawing.notes.len(),
+            drawing.paths.len(),
+        );
+        assert_eq!(counts, (2 * N + 1, 2 * N, 2 * N));
+        let names = 5 * N;
+        assert!(compared <= 16 * names, "{compared} for {names} names");
     }
 }

@@ -1,7 +1,7 @@
 ---
 covers: cmd:file.open, cmd:dxf.background
 related: the-window, messages, settings
-words: open, load, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, background, black background, white background, light lines
+words: open, load, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, background, black background, white background, light lines
 ---
 # Opening a File
 
@@ -27,13 +27,13 @@ View opens a DXF drawing in the text (ASCII) form as a document of one page. The
 A drawing is shown on a black background at first. To change it, choose {menu:app.settings}, open the DXF tab and pick the Background: Black; White; or White, Light Lines Darkened. One choice holds for every drawing and is kept for the next launch. An open drawing changes at once and keeps its zoom, layers and measurements.
 
 - Lines, arcs, circles, ellipses, polylines, splines and blocks are shown. Text, dimensions and hatches are not, nor are objects of the paper layout or outside the plane of the drawing, or blocks kept in another file.
-- The lines are very thin at every zoom, in the colors of the drawing's color numbers; color 7 is white on a black background and black on a white one. Line weights and true colors are not read, and dashed lines are drawn solid.
+- The lines are very thin at every zoom. A line with a true color, set on the line or taken from its layer or block, is shown in it; the others are in the colors of the drawing's color numbers. Color 7 is white on a black background and black on a white one, and a line with a black true color is white on a black background. Other very dark lines are hardly seen on black: choose White for them. Line weights are not read, and dashed lines are drawn solid.
 - A black background is part of the page: {tool:view.meter} reads Black 100 % on it, and the substrate color does not show.
-- On White, light lines, yellow first of all, are hardly seen; lines of color 255, white, are drawn black.
+- On White, light lines, yellow first of all, are hardly seen; white lines, of color 255 or of a white true color, are drawn black.
 - On White, Light Lines Darkened, light lines are drawn darker than in the file, in the same hue.
 - A drawing that names no unit is taken as millimeters, and a warning says so.
 - A binary DXF does not open: save the drawing as an ASCII DXF. A drawing larger than 70 m, or too far from its origin, does not open either.
-- Layer names that are not in UTF-8, as older drawings can have, may show garbled.
+- Layer and block names that are not in UTF-8, as older drawings can have, are read by the code page the drawing names. They may show garbled where it names none that View knows, or a name does not fit that code page, and now and then in a very short Chinese, Japanese or Korean name. Where a name writes a character as a code, the character itself is shown.
 - With the extension switched off in {page:settings}, a drawing does not open and the DXF tab is gone; a drawing already open stays.
 
 ## Prepare on Open

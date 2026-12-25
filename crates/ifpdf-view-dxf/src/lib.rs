@@ -18,6 +18,7 @@
 )]
 
 mod guest;
+mod names;
 mod page;
 mod read;
 
@@ -29,6 +30,7 @@ use ifpdf_view_shapes::model::{
 };
 
 pub use guest::guest;
+pub use names::readable;
 
 /// Reads an ASCII DXF.
 pub fn read_dxf(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
@@ -46,7 +48,8 @@ pub enum DxfError {
     /// missing at the end, no end of file.
     Broken { line: usize },
     /// More entities or segments than the bounds take, inserts expanded; or the name of a layer, a
-    /// line type or a block, or an entity's type, over the format's 255 characters.
+    /// line type or a block, or an entity's type, over the format's 255 characters, counted as
+    /// [`readable`] gives it: an escape is the one character it stands for.
     TooLarge,
 }
 
@@ -82,6 +85,10 @@ pub struct DxfDrawing {
 /// A layer of the drawing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DxfLayer {
+    /// UTF-8 where the file's bytes are valid UTF-8, else read in the code page of `$DWGCODEPAGE`.
+    /// Where the drawing names none, or one not known, or the name does not decode in it whole, each
+    /// byte is the character of the same number, 80 to 9F too, so that the name can be turned back
+    /// into its bytes. The escapes stay as written; [`readable`] decodes them.
     pub name: String,
     /// Its color negative, or frozen (flag 1).
     pub off: bool,
@@ -90,8 +97,10 @@ pub struct DxfLayer {
 /// The lines of one layer, color and line type, by the block and by the layer resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LineGroup {
+    /// The layer's name, and `line_type` the line type's, as [`DxfLayer::name`] has it.
     pub layer: String,
-    /// 1 to 255; none: by block outside a block, or a layer with none.
+    /// The number of group code 62, 1 to 255; none: by block outside a block, or a layer with none.
+    /// A true color (group code 420) changes nothing here.
     pub color: Option<u8>,
     pub line_type: String,
     /// Entities read, those of zero length too.
@@ -240,12 +249,22 @@ pub(crate) struct DxfPath {
 }
 
 /// What the page shows a path by: its group's layer and color, but for an entity on layer 0 inside a
-/// block, which is on the layer the block is inserted on and by layer has that one's color.
+/// block, which is on the layer the block is inserted on and by layer has that one's color, and but
+/// for a true color, which the groups do not know.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Shown {
     /// The layer's place in [`DxfDrawing::layers`]; within the reader, its name's.
     pub(crate) layer: usize,
-    pub(crate) color: Option<u8>,
+    pub(crate) color: Option<Color>,
+}
+
+/// A color as the drawing has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Color {
+    /// A number of group code 62, 1 to 255.
+    Number(u8),
+    /// A true color, group code 420: red, green, blue.
+    Rgb([u8; 3]),
 }
 
 /// One step of a path, from where the last one ended.

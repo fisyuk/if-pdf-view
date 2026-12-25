@@ -11,6 +11,7 @@ license.workspace = true
 # crate of View with a session, no engine crate. Its reader of
 # drawings is public for other extensions.
 [dependencies]
+encoding_rs = { workspace = true }
 ifpdf-view-extension = { path = "../ifpdf-view-extension" }
 ifpdf-view-shapes = { path = "../ifpdf-view-shapes" }
 schemars = { workspace = true }

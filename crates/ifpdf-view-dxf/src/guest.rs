@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::names::readable;
 use crate::page::{Background, Unpaged, page};
 use crate::{DxfDrawing, DxfError, DxfNote, DxfUnit, read_dxf};
 
@@ -212,7 +213,7 @@ fn remarks(drawing: &DxfDrawing) -> Vec<Remark> {
         places: Vec::new(),
     };
     let count = |count: &usize| ("count", count.to_string());
-    let named = |name: &String| ("name", name.clone());
+    let named = |name: &String| ("name", readable(name));
     let mut out = Vec::new();
     if drawing.unit.is_none() {
         out.push(remark(Level::Warning, "unit", &[]));
@@ -254,6 +255,15 @@ fn remarks(drawing: &DxfDrawing) -> Vec<Remark> {
 mod tests {
     use super::*;
 
+    /// The drawing of `text`, its pairs written `code value` between commas.
+    fn drawn(text: &str) -> DxfDrawing {
+        let pairs = text.split(',').map(|pair| {
+            let (code, value) = pair.split_once(' ').expect("a code and its value");
+            format!("{code}\n{value}\n")
+        });
+        read_dxf(pairs.collect::<String>().as_bytes()).expect("a drawing")
+    }
+
     /// The remark on line types stands where a line of such a type is on the page, and only there.
     #[test]
     fn line_types_are_told_where_one_is_drawn() {
@@ -262,12 +272,7 @@ mod tests {
                 "0 SECTION,2 TABLES,0 TABLE,2 LAYER,0 LAYER,2 A,70 0,62 7,6 {layer_type},0 ENDTAB,\
                  0 ENDSEC,0 SECTION,2 ENTITIES,0 LINE,8 A,{line},0 ENDSEC,0 EOF"
             );
-            let pairs = text.split(',').map(|pair| {
-                let (code, value) = pair.split_once(' ').expect("a code and its value");
-                format!("{code}\n{value}\n")
-            });
-            let drawing = read_dxf(pairs.collect::<String>().as_bytes()).expect("a drawing");
-            (remarks(&drawing).iter()).any(|remark| {
+            (remarks(&drawn(&text)).iter()).any(|remark| {
                 matches!(&remark.text, Text::Message { key, .. } if key == "remark-dxf-types")
             })
         };
@@ -278,5 +283,18 @@ mod tests {
         assert!(!told("DASHED", &format!("6 ByBlock,{long}")));
         assert!(!told("ByLayer", long));
         assert!(!told("DASHED", "10 1,20 1,11 1,21 1"));
+    }
+
+    /// The escapes of a block's name are decoded in the remark on it.
+    #[test]
+    fn a_remark_has_the_name_as_it_is_read() {
+        let drawing = drawn(r"0 SECTION,2 ENTITIES,0 INSERT,8 0,2 \U+0416,0 ENDSEC,0 EOF");
+        let names: Vec<_> = (remarks(&drawing).into_iter())
+            .filter_map(|remark| match remark.text {
+                Text::Message { key, args } if key == "remark-dxf-missing" => Some(args),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, [[("name".to_string(), "Ж".to_string())]]);
     }
 }

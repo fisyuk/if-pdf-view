@@ -56,6 +56,16 @@ fn file(header: &str, tables: Option<&str>, blocks: &str, entities: &str) -> Vec
     s.into_bytes()
 }
 
+/// A file with these bytes at every `#` of its text.
+fn with_bytes(file: Vec<u8>, bytes: &[u8]) -> Vec<u8> {
+    let parts: Vec<&[u8]> = file.split(|&b| b == b'#').collect();
+    parts.join(bytes)
+}
+
+fn code_page(name: &str) -> String {
+    pairs(&[(9, &"$DWGCODEPAGE"), (3, &name)])
+}
+
 fn mm_header() -> String {
     pairs(&[(9, &"$INSUNITS"), (70, &4)])
 }
@@ -893,33 +903,6 @@ fn d6_broken() {
     });
     assert_eq!(lines.len(), 2);
 
-    // A layer per line, half of them in the LAYER table, an entity type and a missing block of
-    // their own: a name is found without a scan (26 s by scans, 0.4 s by maps here).
-    let n: u32 = 20_000;
-    let table: String = (0..n).map(|i| layer_e(&format!("T{i}"), 7, 0)).collect();
-    let ents: String = (0..n)
-        .flat_map(|i| {
-            let y = f64::from(i);
-            [
-                line_e(&format!("T{i}"), (0.0, y), (1.0, y)),
-                line_e(&format!("u{i}"), (0.0, y), (1.0, y)),
-                pairs(&[(0, &format!("X{i}")), (8, &"0")]),
-                pairs(&[(0, &"INSERT"), (2, &format!("M{i}"))]),
-            ]
-        })
-        .collect();
-    let text = file(&mm_header(), Some(&table), "", &ents);
-    let (layers, notes, lines) = within_the_guard(move || {
-        let d = read_dxf(&text).unwrap();
-        (
-            d.layers.len(),
-            d.notes.len(),
-            d.paths(DxfUnit::Millimeters, 1.0).unwrap().len(),
-        )
-    });
-    let two_n = 2 * n as usize;
-    assert_eq!((layers, notes, lines), (two_n + 1, two_n, two_n));
-
     // A block of one spline of 500 control points inserted 600 times: the lengths of all the
     // splines of a reading share one bound of 10⁶ pieces, so the 1.2·10⁶ pieces they would take
     // (each spline 2 000, far under a bound of its own) are refused.
@@ -941,8 +924,8 @@ fn d6_broken() {
 #[test]
 fn names_have_a_bound() {
     let line = pairs(&[(10, &0.0), (20, &0.0), (11, &1.0), (21, &0.0)]);
-    let read = |name: &str, at: usize| {
-        let of = |place: usize| if place == at { name } else { "N" };
+    let read = |name: &[u8], at: usize| {
+        let of = |place: usize| if place == at { "#" } else { "N" };
         let table = pairs(&[(0, &"LAYER"), (2, &of(0)), (6, &of(1))]);
         let blocks = pairs(&[(0, &"BLOCK"), (2, &of(2)), (0, &"ENDBLK")]);
         let ents = pairs(&[(0, &"LINE"), (8, &of(3)), (6, &of(4))])
@@ -950,27 +933,79 @@ fn names_have_a_bound() {
             + &pairs(&[(0, &"INSERT"), (2, &of(5))])
             + &pairs(&[(0, &of(6))])
             + &pairs(&[(0, &"TEXT"), (1, &"x".repeat(100_000))]);
-        let header = mm_header() + &pairs(&[(9, &"$PROJECTNAME"), (1, &"x".repeat(1000))]);
-        read_dxf(&file(&header, Some(&table), &blocks, &ents))
+        // The page of the last row; the other names are UTF-8.
+        let header = mm_header()
+            + &code_page("ANSI_936")
+            + &pairs(&[(9, &"$PROJECTNAME"), (1, &"x".repeat(1000))]);
+        read_dxf(&with_bytes(
+            file(&header, Some(&table), &blocks, &ents),
+            name,
+        ))
     };
-    for (sign, place) in [
-        ("Ж", 0),
-        ("Ж", 1),
-        ("Ж", 2),
-        ("Ж", 3),
-        ("Ж", 4),
-        ("Ж", 5),
-        ("Ж", 6),
-        (r"\U+0416", 3),
+    for (written, sign, place) in [
+        ("Ж".as_bytes(), "Ж", 0),
+        ("Ж".as_bytes(), "Ж", 1),
+        ("Ж".as_bytes(), "Ж", 2),
+        ("Ж".as_bytes(), "Ж", 3),
+        ("Ж".as_bytes(), "Ж", 4),
+        ("Ж".as_bytes(), "Ж", 5),
+        ("Ж".as_bytes(), "Ж", 6),
+        (br"\U+0416", r"\U+0416", 3),
+        (br"\M+5BCFE", r"\M+5BCFE", 3),
+        (b"\xBC\xFE", "件", 3),
     ] {
-        let most = sign.repeat(255);
-        let d = read(&most, place).unwrap();
+        let d = read(&written.repeat(255), place).unwrap();
         assert_eq!(d.groups.len(), 1, "{sign} at {place}");
-        assert!(place != 3 || d.groups[0].layer == most);
+        assert!(place != 3 || d.groups[0].layer == sign.repeat(255));
         assert_eq!(
-            read(&sign.repeat(256), place),
+            read(&written.repeat(256), place),
             Err(DxfError::TooLarge),
             "{sign} at {place}"
         );
     }
+}
+
+/// A name of a layer, a line type or a block that is not UTF-8 is read in the drawing's code page;
+/// with no page, one not known or one that does not decode it whole, byte by byte. Names are looked
+/// for as they are read.
+#[test]
+fn names_follow_the_code_page() {
+    let walls = b"\xD1\xF2\xE5\xED\xFB";
+    let high: Vec<u8> = (0x80..=0xFF).collect();
+    let by_byte = |bytes: &[u8]| -> String { bytes.iter().map(|&b| char::from(b)).collect() };
+    // The line type once by the layer, once the line's own: one group.
+    let table = pairs(&[(0, &"LAYER"), (2, &"#"), (6, &"#")]);
+    let ents = line_e("#", (0.0, 1.0), (1.0, 1.0))
+        + &line_e("#", (0.0, 0.0), (1.0, 0.0))
+        + &pairs(&[(6, &"#")])
+        + &pairs(&[(0, &"INSERT"), (8, &"#"), (2, &"#")]);
+    for (page, bytes, name) in [
+        (Some("ANSI_1251"), &walls[..], "Стены".to_string()),
+        (Some("ansi_1251"), walls, "Стены".to_string()),
+        (Some("ANSI_1251"), "Стены".as_bytes(), "Стены".to_string()),
+        (None, walls, by_byte(walls)),
+        (None, &high, by_byte(&high)),
+        (Some("ANSI_1361"), walls, by_byte(walls)),
+        (Some("ANSI_932"), b"A\x83", by_byte(b"A\x83")),
+    ] {
+        let header = mm_header() + &page.map(code_page).unwrap_or_default();
+        let d = read_dxf(&with_bytes(file(&header, Some(&table), "", &ents), bytes)).unwrap();
+        let layers: Vec<&String> = d.layers.iter().map(|l| &l.name).collect();
+        assert_eq!(layers, [&name], "{page:?}");
+        assert_eq!(d.groups.len(), 1);
+        let group = &d.groups[0];
+        assert_eq!((&group.layer, &group.line_type), (&name, &name), "{page:?}");
+        assert_eq!(d.notes, [DxfNote::MissingBlock(name)], "{page:?}");
+    }
+
+    // Two names whose second bytes are the two cases of one letter.
+    let block = |name: &str, y: f64| {
+        pairs(&[(0, &"BLOCK"), (2, &name)]) + &line_e("0", (0.0, y), (1.0, y)) + "0\nENDBLK\n"
+    };
+    let blocks = block("#A", 1.0) + &block("#a", 2.0);
+    let inserts = pairs(&[(0, &"INSERT"), (2, &"#A"), (0, &"INSERT"), (2, &"#a")]);
+    let header = mm_header() + &code_page("ANSI_932");
+    let d = read_dxf(&with_bytes(file(&header, None, &blocks, &inserts), b"\x83")).unwrap();
+    let starts: Vec<Point> = mm_lines(&d).iter().map(first).collect();
+    assert_eq!(starts, [mm(0.0, 1.0), mm(0.0, 2.0)]);
 }

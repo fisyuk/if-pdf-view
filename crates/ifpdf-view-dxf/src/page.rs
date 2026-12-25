@@ -11,7 +11,8 @@ use ifpdf_view_shapes::{Path, Point, Segment};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{DxfDrawing, Shown};
+use crate::names::readable;
+use crate::{Color, DxfDrawing, Shown};
 
 /// What a drawing is shown on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -112,7 +113,7 @@ pub(crate) fn page(
         ),
     ];
     objects.extend(layers.iter().map(|(_, layer, _)| {
-        let name: String = (layer.name.encode_utf16())
+        let name: String = (readable(&layer.name).encode_utf16())
             .map(|unit| format!("{unit:04X}"))
             .collect();
         format!("<< /Type /OCG /Name <FEFF{name}> >>")
@@ -231,14 +232,23 @@ fn part(channel: u8) -> f64 {
     f64::from(channel) / 255.0
 }
 
-/// The color a line of this number has on `background`. Color 7 and a line with no color are the
-/// background's opposite; white on white is no line, so 255 is black there.
-fn color_on(background: Background, number: Option<u8>) -> [u8; 3] {
-    match (background, number) {
-        (Background::Black, _) => color(number),
-        (_, Some(0 | 7) | None) | (Background::White, Some(255)) => [0; 3],
-        (Background::White, _) => color(number),
-        (Background::Darkened, _) => darkened(color(number)),
+/// The color a line shown by this one has on `background`. Color 7 and a line with no color are the
+/// background's opposite; and a line of the very color of the ground would be no line, so it is the
+/// opposite too: 255 and a white true color are black on white, a black one is white on black.
+fn color_on(background: Background, shown: Option<Color>) -> [u8; 3] {
+    const BLACK: [u8; 3] = [0; 3];
+    const WHITE: [u8; 3] = [u8::MAX; 3];
+    let file = match shown {
+        Some(Color::Rgb(rgb)) => rgb,
+        Some(Color::Number(number)) => color(Some(number)),
+        None => color(None),
+    };
+    match (background, shown) {
+        (Background::Black, _) if file == BLACK => WHITE,
+        (Background::White, _) if file == WHITE => BLACK,
+        (Background::Darkened, Some(Color::Number(0 | 7)) | None) => BLACK,
+        (Background::Darkened, _) => darkened(file),
+        _ => file,
     }
 }
 
@@ -380,19 +390,20 @@ mod tests {
         format!("0 LINE\n8 {layer}\n{color}\n10 {x0}\n20 {y0}\n11 {x1}\n21 {y1}\n")
     }
 
-    /// The PDF of a drawing of these sections on `on`, a unit of it `mm` millimeters.
-    fn paged(
-        on: Background,
-        [tables, blocks, entities]: [&str; 3],
-        mm: f64,
-    ) -> Result<Vec<u8>, Unpaged> {
+    /// The drawing of these sections.
+    fn drawn([tables, blocks, entities]: [&str; 3]) -> DxfDrawing {
         let section = |name: &str, inside: &str| format!("0 SECTION\n2 {name}\n{inside}0 ENDSEC\n");
         let tables = format!("0 TABLE\n2 LAYER\n{tables}0 ENDTAB\n");
         let text = section("TABLES", &tables)
             + &section("BLOCKS", blocks)
             + &section("ENTITIES", entities)
             + "0 EOF\n";
-        let drawing = read_dxf(pairs(&text).as_bytes()).expect("a drawing");
+        read_dxf(pairs(&text).as_bytes()).expect("a drawing")
+    }
+
+    /// The PDF of a drawing of these sections on `on`, a unit of it `mm` millimeters.
+    fn paged(on: Background, sections: [&str; 3], mm: f64) -> Result<Vec<u8>, Unpaged> {
+        let drawing = drawn(sections);
         let paths = (drawing.paths(crate::DxfUnit::Millimeters, mm)).expect("its paths");
         page(&drawing, &paths, on, &Stopped::never())
     }
@@ -402,17 +413,19 @@ mod tests {
 
     /// The page of a drawing 100 x 40 points: the background, the runs of a layer, the colors, a
     /// block shown by the layer it is inserted on, the groups with the one that is off, the boxes.
-    /// On white nothing is written under the lines, and color 7 is black.
+    /// On white nothing is written under the lines, and color 7 is black. A layer's name is
+    /// written with an escape in the drawing and as it is read in the PDF.
     #[test]
     fn the_page_is_written() {
+        const WALLS: &str = r"Стен\U+044B";
         let layer = |name: &str, color: i32| format!("0 LAYER\n2 {name}\n70 0\n62 {color}\n");
-        let tables = layer("Red", 1) + &layer("Unused", 3) + &layer("Off", -8) + &layer("Стены", 7);
+        let tables = layer("Red", 1) + &layer("Unused", 3) + &layer("Off", -8) + &layer(WALLS, 7);
         let blocks = "0 BLOCK\n2 INNER\n".to_string()
             + &line("0", "", [0.0, 0.0, 10.0, 0.0])
             + "0 ENDBLK\n0 BLOCK\n2 OUTER\n0 INSERT\n8 0\n2 INNER\n0 ENDBLK\n";
         let entities = line("Red", "", [0.0, 0.0, 100.0, 0.0])
             + &line("Red", "62 7", [100.0, 0.0, 100.0, 40.0])
-            + &line("Стены", "", [100.0, 40.0, 0.0, 40.0])
+            + &line(WALLS, "", [100.0, 40.0, 0.0, 40.0])
             + &line("Red", "", [0.0, 40.0, 0.0, 0.0])
             + &line("Off", "", [50.0, 0.0, 50.0, 40.0])
             + "0 INSERT\n8 Red\n2 INNER\n10 20\n20 10\n"
@@ -551,7 +564,7 @@ endstream";
         };
         let mut lighter = 0;
         for number in (0..=255).map(Some).chain([None]) {
-            let shown = color_on(Background::Darkened, number);
+            let shown = color_on(Background::Darkened, number.map(Color::Number));
             if matches!(number, Some(0 | 7) | None) {
                 assert_eq!(shown, [0; 3], "{number:?}");
                 continue;
@@ -576,8 +589,86 @@ endstream";
             assert!((file.iter().zip(shown)).all(|(file, shown)| *file > 0 || shown == 0));
         }
         assert!(lighter > 0);
-        assert_eq!(color_on(Background::Darkened, Some(2)), [154, 154, 0]);
-        assert_eq!(color_on(Background::White, Some(2)), color(Some(2)));
-        assert_eq!(color_on(Background::White, Some(255)), [0; 3]);
+        let on = |background, number| color_on(background, Some(Color::Number(number)));
+        assert_eq!(on(Background::Darkened, 2), [154, 154, 0]);
+        assert_eq!(on(Background::White, 2), color(Some(2)));
+        assert_eq!(on(Background::White, 255), [0; 3]);
+    }
+
+    /// The color each path of `pdf` is stroked with, in its order.
+    fn strokes(pdf: &[u8]) -> Vec<[u8; 3]> {
+        let pdf = String::from_utf8_lossy(pdf);
+        let written = pdf.split_once("stream\n").expect("a stream").1;
+        let mut color = None;
+        let mut out = Vec::new();
+        for line in written.lines().take_while(|line| *line != "endstream") {
+            let channels = |numbers: &str| -> Vec<u8> {
+                (numbers.split(' '))
+                    .map(|n| (255.0 * n.parse::<f64>().expect("a number")).round() as u8)
+                    .collect()
+            };
+            if let Some(rgb) = line.strip_suffix(" RG") {
+                color = channels(rgb).try_into().ok();
+            } else if let Some(gray) = line.strip_suffix(" G") {
+                color = channels(gray).first().map(|&gray| [gray; 3]);
+            } else if line.ends_with(" S") {
+                out.push(color.expect("a color before the path"));
+            }
+        }
+        out
+    }
+
+    /// A true color of a line, of its layer or of its insert is on the page in place of the number
+    /// beside it, one of the ground's own color as its opposite, and a value that is no color
+    /// leaves the number. What the reader gives out is that of the drawing without true colors.
+    #[test]
+    fn true_colors_are_shown() {
+        let tables = "0 LAYER\n2 T\n70 0\n62 1\n420 1193046\n0 LAYER\n2 N\n70 0\n62 1\n";
+        let at = |y: f64| [0.0, y, 9.0, y];
+        let blocks = "0 BLOCK\n2 B\n".to_string()
+            + &line("0", "", at(0.0))
+            + &line("N", "62 0", at(1.0))
+            + "0 ENDBLK\n";
+        let entities = line("T", "", at(0.0))
+            + &line("T", "62 5", at(1.0))
+            + &line("N", "62 3\n420 255", at(2.0))
+            + &line("N", "420 0", at(3.0))
+            + &line("N", "420 16777215", at(4.0))
+            + &line("N", "420 x", at(5.0))
+            + &line("N", "420 16777216", at(6.0))
+            + "0 INSERT\n8 T\n2 B\n20 7\n"
+            + "0 INSERT\n8 N\n2 B\n20 9\n420 65280\n";
+        let sections = [tables, &blocks, &entities];
+
+        // 1193046 is 123456 in hexadecimal.
+        let (layer, blue, red) = ([0x12, 0x34, 0x56], [0, 0, 255], [255, 0, 0]);
+        let number = |n| color_on(Background::Darkened, Some(Color::Number(n)));
+        for (background, black, white, green) in [
+            (Background::Black, [255; 3], [255; 3], [0, 255, 0]),
+            (Background::White, [0; 3], [0; 3], [0, 255, 0]),
+            // As the numbers of these colors are.
+            (Background::Darkened, [0; 3], number(255), number(3)),
+        ] {
+            let pdf = paged(background, sections, 1.0).expect("a page");
+            let expected = [
+                layer, blue, blue, black, white, red, red, // the lines
+                layer, layer, // of the block on T
+                red, green, // of the block on N
+            ];
+            assert_eq!(strokes(&pdf), expected, "{background:?}");
+        }
+
+        let plain = sections.map(|section| -> String {
+            (section.lines().filter(|line| !line.starts_with("420 ")))
+                .map(|line| format!("{line}\n"))
+                .collect()
+        });
+        let [with, without] = [drawn(sections), drawn(plain.each_ref().map(String::as_str))];
+        assert_eq!(with.groups, without.groups);
+        assert_eq!(with.layers, without.layers);
+        assert_eq!(with.notes, without.notes);
+        assert_eq!(with.line_groups(), without.line_groups());
+        let paths = |drawing: &DxfDrawing| drawing.paths(crate::DxfUnit::Millimeters, 1.0);
+        assert_eq!(paths(&with), paths(&without));
     }
 }

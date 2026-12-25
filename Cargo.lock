@@ -2227,6 +2227,7 @@ dependencies = [
 name = "ifpdf-view-dxf"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "ifpdf-view-extension",
  "ifpdf-view-shapes",
  "schemars",
