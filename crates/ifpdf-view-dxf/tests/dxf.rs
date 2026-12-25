@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use ifpdf_view_dxf::{DxfDrawing, DxfError, DxfLayer, DxfNote, DxfUnit, LineGroup, read_dxf};
+use ifpdf_view_dxf::{
+    DxfDrawing, DxfError, DxfLayer, DxfNote, DxfUnit, LineGroup, name_of, read_dxf,
+};
 use ifpdf_view_shapes::{POINTS_PER_MM, Path, Point, Segment};
 
 /// The system's allocator, keeping the largest block asked for (no allocation sized by a count the
@@ -967,7 +969,8 @@ fn names_have_a_bound() {
 
 /// A name of a layer, a line type or a block that is not UTF-8 is read in the drawing's code page;
 /// with no page, one not known or one that does not decode it whole, byte by byte. Names are looked
-/// for as they are read.
+/// for as they are read. The page is told where the names were read by it, and with it the bytes of a
+/// name give the name again.
 #[test]
 fn names_follow_the_code_page() {
     let walls = b"\xD1\xF2\xE5\xED\xFB";
@@ -979,14 +982,19 @@ fn names_follow_the_code_page() {
         + &line_e("#", (0.0, 0.0), (1.0, 0.0))
         + &pairs(&[(6, &"#")])
         + &pairs(&[(0, &"INSERT"), (8, &"#"), (2, &"#")]);
-    for (page, bytes, name) in [
-        (Some("ANSI_1251"), &walls[..], "Стены".to_string()),
-        (Some("ansi_1251"), walls, "Стены".to_string()),
-        (Some("ANSI_1251"), "Стены".as_bytes(), "Стены".to_string()),
-        (None, walls, by_byte(walls)),
-        (None, &high, by_byte(&high)),
-        (Some("ANSI_1361"), walls, by_byte(walls)),
-        (Some("ANSI_932"), b"A\x83", by_byte(b"A\x83")),
+    for (page, known, bytes, name) in [
+        (Some("ANSI_1251"), true, &walls[..], "Стены".to_string()),
+        (Some("ansi_1251"), true, walls, "Стены".to_string()),
+        (
+            Some("ANSI_1251"),
+            true,
+            "Стены".as_bytes(),
+            "Стены".to_string(),
+        ),
+        (None, false, walls, by_byte(walls)),
+        (None, false, &high, by_byte(&high)),
+        (Some("ANSI_1361"), false, walls, by_byte(walls)),
+        (Some("ANSI_932"), true, b"A\x83", by_byte(b"A\x83")),
     ] {
         let header = mm_header() + &page.map(code_page).unwrap_or_default();
         let d = read_dxf(&with_bytes(file(&header, Some(&table), "", &ents), bytes)).unwrap();
@@ -995,6 +1003,8 @@ fn names_follow_the_code_page() {
         assert_eq!(d.groups.len(), 1);
         let group = &d.groups[0];
         assert_eq!((&group.layer, &group.line_type), (&name, &name), "{page:?}");
+        assert_eq!(d.code_page.as_deref(), page.filter(|_| known));
+        assert_eq!(name_of(bytes, d.code_page.as_deref()), name, "{page:?}");
         assert_eq!(d.notes, [DxfNote::MissingBlock(name)], "{page:?}");
     }
 

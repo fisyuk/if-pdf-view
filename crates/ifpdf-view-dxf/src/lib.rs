@@ -30,7 +30,7 @@ use ifpdf_view_shapes::model::{
 };
 
 pub use guest::guest;
-pub use names::readable;
+pub use names::{name_of, readable};
 
 /// Reads an ASCII DXF.
 pub fn read_dxf(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
@@ -71,6 +71,9 @@ impl std::error::Error for DxfError {}
 pub struct DxfDrawing {
     /// `$ACADVER` as written.
     pub version: Option<String>,
+    /// `$DWGCODEPAGE` as written, where its page is known: the names that are not UTF-8 were read by
+    /// it, and [`name_of`] with it gives them again from their bytes.
+    pub code_page: Option<String>,
     /// `$INSUNITS` 1 to 24; none when absent, 0 or another value.
     pub unit: Option<DxfUnit>,
     /// The groups of the lines read, in the order of first use.

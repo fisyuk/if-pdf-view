@@ -214,7 +214,9 @@ impl Document {
     }
 
     /// What the PDF was made of by an extension; none for a file opened as it is. For what tells of
-    /// the file alone: a tool, a color view or a check draws and reads a made PDF as any other.
+    /// the file alone: a tool, a color view or a check draws and reads a made PDF as any other. The
+    /// one exception is [`MadeOf::lines`]: the view of a page of lines alone is drawn with no
+    /// smoothing, pixel for pixel.
     pub fn made(&self) -> Option<&MadeOf> {
         self.made.as_deref()
     }

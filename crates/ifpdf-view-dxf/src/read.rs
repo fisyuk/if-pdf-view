@@ -286,8 +286,9 @@ struct Reader {
     names: Vec<Text<'static>>,
     by_name: HashMap<Text<'static>, Name>,
     version: Option<String>,
-    /// The code page of the names that are not UTF-8.
+    /// The code page of the names that are not UTF-8, and its name as written.
     page: Option<Page>,
+    code_page: Option<String>,
     unit: Option<DxfUnit>,
     table: Vec<TableLayer>,
     /// Each LAYER table name's entry, and each ASCII-uppercased name's first entry.
@@ -327,6 +328,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
         by_name: HashMap::new(),
         version: None,
         page: None,
+        code_page: None,
         unit: None,
         table: Vec::new(),
         table_exact: HashMap::new(),
@@ -393,7 +395,11 @@ impl Reader {
                 0 if p.is(0, "ENDSEC") => return Ok(()),
                 9 => var = p.text(),
                 1 if var == "$ACADVER" => self.version = Some(p.text()),
-                3 if var == "$DWGCODEPAGE" => self.page = code_page(&p.text()),
+                3 if var == "$DWGCODEPAGE" => {
+                    let name = p.text();
+                    self.page = code_page(&name);
+                    self.code_page = self.page.map(|_| name);
+                }
                 70 if var == "$INSUNITS" => self.unit = DxfUnit::from_code(p.int()?),
                 _ => {}
             }
@@ -1067,6 +1073,7 @@ impl Reader {
         }));
         Ok(DxfDrawing {
             version: self.version.clone(),
+            code_page: self.code_page.clone(),
             unit: self.unit,
             groups,
             layers,

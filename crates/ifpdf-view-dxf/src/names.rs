@@ -55,6 +55,22 @@ pub(crate) fn read(bytes: &[u8], page: Option<Page>) -> String {
         )
 }
 
+/// A name from its bytes in the file, as the reader gives it: UTF-8 when they are valid, else by
+/// `code_page`, a value of `$DWGCODEPAGE`, where it decodes them whole; with none, one not known, or
+/// where it does not, each byte is the character of the same number. With the drawing's own
+/// [`code_page`] it is the name in [`groups`], [`layers`] and [`notes`].
+///
+/// `bytes` are the value as the reader has it: its line without the end and without the ASCII white
+/// space around it. The escapes stay as written; [`readable`] decodes them.
+///
+/// [`code_page`]: crate::DxfDrawing::code_page
+/// [`groups`]: crate::DxfDrawing::groups
+/// [`layers`]: crate::DxfDrawing::layers
+/// [`notes`]: crate::DxfDrawing::notes
+pub fn name_of(bytes: &[u8], code_page: Option<&str>) -> String {
+    read(bytes, code_page.and_then(self::code_page))
+}
+
 /// A name as the reader looks for it, by its text ([`Text`]) or by its number. The reader compares
 /// names by it alone, in its maps and in its lists, and where letter case does not matter by
 /// [`folded`]: a test counts these comparisons, and a search of a name that is a walk of a list

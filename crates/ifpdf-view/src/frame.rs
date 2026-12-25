@@ -20579,4 +20579,215 @@ pub(crate) mod tests {
             assert_render_snapshot!(bench.harness, "drawer_pages_mixed");
         }
     }
+
+    /// A drawing in the window: its lines one device pixel wide and at full color.
+    mod drawings {
+        use std::collections::BTreeMap;
+
+        use super::*;
+
+        /// The side of the drawing and the margin of its page, points.
+        const SIDE: f64 = 300.0;
+        const MARGIN: f64 = SIDE / 20.0;
+        /// Color numbers: these lines are of no other.
+        const RED: u8 = 1;
+        const YELLOW: u8 = 2;
+        const BLUE: u8 = 5;
+        const WHITE: u8 = 7;
+
+        /// A line of a drawing: its color's number and its ends, points from the page's top left.
+        type Line = (u8, [f64; 4]);
+
+        /// The sides of the drawing, each its color: they keep the page at its size.
+        const SIDES: [Line; 4] = {
+            const FAR: f64 = MARGIN + SIDE;
+            [
+                (WHITE, [MARGIN, MARGIN, FAR, MARGIN]),
+                (RED, [FAR, MARGIN, FAR, FAR]),
+                (YELLOW, [MARGIN, FAR, FAR, FAR]),
+                (BLUE, [MARGIN, MARGIN, MARGIN, FAR]),
+            ]
+        };
+
+        /// A circle: its color's number, its center as a line's end, its radius.
+        type Circle = (u8, [f64; 2], f64);
+
+        /// The DXF of these, in inches.
+        fn dxf(lines: &[Line], (color, center, radius): Circle) -> Vec<u8> {
+            let inches = |x: f64, y: f64| [x - MARGIN, SIDE + MARGIN - y].map(|at| at / 72.0);
+            let mut text =
+                "0 SECTION,2 HEADER,9 $INSUNITS,70 1,0 ENDSEC,0 SECTION,2 ENTITIES,".to_string();
+            for (color, [x0, y0, x1, y1]) in lines {
+                let ([x0, y0], [x1, y1]) = (inches(*x0, *y0), inches(*x1, *y1));
+                text += &format!("0 LINE,8 0,62 {color},10 {x0},20 {y0},11 {x1},21 {y1},");
+            }
+            let ([x, y], radius) = (inches(center[0], center[1]), radius / 72.0);
+            text += &format!("0 CIRCLE,8 0,62 {color},10 {x},20 {y},40 {radius},0 ENDSEC,0 EOF");
+            let pairs = text.split(',').map(|pair| {
+                let (code, value) = pair.split_once(' ').expect("a code and its value");
+                format!("{code}\n{value}\n")
+            });
+            pairs.collect::<String>().into_bytes()
+        }
+
+        /// The page as the window draws it, whole in view: the device pixels of its rectangle.
+        struct Page {
+            /// Its sides and its pixels, row by row.
+            size: [u32; 2],
+            pixels: Vec<[u8; 3]>,
+            /// Device pixels per point.
+            level: f64,
+        }
+
+        impl Page {
+            fn of(bench: &mut Bench, scale: f64) -> Page {
+                let image = bench.harness.render();
+                let view = bench.shell.session().view(bench.window).expect("a view");
+                let (level, [x, y]) = (view.level(), view.origin());
+                let surface = bench.harness.get_widget(view::SURFACE);
+                // Its top left stands on a whole device pixel (`Placement::new`).
+                let corner = surface.ctx().window_transform() * Point::new(x, y);
+                let corner = [corner.x, corner.y].map(|at| (at * scale).round() as u32);
+                let size = view.page_size().expect("a page");
+                let size = size.map(|side| (side * level).floor() as u32);
+                let pixels = (0..size[1])
+                    .flat_map(|y| (0..size[0]).map(move |x| [corner[0] + x, corner[1] + y]))
+                    .map(|[x, y]| {
+                        let [red, green, blue, _] = image.get_pixel(x, y).0;
+                        [red, green, blue]
+                    });
+                Page {
+                    size,
+                    pixels: pixels.collect(),
+                    level,
+                }
+            }
+
+            fn at(&self, [x, y]: [i64; 2]) -> Option<[u8; 3]> {
+                let [width, height] = self.size.map(i64::from);
+                let inside = (0..width).contains(&x) && (0..height).contains(&y);
+                inside.then(|| self.pixels[(y * width + x) as usize])
+            }
+
+            /// The pixels within one of the place, points from the page's top left.
+            fn near(&self, place: [f64; 2]) -> impl Iterator<Item = [u8; 3]> {
+                let [x, y] = place.map(|at| (at * self.level).floor() as i64);
+                (-1..=1)
+                    .flat_map(move |dy| (-1..=1).map(move |dx| [x + dx, y + dy]))
+                    .filter_map(|pixel| self.at(pixel))
+            }
+
+            /// How many pixels each color has, but for the page's edge: its right and bottom ends may
+            /// fall inside a pixel.
+            fn colors(&self) -> BTreeMap<[u8; 3], usize> {
+                let mut count = BTreeMap::new();
+                let [width, height] = self.size.map(i64::from);
+                for y in 1..height - 1 {
+                    for color in (1..width - 1).filter_map(|x| self.at([x, y])) {
+                        *count.entry(color).or_default() += 1;
+                    }
+                }
+                count
+            }
+        }
+
+        /// The places along a line, half a device pixel apart, its ends among them.
+        fn along([x0, y0, x1, y1]: [f64; 4], level: f64) -> impl Iterator<Item = [f64; 2]> {
+            let steps = ((x1 - x0).hypot(y1 - y0) * level * 2.0).ceil().max(1.0);
+            (0..=steps as u32).map(move |step| {
+                let share = f64::from(step) / steps;
+                [x0 + share * (x1 - x0), y0 + share * (y1 - y0)]
+            })
+        }
+
+        /// at every zoom each line of a drawing stands whole, one device pixel wide and in its
+        /// full color. The page has the colors of the ground and of the lines alone, for one more would
+        /// be a mixed pixel, and every place along a line has a pixel of its color within one of it. At
+        /// 25 % on a display of scale 1 the ppi is whole, 18: there lie lines under a pixel and upright
+        /// ones on the edges of pixels. At 113.8 % on one of scale 2 it is not, 163.872: a picture of
+        /// 164 would lose a row and a column, on which two lines lie, and a mix of its pixels would
+        /// weaken the rest.
+        #[test]
+        fn a_drawing_keeps_its_lines() {
+            // The device pixel d shows the pixel of the picture under its middle, (d + 1/2) times
+            // 164 / 163.872: the first one passed over is where the half and the share add up to one.
+            let ratio = 164.0 / 163.872;
+            let shows = |d: u32| ((f64::from(d) + 0.5) * ratio).floor();
+            let lost = (0..)
+                .map(|d| (d, shows(d)))
+                .find(|(d, shown)| *shown > f64::from(*d));
+            let (lost, _) = lost.expect("a column passed over");
+            assert_eq!(lost, 640);
+            let lost = (f64::from(lost) + 0.5) * 72.0 / 164.0;
+
+            let mut lines = SIDES.to_vec();
+            lines.extend([
+                (BLUE, [lost, 24.0, lost, 306.0]),
+                (RED, [24.0, lost, 306.0, lost]),
+                // On the edges of pixels at 18 ppi, 4 points each.
+                (WHITE, [24.0, 24.0, 24.0, 90.0]),
+                (YELLOW, [40.0, 24.0, 40.0, 90.0]),
+                (RED, [56.0, 24.0, 56.0, 90.0]),
+                (BLUE, [72.0, 24.0, 72.0, 90.0]),
+                (YELLOW, [24.0, 110.0, 100.0, 119.0]),
+                (WHITE, [24.0, 200.0, 90.0, 162.0]),
+                (BLUE, [24.0, 250.0, 100.0, 174.0]),
+                (RED, [110.0, 250.0, 120.0, 194.0]),
+            ]);
+            // Lines of 0.3 of a pixel at 18 ppi, each over 3 pixels from the next.
+            let colors = [WHITE, YELLOW, RED, BLUE];
+            for (at, color) in (0..60).zip(colors.into_iter().cycle()) {
+                let [x, y] = [at % 10, at / 10].map(|at| 13.3 * f64::from(at));
+                let (x, y) = (135.0 + x, 190.0 + y);
+                let (sin, cos) = (f64::from(at) * 0.4).sin_cos();
+                lines.push((color, [x, y, x + 1.2 * cos, y + 1.2 * sin]));
+            }
+            let circle = (WHITE, [180.0, 100.0], 60.0);
+            let file = File::named("drawing", "lines.dxf", &dxf(&lines, circle));
+
+            for (percent, scale) in [(25.0, 1.0), (113.8, 2.0)] {
+                let mut bench = bench_at(Arc::new(EngineRender), (1200, 750), scale, &[]);
+                open(&mut bench, &file);
+                run(
+                    &mut bench,
+                    ZOOM_SET.as_str(),
+                    json!({ "scale": percent / 100.0 }),
+                );
+                let page = Page::of(&mut bench, scale);
+                let colors = page.colors();
+                assert_eq!(colors.len(), 5, "{percent} %: {colors:?}");
+                let ground = colors.iter().max_by_key(|(_, count)| **count);
+                let ground = *ground.expect("the ground").0;
+
+                // Each color by the side of the drawing it is alone on.
+                let own: BTreeMap<u8, [u8; 3]> = (SIDES.iter())
+                    .map(|(color, [x0, y0, x1, y1])| {
+                        let middle = [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
+                        let found = page.near(middle).find(|pixel| *pixel != ground);
+                        (
+                            *color,
+                            found.unwrap_or_else(|| panic!("{percent} %: side {color}")),
+                        )
+                    })
+                    .collect();
+                for (color, ends) in &lines {
+                    for place in along(*ends, page.level) {
+                        assert!(
+                            page.near(place).any(|pixel| pixel == own[color]),
+                            "{percent} %: the line {color} {ends:?} at {place:?}"
+                        );
+                    }
+                }
+                let (color, [x, y], radius) = circle;
+                for step in 0..360 {
+                    let (sin, cos) = f64::from(step).to_radians().sin_cos();
+                    let place = [x + radius * cos, y + radius * sin];
+                    assert!(
+                        page.near(place).any(|pixel| pixel == own[&color]),
+                        "{percent} %: the circle at {step} degrees"
+                    );
+                }
+            }
+        }
+    }
 }

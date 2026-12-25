@@ -17,4 +17,6 @@ pub struct MadeOf {
     pub hash_time: Duration,
     /// How long the extension took.
     pub time: Duration,
+    /// Every page is of lines alone, as the format declares it.
+    pub lines: bool,
 }

@@ -176,6 +176,8 @@ pub(crate) struct Shown {
     pub pictures: Vec<Arc<ViewImage>>,
     /// The view's ppi: a picture at another is placed by the page's exact sides.
     pub ppi: u32,
+    /// The page is of lines alone: its picture shows pixel for pixel.
+    pub lines: bool,
     /// Logical pixels per point.
     pub scale: f64,
     /// The top left corner of the box the page shows as, in the area, logical pixels.
@@ -2728,6 +2730,7 @@ impl Shell {
             message,
             pictures: self.session.pictures(window),
             ppi: view.ppi(),
+            lines: view.lines(),
             scale: view.scale(),
             origin: view.origin(),
             orientation: view.orientation(),

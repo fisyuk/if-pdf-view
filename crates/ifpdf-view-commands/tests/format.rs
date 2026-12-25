@@ -1462,7 +1462,10 @@ fn a_format_that_leads_nowhere_is_refused() {
             gives: match *to {
                 To::Pages => wire::Gives::Pages,
                 To::Command(id) => wire::Gives::Command { id: id.to_string() },
-                To::Pdf { from_pdf } => wire::Gives::Pdf { from_pdf },
+                To::Pdf { from_pdf } => wire::Gives::Pdf {
+                    from_pdf,
+                    lines: false,
+                },
             },
         };
         let formats: Vec<_> = formats.iter().enumerate().map(decl).collect();
@@ -2909,7 +2912,7 @@ fn inks_at(tiles: &[Arc<Tile>], x: u32, y: u32) -> Vec<(&str, u8)> {
 
 /// a drawing in inches far from its origin opens by View's own extension: the ArtBox is its
 /// real size, its layers and their states are the file's, the ground is black ink alone, a line has
-/// its color, and one of a layer that is off is not there.
+/// all the ink of its color, and one of a layer that is off is not there.
 #[test]
 fn a_drawing_opens_at_its_size_with_its_layers() {
     let mut bench = Bench::wrapped("drawing", &Arc::default());
@@ -2946,11 +2949,183 @@ fn a_drawing_opens_at_its_size_with_its_layers() {
     let inks = |x, y| inks_at(&tiles, x, y);
     assert_eq!(inks(80, 100), [("Black", 255)], "the ground");
     assert_eq!(inks(158, 100), [("Black", 255)], "the layer that is off");
-    let yellow = inks(14, 100);
-    assert!(
-        yellow.iter().any(|(name, _)| *name == "Yellow"),
-        "{yellow:?}"
+    // All of the color's ink: as much as a solid of it has.
+    let beside = bench.window();
+    let solid = b"1 1 0 rg 0 0 72 72 re f".to_vec();
+    let solid = pages_pdf(72.0, 72.0, &[("<< >>".to_string(), solid)]);
+    bench.open(beside, "solid.pdf", &solid);
+    bench.settle();
+    let solid = bench.tiles(beside);
+    let yellow = inks_at(&solid, 36, 36);
+    assert!(yellow.iter().any(|(name, _)| *name == "Yellow"));
+    assert_eq!(inks(14, 100), yellow, "a line in full");
+}
+
+/// What View's own extension makes of the drawing `file`.
+fn made_of(file: &[u8]) -> Vec<u8> {
+    struct Files<'a>(&'a [u8], Vec<u8>);
+    impl wire::Reach for Files<'_> {
+        fn ask(&mut self, query: wire::Query) -> Result<wire::Answer, wire::Failure> {
+            assert!(matches!(query, wire::Query::Settings), "{query:?}");
+            Ok(wire::Answer::Settings(json!({})))
+        }
+        fn read(&mut self, _: u32, at: u64, length: u32) -> Result<Vec<u8>, wire::Failure> {
+            Ok(self.0[at as usize..][..length as usize].to_vec())
+        }
+        fn give(&mut self, bytes: &[u8]) -> Result<(), wire::Failure> {
+            self.1.extend(bytes);
+            Ok(())
+        }
+    }
+    let mut files = Files(file, Vec::new());
+    let request = wire::Request::Make {
+        format: "view.dxf".to_string(),
+        length: file.len() as u64,
+    };
+    (ifpdf_view_dxf::guest().handle(&mut files, request)).expect("the drawing is made");
+    files.1
+}
+
+/// at a zoom of no whole ppi, a part of the page in view, a drawing is drawn once, one sample
+/// to a pixel, at the ppi below, and so is its small picture in Pages; smoothing has nothing to act on,
+/// the modes have. The PDF made of it, opened as a PDF, is drawn as any: rough first, then smoothed, at
+/// the nearest ppi. A line under 1/256 of the page begins with a point of its own; the Tape Measure
+/// finds its ends and its middle, and the axis of a long one.
+#[test]
+fn a_page_of_lines_is_drawn_once_and_a_pdf_as_ever() {
+    const INCH: f64 = 72.0;
+    const SIDE: f64 = 30.0 * INCH;
+    const MARGIN: f64 = SIDE / 20.0;
+    // Points from the drawing's bottom left. A line is short under 1/256 of the page, 9.3 points here;
+    // this one is 9 long, 7.2 across and 5.4 up, so at 100 % its ends are out of the middle's way.
+    let short = [[400.0, 700.0], [407.2, 705.4]];
+    let line = |color: u8, [[x0, y0], [x1, y1]]: [[f64; 2]; 2]| {
+        let [x0, y0, x1, y1] = [x0, y0, x1, y1].map(|at| at / INCH);
+        format!("0 LINE,8 Cuts,62 {color},10 {x0},20 {y0},11 {x1},21 {y1},")
+    };
+    let (far, half) = (SIDE, SIDE / 2.0);
+    let entities = line(1, [[0.0, 0.0], [far, 0.0]])
+        + &line(1, [[0.0, 0.0], [0.0, far]])
+        + &line(1, [[0.0, far], [far, 0.0]])
+        + &line(2, [[far, 0.0], [far, far]])
+        + &line(2, [[half, 0.0], [half, far]])
+        + &line(1, short);
+    let drawing = dxf(Some(1), ["0 LAYER,2 Cuts,70 0,62 7,", "", &entities]);
+    let pdf = made_of(&drawing);
+    // The short line on the page, the margin added: the point, then the line.
+    let point = b"\n508 808 m 508 808 l 508 808 m 515.2 813.4 l S\n";
+    assert!(pdf.windows(point.len()).any(|part| part == point));
+
+    let mut bench = Bench::wrapped("lines", &Arc::default());
+    let (w, of_pdf) = (bench.window, bench.window());
+    bench.open(w, "lines.dxf", &drawing);
+    bench.open(of_pdf, "lines.pdf", &pdf);
+    bench.settle();
+    assert_eq!(bench.message(), None);
+    for (window, ppi, lines) in [(w, 81, true), (of_pdf, 82, false)] {
+        bench
+            .session
+            .set_zoom(window, Zoom::Scale(81.9 / 72.0), None);
+        let ks = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        bench.session.poll(&bench.jobs);
+        bench.until("the part is drawn", |session| {
+            let view = session.view(window).expect("the window");
+            let held = view.held_tiles();
+            let own = held.iter().filter(|tile| tile.key.ppi == view.ppi());
+            ks.borrow_mut().extend(own.map(|tile| tile.key.k));
+            !session.busy()
+        });
+        let view = bench.session.view(window).expect("the window");
+        assert_eq!(view.ppi(), ppi);
+        let at_rest = |k| bench.tiles(window).iter().all(|tile| tile.key.k == k);
+        if lines {
+            assert_eq!(ks.into_inner(), [1].into());
+        } else {
+            assert!(ks.into_inner().contains(&ROUGH_K) && at_rest(2));
+        }
+        for (id, available) in [
+            ("view.smoothing", !lines),
+            ("view.smoothing.set", !lines),
+            ("view.wireframe", true),
+        ] {
+            assert_eq!(bench.session.command_available(window, id), available);
+        }
+    }
+
+    // The colors of the page in the window and in small: the ground's and the lines'.
+    let colors = |rgba: &[u8]| -> std::collections::BTreeSet<[u8; 4]> {
+        rgba.as_chunks::<4>().0.iter().copied().collect()
+    };
+    bench.session.set_zoom(w, Zoom::Fit, None);
+    bench.settle();
+    let pictures = bench.session.pictures(w);
+    let shown = colors(&pictures.last().expect("the page's picture").rgba);
+    assert_eq!(shown.len(), 3);
+    bench.run(
+        w,
+        "window.drawer",
+        json!({ "id": ifpdf_view_commands::PAGES, "open": true }),
     );
+    bench.session.set_near(
+        w,
+        ifpdf_view_commands::Near {
+            pages: 1..=1,
+            cells: 1..=1,
+            scale: 1.0,
+        },
+    );
+    let start = Instant::now();
+    let small = loop {
+        bench.settle();
+        if let Some(picture) = small_picture(&bench, w) {
+            break picture;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the page in small"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(colors(&small.rgba), shown);
+
+    bench.run(w, "tool.pick", json!({ "id": "view.tape" }));
+    // Shown points, y down.
+    let on_page = |[x, y]: [f64; 2]| [x + MARGIN, SIDE + MARGIN - y];
+    let [from, to] = short.map(on_page);
+    let middle = [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0];
+    let axis = on_page([half, 300.0]);
+    for scale in [1.0, 23.5] {
+        bench.session.set_zoom(w, Zoom::Scale(scale), None);
+        bench.settle();
+        // By logical pixels: across the short line, whose way is 4 to the right and 3 up.
+        for (what, place, [dx, dy]) in [
+            ("the first end", from, [-1.0, 1.0]),
+            ("the last end", to, [1.0, -1.0]),
+            ("the middle", middle, [0.3, 0.4]),
+            ("the axis", axis, [3.0, 0.0]),
+            ("the axis", axis, [-3.0, 0.0]),
+        ] {
+            let at = [place[0] + dx / scale, place[1] + dy / scale];
+            let found = (bench.session.snap_place(w, at, None))
+                .unwrap_or_else(|| panic!("{what} at {scale}: nothing"));
+            let off = (found[0] - place[0]).hypot(found[1] - place[1]);
+            assert!(off < 0.001, "{what} at {scale}: {found:?} for {place:?}");
+        }
+    }
+}
+
+/// The picture of page 1 in the Pages drawer.
+fn small_picture(bench: &Bench, window: WindowId) -> Option<Arc<ifpdf_view_drawing::ViewImage>> {
+    let pages = match bench.section(window, ifpdf_view_commands::PAGES) {
+        Content::List(items) => items.into_iter().find_map(|item| match item {
+            Content::Thumbnails(pages) => Some(pages),
+            _ => None,
+        }),
+        Content::Thumbnails(pages) => Some(pages),
+        _ => None,
+    };
+    let mut pictures = pages.expect("the pages in small").pictures.into_iter();
+    pictures.find_map(|(page, picture)| (page == 1).then_some(picture))
 }
 
 /// the background chosen in the drawings' own tab shows at once in both windows of an open

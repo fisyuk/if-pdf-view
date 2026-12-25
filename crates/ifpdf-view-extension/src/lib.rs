@@ -164,7 +164,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 16);
+pub const INTERFACE: (u16, u16) = (0, 17);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -3374,6 +3374,10 @@ pub enum Gives {
         /// extension.
         #[serde(default)]
         from_pdf: bool,
+        /// Every page the extension makes is of lines alone; View draws them one device pixel wide and
+        /// with no smoothing.
+        #[serde(default)]
+        lines: bool,
     },
 }
 

@@ -55,7 +55,10 @@ impl Guest for Dxf {
                 name: "DXF".to_string(),
                 extensions: vec!["dxf".to_string()],
                 starts: Vec::new(),
-                gives: Gives::Pdf { from_pdf: false },
+                gives: Gives::Pdf {
+                    from_pdf: false,
+                    lines: true,
+                },
             }],
             commands: vec![CommandDecl {
                 id: BACKGROUND.to_string(),

@@ -792,6 +792,10 @@ pub struct View {
     /// The document is not a PDF: the reader of its format gives samples that are means already,
     /// and nothing beside them.
     pub(crate) means: bool,
+    /// Every page of the document is of lines alone (`MadeOf::lines`): drawn one sample to a pixel, at
+    /// a ppi never over the view's, and shown pixel for pixel.
+    ///
+    pub(crate) lines: bool,
     /// The boxes are drawn over the page; kept while the window lives, never stored.
     pub(crate) boxes_shown: bool,
     /// Preview or a mode of an extension's: Preview
@@ -964,6 +968,7 @@ impl Default for View {
             units: Units::Millimeters,
             smoothing: Smoothing::default(),
             means: false,
+            lines: false,
             boxes_shown: false,
             mode: Mode::Preview,
             check: None,
@@ -1070,7 +1075,13 @@ impl View {
 
     /// The ppi a picture of the view is drawn at.
     pub fn ppi(&self) -> u32 {
-        ppi_of(self.level())
+        ppi_of(self.level(), self.lines)
+    }
+
+    /// Every page of the document is of lines alone, one device pixel wide: its picture is never of
+    /// more pixels than the window shows it on, and is to be shown pixel for pixel.
+    pub fn lines(&self) -> bool {
+        self.lines
     }
 
     /// The top left corner of the box the page shows as, in the area, logical pixels.
@@ -1350,10 +1361,11 @@ impl View {
     /// The `max_k` of the window's full pass: 1 while
     /// the tool reads samples ([`Treatment::reads_samples`]), whose samples a smoothed edge does
     /// not hold,
-    /// or the document is not a PDF, else the smoothing
-    /// setting's. Every draw asks this one; the menu and the toolbar show the setting.
+    /// the document is not a PDF, or its pages are of lines
+    /// alone, else the smoothing setting's. Every draw asks this one; the menu and the toolbar show
+    /// the setting.
     pub(crate) fn ceiling(&self) -> u8 {
-        if self.means || self.samples() {
+        if self.means || self.lines || self.samples() {
             1
         } else {
             self.smoothing.ceiling()
@@ -1876,9 +1888,18 @@ fn turned(map: [f64; 6], [left, top, right, bottom]: [f64; 4]) -> [f64; 4] {
     [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
 }
 
-/// The ppi of a level: `max(1, round(72 · level))`.
-pub(crate) fn ppi_of(level: f64) -> u32 {
-    (72.0 * level).round().clamp(1.0, f64::from(u32::MAX)) as u32
+/// The ppi of a level: `max(1, round(72 · level))`; of a page of `lines` alone rounded down, so that
+/// the window never shrinks its picture, and a row with a line in it never falls out. The grain keeps
+/// a whole ppi that the level's own rounding left a little under itself.
+pub(crate) fn ppi_of(level: f64, lines: bool) -> u32 {
+    const GRAIN: f64 = 1e-6;
+    let ppi = 72.0 * level;
+    let ppi = if lines {
+        (ppi + GRAIN).floor()
+    } else {
+        ppi.round()
+    };
+    ppi.clamp(1.0, f64::from(u32::MAX)) as u32
 }
 
 /// The region a picture is asked for: `visible` widened by [`MARGIN`] on each side, rounded

@@ -355,7 +355,7 @@ impl Session {
         let id = view.document?;
         let open = self.documents.get(&id)?;
         let page = view.page;
-        let ppi = ppi_of(view.level() * f64::from(times));
+        let ppi = ppi_of(view.level() * f64::from(times), view.lines);
         let at = (id, page, ppi);
         let sheet = match view.deeper.sheet {
             Some((of, sheet)) if of == at => sheet,
@@ -790,7 +790,7 @@ impl Session {
     pub fn deeper(&self, window: WindowId) -> Option<DeeperShown> {
         let view = self.views.get(&window)?;
         let (point, line, times) = view.deeper.aim?;
-        let ppi = ppi_of(view.level() * f64::from(times));
+        let ppi = ppi_of(view.level() * f64::from(times), view.lines);
         let (_, middle) = view.deeper_side();
         let at = (view.document?, view.page, ppi);
         let sheet = view.deeper.sheet.filter(|(of, _)| *of == at);

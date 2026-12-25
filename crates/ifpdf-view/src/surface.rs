@@ -43,7 +43,7 @@ use masonry::kurbo::{
 };
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::parley::{FontWeight, OverflowWrap};
-use masonry::peniko::{Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
+use masonry::peniko::{Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality};
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{Gap, LineBreaking};
 use masonry::theme;
@@ -155,6 +155,8 @@ const PIECE_BYTES: u64 = 4 * SLOT as u64 * SLOT as u64;
 struct Painted {
     /// The view's ppi.
     ppi: u32,
+    /// The page is of lines alone.
+    lines: bool,
     scale: f64,
     origin: [f64; 2],
     orientation: Orientation,
@@ -764,6 +766,7 @@ impl Surface {
         }
         let painted = Painted {
             ppi: shown.ppi,
+            lines: shown.lines,
             scale: shown.scale,
             origin: shown.origin,
             orientation: shown.orientation,
@@ -2558,6 +2561,10 @@ impl Stack<'_> {
                 width: 0,
                 height: 0,
             };
+            // A picture of lines at the stack's own ppi is never over the window's pixels
+            // (`View::ppi`): each shows the nearest of it, where a mix would leave a line between two
+            // at half its strength. One of another ppi is stretched far and stays smooth.
+            let nearest = self.painted.lines && picture.ppi == self.ppi;
             painter.push_fill_clip(clip);
             #[cfg(test)]
             if self.whole {
@@ -2593,8 +2600,12 @@ impl Stack<'_> {
                 if let Some(drawn) = drawn.get_mut(index) {
                     drawn.push((piece.own, rect));
                 }
+                let image = match nearest {
+                    true => piece.image.as_ref().with_quality(ImageQuality::Low),
+                    false => piece.image.as_ref(),
+                };
                 painter
-                    .fill(rect, &piece.image)
+                    .fill(rect, image)
                     .brush_transform(Some(self.placement.picture(picture, sides, at)))
                     .draw();
             }

@@ -117,7 +117,7 @@ pub(crate) fn command_alone<'f>(
 /// extension and whose own extension is on, and it alone; none while a late call of it runs. With no
 /// format asked about PDFs neither the name nor a byte is looked at.
 pub(crate) fn asked<'f>(formats: &[&'f Format], name: &str, bytes: &[u8]) -> Option<&'f Format> {
-    let from_pdf = |format: &Format| format.decl.gives == Gives::Pdf { from_pdf: true };
+    let from_pdf = |format: &Format| matches!(format.decl.gives, Gives::Pdf { from_pdf: true, .. });
     if !formats.iter().any(|format| from_pdf(format)) || !has_header(bytes) {
         return None;
     }
@@ -158,7 +158,8 @@ pub(super) fn refused(decl: &wire::FormatDecl, origin: Origin) -> Option<String>
     } else if pdf && !origin.native() {
         let reason = "gives a PDF, which no outside extension may";
         Some(format!("the format `{id}` {reason}"))
-    } else if decl.gives == (Gives::Pdf { from_pdf: true }) && decl.extensions.is_empty() {
+    } else if matches!(decl.gives, Gives::Pdf { from_pdf: true, .. }) && decl.extensions.is_empty()
+    {
         let reason = "is asked about PDFs and names no extension";
         Some(format!("the format `{id}` {reason}"))
     } else {
@@ -512,6 +513,7 @@ impl Format {
             hash: sha256(&bytes),
             hash_time: started.elapsed(),
             time,
+            lines: matches!(self.decl.gives, Gives::Pdf { lines: true, .. }),
         };
         // The source goes before the PDF is read, which takes memory of its own.
         drop(bytes);
@@ -1070,7 +1072,10 @@ mod tests {
     impl Guest for Asked {
         fn declare(&self) -> wire::Declaration {
             let mut one = format("test.one", &["one"], &[]);
-            one.gives = Gives::Pdf { from_pdf: true };
+            one.gives = Gives::Pdf {
+                from_pdf: true,
+                lines: false,
+            };
             wire::Declaration {
                 about: wire::About {
                     id: "test".to_string(),

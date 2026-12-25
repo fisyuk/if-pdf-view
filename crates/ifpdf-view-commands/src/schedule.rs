@@ -1207,14 +1207,19 @@ impl Session {
     pub(super) fn level_ppis(view: &View) -> Option<(u32, u32)> {
         let natural = view.scale_of(crate::view::Zoom::Natural(None))?;
         let fit = view.scale_of(crate::view::Zoom::Fit)?;
-        Some(crate::prepare::levels(natural, fit, view.area().scale))
+        Some(crate::prepare::levels(
+            natural,
+            fit,
+            view.area().scale,
+            view.lines,
+        ))
     }
 
     /// `L` of another page of a view's document: by the fit of its own `size`.
     fn page_low(view: &View, size: [f64; 2]) -> Option<u32> {
         let natural = view.scale_of(crate::view::Zoom::Natural(None))?;
         let fit = view.fit_of(size)?;
-        Some(crate::prepare::levels(natural, fit, view.area().scale).0)
+        Some(crate::prepare::levels(natural, fit, view.area().scale, view.lines).0)
     }
 
     /// A window's next level not done, (page, ppi): the one in hand; else while it
@@ -1639,7 +1644,7 @@ impl Session {
     fn map_ppi(&self, window: WindowId) -> Option<u32> {
         let times = self.deeper_times(window)?;
         let view = self.views.get(&window)?;
-        Some(ppi_of(view.level() * f64::from(times)))
+        Some(ppi_of(view.level() * f64::from(times), view.lines))
     }
 
     /// The pins' room left: a quarter of the cache's bound, the session's, at most

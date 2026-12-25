@@ -105,10 +105,12 @@ impl PrepareState {
 /// twice the fit's scale; each ppi as the view computes the ppi of a zoom: the scale clamped
 /// within the levels at the display's scale `display`, then rounded (`View::scale_of`,
 /// `View::ppi`), so that a zoom to 100 % × 2ⁿ asks the same keys. `natural` and `fit` are the
-/// scales `Zoom::Natural(None)` and `Zoom::Fit` give.
-pub(crate) fn levels(natural: f64, fit: f64, display: f64) -> (u32, u32) {
-    let ppi =
-        |scale: f64| ppi_of((scale * display).clamp(MIN_LEVEL, MAX_LEVEL) / display * display);
+/// scales `Zoom::Natural(None)` and `Zoom::Fit` give; `lines` as in [`ppi_of`].
+pub(crate) fn levels(natural: f64, fit: f64, display: f64, lines: bool) -> (u32, u32) {
+    let ppi = |scale: f64| {
+        let level = (scale * display).clamp(MIN_LEVEL, MAX_LEVEL) / display * display;
+        ppi_of(level, lines)
+    };
     let mut scale = natural;
     for _ in 0..64 {
         if scale >= 2.0 * fit || scale * display >= MAX_LEVEL {
@@ -211,7 +213,8 @@ mod tests {
     /// and `View::ppi`'s rounding.
     fn zoom_ppi(percent: f64, display_ppi: f64, display: f64) -> u32 {
         let scale = percent / 100.0 * display_ppi / crate::display::ASSUMED;
-        ppi_of((scale * display).clamp(MIN_LEVEL, MAX_LEVEL) / display * display)
+        let level = (scale * display).clamp(MIN_LEVEL, MAX_LEVEL) / display * display;
+        ppi_of(level, false)
     }
 
     /// The pixels of a block's cells' box, clipped to the raster: its center.
@@ -256,29 +259,33 @@ mod tests {
     }
 
     /// `L` is 100 % on a large sheet and 200 % on A4 at a fit of 77 %, 2`L` the zoom
-    /// twice `L`'s, each the ppi the zoom to that percent asks.
+    /// twice `L`'s, each the ppi the zoom to that percent asks. All are whole, so a page of lines
+    /// alone, whose ppi is rounded down, has the same, at 1.25 too, where the level comes out a
+    /// little under 120 ppi.
     #[test]
     fn the_level_is_a_zoom_of_a_power_of_two() {
-        for (display_ppi, display) in [(72.0, 2.0), (127.0, 2.0), (96.0, 1.0)] {
+        for (display_ppi, display) in [(72.0, 2.0), (127.0, 2.0), (96.0, 1.0), (96.0, 1.25)] {
             let natural = display_ppi / crate::display::ASSUMED;
-            let sheet = levels(natural, 0.1 * natural, display);
-            assert_eq!(
-                sheet,
-                (
-                    zoom_ppi(100.0, display_ppi, display),
-                    zoom_ppi(200.0, display_ppi, display)
-                ),
-                "a large sheet at {display_ppi}"
-            );
-            let a4 = levels(natural, 0.77 * natural, display);
-            assert_eq!(
-                a4,
-                (
-                    zoom_ppi(200.0, display_ppi, display),
-                    zoom_ppi(400.0, display_ppi, display)
-                ),
-                "A4 at 77 % at {display_ppi}"
-            );
+            for lines in [false, true] {
+                let sheet = levels(natural, 0.1 * natural, display, lines);
+                assert_eq!(
+                    sheet,
+                    (
+                        zoom_ppi(100.0, display_ppi, display),
+                        zoom_ppi(200.0, display_ppi, display)
+                    ),
+                    "a large sheet at {display_ppi}, lines {lines}"
+                );
+                let a4 = levels(natural, 0.77 * natural, display, lines);
+                assert_eq!(
+                    a4,
+                    (
+                        zoom_ppi(200.0, display_ppi, display),
+                        zoom_ppi(400.0, display_ppi, display)
+                    ),
+                    "A4 at 77 % at {display_ppi}, lines {lines}"
+                );
+            }
         }
     }
 

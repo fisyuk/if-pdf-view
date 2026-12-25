@@ -1514,15 +1514,17 @@ impl Session {
 
     /// Whether the command `id` has anything to act on in `window` now: not one of those that ask
     /// what no reader of a format gives, smoothing and outlines, over a document that is not a PDF,
-    /// the modes' by any extension. The one
-    /// predicate of the menus' and the
-    /// toolbar's graying and of the window's run of a command, by a key too.
+    /// the modes' by any extension; nor
+    /// smoothing over pages of lines alone, which are drawn with none ([`View::ceiling`]). The one
+    /// predicate of the menus' and the toolbar's graying and of the window's run of a command, by a
+    /// key too.
     pub fn command_available(&self, window: WindowId, id: &str) -> bool {
-        const OF_A_PDF: [crate::CommandId; 2] = [smoothing::SMOOTHING, smoothing::SMOOTHING_SET];
-        let of_a_pdf =
-            || OF_A_PDF.iter().any(|of| of.as_str() == id) || self.mode_entry(id).is_some();
-        let means = self.views.get(&window).is_some_and(|view| view.means);
-        !(means && of_a_pdf())
+        const SMOOTHS: [crate::CommandId; 2] = [smoothing::SMOOTHING, smoothing::SMOOTHING_SET];
+        let smooths = || SMOOTHS.iter().any(|of| of.as_str() == id);
+        let Some(view) = self.views.get(&window) else {
+            return true;
+        };
+        !((view.means || view.lines) && smooths() || view.means && self.mode_entry(id).is_some())
     }
 
     /// The window's tool in hand gives way to the Hand once it cannot be taken.
@@ -3136,6 +3138,7 @@ impl Session {
         let id = DocumentId(self.next_document);
         let pages = opened.document.page_count();
         let means = opened.document.format().is_some();
+        let lines = opened.document.made().is_some_and(|made| made.lines);
         let before = (old.and_then(|id| self.documents.get(&id)))
             .filter(|open| open.is_made_anew(&opened.document))
             .filter(|_| {
@@ -3201,6 +3204,7 @@ impl Session {
                 name: Some(opened.name.clone()),
                 pages,
                 means,
+                lines,
                 area,
                 picture_generation: view.picture_generation,
                 composite_generation: view.composite_generation,
@@ -3577,9 +3581,10 @@ impl Session {
 
     /// Whether a view's first pictures are asked rough, but of the whole page
     /// ([`Need::whole`]): not while its tool goes by exact tiles alone, nor of a file that is not a
-    /// PDF, whose reader draws one picture whatever is asked.
+    /// PDF, whose reader draws one picture whatever is asked, nor of pages of lines alone, whose
+    /// exact pass at k 1 costs what a rough one does and gives the same picture.
     fn roughs(&self, view: &View) -> bool {
-        QUICK_FIRST && self.rough && !view.means && !view.exact_only()
+        QUICK_FIRST && self.rough && !view.means && !view.lines && !view.exact_only()
     }
 
     /// Whether a view has moved within the rest before `now`; never with `now` `None`.

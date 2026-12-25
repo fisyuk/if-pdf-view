@@ -31,8 +31,11 @@ pub(crate) enum Background {
 /// parts of a graphic one must see have at least
 /// (<https://www.w3.org/TR/WCAG22/#non-text-contrast>).
 const LIGHTEST: f64 = 0.3;
-/// The width of a line, points: a line is an axis, and this is its thinnest at full strength.
-const WIDTH: f64 = 0.02;
+/// A separate path under a pixel across and down may mark none (width 0, [`content`]), so one whose
+/// box is smaller than this on both sides, points, begins with a point of its own: a pixel at 25 % on
+/// a display of scale 1, or this part of the page's longer side where that is more.
+const SHORT: f64 = 4.0;
+const SHORT_PART: f64 = 1.0 / 256.0;
 /// The margin round the drawing: this part of its longer side, and at least so many points.
 const MARGIN: f64 = 0.05;
 const MARGIN_LEAST: f64 = 1.0;
@@ -149,8 +152,11 @@ fn content(
         numbers(&mut out, &[0.0, 0.0, width, height]);
         out.push_str("re f\n");
     }
-    numbers(&mut out, &[WIDTH]);
-    out.push_str("w 1 j 1 J\n");
+    // Width 0 is the thinnest line of the device, one pixel at every zoom (ISO 32000-2, 8.4.3.2). The
+    // standard advises against it, for it depends on the device: here that is what is wanted, and this
+    // PDF is View's alone, never saved.
+    out.push_str("0 w 1 j 1 J\n");
+    let short = SHORT.max(width.max(height) * SHORT_PART);
     let mut used = BTreeSet::new();
     // What the last path was shown by.
     let mut last: Option<Shown> = None;
@@ -180,7 +186,7 @@ fn content(
             }
         }
         last = Some(shown);
-        draw(&mut out, path, shift);
+        draw(&mut out, path, shift, short);
     }
     if last.is_some() {
         out.push_str("EMC");
@@ -195,8 +201,20 @@ fn shown(drawing: &DxfDrawing) -> impl Iterator<Item = Shown> + '_ {
         .map(|path| path.shown)
 }
 
-/// One path, stroked.
-fn draw(out: &mut String, path: &Path, shift: Point) {
+/// One path, stroked; one smaller than `short` on both sides with a point at its start, in a subpath
+/// of its own before it: the round cap marks the pixel it is in.
+fn draw(out: &mut String, path: &Path, shift: Point, short: f64) {
+    let mut b = Bbox::of_points([]);
+    widen(&mut b, path);
+    if let Some(&Segment::MoveTo(p)) = path.0.first()
+        && b.x1 - b.x0 < short
+        && b.y1 - b.y0 < short
+    {
+        for operator in ["m ", "l "] {
+            numbers(out, &[p.x + shift.x, p.y + shift.y]);
+            out.push_str(operator);
+        }
+    }
     for segment in &path.0 {
         let (points, operator): (&[Point], _) = match segment {
             Segment::MoveTo(p) => (std::slice::from_ref(p), "m "),
@@ -311,48 +329,53 @@ fn color(number: Option<u8>) -> [u8; 3] {
     }
 }
 
-/// The least rectangle over the paths, a curve by its extremes: its control points lie outside it.
+/// The least rectangle over the paths.
 fn extent(paths: &[Path], stopped: &Stopped) -> Result<Bbox, Unpaged> {
     let mut b = Bbox::of_points([]);
+    for (i, path) in paths.iter().enumerate() {
+        if i % PATHS_A_LOOK == 0 && stopped.is_set() {
+            return Err(Unpaged::Stopped);
+        }
+        widen(&mut b, path);
+    }
+    if b.x0 > b.x1 {
+        return Err(Unpaged::Empty);
+    }
+    Ok(b)
+}
+
+/// `b` made wide enough for `path`, a curve by its extremes: its control points lie outside it.
+fn widen(b: &mut Bbox, path: &Path) {
     let mut take = |p: Point| {
         b.x0 = b.x0.min(p.x);
         b.y0 = b.y0.min(p.y);
         b.x1 = b.x1.max(p.x);
         b.y1 = b.y1.max(p.y);
     };
-    for (i, path) in paths.iter().enumerate() {
-        if i % PATHS_A_LOOK == 0 && stopped.is_set() {
-            return Err(Unpaged::Stopped);
-        }
-        let mut at = Point { x: 0.0, y: 0.0 };
-        for segment in &path.0 {
-            match *segment {
-                Segment::MoveTo(p) | Segment::LineTo(p) => {
-                    take(p);
-                    at = p;
-                }
-                Segment::CurveTo(p1, p2, p3) => {
-                    let x = [at.x, p1.x, p2.x, p3.x];
-                    let y = [at.y, p1.y, p2.y, p3.y];
-                    for t in turns(x).into_iter().chain(turns(y)) {
-                        if t > 0.0 && t < 1.0 {
-                            take(Point {
-                                x: cubic(x, t),
-                                y: cubic(y, t),
-                            });
-                        }
-                    }
-                    take(p3);
-                    at = p3;
-                }
-                Segment::Close => {}
+    let mut at = Point { x: 0.0, y: 0.0 };
+    for segment in &path.0 {
+        match *segment {
+            Segment::MoveTo(p) | Segment::LineTo(p) => {
+                take(p);
+                at = p;
             }
+            Segment::CurveTo(p1, p2, p3) => {
+                let x = [at.x, p1.x, p2.x, p3.x];
+                let y = [at.y, p1.y, p2.y, p3.y];
+                for t in turns(x).into_iter().chain(turns(y)) {
+                    if t > 0.0 && t < 1.0 {
+                        take(Point {
+                            x: cubic(x, t),
+                            y: cubic(y, t),
+                        });
+                    }
+                }
+                take(p3);
+                at = p3;
+            }
+            Segment::Close => {}
         }
     }
-    if b.x0 > b.x1 {
-        return Err(Unpaged::Empty);
-    }
-    Ok(b)
 }
 
 /// The parameters where a cubic of one axis turns: the roots of its derivative, not finite where
@@ -414,7 +437,8 @@ mod tests {
     /// The page of a drawing 100 x 40 points: the background, the runs of a layer, the colors, a
     /// block shown by the layer it is inserted on, the groups with the one that is off, the boxes.
     /// On white nothing is written under the lines, and color 7 is black. A layer's name is
-    /// written with an escape in the drawing and as it is read in the PDF.
+    /// written with an escape in the drawing and as it is read in the PDF. Of two lines the one under
+    /// 4 points both across and up begins with a point of its own.
     #[test]
     fn the_page_is_written() {
         const WALLS: &str = r"Стен\U+044B";
@@ -428,11 +452,13 @@ mod tests {
             + &line(WALLS, "", [100.0, 40.0, 0.0, 40.0])
             + &line("Red", "", [0.0, 40.0, 0.0, 0.0])
             + &line("Off", "", [50.0, 0.0, 50.0, 40.0])
+            + &line("Red", "", [50.0, 20.0, 53.0, 22.0])
+            + &line("Red", "", [50.0, 20.0, 53.0, 25.0])
             + "0 INSERT\n8 Red\n2 INNER\n10 20\n20 10\n"
             + "0 INSERT\n8 Off\n2 OUTER\n10 20\n20 20\n";
         let on_black = "\
 0 g 0 0 110 50 re f
-0.02 w 1 j 1 J
+0 w 1 j 1 J
 /OC /L0 BDC
 1 0 0 RG
 5 5 m 105 5 l S
@@ -453,6 +479,8 @@ EMC
 EMC
 /OC /L0 BDC
 1 0 0 RG
+55 25 m 55 25 l 55 25 m 58 27 l S
+55 25 m 58 30 l S
 25 15 m 35 15 l S
 EMC
 /OC /L2 BDC

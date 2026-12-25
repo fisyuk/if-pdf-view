@@ -38,7 +38,7 @@ fn aim(bench: &mut Bench, at: [f64; 2]) -> bool {
 }
 
 fn deep_ppi(bench: &Bench) -> u32 {
-    crate::view::ppi_of(bench.view().level() * f64::from(TIMES))
+    crate::view::ppi_of(bench.view().level() * f64::from(TIMES), false)
 }
 
 /// The engine's calls from `from` on: page, ppi, region, greatest k.

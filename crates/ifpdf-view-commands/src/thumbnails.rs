@@ -620,13 +620,17 @@ impl Session {
             open.small.store.get_or_insert_with(made).clone()
         });
         let whole = Field::page(one.raster).whole();
+        // A page of lines alone at one sample to a pixel, as its view is: a smoothed line would be
+        // spread over its pixels first and shrunk after.
+        let lines = document.made().is_some_and(|made| made.lines);
+        let k = if lines { 1 } else { K };
         let request = PlatesRequest {
             kept,
             ..plates_request(
                 one.page,
                 one.ppi,
                 whole,
-                (K, K),
+                (k, k),
                 &open.kept,
                 Drawn::default(),
                 Cancel::new(),

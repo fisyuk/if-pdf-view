@@ -116,7 +116,10 @@ impl wire::Guest for Toy {
                     bytes: bytes.to_vec(),
                 })
                 .collect(),
-            gives: wire::Gives::Pdf { from_pdf },
+            gives: wire::Gives::Pdf {
+                from_pdf,
+                lines: false,
+            },
         };
         wire::Declaration {
             about: wire::About {
