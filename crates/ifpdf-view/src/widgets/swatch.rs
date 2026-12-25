@@ -75,6 +75,11 @@ impl Swatch {
         }
     }
 
+    /// The widget a press not yet released took the focus from.
+    pub(crate) fn taken_from(&self) -> Option<WidgetId> {
+        self.focused.filter(|_| self.pressed.is_some())
+    }
+
     /// The widget's size.
     fn size(&self) -> Size {
         match self.choice {

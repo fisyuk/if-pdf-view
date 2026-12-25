@@ -54,6 +54,11 @@
 //! where an extension lets the number be set the row has
 //! a fourth field for it, 56 × 24 at x 128, "%" after it, then the mark of the extension's note.
 //! Tab reaches it after Kind; Up and Down step it, taken before its text area by the frame.
+//!
+//! every form is [`WIDER`] wider than the sizes above, so that
+//! the words over and under the two colors lie inside the box. What stood at the right edge still does:
+//! Cancel, OK and the ready colors go with it, the title, the substrate's Kind, the sources and the
+//! method list reach as far to it as before.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -85,17 +90,20 @@ use crate::content::SECONDARY;
 use crate::frame::HAIRLINE;
 use crate::picker::{FIELD, Form, Model, OPACITY, PickerInput, PickerShown, rgb_of};
 
+/// How much wider every form is than its table has it: the room of the longest word beside the two
+/// colors, «Текущий», and a margin after it.
+const WIDER: f64 = 28.0;
 /// The box's size and the room kept from the side panel.
-pub(crate) const BOX: Size = Size::new(384.0, 400.0);
+pub(crate) const BOX: Size = Size::new(384.0 + WIDER, 400.0);
 /// The source column of an ink's picker.
-const SOURCES: (f64, f64) = (264.0, 372.0);
+const SOURCES: (f64, f64) = (264.0, 372.0 + WIDER);
 const GAP: f64 = 8.0;
 const MARGIN: f64 = 4.0;
 pub(crate) const BACK: Color = Color::from_rgb8(0x30, 0x30, 0x30);
 const WRONG: Color = Color::from_rgb8(0xe0, 0x40, 0x40);
 
 /// The parts of the box, in its own coordinates.
-const TITLE: Rect = Rect::new(12.0, 0.0, 284.0, 28.0);
+const TITLE: Rect = Rect::new(12.0, 0.0, 284.0 + WIDER, 28.0);
 const SV: Rect = Rect::new(12.0, 36.0, 12.0 + FIELD.0, 36.0 + FIELD.1);
 const HUE: Rect = Rect::new(220.0, 36.0, 236.0, 36.0 + FIELD.1);
 const NEW: Rect = Rect::new(248.0, 52.0, 284.0, 84.0);
@@ -104,7 +112,11 @@ const SWITCH: Rect = Rect::new(12.0, 208.0, 84.0, 232.0);
 const FIELDS: [f64; 3] = [24.0, 104.0, 184.0];
 const LETTERS: [f64; 3] = [12.0, 92.0, 172.0];
 const FIELD_ROW: (f64, f64) = (244.0, 268.0);
-const BUTTONS: [(f64, f64); 3] = [(12.0, 92.0), (132.0, 204.0), (212.0, 284.0)];
+const BUTTONS: [(f64, f64); 3] = [
+    (12.0, 92.0),
+    (132.0 + WIDER, 204.0 + WIDER),
+    (212.0 + WIDER, 284.0 + WIDER),
+];
 const BUTTON_ROW: (f64, f64) = (364.0, 392.0);
 
 const KIND_ROW: (f64, f64) = (276.0, 300.0);
@@ -114,7 +126,7 @@ const LIST_ROW: f64 = 24.0;
 
 const METHOD_ROW: (f64, f64) = (304.0, 328.0);
 const METHOD: Rect = Rect::new(128.0, 304.0, 256.0, 328.0);
-const METHOD_LIST: (f64, f64) = (128.0, 372.0);
+const METHOD_LIST: (f64, f64) = (128.0, 372.0 + WIDER);
 const METHOD_ROWS: usize = 11;
 
 
@@ -174,11 +186,11 @@ const FOR_INK: Geometry = Geometry {
 
 /// The substrate's picker.
 const FOR_SUBSTRATE: Geometry = Geometry {
-    size: Size::new(296.0, 344.0),
+    size: Size::new(296.0 + WIDER, 344.0),
     title: TITLE.x1,
-    kind: Rect::new(112.0, 276.0, 284.0, 300.0),
+    kind: Rect::new(112.0, 276.0, 284.0 + WIDER, 300.0),
     kinds: true,
-    list: Rect::new(112.0, 204.0, 284.0, 276.0),
+    list: Rect::new(112.0, 204.0, 284.0 + WIDER, 276.0),
     buttons: (308.0, 336.0),
     order: false,
     lower: 0.0,
@@ -186,9 +198,9 @@ const FOR_SUBSTRATE: Geometry = Geometry {
 
 /// A mark's picker.
 const FOR_MARK: Geometry = Geometry {
-    size: Size::new(296.0, 356.0),
-    title: 292.0,
-    kind: Rect::new(130.0, 276.0, 284.0, 300.0),
+    size: Size::new(296.0 + WIDER, 356.0),
+    title: 292.0 + WIDER,
+    kind: Rect::new(130.0 + WIDER, 276.0, 284.0 + WIDER, 300.0),
     kinds: false,
     list: Rect::ZERO,
     buttons: (320.0, 348.0),
@@ -982,6 +994,12 @@ impl Picker {
         geometry(&self.shown).size
     }
 
+    /// The words over and under the two colors, New and Current.
+    #[cfg(test)]
+    pub(crate) fn words(&self) -> Vec<WidgetId> {
+        self.labels.iter().take(2).map(WidgetPod::id).collect()
+    }
+
     /// The title's text and the substrate's kind name's widget.
     #[cfg(test)]
     pub(crate) fn title_and_name(&self) -> (&str, WidgetId) {
@@ -1367,9 +1385,10 @@ impl Widget for Picker {
             }};
         }
         put!(self.title, Rect::new(TITLE.x0, 6.0, geometry.title, 22.0));
+        let right = geometry.size.width - MARGIN;
         let label_rects = [
-            Rect::new(NEW.x0, 36.0, BOX.width - 4.0, NEW.y0),
-            Rect::new(OLD.x0, OLD.y1, BOX.width - 4.0, OLD.y1 + 16.0),
+            Rect::new(NEW.x0, 36.0, right, NEW.y0),
+            Rect::new(OLD.x0, OLD.y1, right, OLD.y1 + 16.0),
             Rect::new(SWITCH.x0, SWITCH.y0, SWITCH.center().x, SWITCH.y1),
             Rect::new(SWITCH.center().x, SWITCH.y0, SWITCH.x1, SWITCH.y1),
         ];

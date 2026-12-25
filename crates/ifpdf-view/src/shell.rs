@@ -881,14 +881,14 @@ impl Shell {
         }
     }
 
-    /// Closes what an opening or another tool ends: a mark's picker closes at an opening as Cancel;
-    /// a tool menu closes when another tool is picked, at another page or at an opening.
-    ///
+    /// Closes what an opening or another tool ends: a mark's picker and the substrate's close at an
+    /// opening as Cancel; a tool menu closes when another tool is picked, at another
+    /// page or at an opening.
     fn close_stale(&mut self) {
         let session = &self.session;
         self.pickers.retain(|window, picker| {
             let opening = session.view(*window).is_some_and(|view| view.opening());
-            !(opening && matches!(picker.form(), Form::Mark(_)))
+            !(opening && matches!(picker.form(), Form::Mark(_) | Form::Substrate(_)))
         });
         self.menus.retain(|window, menu| {
             let view = session.view(*window);
@@ -3043,6 +3043,52 @@ mod tests {
         assert_eq!(switch, ["view.preview", "shop.mode", "view.wireframe"]);
         let all = toolbar.iter().filter(|(_, switch)| *switch).count();
         assert_eq!(all, switch.len(), "side by side");
+    }
+
+    /// the substrate's picker closes at an opening that has ended before the first poll after
+    /// its command, and the substrate's color stays.
+    #[test]
+    fn an_opening_closes_the_substrates_picker() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        use ifpdf_view_commands::jobs::Jobs;
+        use ifpdf_view_commands::{Invocation, Registrar, ViewExtension};
+
+        use super::Input;
+        use crate::picker::PickerInput;
+        use crate::testing::bench_at;
+        use crate::view::tests::{File, Stub, three_pages};
+
+        let [first, next] =
+            ["picker-first", "picker-next"].map(|name| File::new(name, &three_pages()));
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View's extension registers");
+        let mut bench = bench_at("View", registrar, Arc::new(Stub), (1200, 750), 1.0, None);
+        bench.open(first.path());
+        let (window, shell) = (bench.window(), &mut bench.shell);
+        shell.input(
+            window,
+            Input::Picker(PickerInput::OpenSubstrate { top: 40.0 }),
+        );
+        assert!(shell.pickers.contains_key(&window), "it is open");
+        shell.ran.clear();
+
+        let (ended, end) = mpsc::channel();
+        let wake = move || {
+            let _ = ended.send(());
+        };
+        shell.jobs = Jobs::new(1, Some(Arc::new(wake)));
+        // The command owes its poll, so the opening ends first.
+        shell.lazy = true;
+        let path = next.path().to_str().expect("a Unicode path");
+        shell.run(window, Invocation::open_path(path));
+        (end.recv_timeout(Duration::from_secs(30))).expect("the opening ends");
+        shell.poll();
+        let view = shell.session.view(window).expect("the window");
+        assert!(!view.opening() && view.document().is_some(), "it is over");
+        assert!(!shell.pickers.contains_key(&window), "it is closed");
+        assert_eq!(shell.ran, [Invocation::open_path(path)]);
     }
 
     /// a curve file dropped while Simulate Flexo is the tool runs

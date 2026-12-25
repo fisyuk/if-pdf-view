@@ -1051,8 +1051,8 @@ mod tests {
     }
 
     /// The middles of the buttons, in a mark's picker.
-    const CANCEL: (f64, f64) = (178.0, 334.0);
-    const OK: (f64, f64) = (248.0, 334.0);
+    const CANCEL: (f64, f64) = (206.0, 334.0);
+    const OK: (f64, f64) = (276.0, 334.0);
 
     /// The color the panel's own window of `window` has at the swatch `n`.
     fn color(bench: &Bench, window: SessionId, n: usize) -> [u8; 3] {

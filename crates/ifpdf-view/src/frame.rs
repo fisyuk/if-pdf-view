@@ -71,7 +71,7 @@ use crate::widgets::picture::PictureView;
 use crate::widgets::scroll::{self, Scroll};
 use crate::widgets::section;
 use crate::widgets::sortable::{DropArea, Dropped};
-use crate::widgets::swatch::SwatchPressed;
+use crate::widgets::swatch::{Swatch, SwatchPressed};
 use crate::widgets::thumbnails::{Act, Grid};
 use crate::widgets::tip::{Side, Tip};
 use crate::widgets::tool_menu::{Closed, ToolMenu};
@@ -551,6 +551,13 @@ pub(crate) struct FrameState {
     side_rect: Rc<Cell<Rect>>,
     /// The color picker, where it is open in this window.
     pub(crate) picker: OpenPicker,
+    /// The widget a press on a swatch took the focus from, until the next refresh.
+    pressed: Cell<Option<WidgetId>>,
+    /// Where the focus was at the last press on a swatch, as found while it was held: another part than
+    /// the swatch's may be made anew before the release.
+    taken: Option<Before>,
+    /// While the color picker is open: where the focus was, which goes back there as it closes.
+    before: Option<Before>,
     /// The open tool menu, and whether it is yet to take the focus: as the picker's
     /// field, not in the pass that adds its subwindow.
     menu: Option<WidgetId>,
@@ -678,6 +685,9 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         sections: Vec::new(),
         side_rect,
         picker: OpenPicker::default(),
+        pressed: Cell::new(None),
+        taken: None,
+        before: None,
         menu: None,
         menu_focus: false,
         zoom: zoom_id,
@@ -867,9 +877,11 @@ pub(crate) fn into_view(tree: &mut impl Focus, state: &FrameState) {
 }
 
 /// When the frame is to be refreshed with no event: [`EVERY`] from `now` while what a press holds
-/// waits to be shown, as the Settings window does.
+/// waits to be shown, as the Settings window does; at once where the color picker's
+/// first field is yet to take the focus, as [`crate::panel_window::wake`].
 pub(crate) fn wake(state: &FrameState, now: Instant) -> Option<Instant> {
-    state.waits.then(|| now + EVERY)
+    let focus = state.picker.waits().then_some(now);
+    focus.or_else(|| state.waits.then(|| now + EVERY))
 }
 
 /// Scrolls the open drawer so that its heading of the text key `heading` stands at its top, or as
@@ -946,6 +958,7 @@ pub(crate) fn refresh(
     state: &mut FrameState,
 ) -> Option<Invocation> {
     content::set_language(shown.language.clone());
+    let picking = state.picker.widget().is_some();
     if shown.language != state.language {
         // a language change rebuilds every part, as at the first refresh, and the
         // parts `frame` builds once; an open picker is made again.
@@ -987,8 +1000,28 @@ pub(crate) fn refresh(
     // made anew. A part held is made anew by a later refresh, which the mark waits for.
     let place = (last.as_ref())
         .filter(|_| held.is_none() && state.typed.replace(false))
-        .and_then(|last| focused_place(tree, state, last))
-        .or_else(|| focused_choice(tree, state, last.as_ref()?, held));
+        .and_then(|last| focused_place(tree, state, last, tree.focused()?))
+        .or_else(|| focused_choice(tree, state, last.as_ref()?, held, tree.focused()?));
+    let swatch = (tree.pressed()).filter(|id| {
+        let swatch = |(_, of, bound): &(Part, WidgetId, Bound)| {
+            of == id && matches!(bound, Bound::Swatch(_))
+        };
+        state.bound.iter().any(swatch)
+    });
+    let from =
+        |mut swatch: WidgetMut<'_, dyn Widget>| swatch.downcast::<Swatch>().widget.taken_from();
+    if let Some(widget) = swatch.and_then(|id| tree.edit_id(id, from)).flatten()
+        && let Some(place) = place_before(tree, state, last.as_ref(), widget)
+    {
+        let place = Some(place);
+        state.taken = Some(Before { widget, place });
+    }
+    if let Some(widget) = state.pressed.take() {
+        let taken = state.taken.take().filter(|taken| taken.widget == widget);
+        let place = place_before(tree, state, last.as_ref(), widget)
+            .or_else(|| taken.and_then(|taken| taken.place));
+        state.before = Some(Before { widget, place });
+    }
     if held == Some(Part::Sections) && state.typed.get() {
         rebind(texts, last.as_ref(), shown, state);
     }
@@ -1334,6 +1367,13 @@ pub(crate) fn refresh(
         scroll_to_heading(tree, shown.drawer.as_ref(), heading);
     }
     refresh_picker(tree, texts, shown, state);
+    // Kept while the picker is open, though a change of the language made it anew.
+    if state.picker.widget().is_none()
+        && let Some(before) = state.before.take()
+        && picking
+    {
+        give_back(tree, state, shown, before);
+    }
     refresh_menu(tree, texts, last.as_ref(), shown, state);
     let mut kept = shown.clone();
     if let Some(last) = &last {
@@ -1424,6 +1464,13 @@ enum At {
     Choice(Option<String>, usize),
 }
 
+/// Where the focus was at the press on a swatch: the widget, and in a panel its place there with the
+/// number of the panel's fields, for the panel may be made anew under the color picker.
+struct Before {
+    widget: WidgetId,
+    place: Option<(Place, usize)>,
+}
+
 /// A panel: its part, its id, its bindings in order.
 type Panel = (Part, String, Vec<(WidgetId, Bound)>);
 
@@ -1463,9 +1510,13 @@ pub(crate) fn areas(tree: &mut impl Tree, bound: &[(WidgetId, Bound)]) -> Vec<Wi
     bound.iter().filter_map(area).collect()
 }
 
-/// The place of the text area with the focus, among the panels `last` showed.
-fn focused_place(tree: &mut impl Tree, state: &FrameState, last: &FrameShown) -> Option<Place> {
-    let focused = tree.focused()?;
+/// The place of the text area `focused`, which has or had the focus, among the panels `last` showed.
+fn focused_place(
+    tree: &mut impl Tree,
+    state: &FrameState,
+    last: &FrameShown,
+    focused: WidgetId,
+) -> Option<Place> {
     panels(state, last)
         .into_iter()
         .find_map(|(part, panel, bound)| {
@@ -1494,16 +1545,16 @@ fn choices(tree: &mut impl Tree, bound: &[(WidgetId, Bound)]) -> Vec<(WidgetId, 
     picks.filter_map(choice).collect()
 }
 
-/// The place of the choice from a list with the focus, where it keeps that and its part is not
-/// `held`: a panel is made anew by the choice's own command and again as a job ends, so every refresh
-/// asks.
+/// The place of the choice from a list `focused`, which has or had the focus, where it keeps that and
+/// its part is not `held`: a panel is made anew by the choice's own command and again as a job ends,
+/// so every refresh asks.
 fn focused_choice(
     tree: &mut impl Tree,
     state: &FrameState,
     last: &FrameShown,
     held: Option<Part>,
+    focused: WidgetId,
 ) -> Option<Place> {
-    let focused = tree.focused()?;
     let (part, _, _) = (state.bound.iter())
         .find(|(_, id, bound)| *id == focused && *bound == Bound::Pick)
         .filter(|(part, _, _)| Some(*part) != held)?;
@@ -1585,6 +1636,51 @@ fn refocus(tree: &mut (impl Tree + Focus), state: &FrameState, shown: &FrameShow
                 state.given_back.set(Some(choice));
             }
         }
+    }
+}
+
+/// How many text areas the panel of `place` has, as `shown` has it.
+fn fields_beside(
+    tree: &mut impl Tree,
+    state: &FrameState,
+    shown: &FrameShown,
+    place: &Place,
+) -> usize {
+    (panels(state, shown).into_iter())
+        .find(|(part, panel, _)| *part == place.part && *panel == place.panel)
+        .map_or(0, |(_, _, bound)| areas(tree, &bound).len())
+}
+
+/// The place of `widget`, which a press on a swatch took the focus from, among the panels `last`
+/// showed, with the number of its panel's fields.
+fn place_before(
+    tree: &mut impl Tree,
+    state: &FrameState,
+    last: Option<&FrameShown>,
+    widget: WidgetId,
+) -> Option<(Place, usize)> {
+    let last = last?;
+    let place = focused_place(tree, state, last, widget)
+        .or_else(|| focused_choice(tree, state, last, None, widget))?;
+    let fields = fields_beside(tree, state, last, &place);
+    Some((place, fields))
+}
+
+/// The focus given back, as the color picker closes, to the widget the press on the swatch took it
+/// from, or to the same one of its panel made anew; to none where that is gone: with a field more or
+/// less there, another may stand at its place.
+fn give_back(
+    tree: &mut (impl Tree + Focus),
+    state: &FrameState,
+    shown: &FrameShown,
+    before: Before,
+) {
+    if tree.focus(before.widget) {
+        state.given_back.set(Some(before.widget));
+    } else if let Some((place, fields)) = before.place
+        && fields_beside(tree, state, shown, &place) == fields
+    {
+        refocus(tree, state, shown, &place);
     }
 }
 
@@ -2311,6 +2407,7 @@ pub(crate) fn input_of(
         }
         Some(Bound::Swatch(run)) => {
             let pressed = action.downcast::<SwatchPressed>().ok()?;
+            state.pressed.set(pressed.focused);
             // The picker's top at the row's: the swatch stands 4 down in its row.
             let top = pressed.top - (ROW - 16.0) / 2.0;
             if run.id == SUBSTRATE_PICKER {
@@ -7406,7 +7503,7 @@ pub(crate) mod tests {
         let opens = json!({ "id": colors, "settings": {} });
         let swatch = bound(bench, Part::Sections, MARK_PICKER, opens);
         click(bench, swatch);
-        in_picker(bench, 130.0 + 2.5 * 22.0, 288.0);
+        in_picker(bench, 158.0 + 2.5 * 22.0, 288.0);
         // A guest's color command takes the picked color as `r`, `g` and `b`.
         let set = invocation(colors, json!({ "r": 0, "g": 70, "b": 255 }));
         assert_eq!(ran(bench).last(), Some(&set), "the ready blue");
@@ -7433,7 +7530,7 @@ pub(crate) mod tests {
     fn the_picker_of_a_mark() {
         let on = json!({ "id": OVERLAP, "on": true });
         const LAB: (f64, f64) = (70.0, 220.0);
-        const OK: (f64, f64) = (248.0, 334.0);
+        const OK: (f64, f64) = (276.0, 334.0);
         let mut empty = bench(Arc::new(Stub), 1200, 750);
         run(&mut empty, CHECK_PICK.as_str(), on.clone());
         let square = mark_square(&empty, "");
@@ -7503,7 +7600,7 @@ pub(crate) mod tests {
         assert_eq!(colors(&bench), [red, free]);
 
         opened(&mut bench, "3");
-        in_picker(&mut bench, 130.0 + 4.5 * 22.0, 288.0);
+        in_picker(&mut bench, 158.0 + 4.5 * 22.0, 288.0);
         assert_eq!(ran(&mut bench), set("3", "orange"), "a ready color");
         assert_eq!(data(&bench).picker, None, "one click closes");
         let orange = [255, 140, 0];
@@ -8710,7 +8807,7 @@ pub(crate) mod tests {
             click_applied(&mut bench, widget);
             if button == MARK_PICKER {
                 // The ready blue of the picker it opened.
-                in_picker(&mut bench, 130.0 + 2.5 * 22.0, 288.0);
+                in_picker(&mut bench, 158.0 + 2.5 * 22.0, 288.0);
                 pump(&mut bench);
             }
             let number = invocation("overlap.number", json!({ "inks": "2", "to": "7" }));
@@ -12181,8 +12278,8 @@ pub(crate) mod tests {
 
     /// The picker's OK, Cancel and Reset buttons,
     /// the switch's halves, in its coordinates.
-    const OK: (f64, f64) = (248.0, 406.0);
-    const CANCEL: (f64, f64) = (168.0, 406.0);
+    const OK: (f64, f64) = (276.0, 406.0);
+    const CANCEL: (f64, f64) = (196.0, 406.0);
     const RESET: (f64, f64) = (52.0, 406.0);
     const RGB: (f64, f64) = (30.0, 220.0);
     const LAB: (f64, f64) = (66.0, 220.0);
@@ -13078,7 +13175,7 @@ pub(crate) mod tests {
         in_picker(&mut bench, EARLIER.0, EARLIER.1);
         assert_eq!(sources(&bench)[1], "changed");
         in_picker(&mut bench, CANCEL.0, CANCEL.1);
-        // At 720 × 480 with the side panel at its widest: x 4–388, over the panel.
+        // At 720 × 480 with the side panel at its widest: x 4–416, over the panel.
         let (mut bench, _file) = sourced_bench(720, 480);
         fold_navigator(&mut bench);
         let side = bench
@@ -13093,13 +13190,13 @@ pub(crate) mod tests {
         let swatch = swatch_of(&bench, "PANTONE 485 C");
         click(&mut bench, swatch);
         let at = picker_box(&bench);
-        assert_eq!((at.x0, at.x1), (4.0, 388.0));
+        assert_eq!((at.x0, at.x1), (4.0, 416.0));
     }
 
     /// The substrate's picker's buttons and Kind row,
     /// in its coordinates.
-    const SUBSTRATE_OK: (f64, f64) = (248.0, 322.0);
-    const SUBSTRATE_CANCEL: (f64, f64) = (168.0, 322.0);
+    const SUBSTRATE_OK: (f64, f64) = (276.0, 322.0);
+    const SUBSTRATE_CANCEL: (f64, f64) = (196.0, 322.0);
     const SUBSTRATE_RESET: (f64, f64) = (52.0, 322.0);
     const SUBSTRATE_KIND: (f64, f64) = (198.0, 288.0);
     const SUBSTRATE_ROWS: [(&str, (f64, f64)); 3] = [
@@ -13182,7 +13279,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             picker_box(&bench).origin(),
-            Point::new(616.0, row.y0 - 4.0),
+            Point::new(588.0, row.y0 - 4.0),
             "its top at the row's"
         );
         assert_render_snapshot!(bench.harness, "inks_9_substrate");
@@ -13195,6 +13292,191 @@ pub(crate) mod tests {
         run(&mut bench, "substrate.kind", json!({ "kind": "clear" }));
         label_id(&bench, SIDE, "Substrate: Clear film");
         assert_render_snapshot!(bench.harness, "inks_10_clear");
+    }
+
+    /// The swatch whose picker is of each form: an ink's, the substrate's, a mark's.
+    fn swatches(bench: &Bench) -> [WidgetId; 3] {
+        [
+            swatch_of(bench, "Magenta"),
+            substrate_swatch(bench),
+            mark_square(bench, ""),
+        ]
+    }
+
+    /// The inks sample with the marks' own color beside its inks.
+    fn swatches_bench() -> (Bench, File) {
+        let (mut bench, file) = inks_bench(1200, 1000);
+        let on = json!({ "id": OVERLAP, "on": true });
+        run(&mut bench, CHECK_PICK.as_str(), on);
+        ran(&mut bench);
+        (bench, file)
+    }
+
+    /// "New" and "Current" over and under the two colors lie whole in the picker, 12 from
+    /// its edges as all it has, in every form and language; every form is as wide as its words need.
+    #[test]
+    fn the_words_by_the_colors_lie_in_the_picker() {
+        let (mut bench, _file) = swatches_bench();
+        for language in ["en", "ru"] {
+            run(&mut bench, "app.language", json!({ "language": language }));
+            for form in 0..3 {
+                let swatch = swatches(&bench)[form];
+                click(&mut bench, swatch);
+                let room = picker_box(&bench).inset(-12.0);
+                let id = bench.state.picker.widget().expect("the picker is open");
+                let widget = bench.harness.get_widget_with_id(id);
+                let picker = widget.downcast::<Picker>().expect("a picker");
+                for word in picker.inner().words() {
+                    let label = bench.harness.get_widget_with_id(word);
+                    let text = label_text(&label).expect("a label");
+                    let place = rect(&bench, word);
+                    let wide = bench.harness.edit_widget_with_id(word, |mut label| {
+                        crate::widgets::elided::widest(&mut label.ctx, [&text])
+                    });
+                    assert!(wide > 0.0, "{language}: {text}");
+                    let drawn = Rect::from_origin_size(place.origin(), (wide, place.height()));
+                    assert!(
+                        room.contains_rect(drawn),
+                        "{language}, form {form}: {text} at {drawn:?} in {room:?}"
+                    );
+                }
+                named(&mut bench, NamedKey::Escape);
+            }
+        }
+    }
+
+    /// in the application's rounds, those an action brings and those [`wake`] asks for, the
+    /// picker of every form has its first field focused before a key comes, and "116" typed at once is
+    /// in it; then no round is asked for.
+    #[test]
+    fn the_first_digit_goes_to_the_picker() {
+        let (mut bench, _file) = swatches_bench();
+        let now = std::time::Instant::now();
+        for form in 0..3 {
+            let swatch = rect(&bench, swatches(&bench)[form]).center();
+            bench.harness.mouse_move(swatch);
+            let button = Some(PointerButton::Primary);
+            bench.harness.mouse_button_press(button);
+            bench.harness.mouse_button_release(button);
+            testing::round(&mut bench);
+            // The refresh after the press, then those asked for. In the application, as here on its
+            // own tree, a picker made in one is in the tree only after it.
+            let mut rounds = 0;
+            loop {
+                let shown = data(&bench);
+                let texts = bench.shell.texts();
+                refresh(bench.harness.render_root(), texts, &shown, &mut bench.state);
+                // Any call of the harness itself takes the picker in, as the application does.
+                bench.harness.edit_widget(super::ROOT, |_| ());
+                rounds += 1;
+                assert!(rounds < 4, "form {form}: it asks on and on");
+                if super::wake(&bench.state, now).is_none() {
+                    break;
+                }
+            }
+            bench.harness.keyboard_type_chars("116");
+            pump(&mut bench);
+            named(&mut bench, NamedKey::Tab);
+            let shown = data(&bench).picker.expect("the picker is open");
+            assert_eq!(shown.fields[0], "116", "form {form}");
+            assert_eq!(super::wake(&bench.state, now), None, "form {form}: still");
+            named(&mut bench, NamedKey::Escape);
+        }
+    }
+
+    /// as the picker closes, by a key, a button or an opening, the focus is where the press
+    /// on the swatch took it from: in the zoom field, or nowhere.
+    #[test]
+    fn the_focus_after_the_picker() {
+        let next = File::new("focus-next", &three_pages());
+        let button = |at: (f64, f64)| move |bench: &mut Bench| in_picker(bench, at.0, at.1);
+        let key = |key: NamedKey| move |bench: &mut Bench| named(bench, key);
+        let opening = |bench: &mut Bench| open(bench, &next);
+        type Close<'a> = Box<dyn Fn(&mut Bench) + 'a>;
+        let ways: [(&str, Close<'_>); 5] = [
+            ("OK", Box::new(button(SUBSTRATE_OK))),
+            ("Cancel", Box::new(button(SUBSTRATE_CANCEL))),
+            ("Enter", Box::new(key(NamedKey::Enter))),
+            ("Escape", Box::new(key(NamedKey::Escape))),
+            ("an opening", Box::new(opening)),
+        ];
+        let (mut bench, _file) = swatches_bench();
+        for (way, close) in ways {
+            for from_field in [true, false] {
+                let zoom = bench.harness.get_widget(ZOOM).inner().area();
+                if from_field {
+                    let field = into_field(&bench);
+                    click_at(&mut bench, field);
+                }
+                let before = bench.harness.focused_widget_id();
+                assert_eq!(before, from_field.then_some(zoom), "{way}");
+                let swatch = substrate_swatch(&bench);
+                click(&mut bench, swatch);
+                assert!(data(&bench).picker.is_some(), "{way}");
+                assert_ne!(bench.harness.focused_widget_id(), before, "{way}");
+                type_text(&mut bench, "116");
+                close(&mut bench);
+                assert_eq!(data(&bench).picker, None, "{way}");
+                assert_eq!(bench.harness.focused_widget_id(), before, "{way}");
+                named(&mut bench, NamedKey::Escape);
+                if way == "an opening" {
+                    let inks = File::new("focus-inks", &ifpdf_view_document::testing::inks_pdf());
+                    open(&mut bench, &inks);
+                }
+            }
+        }
+    }
+
+    /// a field whose panel is made anew under the picker, by the number typed into it and by
+    /// the color taken, has the focus back, also where the swatch stands in another part, which alone
+    /// the press holds; one whose row is gone meanwhile gives it to no neighbor.
+    #[test]
+    fn the_focus_after_the_picker_in_a_panel_made_anew() {
+        let file = File::new("focus-anew", &three_pages());
+        let mut bench = seven_typed(&file);
+        let square = mark_square(&bench, "2");
+        click_applied(&mut bench, square);
+        assert!(data(&bench).picker.is_some(), "it is open");
+        in_picker(&mut bench, 158.0 + 2.5 * 22.0, 288.0);
+        assert_eq!(data(&bench).picker, None);
+        let field = |bench: &Bench, row: usize| count_area(bench, counts(bench)[row].0);
+        let focused = |bench: &Bench| bench.harness.focused_widget_id();
+        assert_eq!(counts(&bench).len(), 2, "two rows");
+        let rows = [0, 1].map(|row| field(&bench, row));
+        let back = focused(&bench).expect("the focus is back");
+        assert!(rows.contains(&back), "in the panel");
+        assert_eq!(
+            area_text(&bench, back),
+            "7",
+            "in the row of the number typed"
+        );
+
+        let gauge = json!({ "id": "view.gauge" });
+        run(&mut bench, TOOL_PICK.as_str(), gauge);
+        typed_in(&mut bench, "8");
+        let opens = json!({ "id": "gauge.color", "settings": {} });
+        let swatch = bound(&bench, Part::Options, MARK_PICKER, opens);
+        click_applied(&mut bench, swatch);
+        assert!(data(&bench).picker.is_some(), "the bar's is open");
+        named(&mut bench, NamedKey::Escape);
+        assert_eq!(numbers(&bench).len(), 2, "two rows");
+        let back = focused(&bench).expect("the focus is back from the bar's");
+        assert_eq!(area_text(&bench, back), "8", "in the row typed in");
+        run(
+            &mut bench,
+            "overlap.number",
+            json!({ "inks": "8", "to": "7" }),
+        );
+
+        let square = mark_square(&bench, "3");
+        click_applied(&mut bench, square);
+        let second = bench.shell.open_window();
+        let gone = invocation("overlap.remove", json!({ "inks": "7" }));
+        bench.shell.run(second, gone);
+        pump(&mut bench);
+        named(&mut bench, NamedKey::Escape);
+        assert_eq!(counts(&bench).len(), 1, "one row");
+        assert_eq!(focused(&bench), None, "its row is gone");
     }
 
     /// the substrate's row and picker by input, on page 1.
