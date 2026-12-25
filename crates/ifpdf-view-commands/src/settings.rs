@@ -569,22 +569,18 @@ impl Session {
         FilesIn::of(&self.start.files_in)
     }
 
-    /// The View tab's row of [`Session::files_in`], after Units. On macOS alone: elsewhere such a
-    /// file starts a program of its own, so there is nothing to choose.
-    fn files_row(&self) -> Option<Content> {
-        if crate::Platform::current() != crate::Platform::MacOs {
-            return None;
-        }
+    /// The View tab's row of [`Session::files_in`], after Units.
+    fn files_row(&self) -> Content {
         let options = FilesIn::ALL.map(|files_in| {
             let text = key(&format!("settings-files-{}", files_in.name()));
             (text, invocation(APP_FILES, json!({ "in": files_in })))
         });
         let chosen = FilesIn::ALL.iter().position(|one| *one == self.files_in());
-        Some(setting(
+        setting(
             "settings-files",
             choice("settings-files", options.to_vec(), chosen),
             Some(key("settings-note-files")),
-        ))
+        )
     }
 
     /// The interface's language, the stored setting's.
@@ -2127,8 +2123,8 @@ impl Session {
                         choice("settings-units", units.to_vec(), unit),
                         None,
                     ),
+                    self.files_row(),
                 ];
-                rows.extend(self.files_row());
                 rows.extend(self.display_rows(display));
                 rows.extend([
                     setting(

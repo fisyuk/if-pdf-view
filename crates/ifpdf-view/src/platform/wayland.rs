@@ -42,8 +42,13 @@ use masonry::core::WidgetId;
 use masonry_winit::app::{EventLoopProxy, WindowId};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
+use smithay_client_toolkit::activation::ActivationState;
 use smithay_client_toolkit::compositor::SurfaceData;
+use smithay_client_toolkit::globals::GlobalData;
 use smithay_client_toolkit::output::OutputData;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::{
+    self, XdgActivationV1,
+};
 use wayland_backend::client::{Backend, ObjectId, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
@@ -91,9 +96,15 @@ const PASTED_IN: Duration = Duration::from_secs(3);
 const SEAT_VERSION: u32 = 5;
 
 /// Bound surfaces by their protocol id, shared by the interface thread and the worker.
-type Surfaces = Arc<Mutex<HashMap<u32, WindowId>>>;
+type Surfaces = Arc<Mutex<HashMap<u32, Bound>>>;
 
-fn locked(surfaces: &Surfaces) -> Option<MutexGuard<'_, HashMap<u32, WindowId>>> {
+/// winit's surface of a window.
+struct Bound {
+    window: WindowId,
+    surface: ObjectId,
+}
+
+fn locked(surfaces: &Surfaces) -> Option<MutexGuard<'_, HashMap<u32, Bound>>> {
     surfaces.lock().ok()
 }
 
@@ -103,6 +114,8 @@ enum Ask {
     Copy(WindowId, String),
     /// Read the clipboard's text for the field of the window.
     Paste(WindowId, WidgetId),
+    /// Bring the window to the front by the right the desktop gave with this token.
+    Activate(WindowId, String),
 }
 
 /// The worker of the drops and the clipboard, seen from the interface thread; dropping it ends the
@@ -171,6 +184,14 @@ impl Drops {
         self.ask(Ask::Paste(window, widget))
     }
 
+    /// Brings `window` to the front with the focus by the activation `token` a request came with;
+    /// what a token no longer good does is the compositor's.
+    pub(crate) fn activate(&self, window: WindowId, token: String) {
+        if !self.ask(Ask::Activate(window, token)) {
+            tracing::info!("no worker to bring the window to the front");
+        }
+    }
+
     /// The ask into the channel, then the byte that has the worker look there. The worker's end of
     /// both goes with it.
     fn ask(&self, ask: Ask) -> bool {
@@ -186,7 +207,12 @@ impl Drops {
         match id {
             Ok(id) => {
                 if let Some(mut surfaces) = locked(&self.surfaces) {
-                    surfaces.insert(id.protocol_id(), window);
+                    let protocol = id.protocol_id();
+                    let bound = Bound {
+                        window,
+                        surface: id,
+                    };
+                    surfaces.insert(protocol, bound);
                 }
             }
             Err(error) => tracing::warn!(%error, "drops onto a window are off: not a surface"),
@@ -196,7 +222,7 @@ impl Drops {
     /// Forgets the window's surface.
     pub(crate) fn unbind(&self, window: WindowId) {
         if let Some(mut surfaces) = locked(&self.surfaces) {
-            surfaces.retain(|_, other| *other != window);
+            surfaces.retain(|_, bound| bound.window != window);
         }
     }
 
@@ -329,6 +355,8 @@ struct Worker {
     pasting: Option<Pasting>,
     /// View runs in a Flatpak sandbox.
     sandboxed: bool,
+    /// `xdg_activation_v1`, where the compositor has it.
+    activation: Option<ActivationState>,
 }
 
 /// The worker's thread: binds the globals, then polls until the stop pipe ends.
@@ -366,6 +394,7 @@ fn work(
         writes: Vec::new(),
         pasting: None,
         sandboxed: std::path::Path::new(SANDBOX_MARK).exists(),
+        activation: ActivationState::bind(&globals, &handle).ok(),
     };
     let seats: Vec<(u32, u32)> = globals.contents().with_list(|list| {
         list.iter()
@@ -409,6 +438,7 @@ impl Worker {
                 match ask {
                     Ask::Copy(window, text) => self.copy(window, text, &handle),
                     Ask::Paste(window, widget) => self.paste(connection, window, widget),
+                    Ask::Activate(window, token) => self.activate(connection, window, token),
                 }
             }
             self.judge();
@@ -540,6 +570,24 @@ impl Worker {
             seat,
             serial,
         });
+    }
+
+    /// Brings a window that is there to the front by `token`.
+    fn activate(&self, connection: &Connection, window: WindowId, token: String) {
+        let Some(activation) = &self.activation else {
+            tracing::info!("the compositor activates no window");
+            return;
+        };
+        // Held through the request: a window is not destroyed before `unbind` has the map.
+        let surfaces = locked(&self.surfaces);
+        let bound = (surfaces.iter())
+            .flat_map(|surfaces| surfaces.values())
+            .find(|bound| bound.window == window);
+        let surface = bound.map(|bound| WlSurface::from_id(connection, bound.surface.clone()));
+        if let Some(Ok(surface)) = surface {
+            activation.activate::<Worker>(&surface, token);
+            flush(connection);
+        }
     }
 
     /// Destroys the sources that `gone` names.
@@ -830,7 +878,7 @@ impl Worker {
 
     fn window_of(&self, surface: &WlSurface) -> Option<WindowId> {
         locked(&self.surfaces)
-            .and_then(|surfaces| surfaces.get(&surface.id().protocol_id()).copied())
+            .and_then(|surfaces| Some(surfaces.get(&surface.id().protocol_id())?.window))
     }
 
     /// A drag enters a surface: the offer is taken only over a bound surface, with a type of
@@ -1053,6 +1101,19 @@ fn flush(connection: &Connection) {
         && !would_block(&error)
     {
         tracing::warn!(%error, "the drop worker's flush failed");
+    }
+}
+
+/// It has no events.
+impl Dispatch<XdgActivationV1, GlobalData> for Worker {
+    fn event(
+        _: &mut Worker,
+        _: &XdgActivationV1,
+        _: xdg_activation_v1::Event,
+        _: &GlobalData,
+        _: &Connection,
+        _: &QueueHandle<Worker>,
+    ) {
     }
 }
 

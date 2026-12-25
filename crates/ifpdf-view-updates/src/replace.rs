@@ -338,9 +338,13 @@ impl Mark {
 
     /// The mark a helper that waits for this very program has left in its state folder.
     pub fn wanted(own: &Own<'_>) -> Option<Mark> {
-        let mark: Mark = read(&own.state.join(WANTED))?;
-        let same = mark.build().is_some() && mark.build() == own.build();
-        (same && mark.is_whole()).then_some(mark)
+        Mark::for_build(own.state, own.build()?)
+    }
+
+    /// The mark a helper that waits for `build` has left in `state`.
+    fn for_build(state: &Path, build: Build) -> Option<Mark> {
+        let mark: Mark = read(&state.join(WANTED))?;
+        (mark.build() == Some(build) && mark.is_whole()).then_some(mark)
     }
 
     /// Written in the state folder `state` for the start of the version `of`, in place of whatever
@@ -375,6 +379,22 @@ impl Mark {
             tracing::warn!(%error, "the start of the new version is not told");
         }
     }
+}
+
+/// Whether an update is under way in the state folder `state` of a program of the build `build`:
+/// files lie there to be opened again, or a helper waits for this very build, which has not
+/// answered yet. Such a start keeps to itself, and a copy that runs takes no files of another: the
+/// one that ends after the update would have them, or the new version would end before its mark.
+pub fn under_way(state: &Path, build: Option<&Build>) -> bool {
+    let listed = std::fs::metadata(state.join(REOPEN)).is_ok_and(|list| list.len() > 0);
+    let wanted = || Mark::for_build(state, build?.clone());
+    listed || wanted().is_some_and(|mark| !mark.is_answered(state))
+}
+
+/// Whether the last installation failed and nobody has been told: only a program's own start tells
+/// it, so such a start gives its files to no other copy.
+pub fn failure_untold(state: &Path, running: &Build) -> bool {
+    Failed::kept(state, running).is_some_and(|failed| !failed.shown)
 }
 
 /// [`FAILED`]: the last installation that failed.

@@ -55,7 +55,7 @@ fn ink_key(key: Key) -> bool {
 pub(crate) enum OpenFrom {
     CommandLine,
     Drop,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// Files the system or another copy of the program gives the running one.
     OpenUrls,
     Dialog,
     /// File › Open Recent.
@@ -69,7 +69,8 @@ impl OpenFrom {
         match self {
             OpenFrom::CommandLine => "command line",
             OpenFrom::Drop => "drop",
-            OpenFrom::OpenUrls => "application:openURLs:",
+            OpenFrom::OpenUrls if cfg!(target_os = "macos") => "application:openURLs:",
+            OpenFrom::OpenUrls => "another copy",
             OpenFrom::Dialog => "dialog",
             OpenFrom::Recent => "recent",
             OpenFrom::Reopen => "reopen",

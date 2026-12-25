@@ -956,3 +956,69 @@ fn the_ways() {
     assert_eq!(flatpak(commit()), Way::Portal);
     assert_eq!(flatpak(None), Way::ByHand(None));
 }
+
+/// when a start keeps its files to itself. A `WANTED` mark not counted, a good
+/// update's new version would hand its window over and end, and be rolled back.
+#[test]
+fn an_update_under_way() {
+    let mark = |number: u32, version: &str| json!({ "format": 1, "try": "ab".repeat(16), "version": version, "number": number });
+    let (this, other) = (mark(2, NEW), mark(3, "0.3.0"));
+    let failed = |shown: bool| {
+        let mut failed = this.clone();
+        failed["code"] = json!("update.interrupted");
+        failed["shown"] = json!(shown);
+        failed
+    };
+    // The files in the state folder; whether an update is under way for the build 0.2.0 (2), and
+    // whether its failure is untold to the build 0.1.0 (1).
+    type Row<'a> = (&'a str, &'a [(&'a str, String)], bool, bool);
+    let table: [Row; 9] = [
+        ("nothing", &[], false, false),
+        ("an empty list", &[(REOPEN, String::new())], false, false),
+        ("a list", &[(REOPEN, LIST.to_string())], true, false),
+        ("wanted", &[(WANTED, this.to_string())], true, false),
+        (
+            "answered",
+            &[(WANTED, this.to_string()), (STARTED, this.to_string())],
+            false,
+            false,
+        ),
+        (
+            "another's answer",
+            &[(WANTED, this.to_string()), (STARTED, other.to_string())],
+            true,
+            false,
+        ),
+        (
+            "another build",
+            &[(WANTED, other.to_string())],
+            false,
+            false,
+        ),
+        (
+            "failed",
+            &[(FAILED, failed(false).to_string())],
+            false,
+            true,
+        ),
+        ("told", &[(FAILED, failed(true).to_string())], false, false),
+    ];
+    let build = |number, version| ifpdf_view_updates::Build::new(version, number).unwrap();
+    let new = build(2, NEW_RUNS);
+    for (name, files, under_way, untold) in table {
+        let folder = Folder::new();
+        for (file, text) in files {
+            std::fs::write(folder.0.join(file), text).unwrap();
+        }
+        assert_eq!(
+            replace::under_way(&folder.0, Some(&new)),
+            under_way,
+            "{name}"
+        );
+        assert_eq!(
+            replace::failure_untold(&folder.0, &build(1, OLD)),
+            untold,
+            "{name}"
+        );
+    }
+}

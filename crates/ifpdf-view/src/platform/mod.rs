@@ -10,11 +10,15 @@ pub(crate) mod macos;
 pub(crate) mod memory;
 pub(crate) mod motion;
 pub(crate) mod package;
+#[cfg(target_os = "windows")]
+pub(crate) mod pipe;
 pub(crate) mod pressure;
 #[cfg(target_os = "windows")]
 pub(crate) mod priority;
 pub(crate) mod replace;
 pub(crate) mod reveal;
+#[cfg(target_os = "linux")]
+pub(crate) mod session_bus;
 pub(crate) mod system;
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland;

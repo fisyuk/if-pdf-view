@@ -574,7 +574,7 @@ pub struct Arrangement {
     pub wheel_primary: String,
     /// Where a file opened from outside View opens: `new-window` or `front-window`; absent or
     /// another word, `new-window`. Stored only while not that; a string for the reason `units` is
-    /// one. Kept on every system, used where the system gives the running program its files.
+    /// one.
     #[serde(
         default = "files_in_default",
         skip_serializing_if = "is_files_in_default"

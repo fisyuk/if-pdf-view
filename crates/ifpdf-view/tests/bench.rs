@@ -1578,19 +1578,18 @@ fn a_stepped_field_by_its_keys() {
     assert_eq!(sizes, expected);
 }
 
-/// Settings › View's choice of the window for a file opened from outside View: on macOS alone, where
-/// the running program gets such a file.
+/// Settings › View's choice of the window for a file opened from outside View.
 #[test]
-fn the_window_of_a_file_from_outside_is_chosen_on_macos() {
+fn the_window_of_a_file_from_outside_is_chosen() {
     let mut bench = Bench::new(App::new(Identity::view()), (640, 400), 1.0);
     bench.run("app.settings", json!({ "tab": "view" }));
     bench.ran();
     let mut settings = bench.settings().expect("it is open");
     let front = settings.find("app.files", &json!({ "in": "front-window" }));
-    assert_eq!(front.len(), usize::from(cfg!(target_os = "macos")));
-    if let [front] = front[..] {
-        settings.click(front);
-        assert_eq!(one_ran(&mut bench).0, "app.files");
-        assert_eq!(bench.session().files_in(), FilesIn::FrontWindow);
-    }
+    let [front] = front[..] else {
+        panic!("one button: {front:?}")
+    };
+    settings.click(front);
+    assert_eq!(one_ran(&mut bench).0, "app.files");
+    assert_eq!(bench.session().files_in(), FilesIn::FrontWindow);
 }

@@ -81,6 +81,8 @@ mod app;
 #[cfg(any(target_os = "linux", test))]
 mod clipboard;
 mod content;
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+mod copies;
 mod dialog;
 mod export;
 mod frame;

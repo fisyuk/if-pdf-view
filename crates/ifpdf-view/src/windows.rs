@@ -205,15 +205,17 @@ impl<W: Copy + Eq> Windows<W> {
         }
     }
 
-    /// The window a signal sent to `id` goes to. The files the system opens go to the front
-    /// document window, whichever they were sent to: the person looks at that one, and the setting
-    /// "Open Files In" is asked there (`Driver::open_outside`). A wake and the
-    /// memory pressure are the whole application's, sent to the first window, a wake also to an
-    /// event's own: they go to `id` while it is open, then to the front document window. `None`
-    /// with none open. Any other signal is its window's alone.
+    /// The window a signal sent to `id` goes to. The files the system or another copy of the
+    /// program gives go to the front document window, whichever they were sent to: the person
+    /// looks at that one, and the setting "Open Files In" is asked there
+    /// (`Driver::open_outside`). A wake and the memory pressure are the whole application's, sent
+    /// to the first window, a wake also to an event's own: they go to `id` while it is open, then
+    /// to the front document window. `None` with none open. Any other signal is its window's alone.
     pub(crate) fn live(&self, id: W, signal: &Signal) -> Option<W> {
         match signal {
             Signal::Paths(_, OpenFrom::OpenUrls) => self.front(),
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Signal::Given(..) => self.front(),
             Signal::Wake | Signal::Pressure(_) if self.kind(id).is_none() => self.front(),
             _ => Some(id),
         }

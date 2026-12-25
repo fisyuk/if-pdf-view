@@ -23,7 +23,9 @@ use ifpdf_view_commands::jobs::Wake;
 use ifpdf_view_commands::reopen::{Again, Reopen, WindowPlace};
 use ifpdf_view_commands::timing::Parts;
 use ifpdf_view_commands::updates::UpdateState;
-use ifpdf_view_commands::{AppWindow, Chord, Invocation, Key, Mods, TextKey, WindowRequest};
+use ifpdf_view_commands::{
+    AppWindow, Chord, FilesIn, Invocation, Key, Mods, TextKey, WindowRequest,
+};
 use ifpdf_view_drawing::EngineRender;
 use imaging_wgpu::wgpu;
 use masonry::app::RenderRootSignal;
@@ -69,6 +71,10 @@ pub(crate) enum Signal {
     Reopen(Again),
     /// Paths that came together.
     Paths(Vec<PathBuf>, OpenFrom),
+    /// The files of a copy of the program started beside this one, and where to say whether they
+    /// are taken (`copies`). Dropped unanswered, it says they are not.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    Given(crate::copies::Request, std::sync::mpsc::Sender<bool>),
     /// A native menu's item was chosen: its id in the menus' core.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     Menu(String),
@@ -93,6 +99,9 @@ pub(crate) enum Signal {
     /// Draw the window past the toolkit, the first time showing it too (`own`).
     #[cfg(target_os = "windows")]
     Draw { first: bool },
+    /// Bring the window to the front, if it is shown by now ([`Driver::bring_forward`]).
+    #[cfg(target_os = "windows")]
+    Raise,
     /// Show the window: the toolkit has drawn its first frame.
     #[cfg(target_os = "windows")]
     Show,
@@ -271,6 +280,25 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     atlas::install();
     // As `run_with` does: our subscriber unless one is set.
     let _ = masonry::app::try_init_tracing();
+    let platform = Platform::current();
+    // The timing logs of files beside the arrangement's folder;
+    // none named: the log stays in memory.
+    let logs = crate::store::log_folder(&identity.id, platform, |name| std::env::var_os(name));
+    let state_folder = (logs.as_deref())
+        .and_then(std::path::Path::parent)
+        .map(PathBuf::from);
+    let arguments = crate::files(std::env::args_os().skip(1), cfg!(target_os = "macos"));
+    #[cfg(target_os = "linux")]
+    let mut token = activation_token();
+    #[cfg(target_os = "windows")]
+    let token: Option<String> = None;
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let updating = crate::copies::Updating::of(identity, state_folder.clone());
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let claim = match crate::copies::start(identity, &updating, &arguments, token.as_deref()) {
+        crate::copies::Start::Given => return Ok(()),
+        crate::copies::Start::Stay(claim) => claim,
+    };
     // On Windows the thread that runs the event loop is raised above the work.
     #[cfg(target_os = "windows")]
     crate::platform::priority::raise_interface_thread();
@@ -292,6 +320,17 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             }
         })
     };
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if let Some(claim) = claim {
+        let proxy = Mutex::new(proxy.clone());
+        claim.serve(move |request| {
+            let (reply, taken) = std::sync::mpsc::channel();
+            if let Ok(proxy) = proxy.lock() {
+                send(&proxy, main, Signal::Given(request, reply));
+            }
+            taken.recv().unwrap_or(false)
+        });
+    }
     // The focused window, which a native menu's event is sent to.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let cell = Arc::new(Mutex::new(main));
@@ -306,7 +345,6 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         });
     }
     let render = Arc::new(EngineRender);
-    let platform = Platform::current();
     let store = Store::of_application(&identity.id, platform);
     let folder =
         crate::store::extensions_folder(&identity.id, platform, |name| std::env::var_os(name));
@@ -335,15 +373,9 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         .as_deref()
         .and_then(std::path::Path::parent)
         .map(PathBuf::from);
-    // The timing logs of files beside the arrangement's folder;
-    // none named: the log stays in memory.
-    let logs = crate::store::log_folder(&identity.id, platform, |name| std::env::var_os(name));
     if logs.is_none() {
         tracing::info!("no log folder: the timing log is kept in memory only");
     }
-    let state_folder = (logs.as_deref())
-        .and_then(std::path::Path::parent)
-        .map(PathBuf::from);
     shell.set_log_folder(logs);
     // The recent files beside the logs' folder.
     shell.set_recent_file(crate::store::recent_file(&identity.id, platform, |name| {
@@ -396,6 +428,9 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     // The window of the start is the back one of those to make again ([`Driver::reopen`]).
     let place = (reopen.as_ref()).and_then(|again| again.windows.first()?.place);
     let attributes = kept_attributes(identity, place);
+    // Unspent, it leaves a busy pointer.
+    #[cfg(target_os = "linux")]
+    let attributes = with_token(attributes, token.take());
     // Hidden, so that the toolkit draws no first frame of its own before the renderer is
     // chosen: `Application::first_frames` draws it and shows the window.
     #[cfg(target_os = "windows")]
@@ -424,6 +459,10 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         state,
         driver: Driver {
             identity: identity.clone(),
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            updating,
+            #[cfg(target_os = "windows")]
+            raised: Vec::new(),
             shell,
             kinds: {
                 let mut kinds = Windows::new();
@@ -488,7 +527,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         ready: false,
         early: Vec::new(),
         drops: Vec::new(),
-        arguments: crate::files(std::env::args_os().skip(1), cfg!(target_os = "macos")),
+        arguments,
         modifiers: HashMap::new(),
         presses: HashMap::new(),
     };
@@ -539,6 +578,52 @@ fn with_identity(
     #[cfg(not(target_os = "linux"))]
     let _ = identity;
     attributes
+}
+
+/// The right to come to the front that the desktop gave with the start, taken out of the
+/// environment: a program started from here would inherit it.
+#[cfg(target_os = "linux")]
+fn activation_token() -> Option<String> {
+    use masonry_winit::winit::platform::startup_notify::reset_activation_token_env;
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty());
+    let name = match wayland {
+        true => "XDG_ACTIVATION_TOKEN",
+        false => "DESKTOP_STARTUP_ID",
+    };
+    let token = std::env::var(name).ok().filter(|token| !token.is_empty());
+    reset_activation_token_env();
+    token
+}
+
+/// The window made comes to the front by the `token`.
+#[cfg(target_os = "linux")]
+fn with_token(attributes: WindowAttributes, token: Option<String>) -> WindowAttributes {
+    use masonry_winit::winit::platform::startup_notify::WindowAttributesExtStartupNotify as _;
+    use masonry_winit::winit::window::ActivationToken;
+    match token {
+        Some(token) => attributes.with_activation_token(ActivationToken::from_raw(token)),
+        None => attributes,
+    }
+}
+
+/// Brings a window shown before to the front, if the system lets this process: else it flashes the
+/// window's taskbar button. Not winit's `focus_window`, which types an Alt press first: the menu
+/// bar and `platform::alt_hold` would hear it.
+#[cfg(target_os = "windows")]
+fn foreground(window: &Window) {
+    use masonry_winit::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    if window.is_minimized() == Some(true) {
+        window.set_minimized(false);
+    }
+    if let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) {
+        // SAFETY: a window of this thread; a wrong one the call only refuses.
+        #[allow(unsafe_code)]
+        let front = unsafe { SetForegroundWindow(handle.hwnd.get() as _) };
+        if front == 0 {
+            tracing::info!("the system did not bring the window to the front");
+        }
+    }
 }
 
 /// The program's icon on the window's title bar and taskbar button: the icon resource of
@@ -703,6 +788,12 @@ impl Application {
                     .handle_window_event(event_loop, handle, redraw, &mut self.driver);
             }
             self.signal(event_loop, id, Signal::Show);
+        }
+        // Where the toolkit draws, it has shown a later window itself.
+        let windows = &self.driver.windows;
+        (self.driver.raised).retain(|id| windows.contains_key(id));
+        for id in self.driver.raised.clone() {
+            self.signal(event_loop, id, Signal::Raise);
         }
     }
 
@@ -1163,6 +1254,12 @@ fn help_picture(
 struct Driver {
     /// Who the application is, for the About window.
     identity: Identity,
+    /// Whether an update is under way, when another copy gives its files.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    updating: crate::copies::Updating,
+    /// The windows made for files from outside, to come to the front once they are shown.
+    #[cfg(target_os = "windows")]
+    raised: Vec<WindowId>,
     shell: Shell,
     /// Every window by kind, the front document window and the routing.
     kinds: Windows<WindowId>,
@@ -1337,7 +1434,7 @@ impl Driver {
     fn ask(&mut self, request: WindowRequest, ctx: &mut DriverCtx<'_>) {
         match request {
             WindowRequest::NewWindow => {
-                self.new_window(ctx);
+                self.new_window(None, ctx);
             }
             WindowRequest::Close(window) => {
                 if let Some(id) = self.masonry_window(window) {
@@ -2053,14 +2150,19 @@ impl Driver {
     }
 
     /// A new document window beside the front one, as large ([`place::beside`]); the system gives it
-    /// the focus as it shows.
+    /// the focus as it shows, on Linux by the activation `token`.
     fn new_window(
         &mut self,
+        token: Option<String>,
         ctx: &mut DriverCtx<'_>,
     ) -> Option<(WindowId, ifpdf_view_commands::WindowId)> {
         let front = self.kinds.front()?;
         let (size, at) = place::beside(ctx.window(front).handle());
         let attributes = document_attributes(&self.identity, size);
+        #[cfg(target_os = "linux")]
+        let attributes = with_token(attributes, token);
+        #[cfg(not(target_os = "linux"))]
+        let _ = token;
         let made = self.document_window(attributes, at, ctx);
         #[cfg(target_os = "linux")]
         self.asked.insert(
@@ -2076,38 +2178,96 @@ impl Driver {
 
     /// Files opened from outside View, `front` the document window in front: there, or each in a window
     /// of its own ([`Shell::parted`], [`Windows::for_files`]), which comes to the front, the last
-    /// one's staying there.
-    fn open_outside(&mut self, front: WindowId, paths: &[PathBuf], ctx: &mut DriverCtx<'_>) {
-        let from = OpenFrom::OpenUrls;
-        let parts = self.shell.parted(paths);
+    /// one's staying there, on Linux by the activation `token`. No files, outside macOS: a window to
+    /// begin in, by the same rule.
+    fn open_outside(
+        &mut self,
+        front: WindowId,
+        (paths, from): (&[PathBuf], OpenFrom),
+        mut token: Option<String>,
+        ctx: &mut DriverCtx<'_>,
+    ) {
+        let macos = cfg!(target_os = "macos");
+        let none = !macos && paths.is_empty();
+        let parts = if none && self.shell.session().files_in() == FilesIn::NewWindow {
+            vec![Vec::new()]
+        } else {
+            self.shell.parted(paths)
+        };
         if parts.is_empty() {
-            if let Some(&window) = self.windows.get(&front) {
+            if let Some(&window) = self.windows.get(&front).filter(|_| !none) {
                 self.shell.open_paths(window, paths, from);
+            }
+            // macOS brings the program forward itself.
+            if !macos {
+                self.bring_forward(front, token, ctx);
             }
             return;
         }
         let places = (self.kinds).for_files(parts.len(), |window| self.shell.is_empty(window));
-        for (place, files) in places.into_iter().zip(&parts) {
+        for (at, (place, files)) in places.into_iter().zip(&parts).enumerate() {
+            let token = token.take_if(|_| at + 1 == parts.len());
             let taken = match place {
                 Some(id) => {
-                    let handle = ctx.window(id).handle();
-                    handle.set_minimized(false);
-                    handle.focus_window();
+                    self.bring_forward(id, token, ctx);
                     self.windows.get(&id).map(|window| (id, *window))
                 }
-                None => self.new_window(ctx),
+                None => self.new_window(token, ctx),
             };
             let Some((id, window)) = taken else {
                 return;
             };
+            #[cfg(target_os = "windows")]
+            if place.is_none() {
+                self.bring_forward(id, None, ctx);
+            }
             // The system's word comes later: the next new window stands beside this one.
             self.set_front(id);
             // Nor does the front one of the windows made again take the focus back.
             if let Some((held, _)) = &mut self.front_held {
                 *held = id;
             }
-            self.shell.open_paths(window, files, from);
+            if !files.is_empty() {
+                self.shell.open_paths(window, files, from);
+            }
         }
+    }
+
+    /// Brings a document window to the front with the focus, as far as the system lets this
+    /// process: on Wayland by the activation `token` alone, on Windows by the right the process
+    /// that gave the files passed on, and not before the window is shown.
+    fn bring_forward(&mut self, id: WindowId, token: Option<String>, ctx: &mut DriverCtx<'_>) {
+        let handle = ctx.window(id).handle();
+        #[cfg(target_os = "windows")]
+        {
+            self.raised.retain(|other| *other != id);
+            if handle.is_visible() == Some(false) {
+                self.raised.push(id);
+            } else {
+                foreground(handle);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            handle.set_minimized(false);
+            handle.focus_window();
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(drops), Some(token)) = (&self.drops, token) {
+            drops.activate(id, token);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = token;
+    }
+
+    /// Whether the files of another copy are taken now: the start still waits, and this copy neither
+    /// ends nor is being updated, for then the files would go with it.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn takes(&self, request: &crate::copies::Request) -> bool {
+        request.is_in_time()
+            && !self.exit
+            && *self.shell.session().update_state() != UpdateState::Starting
+            && !self.updating.is_under_way()
     }
 
     /// The windows of the last run made again: from the back one, which `first`, the window of the
@@ -3296,6 +3456,13 @@ impl AppDriver for Driver {
                     ctx.window(id).handle().set_visible(true);
                     return;
                 }
+                #[cfg(target_os = "windows")]
+                Signal::Raise => {
+                    if self.raised.contains(&id) {
+                        self.bring_forward(id, None, ctx);
+                    }
+                    return;
+                }
                 Signal::Wake => {
                     self.shell.poll();
                 }
@@ -3408,7 +3575,25 @@ impl AppDriver for Driver {
                 }
                 Signal::Bind => self.bind(id, ctx),
                 Signal::Reopen(again) => self.reopen(id, &again, ctx),
-                Signal::Paths(paths, OpenFrom::OpenUrls) => self.open_outside(id, &paths, ctx),
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                Signal::Given(request, reply) => {
+                    // The answer first: the start waits for it.
+                    let takes = self.takes(&request);
+                    let told = reply.send(takes);
+                    if !takes || told.is_err() {
+                        return;
+                    }
+                    let files = (&request.paths[..], OpenFrom::OpenUrls);
+                    self.open_outside(id, files, request.token, ctx);
+                }
+                Signal::Paths(paths, OpenFrom::OpenUrls) => {
+                    self.open_outside(id, (&paths, OpenFrom::OpenUrls), None, ctx);
+                }
+                // The file manager of Linux gives all the files chosen to one start.
+                #[cfg(not(target_os = "macos"))]
+                Signal::Paths(paths, OpenFrom::CommandLine) => {
+                    self.open_outside(id, (&paths, OpenFrom::CommandLine), None, ctx);
+                }
                 Signal::Paths(paths, from) => {
                     if let Some(&window) = self.windows.get(&id) {
                         self.shell.open_paths(window, &paths, from);

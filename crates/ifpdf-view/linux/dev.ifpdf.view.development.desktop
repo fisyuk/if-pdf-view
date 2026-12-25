@@ -4,5 +4,6 @@ Name=ifPDF View
 Exec=ifpdf-view %F
 TryExec=ifpdf-view
 Terminal=false
+StartupNotify=true
 MimeType=application/pdf;
 Categories=Graphics;Viewer;

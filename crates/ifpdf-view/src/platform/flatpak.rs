@@ -18,7 +18,7 @@ const PORTAL: &str = "org.freedesktop.portal.Flatpak";
 const PLACE: &str = "/org/freedesktop/portal/Flatpak";
 const MONITOR: &str = "org.freedesktop.portal.Flatpak.UpdateMonitor";
 /// Written by Flatpak, not by the program.
-const INFO: &str = "/.flatpak-info";
+pub(crate) const INFO: &str = "/.flatpak-info";
 /// `Spawn`'s flag "latest version".
 const LATEST: u32 = 2;
 /// The first version of the portal that has `CreateUpdateMonitor`.
