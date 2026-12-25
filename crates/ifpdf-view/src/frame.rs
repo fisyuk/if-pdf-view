@@ -4130,6 +4130,96 @@ pub(crate) mod tests {
         }
     }
 
+    /// A section with one wide field, which runs nothing that matters.
+    struct Wide;
+
+    impl Panel for Wide {
+        fn spec(&self) -> PanelSpec {
+            PanelSpec::side("test.wide.all")
+        }
+
+        fn content(&self, _: &PanelView<'_>) -> Content {
+            Content::Entry {
+                label: plain("Note"),
+                list: plain("Notes"),
+                value: plain(""),
+                takes: ifpdf_view_commands::Takes::Words,
+                rows: vec![vec![ifpdf_view_commands::EntryRow {
+                    label: plain("One"),
+                    note: None,
+                    chosen: false,
+                    run: count(),
+                }]],
+                tabs: None,
+                run: count(),
+                key: "note".to_string(),
+                wide: true,
+                entered: None,
+                focus: false,
+            }
+        }
+    }
+
+    impl Extension for Wide {
+        fn name(&self) -> &'static str {
+            "wide"
+        }
+
+        fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+            r.command(Count(Arc::default()))?;
+            r.panel(Box::new(Wide))?;
+            r.texts(
+                Language::ENGLISH,
+                "panel-test-wide-all = Wide\ncommand-test-count = Count\n",
+            )
+        }
+    }
+
+    /// a wide field of a section is as wide as its room at the side panel's least width
+    /// and 250 at the usual one, back again at the least; its chevron stays inside. Defects: the
+    /// width taken as it is; the narrow one kept after the panel is wide again.
+    #[test]
+    fn a_wide_field_keeps_to_its_room() {
+        let mut bench = bench_with(Arc::new(EngineRender), 1200, 750, &[&Wide]);
+        let [usual, least, _] = ifpdf_view_commands::SIDE_WIDTH;
+        let field = |bench: &Bench| {
+            let mut found = bench.state.bound.iter().filter_map(|(part, id, _)| {
+                let widget = bench.harness.get_widget_with_id(*id);
+                widget.downcast::<ZoomField>()?;
+                (*part == Part::Sections).then_some(*id)
+            });
+            let one = found.next().expect("the section's field");
+            assert!(found.next().is_none(), "one field");
+            one
+        };
+        // The field's box: its input, not the widget the section stretches to its room.
+        let boxed = |bench: &Bench, id: WidgetId| {
+            let input = bench.harness.get_widget_with_id(id).children()[0].id();
+            rect(bench, input)
+        };
+        for width in [least, usual, least] {
+            let settings = json!({ "place": "side", "width": width });
+            run(&mut bench, WINDOW_WIDTH.as_str(), settings);
+            ran(&mut bench);
+            let id = field(&bench);
+            let at = boxed(&bench, id);
+            let side = rect(&bench, bench.harness.get_widget(SIDE).id());
+            let room = bench.state.side_rect.get();
+            assert!(at.x1 <= side.x1.min(room.x1), "{width}: {at:?} in {side:?}");
+            if width == usual {
+                assert_eq!(at.width(), 250.0, "{width}");
+            } else {
+                assert!(at.width() < 250.0, "{width}: {at:?}");
+            }
+            let chevron = bench.harness.get_widget_with_id(id).children()[1].id();
+            let chevron = rect(&bench, chevron);
+            assert!(
+                at.x0 <= chevron.x0 && chevron.x1 <= at.x1,
+                "{width}: the chevron at {chevron:?} is outside the field at {at:?}"
+            );
+        }
+    }
+
     struct Probing(Arc<AtomicUsize>);
 
     impl Extension for Probing {

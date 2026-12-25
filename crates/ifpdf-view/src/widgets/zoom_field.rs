@@ -170,6 +170,8 @@ pub(crate) struct ZoomField {
     chevron: Option<WidgetPod<Chevron>>,
     /// The width it stands in: a choice's is its place's where that is less than what it wants.
     width: f64,
+    /// A note's field: the width it wants, which it stands in where its room holds that.
+    full: Option<f64>,
     /// A choice's: the width its widest value asks for, measured once for a list.
     wants: Option<f64>,
     /// The page field's: the digits its width is measured by.
@@ -224,6 +226,13 @@ impl ZoomField {
     /// The field `width` wide, for a tool's bar: a note's and the field of degrees.
     pub(crate) fn wide(mut self, width: f64) -> Self {
         self.width = width;
+        self
+    }
+
+    /// A field that is its own width where its room holds that, and as wide as its room where it
+    /// does not: a note's in a narrow side panel.
+    pub(crate) fn yielding(mut self) -> Self {
+        self.full = Some(self.width);
         self
     }
 
@@ -331,8 +340,10 @@ impl ZoomField {
         let input = NewWidget::new(input).with_props(Padding {
             // The text's baseline as the status line's, the caret inside the border.
             top: 3.0.px(),
-            // The input is cut at this inside: the zoom field's caret stands whole in it.
-            bottom: if of == Of::Zoom { 1.0 } else { 3.0 }.px(),
+            // The input is cut at this inside, so it reaches the border: a line is higher than
+            // the 16 that an even padding leaves, and the tails of letters, with a gray name's
+            // own cut, would lose their last rows.
+            bottom: 0.0.px(),
             left: 6.0.px(),
             right: list.map_or(6.0, |_| CHEVRON).px(),
         });
@@ -346,6 +357,7 @@ impl ZoomField {
                 NewWidget::new(Chevron { name, over: true }).to_pod()
             }),
             width: if of == Of::Tool { ENTRY } else { WIDTH },
+            full: None,
             wants: None,
             digits: None,
             given,
@@ -986,6 +998,11 @@ impl Widget for ZoomField {
             }
             .px();
         }
+        if axis == Axis::Horizontal
+            && let (Some(full), LenReq::FitContent(space)) = (self.full, len_req)
+        {
+            return full.min(space.get()).px();
+        }
         if let Some(split) = &mut self.split {
             let all = widest(ctx, &split.faces).ceil();
             split.before = FACE + all - widest(ctx, [&self.given]).ceil();
@@ -997,7 +1014,7 @@ impl Widget for ZoomField {
             self.width = widest(ctx, texts).ceil() + BESIDE;
         }
         match axis {
-            Axis::Horizontal => self.width.px(),
+            Axis::Horizontal => self.full.unwrap_or(self.width).px(),
             Axis::Vertical => (HEIGHT + 2.0 * self.top).px(),
         }
     }
@@ -1005,6 +1022,9 @@ impl Widget for ZoomField {
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
         if let Some(wanted) = self.wanted(ctx) {
             self.width = wanted.min(size.width);
+        }
+        if let Some(full) = self.full {
+            self.width = full.min(size.width);
         }
         if let Some(input) = &mut self.input {
             ctx.run_layout(input, Size::new(self.width, HEIGHT));
@@ -1445,7 +1465,123 @@ impl Subwindow for ZoomList {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use masonry::accesskit::{Node, Role};
+    use masonry::core::{
+        AccessCtx, ChildrenIds, LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PropertiesRef,
+        RegisterCtx, Widget, WidgetPod,
+    };
+    use masonry::imaging::Painter;
+    use masonry::kurbo::{Axis, Point, Size};
+    use masonry::layout::{LenReq, Length};
+    use masonry::properties::ContentColor;
+    use masonry::theme::{self, default_property_set};
+    use masonry::widgets::Label;
+    use masonry_testing::{TestHarness, TestHarnessParams};
+
+    use super::{ZoomField, parse};
+
+    /// A label at `at` on the ground of a text input, with no clip: the text as it is drawn.
+    struct Bare {
+        at: Point,
+        label: WidgetPod<Label>,
+    }
+
+    impl Widget for Bare {
+        type Action = masonry::core::NoAction;
+
+        fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+            ctx.register_child(&mut self.label);
+        }
+
+        fn measure(
+            &mut self,
+            _: &mut MeasureCtx<'_>,
+            _: &PropertiesRef<'_>,
+            _: Axis,
+            _: LenReq,
+            _: Option<Length>,
+        ) -> Length {
+            Length::ZERO
+        }
+
+        fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _: &PropertiesRef<'_>, _: Size) {
+            ctx.run_layout(&mut self.label, Size::new(200.0, 30.0));
+            ctx.place_child(&mut self.label, self.at);
+        }
+
+        fn paint(
+            &mut self,
+            ctx: &mut PaintCtx<'_>,
+            _: &PropertiesRef<'_>,
+            painter: &mut Painter<'_>,
+        ) {
+            painter
+                .fill(ctx.content_box(), theme::TEXT_BACKGROUND_COLOR)
+                .draw();
+        }
+
+        fn accessibility_role(&self) -> Role {
+            Role::GenericContainer
+        }
+
+        fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+        fn children_ids(&self) -> ChildrenIds {
+            ChildrenIds::from_slice(&[self.label.id()])
+        }
+    }
+
+    /// the letters with tails, typed or said in gray in an empty field, have under the
+    /// baseline every row that the same text has in a label with no clip, at scale 1 and 2. Defect:
+    /// a row of the tails cut.
+    #[test]
+    fn a_field_keeps_the_tails_of_letters() {
+        const TEXT: &str = "gpqyj рцущд";
+        for scale in [1.0, 2.0] {
+            for empty in [false, true] {
+                let params = || {
+                    let mut params = TestHarnessParams::default();
+                    params.window_size = (200, 40).into();
+                    params.scale_factor = scale;
+                    params.root_padding = 0;
+                    params
+                };
+                let given = if empty { "" } else { TEXT };
+                let field = ZoomField::entry(TEXT, "", given.to_string(), Vec::new()).wide(150.0);
+                let field = NewWidget::new(field);
+                let mut field = TestHarness::create_with(default_property_set(), field, params());
+
+                let mut label = NewWidget::new(Label::new(TEXT));
+                if empty {
+                    label = label.with_props(ContentColor::new(theme::PLACEHOLDER_COLOR));
+                }
+                // Where the text area of the field stands: inside the border and the padding.
+                let bare = Bare {
+                    at: Point::new(7.0, 4.0),
+                    label: label.to_pod(),
+                };
+                let bare = NewWidget::new(bare);
+                let mut bare = TestHarness::create_with(default_property_set(), bare, params());
+
+                let (field, bare) = (field.render(), bare.render());
+                let px = |logical: f64| (logical * scale) as u32;
+                let ground = *bare.get_pixel(px(180.0), px(10.0));
+                // The border's line stands under the last row.
+                let mut tails = 0;
+                for y in px(4.0)..px(23.0) {
+                    for x in px(7.0)..px(100.0) {
+                        let (ours, theirs) = (field.get_pixel(x, y), bare.get_pixel(x, y));
+                        assert_eq!(ours, theirs, "scale {scale}, empty {empty}: at {x}, {y}");
+                        tails += u32::from(y >= px(19.0) && *theirs != ground);
+                    }
+                }
+                assert!(tails > 0, "scale {scale}: the label has tails");
+                let under = (px(23.0)..px(30.0))
+                    .any(|y| (px(7.0)..px(100.0)).any(|x| *bare.get_pixel(x, y) != ground));
+                assert!(!under, "scale {scale}: the tails end within the box");
+            }
+        }
+    }
 
     /// typed text to a percentage.
     #[test]

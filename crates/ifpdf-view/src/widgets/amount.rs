@@ -187,7 +187,7 @@ fn input(given: &str) -> (NewWidget<TextInput>, WidgetId) {
     let area = NewWidget::new(TextArea::new_editable(given).with_text_alignment(TextAlign::End));
     let id = area.id();
     let input = NewWidget::new(TextInput::from_text_area(area)).with_props(Padding {
-        // As the zoom field's.
+        // The top as the zoom field's; this input is not cut, so the bottom may stay even.
         top: 3.0.px(),
         bottom: 3.0.px(),
         left: 6.0.px(),

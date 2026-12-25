@@ -1195,7 +1195,7 @@ pub(crate) fn build(
             let field = ZoomField::entry(&name, &list, given, rows).with_tabs(tabs);
             let field = match takes {
                 Takes::Angle { .. } => field.wide(DEGREES),
-                _ if *wide => field.wide(NOTE_FIELD),
+                _ if *wide => field.wide(NOTE_FIELD).yielding(),
                 _ => field,
             };
             let field = NewWidget::new(field);
