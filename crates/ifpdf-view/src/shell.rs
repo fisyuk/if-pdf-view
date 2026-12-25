@@ -5114,6 +5114,7 @@ mod tests {
         declaration.settings_tabs = vec![wire::SettingsTabDecl {
             id: "tally.tab".to_string(),
             title: "tally-name".to_string(),
+            own_tab: false,
         }];
         let own = Arc::clone(tally);
         registrar

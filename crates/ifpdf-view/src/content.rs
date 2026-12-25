@@ -38,9 +38,9 @@ use ifpdf_view_extension::Level;
 use masonry::TextAlign;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
-    AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerButton,
-    PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, Update, UpdateCtx, Widget, WidgetId,
-    WidgetPod,
+    AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx,
+    PointerButton, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, Update, UpdateCtx,
+    Widget, WidgetId, WidgetPod,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Rect, Size};
@@ -48,8 +48,8 @@ use masonry::layout::{AsUnit, Dim, LayoutSize, LenDef, LenReq, Length};
 use masonry::parley::{OverflowWrap, StyleProperty};
 use masonry::properties::types::{CrossAxisAlignment, MainAxisAlignment};
 use masonry::properties::{Background, ContentColor, Dimensions, Gap, LineBreaking, Padding};
-use masonry::theme::ZYNC_800;
-use masonry::widgets::{Button, Checkbox, CheckboxToggled, Flex, Label, SizedBox};
+use masonry::theme::{DISABLED_TEXT_COLOR, ZYNC_800};
+use masonry::widgets::{Align, Button, Checkbox, CheckboxToggled, Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
 use crate::widgets::amount::{Amount, Typed, number};
@@ -1638,12 +1638,46 @@ pub(crate) fn build(
                 [Content::Mark { icon, .. }, Content::Button { .. }]
                     if *icon == Icon::NONE && run.is_none() && tree.is_none()
             );
+            // The buttons of an extension's pages of settings behind its switch.
+            let owner = match &items[..] {
+                [
+                    Content::Mark { label, .. },
+                    Content::Toggle { .. },
+                    Content::Button { .. },
+                    ..,
+                ] => Some(text(texts, label)),
+                _ => None,
+            };
             let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
                     line = line.with_fixed_spacer(4.0.px());
                 }
                 line = match item {
+                    // The switch takes what the buttons at the row's right end leave, a longer name
+                    // cut there.
+                    Content::Toggle {
+                        label,
+                        on,
+                        run,
+                        enabled,
+                    } if owner.is_some() => {
+                        let (label, state) = (text(texts, label), (*on, *enabled));
+                        let switch = toggle(&label, state, run, LineBreaking::Clip, bound);
+                        line.with(NewWidget::new(Align::left(switch)), 1.0)
+                    }
+                    Content::Button {
+                        label,
+                        run,
+                        enabled,
+                    } if owner.is_some() => {
+                        let shown = text(texts, label);
+                        // Whose settings it opens, for a screen reader: many rows have one alike.
+                        let said = (owner.as_ref()).map(|owner| format!("{shown}, {owner}"));
+                        let (button, id) = low_button(shown, said.unwrap_or_default(), *enabled);
+                        bound.push((id, Bound::Run(run.clone())));
+                        line.with_fixed(button)
+                    }
                     // A first empty mark stands for a missing eye, before a switch for a
                     // missing icon, so that the switches of a list stand in one column.
                     Content::Mark { icon, .. } if index == 0 && *icon == Icon::NONE => {
@@ -1760,6 +1794,81 @@ fn low(
     let button = NewWidget::new(SizedBox::new(button).height(24.0.px()));
     let line = Flex::row().with_fixed(button);
     NewWidget::new(line).with_props(Gap::ZERO).erased()
+}
+
+/// A text button as high as a line of 24, as [`low`]'s, `said` its name for a screen reader; its
+/// widget and the button's own id.
+pub(crate) fn low_button(
+    shown: String,
+    said: String,
+    enabled: bool,
+) -> (NewWidget<SizedBox>, WidgetId) {
+    let label = Label::new(shown).accessibility_hidden(true);
+    let label = NewWidget::new(label).with_props(LineBreaking::Clip);
+    let label = match enabled {
+        true => label,
+        false => label.with_props(ContentColor::new(DISABLED_TEXT_COLOR)),
+    };
+    let label = label.to_pod();
+    let mut button = NewWidget::new(Button::new(NewWidget::new(Said { label, said })))
+        .with_props(Padding::from_vh(0.0.px(), 8.0.px()))
+        .disabled(!enabled);
+    if !enabled {
+        button = button.with_props(Background::Color(ZYNC_800));
+    }
+    let id = button.id();
+    let button = NewWidget::new(SizedBox::new(button).height(24.0.px()));
+    (button, id)
+}
+
+/// A text a screen reader hears as `said`: a button is named by what it holds.
+struct Said {
+    label: WidgetPod<Label>,
+    said: String,
+}
+
+impl Widget for Said {
+    type Action = NoAction;
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.label);
+    }
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        cross: Option<Length>,
+    ) -> Length {
+        let context = LayoutSize::maybe(axis.cross(), cross);
+        ctx.compute_length(&mut self.label, len_req.into(), context, axis, cross)
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _: &PropertiesRef<'_>, size: Size) {
+        ctx.run_layout(&mut self.label, size);
+        ctx.place_child(&mut self.label, Point::ORIGIN);
+        ctx.derive_baselines(&self.label);
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::Label
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        node.set_value(self.said.clone());
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.label.id()])
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("Said", id = id.trace())
+    }
 }
 
 /// A checkbox with its text, broken as `breaking` says, bound to `run`; `on`, and `enabled`: not,

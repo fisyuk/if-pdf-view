@@ -814,6 +814,7 @@ impl wire::Guest for Numbers {
             settings_tabs: vec![wire::SettingsTabDecl {
                 id: ACME.to_string(),
                 title: "acme-tab".to_string(),
+                own_tab: false,
             }],
             ..Default::default()
         }

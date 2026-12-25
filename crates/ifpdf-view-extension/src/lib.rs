@@ -164,7 +164,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 17);
+pub const INTERFACE: (u16, u16) = (0, 18);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -396,8 +396,9 @@ pub struct Declaration {
     /// declares it.
     #[serde(default)]
     pub opacity: bool,
-    /// Its tabs of the Settings window ([`Request::SettingsTab`]), behind View's own and those of
-    /// the extensions registered before it; an id outside the form or taken is refused at
+    /// Its pages of settings in the Settings window ([`Request::SettingsTab`]): each opens by a button
+    /// in the extension's row of the Extensions tab, or stands in the window's row of tabs where it
+    /// asks for it ([`SettingsTabDecl::own_tab`]). An id outside the form or taken is refused at
     /// registration, as is any of an outside extension.
     #[serde(default)]
     pub settings_tabs: Vec<SettingsTabDecl>,
@@ -420,15 +421,20 @@ pub struct ModeDecl {
     pub icon: Icon,
 }
 
-/// A tab of the Settings window: its id, of the form of a command's, which `app.settings` takes to
-/// show it; its title, a message of the extension's own tables, a short one: View's own tabs and
-/// those of its built-in extensions fill a line of the window's least width, 640, and a module's
-/// stand in a second.
+/// A page of an extension's settings in the Settings window: its id, of the form of a command's,
+/// which `app.settings` takes to show it; its title, a message of the extension's own tables, a
+/// short one. The title names the page's button where the extension has more than one behind its row,
+/// and its tab where it has one of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsTabDecl {
     pub id: String,
     pub title: String,
+    /// It stands in the window's row of tabs, behind View's own and those of the extensions
+    /// registered before it: for settings of the whole program, not of one tool. Without it the page
+    /// opens by a button in the extension's row of the Extensions tab.
+    #[serde(default)]
+    pub own_tab: bool,
 }
 
 /// The sizes an extension gives the Size Gauge: the tabs of its list, `chosen` the one shown.
@@ -3446,6 +3452,20 @@ mod tests {
             package,
             format!("ifpdf:view-extension@{};", package_version())
         );
+    }
+
+    /// A declaration written before 0.18 names no place of its pages of settings: behind the row.
+    #[test]
+    fn a_page_of_settings_with_no_place_stands_behind_the_row() {
+        let mut written = serde_json::to_value(Declaration::default()).expect("it is written");
+        written["settings_tabs"] = serde_json::json!([{ "id": "shop.settings", "title": "shop" }]);
+        let read: Declaration = serde_json::from_value(written).expect("it is read");
+        let page = SettingsTabDecl {
+            id: "shop.settings".to_string(),
+            title: "shop".to_string(),
+            own_tab: false,
+        };
+        assert_eq!(read.settings_tabs, [page]);
     }
 
     /// a native value has no JSON, as a query and as an answer, either way;

@@ -3130,6 +3130,37 @@ fn a_page_of_lines_is_drawn_once_and_a_pdf_as_ever() {
     }
 }
 
+/// The page made of a drawing and the same page opened as a PDF, unsmoothed, in one session, whichever
+/// is first: the tiles of the drawing carry its lines, those of the PDF none. Defect: one key for
+/// both, so the stepped tiles of the PDF are taken from the cache for the drawing.
+#[test]
+fn a_drawing_and_its_pdf_share_no_tile() {
+    let entities = "0 LINE,8 Cuts,62 1,10 0,20 0,11 4,21 3,";
+    let drawing = dxf(Some(1), ["0 LAYER,2 Cuts,70 0,62 7,", "", entities]);
+    let pdf = made_of(&drawing);
+    for drawing_first in [false, true] {
+        let mut bench = Bench::wrapped("apart", &Arc::default());
+        let (w, of_pdf) = (bench.window, bench.window());
+        bench.run(of_pdf, "view.smoothing.set", json!({ "mode": "off" }));
+        let mut files = [(of_pdf, "a.pdf", &pdf), (w, "a.dxf", &drawing)];
+        if drawing_first {
+            files.reverse();
+        }
+        for (window, name, bytes) in files {
+            bench.open(window, name, bytes);
+            bench.settle();
+        }
+        for (window, lines) in [(w, true), (of_pdf, false)] {
+            let tiles = bench.tiles(window);
+            assert!(tiles.iter().all(|tile| tile.key.k == 1));
+            assert!(
+                tiles.iter().all(|tile| tile.lines.is_some() == lines),
+                "the drawing first: {drawing_first}, lines: {lines}"
+            );
+        }
+    }
+}
+
 
 
 
@@ -3237,7 +3268,9 @@ fn a_drawing_follows_its_background() {
         })
     };
     let tab = |bench: &Bench| {
-        let (tab, _) = (bench.session.settings_tabs().pop()).expect("the tab");
+        let tab = (bench.session.settings_pages().pop())
+            .expect("the page")
+            .tab;
         assert_eq!(tab.id(), "dxf.background");
         let Content::List(rows) = bench.session.settings_content(tab, None) else {
             panic!("the rows");

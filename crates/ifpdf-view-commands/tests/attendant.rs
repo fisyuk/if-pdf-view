@@ -387,6 +387,7 @@ fn tab(id: &str, title: &str) -> wire::SettingsTabDecl {
     wire::SettingsTabDecl {
         id: id.to_string(),
         title: title.to_string(),
+        own_tab: false,
     }
 }
 

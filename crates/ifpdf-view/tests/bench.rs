@@ -1161,6 +1161,7 @@ impl wire::Guest for Rolls {
             settings_tabs: vec![wire::SettingsTabDecl {
                 id: TAB.to_string(),
                 title: "stock-name".to_string(),
+                own_tab: false,
             }],
             ..Default::default()
         }
@@ -1361,9 +1362,9 @@ fn one_ran(bench: &mut Bench) -> (String, Value) {
     (run.id.clone(), run.settings.clone())
 }
 
-/// a module's tab in the settings window, opened as a user's command does. Its
+/// a module's page in the settings window, opened as a user's command does. Its
 /// button's requests are read from the bench and the dialog's answer run by the test; the attendant
-/// has the news of the tab when a call returns.
+/// has the news of the page when a call returns.
 #[test]
 fn a_modules_tab_of_the_settings_window() {
     let shared = Stocked::default();
@@ -1408,7 +1409,13 @@ fn a_modules_tab_of_the_settings_window() {
     settings.click(settings.tab("memory"));
     assert_eq!(told(), [false]);
     assert_eq!(settings.find("stock.ask", &json!({})), []);
-    settings.click(settings.tab(TAB));
+    // The page stands behind the button of its extension's row.
+    settings.click(settings.tab("extensions"));
+    assert!(told().is_empty(), "the list is not the page");
+    let first = json!({ "id": "view.meter", "on": false });
+    let first = one(&settings.find("app.extension", &first));
+    settings.wheel(first, [0.0, -10_000.0]);
+    settings.click(one(&settings.find("app.settings", &json!({ "tab": TAB }))));
     assert_eq!(told(), [true]);
     settings.close();
     assert_eq!(told(), [false]);

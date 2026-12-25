@@ -118,6 +118,14 @@ pub struct OpacityField {
     pub step: [f64; 2],
 }
 
+/// A guest's page of settings ([`wire::SettingsTabDecl`]): its id, its title and whether it stands in
+/// the window's row of tabs.
+pub(crate) struct GuestTab {
+    pub(crate) id: &'static str,
+    pub(crate) title: Text,
+    pub(crate) own: bool,
+}
+
 /// A registered guest: its declaration's identity, the guest behind its lock and whether it is
 /// stopped.
 pub struct Hosted {
@@ -154,8 +162,8 @@ pub struct Hosted {
     opacity: bool,
     /// The ids of its commands.
     commands: Vec<String>,
-    /// Its tabs of the Settings window ([`wire::Declaration::settings_tabs`]): their ids and titles.
-    tabs: Vec<(&'static str, Text)>,
+    /// Its pages of settings ([`wire::Declaration::settings_tabs`]).
+    tabs: Vec<GuestTab>,
     /// The calls that may have changed its state: what its finders' pop-ups depend on.
     changes: std::sync::atomic::AtomicUsize,
     /// The icons of its answers kept for the process, counted: at most [`ICONS_MAX`].
@@ -185,8 +193,8 @@ impl Hosted {
         &self.about
     }
 
-    /// Its tabs of the Settings window, their ids and titles.
-    pub(crate) fn tabs(&self) -> &[(&'static str, Text)] {
+    /// Its pages of settings, in the order it declared them.
+    pub(crate) fn tabs(&self) -> &[GuestTab] {
         &self.tabs
     }
 
@@ -2991,7 +2999,11 @@ impl Registrar {
             tabs: (declaration.settings_tabs.iter())
                 .map(|tab| {
                     let title = Text::Key(TextKey::message(&tab.title));
-                    (keep(tab.id.clone()), title)
+                    GuestTab {
+                        id: keep(tab.id.clone()),
+                        title,
+                        own: tab.own_tab,
+                    }
                 })
                 .collect(),
             changes: Default::default(),
@@ -3281,7 +3293,7 @@ impl Registrar {
                     .arg("source", name));
             }
             let first = (self.guests().iter())
-                .find(|guest| guest.tabs().iter().any(|(own, _)| *own == id))
+                .find(|guest| guest.tabs().iter().any(|tab| tab.id == id))
                 .map(|guest| guest.id())
                 .or_else(|| tabs.contains(&id).then_some(name));
             if let Some(first) = first {

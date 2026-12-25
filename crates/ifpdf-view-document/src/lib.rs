@@ -121,7 +121,14 @@ impl Document {
     /// is, and [`Document::bytes`] and [`Document::file_hash`] are that file's.
     pub fn open_made(pdf: Vec<u8>, made: MadeOf) -> Result<Document, ifpdf_model::Error> {
         let opened = Document::open(pdf)?;
+        // Its lines are not the engine's, so its tiles are not those of the PDF opened as such.
+        let hash = if made.lines {
+            sha256(&[opened.hash.as_slice(), b"lines"].concat())
+        } else {
+            opened.hash
+        };
         Ok(Document {
+            hash,
             bytes: made.bytes,
             file_hash: made.hash,
             hash_time: opened.hash_time.saturating_add(made.hash_time),
@@ -184,8 +191,8 @@ impl Document {
     }
 
     /// The SHA-256 of the bytes the document was opened from, for a file that is not a PDF with its
-    /// reader's in it ([`format_hash`]), for a made PDF that of the PDF: the cache of its plates is
-    /// keyed by it, so another file's tiles are never shown for this one. What names the file itself is
+    /// reader's in it ([`format_hash`]), for a made PDF that of the PDF, with a word of its own where
+    /// the pages are of lines alone ([`MadeOf::lines`]): the cache of its plates is keyed by it, so another file's tiles are never shown for this one. What names the file itself is
     /// [`Document::file_hash`].
     pub fn hash(&self) -> [u8; 32] {
         self.hash

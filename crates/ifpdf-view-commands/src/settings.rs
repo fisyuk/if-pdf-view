@@ -762,8 +762,9 @@ impl Session {
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabSettings {
-    /// The tab to show: `view`, `log`, `language`, `memory`, `extensions` or the id of an
-    /// extension's; left out, the window opens on its first and keeps the one it shows.
+    /// The tab to show: `view`, `log`, `memory`, `methods`, `extensions`, or the id of a page of an
+    /// extension's settings; `language` is the top of `view`. Left out, the window opens on its
+    /// first and keeps the one it shows.
     #[serde(default)]
     pub tab: Option<String>,
 }
@@ -988,23 +989,41 @@ impl Session {
         (guest.id() == id).then_some(tab)
     }
 
-    /// The tabs of the Settings window with their titles: View's own, then those of the extensions
-    /// that are on, in the order they registered. One stopped keeps its tab: there the user reads
-    /// why.
+    /// The Settings window's row of tabs with their titles: View's own, then those that ask to stand
+    /// there ([`ifpdf_view_extension::SettingsTabDecl::own_tab`]) of the extensions that are on, in the
+    /// order they registered. One stopped keeps its tab: there the user reads why.
     pub fn settings_tabs(&self) -> Vec<(SettingsTab, Text)> {
         let own = self.own_tabs().map(|tab| (tab, tab.title()));
         let on = (self.listing.guests.iter()).filter(|guest| self.extension_on(guest.id()));
         let modules = on.flat_map(|guest| {
-            (guest.tabs().iter()).map(|(id, title)| (SettingsTab::Module(id), title.clone()))
+            (guest.tabs().iter())
+                .filter(|tab| tab.own)
+                .map(|tab| (SettingsTab::Module(tab.id), tab.title.clone()))
         });
         own.chain(modules).collect()
+    }
+
+    /// The pages of settings behind the buttons of the Extensions tab, in the order their extensions
+    /// registered; those of an extension that is off or cannot be used too, which do not show.
+    pub fn settings_pages(&self) -> Vec<SettingsPage> {
+        (self.listing.guests.iter())
+            .flat_map(|guest| {
+                let on = self.extension_on(guest.id());
+                (guest.tabs().iter().filter(|tab| !tab.own)).map(move |tab| SettingsPage {
+                    tab: SettingsTab::Module(tab.id),
+                    extension: guest.id(),
+                    name: Text::Key(TextKey::message(&guest.about().name)),
+                    on,
+                })
+            })
+            .collect()
     }
 
     /// View's own tabs; the updates' only with a source of them.
     fn own_tabs(&self) -> impl Iterator<Item = SettingsTab> {
         let updates = self.has_updates();
         SettingsTab::ALL.into_iter().flat_map(move |tab| {
-            let after = (updates && tab == SettingsTab::Language).then_some(SettingsTab::Updates);
+            let after = (updates && tab == SettingsTab::Log).then_some(SettingsTab::Updates);
             [Some(tab), after].into_iter().flatten()
         })
     }
@@ -1027,10 +1046,13 @@ impl Session {
     }
 
     /// The tab `id` whether it can be shown or not, with the guest it is of; one of View's own has
-    /// none.
+    /// none. The language, a tab of its own once, is the first row of View.
     fn asked_tab(&self, id: &str) -> Option<(SettingsTab, Option<&Arc<Hosted>>)> {
         if let Some(own) = (SettingsTab::ALL.into_iter()).find(|tab| tab.id() == id) {
             return Some((own, None));
+        }
+        if id == LANGUAGE {
+            return Some((SettingsTab::View, None));
         }
         let (guest, id) = self.tab_guest(id)?;
         Some((SettingsTab::Module(id), Some(guest)))
@@ -1039,8 +1061,8 @@ impl Session {
     /// The guest whose tab `id` is, with the id as it keeps it.
     fn tab_guest(&self, id: &str) -> Option<(&Arc<Hosted>, &'static str)> {
         (self.listing.guests.iter()).find_map(|guest| {
-            let (own, _) = guest.tabs().iter().find(|(own, _)| *own == id)?;
-            Some((guest, *own))
+            let own = guest.tabs().iter().find(|tab| tab.id == id)?;
+            Some((guest, own.id))
         })
     }
 
@@ -1078,8 +1100,9 @@ impl Session {
     /// does for each built-in extension registered, in the palette's order, a module's in the place
     /// of the one it stands for; then a module's others in the order they registered, then what the
     /// program lacks; under "Other extensions", only when there is one, each outside extension
-    /// registered, then each refused. A part of an extension has no row. What cannot be used says
-    /// why in place of what it does, over the button of its action.
+    /// registered, then each refused. The first row ends with the buttons of the extension's pages of
+    /// settings, if it has any ([`Session::page_buttons`]). A part of an extension has no row. What
+    /// cannot be used says why in place of what it does, over the button of its action.
     fn extensions_content(&self) -> Vec<Content> {
         let mut list = Vec::new();
         let icon = |id: &str| self.listing.icons.get(id).copied().unwrap_or(Icon::NONE);
@@ -1097,7 +1120,11 @@ impl Session {
             }
             let line = self.stopped(id).unwrap_or(about);
             let switch = RowSwitch::At(self.extension_on(id));
-            self.extension_rows(id, icon(id), name, credit, line, switch)
+            let mut rows = self.extension_rows(id, icon(id), name, credit, line, switch);
+            if let Some(Content::Row { items, .. }) = rows.first_mut() {
+                items.extend(self.page_buttons(id));
+            }
+            rows
         };
         // A module's extension, or one from outside, whose credit names its version.
         let of_module = |guest: &Hosted| {
@@ -1172,6 +1199,26 @@ impl Session {
             Content::Note(key("settings-note-extensions")),
             Content::List(list),
         ]
+    }
+
+    /// The buttons of the pages of settings of the extension `id`, dimmed while it is off: "Settings…"
+    /// for the only one, the page's title for each of more.
+    fn page_buttons(&self, id: &str) -> Vec<Content> {
+        let Some(guest) = self.guest(id) else {
+            return Vec::new();
+        };
+        let pages: Vec<_> = guest.tabs().iter().filter(|tab| !tab.own).collect();
+        let only = pages.len() == 1;
+        (pages.into_iter())
+            .map(|page| Content::Button {
+                label: match only {
+                    true => Text::Key(TextKey::command_title(APP_SETTINGS)),
+                    false => page.title.clone(),
+                },
+                run: invocation(APP_SETTINGS, json!({ "tab": page.id })),
+                enabled: self.extension_on(id),
+            })
+            .collect()
     }
 
     /// The button under a row of the Extensions tab: what the user may do about it. Where the
@@ -1584,14 +1631,29 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(CacheClear)
 }
 
+/// The id `app.settings` takes for the choice of the language, the first row of View.
+const LANGUAGE: &str = "language";
+
+/// A page of an extension's settings behind a button of the Extensions tab
+/// ([`Session::settings_pages`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsPage {
+    pub tab: SettingsTab,
+    /// The extension's id.
+    pub extension: &'static str,
+    /// The extension's name.
+    pub name: Text,
+    /// It shows: its extension is on and can be used.
+    pub on: bool,
+}
+
 /// A tab of the Settings window: the window's own view state, not a command; what the window
-/// offers is [`Session::settings_tabs`].
+/// offers is [`Session::settings_tabs`] and, behind the Extensions tab, [`Session::settings_pages`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
     #[default]
     View,
     Log,
-    Language,
     /// The updates, only while the program has a source of them.
     Updates,
     Memory,
@@ -1604,11 +1666,10 @@ pub enum SettingsTab {
 
 impl SettingsTab {
     /// View's own tabs in the window's order, but [`SettingsTab::Updates`], which not every
-    /// program has: it stands after the language.
-    pub const ALL: [SettingsTab; 6] = [
+    /// program has: it stands after the log.
+    pub const ALL: [SettingsTab; 5] = [
         SettingsTab::View,
         SettingsTab::Log,
-        SettingsTab::Language,
         SettingsTab::Memory,
         SettingsTab::Methods,
         SettingsTab::Extensions,
@@ -1619,7 +1680,6 @@ impl SettingsTab {
         match self {
             SettingsTab::View => "view",
             SettingsTab::Log => "log",
-            SettingsTab::Language => "language",
             SettingsTab::Updates => "updates",
             SettingsTab::Memory => "memory",
             SettingsTab::Methods => "methods",
@@ -1830,9 +1890,9 @@ fn gib(bytes: u64) -> String {
 
 /// The longest of these lengths of the ruler's line that is at most `LINE_MOST` logical pixels.
 const LINE_MM: [f64; 3] = [100.0, 50.0, 25.0];
-/// The form's width while its scroll bar shows, less a little: 640 − 2 × 18 − 10 = 594.
+/// The form's width while its scroll bar shows, less a little: 720 − 2 × 18 − 10 = 674.
 ///
-const LINE_MOST: f64 = 590.0;
+const LINE_MOST: f64 = 670.0;
 
 impl Session {
     /// The View tab's Display Size rows: the display's line;
@@ -1935,11 +1995,29 @@ impl Session {
                     (name, invocation(UNITS, json!({ "unit": unit })))
                 });
                 let unit = Units::ALL.iter().position(|unit| *unit == self.units());
-                let mut rows = vec![setting(
-                    "settings-units",
-                    choice("settings-units", units.to_vec(), unit),
-                    None,
-                )];
+                let languages = LanguageChoice::ALL
+                    .iter()
+                    .map(|choice| {
+                        let run = invocation(APP_LANGUAGE, json!({ "language": choice.tag() }));
+                        (Text::Plain(choice.own_name().to_string()), run)
+                    })
+                    .collect();
+                let language = LanguageChoice::ALL
+                    .iter()
+                    .position(|choice| choice.tag() == start.language);
+                let mut rows = vec![
+                    // The first, for one who cannot read the window.
+                    setting(
+                        "settings-language",
+                        choice("settings-language", languages, language),
+                        None,
+                    ),
+                    setting(
+                        "settings-units",
+                        choice("settings-units", units.to_vec(), unit),
+                        None,
+                    ),
+                ];
                 rows.extend(self.display_rows(display));
                 rows.extend([
                     setting(
@@ -2022,23 +2100,6 @@ impl Session {
                         Some(key("settings-note-debug")),
                     ),
                 ]
-            }
-            SettingsTab::Language => {
-                let options = LanguageChoice::ALL
-                    .iter()
-                    .map(|choice| {
-                        let run = invocation(APP_LANGUAGE, json!({ "language": choice.tag() }));
-                        (Text::Plain(choice.own_name().to_string()), run)
-                    })
-                    .collect();
-                let chosen = LanguageChoice::ALL
-                    .iter()
-                    .position(|choice| choice.tag() == start.language);
-                vec![setting(
-                    "settings-language",
-                    choice("settings-language", options, chosen),
-                    None,
-                )]
             }
             SettingsTab::Updates => vec![
                 self.checks_row(),

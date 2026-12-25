@@ -1528,7 +1528,6 @@ command-app-cache-free = Free Cached Tiles on Document Close
 settings-title = Settings
 settings-tab-view = View
 settings-tab-log = Log
-settings-tab-language = Language
 settings-tab-updates = Updates
 settings-tab-memory = Memory
 settings-tab-methods = Printing Methods

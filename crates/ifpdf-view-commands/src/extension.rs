@@ -1944,9 +1944,9 @@ impl Registrar {
         &self.guests
     }
 
-    /// The ids of the tabs of the Settings window the guests declared, in order.
+    /// The ids of the pages of settings the guests declared, in order, wherever they stand.
     pub fn settings_tabs(&self) -> impl Iterator<Item = &'static str> + '_ {
-        (self.guests.iter()).flat_map(|guest| guest.tabs().iter().map(|(id, _)| *id))
+        (self.guests.iter()).flat_map(|guest| guest.tabs().iter().map(|tab| tab.id))
     }
 
     /// Lists a signed extension the loader refused, with its reason, for the Extensions tab;

@@ -789,8 +789,10 @@ impl SettingsBench<'_> {
         found(&own.harness, own.state.bound(), id, settings)
     }
 
-    /// The button of a tab: `view`, `log`, `language`, `memory`, `methods`, `extensions`, or a
-    /// module's id. Panics where the window has no such tab.
+    /// The button of a tab: `view`, `log`, `memory`, `methods`, `extensions`, or the id of a module's
+    /// that asks to stand in the row. Any other page of a module's settings opens by its button in
+    /// `extensions`, which [`SettingsBench::find`] gives by `app.settings` and `{ "tab": id }`; the
+    /// button back on the page runs `app.extensions`. Panics where the window has no such tab.
     #[track_caller]
     pub fn tab(&self, id: &str) -> Found {
         let row = self.own().harness.get_widget(settings_window::TABS);
@@ -1908,6 +1910,7 @@ command-acme-window = Board Window
                 settings_tabs: vec![wire::SettingsTabDecl {
                     id: ID.to_string(),
                     title: "acme-tab".to_string(),
+                    own_tab: false,
                 }],
                 ..Default::default()
             }

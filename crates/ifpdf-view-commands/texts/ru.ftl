@@ -1524,7 +1524,6 @@ command-app-cache-free = Очищать кэш документа при его 
 settings-title = Настройки
 settings-tab-view = Вид
 settings-tab-log = Журнал
-settings-tab-language = Язык
 settings-tab-updates = Обновления
 settings-tab-memory = Память
 settings-tab-methods = Способы печати

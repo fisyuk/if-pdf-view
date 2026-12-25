@@ -264,10 +264,11 @@ impl Bench {
         };
         (rows.iter())
             .filter_map(|row| match row {
-                Content::Row { items, .. } => match items.last() {
-                    Some(Content::Toggle { label, .. }) => Some(self.words("en", label)),
+                // Behind the switch may stand the buttons of its settings.
+                Content::Row { items, .. } => items.iter().find_map(|item| match item {
+                    Content::Toggle { label, .. } => Some(self.words("en", label)),
                     _ => None,
-                },
+                }),
                 _ => None,
             })
             .collect()
@@ -1361,6 +1362,7 @@ fn the_settings_open_at_a_tab_by_its_id() {
     own.settings_tabs = vec![wire::SettingsTabDecl {
         id: "shop.settings".to_string(),
         title: "shop-name".to_string(),
+        own_tab: false,
     }];
     let mut bench = bench(&[], &[own]);
     let till = Arc::new(Till::default());
@@ -1396,6 +1398,175 @@ fn the_settings_open_at_a_tab_by_its_id() {
     bench.session.poll(&bench.jobs);
     assert_eq!(ask(&mut bench, by_id), refused("extension.unavailable"));
     assert_eq!(bench.session.settings_asked(), before);
+}
+
+/// where an extension's pages of settings stand: one that asks for it in the row of tabs, the
+/// others behind the buttons of the extension's row in the list, one named "Settings…", more each by
+/// its title, and the tab `app.settings` gives for each. Off, the buttons are dimmed; stopped, they
+/// work; of one that cannot be used there are none.
+#[test]
+fn an_extensions_pages_stand_behind_its_row() {
+    let page = |id: &str, title: &str, own_tab| wire::SettingsTabDecl {
+        id: id.to_string(),
+        title: title.to_string(),
+        own_tab,
+    };
+    let table = |language: &str, ftl: &str| wire::TextTable {
+        language: language.to_string(),
+        ftl: ftl.to_string(),
+    };
+    let with = |id: &str, pages: &[wire::SettingsTabDecl]| {
+        let mut declaration = shop(id);
+        declaration.settings_tabs = pages.to_vec();
+        let name = format!("{id}-name = {id}\n");
+        // The first brings the shop's words, which are every extension's.
+        match id {
+            "one" => declaration.texts[0].ftl += &name,
+            _ => declaration.texts = vec![table("en", &name)],
+        }
+        declaration.about.name = format!("{id}-name");
+        declaration
+    };
+    // `none` has no page; `both` one of each kind.
+    let shops = [
+        with("one", &[page("one.page", "shop-name", false)]),
+        with(
+            "two",
+            &[
+                page("two.first", "shop-name", false),
+                page("two.second", "shop-about", false),
+            ],
+        ),
+        with(
+            "both",
+            &[
+                page("both.tab", "shop-name", true),
+                page("both.page", "shop-about", false),
+            ],
+        ),
+        with("none", &[]),
+    ];
+    let mut bench = bench(&[], &shops);
+    let till = Arc::new(Till::default());
+    (bench.r.availability(till.clone())).expect("the first");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+
+    let row = |bench: &Bench| -> Vec<&'static str> {
+        let tabs = bench.session.settings_tabs().into_iter();
+        tabs.map(|(tab, _)| tab.id())
+            .skip(SettingsTab::ALL.len())
+            .collect()
+    };
+    // The buttons of the row of `id`: their words, the tab each opens and whether it works.
+    let buttons = |bench: &Bench, id: &str| -> Vec<(String, String, bool)> {
+        let Content::List(tab) = (bench.session).settings_content(SettingsTab::Extensions, None)
+        else {
+            panic!("the tab is a list");
+        };
+        let Some(Content::List(rows)) = tab.last() else {
+            panic!("the tab's rows");
+        };
+        let items = rows.iter().find_map(|row| match row {
+            Content::Row { items, .. } => match &items[..] {
+                [_, Content::Toggle { run, .. }, buttons @ ..] if run.settings["id"] == id => {
+                    Some(buttons)
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        (items.expect("its row").iter())
+            .map(|item| match item {
+                Content::Button {
+                    label,
+                    run,
+                    enabled,
+                } => {
+                    assert_eq!(run.id, "app.settings");
+                    let tab = run.settings["tab"].as_str().expect("a tab").to_string();
+                    (bench.words("en", label), tab, *enabled)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let button = |words: &str, tab: &str, on| (words.to_string(), tab.to_string(), on);
+    let two = |on| {
+        vec![
+            button("Shop", "two.first", on),
+            button("Sells sizes", "two.second", on),
+        ]
+    };
+    let shown = |bench: &Bench, id: &str| -> Vec<bool> {
+        let pages = bench.session.settings_pages().into_iter();
+        let own = pages.filter(|page| page.extension == id);
+        own.map(|page| page.on).collect()
+    };
+    let ask = |bench: &mut Bench, tab: &str| {
+        let ran = bench.run("app.settings", json!({ "tab": tab }));
+        (ran.map(|_| bench.session.settings_asked().1.expect("a tab").id()))
+            .map_err(|error| error.code)
+    };
+
+    assert_eq!(row(&bench), ["both.tab"]);
+    let settings = |tab, on| vec![button("Settings…", tab, on)];
+    assert_eq!(buttons(&bench, "one"), settings("one.page", true));
+    assert_eq!(buttons(&bench, "two"), two(true));
+    assert_eq!(buttons(&bench, "both"), settings("both.page", true));
+    assert_eq!(buttons(&bench, "none"), []);
+    for tab in [
+        "one.page",
+        "two.first",
+        "two.second",
+        "both.tab",
+        "both.page",
+    ] {
+        assert_eq!(ask(&mut bench, tab), Ok(tab));
+    }
+
+    for id in ["two", "both"] {
+        (bench.run("app.extension", json!({ "id": id, "on": false }))).expect("off");
+    }
+    assert_eq!(row(&bench), [""; 0], "its tab goes with it");
+    assert_eq!(buttons(&bench, "two"), two(false), "dimmed");
+    assert_eq!(shown(&bench, "two"), [false, false]);
+    assert_eq!(ask(&mut bench, "two.second"), Err("extension.off"));
+
+    // Its answer to a page asked for is out of place, which stops it.
+    let page = (bench.session).settings_content(SettingsTab::Module("one.page"), None);
+    assert!(bench.stopped("one").is_some());
+    let again = (bench.session).settings_content(SettingsTab::Module("one.page"), None);
+    assert_eq!(page, again, "the page says why");
+    assert_eq!(buttons(&bench, "one"), settings("one.page", true));
+    assert_eq!(ask(&mut bench, "one.page"), Ok("one.page"));
+
+    till.hold(&["one"]);
+    bench.session.poll(&bench.jobs);
+    let Content::List(tab) = (bench.session).settings_content(SettingsTab::Extensions, None) else {
+        panic!("the tab is a list");
+    };
+    assert!(!format!("{tab:?}").contains("one.page"), "no button");
+    assert_eq!(shown(&bench, "one"), [false]);
+    assert_eq!(ask(&mut bench, "one.page"), Err("extension.unavailable"));
+}
+
+/// the choice of the language is the first row of View, where `app.settings` still leads by
+/// the id its tab had.
+#[test]
+fn the_language_is_the_first_row_of_view() {
+    let mut bench = bench(&[], &[]);
+    (bench.run("app.settings", json!({ "tab": "language" }))).expect("it is known");
+    assert_eq!(bench.session.settings_asked().1, Some(SettingsTab::View));
+    let Content::List(rows) = bench.session.settings_content(SettingsTab::View, None) else {
+        panic!("the tab is a list");
+    };
+    let Some(Content::Setting { control, .. }) = rows.first() else {
+        panic!("a setting");
+    };
+    let Content::Choice { options, .. } = &**control else {
+        panic!("a choice");
+    };
+    assert!(options.iter().all(|(_, run)| run.id == "app.language"));
 }
 
 /// What a guest that offers its panels by its own answer says, in the test's hand, and the panels

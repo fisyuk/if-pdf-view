@@ -1,21 +1,25 @@
 //! The Settings window: an application window
-//! with the tab row (View's own and behind them the
-//! extensions', `Session::settings_tabs`) and the shown tab's form, the session's `Content` built by `content::build`. At every round the
-//! shown tab's content is built and compared with the last: a change of shape (another tab,
-//! another language, another list of options) builds the body again with its bindings; a change
-//! of values alone sets them in place (a choice's chosen option, a toggle's state, a field's
-//! value, a note's text), so the focus stays where it was. What is in hand stays: a change
-//! waits while the body is pressed, a list of it is open or a text half typed ([`refresh`]), and
-//! after the body is built anew the focus is on the control it was on, or on a field that asks for it
-//! as it appears. The tab is the window's own
-//! view state, as the log window's chips are: it opens on View and keeps its tab while open.
+//! with the tab row (View's own and behind them those of the
+//! extensions that ask for one, `Session::settings_tabs`) and the shown tab's form, the session's
+//! `Content` built by `content::build`. A page of an extension's settings
+//! (`Session::settings_pages`) stands in place of the Extensions tab's list, under a head with the
+//! button back and the extension's name. At every round the shown tab's content is built
+//! and compared with the last: a change of shape (another tab, another language, another list of
+//! options) builds the body again with its bindings; a change of values alone sets them in place (a
+//! choice's chosen option, a toggle's state, a field's value, a note's text), so the focus stays
+//! where it was. What is in hand stays: a change waits while the body is pressed, a list
+//! of it is open or a text half typed ([`refresh`]), and after the body is built anew the focus is
+//! on the control it was on, or on a field that asks for it as it appears. The tab is the
+//! window's own view state, as the log window's chips are: it opens on View and keeps its tab
+//! while open.
 
 use std::mem::{Discriminant, discriminant};
 use std::time::Instant;
 
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
-    Chord, Content, Invocation, KeyEvent, Language, Session, SettingsTab, TextKey, Texts,
+    APP_EXTENSION, APP_EXTENSIONS, APP_SETTINGS, Chord, Content, Invocation, KeyEvent, Language,
+    Session, SettingsPage, SettingsTab, TextKey, Texts,
 };
 use masonry::accesskit::{Action, ActionRequest, Node, Role, TreeId};
 use masonry::app::RenderRoot;
@@ -31,7 +35,7 @@ use masonry::kurbo::{Axis, Point, Rect, RoundedRect, Size, Stroke};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
-use masonry::properties::{ContentColor, Padding};
+use masonry::properties::{ContentColor, Gap, Padding};
 use masonry::widgets::{Checkbox, Flex, Label};
 use tracing::{Span, trace_span};
 
@@ -40,15 +44,17 @@ use crate::frame::{Focus, areas, closing_run, field_chord, step_run, stepped, ty
 use crate::view::Tree;
 use crate::widgets::amount::{Amount, AmountAct, Typed};
 use crate::widgets::choice::Choice;
+use crate::widgets::elided::Elided;
 use crate::widgets::menu_bar::Row;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::zoom_field::{ZoomAct, ZoomField, opens_list};
 
-/// The window's first inner size and its least.
+/// The window's first inner size and its least: as wide as the row of tabs in Russian with the
+/// updates and one more tab, in one line.
 ///
 ///
 ///
-pub(crate) const SIZE: (f64, f64) = (640.0, 670.0);
+pub(crate) const SIZE: (f64, f64) = (720.0, 670.0);
 pub(crate) const MIN_SIZE: (f64, f64) = SIZE;
 
 /// The layout's colors.
@@ -64,16 +70,20 @@ const HOVER: Color = Color::from_rgb8(0x35, 0x35, 0x35);
 const ROW_PAD_X: f64 = 12.0;
 const ROW_PAD_Y: f64 = 8.0;
 const TAB: f64 = 24.0;
-const TAB_PAD: f64 = 12.0;
+const TAB_PAD: f64 = 8.0;
 const TAB_GAP: f64 = 4.0;
 const ROW: f64 = 2.0 * ROW_PAD_Y + TAB + 1.0;
 /// The body's room and the gap between its rows.
 const BODY_PAD_X: f64 = 18.0;
 const BODY_PAD_Y: f64 = 14.0;
 const ROW_GAP: f64 = 10.0;
+/// Between the head's button back and the extension's name.
+const HEAD_GAP: f64 = 12.0;
 
 pub(crate) const ROOT: WidgetTag<SettingsRoot> = WidgetTag::named("settings root");
 pub(crate) const TABS: WidgetTag<TabRow> = WidgetTag::named("settings tabs");
+/// The head of a page of an extension's settings, over what scrolls; empty over a tab.
+pub(crate) const HEAD: WidgetTag<Flex> = WidgetTag::named("settings head");
 pub(crate) const BODY: WidgetTag<Flex> = WidgetTag::named("settings body");
 /// The box the body scrolls in.
 pub(crate) const SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("settings scroll");
@@ -295,8 +305,7 @@ impl TabRow {
         TabRow { offered, tabs }
     }
 
-    /// The button of the tab `id`, for the bench; none where it is not offered.
-    #[cfg(any(test, feature = "testing"))]
+    /// The button of the tab `id`; none where it is not offered.
     pub(crate) fn button(&self, id: &str) -> Option<WidgetId> {
         let at = self.offered.iter().position(|tab| tab.id() == id)?;
         self.tabs.get(at).map(WidgetPod::id)
@@ -398,9 +407,10 @@ impl Widget for TabRow {
     }
 }
 
-/// The window's root: the window's color, the tab row on top, the body under it.
+/// The window's root: the window's color, the tab row on top, a page's head and the body under it.
 pub(crate) struct SettingsRoot {
     tabs: WidgetPod<TabRow>,
+    head: WidgetPod<Flex>,
     body: WidgetPod<Scroll<Flex>>,
 }
 
@@ -409,6 +419,7 @@ impl Widget for SettingsRoot {
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
         ctx.register_child(&mut self.tabs);
+        ctx.register_child(&mut self.head);
         ctx.register_child(&mut self.body);
     }
 
@@ -428,20 +439,19 @@ impl Widget for SettingsRoot {
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
         let (context, width) = (size.into(), Some(size.width.px()));
-        let row = ctx
-            .compute_length(
-                &mut self.tabs,
-                LenDef::MinContent,
-                context,
-                Axis::Vertical,
-                width,
-            )
-            .get();
+        let (least, down) = (LenDef::MinContent, Axis::Vertical);
+        let row = ctx.compute_length(&mut self.tabs, least, context, down, width);
+        let row = row.get();
         ctx.run_layout(&mut self.tabs, Size::new(size.width, row));
         ctx.place_child(&mut self.tabs, Point::ORIGIN);
-        let body = Size::new(size.width, (size.height - row).max(0.0));
+        let head = ctx.compute_length(&mut self.head, least, context, down, width);
+        let head = head.get();
+        ctx.run_layout(&mut self.head, Size::new(size.width, head));
+        ctx.place_child(&mut self.head, Point::new(0.0, row));
+        let over = row + head;
+        let body = Size::new(size.width, (size.height - over).max(0.0));
         ctx.run_layout(&mut self.body, body);
-        ctx.place_child(&mut self.body, Point::new(0.0, row));
+        ctx.place_child(&mut self.body, Point::new(0.0, over));
     }
 
     fn paint(
@@ -460,7 +470,7 @@ impl Widget for SettingsRoot {
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
 
     fn children_ids(&self) -> ChildrenIds {
-        ChildrenIds::from_slice(&[self.tabs.id(), self.body.id()])
+        ChildrenIds::from_slice(&[self.tabs.id(), self.head.id(), self.body.id()])
     }
 
     fn make_trace_span(&self, id: WidgetId) -> Span {
@@ -477,6 +487,10 @@ pub(crate) struct State {
     display: Option<ifpdf_view_commands::Display>,
     shown: Option<(SettingsTab, Language, Content)>,
     bound: Vec<(WidgetId, Bound)>,
+    /// The head of the page of an extension's settings the body shows.
+    head: Option<Head>,
+    /// Where the Extensions tab's list was scrolled to as a page took its place.
+    place: Option<f64>,
     repaint: Option<Instant>,
     /// The field typed into that has the focus ([`takes_key`], [`gives_key`]).
     field: Option<WidgetId>,
@@ -491,11 +505,19 @@ pub(crate) struct State {
     waits: bool,
 }
 
-#[cfg(any(test, feature = "testing"))]
+/// A page's head: its page, the words of its button back and the extension's name, and the button
+/// with what it runs.
+struct Head {
+    page: SettingsPage,
+    words: [String; 2],
+    back: (WidgetId, Bound),
+}
+
 impl State {
-    /// The body's widgets that act, each with its binding, for the bench.
+    /// The widgets of the head and the body that act, each with its binding.
     pub(crate) fn bound(&self) -> impl Iterator<Item = (WidgetId, &Bound)> {
-        self.bound.iter().map(|(widget, bound)| (*widget, bound))
+        let back = self.head.iter().map(|head| &head.back);
+        (back.chain(&self.bound)).map(|(widget, bound)| (*widget, bound))
     }
 }
 
@@ -513,6 +535,7 @@ pub(crate) fn root(now: Instant) -> (NewWidget<SettingsRoot>, State) {
         });
     let root = SettingsRoot {
         tabs: row.to_pod(),
+        head: NewWidget::new(Flex::column()).with_tag(HEAD).to_pod(),
         body: NewWidget::new(Scroll::new(body)).with_tag(SCROLL).to_pod(),
     };
     let mut state = State::default();
@@ -559,14 +582,16 @@ pub(crate) fn round(
 
 /// The window refreshed from the session: the shown tab's content built and compared with
 /// the last; the tab row set again where its tabs, their titles or the one shown changed. A shown
-/// tab that is offered no more gives way to View.
+/// tab that is offered no more gives way to View, a page of an extension's settings to the
+/// Extensions tab, whose list stands again where it was as the page took its place.
 ///
 /// What is in hand stays, in the same tab and language. A change of shape waits, the window as it
 /// was with its bindings, while a widget of the body is pressed,
 /// a list of it is open or a text is half typed; a change of
 /// values waits for an open list alone, and a field with a typed text keeps it. The focus goes to
 /// the control at the same place of the body built anew, unless a field appears there that asks for
-/// it ([`appeared`]).
+/// it ([`appeared`]); from the list to a page and back, to the button back and to the page's own
+/// ([`focus_back`]).
 pub(crate) fn refresh(
     tree: &mut (impl Tree + Focus),
     state: &mut State,
@@ -579,32 +604,62 @@ pub(crate) fn refresh(
     content::set_language(language.clone());
     // The tab a command asked for.
     let (asked, tab) = session.settings_asked();
+    let mut from_top = false;
     if asked != state.asked {
         state.asked = asked;
         state.tab = tab.unwrap_or(state.tab);
+        // `app.settings` asks for the language too by View, whose first row it is.
+        from_top = tab == Some(SettingsTab::View);
     }
     let tabs: Vec<_> = (session.settings_tabs().into_iter())
         .map(|(tab, title)| (tab, content::text(texts, &title)))
         .collect();
-    if !tabs.iter().any(|(tab, _)| *tab == state.tab) {
+    let pages = session.settings_pages();
+    let page = pages.iter().find(|page| page.tab == state.tab);
+    if page.is_some_and(|page| !page.on) {
+        state.tab = SettingsTab::Extensions;
+    } else if page.is_none() && !tabs.iter().any(|(tab, _)| *tab == state.tab) {
         state.tab = SettingsTab::View;
     }
+    let page = page.filter(|page| page.on);
     let content = session.settings_content(state.tab, state.display.as_ref());
     let last = state.shown.take();
     let (same_tab, same_language) = match &last {
         Some((tab, shown, _)) => (*tab == state.tab, *shown == language),
         None => (false, false),
     };
+    // What had the focus and goes with the tab gives it to what comes.
+    let held = !same_tab && {
+        let focused = tree.focused();
+        let bound: Vec<_> = (state.bound()).map(|(id, one)| (id, one.clone())).collect();
+        focused.is_some_and(|focused| {
+            bound.iter().any(|(id, _)| *id == focused) || areas(tree, &bound).contains(&focused)
+        })
+    };
     if !same_tab || state.tabs != tabs {
-        tree.edit(TABS, |mut row| TabRow::set(&mut row, &tabs, state.tab));
+        let current = page.map_or(state.tab, |_| SettingsTab::Extensions);
+        tree.edit(TABS, |mut row| TabRow::set(&mut row, &tabs, current));
         state.tabs = tabs;
     }
+    let place = match &last {
+        Some((SettingsTab::Extensions, ..)) if !same_tab && page.is_some() => {
+            Some(tree.edit(SCROLL, |scroll| scroll.widget.offset()))
+        }
+        _ => state.place.take(),
+    };
     // Another tab opens at its top, not at the last one's place.
-    if !same_tab {
+    if !same_tab || from_top {
         tree.edit(SCROLL, |mut scroll| Scroll::to_top(&mut scroll));
     }
+    let left = set_head(tree, state, texts, page);
+    // The place is of the list the shown page stands for.
+    state.place = place.filter(|_| page.is_some());
+    let place = place.filter(|_| page.is_none() && state.tab == SettingsTab::Extensions);
     state.waits = false;
     let mut focused = None;
+    if let Some((_, _, old)) = last.as_ref().filter(|_| same_tab && !same_language) {
+        focused = focused_control(tree, &state.bound, &controls(texts, old, &state.bound));
+    }
     if let Some((tab, shown, old)) = last.filter(|_| same_tab && same_language) {
         if old == content {
             state.shown = Some((tab, shown, old));
@@ -658,12 +713,113 @@ pub(crate) fn refresh(
             &control,
             before,
         );
+    } else if held && let Some(head) = &state.head {
+        tree.focus(head.back.0);
+    }
+    if let Some(left) = left.filter(|_| state.tab == SettingsTab::Extensions) {
+        // The body is laid out by its own edit: the list has its height again.
+        if let Some(place) = place {
+            tree.edit(SCROLL, |mut scroll| Scroll::to(&mut scroll, place));
+        }
+        if held {
+            focus_back(tree, &bound, &left, place.is_none());
+        }
     }
     state.field = state
         .field
         .filter(|field| bound.iter().any(|(id, _)| id == field));
     state.bound = bound;
     state.shown = Some((state.tab, language, content));
+}
+
+/// Shows the head of `page`, none over a tab; the page it was of where that one is shown no more. The
+/// button back keeps the focus where its words change with the language.
+fn set_head(
+    tree: &mut (impl Tree + Focus),
+    state: &mut State,
+    texts: &Texts,
+    page: Option<&SettingsPage>,
+) -> Option<SettingsPage> {
+    let words = page.map(|page| {
+        let title = ifpdf_view_commands::Text::Key(TextKey::message("settings-tab-extensions"));
+        [&title, &page.name].map(|word| content::text(texts, word))
+    });
+    let had = state.head.take();
+    if let (Some(head), Some(page), Some(words)) = (&had, page, &words)
+        && head.page.tab == page.tab
+        && head.words == *words
+    {
+        state.head = had;
+        return None;
+    }
+    let focused = tree.focused();
+    let back = tree.edit(HEAD, |mut head| {
+        Flex::clear(&mut head);
+        let [title, name] = words.as_ref()?;
+        let (button, id) = content::low_button(format!("‹ {title}"), title.clone(), true);
+        let row = Flex::row()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_fixed(button)
+            .with_fixed_spacer(HEAD_GAP.px())
+            .with(NewWidget::new(Elided::told(name.clone())), 1.0);
+        let row = NewWidget::new(row)
+            .with_props(Gap::ZERO)
+            .with_props(Padding {
+                top: BODY_PAD_Y.px(),
+                bottom: 0.0.px(),
+                left: BODY_PAD_X.px(),
+                right: BODY_PAD_X.px(),
+            });
+        Flex::add_fixed(&mut head, row);
+        Some(id)
+    });
+    if let (Some(id), Some(page), Some(words)) = (back, page, words) {
+        let run = Invocation::bare(APP_EXTENSIONS.as_str());
+        if had.as_ref().is_some_and(|had| Some(had.back.0) == focused) {
+            tree.focus(id);
+        }
+        state.head = Some(Head {
+            page: page.clone(),
+            words,
+            back: (id, Bound::Run(run)),
+        });
+    }
+    had.map(|head| head.page)
+        .filter(|had| page.is_none_or(|page| page.tab != had.tab))
+}
+
+/// The focus given back to the Extensions tab from the page `left`: to the page's button, to the
+/// switch of its extension where that is off, to the tab in the row where neither takes it. With
+/// `show` the one that took it is scrolled into view.
+fn focus_back(
+    tree: &mut (impl Tree + Focus),
+    bound: &[(WidgetId, Bound)],
+    left: &SettingsPage,
+    show: bool,
+) {
+    let runs = |id: &str, key: &str, value: &str| {
+        let of = |bound: &Bound| match bound {
+            Bound::Run(run) => {
+                run.id == id && run.settings.get(key).is_some_and(|own| own == value)
+            }
+            _ => false,
+        };
+        (bound.iter()).find_map(|(widget, bound)| of(bound).then_some(*widget))
+    };
+    let button = runs(APP_SETTINGS.as_str(), "tab", left.tab.id());
+    let switch = runs(APP_EXTENSION.as_str(), "id", left.extension);
+    for widget in [button, switch].into_iter().flatten() {
+        if tree.focus(widget) {
+            if show {
+                tree.show_widget(widget);
+            }
+            return;
+        }
+    }
+    let tab = tree.edit(TABS, |row| row.widget.button(SettingsTab::Extensions.id()));
+    if let Some(tab) = tab {
+        tree.focus(tab);
+    }
 }
 
 /// What of the body is in hand.
@@ -839,7 +995,7 @@ pub(crate) fn act(state: &mut State, widget: WidgetId, action: ErasedAction) -> 
         }
         Err(action) => action,
     };
-    let bound = (state.bound.iter())
+    let bound = (state.bound())
         .find(|(id, _)| *id == widget)
         .map(|(_, bound)| bound.clone())?;
     match bound {
@@ -1385,26 +1541,36 @@ mod tests {
         let widget = tab(&bench, SettingsTab::Memory);
         click(&mut bench, widget);
         assert_render_snapshot!(bench.harness, "settings_4_memory");
-        let widget = tab(&bench, SettingsTab::Language);
+        // The language is the first row of View, where the id its tab had still leads.
+        let widget = tab(&bench, SettingsTab::View);
         click(&mut bench, widget);
+        let place = |bench: &Bench| bench.harness.get_widget(SCROLL).inner().offset();
+        bench.harness.mouse_move((360.0, 300.0));
+        bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
+        assert!(place(&bench) > 0.0, "the form is scrolled");
+        let asks = run("app.settings", json!({ "tab": "language" }));
+        bench.shell.run(bench.window, asks);
+        round(&mut bench);
+        assert_eq!((bench.state.tab, place(&bench)), (SettingsTab::View, 0.0));
         let russian = run("app.language", json!({ "language": "ru" }));
         let widget = option(&bench, "Русский");
         let ran = click(&mut bench, widget);
         assert_eq!(ran, [russian], "a click on Русский runs its invocation");
+        assert_eq!(bench.state.tab, SettingsTab::View, "the tab stays");
+        let chosen = Some(option(&bench, "Русский"));
+        assert_eq!(bench.harness.focused_widget_id(), chosen, "and the focus");
         let titled = |bench: &Bench, at: SettingsTab| {
             let widget = bench.harness.get_widget_with_id(tab(bench, at));
             let widget = widget.downcast::<super::Tab>().expect("a tab");
             widget.inner().text.clone()
         };
         assert_eq!(
-            titled(&bench, SettingsTab::Language),
-            "Язык",
+            titled(&bench, SettingsTab::View),
+            "Вид",
             "the tab row in the language just chosen"
         );
         assert_render_snapshot!(bench.harness, "settings_3_language");
 
-        let widget = tab(&bench, SettingsTab::Language);
-        click(&mut bench, widget);
         let english = run("app.language", json!({ "language": "en" }));
         let widget = option(&bench, "English");
         let ran = click(&mut bench, widget);
@@ -1413,11 +1579,8 @@ mod tests {
             [english],
             "after the rebuild a click maps to its invocation"
         );
-        assert_eq!(titled(&bench, SettingsTab::Language), "Language");
+        assert_eq!(titled(&bench, SettingsTab::View), "View");
 
-        let widget = tab(&bench, SettingsTab::View);
-
-        click(&mut bench, widget);
         let piece = run("app.piece", json!({ "size": "256" }));
         let option = option(&bench, "256");
         assert!(bench.harness.render_root().focus_on(Some(option)));
@@ -1678,17 +1841,32 @@ mod tests {
         assert_render_snapshot!(bench.harness, "settings_5_extensions_russian");
     }
 
-    /// the tab of the DXF drawings in Russian, the longest: the row of tabs and the three
-    /// backgrounds stand whole within the window's 640.
+    /// The button of the page `id` in the Extensions tab's list.
+    fn page_button(bench: &Bench, id: &str) -> Option<WidgetId> {
+        let opens = |bound: &Bound| match bound {
+            Bound::Run(run) => run.id == "app.settings" && run.settings["tab"] == id,
+            _ => false,
+        };
+        (bench.state.bound.iter()).find_map(|(widget, bound)| opens(bound).then_some(*widget))
+    }
+
+    /// the page of the DXF drawings, opened by the button of its row; in Russian,
+    /// the longest, the row of tabs and the three backgrounds stand whole within the window's width.
     #[test]
     fn the_background_of_drawings_fits_in_russian() {
         let mut bench = bench();
+        (bench.shell).run(bench.window, run("app.extensions", json!({})));
+        round(&mut bench);
+        let opens = page_button(&bench, "dxf.background").expect("the button of its page");
+        bench.state.focused = Some(opens);
+        into_view(bench.harness.render_root(), &mut bench.state);
+        click(&mut bench, opens);
+        assert_render_snapshot!(bench.harness, "settings_12_dxf");
         let russian = run("app.language", json!({ "language": "ru" }));
         bench.shell.run(bench.window, russian);
         round(&mut bench);
         let row = bench.harness.get_widget(TABS).inner();
         let last = (row.tabs.last()).expect("the tabs").id();
-        click(&mut bench, last);
         let longest = option(&bench, "Белый, светлые линии темнее");
         for widget in [last, longest] {
             let widget = placed(&bench, widget);
@@ -1719,6 +1897,32 @@ mod tests {
             _: wire::Request,
         ) -> Result<wire::Response, wire::Failure> {
             Ok(wire::Response::Done)
+        }
+    }
+
+    /// [`Own`] with a page of settings, its title given, in the row of tabs or behind its button.
+    struct Paged(Own, &'static str, bool);
+
+    impl wire::Guest for Paged {
+        fn declare(&self) -> wire::Declaration {
+            let Paged(own, title, own_tab) = self;
+            let id = own.0;
+            let mut declaration = own.declare();
+            declaration.texts[0].ftl += &format!("{id}-tab = {title}\n");
+            declaration.settings_tabs = vec![wire::SettingsTabDecl {
+                id: format!("{id}.settings"),
+                title: format!("{id}-tab"),
+                own_tab: *own_tab,
+            }];
+            declaration
+        }
+
+        fn handle(
+            &mut self,
+            _: &mut dyn wire::Reach,
+            _: wire::Request,
+        ) -> Result<wire::Response, wire::Failure> {
+            Ok(wire::Response::Content(None))
         }
     }
 
@@ -1759,23 +1963,47 @@ mod tests {
     /// behind the built-in extensions a module's own, one of
     /// them that cannot be used, its box empty and dimmed, and one the program
     /// lacks, with no switch: the reason in place of what it does, the button of its action under it.
+    /// two with settings, one of them off and its button dimmed; the button makes a row no
+    /// higher than one without.
     #[test]
     fn a_modules_rows_of_the_extensions_tab() {
         let mut registrar = Registrar::new();
         (registrar.add(&ViewExtension)).expect("View's extension registers");
-        for (id, name) in [("first", "First Dots"), ("second", "Second Dots")] {
-            let make: GuestMaker = Arc::new(move || Box::new(Own(id, name)));
+        let extensions = [
+            ("first", "First Dots", false),
+            ("fourth", "Fourth Dots", true),
+            ("fifth", "Fifth Dots", true),
+            ("second", "Second Dots", true),
+        ];
+        for (id, name, has_page) in extensions {
+            let make: GuestMaker = match has_page {
+                true => Arc::new(move || Box::new(Paged(Own(id, name), "Dots", false))),
+                false => Arc::new(move || Box::new(Own(id, name))),
+            };
             registrar
                 .guest_module(make)
                 .expect("the module's registers");
         }
         (registrar.availability(Arc::new(Lacks))).expect("one a program");
         let mut bench = bench_of(registrar, None);
+        let off = json!({ "id": "fifth", "on": false });
+        (bench.shell).run(bench.window, run("app.extension", off));
         (bench.shell).run(bench.window, run("app.extensions", json!({})));
         round(&mut bench);
         let middle = (super::SIZE.0 / 2.0, super::SIZE.1 / 2.0);
         bench.harness.mouse_move(middle);
         bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
+        let dimmed = |id: &str| {
+            let button = page_button(&bench, &format!("{id}.settings"))?;
+            let button = bench.harness.get_widget_with_id(button);
+            Some(button.ctx().is_disabled())
+        };
+        let ids = ["first", "fourth", "fifth", "second"];
+        assert_eq!(ids.map(dimmed), [None, Some(false), Some(true), None]);
+        let tops = ["First Dots", "Fourth Dots", "Fifth Dots", "Second Dots"]
+            .map(|name| placed(&bench, switch(&bench, name)).center().y);
+        let [first, fourth, fifth] = [0, 1, 2].map(|at| tops[at + 1] - tops[at]);
+        assert!((first - fourth).abs() < 0.5 && (fourth - fifth).abs() < 0.5);
         assert_render_snapshot!(bench.harness, "settings_5_extensions_module");
     }
 
@@ -2223,7 +2451,7 @@ mod tests {
     fn the_display_row() {
         let mut bench = bench_on(Some(test_display(96.0)));
         assert_eq!(
-            row_texts(&bench, 1),
+            row_texts(&bench, 2),
             ["Display Size:", "Test: 508 × 286 mm, as the system reports"]
         );
         // 100 mm at 96 pixels an inch.
@@ -2243,7 +2471,7 @@ mod tests {
         assert_eq!(size.settings["display"]["name"], "Test");
         assert_eq!(size.settings["drawn"].as_f64(), Some(100.0));
         assert_eq!(size.settings["length"].as_f64(), Some(98.0));
-        let row = row_texts(&bench, 1);
+        let row = row_texts(&bench, 2);
         assert!(row[1].ends_with("mm wide, by your ruler"), "{row:?}");
         let (button, enabled) = system_size(&bench);
         assert!(enabled, "a width kept");
@@ -2285,7 +2513,7 @@ mod tests {
         set_display(&mut bench.state, None);
         round(&mut bench);
         assert_eq!(
-            row_texts(&bench, 1),
+            row_texts(&bench, 2),
             [
                 "Display Size:",
                 "The system names no display for this window."
@@ -2321,7 +2549,7 @@ mod tests {
         let field = resolution(&bench);
         let under = placed(&bench, field).y1;
         assert!(under > bottom, "the field at {under}, in the window");
-        let first = option(&bench, "Миллиметры");
+        let first = option(&bench, "English");
         assert!(bench.harness.render_root().focus_on(Some(first)));
         let mut tabs = 0;
         while bench.harness.focused_widget_id() != Some(field) {
@@ -2524,7 +2752,7 @@ mod tests {
         Some(path)
     }
 
-    /// in Russian, at the window's 640, the two names of electrophotography wrap in their
+    /// in Russian, at the window's 720, the two names of electrophotography wrap in their
     /// column, read only and with the choices: no name's box crosses the column's right edge, and
     /// the row is as high as its name. Catches a name on one line under its value.
     #[test]
@@ -2655,7 +2883,8 @@ mod tests {
 
         use ifpdf_view_commands::jobs::Job;
         use ifpdf_view_commands::{
-            Command, CommandId, Error, Extension, NoOutput, NoSettings, RunContext, Spec,
+            Command, CommandId, Content, Error, Extension, NoOutput, NoSettings, RunContext, Spec,
+            Texts,
         };
         use serde_json::Value;
 
@@ -2819,9 +3048,12 @@ mod tests {
                         ..Default::default()
                     })
                     .collect();
+                // Behind its button in the Extensions tab, else in the row of tabs.
+                let is_inside = self.1.lock().unwrap()["inside"] == true;
                 declaration.settings_tabs = vec![wire::SettingsTabDecl {
                     id: format!("{id}.settings"),
                     title: format!("{id}-tab"),
+                    own_tab: !is_inside,
                 }];
                 declaration
             }
@@ -3002,7 +3234,7 @@ mod tests {
         #[test]
         fn a_tab_stands_behind_views_and_goes_with_its_extension() {
             let mut bench = shelves(json!({ "size": 1 }));
-            let own = |titles: Vec<String>| titles.into_iter().skip(7).collect::<Vec<_>>();
+            let own = |titles: Vec<String>| titles.into_iter().skip(5).collect::<Vec<_>>();
             for (language, titles) in [("ru", ["Имена", "Размеры"]), ("en", ["Names", "Sizes"])]
             {
                 command(&mut bench, "app.language", json!({ "language": language }));
@@ -3044,6 +3276,236 @@ mod tests {
                 texts(&bench).iter().any(|text| text == "Units:"),
                 "View's rows"
             );
+        }
+
+        /// The scroll place of what stands under the tabs.
+        fn place(bench: &Bench) -> f64 {
+            bench.harness.get_widget(SCROLL).inner().offset()
+        }
+
+        /// The tab the row shows as the current one.
+        fn current(bench: &Bench) -> SettingsTab {
+            let row = bench.harness.get_widget(TABS).inner();
+            let mut tabs = row.offered.iter().zip(&row.tabs);
+            let shown = tabs.find(|(_, tab)| {
+                let tab = bench.harness.get_widget_with_id(tab.id());
+                (tab.downcast::<super::super::Tab>()).is_some_and(|tab| tab.inner().current)
+            });
+            *shown.expect("a current tab").0
+        }
+
+        /// What of the window the focus is on.
+        fn focus_on(bench: &Bench) -> Option<Bound> {
+            let focused = bench.harness.focused_widget_id()?;
+            let mut bound = bench.state.bound();
+            bound.find_map(|(widget, bound)| (widget == focused).then(|| bound.clone()))
+        }
+
+        /// the page of an extension's settings stands in place of the Extensions tab's list,
+        /// opened by the button of its row, which Tab reaches behind the switch; the button back and
+        /// a click on Extensions show the list where it was. The focus goes to the button back, then
+        /// to the page's own. The extension switched off meanwhile leads to the list as well.
+        #[test]
+        fn a_page_stands_in_place_of_the_list() {
+            let mut bench = shelves(json!({ "inside": true }));
+            assert_eq!(
+                (bench.state.tab, current(&bench)),
+                (
+                    SettingsTab::Module("first.settings"),
+                    SettingsTab::Extensions
+                ),
+                "`app.settings` leads straight to the page"
+            );
+            assert!(!tab_row(&bench).0.contains(&"Names".to_string()));
+
+            command(&mut bench, "app.extensions", json!({}));
+            bench.harness.mouse_move((360.0, 300.0));
+            bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
+            let end = place(&bench);
+            bench.harness.mouse_wheel(Vec2::new(0.0, 60.0));
+            let list = place(&bench);
+            assert!(0.0 < list && list < end, "the list is scrolled: {list}");
+            let opens = Bound::Run(run("app.settings", json!({ "tab": "first.settings" })));
+            let back = Bound::Run(run("app.extensions", json!({})));
+
+            // By the keys: the switch, then the button.
+            let widget = switch(&bench, "Names");
+            assert!(bench.harness.render_root().focus_on(Some(widget)));
+            tab_key(&mut bench);
+            round(&mut bench);
+            assert_eq!(focus_on(&bench), Some(opens.clone()));
+            assert_eq!(place(&bench), list, "it is in view");
+
+            for by_tab in [false, true] {
+                let button = page_button(&bench, "first.settings").expect("its button");
+                click(&mut bench, button);
+                assert_eq!(bench.state.tab, SettingsTab::Module("first.settings"));
+                assert_eq!(current(&bench), SettingsTab::Extensions);
+                assert_eq!(place(&bench), 0.0, "a page opens at its top");
+                assert!(texts(&bench).contains(&"Name:".to_string()));
+                assert_eq!(focus_on(&bench), Some(back.clone()));
+
+                let widget = match by_tab {
+                    true => tab(&bench, SettingsTab::Extensions),
+                    false => bench.state.head.as_ref().expect("the head").back.0,
+                };
+                click(&mut bench, widget);
+                assert_eq!(bench.state.tab, SettingsTab::Extensions);
+                assert_eq!(place(&bench), list, "where it was, by the tab: {by_tab}");
+                assert!(bench.state.head.is_none());
+                assert_eq!(focus_on(&bench).is_some(), !by_tab);
+                let focused = bench.harness.focused_widget_id();
+                let kept = match by_tab {
+                    true => Some(widget),
+                    false => page_button(&bench, "first.settings"),
+                };
+                assert_eq!(focused, kept, "by the tab: {by_tab}");
+            }
+
+            // The button back is the first of the page.
+            at_tab(&mut bench, "first.settings");
+            let widget = tab(&bench, SettingsTab::Extensions);
+            assert!(bench.harness.render_root().focus_on(Some(widget)));
+            tab_key(&mut bench);
+            // The other extension's tab stands behind Extensions.
+            tab_key(&mut bench);
+            assert_eq!(focus_on(&bench), Some(back.clone()));
+
+            let off = json!({ "id": "first", "on": false });
+            command(&mut bench, "app.extension", off);
+            assert_eq!(
+                bench.state.tab,
+                SettingsTab::Extensions,
+                "its list, not View"
+            );
+            let widget = switch(&bench, "Names");
+            assert_eq!(bench.harness.focused_widget_id(), Some(widget));
+        }
+
+        /// with the longest name of an extension in Russian, its author and the button: the
+        /// switch's text ends before the button and the button within the window; a screen reader
+        /// hears whose settings the button opens.
+        #[test]
+        fn the_longest_name_leaves_the_button_its_room() {
+            fn names(content: &Content, texts: &Texts, out: &mut Vec<String>) {
+                match content {
+                    Content::List(rows) => rows.iter().for_each(|row| names(row, texts, out)),
+                    Content::Row { items, .. } => {
+                        if let [Content::Mark { label, .. }, Content::Toggle { .. }, ..] =
+                            &items[..]
+                        {
+                            out.push(crate::content::text(texts, label));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let russian = run("app.language", json!({ "language": "ru" }));
+            let mut plain = bench();
+            plain.shell.run(plain.window, russian.clone());
+            round(&mut plain);
+            let content = (plain.shell.session()).settings_content(SettingsTab::Extensions, None);
+            let mut every = Vec::new();
+            names(&content, plain.shell.texts(), &mut every);
+            let longest = every.into_iter().max_by_key(|name| name.chars().count());
+            let longest: &'static str = longest.expect("a name").leak();
+
+            let mut registrar = Registrar::new();
+            (registrar.add(&ViewExtension)).expect("View's extension registers");
+            let make: GuestMaker =
+                Arc::new(move || Box::new(Paged(Own("sample", longest), "Точки", false)));
+            registrar.guest_module(make).expect("the module registers");
+            let mut bench = bench_of(registrar, None);
+            bench.shell.run(bench.window, russian);
+            command(&mut bench, "app.extensions", json!({}));
+
+            let button = page_button(&bench, "sample.settings").expect("its button");
+            let root = bench.harness.root_widget();
+            let whole = format!("{longest}  ·  Example Author");
+            let path = path_to(root.as_dyn(), &whole);
+            let label = *path.unwrap_or_else(|| panic!("{whole}")).last().unwrap();
+            let [label, room] = [label, button].map(|widget| placed(&bench, widget));
+            assert!(label.x1 <= room.x0, "{label:?} {room:?}");
+            assert!(room.x1 <= SIZE.0 - super::super::BODY_PAD_X, "{room:?}");
+
+            bench.harness.redraw();
+            let tree = bench.harness.access_tree();
+            let node = masonry::accesskit::NodeId::from(button);
+            let node = (tree.state()).node_by_tree_local_id(node, masonry::accesskit::TreeId::ROOT);
+            let named = node.expect("an accessibility node").label();
+            assert_eq!(named, Some(format!("Настройки…, {longest}")));
+        }
+
+        /// A source of updates that is never asked.
+        struct Silent;
+
+        impl ifpdf_view_updates::Source for Silent {
+            fn newest(
+                &self,
+                _: &ifpdf_view_updates::Asked<'_>,
+                _: &ifpdf_view_updates::Stop,
+            ) -> Result<Option<Vec<u8>>, ifpdf_view_updates::SourceError> {
+                Ok(None)
+            }
+
+            fn file(
+                &self,
+                _: &ifpdf_view_updates::Asked<'_>,
+                _: &ifpdf_view_updates::Description,
+                _: u64,
+                _: &ifpdf_view_updates::Stop,
+                _: &mut ifpdf_view_updates::Take<'_>,
+            ) -> Result<(), ifpdf_view_updates::SourceError> {
+                Err(ifpdf_view_updates::SourceError::Stopped)
+            }
+
+            fn sends(&self, _: &ifpdf_view_updates::Asked<'_>) -> String {
+                String::new()
+            }
+        }
+
+        /// the row of tabs is one line, in English and in Russian, with the updates and an
+        /// extension's own tab at its end.
+        #[test]
+        fn the_tabs_stand_in_one_line() {
+            for (language, title) in [("en", "Account"), ("ru", "Учётная запись")] {
+                let mut registrar = Registrar::new();
+                (registrar.add(&ViewExtension)).expect("View's extension registers");
+                let make: GuestMaker =
+                    Arc::new(move || Box::new(Paged(Own("sample", "Sample"), title, true)));
+                registrar.guest_module(make).expect("the module registers");
+                let mut bench = bench_of(registrar, None);
+                bench
+                    .shell
+                    .set_updates(ifpdf_view_commands::updates::Setup {
+                        source: Arc::new(Silent),
+                        channel: "testers",
+                        keys: &[[9; 32]],
+                        name: "Test View".to_string(),
+                        product: "test-view".to_string(),
+                        version: "0.1.0".to_string(),
+                        number: 100,
+                        system: None,
+                        system_version: None,
+                        clock: |_| None,
+                        state: None,
+                        cache: None,
+                        opener: Arc::new(|_, _| ifpdf_view_commands::updates::Handed::Canceled),
+                        file: None,
+                        replaces: Arc::new(ifpdf_view_commands::updates::Itself(Arc::new(
+                            crate::platform::replace::Here,
+                        ))),
+                        portal: None,
+                    });
+                command(&mut bench, "app.language", json!({ "language": language }));
+                let (titles, boxes) = tab_row(&bench);
+                assert_eq!(titles.len(), SettingsTab::ALL.len() + 2, "{titles:?}");
+                assert_eq!(titles.last().map(String::as_str), Some(title));
+                for tab in &boxes {
+                    let is_in_line = tab.y0 == boxes[0].y0 && tab.x1 <= SIZE.0;
+                    assert!(is_in_line, "{language}: {titles:?} {boxes:?}");
+                }
+            }
         }
 
         /// a stepped number in a setting's line that a text leads shows its name.
@@ -3155,9 +3617,9 @@ mod tests {
                     (r.availability(Arc::new(Leads))).expect("one a program");
                 });
                 command(&mut bench, "app.extensions", json!({}));
-                bench.harness.mouse_move((320.0, 300.0));
+                bench.harness.mouse_move((360.0, 300.0));
                 bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
-                let button = control(&bench, "app.settings");
+                let button = page_button(&bench, "second.settings").expect("its button");
                 let ran = click(&mut bench, button);
                 assert_eq!(ran.first().map(|run| run.id.as_str()), Some("app.settings"));
                 assert_eq!(bench.state.tab, SettingsTab::Module("second.settings"));
@@ -3196,9 +3658,9 @@ mod tests {
             let turn = |bench: &mut Bench, on: bool| {
                 command(bench, "app.extension", json!({ "id": "second", "on": on }));
                 // Its tab comes or goes, and with it a line of the tabs over the rows: to their end.
-                bench.harness.mouse_move((320.0, 300.0));
+                bench.harness.mouse_move((360.0, 300.0));
                 bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
-                let button = control(bench, "app.settings");
+                let button = page_button(bench, "second.settings").expect("its button");
                 let button = bench.harness.get_widget_with_id(button);
                 (button.id(), button.ctx().is_disabled())
             };

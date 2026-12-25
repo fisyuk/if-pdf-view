@@ -175,8 +175,8 @@ pub use session::repeat::{
 pub use session::settings::{
     APP_CACHE_CLEAR, APP_CACHE_DISK, APP_CACHE_FREE, APP_CACHE_MEMORY, APP_EXTENSION,
     APP_EXTENSIONS, APP_LANGUAGE, APP_OVERLAY, APP_PIECE, APP_SETTINGS, APP_WHEEL, DiskGib,
-    LanguageChoice, MemoryMib, OverlayMode, PieceSize, Refused, SettingsTab, WheelDoes, WheelHeld,
-    WheelSettings, gib_bytes,
+    LanguageChoice, MemoryMib, OverlayMode, PieceSize, Refused, SettingsPage, SettingsTab,
+    WheelDoes, WheelHeld, WheelSettings, gib_bytes,
 };
 pub use session::smoothing::{
     APP_SMOOTHING, SMOOTHING, SMOOTHING_GROUP, SMOOTHING_SET, Smoothing, SmoothingMode,

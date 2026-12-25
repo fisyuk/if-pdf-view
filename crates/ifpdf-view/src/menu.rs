@@ -1597,8 +1597,8 @@ mod tests {
     ];
 
     /// The traces of the extension `of` in what `window` shows now: its menus and frame on every
-    /// system, the chords, the tabs of Settings but Extensions, what the help lists; each of its
-    /// ids that any names.
+    /// system, the chords, the tabs of Settings but Extensions and the pages behind that one, what
+    /// the help lists; each of its ids that any names.
     fn traces(shell: &Shell, window: WindowId, of: &str) -> Vec<String> {
         use ifpdf_view_commands::SettingsTab;
         let (registrar, session) = (shell.registrar(), shell.session());
@@ -1627,7 +1627,9 @@ mod tests {
             frame.arrangement = ifpdf_view_commands::Arrangement::defaults(&[]);
             shown.push(format!("{frame:?}"));
         }
-        for (tab, _) in session.settings_tabs() {
+        let pages = (session.settings_pages().into_iter()).filter(|page| page.on);
+        let tabs = session.settings_tabs().into_iter().map(|(tab, _)| tab);
+        for tab in tabs.chain(pages.map(|page| page.tab)) {
             if tab != SettingsTab::Extensions {
                 shown.push(format!("{:?}", session.settings_content(tab, None)));
             }

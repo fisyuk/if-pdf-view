@@ -3771,6 +3771,7 @@ fn a_settings_tab_out_of_place_is_refused() {
                 .map(|id| wire::SettingsTabDecl {
                     id: id.to_string(),
                     title: "probe-tab".to_string(),
+                    own_tab: false,
                 })
                 .collect(),
             texts: Vec::new(),
@@ -3887,6 +3888,7 @@ impl wire::Guest for Placing {
             declaration.settings_tabs.push(wire::SettingsTabDecl {
                 id: "probe.tab".to_string(),
                 title: "panel-probe-tree".to_string(),
+                own_tab: false,
             });
         }
         declaration

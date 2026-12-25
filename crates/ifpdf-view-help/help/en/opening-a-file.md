@@ -24,7 +24,7 @@ View opens a DXF drawing in the text (ASCII) form as a document of one page. The
 4. Measure with {tool:view.tape} or {tool:view.gauge}.
 5. Read {panel:view.messages} to learn what the drawing does not show.
 
-A drawing is shown on a black background at first. To change it, choose {menu:app.settings}, open the DXF tab and pick the Background: Black; White; or White, Light Lines Darkened. One choice holds for every drawing and is kept for the next launch. An open drawing changes at once and keeps its zoom, layers and measurements.
+A drawing is shown on a black background at first. To change it, choose {menu:app.extensions}, click Settings… in the row of DXF Drawings and pick the Background: Black; White; or White, Light Lines Darkened. One choice holds for every drawing and is kept for the next launch. An open drawing changes at once and keeps its zoom, layers and measurements.
 
 - Lines, arcs, circles, ellipses, polylines, splines and blocks are shown. Text, dimensions and hatches are not, nor are objects of the paper layout or outside the plane of the drawing, or blocks kept in another file.
 - At every zoom a line is 1.25 screen pixels wide and in its own color, and slanted lines and curves are smooth. {cmd:view.smoothing} is not available for a drawing: its lines are always smoothed. Parallel lines closer than about two screen pixels run together; zoom in to tell them apart.
@@ -35,7 +35,7 @@ A drawing is shown on a black background at first. To change it, choose {menu:ap
 - A drawing that names no unit is taken as millimeters, and a warning says so.
 - A binary DXF does not open: save the drawing as an ASCII DXF. A drawing larger than 70 m, or too far from its origin, does not open either.
 - Layer and block names that are not in UTF-8, as older drawings can have, are read by the code page the drawing names. They may show garbled where it names none that View knows, or a name does not fit that code page, and now and then in a very short Chinese, Japanese or Korean name. Where a name writes a character as a code, the character itself is shown.
-- With the extension switched off in {page:settings}, a drawing does not open and the DXF tab is gone; a drawing already open stays.
+- With the extension switched off in {page:settings}, a drawing does not open and the Settings… button of DXF Drawings is dimmed; a drawing already open stays.
 
 ## Prepare on Open
 

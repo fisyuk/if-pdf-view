@@ -354,7 +354,7 @@ fn without_a_key_nothing_of_the_updates_is_there() {
     assert_eq!(dark.asked(), [0; 3]);
 
     let light = Bench::new(Memory::default());
-    assert_eq!(tabs(&light)[3], SettingsTab::Updates);
+    assert_eq!(tabs(&light)[2], SettingsTab::Updates);
     assert_eq!(tabs(&light).len(), SettingsTab::ALL.len() + 1);
     assert!(own(&light));
     assert_eq!(light.asked(), [0; 3], "a start asks nothing");

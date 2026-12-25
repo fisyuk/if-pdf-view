@@ -5,17 +5,20 @@ words: DXF, background of DXF drawings, preferences, options, settings, language
 ---
 # Settings
 
-The Settings window holds the application's settings in tabs: View, Log, Language, Memory, Printing Methods and Extensions, and DXF while the DXF Drawings extension is on.
+The Settings window holds the application's settings in tabs: View, Log, Memory, Printing Methods and Extensions. The settings of an extension open from its row on the Extensions tab.
 
 ## How to use
 
 1. Choose {menu:app.settings}.
 2. Click a tab and change a setting; it takes effect at once and is kept for the next launch.
+3. For the settings of an extension, click the Extensions tab and then Settings… in the extension's row.
+4. To return to the list, click ‹ Extensions above the settings.
 
 ## Settings
 
 | Setting | What it does | Range |
 |---|---|---|
+| Interface Language | The language of the menus, panels, windows and this help; the first row of the View tab. | English, Русский |
 | Units | The unit of lengths in every window. | Millimeters, Inches, Points |
 | Display Size | How large the display is, so that {cmd:view.zoom.natural} and 100 % show real size. The row names the display and what the system reports for it. Hold a ruler to the line drawn in the row, type the length it shows into the field and press {key:Enter}; Use the System's Size drops it again. Kept for this display alone, and used again when the window is on it. | a length in millimeters |
 | Edge Smoothing | The smoothing of edges, at once in every open window and in new ones; the toolbar's button switches it off and on in one window, and its tooltip names the window's mode. Off is the fastest, 4 × 4 the smoothest. It does not act on DXF drawings. | Off, 2 × 2, 4 × 4; 2 × 2 at first |
@@ -28,11 +31,10 @@ The Settings window holds the application's settings in tabs: View, Log, Languag
 | Wheel, Shift + Wheel, ⌘ + Wheel (Ctrl + Wheel on Windows and Linux) | What the mouse wheel does alone, with Shift and with Cmd or Ctrl: move the page up and down, move it left and right, or zoom. Affects a mouse wheel; a trackpad moves the page as before and zooms with Cmd or Ctrl, and on Windows follows these rows too. | Up and Down, Left and Right, Zoom; at first Up and Down, with Shift Left and Right, with Cmd or Ctrl Zoom |
 | Timing Log | Keeps a timing log of each file opened, for a report of a problem. | on, off |
 | Debug | Shows the {panel:view.timing} and {panel:view.debug} drawers in every document window; the switch is {cmd:app.debug}, on the Log tab. | on, off |
-| Interface Language | The language of the menus, panels, windows and this help. | English, Русский |
 | Memory Cache | How much memory drawn pieces may take: a page seen before comes back from there at once. Unlimited is up to half of this computer's memory; the line under it says how much that is. When the system runs short of memory, View gives back all but 1 GB at first, then what no window shows. | 512 MB, 1, 2, 4 GB; 8 and 16 GB where that is under half of the memory; Unlimited on a computer with more than 8 GB, and there at first, else 1 GB at first |
 | Disk Cache | How much disk space drawn pieces may take: a file opened again is drawn from there. Clear drops the pieces no window shows, in memory and on the disk. | 1, 4, 16, 64 GB; 4 GB at first |
 | On Close | What a closed document leaves in the memory cache: {cmd:app.cache.free} returns the memory of its drawn pieces to the system; switched off, they stay, so that the file opened again shows at once; switched on again, it also frees the pieces of the documents closed in the meantime. The document itself is freed either way. | on, off; on at first |
-| Background (DXF tab) | What DXF drawings are shown on, at once in every open drawing and in new ones. See {page:opening-a-file}. | Black; White; White, Light Lines Darkened. Black at first |
+| Background (settings of DXF Drawings) | What DXF drawings are shown on, at once in every open drawing and in new ones. See {page:opening-a-file}. | Black; White; White, Light Lines Darkened. Black at first |
 | Printing Methods | What each printing method gives its spot inks on the screen; see below. | Not Set, Normal, Opaque, Semi-opaque with 1 to 99 %; Not Set at first |
 | Extensions | Which tools, checks, viewing modes and panels are in the windows, and whether DXF drawings open: a switch in each row. | on, off; on at first |
 
@@ -59,6 +61,8 @@ The Printing Methods tab lists View's methods — Offset, Gravure, Flexo, Letter
 
 Some rows have one switch for two functions: {check:view.barcodes} with its frame tool; {panel:view.document} and {panel:view.fonts}.
 
+- The row of an extension with settings of its own, such as DXF Drawings, also has the button Settings…, and the settings open in place of the list. ‹ Extensions, or a click on the Extensions tab, brings the list back where you left it. An extension with several pages of settings has a button for each, named after the page.
+- The button Settings… is dimmed while its extension is off.
 - What you switch off leaves every window at once: its menu items, its toolbar button, its icon in {panel:view.quality}, its section or drawer, and its keys.
 - A tool switched off while in your hand gives way to the {tool:view.hand}; a check switched off while on turns off; a window in a viewing mode you switch off goes back to {cmd:view.preview}.
 - Switched on again, it is back where it stood; a check or a viewing mode does not turn on by itself.
