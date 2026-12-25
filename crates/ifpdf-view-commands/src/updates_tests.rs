@@ -339,8 +339,11 @@ fn failed(step: UpdateStep, code: &'static str) -> UpdateState {
 fn without_a_key_nothing_of_the_updates_is_there() {
     let mut dark = Bench::of(of(vec![text("0.2.0", 1, None)]), false, None);
     let tabs = |bench: &Bench| -> Vec<SettingsTab> {
-        let tabs = bench.session.settings_tabs();
-        tabs.into_iter().map(|(tab, _)| tab).collect()
+        // View's own: a built-in extension's tab comes with its extension.
+        (bench.session.settings_tabs().into_iter())
+            .map(|(tab, _)| tab)
+            .filter(|tab| !matches!(tab, SettingsTab::Module(_)))
+            .collect()
     };
     let own = |bench: &Bench| {
         (bench.registrar.registry().specs()).any(|spec| spec.id.as_str().starts_with("app.update."))

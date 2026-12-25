@@ -298,7 +298,8 @@ impl Hosted {
     /// window the command ran in; so is running a command of View's, one [`runnable`]; the
     /// clipboard and a place shown are a native guest's alone, a place of a page the document
     /// has, its tool the guest's own; a check put on is a native guest's alone, its own; an
-    /// ink's opacity and a printing method's are of the guest that declared them, 1 to 99 percent.
+    /// ink's opacity and a printing method's are of the guest that declared them, 1 to 99 percent;
+    /// making documents anew is of a guest that makes PDFs.
     /// A refused effect stops the guest; an ink not listed stops nothing.
     fn effects(
         &self,
@@ -315,6 +316,7 @@ impl Hosted {
         let mut taken = Vec::new();
         let mut opacities = Vec::new();
         let mut brought = Vec::new();
+        let mut remakes = false;
         for effect in effects {
             let refused = match (&effect, self.origin) {
                 (wire::Effect::Copy { .. }, Origin::Outside) => {
@@ -428,6 +430,15 @@ impl Hosted {
                     }
                     brought.push((method, percent));
                 }
+                wire::Effect::Remake => {
+                    let mut own =
+                        (cx.session().formats.iter()).filter(|f| f.extension() == self.id);
+                    if !own.any(format::Format::gives_pdf) {
+                        self.stop("documents made anew, of which it makes none".to_string());
+                        return Err(self.stopped_error());
+                    }
+                    remakes = true;
+                }
                 wire::Effect::Browse { address } => {
                     let refused = match (self.origin, browsable(&address, Browses::Guest)) {
                         (Origin::Outside, _) => "an outside extension asks to browse",
@@ -474,6 +485,10 @@ impl Hosted {
                     methods.set(&method, crate::methods::Brought::Percent(percent));
                 }
             });
+        }
+        if remakes {
+            let (session, jobs) = cx.session_and_jobs();
+            session.remake(self.id, jobs);
         }
         Ok(())
     }

@@ -1,5 +1,5 @@
 //! The page of a drawing: one PDF page of the drawing's real
-//! size with a margin round it, its lines in their colors on the ground, each layer an optional
+//! size with a margin round it, its lines in their colors on the background, each layer an optional
 //! content group. Equal input gives equal bytes: no date, no `/ID`, no compression.
 
 use std::collections::BTreeSet;
@@ -8,14 +8,28 @@ use std::fmt::Write;
 use ifpdf_view_extension::Stopped;
 use ifpdf_view_shapes::geom::Bbox;
 use ifpdf_view_shapes::{Path, Point, Segment};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use crate::{DxfDrawing, Shown};
 
-/// The gray of the ground under the drawing: black, as the programs that draw have it.
-///
-const GROUND: u8 = 0;
-/// Color 7, and a line with no color: the ground's opposite.
-const OPPOSITE: u8 = 255 - GROUND;
+/// What a drawing is shown on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Background {
+    /// Black, a part of the page, as the programs that draw have it.
+    #[default]
+    Black,
+    /// The bare page.
+    White,
+    /// The bare page, the light lines on it darkened ([`darkened`]).
+    Darkened,
+}
+
+/// The greatest relative luminance whose contrast to white, 1.05 / (L + 0.05), is 3: what the
+/// parts of a graphic one must see have at least
+/// (<https://www.w3.org/TR/WCAG22/#non-text-contrast>).
+const LIGHTEST: f64 = 0.3;
 /// The width of a line, points: a line is an axis, and this is its thinnest at full strength.
 const WIDTH: f64 = 0.02;
 /// The margin round the drawing: this part of its longer side, and at least so many points.
@@ -38,10 +52,11 @@ pub(crate) enum Unpaged {
     Stopped,
 }
 
-/// The PDF of `paths`, made by [`DxfDrawing::paths`] of this `drawing`.
+/// The PDF of `paths`, made by [`DxfDrawing::paths`] of this `drawing`, on `background`.
 pub(crate) fn page(
     drawing: &DxfDrawing,
     paths: &[Path],
+    background: Background,
     stopped: &Stopped,
 ) -> Result<Vec<u8>, Unpaged> {
     let b = extent(paths, stopped)?;
@@ -55,7 +70,7 @@ pub(crate) fn page(
         x: m - b.x0,
         y: m - b.y0,
     };
-    let (content, used) = content(drawing, paths, size, shift, stopped)?;
+    let (content, used) = content(drawing, paths, background, size, shift, stopped)?;
 
     // The catalog, the pages, the page and its content, then a group for each layer.
     const GROUPS: usize = 5;
@@ -122,15 +137,17 @@ pub(crate) fn page(
 fn content(
     drawing: &DxfDrawing,
     paths: &[Path],
+    background: Background,
     [width, height]: [f64; 2],
     shift: Point,
     stopped: &Stopped,
 ) -> Result<(String, BTreeSet<usize>), Unpaged> {
     let mut out = String::new();
-    numbers(&mut out, &[part(GROUND)]);
-    out.push_str("g ");
-    numbers(&mut out, &[0.0, 0.0, width, height]);
-    out.push_str("re f\n");
+    if background == Background::Black {
+        out.push_str("0 g ");
+        numbers(&mut out, &[0.0, 0.0, width, height]);
+        out.push_str("re f\n");
+    }
     numbers(&mut out, &[WIDTH]);
     out.push_str("w 1 j 1 J\n");
     let mut used = BTreeSet::new();
@@ -149,7 +166,7 @@ fn content(
             used.insert(shown.layer);
         }
         if !same || last.is_some_and(|last| last.color != shown.color) {
-            match color(shown.color) {
+            match color_on(background, shown.color) {
                 // A gray is of black ink alone.
                 [r, g, b] if r == g && g == b => {
                     numbers(&mut out, &[part(r)]);
@@ -214,7 +231,41 @@ fn part(channel: u8) -> f64 {
     f64::from(channel) / 255.0
 }
 
-/// The color of a number of group code 62.
+/// The color a line of this number has on `background`. Color 7 and a line with no color are the
+/// background's opposite; white on white is no line, so 255 is black there.
+fn color_on(background: Background, number: Option<u8>) -> [u8; 3] {
+    match (background, number) {
+        (Background::Black, _) => color(number),
+        (_, Some(0 | 7) | None) | (Background::White, Some(255)) => [0; 3],
+        (Background::White, _) => color(number),
+        (Background::Darkened, _) => darkened(color(number)),
+    }
+}
+
+/// A color lighter than [`LIGHTEST`] brought down to it, its hue kept: the linear channels are
+/// scaled together. Rounded down, so the contrast of the numbers to white is never under 3.
+fn darkened(rgb: [u8; 3]) -> [u8; 3] {
+    let linear = rgb.map(|channel| match part(channel) {
+        low if low <= 0.04045 => low / 12.92,
+        channel => ((channel + 0.055) / 1.055).powf(2.4),
+    });
+    let [r, g, b] = linear;
+    // The relative luminance (<https://www.w3.org/TR/WCAG22/#dfn-relative-luminance>).
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luminance <= LIGHTEST {
+        return rgb;
+    }
+    linear.map(|channel| {
+        let encoded = match channel * LIGHTEST / luminance {
+            low if low <= 0.003_130_8 => low * 12.92,
+            channel => 1.055 * channel.powf(1.0 / 2.4) - 0.055,
+        };
+        (255.0 * encoded).floor() as u8
+    })
+}
+
+/// The color of a number of group code 62, the
+/// white of 7 and of no color for a black background.
 fn color(number: Option<u8>) -> [u8; 3] {
     const FULL: u8 = u8::MAX;
     match number {
@@ -246,8 +297,7 @@ fn color(number: Option<u8>) -> [u8; 3] {
             })
         }
         Some(n @ 250..=254) => [GRAYS.get(usize::from(n - 250)).copied().unwrap_or(FULL); 3],
-        Some(255) => [FULL; 3],
-        Some(0 | 7) | None => [OPPOSITE; 3],
+        Some(0 | 7 | 255) | None => [FULL; 3],
     }
 }
 
@@ -330,8 +380,12 @@ mod tests {
         format!("0 LINE\n8 {layer}\n{color}\n10 {x0}\n20 {y0}\n11 {x1}\n21 {y1}\n")
     }
 
-    /// The PDF of a drawing of these sections, a unit of it `mm` millimeters.
-    fn paged(tables: &str, blocks: &str, entities: &str, mm: f64) -> Result<Vec<u8>, Unpaged> {
+    /// The PDF of a drawing of these sections on `on`, a unit of it `mm` millimeters.
+    fn paged(
+        on: Background,
+        [tables, blocks, entities]: [&str; 3],
+        mm: f64,
+    ) -> Result<Vec<u8>, Unpaged> {
         let section = |name: &str, inside: &str| format!("0 SECTION\n2 {name}\n{inside}0 ENDSEC\n");
         let tables = format!("0 TABLE\n2 LAYER\n{tables}0 ENDTAB\n");
         let text = section("TABLES", &tables)
@@ -340,14 +394,15 @@ mod tests {
             + "0 EOF\n";
         let drawing = read_dxf(pairs(&text).as_bytes()).expect("a drawing");
         let paths = (drawing.paths(crate::DxfUnit::Millimeters, mm)).expect("its paths");
-        page(&drawing, &paths, &Stopped::never())
+        page(&drawing, &paths, on, &Stopped::never())
     }
 
     /// Millimeters in a point.
     const POINT: f64 = 25.4 / 72.0;
 
-    /// The page of a drawing 100 x 40 points: the ground, the runs of a layer, the colors, a block
-    /// shown by the layer it is inserted on, the groups with the one that is off, the boxes.
+    /// The page of a drawing 100 x 40 points: the background, the runs of a layer, the colors, a
+    /// block shown by the layer it is inserted on, the groups with the one that is off, the boxes.
+    /// On white nothing is written under the lines, and color 7 is black.
     #[test]
     fn the_page_is_written() {
         let layer = |name: &str, color: i32| format!("0 LAYER\n2 {name}\n70 0\n62 {color}\n");
@@ -362,9 +417,7 @@ mod tests {
             + &line("Off", "", [50.0, 0.0, 50.0, 40.0])
             + "0 INSERT\n8 Red\n2 INNER\n10 20\n20 10\n"
             + "0 INSERT\n8 Off\n2 OUTER\n10 20\n20 20\n";
-        let pdf = paged(&tables, &blocks, &entities, POINT).expect("a page");
-        let pdf = String::from_utf8(pdf).expect("text alone");
-        let content = "\
+        let on_black = "\
 0 g 0 0 110 50 re f
 0.02 w 1 j 1 J
 /OC /L0 BDC
@@ -394,19 +447,28 @@ EMC
 25 25 m 35 25 l S
 EMC
 endstream";
-        let written = pdf.split_once("stream\n").expect("a stream").1;
-        let written = written.split_once("\nendobj").expect("its end").0;
-        assert_eq!(written, content);
-        for part in [
-            "/MediaBox [0 0 110 50] /ArtBox [5 5 105 45] ",
-            "/Properties << /L0 5 0 R /L2 6 0 R /L3 7 0 R >>",
-            "/OCProperties << /OCGs [5 0 R 6 0 R 7 0 R] \
-             /D << /Order [5 0 R 6 0 R 7 0 R] /OFF [6 0 R] >> >>",
-            "5 0 obj\n<< /Type /OCG /Name <FEFF005200650064> >>",
-            "6 0 obj\n<< /Type /OCG /Name <FEFF004F00660066> >>",
-            "7 0 obj\n<< /Type /OCG /Name <FEFF042104420435043D044B> >>",
+        let on_white = (on_black.replace("0 g 0 0 110 50 re f\n", "")).replace("\n1 G", "\n0 G");
+        for (background, content) in [
+            (Background::Black, on_black),
+            (Background::White, &on_white),
+            (Background::Darkened, &on_white),
         ] {
-            assert!(pdf.contains(part), "{part}:\n{pdf}");
+            let pdf = paged(background, [&tables, &blocks, &entities], POINT).expect("a page");
+            let pdf = String::from_utf8(pdf).expect("text alone");
+            let written = pdf.split_once("stream\n").expect("a stream").1;
+            let written = written.split_once("\nendobj").expect("its end").0;
+            assert_eq!(written, content, "{background:?}");
+            for part in [
+                "/MediaBox [0 0 110 50] /ArtBox [5 5 105 45] ",
+                "/Properties << /L0 5 0 R /L2 6 0 R /L3 7 0 R >>",
+                "/OCProperties << /OCGs [5 0 R 6 0 R 7 0 R] \
+                 /D << /Order [5 0 R 6 0 R 7 0 R] /OFF [6 0 R] >> >>",
+                "5 0 obj\n<< /Type /OCG /Name <FEFF005200650064> >>",
+                "6 0 obj\n<< /Type /OCG /Name <FEFF004F00660066> >>",
+                "7 0 obj\n<< /Type /OCG /Name <FEFF042104420435043D044B> >>",
+            ] {
+                assert!(pdf.contains(part), "{background:?}, {part}:\n{pdf}");
+            }
         }
     }
 
@@ -432,7 +494,7 @@ endstream";
             "0 ELLIPSE\n8 0\n10 0\n20 0\n11 {}\n21 {}\n40 0.5\n41 0\n42 {quarter}\n",
             major[0], major[1]
         );
-        let [_, art] = boxes(&paged("", "", &ellipse, POINT).expect("a page"));
+        let [_, art] = boxes(&paged(Background::Black, ["", "", &ellipse], POINT).expect("a page"));
         let size = [art[2] - art[0], art[3] - art[1]];
         let expected = [
             100.0 * root(3.0) + 50.0,
@@ -443,7 +505,8 @@ endstream";
         }
 
         let point = "0 SPLINE\n8 0\n71 1\n40 0\n40 0\n40 1\n40 1\n10 7\n20 7\n10 7\n20 7\n";
-        let [media, art] = boxes(&paged("", "", point, POINT).expect("a page"));
+        let [media, art] =
+            boxes(&paged(Background::Black, ["", "", point], POINT).expect("a page"));
         assert_eq!(media, [0.0, 0.0, 2.0, 2.0]);
         assert_eq!(art, [1.0; 4]);
     }
@@ -471,5 +534,50 @@ endstream";
             let near = found.iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 1);
             assert!(near, "{number}: {found:?} and {rgb:?}");
         }
+    }
+
+    /// Every number on the darkened background: a color whose contrast to white is 3 or more is the
+    /// file's; another ends between 3 and 3.05, its linear channels in the file's proportion as
+    /// near as the rounding lets them. On white the colors are the file's but for 255.
+    #[test]
+    fn light_lines_are_darkened() {
+        let linear = |channel: f64| match channel / 255.0 {
+            low if low <= 0.04045 => low / 12.92,
+            channel => ((channel + 0.055) / 1.055).powf(2.4),
+        };
+        let contrast = |rgb: [u8; 3]| {
+            let [r, g, b] = rgb.map(|channel| linear(f64::from(channel)));
+            1.05 / (0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05)
+        };
+        let mut lighter = 0;
+        for number in (0..=255).map(Some).chain([None]) {
+            let shown = color_on(Background::Darkened, number);
+            if matches!(number, Some(0 | 7) | None) {
+                assert_eq!(shown, [0; 3], "{number:?}");
+                continue;
+            }
+            let file = color(number);
+            if contrast(file) >= 3.0 {
+                assert_eq!(shown, file, "{number:?}");
+                continue;
+            }
+            lighter += 1;
+            let found = contrast(shown);
+            assert!((3.0..3.05).contains(&found), "{number:?}: {found}");
+            // Each channel was rounded down by less than one: the one factor all three were scaled
+            // by lies between those its channel and the next one up would give.
+            let factors = file.iter().zip(shown).filter(|(file, _)| **file > 0);
+            let (least, most) =
+                factors.fold((0.0_f64, f64::MAX), |(least, most), (file, shown)| {
+                    let of = |up: f64| linear(f64::from(shown) + up) / linear(f64::from(*file));
+                    (least.max(of(0.0)), most.min(of(1.0)))
+                });
+            assert!(least <= most, "{number:?}: {file:?} and {shown:?}");
+            assert!((file.iter().zip(shown)).all(|(file, shown)| *file > 0 || shown == 0));
+        }
+        assert!(lighter > 0);
+        assert_eq!(color_on(Background::Darkened, Some(2)), [154, 154, 0]);
+        assert_eq!(color_on(Background::White, Some(2)), color(Some(2)));
+        assert_eq!(color_on(Background::White, Some(255)), [0; 3]);
     }
 }

@@ -2948,6 +2948,7 @@ impl Session {
             Some(InfoState::Failed(_)) => Some(ifpdf_view_document::FileValues::default()),
             _ => None,
         };
+        let listed = gathered.is_some();
         // Name, spot, on the page, the equivalent of the information, the plate's.
         let mut rows: Vec<(String, bool, bool, Option<[u16; 4]>)> = Vec::new();
         match gathered {
@@ -3011,6 +3012,10 @@ impl Session {
         }
         view.inks.file = file;
         view.inks.relist(list);
+        // An ink alone that the document made anew does not have would leave its page empty.
+        if listed && (view.inks.alone.as_ref()).is_some_and(|ink| view.inks.find(ink).is_none()) {
+            view.inks.alone = None;
+        }
     }
 
     /// Whether the window's image holds every visible tile of its current need at the current

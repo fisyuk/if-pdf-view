@@ -346,6 +346,21 @@ impl Inks {
         }
     }
 
+    /// These inks with what the user set in `old`; the list and what the file and the host say stay
+    /// these.
+    pub(crate) fn set_as(self, old: &Inks) -> Inks {
+        Inks {
+            chosen: old.chosen.clone(),
+            hidden: old.hidden.clone(),
+            alone: old.alone.clone(),
+            black: old.black,
+            colors: old.colors.clone(),
+            kinds: old.kinds.clone(),
+            moves: old.moves.clone(),
+            ..self
+        }
+    }
+
     /// The mode the values are read in.
     pub fn overlay(&self) -> Overlay {
         self.overlay

@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
-    Around, Content, DrawState, Error, FrameState, GuestMaker, Language, Live, Origin, PagePoint,
-    PanelView, Pressure, Registrar, RunContext, Session, Sign, Text, TextKey, ViewExtension,
-    WindowId, Zoom,
+    Around, Attendant, Attending, Content, DrawState, Error, FrameState, GuestMaker, Language,
+    Live, News, Origin, Overlay, PagePoint, PanelView, Pressure, Registrar, RunContext, Session,
+    Sign, Text, TextKey, ToolView, Turn, ViewExtension, WindowId, Zoom,
 };
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{ROUGH_K, Tile};
@@ -64,6 +64,8 @@ impl wire::Guest for Reads {
 /// View with a reader made by `make`, in a session of one window of 800 × 600 at 72 ppi a point,
 /// and a folder of its own.
 struct Bench {
+    /// What its attendant heard of documents opened and closed.
+    news: Arc<Mutex<Vec<News>>>,
     registrar: Registrar,
     session: Session,
     jobs: Jobs,
@@ -71,12 +73,26 @@ struct Bench {
     folder: std::path::PathBuf,
 }
 
+struct Hears(Arc<Mutex<Vec<News>>>);
+
+impl Attendant for Hears {
+    fn news(&mut self, _: &mut Attending<'_>, news: News) {
+        if matches!(news, News::Opened { .. } | News::Closed { .. }) {
+            self.0.lock().unwrap().push(news);
+        }
+    }
+
+    fn turn(&mut self, _: &mut Attending<'_>) -> Turn {
+        Turn::default()
+    }
+}
+
 impl Bench {
     fn new(name: &str, make: GuestMaker) -> Bench {
         Bench::of(name, Origin::BuiltIn, make)
     }
 
-    /// With a module's extension, whose texts are its own: the toy that gives PDFs.
+    /// With a module's extension, whose texts are its own: the toy that gives PDFs; and an attendant.
     fn wrapped(name: &str, switches: &Arc<wrapped::Switches>) -> Bench {
         Bench::of(name, Origin::Module, wrapped::maker(switches))
     }
@@ -89,14 +105,23 @@ impl Bench {
         registrar
             .guest_made(origin, make)
             .expect("the reader registers");
+        let news: Arc<Mutex<Vec<News>>> = Arc::default();
+        if origin == Origin::Module {
+            (registrar.program_attendant("hears", Box::new(Hears(Arc::clone(&news)))))
+                .expect("the attendant registers");
+        }
         let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
         registrar
             .give_points(&mut session)
             .expect("the points hold");
+        // The tests run side by side, and each removes its folder: two of one name are two folders.
+        static BENCHES: AtomicUsize = AtomicUsize::new(0);
+        let (process, count) = (std::process::id(), BENCHES.fetch_add(1, Ordering::Relaxed));
         let folder =
-            std::env::temp_dir().join(format!("ifpdf-view-format-{}-{name}", std::process::id()));
+            std::env::temp_dir().join(format!("ifpdf-view-format-{process}-{count}-{name}"));
         std::fs::create_dir_all(&folder).expect("a scratch folder");
         let mut bench = Bench {
+            news,
             registrar,
             session,
             jobs: Jobs::new(2, None),
@@ -2457,6 +2482,387 @@ fn an_error_stays_at_the_page() {
     stands(&bench, second);
 }
 
+/// Two pages of layers A and B, page 2 of another size and ArtBox: A of Magenta at `tint` percent, B
+/// of Cyan, on page 2 a square of the spot Varnish over all where `spot`. `double`: page 2 is twice as
+/// wide and high.
+fn layered(tint: u64, spot: bool, double: bool) -> Vec<u8> {
+    let tint = tint as f64 / 100.0;
+    let page = |media: &str, art: &str, content: u32| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [{media}] /ArtBox [{art}] /Contents {content} 0 R \
+             /Resources << /Properties << /A 5 0 R /B 6 0 R >> /ColorSpace << /V {} >> >> >>",
+            separation("Varnish", [0.0, 0.5, 1.0, 0.0])
+        )
+    };
+    let stream = |content: String| {
+        let length = content.len();
+        format!("<< /Length {length} >>\nstream\n{content}\nendstream")
+    };
+    let layers = format!(
+        "/OC /A BDC 0 {tint} 0 0 k 20 20 60 60 re f EMC\n/OC /B BDC 1 0 0 0 k 100 20 60 60 re f EMC"
+    );
+    let second = if double { "0 0 400 320" } else { "0 0 200 160" };
+    let varnish = if spot {
+        "/V cs 1 scn 20 90 60 40 re f"
+    } else {
+        ""
+    };
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] \
+         /D << /Order [5 0 R 6 0 R] >> >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+        page("0 0 300 280", "10 10 290 270", 7),
+        page(second, "5 15 190 150", 8),
+        "<< /Type /OCG /Name (A) >>".to_string(),
+        "<< /Type /OCG /Name (B) >>".to_string(),
+        stream(layers.clone()),
+        stream(format!("{layers}\n{varnish}")),
+    ];
+    let mut pdf = String::from("%PDF-1.7\n");
+    let mut table = String::from("0000000000 65535 f \n");
+    for (index, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", pdf.len());
+        pdf += &format!("{} 0 obj\n{object}\nendobj\n", index + 1);
+    }
+    let (at, size) = (pdf.len(), objects.len() + 1);
+    pdf += &format!(
+        "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n"
+    );
+    pdf.into_bytes()
+}
+
+/// A bench whose making gives [`layered`] by the settings `{ "tint", "spot", "double" }`, held while
+/// the flag beside it is up.
+fn layered_bench(name: &str) -> (Bench, Arc<wrapped::Switches>, Arc<AtomicBool>) {
+    let (switches, held): (Arc<wrapped::Switches>, Arc<AtomicBool>) = Default::default();
+    let holds = Arc::clone(&held);
+    switches.makes(move |reach| {
+        let settings = wrapped::settings(reach)?;
+        let stopped = reach.stopped();
+        while holds.load(Ordering::SeqCst) && !stopped.is_set() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let tint = settings["tint"].as_u64().unwrap_or(20);
+        let (spot, double) = (settings["spot"] != false, settings["double"] == true);
+        let pdf = layered(tint, spot, double);
+        wrapped::give(reach, &pdf, Vec::new())
+    });
+    (Bench::wrapped(name, &switches), switches, held)
+}
+
+/// Sets in `window` what a person may: page 2, a zoom about a corner, the back side, layer B off, an
+/// ink hidden, one with a color of its own, one of another kind and one of another method, the
+/// substrate, a point held on layer A.
+fn set_by_hand(bench: &mut Bench, window: WindowId) {
+    bench.run(window, "view.page.next", json!({}));
+    bench.settle();
+    (bench.session).set_zoom(window, Zoom::Pixels(600.0), Some([700.0, 500.0]));
+    for (command, settings) in [
+        ("view.back", json!({ "back": true })),
+        ("layer.visible", json!({ "layer": "6 0", "on": false })),
+        ("ink.visible", json!({ "ink": "Yellow", "on": false })),
+        (
+            "ink.color.rgb",
+            json!({ "ink": "Magenta", "r": 0, "g": 128, "b": 0 }),
+        ),
+        ("ink.kind", json!({ "ink": "Varnish", "kind": "technical" })),
+        ("substrate.color.rgb", json!({ "r": 200, "g": 90, "b": 40 })),
+        ("ink.method", json!({ "ink": "Cyan", "method": "flexo" })),
+        ("meter.point", json!({ "page": 2, "x": 40, "y": 40 })),
+    ] {
+        bench.run(window, command, settings);
+    }
+    bench.settle();
+}
+
+/// What [`set_by_hand`] sets, and the boxes of the page, as `window` has them.
+fn set_there(bench: &Bench, window: WindowId) -> Vec<String> {
+    let view = bench.session.view(window).expect("the window");
+    vec![
+        format!("page {}", view.page()),
+        format!("{:?}, {}", view.zoom(), view.scale()),
+        format!("{:?}, {:?}", view.origin(), view.orientation()),
+        format!("{:?}", view.layers()),
+        format!("{:?}, {:?}", view.inks(), view.substrate()),
+        format!("{:?}, {:?}", view.meter().mark, view.meter().mode),
+        format!("{:?}, {:?}", view.page_size(), view.page_boxes()),
+    ]
+}
+
+/// a document made anew by its extension's other settings keeps the place and all the person
+/// set, and shows what a window opened with those settings and set the same way shows: its tiles, its
+/// readings, no picture of the old one. Guests and attendants hear whose it is.
+#[test]
+fn a_document_made_anew_keeps_what_was_set() {
+    let (mut bench, switches, _) = layered_bench("anew");
+    let (w, fresh) = (bench.window, bench.window());
+    let file = wrapped::wrap(b"any");
+    bench.open(w, "a.wrapped", &file);
+    bench.settle();
+    set_by_hand(&mut bench, w);
+    let shown = |bench: &Bench, window| (bench.session.view(window)?).document();
+    let (before, old) = (set_there(&bench, w), shown(&bench, w).expect("a document"));
+    let readings = |bench: &Bench, window| {
+        let view = bench.session.view(window).expect("the window");
+        format!("{:?}", view.meter().readings)
+    };
+    let (old_tiles, old_readings) = (bench.tiles(w), readings(&bench, w));
+    bench.news.lock().unwrap().clear();
+    switches.opened.lock().unwrap().clear();
+
+    bench.run(w, wrapped::REMAKE, json!({ "tint": 80 }));
+    bench.until("another document", |session| {
+        session.view(w).and_then(|view| view.document()) != Some(old)
+    });
+    assert_ne!(readings(&bench, w), old_readings, "of the old document");
+    bench.settle();
+    bench.settle();
+    let new = shown(&bench, w).expect("a document");
+    assert_ne!(new, old);
+    assert_eq!(set_there(&bench, w), before);
+    let heard = std::mem::take(&mut *bench.news.lock().unwrap());
+    let opened = |document, before, again| News::Opened {
+        window: w,
+        document,
+        before: Some(before),
+        again,
+    };
+    let closed = |document| News::Closed {
+        window: w,
+        document,
+    };
+    assert_eq!(heard, [opened(new, old, true), closed(old)]);
+
+    bench.open(fresh, "b.wrapped", &file);
+    bench.settle();
+    set_by_hand(&mut bench, fresh);
+    assert_eq!(set_there(&bench, fresh), before);
+    assert_eq!(bench.tiles(w), bench.tiles(fresh));
+    assert_ne!(bench.tiles(w), old_tiles, "another content");
+    assert_eq!(readings(&bench, w), readings(&bench, fresh));
+
+    // The places before are still behind, though the document is another: the three moves of
+    // `set_by_hand` are at most three steps, by the time each place stood.
+    for _ in 0..3 {
+        bench.run(w, "view.place.previous", json!({}));
+    }
+    let view = bench.session.view(w).expect("the window");
+    assert_eq!((view.page(), view.zoom()), (1, Zoom::Fit));
+
+    bench.run(w, "view.page.next", json!({}));
+    bench.run(w, "layer.printed", json!({}));
+    bench.open(w, "c.wrapped", &wrapped::wrap(b"another"));
+    bench.settle();
+    let last = shown(&bench, w).expect("a document");
+    let heard = std::mem::take(&mut *bench.news.lock().unwrap());
+    let of_window: Vec<_> = (heard.iter())
+        .filter(|news| !matches!(news, News::Opened { window, .. } if *window == fresh))
+        .copied()
+        .collect();
+    assert_eq!(of_window, [opened(last, new, false), closed(new)]);
+    assert_eq!(bench.session.view(w).expect("the window").page(), 1);
+    let told = switches.opened.lock().unwrap().clone();
+    assert_eq!(told, [(w.0, true), (fresh.0, false), (w.0, false)]);
+}
+
+/// what is made anew into another document opens as any file does: at page 1, fit, with the
+/// file's own layers. A file that is gone gives its message and leaves the document as it was.
+#[test]
+fn a_document_made_anew_into_another_opens_as_one() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Now {
+        AnotherFile,
+        AnotherSize,
+        Gone,
+        ThePdfItself,
+    }
+    for now in [
+        Now::AnotherFile,
+        Now::AnotherSize,
+        Now::Gone,
+        Now::ThePdfItself,
+    ] {
+        let name = format!("another-{now:?}");
+        let (mut bench, switches) = if now == Now::AnotherSize {
+            let (bench, switches, _) = layered_bench(&name);
+            (bench, switches)
+        } else {
+            let switches: Arc<wrapped::Switches> = Arc::default();
+            (Bench::wrapped(&name, &switches), switches)
+        };
+        let w = bench.window;
+        let (first, last) = match now {
+            Now::AnotherSize => (json!({}), json!({ "double": true })),
+            _ => (json!({ "takes": true }), json!({ "takes": false })),
+        };
+        let name = match now {
+            Now::ThePdfItself => "a.asked",
+            _ => "a.wrapped",
+        };
+        let written = |pdf: Vec<u8>| match now {
+            Now::ThePdfItself => pdf,
+            _ => wrapped::wrap(&pdf),
+        };
+        bench.run(w, wrapped::REMAKE, first);
+        bench.open(w, name, &written(layered(20, true, false)));
+        bench.settle();
+        assert!(bench.shown(w).expect("a document").made().is_some());
+        set_by_hand(&mut bench, w);
+        let before = set_there(&bench, w);
+        let old = bench.session.view(w).expect("the window").document();
+        bench.news.lock().unwrap().clear();
+        switches.opened.lock().unwrap().clear();
+        let path = bench.folder.join(name);
+        match now {
+            Now::AnotherFile => std::fs::write(&path, written(pdf_file())).expect("written"),
+            Now::Gone => std::fs::remove_file(&path).expect("removed"),
+            Now::AnotherSize | Now::ThePdfItself => {}
+        }
+
+        bench.run(w, wrapped::REMAKE, last);
+        bench.settle();
+        let view = bench.session.view(w).expect("the window");
+        let told = switches.opened.lock().unwrap().clone();
+        if now == Now::Gone {
+            assert!(view.message().is_some());
+            assert_eq!((view.document(), set_there(&bench, w)), (old, before));
+            assert_eq!(told, []);
+            continue;
+        }
+        assert_eq!(view.message(), None, "{now:?}");
+        assert_eq!((view.page(), view.zoom()), (1, Zoom::Fit), "{now:?}");
+        assert!(view.layers().printed(), "{now:?}");
+        assert_eq!(told, [(w.0, false)], "{now:?}");
+        let heard = bench.news.lock().unwrap().clone();
+        assert!(
+            matches!(
+                heard[..],
+                [News::Opened { again: false, .. }, News::Closed { .. }]
+            ),
+            "{now:?}: {heard:?}"
+        );
+    }
+}
+
+/// an opening in flight when the extension's settings change begins again with them, staying
+/// what it was: of a file, with the place it is to go to; of a document made anew, with all that was
+/// set there. A file of nobody's that the person opens over such a document is let be.
+#[test]
+fn an_opening_begins_again_with_the_new_settings() {
+    let (mut bench, switches, held) = layered_bench("begins-again");
+    let (w, placed) = (bench.window, bench.window());
+    let file = wrapped::wrap(b"any");
+    let anew = |bench: &mut Bench, tint: u64| {
+        bench.run(bench.window, wrapped::REMAKE, json!({ "tint": tint }));
+    };
+    let makes = |bench: &mut Bench, count: usize| {
+        let switches = Arc::clone(&switches);
+        bench.until("a making begins", |_| {
+            switches.made.load(Ordering::SeqCst) >= count
+        });
+    };
+    let tint = |bench: &mut Bench, window| {
+        bench.session.set_zoom(window, Zoom::Fit, None);
+        bench.settle();
+        let at = PagePoint {
+            page: bench.session.view(window).expect("the window").page(),
+            x: 40.0,
+            y: 40.0,
+        };
+        let Live::Ready(reading) = bench.session.meter_at(window, at) else {
+            panic!("a reading");
+        };
+        format!("{reading:?}")
+    };
+
+    // (a) A first opening, the place it is to go to known.
+    bench.open(placed, "placed.wrapped", &file);
+    bench.settle();
+    bench.run(placed, "view.page.next", json!({}));
+    bench.session.set_zoom(placed, Zoom::Pixels(300.0), None);
+    bench.settle();
+    let kept = |bench: &Bench, name: &str| {
+        let file = Some(bench.folder.join(name));
+        let windows = bench.session.windows_to_reopen(0).windows;
+        (windows.into_iter().find(|window| window.file == file)).expect("the window")
+    };
+    let place = kept(&bench, "placed.wrapped");
+    held.store(true, Ordering::SeqCst);
+    let made = switches.made.load(Ordering::SeqCst);
+    bench.open(w, "a.wrapped", &file);
+    bench.session.restore(w, &place);
+    makes(&mut bench, made + 1);
+    anew(&mut bench, 80);
+    held.store(false, Ordering::SeqCst);
+    bench.settle();
+    bench.settle();
+    assert_eq!(bench.message(), None);
+    assert_eq!(set_there(&bench, w), set_there(&bench, placed));
+    assert_eq!(
+        tint(&mut bench, w),
+        tint(&mut bench, placed),
+        "both by the new settings"
+    );
+    let of_80 = tint(&mut bench, w);
+
+    // (b) A document made anew twice, the first making held; its name tells no format.
+    bench.open(w, "a.odd", &file);
+    bench.settle();
+    set_by_hand(&mut bench, w);
+    let (before, place) = (set_there(&bench, w), kept(&bench, "a.odd"));
+    switches.opened.lock().unwrap().clear();
+    held.store(true, Ordering::SeqCst);
+    let made = switches.made.load(Ordering::SeqCst);
+    anew(&mut bench, 50);
+    makes(&mut bench, made + 1);
+    anew(&mut bench, 40);
+    assert_eq!(kept(&bench, "a.odd"), place, "while it is made");
+    held.store(false, Ordering::SeqCst);
+    bench.settle();
+    bench.settle();
+    assert_eq!(set_there(&bench, w), before);
+    let told = switches.opened.lock().unwrap().clone();
+    let of_window: Vec<_> = told.iter().filter(|(of, _)| *of == w.0).collect();
+    assert_eq!(of_window, [&(w.0, true)]);
+    bench.run(w, "layer.printed", json!({}));
+    bench.settle();
+    assert_eq!(
+        tint(&mut bench, w),
+        tint(&mut bench, placed),
+        "both by the last settings"
+    );
+    assert_ne!(tint(&mut bench, w), of_80);
+
+    // (c) A plain PDF opened over it, no poll between.
+    bench.open(w, "plain.pdf", &pdf_file());
+    anew(&mut bench, 60);
+    bench.settle();
+    assert_eq!(bench.message(), None);
+    assert!(bench.shown(w).expect("a document").made().is_none());
+}
+
+/// an ink shown alone that the document made anew does not have is alone no more: the page
+/// shows all its inks, not none.
+#[test]
+fn an_ink_alone_that_is_gone_is_alone_no_more() {
+    let (mut bench, _, _) = layered_bench("alone");
+    let w = bench.window;
+    bench.open(w, "a.wrapped", &wrapped::wrap(b"any"));
+    bench.settle();
+    bench.run(w, "ink.alone", json!({ "ink": "Varnish" }));
+    let alone = |bench: &Bench| {
+        let view = bench.session.view(w).expect("the window");
+        view.inks().alone().map(str::to_string)
+    };
+    for (spot, stands) in [(true, Some("Varnish")), (false, None)] {
+        bench.run(w, wrapped::REMAKE, json!({ "tint": 30, "spot": spot }));
+        bench.settle();
+        bench.settle();
+        assert_eq!(alone(&bench).as_deref(), stands);
+    }
+}
+
 /// A DXF of these sections, written `code value`, the pairs a comma apart.
 fn dxf(unit: Option<u8>, [tables, blocks, entities]: [&str; 3]) -> Vec<u8> {
     let unit = unit.map_or(String::new(), |unit| format!("9 $INSUNITS,70 {unit},"));
@@ -2471,13 +2877,9 @@ fn dxf(unit: Option<u8>, [tables, blocks, entities]: [&str; 3]) -> Vec<u8> {
     pairs.collect::<String>().into_bytes()
 }
 
-/// a drawing in inches far from its origin opens by View's own extension: the ArtBox is its
-/// real size, its layers and their states are the file's, the ground is black ink alone, a line has
-/// its color, and one of a layer that is off is not there.
-#[test]
-fn a_drawing_opens_at_its_size_with_its_layers() {
-    let mut bench = Bench::wrapped("drawing", &Arc::default());
-    let w = bench.window;
+/// A drawing in inches, 4 by 3 and far from its origin: its sides yellow on the layer Wände, and on the
+/// layer Achsen, which is off, a line across the middle.
+fn plan() -> Vec<u8> {
     let line = |layer: &str, [x0, y0, x1, y1]: [u32; 4]| {
         let [x0, x1] = [x0, x1].map(|x| 1000 + x);
         let [y0, y1] = [y0, y1].map(|y| 2000 + y);
@@ -2486,7 +2888,33 @@ fn a_drawing_opens_at_its_size_with_its_layers() {
     let tables = "0 LAYER,2 Wände,70 0,62 2,0 LAYER,2 Achsen,70 0,62 -7,";
     let sides = [[0, 0, 4, 0], [4, 0, 4, 3], [4, 3, 0, 3], [0, 3, 0, 0]];
     let entities = sides.map(|side| line("Wände", side)).concat() + &line("Achsen", [2, 0, 2, 3]);
-    bench.open(w, "plan.DXF", &dxf(Some(1), [tables, "", &entities]));
+    dxf(Some(1), [tables, "", &entities])
+}
+
+/// The inks at the pixel `x`, `y` of the page's grid and how much of each.
+fn inks_at(tiles: &[Arc<Tile>], x: u32, y: u32) -> Vec<(&str, u8)> {
+    let within = |at: u32, start: u32, side: u32| (start..start + side).contains(&at);
+    let tile = (tiles.iter())
+        .find(|tile| {
+            let of = tile.region;
+            within(x, of.x, of.width) && within(y, of.y, of.height)
+        })
+        .expect("the tile");
+    let at = (y - tile.region.y) * tile.region.width + x - tile.region.x;
+    (tile.plates.iter())
+        .map(|plate| (plate.name.as_str(), plate.samples[at as usize]))
+        .filter(|(_, ink)| *ink > 0)
+        .collect()
+}
+
+/// a drawing in inches far from its origin opens by View's own extension: the ArtBox is its
+/// real size, its layers and their states are the file's, the ground is black ink alone, a line has
+/// its color, and one of a layer that is off is not there.
+#[test]
+fn a_drawing_opens_at_its_size_with_its_layers() {
+    let mut bench = Bench::wrapped("drawing", &Arc::default());
+    let w = bench.window;
+    bench.open(w, "plan.DXF", &plan());
     bench.settle();
     assert_eq!(bench.message(), None);
     bench.session.set_zoom(w, Zoom::Pixels(72.0), None);
@@ -2515,26 +2943,99 @@ fn a_drawing_opens_at_its_size_with_its_layers() {
     assert_eq!(states, expected);
 
     let tiles = bench.tiles(w);
-    let inks = |x: u32, y: u32| -> Vec<(&str, u8)> {
-        let within = |at: u32, start: u32, side: u32| (start..start + side).contains(&at);
-        let tile = (tiles.iter())
-            .find(|tile| {
-                let of = tile.region;
-                within(x, of.x, of.width) && within(y, of.y, of.height)
-            })
-            .expect("the tile");
-        let at = (y - tile.region.y) * tile.region.width + x - tile.region.x;
-        (tile.plates.iter())
-            .map(|plate| (plate.name.as_str(), plate.samples[at as usize]))
-            .filter(|(_, ink)| *ink > 0)
-            .collect()
-    };
+    let inks = |x, y| inks_at(&tiles, x, y);
     assert_eq!(inks(80, 100), [("Black", 255)], "the ground");
     assert_eq!(inks(158, 100), [("Black", 255)], "the layer that is off");
     let yellow = inks(14, 100);
     assert!(
         yellow.iter().any(|(name, _)| *name == "Yellow"),
         "{yellow:?}"
+    );
+}
+
+/// the background chosen in the drawings' own tab shows at once in both windows of an open
+/// drawing, where the zoom, the place, the layers and the held line stay, and in the next one opened.
+#[test]
+fn a_drawing_follows_its_background() {
+    let mut bench = Bench::wrapped("background", &Arc::default());
+    let (w, beside, next) = (bench.window, bench.window(), bench.window());
+    let black: Vec<(String, u8)> = vec![("Black".to_string(), 255)];
+    let ground = |bench: &mut Bench, window| {
+        (bench.session).set_zoom(window, Zoom::Pixels(72.0), None);
+        bench.settle();
+        let tiles = bench.tiles(window);
+        [[80, 100], [158, 100]].map(|[x, y]| {
+            let inks = inks_at(&tiles, x, y).into_iter();
+            inks.map(|(name, ink)| (name.to_string(), ink))
+                .collect::<Vec<_>>()
+        })
+    };
+    let tab = |bench: &Bench| {
+        let (tab, _) = (bench.session.settings_tabs().pop()).expect("the tab");
+        assert_eq!(tab.id(), "dxf.background");
+        let Content::List(rows) = bench.session.settings_content(tab, None) else {
+            panic!("the rows");
+        };
+        let Some(Content::Setting { control, .. }) = rows.into_iter().next() else {
+            panic!("a row");
+        };
+        let Content::Choice {
+            options, chosen, ..
+        } = *control
+        else {
+            panic!("a choice");
+        };
+        (options, chosen)
+    };
+    bench.open(w, "plan.dxf", &plan());
+    bench.settle();
+    assert_eq!(ground(&mut bench, w), [black.clone(), black]);
+    let line = json!({ "page": 1, "from_x": 20, "from_y": 20, "to_x": 200, "to_y": 20 });
+    bench.run(w, "tool.pick", json!({ "id": "view.tape" }));
+    bench.run(w, "tape.set", line);
+    let stands = |bench: &Bench| {
+        let layers = bench.session.view(w).expect("the window").layers().clone();
+        let mut overlay = Overlay::default();
+        let tool = bench.registrar.make_tool("view.tape").expect("the tape");
+        tool.overlay(&ToolView::new(&bench.session, w), &mut overlay);
+        assert!(!overlay.marks.is_empty(), "the held line");
+        format!("{layers:?}, {:?}", overlay.marks)
+    };
+    let before = stands(&bench);
+    assert_eq!(tab(&bench).1, Some(0));
+
+    bench.open(beside, "plan.dxf", &plan());
+    bench.settle();
+    let corner = Some([700.0, 500.0]);
+    (bench.session).set_zoom(beside, Zoom::Pixels(300.0), corner);
+    let places = |bench: &Bench| {
+        [w, beside].map(|window| {
+            let view = bench.session.view(window).expect("the window");
+            (view.zoom(), view.origin())
+        })
+    };
+    let placed = places(&bench);
+
+    let (options, _) = tab(&bench);
+    let (_, white) = &options[1];
+    bench.run(w, &white.id, white.settings.clone());
+    bench.settle();
+    assert_eq!(tab(&bench).1, Some(1));
+    assert_eq!(places(&bench), placed);
+    for window in [w, beside] {
+        assert_eq!(
+            ground(&mut bench, window),
+            [vec![], vec![]],
+            "the bare page"
+        );
+    }
+    assert_eq!(stands(&bench), before);
+    bench.open(next, "next.dxf", &plan());
+    bench.settle();
+    assert_eq!(
+        ground(&mut bench, next),
+        [vec![], vec![]],
+        "the next drawing"
     );
 }
 

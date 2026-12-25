@@ -580,7 +580,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        374,
+        376,
         "eight built-in commands, among them three of the help, twenty-two of viewing, three of edge smoothing, sixteen of \
          the application's settings, five of the debug panel, twelve of the \
          frame, three of the information, thirteen of the inks, five of the layers, four of the \
@@ -588,7 +588,7 @@ fn every_text_is_in_english_and_russian() {
          four of the tape, twelve of the gauge, three of the deeper zoom, the size of the help's text and four of \
          the timing log, seven of \
          the report of a problem and seven of what the engine left out and repaired and of the places of the remarks, three of the modes, \
-         five of the Objects tree, each a title and a description"
+         five of the Objects tree, the background of DXF drawings, each a title and a description"
     );
     for (_, spec) in r.tools() {
         keys.push(TextKey::tool_title(spec.id));
@@ -599,7 +599,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        374 + 12 + 12,
+        376 + 12 + 12,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
          description, and twelve panels, the navigator one, Ink Details and Fonts"
     );

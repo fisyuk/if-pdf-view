@@ -120,6 +120,8 @@ pub(crate) mod picture;
 pub(crate) mod places;
 #[path = "quality.rs"]
 pub(crate) mod quality;
+#[path = "remake.rs"]
+mod remake;
 #[path = "repeat.rs"]
 pub(crate) mod repeat;
 #[path = "schedule.rs"]
@@ -200,8 +202,11 @@ struct Open {
     kept: Kept,
     /// The split rule's marks, forgotten with the document.
     marks: Marks,
-    /// The path it was opened from; none for a host's handle.
-    path: Option<PathBuf>,
+    /// What it was opened by, and is opened again by.
+    source: Source,
+    /// The documents this one was made anew from, one after another, the last one last
+    /// ([`attend::News::Opened`]).
+    anew_of: Vec<DocumentId>,
     /// The file no save replaces: the disk host's, whether a path or a handle opened it.
     file: Option<PathBuf>,
     /// What the maker of a made PDF says of it, errors first ([`crate::remarks`]).
@@ -243,6 +248,16 @@ struct Open {
     shapes: std::sync::OnceLock<Arc<thumbnails::Shapes>>,
     /// Its pages in small.
     small: thumbnails::Small,
+}
+
+impl Open {
+    /// The path it was opened from; none for a host's handle.
+    fn path(&self) -> Option<&Path> {
+        match &self.source {
+            Source::Path(path) => Some(path),
+            Source::Handle(_) => None,
+        }
+    }
 }
 
 /// What an opening job gives.
@@ -401,6 +416,9 @@ pub struct Session {
     next_document: u64,
     /// Each window's last opening: its generation and what it opens.
     opening_sources: HashMap<WindowId, (u64, Source)>,
+    /// The openings that make the document their window shows anew, by their generation
+    /// ([`Session::makes_anew`]).
+    remaking: HashMap<WindowId, u64>,
     /// The files that go to a command, given while their windows' documents opened.
     given: Vec<given::Waiting>,
     /// The PDF windows' trees of Objects.
@@ -597,6 +615,7 @@ impl Session {
             documents: HashMap::new(),
             next_document: 0,
             opening_sources: HashMap::new(),
+            remaking: HashMap::new(),
             objects: objects::Objects::default(),
             given: Vec::new(),
             settings_folder: None,
@@ -1975,6 +1994,7 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         self.opening_sources.remove(&id);
+        self.remaking.remove(&id);
         self.told_by.remove(&id);
         self.drop_unused_with(removed_view);
         self.windows.len() != before
@@ -2124,6 +2144,12 @@ impl Session {
     /// Opens `source` in `window`: an opening job under a new opening generation; the opening
     /// and the picture in flight are stopped, and the view no longer counts as drawing.
     pub fn open(&mut self, window: WindowId, source: Source, jobs: &Jobs) {
+        self.begin_opening(window, source, jobs);
+        self.drop_waiting(window);
+    }
+
+    /// [`Session::open`] but for the files that wait for the window's document.
+    fn begin_opening(&mut self, window: WindowId, source: Source, jobs: &Jobs) {
         if !self.views.contains_key(&window) {
             return;
         }
@@ -2149,7 +2175,6 @@ impl Session {
         }
         let generation = view.opening_generation;
         (self.opening_sources).insert(window, (generation, source.clone()));
-        self.drop_waiting(window);
         self.stop_jobs(window, None);
         let disk = Arc::clone(&self.disk);
         let limit = self.kept_limit;
@@ -3024,7 +3049,9 @@ impl Session {
     }
 
     /// Applies a finished opening if its generation is the window's current one: the view shows
-    /// the new document at page 1, fit, with no picture, and the picture generation is raised.
+    /// the new document at page 1, fit, with no picture, and the picture generation is raised. One
+    /// that makes the document shown anew keeps what the person set, and is no new file to
+    /// Recent Files.
     pub(crate) fn apply_opening(
         &mut self,
         window: WindowId,
@@ -3038,6 +3065,7 @@ impl Session {
             return false;
         }
         view.opening = false;
+        let anew = self.remaking.remove(&window) == Some(generation);
         // What it says of itself is no attendant's to take back, though one told the same.
         if !matches!(result, Err(JobError::Stopped)) {
             self.told_by.remove(&window);
@@ -3065,24 +3093,28 @@ impl Session {
                 return true;
             }
         };
-        let path =
-            self.opening_sources
-                .remove(&window)
-                .and_then(|(opening, source)| match source {
-                    Source::Path(path) if opening == generation => Some(path),
-                    _ => None,
-                });
-        let shown = path.clone();
-        let installed = self.install(window, opened, path);
+        let source = (self.opening_sources.remove(&window))
+            .filter(|(opening, _)| *opening == generation)
+            .map_or_else(
+                || Source::Handle(opened.handle.clone()),
+                |(_, source)| source,
+            );
+        let path = match &source {
+            Source::Path(path) if !anew => Some(path.clone()),
+            _ => None,
+        };
+        let installed = self.install(window, opened, source, anew);
         if installed {
-            self.opened_recent(shown.as_deref());
+            self.opened_recent(path.as_deref());
         }
         self.opening_ended(window, generation, installed);
         installed
     }
 
-    /// Shows an opened document in the window in place of the old one.
-    fn install(&mut self, window: WindowId, opened: Opened, path: Option<PathBuf>) -> bool {
+    /// Shows an opened document in the window in place of the old one. `anew`: it was opened to make
+    /// the old one anew; where it is that ([`Open::is_made_anew`]) and the page shown has the size it
+    /// had, the window keeps its place and what the person set ([`View::made_anew`]).
+    fn install(&mut self, window: WindowId, opened: Opened, source: Source, anew: bool) -> bool {
         self.release_map(window);
         self.near.remove(&window);
         let Some(view) = self.views.get_mut(&window) else {
@@ -3095,6 +3127,7 @@ impl Session {
         trial::drop_trial(view);
         view.in_flight = None;
         view.composing = None;
+        let (at, was, old) = (view.page, view.size, view.document.filter(|_| anew));
         self.stop_jobs(window, Some(Kind::Plates));
         self.stop_jobs(window, Some(Kind::Composite));
         self.stop_jobs(window, Some(Kind::Meter));
@@ -3103,9 +3136,20 @@ impl Session {
         let id = DocumentId(self.next_document);
         let pages = opened.document.page_count();
         let means = opened.document.format().is_some();
-        let size = (pages > 0).then(|| guarded(|| self.render.size(&opened.document, 1)));
+        let before = (old.and_then(|id| self.documents.get(&id)))
+            .filter(|open| open.is_made_anew(&opened.document))
+            .filter(|_| {
+                let size = guarded(|| self.render.size(&opened.document, at));
+                was.is_some() && size.ok() == was
+            });
+        let anew_of = before.map_or_else(Vec::new, |open| {
+            open.anew_of.iter().copied().chain(old).collect()
+        });
+        let again = before.is_some();
+        let page = if again { at } else { 1 };
+        let size = (pages > 0).then(|| guarded(|| self.render.size(&opened.document, page)));
         let boxes = (pages > 0).then(|| {
-            guarded(|| self.render.boxes(&opened.document, 1)).map_err(|e| draw_error(&e))
+            guarded(|| self.render.boxes(&opened.document, page)).map_err(|e| draw_error(&e))
         });
         let file = self.disk.path(&opened.handle);
         self.documents.insert(
@@ -3131,7 +3175,8 @@ impl Session {
                 held: HashMap::new(),
                 shapes: std::sync::OnceLock::new(),
                 small: thumbnails::Small::default(),
-                path,
+                source,
+                anew_of,
                 file,
                 remarks: opened.remarks,
             },
@@ -3144,8 +3189,9 @@ impl Session {
             self.host_queue
                 .push((window, view.opening_generation, opened.handle.clone()));
         }
-        // "Prepare on Open" waits from the install, with a disk store only.
-        let waits = (self.prepare == Prepare::Open && self.cache.store().is_some())
+        // "Prepare on Open" waits from the install, with a disk store only; a document made
+        // anew is no file the person opens, and its level is made at rest.
+        let waits = (self.prepare == Prepare::Open && self.cache.store().is_some() && !again)
             .then(std::time::Instant::now);
         let mut old_view = None;
         if let Some(view) = self.views.get_mut(&window) {
@@ -3201,12 +3247,20 @@ impl Session {
                 inks: Inks::of(Arc::clone(&self.methods), view.inks.overlay),
                 ..View::default()
             };
+            let next = if again { next.made_anew(view) } else { next };
             old_view = Some(std::mem::replace(view, next));
             match size {
                 None => view.message = Some(Error::new("open.empty").arg("name", &opened.name)),
                 Some(Ok(size)) => {
                     view.size = Some(size);
-                    self.lay_out(window);
+                    if again {
+                        if view.repeats() {
+                            self.treat(window);
+                        }
+                        self.with_view(window, |view| view.relayout(Keep::Place));
+                    } else {
+                        self.lay_out(window);
+                    }
                 }
                 Some(Err(error)) => refuse_page(view, &error),
             }
@@ -3214,10 +3268,19 @@ impl Session {
         self.drop_unused_with(old_view);
         self.refresh_inks(window);
         self.document_line(window, None);
-        // The Tape Measure's held line goes; its flags stay with the window.
-        self.tell_guests(window, |window| ifpdf_view_extension::Request::Opened {
-            window,
-        });
+        // The Tape Measure's held line goes, but of the document made anew; its flags stay with the
+        // window.
+        let news: fn(u64) -> ifpdf_view_extension::Request = match again {
+            true => |window| ifpdf_view_extension::Request::Opened {
+                window,
+                again: true,
+            },
+            false => |window| ifpdf_view_extension::Request::Opened {
+                window,
+                again: false,
+            },
+        };
+        self.tell_guests(window, news);
         true
     }
 

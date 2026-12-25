@@ -2,7 +2,7 @@
 // strings are the JSON of the Rust crate's `Query`, `Answer`, `Declaration`, `Request` and
 // `Response`, so that crate is the one definition of the data. The package's version is
 // `INTERFACE` of the crate (a test holds them equal).
-package ifpdf:view-extension@0.15.0;
+package ifpdf:view-extension@0.16.0;
 
 /// What an extension may ask View.
 interface reach {

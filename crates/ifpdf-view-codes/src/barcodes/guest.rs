@@ -458,7 +458,8 @@ impl wire::Guest for FrameGuest {
                 command,
                 settings,
             } => return self.command(reach, window, &command, settings),
-            Request::Opened { window } | Request::Closed { window } => {
+            // Made anew too: the records go by the document's number.
+            Request::Opened { window, .. } | Request::Closed { window } => {
                 self.frames.forget(window);
                 Response::Done
             }

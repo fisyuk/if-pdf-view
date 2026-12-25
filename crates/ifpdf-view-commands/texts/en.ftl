@@ -1533,6 +1533,7 @@ settings-tab-updates = Updates
 settings-tab-memory = Memory
 settings-tab-methods = Printing Methods
 settings-tab-extensions = Extensions
+settings-tab-dxf = DXF
 settings-note-methods = What a method brings to the inks printed by it, where neither you nor the file nor the host says otherwise. A method you pick for an ink yourself goes over the file and the host.
 settings-add-method = Add Method:
 settings-add-method-hint = Name of the method
@@ -1620,6 +1621,16 @@ extension-view-navigator-about = Shows the whole page with the part in the windo
 extension-view-document-about = Lists the document’s information and fonts.
 extension-view-dxf = DXF Drawings
 extension-view-dxf-about = Opens DXF drawings at their real size, with their colors and layers.
+
+## The background of DXF drawings
+
+command-dxf-background = Background of DXF Drawings
+    .description = Choose the background DXF drawings are shown on: black, white, or white with the light lines darkened.
+dxf-background = Background:
+dxf-background-black = Black
+dxf-background-white = White
+dxf-background-darkened = White, Light Lines Darkened
+dxf-background-note = The choice applies at once to open drawings and to new ones. On white, light lines such as yellow are hard to see; the third choice draws them darker than the file does. A black background is part of the page, so the Inkspector reads Black 100 % on it.
 
 ## What a DXF drawing does not show
 

@@ -2494,6 +2494,8 @@ fn a_built_in_command_copies_and_shows_a_place() {
         (Origin::Outside, json!([copy])),
         (Origin::Outside, json!([show])),
         (Origin::Outside, json!([{ "size_taken": { "id": null } }])),
+        // Of a guest that makes no PDF, whatever its origin.
+        (Origin::BuiltIn, json!(["remake"])),
         (Origin::BuiltIn, off),
         (Origin::BuiltIn, foreign),
     ] {

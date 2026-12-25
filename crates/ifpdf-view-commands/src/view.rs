@@ -883,6 +883,38 @@ pub struct View {
 /// ceiling, visible region and the frame that is repeated.
 pub(crate) type MoveKey = (usize, u32, Drawn, u8, Region, Option<Repeat>);
 
+impl View {
+    /// This view of a document just made anew from the file of `old` ([`crate::session`]'s
+    /// `Session::remake`), with what the person set there, a line a field. Every other field is this
+    /// view's own: no picture and no reading of the old document stays.
+    pub(crate) fn made_anew(self, old: &View) -> View {
+        View {
+            page: old.page,
+            zoom: old.zoom,
+            scale: old.scale,
+            orientation: old.orientation,
+            origin: old.origin,
+            kept: old.kept,
+            history: old.history.clone(),
+            layers: old.layers.clone(),
+            inks: self.inks.set_as(&old.inks),
+            substrate: old.substrate,
+            whole: old.whole,
+            before: old.before,
+            marked: old.marked.clone(),
+            // The frame the place stands in, until the session asks for the treatment anew.
+            treatment: old.treatment.clone().filter(|of| of.repeat.is_some()),
+            meter: MeterState {
+                mark: old.meter.mark.clone(),
+                ..self.meter
+            },
+            // A stop before the points are read again leaves those that had a reading.
+            meter_read: old.meter_read,
+            ..self
+        }
+    }
+}
+
 impl Default for View {
     fn default() -> View {
         View {

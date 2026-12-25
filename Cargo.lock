@@ -2229,6 +2229,9 @@ version = "0.1.0"
 dependencies = [
  "ifpdf-view-extension",
  "ifpdf-view-shapes",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -13,3 +13,6 @@ license.workspace = true
 [dependencies]
 ifpdf-view-extension = { path = "../ifpdf-view-extension" }
 ifpdf-view-shapes = { path = "../ifpdf-view-shapes" }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -1,11 +1,11 @@
 ---
 covers: cmd:app.settings, cmd:app.extensions, cmd:app.extension, cmd:app.method.add, cmd:app.method.kind, cmd:app.method.remove, panel:view.timing, panel:view.debug
 related: zoom-and-pages, deeper-zoom, inkspector, inks
-words: preferences, options, settings, language, units, cache, memory, anti-aliasing, edge smoothing, ink opacity, semi-opaque ink, simulation, timing log, report a problem, debug, display size, screen size, ruler, calibrate, DPI, extensions, plug-ins, plugins, add-ons, switch off a tool, hide a tool, hide a panel, turn off a panel, prepare on open, building tiles, tiles, render ahead, prerender, free memory, on close, close document, printing methods, ink kind, opaque ink
+words: DXF, background of DXF drawings, preferences, options, settings, language, units, cache, memory, anti-aliasing, edge smoothing, ink opacity, semi-opaque ink, simulation, timing log, report a problem, debug, display size, screen size, ruler, calibrate, DPI, extensions, plug-ins, plugins, add-ons, switch off a tool, hide a tool, hide a panel, turn off a panel, prepare on open, building tiles, tiles, render ahead, prerender, free memory, on close, close document, printing methods, ink kind, opaque ink
 ---
 # Settings
 
-The Settings window holds the application's settings in tabs: View, Log, Language, Memory, Printing Methods and Extensions.
+The Settings window holds the application's settings in tabs: View, Log, Language, Memory, Printing Methods and Extensions, and DXF while the DXF Drawings extension is on.
 
 ## How to use
 
@@ -32,6 +32,7 @@ The Settings window holds the application's settings in tabs: View, Log, Languag
 | Memory Cache | How much memory drawn pieces may take: a page seen before comes back from there at once. Unlimited is up to half of this computer's memory; the line under it says how much that is. When the system runs short of memory, View gives back all but 1 GB at first, then what no window shows. | 512 MB, 1, 2, 4 GB; 8 and 16 GB where that is under half of the memory; Unlimited on a computer with more than 8 GB, and there at first, else 1 GB at first |
 | Disk Cache | How much disk space drawn pieces may take: a file opened again is drawn from there. Clear drops the pieces no window shows, in memory and on the disk. | 1, 4, 16, 64 GB; 4 GB at first |
 | On Close | What a closed document leaves in the memory cache: {cmd:app.cache.free} returns the memory of its drawn pieces to the system; switched off, they stay, so that the file opened again shows at once; switched on again, it also frees the pieces of the documents closed in the meantime. The document itself is freed either way. | on, off; on at first |
+| Background (DXF tab) | What DXF drawings are shown on, at once in every open drawing and in new ones. See {page:opening-a-file}. | Black; White; White, Light Lines Darkened. Black at first |
 | Printing Methods | What each printing method gives its spot inks on the screen; see below. | Not Set, Normal, Opaque, Semi-opaque with 1 to 99 %; Not Set at first |
 | Extensions | Which tools, checks, viewing modes and panels are in the windows, and whether DXF drawings open: a switch in each row. | on, off; on at first |
 

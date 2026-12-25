@@ -1010,6 +1010,7 @@ fn the_news_are_told_once_and_the_state_goes_by_document() {
         window,
         document,
         before,
+        again: false,
     };
     let expected = [
         News::On,

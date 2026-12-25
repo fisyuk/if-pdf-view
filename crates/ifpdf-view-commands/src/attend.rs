@@ -86,11 +86,17 @@ pub enum News {
     /// Its extension was switched off or cannot be used: the last call until [`News::On`]. Never
     /// told to an attendant of the program.
     Off,
-    /// A document is shown and readable, in place of `before` where the window had one.
+    /// A document is shown and readable, in place of `before` where the window had one. `again`:
+    /// it is `before` made anew by its extension's other settings
+    /// ([`Effect::Remake`](ifpdf_view_extension::Effect::Remake)), from the same file, with as many
+    /// pages and the page shown of the same size. What is held for `before` moves to `document`
+    /// then: the [`News::Closed`] of `before` comes right after. A document made anew twice since the
+    /// last news is told once, from the first to the last.
     Opened {
         window: WindowId,
         document: DocumentId,
         before: Option<DocumentId>,
+        again: bool,
     },
     /// A document is gone: once for each [`News::Opened`], after the one that replaced it.
     Closed {
@@ -418,6 +424,8 @@ struct Told {
 #[derive(Clone, PartialEq)]
 struct Seen {
     document: DocumentId,
+    /// The documents it was made anew from.
+    anew_of: Vec<DocumentId>,
     page: usize,
     scale: f64,
     inks: ShownInks,
@@ -529,6 +537,7 @@ fn differences(told: &[(WindowId, Option<Seen>)], now: &[(WindowId, Option<Seen>
                     window,
                     document: now.document,
                     before,
+                    again: before.is_some_and(|before| now.anew_of.contains(&before)),
                 });
                 news.extend(before.map(|document| News::Closed { window, document }));
             }
@@ -549,14 +558,14 @@ impl Session {
     /// place for a PDF.
     pub fn document_path(&self, id: DocumentId) -> Option<&Path> {
         let open = self.documents.get(&id)?;
-        (open.document.made().is_none()).then_some(open.path.as_deref())?
+        (open.document.made().is_none()).then_some(open.path())?
     }
 
     /// The file the person opened as the document `id`, of a PDF an extension made too; none for one
     /// a host gave. For a name, a folder, a file of the caller's own beside it: no PDF is written there,
     /// for of a made document it holds something else ([`Session::document_path`]).
     pub fn source_path(&self, id: DocumentId) -> Option<&Path> {
-        self.documents.get(&id)?.path.as_deref()
+        self.documents.get(&id)?.path()
     }
 
     /// `window` gained the system's focus: news for the attendants.
@@ -609,9 +618,10 @@ impl Session {
     fn seen(&self) -> Vec<(WindowId, Option<Seen>)> {
         let seen = |window: &WindowId| {
             let view = self.views.get(window)?;
-            let document = (view.document).filter(|id| self.documents.contains_key(id))?;
+            let document = view.document?;
             Some(Seen {
                 document,
+                anew_of: self.documents.get(&document)?.anew_of.clone(),
                 page: view.page(),
                 scale: view.scale(),
                 inks: view.shown_inks(),

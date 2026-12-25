@@ -3583,7 +3583,7 @@ impl Session {
             .get(&window)
             .and_then(|view| view.document)
             .and_then(|id| self.documents.get(&id))
-            .and_then(|open| open.path.clone())
+            .and_then(|open| open.path().map(Path::to_path_buf))
             .ok_or_else(|| Error::new("report.attach"))
     }
 

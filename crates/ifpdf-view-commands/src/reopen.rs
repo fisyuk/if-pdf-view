@@ -138,6 +138,17 @@ pub(crate) struct Reopening {
     closed: Option<Vec<KeptWindow>>,
 }
 
+impl Reopening {
+    /// The opening `from` of a window begins again as `to`: the window goes to its spot with that one.
+    pub(crate) fn follow(&mut self, window: WindowId, from: u64, to: u64) {
+        if let Some((generation, _)) = self.spots.get_mut(&window)
+            && *generation == from
+        {
+            *generation = to;
+        }
+    }
+}
+
 impl Session {
     /// The place of a document window, told by the Window.
     pub fn set_window_place(&mut self, window: WindowId, place: WindowPlace) {
@@ -166,7 +177,9 @@ impl Session {
 
     fn window_as_is(&self, window: WindowId) -> Option<KeptWindow> {
         let view = self.view(window)?;
-        let opens = view.opening().then(|| self.opening_path(window)).flatten();
+        // One being made anew shows the same file: the window is at its place all the while.
+        let other = view.opening() && !self.makes_anew(window);
+        let opens = other.then(|| self.opening_path(window)).flatten();
         let shown = || self.source_path(view.document()?);
         Some(KeptWindow {
             place: self.reopening_ref().places.get(&window).copied(),

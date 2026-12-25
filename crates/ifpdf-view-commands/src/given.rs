@@ -89,6 +89,15 @@ impl Session {
         });
     }
 
+    /// The opening `from` of a window begins again as `to`: its files wait for that one.
+    pub(super) fn files_follow(&mut self, window: WindowId, from: u64, to: u64) {
+        for file in &mut self.given {
+            if file.window == window && file.generation == from {
+                file.generation = to;
+            }
+        }
+    }
+
     /// Drops a window's waiting file: its opening was stopped or replaced.
     pub(super) fn drop_waiting(&mut self, window: WindowId) {
         self.given

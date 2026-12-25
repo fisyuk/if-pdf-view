@@ -1529,6 +1529,7 @@ settings-tab-updates = Обновления
 settings-tab-memory = Память
 settings-tab-methods = Способы печати
 settings-tab-extensions = Расширения
+settings-tab-dxf = DXF
 settings-note-methods = Какой вид получают краски, которые печатаются этим способом, если его не задали ни вы, ни файл, ни программа, из которой открыт документ. Способ печати, выбранный для краски вручную, важнее указанного в файле.
 settings-add-method = Добавить способ:
 settings-add-method-hint = Название способа
@@ -1616,6 +1617,16 @@ extension-view-navigator-about = Показывает всю страницу и
 extension-view-document-about = Показывает сведения о документе и его шрифты.
 extension-view-dxf = Чертежи DXF
 extension-view-dxf-about = Открывает чертежи DXF в натуральную величину, с их цветами и слоями.
+
+## The background of DXF drawings
+
+command-dxf-background = Фон чертежей DXF
+    .description = Выбрать, на каком фоне показывать чертежи DXF: на чёрном, на белом или на белом, где светлые линии темнее, чем в файле.
+dxf-background = Фон:
+dxf-background-black = Чёрный
+dxf-background-white = Белый
+dxf-background-darkened = Белый, светлые линии темнее
+dxf-background-note = Действует сразу во всех открытых чертежах и в новых. На белом фоне плохо видны светлые линии, например жёлтые; в третьем варианте они темнее, чем в файле. Чёрный фон — часть страницы, поэтому Инкспектор показывает на нём Black 100 %.
 
 ## What a DXF drawing does not show
 

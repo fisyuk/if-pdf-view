@@ -1013,8 +1013,10 @@ impl Guest for Gauge {
                 }))
             }
             Request::Pick { .. } => Ok(Response::Reply(Reply::Ignored)),
+            // The same page made anew: the band still measures it.
+            Request::Opened { again: true, .. } => Ok(Response::Done),
             // An opening and a page change: the held band goes, one in progress ends.
-            Request::Opened { window } | Request::Page { window } => {
+            Request::Opened { window, .. } | Request::Page { window } => {
                 if let Some(w) = self.windows.get_mut(&window) {
                     w.gauge = w.gauge.cleared();
                 }
@@ -1041,6 +1043,39 @@ impl Guest for Gauge {
             Request::Tags { .. } => Ok(Response::Tags(Vec::new())),
             // The requests of what the gauge does not hold: nothing to do.
             _ => Ok(Response::Done),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// View asked for nothing: the news of a document needs no word of it.
+    struct Unasked;
+
+    impl Reach for Unasked {
+        fn ask(&mut self, query: Query) -> Result<Answer, Failure> {
+            panic!("asked {query:?}");
+        }
+    }
+
+    /// The held band stays on the same page made anew and goes with another document.
+    #[test]
+    fn a_page_made_anew_keeps_the_band() {
+        let point = |x, y| PagePoint { page: 1, x, y };
+        let line = |at| GaugeLine { at, near: 0.0 };
+        let held = Band {
+            from: line(point(1.0, 2.0)),
+            to: line(point(3.0, 5.0)),
+            angle: 0.0,
+        };
+        let mut gauge = Gauge::default();
+        gauge.windows.entry(7).or_default().gauge.held = Some(held);
+        for (again, left) in [(true, Some(held)), (false, None)] {
+            let told = gauge.handle(&mut Unasked, Request::Opened { window: 7, again });
+            assert_eq!(told, Ok(Response::Done));
+            assert_eq!(gauge.windows[&7].gauge.held, left, "again: {again}");
         }
     }
 }

@@ -1,17 +1,23 @@
 //! The built-in extension `view.dxf`: the format `.dxf`, whose
-//! file it gives as a PDF of its real size, and what it says of a drawing.
+//! file it gives as a PDF of its real size, what it says of a drawing, and the background drawings are
+//! shown on: its command and its tab of the Settings window.
 
 use ifpdf_view_extension::{
-    About, Declaration, ENDED, Failure, FormatDecl, Gives, Guest, Level, Reach, Remark, Request,
-    Response, Text,
+    About, Answer, CommandDecl, Content, Declaration, ENDED, Effect, Failure, FormatDecl, Gives,
+    Guest, Invocation, Level, Query, Reach, Remark, Request, Response, SettingsTabDecl, Text,
 };
 use ifpdf_view_shapes::ShapeError;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-use crate::page::{Unpaged, page};
+use crate::page::{Background, Unpaged, page};
 use crate::{DxfDrawing, DxfError, DxfNote, DxfUnit, read_dxf};
 
 /// The extension's id, and its format's.
 const DXF: &str = "view.dxf";
+/// The command that chooses the background of drawings, and the tab it is chosen in.
+const BACKGROUND: &str = "dxf.background";
 /// The longest file read, bytes.
 const LONGEST: u64 = 512 << 20;
 /// What one call of [`Reach::read`] and of [`Reach::give`] takes.
@@ -24,6 +30,13 @@ pub fn guest() -> Box<dyn Guest> {
 
 /// The guest: it holds nothing.
 struct Dxf;
+
+/// The settings of [`BACKGROUND`], kept as the extension's own.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    background: Background,
+}
 
 impl Guest for Dxf {
     fn declare(&self) -> Declaration {
@@ -43,6 +56,16 @@ impl Guest for Dxf {
                 starts: Vec::new(),
                 gives: Gives::Pdf { from_pdf: false },
             }],
+            commands: vec![CommandDecl {
+                id: BACKGROUND.to_string(),
+                settings: schemars::schema_for!(Settings).to_value(),
+                output: json!({ "type": "object" }),
+                ..Default::default()
+            }],
+            settings_tabs: vec![SettingsTabDecl {
+                id: BACKGROUND.to_string(),
+                title: "settings-tab-dxf".to_string(),
+            }],
             ..Default::default()
         }
     }
@@ -50,9 +73,76 @@ impl Guest for Dxf {
     fn handle(&mut self, reach: &mut dyn Reach, request: Request) -> Result<Response, Failure> {
         match request {
             Request::Make { length, .. } => make(reach, length),
+            Request::Run { settings, .. } => choose(reach, settings),
+            Request::SettingsTab { .. } => Ok(Response::Content(Some(tab(background(reach)?)))),
             _ => Ok(Response::Done),
         }
     }
+}
+
+/// View's answer was not the one its query takes.
+fn out_of_place(query: &str) -> Failure {
+    Failure::new("extension.failed")
+        .arg("id", DXF)
+        .arg("reason", format!("an answer out of place to `{query}`"))
+}
+
+/// The background chosen: black where none is, or its word is not known.
+fn background(reach: &mut dyn Reach) -> Result<Background, Failure> {
+    match reach.ask(Query::Settings)? {
+        Answer::Settings(kept) => {
+            let kept: Settings = serde_json::from_value(kept).unwrap_or_default();
+            Ok(kept.background)
+        }
+        _ => Err(out_of_place("settings")),
+    }
+}
+
+/// Keeps the background chosen, and has the drawings made anew: the one chosen already too, for a
+/// making may have been stopped.
+fn choose(reach: &mut dyn Reach, settings: Value) -> Result<Response, Failure> {
+    let refused = |error| {
+        Failure::new("command.settings")
+            .arg("id", BACKGROUND)
+            .arg("reason", error)
+    };
+    let chosen: Settings = serde_json::from_value(settings).map_err(refused)?;
+    let settings = serde_json::to_value(chosen).map_err(refused)?;
+    match reach.ask(Query::Save { settings })? {
+        Answer::Done => Ok(Response::Ran {
+            output: json!({}),
+            effects: vec![Effect::Remake],
+        }),
+        _ => Err(out_of_place("save")),
+    }
+}
+
+/// The tab of the Settings window: the background, `chosen` now.
+fn tab(chosen: Background) -> Content {
+    let key = |key: &str| Text::Key(key.to_string());
+    let options = [
+        ("dxf-background-black", Background::Black),
+        ("dxf-background-white", Background::White),
+        ("dxf-background-darkened", Background::Darkened),
+    ];
+    let choice = Content::Choice {
+        label: key("dxf-background"),
+        options: (options.iter())
+            .map(|(name, background)| {
+                let run = Invocation {
+                    id: BACKGROUND.to_string(),
+                    settings: json!({ "background": background }),
+                };
+                (key(name), run)
+            })
+            .collect(),
+        chosen: (options.iter()).position(|(_, background)| *background == chosen),
+    };
+    Content::List(vec![Content::Setting {
+        label: key("dxf-background"),
+        control: Box::new(choice),
+        note: Some(key("dxf-background-note")),
+    }])
 }
 
 /// Makes the PDF of the drawing.
@@ -60,6 +150,7 @@ fn make(reach: &mut dyn Reach, length: u64) -> Result<Response, Failure> {
     if length > LONGEST {
         return Err(Failure::new("dxf.large"));
     }
+    let background = background(reach)?;
     let stopped = reach.stopped();
     let going = || match stopped.is_set() {
         true => Err(Failure::new(ENDED)),
@@ -81,7 +172,7 @@ fn make(reach: &mut dyn Reach, length: u64) -> Result<Response, Failure> {
         ShapeError::TooLarge { .. } => Failure::new("dxf.large"),
     })?;
     going()?;
-    let pdf = page(&drawing, &paths, &stopped).map_err(|why| {
+    let pdf = page(&drawing, &paths, background, &stopped).map_err(|why| {
         Failure::new(match why {
             Unpaged::Empty => "dxf.empty",
             Unpaged::Far => "dxf.far",

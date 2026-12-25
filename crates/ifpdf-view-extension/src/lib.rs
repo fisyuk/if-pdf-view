@@ -164,7 +164,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 15);
+pub const INTERFACE: (u16, u16) = (0, 16);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -421,8 +421,9 @@ pub struct ModeDecl {
 }
 
 /// A tab of the Settings window: its id, of the form of a command's, which `app.settings` takes to
-/// show it; its title, a message of the extension's own tables, a short one: the tabs stand in one
-/// line, and View's five leave some 230 of the window's least width, 640.
+/// show it; its title, a message of the extension's own tables, a short one: View's own tabs and
+/// those of its built-in extensions fill a line of the window's least width, 640, and a module's
+/// stand in a second.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsTabDecl {
@@ -1576,8 +1577,10 @@ pub enum Request {
     Options { window: u64, tool: String },
     /// The tool's exact point now; answered by [`Response::Aim`].
     Aim { window: u64, tool: String },
-    /// The window shows a new document; answered by [`Response::Done`].
-    Opened { window: u64 },
+    /// The window shows a new document; answered by [`Response::Done`]. `again`: it is the same file
+    /// made anew ([`Effect::Remake`]), with as many pages and the page shown of the same size, so what
+    /// the extension holds in the page's space still holds.
+    Opened { window: u64, again: bool },
     /// The window shows another page; answered by [`Response::Done`].
     Page { window: u64 },
     /// The window shows another stage of the page: a new frame, step or axes of the repeat
@@ -1927,6 +1930,18 @@ pub enum Effect {
     /// own; an empty name and `Unknown` change nothing. Another kind takes the percent away
     /// (`app.method.kind`, View's own command); no effect does.
     MethodOpacity { method: String, percent: u8 },
+    /// Make the documents of the extension's formats that windows show or open anew from their files,
+    /// by its settings as the command left them. A window keeps its place and all that was set in it
+    /// where the new document has as many pages and the page shown is of the same size. Of an extension
+    /// that declares a format with [`Gives::Pdf`] alone; any other that asks is stopped.
+    ///
+    /// The layers must keep their order and their object ids whatever the settings: the person's
+    /// choice of layers is moved by them.
+    ///
+    /// A window that opens a file for the first time begins again where one of the formats names the
+    /// extension of the file. A file that only its leading bytes tell ([`FormatDecl::starts`]) is not
+    /// known yet: it shows by the settings its opening began with.
+    Remake,
 }
 
 /// The guest to View, during a call.

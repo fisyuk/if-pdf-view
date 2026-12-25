@@ -561,7 +561,9 @@ impl Guest for Tape {
                     under: vec![Content::Label(hint)],
                 })))
             }
-            Request::Opened { window } | Request::Page { window } => {
+            // The same page made anew: the line still measures it.
+            Request::Opened { again: true, .. } => Ok(Response::Done),
+            Request::Opened { window, .. } | Request::Page { window } => {
                 self.cleared(window);
                 Ok(Response::Done)
             }
@@ -1489,4 +1491,35 @@ fn line_marks(
         },
         style: Style::Measure,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// View asked for nothing: the news of a document needs no word of it.
+    struct Unasked;
+
+    impl Reach for Unasked {
+        fn ask(&mut self, query: Query) -> Result<Answer, Failure> {
+            panic!("asked {query:?}");
+        }
+    }
+
+    /// The held line stays on the same page made anew and goes with another document.
+    #[test]
+    fn a_page_made_anew_keeps_the_line() {
+        let point = |x, y| PagePoint { page: 1, x, y };
+        let held = TapeLine {
+            from: point(1.0, 2.0),
+            to: point(3.0, 5.0),
+        };
+        let mut tape = Tape::default();
+        tape.windows.entry(7).or_default().tape.held = Some(held);
+        for (again, left) in [(true, Some(held)), (false, None)] {
+            let told = tape.handle(&mut Unasked, Request::Opened { window: 7, again });
+            assert_eq!(told, Ok(Response::Done));
+            assert_eq!(tape.windows[&7].tape.held, left, "again: {again}");
+        }
+    }
 }

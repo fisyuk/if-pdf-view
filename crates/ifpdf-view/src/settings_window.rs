@@ -1678,6 +1678,25 @@ mod tests {
         assert_render_snapshot!(bench.harness, "settings_5_extensions_russian");
     }
 
+    /// the tab of the DXF drawings in Russian, the longest: the row of tabs and the three
+    /// backgrounds stand whole within the window's 640.
+    #[test]
+    fn the_background_of_drawings_fits_in_russian() {
+        let mut bench = bench();
+        let russian = run("app.language", json!({ "language": "ru" }));
+        bench.shell.run(bench.window, russian);
+        round(&mut bench);
+        let row = bench.harness.get_widget(TABS).inner();
+        let last = (row.tabs.last()).expect("the tabs").id();
+        click(&mut bench, last);
+        let longest = option(&bench, "Белый, светлые линии темнее");
+        for widget in [last, longest] {
+            let widget = placed(&bench, widget);
+            assert!(widget.x1 <= super::MIN_SIZE.0, "{widget:?}");
+        }
+        assert_render_snapshot!(bench.harness, "settings_12_dxf_russian");
+    }
+
     /// A module's extension `id` named `name`, with a tool; it answers nothing.
     struct Own(&'static str, &'static str);
 
@@ -2983,7 +3002,7 @@ mod tests {
         #[test]
         fn a_tab_stands_behind_views_and_goes_with_its_extension() {
             let mut bench = shelves(json!({ "size": 1 }));
-            let own = |titles: Vec<String>| titles.into_iter().skip(6).collect::<Vec<_>>();
+            let own = |titles: Vec<String>| titles.into_iter().skip(7).collect::<Vec<_>>();
             for (language, titles) in [("ru", ["Имена", "Размеры"]), ("en", ["Names", "Sizes"])]
             {
                 command(&mut bench, "app.language", json!({ "language": language }));
