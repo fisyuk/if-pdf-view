@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::compose::ShownInks;
+use crate::lines::Lines;
 use crate::tiles::{Plate, Tile};
 
 /// A printed sample for each of the plate's.
@@ -31,7 +32,7 @@ fn printed(table: &Table, v: u8) -> u8 {
     table.get(usize::from(v)).copied().unwrap_or(v)
 }
 
-/// The shown inks' plates of `tile`, each through its table; `None` where no sample changes. The
+/// The shown inks' plates of `tile`, each through its table, and the ground's values of its lines; `None` where no sample changes. The
 /// tile itself stays as it is: the marks of a tool read the file's samples.
 pub fn print(tile: &Tile, shown: &ShownInks, by: &Print) -> Option<Tile> {
     let is_shown = |plate: &&Plate| shown.inks.iter().any(|ink| ink.name == plate.name);
@@ -40,6 +41,12 @@ pub fn print(tile: &Tile, shown: &ShownInks, by: &Print) -> Option<Tile> {
         by.table(&plate.name)
             .is_some_and(|table| plate.samples.iter().any(|v| printed(table, *v) != *v))
     });
+    // The ground's value too, though no sample of the tile may be the ground's.
+    let ground = |name: &str| {
+        let value = tile.ground(name);
+        by.table(name).map_or(value, |table| printed(table, value))
+    };
+    let changes = changes || plates().any(|plate| ground(&plate.name) != tile.ground(&plate.name));
     changes.then(|| Tile {
         key: tile.key,
         region: tile.region,
@@ -53,5 +60,9 @@ pub fn print(tile: &Tile, shown: &ShownInks, by: &Print) -> Option<Tile> {
                 },
             })
             .collect(),
+        lines: tile.lines.as_ref().map(|lines| Lines {
+            share: lines.share.clone(),
+            ground: plates().map(|plate| ground(&plate.name)).collect(),
+        }),
     })
 }

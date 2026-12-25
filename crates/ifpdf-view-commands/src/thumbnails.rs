@@ -294,7 +294,7 @@ fn drawing(
             }
             let inks = with_every_plate(&inks, &tile);
             let (composite, _) =
-                compose_tile(render.as_ref(), &document, &tile, (&inks, &inks), true)?;
+                compose_tile(render.as_ref(), &document, &tile, (&inks, &inks), false)?;
             image.place(&composite);
         }
         Ok(Box::new(Arc::new(image)))
@@ -616,7 +616,11 @@ impl Session {
         };
         let document = open.document.clone();
         let kept = (!pressed).then(|| {
-            let made = || Kept::with_cut_pages(&document, STORE_BYTES, CUT_PAGE_BYTES);
+            // The walk of a page of lines alone is the window's.
+            let made = || {
+                Kept::with_cut_pages(&document, STORE_BYTES, CUT_PAGE_BYTES)
+                    .with_walks_of(&open.kept)
+            };
             open.small.store.get_or_insert_with(made).clone()
         });
         let whole = Field::page(one.raster).whole();

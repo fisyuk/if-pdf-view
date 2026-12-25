@@ -3374,8 +3374,8 @@ pub enum Gives {
         /// extension.
         #[serde(default)]
         from_pdf: bool,
-        /// Every page the extension makes is of lines alone; View draws them one device pixel wide and
-        /// with no smoothing.
+        /// Every page the extension makes is of lines alone; View draws the lines itself, thin and
+        /// smooth on the pixels of the display.
         #[serde(default)]
         lines: bool,
     },

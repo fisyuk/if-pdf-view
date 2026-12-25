@@ -22,16 +22,17 @@ use ifpdf_view_document::{Document, InkKind};
 use ifpdf_view_drawing::{
     Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP, Look, OVERLAP, Offsets, Part,
     Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInks, Substrate, TILE_SIDE, Tile,
-    TileCache, TileKey, ViewImage, apply_levels, apply_trial, cells_area, center_out, cover,
-    fade_over, faults, fetch, finer, ground_ppi, in_memory, lookup, mark_over, moved, on_substrate,
-    outline_over, part, print, printed, printed_cells, quick_first, render_around, render_level,
-    render_map, render_missing, simulate, tile_cells, tile_region, trial_levels, trial_split,
+    TileCache, TileKey, TrialLevels, ViewImage, apply_levels, apply_trial, cells_area, center_out,
+    cover, fade_over, faults, fetch, finer, ground_ppi, in_memory, lines_over, lookup, mark_over,
+    moved, on_substrate, outline_over, part, print, printed, printed_cells, quick_first,
+    render_around, render_level, render_map, render_missing, simulate, tile_cells, tile_region,
+    trial_levels, trial_split,
     work::{Budget, Strips, with_call_want, with_strips},
 };
 
 use super::geometry::Wire;
 use super::timing::{CallLog, FullK, RingLog, Value};
-use super::trial::{Fold, FoldPlanes};
+use super::trial::{Fold, FoldPlanes, GroundBase};
 use super::{DocumentId, Kind, Running, Session, WindowId, draw_error, guarded, refuse};
 use crate::Error;
 use crate::around::{
@@ -1038,7 +1039,7 @@ impl Session {
         let cells = view.around.pieces.remove(0);
         let plates = Self::held_now(view)
             .and_then(|held| held.tiles.first())
-            .map_or(4, |tile| tile.plates.len());
+            .map_or(4, |tile| tile.planes());
         let cap = self
             .cache
             .store()
@@ -1077,7 +1078,7 @@ impl Session {
                 request
                     .kept
                     .as_ref()
-                    .map_or(0, ifpdf_view_drawing::Kept::held)
+                    .map_or(0, ifpdf_view_drawing::Kept::store_held)
             };
             let before = held();
             let outcome = render_around(
@@ -1471,7 +1472,7 @@ impl Session {
             });
             let plates = Self::held_now(view)
                 .and_then(|held| held.tiles.first())
-                .map_or(4, |tile| tile.plates.len());
+                .map_or(4, |tile| tile.planes());
             let side = u64::from(TILE_SIDE);
             let cell_bytes = side * side * u64::try_from(plates.max(1)).unwrap_or(1);
             let room = (store.bound() / PREPARE_DISK_SHARE).saturating_sub(open.prepare_bytes);
@@ -1520,7 +1521,7 @@ impl Session {
         let rest = view.prepare.waits.is_none();
         let plates = Self::held_now(view)
             .and_then(|held| held.tiles.first())
-            .map_or(4, |tile| tile.plates.len());
+            .map_or(4, |tile| tile.planes());
         let cap = (self.cache.store()).map_or(0, |store| store.bound() / PREPARE_DISK_SHARE);
         let room = cap.saturating_sub(open.prepare_bytes);
         let Ok(raster) = guarded(|| self.render.raster(&open.document, page, ppi)) else {
@@ -1562,7 +1563,7 @@ impl Session {
                 request
                     .kept
                     .as_ref()
-                    .map_or(0, ifpdf_view_drawing::Kept::held)
+                    .map_or(0, ifpdf_view_drawing::Kept::store_held)
             };
             let before = held();
             let outcome = with_call_want(want, || {
@@ -1868,7 +1869,7 @@ impl Session {
         nearest_cells(&mut cells, toward, visible);
         let plates = Self::held_now(view)
             .and_then(|held| held.tiles.first())
-            .map_or(4, |tile| tile.plates.len());
+            .map_or(4, |tile| tile.planes());
         let cap = self
             .cache
             .store()
@@ -1894,7 +1895,7 @@ impl Session {
                 request
                     .kept
                     .as_ref()
-                    .map_or(0, ifpdf_view_drawing::Kept::held)
+                    .map_or(0, ifpdf_view_drawing::Kept::store_held)
             };
             let before = held();
             let outcome = render_map(
@@ -3725,6 +3726,7 @@ impl Moves {
                                     key,
                                     region,
                                     plates,
+                                    lines: None,
                                 },
                             ));
                         }
@@ -4032,16 +4034,42 @@ pub(super) fn refused_tile(error: DrawError) -> JobError {
 }
 
 /// One tile as the page shows it, in the window, in small or in an extension's
-/// picture: on the substrate where it `lays`, by `simulate` where the Simulation mode mixes its levels, else covered by
+/// picture: on the substrate, by `simulate` where the Simulation mode mixes its levels, else covered by
 /// `covering` and composed of `composed`; and the covered tile, where anything covers. A trial's
-/// base and one ink in black do not lay: neither has levels here.
+/// `base` and one ink in black do not lay: neither has levels here. Last the lines of a page of
+/// lines alone are mixed with the ground's color, but in a base, whose apply
+/// mixes them.
 pub(super) fn compose_tile(
     render: &dyn Render,
     document: &Document,
     printed: &Tile,
     (covering, composed): (&ShownInks, &ShownInks),
-    lays: bool,
+    base: bool,
 ) -> Result<(Composite, Option<Covered>), JobError> {
+    let inks = (covering, composed);
+    let (mut composite, covered) = compose_whole(render, document, printed, inks, base)?;
+    if !base && let Some(lines) = &printed.lines {
+        let mut grounds = Vec::with_capacity(2);
+        for ground in printed.grounds(covering.substrate.kind) {
+            let (ground, _) = compose_whole(render, document, &ground, inks, false)?;
+            grounds.extend(ground.rgba.first_chunk().copied());
+        }
+        let Region { x, y, width, .. } = printed.region;
+        let rgba = &mut composite.rgba;
+        lines_over(printed.region, &lines.share, &grounds, rgba, (x, y), width);
+    }
+    Ok((composite, covered))
+}
+
+/// A tile as [`compose_tile`] has it, the lines in their whole inks.
+fn compose_whole(
+    render: &dyn Render,
+    document: &Document,
+    printed: &Tile,
+    (covering, composed): (&ShownInks, &ShownInks),
+    base: bool,
+) -> Result<(Composite, Option<Covered>), JobError> {
+    let lays = !base && !covering.black;
     if lays
         && let Some(composite) =
             simulate(render, document, printed, covering).map_err(refused_tile)?
@@ -4060,6 +4088,122 @@ pub(super) fn compose_tile(
         on_substrate(&mut composite.rgba, printed.region, &beneath);
     }
     Ok((composite, covered))
+}
+
+/// A trial's base of a tile: its composite, the planes the apply lays over it, and in the
+/// Simulation mode the levels, where the tile has a need of them.
+pub(super) fn trial_base(
+    render: &dyn Render,
+    document: &Document,
+    printed: Arc<Tile>,
+    (covering, composed): (&ShownInks, &ShownInks),
+    fold: &[String],
+) -> Result<(Composite, FoldPlanes, Option<TrialLevels>), JobError> {
+    let levels =
+        trial_levels(render, document, &printed, covering, composed, fold).map_err(refused_tile)?;
+    let (composite, covered, levels) = match levels {
+        Some((last, covered, levels)) => (last, covered, Some(levels)),
+        None => {
+            let inks = (covering, composed);
+            let (composite, covered) = compose_tile(render, document, &printed, inks, true)?;
+            (composite, covered, None)
+        }
+    };
+    let planes = match covered {
+        Some(covered) => {
+            let fold: Vec<&str> = fold.iter().map(String::as_str).collect();
+            FoldPlanes::Covered(covered.keep(&fold))
+        }
+        None => FoldPlanes::Tile(printed),
+    };
+    Ok((composite, planes, levels))
+}
+
+/// The bases of the grounds of a tile with lines, by the code of its own.
+pub(super) fn ground_bases(
+    render: &dyn Render,
+    document: &Document,
+    printed: &Tile,
+    inks: (&ShownInks, &ShownInks),
+    fold: &[String],
+) -> Result<Vec<GroundBase>, JobError> {
+    let grounds = printed.grounds(inks.0.substrate.kind).into_iter();
+    let one = |ground| {
+        let (base, planes, levels) = trial_base(render, document, Arc::new(ground), inks, fold)?;
+        Ok(GroundBase {
+            base,
+            planes,
+            levels,
+        })
+    };
+    grounds.map(one).collect()
+}
+
+/// What a trial's move lays over a base: the colors of the fold's inks and, in the Simulation
+/// mode, the opacities, on the substrate by the tile's share.
+pub(super) struct Move<'a> {
+    pub fold: Vec<(&'a str, [u8; 3])>,
+    pub opacities: Vec<(&'a str, u8)>,
+    pub substrate: &'a Substrate,
+    pub back: bool,
+}
+
+impl Move<'_> {
+    /// The move over one tile's base, in a band `width` pixels wide from `at`.
+    fn lay(
+        &self,
+        base: &Composite,
+        (planes, levels): (&FoldPlanes, Option<&TrialLevels>),
+        band: &mut [u8],
+        at: (u32, u32),
+        width: u32,
+    ) {
+        let (fold, tile) = (self.fold.as_slice(), planes.tile());
+        let beneath = Beneath {
+            share: planes.share(),
+            substrate: self.substrate,
+            back: self.back,
+        };
+        match levels {
+            Some(levels) => {
+                let opacities = &self.opacities;
+                apply_levels(
+                    base, levels, tile, fold, opacities, &beneath, band, at, width,
+                );
+            }
+            None => apply_trial(base, tile, fold, &beneath, band, at, width),
+        }
+    }
+
+    /// The ground's colors under the move, in the order of [`Tile::grounds`].
+    pub(super) fn grounds(&self, bases: &[GroundBase]) -> Vec<[u8; 3]> {
+        let one = |ground: &GroundBase| {
+            let mut pixel = [u8::MAX; 4];
+            let Region { x, y, .. } = ground.base.region;
+            let of = (&ground.planes, ground.levels.as_ref());
+            self.lay(&ground.base, of, &mut pixel, (x, y), 1);
+            let [r, g, b, _] = pixel;
+            [r, g, b]
+        };
+        bases.iter().map(one).collect()
+    }
+
+    /// The move over the base of one tile, its lines mixed with `grounds`.
+    pub(super) fn over(
+        &self,
+        base: &Composite,
+        (planes, levels): (&FoldPlanes, Option<&TrialLevels>),
+        grounds: &[[u8; 3]],
+        band: &mut [u8],
+        at: (u32, u32),
+        width: u32,
+    ) {
+        self.lay(base, (planes, levels), band, at, width);
+        let tile = planes.tile();
+        if let Some(lines) = &tile.lines {
+            lines_over(tile.region, &lines.share, grounds, band, at, width);
+        }
+    }
 }
 
 /// The composite job: the part of each cell with its inks where they stand, where the window's tool
@@ -4104,7 +4248,6 @@ pub(super) fn composite_job(
         let taken = ifpdf_view_drawing::work::last_grant();
         let per = cells.len().div_ceil(grant.threads().max(1)).max(1);
         let keep = purpose.keeps();
-        let lays = !keep && !shown.covering.black;
         // under a repeat, the outlines of each page raster cell the field reads,
         // made once over the job's grant, then read through the field as the planes are.
         let refused = Mutex::new(None);
@@ -4154,30 +4297,18 @@ pub(super) fn composite_job(
                                 .and_then(|treatment| treatment.print.as_ref())
                                 .and_then(|by| print(tile, &shown.covering, &by.print))
                                 .map_or_else(|| Arc::clone(tile), Arc::new);
-                            // The Simulation mode's levels of a base, where the tile has a need of
-                            // them; else the tile as `compose_tile` has it.
-                            let leveled = if keep {
-                                let Shown {
-                                    covering,
-                                    composed,
-                                    fold,
-                                    ..
-                                } = shown;
-                                trial_levels(
-                                    &**render, document, &printed, covering, composed, fold,
-                                )
-                                .map_err(refused_tile)?
+                            let inks = (&shown.covering, &shown.composed);
+                            let (render, fold) = (&**render, shown.fold.as_slice());
+                            let (mut composite, kept) = if keep {
+                                let grounds = ground_bases(render, document, &printed, inks, fold)?;
+                                let (composite, planes, levels) =
+                                    trial_base(render, document, printed, inks, fold)?;
+                                (composite, Some((planes, levels, grounds)))
                             } else {
-                                None
-                            };
-                            let (mut composite, covered, levels) = match leveled {
-                                Some((last, covered, levels)) => (last, covered, Some(levels)),
-                                None => {
-                                    let inks = (&shown.covering, &shown.composed);
-                                    let (composite, covered) =
-                                        compose_tile(&**render, document, &printed, inks, lays)?;
-                                    (composite, covered, None)
-                                }
+                                (
+                                    compose_tile(render, document, &printed, inks, false)?.0,
+                                    None,
+                                )
                             };
                             // the artwork faded under View's marks,
                             // with or without the outlines; a base keeps it for the apply.
@@ -4224,7 +4355,7 @@ pub(super) fn composite_job(
                                     Some(moves.outlines(part, field_masks))
                                 }
                                 (Some(wire), _) => {
-                                    let of = (&**wire, render.as_ref(), document);
+                                    let of = (&**wire, render, document);
                                     let at = (held.key, tile.region);
                                     outline_mask(of, at, cancel, refused)?
                                 }
@@ -4234,16 +4365,10 @@ pub(super) fn composite_job(
                                 let rgba = &mut composite.rgba;
                                 outline_over(tile.region, mask, rgba, (x, y), width);
                             }
-                            let fold = keep.then(|| Fold {
-                                planes: match covered {
-                                    Some(covered) => {
-                                        let fold: Vec<&str> =
-                                            shown.fold.iter().map(String::as_str).collect();
-                                        FoldPlanes::Covered(covered.keep(&fold))
-                                    }
-                                    None => FoldPlanes::Tile(printed),
-                                },
+                            let fold = kept.map(|(planes, levels, grounds)| Fold {
+                                planes,
                                 levels,
+                                grounds,
                                 marked,
                                 faults,
                                 fade,
@@ -4311,6 +4436,7 @@ pub(super) fn composite_job(
 /// split by scoped threads over the job's grant from the process's budget, each band
 /// the `apply_trial` of every tile meeting it, or of one with levels their `apply_levels` by the
 /// `opacities` of the inks, on `substrate` by each tile's share,
+/// its lines mixed with the ground's color under the same move,
 /// then, with a marking, the tile's places marked over it, the layout's faults,
 /// and in a mode its outlines.
 fn apply_bands(
@@ -4324,12 +4450,18 @@ fn apply_bands(
     let width = image.region.width;
     let origin = (image.region.x, image.region.y);
     let band_bytes = (TILE_SIDE as usize * width as usize * 4).max(4);
-    let fold: Vec<(&str, [u8; 3])> = fold
-        .iter()
-        .map(|(name, rgb)| (name.as_str(), *rgb))
-        .collect();
-    let opacities: Vec<(&str, u8)> = (opacities.iter())
-        .map(|(name, opacity)| (name.as_str(), *opacity))
+    let made = Move {
+        fold: (fold.iter())
+            .map(|(name, rgb)| (name.as_str(), *rgb))
+            .collect(),
+        opacities: (opacities.iter())
+            .map(|(name, opacity)| (name.as_str(), *opacity))
+            .collect(),
+        substrate,
+        back,
+    };
+    let pairs: Vec<_> = (pairs.iter())
+        .map(|(kept, base)| (kept, base, made.grounds(&kept.grounds)))
         .collect();
     let budget = Budget::process();
     let grant = budget.job(budget.threads());
@@ -4338,29 +4470,18 @@ fn apply_bands(
     let per = bands.len().div_ceil(grant.threads().max(1)).max(1);
     std::thread::scope(|scope| {
         for group in bands.chunks_mut(per) {
-            let (fold, opacities) = (&fold, &opacities);
+            let (made, pairs) = (&made, &pairs);
             scope.spawn(move || {
                 for (index, band) in group.iter_mut() {
                     let top = origin.1 + TILE_SIDE * *index as u32;
                     let rows = (band.len() / (width.max(1) as usize * 4)) as u32;
-                    for (kept, base) in pairs {
-                        let tile = kept.planes.tile();
-                        let region = tile.region;
+                    for (kept, base, grounds) in pairs {
+                        let region = kept.planes.tile().region;
                         if region.y >= top + rows || region.y + region.height <= top {
                             continue;
                         }
-                        let beneath = Beneath {
-                            share: kept.planes.share(),
-                            substrate,
-                            back,
-                        };
-                        let at = (origin.0, top);
-                        match &kept.levels {
-                            Some(levels) => apply_levels(
-                                base, levels, tile, fold, opacities, &beneath, band, at, width,
-                            ),
-                            None => apply_trial(base, tile, fold, &beneath, band, at, width),
-                        }
+                        let of = (&kept.planes, kept.levels.as_ref());
+                        made.over(base, of, grounds, band, (origin.0, top), width);
                         // the order of the composite job, the fading under the marks.
                         if let Some(artwork) = kept.fade {
                             fade_over(region, artwork, band, (origin.0, top), width);
@@ -4436,3 +4557,7 @@ impl Session {
         self.need_started(window, why, detail, (quick, call));
     }
 }
+
+#[cfg(test)]
+#[path = "mix_tests.rs"]
+mod mix_tests;

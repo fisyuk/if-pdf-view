@@ -41,6 +41,15 @@ impl FoldPlanes {
     }
 }
 
+/// The base of a tile's ground, a pixel of its own: what the move lays it with
+/// is the tile's.
+#[derive(Debug)]
+pub(crate) struct GroundBase {
+    pub base: Composite,
+    pub planes: FoldPlanes,
+    pub levels: Option<TrialLevels>,
+}
+
 /// What a base job keeps of one tile for the apply: the fold's planes and, with a marking, the
 /// tile's mask, of the tile's own planes, never the covered ones, and its look; with
 /// a mode's outlines the artwork's fading and their mask, none for a refused
@@ -50,6 +59,8 @@ pub(crate) struct Fold {
     pub planes: FoldPlanes,
     /// The levels over the base in the Simulation mode, where the tile has them.
     pub levels: Option<TrialLevels>,
+    /// The bases of the ground of a tile with lines, in the order of `Tile::grounds`.
+    pub grounds: Vec<GroundBase>,
     pub marked: Option<(Vec<u8>, Look)>,
     /// The mask of the layout's faults and their look, where the tile has any.
     pub faults: Option<(Vec<u8>, Look)>,

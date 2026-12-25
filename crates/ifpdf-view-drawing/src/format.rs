@@ -63,6 +63,7 @@ pub(crate) fn cut_tiles(
                 key: key(column, row),
                 region: cell,
                 plates,
+                lines: None,
             }
         })
         .collect()

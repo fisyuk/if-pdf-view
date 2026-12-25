@@ -9,6 +9,7 @@
 use crate::compose::ShownInks;
 use crate::cut::{CUT_NEAR, Cut, CutPlace, Mask};
 use crate::field::Field;
+use crate::lines::Lines;
 use crate::tiles::{Plate, Tile, TileKey};
 use crate::{Region, TILE_SIDE};
 
@@ -297,11 +298,40 @@ pub fn printed<'a>(
     at: [i64; 2],
     (width, height): (u32, u32),
     names: &[String],
+    field: (&Field, Option<&Cut>),
+    tiles: &dyn Fn((u32, u32)) -> Option<&'a Tile>,
+) -> Vec<Vec<u8>> {
+    let planes: Vec<Plane<'_>> = names.iter().map(|name| Plane::Ink(name)).collect();
+    read_planes(at, (width, height), &planes, field, tiles)
+}
+
+/// A plane of a tile, as the field is read by.
+#[derive(Clone, Copy)]
+enum Plane<'n> {
+    Ink(&'n str),
+    /// The share of the lines ([`Lines::share`]).
+    Share,
+}
+
+impl Plane<'_> {
+    fn of(self, tile: &Tile) -> Option<&[u8]> {
+        match self {
+            Plane::Ink(name) => tile.plate(name).map(|plate| plate.samples.as_slice()),
+            Plane::Share => tile.lines.as_ref().map(|lines| lines.share.as_slice()),
+        }
+    }
+}
+
+/// [`printed`] of any planes of the tiles.
+fn read_planes<'a>(
+    at: [i64; 2],
+    (width, height): (u32, u32),
+    planes: &[Plane<'_>],
     (field, cut): (&Field, Option<&Cut>),
     tiles: &dyn Fn((u32, u32)) -> Option<&'a Tile>,
 ) -> Vec<Vec<u8>> {
     if let (Some(cut), Some((_, place))) = (cut, field.cut()) {
-        return by_cut(at, (width, height), names, (field, cut, place), tiles);
+        return by_cut(at, (width, height), planes, (field, cut, place), tiles);
     }
     // Each copy's reading as strips of the sheet on each axis, cut at the tiles' borders: the own
     // copy's over the rectangle, the lenders' only where they reach, so a place out of the overlaps
@@ -335,7 +365,7 @@ pub fn printed<'a>(
             .cloned()
             .unwrap_or_default()
     };
-    let mut out = vec![vec![0u8; width as usize * height as usize]; names.len()];
+    let mut out = vec![vec![0u8; width as usize * height as usize]; planes.len()];
     for by in ALL_SIDES {
         for (y, row, top, high) in of(&rows, by[1]) {
             for (x, column, left, wide) in of(&columns, by[0]) {
@@ -349,17 +379,16 @@ pub fn printed<'a>(
                     continue;
                 };
                 let wide = wide as usize;
-                for (name, plate) in names.iter().zip(&mut out) {
-                    let Some(from) = tile.plate(name) else {
+                for (plane, plate) in planes.iter().zip(&mut out) {
+                    let Some(from) = plane.of(tile) else {
                         continue;
                     };
                     for line in 0..high {
                         let at = (top + line) as usize * tile.region.width as usize + left as usize;
                         let to = (y + line as usize) * width as usize + x;
-                        if let (Some(samples), Some(slots)) = (
-                            from.samples.get(at..at + wide),
-                            plate.get_mut(to..to + wide),
-                        ) {
+                        if let (Some(samples), Some(slots)) =
+                            (from.get(at..at + wide), plate.get_mut(to..to + wide))
+                        {
                             for (slot, sample) in slots.iter_mut().zip(samples) {
                                 *slot = slot.saturating_add(*sample);
                             }
@@ -616,7 +645,7 @@ fn cut_faults(
 fn by_cut<'a>(
     at: [i64; 2],
     (width, height): (u32, u32),
-    names: &[String],
+    planes: &[Plane<'_>],
     (field, cut, place): (&Field, &Cut, CutPlace),
     tiles: &dyn Fn((u32, u32)) -> Option<&'a Tile>,
 ) -> Vec<Vec<u8>> {
@@ -675,7 +704,7 @@ fn by_cut<'a>(
     let mut masks: Vec<Option<Mask>> = std::iter::repeat_with(|| None)
         .take(columns.1.len() * rows.1.len())
         .collect();
-    let mut out = vec![vec![0u8; width as usize * height as usize]; names.len()];
+    let mut out = vec![vec![0u8; width as usize * height as usize]; planes.len()];
     for j in 0..height as usize {
         for i in 0..width as usize {
             let mut read = None;
@@ -727,8 +756,8 @@ fn by_cut<'a>(
                 continue;
             }
             let from = (top * tile.region.width + left) as usize;
-            for (name, plate) in names.iter().zip(&mut out) {
-                let value = tile.plate(name).and_then(|p| p.samples.get(from)).copied();
+            for (plane, plate) in planes.iter().zip(&mut out) {
+                let value = plane.of(tile).and_then(|p| p.get(from)).copied();
                 if let Some(slot) = plate.get_mut(j * width as usize + i) {
                     *slot = value.unwrap_or(0);
                 }
@@ -785,6 +814,8 @@ pub fn printed_cells(at: [i64; 2], (width, height): (u32, u32), field: &Field) -
 /// The shown inks' plates over `part` as they stand on the print, under the cell's own key: pixel
 /// (x, y) of an ink is what the field shows at (x − dx, y − dy), 0 off the sheet. An ordinary tile, smaller
 /// where a neighbor is missing: what follows works on it by its region.
+/// The lines' share is read as a plane is, the greatest over the places of the shown inks, and the
+/// ground's values go with the plates.
 pub fn moved<'a>(
     key: TileKey,
     part: Region,
@@ -823,16 +854,34 @@ pub fn moved<'a>(
             });
         }
     }
+    let mut ways: Vec<[i32; 2]> = Vec::new();
+    for plate in &plates {
+        let way = offsets.of(&plate.name);
+        if !ways.contains(&way) {
+            ways.push(way);
+        }
+    }
+    let lined = || {
+        let held = sources.iter().filter_map(|cell| tiles(*cell));
+        held.filter(|tile| tile.lines.is_some())
+    };
+    let mut lines = lined().next().is_some().then(|| Lines {
+        share: vec![0; pixels],
+        ground: (plates.iter())
+            .map(|plate| {
+                let of = lined().find(|tile| tile.plate(&plate.name).is_some());
+                of.map_or(0, |tile| tile.ground(&plate.name))
+            })
+            .collect(),
+    });
+    let most = |share: &mut [u8], read: &[u8]| {
+        for (share, read) in share.iter_mut().zip(read) {
+            *share = (*share).max(*read);
+        }
+    };
     if field.lends() {
         // The copies are summed on the field before any shift: each ink reads the print at its
         // offset.
-        let mut ways: Vec<[i32; 2]> = Vec::new();
-        for plate in &plates {
-            let way = offsets.of(&plate.name);
-            if !ways.contains(&way) {
-                ways.push(way);
-            }
-        }
         for way in ways {
             let names: Vec<String> = (plates.iter())
                 .filter(|plate| offsets.of(&plate.name) == way)
@@ -849,19 +898,25 @@ pub fn moved<'a>(
                     plate.samples = samples;
                 }
             }
+            if let Some(lines) = &mut lines {
+                for share in read_planes(at, size, &[Plane::Share], (field, cut), tiles) {
+                    most(&mut lines.share, &share);
+                }
+            }
         }
         return Tile {
             key,
             region: part,
             plates,
+            lines,
         };
     }
-    for plate in &mut plates {
-        for piece in readings(part, offsets.of(&plate.name), field) {
+    let lay = |plane: Plane<'_>, way: [i32; 2], to: &mut [u8]| {
+        for piece in readings(part, way, field) {
             let Some(tile) = tiles(piece.cell) else {
                 continue;
             };
-            let Some(from) = tile.plate(&plate.name) else {
+            let Some(from) = plane.of(tile) else {
                 continue;
             };
             let (left, top) = (piece.from.0 - tile.region.x, piece.from.1 - tile.region.y);
@@ -870,19 +925,30 @@ pub fn moved<'a>(
                 let at = (top + row) as usize * tile.region.width as usize + left as usize;
                 let out = (piece.rect.y + row - part.y) as usize * width
                     + (piece.rect.x - part.x) as usize;
-                if let (Some(samples), Some(line)) = (
-                    from.samples.get(at..at + length),
-                    plate.samples.get_mut(out..out + length),
-                ) {
+                if let (Some(samples), Some(line)) =
+                    (from.get(at..at + length), to.get_mut(out..out + length))
+                {
                     line.copy_from_slice(samples);
                 }
             }
+        }
+    };
+    for plate in &mut plates {
+        let way = offsets.of(&plate.name);
+        lay(Plane::Ink(&plate.name), way, &mut plate.samples);
+    }
+    if let Some(lines) = &mut lines {
+        for way in ways {
+            let mut share = vec![0; pixels];
+            lay(Plane::Share, way, &mut share);
+            most(&mut lines.share, &share);
         }
     }
     Tile {
         key,
         region: part,
         plates,
+        lines,
     }
 }
 
@@ -952,6 +1018,7 @@ mod tests {
                     key: key(column, row),
                     region,
                     plates: INKS.into_iter().zip(plates).map(plate).collect(),
+                    lines: None,
                 }
             })
             .collect()
@@ -1155,6 +1222,7 @@ mod tests {
                 equivalent: None,
                 samples: vec![102; 200 * 200],
             }],
+            lines: None,
         };
         let tiles = |cell: (u32, u32)| (cell == (0, 0)).then_some(&tile);
         let cyan = ["Cyan".to_string()];
@@ -1214,6 +1282,7 @@ mod tests {
                 },
                 region,
                 plates: vec![plate("A", a), plate("T", t)],
+                lines: None,
             });
         }
         out
@@ -1410,6 +1479,7 @@ mod tests {
                         equivalent: None,
                         samples,
                     }],
+                    lines: None,
                 }
             })
             .collect()

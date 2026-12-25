@@ -53,6 +53,7 @@ fn tile(plates: &[(&str, &dyn Fn(usize) -> u8)]) -> Tile {
                 samples: (0..SIDE * SIDE).map(sample).collect(),
             })
             .collect(),
+        lines: None,
     }
 }
 

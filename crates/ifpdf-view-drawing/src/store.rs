@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 use ifpdf_host::Cancel;
 
 use crate::Region;
+use crate::lines::Lines;
 use crate::notes::{Kind, PageNote, PageNotes, Record, Told};
 use crate::tiles::{Plate, Tile, TileKey, tile_region};
 
@@ -24,7 +25,8 @@ pub const TILE_DISK_BYTES: u64 = 4 << 30;
 /// The layout of a tile file; it rises with the layout.
 ///
 ///
-pub const TILE_FORMAT: u32 = 5;
+///
+pub const TILE_FORMAT: u32 = 6;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");
@@ -925,7 +927,8 @@ fn store(root: &Path, tile: &Tile, notes: &PageNotes, ceiling: u8) -> Option<(Pa
 /// The file: the magic, the format, the key, the region, the planes' names and equivalents, the
 /// page's notes (a count, then per note its code and text, each a length and its UTF-8 bytes,
 /// and its object, a flag and two numbers), the page's omissions, then its repairs
-/// ([`encode_records`]), the samples, a CRC-32 of all before it; integers little-endian.
+/// ([`encode_records`]), the samples, the lines (a flag, then the share and the ground's values), a
+/// CRC-32 of all before it; integers little-endian.
 fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
     let key = &tile.key;
     let mut out = MAGIC.to_vec();
@@ -980,6 +983,11 @@ fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
     encode_records(&mut out, notes.repairs(), notes.more_repairs());
     for plate in &tile.plates {
         out.extend_from_slice(&plate.samples);
+    }
+    out.push(u8::from(tile.lines.is_some()));
+    if let Some(lines) = &tile.lines {
+        out.extend_from_slice(&lines.share);
+        out.extend_from_slice(&lines.ground);
     }
     let crc = crc32fast::hash(&out);
     out.extend_from_slice(&crc.to_le_bytes());
@@ -1259,9 +1267,6 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
     let notes = PageNotes::new(notes)
         .with_omissions(omissions, more)
         .with_repairs(repairs, more_repairs);
-    if at.0.len() != count * pixels {
-        return None;
-    }
     let plates = heads
         .into_iter()
         .map(|(name, equivalent)| {
@@ -1272,10 +1277,22 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    let lines = match at.array::<1>()?[0] {
+        0 => None,
+        1 => Some(Lines {
+            share: at.take(pixels)?.to_vec(),
+            ground: at.take(count)?.to_vec(),
+        }),
+        _ => return None,
+    };
+    if !at.0.is_empty() {
+        return None;
+    }
     let tile = Tile {
         key: read,
         region,
         plates,
+        lines,
     };
     Some((tile, notes))
 }

@@ -84,6 +84,53 @@ impl Painted {
         })
     }
 
+    /// How many objects the page has.
+    pub(crate) fn objects(&self) -> usize {
+        self.geometry.objects().len()
+    }
+
+    /// The inks of the page's ground, 0 to 255 by their names in View: those of the page's first
+    /// object if it is a fill; none, and so no ink of the ground, else.
+    pub(crate) fn ground(&self) -> Vec<(String, u8)> {
+        let first = self.geometry.objects().first();
+        let fill = first.and_then(|object| object.fill.as_ref());
+        (fill.iter().flat_map(|paint| paint.inks.iter()))
+            .filter_map(|ink| {
+                let sample = (ink.tint?.clamp(0.0, 1.0) * 255.0).round() as u8;
+                Some((ifpdf_view_document::info::name(&ink.name), sample))
+            })
+            .collect()
+    }
+
+    /// The paths of the visible strokes within `area` (default user space, half-open as the
+    /// engine's), whole over the gaps of their dashes, as polylines within `tolerance` points, in
+    /// paint order (`PageGeometry::edges`). No work bound; a stop by `cancel` is
+    /// [`DrawError::Canceled`].
+    pub(crate) fn middles(
+        &self,
+        area: [f64; 4],
+        tolerance: f64,
+        cancel: &Cancel,
+    ) -> Result<Vec<Vec<[f64; 2]>>, DrawError> {
+        let mut query = Query::default();
+        query.region = Region::Rect(area);
+        query.tolerance = tolerance;
+        query.strokes = StrokeAs::Path;
+        query.budget = None;
+        query.cancel = cancel.clone();
+        let mut found = Vec::new();
+        self.geometry
+            .edges(&query, &mut |hit: Hit<'_>| {
+                if hit.object.visible && hit.part == Part::Stroke {
+                    let lines = hit.edges.iter();
+                    found.extend(lines.filter_map(|edge| polyline(edge, hit.tolerance)));
+                }
+                Flow::Continue
+            })
+            .map_err(|error| geometry_error(error, cancel))?;
+        Ok(found)
+    }
+
     /// The code of the refusal of the query that gives the images' frames their crosses:
     /// the frames are outlined without crosses.
     pub fn crosses_refused(&self) -> Option<&'static str> {

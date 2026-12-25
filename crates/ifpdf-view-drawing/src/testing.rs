@@ -86,6 +86,7 @@ pub fn plates(
                 },
                 region,
                 plates,
+                lines: None,
             }
         })
         .collect())
@@ -145,7 +146,7 @@ pub fn fill_kept(kept: &crate::Kept, bytes: u64) {
     struct Fill(u64);
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let key = Fill(NEXT.fetch_add(1, Ordering::Relaxed));
-    if let Some(kept) = &kept.0 {
+    if let Some(kept) = &kept.store {
         let _ = kept.entry(key, || Ok::<_, std::convert::Infallible>(((), bytes)));
     }
 }

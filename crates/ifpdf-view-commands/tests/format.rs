@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ifpdf_host::Cancel;
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
     Around, Attendant, Attending, Content, DrawState, Error, FrameState, GuestMaker, Language,
@@ -12,7 +13,9 @@ use ifpdf_view_commands::{
     Sign, Text, TextKey, ToolView, Turn, ViewExtension, WindowId, Zoom,
 };
 use ifpdf_view_document::testing::{pages_pdf, separation};
-use ifpdf_view_drawing::{ROUGH_K, Tile};
+use ifpdf_view_drawing::{
+    Drawn, EngineRender, PlatesRequest, ROUGH_K, Region, Render, TILE_SIDE, Tile,
+};
 use ifpdf_view_extension as wire;
 use serde_json::json;
 
@@ -3052,7 +3055,8 @@ fn a_page_of_lines_is_drawn_once_and_a_pdf_as_ever() {
         }
     }
 
-    // The colors of the page in the window and in small: the ground's and the lines'.
+    // The colors of the page in the window and in small: the ground's and the lines' in full, which
+    // the plates alone give, for a line's inks are whole there, and mixes of them.
     let colors = |rgba: &[u8]| -> std::collections::BTreeSet<[u8; 4]> {
         rgba.as_chunks::<4>().0.iter().copied().collect()
     };
@@ -3060,7 +3064,19 @@ fn a_page_of_lines_is_drawn_once_and_a_pdf_as_ever() {
     bench.settle();
     let pictures = bench.session.pictures(w);
     let shown = colors(&pictures.last().expect("the page's picture").rgba);
-    assert_eq!(shown.len(), 3);
+    let document = bench.shown(w).expect("the drawing").clone();
+    let mut full = std::collections::BTreeSet::new();
+    for tile in bench.tiles(w) {
+        let inks = bench.session.shown_inks(w);
+        let whole = EngineRender.composite(&document, &tile, &inks);
+        full.extend(colors(&whole.expect("the composite").rgba));
+    }
+    assert_eq!(full.len(), 3);
+    let whole_and_mixed = |shown: &std::collections::BTreeSet<[u8; 4]>, what: &str| {
+        assert!(shown.is_superset(&full), "{what}: {shown:?}");
+        assert!(shown.len() > full.len(), "{what}: {shown:?}");
+    };
+    whole_and_mixed(&shown, "the window");
     bench.run(
         w,
         "window.drawer",
@@ -3086,7 +3102,7 @@ fn a_page_of_lines_is_drawn_once_and_a_pdf_as_ever() {
         );
         std::thread::sleep(Duration::from_millis(1));
     };
-    assert_eq!(colors(&small.rgba), shown);
+    whole_and_mixed(&colors(&small.rgba), "Pages");
 
     bench.run(w, "tool.pick", json!({ "id": "view.tape" }));
     // Shown points, y down.
@@ -3112,6 +3128,81 @@ fn a_page_of_lines_is_drawn_once_and_a_pdf_as_ever() {
             assert!(off < 0.001, "{what} at {scale}: {found:?} for {place:?}");
         }
     }
+}
+
+
+
+
+
+#[test]
+fn tiles_of_a_drawing_meet() {
+    let line = |color: u8, ends: [f64; 4]| {
+        let [x0, y0, x1, y1] = ends;
+        let [x0, y0, x1, y1] = [x0 - 24.0, 424.0 - y0, x1 - 24.0, 424.0 - y1].map(|v| v / 72.0);
+        format!("0 LINE,8 Cuts,62 {color},10 {x0},20 {y0},11 {x1},21 {y1},")
+    };
+    let edge = f64::from(TILE_SIDE);
+    let entities = line(1, [24.0, 24.0, 504.0, 24.0])
+        + &line(1, [24.0, 424.0, 504.0, 424.0])
+        + &line(2, [30.0, edge - 0.5, 150.0, edge - 0.5])
+        + &line(3, [160.0, edge, 250.0, edge])
+        + &line(4, [262.0, 100.0, 480.0, 390.0]);
+    let pdf = made_of(&dxf(Some(1), ["0 LAYER,2 Cuts,70 0,62 7,", "", &entities]));
+    let made = ifpdf_view_document::MadeOf {
+        id: "view.dxf".to_string(),
+        format: "DXF".to_string(),
+        bytes: 0,
+        hash: [1; 32],
+        hash_time: Duration::ZERO,
+        time: Duration::ZERO,
+        lines: true,
+    };
+    let document = ifpdf_view_document::Document::open_made(pdf, made).expect("the page opens");
+    let raster = EngineRender.raster(&document, 1, 72).expect("the raster");
+    assert_eq!(raster, (528, 448));
+    let asked = |region: Region| {
+        let request = PlatesRequest {
+            page: 1,
+            ppi: 72,
+            region,
+            max_k: 1,
+            kept: None,
+            drawn: Drawn::default(),
+            cancel: Cancel::new(),
+            spots: None,
+            ceiling: 1,
+            rough: false,
+        };
+        EngineRender.plates(&document, &request).expect("the tiles")
+    };
+    let whole = asked(Region {
+        x: 0,
+        y: 0,
+        width: raster.0,
+        height: raster.1,
+    });
+    assert_eq!(whole.len(), 6);
+    for tile in &whole {
+        assert!(tile.lines.is_some());
+        let alone = asked(tile.region);
+        let at = (tile.key.column, tile.key.row);
+        assert!(alone == std::slice::from_ref(tile), "the tile {at:?} alone");
+    }
+    // The line on the edge: full in one row of the two tiles that meet there, an eighth beside it.
+    let share = |x: u32, y: u32| {
+        let within = |at: u32, start: u32, side: u32| (start..start + side).contains(&at);
+        let tile = whole.iter().find(|tile| {
+            let of = tile.region;
+            within(x, of.x, of.width) && within(y, of.y, of.height)
+        });
+        let tile = tile.expect("a tile");
+        let at = (y - tile.region.y) * tile.region.width + x - tile.region.x;
+        tile.lines.as_ref().expect("the lines").share[at as usize]
+    };
+    let across = [-2_i32, -1, 0, 1, 2].map(|row| share(200, TILE_SIDE.saturating_add_signed(row)));
+    assert_eq!(across, [0, 32, 255, 32, 0]);
+    let beside = [-3_i32, -2, -1, 0, 1].map(|row| share(90, TILE_SIDE.saturating_add_signed(row)));
+    assert_eq!(beside, [0, 32, 255, 32, 0]);
 }
 
 /// The picture of page 1 in the Pages drawer.

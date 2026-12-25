@@ -96,6 +96,7 @@ fn tiles() -> Vec<Arc<Tile>> {
                 key,
                 region,
                 plates,
+                lines: None,
             }));
         }
     }
@@ -278,6 +279,7 @@ fn strip(width: u32, planes: Vec<(String, Vec<u8>)>) -> Tile {
                 samples,
             })
             .collect(),
+        lines: None,
     }
 }
 

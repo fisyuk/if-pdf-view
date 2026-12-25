@@ -1078,8 +1078,8 @@ impl View {
         ppi_of(self.level(), self.lines)
     }
 
-    /// Every page of the document is of lines alone, one device pixel wide: its picture is never of
-    /// more pixels than the window shows it on, and is to be shown pixel for pixel.
+    /// Every page of the document is of lines alone, thin on the pixels of the display: its picture
+    /// is never of more pixels than the window shows it on, and is to be shown pixel for pixel.
     pub fn lines(&self) -> bool {
         self.lines
     }

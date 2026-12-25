@@ -1,0 +1,188 @@
+//! The lines of a page of lines alone as a picture has them, on a tile made by hand.
+
+use ifpdf_view_document::testing::pages_pdf;
+use ifpdf_view_drawing::{
+    EngineRender, InkKind, Lines, Overlay, PREVIEW_OPTIONS, ShownInk, SubstrateKind,
+};
+
+use super::*;
+
+/// Two cells of a clear film's checker, one row.
+const WIDTH: u32 = 32;
+const BOARD: [u8; 3] = [181, 137, 94];
+/// The pixels of each four: the ground, half a line, a line in full, and a layout's gap.
+const SHARES: [u8; 4] = [0, 128, 255, 0];
+const GROUND: usize = 0;
+const HALF: usize = 1;
+const FULL: usize = 2;
+const GAP_AT: usize = 3;
+
+type Row = Vec<[u8; 4]>;
+
+fn tile(black: u8, lines: bool) -> Tile {
+    let of = |ground: u8, line: u8| {
+        let four = [ground, line, line, 0];
+        four.repeat(WIDTH as usize / 4)
+    };
+    let plate = |name: &str, equivalent, samples| Plate {
+        name: name.to_string(),
+        equivalent: Some(equivalent),
+        samples,
+    };
+    Tile {
+        key: TileKey {
+            hash: [0; 32],
+            options: PREVIEW_OPTIONS,
+            page: 1,
+            ppi: 72,
+            k: 1,
+            column: 0,
+            row: 0,
+        },
+        region: Region {
+            x: 0,
+            y: 0,
+            width: WIDTH,
+            height: 1,
+        },
+        plates: vec![
+            plate("Cyan", [32760, 0, 0, 0], of(0, 230)),
+            plate("Black", [0, 0, 0, 32760], of(black, 0)),
+        ],
+        lines: lines.then(|| Lines {
+            share: SHARES.repeat(WIDTH as usize / 4),
+            ground: vec![0, black],
+        }),
+    }
+}
+
+fn row(rgba: &[u8]) -> Row {
+    rgba.as_chunks::<4>().0.to_vec()
+}
+
+
+
+#[test]
+fn the_mix_is_last() {
+    let pdf = pages_pdf(72.0, 72.0, &[(String::from("<< >>"), Vec::new())]);
+    let document = Document::open(pdf).expect("the page opens");
+    let ink = |name: &str, kind, opacity, color| ShownInk {
+        name: name.to_string(),
+        color,
+        kind,
+        opacity,
+    };
+    let picture = |tile: &Tile, shown: &ShownInks| {
+        let made = compose_tile(&EngineRender, &document, tile, (shown, shown), false);
+        row(&made.unwrap_or_else(|_| panic!("the picture")).0.rgba)
+    };
+    let board = Substrate {
+        kind: SubstrateKind::Paper,
+        color: BOARD,
+    };
+    let clear = Substrate {
+        kind: SubstrateKind::Clear,
+        ..board
+    };
+    let shown = |inks: Vec<ShownInk>, overlay, substrate| ShownInks {
+        inks,
+        overlay,
+        substrate,
+        ..ShownInks::default()
+    };
+    let covering = |opacity| ink("Cyan", InkKind::Opaque, opacity, Some([0, 150, 210]));
+
+    let simple = shown(vec![covering(100)], Overlay::Simple, board);
+    let black = ShownInks {
+        black: true,
+        ..simple.clone()
+    };
+    let half = shown(vec![covering(50)], Overlay::Simulation, board);
+    for (what, inks) in [("opaque", &simple), ("half", &half), ("in black", &black)] {
+        let row = picture(&tile(0, true), inks);
+        let mut apart = 0;
+        for channel in 0..3 {
+            let [ground, half, full] = [GROUND, HALF, FULL].map(|at| row[at][channel]);
+            if ground.abs_diff(full) > 8 {
+                apart += 1;
+                let (least, most) = (ground.min(full), ground.max(full));
+                assert!(least < half && half < most, "{what}: {row:?}");
+            }
+        }
+        assert!(apart > 0, "{what}: {row:?}");
+    }
+
+    // A clear film: each cell of the checker has its own ground, and the mix takes that one, by
+    // the curve where that ground is dark.
+    let film = shown(vec![covering(100)], Overlay::Simple, clear);
+    let row_of = picture(&tile(0, true), &film);
+    assert_ne!(row_of[GROUND], row_of[GROUND + 16], "the checker");
+    for cell in [0, 16] {
+        let [ground, half, full] = [GROUND, HALF, FULL].map(|at| row_of[cell + at]);
+        let dark = ground[..3].iter().map(|c| u32::from(*c)).sum::<u32>() < 384;
+        assert_eq!(dark, cell == 16, "{ground:?}");
+        let share = f64::from(SHARES[HALF]) / 255.0;
+        let part = if dark { share.sqrt() } else { share };
+        for channel in 0..3 {
+            let [ground, half, full] = [ground, half, full].map(|of| f64::from(of[channel]));
+            let mixed = ground + (full - ground) * part;
+            assert!(
+                (half - mixed).abs() <= 1.0,
+                "the cell at {cell}: {row_of:?}"
+            );
+        }
+    }
+
+    // A gap on the Black background: what a tile without a plate shows.
+    let both = |overlay, opacity, substrate| {
+        let key = ink("Black", InkKind::Normal, 0, Some([30, 30, 30]));
+        shown(vec![covering(opacity), key], overlay, substrate)
+    };
+    let inks = both(Overlay::Simple, 100, board);
+    let mut bare = tile(0, false);
+    for plate in &mut bare.plates {
+        plate.samples.fill(0);
+    }
+    let row_of = picture(&tile(255, true), &inks);
+    assert_eq!(row_of[GAP_AT], picture(&bare, &inks)[GAP_AT], "a gap");
+    assert_ne!(row_of[GAP_AT], row_of[GROUND], "a gap");
+
+    // A trial's move to the color an ink has.
+    for (overlay, opacity) in [(Overlay::Simple, 100), (Overlay::Simulation, 50)] {
+        for substrate in [board, clear] {
+            let shown = both(overlay, opacity, substrate);
+            let tile = Arc::new(tile(255, true));
+            let there = picture(&tile, &shown);
+            for tried in ["Cyan", "Black"] {
+                let what = format!("{tried}, {overlay:?}, {:?}", substrate.kind);
+                let (base, fold) = trial_split(&shown, tried).expect("a split");
+                let inks = (&shown, &base);
+                let grounds = ground_bases(&EngineRender, &document, &tile, inks, &fold);
+                let grounds = grounds.unwrap_or_else(|_| panic!("{what}: the grounds"));
+                let kept = trial_base(&EngineRender, &document, Arc::clone(&tile), inks, &fold);
+                let (base, planes, levels) = kept.unwrap_or_else(|_| panic!("{what}: the base"));
+                assert_eq!(levels.is_some(), overlay == Overlay::Simulation, "{what}");
+                let color = |name: &String| {
+                    let ink = shown.inks.iter().find(|ink| ink.name == *name);
+                    ink.and_then(|ink| ink.color).expect("a color")
+                };
+                let made = Move {
+                    fold: fold
+                        .iter()
+                        .map(|name| (name.as_str(), color(name)))
+                        .collect(),
+                    opacities: (shown.inks.iter())
+                        .map(|ink| (ink.name.as_str(), ink.opacity))
+                        .collect(),
+                    substrate: &substrate,
+                    back: false,
+                };
+                let mut band = vec![u8::MAX; WIDTH as usize * 4];
+                let colors = made.grounds(&grounds);
+                let of = (&planes, levels.as_ref());
+                made.over(&base, of, &colors, &mut band, (0, 0), WIDTH);
+                assert_eq!(row(&band), there, "{what}");
+            }
+        }
+    }
+}

@@ -351,14 +351,14 @@ impl Part {
         let (page, kept, drawn) = (self.page, &self.kept, self.drawn.clone());
         let request = plates_request(page, self.ppi, area, ceiling, kept, drawn, cancel);
         let inks = (&self.inks, &self.inks);
-        let lays = !self.inks.black;
         for tile in fetch(&self.cache, render, &self.document, &request).map_err(failed)? {
-            let (composite, _) = compose_tile(render, &self.document, &tile, inks, lays).map_err(
-                |error| match error {
-                    JobError::Failed(error) => JobError::Failed(refused(error.to_string())),
-                    other => other,
-                },
-            )?;
+            let (composite, _) =
+                compose_tile(render, &self.document, &tile, inks, false).map_err(|error| {
+                    match error {
+                        JobError::Failed(error) => JobError::Failed(refused(error.to_string())),
+                        other => other,
+                    }
+                })?;
             let from = composite.region;
             let [x0, x1] = [from.x.max(left), (from.x + from.width).min(right)];
             if x0 >= x1 {

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use ifpdf_view_document::Document;
 
 use crate::{
-    DrawError, Drawn, Plate, ROUGH_K, Region, Render, TILE_SIDE, Tile, TileCache, TileKey,
+    DrawError, Drawn, Lines, Plate, ROUGH_K, Region, Render, TILE_SIDE, Tile, TileCache, TileKey,
     tile_region,
 };
 
@@ -429,11 +429,34 @@ impl Finer {
     }
 
     /// The finer plates reduced to the cell's ppi ("The reduction"): every plate of any of the
-    /// tiles, the first one's order first, the pixels of the sharp rectangle over the larger's.
+    /// tiles, the first one's order first, the pixels of the sharp rectangle over the larger's. Of
+    /// tiles with lines the share is reduced as a plate, and the inks to a line's whole ones: their
+    /// mean weighted with the share, the ground's where that is 0.
     pub fn reduce(&self) -> Tile {
         let patches = || std::iter::once(&self.wide).chain(&self.sharp);
         let mut plates: Vec<Plate> = Vec::new();
         let region = self.wide.region;
+        let pixels = size(region.width) * size(region.height);
+        let tiles = || patches().flat_map(|of| &of.tiles);
+        let mut lines = tiles().any(|tile| tile.lines.is_some()).then(|| Lines {
+            share: vec![0; pixels],
+            ground: Vec::new(),
+        });
+        // The shares' sums a pixel, whole.
+        let mut shares = vec![0u64; if lines.is_some() { pixels } else { 0 }];
+        if let Some(lines) = &mut lines {
+            for patch in patches() {
+                let share = |tile: &Tile| tile.lines.as_ref().map(|of| of.share.clone());
+                let area = patch.area();
+                patch.sum(&patch.planes(share), region, |at, sum| {
+                    if let (Some(share), Some(whole)) =
+                        (lines.share.get_mut(at), shares.get_mut(at))
+                    {
+                        (*share, *whole) = (mean(sum, area), sum);
+                    }
+                });
+            }
+        }
         for plate in patches()
             .flat_map(|of| &of.tiles)
             .flat_map(|tile| &tile.plates)
@@ -441,9 +464,35 @@ impl Finer {
             if plates.iter().any(|known| known.name == plate.name) {
                 continue;
             }
-            let mut samples = vec![0; size(region.width) * size(region.height)];
-            for patch in patches() {
-                patch.reduce(&plate.name, &mut samples, region);
+            let name = plate.name.as_str();
+            let mut samples = vec![0; pixels];
+            if let Some(lines) = &mut lines {
+                let ground =
+                    tiles().find(|tile| tile.lines.is_some() && tile.plate(name).is_some());
+                let ground = ground.map_or(0, |tile| tile.ground(name));
+                samples.fill(ground);
+                for patch in patches() {
+                    let inks = |tile: &Tile| {
+                        let share = &tile.lines.as_ref()?.share;
+                        let of = tile.plate(name)?.samples.iter().zip(share);
+                        Some(
+                            of.map(|(v, share)| u16::from(*v) * u16::from(*share))
+                                .collect(),
+                        )
+                    };
+                    patch.sum(&patch.planes(inks), region, |at, sum| {
+                        let whole = shares.get(at).copied().unwrap_or(0);
+                        let share = lines.share.get(at).copied().unwrap_or(0);
+                        if let Some(sample) = samples.get_mut(at) {
+                            *sample = if share == 0 { ground } else { mean(sum, whole) };
+                        }
+                    });
+                }
+                lines.ground.push(ground);
+            } else {
+                for patch in patches() {
+                    patch.reduce(name, &mut samples, region);
+                }
             }
             plates.push(Plate {
                 name: plate.name.clone(),
@@ -455,8 +504,18 @@ impl Finer {
             key: self.key,
             region,
             plates,
+            lines,
         }
     }
+}
+
+/// A finer tile's plane: its region and its samples.
+type Finest<'a, T> = (Region, std::borrow::Cow<'a, [T]>);
+
+/// `sum` over `of`, rounded at the half up; 0 over nothing.
+fn mean(sum: u64, of: u64) -> u8 {
+    let mean = (sum + of / 2).checked_div(of).unwrap_or(0);
+    u8::try_from(mean).unwrap_or(u8::MAX)
 }
 
 fn size(side: u32) -> usize {
@@ -469,11 +528,40 @@ impl Patch {
     /// as the engine averages its own samples; outside the finer raster, and in a tile without
     /// the plate, nothing is printed.
     fn reduce(&self, name: &str, samples: &mut [u8], whole: Region) {
+        let tiles: Vec<Finest<'_, u8>> = (self.tiles.iter())
+            .filter_map(|tile| Some((tile.region, tile.plate(name)?.samples.as_slice().into())))
+            .collect();
+        let area = self.area();
+        self.sum(&tiles, whole, |at, sum| {
+            if let Some(sample) = samples.get_mut(at) {
+                *sample = mean(sum, area);
+            }
+        });
+    }
+
+    /// The units of overlap in a coarse pixel.
+    fn area(&self) -> u64 {
+        u64::from(self.scale.from) * u64::from(self.scale.from)
+    }
+
+    /// What `of` makes of each finer tile, those it makes nothing of left out.
+    fn planes<T: Clone>(&self, of: impl Fn(&Tile) -> Option<Vec<T>>) -> Vec<Finest<'_, T>> {
+        let made = |tile: &Arc<Tile>| Some((tile.region, of(tile)?.into()));
+        self.tiles.iter().filter_map(made).collect()
+    }
+
+    /// Gives `out` each of the patch's pixels, by its place in `whole`, which holds them, and the
+    /// sum of the finer samples under it by their overlap.
+    fn sum<T: Copy + Into<u32>>(
+        &self,
+        tiles: &[Finest<'_, T>],
+        whole: Region,
+        mut out: impl FnMut(usize, u64),
+    ) where
+        [T]: ToOwned<Owned = Vec<T>>,
+    {
         let Scale { from, to, .. } = self.scale;
         let (from, to) = (u64::from(from), u64::from(to));
-        let tiles: Vec<(Region, &[u8])> = (self.tiles.iter())
-            .filter_map(|tile| Some((tile.region, tile.plate(name)?.samples.as_slice())))
-            .collect();
         // The finer columns under the patch, from `first`, and where each side of a coarse pixel
         // falls among them: whole columns before it and the units into the next.
         let wide = u64::from(self.scale.raster.0);
@@ -486,16 +574,12 @@ impl Patch {
         let count = sides.last().map_or(0, |(at, _)| at + 1);
         let mut sums = vec![0u32; count];
         let mut before = vec![0u64; count];
-        let (area, width) = (from * from, size(whole.width).max(1));
-        let skip = size(region.x - whole.x);
-        let rows = samples.chunks_mut(width).skip(size(region.y - whole.y));
-        for (y, row) in (region.y..region.y + region.height).zip(rows) {
-            self.add_rows(&tiles, y, first, &mut sums);
+        let (width, skip) = (size(whole.width).max(1), size(region.x - whole.x));
+        for y in region.y..region.y + region.height {
+            let row = size(y - whole.y) * width + skip;
+            self.add_rows(tiles, y, first, &mut sums);
             if sums.iter().all(|sum| *sum == 0) {
-                row.iter_mut()
-                    .skip(skip)
-                    .take(size(region.width))
-                    .for_each(|v| *v = 0);
+                (row..row + size(region.width)).for_each(|at| out(at, 0));
                 continue;
             }
             let mut sum = 0u64;
@@ -508,19 +592,25 @@ impl Patch {
                 whole + sums.get(column).map_or(0, |sum| u64::from(*sum) * units)
             };
             let mut left = sides.first().map_or(0, at);
-            let out = row.iter_mut().skip(skip);
-            for (out, side) in out.zip(sides.iter().skip(1)) {
+            for (place, side) in (row..).zip(sides.iter().skip(1)) {
                 let right = at(side);
-                let mean = (right - left + area / 2) / area;
-                *out = u8::try_from(mean).unwrap_or(u8::MAX);
+                out(place, right - left);
                 left = right;
             }
         }
     }
 
     /// Sums the finer rows under the coarse row `y` by their overlap, column by column from
-    /// `first`.
-    fn add_rows(&self, tiles: &[(Region, &[u8])], y: u32, first: u64, sums: &mut [u32]) {
+    /// `first`: a sample of 16 bits fits up to 65,536 ppi.
+    fn add_rows<T: Copy + Into<u32>>(
+        &self,
+        tiles: &[Finest<'_, T>],
+        y: u32,
+        first: u64,
+        sums: &mut [u32],
+    ) where
+        [T]: ToOwned<Owned = Vec<T>>,
+    {
         sums.fill(0);
         let (from, to) = (i64::from(self.scale.from), i64::from(self.scale.to));
         let top = i64::from(y) * from + self.scale.down;
@@ -543,7 +633,7 @@ impl Patch {
                     continue;
                 };
                 for (sum, v) in sums.iter_mut().skip(skip).zip(row) {
-                    *sum += over * u32::from(*v);
+                    *sum += over * (*v).into();
                 }
             }
         }
@@ -610,6 +700,7 @@ mod tests {
             key,
             region,
             plates,
+            lines: None,
         }));
     }
 
@@ -716,6 +807,7 @@ mod tests {
                 key: key(&one, (1, 144), &drawn, (column, row, 1)),
                 region: tile_region(column, row, fine),
                 plates,
+                lines: None,
             };
             store.write(Arc::new(tile), Arc::default(), 1);
         }
@@ -857,6 +949,7 @@ mod tests {
                     key,
                     region: tile_region(column, row, raster),
                     plates: (0..plates).map(plate).collect(),
+                    lines: None,
                 }));
             }
         }

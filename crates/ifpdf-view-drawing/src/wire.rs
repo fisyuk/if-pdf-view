@@ -14,31 +14,53 @@ pub fn wire_mask(
     width: f64,
 ) -> Vec<u8> {
     let mut mask = vec![0u8; columns * rows];
-    let [a, b, c, d, e, f] = matrix;
-    let place = |[x, y]: [f64; 2]| [a * x + c * y + e, b * x + d * y + f];
+    if !width.is_finite() {
+        return mask;
+    }
+    let reach = width / 2.0 + 0.5;
     for line in lines {
-        let mut points = line.iter().map(|point| place(*point));
-        let Some(mut from) = points.next() else {
-            continue;
-        };
-        if line.len() == 1 {
-            segment(&mut mask, [columns, rows], from, from, width);
-        }
-        for to in points {
-            segment(&mut mask, [columns, rows], from, to, width);
-            from = to;
+        for [p, q] in segments(line, matrix) {
+            segment([columns, rows], [p, q], reach, |at, _, [x, y]| {
+                let coverage = (reach - x.hypot(y)).clamp(0.0, 1.0);
+                let value = (coverage * 255.0).round() as u8;
+                if let Some(pixel) = mask.get_mut(at) {
+                    *pixel = (*pixel).max(value);
+                }
+            });
         }
     }
     mask
 }
 
-/// One segment `p`–`q` (pixels) into `mask`, keeping each pixel's larger coverage: row by row,
-/// over the pixels whose centers may lie within the reach `width / 2 + 0.5` of it.
-fn segment(mask: &mut [u8], [columns, rows]: [usize; 2], p: [f64; 2], q: [f64; 2], width: f64) {
-    if !(p.iter().chain(q.iter()).all(|value| value.is_finite()) && width.is_finite()) {
+/// The segments of a polyline through `matrix`; of one point, that point twice.
+pub(crate) fn segments(
+    line: &[[f64; 2]],
+    matrix: [f64; 6],
+) -> impl Iterator<Item = [[f64; 2]; 2]> + '_ {
+    let [a, b, c, d, e, f] = matrix;
+    let place = move |[x, y]: [f64; 2]| [a * x + c * y + e, b * x + d * y + f];
+    let alone = match line {
+        [point] => Some([place(*point); 2]),
+        _ => None,
+    };
+    let pairs = line
+        .array_windows()
+        .map(move |[p, q]| [place(*p), place(*q)]);
+    alone.into_iter().chain(pairs)
+}
+
+/// One segment `p`–`q` (pixels) over a cell of `columns` × `rows`: row by row, `each` with the
+/// place, the center and the center less the segment's nearest point of the pixels whose centers
+/// may lie within `reach` of it.
+pub(crate) fn segment(
+    [columns, rows]: [usize; 2],
+    [p, q]: [[f64; 2]; 2],
+    reach: f64,
+    mut each: impl FnMut(usize, [f64; 2], [f64; 2]),
+) {
+    if !p.iter().chain(q.iter()).all(|value| value.is_finite()) {
         return;
     }
-    let reach = width / 2.0 + 0.5;
     let index = |value: f64, most: usize| value.clamp(-1.0, most as f64) as i64;
     let top = index((p[1].min(q[1]) - reach - 0.5).ceil(), rows);
     let bottom = index((p[1].max(q[1]) + reach - 0.5).floor(), rows);
@@ -63,12 +85,8 @@ fn segment(mask: &mut [u8], [columns, rows]: [usize; 2], p: [f64; 2], q: [f64; 2
             } else {
                 0.0
             };
-            let distance = (cx - p[0] - t * dx).hypot(cy - p[1] - t * dy);
-            let coverage = (width / 2.0 + 0.5 - distance).clamp(0.0, 1.0);
-            let value = (coverage * 255.0).round() as u8;
-            if let Some(pixel) = mask.get_mut(row as usize * columns + column as usize) {
-                *pixel = (*pixel).max(value);
-            }
+            let off = [cx - p[0] - t * dx, cy - p[1] - t * dy];
+            each(row as usize * columns + column as usize, [cx, cy], off);
         }
     }
 }

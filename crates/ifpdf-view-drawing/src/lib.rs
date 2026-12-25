@@ -65,6 +65,7 @@ mod format;
 mod geometry;
 mod letters;
 mod light;
+mod lines;
 mod notes;
 mod overview;
 mod print;
@@ -74,6 +75,7 @@ mod strips;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod tiles;
+mod walk;
 mod wire;
 pub mod work;
 
@@ -91,6 +93,7 @@ pub use finer::{FINER_BYTES, FINER_RATIO, Finer, finer};
 pub use geometry::{Painted, PaintedEdge, Strokes};
 pub use letters::{LETTER_GLYPHS, LetterFont, LetterRun, Letters};
 pub use light::{LeveledBase, Overlay, TrialLevels, apply_levels, shaded, simulate, trial_levels};
+pub use lines::{Lines, lines_over};
 pub use notes::{
     Defect, Kind, NOT_DRAWN_YET_CODE, Omission, PageNote, PageNotes, Reason, Repair, RepairReason,
 };
@@ -108,6 +111,8 @@ pub use tiles::{
     tile_cells, tile_region,
 };
 pub use wire::wire_mask;
+
+use walk::{Walk, Walks};
 
 /// The side of a tile in device pixels: one grid in memory, on disk and in the surface; an
 /// engine call asks a block of 1 × 1, 2 × 2 or 4 × 4 of them.
@@ -172,35 +177,74 @@ pub const KEPT_BYTES: u64 = 2 << 30;
 ///
 pub const CUT_PAGE_BYTES: u64 = 0;
 
-/// The engine's store of decoded page parts kept between the pictures of one document, and the
-/// bound of its cut page records, the renders' `limits.cut_page_bytes` (`preview_options`); a
-/// clone shares the store. Empty for a file that is not a PDF.
+/// The engine's store of decoded page parts kept between the pictures of one document, the
+/// bound of its cut page records, the renders' `limits.cut_page_bytes` (`preview_options`), and
+/// for a window's store the walk of a page of lines alone; a clone shares the store. Empty for a
+/// file that is not a PDF.
 #[derive(Clone)]
-pub struct Kept(Option<KeptDocument>, u64);
+pub struct Kept {
+    store: Option<KeptDocument>,
+    cut_page_bytes: u64,
+    /// The holder of the page's walk; none in a store
+    /// that is not a window's, whose tiles are read and never shown.
+    walks: Option<Arc<Walks<Painted>>>,
+    /// The holder is another store's, which counts its bytes.
+    shares: bool,
+}
+
+/// The bytes a walked page holds for each of its objects.
+///
+const OBJECT_BYTES: u64 = 1 << 10;
 
 impl Kept {
     /// A store for `document` holding at most `bytes`, its cut page records under the engine's
-    /// default bound (every one kept): a store that is not a window's (a search's).
+    /// default bound (every one kept): a store that is not a window's (a search's). A page of lines
+    /// alone has no smooth ones in its tiles.
     pub fn new(document: &Document, bytes: u64) -> Kept {
-        Kept::with_cut_pages(document, bytes, Limits::default().cut_page_bytes)
+        Kept {
+            walks: None,
+            ..Kept::with_cut_pages(document, bytes, Limits::default().cut_page_bytes)
+        }
     }
 
     /// A store for `document` holding at most `bytes`, each cut page record kept only up to
     /// `cut_page_bytes` (a window's store: [`CUT_PAGE_BYTES`]).
     pub fn with_cut_pages(document: &Document, bytes: u64, cut_page_bytes: u64) -> Kept {
-        Kept(
-            (document.engine()).map(|engine| KeptDocument::new(engine.clone(), bytes)),
+        Kept {
+            store: (document.engine()).map(|engine| KeptDocument::new(engine.clone(), bytes)),
             cut_page_bytes,
-        )
+            walks: Some(Arc::new(Walks::new())),
+            shares: false,
+        }
+    }
+
+    /// The store with the holder of `of`'s walk in place of its own: one document has one.
+    pub fn with_walks_of(self, of: &Kept) -> Kept {
+        Kept {
+            walks: of.walks.clone(),
+            shares: true,
+            ..self
+        }
     }
 
     /// The engine's counters of the store; none for a file that is not a PDF.
     fn counted(&self) -> KeptStats {
-        self.0.as_ref().map(KeptDocument::stats).unwrap_or_default()
+        self.store
+            .as_ref()
+            .map(KeptDocument::stats)
+            .unwrap_or_default()
     }
 
-    /// The bytes the store holds.
+    /// The bytes the store holds, the page's walk among them.
     pub fn held(&self) -> u64 {
+        let walks = self.walks.as_ref().filter(|_| !self.shares);
+        let objects = |painted: &Painted| painted.objects() as u64 * OBJECT_BYTES;
+        let walked = walks.map_or(0, |walks| walks.held(objects));
+        self.store_held().saturating_add(walked)
+    }
+
+    /// The bytes of the engine's store alone: what grows with the calls, for the walk is made once.
+    pub fn store_held(&self) -> u64 {
         self.counted().held
     }
 
@@ -246,10 +290,13 @@ impl Kept {
         self.counted().redone
     }
 
-    /// Drops every entry of the store.
+    /// Drops every entry of the store and the page's walk.
     pub fn clear(&self) {
-        if let Some(kept) = &self.0 {
+        if let Some(kept) = &self.store {
             kept.clear();
+        }
+        if let Some(walks) = &self.walks {
+            walks.clear();
         }
     }
 
@@ -754,6 +801,9 @@ impl EngineRender {
             )
             .into());
         }
+        // One walk for the whole call, held to its end.
+        let walk = walk_of(document, request);
+        let walk = walk.as_deref();
         // The call's threads from the process's budget, held for its whole run; they
         // leave the budget's counts once the call's flag is set.
         let Some(threads) = threads else {
@@ -765,7 +815,9 @@ impl EngineRender {
                 &parts,
                 grant.threads(),
                 || canceled(&request.cancel),
-                |region, threads| self.plates_in(document, &page, raster, request, region, threads),
+                |region, threads| {
+                    self.plates_in(document, &page, raster, (request, walk), region, threads)
+                },
             );
             work::went_in(strips);
             let mut drawn = drawn?.into_iter();
@@ -776,21 +828,27 @@ impl EngineRender {
             }
             return Ok((tiles, notes));
         };
-        self.plates_in(document, &page, raster, request, region, threads)
+        self.plates_in(document, &page, raster, (request, walk), region, threads)
     }
 
     /// One engine call: the tiles and the notes of `region`, on the tile grid within the request's,
-    /// at `threads` threads.
+    /// at `threads` threads. With the `walk` of a page of lines alone the region is asked with a
+    /// margin, and the lines are drawn over the engine's by its paths ([`lines`]); without paths,
+    /// for the walk was refused, the tiles are the engine's.
     fn plates_in(
         &self,
         document: &Document,
         page: &ifpdf_model::Page<'_>,
         raster: (u32, u32),
-        request: &PlatesRequest,
+        (request, walk): (&PlatesRequest, Option<&Walk<Painted>>),
         region: Region,
         threads: usize,
     ) -> Result<(Vec<Tile>, PageNotes), Failure> {
         let cells = tile_cells(region, raster)?;
+        let region = match walk {
+            Some(_) => grown(region, lines::MARGIN, raster),
+            None => region,
+        };
         let (profiles, _) = engine_link()?;
         let mut options = preview_options(
             request.ppi,
@@ -844,7 +902,7 @@ impl EngineRender {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let hash = document.hash();
-        let tiles = format::cut_tiles(&cells, raster, region, &planes, |column, row| TileKey {
+        let mut tiles = format::cut_tiles(&cells, raster, region, &planes, |column, row| TileKey {
             hash,
             options: request.drawn.options(),
             page: request.page,
@@ -853,7 +911,67 @@ impl EngineRender {
             column,
             row,
         });
+        if let Some(walk) = walk.filter(|_| preview.k == 1)
+            && let Some(painted) = walk.wait(&request.cancel)?
+            && let Ok(matrix) = self.raster_matrix(document, request, raster)
+        {
+            let drawn = (region, planes.as_slice());
+            lines::smooth_tiles(
+                &mut tiles,
+                &painted,
+                matrix,
+                drawn,
+                threads,
+                &request.cancel,
+            )?;
+        }
         Ok((tiles, notes))
+    }
+
+    /// From the page's default user space to its raster at the request's ppi: the device matrix, its
+    /// `f` moved by the raster's own whole-pixel rounding ([`engine_boxes`]).
+    fn raster_matrix(
+        &self,
+        document: &Document,
+        request: &PlatesRequest,
+        raster: (u32, u32),
+    ) -> Result<[f64; 6], DrawError> {
+        let scale = f64::from(request.ppi) / 72.0;
+        let device = engine_boxes(document, request.page)?.device;
+        let [_, height] = self.size(document, request.page)?;
+        let [a, b, c, d, e, f] = device.map(|value| value * scale);
+        let rounding = f64::from(raster.1) - height * scale;
+        Ok([a, b, c, d, e, f + rounding])
+    }
+}
+
+/// The walk of the request's page where its document is of lines alone:
+/// of the store's holder, or the call's own without a store; none for a store
+/// that has no holder.
+fn walk_of(document: &Document, request: &PlatesRequest) -> Option<Arc<Walk<Painted>>> {
+    if !document.made().is_some_and(|made| made.lines) {
+        return None;
+    }
+    let (page, layers) = (request.page, request.drawn.layers.clone());
+    let walked = {
+        let (document, layers) = (document.clone(), layers.clone());
+        move |cancel: &Cancel| Painted::new(&document, page, &layers, cancel)
+    };
+    match &request.kept {
+        Some(kept) => Some(kept.walks.as_ref()?.take((page, layers), walked)),
+        None => Some(Walks::new().take((page, layers), walked)),
+    }
+}
+
+/// `region` grown by `by` pixels on each side within the raster.
+fn grown(region: Region, by: u32, raster: (u32, u32)) -> Region {
+    let (x, y) = (region.x.saturating_sub(by), region.y.saturating_sub(by));
+    let end = |from: u32, length: u32, most: u32| from.saturating_add(length + by).min(most);
+    Region {
+        x,
+        y,
+        width: end(region.x, region.width, raster.0).saturating_sub(x),
+        height: end(region.y, region.height, raster.1).saturating_sub(y),
     }
 }
 
@@ -874,8 +992,8 @@ fn preview_options(
     let mut render = box_options(ppi);
     render.window = Some(window(region)?);
     if let Some(kept) = kept {
-        render.kept = kept.0.clone();
-        render.limits.cut_page_bytes = kept.1;
+        render.kept = kept.store.clone();
+        render.limits.cut_page_bytes = kept.cut_page_bytes;
     }
     render.cancel = cancel.clone();
     render.threads = threads;
@@ -965,6 +1083,8 @@ pub(crate) fn refused(code: &'static str, message: impl fmt::Display) -> DrawErr
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// the preview's cancel flag is the request's own: setting the request's flag after
@@ -1016,6 +1136,50 @@ mod tests {
         assert_eq!(bound(&window), 0, "a window's store");
         let search = Kept::new(&document, KEPT_BYTES);
         assert_eq!(bound(&search), u64::MAX, "`Kept::new`");
+    }
+
+
+
+    #[test]
+    fn pages_share_the_windows_walk() {
+        let lines = b"10 10 m 60 40 l S 10 40 m 60 10 l S".to_vec();
+        let page = [(String::from("<< >>"), lines)];
+        let pdf = ifpdf_view_document::testing::pages_pdf(72.0, 72.0, &page);
+        let made = ifpdf_view_document::MadeOf {
+            id: String::from("test.lines"),
+            format: String::from("Lines"),
+            bytes: 1,
+            hash: [0; 32],
+            hash_time: Duration::ZERO,
+            time: Duration::ZERO,
+            lines: true,
+        };
+        let document = Document::open_made(pdf, made).expect("the page opens");
+        let window = Kept::with_cut_pages(&document, KEPT_BYTES, CUT_PAGE_BYTES);
+        let small = Kept::with_cut_pages(&document, KEPT_BYTES, CUT_PAGE_BYTES);
+        let small = small.with_walks_of(&window);
+        let [one, other] = [&window, &small].map(|kept| kept.walks.as_ref().expect("a holder"));
+        assert!(Arc::ptr_eq(one, other), "one holder");
+
+        let whole = Region {
+            x: 0,
+            y: 0,
+            width: 72,
+            height: 72,
+        };
+        let request = PlatesRequest {
+            region: whole,
+            kept: Some(small.clone()),
+            ..crate::tiles::tests::need(0, 0, 1, 1)
+        };
+        EngineRender.plates(&document, &request).expect("the tiles");
+        assert_eq!(
+            window.held(),
+            2 * OBJECT_BYTES,
+            "the window counts the walk"
+        );
+        assert_eq!(window.store_held(), 0, "no call went through its store");
+        assert_eq!(small.held(), small.store_held(), "Pages does not");
     }
 
     /// The spot ceilings `spot_tries` gives `call` for a request of `page` at `spots`; `call`

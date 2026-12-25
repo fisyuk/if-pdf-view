@@ -317,6 +317,7 @@ fn a_poll_evicts_without_a_reclaim() {
                 equivalent: None,
                 samples: vec![0; TILE as usize],
             }],
+            lines: None,
         }));
     }
     let full = cache.stats();
@@ -371,6 +372,7 @@ fn a_warning_shrinks_the_memory_cache_once() {
             key: key(column),
             region,
             plates,
+            lines: None,
         }));
     };
     (0..20).for_each(put);
@@ -442,6 +444,7 @@ fn closing_a_document_drops_off_thread_and_triggers_reclaim_after_drop() {
                 equivalent: None,
                 samples: vec![0; size],
             }],
+            lines: None,
         });
         let weak = Arc::downgrade(&tile);
         drop(tile);
@@ -684,6 +687,7 @@ fn free_on_close_setting_persists_and_controls_tile_forgetting() {
             equivalent: None,
             samples: vec![0; 1024],
         }],
+        lines: None,
     });
     *watched.lock().expect("watched lock") = Some(Arc::downgrade(&tile));
     drop(tile);

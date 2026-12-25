@@ -11,6 +11,7 @@ use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 
 use crate::field::{Field, Repeat};
+use crate::lines::Lines;
 use crate::notes::PageNotes;
 use crate::store::{StoredLevel, TileStore};
 use crate::{DrawError, Kept, Region, Render, TILE_SIDE, refused};
@@ -153,15 +154,32 @@ pub struct Tile {
     /// The rectangle of the page raster at the key's ppi the plates cover.
     pub region: Region,
     pub plates: Vec<Plate>,
+    /// How much of each pixel its line covers, on a page of lines alone.
+    pub lines: Option<Lines>,
 }
 
 impl Tile {
-    /// The bytes of the samples.
+    /// The bytes of the samples, the lines' among them.
     pub fn bytes(&self) -> u64 {
-        self.plates
-            .iter()
-            .map(|plate| u64::try_from(plate.samples.len()).unwrap_or(u64::MAX))
+        let plates = self.plates.iter().map(|plate| plate.samples.len());
+        let lines = (self.lines.iter()).flat_map(|of| [of.share.len(), of.ground.len()]);
+        plates
+            .chain(lines)
+            .map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX))
             .fold(0, u64::saturating_add)
+    }
+
+    /// The ground's sample of the plate `name`; 0 in a tile without lines or without the plate.
+    pub(crate) fn ground(&self, name: &str) -> u8 {
+        let of = self.lines.as_ref().map_or(&[][..], |lines| &lines.ground);
+        let mut plates = self.plates.iter().zip(of);
+        let found = plates.find(|(plate, _)| plate.name == name);
+        found.map_or(0, |(_, value)| *value)
+    }
+
+    /// How many bytes a pixel has: the plates, and the share of the lines.
+    pub fn planes(&self) -> usize {
+        self.plates.len() + usize::from(self.lines.is_some())
     }
 
     /// The plate of the colorant `name`.
@@ -397,7 +415,7 @@ impl TileCache {
     }
 
     /// The tiles in memory of a page finer than `ppi`, up to `last`, each with the count of its
-    /// plates, their recency left as it is; the `rough` ones too when asked. It goes over the whole cache: never on the interface
+    /// planes (the plates, and the share of the lines), their recency left as it is; the `rough` ones too when asked. It goes over the whole cache: never on the interface
     /// thread.
     pub(crate) fn finer_than(
         &self,
@@ -415,7 +433,7 @@ impl TileCache {
         let inner = self.lock();
         let tiles = inner.tiles.iter().filter(|(key, _)| of(key));
         tiles
-            .map(|(key, entry)| (*key, entry.tile.plates.len()))
+            .map(|(key, entry)| (*key, entry.tile.planes()))
             .collect()
     }
 
@@ -1415,6 +1433,7 @@ pub(crate) mod tests {
                                 samples: vec![7; pixels],
                             })
                             .collect(),
+                        lines: None,
                     }
                 })
                 .collect())
@@ -1645,6 +1664,7 @@ pub(crate) mod tests {
                 equivalent: None,
                 samples: vec![0; 16],
             }],
+            lines: None,
         }
     }
 

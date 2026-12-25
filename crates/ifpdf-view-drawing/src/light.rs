@@ -209,6 +209,7 @@ fn left_by(laid: &Tile, tile: &Tile, walk: &[&ShownInk]) -> Tile {
         key: laid.key,
         region: laid.region,
         plates,
+        lines: None,
     }
 }
 

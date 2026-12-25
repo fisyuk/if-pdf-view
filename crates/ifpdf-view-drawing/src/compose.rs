@@ -699,6 +699,7 @@ mod tests {
                 equivalent: None,
                 samples: vec![200; pixels],
             }],
+            lines: None,
         };
         let base = Composite::of(&tile, white(pixels));
         let share: Vec<u8> = (0..pixels)

@@ -20620,7 +20620,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A drawing in the window: its lines one device pixel wide and at full color.
+    /// A drawing in the window: its lines thin, smooth and bright.
     mod drawings {
         use std::collections::BTreeMap;
 
@@ -20648,6 +20648,14 @@ pub(crate) mod tests {
                 (BLUE, [MARGIN, MARGIN, MARGIN, FAR]),
             ]
         };
+
+        /// Slanted lines, each alone by over 2 pixels at 18 ppi.
+        const SLANTED: [Line; 4] = [
+            (YELLOW, [24.0, 110.0, 100.0, 119.0]),
+            (WHITE, [24.0, 200.0, 90.0, 162.0]),
+            (BLUE, [24.0, 250.0, 100.0, 174.0]),
+            (RED, [110.0, 250.0, 120.0, 194.0]),
+        ];
 
         /// A circle: its color's number, its center as a line's end, its radius.
         type Circle = (u8, [f64; 2], f64);
@@ -20677,6 +20685,9 @@ pub(crate) mod tests {
             pixels: Vec<[u8; 3]>,
             /// Device pixels per point.
             level: f64,
+            /// How far down the page stands on its raster, whose rows are a whole number and the last
+            /// at the page's bottom, in device pixels.
+            down: f64,
         }
 
         impl Page {
@@ -20689,6 +20700,7 @@ pub(crate) mod tests {
                 let corner = surface.ctx().window_transform() * Point::new(x, y);
                 let corner = [corner.x, corner.y].map(|at| (at * scale).round() as u32);
                 let size = view.page_size().expect("a page");
+                let height = size[1];
                 let size = size.map(|side| (side * level).floor() as u32);
                 let pixels = (0..size[1])
                     .flat_map(|y| (0..size[0]).map(move |x| [corner[0] + x, corner[1] + y]))
@@ -20696,11 +20708,21 @@ pub(crate) mod tests {
                         let [red, green, blue, _] = image.get_pixel(x, y).0;
                         [red, green, blue]
                     });
+                let pictures = bench.shell.session().pictures(bench.window);
+                let picture = pictures.last().expect("the page's picture");
+                let ppi = f64::from(picture.ppi);
+                let rounding = f64::from(picture.raster.1) - height * ppi / 72.0;
                 Page {
                     size,
                     pixels: pixels.collect(),
                     level,
+                    down: rounding * level * 72.0 / ppi,
                 }
+            }
+
+            /// A place of the page, points from its top left, among the device pixels.
+            fn place(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+                [x * self.level, y * self.level + self.down]
             }
 
             fn at(&self, [x, y]: [i64; 2]) -> Option<[u8; 3]> {
@@ -20711,24 +20733,30 @@ pub(crate) mod tests {
 
             /// The pixels within one of the place, points from the page's top left.
             fn near(&self, place: [f64; 2]) -> impl Iterator<Item = [u8; 3]> {
-                let [x, y] = place.map(|at| (at * self.level).floor() as i64);
+                let [x, y] = self.place(place).map(|at| at.floor() as i64);
                 (-1..=1)
                     .flat_map(move |dy| (-1..=1).map(move |dx| [x + dx, y + dy]))
                     .filter_map(|pixel| self.at(pixel))
             }
 
-            /// How many pixels each color has, but for the page's edge: its right and bottom ends may
-            /// fall inside a pixel.
-            fn colors(&self) -> BTreeMap<[u8; 3], usize> {
-                let mut count = BTreeMap::new();
+            /// The pixels but for the page's edge: its right and bottom ends may fall inside a pixel.
+            fn inner(&self) -> impl Iterator<Item = ([i64; 2], [u8; 3])> {
                 let [width, height] = self.size.map(i64::from);
-                for y in 1..height - 1 {
-                    for color in (1..width - 1).filter_map(|x| self.at([x, y])) {
-                        *count.entry(color).or_default() += 1;
-                    }
-                }
-                count
+                (1..height - 1)
+                    .flat_map(move |y| (1..width - 1).map(move |x| [x, y]))
+                    .filter_map(|at| Some((at, self.at(at)?)))
             }
+        }
+
+        /// How far the pixel is on the way from the ground to a line's own color; `None` more than 3
+        /// levels off the way.
+        fn part(pixel: [u8; 3], ground: [u8; 3], own: [u8; 3]) -> Option<f64> {
+            let less = |a: [u8; 3]| [0, 1, 2].map(|at| f64::from(a[at]) - f64::from(ground[at]));
+            let (way, at) = (less(own), less(pixel));
+            let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let part = dot(way, at) / dot(way, way);
+            let off = [0, 1, 2].map(|channel| (at[channel] - part * way[channel]).abs());
+            (off.iter().all(|off| *off <= 3.0)).then_some(part)
         }
 
         /// The places along a line, half a device pixel apart, its ends among them.
@@ -20740,13 +20768,15 @@ pub(crate) mod tests {
             })
         }
 
-        /// at every zoom each line of a drawing stands whole, one device pixel wide and in its
-        /// full color. The page has the colors of the ground and of the lines alone, for one more would
-        /// be a mixed pixel, and every place along a line has a pixel of its color within one of it. At
-        /// 25 % on a display of scale 1 the ppi is whole, 18: there lie lines under a pixel and upright
-        /// ones on the edges of pixels. At 113.8 % on one of scale 2 it is not, 163.872: a picture of
-        /// 164 would lose a row and a column, on which two lines lie, and a mix of its pixels would
-        /// weaken the rest.
+        /// at every zoom each line of a drawing stands whole, thin, smooth and bright.
+        /// A level or an upright one has a pixel of its full color everywhere, a slanted one a pixel
+        /// near it, and no pixel has a color that is not on the way from the ground to a line's. At
+        /// 25 % on a display of scale 1 the ppi is whole, 18, and the page's height is not a whole
+        /// number of pixels: there lie lines under a pixel and upright ones on the edges of pixels, and
+        /// the slanted ones stand in their exact places. At 113.8 % on one of scale 2 the ppi is not
+        /// whole, 163.872: a picture of 164 would lose a row and a column, on which two lines lie, and
+        /// a mix of its pixels would weaken the rest. The limits are of the formula of the lines, over
+        /// every place in a pixel.
         #[test]
         fn a_drawing_keeps_its_lines() {
             // The device pixel d shows the pixel of the picture under its middle, (d + 1/2) times
@@ -20769,11 +20799,8 @@ pub(crate) mod tests {
                 (YELLOW, [40.0, 24.0, 40.0, 90.0]),
                 (RED, [56.0, 24.0, 56.0, 90.0]),
                 (BLUE, [72.0, 24.0, 72.0, 90.0]),
-                (YELLOW, [24.0, 110.0, 100.0, 119.0]),
-                (WHITE, [24.0, 200.0, 90.0, 162.0]),
-                (BLUE, [24.0, 250.0, 100.0, 174.0]),
-                (RED, [110.0, 250.0, 120.0, 194.0]),
             ]);
+            lines.extend(SLANTED);
             // Lines of 0.3 of a pixel at 18 ppi, each over 3 pixels from the next.
             let colors = [WHITE, YELLOW, RED, BLUE];
             for (at, color) in (0..60).zip(colors.into_iter().cycle()) {
@@ -20785,8 +20812,15 @@ pub(crate) mod tests {
             let circle = (WHITE, [180.0, 100.0], 60.0);
             let file = File::named("drawing", "lines.dxf", &dxf(&lines, circle));
 
-            for (percent, scale) in [(25.0, 1.0), (113.8, 2.0)] {
+            for (percent, scale, background, least, farthest) in [
+                (25.0, 1.0, "black", 0.75, Some(0.25)),
+                (113.8, 2.0, "black", 0.75, None),
+                (25.0, 1.0, "white", 0.6, Some(0.1)),
+            ] {
+                let what = format!("{percent} % on {background}");
                 let mut bench = bench_at(Arc::new(EngineRender), (1200, 750), scale, &[]);
+                let chosen = json!({ "background": background });
+                run(&mut bench, "dxf.background", chosen);
                 open(&mut bench, &file);
                 run(
                     &mut bench,
@@ -20794,38 +20828,94 @@ pub(crate) mod tests {
                     json!({ "scale": percent / 100.0 }),
                 );
                 let page = Page::of(&mut bench, scale);
-                let colors = page.colors();
-                assert_eq!(colors.len(), 5, "{percent} %: {colors:?}");
+                let mut colors = BTreeMap::<[u8; 3], usize>::new();
+                for (_, pixel) in page.inner() {
+                    *colors.entry(pixel).or_default() += 1;
+                }
                 let ground = colors.iter().max_by_key(|(_, count)| **count);
                 let ground = *ground.expect("the ground").0;
 
-                // Each color by the side of the drawing it is alone on.
+                // Each color by the side of the drawing it is alone on: the farthest from the ground.
                 let own: BTreeMap<u8, [u8; 3]> = (SIDES.iter())
                     .map(|(color, [x0, y0, x1, y1])| {
                         let middle = [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
-                        let found = page.near(middle).find(|pixel| *pixel != ground);
-                        (
-                            *color,
-                            found.unwrap_or_else(|| panic!("{percent} %: side {color}")),
-                        )
+                        let apart = |pixel: &[u8; 3]| {
+                            let channels = pixel.iter().zip(ground);
+                            channels.map(|(a, b)| u32::from(a.abs_diff(b))).sum::<u32>()
+                        };
+                        let found = page.near(middle).max_by_key(apart).expect("a pixel");
+                        assert_ne!(found, ground, "{what}: side {color}");
+                        (*color, found)
                     })
                     .collect();
-                for (color, ends) in &lines {
+                for (color, ends @ [x0, y0, x1, y1]) in &lines {
+                    let straight = x0 == x1 || y0 == y1;
+                    let short = (x1 - x0).hypot(y1 - y0) * page.level < 1.0;
+                    let least = if short { 0.4 } else { least };
                     for place in along(*ends, page.level) {
-                        assert!(
-                            page.near(place).any(|pixel| pixel == own[color]),
-                            "{percent} %: the line {color} {ends:?} at {place:?}"
-                        );
+                        let bright = page.near(place).any(|pixel| {
+                            if straight {
+                                pixel == own[color]
+                            } else {
+                                part(pixel, ground, own[color]).is_some_and(|part| part >= least)
+                            }
+                        });
+                        assert!(bright, "{what}: the line {color} {ends:?} at {place:?}");
                     }
                 }
                 let (color, [x, y], radius) = circle;
                 for step in 0..360 {
                     let (sin, cos) = f64::from(step).to_radians().sin_cos();
                     let place = [x + radius * cos, y + radius * sin];
+                    let parts = page.near(place);
+                    let mut parts = parts.filter_map(|pixel| part(pixel, ground, own[&color]));
                     assert!(
-                        page.near(place).any(|pixel| pixel == own[&color]),
-                        "{percent} %: the circle at {step} degrees"
+                        parts.any(|part| part >= least),
+                        "{what}: the circle at {step} degrees"
                     );
+                }
+                for (at, pixel) in page.inner() {
+                    let mut ways = own.values().map(|own| part(pixel, ground, *own));
+                    assert!(
+                        ways.any(|part| part.is_some_and(|part| part <= 1.02)),
+                        "{what}: {pixel:?} at {at:?}"
+                    );
+                }
+
+                let Some(farthest) = farthest else {
+                    continue;
+                };
+                assert!(page.down.abs() > 0.4, "{what}: {} down", page.down);
+                for (color, [x0, y0, x1, y1]) in &SLANTED {
+                    let ends = [page.place([*x0, *y0]), page.place([*x1, *y1])];
+                    // Across the line's longer axis, 3 pixels in from its ends.
+                    let steep = (ends[1][1] - ends[0][1]).abs() > (ends[1][0] - ends[0][0]).abs();
+                    let [p, q] = ends.map(|[x, y]| if steep { [y, x] } else { [x, y] });
+                    let slope = (q[1] - p[1]) / (q[0] - p[0]);
+                    let (from, to) = (p[0].min(q[0]) + 3.0, p[0].max(q[0]) - 3.0);
+                    for step in from.ceil() as i64..to.floor() as i64 {
+                        let exact = p[1] + (step as f64 + 0.5 - p[0]) * slope;
+                        let (mut whole, mut moment) = (0.0, 0.0);
+                        for across in exact.floor() as i64 - 2..=exact.floor() as i64 + 2 {
+                            let at = if steep {
+                                [across, step]
+                            } else {
+                                [step, across]
+                            };
+                            let pixel = page.at(at).expect("a pixel of the page");
+                            let part = part(pixel, ground, own[color]);
+                            let part =
+                                part.unwrap_or_else(|| panic!("{what}: {pixel:?} at {at:?}"));
+                            whole += part;
+                            moment += part * (across as f64 + 0.5 - exact);
+                        }
+                        // Square to the line, not along the pixels' axis.
+                        let off = moment / whole / slope.hypot(1.0);
+                        assert!(
+                            off.abs() <= farthest,
+                            "{what}: the line {color} at {step} stands {off} off"
+                        );
+                    }
                 }
             }
         }

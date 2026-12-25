@@ -5,6 +5,7 @@
 //! uncovered. `light.rs` has the Simulation mode's rule for the Opaque inks and this one for the rest.
 
 use crate::compose::{ShownInk, ShownInks};
+use crate::lines::Lines;
 use crate::tiles::{Plate, Tile};
 
 /// An ink's kind: how the simple mode shows it.
@@ -184,22 +185,30 @@ impl Covered {
         self.share.as_deref()
     }
 
-    /// Only the planes of `names`: the trial's fold planes; the share kept.
+    /// Only the planes of `names`: the trial's fold planes, each with the ground's value under the
+    /// lines; the shares kept.
     pub fn keep(self, names: &[&str]) -> Covered {
+        let held = |plate: &&Plate| names.contains(&plate.name.as_str());
+        let grounds = (self.tile.plates.iter().filter(held))
+            .map(|plate| self.tile.ground(&plate.name))
+            .collect();
         let Tile {
             key,
             region,
             plates,
+            lines,
         } = self.tile;
-        let plates = plates
-            .into_iter()
-            .filter(|plate| names.contains(&plate.name.as_str()))
-            .collect();
+        let plates = plates.into_iter().filter(|plate| held(&plate)).collect();
+        let lines = lines.map(|lines| Lines {
+            share: lines.share,
+            ground: grounds,
+        });
         Covered {
             tile: Tile {
                 key,
                 region,
                 plates,
+                lines,
             },
             share: self.share,
         }
@@ -321,11 +330,17 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
             samples: step.changed.take().unwrap_or_else(|| plate.samples.clone()),
         });
     }
+    // The ground is covered as a tile of its own: its values stay.
+    let lines = tile.lines.as_ref().map(|lines| Lines {
+        share: lines.share.clone(),
+        ground: plates.iter().map(|p| tile.ground(&p.name)).collect(),
+    });
     Some(Covered {
         tile: Tile {
             key: tile.key,
             region: tile.region,
             plates,
+            lines,
         },
         share,
     })
@@ -398,6 +413,7 @@ mod tests {
                     samples: samples.to_vec(),
                 })
                 .collect(),
+            lines: None,
         }
     }
 
