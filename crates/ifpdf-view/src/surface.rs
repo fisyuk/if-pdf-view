@@ -1579,18 +1579,21 @@ const FRAME_LEAST: f64 = 8.0;
 /// to device pixels, n = max(1, round(scale)) device pixels of stroke laid inside them. Returns
 /// the stroke's centerline, n / 2 device pixels inside each rounded side, and its width n /
 /// scale; the white stroke under it is three times as wide on the same centerline, and the fill
-/// is the rounded rectangle.
+/// is the rounded rectangle. A side thinner than the stroke is one stroke thick: the centerline
+/// is a line there, never an inverted rectangle, which the renderer refuses with the whole frame.
 pub(crate) fn crisp_rect(rect: Rect, scale: f64) -> (Rect, f64) {
-    let round = |v: f64| (v * scale).round() / scale;
     let n = scale.round().max(1.0);
-    let rounded = Rect::new(
-        round(rect.x0),
-        round(rect.y0),
-        round(rect.x1),
-        round(rect.y1),
-    );
-    let inset = n / 2.0 / scale;
-    (rounded.inset(-inset), n / scale)
+    // The centerline's two places of a side, in logical units. In device pixels the rounded
+    // places and halves of `n` are exact and at least `n` apart, and one division keeps their
+    // order, so the first is never past the second.
+    let side = |from: f64, to: f64| {
+        let low = (from * scale).round();
+        let high = (to * scale).round().max(low + n);
+        ((low + n / 2.0) / scale, (high - n / 2.0) / scale)
+    };
+    let (x0, x1) = side(rect.x0, rect.x1);
+    let (y0, y1) = side(rect.y0, rect.y1);
+    (Rect::new(x0, y0, x1, y1), n / scale)
 }
 
 /// A band as it is drawn.
@@ -5179,6 +5182,35 @@ mod tests {
                     (got - given).abs() * scale <= 1.0,
                     "scale {scale}: {got} for {given}"
                 );
+            }
+        }
+    }
+
+    /// A frame with a side of nothing, of less than the stroke or of the stroke alone is never
+    /// inverted, lies on whole device pixels and is at least the stroke thick.
+    #[test]
+    fn crisp_rect_of_a_flat_rectangle() {
+        for scale in [1.0_f64, 1.25, 1.5, 2.0, 3.0] {
+            let n = scale.round();
+            let sides = [0.0, 0.3 * n / scale, n / scale, 200.0];
+            for at in [0.0, 10.3, 20.7, 100.5, 1234.567] {
+                for (width, height) in sides.iter().flat_map(|w| sides.map(|h| (*w, h))) {
+                    let rect =
+                        masonry::kurbo::Rect::new(at, at + 0.4, at + width, at + 0.4 + height);
+                    let (line, stroke) = super::crisp_rect(rect, scale);
+                    let what = format!("scale {scale}, {rect:?}: {line:?}");
+                    assert!(line.x0 <= line.x1 && line.y0 <= line.y1, "{what}");
+                    let outer = line.inflate(stroke / 2.0, stroke / 2.0);
+                    for v in [outer.x0, outer.y0, outer.x1, outer.y1] {
+                        assert!((v * scale - (v * scale).round()).abs() < 1e-9, "{what}");
+                    }
+                    for side in [outer.width(), outer.height()] {
+                        assert!(side * scale >= n - 1e-9, "{what}");
+                    }
+                    // A side of nothing: the centerline is a line there.
+                    assert!(width != 0.0 || line.x0 == line.x1, "{what}");
+                    assert!(height != 0.0 || line.y0 == line.y1, "{what}");
+                }
             }
         }
     }

@@ -13,7 +13,7 @@
 //! Where Windows has no graphics card, a window's
 //! redraw does not reach Masonry's event handler either: `own` draws and shows it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::take;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,7 @@ use ifpdf_view_commands::timing::Parts;
 use ifpdf_view_commands::updates::UpdateState;
 use ifpdf_view_commands::{AppWindow, Chord, Invocation, Key, Mods, TextKey, WindowRequest};
 use ifpdf_view_drawing::EngineRender;
+use imaging_wgpu::wgpu;
 use masonry::app::RenderRootSignal;
 use masonry::core::{CursorIcon, ErasedAction, TextEvent, WidgetId};
 use masonry::peniko::Color;
@@ -46,9 +47,7 @@ use masonry_winit::winit::window::{
 
 use crate::frame::{self, Focus};
 use crate::menu::Platform;
-#[cfg(target_os = "windows")]
-use crate::renderer::past_the_toolkit;
-use crate::renderer::{DrawnBy, WindowRenderer};
+use crate::renderer::{DrawnBy, WindowRenderer, no_picture, past_the_toolkit};
 use crate::shell::{Input, OpenFrom, Shell, Turn};
 use crate::store::Store;
 use crate::view;
@@ -85,6 +84,9 @@ pub(crate) enum Signal {
     Pointer,
     /// Draw the window again as it stands: it was covered and shows again.
     Redraw,
+    /// Whether the window has a surface to set up again (`Application::new_surface`), and `ask`
+    /// for a new frame.
+    Surface { ask: bool },
     /// Learn the window's handle alone, before its first frame.
     #[cfg(target_os = "windows")]
     Learn,
@@ -444,6 +446,8 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             cells: HashMap::new(),
             exit: false,
             wake_at: None,
+            has_surface: false,
+            surface_asked: HashSet::new(),
             moving: false,
             in_text: false,
             #[cfg(target_os = "linux")]
@@ -574,6 +578,17 @@ impl Application {
         let event = MasonryUserEvent::AsyncAction(id, Box::new(signal));
         self.state
             .handle_user_event(event_loop, event, &mut self.driver);
+    }
+
+    /// Sets the window's surface up again, after a frame that got no picture to draw into,
+    /// with the mode the toolkit makes its surfaces with; `ask`: a new frame too.
+    fn new_surface(&mut self, event_loop: &ActiveEventLoop, id: WindowId, ask: bool) {
+        self.driver.has_surface = false;
+        self.signal(event_loop, id, Signal::Surface { ask });
+        if self.driver.has_surface {
+            self.state
+                .set_present_mode(id, wgpu::PresentMode::AutoVsync);
+        }
     }
 
     /// Whether the keys of the window go to a text field, in any window: asked of the window's
@@ -880,7 +895,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 .handle_window_event(event_loop, handle, event, &mut self.driver);
             if redraw && let Some(&id) = self.driver.handles.get(&handle) {
                 let times = (began, Instant::now());
-                self.driver.frame_drawn(id, times, Parts::default());
+                if let Some(ask) = self.driver.frame_drawn(id, times, Parts::default()) {
+                    self.new_surface(event_loop, id, ask);
+                }
             }
         }
         #[cfg(target_os = "windows")]
@@ -1153,6 +1170,10 @@ struct Driver {
     moving: bool,
     /// The answer to the last [`Signal::InText`].
     in_text: bool,
+    /// The answer to the last [`Signal::Surface`].
+    has_surface: bool,
+    /// The windows that got no picture and have asked for a new frame since their last good one.
+    surface_asked: HashSet<WindowId>,
     /// The least size and the size an application window was made with, until it is once given
     /// back what the compositor took from it (`Signal::Sized`).
     #[cfg(target_os = "linux")]
@@ -2566,12 +2587,31 @@ impl Driver {
     /// A redraw of a window from `began` to `ended`: the renderer's time, the
     /// surface's paints and the image atlas's reports of the frame go to the session; `parts`
     /// holds what `own` adds to them.
-    fn frame_drawn(&mut self, id: WindowId, times: (Instant, Instant), mut parts: Parts) {
+    /// `Some`: the frame got no picture and the window's surface is to be set up again, the value
+    /// saying whether to ask for a new frame ([`no_picture`]).
+    fn frame_drawn(
+        &mut self,
+        id: WindowId,
+        times: (Instant, Instant),
+        mut parts: Parts,
+    ) -> Option<bool> {
         // Taken for every window, so that none is left for a later frame; one left by the
-        // toolkit's first frame of a window is older than this one.
+        // toolkit's first frame of a window is older than this one. A refusal is told only with
+        // the frame that drew it.
         parts.drawn = crate::renderer::take_drawn().filter(|(from, _)| *from >= times.0);
+        parts.refused = crate::renderer::take_refused().filter(|_| parts.drawn.is_some());
+        let drawn = parts.drawn.is_some();
+        let took = times.1.saturating_duration_since(times.0);
+        let asked = self.surface_asked.contains(&id);
+        let again = no_picture(took, drawn, past_the_toolkit(), asked);
+        if drawn {
+            self.surface_asked.remove(&id);
+        } else if again == Some(true) {
+            self.surface_asked.insert(id);
+        }
+        parts.again = again.is_some();
         let Some(&window) = self.windows.get(&id) else {
-            return;
+            return again;
         };
         let paint = self.cells.get(&id).and_then(|cell| {
             cell.lock()
@@ -2591,6 +2631,7 @@ impl Driver {
             let at = Instant::now() + ifpdf_view_commands::log_rows::EVERY;
             self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
         }
+        again
     }
 }
 
@@ -2961,6 +3002,17 @@ impl AppDriver for Driver {
                 }
                 Signal::Redraw => {
                     ctx.window(id).handle().request_redraw();
+                    return;
+                }
+                // The toolkit drops the surface of a window of no size, and panics if asked to
+                // set up one that is not there.
+                Signal::Surface { ask } => {
+                    let handle = ctx.window(id).handle();
+                    let size = handle.inner_size();
+                    self.has_surface = size.width > 0 && size.height > 0;
+                    if ask {
+                        handle.request_redraw();
+                    }
                     return;
                 }
                 #[cfg(target_os = "windows")]

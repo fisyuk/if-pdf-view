@@ -5006,6 +5006,7 @@ fn frames_show_milestones_met_before_they_began() {
         drawn: Some((began + tick, began + 4 * tick)),
         nodes: Some(5),
         told: Some(9 * tick),
+        ..Parts::default()
     };
     bench
         .session

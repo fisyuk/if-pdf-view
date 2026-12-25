@@ -352,6 +352,7 @@ mod windows {
                             drawn: None,
                             nodes,
                             told: kept.told_ms.take(),
+                            ..Parts::default()
                         };
                         self.frame_drawn(id, (began, ended), parts);
                     }

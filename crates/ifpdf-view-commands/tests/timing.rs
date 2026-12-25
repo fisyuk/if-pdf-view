@@ -221,6 +221,8 @@ const FIELDS: &[(&str, &[&str])] = &[
             "screen_ms",
             "nodes",
             "told_ms",
+            "refused",
+            "surface",
             "paint_ms",
             "pieces",
             "culled",

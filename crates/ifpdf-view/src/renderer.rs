@@ -7,10 +7,10 @@
 //! that copy, for most of the frame's time: there the pixels go to the window by the system's
 //! own call, past the toolkit.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::timing::Graphics;
 use imaging_vello::VelloRenderer;
@@ -110,6 +110,53 @@ pub(crate) fn timed<T>(draw: impl FnOnce() -> T) -> T {
 /// When the renderer began and ended the last picture; `None` until it draws another.
 pub(crate) fn take_drawn() -> Option<(Instant, Instant)> {
     DRAWN.take()
+}
+
+thread_local! {
+    /// The error of the renderer's last picture, where it refused one, for the timing log.
+    static REFUSED: Cell<Option<String>> = const { Cell::new(None) };
+    /// The text last said to the program's log; empty after a good picture.
+    static SAID: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Why the renderer refused the last picture; `None` where it drew it, and once taken.
+pub(crate) fn take_refused() -> Option<String> {
+    REFUSED.take()
+}
+
+/// A refusal of the renderer, kept for the logs and not passed on: the toolkit has taken
+/// the swap chain's picture by then and, given an error, never presents it; on Vulkan that picture
+/// is lost, and after two the window stands still. Presented instead, the target shows the last
+/// good picture. A run of one text is said once.
+fn kept(drawn: Result<(), TextureRendererError>) -> Result<(), TextureRendererError> {
+    match drawn {
+        Ok(()) => {
+            REFUSED.set(None);
+            SAID.with_borrow_mut(String::clear);
+        }
+        Err(error) => {
+            let text = error.to_string();
+            if SAID.with_borrow(|said| *said != text) {
+                tracing::error!("the frame is not drawn: {text}");
+                SAID.with_borrow_mut(|said| said.clone_from(&text));
+            }
+            REFUSED.set(Some(text));
+        }
+    }
+    Ok(())
+}
+
+/// A frame this long in which the renderer was not called waited for a picture of the swap chain
+/// and got none: the toolkit's wait is a second.
+const NO_PICTURE: Duration = Duration::from_millis(900);
+
+/// What the end of a toolkit's frame says of its window's swap chain, from the frame's
+/// time, whether the renderer was called, whether the windows are drawn past the toolkit and
+/// whether a new frame was asked for since the last good one. `None`: nothing to do (a window of
+/// no size skips the renderer too, but at once). Else the surface is to be set up again, and the
+/// value says whether to ask for a new frame.
+pub(crate) fn no_picture(took: Duration, drawn: bool, past: bool, asked: bool) -> Option<bool> {
+    (!past && !drawn && took >= NO_PICTURE).then_some(!asked)
 }
 
 /// The window's scene as the toolkit composes it (masonry_winit 0.5, `redraw_window`): the base
@@ -320,19 +367,21 @@ impl TextureRenderer for WindowRenderer {
         target: TextureViewTarget,
     ) -> Result<(), TextureRendererError> {
         match self {
-            WindowRenderer::Card(card) => timed(|| card.render_source_into_texture(source, target)),
+            WindowRenderer::Card(card) => {
+                kept(timed(|| card.render_source_into_texture(source, target)))
+            }
             // Only the accessibility step gets here; an error keeps the toolkit from presenting.
             WindowRenderer::Processor(..) if past_the_toolkit() => Err(
                 TextureRendererError::Target(TextureTargetError::InvalidTarget(
                     "the window is drawn past the toolkit: no fault, nothing to show here",
                 )),
             ),
-            WindowRenderer::Processor(processor, queue) => timed(|| {
+            WindowRenderer::Processor(processor, queue) => kept(timed(|| {
                 processor
                     .draw(source, target.width, target.height)
                     .map_err(texture_error)?;
                 processor.put(queue, target.view.texture())
-            }),
+            })),
         }
     }
 
@@ -509,9 +558,90 @@ pub(crate) fn thumbnail(width: u32, height: u32, rgba: &[u8], side: u32) -> (u32
 
 #[cfg(test)]
 mod tests {
-    use imaging_wgpu::wgpu::{Backend, DeviceType};
+    use std::time::Duration;
 
-    use super::{DrawnBy, drawn_by};
+    use imaging_wgpu::wgpu::{self, Backend, DeviceType};
+    use imaging_wgpu::{TextureRenderer, TextureViewTarget};
+    use masonry::imaging::Painter;
+    use masonry::imaging::record::Scene;
+    use masonry::kurbo::Rect;
+    use masonry::peniko::Color;
+
+    use super::{
+        DrawnBy, WindowRenderer, drawn_by, no_picture, set_past_the_toolkit, take_refused,
+    };
+
+    /// a scene the library refuses is no error to the toolkit, its reason kept for the
+    /// log and taken once; past the toolkit the error stays, to keep it from presenting.
+    #[test]
+    fn a_refused_frame_is_kept() {
+        let headless = pollster::block_on(imaging_wgpu::request_headless_device())
+            .expect("an adapter and its device");
+        let texture = headless.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut renderer = WindowRenderer::of(
+            DrawnBy::Processor,
+            headless.adapter,
+            headless.device,
+            headless.queue,
+        )
+        .expect("the renderer");
+        let mut scene = Scene::new();
+        Painter::new(&mut scene).fill_rect(Rect::new(8.0, 8.0, 4.0, 4.0), Color::BLACK);
+        let mut frame = || {
+            renderer.render_source_into_texture(&mut scene, TextureViewTarget::new(&view, 16, 16))
+        };
+
+        frame().expect("the toolkit is to present");
+        let why = take_refused().expect("the reason");
+        assert!(why.contains("inverted rectangle"), "{why}");
+        assert_eq!(take_refused(), None);
+
+        // The flag is the program's, and no other test draws by the processor into a texture.
+        set_past_the_toolkit(true);
+        let past = frame();
+        set_past_the_toolkit(false);
+        assert!(past.is_err(), "{past:?}");
+        assert_eq!(take_refused(), None);
+    }
+
+    /// the surface is set up again after a long frame with no picture, never past the
+    /// toolkit, and a new frame is asked for where none was since the last good one.
+    #[test]
+    fn when_the_surface_is_set_up_again() {
+        let long = Duration::from_millis(1000);
+        let at_once = Duration::from_millis(5);
+        // (the time, drawn, past the toolkit, asked already), what follows
+        let cases = [
+            ((long, false, false, false), Some(true)),
+            ((long, false, false, true), Some(false)),
+            (
+                (Duration::from_millis(900), false, false, false),
+                Some(true),
+            ),
+            ((Duration::from_millis(899), false, false, false), None),
+            ((at_once, false, false, false), None),
+            ((long, true, false, false), None),
+            ((long, false, true, false), None),
+        ];
+        for ((took, drawn, past, asked), then) in cases {
+            let got = no_picture(took, drawn, past, asked);
+            assert_eq!(got, then, "{took:?} {drawn} {past} {asked}");
+        }
+    }
 
     /// the software adapter alone goes to the processor, straight
     /// to the window only where it is Windows' own by DX12; a card built in or virtual stays the

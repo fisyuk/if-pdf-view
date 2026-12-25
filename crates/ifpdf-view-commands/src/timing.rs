@@ -2043,8 +2043,9 @@ pub struct Paint {
     pub pictures: usize,
 }
 
-/// What a frame's time went to, beside its beginning and end.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// What a frame's time went to, beside its beginning and end, and what went wrong
+/// with it.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Parts {
     /// When the renderer began and ended; `None` where it drew nothing.
     pub drawn: Option<(Instant, Instant)>,
@@ -2053,6 +2054,11 @@ pub struct Parts {
     pub nodes: Option<usize>,
     /// The time the toolkit took before this frame to hand that tree over.
     pub told: Option<Duration>,
+    /// The renderer's error, where it refused the frame's picture.
+    pub refused: Option<String>,
+    /// The window got no picture to draw into, and its surface is set up again; a window of no
+    /// size has no surface, and nothing is set up for it.
+    pub again: bool,
 }
 
 /// The image atlas as the renderer reported it over a frame; `None` where no report is
@@ -2135,7 +2141,9 @@ impl Session {
         }
         event = event
             .maybe("nodes", parts.nodes)
-            .maybe("told_ms", parts.told);
+            .maybe("told_ms", parts.told)
+            .maybe("refused", parts.refused.map(Value::Text))
+            .maybe("surface", parts.again.then_some("again"));
         if let Some(paint) = paint {
             event = event
                 .with("paint_ms", paint.ms)

@@ -17285,6 +17285,46 @@ pub(crate) mod tests {
             assert_render_snapshot!(b.harness, "magnifier_1_drag");
         }
 
+        /// The window's scene as the renderer gets it passes the library's validation.
+        fn accepted(bench: &mut Bench, what: &str) {
+            let (plan, _) = bench.harness.redraw();
+            let (width, height) = (1200, 750);
+            let scene = crate::renderer::composed(&plan, Color::BLACK, 1.0, width, height);
+            scene
+                .validate()
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+        }
+
+        /// A frame dragged straight across or straight down, the Magnifier's and the
+        /// Navigator's, leaves a scene the renderer takes.
+        #[test]
+        fn a_flat_frame_is_drawn() {
+            let (mut bench, _file) = picked("lent-flat", MAGNIFIER);
+            let b = &mut bench;
+            let from = Point::new(300.0, 300.0);
+            for (what, to) in [("across", (100.0, 0.0)), ("down", (0.0, 100.0))] {
+                press(b, PointerButton::Primary, from);
+                glide(b, to.0, to.1);
+                accepted(b, what);
+                release(b, PointerButton::Primary);
+                run(b, ZOOM_FIT.as_str(), json!({}));
+                pump(b);
+            }
+            let (mut bench, _file) = inks_bench(1200, 750);
+            let b = &mut bench;
+            run(b, ZOOM_SET.as_str(), json!({ "scale": 64.0 }));
+            let box_ = rect(b, navigator(b)[0]);
+            let corner = box_.center() + Vec2::new(-10.0, 10.0);
+            for (what, to) in [("across", (30.0, 0.0)), ("down", (0.0, 20.0))] {
+                press(b, PointerButton::Primary, corner);
+                glide(b, to.0, to.1);
+                accepted(b, &format!("the Navigator {what}"));
+                release(b, PointerButton::Primary);
+                run(b, ZOOM_SET.as_str(), json!({ "scale": 64.0 }));
+                pump(b);
+            }
+        }
+
         /// The pointer over the surface: the system's icon, or for the marker our picture's
         /// shape as the shell shows it.
         fn shown_pointer(bench: &Bench) -> String {
