@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::signed::TEXT_MAX;
-use crate::{Asked, Description, Source, SourceError, Stop, Take};
+use crate::{Asked, Description, Newest, Source, SourceError, Stop, Take};
 
 /// What names the program to the server: no version, no system.
 pub const USER_AGENT: &str = "ifPDF-View";
@@ -136,7 +136,7 @@ impl Https {
 
 impl Source for Https {
     /// None at 404: nothing is offered for this kind of copy.
-    fn newest(&self, asked: &Asked<'_>, stop: &Stop) -> Result<Option<Vec<u8>>, SourceError> {
+    fn newest(&self, asked: &Asked<'_>, stop: &Stop) -> Result<Option<Newest>, SourceError> {
         let path = format!("{}/{}.update", asked.product, asked.system.name());
         let response = self.get(&path, 0, stop)?;
         match response.status().as_u16() {
@@ -152,7 +152,7 @@ impl Source for Https {
             }
             Ok(())
         })?;
-        Ok(Some(text))
+        Ok(Some(text.into()))
     }
 
     /// Asks for the rest by `Range: bytes=<from>-` alone. A server may ignore it and answer 200

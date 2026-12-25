@@ -20,7 +20,7 @@ use ifpdf_view_commands::{
 use ifpdf_view_drawing::EngineRender;
 use ifpdf_view_updates::replace::{Own, Reason, Uninstall, Way};
 use ifpdf_view_updates::signed::{Description, News, Package, Program, compose, signed_bytes};
-use ifpdf_view_updates::{Asked as Told, Source, SourceError, Stop, System, Take, hex};
+use ifpdf_view_updates::{Asked as Told, Newest, Source, SourceError, Stop, System, Take, hex};
 use masonry::accesskit::{Action, ActionRequest, TreeId};
 use masonry::core::WidgetId;
 use masonry::theme::default_property_set;
@@ -71,7 +71,7 @@ fn entry(title: &str) -> String {
 }
 
 impl Source for Fixed {
-    fn newest(&self, asked: &Told<'_>, _: &Stop) -> Result<Option<Vec<u8>>, SourceError> {
+    fn newest(&self, asked: &Told<'_>, _: &Stop) -> Result<Option<Newest>, SourceError> {
         if self.cut.load(Ordering::Relaxed) {
             return Err(SourceError::Network("no route".to_string()));
         }
@@ -108,7 +108,7 @@ impl Source for Fixed {
         };
         let description = serde_json::to_vec(&description).unwrap();
         let signature = key().sign(&signed_bytes(&description)).to_bytes();
-        Ok(Some(compose(&signature, &description)))
+        Ok(Some(compose(&signature, &description).into()))
     }
 
     fn before(

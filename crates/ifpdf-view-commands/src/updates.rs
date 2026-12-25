@@ -20,7 +20,7 @@ use ifpdf_view_updates::replace::{
 };
 use ifpdf_view_updates::running::Running;
 use ifpdf_view_updates::signed::{self, Signed};
-use ifpdf_view_updates::{Asked, Download, Error as Fault, Source, Stop, System, fetch};
+use ifpdf_view_updates::{Asked, Download, Error as Fault, Newest, Source, Stop, System, fetch};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -257,6 +257,7 @@ impl Checks {
 #[derive(Clone)]
 pub struct Setup {
     pub source: Arc<dyn Source>,
+    /// Small letters, digits and hyphens alone.
     pub channel: &'static str,
     pub keys: &'static [[u8; 32]],
     /// The program's name, as its texts tell it.
@@ -577,13 +578,17 @@ impl Who {
 
     /// The newest build of the source and its place in the order; none for this kind of copy.
     fn newest(&self, now: u64, stop: &Stop) -> Result<Option<(Signed, Standing)>, Fault> {
-        let text = self.setup.source.newest(&self.asked(), stop)?;
-        let Some(text) = text else { return Ok(None) };
-        let offer = signed::read(&text, self.setup.keys, &self.asked())?;
-        let seen = match &self.setup.state {
-            Some(folder) => order::see(folder, &offer, now).seen,
-            None => None,
+        let newest = self.setup.source.newest(&self.asked(), stop)?;
+        // A check that was given up raises no mark.
+        if stop.is_stopped() {
+            return Err(Fault::Stopped);
+        }
+        let Some(Newest { text, row }) = newest else {
+            return Ok(None);
         };
+        let offer = signed::read(&text, self.setup.keys, &self.asked())?;
+        let state = self.setup.state.as_deref();
+        let seen = state.and_then(|folder| order::see(folder, &offer, row, now));
         let running = Build::new(&self.setup.version, self.setup.number)
             .ok_or_else(|| Fault::Answer("this program has no version".to_string()))?;
         let standing = order::standing(&running, seen.as_ref(), offer.build())?;
@@ -1333,6 +1338,13 @@ impl Updates {
             End::Check(checked, kept) => {
                 self.last = kept.last;
                 self.last_at = OnceLock::new();
+                // The package lies ready as long as a check finds its build, or one above it.
+                let holds = |ready: &Ready| match &*checked {
+                    Checked::Failed(_) => true,
+                    Checked::Offered(offer, ..) => offer.build() >= ready.offer.build(),
+                    Checked::Unfit | Checked::Current(_) | Checked::Needs(_) => false,
+                };
+                self.ready = self.ready.take().filter(holds);
                 let (offer, state) = match *checked {
                     Checked::Unfit => (None, UpdateState::Unfit),
                     Checked::Current(offer) => (Some(offer), UpdateState::Current),
@@ -1536,8 +1548,9 @@ impl Session {
         if let Some(folder) = &setup.state {
             updates.running = Running::begin(folder);
             updates.second = order::started(folder);
-            // The package of a newer build is kept for the press to come; any other has done.
-            let seen = order::kept(folder, setup.channel, updates.time()).seen;
+            // The package of a newer build, of whatever row, is kept for the press to come; any
+            // other has done.
+            let seen = order::highest(folder, setup.channel);
             let running = Build::new(&setup.version, setup.number);
             if let Some(cache) = &setup.cache
                 && seen.is_none_or(|seen| running.is_some_and(|running| running >= seen))

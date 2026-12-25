@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use common::{ASKED, Folder, description, signed};
 use ifpdf_view_updates::fetch::FOLDER;
 use ifpdf_view_updates::{
-    Asked, Description, Download, Error, Https, Signed, Source, SourceError, Stop, Take,
+    Asked, Description, Download, Error, Https, Newest, Signed, Source, SourceError, Stop, Take,
 };
 
 /// The package of the tests, longer than one piece of a read.
@@ -269,7 +269,7 @@ fn a_stop_while_the_server_is_silent() {
 fn a_job_left_behind() {
     struct Deaf(Mutex<Receiver<()>>);
     impl Source for Deaf {
-        fn newest(&self, _: &Asked<'_>, _: &Stop) -> Result<Option<Vec<u8>>, SourceError> {
+        fn newest(&self, _: &Asked<'_>, _: &Stop) -> Result<Option<Newest>, SourceError> {
             Ok(None)
         }
         fn file(

@@ -11,7 +11,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use ifpdf_view_updates::order::{self, LastCheck, Outcome};
 use ifpdf_view_updates::replace::{self, Failed, Own, Reason, Uninstall, Way};
 use ifpdf_view_updates::signed::{Description, Package, Program, compose, signed_bytes};
-use ifpdf_view_updates::{Asked, Source, SourceError, Stop, System, Take, hex};
+use ifpdf_view_updates::{Asked, Newest, Source, SourceError, Stop, System, Take, hex};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
@@ -28,7 +28,7 @@ type Said<T> = Result<T, SourceError>;
 /// A source in memory: each question takes the next answer of its row, the last one for good.
 #[derive(Default)]
 struct Memory {
-    newest: Mutex<VecDeque<Said<Option<Vec<u8>>>>>,
+    newest: Mutex<VecDeque<Said<Option<Newest>>>>,
     before: Mutex<VecDeque<Said<Option<String>>>>,
     /// How many bytes a try gives before its error; without one it gives all.
     file: Mutex<VecDeque<(usize, SourceError)>>,
@@ -53,7 +53,7 @@ impl Source for Memory {
         String::new()
     }
 
-    fn newest(&self, _: &Asked<'_>, _: &Stop) -> Said<Option<Vec<u8>>> {
+    fn newest(&self, _: &Asked<'_>, _: &Stop) -> Said<Option<Newest>> {
         self.asked[0].fetch_add(1, Ordering::Relaxed);
         next(&self.newest).unwrap_or(Ok(None))
     }
@@ -90,7 +90,7 @@ fn key() -> SigningKey {
 }
 
 /// The signed text of the build `number` of `version`.
-fn text(version: &str, number: u32, needs: Option<&str>) -> Said<Option<Vec<u8>>> {
+fn text(version: &str, number: u32, needs: Option<&str>) -> Said<Option<Newest>> {
     text_of(version, number, needs, None)
 }
 
@@ -100,7 +100,7 @@ fn text_of(
     number: u32,
     needs: Option<&str>,
     ostree: Option<&str>,
-) -> Said<Option<Vec<u8>>> {
+) -> Said<Option<Newest>> {
     let description = Description {
         format: 1,
         product: "test-view".to_string(),
@@ -124,7 +124,16 @@ fn text_of(
     };
     let description = serde_json::to_vec(&description).unwrap();
     let signature = key().sign(&signed_bytes(&description)).to_bytes();
-    Ok(Some(compose(&signature, &description)))
+    Ok(Some(compose(&signature, &description).into()))
+}
+
+/// The build `number` of the running version, in the row `row`.
+fn in_row(row: &'static str, number: u32, needs: Option<&str>) -> Said<Option<Newest>> {
+    let newest = text("0.1.0", number, needs)?;
+    Ok(newest.map(|newest| Newest {
+        row: Some(row),
+        ..newest
+    }))
 }
 
 /// The program's own installation in memory.
@@ -320,7 +329,7 @@ impl Bench {
     }
 }
 
-fn of(newest: Vec<Said<Option<Vec<u8>>>>) -> Memory {
+fn of(newest: Vec<Said<Option<Newest>>>) -> Memory {
     Memory {
         newest: Mutex::new(newest.into()),
         ..Memory::default()
@@ -564,6 +573,7 @@ fn a_ready_package_outlives_a_failed_check() {
     let way = Way::ByHand(None);
     assert_eq!(bench.check(), UpdateState::Downloaded { why, way });
     assert_eq!(bench.session.update_offer().unwrap().version, "0.2.0");
+    assert!(bench.session.update_ready().is_some());
     let package = bench.session.update_package().unwrap().to_path_buf();
     assert_eq!(std::fs::read(&package).unwrap(), BYTES);
 
@@ -575,8 +585,89 @@ fn a_ready_package_outlives_a_failed_check() {
     assert_eq!(bench.check(), failed(UpdateStep::Check, "update.network"));
 }
 
+/// The early row's build 200 lies ready, then the check of another day ends without a failure: the
+/// status line tells of the package only while it is offered, or one above it.
+#[test]
+fn a_package_no_longer_offered_is_not_ready() {
+    for (newest, state, ready) in [
+        (Ok(None), UpdateState::Unfit, None),
+        (in_row("slow", 90, None), UpdateState::Current, None),
+        (in_row("slow", 150, Some("27")), UpdateState::Needs, None),
+        (in_row("slow", 150, None), UpdateState::Available, None),
+        (
+            in_row("early", 300, None),
+            UpdateState::Available,
+            Some(200),
+        ),
+        (in_row("early", 200, None), by_hand(), Some(200)),
+    ] {
+        let mut bench = Bench::ready(of(vec![in_row("early", 200, None), newest]));
+        assert_eq!(bench.check(), state);
+        let lies = bench.session.updates_ref().ready.as_ref();
+        let lies = lies.map(|ready| ready.offer.build().number());
+        assert_eq!(lies, ready, "{state:?}");
+        assert_eq!(bench.session.update_ready().is_some(), ready.is_some());
+    }
+}
+
+/// Back in the slow row, whose newest is below the running build: up to date, in the window and
+/// as the last check, though the early row's 200 was seen.
+#[test]
+fn a_row_below_the_running_build() {
+    let newest = vec![in_row("early", 200, None), in_row("slow", 90, None)];
+    let mut bench = Bench::new(of(newest));
+    assert_eq!(bench.check(), UpdateState::Available);
+    assert_eq!(bench.check(), UpdateState::Current);
+    let last = bench.session.last_update_check().map(|last| &last.outcome);
+    assert_eq!(last, Some(&Outcome::Current));
+}
+
+/// Rows may share a build and its text: the same bytes are taken in both, and each row keeps a mark
+/// of its own.
+#[test]
+fn one_text_in_two_rows() {
+    let shared = text("0.1.0", 150, None).unwrap().unwrap();
+    let given = |row| {
+        let text = shared.text.clone();
+        Ok(Some(Newest {
+            text,
+            row: Some(row),
+        }))
+    };
+    let newest = vec![
+        given("early"),
+        given("slow"),
+        in_row("early", 200, None),
+        given("slow"),
+        given("early"),
+    ];
+    let mut bench = Bench::new(of(newest));
+    for _ in 0..4 {
+        assert_eq!(bench.check(), UpdateState::Available);
+    }
+    let UpdateState::Failed { why, .. } = bench.check() else {
+        panic!("the early row's old text is taken again");
+    };
+    assert_eq!(why.code, "update.older");
+}
+
+/// A source that answers a check already given up: its build is not noted as seen.
+#[test]
+fn a_stopped_check_raises_no_mark() {
+    let bench = Bench::new(of(vec![in_row("early", 200, None)]));
+    let who = bench.session.updates_ref().who().unwrap();
+    let state = bench.folder.join("state");
+    let stop = Stop::new();
+    stop.stop();
+    let stopped = who.newest(1_000, &stop);
+    assert_eq!(stopped.err(), Some(ifpdf_view_updates::Error::Stopped));
+    assert_eq!(order::highest(&state, "testers"), None);
+    who.newest(1_000, &Stop::new()).unwrap();
+    assert!(order::highest(&state, "testers").is_some());
+}
+
 impl Bench {
-    /// With the package of 0.2.0 ready.
+    /// With the package of the first build ready.
     fn ready(source: Memory) -> Bench {
         let mut bench = Bench::new(source);
         bench.check();
@@ -942,20 +1033,27 @@ fn what_is_not_kept() {
     );
 }
 
-/// A start empties the updates folder once the build found is the running one, not before.
+/// A start empties the updates folder once the build found, in whatever row, is the running one,
+/// not before.
 #[test]
 fn a_start_empties_the_folder() {
-    let bench = Bench::ready(of(vec![text("0.2.0", 1, None)]));
-    let package = bench.session.update_package().unwrap().to_path_buf();
-    let start = |version: &str, number: u32| {
-        let mut setup = bench.session.updates_ref().setup.clone().unwrap();
-        (setup.version, setup.number) = (version.to_string(), number);
-        crate::Session::new(Arc::new(ifpdf_view_drawing::EngineRender)).set_updates(setup);
-    };
-    start("0.1.0", 100);
-    assert!(package.exists());
-    start("0.2.0", 1);
-    assert!(!package.exists());
+    let rows = [
+        (text("0.2.0", 1, None), ("0.2.0", 1)),
+        (in_row("early", 200, None), ("0.1.0", 200)),
+    ];
+    for (newest, found) in rows {
+        let bench = Bench::ready(of(vec![newest]));
+        let package = bench.session.update_package().unwrap().to_path_buf();
+        let start = |version: &str, number: u32| {
+            let mut setup = bench.session.updates_ref().setup.clone().unwrap();
+            (setup.version, setup.number) = (version.to_string(), number);
+            crate::Session::new(Arc::new(ifpdf_view_drawing::EngineRender)).set_updates(setup);
+        };
+        start("0.1.0", 100);
+        assert!(package.exists(), "{found:?}");
+        start(found.0, found.1);
+        assert!(!package.exists(), "{found:?}");
+    }
 }
 
 /// View's own texts.

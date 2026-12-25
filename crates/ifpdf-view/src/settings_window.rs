@@ -3688,7 +3688,8 @@ mod tests {
                 &self,
                 _: &ifpdf_view_updates::Asked<'_>,
                 _: &ifpdf_view_updates::Stop,
-            ) -> Result<Option<Vec<u8>>, ifpdf_view_updates::SourceError> {
+            ) -> Result<Option<ifpdf_view_updates::Newest>, ifpdf_view_updates::SourceError>
+            {
                 Ok(None)
             }
 

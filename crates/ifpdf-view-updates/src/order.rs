@@ -8,6 +8,10 @@
 //! the higher build and the later check, under a short exclusive lock of its own, so two copies
 //! lose nothing.
 //!
+//! A source may offer several rows of builds on one channel ([`crate::Newest::row`]). The highest
+//! build is then kept for each row, in an entry of its own beside the channel's; the last check
+//! stays one for the channel.
+//!
 //! Beside the channels it notes that the program was started, whatever the channel
 //! ([`started`]): the question about the daily check waits for the second start; and that the
 //! system's question about its updates was answered ([`is_answered`]).
@@ -30,6 +34,12 @@ use crate::{Error, signed::Signed};
 pub const FILE: &str = "updates.json";
 /// The file whose lock guards its read, change and write, beside it: never the download's.
 const LOCK: &str = "updates.json.lock";
+/// Stands between the channel and the row in the name of a row's entry: `testers/early`. No
+/// channel can have that name, for a channel's has small letters, digits and hyphens alone
+/// ([`crate::built::built`]). The entry stands beside the channel's and not in it: an earlier
+/// version of the program, which shares the file, writes its channel's entry anew with the two
+/// fields it knows and keeps every other entry as it is.
+const ROW: char = '/';
 
 /// A build's place in the order: its version by the precedence of Semantic Versioning (item 11,
 /// https://semver.org/#spec-item-11), then its number, the count of commits.
@@ -97,7 +107,7 @@ pub enum Standing {
 }
 
 /// What `offered` is to the program `running`; refused when it is below the highest build `seen`
-/// on its channel: somebody serves an old signed text again.
+/// in its row of its channel: somebody serves an old signed text again.
 pub fn standing(running: &Build, seen: Option<&Build>, offered: &Build) -> Result<Standing, Error> {
     if let Some(seen) = seen.filter(|seen| offered < seen) {
         return Err(Error::Older {
@@ -141,7 +151,7 @@ pub enum Outcome {
 /// What is kept of one channel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Kept {
-    /// The highest build ever seen under a valid signature.
+    /// The highest build ever seen under a valid signature, of a source without rows.
     pub seen: Option<Build>,
     pub last: Option<LastCheck>,
 }
@@ -151,12 +161,29 @@ pub struct Kept {
 /// cannot be read counts as empty, with a line in the log.
 pub fn kept(folder: &Path, channel: &str, now: u64) -> Kept {
     match read(folder) {
-        Ok(stored) => of_channel(&stored.channels, channel, now),
+        Ok(stored) => entry(&stored.channels, channel, now),
         Err(error) => {
             tracing::warn!(%error, "what the checks for updates keep is not read");
             Kept::default()
         }
     }
+}
+
+/// The highest build ever seen on `channel`, in any of its rows and without one. A file that
+/// cannot be read counts as empty, with a line in the log.
+pub fn highest(folder: &Path, channel: &str) -> Option<Build> {
+    let stored = read(folder).unwrap_or_else(|error| {
+        tracing::warn!(%error, "the builds seen are not read");
+        Stored::default()
+    });
+    let ours = |name: &str| {
+        let rest = name.strip_prefix(channel);
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(ROW))
+    };
+    (stored.channels.iter())
+        .filter(|(name, _)| ours(name))
+        .filter_map(|(_, entry)| build_of(entry.get("seen")?))
+        .max()
 }
 
 /// Whether a start of the program is noted in `folder`; notes this one when none is. A file that
@@ -196,11 +223,15 @@ pub fn answered(folder: &Path) {
     }
 }
 
-/// Keeps `text`'s build as seen on its channel, when it is the highest, and gives what is kept
-/// after it. Only a [`Signed`] text can raise the mark: whoever could raise it without a
-/// signature would shut the program off from its updates.
-pub fn see(folder: &Path, text: &Signed, now: u64) -> Kept {
-    merge(folder, &text.channel, Some(text.build()), None, now)
+/// Keeps `text`'s build as seen in `row` of its channel, when it is the highest there, and gives
+/// the highest after it. Only a [`Signed`] text can raise the mark: whoever could raise it without
+/// a signature would shut the program off from its updates.
+pub fn see(folder: &Path, text: &Signed, row: Option<&str>, now: u64) -> Option<Build> {
+    let entry = match row {
+        Some(row) => format!("{}{ROW}{row}", text.channel),
+        None => text.channel.clone(),
+    };
+    merge(folder, &entry, Some(text.build()), None, now).seen
 }
 
 /// Keeps `check` as the channel's last one, when no later one is kept, and gives what is kept
@@ -209,13 +240,13 @@ pub fn checked(folder: &Path, channel: &str, check: &LastCheck, now: u64) -> Kep
     merge(folder, channel, None, Some(check), now)
 }
 
-/// The file's channel with the higher build and the later check, written by a temporary file and
-/// a rename, all under the lock. A failure is a line in the log: the result still counts what was
-/// read and what is new. A file that is there and cannot be read now is not written over, for a
-/// passing error must not lose the mark.
+/// The file's entry `name` with the higher build and the later check, written by a temporary file
+/// and a rename, all under the lock. A failure is a line in the log: the result still counts what
+/// was read and what is new. A file that is there and cannot be read now is not written over, for
+/// a passing error must not lose the mark.
 fn merge(
     folder: &Path,
-    channel: &str,
+    name: &str,
     seen: Option<&Build>,
     last: Option<&LastCheck>,
     now: u64,
@@ -223,7 +254,7 @@ fn merge(
     let lock = lock(folder);
     let read = read(folder);
     let mut kept = match &read {
-        Ok(stored) => of_channel(&stored.channels, channel, now),
+        Ok(stored) => entry(&stored.channels, name, now),
         Err(_) => Kept::default(),
     };
     if let Some(seen) = seen.filter(|new| kept.seen.as_ref().is_none_or(|old| old < *new)) {
@@ -234,7 +265,7 @@ fn merge(
     }
     let written = lock.and_then(|_lock| {
         let mut stored = read?;
-        (stored.channels).insert(channel.to_string(), to_json(&kept));
+        (stored.channels).insert(name.to_string(), to_json(&kept));
         write(folder, stored)
     });
     if let Err(error) = written {
@@ -250,6 +281,7 @@ struct Stored {
     started: bool,
     /// The system's question about the updates was answered.
     answered: bool,
+    /// An entry of each channel, and of each row of one ([`ROW`]).
     channels: Map<String, Value>,
 }
 
@@ -308,10 +340,10 @@ fn write(folder: &Path, stored: Stored) -> io::Result<()> {
     std::fs::rename(&temporary, folder.join(FILE))
 }
 
-/// One channel: the build and the check apart, so that a check of a kind this version does not
+/// One entry: the build and the check apart, so that a check of a kind this version does not
 /// know loses nothing of the build.
-fn of_channel(channels: &Map<String, Value>, channel: &str, now: u64) -> Kept {
-    let Some(value) = channels.get(channel) else {
+fn entry(channels: &Map<String, Value>, name: &str, now: u64) -> Kept {
+    let Some(value) = channels.get(name) else {
         return Kept::default();
     };
     Kept {

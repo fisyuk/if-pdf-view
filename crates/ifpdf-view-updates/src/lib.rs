@@ -44,8 +44,9 @@ pub const KEYS: &[[u8; 32]] = &[];
 /// Where a build's updates come from. Every method may block: View calls it on threads of its
 /// own (its jobs), never on the window's. The contract has no call into View.
 pub trait Source: Send + Sync {
-    /// 1. The newest build for `asked.system`: the signed text whole ([`signed`]), or none.
-    fn newest(&self, asked: &Asked<'_>, stop: &Stop) -> Result<Option<Vec<u8>>, SourceError>;
+    /// 1. The newest build for `asked.system`: the signed text whole ([`signed`]) with the row it
+    ///    is of, or none.
+    fn newest(&self, asked: &Asked<'_>, stop: &Stop) -> Result<Option<Newest>, SourceError>;
 
     /// 2. The bytes of the file `of` describes, from byte `from` on, handed to `take` in order,
     ///    piece by piece. A source that cannot begin at `from` answers
@@ -81,6 +82,34 @@ pub trait Source: Send + Sync {
     /// channel alone. Never what a person reads.
     fn address(&self) -> Option<&str> {
         None
+    }
+}
+
+/// What a [`Source`] gives of its newest build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Newest {
+    /// The signed text whole ([`signed`]).
+    pub text: Vec<u8>,
+    /// The row the build is of. A source may offer several rows of builds on one channel, the
+    /// person choosing between them; the highest build seen is kept for each apart ([`order`]),
+    /// so a change of the row is not taken for an old text served again. None: the one mark of
+    /// the channel, for a source without rows.
+    ///
+    /// A source names a row by a word of its own code, never by what a server sent: whoever
+    /// could name a new row would get past the mark of the old one.
+    ///
+    /// Rows may share builds and their texts, so the signed text names no row: the row is the
+    /// source's word alone. Whoever serves the answers without the key can therefore give one row
+    /// the text of another, or an old one this row's mark does not know yet. The person is then
+    /// offered a build of ours above the running one, never one below it; a build too high for the
+    /// row raises its mark, and the row's own builds are refused until they are above it.
+    pub row: Option<&'static str>,
+}
+
+impl From<Vec<u8>> for Newest {
+    /// Of a source without rows.
+    fn from(text: Vec<u8>) -> Newest {
+        Newest { text, row: None }
     }
 }
 
