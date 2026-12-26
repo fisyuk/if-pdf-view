@@ -526,6 +526,17 @@ remarks-mark = File with errors
 remarks-mark-tip = This file has errors: they are in Messages.
 remarks-warning-mark = File with warnings
 remarks-warning-mark-tip = This file has warnings: they are in Messages.
+colors-rgb = RGB objects in a CMYK file
+colors-lab = Lab objects in a CMYK file
+colors-partly = (not every page was read)
+colors-converted = Their ink values are converted to { $profile }; another program may give others.
+colors-converted-built-in = Their ink values are converted to { info-simulation-built-in }; another program may give others.
+colors-converted-unnamed = Their ink values are converted to the output intent's profile; another program may give others.
+intents-differ = The output intents differ. Used:
+intents-not-used = Not used:
+intents-same-name = another profile of the same name
+intents-differ-none = The output intents differ, and none is used:
+intents-built-in = Ink values are for { info-simulation-built-in }.
 omitted-title = Not Drawn
 omitted-count = { $number ->
         [one] 1 object

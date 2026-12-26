@@ -1,7 +1,7 @@
 ---
 covers: panel:view.messages
 related: opening-a-file
-words: messages, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, locate, highlight, frame, blinking
+words: messages, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion
 ---
 # Messages
 
@@ -25,6 +25,11 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - The frames are solid red for errors and "Not Drawn", dashed yellow on dark for warnings and "Repaired". They are on the page only while the drawer is open.
 - With reduced motion on in the system settings, the frame does not blink.
 - A row under "About This File" leads to an object only where the message has a place on a page. One with several objects says how many, such as "3 places".
+- In a file for CMYK print, "About This File" warns of RGB objects, of Lab objects and of output intents that differ, as soon as the file information is read. A file counts as one for CMYK print when it has an output intent with a CMYK profile, a color space of four components, or a painted spot or registration color.
+- The warnings of RGB and Lab objects name the profile their ink values are converted to and, in a file of several pages, the pages; another program may give other values. Gray, spot inks with an RGB or Lab alternate and colors used only in a soft mask do not count, nor does a JPEG 2000 image that names no color space. No warning says that the file breaks a standard.
+- A file that an extension turned into a PDF, such as a DXF drawing, gets none of these color warnings, only the extension's own messages.
+- Output intents differ when they embed different profiles or, without profiles, name different conditions. The warning names the one in use and the others, three at most by name; when none is in use, the ink values are for ISO Coated v2 (built-in).
+- Warnings about the file also put a yellow triangle at the page's corner, red where something is not drawn, and the status line gives their number.
 - After a click the rows of "Not Drawn" and "Repaired" stay where they are until you move the page yourself; a dimmed row has nothing in the window.
 - The message of a save that failed goes once a later save in the window succeeds; the status line then tells the name of the saved file.
 - A page with an object the engine does not draw yet is drawn without it. Its row says the object is in the file and only the screen lacks it; it is not a fault of the file.

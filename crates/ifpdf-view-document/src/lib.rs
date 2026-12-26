@@ -66,6 +66,7 @@ mod inks;
 mod intent_profile;
 mod layers;
 mod made;
+mod print_colors;
 mod screens;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -79,6 +80,7 @@ pub use inks::{Ink, InkKind, PROCESS, inks};
 pub use intent_profile::{IntentProfile, NotUsed};
 pub use layers::{Layer, Layers, Node};
 pub use made::MadeOf;
+pub use print_colors::{Differing, PrintColors};
 pub use screens::{Dot, ScreenLabel, Screens};
 pub use values::{
     Applied, FileInk, FileKind, FileOrder, FileValues, Origin, Reading, source_order,

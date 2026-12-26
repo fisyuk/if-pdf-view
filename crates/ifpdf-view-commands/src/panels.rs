@@ -1456,10 +1456,11 @@ fn not_checked(label: &str, value: String) -> Content {
     )
 }
 
-/// Messages: the window's last message; with a document, then what the maker of a made PDF says of
-/// it, what the engine left out of the
-/// part of the page the window shows and what it repaired there;
-/// with neither, "No messages".
+/// Messages: the window's last message; with a document, then the remarks about its file, a made
+/// PDF's maker's or View's own warnings of the colors it
+/// converts, what the engine left out of the part of the page the
+/// window shows and what it repaired there; with
+/// neither, "No messages".
 fn messages(cx: &PanelView<'_>) -> Content {
     let mut rows = Vec::new();
     if let Some(error) = view(cx).and_then(View::message) {

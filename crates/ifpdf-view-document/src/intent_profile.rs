@@ -15,7 +15,7 @@ use crate::{Document, info};
 const PROFILE_BYTES: usize = 64 << 20;
 
 /// The subtype a PDF/X file names its printing condition by (ISO 15930-7, 6.4.2.1).
-const PDFX: &str = "GTS_PDFX";
+pub(crate) const PDFX: &str = "GTS_PDFX";
 
 /// A CMYK profile embedded in an output intent, by its header alone.
 #[derive(Clone, PartialEq, Eq)]

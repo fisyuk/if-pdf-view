@@ -240,12 +240,7 @@ fn intent_node(intent: &Intent) -> TreeNode {
     let name = intent_name(intent);
     let title = match intent.subtype.as_deref() {
         Some(subtype) => {
-            let short = match subtype {
-                "GTS_PDFX" => "PDF/X",
-                "GTS_PDFA1" => "PDF/A",
-                "ISO_PDFE1" => "PDF/E",
-                other => other,
-            };
+            let short = units::intent_standard(subtype);
             Text::Join(vec![name.clone(), plain(" · "), plain(short)])
         }
         None => name.clone(),

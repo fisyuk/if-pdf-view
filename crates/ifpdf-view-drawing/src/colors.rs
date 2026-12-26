@@ -185,7 +185,9 @@ fn check(own: &[u8]) -> Result<(), NotUsed> {
 #[cfg(test)]
 mod tests {
     use ifpdf_host::Cancel;
-    use ifpdf_view_document::testing::{cmyk_profile, converted_pdf, printed_pdf};
+    use ifpdf_view_document::testing::{
+        black_points_pdf, cmyk_profile, converted_pdf, printed_pdf,
+    };
 
     use super::*;
     use crate::{Drawn, EngineRender, PlatesRequest, Region, Render, ShownInk, ShownInks, Tile};
@@ -194,15 +196,15 @@ mod tests {
         Document::open(printed_pdf(profile)).expect("the file opens")
     }
 
-    /// The page's one tile and its picture in all its inks.
-    fn drawn(document: &Document) -> (Tile, Vec<u8>) {
+    /// The one tile of a page of `width` × 100 points.
+    fn tile_of(document: &Document, width: u32) -> Tile {
         let request = PlatesRequest {
             page: 1,
             ppi: 72,
             region: Region {
                 x: 0,
                 y: 0,
-                width: 200,
+                width,
                 height: 100,
             },
             max_k: 1,
@@ -213,10 +215,15 @@ mod tests {
             ceiling: 4,
             rough: false,
         };
-        let tile = EngineRender
+        EngineRender
             .plates(document, &request)
             .expect("the plates")
-            .remove(0);
+            .remove(0)
+    }
+
+    /// The page's one tile and its picture in all its inks.
+    fn drawn(document: &Document) -> (Tile, Vec<u8>) {
+        let tile = tile_of(document, 200);
         let inks = tile.plates.iter().map(|plate| ShownInk {
             name: plate.name.clone(),
             color: None,
@@ -236,12 +243,16 @@ mod tests {
         (tile, picture.rgba)
     }
 
-    /// The samples of the plates of CMYK at the middle of the tile's left half and of its right one.
-    fn process(tile: &Tile) -> [[u8; 4]; 2] {
-        [50, 150].map(|x| {
+    /// The samples of the plates of CMYK at the middle of each of the `N` equal fields side by
+    /// side on a tile 100 high.
+    fn process<const N: usize>(tile: &Tile) -> [[u8; 4]; N] {
+        std::array::from_fn(|field| {
             ["Cyan", "Magenta", "Yellow", "Black"].map(|name| {
                 let plate = tile.plates.iter().find(|plate| plate.name == name);
-                plate.map_or(0, |plate| plate.samples[50 * 200 + x])
+                plate.map_or(0, |plate| {
+                    let width = plate.samples.len() / 100;
+                    plate.samples[50 * width + width * (2 * field + 1) / (2 * N)]
+                })
             })
         })
     }
@@ -281,7 +292,18 @@ mod tests {
         let tagged = Document::open(converted_pdf(&cmyk_profile("T2"))).expect("the file opens");
         // The same 20/40/60/10 as DeviceCMYK, over the left half of both pages.
         let [numbers, _] = process(&before.0);
-        assert_eq!(process(&drawn(&tagged).0)[0], numbers, "ICCBased CMYK");
+        let [own, _] = process(&drawn(&tagged).0);
+        assert_eq!(own, numbers, "ICCBased CMYK");
+    }
+
+    /// a converted color has black point compensation where the
+    /// file leaves it open, and the file's own ON and OFF win.
+    #[test]
+    fn a_converted_color_is_compensated_unless_the_file_forbids_it() {
+        let document = Document::open(black_points_pdf()).expect("the file opens");
+        let [open, on, off] = process(&tile_of(&document, 240));
+        assert_eq!(open, on);
+        assert_ne!(open, off);
     }
 
     /// a profile without its way into the inks is refused, and the page is drawn by the

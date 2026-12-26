@@ -2017,6 +2017,34 @@ fn remarks_stand_in_messages() {
     assert_eq!(rows(&bench, w), left_out);
 }
 
+/// a PDF an extension made has its maker's remarks alone, and the
+/// same PDF opened itself View's warnings of the colors it converts.
+#[test]
+fn a_made_pdf_has_no_warning_of_its_colors() {
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let mut bench = Bench::wrapped("converted", &switches);
+    let (w, plain) = (bench.window, bench.window());
+    let pdf = ifpdf_view_document::testing::mixed_colors_pdf();
+    let given = pdf.clone();
+    let remark = wrapped::told(wire::Level::Warning, 1);
+    switches.makes(move |reach| wrapped::give(reach, &given, vec![remark.clone()]));
+    bench.open(w, "a.wrapped", &wrapped::wrap(&pdf));
+    bench.open(plain, "a.pdf", &pdf);
+    bench.settle();
+    let warnings = |window| match bench.session.remarks_status(window) {
+        Some(Text::Message { args, .. }) => args,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(warnings(w), [("warnings", "1".to_string())]);
+    assert_eq!(warnings(plain), [("warnings", "3".to_string())]);
+    let rows = rows_of(bench.section(w, "view.messages"));
+    assert!(
+        rows.iter().any(|row| row.contains("sample-remark")),
+        "{rows:?}"
+    );
+    assert!(!rows.iter().any(|row| row.contains("colors-")), "{rows:?}");
+}
+
 /// the places of the remarks of a making: 101 of one, and one good place,
 /// its corners in reverse, among five that lead nowhere; a note's are left out. Defects: a bad place
 /// that panics, fails the file or leads nowhere; a list cut told as whole.

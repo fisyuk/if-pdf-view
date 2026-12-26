@@ -1980,6 +1980,58 @@ fn the_words_name_the_profile_of_the_picture() {
     }
 }
 
+/// the warnings of the colors View converts come with the file's
+/// information and not before, in one turn in Messages, in the status line and at the page.
+#[test]
+fn the_warnings_of_converted_colors_come_with_the_information() {
+    let (sent, entries) = std::sync::mpsc::channel();
+    let stub = Arc::new(Gathering {
+        stub: Stub::new([200.0, 100.0], false),
+        calls: AtomicUsize::new(0),
+        entries: Mutex::new(sent),
+        latch: (Mutex::new(false), Condvar::new()),
+    });
+    let folder = Folder::new("t3-converted-colors");
+    let mut bench = Bench::new(Arc::<Gathering>::clone(&stub), 3);
+    let one = bench.window;
+    bench.session.set_area(one, 800.0, 600.0, 1.0);
+    let pdf = ifpdf_view_document::testing::mixed_colors_pdf();
+    bench.open(&folder.file("mixed.pdf", &pdf));
+    bench.first_picture(one);
+    entries.recv().expect("the gathering has begun");
+    let texts = |bench: &Bench| -> Vec<String> {
+        let rows = bench.panel(one, "view.messages");
+        rows.iter().map(|row| row.trim().to_string()).collect()
+    };
+    let sign = |bench: &Bench| bench.session.signs(one)[0].as_ref().map(|sign| sign.level);
+    assert_eq!(bench.session.remarks_status(one), None);
+    assert_eq!(sign(&bench), None);
+    assert!(!texts(&bench).iter().any(|row| row.contains("CMYK file")));
+
+    stub.release();
+    bench.poll_until(|session| session.remarks_status(one).is_some());
+    let status = bench.session.remarks_status(one).expect("the status line");
+    let status = crate::panels::lines(
+        bench.registrar.text_tables(),
+        &crate::Content::Label(status),
+    );
+    assert_eq!(status, ["Warnings about this file (3): see Messages"]);
+    assert_eq!(sign(&bench), Some(ifpdf_view_extension::Level::Warning));
+    let rest = "Their ink values are converted to Coated 39; another program may give others.";
+    let said: Vec<_> = (texts(&bench).into_iter())
+        .filter(|row| row.contains("CMYK file") || row.contains("output intents"))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            format!("RGB objects in a CMYK file. {rest}"),
+            format!("Lab objects in a CMYK file. {rest}"),
+            "The output intents differ. Used: Coated 39 (PDF/X). Not used: Newsprint 26 (PDF/A)."
+                .to_string(),
+        ]
+    );
+}
+
 /// Document whole at once, its lists under their headings, no ink
 /// or font line in it, no full mode; the inks in Ink Details, the fonts in Fonts; the Pages
 /// drawer's boxes on `info_pdf` with the stub's boxes and the engine's information; a second

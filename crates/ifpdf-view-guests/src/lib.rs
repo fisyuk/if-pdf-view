@@ -168,6 +168,16 @@ pub mod units {
         Text::message(id, vec![("v", format!("{:.1}", value / divisor))])
     }
 
+    /// The short name of an output intent's standard, by its `/S`; another subtype as it is.
+    pub fn intent_standard(subtype: &str) -> &str {
+        match subtype {
+            "GTS_PDFX" => "PDF/X",
+            "GTS_PDFA1" => "PDF/A",
+            "ISO_PDFE1" => "PDF/E",
+            other => other,
+        }
+    }
+
     /// An ICC profile class (ICC.1:2022, 7.2.5) in words (`icc-class-<signature>`); any other
     /// as the engine gives it.
     pub fn icc_class(class: &str) -> Text {

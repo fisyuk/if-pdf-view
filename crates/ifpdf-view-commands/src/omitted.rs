@@ -662,8 +662,9 @@ impl Session {
     }
 
     /// The signs at the page that stand, the triangle and the wrench: the triangle, when the
-    /// window's notice has anything or the file has errors or warnings, which are known before
-    /// the page is drawn, and the wrench, when "Repaired" has a row.
+    /// window's notice has anything or the file has errors or warnings, a made PDF's known
+    /// before the page is drawn, any other's after it, with the file's
+    /// information, and the wrench, when "Repaired" has a row.
     /// The wrench alone stands in the triangle's place, which never depends on it; with the
     /// triangle, right of it, or left of it where it would cross the area's right edge. A sign's
     /// box, [`SIGN`] on a side, is the overlay's, the press's, the pointer's and that of its texts.

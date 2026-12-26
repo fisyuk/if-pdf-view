@@ -7,7 +7,8 @@
 //! the engine's store of decoded parts kept between renders ([`Kept`]).
 //!
 //! The picture's color goes through the profile the file names its printing condition by, or the
-//! built-in one.
+//! built-in one; the objects in RGB, Lab and ICC-based
+//! colors come into its inks with black point compensation, as its inks come to the screen.
 //!
 //! It never touches the window or the graphics card: the Window composes the tiles, and a host
 //! builds the same tiles on a server. Every picture is the engine's sRGB preview until View's
@@ -989,8 +990,10 @@ fn grown(region: Region, by: u32, raster: (u32, u32)) -> Region {
 /// ppi with the store's bound of its cut page records (with no store, the engine's default), the
 /// crop box, the region as the engine's window, the document's store, the request's own
 /// cancel flag (a clone that shares it), `threads` (the call's grant, at least 2, since a kept
-/// page record serves only renders with more than one thread), and `profiles`, one value for all of a
-/// document's calls (links and the store compare sets by pointer).
+/// page record serves only renders with more than one thread), `profiles`, one value for all of a
+/// document's calls (links and the store compare sets by pointer), and black point compensation of
+/// the converted colors where the file's graphics state leaves it open: without it the shadows of RGB,
+/// Lab and ICC-based objects close.
 fn preview_options(
     ppi: u32,
     region: Region,
@@ -1008,6 +1011,7 @@ fn preview_options(
     render.cancel = cancel.clone();
     render.threads = threads;
     render.profiles = profiles.clone();
+    render.bpc = true;
     Ok(PreviewOptions {
         render,
         ..PreviewOptions::default()

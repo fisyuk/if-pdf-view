@@ -41,7 +41,8 @@ const MOST_FILES: u64 = 262_144;
 ///
 /// and with what the plates are drawn by where neither the key nor the rev tells it.
 ///
-pub const TILE_FORMAT: u32 = 8;
+///
+pub const TILE_FORMAT: u32 = 9;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");

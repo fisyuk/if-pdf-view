@@ -4740,6 +4740,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// Messages at the drawer's first width with the three warnings
+    /// of the colors View converts, whole in both languages.
+    #[test]
+    fn the_warnings_of_converted_colors() {
+        let pdf = ifpdf_view_document::testing::mixed_colors_pdf();
+        let file = File::new("converted-colors", &pdf);
+        let mut bench = bench(Arc::new(OwnPage), 1200, 640);
+        open(&mut bench, &file);
+        run(
+            &mut bench,
+            WINDOW_DRAWER.as_str(),
+            json!({ "id": "view.messages" }),
+        );
+        for language in ["en", "ru"] {
+            run(&mut bench, "app.language", json!({ "language": language }));
+            let place = rect(&bench, bench.harness.get_widget(DRAWER_SCROLL).id());
+            let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("screenshots");
+            let name = format!("color_warnings_{language}");
+            testing::Picture::of(&mut bench.harness, place).check(&folder, &name);
+        }
+    }
+
 
 
 

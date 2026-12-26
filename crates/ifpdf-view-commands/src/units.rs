@@ -150,6 +150,11 @@ pub fn icc_class(class: &str) -> Text {
     text(shared::icc_class(class))
 }
 
+/// The short name of an output intent's standard, by its `/S` ([`shared::intent_standard`]).
+pub fn intent_standard(subtype: &str) -> &str {
+    shared::intent_standard(subtype)
+}
+
 /// A substitute font's file name without its extension ([`shared::substitute`]).
 pub fn substitute(file: &str) -> &str {
     shared::substitute(file)

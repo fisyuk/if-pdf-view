@@ -1127,6 +1127,18 @@ fn every_text_is_in_english_and_russian() {
         "remarks-mark-tip",
         "remarks-warning-mark",
         "remarks-warning-mark-tip",
+        // The colors View converts and the output intents that differ.
+        "colors-rgb",
+        "colors-lab",
+        "colors-partly",
+        "colors-converted",
+        "colors-converted-built-in",
+        "colors-converted-unnamed",
+        "intents-differ",
+        "intents-not-used",
+        "intents-same-name",
+        "intents-differ-none",
+        "intents-built-in",
     ] {
         keys.push(TextKey::message(message));
     }

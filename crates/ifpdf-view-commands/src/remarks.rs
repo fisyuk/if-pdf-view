@@ -1,12 +1,17 @@
-//! What the maker of a made PDF says of it: the remarks of an
-//! extension's `Made`, by level, errors first. The order and the limit are made once, as the answer
-//! is taken ([`kept`]), so every reader of [`Session::remarks`] has them: Messages ([`messages`]),
-//! the status line ([`Session::remarks_status`]), the sign at the page ([`worst`]) and the log
-//! ([`count`]).
+//! The remarks about a file. What the maker of a made PDF says of it:
+//! the remarks of an extension's `Made`, by level, errors first, known as the document opens. And of a
+//! PDF no extension made, View's own warnings of the colors it converts,
+//! known as its information arrives, after the first picture. The order
+//! and the limit are made once, as the maker's answer is taken ([`kept`]), so every reader of
+//! [`Session::remarks`] has them: Messages ([`messages`]), the status line
+//! ([`Session::remarks_status`]), the sign at the page ([`worst`]) and the log ([`count`]), which tells
+//! the maker's alone.
 
 use std::collections::HashMap;
 
-use ifpdf_view_drawing::PageBoxes;
+use ifpdf_view_document::PrintColors;
+use ifpdf_view_document::info::IntentData;
+use ifpdf_view_drawing::{PageBoxes, PictureProfile};
 use ifpdf_view_extension as wire;
 use ifpdf_view_extension::{Level, PLACES_MAX, REMARKS_MAX, disturbs};
 use serde_json::json;
@@ -16,7 +21,7 @@ use crate::session::omitted::at_least;
 use crate::session::places::{REMARKS_SHOW, turn_note};
 use crate::session::{Session, WindowId, meter};
 use crate::view::apply;
-use crate::{Content, Invocation, PageRect, Text, TextKey};
+use crate::{Content, Invocation, PageRect, Text, TextKey, units};
 
 /// The heading of the remarks in Messages, by its text key: what the sign at the page opens
 /// Messages at.
@@ -149,6 +154,150 @@ pub(crate) fn clean(text: wire::Text) -> wire::Text {
     }
 }
 
+/// The most characters of a name out of the file in a warning of [`of_colors`].
+const NAME_MAX: usize = 80;
+/// The most output intents a warning names beside the used one.
+const INTENTS_MAX: usize = 3;
+
+/// The warnings of `colors`, of a document of `pages` pages drawn by `picture`: RGB, Lab, then the
+/// output intents. None says anything of the file but what View does with it.
+pub(crate) fn of_colors(
+    colors: &PrintColors<'_>,
+    picture: &PictureProfile,
+    pages: usize,
+) -> Vec<Remark> {
+    let converted = |id: &str, on: &[[u32; 2]]| {
+        (!on.is_empty()).then(|| {
+            let mut parts = vec![key(id)];
+            if pages > 1 {
+                parts.extend([plain(": "), units::pages(on, pages)]);
+                if !colors.whole {
+                    parts.extend([plain(" "), key("colors-partly")]);
+                }
+            }
+            parts.extend([plain(". "), conversion(picture)]);
+            Text::Join(parts)
+        })
+    };
+    let texts = [
+        converted("colors-rgb", &colors.rgb),
+        converted("colors-lab", &colors.lab),
+        (colors.intents.as_ref()).map(|differing| intents(differing.used, &differing.others)),
+    ];
+    (texts.into_iter().flatten())
+        .map(|text| Remark {
+            level: Level::Warning,
+            text,
+            places: Vec::new(),
+            more: false,
+        })
+        .collect()
+}
+
+/// To what the ink values are converted, by the profile's name in the drawer Document.
+fn conversion(picture: &PictureProfile) -> Text {
+    let PictureProfile::Own { description } = picture else {
+        return key("colors-converted-built-in");
+    };
+    match description.as_deref().and_then(named) {
+        Some(name) => Text::Message {
+            key: TextKey::message("colors-converted"),
+            args: vec![("profile", name)],
+        },
+        None => key("colors-converted-unnamed"),
+    }
+}
+
+/// The warning of output intents that differ: the used one and the others, or that none is used.
+fn intents(used: Option<&IntentData>, others: &[&IntentData]) -> Text {
+    let mut called = Vec::new();
+    let mut parts = match used {
+        Some(used) => vec![
+            key("intents-differ"),
+            plain(" "),
+            intent(used, &mut called),
+            plain(". "),
+        ],
+        None => vec![key("intents-differ-none"), plain(" ")],
+    };
+    let mut names: Vec<Text> = Vec::new();
+    for other in others {
+        let name = intent(other, &mut called);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if used.is_some() {
+        parts.push(Text::Message {
+            key: TextKey::message("intents-not-used"),
+            args: vec![("number", names.len().to_string())],
+        });
+        parts.push(plain(" "));
+    }
+    let more = names.len().saturating_sub(INTENTS_MAX);
+    for (index, name) in names.into_iter().take(INTENTS_MAX).enumerate() {
+        if index > 0 {
+            parts.push(plain(", "));
+        }
+        parts.push(name);
+    }
+    if more > 0 {
+        parts.push(plain(" "));
+        parts.push(Text::Message {
+            key: TextKey::message("info-more"),
+            args: vec![("n", more.to_string())],
+        });
+    }
+    parts.push(plain("."));
+    if used.is_none() {
+        parts.extend([plain(" "), key("intents-built-in")]);
+    }
+    Text::Join(parts)
+}
+
+/// An intent's name, by its profile's description before its identifier, which may be `Custom`, and
+/// its standard. One whose name an intent of `called`, those named before it, has with another
+/// profile says so.
+fn intent<'a>(intent: &'a IntentData, called: &mut Vec<(String, &'a IntentData)>) -> Text {
+    let profile = intent.profile.as_ref();
+    let name = (profile.and_then(|profile| profile.description.as_deref()))
+        .and_then(named)
+        .or_else(|| intent.condition_identifier.as_deref().and_then(named))
+        .or_else(|| intent.condition.as_deref().and_then(named));
+    let text = match name {
+        None => key("info-unnamed"),
+        Some(name) => {
+            let twin = called.iter().any(|(other, of)| {
+                let digests = profile.zip(of.profile.as_ref());
+                *other == name && digests.is_some_and(|(one, other)| one.sha256 != other.sha256)
+            });
+            called.push((name.clone(), intent));
+            if twin {
+                key("intents-same-name")
+            } else {
+                Text::Plain(name)
+            }
+        }
+    };
+    let standard = intent.subtype.as_deref().map(units::intent_standard);
+    match standard.and_then(named) {
+        Some(standard) => Text::Join(vec![text, Text::Plain(format!(" ({standard})"))]),
+        None => text,
+    }
+}
+
+/// A name out of the file for a sentence: [`undisturbed`] and of [`NAME_MAX`] characters at most;
+/// none of a blank one.
+fn named(name: &str) -> Option<String> {
+    let name = undisturbed(name);
+    let name = name.trim();
+    let mut cut: String = name.chars().take(NAME_MAX).collect();
+    if cut.len() < name.len() {
+        cut.push('…');
+    }
+    (!cut.is_empty()).then_some(cut)
+}
+
 /// How many of `remarks` are of `level`.
 pub(crate) fn count(remarks: &[Remark], level: Level) -> usize {
     (remarks.iter())
@@ -163,6 +312,10 @@ pub(crate) fn worst(remarks: &[Remark]) -> Level {
 
 fn key(id: &str) -> Text {
     Text::Key(TextKey::message(id))
+}
+
+fn plain(text: &str) -> Text {
+    Text::Plain(text.to_string())
 }
 
 /// The rows of Messages: a heading, then each text whole, an error's and a warning's under the
@@ -253,5 +406,134 @@ impl Session {
                 .map(|(name, number)| (name, number.to_string()))
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ifpdf_host::Cancel;
+    use ifpdf_view_document::Document;
+    use ifpdf_view_document::testing::{Embedded, cmyk_profile, intents_page_pdf};
+
+    use super::*;
+    use crate::{Registrar, ViewExtension};
+
+    /// The warnings in English.
+    fn english(colors: &PrintColors<'_>, picture: &PictureProfile, pages: usize) -> Vec<String> {
+        let mut r = Registrar::new();
+        r.add(&ViewExtension).expect("View's extension registers");
+        let said = of_colors(colors, picture, pages);
+        (said.into_iter())
+            .map(|remark| {
+                let content = Content::Label(remark.text);
+                crate::panels::lines(r.text_tables(), &content).join("\n")
+            })
+            .collect()
+    }
+
+    fn own(description: &str) -> PictureProfile {
+        PictureProfile::Own {
+            description: Some(description.to_string()),
+        }
+    }
+
+    /// The warning of a file's output intents, the used one that of the file's own choice.
+    fn of_intents(intents: &[(&str, &str, Embedded)], used: bool) -> String {
+        let pdf = intents_page_pdf(intents, "<< >>", "0 0 0 1 k 0 0 9 9 re f", Vec::new());
+        let document = Document::open(pdf).expect("the file opens");
+        let info = document.info(&Cancel::new());
+        let sha256 = (document.intent_profile().and_then(Result::ok)).map(|own| own.sha256);
+        let colors = info.print_colors(sha256.as_ref().filter(|_| used));
+        let picture = if used {
+            own("Any")
+        } else {
+            PictureProfile::BuiltIn(None)
+        };
+        let mut said = english(&colors.expect("for CMYK print"), &picture, 1);
+        assert_eq!(said.len(), 1, "{said:?}");
+        said.remove(0)
+    }
+
+
+
+    #[test]
+    fn the_names_of_intents_are_told_apart_and_kept_short() {
+        let of = |name: &str| Embedded::Profile(cmyk_profile(name));
+        let press = || ("GTS_PDFX", "Custom", of("Press"));
+        let differ = |rest: &str| format!("The output intents differ. Used: Press (PDF/X). {rest}");
+
+        // A line break by its escape in the PDF, in an identifier the profile has no name before.
+        let long = format!("News\\nprint {}", "x".repeat(190));
+        let wanted = format!("Not used: News print {}… (PDF/A).", "x".repeat(69));
+        assert_eq!(
+            of_intents(&[press(), ("GTS_PDFA1", &long, of(""))], true),
+            differ(&wanted)
+        );
+        let mut twin = cmyk_profile("Press");
+        // The date of the header (ICC.1:2001-04, 6.1, bytes 24 to 35): other bytes under the same description.
+        twin[35] = 1;
+        let twin = Embedded::Profile(twin);
+        assert_eq!(
+            of_intents(&[press(), ("GTS_PDFA1", "Custom", twin)], true),
+            differ("Not used: another profile of the same name (PDF/A).")
+        );
+        // The profile's description is empty, and the intent has neither a name nor `/S`.
+        assert_eq!(
+            of_intents(&[press(), ("", "", of(""))], true),
+            differ("Not used: unnamed.")
+        );
+
+        let bare = ["A", "B", "C", "D", "E", "F"].map(|name| ("GTS_PDFX", name, Embedded::None));
+        assert_eq!(
+            of_intents(&bare, false),
+            "The output intents differ, and none is used: A (PDF/X), B (PDF/X), C (PDF/X) … and 3 \
+             more. Ink values are for ISO Coated v2 (built-in)."
+        );
+        // One condition twice is no other profile.
+        let twice = [
+            ("GTS_PDFX", "A", Embedded::None),
+            ("GTS_PDFX", "B", Embedded::None),
+            ("GTS_PDFA1", "A", Embedded::None),
+        ];
+        assert_eq!(
+            of_intents(&twice, false),
+            "The output intents differ, and none is used: A (PDF/X), B (PDF/X), A (PDF/A). Ink \
+             values are for ISO Coated v2 (built-in)."
+        );
+    }
+
+
+
+    #[test]
+    fn the_pages_and_the_profile_of_converted_objects() {
+        let colors = |whole| PrintColors {
+            rgb: vec![[1, 1]],
+            lab: Vec::new(),
+            intents: None,
+            whole,
+        };
+        let rest = "Their ink values are converted to Press; another program may give others.";
+        for (pages, whole, on) in [
+            (1, true, ""),
+            (8, true, ": page 1"),
+            (8, false, ": page 1 (not every page was read)"),
+        ] {
+            assert_eq!(
+                english(&colors(whole), &own("Press"), pages),
+                [format!("RGB objects in a CMYK file{on}. {rest}")]
+            );
+        }
+        for (picture, name) in [
+            (own(" "), "the output intent's profile"),
+            (PictureProfile::BuiltIn(None), "ISO Coated v2 (built-in)"),
+        ] {
+            assert_eq!(
+                english(&colors(true), &picture, 1),
+                [format!(
+                    "RGB objects in a CMYK file. {}",
+                    rest.replace("Press", name)
+                )]
+            );
+        }
     }
 }

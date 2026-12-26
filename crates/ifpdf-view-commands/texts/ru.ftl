@@ -522,6 +522,20 @@ remarks-mark = Файл с ошибками
 remarks-mark-tip = В файле есть ошибки: они перечислены в «Сообщениях».
 remarks-warning-mark = Файл с предупреждениями
 remarks-warning-mark-tip = К файлу есть предупреждения: они перечислены в «Сообщениях».
+colors-rgb = Объекты RGB в файле CMYK
+colors-lab = Объекты Lab в файле CMYK
+colors-partly = (прочитаны не все страницы)
+colors-converted = Значения их красок пересчитаны по профилю { $profile }; в другой программе они могут быть другими.
+colors-converted-built-in = Значения их красок пересчитаны по профилю { info-simulation-built-in }; в другой программе они могут быть другими.
+colors-converted-unnamed = Значения их красок пересчитаны по профилю из Output Intent; в другой программе они могут быть другими.
+intents-differ = Output Intent в файле различаются. Использован:
+intents-not-used = { $number ->
+        [1] Не использован:
+       *[other] Не использованы:
+    }
+intents-same-name = другой профиль с тем же именем
+intents-differ-none = Output Intent в файле различаются, ни один не использован:
+intents-built-in = Значения красок даны для { info-simulation-built-in }.
 omitted-title = Не показано
 omitted-count = объектов: { $number }
 omitted-none-short = Нет

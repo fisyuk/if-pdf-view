@@ -214,7 +214,8 @@ struct Open {
     anew_of: Vec<DocumentId>,
     /// The file no save replaces: the disk host's, whether a path or a handle opened it.
     file: Option<PathBuf>,
-    /// What the maker of a made PDF says of it, errors first ([`crate::remarks`]).
+    /// The remarks about it ([`crate::remarks`]): what the maker of a made PDF says of it, errors
+    /// first; of any other View's own warnings, once its information has arrived.
     remarks: Vec<Remark>,
     /// The ring's calls' growth of the kept store, summed since the opening.
     around_grown: u64,
@@ -263,6 +264,22 @@ impl Open {
             Source::Handle(_) => None,
         }
     }
+
+    /// Puts View's own warnings by the document's information, `info`, among its remarks. A made PDF
+    /// has none: its colors are its maker's, and no other program will convert it.
+    fn warn_of_colors(&mut self, info: &ifpdf_view_document::FileInfo) {
+        if self.document.made().is_some() {
+            return;
+        }
+        let own = match &self.picture {
+            PictureProfile::Own { .. } => self.document.intent_profile().and_then(Result::ok),
+            PictureProfile::BuiltIn(_) => None,
+        };
+        if let Some(colors) = info.print_colors(own.map(|own| &own.sha256)) {
+            let pages = self.document.page_count();
+            self.remarks = crate::remarks::of_colors(&colors, &self.picture, pages);
+        }
+    }
 }
 
 /// What an opening job gives.
@@ -273,7 +290,8 @@ pub(crate) struct Opened {
     pub document: Document,
     pub picture: PictureProfile,
     pub kept: Kept,
-    /// What the maker of a made PDF says of it, errors first ([`crate::remarks`]).
+    /// What the maker of a made PDF says of it, errors first ([`crate::remarks`]); empty for any
+    /// other, whose warnings come with its information.
     pub remarks: Vec<Remark>,
 }
 
@@ -2999,6 +3017,9 @@ impl Session {
             }
             Err(JobError::Failed(error)) => InfoState::Failed(error),
         };
+        if let (InfoState::Ready(info), Some(open)) = (&*state, self.documents.get_mut(&id)) {
+            open.warn_of_colors(info);
+        }
         let windows: Vec<WindowId> = self
             .views
             .iter()
@@ -3109,8 +3130,9 @@ impl Session {
         }
     }
 
-    /// What the maker of the PDF `window` shows says of it: errors, warnings, notes, each in the
-    /// order given; nothing of a file that is one itself.
+    /// The remarks about the file `window` shows: what the maker of its PDF says of it, errors,
+    /// warnings, notes, each in the order given; of a file that is a PDF itself View's own warnings of
+    /// the colors it converts, none until its information has arrived.
     pub(crate) fn remarks(&self, window: WindowId) -> &[Remark] {
         let id = self.views.get(&window).and_then(|view| view.document);
         id.and_then(|id| self.documents.get(&id))

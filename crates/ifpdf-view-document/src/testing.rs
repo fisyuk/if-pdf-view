@@ -122,7 +122,8 @@ pub(crate) fn profile_of(description: &str, space: &[u8; 4]) -> Vec<u8> {
     icc(description, [0x02, 0x10, 0x00, 0x00], space, Vec::new())
 }
 
-/// The profile of an output intent of [`intents_pdf`].
+/// The profile of an output intent of [`intents_page_pdf`].
+#[derive(Clone)]
 pub enum Embedded {
     /// The intent names a condition alone.
     None,
@@ -135,7 +136,10 @@ pub enum Embedded {
 
 /// One empty page and the output intents of the catalog, each a subtype and its profile, in order.
 pub fn intents_pdf(intents: &[(&str, Embedded)]) -> Vec<u8> {
-    intents_page_pdf(intents, "<< >>", "")
+    let custom = intents
+        .iter()
+        .map(|(subtype, embedded)| (*subtype, "Custom", embedded.clone()));
+    intents_page_pdf(&custom.collect::<Vec<_>>(), "<< >>", "", Vec::new())
 }
 
 /// A page of 200 × 100 points for the printing condition of `profile`, embedded in a `GTS_PDFX`
@@ -147,8 +151,8 @@ pub fn printed_pdf(profile: Option<Vec<u8>>) -> Vec<u8> {
         separation("Spot", [0.0, 0.6, 0.9, 0.0])
     );
     let content = "0.2 0.4 0.6 0.1 k 0 0 100 100 re f /S cs 0.7 scn 100 0 100 100 re f";
-    let intent = profile.map(|profile| ("GTS_PDFX", Embedded::Profile(profile)));
-    intents_page_pdf(intent.as_slice(), &resources, content)
+    let intent = profile.map(|profile| ("GTS_PDFX", "Custom", Embedded::Profile(profile)));
+    intents_page_pdf(intent.as_slice(), &resources, content, Vec::new())
 }
 
 /// The page of [`printed_pdf`] in colors a drawing converts: ICCBased CMYK 20/40/60/10 of `profile`
@@ -157,18 +161,36 @@ pub fn converted_pdf(profile: &[u8]) -> Vec<u8> {
     // The first embedded profile is object 5.
     let resources = "<< /ColorSpace << /I [/ICCBased 5 0 R] >> >>";
     let content = "/I cs 0.2 0.4 0.6 0.1 sc 0 0 100 100 re f 0.2 0.5 0.8 rg 100 0 100 100 re f";
-    let intent = ("GTS_PDFX", Embedded::Profile(profile.to_vec()));
-    intents_page_pdf(&[intent], resources, content)
+    let intent = ("GTS_PDFX", "Custom", Embedded::Profile(profile.to_vec()));
+    intents_page_pdf(&[intent], resources, content, Vec::new())
 }
 
-/// [`intents_pdf`] with the page's resources and content.
-fn intents_page_pdf(intents: &[(&str, Embedded)], resources: &str, content: &str) -> Vec<u8> {
-    let mut streams = Vec::new();
+/// A page of 240 × 100 points of three fields side by side in one dark DeviceRGB: the first leaves
+/// black point compensation to the program, the second asks for it (`/UseBlackPtComp /ON`, ISO
+/// 32000-2, 8.6.5.9), the third forbids it (`/OFF`).
+pub fn black_points_pdf() -> Vec<u8> {
+    let resources = "<< /ExtGState << /On << /UseBlackPtComp /ON >> \
+                     /Off << /UseBlackPtComp /OFF >> >> >>";
+    let content = "0.1 0.1 0.1 rg 0 0 80 100 re f /On gs 80 0 80 100 re f \
+                   /Off gs 160 0 80 100 re f";
+    pages_pdf(240.0, 100.0, &[(resources.into(), content.into())])
+}
+
+/// A page of 200 × 100 points of `content` with `resources`, the objects these name, numbered from 5,
+/// and the output intents of the catalog, each its subtype, its condition identifier and its profile,
+/// in order; an empty subtype or identifier is not written.
+pub fn intents_page_pdf(
+    intents: &[(&str, &str, Embedded)],
+    resources: &str,
+    content: &str,
+    objects: Vec<Vec<u8>>,
+) -> Vec<u8> {
+    let mut streams = objects;
     let mut listed = String::new();
-    for (subtype, embedded) in intents {
+    for (subtype, identifier, embedded) in intents {
         let body = match embedded {
             Embedded::None | Embedded::External => None,
-            Embedded::Profile(bytes) => Some(stream("/N 4", bytes)),
+            Embedded::Profile(bytes) => Some(icc_stream(bytes)),
             Embedded::Undecodable => Some(stream("/N 4 /Filter /FlateDecode", b"no deflate")),
         };
         let profile = match body {
@@ -181,8 +203,16 @@ fn intents_page_pdf(intents: &[(&str, Embedded)], resources: &str, content: &str
             }
             None => String::new(),
         };
+        let subtype = match *subtype {
+            "" => String::new(),
+            subtype => format!("/S /{subtype}"),
+        };
+        let identifier = match *identifier {
+            "" => String::new(),
+            identifier => format!("/OutputConditionIdentifier ({identifier})"),
+        };
         listed.push_str(&format!(
-            "<< /Type /OutputIntent /S /{subtype} /OutputConditionIdentifier (Custom) {profile} >> "
+            "<< /Type /OutputIntent {subtype} {identifier} {profile} >> "
         ));
     }
     let catalog = match intents {
@@ -190,6 +220,40 @@ fn intents_page_pdf(intents: &[(&str, Embedded)], resources: &str, content: &str
         _ => format!("/OutputIntents [{listed}]"),
     };
     catalog_pdf(&catalog, resources, content, streams)
+}
+
+/// A page of 200 × 100 points for CMYK print with all that View warns of: DeviceCMYK, DeviceRGB and
+/// Lab side by side, and two output intents of other profiles, PDF/A's "Newsprint 26" before PDF/X's
+/// "Coated 39", which is the one a picture is made by.
+pub fn mixed_colors_pdf() -> Vec<u8> {
+    let resources = "<< /ColorSpace << /L [/Lab << /WhitePoint [0.9642 1 0.8249] \
+                     /Range [-128 127 -128 127] >>] >> >>";
+    let content = "0 0 0 1 k 0 0 60 100 re f 0.8 0.2 0.1 rg 70 0 60 100 re f \
+                   /L cs 60 -40 30 sc 140 0 60 100 re f";
+    let whole = |name: &str| Embedded::Profile(cmyk_profile(name));
+    let intents = [
+        ("GTS_PDFA1", "Custom", whole("Newsprint 26")),
+        ("GTS_PDFX", "Custom", whole("Coated 39")),
+    ];
+    intents_page_pdf(&intents, resources, content, Vec::new())
+}
+
+/// The stream object of a profile, `/N` by its data space (ICC.1:2022, 7.2.6).
+pub fn icc_stream(profile: &[u8]) -> Vec<u8> {
+    let components = match profile.get(16..20) {
+        Some(b"GRAY") => 1,
+        Some(b"CMYK") => 4,
+        _ => 3,
+    };
+    stream(&format!("/N {components}"), profile)
+}
+
+/// The group of a luminosity mask, a form of 200 × 100 points painted by `content`.
+#[cfg(test)]
+pub(crate) fn mask_form(content: &str) -> Vec<u8> {
+    let dict = "/Type /XObject /Subtype /Form /BBox [0 0 200 100] /Resources << >> \
+                /Group << /S /Transparency /CS /DeviceRGB >>";
+    stream(dict, content.as_bytes())
 }
 
 /// A stream object's body: the dictionary `dict` with its `/Length`, then the bytes.
