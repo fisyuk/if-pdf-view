@@ -1247,7 +1247,7 @@ impl Session {
     /// program lacks; under "Other extensions", only when there is one, each outside extension
     /// registered, then each refused. The first row ends with the buttons of the extension's pages of
     /// settings, if it has any ([`Session::page_buttons`]). A part of an extension has no row. What
-    /// cannot be used says why in place of what it does, over the button of its action.
+    /// cannot be used says why in place of what it does, over the buttons of its actions.
     fn extensions_content(&self) -> Vec<Content> {
         let mut list = Vec::new();
         let icon = |id: &str| self.listing.icons.get(id).copied().unwrap_or(Icon::NONE);
@@ -1256,11 +1256,7 @@ impl Session {
                 let switch = RowSwitch::Disabled(false);
                 let mut rows =
                     self.extension_rows(id, icon(id), name, credit, why.reason.clone(), switch);
-                rows.extend(
-                    why.action
-                        .iter()
-                        .flat_map(|action| self.action_rows(action)),
-                );
+                rows.extend(self.action_rows(why));
                 return rows;
             }
             let line = self.stopped(id).unwrap_or(about);
@@ -1308,8 +1304,7 @@ impl Session {
                 absent.why.reason.clone(),
                 RowSwitch::Absent,
             ));
-            let action = absent.why.action.iter();
-            list.extend(action.flat_map(|action| self.action_rows(action)));
+            list.extend(self.action_rows(&absent.why));
         }
         let mut others = Vec::new();
         let outside =
@@ -1366,31 +1361,42 @@ impl Session {
             .collect()
     }
 
-    /// The button under a row of the Extensions tab: what the user may do about it. Where the
-    /// extension it leads to is off, unavailable or stopped the button is dimmed, over what that
-    /// one refuses by: the extension of its command, or of the tab `app.settings` opens.
-    fn action_rows(&self, action: &crate::Action) -> Vec<Content> {
-        let leads_to = if action.run.id == APP_SETTINGS.as_str() {
-            serde_json::from_value(action.run.settings.clone())
-                .ok()
-                .and_then(|TabSettings { tab }| self.asked_tab(&tab?)?.1)
-        } else {
-            (self.owner(&action.run.id)).and_then(|id| self.guest(id))
-        };
-        let refusal = leads_to.and_then(|guest| guest.refusal());
-        let button = Content::Button {
-            label: action.label.clone(),
-            run: action.run.clone(),
-            enabled: refusal.is_none(),
-        };
-        let why = refusal.map(|error| {
-            let key = TextKey::error(error.code);
-            let args = error.args;
-            Content::Label(Text::Message { key, args })
-        });
-        (std::iter::once(button).chain(why))
-            .map(|item| tab_row(vec![blank_mark(), item], false))
-            .collect()
+    /// The buttons under a row of the Extensions tab, on one line: what the user may do about it.
+    /// Where the extension a button leads to is off, unavailable or stopped it is dimmed, over what
+    /// that one refuses by: the extension of its command, or of the tab `app.settings` opens. The
+    /// reasons stand under the line in the buttons' order, one alike written once.
+    fn action_rows(&self, why: &crate::Unavailable) -> Vec<Content> {
+        let mut buttons = vec![blank_mark()];
+        let mut reasons = Vec::new();
+        for action in why.action.iter().chain(&why.more) {
+            let leads_to = if action.run.id == APP_SETTINGS.as_str() {
+                serde_json::from_value(action.run.settings.clone())
+                    .ok()
+                    .and_then(|TabSettings { tab }| self.asked_tab(&tab?)?.1)
+            } else {
+                (self.owner(&action.run.id)).and_then(|id| self.guest(id))
+            };
+            let refusal = leads_to.and_then(|guest| guest.refusal());
+            buttons.push(Content::Button {
+                label: action.label.clone(),
+                run: action.run.clone(),
+                enabled: refusal.is_none(),
+            });
+            if let Some(error) = refusal {
+                let key = TextKey::error(error.code);
+                let args = error.args;
+                let reason = Text::Message { key, args };
+                if !reasons.contains(&reason) {
+                    reasons.push(reason);
+                }
+            }
+        }
+        if buttons.len() == 1 {
+            return Vec::new();
+        }
+        let reasons = (reasons.into_iter())
+            .map(|reason| tab_row(vec![blank_mark(), Content::Label(reason)], false));
+        (std::iter::once(tab_row(buttons, false)).chain(reasons)).collect()
     }
 
     /// That the guest `id` is stopped for the session, what may be lost and the reason.

@@ -1644,13 +1644,16 @@ pub(crate) fn build(
                 }
                 _ => None,
             };
-            // A button of an extension's row, alone under it: as high as it, clear of the rows above
-            // and under by as much as their texts are.
+            // The buttons of an extension's row, one or two alone under it: as high as they, clear
+            // of the rows above and under by as much as their texts are.
             let button = matches!(
                 &items[..],
                 [Content::Mark { icon, .. }, Content::Button { .. }]
+                    | [Content::Mark { icon, .. }, Content::Button { .. }, Content::Button { .. }]
                     if *icon == Icon::NONE && run.is_none() && tree.is_none()
             );
+            // Of two the second goes with the first, under it where both do not fit.
+            let second = items.get(2).filter(|_| button);
             // The buttons of an extension's pages of settings behind its switch.
             let owner = match &items[..] {
                 [
@@ -1662,7 +1665,8 @@ pub(crate) fn build(
                 _ => None,
             };
             let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
-            for (index, item) in items.iter().enumerate() {
+            let apart = items.len() - usize::from(second.is_some());
+            for (index, item) in items.iter().take(apart).enumerate() {
                 if index > 0 {
                     line = line.with_fixed_spacer(4.0.px());
                 }
@@ -1708,6 +1712,11 @@ pub(crate) fn build(
                         let square = NewWidget::new(Swatch::of(colors, false));
                         let label = text(texts, label);
                         line.with(swatch(square, label, 8.0, tooltip.clone()), 1.0)
+                    }
+                    Content::Button { .. } if let Some(second) = second => {
+                        let first = at_own_width(build(texts, item, false, bound));
+                        let second = at_own_width(build(texts, second, false, bound));
+                        line.with(NewWidget::new(Pair::new(first, second).beside()), 1.0)
                     }
                     Content::Label(_) if says.is_some() => {
                         let says = Label::new(says.as_deref().unwrap_or_default());
@@ -1793,6 +1802,12 @@ pub(crate) fn build(
     }
 }
 
+/// `widget` at its own width where its line is wider.
+fn at_own_width(widget: NewWidget<dyn Widget>) -> NewWidget<dyn Widget> {
+    let line = Flex::row().with_fixed(widget);
+    NewWidget::new(line).with_props(Gap::ZERO).erased()
+}
+
 /// A text button as wide as its text and as high as a line of 24, so that nothing moves when it
 /// comes or goes; its text is cut only where the whole line is narrower.
 fn low(
@@ -1805,8 +1820,7 @@ fn low(
         NewWidget::new(Button::new(label)).with_props(Padding::from_vh(0.0.px(), 8.0.px()));
     bound.push((button.id(), Bound::Run(run.clone())));
     let button = NewWidget::new(SizedBox::new(button).height(24.0.px()));
-    let line = Flex::row().with_fixed(button);
-    NewWidget::new(line).with_props(Gap::ZERO).erased()
+    at_own_width(button.erased())
 }
 
 /// A text button as high as a line of 24, as [`low`]'s, `said` its name for a screen reader; its

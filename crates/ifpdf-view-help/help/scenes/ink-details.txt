@@ -1,0 +1,8 @@
+# The drawer with what the file says about each ink of the label.
+sample label
+window 900 1000
+run window.drawer {"id":"view.ink.details","open":true}
+crop window
+callout 1 drawer view.ink.details
+alt en A label's window with the drawer on the left (1): a block for each ink with its name, its place in the print order and what the file says of it.
+alt ru Окно с этикеткой и выдвижной панелью слева (1): для каждой краски — название, место в порядке наложения и сведения из файла.

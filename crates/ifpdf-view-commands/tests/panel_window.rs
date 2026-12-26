@@ -138,6 +138,7 @@ impl Availability for Held {
     fn unavailable(&self, id: &str) -> Option<Unavailable> {
         (open(&self.0).held.contains(&id)).then(|| Unavailable {
             reason: Text::Plain("out of print".to_string()),
+            more: None,
             action: None,
         })
     }

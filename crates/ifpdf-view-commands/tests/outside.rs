@@ -313,6 +313,7 @@ impl Availability for Holding {
         let held = id == "out" && self.revision() % 2 == 1;
         held.then(|| Unavailable {
             reason: on_shelf("4"),
+            more: None,
             action: Some(Action {
                 label: Text::Key(TextKey::message("shelves-take")),
                 run: Invocation::bare(ZOOM_IN.as_str()),

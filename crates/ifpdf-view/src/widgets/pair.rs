@@ -1,7 +1,8 @@
 //! Two widgets on one line: the first at its own width at the
-//! left, the second to the right edge, or of a close pair [`CLOSE`] after the first, the lower of
-//! the two at the middle of the other; where the second would be cut or come nearer than [`GAP`],
-//! it stands [`GAP`] under the first, each as wide as the line.
+//! left, the second to the right edge, or of a close pair [`CLOSE`] after the first and of two
+//! beside each other [`GAP`] after it, the lower of the two at the middle of the other; where the
+//! second would be cut or come nearer than [`GAP`], it stands [`GAP`] under the first, each as wide
+//! as the line.
 
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
@@ -21,7 +22,8 @@ const CLOSE: f64 = 12.0;
 pub(crate) struct Pair {
     first: WidgetPod<dyn Widget>,
     second: WidgetPod<dyn Widget>,
-    close: bool,
+    /// Where the second stands after the first on one line; `None`: at the right edge.
+    after: Option<f64>,
 }
 
 /// The widths the two take where nothing cuts them.
@@ -40,21 +42,29 @@ impl Pair {
         Pair {
             first: first.to_pod(),
             second: second.to_pod(),
-            close: false,
+            after: None,
         }
     }
 
     /// The second [`CLOSE`] after the first, both in the middle of the line.
     pub(crate) fn close(self) -> Pair {
         Pair {
-            close: true,
+            after: Some(CLOSE),
+            ..self
+        }
+    }
+
+    /// The second [`GAP`] after the first, as buttons side by side stand.
+    pub(crate) fn beside(self) -> Pair {
+        Pair {
+            after: Some(GAP),
             ..self
         }
     }
 
     /// The least between the two on one line.
     fn gap(&self) -> f64 {
-        if self.close { CLOSE } else { GAP }
+        self.after.unwrap_or(GAP)
     }
 }
 
@@ -106,7 +116,7 @@ impl Widget for Pair {
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
         let [first, second] = whole!(self, ctx);
-        let (gap, close) = (self.gap(), self.close);
+        let (gap, after) = (self.gap(), self.after);
         let one = first + gap + second <= size.width;
         let mut y = 0.0;
         for (pod, width, right) in [
@@ -121,9 +131,9 @@ impl Widget for Pair {
             let height = ctx.compute_length(pod, auto, none, Axis::Vertical, Some(room.px()));
             let height = height.get();
             ctx.run_layout(pod, Size::new(room, height));
-            let x = match (one && right, close) {
-                (true, true) => first + gap,
-                (true, false) => size.width - width,
+            let x = match (one && right, after) {
+                (true, Some(_)) => first + gap,
+                (true, None) => size.width - width,
                 (false, _) => 0.0,
             };
             // On one line the lower of the two stands at the middle of the other.

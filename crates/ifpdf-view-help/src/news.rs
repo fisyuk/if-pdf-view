@@ -147,19 +147,17 @@ pub fn count_since(entries: &[Entry], since: u32) -> usize {
     entries.iter().filter(|e| e.after(since)).count()
 }
 
-/// The blocks of the page What's New, but for the entries of a module the program leaves out
-/// ([`Offer::news`](ifpdf_view_commands::Offer::news)): the count line of those it lists (when
-/// `cx.since` is set), the entries not in a build yet, then each build newest first, then the First preview; the entries that do not
-/// parse as notes of their errors.
+/// The blocks of the page What's New: the count line (when `cx.since` is set), the entries not in a
+/// build yet, then each build newest first, then the First preview; the entries that do not parse
+/// as notes of their errors.
 pub(crate) fn page(help: &Help, cx: &Context<'_>) -> Vec<Block<Span>> {
     let mut out = Vec::new();
     for problem in &help.entry_problems {
         out.push(Block::Note(vec![Span::plain(problem.to_string())]));
     }
-    let listed = |e: &&Entry| !help.entry_owners.contains_key(&e.name) || cx.offer.news(&e.name);
-    let entries: Vec<&Entry> = help.entries.iter().filter(listed).collect();
+    let entries = &help.entries;
     if let Some(since) = cx.since {
-        let number = entries.iter().filter(|e| e.after(since)).count();
+        let number = count_since(entries, since);
         out.push(Block::Paragraph(vec![Span::plain(cx.message_with(
             "help-news-since",
             &[("app", cx.app.to_string()), ("number", number.to_string())],
@@ -174,7 +172,6 @@ pub(crate) fn page(help: &Help, cx: &Context<'_>) -> Vec<Block<Span>> {
     builds.dedup_by_key(|(b, _)| *b);
     let undated: Vec<&Entry> = entries
         .iter()
-        .copied()
         .filter(|e| !e.first_preview() && e.dated.is_none())
         .collect();
     if !undated.is_empty() {
@@ -197,9 +194,7 @@ pub(crate) fn page(help: &Help, cx: &Context<'_>) -> Vec<Block<Span>> {
             push_entry(help, cx, entry, &mut out);
         }
     }
-    let first: Vec<&Entry> = (entries.iter().copied())
-        .filter(|e| e.first_preview())
-        .collect();
+    let first: Vec<&Entry> = (entries.iter()).filter(|e| e.first_preview()).collect();
     if !first.is_empty() {
         out.push(Block::Heading(vec![Span::plain(
             cx.message("help-news-first-preview"),

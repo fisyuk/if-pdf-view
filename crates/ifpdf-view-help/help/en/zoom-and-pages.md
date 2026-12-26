@@ -14,7 +14,9 @@ Set how large the page shows, go back to a place looked at before, and move from
 3. {cmd:view.place.previous} goes back to the place you looked at before, its page, zoom and turn included; {cmd:view.place.next} goes forward again.
 4. {cmd:view.page.previous}, {cmd:view.page.next}, {cmd:view.page.first} and {cmd:view.page.last} change the page; the {panel:view.pages} drawer shows every page in small to click.
 5. To go to a page by its number, type it into the field between the two page arrows of the toolbar and press {key:Enter}; the page count stands after the field.
-6. In the {panel:view.navigator} section, the frame over the whole page shows the part in the window: drag it to move, drag a rectangle to zoom to it, or turn the wheel over it.
+6. In the {panel:view.navigator} section (1), the frame over the whole page shows the part in the window: drag it to move, drag a rectangle to zoom to it, or turn the wheel over it.
+
+{scene:zoom-and-pages}
 
 ## Good to know
 

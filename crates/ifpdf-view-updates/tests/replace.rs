@@ -340,13 +340,22 @@ fn install(place: &Path, version: &str, number: u32) {
     }
 }
 
-/// The package of what the folder `made` holds.
+/// The package of what the folder `made` holds, made by the command that makes a real one;
+/// by `hdiutil` where this macOS has no such command. `hdiutil create` failed now and then on a busy
+/// Mac; without `-quiet` it says why.
 #[cfg(target_os = "macos")]
 fn pack(made: &Path, package: &Path) {
     let image = package.with_extension("dmg");
-    let mut create = Command::new("hdiutil");
-    create.args(["create", "-quiet", "-format", "UDZO", "-srcfolder"]);
-    tool(create.arg(made).arg(&image));
+    let mut create = Command::new("diskutil");
+    create.args(["image", "create", "from", "--format", "UDZO"]);
+    let ended = create.arg(made).arg(&image).output().unwrap();
+    if !ended.status.success() {
+        eprintln!("{create:?}: {ended:?}");
+        let _ = std::fs::remove_file(&image);
+        let mut create = Command::new("hdiutil");
+        create.args(["create", "-format", "UDZO", "-srcfolder"]);
+        tool(create.arg(made).arg(&image));
+    }
     std::fs::rename(image, package).unwrap();
 }
 

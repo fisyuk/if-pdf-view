@@ -2195,7 +2195,6 @@ command-acme-paint = Paint
     #[derive(Default)]
     pub(crate) struct Says {
         pub(crate) withheld: Vec<&'static str>,
-        pub(crate) unlisted: Vec<&'static str>,
         pub(crate) pages_of_view: Vec<&'static str>,
         /// The built-in extensions it names as it registers.
         pub(crate) built_in: Vec<&'static str>,
@@ -2225,6 +2224,7 @@ command-acme-paint = Paint
             let says = self.0.lock().expect("no panic held it");
             says.unavailable.contains(&id).then(|| Unavailable {
                 reason: ifpdf_view_commands::Text::Plain(WHY.to_string()),
+                more: None,
                 action: Some(ifpdf_view_commands::Action {
                     label: ifpdf_view_commands::Text::Plain("Show the List".to_string()),
                     run: listed(true),
@@ -2242,10 +2242,6 @@ command-acme-paint = Paint
 
         fn withheld(&self) -> Vec<&'static str> {
             self.0.lock().expect("no panic held it").withheld.clone()
-        }
-
-        fn unlisted(&self) -> Vec<&'static str> {
-            self.0.lock().expect("no panic held it").unlisted.clone()
         }
 
         fn pages_of_view(&self) -> Vec<&'static str> {

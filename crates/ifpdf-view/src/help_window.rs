@@ -2855,9 +2855,8 @@ mod tests {
 
     const NUMBERS: &[u8] = b"---\ncovers: tool:view.tape\nextension: acme.numbers\n---\n\
         # Numbers\n\nText.\n";
-    const NEWS: &[u8] = b"---\nkind: new\n---\n\n## en: Numbers\n\nQuuxes are counted.\n\n\
-        ## ru: Numbers\n\nQuuxes are counted.\n";
-    const ENTRY: &str = "ACME-1.md";
+    /// The title of [`crate::testing::acme::WINDOW`], which All Commands alone lists.
+    const BOARD: &str = "Board Window";
 
     /// What the page's sheet says, a text a line.
     fn said(harness: &mut TestHarness<HelpRoot>) -> Vec<String> {
@@ -2866,16 +2865,23 @@ mod tests {
             (sheet.widget.items.iter())
                 .filter_map(|item| match item {
                     Item::Text { runs, .. } => Some(words(runs)),
+                    Item::Row { cells, .. } => Some(
+                        cells
+                            .iter()
+                            .map(|cell| words(cell))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
                     _ => None,
                 })
                 .collect()
         })
     }
 
-    /// the window goes by what the program offers now. Open at What's New, the entry
-    /// left out goes at the refresh after, the scroll as it was; with the same offer nothing is built
-    /// anew. The first page of a window just made is chosen by the session's, and a page opened after
-    /// another offer leaves no index of the one before.
+    /// the window goes by what the program offers now. Open at All Commands, the
+    /// command left out goes at the refresh after, the scroll as it was; with the same offer nothing
+    /// is built anew. The first page of a window just made is chosen by the session's, and a page
+    /// opened after another offer leaves no index of the one before.
     #[test]
     fn the_window_follows_the_offer() {
         use crate::testing::acme;
@@ -2888,7 +2894,7 @@ mod tests {
                 ("en/numbers.md", NUMBERS),
                 ("ru/numbers.md", b"# Numbers\n\nText.\n"),
             ],
-            entries: &[(ENTRY, NEWS, 4_000_000_000, "2026-12-22")],
+            entries: &[],
             contents: &[(None, "numbers\n")],
         };
         let help: &'static Help = Box::leak(Box::new(Help::joined(&[added]).expect("it joins")));
@@ -2935,12 +2941,12 @@ mod tests {
             typed("");
             hits
         };
-        let has = |lines: &[String]| lines.iter().any(|line| line.contains("Quuxes"));
+        let has = |lines: &[String]| lines.iter().any(|line| line.contains(BOARD));
 
         let mut first = window(&shell);
         open(&shell, &mut first, "tool:view.tape");
         assert_eq!(first.1.page, "numbers", "the module's page");
-        open(&shell, &mut first, "whats-new");
+        open(&shell, &mut first, ifpdf_view_help::ALL_COMMANDS);
         first.0.mouse_move(Point::new(600.0, 300.0));
         first.0.mouse_wheel(Vec2::new(0.0, -200.0));
         let top = |window: &mut Window| {
@@ -2955,7 +2961,7 @@ mod tests {
         assert!(has(&said(&mut first.0)));
 
         provider.say(acme::Says {
-            unlisted: vec![ENTRY],
+            withheld: vec![acme::WINDOW],
             pages_of_view: vec![acme::ID],
             ..Default::default()
         });
@@ -2976,17 +2982,17 @@ mod tests {
 
         provider.say(acme::Says::default());
         shell.poll();
-        open(&shell, &mut second, "whats-new");
-        assert!(has(&find(&shell, &mut second, "quuxes")));
+        open(&shell, &mut second, ifpdf_view_help::ALL_COMMANDS);
+        assert!(has(&find(&shell, &mut second, "board window")));
         provider.say(acme::Says {
-            unlisted: vec![ENTRY],
+            withheld: vec![acme::WINDOW],
             ..Default::default()
         });
         shell.poll();
         open(&shell, &mut second, "start");
         round(&shell, &mut second);
         assert!(
-            !has(&find(&shell, &mut second, "quuxes")),
+            !has(&find(&shell, &mut second, "board window")),
             "an index before it"
         );
 

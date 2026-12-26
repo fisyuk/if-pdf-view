@@ -5434,6 +5434,7 @@ mod tests {
             let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
             held.then(|| ifpdf_view_commands::Unavailable {
                 reason: ifpdf_view_commands::Text::Plain("counted out".to_string()),
+                more: None,
                 action: None,
             })
         }

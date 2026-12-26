@@ -57,12 +57,6 @@ pub trait Availability: Send + Sync {
         Vec::new()
     }
 
-    /// The entries of What's New left out for a time, by their names among those a module adds to
-    /// the help; View's own stay whatever is named.
-    fn unlisted(&self) -> Vec<&'static str> {
-        Vec::new()
-    }
-
     /// The extensions whose pages of the help give way to View's now, for what both cover: beside
     /// those switched off or unavailable, which need no naming.
     fn pages_of_view(&self) -> Vec<&'static str> {
@@ -80,6 +74,8 @@ pub trait Availability: Send + Sync {
 pub struct Unavailable {
     pub reason: Text,
     pub action: Option<Action>,
+    /// A second way out, beside the first; without `action` it stands where the first would.
+    pub more: Option<Action>,
 }
 
 /// A button: its label and the registered command it runs.
@@ -105,8 +101,6 @@ pub struct Offer {
     away: BTreeSet<&'static str>,
     /// The extensions whose pages give way to View's.
     behind: BTreeSet<&'static str>,
-    /// The entries of What's New left out.
-    unlisted: BTreeSet<&'static str>,
 }
 
 impl Offer {
@@ -118,11 +112,6 @@ impl Offer {
     /// The extension's pages stand before View's for what both cover.
     pub fn pages(&self, extension: &str) -> bool {
         !self.behind.contains(extension)
-    }
-
-    /// The program leaves the entry in What's New. Asked of a module's entries alone.
-    pub fn news(&self, entry: &str) -> bool {
-        !self.unlisted.contains(entry)
     }
 }
 
@@ -173,7 +162,6 @@ impl Provider {
             absent: by.absent(),
             withheld: by.withheld(),
             withheld_formats: by.withheld_formats(),
-            unlisted: by.unlisted(),
             pages_of_view: by.pages_of_view(),
         }
     }
@@ -194,7 +182,6 @@ pub(crate) struct Lacking {
 struct LeftOut {
     withheld: BTreeSet<&'static str>,
     withheld_formats: BTreeSet<&'static str>,
-    unlisted: BTreeSet<&'static str>,
     pages_of_view: BTreeSet<&'static str>,
 }
 
@@ -204,7 +191,6 @@ struct Answers {
     absent: Vec<AbsentRow>,
     withheld: Vec<&'static str>,
     withheld_formats: Vec<&'static str>,
-    unlisted: Vec<&'static str>,
     pages_of_view: Vec<&'static str>,
 }
 
@@ -238,8 +224,7 @@ impl Session {
 
     /// What the answers leave out, but for the names passed by with a warning: a command or a
     /// format that is View's own, or of nobody, and an extension nobody registered. Whose a command
-    /// is goes by its owner, for a module's plain [`crate::Extension`] has no guest. Whose an entry
-    /// is only the help knows.
+    /// is goes by its owner, for a module's plain [`crate::Extension`] has no guest.
     fn left_out_of(&self, answers: &Answers) -> LeftOut {
         let taken = |point: &str, names: &[&'static str], known: &dyn Fn(&str) -> bool| {
             let names: BTreeSet<&'static str> = names.iter().copied().collect();
@@ -259,7 +244,6 @@ impl Session {
             withheld_formats: taken("withheld_formats", &answers.withheld_formats, &|id| {
                 self.format_withholdable(id)
             }),
-            unlisted: answers.unlisted.iter().copied().collect(),
             pages_of_view: taken("pages_of_view", &answers.pages_of_view, &|id| {
                 self.registered.contains(&id)
             }),
@@ -310,7 +294,6 @@ impl Session {
         Offer {
             away,
             behind: behind.collect(),
-            unlisted: left_out.unlisted.clone(),
         }
     }
 

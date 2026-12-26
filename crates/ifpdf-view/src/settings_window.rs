@@ -1450,7 +1450,7 @@ mod tests {
     use ifpdf_view_commands::log_rows::EVERY;
     use ifpdf_view_commands::{
         AbsentRow, Action, Availability, Display, GuestMaker, Invocation, MethodKind, Origin,
-        Refused, Registrar, SettingsTab, Text, Unavailable, ViewExtension, WindowId,
+        Refused, Registrar, SettingsTab, Text, Unavailable, ViewExtension, WindowId, WindowRequest,
     };
     use ifpdf_view_extension as wire;
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
@@ -1475,6 +1475,7 @@ mod tests {
     use crate::widgets::amount::{Amount, Typed};
     use crate::widgets::choice::Segment;
     use crate::widgets::elided::Elided;
+    use crate::widgets::pair::GAP;
     use crate::widgets::ruler::Ruler;
     use crate::widgets::tree::IconMark;
 
@@ -2022,9 +2023,18 @@ mod tests {
     struct Lacks;
 
     impl Lacks {
+        /// A button that asks for a page of the help.
+        fn help(label: &str) -> Action {
+            Action {
+                label: Text::Plain(label.to_string()),
+                run: run("help.show", json!({ "page": "keyboard-shortcuts" })),
+            }
+        }
+
         fn why(reason: &str, label: &str) -> Unavailable {
             Unavailable {
                 reason: Text::Plain(reason.to_string()),
+                more: None,
                 action: Some(Action {
                     label: Text::Plain(label.to_string()),
                     run: run("app.settings", json!({})),
@@ -2035,7 +2045,10 @@ mod tests {
 
     impl Availability for Lacks {
         fn unavailable(&self, id: &str) -> Option<Unavailable> {
-            (id == "second").then(|| Lacks::why("Not ready yet.", "Open Settings"))
+            (id == "second").then(|| Unavailable {
+                more: Some(Lacks::help("About Dots")),
+                ..Lacks::why("Not ready yet.", "Open Settings")
+            })
         }
 
         fn absent(&self) -> Vec<AbsentRow> {
@@ -2043,7 +2056,15 @@ mod tests {
                 id: "third".to_string(),
                 name: Text::Plain("Third Dots".to_string()),
                 author: "Example Author".to_string(),
-                why: Lacks::why("Not in this program.", "Learn More"),
+                why: Unavailable {
+                    more: Some(Lacks::help(
+                        "Read in the Help about Third Dots and What It Does",
+                    )),
+                    ..Lacks::why(
+                        "Not in this program.",
+                        "Learn More about the Extension Named Third Dots",
+                    )
+                },
             }]
         }
 
@@ -2057,6 +2078,8 @@ mod tests {
     /// lacks, with no switch: the reason in place of what it does, the button of its action under it.
     /// two with settings, one of them off and its button dimmed; the button makes a row no
     /// higher than one without.
+    /// a second button beside the first, under it where the two do not fit, in the window;
+    /// Tab goes from the first to it, and a press asks the help for its page.
     #[test]
     fn a_modules_rows_of_the_extensions_tab() {
         let mut registrar = Registrar::new();
@@ -2097,6 +2120,48 @@ mod tests {
         let [first, fourth, fifth] = [0, 1, 2].map(|at| tops[at + 1] - tops[at]);
         assert!((first - fourth).abs() < 0.5 && (fourth - fifth).abs() < 0.5);
         assert_render_snapshot!(bench.harness, "settings_5_extensions_module");
+
+        let [open, about, learn, read] = [
+            "Open Settings",
+            "About Dots",
+            "Learn More about the Extension Named Third Dots",
+            "Read in the Help about Third Dots and What It Does",
+        ]
+        .map(|label| button_of(&bench, label));
+        let [a, b, c, d] = [open, about, learn, read].map(|button| placed(&bench, button));
+        assert!((a.y0 - b.y0).abs() < 0.5, "{a:?} {b:?}");
+        assert!((b.x0 - a.x1 - GAP).abs() < 0.5, "{a:?} {b:?}");
+        assert!(d.y0 >= c.y1 && (d.x0 - c.x0).abs() < 0.5, "{c:?} {d:?}");
+        let wide = size(bench.shell.session()).0;
+        assert!([a, b, c, d].iter().all(|at| at.x1 <= wide), "{wide}");
+        assert!(bench.harness.render_root().focus_on(Some(open)));
+        press(&mut bench, Key::Named(NamedKey::Tab), Code::Tab);
+        assert_eq!(bench.harness.focused_widget_id(), Some(about));
+        let _ = bench.shell.take_requests();
+        let asked = run("help.show", json!({ "page": "keyboard-shortcuts" }));
+        assert_eq!(click(&mut bench, about), [asked]);
+        let help = WindowRequest::Help {
+            window: Some(bench.window),
+            page: Some("keyboard-shortcuts".to_string()),
+        };
+        assert_eq!(bench.shell.take_requests(), [help]);
+    }
+
+    /// The text button that says `label`.
+    fn button_of(bench: &Bench, label: &str) -> WidgetId {
+        fn find(widget: WidgetRef<'_, dyn Widget>, text: &str) -> Option<WidgetId> {
+            let says = |child: WidgetRef<'_, dyn Widget>| {
+                (child.downcast::<Label>()).is_some_and(|label| &**label.text() == text)
+            };
+            if widget.downcast::<masonry::widgets::Button>().is_some()
+                && widget.children().into_iter().any(says)
+            {
+                return Some(widget.id());
+            }
+            (widget.children().into_iter()).find_map(|child| find(child, text))
+        }
+        let root = bench.harness.root_widget();
+        find(root.as_dyn(), label).unwrap_or_else(|| panic!("a button {label}"))
     }
 
     /// The switch of the extension named `name` on the Extensions tab.
@@ -3898,15 +3963,22 @@ mod tests {
         }
 
         /// Says that "third" cannot be used, its button leading to the tab of "second".
-        struct Leads;
+        /// The rows of "third": its button leads to the tab of "second", the one beside it to the tab
+        /// given.
+        struct Leads(&'static str);
 
         impl Availability for Leads {
             fn unavailable(&self, id: &str) -> Option<Unavailable> {
+                let there = |tab: &str| run("app.settings", json!({ "tab": tab }));
                 (id == "third").then(|| Unavailable {
                     reason: Text::Plain("Not ready yet.".to_string()),
+                    more: Some(Action {
+                        label: Text::Plain("See the Shelf".to_string()),
+                        run: there(self.0),
+                    }),
                     action: Some(Action {
                         label: Text::Plain("Open Settings".to_string()),
-                        run: run("app.settings", json!({ "tab": "second.settings" })),
+                        run: there("second.settings"),
                     }),
                 })
             }
@@ -3937,7 +4009,7 @@ mod tests {
                 let (mut bench, [_, second]) = shelves_with(json!({}), |r, _| {
                     (r.guest_module(Arc::new(|| Box::new(Own("third", "Third Dots")))))
                         .expect("the third registers");
-                    (r.availability(Arc::new(Leads))).expect("one a program");
+                    (r.availability(Arc::new(Leads("second.settings")))).expect("one a program");
                 });
                 command(&mut bench, "app.extensions", json!({}));
                 bench.harness.mouse_move((360.0, 300.0));
@@ -3967,19 +4039,22 @@ mod tests {
             }
         }
 
-        /// The button of an extension that cannot be used, leading to the tab of another one: while
-        /// that one is off the button is dimmed, over the words `app.settings` refuses by, and a
-        /// press runs nothing; on, it opens the tab.
+        /// The buttons of an extension that cannot be used, each leading to the tab of another one:
+        /// while that one is off its button is dimmed, over the words `app.settings` refuses by, and
+        /// a press runs nothing; on, it opens the tab.
         #[test]
         fn a_button_to_the_tab_of_an_extension_that_is_off() {
-            let (mut bench, _) = shelves_with(json!({}), |r, _| {
-                (r.guest_module(Arc::new(|| Box::new(Own("third", "Third Dots")))))
-                    .expect("the third registers");
-                (r.availability(Arc::new(Leads))).expect("one a program");
-            });
-            command(&mut bench, "app.extensions", json!({}));
-            let turn = |bench: &mut Bench, on: bool| {
-                command(bench, "app.extension", json!({ "id": "second", "on": on }));
+            let leading = |more: &'static str| {
+                let (mut bench, _) = shelves_with(json!({}), |r, _| {
+                    (r.guest_module(Arc::new(|| Box::new(Own("third", "Third Dots")))))
+                        .expect("the third registers");
+                    (r.availability(Arc::new(Leads(more)))).expect("one a program");
+                });
+                command(&mut bench, "app.extensions", json!({}));
+                bench
+            };
+            let turn = |bench: &mut Bench, id: &str, on: bool| {
+                command(bench, "app.extension", json!({ "id": id, "on": on }));
                 // Its tab comes or goes, and with it a line of the tabs over the rows: to their end.
                 bench.harness.mouse_move((360.0, 300.0));
                 bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
@@ -3987,22 +4062,51 @@ mod tests {
                 let button = bench.harness.get_widget_with_id(button);
                 (button.id(), button.ctx().is_disabled())
             };
+            let words = |bench: &mut Bench, tab: &str| {
+                let there = run("app.settings", json!({ "tab": tab }));
+                let refused = (bench.shell.try_run(bench.window, there)).expect_err("off");
+                let language = bench.shell.session().language();
+                bench.shell.texts().error(&language, &refused)
+            };
+            let beside_dimmed = |bench: &Bench| {
+                let beside = button_of(bench, "See the Shelf");
+                bench.harness.get_widget_with_id(beside).ctx().is_disabled()
+            };
+            let said = |bench: &Bench, words: &str| {
+                texts(bench).iter().filter(|text| *text == words).count()
+            };
 
-            let (button, dimmed) = turn(&mut bench, false);
+            // Each button by its own command; the reasons in the buttons' order.
+            let mut bench = leading("first.settings");
+            let (button, dimmed) = turn(&mut bench, "second", false);
             assert!(dimmed, "the tab it opens is of an extension that is off");
-            let there = run("app.settings", json!({ "tab": "second.settings" }));
-            let refused = (bench.shell.try_run(bench.window, there.clone())).expect_err("off");
-            let language = bench.shell.session().language();
-            let words = bench.shell.texts().error(&language, &refused);
-            assert!(texts(&bench).contains(&words), "{words}");
+            assert!(!beside_dimmed(&bench), "its own tab is of one that is on");
+            let second = words(&mut bench, "second.settings");
+            assert_eq!(said(&bench, &second), 1, "{second}");
             assert_eq!(click(&mut bench, button), []);
             assert_eq!(bench.state.tab, SettingsTab::Extensions);
 
-            let (button, dimmed) = turn(&mut bench, true);
+            turn(&mut bench, "first", false);
+            assert!(beside_dimmed(&bench));
+            let first = words(&mut bench, "first.settings");
+            let reasons: Vec<String> = (texts(&bench).into_iter())
+                .filter(|text| *text == second || *text == first)
+                .collect();
+            assert_eq!(reasons, [second.clone(), first]);
+
+            let (button, dimmed) = turn(&mut bench, "second", true);
             assert!(!dimmed, "on");
-            assert!(!texts(&bench).contains(&words), "{words}");
+            assert!(!texts(&bench).contains(&second), "{second}");
+            let there = run("app.settings", json!({ "tab": "second.settings" }));
             assert_eq!(click(&mut bench, button), [there]);
             assert_eq!(bench.state.tab, SettingsTab::Module("second.settings"));
+
+            // Both refused by the same: said once.
+            let mut bench = leading("second.settings");
+            turn(&mut bench, "second", false);
+            assert!(beside_dimmed(&bench));
+            let second = words(&mut bench, "second.settings");
+            assert_eq!(said(&bench, &second), 1, "{second}");
         }
 
 

@@ -13303,21 +13303,29 @@ pub(crate) mod tests {
         }
 
 
+
         let title = |bench: &Bench| {
             let drawer = bench.harness.get_widget(DRAWER).id();
             let label = under::<Elided>(bench, drawer).into_iter().find(|id| {
-                label_text(&bench.harness.get_widget_with_id(*id)).as_deref() == Some("Краски")
+                label_text(&bench.harness.get_widget_with_id(*id)).as_deref()
+                    == Some("Свойства красок")
             });
             rect(bench, label.expect("the drawer's title")).width()
         };
-        let least = title(&bench);
+        run(
+            &mut bench,
+            WINDOW_WIDTH.as_str(),
+            json!({ "place": "drawer", "width": 178 }),
+        );
+        pump(&mut bench);
+        let wide = title(&bench);
         run(
             &mut bench,
             WINDOW_WIDTH.as_str(),
             json!({ "place": "drawer", "width": ifpdf_view_commands::DRAWER_WIDTH[0] }),
         );
         pump(&mut bench);
-        assert_eq!(least, title(&bench), "the title cut at 160");
+        assert_eq!(wide, title(&bench), "the title cut at 178");
 
         // A remark has no name row: Cyan's, given a solidity, right under its value.
         let file = File::new("inks", &ifpdf_view_document::testing::inks_pdf());

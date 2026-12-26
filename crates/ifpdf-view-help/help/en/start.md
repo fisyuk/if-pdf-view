@@ -12,6 +12,8 @@ ifPDF View shows a production PDF for print and checks it: its inks and layers, 
 2. Find your way around the toolbar, the panels and the status line: {page:the-window}.
 3. Turn on a check in the {panel:view.quality} section: {page:quality-control}.
 
+{scene:start}
+
 ## Good to know
 
 - View changes nothing in your file. Hiding an ink, changing its display color or the substrate changes only what the screen shows.

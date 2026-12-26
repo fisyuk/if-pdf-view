@@ -1,0 +1,7 @@
+# Total Ink Coverage on: the label's patch over the limit marked, the limit named in the status line.
+sample label
+window 900 600
+run check.pick {"id":"view.coverage","on":true}
+crop window
+alt en A label with Total Ink Coverage on: the black patch over the limit is marked red, and the status line names the limit.
+alt ru Этикетка с включённой проверкой «Сумма красок»: чёрная плашка сверх лимита отмечена красным, лимит назван в строке состояния.

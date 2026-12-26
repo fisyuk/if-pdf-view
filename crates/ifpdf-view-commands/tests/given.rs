@@ -202,6 +202,7 @@ impl Availability for Lacks {
     fn unavailable(&self, id: &str) -> Option<Unavailable> {
         (*self.0.lock().unwrap() == Some(id)).then(|| Unavailable {
             reason: Text::Plain("not here".to_string()),
+            more: None,
             action: None,
         })
     }
@@ -263,6 +264,7 @@ impl Availability for Reads {
         self.note("unavailable");
         (id == PLANS && !self.found.load(Ordering::SeqCst)).then(|| Unavailable {
             reason: Text::Plain("not here".to_string()),
+            more: None,
             action: None,
         })
     }
@@ -279,11 +281,6 @@ impl Availability for Reads {
 
     fn withheld_formats(&self) -> Vec<&'static str> {
         self.note("withheld_formats");
-        Vec::new()
-    }
-
-    fn unlisted(&self) -> Vec<&'static str> {
-        self.note("unlisted");
         Vec::new()
     }
 
@@ -840,13 +837,12 @@ fn a_file_of_the_start_meets_what_the_provider_read() {
 /// session again, or asked again at a new revision, it only answers.
 #[test]
 fn a_provider_begins_once_and_first() {
-    const ANSWERS: [&str; 7] = [
+    const ANSWERS: [&str; 6] = [
         "revision",
         "unavailable",
         "absent",
         "withheld",
         "withheld_formats",
-        "unlisted",
         "pages_of_view",
     ];
     let reads = Reads::new("kept");

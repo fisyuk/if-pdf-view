@@ -1298,6 +1298,7 @@ impl Availability for Found {
         let held = self.0.lock().expect("its state").held.contains(&id);
         held.then(|| Unavailable {
             reason: Text::Plain("counted out".to_string()),
+            more: None,
             action: None,
         })
     }

@@ -1,0 +1,8 @@
+# The label at 300 %: the frame in the Navigator section shows the part in the window.
+sample label
+window 900 600
+run view.zoom.set {"percent":300}
+crop window
+callout 1 section view.navigator
+alt en A label shown at 300 %; in the Navigator section (1) a frame on the small page marks the part that is in the window.
+alt ru Этикетка в масштабе 300 %: в разделе «Навигатор» (1) рамка на уменьшенной странице отмечает часть, видную в окне.

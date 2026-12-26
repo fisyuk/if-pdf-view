@@ -543,49 +543,6 @@ fn news() {
     assert_eq!(kept, Some(12));
 }
 
-/// a module's entry the program leaves out is neither on the page nor in its count nor
-/// in the search; a name of View's own entry is passed by.
-#[test]
-fn news_left_out() {
-    let help = Help::joined(&[plans(&[(None, "plans\n")])]).expect("they join");
-    let of_view = (Help::builtin().entries().iter())
-        .find(|entry| !entry.first_preview())
-        .expect("an entry of View");
-    let of_view: (&'static str, &str) = (&of_view.name, &of_view.en.0);
-    let (registrar, offer) = offered(
-        Says {
-            unlisted: vec!["WORKS-1.md", of_view.0],
-            ..Says::default()
-        },
-        true,
-    );
-    let everything = Offer::default();
-    for (offer, listed) in [(&everything, true), (&offer, false)] {
-        let cx = Context {
-            offer,
-            since: Some(NUMBER - 1),
-            ..cx(&registrar, Language::ENGLISH, Platform::Linux)
-        };
-        let page = help.page(WHATS_NEW, &cx);
-        let text = |block: &Block<Span>| match block {
-            Block::Paragraph(spans) => spans_text(spans),
-            _ => String::new(),
-        };
-        let has = |part: &str| page.blocks.iter().any(|block| text(block).contains(part));
-        assert_eq!(has("Loads."), listed);
-        assert!(has(of_view.1), "View's own stays");
-        let number = usize::from(listed).to_string();
-        let count = [("app", APP.to_string()), ("number", number)];
-        assert_eq!(
-            text(&page.blocks[0]),
-            cx.message_with("help-news-since", &count)
-        );
-        let hits = Index::new(&help, &cx).find("loads");
-        let found = hits.iter().any(|hit| hit.page == WHATS_NEW);
-        assert_eq!(found, listed, "{hits:?}");
-    }
-}
-
 const PLANS: &[u8] = b"---\ncovers: cmd:works.load\nrelated: inks\nwords: blueprint\n---\n\
     # Plans\n\nA plan is loaded.\n";
 const PLANS_RU: &[u8] = "# Планы\n\nПлан загружается.\n".as_bytes();
@@ -847,7 +804,6 @@ impl wire::Guest for Numbers {
 struct Says {
     unavailable: bool,
     withheld: Vec<&'static str>,
-    unlisted: Vec<&'static str>,
     pages_of_view: Vec<&'static str>,
 }
 
@@ -855,6 +811,7 @@ impl Availability for Says {
     fn unavailable(&self, _id: &str) -> Option<Unavailable> {
         self.unavailable.then(|| Unavailable {
             reason: Text::Plain("not here".to_string()),
+            more: None,
             action: None,
         })
     }
@@ -865,10 +822,6 @@ impl Availability for Says {
 
     fn withheld(&self) -> Vec<&'static str> {
         self.withheld.clone()
-    }
-
-    fn unlisted(&self) -> Vec<&'static str> {
-        self.unlisted.clone()
     }
 
     fn pages_of_view(&self) -> Vec<&'static str> {

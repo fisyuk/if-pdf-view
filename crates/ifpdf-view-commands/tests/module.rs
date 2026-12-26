@@ -614,6 +614,7 @@ impl Availability for Till {
                 key: TextKey::message("shop-shelf"),
                 args: vec![("shelf", "4".to_string())],
             },
+            more: None,
             action: self.action.map(|id| Action {
                 label: Text::Key(TextKey::message("shop-name")),
                 run: Invocation::bare(id),

@@ -9,10 +9,12 @@ The {panel:view.ink.details} drawer tells what the file says about each ink: its
 
 ## How to use
 
-1. Open {panel:view.ink.details} from the left edge.
-2. Read the file's ink list and print order.
-3. Unfold an ink to see its kind, its printing method, if it has one, its alternate color and where it comes from, how many different definitions the file holds, its solidity, its place in the print order and the pages it is on.
-4. Under **Screening**, read each page's angle, ruling in lpi and dot shape for that ink.
+1. Open {panel:view.ink.details} (1) from the left edge.
+2. Find the ink: each one has a block of its own, and the number at the right of its name is its place in the print order.
+3. Read the lines under the name: the ink's kind, where its color on the screen comes from and the pages it is on. More lines stand there when there is something to tell: **Printing method**, **Alternate** (the alternate color), **Definitions** (how many different ones the file holds) and **Solidity**.
+4. Where the file sets the screening, read **Angle**, **Ruling** in lpi and **Dot shape** for the current page.
+
+{scene:ink-details}
 
 ## Good to know
 
