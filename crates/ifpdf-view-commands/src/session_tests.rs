@@ -1930,13 +1930,15 @@ fn block(lines: &[String], name: &str) -> Vec<String> {
 
 /// the words of the status line and the file's facts name the
 /// profile the picture goes through: the output intent's where it is fit, else the built-in one
-/// (`info_pdf`'s profile is a header and a description).
+/// (`info_pdf`'s profile is a header and a description). In Document the mark of the file's own has a
+/// row of its own under the name.
 #[test]
 fn the_words_name_the_profile_of_the_picture() {
     use ifpdf_view_document::testing::{cmyk_profile, info_pdf, printed_pdf};
     use ifpdf_view_extension::{Answer, Info, IntentUnused, Query, Simulation};
     let folder = Folder::new("t5-picture-profile");
     let mut bench = Bench::new(Stub::new(A4, false), 2);
+    (bench.registrar.give_points(&mut bench.session)).expect("View's points hold");
     let one = bench.window;
     let own = Simulation::Own {
         description: Some("Newsprint".into()),
@@ -1944,14 +1946,25 @@ fn the_words_name_the_profile_of_the_picture() {
     let built_in = Simulation::BuiltIn {
         reason: Some(IntentUnused::Damaged),
     };
-    for (name, pdf, status, simulation) in [
+    for (name, pdf, status, simulation, rows) in [
         (
             "own.pdf",
             printed_pdf(Some(cmyk_profile("Newsprint"))),
             "status-preview-own",
             own,
+            ["Simulation profile", "  Newsprint", "  output intent"],
         ),
-        ("damaged.pdf", info_pdf(), "status-preview", built_in),
+        (
+            "damaged.pdf",
+            info_pdf(),
+            "status-preview",
+            built_in,
+            [
+                "Simulation profile",
+                "  ISO Coated v2 (built-in)",
+                "Output intent not used: damaged",
+            ],
+        ),
     ] {
         bench.open(&folder.file(name, &pdf));
         bench.session.settle(&bench.jobs);
@@ -1962,6 +1975,8 @@ fn the_words_name_the_profile_of_the_picture() {
             other => panic!("{name}: {other:?}"),
         };
         assert_eq!(facts.simulation, simulation, "{name}");
+        let document = bench.document(one).0;
+        assert!(holds(&document, &rows), "{name}: {document:#?}");
     }
 }
 

@@ -40,7 +40,7 @@ use masonry::widgets::{Checkbox, Flex, Label};
 use tracing::{Span, trace_span};
 
 use crate::content::{self, Bound};
-use crate::frame::{Focus, areas, closing_run, field_chord, step_run, stepped, typed_run};
+use crate::frame::{Focus, areas, closing_run, field_chord, of_field, step_in, stepped, typed_run};
 use crate::view::Tree;
 use crate::widgets::amount::{Amount, AmountAct, Typed};
 use crate::widgets::choice::Choice;
@@ -1091,29 +1091,17 @@ pub(crate) fn gives_key(
 ) -> Option<(Chord, KeyEvent)> {
     state.field?;
     (crate::keys::of(event).filter(|(chord, _)| takes_key(state, *chord).is_some()))
-        .or_else(|| stepped(field_bound(state), event))
+        .or_else(|| stepped(of_field(state.bound(), state.field), event))
         .or_else(|| field_chord(event, bound))
 }
 
-/// The bindings of the field in use.
-fn field_bound(state: &State) -> impl Iterator<Item = &Bound> {
-    (state.bound.iter())
-        .filter(|(id, _)| Some(*id) == state.field)
-        .map(|(_, bound)| bound)
-}
-
-/// What a step of the number of the field in use runs ([`step_run`]), a text typed in it dropped;
-/// the focus stays in the field. None where `chord` is no step of it.
+/// What a step of the number of the field in use runs, by [`step_in`].
 pub(crate) fn step(
     tree: &mut impl Tree,
     state: &State,
     chord: Chord,
 ) -> Option<Option<Invocation>> {
-    let run = step_run(field_bound(state), chord)?;
-    tree.edit_id(state.field?, |mut field| {
-        Amount::restore(&mut field.downcast::<Amount>());
-    });
-    Some(run)
+    step_in(tree, state.bound(), state.field, chord)
 }
 
 /// The field that took the focus scrolled into view: the toolkit asks the

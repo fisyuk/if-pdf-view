@@ -695,9 +695,10 @@ impl Shell {
         self.session.set_sandbox(sandbox);
     }
 
-    /// The command for a terminal that shows the program the file the window's opening did not find.
-    /// Made here from the opening's own word and the sandbox's id alone: a person pastes it, so no
-    /// text of a message, which an extension may tell, comes near it.
+    /// The command for a terminal that shows the program the file the window's opening did not find, or
+    /// the files of a group ([`Session::lacking`]). Made here from the opening's own word and the
+    /// sandbox's id alone: a person pastes it, so no text of a message, which an extension may tell,
+    /// comes near it.
     fn command(&self, window: WindowId) -> Option<String> {
         let place = match self.session.lacking(window)? {
             FilePermission::Home => "home",

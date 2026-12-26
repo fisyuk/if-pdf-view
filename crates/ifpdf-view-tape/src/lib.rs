@@ -96,14 +96,14 @@ pub fn inside(device: [f64; 6], stage: [f64; 4], u: [f64; 2]) -> bool {
         && (top - EPSILON..=bottom + EPSILON).contains(&y)
 }
 
-/// The angle's text, two decimals: "32.96", "0.00", "180.00"; negated when `clockwise`, keeping
-/// 180.00; never "-0.00" or "-180.00".
+/// The angle's text, two decimals: "32.96", "0.00", "180.00", a negative one with "−", as the number
+/// fields write it: "−32.96"; negated when `clockwise`, keeping 180.00; never "−0.00" or "−180.00".
 pub fn angle_text(angle: f64, clockwise: bool) -> String {
     let angle = if clockwise { -angle } else { angle };
     let text = format!("{angle:.2}");
-    match text.as_str() {
-        "-0.00" => "0.00".to_string(),
-        "-180.00" => "180.00".to_string(),
-        _ => text,
+    match text.strip_prefix('-') {
+        None => text,
+        Some(size @ ("0.00" | "180.00")) => size.to_string(),
+        Some(size) => format!("−{size}"),
     }
 }

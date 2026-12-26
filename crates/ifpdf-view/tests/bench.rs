@@ -1682,14 +1682,14 @@ fn a_negative_number_typed() {
 }
 
 /// the steps of a field with a range go across 0 and stop at its ends, where they run
-/// nothing. A panel's own window gives its field no steps.
+/// nothing; so in every window.
 #[test]
 fn steps_within_a_range() {
     let shared = Stocked::default();
     let [small, large] = STEP;
     let (up, down) = ((Key::Up, false), (Key::Down, false));
     let (far_up, far_down) = ((Key::Up, true), (Key::Down, true));
-    for place in [Place::Drawer, Place::Settings] {
+    for place in [Place::Drawer, Place::Own, Place::Settings] {
         let mut bench = degrees(&shared, Some([-180.0, 180.0]));
         let ran = in_field(&mut bench, place, 1.0, "", &[down, down, up, up]);
         let under = 1.0 - small;
@@ -1701,6 +1701,34 @@ fn steps_within_a_range() {
             let ran = in_field(&mut bench, place, from, "", &keys);
             assert_eq!(ran, [end], "{place:?}, from {from}");
         }
+    }
+}
+
+/// a step of the size, in every window it stands in, drops a text typed and not entered and
+/// leaves the focus in the field: the next step goes on, and leaving the field runs nothing.
+#[test]
+fn a_step_drops_a_text_typed() {
+    let shared = Stocked::default();
+    let [small, large] = STEP;
+    for place in [Place::Drawer, Place::Own, Place::Settings] {
+        let mut bench = degrees(&shared, Some([-180.0, 180.0]));
+        macro_rules! act {
+            ($window:expr) => {{
+                let window = &mut $window;
+                window.click(one(&window.find("stock.size", &json!({}))));
+                window.type_text("70");
+                window.key(Key::Up);
+                window.key_by(Key::Up, true);
+                window.key(Key::Tab);
+            }};
+        }
+        match place {
+            Place::Drawer => act!(bench),
+            Place::Own => act!(bench.panel_window(STOCK).expect("it is open")),
+            Place::Settings => act!(bench.settings().expect("it is open")),
+        }
+        let up = 10.0 + small;
+        assert_eq!(sizes(&mut bench), [up, up + large], "{place:?}");
     }
 }
 

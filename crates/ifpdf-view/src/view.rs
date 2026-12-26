@@ -729,24 +729,49 @@ pub(crate) mod tests {
         Some(ifpdf_view_commands::Sandbox::new(info, home))
     }
 
+    /// Opens the files as one act of the person, each document after the first in a window of its own.
+    #[cfg(unix)]
+    fn open_together(bench: &mut (TestHarness<Flex>, Shell, WindowId), files: &[&str]) {
+        use crate::shell::OpenFrom;
+        use crate::shell::groups::Came;
+        let (shell, window, from) = (&mut bench.1, bench.2, OpenFrom::Dialog);
+        let paths = files.iter().map(std::path::PathBuf::from).collect();
+        let group = shell.group(window, Came::new(paths, from));
+        let mut together = shell.open_here(window, &group);
+        let mut empty = group.here.is_empty();
+        for part in &group.parts {
+            let made = !std::mem::take(&mut empty);
+            let of = if made { shell.open_window() } else { window };
+            shell.open_part(of, made, part, from, &mut together);
+        }
+        shell.keep(together);
+    }
+
     /// A path not found in Flatpak, in both languages: with a command for a home file and for one on
     /// another disk, each on one line, that its button copies; without one, and where the file is just
-    /// not there, no button is left to press.
+    /// not there, no button is left to press. Several files opened together have one message and one
+    /// command.
     #[cfg(unix)]
     #[test]
     fn a_path_not_found_in_flatpak() {
         let id = "app.ifpdf.view";
         let home = "/home/anna/Jobs/label.pdf";
-        let cases = [
-            ("home", home, "", Some("home")),
-            ("disk", "/mnt/jobs/label.pdf", "", Some("host")),
-            ("tmp", "/tmp/jobs/label.pdf", "", None),
-            ("absent", home, "home:ro", None),
+        let cases: [(_, &[&str], _, _); 5] = [
+            ("home", &[home], "", Some("home")),
+            ("disk", &["/mnt/jobs/label.pdf"], "", Some("host")),
+            ("tmp", &["/tmp/jobs/label.pdf"], "", None),
+            ("absent", &[home], "home:ro", None),
+            (
+                "several",
+                &[home, "/home/anna/Jobs/box.pdf"],
+                "",
+                Some("home"),
+            ),
         ];
         let mut bench = bench(Arc::new(EngineRender), 1.0);
-        for (case, path, filesystems, place) in cases {
+        for (case, files, filesystems, place) in cases {
             bench.1.set_sandbox(sandbox(id, filesystems));
-            bench.1.run(bench.2, Invocation::open_path(path));
+            open_together(&mut bench, files);
             pump(&mut bench);
             assert_render_snapshot!(bench.0, &format!("flatpak_{case}"));
             assert_eq!(bench.1.take_copy(), None);

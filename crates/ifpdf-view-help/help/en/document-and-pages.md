@@ -25,7 +25,7 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 
 ## Good to know
 
-- Simulation profile is the CMYK profile that the picture of the page and the ink values go through. View takes the one embedded in the file's output intent, marked (output intent); of several output intents, a PDF/X one with a CMYK profile goes first. If none is usable, it takes ISO Coated v2 (built-in). A name too long for the drawer ends in "…", and the mark after it is cut off with it.
+- Simulation profile is the CMYK profile that the picture of the page and the ink values go through. View takes the one embedded in the file's output intent, marked “output intent” on the line under its name; of several output intents, a PDF/X one with a CMYK profile goes first. If none is usable, it takes ISO Coated v2 (built-in). A name too long for the drawer ends in "…"; the mark under it stays in view.
 - Output intent not used: gives the reason the file's profile is passed over: no embedded profile, profile outside the file, a color space other than CMYK, too large or damaged. A file without an output intent has no such line.
 - Through the file's profile, RGB, Lab and ICC-based colors are converted to its printing condition, so their ink values differ from those through ISO Coated v2. An object tagged with that same profile keeps its numbers. DeviceCMYK, DeviceGray and spot values stay as the file has them, with two exceptions where they can differ: DeviceCMYK for which the file sets a DefaultCMYK color space with another profile, and objects inside a transparency group of another color space.
 - With the file's profile the status line says "sRGB preview by the output intent, not color-managed": the screen is still no proof of color.

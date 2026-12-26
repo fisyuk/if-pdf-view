@@ -2089,14 +2089,20 @@ impl Driver {
         }
     }
 
-    /// What a step of the number of the settings window's field in use runs, if `chord` is one.
+    /// What a step of the number of the field in use of a panel's own window or of the settings
+    /// window runs, if `chord` is one.
     fn step_of(
         &self,
         id: WindowId,
         chord: Chord,
         ctx: &mut DriverCtx<'_>,
     ) -> Option<Option<Invocation>> {
-        crate::settings_window::step(ctx.render_root(id), self.settings.get(&id)?, chord)
+        let root = ctx.render_root(id);
+        match self.kinds.fields(id) {
+            Fields::Panel => crate::panel_window::step(root, self.panels.get(&id)?, chord),
+            Fields::Settings => crate::settings_window::step(root, self.settings.get(&id)?, chord),
+            Fields::Document | Fields::Help | Fields::Nobody => None,
+        }
     }
 
     /// The signal of a key the window's field in use gives away before Masonry sees it, if it does.
@@ -3006,7 +3012,8 @@ impl Driver {
         false
     }
 
-    /// Runs what the Help window asks for, if it asks for anything ([`Driver::run_from`]).
+    /// Runs what an application window or a panel's own asks for, if it asks for anything
+    /// ([`Driver::run_from`]).
     fn run_asked(&mut self, id: WindowId, run: Option<Invocation>, ctx: &mut DriverCtx<'_>) {
         if let Some(run) = run {
             let command = run.id.clone();

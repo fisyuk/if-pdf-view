@@ -30,6 +30,7 @@ For a file elsewhere, such as on another disk, it has host:ro in place of home:r
 
 - For a file outside your home folder give the whole path, until View has the host:ro permission. With a short path View cannot tell which folder you are in, and offers the command for the home folder, which does not open that file.
 - No such command opens a file in /tmp or in a system folder such as /etc: open it with {menu:file.open} or from the file manager.
+- When Flatpak keeps View from several files opened together, the message names them all with the same reason, and one command serves them all. If one of them failed for another reason or is in /tmp or a system folder, or if they need different permissions, as a file in your home folder and one on another disk do, the message only names them after “Did not open:”, with no command.
 - The command and its button are only in the window without a document. With a document open, take the command from this page.
 - When View already has the permission and still does not find the file, it says only that the file was not found: check the path.
 - Updates install as before with the permission.
@@ -73,7 +74,7 @@ When {cmd:app.prepare} is on in {page:settings}, as it is at first, View draws t
 - On Windows and Linux, when the running View does not answer, as when it hangs, the file opens after a few seconds in another View, in a window of its own.
 - A View run as administrator on Windows takes no files from the file manager: they open in another View.
 - Before more than ten documents open at once, View asks, for example “Open 11 documents?”. Open opens them all; Cancel or {key:Escape} opens none of them.
-- When some of the files opened together do not open, a message in the window in front names them after “Did not open:”. When just one file fails to open, the message gives the reason, as for a file opened alone.
+- When some of the files opened together do not open, a message in the window in front names them after “Did not open:”. When just one file fails to open, the message gives the reason, as for a file opened alone. With Flatpak the message for several files can differ, as described above.
 - While {check:view.flexo} is on, a curve file dropped together with documents goes to it, and the documents open as they do without the curve.
 - View never writes to the file it shows.
 - A file that cannot be opened gives a message in {panel:view.messages}, never a crash.

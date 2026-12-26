@@ -2718,6 +2718,31 @@ pub(crate) fn step_run<'a>(
     Some(run.flatten())
 }
 
+/// Of the bindings `bound` of the Settings window or a panel's own, those of its field in use.
+pub(crate) fn of_field<'a>(
+    bound: impl Iterator<Item = (WidgetId, &'a Bound)>,
+    field: Option<WidgetId>,
+) -> impl Iterator<Item = &'a Bound> {
+    let own = bound.filter(move |(id, _)| Some(*id) == field);
+    own.map(|(_, bound)| bound)
+}
+
+/// What a step of the number of `field`, the field in use of the Settings window or a panel's own
+/// among `bound`, runs ([`step_run`]), a text typed in it dropped; the focus stays in the field. None
+/// where `chord` is no step of it.
+pub(crate) fn step_in<'a>(
+    tree: &mut impl Tree,
+    bound: impl Iterator<Item = (WidgetId, &'a Bound)>,
+    field: Option<WidgetId>,
+    chord: Chord,
+) -> Option<Option<Invocation>> {
+    let run = step_run(of_field(bound, field), chord)?;
+    tree.edit_id(field?, |mut field| {
+        Amount::restore(&mut field.downcast::<Amount>());
+    });
+    Some(run)
+}
+
 /// Whether the registry or a tool binds a chord, its extension on.
 pub(crate) fn bound_chord(shell: &Shell, chord: Chord) -> bool {
     let registrar = shell.registrar();
@@ -4667,6 +4692,29 @@ pub(crate) mod tests {
 
         fn register(&self, r: &mut Registrar) -> Result<(), Error> {
             r.panel(Box::new(FullDrawer))
+        }
+    }
+
+    /// Document at the drawer's first width, of a file whose own profile has a name longer than
+    /// a line: the mark stands whole under the name cut short, in both languages.
+    #[test]
+    fn the_mark_of_the_files_own_profile() {
+        use ifpdf_view_document::testing::{cmyk_profile, printed_pdf};
+        let name = "Offset on uncoated wood-free paper, 60 lines per cm, positive plates";
+        let file = File::new("own-profile", &printed_pdf(Some(cmyk_profile(name))));
+        let mut bench = bench(Arc::new(OwnPage), 1200, 640);
+        open(&mut bench, &file);
+        run(
+            &mut bench,
+            WINDOW_DRAWER.as_str(),
+            json!({ "id": "view.document" }),
+        );
+        for language in ["en", "ru"] {
+            run(&mut bench, "app.language", json!({ "language": language }));
+            let place = rect(&bench, bench.harness.get_widget(DRAWER_SCROLL).id());
+            let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("screenshots");
+            let name = format!("info_own_profile_{language}");
+            testing::Picture::of(&mut bench.harness, place).check(&folder, &name);
         }
     }
 

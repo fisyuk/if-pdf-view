@@ -756,6 +756,12 @@ impl PanelBench<'_> {
             own.harness.process_access_event(frame::expand(field));
             return self.settle();
         }
+        if let Some(run) = panel_window::step(&mut own.harness, &own.state, chord) {
+            if let Some(run) = run {
+                shell.run(self.bench.window, run);
+            }
+            return self.settle();
+        }
         let typed = panel_window::closing(&mut own.harness, &own.state, shell.session());
         if self.bench.app_chord(typed, chord, &key) {
             let (bench, panel) = (&mut *self.bench, self.panel);
@@ -1233,14 +1239,14 @@ fn shifted(typed: &str) -> String {
 
 /// A picture of a section, without its opacity.
 #[derive(PartialEq)]
-struct Picture {
+pub(crate) struct Picture {
     size: [u32; 2],
     rgb: Vec<u8>,
 }
 
 impl Picture {
     /// What stands in `place` of a window.
-    fn of<R: Widget>(harness: &mut TestHarness<R>, place: Rect) -> Picture {
+    pub(crate) fn of<R: Widget>(harness: &mut TestHarness<R>, place: Rect) -> Picture {
         let scale = harness.render_root().scale_factor();
         let picture = harness.render();
         let (wide, high) = (picture.width() as usize, picture.height() as usize);
@@ -1266,7 +1272,7 @@ impl Picture {
 
     /// Against `<folder>/<name>.png`, by the rules of the harness's own check.
     #[track_caller]
-    fn check(&self, folder: &Path, name: &str) {
+    pub(crate) fn check(&self, folder: &Path, name: &str) {
         let file = |end: &str| folder.join(format!("{name}{end}"));
         let (stored, new) = (file(".png"), file(".new.png"));
         let before = Picture::read(&stored);

@@ -1071,6 +1071,7 @@ fn every_text_is_in_english_and_russian() {
         "error-clipboard-unread",
         // Told by View of files opened together, and on Linux of a drop not read.
         "error-open-several",
+        "error-open-several-flatpak",
         "error-drop-unread",
         "open-many-title",
         "open-many-text",

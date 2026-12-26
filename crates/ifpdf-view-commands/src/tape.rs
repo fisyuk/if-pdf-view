@@ -88,6 +88,17 @@ mod tests {
             .collect()
     }
 
+    /// a negative angle has "−"; one that rounds to 0 has no sign, and −180 is 180, counted
+    /// either way.
+    #[test]
+    fn a_negative_angle() {
+        for (angle, text) in [(-32.96, "−32.96"), (-0.001, "0.00"), (-180.0, "180.00")] {
+            assert_eq!(angle_text(angle, false), text);
+            assert_eq!(angle_text(-angle, true), text);
+        }
+        assert_eq!(angle_text(180.0, true), "180.00");
+    }
+
     #[test]
     fn the_readings() {
 
@@ -124,7 +135,7 @@ mod tests {
         let clockwise = [false, false, true];
         assert_eq!(
             english(label_lines(&m, Units::Millimeters, clockwise))[1],
-            "Angle -32.96°"
+            "Angle −32.96°"
         );
 
         // The turned and scaled matrix: a level user segment shows straight down, 100 pt.
@@ -138,7 +149,7 @@ mod tests {
             english(label_lines(&m, Units::Millimeters, all()))[..3],
             [
                 "Distance 35.28 mm",
-                "Angle -90.00°",
+                "Angle −90.00°",
                 "Width 0.00 mm · Height 35.28 mm"
             ]
         );

@@ -30,7 +30,10 @@ use masonry::widgets::{Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
 use crate::content::{self, Bound};
-use crate::frame::{Focus, areas, blank, closing_run, field_chord, show, shows, typed_run};
+use crate::frame::{
+    Focus, areas, blank, closing_run, field_chord, of_field, show, shows, step_in, stepped,
+    typed_run,
+};
 use crate::open_picker::OpenPicker;
 use crate::picker::{PickerInput, mark_command};
 use crate::shell::{Input, Shell};
@@ -87,6 +90,9 @@ pub(crate) struct State {
     /// Of the widgets that act, the field the focus left last, or the one the press on that swatch took
     /// it from, which has it back as the picker closes.
     before: Cell<Option<WidgetId>>,
+    /// A step of the number of the field in use ran a command ([`step`]): the next refresh that makes
+    /// the field anew gives the focus to the one at its place, as a document window's.
+    stepped: Cell<bool>,
 }
 
 /// The window's root: the row, the picture, the column and the status line, placed.
@@ -165,6 +171,7 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
         waits: false,
         picker: OpenPicker::default(),
         before: Cell::new(None),
+        stepped: Cell::new(false),
     };
     (NewWidget::new(root).with_tag(ROOT), state)
 }
@@ -192,7 +199,15 @@ pub(crate) fn round(
     }
     let widgets = |state: &State| Vec::from_iter(state.bound().map(|(id, _)| id));
     let old = widgets(state);
+    let field = (state.stepped.get()).then(|| place(state, state.field.get()?));
     refresh(tree, state, session, texts, content);
+    // A part held as it was shown is made anew by a later refresh, which the mark waits for.
+    if !state.waits {
+        state.stepped.set(false);
+        if let Some(place) = field.flatten() {
+            refocus(tree, state, &place);
+        }
+    }
     // Its row may be built anew: a text typed or a color picked is shown so.
     let new = widgets(state);
     let at = (state.before.get()).and_then(|before| old.iter().position(|id| *id == before));
@@ -219,6 +234,29 @@ pub(crate) fn round(
         }
     }
     title
+}
+
+/// The place of a field in the window: its binding, and how many that run the same stand before it.
+fn place(state: &State, field: WidgetId) -> Option<(WidgetId, Bound, usize)> {
+    let (_, bound) = state.bound().find(|(id, _)| *id == field)?;
+    let before = state.bound().take_while(|(id, _)| *id != field);
+    let before = before.filter(|(_, other)| other.runs_as(bound)).count();
+    Some((field, bound.clone(), before))
+}
+
+/// The focus given to the field at the place of one that is gone, made anew.
+fn refocus(tree: &mut impl Tree, state: &State, (field, bound, before): &(WidgetId, Bound, usize)) {
+    if state.bound().any(|(id, _)| id == *field) {
+        return;
+    }
+    let own = (state.bound()).filter(|(_, other)| other.runs_as(bound));
+    let Some(own) = (own.map(|(id, bound)| (id, bound.clone()))).nth(*before) else {
+        return;
+    };
+    if let Some(area) = areas(tree, std::slice::from_ref(&own)).first() {
+        tree.focus_text(*area);
+        state.field.set(Some(own.0));
+    }
 }
 
 /// The window brought to `shown`: the picture set in place; the row and the column set in place where
@@ -400,7 +438,21 @@ pub(crate) fn gives_key(
 ) -> Option<(Chord, KeyEvent)> {
     state.field.get()?;
     (crate::keys::of(event).filter(|(chord, _)| takes_key(state, *chord).is_some()))
+        .or_else(|| stepped(of_field(state.bound(), state.field.get()), event))
         .or_else(|| field_chord(event, bound))
+}
+
+/// What a step of the number of the field in use runs, by [`step_in`].
+pub(crate) fn step(
+    tree: &mut impl Tree,
+    state: &State,
+    chord: Chord,
+) -> Option<Option<Invocation>> {
+    let run = step_in(tree, state.bound(), state.field.get(), chord)?;
+    if run.is_some() {
+        state.stepped.set(true);
+    }
+    Some(run)
 }
 
 /// What the window runs as it closes, as [`crate::settings_window::closing`]; nothing where it closes

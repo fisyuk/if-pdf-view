@@ -2,7 +2,7 @@
 //! the files that did not open and those left out, in
 //! one message, and the windows made for a document that failed, which close.
 
-use ifpdf_view_commands::{Error, Opening, WaitingFile, Watch, WindowId};
+use ifpdf_view_commands::{Error, FilePermission, Opening, WaitingFile, Watch, WindowId};
 
 use super::Shell;
 
@@ -34,11 +34,19 @@ pub(super) struct CommandFile {
     pub(super) refused: Option<Error>,
 }
 
-/// A file that did not open: its place and name, and why, unless its document failed before it.
+/// A file that did not open: its place and name, and why, unless its document failed before it; the
+/// permission that would have shown the program the file.
 struct Failed {
     at: usize,
     name: String,
     error: Option<Error>,
+    lacks: Option<FilePermission>,
+}
+
+/// The one permission every file of `failed` lacks.
+fn lacking(failed: &[Failed]) -> Option<FilePermission> {
+    let first = failed.first()?.lacks?;
+    (failed.iter().all(|file| file.lacks == Some(first))).then_some(first)
 }
 
 /// The files of a [`Together`] that did not open, and the windows made for them with the numbers of
@@ -76,11 +84,15 @@ impl Together {
                 Opening::Runs => return None,
                 Opening::Shown | Opening::Left => {}
                 Opening::Failed(error, number) => {
+                    // The number of one that never began is an earlier opening's.
+                    let began = document.refused.is_none();
+                    let lacks = began.then(|| shell.session.lacked(document.window, number));
                     made.extend(document.made.then_some((document.window, number)));
                     failed.push(Failed {
                         at: document.at,
                         name: document.name.clone(),
                         error: Some(error),
+                        lacks: lacks.flatten(),
                     });
                 }
             }
@@ -106,6 +118,7 @@ impl Together {
                     at: file.at,
                     name: file.name.clone(),
                     error: refused,
+                    lacks: None,
                 });
             }
         }
@@ -152,7 +165,8 @@ impl Shell {
 
     /// Says what did not open in the front one of the document windows that stay. Of the windows
     /// `made` for documents that failed those that nothing has been opened in since close; with no
-    /// other left the front one stays.
+    /// other left the front one stays. Where Flatpak showed the program none of the files for want of
+    /// one permission, the message says so and the window keeps that permission, as for one file.
     fn tell_together(&mut self, together: Together, (failed, made): Ended) {
         self.closings
             .extend(made.into_iter().map(|(window, number)| Closing {
@@ -171,6 +185,7 @@ impl Shell {
         };
         self.closings.retain(|closing| closing.window != front);
 
+        let lacks = lacking(&failed).filter(|_| together.left.is_empty());
         let error = match (&failed[..], &together.left[..]) {
             ([], []) => return,
             (
@@ -186,11 +201,18 @@ impl Shell {
                 names.extend(failed.into_iter().map(|file| (file.at, file.name)));
                 names.sort_by_key(|(at, _)| *at);
                 let names: Vec<_> = names.into_iter().map(|(_, name)| name).collect();
-                Error::new("open.several").arg("files", names.join(", "))
+                let code = match lacks {
+                    Some(_) => "open.several.flatpak",
+                    None => "open.several",
+                };
+                Error::new(code).arg("files", names.join(", "))
             }
         };
         tracing::info!(%error, "of files opened together some did not open");
-        self.session.refuse(front, error);
+        match lacks {
+            Some(permission) => self.session.refuse_lacking(front, error, permission),
+            None => self.session.refuse(front, error),
+        }
     }
 
     /// The windows to close that the driver does not know yet, each with the number
@@ -530,6 +552,85 @@ pub(crate) mod tests {
             let error = Some(ifpdf_view_commands::path_refused(&odd));
             bench.drop_paths(vec![name, odd], &[]);
             assert_eq!(bench.end(), [(0, error)], "a name that is not Unicode");
+        }
+    }
+
+    /// files opened together that Flatpak does not show for want of one permission: the message
+    /// says so and the window has the command, both gone with the next opening; with another reason
+    /// among them, a file left out, two permissions or no sandbox, the message of any group and no
+    /// command.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_not_seen_in_flatpak() {
+        use ifpdf_view_commands::Sandbox;
+        let flatpak = |files: &str| Error::new("open.several.flatpak").arg("files", files);
+        let plain = |files: &str| Error::new("open.several").arg("files", files);
+        let (one, two) = ("/home/anna/1.pdf", "/home/anna/Jobs/2.pdf");
+        let info = "[Application]\nname=app.test.view\n";
+        type Row<'a> = (
+            bool,
+            &'a [&'a str],
+            &'a [(usize, &'a str)],
+            Error,
+            Option<&'a str>,
+        );
+        let rows: [Row<'_>; 6] = [
+            (
+                true,
+                &[one, two],
+                &[],
+                flatpak("1.pdf, 2.pdf"),
+                Some("home"),
+            ),
+            (
+                true,
+                &["/mnt/1.pdf", "/mnt/2.pdf"],
+                &[],
+                flatpak("1.pdf, 2.pdf"),
+                Some("host"),
+            ),
+            (
+                true,
+                &[one, "b.pdf", two],
+                &[],
+                plain("1.pdf, b.pdf, 2.pdf"),
+                None,
+            ),
+            (
+                true,
+                &[one, two],
+                &[(1, "r.pdf")],
+                plain("1.pdf, r.pdf, 2.pdf"),
+                None,
+            ),
+            (true, &[one, "/mnt/2.pdf"], &[], plain("1.pdf, 2.pdf"), None),
+            (false, &[one, two], &[], plain("1.pdf, 2.pdf"), None),
+        ];
+        for (sandboxed, files, lost, message, place) in rows {
+            let mut bench = Bench::new(false);
+            let sandbox = Sandbox::new(info.to_string(), Some("/home/anna".into()));
+            bench.shell.set_sandbox(sandboxed.then_some(sandbox));
+            // A path of its own replaces the folder's.
+            let paths = files.iter().map(|name| bench.path(name)).collect();
+            bench.drop_paths(paths, lost);
+            assert_eq!(bench.end(), [(0, Some(message))], "{files:?}, {lost:?}");
+            let window = bench.windows[0];
+            let command = place.map(|place| {
+                format!("flatpak override --user --filesystem={place}:ro app.test.view")
+            });
+            assert_eq!(
+                bench.shell.shown(window).command,
+                command,
+                "{files:?}, {lost:?}"
+            );
+            bench.open(0, "c.pdf");
+            bench.shell.settle();
+            assert_eq!(bench.left(), [(0, None)]);
+            assert_eq!(
+                bench.shell.shown(window).command,
+                None,
+                "gone with the message"
+            );
         }
     }
 

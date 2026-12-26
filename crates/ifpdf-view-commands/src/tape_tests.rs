@@ -213,7 +213,8 @@ fn the_tape_commands() {
     assert_eq!(lines(&bench).len(), 3);
     bench.run("tape.show", json!({ "ends": true }));
     assert_eq!(lines(&bench).len(), 5);
-    assert_eq!(lines(&bench)[1], format!("Angle {angle:.2}°"));
+    let shown = format!("{angle:.2}").replace('-', "−");
+    assert_eq!(lines(&bench)[1], format!("Angle {shown}°"));
     bench.run("tape.show", json!({ "clockwise": true }));
     assert_eq!(lines(&bench)[1], format!("Angle {:.2}°", -angle));
     let before = lines(&bench);

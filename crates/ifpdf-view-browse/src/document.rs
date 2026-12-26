@@ -277,19 +277,20 @@ fn intent_node(intent: &Intent) -> TreeNode {
 
 /// The profile the pictures are shown through, and why the file's is not used where the row of the
 /// output intents does not say it. The name has a line of
-/// its own under the label: beside it the drawer cuts the name short.
+/// its own under the label, and the mark of the file's own profile one under the name: beside them the
+/// drawer cuts the name short, and the mark with it.
 fn simulation_rows(simulation: &Simulation, rows: &mut Vec<Content>) {
     let profile = match simulation {
         Simulation::Own { description } => {
             let name = (description.as_ref())
                 .map_or_else(|| key("info-profile-nodesc"), |name| plain(name.clone()));
-            Text::Join(vec![name, plain(" "), key("info-simulation-own")])
+            vec![name, key("info-simulation-own")]
         }
-        Simulation::BuiltIn { .. } => key("info-simulation-built-in"),
+        Simulation::BuiltIn { .. } => vec![key("info-simulation-built-in")],
     };
     rows.push(Content::Tree(vec![TreeNode {
         content: label(key("info-simulation")),
-        children: vec![leaf(label(profile))],
+        children: profile.into_iter().map(|text| leaf(label(text))).collect(),
     }]));
     let Simulation::BuiltIn {
         reason: Some(reason),

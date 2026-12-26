@@ -2136,10 +2136,28 @@ impl<A: Send + std::fmt::Debug + 'static> Widget for Bare<A> {
 
 #[cfg(test)]
 mod tests {
-    use ifpdf_view_commands::LengthField;
     use ifpdf_view_commands::Units::{self, Inches, Millimeters};
+    use ifpdf_view_commands::{
+        Language, LengthField, Registrar, TextKey, ViewExtension, angle_text,
+    };
 
-    use super::typed;
+    use super::{degrees, typed};
+
+    /// the field of degrees reads back the text it shows of an angle, in both languages.
+    #[test]
+    fn an_angle_shown_is_read_back() {
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View registers");
+        let key = TextKey::message("number-degrees");
+        for language in [Language::ENGLISH, Language::RUSSIAN] {
+            for angle in [-179.99, -32.96, 0.0, 32.96, 180.0] {
+                let value = [("value", angle_text(angle, false))];
+                let shown = registrar.text_tables().get(&language, &key, &value);
+                let shown = shown.expect("a text");
+                assert_eq!(degrees(&shown), Some(angle), "{shown}");
+            }
+        }
+    }
 
     /// A field showing `shown`, with `decimals` after the point in each unit.
     fn field(shown: Units, decimals: [u8; 3]) -> LengthField {

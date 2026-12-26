@@ -2124,14 +2124,29 @@ impl Session {
         }
     }
 
+    /// As [`Session::refuse`], for files opened together whose openings each lacked `permission`
+    /// ([`Session::lacked`]): the window keeps it with the message, as with the failure of its own
+    /// opening.
+    pub fn refuse_lacking(&mut self, window: WindowId, error: Error, permission: FilePermission) {
+        self.refuse(window, error.clone());
+        self.unseen.entry(window).or_default().told = Some((error, permission));
+    }
+
+    /// The permission that would have shown the program the file of the window's opening of this
+    /// `number`, which failed; none once a later one has failed there.
+    pub fn lacked(&self, window: WindowId, number: u64) -> Option<FilePermission> {
+        let (of, permission) = self.unseen.get(&window)?.failed?;
+        (of == number).then_some(permission)
+    }
+
     /// The Flatpak sandbox the program runs in, which the Window reads at its start.
     pub fn set_sandbox(&mut self, sandbox: Option<Sandbox>) {
         self.sandbox = sandbox.map(Arc::new);
     }
 
-    /// The permission that would have shown the program the file of the window's last opening, while
-    /// the window's message is that opening's failure. It is the opening's own word, never an
-    /// argument of the message: an extension may tell any message.
+    /// The permission that would have shown the program the file of the window's last opening, or each
+    /// file of a group, while the window's message is that failure. It is the opening's own word, never
+    /// an argument of the message: an extension may tell any message.
     pub fn lacking(&self, window: WindowId) -> Option<FilePermission> {
         let (error, permission) = self.unseen.get(&window)?.told.as_ref()?;
         (self.view(window)?.message() == Some(error)).then_some(*permission)
@@ -3164,8 +3179,9 @@ impl Session {
                 let error = error.to_error();
                 view.message = Some(error.clone());
                 if let Some(unseen) = self.unseen.get_mut(&window) {
-                    let lacks = unseen.asked.get();
-                    unseen.told = lacks.map(|permission| (error.clone(), *permission));
+                    let lacks = unseen.asked.get().copied();
+                    unseen.told = lacks.map(|permission| (error.clone(), permission));
+                    unseen.failed = lacks.map(|permission| (generation, permission));
                 }
                 self.document_line(window, Some(&error));
                 self.opening_ended(window, generation, Opening::Failed(error, generation));
@@ -4041,6 +4057,9 @@ pub enum FilePermission {
 struct Unseen {
     asked: Arc<OnceLock<FilePermission>>,
     told: Option<(Error, FilePermission)>,
+    /// The same of the last opening that failed, by its number: for a group's message
+    /// ([`Session::lacked`]).
+    failed: Option<(u64, FilePermission)>,
 }
 
 /// The Flatpak sandbox the program runs in: its name, and which files it was given to see.
