@@ -2118,6 +2118,7 @@ mod tests {
         object.insert("repeat_by".into(), json!("own"));
         object.insert("seam_color".into(), json!("violet"));
         object.insert("units".into(), json!("cm"));
+        object.insert("wheel".into(), json!("off"));
         object.insert("wheel_shift".into(), json!("spin"));
         object.insert("files_in".into(), json!("tab"));
         object.insert("files_inside".into(), json!("tab"));
@@ -2332,7 +2333,7 @@ mod tests {
             ("repeat.color", json!({ "color": "green" })),
             ("view.units", json!({ "unit": "in" })),
             ("app.wheel", json!({ "held": "none", "does": "up-down" })),
-            ("app.wheel", json!({ "held": "primary", "does": "pages" })),
+            ("app.wheel", json!({ "held": "primary", "does": "off" })),
             ("app.files", json!({ "in": "front-window" })),
             ("app.files.inside", json!({ "in": "new-window" })),
             ("app.changed", json!({ "do": "reload" })),
@@ -2440,7 +2441,7 @@ mod tests {
         assert_eq!(deeper(frame), (json!(["view.tape"]), 2, "crosshair"));
         assert_eq!(
             wheel(frame),
-            ("up-down", "pages", "pages"),
+            ("up-down", "pages", "off"),
             "kept by the reset"
         );
         assert_eq!(frame.files_in, "front-window", "kept by the reset");
@@ -2504,7 +2505,7 @@ mod tests {
         assert_eq!(stored.units, "in");
         assert_eq!(
             wheel(&stored),
-            ("up-down", "pages", "pages"),
+            ("up-down", "pages", "off"),
             "written, read back"
         );
         assert_eq!(curve(&stored), curved, "written and read");

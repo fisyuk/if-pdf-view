@@ -1059,6 +1059,7 @@ fn every_text_is_in_english_and_russian() {
         "settings-wheel-left-right",
         "settings-wheel-zoom",
         "settings-wheel-pages",
+        "settings-wheel-off",
         "settings-note-wheel",
         "settings-files",
         "settings-files-new-window",

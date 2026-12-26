@@ -248,6 +248,16 @@ impl WheelHeld {
         }
     }
 
+    /// The row's choices in their order: the one place that knows the row. The wheel alone has no
+    /// Off: a wheel that does nothing by itself looks like a fault.
+    pub fn choices(self) -> &'static [WheelDoes] {
+        let [without_off @ .., _] = &WheelDoes::ALL;
+        match self {
+            WheelHeld::None => without_off,
+            WheelHeld::Shift | WheelHeld::Primary => &WheelDoes::ALL,
+        }
+    }
+
     /// The row's first value: zoom, with Shift pages, with Primary zoom.
     /// Primary keeps the zoom: Windows may hand a pinch over as the wheel with Ctrl.
     pub fn first(self) -> WheelDoes {
@@ -272,15 +282,19 @@ pub enum WheelDoes {
     /// Turns a page seen whole in height; moves a larger one up and down.
     #[serde(rename = "pages")]
     Pages,
+    /// Takes the turn and does nothing; with a key held only.
+    #[serde(rename = "off")]
+    Off,
 }
 
 impl WheelDoes {
-    /// The options' order in each row.
-    pub const ALL: [WheelDoes; 4] = [
+    /// The options' order, Off the last; a row's own are [`WheelHeld::choices`].
+    pub const ALL: [WheelDoes; 5] = [
         WheelDoes::UpDown,
         WheelDoes::LeftRight,
         WheelDoes::Zoom,
         WheelDoes::Pages,
+        WheelDoes::Off,
     ];
 
     pub fn name(self) -> &'static str {
@@ -289,14 +303,16 @@ impl WheelDoes {
             WheelDoes::LeftRight => "left-right",
             WheelDoes::Zoom => "zoom",
             WheelDoes::Pages => "pages",
+            WheelDoes::Off => "off",
         }
     }
 
-    /// The value of a stored word; another word, the row's first value: a word of a later build
-    /// must not refuse the whole form.
+    /// The value of a stored word; another word, or one the row has no choice for, the row's first
+    /// value: a word of a later build must not refuse the whole form.
     pub fn of(word: &str, held: WheelHeld) -> WheelDoes {
-        WheelDoes::ALL
-            .into_iter()
+        held.choices()
+            .iter()
+            .copied()
             .find(|does| does.name() == word)
             .unwrap_or(held.first())
     }
@@ -635,8 +651,9 @@ impl Session {
                     WheelHeld::Shift => key("settings-wheel-shift"),
                     WheelHeld::Primary => with_key("settings-wheel-primary"),
                 };
-                let options = WheelDoes::ALL
-                    .into_iter()
+                let options = held
+                    .choices()
+                    .iter()
                     .map(|does| {
                         let words = json!({ "held": held.name(), "does": does.name() });
                         let text = key(&format!("settings-wheel-{}", does.name()));
@@ -644,7 +661,7 @@ impl Session {
                     })
                     .collect();
                 let done = self.wheel_does(held);
-                let chosen = WheelDoes::ALL.iter().position(|does| *does == done);
+                let chosen = held.choices().iter().position(|does| *does == done);
                 Content::Setting {
                     label: label.clone(),
                     control: Box::new(Content::Choice {
@@ -1708,6 +1725,11 @@ impl Command for Wheel {
     }
 
     fn run(&self, cx: &mut RunContext<'_>, settings: WheelSettings) -> Result<NoOutput, Error> {
+        if !settings.held.choices().contains(&settings.does) {
+            return Err(Error::new("command.settings")
+                .arg("id", APP_WHEEL.as_str())
+                .arg("reason", "a choice of the row"));
+        }
         let word = settings.does.name().to_string();
         cx.session().set_application(|arrangement| {
             let row = match settings.held {

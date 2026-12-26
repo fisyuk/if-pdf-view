@@ -3020,7 +3020,7 @@ mod magnifier {
     /// event for Zoom on macOS alone, and the rows shown as chosen in Settings.
     #[test]
     fn the_wheel_rows() {
-        use crate::session::settings::SettingsTab;
+        use crate::session::settings::{SettingsTab, WheelDoes, WheelHeld};
         use crate::{Content, Text, TextKey};
 
         let (mut bench, _folder) = fit_bench("t-r3", 1.0);
@@ -3131,14 +3131,49 @@ mod magnifier {
                 .iter()
                 .map(|(_, run)| run.settings.clone())
                 .collect();
-            let words = ["up-down", "left-right", "zoom", "pages"]
-                .map(|does| json!({ "held": held, "does": does }));
+            let mut choices = vec!["up-down", "left-right", "zoom", "pages"];
+            if held != "none" {
+                choices.push("off");
+            }
+            let words: Vec<_> = choices
+                .iter()
+                .map(|does| json!({ "held": held, "does": does }))
+                .collect();
             assert_eq!(runs, words, "{held}");
             let texts: Vec<_> = options.iter().map(|(text, _)| text.clone()).collect();
-            let keys = ["up-down", "left-right", "zoom", "pages"]
-                .map(|does| Text::Key(TextKey::message(format!("settings-wheel-{does}"))));
+            let keys: Vec<_> = choices
+                .iter()
+                .map(|does| Text::Key(TextKey::message(format!("settings-wheel-{does}"))))
+                .collect();
             assert_eq!(texts, keys);
         }
+
+        // Off with Shift, with Primary, with both, which the third row decides. A turn and
+        // a tilt are taken and nothing runs; a trackpad as before.
+        let turns = [(0.0, -120.0), (-120.0, 0.0), (40.0, 0.0), (30.0, 120.0)];
+        let taken = |bench: &Bench, held: Mods| {
+            for (dx, dy) in turns {
+                let got = wheel(bench, held, dx, dy, true);
+                assert_eq!(got, Reply::Handled, "{held:?} ({dx}, {dy})");
+            }
+        };
+        set(&mut bench, "shift", "off");
+        set(&mut bench, "primary", "zoom");
+        taken(&bench, shift);
+        assert_eq!(wheel(&bench, both, 0.0, 120.0, true), zoom(120.0));
+        assert_eq!(wheel(&bench, none, 0.0, -120.0, true), zoom(-120.0));
+        assert_eq!(wheel(&bench, shift, 10.0, -20.0, false), pan(10.0, -20.0));
+        set(&mut bench, "shift", "up-down");
+        set(&mut bench, "primary", "off");
+        taken(&bench, primary);
+        taken(&bench, both);
+        assert_eq!(wheel(&bench, shift, 0.0, -120.0, true), pan(0.0, -120.0));
+        assert_eq!(wheel(&bench, primary, 10.0, 20.0, false), zoom(10.0));
+
+        // The wheel alone has no Off: refused, the row kept.
+        let refused = bench.try_run("app.wheel", json!({ "held": "none", "does": "off" }));
+        assert_eq!(refused.expect_err("refused").code, "command.settings");
+        assert_eq!(bench.session.wheel_does(WheelHeld::None), WheelDoes::Zoom);
     }
 }
 

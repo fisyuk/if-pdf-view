@@ -598,6 +598,7 @@ fn invocation(id: CommandId, settings: serde_json::Value) -> Reply {
 
 
 
+
 pub(crate) fn wheel(cx: &ToolContext<'_>, e: &PointerEvent) -> Reply {
     wheel_on(cx, e, cfg!(target_os = "macos"))
 }
@@ -644,6 +645,8 @@ pub(crate) fn wheel_on(cx: &ToolContext<'_>, e: &PointerEvent, mac: bool) -> Rep
             .is_some_and(|view| view.moves()[1])
     };
     match session.wheel_does(held) {
+        // Handled, so that nothing else takes the event in its place.
+        WheelDoes::Off => Reply::Handled,
         WheelDoes::UpDown => up_down(),
         WheelDoes::LeftRight => invocation(PAN, json!({ "dx": turn + tilt, "dy": 0.0 })),
         WheelDoes::Zoom if turn == 0.0 => Reply::Ignored,
