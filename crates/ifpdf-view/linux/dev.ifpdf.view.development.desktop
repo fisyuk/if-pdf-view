@@ -5,5 +5,5 @@ Exec=ifpdf-view %F
 TryExec=ifpdf-view
 Terminal=false
 StartupNotify=true
-MimeType=application/pdf;
+MimeType=application/pdf;image/vnd.dxf;
 Categories=Graphics;Viewer;

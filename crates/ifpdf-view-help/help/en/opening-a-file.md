@@ -1,7 +1,7 @@
 ---
 covers: cmd:file.open, cmd:dxf.background
 related: the-window, messages, settings
-words: open, load, several files, multiple files, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command
+words: open, load, several files, multiple files, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command, file manager, default program, default app, double click
 ---
 # Opening a File
 
@@ -9,7 +9,7 @@ Open a PDF to view and check it, or a DXF drawing to look at it and measure it.
 
 ## How to use
 
-1. Choose {menu:file.open} and pick a PDF or a DXF drawing, or several files at once. Or drag one file or several from the desktop onto the window. A PDF can also be opened with View from your system's file manager.
+1. Choose {menu:file.open} and pick a PDF or a DXF drawing, or several files at once. Or drag one file or several from the desktop onto the window. A PDF or a DXF drawing can also be opened from your system's file manager: View is in its Open With list, beside your other programs.
 2. One file opened from View or dropped onto a window replaces the document the window shows. To keep both, open {cmd:window.new} first. Several files opened together each get a window of their own, and no open document is replaced: the window you opened them from or dropped them on takes the first only if it is empty.
 3. To open a file you opened before, choose File › Open Recent and pick it from the list. {cmd:file.recent.clear} at the end of the list empties it.
 4. A large file shows its first page at once and grows sharper as it draws. {cmd:view.draw.stop} stops the drawing; the next change of the view draws again.
@@ -40,7 +40,7 @@ For a file elsewhere, such as on another disk, it has host:ro in place of home:r
 
 View opens a DXF drawing in the text (ASCII) form as a document of one page. The DXF Drawings extension does it, on at first.
 
-1. Choose {menu:file.open} and pick the drawing, or drag it onto the window.
+1. Choose {menu:file.open} and pick the drawing, drag it onto the window, or open it with View from your system's file manager.
 2. Open {panel:view.pages}: the Art box has the real size of the drawing, and the page adds a margin round it.
 3. Hide or show its layers in {panel:view.layers}; a layer that is off or frozen in the drawing starts hidden.
 4. Measure with {tool:view.tape} or {tool:view.gauge}.
@@ -71,6 +71,10 @@ When {cmd:app.prepare} is on in {page:settings}, as it is at first, View draws t
 
 - Open Recent lists the last ten files you opened, the newest first, and keeps them between launches. A file that fails to open is not added. If a listed file was moved or deleted, it stays in the list, and choosing it gives a message. The menu shows only when the list is not empty.
 - A file opened from your system's file manager goes to the View that is running: it takes an empty window or a new one, and your document stays. To have it replace the document in the window in front, set Open Files In to Front Window in {page:settings}.
+- Where View is the only program for DXF drawings, a double click on a drawing opens it in View; Windows may first ask which program to use.
+- On macOS, while you have chosen no default program for DXF drawings, opening one with View from the file manager can make View the default, even with another program for them installed.
+- On Windows, after View is installed beside another program for DXF drawings, a double click on a drawing can make the system ask which program to use.
+- On Linux, with no default program chosen for DXF drawings, a double click can open them in View, even where another program opened them before. To keep that program, make it the default.
 - On Windows and Linux, when the running View does not answer, as when it hangs, the file opens after a few seconds in another View, in a window of its own.
 - A View run as administrator on Windows takes no files from the file manager: they open in another View.
 - Before more than ten documents open at once, View asks, for example “Open 11 documents?”. Open opens them all; Cancel or {key:Escape} opens none of them.

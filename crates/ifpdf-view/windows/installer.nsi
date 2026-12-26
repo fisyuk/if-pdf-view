@@ -1,5 +1,5 @@
 ; The Windows installer of ifPDF View: per user, no
-; administrator; it lists View for PDF in "Open with" and never makes it the default.
+; administrator; it lists View for PDF and DXF in "Open with" and never makes it the default.
 ;
 ;
 ;
@@ -33,7 +33,6 @@ RequestExecutionLevel user
 
 !define NAME "ifPDF View"
 !define PUBLISHER "Fisyuk Ilya"
-!define PROGID "ifPDFView.PDF.1"
 !define UNINSTALLER "Uninstall ifPDF View.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ifPDFView"
 !define CAPABILITIES "Software\ifPDF\View\Capabilities"
@@ -74,8 +73,10 @@ LangString TextRun ${LANG_ENGLISH} "Run ${NAME}"
 LangString TextRun ${LANG_RUSSIAN} "Запустить ${NAME}"
 LangString TextOpen ${LANG_ENGLISH} "${NAME} is open. Close its windows, then press Retry."
 LangString TextOpen ${LANG_RUSSIAN} "Программа ${NAME} открыта. Закройте её окна и попробуйте ещё раз."
-LangString TextClass ${LANG_ENGLISH} "PDF document"
-LangString TextClass ${LANG_RUSSIAN} "Документ PDF"
+LangString TextPdf ${LANG_ENGLISH} "PDF document"
+LangString TextPdf ${LANG_RUSSIAN} "Документ PDF"
+LangString TextDxf ${LANG_ENGLISH} "DXF drawing"
+LangString TextDxf ${LANG_RUSSIAN} "Чертёж DXF"
 LangString TextAbout ${LANG_ENGLISH} "A viewer of production PDF for print, with quality control."
 LangString TextAbout ${LANG_RUSSIAN} "Просмотр производственных PDF с контролем качества перед печатью."
 
@@ -84,6 +85,28 @@ LangString TextAbout ${LANG_RUSSIAN} "Просмотр производстве�
 ; (https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shchangenotify).
 !macro ASSOCIATIONS_CHANGED
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
+!macroend
+
+; Lists View for the files of one extension: a class of View's own, named in "Open with", and the
+; class beside the other programs' under the extension, whose (Default) is never read or written;
+; the extension among those the program takes, and as a possible default in the system's settings,
+; where the user chooses.
+!macro OFFER_FOR EXTENSION PROGID TEXT
+  WriteRegStr HKCU "${CLASSES}\${PROGID}" "" "${TEXT}"
+  WriteRegStr HKCU "${CLASSES}\${PROGID}\DefaultIcon" "" '"$INSTDIR\ifpdf-view.exe",0'
+  WriteRegStr HKCU "${CLASSES}\${PROGID}\shell\open\command" "" '"$INSTDIR\ifpdf-view.exe" "%1"'
+  WriteRegNone HKCU "${CLASSES}\${EXTENSION}\OpenWithProgids" "${PROGID}"
+  WriteRegStr HKCU "${CLASSES}\Applications\ifpdf-view.exe\SupportedTypes" "${EXTENSION}" ""
+  WriteRegStr HKCU "${CAPABILITIES}\FileAssociations" "${EXTENSION}" "${PROGID}"
+!macroend
+
+; Takes away what OFFER_FOR wrote outside the program's own keys, which go whole: the class, its one
+; value under the extension, and the extension's keys when nothing else is in them.
+!macro OFFER_NO_MORE_FOR EXTENSION PROGID
+  DeleteRegKey HKCU "${CLASSES}\${PROGID}"
+  DeleteRegValue HKCU "${CLASSES}\${EXTENSION}\OpenWithProgids" "${PROGID}"
+  DeleteRegKey /ifempty HKCU "${CLASSES}\${EXTENSION}\OpenWithProgids"
+  DeleteRegKey /ifempty HKCU "${CLASSES}\${EXTENSION}"
 !macroend
 
 Section "ifPDF View"
@@ -122,21 +145,15 @@ placed:
   WriteUninstaller "$INSTDIR\${UNINSTALLER}"
   CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\ifpdf-view.exe"
 
-  ; View's own document class, named in "Open with".
-  WriteRegStr HKCU "${CLASSES}\${PROGID}" "" "$(TextClass)"
-  WriteRegStr HKCU "${CLASSES}\${PROGID}\DefaultIcon" "" '"$INSTDIR\ifpdf-view.exe",0'
-  WriteRegStr HKCU "${CLASSES}\${PROGID}\shell\open\command" "" '"$INSTDIR\ifpdf-view.exe" "%1"'
-  ; Listed for .pdf beside the other programs; the key's (Default) is never read or written.
-  WriteRegNone HKCU "${CLASSES}\.pdf\OpenWithProgids" "${PROGID}"
+  !insertmacro OFFER_FOR ".pdf" "ifPDFView.PDF.1" "$(TextPdf)"
+  !insertmacro OFFER_FOR ".dxf" "ifPDFView.DXF.1" "$(TextDxf)"
   ; The program itself, by its file name.
   WriteRegStr HKCU "${CLASSES}\Applications\ifpdf-view.exe" "FriendlyAppName" "${NAME}"
-  WriteRegStr HKCU "${CLASSES}\Applications\ifpdf-view.exe\SupportedTypes" ".pdf" ""
   WriteRegStr HKCU "${CLASSES}\Applications\ifpdf-view.exe\shell\open\command" "" \
     '"$INSTDIR\ifpdf-view.exe" "%1"'
-  ; A possible default in the system's settings; the user chooses there.
+  ; The program in the system's settings of defaults.
   WriteRegStr HKCU "${CAPABILITIES}" "ApplicationName" "${NAME}"
   WriteRegStr HKCU "${CAPABILITIES}" "ApplicationDescription" "$(TextAbout)"
-  WriteRegStr HKCU "${CAPABILITIES}\FileAssociations" ".pdf" "${PROGID}"
   WriteRegStr HKCU "Software\RegisteredApplications" "${NAME}" "${CAPABILITIES}"
 
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${NAME}"
@@ -155,7 +172,7 @@ placed:
 SectionEnd
 
 ; Removes exactly what the installer added: its files by name, the folder only when then empty,
-; and in .pdf\OpenWithProgids only its own value.
+; and of the extensions' keys only what is its own.
 Section "Uninstall"
   SetShellVarContext current
   Delete "$INSTDIR\ifpdf-view.exe"
@@ -169,8 +186,8 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${NAME}.lnk"
 
-  DeleteRegKey HKCU "${CLASSES}\${PROGID}"
-  DeleteRegValue HKCU "${CLASSES}\.pdf\OpenWithProgids" "${PROGID}"
+  !insertmacro OFFER_NO_MORE_FOR ".pdf" "ifPDFView.PDF.1"
+  !insertmacro OFFER_NO_MORE_FOR ".dxf" "ifPDFView.DXF.1"
   DeleteRegKey HKCU "${CLASSES}\Applications\ifpdf-view.exe"
   DeleteRegValue HKCU "Software\RegisteredApplications" "${NAME}"
   DeleteRegKey HKCU "${CAPABILITIES}"

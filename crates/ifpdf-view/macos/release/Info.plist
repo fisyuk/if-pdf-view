@@ -40,6 +40,21 @@
 				<string>com.adobe.pdf</string>
 			</array>
 		</dict>
+		<!-- By the extension, with no type named or imported: an imported one becomes the type of every
+			.dxf, and the programs that declare another are offered no more
+			(measured on macOS 27.2.1). -->
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>DXF drawing</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>dxf</string>
+			</array>
+		</dict>
 	</array>
 </dict>
 </plist>
