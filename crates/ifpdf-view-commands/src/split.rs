@@ -16,6 +16,8 @@
 //! once they are a pair. And an octave with no estimate of its own takes `Whole`, never blocks, from
 //! the numbers carried from the page's nearest measured octave.
 //!
+//! A `Whole` pass is split, screen first or in strips, by the numbers of [`Marks::split`].
+//!
 //! The quick picture comes first: a k 1 pass that
 //! goes as `Whole`, by own or carried numbers, makes its first call in one only where that brings
 //! the first picture little later than a block of 512 would ([`one_call`]); else that block goes
@@ -451,7 +453,7 @@ impl Marks {
     /// A `Whole` pass's next call ([`Marks::next`]) before the quick picture's rule: the missing
     /// cells of the `screen` (those meeting the visible region) first when the need goes screen
     /// first, then the margin's strips in turn, a call's found cells left out by strips when
-    /// cheaper; all where no own estimate splits it.
+    /// cheaper; all where [`Marks::split`] has no numbers.
     #[allow(clippy::too_many_arguments)]
     fn whole(
         &self,
@@ -491,18 +493,23 @@ impl Marks {
         call(cells, false)
     }
 
-    /// The page's estimate for splitting a `Whole` pass under `Measured`: its pass kind's at
-    /// the octave, else the k 1 pass's; f̂ (at least 0) and ĉ (above 0). Never carried numbers:
-    /// c′, an upper bound, would cut a flat page into strips.
+    /// The numbers for splitting a `Whole` pass under `Measured`: f̂ (at least 0) and ĉ (above
+    /// 0) of its pass kind's estimate at the octave, else of the quick pass's there
+    /// ([`Marks::quick`]), for a pass above k 1 alone, its ĉ then × k²: k² samples a pixel cost
+    /// about k² as much, and f̂ stays. Never carried numbers: c′, an upper bound, would cut a
+    /// flat page into strips.
     fn split(&self, rule: CallRule, (page, max_k, ppi): Pass) -> Option<(f64, f64)> {
         if rule != CallRule::Measured {
             return None;
         }
-        let estimate = self
-            .estimates
-            .get(&(page, max_k, octave(ppi)))
-            .or_else(|| self.quick((page, max_k), octave(ppi)))?;
-        (estimate.cell > 0.0).then_some((estimate.fixed.max(0.0), estimate.cell))
+        let (estimate, scale) = match self.estimates.get(&(page, max_k, octave(ppi))) {
+            Some(own) => (own, 1.0),
+            None => (
+                self.quick((page, max_k), octave(ppi))?,
+                f64::from(max_k).powi(2),
+            ),
+        };
+        (estimate.cell > 0.0).then_some((estimate.fixed.max(0.0), estimate.cell * scale))
     }
 
     /// Whether a `Whole` pass at a need of `region` goes screen first: the margin costs
@@ -920,6 +927,27 @@ mod tests {
         assert_eq!(mark(&heavy, 1, 300), Some(CallMark::Whole));
         assert_eq!(mark(&heavy, 2, 300), Some(CallMark::Whole));
         assert_eq!(mark(&heavy, 4, 300), Some(CallMark::Whole));
+    }
+
+    /// a pass above k 1 with no estimate of its own is split by the k 1 pass's ĉ × k²,
+    /// one with its own by that as it is. Over 6 units of margin in 2 strips, f̂ = 1 s: screen
+    /// first above ĉ = 1/3 s.
+    #[test]
+    fn the_quick_cost_is_scaled_by_k_squared() {
+        let region = Region {
+            width: WINDOW.width + 256,
+            height: WINDOW.height + 256,
+            ..WINDOW
+        };
+        let screen_first = |marks: &Marks, max_k: u8| {
+            marks.screen_first(RULE, (1, max_k, 300), region, WINDOW, RASTER)
+        };
+        let mut marks = Marks::default();
+        marks.set_estimate((1, 1, 300), 1.0, 0.1);
+        assert!(!screen_first(&marks, 1), "the k 1 pass");
+        assert!(screen_first(&marks, 2), "ĉ × 4");
+        marks.set_estimate((1, 2, 300), 1.0, 0.1);
+        assert!(!screen_first(&marks, 2), "its own ĉ");
     }
 
 
