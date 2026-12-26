@@ -2904,9 +2904,117 @@ mod magnifier {
         assert_eq!(send(b, t, wheel), expected, "the Hand's wheel");
     }
 
+    /// Pages turns a page seen whole in height by whole notches, held to the first and
+    /// the last, and pans a taller one as Up and Down does. Shift, at first Pages, stands for it.
+    #[test]
+    fn the_wheel_turns_pages() {
+        let paged = |name: &str, size: [f64; 2]| {
+            let folder = Folder::new(name);
+            let path = folder.file("pages.pdf", &pdf(&[[595, 842]; 5]));
+            let stub = Stub::new(size, false);
+            let mut bench = Bench::new(stub.clone(), 2);
+            bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+            bench.open(&path);
+            bench.drain(&stub);
+            (bench, folder, stub)
+        };
+        // Lines turned with Shift, toward the user negative, under one system's rule, `mac`
+        // macOS's; what the tool asked, done.
+        let turn_on = |bench: &mut Bench, lines: f64, mac: bool| {
+            let dy = lines * crate::WHEEL_NOTCH;
+            let kind = PointerKind::Wheel {
+                dx: 0.0,
+                dy,
+                lines: true,
+            };
+            let mut e = event(kind, None, [400.0, 300.0]);
+            e.mods = Mods::SHIFT;
+            let cx = ToolContext::new(&bench.session, bench.window);
+            let reply = crate::viewing::wheel_on(&cx, &e, mac);
+            if let Reply::Run(run) = &reply {
+                bench.run(&run.id, run.settings.clone());
+            }
+            reply
+        };
+        // Windows and Linux, where a notch is a line.
+        let turn = |bench: &mut Bench, notches: f64| turn_on(bench, notches, false);
+        let page = |bench: &Bench| bench.view().page();
+        // A third of a notch as Windows hands it over: 40 of `WHEEL_DELTA`'s 120, in an `f32`.
+        let third = f64::from(1.0f32 / 3.0);
+
+        // A page that fits.
+        let (mut bench, folder, stub) = paged("wheel-pages", A4);
+        bench.run("view.zoom.fit", json!({}));
+        assert_eq!(turn(&mut bench, 1.0), Reply::Handled, "the first page");
+        assert_eq!(page(&bench), 1);
+        turn(&mut bench, -1.0);
+        assert_eq!(page(&bench), 2, "toward the user, the next");
+        assert_eq!(bench.view().zoom(), Zoom::Fit, "the mode kept");
+        assert_eq!(bench.view().moves(), [false; 2], "fit after the turn");
+        turn(&mut bench, 1.0);
+        assert_eq!(page(&bench), 1, "away, the previous");
+        turn(&mut bench, -3.0);
+        assert_eq!(page(&bench), 4, "three notches at once");
+        turn(&mut bench, -10.0);
+        assert_eq!(page(&bench), 5, "held to the last");
+        assert_eq!(turn(&mut bench, -1.0), Reply::Handled, "the last page");
+        turn(&mut bench, 10.0);
+        assert_eq!(page(&bench), 1, "held to the first");
+        for now in [1, 1, 2] {
+            turn(&mut bench, -third);
+            assert_eq!(page(&bench), now, "thirds of a notch");
+        }
+        turn(&mut bench, -third);
+        turn(&mut bench, -third);
+        for now in [2, 2, 1] {
+            turn(&mut bench, third);
+            assert_eq!(page(&bench), now, "a turn back drops the two thirds");
+        }
+
+        // The two thirds are dropped by a page gone to another way, and are one window's.
+        turn(&mut bench, -third);
+        turn(&mut bench, -third);
+        bench.run("view.page.next", json!({}));
+        bench.run("view.page.previous", json!({}));
+        turn(&mut bench, -third);
+        assert_eq!(page(&bench), 1, "the page gone and back");
+        turn(&mut bench, -third);
+        let first = bench.window;
+        bench.window = bench.session.open_window();
+        bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+        bench.open(&folder.file("other.pdf", &pdf(&[[595, 842]; 5])));
+        bench.drain(&stub);
+        turn(&mut bench, -third);
+        assert_eq!(page(&bench), 1, "another window");
+        bench.window = first;
+
+        // macOS: an event is a notch, whatever its acceleration made of it.
+        for (lines, now) in [(-0.1, 2), (-3.5, 3), (0.1, 2), (3.5, 1)] {
+            turn_on(&mut bench, lines, true);
+            assert_eq!(page(&bench), now, "macOS, {lines} of a line");
+        }
+
+        // A page taller than the area: it moves, and at the limit stays.
+        bench.run("view.zoom.set", json!({ "scale": 1.0 }));
+        assert!(bench.view().moves()[1]);
+        let pan = run("view.pan", json!({ "dx": 0.0, "dy": -40.0 }));
+        assert_eq!(turn(&mut bench, -1.0), pan);
+        turn(&mut bench, -100.0);
+        let limit = bench.view().origin();
+        turn(&mut bench, -1.0);
+        assert_eq!((page(&bench), bench.view().origin()), (1, limit));
+
+        // A page wider than the area and seen whole in height turns.
+        let (mut bench, _folder, _) = paged("wheel-wide-pages", [2000.0, 300.0]);
+        bench.run("view.zoom.set", json!({ "scale": 1.0 }));
+        assert_eq!(bench.view().moves(), [true, false]);
+        turn(&mut bench, -1.0);
+        assert_eq!(page(&bench), 2);
+    }
+
     /// the wheel's rows by what is held, a turn and a tilt, Shift's turn the
-    /// larger delta on the three systems, a trackpad as before whatever the rows say, and the
-    /// rows shown as chosen in Settings › View.
+    /// larger delta on the three systems, a trackpad as before whatever the rows say, a notch an
+    /// event for Zoom on macOS alone, and the rows shown as chosen in Settings.
     #[test]
     fn the_wheel_rows() {
         use crate::session::settings::SettingsTab;
@@ -2916,10 +3024,14 @@ mod magnifier {
         bench.run("view.zoom.set", json!({ "scale": 1.0 }));
         assert_eq!(bench.view().scale(), 1.0);
         let at = [400.0, 300.0];
-        let wheel = |bench: &Bench, mods: Mods, dx: f64, dy: f64, lines: bool| {
+        let wheel_on = |bench: &Bench, mods: Mods, [dx, dy]: [f64; 2], lines: bool, mac: bool| {
             let mut e = event(PointerKind::Wheel { dx, dy, lines }, None, at);
             e.mods = mods;
-            crate::viewing::wheel(&ToolContext::new(&bench.session, bench.window), &e)
+            crate::viewing::wheel_on(&ToolContext::new(&bench.session, bench.window), &e, mac)
+        };
+        // Windows and Linux, where a notch is a line.
+        let wheel = |bench: &Bench, mods: Mods, dx: f64, dy: f64, lines: bool| {
+            wheel_on(bench, mods, [dx, dy], lines, false)
         };
         let pan = |dx: f64, dy: f64| run("view.pan", json!({ "dx": dx, "dy": dy }));
         let zoom = |power: f64| zoom_set(1.005f64.powf(power), at);
@@ -2929,16 +3041,17 @@ mod magnifier {
             bench.run("app.wheel", json!({ "held": held, "does": does }));
         };
 
-        // The first values.
-        assert_eq!(wheel(&bench, none, 0.0, -120.0, true), pan(0.0, -120.0));
+        // The first values: zoom, with Shift pages, which on this page, taller than the
+        // area, is a pan.
+        assert_eq!(wheel(&bench, none, 0.0, -120.0, true), zoom(-120.0));
         assert_eq!(
             wheel(&bench, none, 40.0, 0.0, true),
-            pan(40.0, 0.0),
-            "a tilt"
+            Reply::Ignored,
+            "a tilt does not zoom"
         );
         for (dx, dy) in [(0.0, -120.0), (-120.0, 0.0), (30.0, -120.0)] {
             let got = wheel(&bench, shift, dx, dy, true);
-            assert_eq!(got, pan(-120.0, 0.0), "Shift with ({dx}, {dy})");
+            assert_eq!(got, pan(0.0, -120.0), "Shift with ({dx}, {dy})");
         }
         assert_eq!(wheel(&bench, primary, 0.0, 120.0, true), zoom(120.0));
         assert_eq!(
@@ -2951,21 +3064,43 @@ mod magnifier {
             assert_eq!(got, zoom(120.0), "Primary and Shift with ({dx}, {dy})");
         }
 
-        // A trackpad, all three rows at Zoom.
+        // macOS: a line's event zooms by one notch, whatever its acceleration made of it and
+        // whatever is held; a scroll in pixels and a pan keep the system's amounts.
+        let notch = crate::WHEEL_NOTCH;
+        for lines in [0.1, 3.5] {
+            let turn = lines * notch;
+            for (held, dx, dy) in [(none, 0.0, turn), (primary, 0.0, turn), (both, turn, 0.0)] {
+                let toward = wheel_on(&bench, held, [-dx, -dy], true, true);
+                assert_eq!(toward, zoom(-notch), "{lines} of a line");
+                let away = wheel_on(&bench, held, [dx, dy], true, true);
+                assert_eq!(away, zoom(notch), "{lines} of a line");
+            }
+            let shifted = wheel_on(&bench, shift, [0.0, turn], true, true);
+            assert_eq!(shifted, pan(0.0, turn), "a page taller than the area");
+        }
+        let pixels = wheel_on(&bench, primary, [0.0, 4.0], false, true);
+        assert_eq!(pixels, zoom(4.0), "a trackpad");
+        let tilt = wheel_on(&bench, none, [4.0, 0.0], true, true);
+        assert_eq!(tilt, Reply::Ignored, "a tilt does not zoom");
+
+        // A trackpad, all three rows at Pages.
         for held in ["none", "shift", "primary"] {
-            set(&mut bench, held, "zoom");
+            set(&mut bench, held, "pages");
         }
         assert_eq!(wheel(&bench, none, 10.0, -20.0, false), pan(10.0, -20.0));
+        assert_eq!(wheel(&bench, shift, 10.0, -20.0, false), pan(10.0, -20.0));
         assert_eq!(wheel(&bench, primary, 10.0, 20.0, false), zoom(10.0));
-        assert_eq!(wheel(&bench, none, 0.0, 120.0, true), zoom(120.0));
-        assert_eq!(wheel(&bench, none, 40.0, 0.0, true), Reply::Ignored);
 
+        set(&mut bench, "none", "zoom");
         set(&mut bench, "shift", "up-down");
         assert_eq!(wheel(&bench, shift, -120.0, 0.0, true), pan(0.0, -120.0));
         set(&mut bench, "primary", "left-right");
         assert_eq!(wheel(&bench, primary, 0.0, 120.0, true), pan(120.0, 0.0));
 
-        let content = bench.session.settings_content(SettingsTab::View, None);
+        let runs_wheel = |content: &Content| format!("{content:?}").contains("app.wheel");
+        let view = bench.session.settings_content(SettingsTab::View, None);
+        assert!(!runs_wheel(&view), "the rows stand on Controls alone");
+        let content = bench.session.settings_content(SettingsTab::Controls, None);
         let Content::List(rows) = content else {
             panic!("{content:?}");
         };
@@ -2993,11 +3128,11 @@ mod magnifier {
                 .iter()
                 .map(|(_, run)| run.settings.clone())
                 .collect();
-            let words =
-                ["up-down", "left-right", "zoom"].map(|does| json!({ "held": held, "does": does }));
+            let words = ["up-down", "left-right", "zoom", "pages"]
+                .map(|does| json!({ "held": held, "does": does }));
             assert_eq!(runs, words, "{held}");
             let texts: Vec<_> = options.iter().map(|(text, _)| text.clone()).collect();
-            let keys = ["up-down", "left-right", "zoom"]
+            let keys = ["up-down", "left-right", "zoom", "pages"]
                 .map(|does| Text::Key(TextKey::message(format!("settings-wheel-{does}"))));
             assert_eq!(texts, keys);
         }
@@ -6117,6 +6252,17 @@ fn controls(content: &crate::Content) -> Vec<crate::Content> {
             .collect(),
         other => panic!("{other:?}"),
     }
+}
+
+/// the tabs in the window's order, by the ids `app.settings` takes.
+#[test]
+fn the_settings_tabs_in_their_order() {
+    let bench = Bench::new(Stub::new(A4, false), 1);
+    let ids: Vec<_> = (bench.session.settings_tabs().iter())
+        .map(|(tab, _)| tab.id())
+        .collect();
+    let own = ["view", "controls", "log", "memory", "methods", "extensions"];
+    assert_eq!(ids[..own.len()], own);
 }
 
 /// (a) every option of every choice of the four tabs, run through the

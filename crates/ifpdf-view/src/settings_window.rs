@@ -3,8 +3,9 @@
 //! extensions that ask for one, `Session::settings_tabs`) and the shown tab's form, the session's
 //! `Content` built by `content::build`. A page of an extension's settings
 //! (`Session::settings_pages`) stands in place of the Extensions tab's list, under a head with the
-//! button back and the extension's name. At every round the shown tab's content is built
-//! and compared with the last: a change of shape (another tab, another language, another list of
+//! button back and the extension's name. The Controls tab has its content, the
+//! mouse's rows, over the page of the keyboard shortcuts (`shortcuts_page`). At every round the
+//! shown tab's content is built and compared with the last: a change of shape (another tab, another language, another list of
 //! options) builds the body again with its bindings; a change of values alone sets them in place (a
 //! choice's chosen option, a toggle's state, a field's value, a note's text), so the focus stays
 //! where it was. What is in hand stays: a change waits while the body is pressed, a list
@@ -36,7 +37,7 @@ use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{ContentColor, Gap, Padding};
-use masonry::widgets::{Checkbox, Flex, Label};
+use masonry::widgets::{ButtonPress, Checkbox, Flex, Label};
 use tracing::{Span, trace_span};
 
 use crate::content::{self, Bound};
@@ -86,6 +87,8 @@ const ROW: f64 = 2.0 * ROW_PAD_Y + TAB + 1.0;
 const BODY_PAD_X: f64 = 18.0;
 const BODY_PAD_Y: f64 = 14.0;
 const ROW_GAP: f64 = 10.0;
+/// The gap between the mouse's rows, which leave the room to the keys under them.
+const WHEEL_GAP: f64 = 14.0;
 /// Between the head's button back and the extension's name.
 const HEAD_GAP: f64 = 12.0;
 
@@ -94,6 +97,9 @@ pub(crate) const TABS: WidgetTag<TabRow> = WidgetTag::named("settings tabs");
 /// The head of a page of an extension's settings, over what scrolls; empty over a tab.
 pub(crate) const HEAD: WidgetTag<Flex> = WidgetTag::named("settings head");
 pub(crate) const BODY: WidgetTag<Flex> = WidgetTag::named("settings body");
+/// The mouse's rows of the tab Controls, over the page of the keys: in the head, so that
+/// they stay as the list of the keys scrolls.
+pub(crate) const WHEEL: WidgetTag<Flex> = WidgetTag::named("settings wheel");
 /// The box the body scrolls in.
 pub(crate) const SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("settings scroll");
 
@@ -503,8 +509,12 @@ pub(crate) struct State {
     /// The session's count of lengths taken this one has seen.
     taken: u64,
     shown: Option<(SettingsTab, Language, Content)>,
-    /// The tab Shortcuts while it shows, a page of its own.
+    /// The page of the keys while the tab Controls shows, under the mouse's rows, which are the
+    /// tab's content.
     pub(crate) page: Option<Page>,
+    /// What had the focus in that page at the last round, and what [`give_back`] gave it back to.
+    keys: Option<WidgetId>,
+    given_back: Option<WidgetId>,
     /// The program's name, for its commands of that tab.
     app: String,
     bound: Vec<(WidgetId, Bound)>,
@@ -601,6 +611,8 @@ pub(crate) fn round(
         state.app = shell.name().to_string();
     }
     refresh(tree, state, shell.session(), shell.texts());
+    let focused = tree.focused().filter(|_| state.page.is_some());
+    state.keys = focused.filter(|id| state.bound.iter().all(|(own, _)| own != id));
     shell.settings_shown(Some(state.tab));
 }
 
@@ -658,10 +670,7 @@ pub(crate) fn refresh(
     let last = state.shown.take();
     let (same_tab, same_language) = match &last {
         Some((tab, shown, _)) => (*tab == state.tab, *shown == language),
-        None => {
-            let stays = state.tab == SettingsTab::Shortcuts && state.page.is_some();
-            (stays, stays)
-        }
+        None => (false, false),
     };
     // What had the focus and goes with the tab gives it to what comes.
     let held = !same_tab && {
@@ -686,22 +695,23 @@ pub(crate) fn refresh(
     if !same_tab || from_top {
         tree.edit(SCROLL, |mut scroll| Scroll::to_top(&mut scroll));
     }
-    if state.tab == SettingsTab::Shortcuts {
+    let with_keys = state.tab == SettingsTab::Controls;
+    let left = if with_keys {
         if state.page.is_none() {
             set_head(tree, state, texts, None);
-            (state.bound, state.field, state.place) = (Vec::new(), None, None);
         }
+        state.waits = shortcuts_page::refresh(tree, &mut state.page, session, texts, &state.app);
+        None
+    } else {
         state.waits = false;
-        return shortcuts_page::refresh(tree, &mut state.page, session, texts, &state.app);
-    }
-    if state.page.take().is_some() {
-        shortcuts_page::leave(tree);
-    }
-    let left = set_head(tree, state, texts, page);
+        if state.page.take().is_some() {
+            shortcuts_page::leave(tree);
+        }
+        set_head(tree, state, texts, page)
+    };
     // The place is of the list the shown page stands for.
     state.place = place.filter(|_| page.is_some());
     let place = place.filter(|_| page.is_none() && state.tab == SettingsTab::Extensions);
-    state.waits = false;
     let mut focused = None;
     if let Some((_, _, old)) = last.as_ref().filter(|_| same_tab && !same_language) {
         focused = focused_control(tree, &state.bound, &controls(texts, old, &state.bound));
@@ -721,7 +731,7 @@ pub(crate) fn refresh(
         }
         if hand.pressed || hand.list || hand.typed {
             // The end of an edit is an action of its own, and so a round.
-            state.waits = hand.pressed || hand.list;
+            state.waits |= hand.pressed || hand.list;
             state.shown = Some((tab, shown, old));
             return;
         }
@@ -732,11 +742,16 @@ pub(crate) fn refresh(
         other => std::slice::from_ref(other),
     };
     let mut bound = Vec::new();
-    tree.edit(BODY, |mut body| {
+    let (of, gap) = if with_keys {
+        (WHEEL, WHEEL_GAP)
+    } else {
+        (BODY, ROW_GAP)
+    };
+    tree.edit(of, |mut body| {
         Flex::clear(&mut body);
         for (at, row) in rows.iter().enumerate() {
             if at > 0 {
-                Flex::add_fixed_spacer(&mut body, ROW_GAP.px());
+                Flex::add_fixed_spacer(&mut body, gap.px());
             }
             Flex::add_fixed(&mut body, content::build(texts, row, false, &mut bound));
         }
@@ -1046,8 +1061,9 @@ pub(crate) fn act(
         }
         Err(action) => action,
     };
+    give_back(tree, state, &action);
     if let Some(focus) = shortcuts_page::focus_of(&action) {
-        if focus == KeysFocus::Came {
+        if focus == KeysFocus::Came && state.given_back.take() != Some(widget) {
             state.focused = Some(widget);
         }
         if let Some(page) = &mut state.page {
@@ -1055,7 +1071,9 @@ pub(crate) fn act(
         }
         return None;
     }
-    if let Some(page) = &mut state.page {
+    if let Some(page) = &mut state.page
+        && state.bound.iter().all(|(own, _)| *own != widget)
+    {
         return shortcuts_page::act(tree, page, widget, action);
     }
     let bound = (state.bound())
@@ -1113,6 +1131,25 @@ pub(crate) fn act(
     }
 }
 
+/// The focus given back to the page of the keys as a press on a row of the mouse over it takes it:
+/// the choice ends neither a search nor the wait of a cell, and the list stays where it is
+/// scrolled. A name half typed is left, as by a press elsewhere.
+fn give_back(tree: &mut (impl Tree + Focus), state: &mut State, action: &ErasedAction) {
+    let naming = state.page.as_ref().is_none_or(Page::is_naming);
+    let Some(keys) = state.keys.filter(|_| !naming) else {
+        return;
+    };
+    let focused = tree.focused();
+    let by_pointer = |press: &ButtonPress| press.button.is_some();
+    if state.bound.iter().any(|(own, _)| Some(*own) == focused)
+        && (action.downcast_ref().is_some_and(by_pointer)
+            || tree.edit(WHEEL, |rows| rows.ctx.has_active()))
+        && tree.focus(keys)
+    {
+        state.given_back = Some(keys);
+    }
+}
+
 /// What the window runs as it closes, or at a chord its field in use gives away: the value typed
 /// and not taken yet, as at leaving its field.
 pub(crate) fn closing(tree: &mut impl Tree, state: &State) -> Option<Invocation> {
@@ -1149,13 +1186,13 @@ pub(crate) fn gives_key(
         .or_else(|| field_chord(event, bound))
 }
 
-/// A key the tab Shortcuts takes before the window's widgets ([`shortcuts_page::hears`]).
+/// A key the page of the keys takes before the window's widgets ([`shortcuts_page::hears`]).
 pub(crate) fn hears(state: &State, event: &KeyboardEvent) -> Option<Heard> {
     let page = state.page.as_ref()?;
     shortcuts_page::hears(page, event)
 }
 
-/// Whether every key of the window goes to the tab Shortcuts, and none to a menu.
+/// Whether every key of the window goes to the page of the keys, and none to a menu.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) fn takes_keys(state: &State) -> bool {
     state.page.as_ref().is_some_and(Page::takes_keys)
@@ -1184,7 +1221,7 @@ pub(crate) fn step(
 /// body's `Scroll` to pan only on a screen reader's request, not when Tab moves the focus, so the
 /// window asks it as a screen reader would.
 pub(crate) fn into_view(root: &mut RenderRoot, state: &mut State) {
-    // A strip of the tab Shortcuts may be gone again by now.
+    // A strip of the page of the keys may be gone again by now.
     let focused = state.focused.take();
     if let Some(widget) = focused.filter(|widget| root.has_widget(*widget)) {
         root.handle_access_event(ActionRequest {
@@ -2721,10 +2758,7 @@ mod tests {
         set_display(&mut bench.state, Some(test_display(96.0)));
         round(&mut bench);
         let bottom = super::SIZE.1;
-        // The last row, the wheel's third, by its label: "Zoom" is an option of all
-        // three rows.
-        let primary = ifpdf_view_commands::primary_name(ifpdf_view_commands::Platform::current());
-        let cross = labeled(&bench, &format!("{primary} + Wheel:"));
+        let cross = labeled(&bench, "Reticle:");
         let below = placed(&bench, cross).y1;
         assert!(below > bottom, "the last row at {below}, in the window");
         let middle = (super::SIZE.0 / 2.0, super::SIZE.1 / 2.0);

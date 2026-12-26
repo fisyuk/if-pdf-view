@@ -1,7 +1,7 @@
 ---
 covers: panel:view.navigator, cmd:view.zoom.fit, cmd:view.page.next, cmd:view.page.go
 related: hand-and-magnifier, document-and-pages, settings
-words: zoom, magnification, fit page, actual size, real size, actual size on screen, 100 %, page navigation, thumbnail, overview, go to page, page number, render ahead, prerender, tiles
+words: zoom, magnification, fit page, actual size, real size, actual size on screen, 100 %, page navigation, thumbnail, overview, go to page, page number, render ahead, prerender, tiles, mouse wheel, turn pages, flip pages
 ---
 # Zoom and Pages
 
@@ -10,16 +10,18 @@ Set how large the page shows, go back to a place looked at before, and move from
 ## How to use
 
 1. Type a percent into the zoom field of the toolbar and press {key:Enter}, or open its list: fit, natural size, pixel for pixel and a row of percents.
-2. {cmd:view.zoom.in} and {cmd:view.zoom.out} change the zoom around the window's center; {cmd:view.zoom.fit} shows the whole page.
+2. {cmd:view.zoom.in} and {cmd:view.zoom.out} change the zoom around the window's center; {cmd:view.zoom.fit} shows the whole page. The mouse wheel zooms about the point under the pointer.
 3. {cmd:view.place.previous} goes back to the place you looked at before, its page, zoom and turn included; {cmd:view.place.next} goes forward again.
 4. {cmd:view.page.previous}, {cmd:view.page.next}, {cmd:view.page.first} and {cmd:view.page.last} change the page; the {panel:view.pages} drawer shows every page in small to click.
-5. To go to a page by its number, type it into the field between the two page arrows of the toolbar and press {key:Enter}; the page count stands after the field.
-6. In the {panel:view.navigator} section (1), the frame over the whole page shows the part in the window: drag it to move, drag a rectangle to zoom to it, or turn the wheel over it.
+5. To turn pages with the mouse wheel, show the whole height of the page and turn the wheel with Shift held: scroll down for the next page, up for the previous one.
+6. To go to a page by its number, type it into the field between the two page arrows of the toolbar and press {key:Enter}; the page count stands after the field.
+7. In the {panel:view.navigator} section (1), the frame over the whole page shows the part in the window: drag it to move, drag a rectangle to zoom to it, or turn the wheel over it.
 
 {scene:zoom-and-pages}
 
 ## Good to know
 
+- The wheel turns pages only while the page does not move up and down. On a taller page, Shift and the wheel only move it up and down: they do not go on to the next page. The **Wheel** rows in {page:settings} set what the wheel does with each key.
 - The zoom field's list also opens from the keyboard: with the cursor in the field, hold Alt (Option on the Mac) and press {key:Down}. The arrows then move through the list, {key:Enter} picks and {key:Escape} closes it.
 - The page field is there for a document of two pages or more. A number the document does not have changes nothing, and the current page comes back into the field; {key:Escape} drops what you typed. In a narrow window the page count leaves the toolbar before the field does, and the arrows stay.
 - {cmd:view.zoom.natural} shows the page at its real size on the display the window is on, and 100 % is the same size; every zoom percent counts from it. The size comes from what the system reports for the display: a ruler held to the screen reads what the file says when that size is right; if it is not, set the size under **Display Size** in {page:settings}. When the system reports no usable size, the status line says **Display size unknown**, and pages show as at 72 pixels per inch until you set the size there. {cmd:view.zoom.pixels} gives one display pixel to each pixel of the page at 72 pixels per inch.

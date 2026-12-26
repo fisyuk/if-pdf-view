@@ -112,8 +112,8 @@ pub enum PointerKind {
     Up,
     Leave,
     /// A wheel or a trackpad scroll by (dx, dy) logical pixels. `lines`: the system gave it in
-    /// lines (or pages), a mouse wheel's steps, which Settings › View's wheel rows rule; in
-    /// pixels, a trackpad's, which moves the page whatever the rows say.
+    /// lines (or pages), a mouse wheel's steps, which the wheel's rows in Settings › Controls
+    /// rule; in pixels, a trackpad's, which moves the page whatever the rows say.
     ///
     Wheel {
         dx: f64,

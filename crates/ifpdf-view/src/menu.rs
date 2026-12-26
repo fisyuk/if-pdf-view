@@ -206,7 +206,7 @@ fn shortened(name: &str) -> String {
 
 /// `menus` as macOS has them with a window of `front` in front, which would lose to the menu bar the
 /// keys it takes itself: the Help window its own, the Settings window every key
-/// while its tab Shortcuts `takes` them. The items run as before; the system's keep theirs.
+/// while its page of the keys `takes` them. The items run as before; the system's keep theirs.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) fn of_front(mut menus: Vec<Menu>, front: Fields, takes: bool) -> Vec<Menu> {
     fn strip(items: &mut [Item], keeps: &dyn Fn(Chord) -> bool) {

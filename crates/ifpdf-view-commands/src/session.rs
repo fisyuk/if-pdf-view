@@ -475,6 +475,8 @@ pub struct Session {
     /// The windows' repairs as last asked, each kept while its page's set and its sight hold.
     ///
     repaired: omitted::KeptRepaired,
+    /// The wheel's part of a notch not yet turned to a page.
+    pub(crate) notches: std::sync::Mutex<Option<crate::viewing::Notches>>,
     /// When each window's overlay was last asked for.
     looked: places::Looked,
     /// The system's word on motion ([`Session::set_reduced_motion`]).
@@ -700,6 +702,7 @@ impl Session {
             profiles_heard: 0,
             methods: Arc::default(),
             repaired: omitted::KeptRepaired::default(),
+            notches: std::sync::Mutex::default(),
             looked: places::Looked::default(),
             reduced_motion: Box::new(|| true),
             resources: Arc::clone(&disk) as Arc<dyn Resources>,
@@ -2465,6 +2468,7 @@ impl Session {
         if page == view.page || page == 0 || page > view.pages {
             return;
         }
+        self.drop_notches(window, page);
         let size = self
             .documents
             .get(&id)

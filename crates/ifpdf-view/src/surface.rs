@@ -62,7 +62,7 @@ use crate::widgets::ink_row::ROW;
 use crate::widgets::page_sign::{PageSign, Says};
 
 /// Logical pixels a line of a wheel moves.
-pub(crate) const LINE: f64 = 40.0;
+pub(crate) const LINE: f64 = ifpdf_view_commands::WHEEL_NOTCH;
 pub(crate) const BACKGROUND: Color = Color::from_rgb8(0x80, 0x80, 0x80);
 pub(crate) const PAPER: Color = Color::WHITE;
 

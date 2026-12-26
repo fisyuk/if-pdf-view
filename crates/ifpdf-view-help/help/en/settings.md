@@ -1,11 +1,11 @@
 ---
 covers: cmd:app.settings, cmd:app.extensions, cmd:app.extension, cmd:app.method.add, cmd:app.method.kind, cmd:app.method.remove, cmd:app.files, cmd:app.changed, panel:view.timing, panel:view.debug
 related: zoom-and-pages, deeper-zoom, inkspector, inks
-words: keyboard shortcuts, hot keys, hotkeys, key bindings, custom shortcuts, remap keys, shortcut set, DXF, background of DXF drawings, preferences, options, settings, language, units, cache, memory, anti-aliasing, edge smoothing, ink opacity, semi-opaque ink, simulation, timing log, report a problem, debug, PDF bomb, display size, screen size, ruler, calibrate, DPI, extensions, plug-ins, plugins, add-ons, switch off a tool, hide a tool, hide a panel, turn off a panel, prepare on open, embedded profiles, ICC profiles of CMYK objects, building tiles, tiles, render ahead, prerender, free memory, on close, close document, disk cache, disk space, delete cached tiles, printing methods, ink kind, opaque ink, open files in, new window, front window, double click, when an open file changes, notify, reload at once, auto reload
+words: keyboard shortcuts, hot keys, hotkeys, key bindings, custom shortcuts, remap keys, shortcut set, DXF, background of DXF drawings, preferences, options, settings, language, units, cache, memory, anti-aliasing, edge smoothing, ink opacity, semi-opaque ink, simulation, timing log, report a problem, debug, PDF bomb, display size, screen size, ruler, calibrate, DPI, extensions, plug-ins, plugins, add-ons, switch off a tool, hide a tool, hide a panel, turn off a panel, prepare on open, embedded profiles, ICC profiles of CMYK objects, building tiles, tiles, render ahead, prerender, free memory, on close, close document, disk cache, disk space, delete cached tiles, printing methods, ink kind, opaque ink, open files in, new window, front window, double click, when an open file changes, notify, reload at once, auto reload, mouse wheel, scroll wheel, wheel zoom, turn pages with the wheel, controls, mouse settings
 ---
 # Settings
 
-The Settings window holds the application's settings in tabs: View, Log, Memory, Printing Methods, Shortcuts and Extensions. The settings of an extension open from its row on the Extensions tab.
+The Settings window holds the application's settings in tabs: View, Controls, Log, Memory, Printing Methods and Extensions. The settings of an extension open from its row on the Extensions tab.
 
 ## How to use
 
@@ -31,7 +31,7 @@ The Settings window holds the application's settings in tabs: View, Log, Memory,
 | Inkspector Resolution, ppi | The resolution {tool:view.meter} reads at, and {check:view.coverage} checks the page at with At Inkspector resolution on. | 72 to 1200 ppi, 300 at first |
 | Deeper Zoom | How many times closer than the view {cmd:tool.deeper} shows. | 2, 4, 8; 4 at first |
 | Reticle | What marks the point in {cmd:tool.deeper}. | Chevron, Crosshair |
-| Wheel, Shift + Wheel, ⌘ + Wheel (Ctrl + Wheel on Windows and Linux) | What the mouse wheel does alone, with Shift and with Cmd or Ctrl: move the page up and down, move it left and right, or zoom. Affects a mouse wheel; a trackpad moves the page as before and zooms with Cmd or Ctrl, and on Windows follows these rows too. | Up and Down, Left and Right, Zoom; at first Up and Down, with Shift Left and Right, with Cmd or Ctrl Zoom |
+| Wheel, Shift + Wheel, ⌘ + Wheel (Ctrl + Wheel on Windows and Linux) | On the **Controls** tab, under **Mouse**. What the mouse wheel does alone, with Shift and with Cmd or Ctrl: move the page up and down, move it left and right, zoom, or turn pages. **Pages** turns the pages while the whole height of the page is in view, and else moves the page up and down. These rows are for a mouse wheel; a trackpad moves the page and zooms with Cmd or Ctrl. On Windows a trackpad follows these rows too, so two fingers zoom at first: to move the page with them, choose **Up and Down** in **Wheel**. | Up and Down, Left and Right, Zoom, Pages; at first Zoom, with Shift Pages, with Cmd or Ctrl Zoom |
 | Timing Log | Keeps a timing log of each file opened, for a report of a problem. | on, off |
 | Debug | Shows the {panel:view.timing} and {panel:view.debug} drawers in every document window; the switch is {cmd:app.debug}, on the Log tab. | on, off |
 | Memory Cache | How much memory drawn pieces may take: a page seen before comes back from there at once. Unlimited is up to half of this computer's memory; the line under it says how much that is. When the system runs short of memory, View gives back all but 1 GB at first, then what no window shows. | 512 MB, 1, 2, 4 GB; 8 and 16 GB where that is under half of the memory; Unlimited on a computer with more than 8 GB, and there at first, else 1 GB at first |
@@ -52,9 +52,9 @@ The Printing Methods tab lists View's methods — Offset, Gravure, Flexo, Letter
 - A method that an open document names and the list lacks has a row too. Where kinds can be chosen, it is kept once you choose what it brings.
 - The list is kept for the next launch, and {cmd:window.arrangement.reset} leaves it as it is.
 
-## Shortcuts
+## Controls
 
-The Shortcuts tab gives commands and tools your own hot keys. It lists everything a key can run, in groups, the tools first. A row has a name, a cell with its keys, or Set… where it has none, and ↺ where the keys differ from those of the Standard set.
+The **Controls** tab holds what you control the program with: under **Mouse**, the three **Wheel** rows described above; under **Keyboard Shortcuts**, your own hot keys for commands and tools. The **Wheel** rows stay in place while the list of keys scrolls. The list holds everything a key can run, in groups, the tools first. A row has a name, a cell with its keys, or Set… where it has none, and ↺ where the keys differ from those of the Standard set.
 
 1. To find a row, type its name into the field above the list, or press its keys there: a combination with Cmd or Ctrl, or a function key. {key:Escape} empties the field.
 2. Click the cell of a row and press the new keys. {key:Escape} leaves the row as it was; {key:Backspace} leaves it without keys.
@@ -104,4 +104,4 @@ Some rows have one switch for two functions: {check:view.barcodes} with its fram
 ## Good to know
 
 - A number or a length typed in a field is applied when the window closes, as when you leave the field; a text that is no value of the field is dropped. A name typed into Add Method, where the tab has that field, is added only by {key:Enter}.
-- {cmd:window.close} and most other hot keys with Cmd or Ctrl work with the cursor in a field; copy, cut, paste and select all stay with the field. The find field of the Shortcuts tab is different: it takes such keys, {cmd:window.close} included, to find their row.
+- {cmd:window.close} and most other hot keys with Cmd or Ctrl work with the cursor in a field; copy, cut, paste and select all stay with the field. The find field under **Keyboard Shortcuts** on the **Controls** tab is different: it takes such keys, {cmd:window.close} included, to find their row.

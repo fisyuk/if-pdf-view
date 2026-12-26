@@ -1,7 +1,7 @@
 ---
 covers: tool:view.hand, tool:view.magnifier
 related: zoom-and-pages, deeper-zoom
-words: hand, pan, scroll, grab, zoom tool, loupe, magnify, marquee zoom
+words: hand, pan, scroll, grab, zoom tool, loupe, magnify, marquee zoom, mouse wheel, wheel zoom, turn pages
 ---
 # Hand and Magnifier
 
@@ -11,15 +11,17 @@ words: hand, pan, scroll, grab, zoom tool, loupe, magnify, marquee zoom
 
 ## How to use
 
-1. Pick {tool:view.hand} (1) and drag the page, or turn the mouse wheel to move it up and down. With Shift held, the wheel moves it left and right.
-2. To zoom with {tool:view.hand}, turn the wheel while holding Cmd on macOS or Ctrl on Windows and Linux.
-3. Pick {tool:view.magnifier} (2) and drag around an area: the area fills the window.
-4. With {tool:view.magnifier}, click to zoom in and right-click to zoom out.
+1. Pick {tool:view.hand} (1) and drag the page.
+2. Turn the mouse wheel to zoom about the point under the pointer.
+3. To turn pages, have the whole height of the page in view and turn the wheel with Shift held: scroll down for the next page, up for the previous one.
+4. Pick {tool:view.magnifier} (2) and drag around an area: the area fills the window.
+5. With {tool:view.magnifier}, click to zoom in and right-click to zoom out.
 
 ## Good to know
 
-- What the wheel does alone, with Shift and with Cmd or Ctrl is set by the three **Wheel** rows in the **View** tab of **Settings** ({menu:app.settings}): **Up and Down**, **Left and Right**, or **Zoom**.
-- A trackpad moves the page, and zooms with Cmd or Ctrl held; on Windows it follows the **Wheel** rows instead.
+- What the wheel does alone, with Shift and with Cmd or Ctrl is set by the three **Wheel** rows in the **Controls** tab of **Settings** ({menu:app.settings}): **Up and Down**, **Left and Right**, **Zoom** or **Pages**. At first it zooms, alone and with Cmd or Ctrl, and turns pages with Shift.
+- On a page taller than the window, a wheel set to **Pages** only moves the page up and down: it does not go on to the next page.
+- A trackpad moves the page, and zooms with Cmd or Ctrl held. On Windows it follows the **Wheel** rows instead, so two fingers zoom at first: to move the page with them, choose **Up and Down** in the **Wheel** row.
 - In any tool, hold {key:Space} or the middle mouse button to move the page as with {tool:view.hand}.
 - Any spot of a page larger than the window can be brought to the middle of the window, so gray may show beside the page. A page no wider or no taller than the window stays centered in that direction.
 - Zoom out or in and back about the same point, open and close a panel, or resize the window and back: the page returns to where you put it.

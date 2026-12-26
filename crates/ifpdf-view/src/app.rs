@@ -82,7 +82,7 @@ pub(crate) enum Signal {
     Menu(String),
     /// A chord taken from the field in use before Masonry saw its key (`Driver::takes_key`).
     Key(ifpdf_view_commands::Chord, ifpdf_view_commands::KeyEvent),
-    /// A key the Settings window's tab Shortcuts took the same way.
+    /// A key the Settings window's page of the keys took the same way.
     Heard(crate::shortcuts_page::Heard),
     /// Whether the keys of the window go to a text field (`Application::in_text`).
     InText,

@@ -1,6 +1,8 @@
-//! The tab Shortcuts of the Settings window: the field that finds a
-//! row by its name or by its keys, over what scrolls, and the rows a key can run with their keys in
-//! effect. Not made of `Content`: no kind of it is a cell that waits for keys.
+//! The tab Controls of the Settings window: the place of the mouse's
+//! rows, which the window fills as another tab's, and under them the page of the keyboard shortcuts:
+//! the field that finds a row by its name or by its keys, over what
+//! scrolls, and the rows a key can run with their keys in effect. The page is not made of `Content`:
+//! no kind of it is a cell that waits for keys.
 
 use std::sync::Arc;
 
@@ -22,6 +24,7 @@ use masonry::kurbo::{
     Arc as Turn, Axis, BezPath, Cap, Point, Rect, RoundedRect, Size, Stroke, Vec2,
 };
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
+use masonry::parley::FontWeight;
 use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{ContentColor, Gap, LineBreaking, Padding};
@@ -30,9 +33,10 @@ use serde_json::json;
 use tracing::{Span, trace_span};
 
 use crate::frame::Focus;
-use crate::settings_window::{BODY, HEAD, SCROLL};
+use crate::settings_window::{BODY, HEAD, SCROLL, WHEEL};
 use crate::view::Tree;
 use crate::widgets::elided::Elided;
+use crate::widgets::ink_row::Rule;
 use crate::widgets::menu_bar::Row;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::zoom_field::{ZoomAct, ZoomField};
@@ -72,6 +76,9 @@ const STRIP_OVER: f64 = 2.0;
 const STRIP_UNDER: f64 = 10.0;
 const CAPTION_OVER: f64 = 12.0;
 const CAPTION_UNDER: f64 = 4.0;
+/// The room over a heading of the tab and under it.
+const TITLE_OVER: f64 = 14.0;
+const TITLE_UNDER: f64 = 10.0;
 
 /// ↺ around `center`, drawn, for not every system's font has it: most of a circle, open at the top
 /// left, and the head of the arrow there.
@@ -660,7 +667,7 @@ impl Widget for Strip {
     }
 }
 
-/// A group's caption, a heading for a screen reader.
+/// A heading of the tab or a group's caption, each a heading for a screen reader.
 struct Caption {
     label: WidgetPod<Label>,
     text: String,
@@ -674,6 +681,25 @@ impl Caption {
             label: label.to_pod(),
             text: text.to_string(),
         }
+    }
+
+    /// A heading of the tab: Mouse, Keyboard Shortcuts.
+    fn title(text: &str) -> Caption {
+        let bold = StyleProperty::FontWeight(FontWeight::BOLD);
+        let label = Label::new(text.to_string())
+            .with_style(bold)
+            .accessibility_hidden(true);
+        let label = NewWidget::new(label).with_props(ContentColor::new(TEXT));
+        Caption {
+            label: label.to_pod(),
+            text: text.to_string(),
+        }
+    }
+
+    fn set_text(this: &mut WidgetMut<'_, Caption>, text: String) {
+        Label::set_text(&mut this.ctx.get_mut(&mut this.widget.label), text.clone());
+        this.widget.text = text;
+        this.ctx.request_accessibility_update();
     }
 }
 
@@ -821,6 +847,8 @@ impl Mode {
 /// The page while it shows.
 pub(crate) struct Page {
     language: Language,
+    /// The headings of the tab ([`TITLES`]).
+    titles: Option<[WidgetId; 2]>,
     keys: Arc<Shortcuts>,
     /// What the find field holds, and what the list was made for.
     query: String,
@@ -925,22 +953,30 @@ fn entries(
     entries
 }
 
-/// The page shown from the session: the bar of the sets, the field that finds and the list.
+/// The headings of the tab, from the top.
+const TITLES: [&str; 2] = ["settings-mouse", "settings-keys"];
+
+/// The page shown from the session: the bar of the sets, the field that finds and the list. Whether
+/// a change of the bar waits for its open list to close.
 pub(crate) fn refresh(
     tree: &mut (impl Tree + Focus),
     page: &mut Option<Page>,
     session: &Session,
     texts: &Texts,
     app: &str,
-) {
+) -> bool {
     refresh_list(tree, page, session, texts, app);
-    if let Some(page) = page {
-        refresh_bar(tree, page, session, texts);
-    }
+    (page.as_mut()).is_some_and(|page| refresh_bar(tree, page, session, texts))
 }
 
-/// The bar of the sets, made anew where what it shows changed, the focus at the same place of it.
-fn refresh_bar(tree: &mut (impl Tree + Focus), page: &mut Page, session: &Session, texts: &Texts) {
+/// The bar of the sets, made anew where what it shows changed, the focus at the same place of it. An
+/// open list of it stays open: the change waits, which is told.
+fn refresh_bar(
+    tree: &mut (impl Tree + Focus),
+    page: &mut Page,
+    session: &Session,
+    texts: &Texts,
+) -> bool {
     let (sets, chosen) = (session.key_sets(), session.key_set());
     let old = page.bar.as_ref().map(|bar| &bar.shown);
     if old.is_some_and(|old| {
@@ -962,7 +998,15 @@ fn refresh_bar(tree: &mut (impl Tree + Focus), page: &mut Page, session: &Sessio
         },
     };
     if old == Some(&shown) {
-        return;
+        return false;
+    }
+    if let Some(bar) = &page.bar
+        && bar.shown.language == shown.language
+        && tree.edit_id(bar.parts[0], |mut choice| {
+            choice.downcast::<ZoomField>().widget.list().is_some()
+        }) == Some(true)
+    {
+        return true;
     }
     let words = Words {
         texts,
@@ -1046,6 +1090,7 @@ fn refresh_bar(tree: &mut (impl Tree + Focus), page: &mut Page, session: &Sessio
         parts: ids,
         asked: asked.try_into().ok(),
     });
+    false
 }
 
 /// The words of the chosen set and the rows of the drop-down: the ready sets, then the person's own,
@@ -1216,8 +1261,13 @@ fn refresh_list(
         language: &language,
     };
     let fresh = page.is_none();
+    let titles =
+        fresh.then(|| TITLES.map(|id| NewWidget::new(Caption::title(&words.say(id, &[])))));
     let page = page.get_or_insert_with(|| Page {
         language: language.clone(),
+        titles: titles
+            .as_ref()
+            .map(|titles| titles.each_ref().map(NewWidget::id)),
         keys: Arc::clone(keys),
         query: String::new(),
         listed: String::new(),
@@ -1231,7 +1281,7 @@ fn refresh_list(
         naming: false,
         bar: None,
     });
-    if fresh {
+    if let Some(titles) = titles {
         let area = TextArea::new_editable("")
             .with_word_wrap(false)
             .with_style(StyleProperty::FontSize(15.0));
@@ -1247,7 +1297,7 @@ fn refresh_list(
             let bar = NewWidget::new(bar).with_props((
                 Gap::ZERO,
                 Padding {
-                    top: 14.0.px(),
+                    top: 0.0.px(),
                     bottom: 6.0.px(),
                     left: SIDE.px(),
                     right: SIDE.px(),
@@ -1259,17 +1309,40 @@ fn refresh_list(
                 left: SIDE.px(),
                 right: SIDE.px(),
             });
-            // One child of the head, whose own gap would part the two.
-            let both = Flex::column()
+            // The mouse's rows stand over what scrolls, as the field does: the list keeps its place
+            // and the field stays in reach.
+            let rows = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
+            let rows =
+                NewWidget::new(rows).with_props((Gap::ZERO, Padding::from_vh(0.0.px(), SIDE.px())));
+            let [mouse, keys] = titles.map(|title| {
+                NewWidget::new(Flex::row().with_fixed(title)).with_props(Padding {
+                    top: TITLE_OVER.px(),
+                    bottom: TITLE_UNDER.px(),
+                    left: SIDE.px(),
+                    right: SIDE.px(),
+                })
+            });
+            // One child of the head, whose own gap would part them.
+            let all = Flex::column()
                 .cross_axis_alignment(CrossAxisAlignment::Stretch)
+                .with_fixed(mouse)
+                .with_fixed(rows.with_tag(WHEEL))
+                .with_fixed_spacer(TITLE_UNDER.px())
+                .with_fixed(NewWidget::new(Rule))
+                .with_fixed(keys)
                 .with_fixed(bar.with_tag(BAR))
                 .with_fixed(row);
-            Flex::add_fixed(&mut head, NewWidget::new(both).with_props(Gap::ZERO));
+            Flex::add_fixed(&mut head, NewWidget::new(all).with_props(Gap::ZERO));
         });
     } else if page.language != language {
         tree.edit(FIND, |mut field| {
             TextInput::set_placeholder(&mut field, words.say("keys-find", &[]));
         });
+        for (title, id) in page.titles.into_iter().flatten().zip(TITLES) {
+            tree.edit_id(title, |mut title| {
+                Caption::set_text(&mut title.downcast(), words.say(id, &[]));
+            });
+        }
     } else if Arc::ptr_eq(&page.keys, keys) && page.query == page.listed {
         return draw_mode(tree, page, &words, app);
     }
@@ -1747,6 +1820,11 @@ impl Page {
                 }
             })
             .collect()
+    }
+
+    /// The headings of the tab.
+    pub(crate) fn titles(&self) -> [WidgetId; 2] {
+        self.titles.expect("made with the page")
     }
 
     /// The widgets of its list.

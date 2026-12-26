@@ -572,11 +572,11 @@ pub struct Arrangement {
     #[serde(default = "units_default", skip_serializing_if = "is_units_default")]
     pub units: String,
     /// What the mouse wheel does on the page alone:
-    /// `up-down`, `left-right` or `zoom`; absent or another word, `up-down`. Stored only while
-    /// not that; a string for the reason `units` is one.
+    /// `up-down`, `left-right`, `zoom` or `pages`; absent or another word, `zoom`. Stored only
+    /// while not that; a string for the reason `units` is one.
     #[serde(default = "wheel_default", skip_serializing_if = "is_wheel_default")]
     pub wheel: String,
-    /// The same with Shift held; at first `left-right`.
+    /// The same with Shift held; at first `pages`.
     #[serde(
         default = "wheel_shift_default",
         skip_serializing_if = "is_wheel_shift_default"
@@ -1999,7 +1999,7 @@ mod tests {
         fn wheel(a: &Arrangement) -> (&str, &str, &str) {
             (&a.wheel, &a.wheel_shift, &a.wheel_primary)
         }
-        let first_wheel = ("up-down", "left-right", "zoom");
+        let first_wheel = ("zoom", "pages", "zoom");
         fn deeper(a: &Arrangement) -> (Value, u8, &str) {
             (json!(a.deeper_tools), a.deeper, &a.deeper_reticle)
         }
@@ -2028,6 +2028,12 @@ mod tests {
         assert_eq!(curve(&older), no_curve);
         assert_eq!(older.coverage_limit, 300);
         assert_eq!(wheel(&older), first_wheel, "the words absent");
+        // Once not the first, now it is: read the same and written no more.
+        let mut zoomed = stored.clone();
+        zoomed["wheel"] = json!("zoom");
+        let zoomed = Arrangement::from_json(&zoomed.to_string()).unwrap();
+        assert_eq!(wheel(&zoomed), first_wheel);
+        assert!(!zoomed.to_json().contains("\"wheel\""), "not written");
         assert_eq!(older.files_in, "new-window", "the word absent");
         assert_eq!(older.file_changed, "notify", "the word absent");
         assert_eq!(overlap(&older), ("red", 75, true, json!([])));
@@ -2303,7 +2309,8 @@ mod tests {
             ("repeat.faults", json!({ "on": false })),
             ("repeat.color", json!({ "color": "green" })),
             ("view.units", json!({ "unit": "in" })),
-            ("app.wheel", json!({ "held": "none", "does": "zoom" })),
+            ("app.wheel", json!({ "held": "none", "does": "up-down" })),
+            ("app.wheel", json!({ "held": "primary", "does": "pages" })),
             ("app.files", json!({ "in": "front-window" })),
             ("app.changed", json!({ "do": "reload" })),
             ("gauge.keep", json!({ "size": 2, "name": "Cap" })),
@@ -2410,7 +2417,7 @@ mod tests {
         assert_eq!(deeper(frame), (json!(["view.tape"]), 2, "crosshair"));
         assert_eq!(
             wheel(frame),
-            ("zoom", "left-right", "zoom"),
+            ("up-down", "pages", "pages"),
             "kept by the reset"
         );
         assert_eq!(frame.files_in, "front-window", "kept by the reset");
@@ -2473,7 +2480,7 @@ mod tests {
         assert_eq!(stored.units, "in");
         assert_eq!(
             wheel(&stored),
-            ("zoom", "left-right", "zoom"),
+            ("up-down", "pages", "pages"),
             "written, read back"
         );
         assert_eq!(curve(&stored), curved, "written and read");

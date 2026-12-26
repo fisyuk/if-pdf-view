@@ -1379,6 +1379,9 @@ fn the_settings_open_at_a_tab_by_its_id() {
     for (at, (settings, tab)) in [
         (json!({ "tab": "shop.settings" }), Some(module)),
         (json!({ "tab": "memory" }), Some(SettingsTab::Memory)),
+        (json!({ "tab": "controls" }), Some(SettingsTab::Controls)),
+        // Its name while it held the keys alone.
+        (json!({ "tab": "shortcuts" }), Some(SettingsTab::Controls)),
         (json!({}), None),
     ]
     .into_iter()

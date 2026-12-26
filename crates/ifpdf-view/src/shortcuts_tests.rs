@@ -4,18 +4,20 @@
 use std::sync::Arc;
 
 use ifpdf_view_commands::{
-    CLOSE_WINDOW, Chord, DRAW_STOP, HAND, INK_ALL, INK_ALONE, INK_ALONE_NEXT, INK_ALONE_PREVIOUS,
-    Invocation, KEYS_DELETE, KEYS_DUPLICATE, KEYS_GIVE, KEYS_RENAME, KEYS_SET, Language, MAGNIFIER,
-    Platform, RowId, STANDARD, Shortcuts, TAPE, TOOL_PICK, TURN_CLOCKWISE, UNITS, chord_text,
+    Button, CLOSE_WINDOW, Chord, DRAW_STOP, HAND, INK_ALL, INK_ALONE, INK_ALONE_NEXT,
+    INK_ALONE_PREVIOUS, Invocation, KEYS_DELETE, KEYS_DUPLICATE, KEYS_GIVE, KEYS_RENAME, KEYS_SET,
+    Language, MAGNIFIER, Platform, RowId, STANDARD, Shortcuts, TAPE, TOOL_PICK, TURN_CLOCKWISE,
+    UNITS, chord_text,
 };
 use ifpdf_view_help::{Block, Context, Help};
-use masonry::accesskit::{Live, NodeId, Role, TreeId};
+use masonry::accesskit::{Live, NodeId, Role, Toggled, TreeId};
 use masonry::core::keyboard::{Code, Key as Logical, NamedKey};
 use masonry::core::{KeyboardEvent, TextEvent, WidgetId};
 use masonry::widgets::TextInput;
 use masonry_testing::{TestHarness, assert_render_snapshot};
 use serde_json::json;
 
+use crate::content::Bound;
 use crate::frame::tests::{inks_bench, label_id, rest_on, tooltip};
 use crate::frame::{SIDE, bound_chord};
 use crate::menu::{Item, model};
@@ -23,6 +25,8 @@ use crate::settings_window::{self, SettingsRoot};
 use crate::shell::ToolbarEntry;
 use crate::shortcuts_page::{self, FIND, ListedKeys};
 use crate::testing::{self, Bench, Own, acme, chord_strokes, data};
+use crate::widgets::scroll::Scroll;
+use crate::widgets::zoom_field::ZoomField;
 
 const LANGUAGES: [(&str, &str); 2] = [("en", ""), ("ru", "_russian")];
 
@@ -378,9 +382,9 @@ fn own_keys_from_the_other_windows() {
     assert!(bench.settings().is_none(), "its own keys");
 }
 
-/// Settings opened on its tab Shortcuts.
+/// Settings opened on its tab Controls.
 pub(crate) fn open_tab(bench: &mut Bench) {
-    bench.run("app.settings", json!({ "tab": "shortcuts" }));
+    bench.run("app.settings", json!({ "tab": "controls" }));
     bench.ran();
 }
 
@@ -918,6 +922,153 @@ fn the_bar_of_the_sets() {
     assert_eq!(asked(&mut bench), None);
 }
 
+/// The focus in the find field, as Tab brings it.
+fn focus_find(bench: &mut Bench) {
+    let mut settings = bench.settings().expect("open");
+    let (harness, _) = settings.parts();
+    let area = harness.edit_widget(FIND, |mut field| {
+        TextInput::text_mut(&mut field).ctx.widget_id()
+    });
+    harness.render_root().focus_on(Some(area));
+    harness.edit_widget(settings_window::SCROLL, |_| {});
+    settings.settle_all();
+}
+
+/// a row of the wheel chosen by the pointer or from elsewhere keeps the search, the place in
+/// the list, a waiting cell and the focus in the page of the keys. Defects: the page made anew with
+/// the rows; a press beside the page that ends the wait; the list scrolled to the cell again.
+#[test]
+fn a_choice_of_the_wheel_leaves_the_keys() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    open_tab(&mut bench);
+    let wheel = |held: &str, does: &str| Invocation {
+        id: "app.wheel".to_string(),
+        settings: json!({ "held": held, "does": does }),
+    };
+    let press = |bench: &mut Bench, run: &Invocation| {
+        let mut settings = bench.settings().expect("open");
+        let at = settings.find(&run.id, &run.settings)[0];
+        settings.hold(at, Button::Primary, false);
+        settings.let_go(at, Button::Primary, false);
+        bench.ran()
+    };
+    let place = |bench: &mut Bench| {
+        let mut settings = bench.settings().expect("open");
+        let (harness, _) = settings.parts();
+        harness.edit_widget(settings_window::SCROLL, |scroll| scroll.widget.offset())
+    };
+
+    focus_find(&mut bench);
+    bench.settings().expect("open").type_text("o");
+    let found = names(&mut bench);
+    let run = wheel("none", "pages");
+    assert_eq!(press(&mut bench, &run), [run]);
+    assert_eq!(field(&mut bench), ("o".to_string(), true));
+
+    // The waiting cell scrolled out of sight.
+    let row = RowId::command(TURN_CLOCKWISE.as_str());
+    wait(&mut bench, &row);
+    let mut settings = bench.settings().expect("open");
+    let (harness, _) = settings.parts();
+    harness.edit_widget(settings_window::SCROLL, |mut scroll| {
+        Scroll::to_top(&mut scroll);
+    });
+    settings.settle_all();
+    assert_eq!(place(&mut bench), 0.0);
+    let run = wheel("shift", "zoom");
+    assert_eq!(press(&mut bench, &run), [run]);
+    bench.run("app.wheel", json!({ "held": "primary", "does": "pages" }));
+    bench.ran();
+    assert_eq!(row_shown(&mut bench, &row), waiting(None));
+    assert_eq!(place(&mut bench), 0.0, "the list stays");
+    assert_eq!(names(&mut bench), found);
+    assert_eq!(field(&mut bench).0, "o");
+    // The rows show what was chosen.
+    let mut settings = bench.settings().expect("open");
+    for (held, does) in [("none", "pages"), ("shift", "zoom"), ("primary", "pages")] {
+        for one in ["zoom", "pages"] {
+            let run = wheel(held, one);
+            let (harness, state) = settings.parts();
+            let (segment, _) = (state.bound())
+                .find(|(_, bound)| **bound == Bound::Run(run.clone()))
+                .expect("a choice of the wheel");
+            harness.redraw();
+            let tree = harness.access_tree();
+            let node = (tree.state()).node_by_tree_local_id(NodeId::from(segment), TreeId::ROOT);
+            let on = node.expect("a node").data().toggled() == Some(Toggled::True);
+            assert_eq!(on, one == does, "{held}: {one}");
+        }
+    }
+    // The wait goes on.
+    let taken = in_settings(&mut bench, "Primary+Shift+K");
+    assert_eq!(taken, given(&row, "Primary+Shift+K", false));
+}
+
+/// a change of the keys leaves the open list of the sets open and shows once it closes.
+/// Defect: the bar made anew under the list.
+#[test]
+fn a_change_of_the_keys_leaves_the_open_list() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    open_tab(&mut bench);
+    let list = |bench: &mut Bench| {
+        let choice = bar(bench)[0];
+        let mut settings = bench.settings().expect("open");
+        let (harness, _) = settings.parts();
+        harness.edit_widget_with_id(choice, |mut choice| {
+            choice.downcast::<ZoomField>().widget.list()
+        })
+    };
+    let own = |bench: &mut Bench| {
+        let rename = bar(bench)[2];
+        let mut settings = bench.settings().expect("open");
+        let (harness, _) = settings.parts();
+        !harness.get_widget_with_id(rename).ctx().is_disabled()
+    };
+    let choice = bar(&mut bench)[0];
+    let mut settings = bench.settings().expect("open");
+    settings.parts().0.render_root().focus_on(Some(choice));
+    in_settings(&mut bench, "Space");
+    let opened = list(&mut bench);
+    assert!(opened.is_some());
+    give(&mut bench, &RowId::tool(HAND), "H");
+    assert_eq!(list(&mut bench), opened);
+    assert!(!own(&mut bench), "the bar waits");
+    in_settings(&mut bench, "Escape");
+    bench.settle();
+    assert_eq!(list(&mut bench), None);
+    assert!(own(&mut bench), "the new set");
+}
+
+/// Tab goes through the wheel's rows, then the page of the keys from its bar down.
+#[test]
+fn tab_goes_from_the_wheel_to_the_keys() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    open_tab(&mut bench);
+    let [choice, duplicate, ..] = bar(&mut bench);
+    let mut settings = bench.settings().expect("open");
+    let (harness, state) = settings.parts();
+    let runs: Vec<_> = (state.bound())
+        .filter(|(_, bound)| matches!(bound, Bound::Run(_)))
+        .map(|(id, _)| id)
+        .collect();
+    assert!(!runs.is_empty());
+    let page = state.page.as_ref().expect("the tab shows");
+    let cell = page.shown(harness, &RowId::tool(HAND)).cell;
+    let find = harness.edit_widget(FIND, |mut field| {
+        TextInput::text_mut(&mut field).ctx.widget_id()
+    });
+    let list = harness.edit_widget(settings_window::SCROLL, |scroll| scroll.ctx.widget_id());
+    harness.render_root().focus_on(Some(runs[0]));
+    let expected = [&runs[..], &[choice, duplicate, find, list, cell]].concat();
+    let mut went = Vec::new();
+    for _ in &expected {
+        let mut settings = bench.settings().expect("open");
+        went.extend(settings.parts().0.focused_widget_id());
+        in_settings(&mut bench, "Tab");
+    }
+    assert_eq!(went, expected);
+}
+
 /// The tab in `language` with the keys of Linux, whatever system the test runs on: the pictures'
 /// font has no signs of macOS.
 fn pictured(language: &str) -> Bench {
@@ -935,7 +1086,7 @@ fn the_tab_pictured() {
         let mut bench = pictured(language);
         let mut settings = bench.settings().expect("open");
         let (harness, _) = settings.parts();
-        let name = format!("settings_16_shortcuts{tail}");
+        let name = format!("settings_16_controls{tail}");
         assert_render_snapshot!(harness, &name);
     }
 }
@@ -997,6 +1148,10 @@ fn the_names_of_the_tab() {
         heard(harness, hand),
         (Role::Button, "Hand, no keys".to_string())
     );
+    let titles = page.titles();
+    let said = titles.map(|title| heard(harness, title));
+    let titled = |name: &str| (Role::Heading, name.to_string());
+    assert_eq!(said, ["Mouse", "Keyboard Shortcuts"].map(titled));
     let caption = page.widgets().next().expect("a caption");
     assert_eq!(
         heard(harness, caption),
@@ -1039,6 +1194,13 @@ fn the_names_of_the_tab() {
         }
     }
     assert!(lives.contains(&"Z belongs to Magnifier.".to_string()));
+
+    bench.run("app.language", json!({ "language": "ru" }));
+    bench.ran();
+    let mut settings = bench.settings().expect("open");
+    let (harness, _) = settings.parts();
+    let said = titles.map(|title| heard(harness, title));
+    assert_eq!(said, ["Мышь", "Горячие клавиши"].map(titled));
 }
 
 /// The cell of the row `id` as a screen reader hears it while the row waits.

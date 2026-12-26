@@ -4,7 +4,7 @@
 //! every frame's. No menu place; none is offered to the MCP server. `app.wheel` sets what the
 //! mouse wheel does alone, with Shift and with Primary: three
 //! words of the arrangement, read by [`Session::wheel_does`] where every tool's wheel goes
-//! (`viewing::wheel`), shown as the last three rows of the View tab.
+//! (`viewing::wheel`), shown as the three rows of the Controls tab's Mouse.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -235,7 +235,7 @@ pub enum WheelHeld {
 }
 
 impl WheelHeld {
-    /// The rows' order in Settings › View.
+    /// The rows' order in Settings › Controls.
     pub const ALL: [WheelHeld; 3] = [WheelHeld::None, WheelHeld::Shift, WheelHeld::Primary];
 
     pub fn name(self) -> &'static str {
@@ -246,12 +246,12 @@ impl WheelHeld {
         }
     }
 
-    /// The row's first value: up and down, Shift left and right, Primary
-    /// zooms, as before.
+    /// The row's first value: zoom, with Shift pages, with Primary zoom.
+    /// Primary keeps the zoom: Windows may hand a pinch over as the wheel with Ctrl.
     pub fn first(self) -> WheelDoes {
         match self {
-            WheelHeld::None => WheelDoes::UpDown,
-            WheelHeld::Shift => WheelDoes::LeftRight,
+            WheelHeld::None => WheelDoes::Zoom,
+            WheelHeld::Shift => WheelDoes::Pages,
             WheelHeld::Primary => WheelDoes::Zoom,
         }
     }
@@ -267,17 +267,26 @@ pub enum WheelDoes {
     LeftRight,
     #[serde(rename = "zoom")]
     Zoom,
+    /// Turns a page seen whole in height; moves a larger one up and down.
+    #[serde(rename = "pages")]
+    Pages,
 }
 
 impl WheelDoes {
     /// The options' order in each row.
-    pub const ALL: [WheelDoes; 3] = [WheelDoes::UpDown, WheelDoes::LeftRight, WheelDoes::Zoom];
+    pub const ALL: [WheelDoes; 4] = [
+        WheelDoes::UpDown,
+        WheelDoes::LeftRight,
+        WheelDoes::Zoom,
+        WheelDoes::Pages,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             WheelDoes::UpDown => "up-down",
             WheelDoes::LeftRight => "left-right",
             WheelDoes::Zoom => "zoom",
+            WheelDoes::Pages => "pages",
         }
     }
 
@@ -569,10 +578,10 @@ impl Session {
         WheelDoes::of(word, held)
     }
 
-    /// The View tab's three rows of the wheel, after Reticle; the third's label and the note
-    /// under it name the primary modifier as the menus do.
+    /// The Controls tab's three rows of the wheel; the third's label and the note under
+    /// it name the primary modifier as the menus do.
     fn wheel_rows(&self) -> Vec<Content> {
-        let primary = crate::keys::primary_name(crate::Platform::current()).to_string();
+        let primary = crate::keys::primary_name(self.platform).to_string();
         let with_key = |message: &str| Text::Message {
             key: TextKey::message(message),
             args: vec![("key", primary.clone())],
@@ -1192,13 +1201,17 @@ impl Session {
     }
 
     /// The tab `id` whether it can be shown or not, with the guest it is of; one of View's own has
-    /// none. The language, a tab of its own once, is the first row of View.
+    /// none. The language, a tab of its own once, is the first row of View; the keys, once the tab
+    /// Shortcuts, stand on Controls.
     fn asked_tab(&self, id: &str) -> Option<(SettingsTab, Option<&Arc<Hosted>>)> {
         if let Some(own) = (SettingsTab::ALL.into_iter()).find(|tab| tab.id() == id) {
             return Some((own, None));
         }
         if id == LANGUAGE {
             return Some((SettingsTab::View, None));
+        }
+        if id == SHORTCUTS {
+            return Some((SettingsTab::Controls, None));
         }
         let (guest, id) = self.tab_guest(id)?;
         Some((SettingsTab::Module(id), Some(guest)))
@@ -1852,6 +1865,8 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
 
 /// The id `app.settings` takes for the choice of the language, the first row of View.
 const LANGUAGE: &str = "language";
+/// The id the tab Controls had while it held the keyboard shortcuts alone.
+const SHORTCUTS: &str = "shortcuts";
 
 /// A page of an extension's settings behind a button of the Extensions tab
 /// ([`Session::settings_pages`]).
@@ -1872,14 +1887,14 @@ pub struct SettingsPage {
 pub enum SettingsTab {
     #[default]
     View,
+    /// What a person controls the program with: the mouse wheel and the keyboard shortcuts.
+    Controls,
     Log,
     /// The updates, only while the program has a source of them.
     Updates,
     Memory,
     /// The library of printing methods.
     Methods,
-    /// The keyboard shortcuts.
-    Shortcuts,
     Extensions,
     /// An extension's, by its id.
     Module(&'static str),
@@ -1890,10 +1905,10 @@ impl SettingsTab {
     /// program has: it stands after the log.
     pub const ALL: [SettingsTab; 6] = [
         SettingsTab::View,
+        SettingsTab::Controls,
         SettingsTab::Log,
         SettingsTab::Memory,
         SettingsTab::Methods,
-        SettingsTab::Shortcuts,
         SettingsTab::Extensions,
     ];
 
@@ -1901,11 +1916,11 @@ impl SettingsTab {
     pub fn id(self) -> &'static str {
         match self {
             SettingsTab::View => "view",
+            SettingsTab::Controls => "controls",
             SettingsTab::Log => "log",
             SettingsTab::Updates => "updates",
             SettingsTab::Memory => "memory",
             SettingsTab::Methods => "methods",
-            SettingsTab::Shortcuts => "shortcuts",
             SettingsTab::Extensions => "extensions",
             SettingsTab::Module(id) => id,
         }
@@ -2363,9 +2378,10 @@ impl Session {
                         Some(key("reticle-note")),
                     ),
                 ]);
-                rows.extend(self.wheel_rows());
                 rows
             }
+            // The rows of the mouse; the Window makes the page of the keys under them itself.
+            SettingsTab::Controls => self.wheel_rows(),
             SettingsTab::Log => {
                 let on = start.keep_logs;
                 // Show Debug Panel under Keep Timing Logs.
@@ -2506,8 +2522,6 @@ impl Session {
                 ]
             }
             SettingsTab::Methods => self.methods_content(),
-            // The Window makes this page itself.
-            SettingsTab::Shortcuts => return Content::List(Vec::new()),
             SettingsTab::Extensions => self.extensions_content(),
             SettingsTab::Module(id) => {
                 let guest = (self.tab_guest(id)).filter(|(guest, _)| self.extension_on(guest.id()));

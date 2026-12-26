@@ -4,6 +4,7 @@
 //! document, or a page outside the document, changes nothing and returns `Ok`.
 
 use std::path::PathBuf;
+use std::sync::PoisonError;
 
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::Error;
+use crate::arrangement::PAGE_GO;
 use crate::extension::{
     Button, Invocation, KeyEvent, PointerEvent, PointerKind, PointerShape, Registrar, Reply, Tool,
     ToolContext, ToolSpec, ToolView,
@@ -21,7 +23,7 @@ use crate::registry::{
 };
 use crate::session::settings::{WheelDoes, WheelHeld};
 use crate::session::{RunContext, Session, Source, WindowId, WindowRequest};
-use crate::view::{Orientation, Zoom};
+use crate::view::{DocumentId, Orientation, Zoom};
 
 pub const OPEN: CommandId = CommandId::new("file.open");
 /// File › Open Recent › Clear Menu.
@@ -569,9 +571,9 @@ const ARROW_STEP: f64 = 40.0;
 pub(crate) const WHEEL_ZOOM: f64 = 1.005;
 
 /// The hand tool: a drag with the primary or the middle button pans the page; the wheel does
-/// what Settings › View's rows say ([`wheel`]); the arrow keys pan by 40 logical pixels, with
-/// Shift by the area's side less 40. It keeps the last pointer point itself and changes nothing
-/// but by an invocation.
+/// what its rows in Settings › Controls say ([`wheel`]); the arrow keys pan by 40 logical pixels,
+/// with Shift by the area's side less 40. It keeps the last pointer point itself and changes
+/// nothing but by an invocation.
 #[derive(Default)]
 struct Hand {
     last: Option<[f64; 2]>,
@@ -592,7 +594,16 @@ fn invocation(id: CommandId, settings: serde_json::Value) -> Reply {
 
 
 
+
+
+
+
 pub(crate) fn wheel(cx: &ToolContext<'_>, e: &PointerEvent) -> Reply {
+    wheel_on(cx, e, cfg!(target_os = "macos"))
+}
+
+/// [`wheel`] with the system named for Zoom and Pages ([`notches`]): `mac`, macOS.
+pub(crate) fn wheel_on(cx: &ToolContext<'_>, e: &PointerEvent, mac: bool) -> Reply {
     let PointerKind::Wheel { dx, dy, lines } = e.kind else {
         return Reply::Ignored;
     };
@@ -625,11 +636,88 @@ pub(crate) fn wheel(cx: &ToolContext<'_>, e: &PointerEvent) -> Reply {
     } else {
         (dy, dx)
     };
-    match cx.session().wheel_does(held) {
-        WheelDoes::UpDown => invocation(PAN, json!({ "dx": tilt, "dy": turn })),
+    let session = cx.session();
+    let up_down = || invocation(PAN, json!({ "dx": tilt, "dy": turn }));
+    let moves = || {
+        session
+            .view(cx.window())
+            .is_some_and(|view| view.moves()[1])
+    };
+    match session.wheel_does(held) {
+        WheelDoes::UpDown => up_down(),
         WheelDoes::LeftRight => invocation(PAN, json!({ "dx": turn + tilt, "dy": 0.0 })),
         WheelDoes::Zoom if turn == 0.0 => Reply::Ignored,
-        WheelDoes::Zoom => zoom(turn),
+        WheelDoes::Zoom => zoom(notches(turn, mac) * WHEEL_NOTCH),
+        WheelDoes::Pages if turn == 0.0 || moves() => up_down(),
+        WheelDoes::Pages => session
+            .wheel_page(cx.window(), notches(turn, mac))
+            .map_or(Reply::Handled, |page| {
+                invocation(PAGE_GO, json!({ "page": page }))
+            }),
+    }
+}
+
+/// The logical pixels a wheel's event scrolls by for one line. On Windows and Linux a notch of
+/// the mouse wheel is one line; on macOS it is not ([`notches`]).
+pub const WHEEL_NOTCH: f64 = 40.0;
+/// What parts of a notch may add up short by: far under the smallest part a system sends
+/// (Windows: 1/120 of a notch, `WHEEL_DELTA`).
+const NOTCH_ROUNDING: f64 = 1e-3;
+
+/// The notches a wheel's `turn` in lines, logical pixels, stands for. macOS (`mac`) gives an
+/// event for a notch, its size the system's acceleration, about 0.1 of a line for a slow one:
+/// an event with a turn is one notch by its sign, and a trackpad comes in
+/// pixels. Windows and Linux give lines, and a part of a line is a part of a notch.
+fn notches(turn: f64, mac: bool) -> f64 {
+    if mac && turn != 0.0 {
+        turn.signum()
+    } else {
+        turn / WHEEL_NOTCH
+    }
+}
+
+/// The part of a notch the wheel's Pages has not yet turned a page by: gathered in one
+/// window on one document, dropped at a change of direction, of the page by another way, of the
+/// window or of the document.
+#[derive(Clone, Copy)]
+pub(crate) struct Notches {
+    window: WindowId,
+    document: DocumentId,
+    /// The page shown when the part was gathered, or the one the wheel asked for with it.
+    page: usize,
+    part: f64,
+}
+
+impl Session {
+    /// The page the wheel's Pages goes to after a wheel's event of so many `notches`, negative
+    /// toward the user and so toward the last page: a page for each whole notch gathered, held
+    /// to the first and the last. `None`: no page to go to.
+    fn wheel_page(&self, window: WindowId, notches: f64) -> Option<usize> {
+        let view = self.view(window)?;
+        let (document, page) = (view.document?, view.page());
+        let mut kept = self.notches.lock().unwrap_or_else(PoisonError::into_inner);
+        let gathered = kept.filter(|k| {
+            (k.window, k.document, k.page) == (window, document, page) && k.part * notches > 0.0
+        });
+        let sum = gathered.map_or(0.0, |k| k.part) + notches;
+        let whole = (sum + NOTCH_ROUNDING.copysign(sum)).trunc();
+        let to = ((page as f64 - whole).max(1.0) as usize).min(view.pages().max(1));
+        *kept = Some(Notches {
+            window,
+            document,
+            page: to,
+            part: sum - whole,
+        });
+        (to != page).then_some(to)
+    }
+
+    /// The window goes to `page`: a part of a notch gathered for another page of it is dropped.
+    pub(crate) fn drop_notches(&mut self, window: WindowId, page: usize) {
+        let kept = self.notches.get_mut();
+        let kept = kept.unwrap_or_else(PoisonError::into_inner);
+        if kept.is_some_and(|k| k.window == window && k.page != page) {
+            *kept = None;
+        }
     }
 }
 
