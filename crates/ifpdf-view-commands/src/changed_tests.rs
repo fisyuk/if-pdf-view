@@ -1,0 +1,963 @@
+//! A file of an open document that another program changes.
+//! But for the last test nothing looks at the files by itself: a test saves a
+//! version and gives the session what the looks find ([`notice`]), at times it makes up.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use ifpdf_view_drawing::LayerChoice;
+use ifpdf_view_host::watch::{self, Mark, Periods};
+use ifpdf_view_host::{HostError, Stop};
+use serde_json::json;
+
+use super::super::changed::thread::{Asked, Looker, Ops};
+use super::super::changed::{FileStatus, Hands, Strip, Taken};
+use super::inks::{Latch, TestHost, defined, points};
+use super::{A4, Bench, Folder, Stub};
+use crate::jobs::Job;
+use crate::session::settings::FileChanged;
+use crate::{DocumentId, View, WindowId, Zoom};
+
+/// A PDF of `pages` A4 pages, each with a square in each of the `inks` and one in each of the
+/// `layers`, whose objects begin after `shift` empty ones. `length` bytes more make another length.
+#[derive(Clone)]
+struct Version {
+    pages: usize,
+    inks: Vec<&'static str>,
+    layers: Vec<&'static str>,
+    shift: usize,
+    length: usize,
+}
+
+const FIRST_LAYER: usize = 4;
+
+impl Version {
+    fn new(length: usize) -> Version {
+        Version {
+            pages: 3,
+            inks: vec!["Red", "Green", "Blue"],
+            layers: vec!["Art", "Notes"],
+            shift: 0,
+            length,
+        }
+    }
+
+    /// The object id of the layer at `index`.
+    fn layer(&self, index: usize) -> u32 {
+        (FIRST_LAYER + self.shift + index) as u32
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let of = |ids: Vec<u32>| -> String { ids.iter().map(|id| format!("{id} 0 R ")).collect() };
+        let layers = of((0..self.layers.len())
+            .map(|index| self.layer(index))
+            .collect());
+        let first = FIRST_LAYER + self.shift + self.layers.len();
+        let pages = of((0..self.pages).map(|page| (first + page) as u32).collect());
+        let mut content = String::new();
+        let (mut spaces, mut properties) = (String::new(), String::new());
+        for (at, ink) in self.inks.iter().enumerate() {
+            spaces += &format!(
+                "/S{at} [/Separation /{ink} /DeviceCMYK << /FunctionType 2 /Domain [0 1] /N 1 \
+                 /C0 [0 0 0 0] /C1 [0 1 0 0] >>] "
+            );
+            content += &format!("/S{at} cs 1 scn {} 100 50 50 re f\n", 100 + 60 * at);
+        }
+        for at in 0..self.layers.len() {
+            properties += &format!("/L{at} {} 0 R ", self.layer(at));
+            content += &format!(
+                "/OC /L{at} BDC 0 0 0 1 k {} 300 50 50 re f EMC\n",
+                100 + 60 * at
+            );
+        }
+        content += &" ".repeat(self.length);
+        let mut objects = vec![
+            format!(
+                "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{layers}] \
+                 /D << /Order [{layers}] >> >> >>"
+            ),
+            format!("<< /Type /Pages /Kids [{pages}] /Count {} >>", self.pages),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ];
+        objects.extend(vec!["null".to_string(); self.shift]);
+        let names = self.layers.iter();
+        objects.extend(names.map(|name| format!("<< /Type /OCG /Name ({name}) >>")));
+        let page = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 3 0 R \
+             /Resources << /ColorSpace << {spaces}>> /Properties << {properties}>> >> >>"
+        );
+        objects.extend(vec![page; self.pages]);
+        super::assembled(&objects)
+    }
+}
+
+/// A file of an open document.
+struct File {
+    path: PathBuf,
+    folder: Folder,
+    /// The seconds of its last time: each save has a later one, on every file system.
+    time: u64,
+}
+
+impl File {
+    fn new(name: &str, bytes: &[u8]) -> File {
+        let folder = Folder::new(name);
+        let path = folder.file("job.pdf", b"");
+        let mut file = File {
+            path,
+            folder,
+            time: 1_700_000_000,
+        };
+        file.save(bytes);
+        file
+    }
+
+    fn save(&mut self, bytes: &[u8]) {
+        self.time += 10;
+        std::fs::write(&self.path, bytes).expect("the file is written");
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(self.time);
+        let file = std::fs::File::options().write(true).open(&self.path);
+        file.and_then(|file| file.set_modified(time))
+            .expect("its time is set");
+    }
+}
+
+/// What the looks find at `path` by `ops`, half a second apart, for the windows that show it.
+fn looked(bench: &Bench, path: &Path, ops: Ops) -> Option<Taken> {
+    let shown = (bench.session.windows.iter())
+        .filter_map(|window| bench.session.views.get(window)?.document)
+        .filter_map(|id| bench.session.documents.get(&id))
+        .filter(|open| {
+            open.file
+                .as_deref()
+                .is_some_and(|file| file.ends_with("job.pdf"))
+        })
+        .map(|open| open.version.clone())
+        .collect();
+    let asked = Asked {
+        looks: Some(Periods::default()),
+        seen: true,
+        at_once: bench.session.file_changed() == FileChanged::Reload,
+        shown,
+    };
+    let mut looker = Looker::new(path.to_path_buf(), Arc::new(ops));
+    let mut now = Instant::now();
+    for _ in 0..40 {
+        let (slept, taken) = looker.turn(&asked, now, &Stop::new());
+        if taken.is_some() {
+            return taken;
+        }
+        now += slept;
+    }
+    None
+}
+
+/// Gives the session what the looks find there now.
+fn notice(bench: &mut Bench, file: &File) -> Option<Taken> {
+    let taken = looked(bench, &file.path, Ops::default());
+    if let Some(taken) = &taken {
+        bench.session.file_taken(&file.path, taken);
+    }
+    taken
+}
+
+fn bench_of(file: &File) -> (Bench, Arc<Stub>) {
+    let stub = Stub::new(A4, false);
+    let mut bench = Bench::new(stub.clone(), 2);
+    points(&mut bench);
+    bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+    bench.open(&file.path);
+    bench.session.settle(&bench.jobs);
+    (bench, stub)
+}
+
+fn reload_at_once(bench: &mut Bench) {
+    bench.run("app.changed", json!({ "do": "reload" }));
+}
+
+fn shown(bench: &Bench, window: WindowId) -> DocumentId {
+    let view = bench.session.view(window).expect("the window");
+    view.document().expect("a document")
+}
+
+fn pages(bench: &Bench) -> usize {
+    bench.view().pages()
+}
+
+const CHANGED: Option<Strip> = Some(Strip {
+    failed: None,
+    reloading: false,
+});
+
+/// A door a test holds shut.
+#[derive(Clone, Default)]
+struct Door(Arc<(Mutex<bool>, Condvar)>);
+
+impl Door {
+    fn pass(&self) {
+        let mut open = self.0.0.lock().unwrap();
+        while !*open {
+            open = self.0.1.wait(open).unwrap();
+        }
+    }
+
+    fn set(&self, open: bool) {
+        *self.0.0.lock().unwrap() = open;
+        self.0.1.notify_all();
+    }
+}
+
+/// The disk with the reading of a file whole held by the door given.
+fn held_reads(door: &Door) -> Arc<Ops> {
+    let door = door.clone();
+    Arc::new(Ops {
+        read: Box::new(move |path, version, range, stop| {
+            door.pass();
+            watch::read(path, version, range, stop)
+        }),
+        ..Ops::default()
+    })
+}
+
+/// Polls until `done`, under the binary's hang guard alone: a thread of a file is no job.
+fn wait(bench: &mut Bench, what: &str, done: impl Fn(&Bench) -> bool) {
+    let start = crate::hang_tests::start();
+    loop {
+        bench.session.poll(&bench.jobs);
+        if done(bench) {
+            return;
+        }
+        start.check(what);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Test 4.
+#[test]
+fn each_window_is_told_of_a_changed_file() {
+    let mut file = File::new("changed-told", &Version::new(0).bytes());
+    let (mut bench, _) = bench_of(&file);
+    let (one, two) = (bench.window, bench.session.open_window());
+    let empty = bench.session.open_window();
+    bench.session.set_area(two, 800.0, 600.0, 1.0);
+    bench.window = two;
+    bench.open(&file.path);
+    bench.session.settle(&bench.jobs);
+    let old = [shown(&bench, one), shown(&bench, two)];
+    assert_eq!(bench.session.file_strip(one), None);
+
+    file.save(&Version::new(5).bytes());
+    let unread = Ops {
+        digest: Box::new(|_, _, _, _| panic!("the file is read")),
+        read: Box::new(|_, _, _, _| panic!("the file is read")),
+        ..Ops::default()
+    };
+    let taken = looked(&bench, &file.path, unread).expect("a version at rest");
+    bench.session.file_taken(&file.path, &taken);
+    for window in [one, two] {
+        assert_eq!(bench.session.file_strip(window), CHANGED);
+        assert_eq!(bench.session.file_status(window), Some(FileStatus::Changed));
+    }
+
+    // The cross in one, the reload in the other.
+    bench.session.close_file_strip(one);
+    assert_eq!(bench.session.file_strip(one), None);
+    assert_eq!(bench.session.file_status(one), Some(FileStatus::Changed));
+    assert_eq!(bench.session.file_strip(two), CHANGED);
+    bench.session.file_taken(&file.path, &taken);
+    assert_eq!(bench.session.file_strip(one), None, "the same version");
+    bench.run("file.reload", json!({}));
+    assert!(!bench.session.command_available(two, "file.reload"));
+    bench.session.settle(&bench.jobs);
+    assert_eq!(bench.session.file_strip(two), None);
+    assert_eq!(bench.session.file_status(two), None);
+    assert!(shown(&bench, one) == old[0] && shown(&bench, two) != old[1]);
+
+    // A new version tells both again; the first one back is what the first window shows.
+    file.save(&Version::new(9).bytes());
+    notice(&mut bench, &file);
+    assert_eq!(bench.session.file_strip(one), CHANGED);
+    assert_eq!(bench.session.file_strip(two), CHANGED);
+    file.save(&Version::new(0).bytes());
+    let digest = notice(&mut bench, &file).and_then(|taken| taken.digest);
+    assert!(digest.is_some(), "as long as a version shown: it is read");
+    assert_eq!(bench.session.file_strip(one), None);
+    assert_eq!(bench.session.file_status(one), None);
+    assert_eq!(bench.session.file_strip(two), CHANGED);
+
+    let gray = |window| !bench.session.command_available(window, "file.reload");
+    assert_eq!([gray(one), gray(two), gray(empty)], [false, false, true]);
+}
+
+/// Test 5.
+#[test]
+fn a_touched_file_changes_nothing() {
+    for at_once in [false, true] {
+        let bytes = Version::new(0).bytes();
+        let mut file = File::new("changed-touched", &bytes);
+        let (mut bench, stub) = bench_of(&file);
+        if at_once {
+            reload_at_once(&mut bench);
+        }
+        let (w, old, drawn) = (bench.window, shown(&bench, bench.window), stub.calls());
+        file.save(&bytes);
+        let taken = notice(&mut bench, &file).expect("another time");
+        assert_eq!(
+            taken.digest.is_none(),
+            at_once,
+            "the reload reads it itself"
+        );
+        bench.session.settle(&bench.jobs);
+        assert_eq!(bench.session.file_strip(w), None);
+        assert_eq!(bench.session.file_status(w), None);
+        assert_eq!((shown(&bench, w), stub.calls()), (old, drawn));
+        assert_eq!(notice(&mut bench, &file), None, "its time is known");
+    }
+}
+
+/// Sets by hand what a reload keeps: page 3, a place, a zoom, a turn, a mirror; inks, the substrate, a
+/// layer, a list, a folded node; the tool, a check, the repeat.
+fn set_by_hand(bench: &mut Bench, version: &Version) {
+    let w = bench.window;
+    for (id, settings) in [
+        ("view.page.last", json!({})),
+        ("view.turn.clockwise", json!({})),
+        ("view.mirror", json!({})),
+        ("ink.visible", json!({ "ink": "Red", "on": false })),
+        (
+            "ink.color.rgb",
+            json!({ "ink": "Green", "r": 0, "g": 128, "b": 9 }),
+        ),
+        ("ink.kind", json!({ "ink": "Blue", "kind": "technical" })),
+        ("substrate.color.rgb", json!({ "r": 200, "g": 90, "b": 40 })),
+        (
+            "layer.visible",
+            json!({ "layer": format!("{} 0", version.layer(1)), "on": false }),
+        ),
+        ("layer.fold", json!({ "node": "0", "folded": true })),
+        ("view.info.whole", json!({ "list": "fonts", "whole": true })),
+        ("check.pick", json!({ "id": "view.coverage" })),
+        ("tool.pick", json!({ "id": "view.magnifier" })),
+    ] {
+        bench.run(id, settings);
+        bench.session.settle(&bench.jobs);
+    }
+    bench
+        .session
+        .set_zoom(w, Zoom::Scale(3.0), Some([300.0, 200.0]));
+    bench.session.pan(w, -120.0, -210.0);
+    bench.session.settle(&bench.jobs);
+}
+
+/// What [`set_by_hand`] sets, as the window has it.
+fn set_there(bench: &Bench) -> Vec<String> {
+    let view: &View = bench.view();
+    vec![
+        format!("page {}", view.page()),
+        format!("{:?}, {}, {:?}", view.zoom(), view.scale(), view.origin()),
+        format!("{:?}", view.orientation()),
+        format!("{:?}, {:?}", view.inks(), view.substrate()),
+        format!("{:?}", view.layers()),
+        format!("{:?}", view.whole),
+        format!("{:?}", bench.session.tool(bench.window)),
+        format!(
+            "{:?}",
+            bench
+                .session
+                .check(bench.window)
+                .map(|check| check.spec().id)
+        ),
+    ]
+}
+
+/// Test 6.
+#[test]
+fn a_reload_keeps_what_was_set() {
+    let first = Version::new(0);
+    let mut file = File::new("changed-kept", &first.bytes());
+    let (mut bench, _) = bench_of(&file);
+    let old = shown(&bench, bench.window);
+    set_by_hand(&mut bench, &first);
+    let before = set_there(&bench);
+    file.save(&Version::new(40).bytes());
+    notice(&mut bench, &file);
+    bench.run("file.reload", json!({}));
+    bench.session.settle(&bench.jobs);
+    assert_ne!(shown(&bench, bench.window), old);
+    assert_eq!(set_there(&bench), before);
+    // The places before are still behind.
+    let start = crate::hang_tests::start();
+    while bench.view().page() == 3 {
+        start.check("a place of another page is behind");
+        let here = bench.view().spot();
+        bench.run("view.place.previous", json!({}));
+        assert!(bench.view().spot() != here, "no place is behind");
+    }
+}
+
+/// The warnings of the colors View converts are of the version shown:
+/// its information comes with it, not by a job after it.
+#[test]
+fn a_reload_brings_the_warnings_of_its_version() {
+    let plain = Version::new(0);
+    let mut file = File::new("changed-warnings", &plain.bytes());
+    let (mut bench, _) = bench_of(&file);
+    let one = bench.window;
+    assert_eq!(bench.session.remarks_status(one), None);
+    // A layer hidden by hand has the information gathered before the version is shown.
+    set_by_hand(&mut bench, &plain);
+    file.save(&ifpdf_view_document::testing::mixed_colors_pdf());
+    notice(&mut bench, &file);
+    bench.run("file.reload", json!({}));
+    bench.session.settle(&bench.jobs);
+    assert_eq!(bench.session.remarks(one).len(), 3);
+    file.save(&plain.bytes());
+    notice(&mut bench, &file);
+    bench.run("file.reload", json!({}));
+    bench.session.settle(&bench.jobs);
+    assert_eq!(bench.session.remarks(one).len(), 0);
+}
+
+/// Test 7: what cannot hold falls back.
+#[test]
+fn a_reload_falls_back_where_the_file_has_less() {
+    let first = Version::new(0);
+    let reloaded = |bench: &mut Bench, file: &mut File, version: &Version| {
+        file.save(&version.bytes());
+        bench.run("file.reload", json!({}));
+        bench.session.settle(&bench.jobs);
+    };
+
+    // Fewer pages: the last one, as Next Page shows it.
+    let mut file = File::new("changed-fewer", &first.bytes());
+    let (mut bench, _) = bench_of(&file);
+    bench.run("view.zoom.set", json!({ "scale": 3.0 }));
+    // Places looked at: page 1, the page that goes, page 1, page 2.
+    for id in ["view.page.last", "view.page.first", "view.page.next"] {
+        let view = bench
+            .session
+            .views
+            .get_mut(&bench.window)
+            .expect("the window");
+        view.history.rested();
+        bench.run(id, json!({}));
+    }
+    let start = bench.view().origin();
+    bench.run("view.page.next", json!({}));
+    bench.run("view.pan", json!({ "dx": -90, "dy": -300 }));
+    let mut fewer = first.clone();
+    fewer.pages = 2;
+    reloaded(&mut bench, &mut file, &fewer);
+    let view = bench.view();
+    assert_eq!((view.page(), view.pages(), view.origin()), (2, 2, start));
+    assert!((view.scale() - 3.0).abs() < 1e-9);
+    // The places behind lead to the first of all, with no step that goes nowhere: none is left of the
+    // page that is gone.
+    let guard = crate::hang_tests::start();
+    loop {
+        guard.check("the places behind end");
+        let here = bench.view().spot();
+        bench.run("view.place.previous", json!({}));
+        if bench.view().spot() == here {
+            break;
+        }
+    }
+    assert_eq!((bench.view().page(), bench.view().zoom()), (1, Zoom::Fit));
+
+    // A page of another size: the point in the middle of the area stays there, the one shown, not the
+    // one a zoom in would come back to.
+    let mut file = File::new("changed-size", &first.bytes());
+    let (mut bench, _) = bench_of(&file);
+    for (id, settings) in [
+        ("view.page.next", json!({})),
+        ("view.zoom.set", json!({ "scale": 3.0 })),
+        ("view.pan", json!({ "dx": -5000, "dy": -5000 })),
+        ("view.zoom.set", json!({ "scale": 1.0 })),
+    ] {
+        bench.run(id, settings);
+    }
+    let middle = |bench: &Bench| {
+        let at = bench.view().page_point([400.0, 300.0]);
+        at.expect("a page is shown").map(f64::round)
+    };
+    let before = middle(&bench);
+    // The stub tells the sizes of the pages: the second lies on its side.
+    bench.session.render = Stub::new([A4[0], 2.0 * A4[1]], false);
+    reloaded(&mut bench, &mut file, &Version::new(5));
+    assert_eq!(bench.view().page_size(), Some([2.0 * A4[1], A4[0]]));
+    assert_eq!(middle(&bench), before);
+
+    // Without the ink hidden, and without the one alone.
+    let mut without = first.clone();
+    without.inks = vec!["Green", "Blue"];
+    for (id, settings) in [
+        ("ink.visible", json!({ "ink": "Red", "on": false })),
+        ("ink.alone", json!({ "ink": "Red" })),
+    ] {
+        let mut file = File::new("changed-inks", &first.bytes());
+        let (mut bench, _) = bench_of(&file);
+        bench.run(id, settings);
+        bench.session.settle(&bench.jobs);
+        reloaded(&mut bench, &mut file, &without);
+        let inks = bench.view().inks();
+        assert!(inks.is_shown("Green") && inks.is_shown("Blue"), "{id}");
+        assert_eq!(inks.alone(), None);
+    }
+
+    // A layer off: under other object ids it is off from the first picture on; among layers of other
+    // names the file's own state stands.
+    let mut moved = first.clone();
+    moved.shift = 7;
+    let mut others = moved.clone();
+    others.layers = vec!["Art", "Texts"];
+    for (version, there) in [(&moved, true), (&others, false)] {
+        let mut file = File::new("changed-layers", &first.bytes());
+        let (mut bench, stub) = bench_of(&file);
+        let layer = format!("{} 0", first.layer(1));
+        bench.run("layer.visible", json!({ "layer": layer, "on": false }));
+        bench.session.settle(&bench.jobs);
+        let drawn = stub.calls();
+        reloaded(&mut bench, &mut file, version);
+        let choice = match there {
+            true => LayerChoice::States(vec![([version.layer(1), 0], false)]),
+            false => LayerChoice::Document,
+        };
+        let calls = stub.calls.lock().unwrap();
+        assert!(calls.len() > drawn, "the new version is drawn");
+        assert!(calls[drawn..].iter().all(|call| call.layers == choice));
+        assert_eq!(bench.view().layers().printed(), !there);
+        // The choice names the layers by the numbers of their objects in this file.
+        let layers = bench.session.layers_of(bench.window).and_then(Result::ok);
+        let crossed = bench.view().layers().crossed(layers, layers);
+        assert_eq!(crossed.choice, LayerChoice::Document);
+    }
+}
+
+/// Whether a pan of the page shown far aside draws.
+fn pan_draws(bench: &mut Bench, stub: &Stub) {
+    bench.run("view.zoom.set", json!({ "scale": 6.0 }));
+    let before = stub.calls();
+    bench.run("view.pan", json!({ "dx": -900, "dy": -900 }));
+    wait(bench, "the page is drawn", |_| stub.calls() > before);
+}
+
+/// Test 9.
+#[test]
+fn a_version_that_does_not_open_leaves_the_old_one() {
+    for at_once in [false, true] {
+        let mut file = File::new("changed-broken", &Version::new(0).bytes());
+        let (mut bench, stub) = bench_of(&file);
+        if at_once {
+            reload_at_once(&mut bench);
+        }
+        let (w, old) = (bench.window, shown(&bench, bench.window));
+        file.save(b"%PDF-1.7\nno objects\n%%EOF\n");
+        notice(&mut bench, &file);
+        if !at_once {
+            bench.run("file.reload", json!({}));
+        }
+        bench.session.settle(&bench.jobs);
+        let strip = bench.session.file_strip(w).expect("a strip");
+        assert_eq!(strip.failed.map(|error| error.code), Some("open.pdf"));
+        assert!(!strip.reloading);
+        assert_eq!((shown(&bench, w), bench.message()), (old, None));
+        pan_draws(&mut bench, &stub);
+        notice(&mut bench, &file);
+        assert!(bench.session.can_reload(w), "nothing starts by itself");
+
+        file.save(&Version::new(3).bytes());
+        notice(&mut bench, &file);
+        if !at_once {
+            assert_eq!(bench.session.file_strip(w), CHANGED);
+            bench.run("file.reload", json!({}));
+        }
+        bench.session.settle(&bench.jobs);
+        assert_ne!(shown(&bench, w), old);
+        assert_eq!(bench.session.file_strip(w), None);
+    }
+}
+
+/// Test 10: the document shown lives while its file is read anew, and what ends that.
+#[test]
+fn a_reload_runs_beside_the_document_shown() {
+    let mut file = File::new("changed-beside", &Version::new(0).bytes());
+    let (mut bench, stub) = bench_of(&file);
+    let (w, old) = (bench.window, shown(&bench, bench.window));
+    let door = Door::default();
+    bench.session.files.ops = held_reads(&door);
+    reload_at_once(&mut bench);
+    file.save(&Version::new(4).bytes());
+    notice(&mut bench, &file);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(bench.session.file_status(w), Some(FileStatus::Reloading));
+    assert_eq!(bench.session.file_strip(w), None);
+    pan_draws(&mut bench, &stub);
+
+    bench.run("view.draw.stop", json!({}));
+    door.set(true);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(shown(&bench, w), old);
+    assert_eq!(bench.session.file_strip(w), CHANGED);
+    notice(&mut bench, &file);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(
+        shown(&bench, w),
+        old,
+        "stopped, it waits for the next change"
+    );
+
+    door.set(false);
+    file.save(&Version::new(6).bytes());
+    notice(&mut bench, &file);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(bench.session.file_status(w), Some(FileStatus::Reloading));
+    let other = file.folder.file("other.pdf", &Version::new(1).bytes());
+    bench.open(&other);
+    door.set(true);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(bench.view().name.as_deref(), Some("other.pdf"));
+    assert_eq!(bench.session.file_status(w), None);
+}
+
+/// Test 10: a host's ink definitions asked for the old version do not reach the new one.
+#[test]
+fn what_was_asked_of_the_old_version_is_dropped() {
+    let mut file = File::new("changed-host", &Version::new(0).bytes());
+    let stub = Stub::new(A4, false);
+    let mut bench = Bench::new(stub.clone(), 3);
+    let host = |open: bool, inks| {
+        let gate = Arc::new(Latch::default());
+        if open {
+            gate.open();
+        }
+        TestHost { gate, inks }
+    };
+    let red = defined("Red", ifpdf_view_host::InkClass::Technical, None, None);
+    let slow = host(false, Some(vec![red]));
+    let gate = Arc::clone(&slow.gate);
+    bench.session.set_resources(Arc::new(slow));
+    points(&mut bench);
+    bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+    bench.open(&file.path);
+    wait(&mut bench, "it opens", |bench| pages(bench) == 3);
+    bench.session.poll(&bench.jobs);
+
+    bench
+        .session
+        .set_resources(Arc::new(host(true, Some(Vec::new()))));
+    file.save(&Version::new(8).bytes());
+    let old = shown(&bench, bench.window);
+    let asked = bench.view().opening_generation;
+    bench.run("file.reload", json!({}));
+    wait(&mut bench, "another document", |bench| {
+        shown(bench, bench.window) != old
+    });
+    gate.open();
+    bench.session.settle(&bench.jobs);
+    // One that no stop reached.
+    let late = defined("Red", ifpdf_view_host::InkClass::Technical, None, None);
+    let w = bench.window;
+    assert!(!(bench.session).apply_host(w, asked, Ok(Box::new(vec![late]))));
+    assert_eq!(bench.view().inks().host, Some(Vec::new()));
+}
+
+/// Test 10: a reload by hand of a file that is being written waits for its rest.
+#[test]
+fn a_reload_by_hand_waits_for_the_writing() {
+    let mut file = File::new("changed-writing", &Version::new(0).bytes());
+    let (mut bench, _) = bench_of(&file);
+    let (w, old) = (bench.window, shown(&bench, bench.window));
+    let writing = Arc::new(AtomicBool::new(true));
+    let is = Arc::clone(&writing);
+    bench.session.files.ops = Arc::new(Ops {
+        read: Box::new(
+            move |path, version, range, stop| match is.load(Ordering::SeqCst) {
+                true => Err(HostError::Changed),
+                false => watch::read(path, version, range, stop),
+            },
+        ),
+        ..Ops::default()
+    });
+    // The threads are there, and their looks are the test's.
+    let hour = Duration::from_secs(3600);
+    bench.session.watch_files(Periods {
+        idle: hour,
+        close: hour,
+        short: hour,
+        long: hour,
+    });
+    for escape in [true, false] {
+        file.save(&Version::new(if escape { 4 } else { 8 }).bytes());
+        bench.run("file.reload", json!({}));
+        wait(&mut bench, "it waits", |bench| {
+            bench.session.file_status(w) == Some(FileStatus::Waiting)
+        });
+        assert!(!bench.session.can_reload(w));
+        if escape {
+            bench.run("view.draw.stop", json!({}));
+        }
+        writing.store(false, Ordering::SeqCst);
+        notice(&mut bench, &file);
+        bench.session.settle(&bench.jobs);
+        if escape {
+            assert_eq!(shown(&bench, w), old);
+            assert_eq!(bench.session.file_status(w), Some(FileStatus::Changed));
+            writing.store(true, Ordering::SeqCst);
+        }
+    }
+    assert_ne!(shown(&bench, w), old);
+    assert_eq!(bench.session.file_status(w), None);
+}
+
+/// Test 11: under Reload at Once nothing changes under the hands.
+#[test]
+fn no_version_comes_under_the_hands() {
+    let version = |pages: usize| {
+        let mut version = Version::new(0);
+        version.pages = pages;
+        version.bytes()
+    };
+    let mut file = File::new("changed-hands", &version(3));
+    let (mut bench, _) = bench_of(&file);
+    let w = bench.window;
+    reload_at_once(&mut bench);
+
+    for hands in [Hands::Pressing, Hands::Busy] {
+        // Not started under them; after a wait the strip tells it.
+        bench.session.set_hands(w, hands);
+        file.save(&version(4));
+        notice(&mut bench, &file);
+        bench.session.settle(&bench.jobs);
+        assert_eq!(bench.session.file_status(w), Some(FileStatus::Changed));
+        assert!(!bench.session.reload_begun(w));
+        assert_eq!(bench.session.file_strip(w), None);
+        assert!(bench.session.wake_at().is_some(), "the wait has an end");
+        bench.session.files.patience = Duration::ZERO;
+        bench.session.settle(&bench.jobs);
+        assert_eq!(bench.session.file_strip(w), CHANGED);
+        assert_eq!(pages(&bench), 3);
+        // Asked for by hand it waits for a held button alone.
+        bench.run("file.reload", json!({}));
+        bench.session.settle(&bench.jobs);
+        assert_eq!(pages(&bench) == 4, hands == Hands::Busy);
+        bench.session.set_hands(w, Hands::Off);
+        bench.session.settle(&bench.jobs);
+        assert_eq!(pages(&bench), 4);
+        file.save(&version(3));
+        notice(&mut bench, &file);
+        bench.session.settle(&bench.jobs);
+        assert_eq!(pages(&bench), 3);
+        bench.session.files.patience = Duration::from_secs(10);
+    }
+
+    // Hands put on while it is read: not installed; a newer version takes its place.
+    let door = Door::default();
+    bench.session.files.ops = held_reads(&door);
+    file.save(&version(5));
+    notice(&mut bench, &file);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(bench.session.file_status(w), Some(FileStatus::Reloading));
+    bench.session.set_hands(w, Hands::Busy);
+    door.set(true);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(bench.session.file_status(w), Some(FileStatus::Changed));
+    assert_eq!(pages(&bench), 3);
+    file.save(&version(6));
+    notice(&mut bench, &file);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(pages(&bench), 3);
+    bench.session.set_hands(w, Hands::Off);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(pages(&bench), 6);
+    assert_eq!(bench.session.file_status(w), None);
+
+    // A version without its end after one that waits: it comes by hand alone, and the wait ends.
+    bench.session.set_hands(w, Hands::Busy);
+    file.save(&version(4));
+    notice(&mut bench, &file);
+    bench.session.settle(&bench.jobs);
+    let wakes = |bench: &Bench| bench.session.reload_wakes(Instant::now());
+    assert!(wakes(&bench).is_some());
+    let whole = version(7);
+    file.save(&whole[..whole.len() - 20]);
+    let taken = notice(&mut bench, &file).expect("a version at rest");
+    assert_eq!(taken.mark, Mark::Unfinished);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(bench.session.file_strip(w), CHANGED);
+    assert_eq!(wakes(&bench), None, "nothing waits for the hands");
+}
+
+/// Test 11: the switch to Reload at Once brings what a strip stands for, but no PDF without its end
+/// and none that did not open.
+#[test]
+fn the_switch_brings_what_stands() {
+    let whole = Version::new(5).bytes();
+    let cut = whole[..whole.len() - 20].to_vec();
+    let broken = b"%PDF-1.7\nno objects\n%%EOF\n".to_vec();
+    for (bytes, comes) in [(whole, true), (cut, false), (broken, false)] {
+        let mut file = File::new("changed-switch", &Version::new(0).bytes());
+        let (mut bench, _) = bench_of(&file);
+        let (w, old) = (bench.window, shown(&bench, bench.window));
+        file.save(&bytes);
+        let taken = notice(&mut bench, &file).expect("a version at rest");
+        let fails = !comes && taken.mark == Mark::Whole;
+        if fails {
+            bench.run("file.reload", json!({}));
+        }
+        bench.session.settle(&bench.jobs);
+        assert!(bench.session.file_strip(w).is_some());
+        reload_at_once(&mut bench);
+        bench.session.settle(&bench.jobs);
+        assert_eq!(shown(&bench, w) != old, comes);
+        assert_eq!(bench.session.file_strip(w).is_none(), comes);
+    }
+}
+
+/// Test 13: the threads themselves.
+#[test]
+fn a_file_is_watched_by_a_thread_of_its_own() {
+    let quick = Duration::from_millis(2);
+    let periods = Periods {
+        idle: quick,
+        close: quick,
+        short: 3 * quick,
+        long: 5 * quick,
+    };
+    let file = File::new("changed-thread", &Version::new(0).bytes());
+    let (mut bench, _) = bench_of(&file);
+    let w = bench.window;
+    let looks = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&looks);
+    bench.session.files.ops = Arc::new(Ops {
+        look: Box::new(move |path| {
+            count.fetch_add(1, Ordering::SeqCst);
+            watch::look(path)
+        }),
+        ..Ops::default()
+    });
+    bench.session.watch_files(periods);
+    bench.session.settle(&bench.jobs);
+    let woken = bench.woken.load(Ordering::SeqCst);
+    let start = crate::hang_tests::start();
+    while looks.load(Ordering::SeqCst) < 100 {
+        start.check("a hundred looks");
+        std::thread::sleep(quick);
+    }
+    assert_eq!(bench.woken.load(Ordering::SeqCst), woken, "nothing to say");
+
+    let beside = file.folder.file("beside.tmp", &Version::new(7).bytes());
+    std::fs::rename(&beside, &file.path).expect("it is replaced");
+    while bench.woken.load(Ordering::SeqCst) == woken {
+        start.check("the change is told");
+        std::thread::sleep(quick);
+    }
+    wait(&mut bench, "the strip", |bench| {
+        bench.session.file_strip(w) == CHANGED
+    });
+
+    // Told already, it is told again after a reload by hand that found it being written.
+    let writing = Arc::new(AtomicBool::new(true));
+    let is = Arc::clone(&writing);
+    bench.session.files.ops = Arc::new(Ops {
+        read: Box::new(
+            move |path, version, range, stop| match is.load(Ordering::SeqCst) {
+                true => Err(HostError::Changed),
+                false => watch::read(path, version, range, stop),
+            },
+        ),
+        ..Ops::default()
+    });
+    let old = shown(&bench, w);
+    bench.run("file.reload", json!({}));
+    wait(&mut bench, "it waits", |bench| {
+        bench.session.file_status(w) == Some(FileStatus::Waiting)
+    });
+    writing.store(false, Ordering::SeqCst);
+    wait(&mut bench, "the file let go", |bench| {
+        shown(bench, w) != old
+    });
+
+    // A window nobody sees asks for no look, from then on and with no poll; seen again, for one.
+    let count = || looks.load(Ordering::SeqCst);
+    bench.session.set_seen(w, false);
+    std::thread::sleep(10 * quick);
+    let still = count();
+    std::thread::sleep(20 * quick);
+    assert_eq!(count(), still, "no look");
+    bench.session.set_seen(w, true);
+    while count() == still {
+        start.check("a look again");
+        std::thread::sleep(quick);
+    }
+
+    // Files whose looks, and others whose readings, hang.
+    let door = Door::default();
+    let (looks, reads) = (door.clone(), door.clone());
+    let hangs = |path: &Path, name: &str| {
+        path.file_name()
+            .is_some_and(|of| of.to_string_lossy().starts_with(name))
+    };
+    bench.session.files.ops = Arc::new(Ops {
+        look: Box::new(move |path| {
+            if hangs(path, "look") {
+                looks.pass();
+            }
+            watch::look(path)
+        }),
+        read: Box::new(move |path, version, range, stop| {
+            if hangs(path, "read") {
+                reads.pass();
+            }
+            watch::read(path, version, range, stop)
+        }),
+        ..Ops::default()
+    });
+    // Whoever waits for one of them is let go in time to say so.
+    let (through, all) = std::sync::mpsc::channel();
+    let rescue = std::thread::spawn({
+        let door = door.clone();
+        move || {
+            let waited = all.recv_timeout(Duration::from_secs(20)).is_err();
+            door.set(true);
+            waited
+        }
+    });
+    let mut gone = Vec::new();
+    for name in ["look.pdf", "read1.pdf", "read2.pdf"] {
+        let path = file.folder.file(name, &Version::new(1).bytes());
+        bench.window = bench.session.open_window();
+        gone.push(bench.window);
+        bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+        bench.open(&path);
+        wait(&mut bench, "it opens", |bench| pages(bench) == 3);
+        if name != "look.pdf" {
+            bench.run("file.reload", json!({}));
+        }
+        bench.session.poll(&bench.jobs);
+    }
+    // The lane of two is free, another file's reload comes, and the windows close.
+    let (ended, end) = std::sync::mpsc::channel();
+    let _job = bench.jobs.spawn_apart(Job::new(move |_| {
+        ended.send(()).expect("the test waits");
+        Ok(Box::new(()))
+    }));
+    crate::hang_tests::recv(&end, "a document is made on the lane apart");
+    bench.window = w;
+    let old = shown(&bench, w);
+    std::fs::write(&file.path, Version::new(9).bytes()).expect("the file is written");
+    bench.run("file.reload", json!({}));
+    wait(&mut bench, "the reload beside them", |bench| {
+        shown(bench, w) != old
+    });
+    for window in gone {
+        bench.session.close_window(window);
+    }
+    bench.session.poll(&bench.jobs);
+    let _ = through.send(());
+    assert!(!rescue.join().expect("it ends"), "nobody waits for them");
+}

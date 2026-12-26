@@ -101,6 +101,10 @@ impl Tree for TestHarness<FrameRoot> {
     fn pressed(&self) -> Option<WidgetId> {
         self.pointer_capture_target_id()
     }
+
+    fn look<R>(&self, id: WidgetId, f: impl FnOnce(WidgetRef<'_, dyn Widget>) -> R) -> Option<R> {
+        self.try_get_widget_with_id(id).map(f)
+    }
 }
 
 impl Tree for TestHarness<PanelRoot> {
@@ -1230,6 +1234,7 @@ fn runs(bound: &Bound) -> Vec<(&Invocation, Option<&str>)> {
         Bound::Graph(marks) => marks.iter().map(|(run, key)| (run, Some(&**key))).collect(),
         Bound::Row { run: None, .. }
         | Bound::ToolMenu(_)
+        | Bound::CloseNotice
         | Bound::Width(_)
         | Bound::Menu
         | Bound::Picker
@@ -1596,7 +1601,8 @@ pub(crate) fn round(bench: &mut Bench) -> bool {
         &data,
         &mut bench.state,
     );
-    let mut acted = false;
+    let hands = frame::hands(&bench.harness, &bench.state);
+    let mut acted = bench.shell.hands(bench.window, hands);
     // As the application: a row under the pointer that went away runs its `leave`.
     if let Some(leave) = left {
         acted = true;
@@ -1762,7 +1768,7 @@ pub(crate) fn drag(bench: &mut Bench, widget: WidgetId, by: Vec2) {
 }
 
 /// A drag by the primary button from `at`, where the pointer is, in one step.
-fn drag_from<R: Widget>(harness: &mut TestHarness<R>, at: Point, by: Vec2) {
+pub(crate) fn drag_from<R: Widget>(harness: &mut TestHarness<R>, at: Point, by: Vec2) {
     harness.mouse_button_press(Some(PointerButton::Primary));
     harness.mouse_move(at + by);
     harness.mouse_button_release(Some(PointerButton::Primary));

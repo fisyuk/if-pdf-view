@@ -10,17 +10,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::widgets::notice::NoticeShown;
 use ifpdf_view_commands::jobs::{JobHandle, Jobs, Wake};
 use ifpdf_view_commands::timing::Graphics;
 use ifpdf_view_commands::{
     Aim, Arrangement, BACK, Button, Chord, CommandId, Content, DEEPER_ICON, DeeperShown, Display,
-    DocumentId, Error, FilePermission, HAND, Icon, Invocation, Key, KeyEvent, Language, MAX_LEVEL,
-    MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD, PagePoint,
-    PanelPlace, PanelView, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply,
-    RunContext, SMOOTHING, Session, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey,
-    Texts, Tool, ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER,
-    WindowId, WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom,
-    path_refused, visible_drawers, visible_sections,
+    DocumentId, Error, FilePermission, FileStatus, HAND, Hands, Icon, Invocation, Key, KeyEvent,
+    Language, MAX_LEVEL, MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD,
+    PagePoint, PanelPlace, PanelView, Periods, PointerEvent, PointerKind, PointerShape, Popup,
+    Registrar, Reply, RunContext, SMOOTHING, Session, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK,
+    Tag, TextKey, Texts, Tool, ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units,
+    WINDOW_DRAWER, WindowId, WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS,
+    ZOOM_SET, Zoom, path_refused, visible_drawers, visible_sections,
 };
 use ifpdf_view_drawing::{Render, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage};
 use serde_json::json;
@@ -106,6 +107,8 @@ pub(crate) enum Input {
     Pointer(PointerEvent),
     /// A widget of the frame runs an invocation.
     Run(Invocation),
+    /// The cross of the strip that tells of the document's file.
+    CloseNotice,
     /// What a row under the pointer runs as the pointer comes onto it and goes off: as `Run`, but no
     /// command of the person's, so the status bar keeps the word of a save.
     Hover(Invocation),
@@ -390,6 +393,8 @@ pub(crate) struct FrameShown {
     /// The switch of the tool's deeper zoom, between the two; none for a tool with no
     /// exact point.
     pub deeper: Option<ToolbarItem>,
+    /// The strip over the document that tells of its file.
+    pub notice: Option<NoticeShown>,
     pub strip: Vec<StripItem>,
     pub drawer: Option<PanelShown>,
     /// The heading of the drawer, by its text key, the last press of a sign at the page asked for,
@@ -481,6 +486,8 @@ pub(crate) struct Shell {
     name: String,
     /// The text of [`Input::Copy`] until it is taken.
     copied: Option<String>,
+    /// The document window with the system's focus.
+    in_focus: Option<WindowId>,
     /// The id of the Flatpak the program runs in.
     flatpak: Option<String>,
     registrar: Registrar,
@@ -647,6 +654,7 @@ impl Shell {
         let mut shell = Shell {
             name: name.to_string(),
             copied: None,
+            in_focus: None,
             flatpak: None,
             registrar,
             store,
@@ -1505,6 +1513,7 @@ impl Shell {
     pub(crate) fn input(&mut self, window: WindowId, input: Input) {
         match input {
             Input::Open => self.run(window, Invocation::bare(ifpdf_view_commands::OPEN.as_str())),
+            Input::CloseNotice => self.session.close_file_strip(window),
             Input::Copy(text) => self.copied = Some(text),
             Input::Area {
                 width,
@@ -1750,6 +1759,7 @@ impl Shell {
     /// ends, Alt's too, and a press in progress ends by a `Leave` to its owner at its last point.
     /// Whether the deeper zoom closed by it.
     pub(crate) fn focus_lost(&mut self, window: WindowId) -> bool {
+        self.in_focus = self.in_focus.filter(|front| *front != window);
         let Some(lent) = self.lent.get_mut(&window) else {
             return false;
         };
@@ -2100,6 +2110,8 @@ impl Shell {
     /// [`Shell::focus_gained`]. True also while the session waits for a time: the loop learns it
     /// in a round alone ([`Shell::take_wake`]).
     pub(crate) fn focused(&mut self, window: WindowId) -> bool {
+        self.in_focus = Some(window);
+        self.session.look_at_once(window);
         self.session.attendants_focus(window);
         self.focus_gained() || self.session.wake_at().is_some()
     }
@@ -2560,6 +2572,7 @@ impl Shell {
             options,
             mode: self.session.mode_options(window),
             deeper,
+            notice: self.notice(window),
             strip,
             drawer,
             heading: self.headings.get(&window).copied(),
@@ -2573,6 +2586,58 @@ impl Shell {
             tool_menu: self.menus.get(&window).map(|menu| menu.shown.clone()),
             language,
         }
+    }
+
+    /// The strip over the document of `window` that tells of its file.
+    /// Why a version did not open it says by the cause alone, where the error is but a sentence around
+    /// it: that sentence says once more that the file cannot be opened, and a strip cuts what follows.
+    fn notice(&self, window: WindowId) -> Option<NoticeShown> {
+        let strip = self.session.file_strip(window)?;
+        let texts = self.registrar.text_tables();
+        let language = self.session.language();
+        let text = |key: TextKey, args: &[(&'static str, String)]| {
+            (texts.get(&language, &key, args)).unwrap_or_else(|| key.id.clone())
+        };
+        Some(NoticeShown {
+            text: match &strip.failed {
+                Some(error) => {
+                    let wraps = matches!(error.code, "open.pdf" | "format.pdf" | "format.failed");
+                    let cause = error
+                        .args
+                        .iter()
+                        .find(|(name, _)| wraps && *name == "reason");
+                    let reason = match cause {
+                        Some((_, cause)) => cause.clone(),
+                        None => text(TextKey::error(error.code), &error.args),
+                    };
+                    text(TextKey::message("changed-failed"), &[("reason", reason)])
+                }
+                None => text(TextKey::message("changed-on-disk"), &[]),
+            },
+            button: text(TextKey::command_title(ifpdf_view_commands::RELOAD), &[]),
+            close: text(TextKey::message("changed-close"), &[]),
+            enabled: !strip.reloading,
+        })
+    }
+
+    /// What the hands do in `window`, told after each event of its widgets: none
+    /// in a window without the system's focus. Whether a version that waited for them has come.
+    pub(crate) fn hands(&mut self, window: WindowId, hands: Hands) -> bool {
+        let hands = match self.in_focus {
+            Some(front) if front == window => hands,
+            _ => Hands::Off,
+        };
+        self.session.set_hands(window, hands) && self.poll()
+    }
+
+    /// Whether anybody sees `window`.
+    pub(crate) fn seen(&mut self, window: WindowId, seen: bool) {
+        self.session.set_seen(window, seen);
+    }
+
+    /// The files of the open documents are looked at from now on: the application's own shell alone.
+    pub(crate) fn watch_files(&mut self) {
+        self.session.watch_files(Periods::default());
     }
 
     /// What the zoom field of `window` shows.
@@ -2653,6 +2718,16 @@ impl Shell {
                     ("pages", view.pages().to_string()),
                 ],
             ));
+            // The version shown is not the one on the disk: beside the page, for a narrow window
+            // cuts the line from its end.
+            if let Some(file) = self.session.file_status(window) {
+                let id = match file {
+                    FileStatus::Changed => "status-changed",
+                    FileStatus::Reloading => "status-reloading",
+                    FileStatus::Waiting => "status-waiting-file",
+                };
+                status.push(text(id, &[]));
+            }
             // The errors and the warnings about the file, before what stands after them: a narrow
             // window cuts the line from its end.
             if let Some(part) = self.session.remarks_status(window) {
@@ -2956,7 +3031,10 @@ mod tests {
             .expect("the shell starts");
         shell.set_map(false);
         let window = shell.open_window();
-        let before = gray(&shell, window);
+        let mut before = gray(&shell, window);
+        // Reload acts on the document's file: gray only while there is none.
+        let reload = before.iter().position(|one| one == "file.reload {}");
+        before.remove(reload.expect("nothing to reload yet"));
         let path = std::env::temp_dir().join(format!("ifpdf-gray-{}.flat", std::process::id()));
         std::fs::write(&path, b"flat").expect("the file is written");
         shell.open_path(window, &path, OpenFrom::Drop);

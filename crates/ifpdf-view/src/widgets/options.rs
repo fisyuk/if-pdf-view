@@ -27,6 +27,9 @@
 //! bar's color with a hairline under it, each as wide as what is on it; a ground takes the pointer
 //! but the hint's, made once with its answer.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ChildrenIds, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx, PropertiesRef,
@@ -132,9 +135,16 @@ pub(crate) struct Options {
     /// The grounds of the plate's rows.
     plates: Vec<WidgetPod<Ground>>,
     help: Option<WidgetPod<dyn Widget>>,
+    /// Where its last row or its plate ended at the last layout, shared with the frame.
+    bottom: Rc<Cell<f64>>,
 }
 
 impl Options {
+    /// Where its last row ends, for what the frame lays under it.
+    pub(crate) fn bottom(&self) -> Rc<Cell<f64>> {
+        Rc::clone(&self.bottom)
+    }
+
     /// The bar's content in the place of what it held.
     pub(crate) fn set(this: &mut WidgetMut<'_, Self>, parts: Parts) {
         let w = &mut *this.widget;
@@ -458,6 +468,7 @@ impl Widget for Options {
                 ctx.place_child(ground, at.origin());
             }
         }
+        self.bottom.set(top + plate_ends.len() as f64 * OPTIONS);
         ctx.set_clip_path(size.to_rect());
     }
 

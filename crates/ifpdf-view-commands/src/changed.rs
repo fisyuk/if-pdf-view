@@ -1,0 +1,937 @@
+//! The files of the documents shown, as other programs change them:
+//! what each window knows of its file, and the reload that brings the
+//! version on the disk in place of the one shown.
+//!
+//! A file is touched by a thread of its own alone ([`thread`]): the looks, the comparison and the
+//! reading of a reload. The session is told of a version at rest ([`Taken`]) and answers for each
+//! window by itself: the strip, its closing and the reload are the window's.
+//!
+//! A reload runs beside the document shown: the file's thread reads, the lane apart
+//! ([`Jobs::spawn_apart`]) parses and makes, and where the first picture depends on the new file's
+//! information ([`Session::asks_information`]) a job gathers that before the installation. No step of
+//! it is an opening's: under `View::opening` the old document would ask for no drawing.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use ifpdf_view_document::Document;
+use ifpdf_view_host::watch::{Look, Mark, Periods};
+use ifpdf_view_host::{Digest, HostError, Stop};
+
+use super::{
+    FileRead, Kind, Opened, Running, Session, Source, Unread, Way, WindowId, make_job, making_of,
+    parse_file, unread,
+};
+use crate::Error;
+use crate::history::Spot;
+use crate::info::InfoState;
+use crate::jobs::{Job, JobError, JobHandle, JobResult, Jobs};
+use crate::view::{Crossing, Keep, View};
+
+#[path = "changed/thread.rs"]
+pub(crate) mod thread;
+
+use thread::{Asked, Ops, Thread};
+
+/// How long a reload waits for the hands before the strip says so.
+const HANDS: Duration = Duration::from_secs(10);
+
+/// A version of a file found at rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Taken {
+    pub look: Look,
+    pub mark: Mark,
+    /// The digest of its bytes, where they were read to compare them: only of one as long as a
+    /// version shown.
+    pub digest: Option<Digest>,
+}
+
+/// What the person's hands do in a window, as the Window tells it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hands {
+    /// Nothing that a change of the page would disturb.
+    #[default]
+    Off,
+    /// A list or a picker is open, or a text is half typed.
+    Busy,
+    /// A button is held.
+    Pressing,
+}
+
+/// What the strip over the document says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Strip {
+    /// Why the new version did not open; none where the file has only changed.
+    pub failed: Option<Error>,
+    /// A reload runs: the button is gray.
+    pub reloading: bool,
+}
+
+/// What the status line says of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileStatus {
+    /// The version shown is not the one on the disk.
+    Changed,
+    Reloading,
+    /// A reload asked for by hand waits until the file is written.
+    Waiting,
+}
+
+/// How far a reload is.
+enum Phase {
+    /// The file's thread reads it.
+    Reading,
+    /// Its document is made on the lane apart.
+    Making,
+    /// Its information is gathered.
+    Gathering(Box<Opened>),
+    /// It waits for the hands, with its information where that was asked for.
+    Ready(Box<Opened>, Option<InfoState>),
+}
+
+/// What the lane apart gives of a file read: its document, but of the bytes shown none, unless the
+/// person asked for it; and whether they are those.
+struct Remade {
+    same: bool,
+    opened: Option<Box<Opened>>,
+}
+
+/// A reload that found the file still being written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Waits {
+    #[default]
+    No,
+    /// For the file's rest.
+    Rest { by_hand: bool },
+    /// The file is at rest: the reload the person asked for is due.
+    Due,
+}
+
+/// A reload of a window.
+struct Reload {
+    /// Its own number among the session's.
+    number: u64,
+    by_hand: bool,
+    source: Source,
+    phase: Phase,
+    /// The reading of the file's thread it waits for.
+    read: u64,
+    /// The version read, once it is.
+    version: Option<Look>,
+    /// It holds the bytes shown: the document is made anew by it.
+    same: bool,
+    began: Instant,
+}
+
+/// What a window knows of its file.
+#[derive(Default)]
+struct Known {
+    /// The version told that is not the one shown.
+    taken: Option<Taken>,
+    /// The cross closed the strip on it.
+    closed: bool,
+    /// The last reload did not bring it.
+    failed: Option<Error>,
+    /// The person stopped its reload: none starts by itself.
+    left: bool,
+    /// Since when a reload waits for the hands, and whether the strip tells it.
+    held: Option<Instant>,
+    late: bool,
+    reload: Option<Reload>,
+    waits: Waits,
+}
+
+/// The files of the documents shown.
+pub(crate) struct Files {
+    known: HashMap<WindowId, Known>,
+    hands: HashMap<WindowId, Hands>,
+    /// The windows nobody sees: minimized, or covered where the system tells it.
+    unseen: Vec<WindowId>,
+    threads: HashMap<PathBuf, Thread>,
+    /// How often the threads look; none where no Window asked for looks.
+    looks: Option<Periods>,
+    /// How the threads touch the disk: another way in tests.
+    pub(super) ops: Arc<Ops>,
+    /// [`HANDS`], another in tests.
+    pub(super) patience: Duration,
+    next: u64,
+}
+
+impl Default for Files {
+    fn default() -> Files {
+        Files {
+            known: HashMap::new(),
+            hands: HashMap::new(),
+            unseen: Vec::new(),
+            threads: HashMap::new(),
+            looks: None,
+            ops: Arc::new(Ops::default()),
+            patience: HANDS,
+            next: 0,
+        }
+    }
+}
+
+impl Files {
+    /// Whether a reload reads its file: what runs on the pool's threads the session counts itself.
+    pub(super) fn reading(&self) -> bool {
+        let reads = |known: &Known| {
+            let phase = known.reload.as_ref().map(|reload| &reload.phase);
+            matches!(phase, Some(Phase::Reading))
+        };
+        self.known.values().any(reads)
+    }
+
+    /// The number of the reload that runs in `window`.
+    pub(super) fn reload_number(&self, window: WindowId) -> Option<u64> {
+        let reload = self.known.get(&window)?.reload.as_ref()?;
+        Some(reload.number)
+    }
+
+    /// `window` comes to show another document, of whose file nothing is told yet.
+    pub(super) fn shows_another(&mut self, window: WindowId) {
+        self.known.remove(&window);
+    }
+
+    /// The window is closed.
+    pub(super) fn forget(&mut self, window: WindowId) {
+        self.known.remove(&window);
+        self.hands.remove(&window);
+        self.unseen.retain(|unseen| *unseen != window);
+    }
+}
+
+impl Known {
+    /// The file holds what is shown.
+    fn settled(&mut self) {
+        self.taken = None;
+        self.closed = false;
+        self.failed = None;
+        self.left = false;
+        self.hands_off();
+    }
+
+    fn hands_off(&mut self) {
+        self.held = None;
+        self.late = false;
+    }
+
+    /// Whether a reload runs or, asked for by hand, waits for the file. One that waits for the hands
+    /// may be let in by hand.
+    fn reloads(&self) -> bool {
+        let let_in = |reload: &Reload| !reload.by_hand && matches!(reload.phase, Phase::Ready(..));
+        matches!(self.waits, Waits::Rest { by_hand: true } | Waits::Due)
+            || self.reload.as_ref().is_some_and(|reload| !let_in(reload))
+    }
+
+    /// Whether the version told would come by itself where the setting says so.
+    fn comes(&self) -> bool {
+        let whole = |taken: &Taken| taken.mark != Mark::Unfinished;
+        self.taken.as_ref().is_some_and(whole) && self.failed.is_none() && !self.left
+    }
+}
+
+impl Session {
+    /// The threads look at the files of the documents shown from now on, by `periods`; the headless
+    /// runner asks for none.
+    pub fn watch_files(&mut self, periods: Periods) {
+        self.files.looks = Some(periods);
+    }
+
+    /// Whether anybody sees `window`: minimized, or covered where the system tells it, it asks for no
+    /// look; seen again, for one at once. Its file's thread is told here: no poll is sure to come.
+    pub fn set_seen(&mut self, window: WindowId, seen: bool) {
+        self.files.unseen.retain(|unseen| *unseen != window);
+        if !seen {
+            self.files.unseen.push(window);
+        }
+        let Some(path) = self.watched_path(window) else {
+            return;
+        };
+        let sees = |of: &WindowId| {
+            !self.files.unseen.contains(of) && self.watched_path(*of).as_ref() == Some(&path)
+        };
+        let any = self.windows.iter().any(sees);
+        if let Some(thread) = self.files.threads.get(&path) {
+            thread.see(any);
+            if seen {
+                thread.look();
+            }
+        }
+    }
+
+    /// The file of `window`'s document is looked at now: the window came to the front or is seen
+    /// again.
+    pub fn look_at_once(&mut self, window: WindowId) {
+        let path = self.watched_path(window);
+        if let Some(thread) = path.and_then(|path| self.files.threads.get(&path)) {
+            thread.look();
+        }
+    }
+
+    /// What the hands do in `window`: no version comes by itself under them. Whether they went off a
+    /// window whose file has changed: a poll is due, for the version may have waited for them.
+    pub fn set_hands(&mut self, window: WindowId, hands: Hands) -> bool {
+        let before = self.files.hands.insert(window, hands);
+        let less = before.is_some_and(|before| before != hands) && hands != Hands::Pressing;
+        less && self.file_status(window).is_some()
+    }
+
+    /// The path the file of `window`'s document is watched by: the one it was opened by, for a link
+    /// pointed at another file is a change; of one opened by a handle, the disk host's.
+    fn watched_path(&self, window: WindowId) -> Option<PathBuf> {
+        let id = self.views.get(&window)?.document?;
+        match &self.documents.get(&id)?.source {
+            Source::Path(path) => Some(path.clone()),
+            Source::Handle(handle) => self.disk.path(handle),
+        }
+    }
+
+    /// Whether `window` shows a document of a file, and none of its reloads runs.
+    pub fn can_reload(&self, window: WindowId) -> bool {
+        let known = self.files.known.get(&window);
+        self.watched_path(window).is_some()
+            && !known.is_some_and(Known::reloads)
+            && !self.views.get(&window).is_some_and(|view| view.opening)
+    }
+
+    /// The strip over the document of `window`, if one stands there.
+    pub fn file_strip(&self, window: WindowId) -> Option<Strip> {
+        let known = self
+            .files
+            .known
+            .get(&window)
+            .filter(|known| !known.closed)?;
+        // By itself it comes without a word, unless it cannot or waits long.
+        let silent = self.reloads_at_once() && known.comes() && !known.late;
+        if known.failed.is_none() && (known.taken.is_none() || silent) {
+            return None;
+        }
+        Some(Strip {
+            failed: known.failed.clone(),
+            reloading: known.reloads(),
+        })
+    }
+
+    /// Closes the strip of `window` until its file's next change.
+    pub fn close_file_strip(&mut self, window: WindowId) {
+        if let Some(known) = self.files.known.get_mut(&window) {
+            known.closed = true;
+        }
+    }
+
+    /// What the status line says of the file of `window`'s document.
+    pub fn file_status(&self, window: WindowId) -> Option<FileStatus> {
+        let known = self.files.known.get(&window)?;
+        if matches!(known.waits, Waits::Rest { by_hand: true }) {
+            return Some(FileStatus::Waiting);
+        }
+        let ready = |reload: &Reload| matches!(reload.phase, Phase::Ready(..));
+        match &known.reload {
+            Some(reload) if !ready(reload) => Some(FileStatus::Reloading),
+            _ => known.taken.as_ref().map(|_| FileStatus::Changed),
+        }
+    }
+
+    /// Whether a reload of `window` has begun and not ended, its version waiting for the hands too.
+    #[cfg(test)]
+    pub(super) fn reload_begun(&self, window: WindowId) -> bool {
+        (self.files.known.get(&window)).is_some_and(|known| known.reload.is_some())
+    }
+
+    /// Whether a changed file is reloaded by itself.
+    pub(crate) fn reloads_at_once(&self) -> bool {
+        self.file_changed() == crate::session::settings::FileChanged::Reload
+    }
+
+    /// The person switched to reloading at once: what a stopped reload left may come again.
+    pub(crate) fn reload_what_stands(&mut self) {
+        for known in self.files.known.values_mut() {
+            known.left = false;
+        }
+    }
+
+    /// Reloads the file of `window`'s document as the person asks: what is there now, with no wait for
+    /// its rest; or lets the version that waits for the hands in.
+    pub fn reload_file(&mut self, window: WindowId, jobs: &Jobs) {
+        if self.watched_path(window).is_none() {
+            return;
+        }
+        let known = self.files.known.entry(window).or_default();
+        let reloads = known.reloads();
+        match &mut known.reload {
+            Some(reload) => reload.by_hand = true,
+            None if reloads => {}
+            None => self.begin_reload(window, true, jobs),
+        }
+    }
+
+    /// A version at rest is told of the file at `path`: what it is to each window that shows the file.
+    /// Whether anything shown changed.
+    pub(super) fn file_taken(&mut self, path: &Path, taken: &Taken) -> bool {
+        let mut changed = false;
+        for window in self.windows.clone() {
+            if self.watched_path(window).as_deref() == Some(path) {
+                changed |= self.window_taken(window, taken);
+            }
+        }
+        changed
+    }
+
+    fn window_taken(&mut self, window: WindowId, taken: &Taken) -> bool {
+        let id = self.views.get(&window).and_then(|view| view.document);
+        let Some(open) = id.and_then(|id| self.documents.get_mut(&id)) else {
+            return false;
+        };
+        let same = open.version == taken.look
+            || open.version.length == taken.look.length
+                && taken.digest == Some(Digest(open.document.file_hash()));
+        if same {
+            open.version = taken.look.clone();
+        }
+        let known = self.files.known.entry(window).or_default();
+        let other = |reload: &Reload| {
+            (reload.version.as_ref()).is_some_and(|version| *version != taken.look)
+        };
+        let outdated = known.reload.as_ref().is_some_and(other);
+        if same {
+            // Asked for by hand, it came back to what is shown: there is nothing to bring.
+            let waits = std::mem::take(&mut known.waits) != Waits::No;
+            let told = known.taken.is_some() || known.failed.is_some() || waits;
+            known.settled();
+            if outdated {
+                self.end_reload(window);
+            }
+            return told;
+        }
+        let again = (known.taken.as_ref()).is_some_and(|before| before.look == taken.look);
+        if !again {
+            tracing::info!(
+                window = window.0,
+                bytes = taken.look.length,
+                whole = taken.mark != Mark::Unfinished,
+                "the file has changed on disk"
+            );
+            // The bytes told of already, under another time, bring no closed strip back.
+            let bytes = known.taken.as_ref().and_then(|before| before.digest);
+            known.closed &= bytes.is_some() && bytes == taken.digest;
+            known.failed = None;
+            known.left = false;
+        }
+        known.taken = Some(taken.clone());
+        let by_hand = known.waits == Waits::Rest { by_hand: true }
+            || outdated && known.reload.as_ref().is_some_and(|reload| reload.by_hand);
+        if outdated {
+            self.end_reload(window);
+        }
+        if let Some(known) = self.files.known.get_mut(&window) {
+            known.waits = if by_hand { Waits::Due } else { Waits::No };
+        }
+        true
+    }
+
+    /// Ends the reload of `window`, and the wait for one.
+    pub(super) fn end_reload(&mut self, window: WindowId) {
+        let Some(known) = self.files.known.get_mut(&window) else {
+            return;
+        };
+        known.waits = Waits::No;
+        known.hands_off();
+        let Some(reload) = known.reload.take() else {
+            return;
+        };
+        tracing::info!(window = window.0, "the reload is ended");
+        self.stop_jobs(window, Some(Kind::Reload));
+        let read = |known: &Known| {
+            known
+                .reload
+                .as_ref()
+                .is_some_and(|of| of.read == reload.read)
+        };
+        let path = self.watched_path(window);
+        if let Phase::Reading = reload.phase
+            && let Some(path) = path
+            && !(self.windows.iter())
+                .filter(|other| self.watched_path(**other).as_ref() == Some(&path))
+                .any(|other| self.files.known.get(other).is_some_and(read))
+            && let Some(thread) = self.files.threads.get_mut(&path)
+        {
+            thread.stop_reading();
+        }
+        self.drop_and_reclaim(reload.phase, true);
+    }
+
+    /// The person stopped what the window does: its reload ends, and none starts by itself until the
+    /// file's next change.
+    pub(super) fn leave_reload(&mut self, window: WindowId) {
+        self.end_reload(window);
+        if let Some(known) = self.files.known.get_mut(&window) {
+            known.left = known.taken.is_some();
+        }
+    }
+
+    /// Takes what the files' threads told, asks them for what is to be looked at now, and moves each
+    /// window's reload on; whether anything shown changed.
+    pub(super) fn poll_files(&mut self, jobs: &Jobs) -> bool {
+        self.sync_threads(jobs);
+        let mut changed = false;
+        let paths: Vec<PathBuf> = self.files.threads.keys().cloned().collect();
+        for path in paths {
+            while let Some(told) = (self.files.threads.get_mut(&path)).and_then(Thread::told) {
+                changed |= match told {
+                    thread::Told::Taken(taken) => self.file_taken(&path, &taken),
+                    thread::Told::Read(read, result) => {
+                        self.file_read(&path, read, &result, jobs);
+                        true
+                    }
+                };
+            }
+        }
+        for window in self.windows.clone() {
+            changed |= self.move_reload(window, jobs);
+        }
+        changed
+    }
+
+    /// The threads there are to be, each with what it is asked now.
+    fn sync_threads(&mut self, jobs: &Jobs) {
+        let mut wanted: HashMap<PathBuf, Asked> = HashMap::new();
+        let at_once = self.reloads_at_once();
+        for window in &self.windows {
+            let id = self.views.get(window).and_then(|view| view.document);
+            let open = id.and_then(|id| self.documents.get(&id));
+            let (Some(path), Some(open)) = (self.watched_path(*window), open) else {
+                continue;
+            };
+            let asked = wanted.entry(path).or_default();
+            asked.shown.push(open.version.clone());
+            asked.looks = self.files.looks;
+            asked.seen |= !self.files.unseen.contains(window);
+            asked.at_once = at_once;
+        }
+        // A thread goes with its last window, and nobody waits for it.
+        self.files
+            .threads
+            .retain(|path, _| wanted.contains_key(path));
+        for (path, asked) in wanted {
+            let ops = Arc::clone(&self.files.ops);
+            match self.files.threads.get(&path) {
+                Some(thread) => thread.sync(asked),
+                // Without looks one is made as a reload asks for it.
+                None if asked.looks.is_none() => {}
+                None => {
+                    let thread = Thread::start(path.clone(), asked, ops, jobs.waker());
+                    self.files.threads.insert(path, thread);
+                }
+            }
+        }
+    }
+
+    /// Whether the hands let the reload of `window` go on now; if not, it waits, and is late once it
+    /// has waited long.
+    fn hands_let(&mut self, window: WindowId, by_hand: bool) -> bool {
+        let hands = self.files.hands.get(&window).copied().unwrap_or_default();
+        let patience = self.files.patience;
+        let known = self.files.known.entry(window).or_default();
+        if hands == Hands::Off || by_hand {
+            known.held = None;
+            return hands != Hands::Pressing;
+        }
+        let since = *known.held.get_or_insert_with(Instant::now);
+        known.late |= since.elapsed() >= patience;
+        false
+    }
+
+    /// Nothing of `window` waits for the hands now: a wait begun wakes the event loop no more, or it
+    /// would do so without end once its time is over. Nothing shown changes.
+    fn no_wait_for_hands(&mut self, window: WindowId) -> bool {
+        if let Some(known) = self.files.known.get_mut(&window) {
+            known.held = None;
+        }
+        false
+    }
+
+    /// When a reload that waits for the hands is late.
+    pub(super) fn reload_wakes(&self, now: Instant) -> Option<Instant> {
+        let known = self.files.known.values().filter(|known| !known.late);
+        let ends = known.filter_map(|known| Some(known.held? + self.files.patience));
+        ends.min().map(|at| at.max(now))
+    }
+
+    /// Starts the reload of `window` that is due, or installs the one that is ready.
+    fn move_reload(&mut self, window: WindowId, jobs: &Jobs) -> bool {
+        if self.views.get(&window).is_none_or(|view| view.opening) {
+            return false;
+        }
+        let at_once = self.reloads_at_once();
+        let Some(known) = self.files.known.get(&window) else {
+            return false;
+        };
+        let late = known.late;
+        let (starts, by_hand) = match &known.reload {
+            None if known.waits == Waits::Due => {
+                self.begin_reload(window, true, jobs);
+                return true;
+            }
+            None if !at_once || known.waits != Waits::No || !known.comes() => {
+                return self.no_wait_for_hands(window);
+            }
+            None => (true, false),
+            Some(Reload {
+                phase: Phase::Ready(opened, information),
+                same,
+                by_hand,
+                ..
+            }) => {
+                if information.is_none() && self.asks_information(window, opened, *same) {
+                    self.gather(window, jobs);
+                    return true;
+                }
+                (false, *by_hand)
+            }
+            Some(_) => return self.no_wait_for_hands(window),
+        };
+        if !self.hands_let(window, by_hand) {
+            return (self.files.known.get(&window)).is_some_and(|known| known.late) != late;
+        }
+        if starts {
+            self.begin_reload(window, false, jobs);
+        } else {
+            self.install_reload(window);
+        }
+        true
+    }
+
+    /// Begins a reload of `window`: its file's thread reads, once for all windows that wait for it.
+    fn begin_reload(&mut self, window: WindowId, by_hand: bool, jobs: &Jobs) {
+        let id = self.views.get(&window).and_then(|view| view.document);
+        let source = id.and_then(|id| Some(self.documents.get(&id)?.source.clone()));
+        let (Some(path), Some(source)) = (self.watched_path(window), source) else {
+            return;
+        };
+        let formats: Vec<_> = self.formats_known().cloned().collect();
+        let (disk, ops) = (Arc::clone(&self.disk), Arc::clone(&self.files.ops));
+        let of = source.clone();
+        let read = move |stop: &Stop| ops.read_file(&disk, &formats, of, stop);
+        let ops = Arc::clone(&self.files.ops);
+        let thread = (self.files.threads.entry(path.clone()))
+            .or_insert_with(|| Thread::start(path, Asked::default(), ops, jobs.waker()));
+        let read = thread.read(Box::new(read));
+        self.files.next += 1;
+        let number = self.files.next;
+        let known = self.files.known.entry(window).or_default();
+        known.waits = Waits::No;
+        known.held = None;
+        known.reload = Some(Reload {
+            number,
+            by_hand,
+            source,
+            phase: Phase::Reading,
+            read,
+            version: None,
+            same: false,
+            began: Instant::now(),
+        });
+        tracing::info!(window = window.0, by_hand, "the file is read anew");
+    }
+
+    /// A reading ended: each window that waits for it goes on by itself.
+    fn file_read(
+        &mut self,
+        path: &Path,
+        read: u64,
+        result: &Result<FileRead, Unread>,
+        jobs: &Jobs,
+    ) {
+        for window in self.windows.clone() {
+            if self.watched_path(window).as_deref() != Some(path) {
+                continue;
+            }
+            let reload = self.files.known.get_mut(&window);
+            let Some(reload) = reload.and_then(|known| known.reload.as_mut()) else {
+                continue;
+            };
+            if reload.read != read || !matches!(reload.phase, Phase::Reading) {
+                continue;
+            }
+            match result {
+                Ok(file) => {
+                    reload.phase = Phase::Making;
+                    self.make_reload(window, file.clone(), jobs);
+                }
+                Err(error) => {
+                    let lacks = OnceLock::new();
+                    let sandbox = self.sandbox.as_deref();
+                    let refused = unread(error.clone(), &reload.source, sandbox, &lacks);
+                    let by_hand = reload.by_hand;
+                    if let Some(thread) = self.files.threads.get(path) {
+                        thread.disturb();
+                    }
+                    // With no looks there is nobody to tell of its rest.
+                    let looks = self.files.looks.is_some();
+                    if looks && matches!(error, Unread::Host(HostError::Changed)) {
+                        self.reload_ended(window, "the file is still being written");
+                        let known = self.files.known.entry(window).or_default();
+                        known.waits = Waits::Rest { by_hand };
+                    } else {
+                        self.reload_failed(window, &refused);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parses and makes the document of the file read, on the lane apart.
+    fn make_reload(&mut self, window: WindowId, file: FileRead, jobs: &Jobs) {
+        let id = self.views.get(&window).and_then(|view| view.document);
+        let Some(open) = id.and_then(|id| self.documents.get(&id)) else {
+            return;
+        };
+        let (length, shown) = (open.version.length, Digest(open.document.file_hash()));
+        let made = open.document.made().is_some();
+        let version = Look {
+            length: file.info.length,
+            version: file.info.version.clone(),
+        };
+        let known = self.files.known.get_mut(&window);
+        let Some(reload) = known.and_then(|known| known.reload.as_mut()) else {
+            return;
+        };
+        reload.version = Some(version);
+        // The files a made document links to are not watched: asked for by hand, it is made anew.
+        let (number, anew) = (reload.number, made && reload.by_hand);
+        let formats: Vec<_> = self.formats_known().cloned().collect();
+        let settings = self.maker_settings(&formats);
+        let (readers, render) = (Arc::clone(&self.readers), Arc::clone(&self.render));
+        let limit = self.kept_limit;
+        let handle = jobs.spawn_apart(Job::new(move |stop| {
+            let same = file.info.length == length && Digest::of(&file.bytes) == shown;
+            if same && !anew {
+                return Ok(Box::new(Remade { same, opened: None }));
+            }
+            let parsed = parse_file(file, (&formats, &readers, &settings), limit, stop);
+            let opened = match making_of(parsed) {
+                Ok(making) => make_job(making, limit, render.as_ref(), stop)?,
+                Err(result) => result?,
+            };
+            let opened = opened.downcast::<Opened>().map_err(|_| {
+                JobError::Failed(Error::new("job.panicked").arg("message", "not a document"))
+            })?;
+            Ok(Box::new(Remade {
+                same,
+                opened: Some(opened),
+            }))
+        }));
+        self.reload_runs(window, number, handle);
+    }
+
+    /// Keeps a job of a reload among those that run.
+    fn reload_runs(&mut self, window: WindowId, number: u64, handle: JobHandle) {
+        let log = self.job_spawned(Some(window), "reload", Vec::new());
+        self.running.push(Running {
+            window,
+            kind: Kind::Reload,
+            generation: number,
+            trial: 0,
+            handle,
+            log,
+        });
+        self.stages.spawned = true;
+    }
+
+    /// Whether the first picture of `opened` depends on its information: a layer not as printed, or
+    /// an ink alone that may be gone. Not for the document made anew, whose layers and inks are the
+    /// same.
+    fn asks_information(&self, window: WindowId, opened: &Opened, same: bool) -> bool {
+        let depends = (self.views.get(&window))
+            .is_some_and(|view| !view.layers.printed() || view.inks.left_alone().is_some());
+        depends && !(same && self.made_anew_alike(window, &opened.document))
+    }
+
+    /// Gathers the information of the document that is ready, the old one shown meanwhile.
+    fn gather(&mut self, window: WindowId, jobs: &Jobs) {
+        let known = self.files.known.get_mut(&window);
+        let Some(reload) = known.and_then(|known| known.reload.as_mut()) else {
+            return;
+        };
+        let phase = std::mem::replace(&mut reload.phase, Phase::Making);
+        let Phase::Ready(opened, _) = phase else {
+            reload.phase = phase;
+            return;
+        };
+        let (number, document) = (reload.number, opened.document.clone());
+        reload.phase = Phase::Gathering(opened);
+        let render = Arc::clone(&self.render);
+        let handle = jobs.spawn(Job::new(move |stop| {
+            Ok(Box::new(super::gathered(render.as_ref(), &document, stop)?))
+        }));
+        self.reload_runs(window, number, handle);
+    }
+
+    /// Applies the end of a reload's job; whether anything shown changed.
+    pub(super) fn apply_reload(
+        &mut self,
+        window: WindowId,
+        number: u64,
+        result: JobResult,
+    ) -> bool {
+        let known = self.files.known.get_mut(&window);
+        let reload = known.and_then(|known| known.reload.as_mut());
+        let Some(reload) = reload.filter(|reload| reload.number == number) else {
+            return false;
+        };
+        let phase = std::mem::replace(&mut reload.phase, Phase::Making);
+        if let Phase::Gathering(opened) = phase {
+            let state = match result {
+                Ok(value) => value
+                    .downcast::<Arc<ifpdf_view_document::FileInfo>>()
+                    .map_or_else(
+                        |_| InfoState::Failed(Error::new("info.read").arg("reason", "")),
+                        |information| InfoState::Ready(*information),
+                    ),
+                Err(JobError::Stopped) => {
+                    self.reload_ended(window, "the reload is stopped");
+                    return true;
+                }
+                Err(error) => {
+                    InfoState::Failed(Error::new("info.read").arg("reason", error.to_error().code))
+                }
+            };
+            reload.phase = Phase::Ready(opened, Some(state));
+            return true;
+        }
+        let remade = match result {
+            Ok(value) => value.downcast::<Remade>().map(|remade| *remade).ok(),
+            Err(JobError::Stopped) => None,
+            Err(error) => {
+                self.reload_failed(window, &error);
+                return true;
+            }
+        };
+        match remade {
+            Some(Remade {
+                same,
+                opened: Some(opened),
+            }) => {
+                reload.same = same;
+                reload.phase = Phase::Ready(opened, None);
+            }
+            Some(_) => {
+                let version = reload.version.take();
+                self.reload_ended(window, "the file holds the bytes shown");
+                let id = self.views.get(&window).and_then(|view| view.document);
+                let open = id.and_then(|id| self.documents.get_mut(&id));
+                if let Some((open, version)) = open.zip(version) {
+                    open.version = version;
+                }
+                self.files.known.entry(window).or_default().settled();
+            }
+            None => self.reload_ended(window, "the reload is stopped"),
+        }
+        true
+    }
+
+    /// The reload of `window` is over, by `how` it went.
+    fn reload_ended(&mut self, window: WindowId, how: &'static str) {
+        let known = self.files.known.entry(window).or_default();
+        if let Some(reload) = known.reload.take() {
+            let ms = reload.began.elapsed().as_millis();
+            tracing::info!(window = window.0, ms, "{how}");
+        }
+    }
+
+    /// The new version did not come: the old document stays, and the strip says why.
+    fn reload_failed(&mut self, window: WindowId, error: &JobError) {
+        let known = self.files.known.entry(window).or_default();
+        let version = (known.reload.as_mut()).and_then(|reload| reload.version.take());
+        if !matches!(error, JobError::Stopped) {
+            known.failed = Some(error.to_error());
+            known.closed = false;
+            // Read before the looks told of it, it is the version that failed all the same.
+            if let Some(look) = version
+                && known.taken.as_ref().is_none_or(|taken| taken.look != look)
+            {
+                known.taken = Some(Taken {
+                    look,
+                    mark: Mark::Other,
+                    digest: None,
+                });
+            }
+        }
+        self.reload_ended(window, "the new version cannot be opened");
+    }
+
+    /// Shows the version that is ready in place of the old one. The number of the window's opening
+    /// is raised, for it names the document too: an answer asked for the old one is dropped, and what
+    /// waits by the old number goes on by the new.
+    fn install_reload(&mut self, window: WindowId) {
+        let known = self.files.known.get_mut(&window);
+        let Some(reload) = known.and_then(|known| known.reload.take()) else {
+            return;
+        };
+        let Phase::Ready(opened, information) = reload.phase else {
+            return;
+        };
+        self.stop_search(window);
+        self.stop_searches();
+        self.clear_frame(window);
+        self.stop_jobs(window, None);
+        let Some(view) = self.views.get_mut(&window) else {
+            return;
+        };
+        let from = view.opening_generation;
+        view.opening_generation += 1;
+        let to = view.opening_generation;
+        self.reopening_mut().follow(window, from, to);
+        self.files_follow(window, from, to);
+        self.told_by.remove(&window);
+        self.timing_opening(window);
+        self.install(window, *opened, reload.source, Way::Version(information));
+        let ms = reload.began.elapsed().as_millis();
+        tracing::info!(window = window.0, ms, "the new version is shown");
+    }
+
+    /// What of `window`'s view holds in `new`, another version of its file, by its `information`
+    /// where that was gathered; none of a window with no view.
+    pub(super) fn crossing(
+        &self,
+        window: WindowId,
+        new: &Document,
+        information: Option<&InfoState>,
+    ) -> Option<Crossing> {
+        let view = self.views.get(&window)?;
+        let gathered = match information {
+            Some(InfoState::Ready(information)) => Some(information),
+            _ => None,
+        };
+        let layers = gathered.and_then(|information| information.layers().ok());
+        let inks = gathered.and_then(|information| information.inks().ok());
+        let there = |ink: &str| inks.is_some_and(|inks| inks.iter().any(|one| one.name == ink));
+        let pages = new.page_count();
+        Some(Crossing {
+            page: view.page.min(pages).max(1),
+            pages,
+            layers: (view.layers).crossed(self.layers_of(window).and_then(Result::ok), layers),
+            inks_shown: view.inks.left_alone().is_some_and(|ink| !there(ink)),
+        })
+    }
+
+    /// Lays out the page of a version just installed where the old one stood: by the place kept, or,
+    /// where the page has another size, by the page point `spot` had in the middle of the area,
+    /// within the limits of the new one.
+    pub(super) fn stay(&mut self, window: WindowId, spot: Option<Spot>) {
+        if self.views.get(&window).is_some_and(View::repeats) {
+            self.treat(window);
+        }
+        self.with_view(window, |view| {
+            view.relayout(Keep::Place);
+            let center = spot.and_then(|spot| spot.center);
+            if let Some(at) = center.and_then(|center| view.area_point(center)) {
+                let middle = view.center();
+                view.pan(middle[0] - at[0], middle[1] - at[1]);
+            }
+        });
+    }
+}

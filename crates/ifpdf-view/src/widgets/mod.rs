@@ -22,6 +22,7 @@ pub(crate) mod log_list;
 pub(crate) mod mark;
 pub(crate) mod menu_bar;
 pub(crate) mod navigator;
+pub(crate) mod notice;
 pub(crate) mod options;
 pub(crate) mod page_sign;
 pub(crate) mod pair;

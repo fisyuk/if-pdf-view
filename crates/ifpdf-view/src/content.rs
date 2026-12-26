@@ -96,6 +96,8 @@ pub(crate) enum Bound {
     Run(Invocation),
     /// The tool menu of this opening: its [`Closed`](crate::widgets::tool_menu::Closed).
     ToolMenu(u64),
+    /// The cross of the strip that tells of the document's file.
+    CloseNotice,
     /// A button of the toolbar: run `run`, at the second click of a double one `twice`.
     Twice { run: Invocation, twice: Invocation },
     /// Run this invocation with the field's text at `key`.
@@ -242,6 +244,7 @@ impl Bound {
             }
             Bound::Graph(runs) => runs.iter().map(|(run, _)| id(run)).collect(),
             Bound::ToolMenu(_)
+            | Bound::CloseNotice
             | Bound::Width(_)
             | Bound::Menu
             | Bound::Picker

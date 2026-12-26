@@ -1,7 +1,7 @@
 ---
-covers: cmd:file.open, cmd:dxf.background
+covers: cmd:file.open, cmd:file.reload, cmd:dxf.background
 related: the-window, messages, settings
-words: open, load, several files, multiple files, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command, file manager, default program, default app, double click
+words: open, load, several files, multiple files, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command, file manager, default program, default app, double click, reload, refresh, auto reload, file changed, changed on disk, overwritten file, new version
 ---
 # Opening a File
 
@@ -13,6 +13,24 @@ Open a PDF to view and check it, or a DXF drawing to look at it and measure it.
 2. One file opened from View or dropped onto a window replaces the document the window shows. To keep both, open {cmd:window.new} first. Several files opened together each get a window of their own, and no open document is replaced: the window you opened them from or dropped them on takes the first only if it is empty.
 3. To open a file you opened before, choose File › Open Recent and pick it from the list. {cmd:file.recent.clear} at the end of the list empties it.
 4. A large file shows its first page at once and grows sharper as it draws. {cmd:view.draw.stop} stops the drawing; the next change of the view draws again.
+
+## When the File Changes on Disk
+
+View notices within a few seconds that another program has saved the file of an open document, also on a network drive, and waits until the writing is over. The status line says "Changed on disk" while the version you see is not the one on the disk.
+
+1. Click Reload in the strip "The file has changed on disk" over the page. To go on with the version shown, close the strip with the cross: it returns at the next change of the file.
+2. Or choose {menu:file.reload} at any time, with the strip or without it.
+3. To have new versions shown by themselves, set {cmd:app.changed} to Reload at Once in {page:settings}.
+
+- After a reload you stay on the same page, at the same place and zoom, with the same rotation, mirroring, tool and panels, and each ink keeps its state by its name. If the new version has fewer pages, its last page is shown. Layers stay as you switched them when the file lists the same layers in the same order; otherwise they are as the file sets them.
+- What belongs to the old version is cleared: the measurements of {tool:view.tape} and {tool:view.gauge}, the points of {tool:view.meter} and the frame held on a barcode.
+- With Reload at Once the new version waits while you hold a mouse button, have a menu, a list or the color picker open, or have a value half typed in a field of the document window. After 10 seconds of waiting, a strip says that the file has changed; Reload there shows the new version.
+- A PDF whose end is missing, such as one cut short, is not reloaded by itself: after a few seconds the strip appears, and Reload opens what is there.
+- If the new version does not open, the strip says "The new version cannot be opened:" and why, and the version you were looking at stays.
+- If you choose Reload while the file is still being written, the status line says "Waiting for the file…", and the new version comes once it is written. {cmd:view.draw.stop} stops a reload or this wait; a change you stopped is not reloaded by itself.
+- A save that leaves the contents as they were changes nothing on the screen.
+- A change that keeps both the size of the file and its modification time is not noticed. {menu:file.reload} reads the file in any case.
+- View does not compare the old version with the new one.
 
 ## Opening from a Terminal with Flatpak
 

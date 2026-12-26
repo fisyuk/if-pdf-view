@@ -23,7 +23,7 @@ use ifpdf_view_commands::jobs::Wake;
 use ifpdf_view_commands::reopen::{Again, Reopen, WindowPlace};
 use ifpdf_view_commands::timing::Parts;
 use ifpdf_view_commands::updates::UpdateState;
-use ifpdf_view_commands::{AppWindow, Chord, Invocation, Key, Mods, TextKey, WindowRequest};
+use ifpdf_view_commands::{AppWindow, Chord, Hands, Invocation, Key, Mods, TextKey, WindowRequest};
 use ifpdf_view_drawing::EngineRender;
 use imaging_wgpu::wgpu;
 use masonry::app::RenderRootSignal;
@@ -86,6 +86,9 @@ pub(crate) enum Signal {
     Heard(crate::shortcuts_page::Heard),
     /// Whether the keys of the window go to a text field (`Application::in_text`).
     InText,
+    /// What the hands do in the window is told to the shell: after a press, a
+    /// release, a key and a change of the focus. The version of a file that waited for them comes then.
+    Hands,
     /// The window got this size: whether it is short of its least (`Application::whole`).
     #[cfg(target_os = "linux")]
     Sized(PhysicalSize<u32>),
@@ -383,6 +386,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     )
     .map_err(RunError::Start)?;
     shell.set_rest(REST);
+    shell.watch_files();
     // The tiles' disk store beside the arrangement's.
     let tiles = crate::store::cache_folder(&identity.id, platform, |name| std::env::var_os(name));
     if tiles.is_none() {
@@ -960,6 +964,36 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             _ => None,
         };
         let uncovered = matches!(event, WindowEvent::Occluded(false));
+        // Whether anybody sees the window: a minimized one and, where the system
+        // tells it, one covered whole asks for no look at its file.
+        let seen = match &event {
+            WindowEvent::Occluded(hidden) => Some(!hidden),
+            #[cfg(target_os = "windows")]
+            WindowEvent::Resized(size) => Some(size.width > 0 && size.height > 0),
+            _ => None,
+        };
+        if let Some(seen) = seen
+            && let Some((_, window)) = self.driver.session_window(handle)
+        {
+            self.driver.shell.seen(window, seen);
+        }
+        // The hands on the window: a press before its widgets see it, for what it runs
+        // polls; what else there is after they have.
+        let handled = match &event {
+            WindowEvent::MouseInput { state, .. } => {
+                if state.is_pressed()
+                    && let Some((_, window)) = self.driver.session_window(handle)
+                {
+                    self.driver.shell.hands(window, Hands::Pressing);
+                }
+                true
+            }
+            WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Ime(_)
+            | WindowEvent::Touch(_)
+            | WindowEvent::Focused(_) => true,
+            _ => false,
+        };
         #[cfg(target_os = "linux")]
         if let WindowEvent::ActivationTokenDone { serial, token } = &event {
             self.driver.fronts_by(*serial, token.clone().into_raw());
@@ -1065,6 +1099,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                     self.new_surface(event_loop, id, ask);
                 }
             }
+        }
+        if handled && let Some((id, _)) = self.driver.session_window(handle) {
+            self.signal(event_loop, id, Signal::Hands);
         }
         #[cfg(target_os = "windows")]
         if !redraw && let Some(&id) = self.driver.handles.get(&handle) {
@@ -1719,6 +1756,10 @@ impl Driver {
                 // A row under the pointer that went away runs its `leave`.
                 if let Some(leave) = frame::refresh(root, self.shell.texts(), &data, state) {
                     left.push((window, leave));
+                }
+                // What a command opened, a menu or the picker, is hands too.
+                if self.shell.hands(window, frame::hands(root, state)) {
+                    send(&self.proxy, id, Signal::Wake);
                 }
                 if let Some(at) = frame::wake(state, Instant::now()) {
                     self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
@@ -3711,6 +3752,17 @@ impl AppDriver for Driver {
                     }
                 }
                 Signal::Shoot => {}
+                Signal::Hands => {
+                    let (Some(&window), Some(state)) =
+                        (self.windows.get(&id), self.frames.get(&id))
+                    else {
+                        return;
+                    };
+                    let hands = frame::hands(ctx.render_root(id), state);
+                    if !self.shell.hands(window, hands) {
+                        return;
+                    }
+                }
                 Signal::InText => {
                     self.in_text = crate::keys::in_text(ctx.render_root(id));
                     return;

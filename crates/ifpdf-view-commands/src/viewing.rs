@@ -26,6 +26,8 @@ use crate::view::{Orientation, Zoom};
 pub const OPEN: CommandId = CommandId::new("file.open");
 /// File › Open Recent › Clear Menu.
 pub const RECENT_CLEAR: CommandId = CommandId::new("file.recent.clear");
+/// File › Reload: the file of the document shown, read again.
+pub const RELOAD: CommandId = CommandId::new("file.reload");
 pub const PAGE_PREVIOUS: CommandId = CommandId::new("view.page.previous");
 pub const PAGE_NEXT: CommandId = CommandId::new("view.page.next");
 pub const PAGE_FIRST: CommandId = CommandId::new("view.page.first");
@@ -225,6 +227,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     let bar = |order| ToolbarPlace::new(ToolbarPlace::NAVIGATE, order);
     r.command(OpenFile)?;
     r.command(ClearRecent)?;
+    r.command(ReloadFile)?;
     r.command(Act::<NoSettings> {
         spec: Spec::new(PAGE_PREVIOUS)
             .menu(MenuPlace::new(MenuId::Document, 0, 0))
@@ -458,6 +461,30 @@ impl Command for OpenFile {
         };
         let (session, jobs) = cx.session_and_jobs();
         session.open(window, source, jobs);
+        Ok(NoOutput {})
+    }
+}
+
+/// `file.reload`: what the file holds now, whatever View has noticed; it waits for no rest, and with
+/// no document that has a file it is gray ([`Session::can_reload`]).
+struct ReloadFile;
+
+impl Command for ReloadFile {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        // After Open Recent, which the Window puts at 1 of the group.
+        Spec::new(RELOAD)
+            .mcp()
+            .menu(MenuPlace::new(MenuId::File, 0, 2))
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+        if let Some(window) = cx.window() {
+            let (session, jobs) = cx.session_and_jobs();
+            session.reload_file(window, jobs);
+        }
         Ok(NoOutput {})
     }
 }

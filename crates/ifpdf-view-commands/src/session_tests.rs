@@ -44,6 +44,11 @@ pub(crate) fn pdf(pages: &[[u32; 2]]) -> Vec<u8> {
             "<< /Type /Page /Parent 2 0 R /Resources << >> /MediaBox [0 0 {width} {height}] >>"
         ));
     }
+    assembled(&objects)
+}
+
+/// A PDF of the objects given, from 1 on, the first its catalog.
+fn assembled(objects: &[String]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (index, body) in objects.iter().enumerate() {
@@ -1261,6 +1266,7 @@ fn opened(path: &Path, name: &str) -> Box<Opened> {
     Box::new(Opened {
         name: name.to_string(),
         handle: ifpdf_view_host::Handle::new(name),
+        version: ifpdf_view_host::watch::look(path).unwrap(),
         document,
         picture: ifpdf_view_drawing::PictureProfile::BuiltIn(None),
         kept,
@@ -2616,6 +2622,8 @@ mod breaks;
 #[path = "cache_tests.rs"]
 mod cache;
 
+#[path = "changed_tests.rs"]
+mod changed;
 #[path = "curve_tests.rs"]
 mod curve;
 #[path = "flexo_tests.rs"]

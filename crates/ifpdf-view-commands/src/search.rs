@@ -50,6 +50,7 @@ fn busy(kind: Kind) -> bool {
         | Kind::Frame
         | Kind::Geometry
         | Kind::Letters
+        | Kind::Reload
         | Kind::Objects => true,
         Kind::Host | Kind::Codes => false,
     }

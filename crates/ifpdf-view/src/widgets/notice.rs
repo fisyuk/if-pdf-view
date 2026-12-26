@@ -1,0 +1,145 @@
+//! The strip over the document that tells of its file: a text, a button and a
+//! cross on the bar's ground with its hairline, 32 high and as wide as the document's area. The frame
+//! lays it over the document and moves nothing for it. It takes the pointer only on itself and never
+//! the focus by itself; a screen reader hears its text as it comes or changes. Where the width is short
+//! the text is cut with an ellipsis, the buttons never.
+
+use ifpdf_view_commands::Icon;
+use masonry::accesskit::{Live, Node, Role};
+use masonry::core::{
+    AccessCtx, ChildrenIds, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx, PropertiesRef,
+    RegisterCtx, Widget, WidgetId, WidgetMut, WidgetPod,
+};
+use masonry::imaging::Painter;
+use masonry::kurbo::{Axis, Line, Point, Rect, Size, Stroke};
+use masonry::layout::{AsUnit, LenDef, LenReq, Length, SizeDef};
+use masonry::widgets::{Button, Label};
+use tracing::{Span, trace_span};
+
+use super::elided::Elided;
+use super::icon::IconButton;
+use super::tip::Side;
+use crate::frame::{BAR, HAIRLINE, OPTIONS};
+
+/// The cross of its last button.
+const CLOSE: Icon = Icon("M7 7L17 17M17 7L7 17");
+/// Before the text, after the last button, and between the parts.
+const EDGE: f64 = 8.0;
+/// A button's height, and the cross's side.
+const BUTTON: f64 = 24.0;
+
+/// What the strip shows.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NoticeShown {
+    pub text: String,
+    pub button: String,
+    /// The cross, for a tooltip and a screen reader.
+    pub close: String,
+    /// Whether its button acts; gray while a reload runs.
+    pub enabled: bool,
+}
+
+pub(crate) struct Notice {
+    text: WidgetPod<Elided>,
+    button: WidgetPod<Button>,
+    close: WidgetPod<IconButton>,
+}
+
+impl Notice {
+    pub(crate) fn new() -> Notice {
+        let close = IconButton::new(CLOSE, "", false, BUTTON, 18.0).focusable();
+        Notice {
+            text: NewWidget::new(Elided::told("")).to_pod(),
+            button: NewWidget::new(Button::with_text("")).to_pod(),
+            close: NewWidget::new(close.tip(Side::Left)).to_pod(),
+        }
+    }
+
+    /// The button and the cross.
+    pub(crate) fn buttons(&self) -> [WidgetId; 2] {
+        [self.button.id(), self.close.id()]
+    }
+
+    /// Brings it to `shown`, in place: a button in hand stays.
+    pub(crate) fn set(this: &mut WidgetMut<'_, Self>, shown: &NoticeShown) {
+        let mut text = this.ctx.get_mut(&mut this.widget.text);
+        Elided::set_text(&mut text, shown.text.clone());
+        drop(text);
+        let mut button = this.ctx.get_mut(&mut this.widget.button);
+        button.ctx.set_disabled(!shown.enabled);
+        let mut label = Button::child_mut(&mut button);
+        Label::set_text(&mut label.downcast::<Label>(), shown.button.clone());
+        drop(label);
+        drop(button);
+        let mut close = this.ctx.get_mut(&mut this.widget.close);
+        IconButton::set(&mut close, shown.close.clone(), true);
+    }
+}
+
+impl Widget for Notice {
+    type Action = NoAction;
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.text);
+        ctx.register_child(&mut self.button);
+        ctx.register_child(&mut self.close);
+    }
+
+    fn measure(
+        &mut self,
+        _ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        match (axis, len_req) {
+            (Axis::Vertical, _) => OPTIONS.px(),
+            (_, LenReq::FitContent(space)) => space,
+            _ => Length::ZERO,
+        }
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        let top = |height: f64| ((size.height - height) / 2.0).max(0.0).round();
+        let mut right = size.width - EDGE / 2.0 - BUTTON;
+        ctx.run_layout(&mut self.close, Size::new(BUTTON, BUTTON));
+        ctx.place_child(&mut self.close, Point::new(right, top(BUTTON)));
+        let auto = SizeDef::new(LenDef::MaxContent, LenDef::Fixed(BUTTON.px()));
+        let button = ctx.compute_size(&mut self.button, auto, size.into());
+        right -= EDGE / 2.0 + button.width;
+        ctx.run_layout(&mut self.button, button);
+        ctx.place_child(&mut self.button, Point::new(right, top(button.height)));
+        let room = (right - 2.0 * EDGE).max(0.0);
+        let auto = SizeDef::new(LenDef::Fixed(room.px()), LenDef::MaxContent);
+        let text = ctx.compute_size(&mut self.text, auto, size.into());
+        let at = Rect::from_origin_size((EDGE, top(text.height)), (room, text.height));
+        ctx.run_layout(&mut self.text, at.size());
+        ctx.place_child(&mut self.text, at.origin());
+        ctx.set_clip_path(size.to_rect());
+    }
+
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, painter: &mut Painter<'_>) {
+        let size = ctx.content_box().size();
+        painter.fill(size.to_rect(), BAR).draw();
+        let y = size.height - 0.5;
+        let line = Line::new(Point::new(0.0, y), Point::new(size.width, y));
+        painter.stroke(line, &Stroke::new(1.0), HAIRLINE).draw();
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::Status
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        node.set_live(Live::Polite);
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.text.id(), self.button.id(), self.close.id()])
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("Notice", id = id.trace())
+    }
+}

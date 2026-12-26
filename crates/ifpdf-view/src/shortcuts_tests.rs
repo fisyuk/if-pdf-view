@@ -358,7 +358,7 @@ fn own_keys_from_the_other_windows() {
 
     let mut settings = bench.settings().expect("Settings is open");
     let over = settings.find("app.overlay", &json!({ "mode": "simple" }))[0];
-    settings.wheel(over, [0.0, -300.0]);
+    settings.wheel(over, [0.0, -600.0]);
     let field = settings.find("meter.ppi", &json!({}))[0];
     settings.click(field);
     let text = |bench: &mut Bench| {

@@ -25,7 +25,8 @@ use ifpdf_view_drawing::{
     PictureProfile, Render, ShownInks, TILE_CACHE_BYTES, TileCache, ViewImage, overview,
 };
 use ifpdf_view_host::disk::DiskHost;
-use ifpdf_view_host::{Documents, Handle, HostError, InkDefinition, Resources, Stop};
+use ifpdf_view_host::watch::Look;
+use ifpdf_view_host::{DocumentInfo, Documents, Handle, HostError, InkDefinition, Resources, Stop};
 
 use crate::Error;
 use crate::around::{Around, RestOrder};
@@ -75,6 +76,8 @@ pub(crate) mod attend;
 pub(crate) mod barcodes;
 #[path = "breaks.rs"]
 pub(crate) mod breaks;
+#[path = "changed.rs"]
+pub(crate) mod changed;
 #[cfg(test)]
 #[path = "../tests/counting/mod.rs"]
 pub(crate) mod counting;
@@ -214,6 +217,9 @@ struct Open {
     anew_of: Vec<DocumentId>,
     /// The file no save replaces: the disk host's, whether a path or a handle opened it.
     file: Option<PathBuf>,
+    /// The version of the file it shows, or another one found to hold the same bytes
+    /// ([`changed`]).
+    version: Look,
     /// The remarks about it ([`crate::remarks`]): what the maker of a made PDF says of it, errors
     /// first; of any other View's own warnings, once its information has arrived.
     remarks: Vec<Remark>,
@@ -287,6 +293,8 @@ pub(crate) struct Opened {
     pub name: String,
     /// The document's handle, which the host's resources are asked for.
     pub handle: Handle,
+    /// The version of the file it was made of.
+    pub version: Look,
     pub document: Document,
     pub picture: PictureProfile,
     pub kept: Kept,
@@ -300,10 +308,24 @@ pub(crate) struct Opened {
 struct Making {
     name: String,
     handle: Handle,
+    version: Look,
     format: crate::guest::Format,
     bytes: Arc<Vec<u8>>,
     /// The settings of the format's extension as the opening began.
     settings: serde_json::Value,
+}
+
+/// How a document comes into its window ([`Session::install`]).
+enum Way {
+    /// The person opened a file: page 1, fit, nothing set.
+    Opening,
+    /// It was opened to make the one shown anew: where it is that ([`Session::made_anew_alike`]) the
+    /// window keeps its place and what the person set ([`View::made_anew`]), else as an opening.
+    Anew,
+    /// It is what the file of the one shown holds now: made anew, or another version, of which the
+    /// window keeps what holds there ([`View::reloaded`]); with its information where that is
+    /// gathered.
+    Version(Option<InfoState>),
 }
 
 /// The settings of the extensions that make PDFs, by the extension.
@@ -318,6 +340,9 @@ enum Kind {
     /// A trial's apply job.
     Apply,
     Opening,
+    /// The second half of a reload of the document shown, or the gathering of its information,
+    /// under the reload's own number ([`changed`]).
+    Reload,
     /// A held place's reading of the ink meter, under the window's meter generation.
     Meter,
     /// A ground's plates job, under the ground's own generation.
@@ -440,6 +465,8 @@ pub struct Session {
     next_document: u64,
     /// Each window's last opening: its generation and what it opens.
     opening_sources: HashMap<WindowId, (u64, Source)>,
+    /// The files of the documents shown, as other programs change them ([`changed`]).
+    files: changed::Files,
     /// The openings that make the document their window shows anew, by their generation
     /// ([`Session::makes_anew`]).
     remaking: HashMap<WindowId, u64>,
@@ -653,6 +680,7 @@ impl Session {
             documents: HashMap::new(),
             next_document: 0,
             opening_sources: HashMap::new(),
+            files: changed::Files::default(),
             remaking: HashMap::new(),
             objects: objects::Objects::default(),
             given: Vec::new(),
@@ -1174,6 +1202,7 @@ impl Session {
             .chain(self.attendance_waits().then_some(now))
             .chain(self.attendance_wakes())
             .chain(self.updates.wake())
+            .chain(self.reload_wakes(now))
             .min()
     }
 
@@ -1585,6 +1614,9 @@ impl Session {
     pub fn command_available(&self, window: WindowId, id: &str) -> bool {
         const SMOOTHS: [crate::CommandId; 2] = [smoothing::SMOOTHING, smoothing::SMOOTHING_SET];
         let smooths = || SMOOTHS.iter().any(|of| of.as_str() == id);
+        if id == crate::viewing::RELOAD.as_str() {
+            return self.can_reload(window);
+        }
         let Some(view) = self.views.get(&window) else {
             return true;
         };
@@ -2062,6 +2094,7 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         self.opening_sources.remove(&id);
+        self.files.forget(id);
         self.remaking.remove(&id);
         self.told_by.remove(&id);
         self.unseen.remove(&id);
@@ -2113,6 +2146,7 @@ impl Session {
             || !self.overview_jobs.is_empty()
             || self.thumbnailing.runs()
             || self.curve.busy()
+            || self.files.reading()
     }
 
     /// The file information of an open document; `None` for a document no view shows.
@@ -2290,17 +2324,13 @@ impl Session {
         }
         let generation = view.opening_generation;
         (self.opening_sources).insert(window, (generation, source.clone()));
+        self.end_reload(window);
         self.stop_jobs(window, None);
         let disk = Arc::clone(&self.disk);
         let limit = self.kept_limit;
         let readers = Arc::clone(&self.readers);
         let formats: Vec<_> = self.formats_known().cloned().collect();
-        let of_makers = &self.start_arrangement().extension_settings;
-        let settings: MakerSettings = (formats.iter())
-            .filter(|format| format.gives_pdf())
-            .map(crate::guest::Format::extension)
-            .map(|id| (id, of_makers.get(id).cloned().unwrap_or_default()))
-            .collect();
+        let settings = self.maker_settings(&formats);
         let sandbox = self.sandbox.clone();
         let lacks = Arc::new(OnceLock::new());
         self.unseen.entry(window).or_default().asked = Arc::clone(&lacks);
@@ -2318,6 +2348,16 @@ impl Session {
             handle,
             log,
         });
+    }
+
+    /// The settings of the extensions of `formats` that make PDFs.
+    fn maker_settings(&self, formats: &[crate::guest::Format]) -> MakerSettings {
+        let of_makers = &self.start_arrangement().extension_settings;
+        (formats.iter())
+            .filter(|format| format.gives_pdf())
+            .map(crate::guest::Format::extension)
+            .map(|id| (id, of_makers.get(id).cloned().unwrap_or_default()))
+            .collect()
     }
 
     /// `view.draw.stop`: stops the picture and the opening in flight; nothing draws until the
@@ -2363,6 +2403,7 @@ impl Session {
             view.state = DrawState::Stopped;
         }
         self.drop_waiting(window);
+        self.leave_reload(window);
         self.stop_check_in(window);
         self.stop_jobs(window, None);
         self.halt_meter(window);
@@ -2719,6 +2760,7 @@ impl Session {
                     Ok(making) => self.start_making(job.window, job.generation, making, jobs),
                     Err(result) => self.apply_opening(job.window, job.generation, result),
                 },
+                Kind::Reload => self.apply_reload(job.window, job.generation, result),
                 Kind::Meter => {
                     let changed = self.apply_meter(job.window, job.generation, result);
                     if changed {
@@ -2749,6 +2791,7 @@ impl Session {
         changed |= self.updates.poll(jobs, language.tag());
         changed |= self.check_by_itself(jobs);
         self.hand_over(jobs);
+        changed |= self.poll_files(jobs);
         changed |= self.poll_reopening();
         changed |= self.poll_curve();
         changed |= self.attend(jobs);
@@ -2818,6 +2861,7 @@ impl Session {
             Kind::Frame => view.held_frame.generation,
             Kind::Geometry => view.geometry.generation,
             Kind::Letters => view.letters.generation,
+            Kind::Reload => self.files.reload_number(job.window).unwrap_or_default(),
             Kind::Apply | Kind::Coverage | Kind::Codes | Kind::Objects => job.generation,
         });
         let (outcome, code) = match result {
@@ -3042,23 +3086,7 @@ impl Session {
         if let Some((id, document)) = self.info_queue.pop_front() {
             let render = Arc::clone(&self.render);
             let handle = jobs.spawn(Job::new(move |stop| {
-                // A forgotten document's job is stopped (`drop_unused`): the engine ends the
-                // gathering at its next poll, and a set stop drops whatever the call gave.
-                let cancel = Cancel::new();
-                stop.on_stop({
-                    let cancel = cancel.clone();
-                    move || cancel.cancel()
-                });
-                let info = render.info(&document, &cancel);
-                if stop.is_stopped() {
-                    return Err(JobError::Stopped);
-                }
-                if let Ok(report) = &info.report {
-                    for note in &report.notes {
-                        tracing::debug!(code = %note.code, page = ?note.page, "{}", note.text);
-                    }
-                }
-                Ok(Box::new(Arc::new(info)))
+                Ok(Box::new(gathered(render.as_ref(), &document, stop)?))
             }));
             let log = self.job_spawned(None, "info", Vec::new());
             self.info_job = Some((id, handle, log));
@@ -3232,7 +3260,8 @@ impl Session {
             Source::Path(path) if !anew => Some(path.clone()),
             _ => None,
         };
-        let installed = self.install(window, opened, source, anew);
+        let way = if anew { Way::Anew } else { Way::Opening };
+        let installed = self.install(window, opened, source, way);
         if installed {
             self.opened_recent(path.as_deref());
         }
@@ -3244,12 +3273,38 @@ impl Session {
         installed
     }
 
-    /// Shows an opened document in the window in place of the old one. `anew`: it was opened to make
-    /// the old one anew; where it is that ([`Open::is_made_anew`]) and the page shown has the size it
-    /// had, the window keeps its place and what the person set ([`View::made_anew`]).
-    fn install(&mut self, window: WindowId, opened: Opened, source: Source, anew: bool) -> bool {
+    /// Whether `new` is the document `window` shows made anew ([`Open::is_made_anew`]) and the page
+    /// shown has the size it had.
+    fn made_anew_alike(&self, window: WindowId, new: &Document) -> bool {
+        let Some(view) = self.views.get(&window) else {
+            return false;
+        };
+        let open = view.document.and_then(|id| self.documents.get(&id));
+        open.is_some_and(|open| open.is_made_anew(new)) && {
+            let size = guarded(|| self.render.size(new, view.page));
+            view.size.is_some() && size.ok() == view.size
+        }
+    }
+
+    /// Shows an opened document in the window in place of the old one, by its `way`.
+    fn install(&mut self, window: WindowId, opened: Opened, source: Source, way: Way) -> bool {
+        let made_anew = match way {
+            Way::Opening => false,
+            _ => self.made_anew_alike(window, &opened.document),
+        };
+        // Another version, once it is not the same one made anew: what it is shown as is found while
+        // both files' information is at hand.
+        let reloads = matches!(way, Way::Version(_));
+        let information = match way {
+            Way::Version(information) if !made_anew => information,
+            _ => None,
+        };
+        let crossing = (reloads && !made_anew)
+            .then(|| self.crossing(window, &opened.document, information.as_ref()))
+            .flatten();
         self.release_map(window);
         self.near.remove(&window);
+        self.files.shows_another(window);
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
@@ -3260,7 +3315,7 @@ impl Session {
         trial::drop_trial(view);
         view.in_flight = None;
         view.composing = None;
-        let (at, was, old) = (view.page, view.size, view.document.filter(|_| anew));
+        let (at, old) = (view.page, view.document.filter(|_| made_anew));
         self.stop_jobs(window, Some(Kind::Plates));
         self.stop_jobs(window, Some(Kind::Composite));
         self.stop_jobs(window, Some(Kind::Meter));
@@ -3270,17 +3325,16 @@ impl Session {
         let pages = opened.document.page_count();
         let means = opened.document.format().is_some();
         let lines = opened.document.made().is_some_and(|made| made.lines);
-        let before = (old.and_then(|id| self.documents.get(&id)))
-            .filter(|open| open.is_made_anew(&opened.document))
-            .filter(|_| {
-                let size = guarded(|| self.render.size(&opened.document, at));
-                was.is_some() && size.ok() == was
-            });
+        let before = old.and_then(|id| self.documents.get(&id));
         let anew_of = before.map_or_else(Vec::new, |open| {
             open.anew_of.iter().copied().chain(old).collect()
         });
         let again = before.is_some();
-        let page = if again { at } else { 1 };
+        let page = match &crossing {
+            Some(crossing) => crossing.page,
+            None if again => at,
+            None => 1,
+        };
         let size = (pages > 0).then(|| guarded(|| self.render.size(&opened.document, page)));
         let boxes = (pages > 0).then(|| {
             guarded(|| self.render.boxes(&opened.document, page)).map_err(|e| draw_error(&e))
@@ -3313,20 +3367,36 @@ impl Session {
                 source,
                 anew_of,
                 file,
+                version: opened.version,
                 remarks: opened.remarks,
             },
         );
-        self.info.insert(id, InfoState::Reading);
-        if let Some(open) = self.documents.get(&id) {
-            self.info_queue.push_back((id, open.document.clone()));
+        match information {
+            Some(information) => {
+                // Arrived with the version, not by the job of the information: the same warnings.
+                if let (InfoState::Ready(info), Some(open)) =
+                    (&information, self.documents.get_mut(&id))
+                {
+                    open.warn_of_colors(info);
+                }
+                self.info.insert(id, information);
+            }
+            None => {
+                self.info.insert(id, InfoState::Reading);
+                if let Some(open) = self.documents.get(&id) {
+                    self.info_queue.push_back((id, open.document.clone()));
+                }
+            }
         }
         if let Some(view) = self.views.get(&window) {
             self.host_queue
                 .push((window, view.opening_generation, opened.handle.clone()));
         }
         // "Prepare on Open" waits from the install, with a disk store only; a document made
-        // anew is no file the person opens, and its level is made at rest.
-        let waits = (self.prepare == Prepare::Open && self.cache.store().is_some() && !again)
+        // anew, or another version of the file shown, is no file the person opens, and its level is
+        // made at rest.
+        let opens = !again && !reloads;
+        let waits = (self.prepare == Prepare::Open && self.cache.store().is_some() && opens)
             .then(std::time::Instant::now);
         let mut old_view = None;
         if let Some(view) = self.views.get_mut(&window) {
@@ -3383,8 +3453,16 @@ impl Session {
                 inks: Inks::of(Arc::clone(&self.methods), view.inks.overlay),
                 ..View::default()
             };
-            let next = if again { next.made_anew(view) } else { next };
-            old_view = Some(std::mem::replace(view, next));
+            let crosses = crossing.is_some();
+            let next = match crossing {
+                Some(crossing) => next.reloaded(view, crossing),
+                None if again => next.made_anew(view),
+                None => next,
+            };
+            let old = std::mem::replace(view, next);
+            let place = old.spot();
+            let was = (old.page, old.size);
+            old_view = Some(old);
             match size {
                 None => view.message = Some(Error::new("open.empty").arg("name", &opened.name)),
                 Some(Ok(size)) => {
@@ -3394,6 +3472,8 @@ impl Session {
                             self.treat(window);
                         }
                         self.with_view(window, |view| view.relayout(Keep::Place));
+                    } else if crosses && was.0 == page {
+                        self.stay(window, (was.1 != Some(size)).then_some(place).flatten());
                     } else {
                         self.lay_out(window);
                     }
@@ -3403,6 +3483,10 @@ impl Session {
         }
         self.drop_unused_with(old_view);
         self.refresh_inks(window);
+        if reloads {
+            // The information may be there already: the first picture is drawn by it.
+            self.relayer(window);
+        }
         self.document_line(window, None);
         // The Tape Measure's held line goes, but of the document made anew; its flags stay with the
         // window.
@@ -4303,12 +4387,107 @@ fn host_refused(
     (refused, lacks)
 }
 
-/// The opening job: everything that touches the disk is here: the registration of a
-/// path with the disk host, the read (stopped through the host's `Stop`), the engine's open (not
-/// interruptible: a stop during it takes effect when it returns) or that of the reader of the
-/// format the file is of `formats`, one of the
-/// session's `readers`, and the document's store. Of a format that gives a PDF it ends with the
-/// [`Making`], for the job that makes it. A file the `sandbox` does not show sets `lacks`.
+/// A file read whole: what the first half of an opening ends with.
+#[derive(Clone)]
+struct FileRead {
+    handle: Handle,
+    info: DocumentInfo,
+    bytes: Arc<Vec<u8>>,
+}
+
+/// Why a file was not read.
+#[derive(Clone)]
+enum Unread {
+    /// The host's word.
+    Host(HostError),
+    /// It is not to be read, by its name or its length.
+    Refused(Error),
+}
+
+impl From<HostError> for Unread {
+    fn from(error: HostError) -> Unread {
+        Unread::Host(error)
+    }
+}
+
+/// Reads the version of a handle's file from its start to the end given.
+type ReadTo<'a> = &'a dyn Fn(&Handle, &DocumentInfo, u64) -> Result<Vec<u8>, HostError>;
+
+/// The first half of an opening, everything of it that touches the disk: the registration
+/// of a path with the disk host, taken anew each time, for a link may point elsewhere now; the
+/// file's version by `describe`; what is refused before it is read; the bytes by `read`.
+fn read_file(
+    disk: &DiskHost,
+    formats: &[crate::guest::Format],
+    source: Source,
+    describe: &dyn Fn(&Handle) -> Result<DocumentInfo, HostError>,
+    read: ReadTo,
+) -> Result<FileRead, Unread> {
+    let handle = match source {
+        Source::Path(path) => disk.handle(&path)?,
+        Source::Handle(handle) => handle,
+    };
+    let info = describe(&handle)?;
+    let name = &info.display_name;
+    // A file with no way but a command opens no document, and a host has no path to give the
+    // command.
+    if crate::guest::command_alone(formats.iter(), name) {
+        return Err(Unread::Refused(
+            Error::new("open.command").arg("name", name),
+        ));
+    }
+    let decls = (formats.iter())
+        .filter(|format| format.opens())
+        .map(|format| format.decl());
+    // A PDF the engine would refuse by its length alone is refused before it is read; the format of
+    // such a file is told by its head.
+    let head = match crate::guest::Format::head_length(decls.clone(), info.length) {
+        0 => Vec::new(),
+        head => read(&handle, &info, head)?,
+    };
+    if let Some(error) = crate::guest::Format::length_refused(decls, name, info.length, &head) {
+        return Err(Unread::Refused(no_pdf(name, &error)));
+    }
+    let bytes = Arc::new(read(&handle, &info, info.length)?);
+    Ok(FileRead {
+        handle,
+        info,
+        bytes,
+    })
+}
+
+/// A file that is no PDF the engine opens.
+fn no_pdf(name: &str, reason: &dyn std::fmt::Display) -> Error {
+    let error = Error::new("open.pdf").arg("name", name);
+    error.arg("reason", reason)
+}
+
+/// The refusal of a `source` whose file was not read. One the `sandbox` does not show sets `lacks`.
+fn unread(
+    error: Unread,
+    source: &Source,
+    sandbox: Option<&Sandbox>,
+    lacks: &OnceLock<FilePermission>,
+) -> JobError {
+    let error = match error {
+        Unread::Refused(error) => return JobError::Failed(error),
+        Unread::Host(HostError::Stopped) => return JobError::Stopped,
+        Unread::Host(error) => error,
+    };
+    let (shown_name, path) = match source {
+        Source::Path(path) => (path.to_string_lossy().into_owned(), Some(path.as_path())),
+        Source::Handle(handle) => (handle.as_str().to_string(), None),
+    };
+    let (refused, lacking) = host_refused(&shown_name, &error, path, sandbox);
+    if let Some(permission) = lacking {
+        // The first word stands: a job ends at its first failure.
+        let _ = lacks.set(permission);
+    }
+    JobError::Failed(refused)
+}
+
+/// The opening job: the file read ([`read_file`]; stopped through the host's `Stop`), then the
+/// document of it ([`parse_file`]).
 fn open_job(
     disk: &DiskHost,
     (formats, readers, settings): (
@@ -4326,70 +4505,61 @@ fn open_job(
         let host_stop = host_stop.clone();
         move || host_stop.stop()
     });
-    let (shown_name, path) = match &source {
-        Source::Path(path) => (path.to_string_lossy().into_owned(), Some(path.clone())),
-        Source::Handle(handle) => (handle.as_str().to_string(), None),
+    let read = |handle: &Handle, info: &DocumentInfo, to| {
+        disk.read(handle, &info.version, 0..to, &host_stop)
     };
-    let host = |error: HostError| match error {
-        HostError::Stopped => JobError::Stopped,
-        error => {
-            let (refused, lacking) = host_refused(&shown_name, &error, path.as_deref(), sandbox);
-            if let Some(permission) = lacking {
-                // The first word stands: a job ends at its first failure.
-                let _ = lacks.set(permission);
-            }
-            JobError::Failed(refused)
-        }
+    let describe = |handle: &Handle| disk.describe(handle);
+    let file = read_file(disk, formats, source.clone(), &describe, &read)
+        .map_err(|error| unread(error, &source, sandbox, lacks))?;
+    parse_file(file, (formats, readers, settings), limit, stop)
+}
+
+/// The second half of an opening, which touches no disk: the engine's open (not interruptible: a
+/// stop during it takes effect when it returns) or that of the reader of the format the file is of
+/// `formats`, one of the session's `readers`, and the
+/// document's store. Of a format that gives a PDF it ends with the [`Making`], for the job that makes
+/// it.
+fn parse_file(
+    file: FileRead,
+    (formats, readers, settings): (
+        &[crate::guest::Format],
+        &Arc<crate::guest::Readers>,
+        &MakerSettings,
+    ),
+    limit: u64,
+    stop: &JobStop,
+) -> JobResult {
+    let FileRead {
+        handle,
+        info,
+        bytes,
+    } = file;
+    let version = Look {
+        length: info.length,
+        version: info.version,
     };
-    let handle = match source {
-        Source::Path(path) => disk.handle(&path).map_err(host)?,
-        Source::Handle(handle) => handle,
-    };
-    let info = disk.describe(&handle).map_err(host)?;
-    // A file with no way but a command opens no document, and a host has no path to give the
-    // command.
-    if crate::guest::command_alone(formats.iter(), &info.display_name) {
-        let refused = Error::new("open.command").arg("name", &info.display_name);
-        return Err(JobError::Failed(refused));
-    }
-    let read = |to| disk.read(&handle, &info.version, 0..to, &host_stop);
     let name = &info.display_name;
-    let no_pdf = |reason: &dyn std::fmt::Display| {
-        let error = Error::new("open.pdf").arg("name", name);
-        JobError::Failed(error.arg("reason", reason))
-    };
+    let no_pdf = |reason: &dyn std::fmt::Display| JobError::Failed(no_pdf(name, reason));
     let opens: Vec<_> = formats.iter().filter(|format| format.opens()).collect();
-    let decls = opens.iter().map(|format| format.decl());
-    // A PDF the engine would refuse by its length alone is refused before it is read; the format of
-    // such a file is told by its head.
-    let head = match crate::guest::Format::head_length(decls.clone(), info.length) {
-        0 => Vec::new(),
-        head => read(head).map_err(host)?,
-    };
-    if let Some(error) =
-        crate::guest::Format::length_refused(decls.clone(), name, info.length, &head)
-    {
-        return Err(no_pdf(&error));
-    }
-    let bytes = read(info.length).map_err(host)?;
     let of = |format: &crate::guest::Format| {
         let settings = settings.get(format.extension()).cloned();
         settings.unwrap_or_default()
     };
     // A PDF of a name some format asks about: that format makes its document, or the engine opens it.
     if let Some(format) = crate::guest::asked(&opens, name, &bytes) {
-        let (bytes, settings) = (Arc::new(bytes), of(format));
+        let settings = of(format);
         if format.takes_pdf(&bytes, &settings, crate::guest::QUESTION_MOST, stop)? {
             return Ok(Box::new(Making {
                 name: info.display_name,
                 handle,
+                version,
                 format: format.clone(),
                 bytes,
                 settings,
             }));
         }
         let document = Document::open_shared(bytes).map_err(|error| no_pdf(&error))?;
-        let name = (info.display_name, handle);
+        let name = (info.display_name, handle, version);
         return opened(name, document, Vec::new(), limit, stop);
     }
     // The format is one that can be asked; only where none of those claims the file is it one that
@@ -4407,16 +4577,18 @@ fn open_job(
             return Ok(Box::new(Making {
                 name: info.display_name,
                 handle,
+                version,
                 settings: of(&format),
                 format,
-                bytes: Arc::new(bytes),
+                bytes,
             }));
         }
-        Some(format) => format.open(bytes, readers, stop)?,
-        None => Document::open(bytes).map_err(|error| no_pdf(&error))?,
+        // A reader takes the bytes for its own: copied only where another window's reload has them.
+        Some(format) => format.open(Arc::unwrap_or_clone(bytes), readers, stop)?,
+        None => Document::open_shared(bytes).map_err(|error| no_pdf(&error))?,
     };
     opened(
-        (info.display_name, handle),
+        (info.display_name, handle, version),
         document,
         Vec::new(),
         limit,
@@ -4424,9 +4596,33 @@ fn open_job(
     )
 }
 
+/// The information of `document`. A forgotten document's job is stopped (`drop_unused`): the engine
+/// ends the gathering at its next poll, and a set stop drops whatever the call gave.
+fn gathered(
+    render: &dyn Render,
+    document: &Document,
+    stop: &JobStop,
+) -> Result<Arc<ifpdf_view_document::FileInfo>, JobError> {
+    let cancel = Cancel::new();
+    stop.on_stop({
+        let cancel = cancel.clone();
+        move || cancel.cancel()
+    });
+    let info = render.info(document, &cancel);
+    if stop.is_stopped() {
+        return Err(JobError::Stopped);
+    }
+    if let Ok(report) = &info.report {
+        for note in &report.notes {
+            tracing::debug!(code = %note.code, page = ?note.page, "{}", note.text);
+        }
+    }
+    Ok(Arc::new(info))
+}
+
 /// The end of an opening: the document with its store.
 fn opened(
-    (name, handle): (String, Handle),
+    (name, handle, version): (String, Handle, Look),
     document: Document,
     remarks: Vec<Remark>,
     limit: u64,
@@ -4441,6 +4637,7 @@ fn opened(
     Ok(Box::new(Opened {
         name,
         handle,
+        version,
         document,
         picture,
         kept,
@@ -4453,12 +4650,13 @@ fn make_job(making: Making, limit: u64, render: &dyn Render, stop: &JobStop) -> 
     let Making {
         name,
         handle,
+        version,
         format,
         bytes,
         settings,
     } = making;
     let (document, remarks) = format.make(&name, bytes, &settings, render, stop)?;
-    opened((name, handle), document, remarks, limit, stop)
+    opened((name, handle, version), document, remarks, limit, stop)
 }
 
 /// The making an opening job ended with, or its result.

@@ -3,7 +3,7 @@
 //! View's own guard of the open files ([`DiskHost::path`]).
 //!
 //! The version tag of a file is its length and modification time; an edit by another program
-//! that keeps both is not detected (a stated limit). [`Documents::append`] takes an in-process
+//! that keeps both is not detected (a stated limit); [`crate::watch`] looks at files by the same tag. [`Documents::append`] takes an in-process
 //! mutex for the path, opens the file for reading and writing (`std::fs::File::lock` fails on
 //! Windows on a handle opened append-only), takes its exclusive lock, re-reads the tag under
 //! both, seeks to the end, appends, syncs, and on a failed write truncates back to the base
@@ -21,7 +21,7 @@
 //! host rebuilds over at most one addition of this process and gives up otherwise.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ use std::time::UNIX_EPOCH;
 use crate::{At, DocumentInfo, Documents, Handle, HostError, Resources, Stop, VersionTag};
 
 /// Bytes read between two looks at the stop flag.
-const CHUNK: u64 = 1 << 20;
+pub(crate) const CHUNK: u64 = 1 << 20;
 
 /// The host "files on a disk".
 #[derive(Debug, Default)]
@@ -278,17 +278,9 @@ fn append_locked(
 /// The current version of the open `file` at `path`.
 fn info(path: &Path, file: &File) -> Result<DocumentInfo, HostError> {
     let meta = file.metadata().map_err(io)?;
-    let modified = meta.modified().map_err(io)?;
-    let time = match modified.duration_since(UNIX_EPOCH) {
-        Ok(after) => format!("{}.{:09}", after.as_secs(), after.subsec_nanos()),
-        Err(before) => {
-            let before = before.duration();
-            format!("-{}.{:09}", before.as_secs(), before.subsec_nanos())
-        }
-    };
     Ok(DocumentInfo {
         length: meta.len(),
-        version: VersionTag::new(format!("{}@{time}", meta.len())),
+        version: tag_of(&meta)?,
         display_name: path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -298,7 +290,20 @@ fn info(path: &Path, file: &File) -> Result<DocumentInfo, HostError> {
     })
 }
 
-fn io(error: std::io::Error) -> HostError {
+/// The version tag of a file: its length and modification time.
+pub(crate) fn tag_of(meta: &Metadata) -> Result<VersionTag, HostError> {
+    let modified = meta.modified().map_err(io)?;
+    let time = match modified.duration_since(UNIX_EPOCH) {
+        Ok(after) => format!("{}.{:09}", after.as_secs(), after.subsec_nanos()),
+        Err(before) => {
+            let before = before.duration();
+            format!("-{}.{:09}", before.as_secs(), before.subsec_nanos())
+        }
+    };
+    Ok(VersionTag::new(format!("{}@{time}", meta.len())))
+}
+
+pub(crate) fn io(error: std::io::Error) -> HostError {
     match error.kind() {
         ErrorKind::NotFound => HostError::NotFound,
         _ => HostError::Io(error.to_string()),

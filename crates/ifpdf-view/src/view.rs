@@ -8,7 +8,8 @@
 use masonry::app::RenderRoot;
 use masonry::core::keyboard::{Code, KeyState};
 use masonry::core::{
-    ErasedAction, FromDynWidget, NewWidget, TextEvent, Widget, WidgetId, WidgetMut, WidgetTag,
+    ErasedAction, FromDynWidget, NewWidget, TextEvent, Widget, WidgetId, WidgetMut, WidgetRef,
+    WidgetTag,
 };
 use masonry::layout::AsUnit;
 use masonry::properties::types::{CrossAxisAlignment, MainAxisAlignment};
@@ -111,6 +112,11 @@ pub(crate) trait Tree {
         None
     }
 
+    /// Looks at a widget by id and changes nothing; `None` when it is not in the tree.
+    fn look<R>(&self, _id: WidgetId, _f: impl FnOnce(WidgetRef<'_, dyn Widget>) -> R) -> Option<R> {
+        None
+    }
+
     /// The widget a pointer press holds, which acts at the release.
     fn pressed(&self) -> Option<WidgetId> {
         None
@@ -153,6 +159,10 @@ impl Tree for RenderRoot {
 
     fn pressed(&self) -> Option<WidgetId> {
         self.pointer_capture_target()
+    }
+
+    fn look<R>(&self, id: WidgetId, f: impl FnOnce(WidgetRef<'_, dyn Widget>) -> R) -> Option<R> {
+        self.get_widget(id).map(f)
     }
 
     fn focus_text(&mut self, id: WidgetId) -> bool {

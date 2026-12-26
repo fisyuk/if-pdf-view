@@ -253,7 +253,9 @@ impl Widget for IconButton {
             Update::HoveredChanged(_) | Update::ActiveChanged(_) | Update::FocusChanged(_) => {
                 ctx.request_render()
             }
-            Update::TooltipRequested(_) => {
+            // A button gone from under a resting pointer, as a cross with what it closed, has nothing to
+            // tell: the toolkit's timer goes on.
+            Update::TooltipRequested(_) if !ctx.is_stashed() => {
                 let group = self.group.get().unwrap_or(ctx.content_box());
                 let tip = match &self.note {
                     Some(note) => format!("{}\n{note}", self.title),

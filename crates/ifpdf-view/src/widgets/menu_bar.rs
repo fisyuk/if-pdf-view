@@ -300,6 +300,13 @@ pub(crate) struct MenuBar {
     cells: Vec<(f64, f64)>,
 }
 
+impl MenuBar {
+    /// Whether a menu of it is open.
+    pub(crate) fn is_open(&self) -> bool {
+        self.nav.open.is_some()
+    }
+}
+
 /// What the bar needs of the context it opens its dropdown from: an event's or a mutation's.
 trait Popup {
     fn dropdown(&self) -> Option<SubwindowId>;

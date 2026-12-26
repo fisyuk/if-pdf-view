@@ -59,6 +59,32 @@ impl ViewLayers {
         !self.all && self.alone.is_none() && self.changes.is_empty()
     }
 
+    /// This state in another version of the file, by its layers `new` and the `old` ones: what is
+    /// switched, alone or shown whole only where both list the same names in the same order, for a
+    /// change goes by a layer's place; the folded nodes; never the choice, whose object ids are the
+    /// old file's.
+    pub(crate) fn crossed(&self, old: Option<&Layers>, new: Option<&Layers>) -> ViewLayers {
+        let names = |of: &Layers| of.items.iter().map(|item| item.name.clone()).collect();
+        let same = (old.zip(new)).is_some_and(|(old, new)| {
+            let (old, new): (Vec<_>, Vec<_>) = (names(old), names(new));
+            old == new
+        });
+        let folded = self.folded.clone();
+        if !same {
+            return ViewLayers {
+                folded,
+                ..ViewLayers::default()
+            };
+        }
+        ViewLayers {
+            changes: self.changes.clone(),
+            alone: self.alone.clone(),
+            all: self.all,
+            folded,
+            choice: LayerChoice::default(),
+        }
+    }
+
     /// Whether the node at `path` is folded.
     pub fn folded(&self, path: &[usize]) -> bool {
         self.folded.contains(path)

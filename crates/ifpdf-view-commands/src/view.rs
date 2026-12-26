@@ -919,6 +919,135 @@ impl View {
     }
 }
 
+/// What of a view holds in another version of its file ([`View::reloaded`]).
+pub(crate) struct Crossing {
+    /// The page shown: the old one, or the last where there are fewer.
+    pub page: usize,
+    /// The pages there are.
+    pub pages: usize,
+    /// The layers' state by the new file, its choice not made yet.
+    pub layers: ViewLayers,
+    /// The ink shown alone is gone: every ink is shown.
+    pub inks_shown: bool,
+}
+
+impl View {
+    /// This view of another version of the file of `old`, with what the person set there and holds
+    /// here. The old view is taken apart with no `..`: a field added later is sorted by hand into
+    /// what is kept and what goes with the old version.
+    pub(crate) fn reloaded(self, old: &View, crossing: Crossing) -> View {
+        let View {
+            // Kept.
+            zoom,
+            scale,
+            orientation,
+            origin,
+            kept,
+            history,
+            inks,
+            substrate,
+            whole,
+            before,
+            treatment,
+            // The session's, by what holds in the new file.
+            page: _,
+            layers: _,
+            // The window's own, not the document's: they are in this view already.
+            area: _,
+            picture_generation: _,
+            opening_generation: _,
+            composite_generation: _,
+            trial_generation: _,
+            units: _,
+            smoothing: _,
+            boxes_shown: _,
+            mode: _,
+            check: _,
+            repeat: _,
+            display: _,
+            display_ppi: _,
+            measure: _,
+            ground: _,
+            meter_generation: _,
+            around: _,
+            prepare: _,
+            search: _,
+            meter: _,
+            // They speak of the old version: its pictures, readings, measurements, searches.
+            document: _,
+            name: _,
+            pages: _,
+            size: _,
+            shown: _,
+            shown_key: _,
+            shown_quick: _,
+            shown_k: _,
+            in_flight: _,
+            flight_call: _,
+            held: _,
+            partial: _,
+            overview: _,
+            composites: _,
+            composites_kept: _,
+            composing: _,
+            standing: _,
+            swatches: _,
+            shades: _,
+            trial: _,
+            plates_time: _,
+            composite_time: _,
+            composed_time: _,
+            opening: _,
+            state: _,
+            message: _,
+            boxes: _,
+            means: _,
+            lines: _,
+            marked: _,
+            shown_treatment: _,
+            pointer: _,
+            pointer_at: _,
+            meter_basis: _,
+            meter_read: _,
+            meter_halted: _,
+            geometry: _,
+            letters: _,
+            fresh: _,
+            redraws: _,
+            moved: _,
+            deeper: _,
+            map: _,
+            held_frame: _,
+            omitted: _,
+            sides: _,
+            die: _,
+            die_generation: _,
+        } = old;
+        let mut inks = self.inks.set_as(inks);
+        if crossing.inks_shown {
+            inks.show_all();
+        }
+        // The frame the place stands in, until the session asks for the treatment anew.
+        let frame = |of: &Arc<Treatment>| of.repeat.is_some() && crossing.page == old.page;
+        View {
+            page: crossing.page,
+            zoom: *zoom,
+            scale: *scale,
+            orientation: *orientation,
+            origin: *origin,
+            kept: *kept,
+            history: history.within(crossing.pages),
+            layers: crossing.layers,
+            inks,
+            substrate: *substrate,
+            whole: *whole,
+            before: *before,
+            treatment: treatment.clone().filter(frame),
+            ..self
+        }
+    }
+}
+
 impl Default for View {
     fn default() -> View {
         View {

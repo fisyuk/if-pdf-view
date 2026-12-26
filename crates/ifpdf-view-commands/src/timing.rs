@@ -1998,6 +1998,7 @@ impl Session {
             Kind::Composite => "composite",
             Kind::Apply => "apply",
             Kind::Opening => "opening",
+            Kind::Reload => "reload",
             Kind::Meter => "meter",
             Kind::Ground => "ground",
             Kind::Host => "host",

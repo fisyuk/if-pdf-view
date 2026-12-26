@@ -52,6 +52,8 @@ pub const APP_CACHE_DISK: CommandId = CommandId::new("app.cache.disk");
 pub const APP_WHEEL: CommandId = CommandId::new("app.wheel");
 /// `app.files`: where a file opened from outside View opens.
 pub const APP_FILES: CommandId = CommandId::new("app.files");
+/// `app.changed`: what happens when another program changes the file of an open document.
+pub const APP_CHANGED: CommandId = CommandId::new("app.changed");
 /// The commands of the library of printing methods.
 pub const APP_METHOD_ADD: CommandId = CommandId::new("app.method.add");
 pub const APP_METHOD_KIND: CommandId = CommandId::new("app.method.kind");
@@ -327,12 +329,50 @@ impl FilesIn {
     }
 }
 
+/// What happens when another program changes the file of an open document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum FileChanged {
+    /// A strip over the document offers to reload it.
+    #[default]
+    #[serde(rename = "notify")]
+    Notify,
+    /// The new version comes by itself.
+    #[serde(rename = "reload")]
+    Reload,
+}
+
+impl FileChanged {
+    /// The options' order in the row.
+    pub const ALL: [FileChanged; 2] = [FileChanged::Notify, FileChanged::Reload];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FileChanged::Notify => "notify",
+            FileChanged::Reload => "reload",
+        }
+    }
+
+    /// The value of a stored word; another word, the first value, as [`FilesIn::of`].
+    pub fn of(word: &str) -> FileChanged {
+        let named = |one: &FileChanged| one.name() == word;
+        FileChanged::ALL.into_iter().find(named).unwrap_or_default()
+    }
+}
+
 /// The settings of `app.files`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FilesSettings {
     #[serde(rename = "in")]
     pub files_in: FilesIn,
+}
+
+/// The settings of `app.changed`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangedSettings {
+    #[serde(rename = "do")]
+    pub does: FileChanged,
 }
 
 /// An interface language.
@@ -572,6 +612,11 @@ impl Session {
         FilesIn::of(&self.start.files_in)
     }
 
+    /// What happens when another program changes the file of an open document, the stored setting's.
+    pub fn file_changed(&self) -> FileChanged {
+        FileChanged::of(&self.start.file_changed)
+    }
+
     /// The View tab's row of [`Session::files_in`], after Units.
     fn files_row(&self) -> Content {
         let options = FilesIn::ALL.map(|files_in| {
@@ -583,6 +628,22 @@ impl Session {
             "settings-files",
             choice("settings-files", options.to_vec(), chosen),
             Some(key("settings-note-files")),
+        )
+    }
+
+    /// The View tab's row of [`Session::file_changed`], right under [`Session::files_row`].
+    fn changed_row(&self) -> Content {
+        let options = FileChanged::ALL.map(|does| {
+            let text = key(&format!("settings-changed-{}", does.name()));
+            (text, invocation(APP_CHANGED, json!({ "do": does })))
+        });
+        let chosen = FileChanged::ALL
+            .iter()
+            .position(|one| *one == self.file_changed());
+        setting(
+            "settings-changed",
+            choice("settings-changed", options.to_vec(), chosen),
+            Some(key("settings-note-changed")),
         )
     }
 
@@ -1593,6 +1654,28 @@ impl Command for OpenFilesIn {
     }
 }
 
+/// `app.changed`. A switch to reloading at once brings what a strip stands for.
+struct WhenFileChanges;
+
+impl Command for WhenFileChanges {
+    type Settings = ChangedSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_CHANGED)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: ChangedSettings) -> Result<NoOutput, Error> {
+        let word = settings.does.name().to_string();
+        cx.session()
+            .set_application(|arrangement| arrangement.file_changed.clone_from(&word));
+        if settings.does == FileChanged::Reload {
+            cx.session().reload_what_stands();
+        }
+        Ok(NoOutput {})
+    }
+}
+
 /// `app.method.add`: refused where no extension opens the library ([`Session::methods_open`]); a
 /// name not entered is none either way.
 struct AddMethod;
@@ -1755,6 +1838,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(CacheFreeDisk)?;
     r.command(Wheel)?;
     r.command(OpenFilesIn)?;
+    r.command(WhenFileChanges)?;
     r.command(CacheClear)
 }
 
@@ -2200,6 +2284,7 @@ impl Session {
                         None,
                     ),
                     self.files_row(),
+                    self.changed_row(),
                 ];
                 rows.extend(self.display_rows(display));
                 rows.extend([

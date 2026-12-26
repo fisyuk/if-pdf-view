@@ -23,7 +23,8 @@
 //!
 //! The contract holds its version [`CONTRACT`], [`Documents`] with documents named at a version
 //! and their digest, C2's loop [`append_rebuilt`], the host "files on a disk" ([`disk`]), the
-//! test host "in memory" ([`memory`]) and the suite ([`suite`]).
+//! test host "in memory" ([`memory`]), the suite ([`suite`]) and the looks at a file that another
+//! program may write ([`watch`]).
 //!
 //!
 //!
@@ -84,6 +85,7 @@ pub mod disk;
 pub mod memory;
 mod resources;
 pub mod suite;
+pub mod watch;
 
 pub use resources::{InkClass, InkDefinition, Resources, Tint};
 

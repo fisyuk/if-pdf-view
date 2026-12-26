@@ -95,6 +95,8 @@ mod keys;
 mod log_window;
 mod logo;
 mod menu;
+#[cfg(test)]
+mod notice_tests;
 mod open_picker;
 mod panel_window;
 mod picker;

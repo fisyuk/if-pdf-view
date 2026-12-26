@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
-    Chord, Content, DRAWER_WIDTH, Graph, HELP_SHOW, INK_PICKER, Invocation, Key, KeyEvent,
+    Chord, Content, DRAWER_WIDTH, Graph, HELP_SHOW, Hands, INK_PICKER, Invocation, Key, KeyEvent,
     MARK_PICKER, Mods, Navigator, NavigatorAct, PAGE_GO, PanelPicture, SECTION_FOLD, SECTION_FULL,
     SIDE_WIDTH, SUBSTRATE_PICKER, Takes, Texts, Thumbnails, ToolbarPlace, WINDOW_SECTION,
     WINDOW_WIDTH, ZOOM_SET,
@@ -65,6 +65,7 @@ use crate::widgets::icon::{IconButton, Pressed};
 use crate::widgets::ink_row::{Cells, Meter, ROW, RowClick, hold_click};
 use crate::widgets::menu_bar::{MenuBar, Picked, Row, bar_menus, bar_rows};
 use crate::widgets::navigator::{NavigatorView, ZoomSlider};
+use crate::widgets::notice::{Notice, NoticeShown};
 use crate::widgets::options::{Item, Options, Parts};
 use crate::widgets::picker::Picker;
 use crate::widgets::picture::PictureView;
@@ -104,6 +105,7 @@ const DRAWER_SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("drawer scroll")
 pub(crate) const OPTIONS_ROW: WidgetTag<Options> = WidgetTag::named("options");
 pub(crate) const SIDE: WidgetTag<Flex> = WidgetTag::named("side");
 pub(crate) const SIDE_SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("side scroll");
+pub(crate) const NOTICE: WidgetTag<Notice> = WidgetTag::named("notice");
 pub(crate) const STATUS_LINE: WidgetTag<Elided> = WidgetTag::named("status");
 pub(crate) const CENTER: WidgetTag<Flex> = WidgetTag::named("center");
 
@@ -159,6 +161,11 @@ pub(crate) struct FrameRoot {
     /// The tool options bar in rows: as high as the
     /// center column and after it, so that its rows from the second on lie over the document.
     options: WidgetPod<Options>,
+    /// The strip that tells of the document's file, over the document right under the last row of the
+    /// options bar, whose height that bar tells.
+    notice: WidgetPod<Notice>,
+    notice_shown: bool,
+    options_bottom: Rc<Cell<f64>>,
     center: WidgetPod<Flex>,
     side: WidgetPod<Scroll<Flex>>,
     side_handle: WidgetPod<Handle>,
@@ -204,6 +211,15 @@ impl FrameRoot {
         let gone = |drag: Drag| if drag.drawer { drawer } else { side }.is_none();
         if w.drag.get().is_some_and(gone) {
             w.drag.set(None);
+        }
+        this.ctx.request_layout();
+    }
+
+    /// Lays the strip over the document, or takes it away.
+    fn set_notice(this: &mut WidgetMut<'_, Self>, shown: Option<&NoticeShown>) {
+        this.widget.notice_shown = shown.is_some();
+        if let Some(shown) = shown {
+            Notice::set(&mut this.ctx.get_mut(&mut this.widget.notice), shown);
         }
         this.ctx.request_layout();
     }
@@ -276,7 +292,12 @@ impl Widget for FrameRoot {
                 let x = ctx.local_position(up.state.position).x;
                 let (drawer, side) = self.drawn.get();
                 let column = x < STRIP + drawer || x >= ctx.content_box().width() - side;
-                column.then(|| ctx.target())
+                let notice = self.notice_shown && self.notice.id() != ctx.target() && {
+                    let y = ctx.local_position(up.state.position).y;
+                    let top = self.places(ctx.content_box().size()).0 + self.options_bottom.get();
+                    (top..top + OPTIONS).contains(&y)
+                };
+                (column || notice).then(|| ctx.target())
             }
             _ => None,
         };
@@ -343,6 +364,7 @@ impl Widget for FrameRoot {
         ctx.register_child(&mut self.drawer_handle);
         ctx.register_child(&mut self.center);
         ctx.register_child(&mut self.options);
+        ctx.register_child(&mut self.notice);
         ctx.register_child(&mut self.side);
         ctx.register_child(&mut self.side_handle);
         ctx.register_child(&mut self.status);
@@ -408,6 +430,11 @@ impl Widget for FrameRoot {
             self.options,
             Rect::new(x, top, x + center, top + body.max(OPTIONS))
         );
+        ctx.set_stashed(&mut self.notice, !self.notice_shown);
+        if self.notice_shown {
+            let y = top + self.options_bottom.get();
+            place!(self.notice, Rect::new(x, y, x + center, y + OPTIONS));
+        }
         // The surface snaps the picture to its place in the window, and the toolkit paints no
         // widget that moved and kept its size.
         let at = Point::new(x, top + OPTIONS);
@@ -501,6 +528,7 @@ impl Widget for FrameRoot {
             // After the center: the toolkit asks its children for the pointer last to first, and
             // paints them first to last.
             self.options.id(),
+            self.notice.id(),
             self.side.id(),
             self.side_handle.id(),
             self.status.id(),
@@ -630,6 +658,13 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
     let zoom = NewWidget::new(zoom).with_tag(ZOOM);
     let page = NewWidget::new(ZoomField::page(&text("frame-page"), top)).with_tag(PAGE);
     let (zoom_id, page_id) = (zoom.id(), page.id());
+    let notice = Notice::new();
+    let [reload, close] = notice.buttons();
+    let run = Invocation::bare(ifpdf_view_commands::RELOAD.as_str());
+    bound.push((Part::Fixed, reload, Bound::Run(run)));
+    bound.push((Part::Fixed, close, Bound::CloseNotice));
+    let options = Options::default();
+    let options_bottom = options.bottom();
     let root = FrameRoot {
         bar,
         toolbar: NewWidget::new(Toolbar::new(zoom, page))
@@ -646,9 +681,10 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         .with_tag(DRAWER_SCROLL)
         .to_pod(),
         drawer_handle: drawer_handle.to_pod(),
-        options: NewWidget::new(Options::default())
-            .with_tag(OPTIONS_ROW)
-            .to_pod(),
+        options: NewWidget::new(options).with_tag(OPTIONS_ROW).to_pod(),
+        notice: NewWidget::new(notice).with_tag(NOTICE).to_pod(),
+        notice_shown: false,
+        options_bottom,
         center: center.with_tag(CENTER).to_pod(),
         side: NewWidget::new(Scroll::new(
             NewWidget::new(Flex::column().cross_axis_alignment(CrossAxisAlignment::Stretch))
@@ -873,6 +909,53 @@ impl Focus for masonry::app::RenderRoot {
 pub(crate) fn into_view(tree: &mut impl Focus, state: &FrameState) {
     if let Some(widget) = state.focused.take() {
         tree.show_widget(widget);
+    }
+}
+
+/// What the hands do in the window: a button held on any of its widgets, or a
+/// list, the picker or a menu open, or a text half typed. The focus alone is not hands: it stays in a
+/// field after its value is taken.
+pub(crate) fn hands(tree: &impl Tree, state: &FrameState) -> Hands {
+    if tree.pressed().is_some() {
+        return Hands::Pressing;
+    }
+    let busy = |id: WidgetId| {
+        tree.look(id, |field| {
+            if let Some(field) = field.downcast::<ZoomField>() {
+                field.inner().list().is_some() || field.inner().typing()
+            } else if let Some(field) = field.downcast::<Amount>() {
+                field.inner().typing()
+            } else if let Some(field) = field.downcast::<Typed>() {
+                field.inner().typing()
+            } else if let Some(bar) = field.downcast::<MenuBar>() {
+                bar.inner().is_open()
+            } else {
+                false
+            }
+        })
+    };
+    let fields = (state.bound.iter())
+        .filter(|(_, _, bound)| {
+            matches!(
+                bound,
+                Bound::Amount { .. }
+                    | Bound::Field { .. }
+                    | Bound::Entry { .. }
+                    | Bound::Pick
+                    | Bound::Menu
+            )
+        })
+        .map(|(_, id, _)| *id);
+    let open = state.picker.widget().is_some() || state.menu.is_some();
+    if open
+        || [state.zoom, state.page]
+            .into_iter()
+            .chain(fields)
+            .any(|id| busy(id) == Some(true))
+    {
+        Hands::Busy
+    } else {
+        Hands::Off
     }
 }
 
@@ -1349,6 +1432,11 @@ pub(crate) fn refresh(
     if changed(&|last| last.status != shown.status) {
         tree.edit(STATUS_LINE, |mut label| {
             Elided::set_text(&mut label, shown.status.clone());
+        });
+    }
+    if changed(&|last| last.notice != shown.notice) {
+        tree.edit(ROOT, |mut root| {
+            FrameRoot::set_notice(&mut root, shown.notice.as_ref())
         });
     }
     let a = &shown.arrangement;
@@ -2340,6 +2428,7 @@ pub(crate) fn input_of(
         .unzip();
     match bound {
         Some(Bound::Run(run)) => Some(Input::Run(run)),
+        Some(Bound::CloseNotice) => Some(Input::CloseNotice),
         Some(Bound::Twice { run, twice }) => {
             let second = (action.downcast::<Pressed>()).is_ok_and(|pressed| pressed.twice);
             Some(Input::Run(if second { twice } else { run }))
@@ -16356,7 +16445,7 @@ pub(crate) mod tests {
         let mut settings = bench.settings().expect("Settings is open");
         // The field stands below the window's edge.
         let over = settings.find("app.overlay", &json!({ "mode": "simple" }))[0];
-        settings.wheel(over, [0.0, -300.0]);
+        settings.wheel(over, [0.0, -600.0]);
         let field = settings.find("meter.ppi", &json!({}))[0];
         settings.click(field);
         settings.type_text("5");

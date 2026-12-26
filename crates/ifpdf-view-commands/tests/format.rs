@@ -2700,6 +2700,101 @@ fn a_document_made_anew_keeps_what_was_set() {
     assert_eq!(told, [(w.0, true), (fresh.0, false), (w.0, false)]);
 }
 
+
+
+
+
+#[test]
+fn a_made_document_is_reloaded() {
+    let (mut bench, switches, _) = layered_bench("reloaded");
+    let w = bench.window;
+    bench.open(w, "a.wrapped", &wrapped::wrap(b"any"));
+    bench.settle();
+    set_by_hand(&mut bench, w);
+    let line = json!({ "page": 2, "from_x": 20, "from_y": 20, "to_x": 90, "to_y": 20 });
+    bench.run(w, "tool.pick", json!({ "id": "view.tape" }));
+    bench.run(w, "tape.set", line);
+    let measured = |bench: &Bench| {
+        let mut overlay = Overlay::default();
+        let tool = bench.registrar.make_tool("view.tape").expect("the tape");
+        tool.overlay(&ToolView::new(&bench.session, w), &mut overlay);
+        let view = bench.session.view(w).expect("the window");
+        (!overlay.marks.is_empty(), view.meter().mark.is_some())
+    };
+    assert_eq!(measured(&bench), (true, true));
+    let shown = |bench: &Bench| {
+        let view = bench.session.view(w).expect("the window");
+        view.document().expect("a document")
+    };
+    let before = set_there(&bench, w);
+
+    for same in [true, false] {
+        let made = switches.made.load(Ordering::SeqCst);
+        let old = shown(&bench);
+        bench.news.lock().unwrap().clear();
+        switches.opened.lock().unwrap().clear();
+        if !same {
+            let bytes = wrapped::wrap(b"another one");
+            std::fs::write(bench.folder.join("a.wrapped"), bytes).expect("the file is written");
+        }
+        bench.run(w, "file.reload", json!({}));
+        bench.settle();
+        let new = shown(&bench);
+        assert_ne!(new, old);
+        assert_eq!(switches.made.load(Ordering::SeqCst), made + 1);
+        let heard = std::mem::take(&mut *bench.news.lock().unwrap());
+        let opened = News::Opened {
+            window: w,
+            document: new,
+            before: Some(old),
+            again: same,
+        };
+        let closed = News::Closed {
+            window: w,
+            document: old,
+        };
+        assert_eq!(heard, [opened, closed]);
+        assert_eq!(*switches.opened.lock().unwrap(), [(w.0, same)]);
+        assert_eq!(measured(&bench), (same, same));
+        assert_eq!(bench.session.view(w).expect("the window").page(), 2);
+        if same {
+            assert_eq!(set_there(&bench, w), before);
+        }
+    }
+}
+
+
+#[test]
+fn a_reload_stopped_leaves_the_next_alone() {
+    let (mut bench, switches, held) = layered_bench("stopped");
+    let w = bench.window;
+    bench.open(w, "a.wrapped", &wrapped::wrap(b"any"));
+    bench.settle();
+    let old = bench.session.view(w).and_then(|view| view.document());
+    let made = switches.made.load(Ordering::SeqCst);
+    let save = |bench: &Bench, bytes: &[u8]| {
+        let path = bench.folder.join("a.wrapped");
+        std::fs::write(path, wrapped::wrap(bytes)).expect("the file is written");
+    };
+    held.store(true, Ordering::SeqCst);
+    save(&bench, b"the second");
+    bench.run(w, "file.reload", json!({}));
+    bench.until("it is made", |_| {
+        switches.made.load(Ordering::SeqCst) > made
+    });
+    bench.run(w, "view.draw.stop", json!({}));
+    save(&bench, b"the third one");
+    bench.run(w, "file.reload", json!({}));
+    // The end of the first comes while the second runs.
+    bench.until("the second is made", |_| {
+        switches.made.load(Ordering::SeqCst) > made + 1
+    });
+    held.store(false, Ordering::SeqCst);
+    bench.settle();
+    let new = bench.session.view(w).and_then(|view| view.document());
+    assert!(new.is_some() && new != old);
+}
+
 /// what is made anew into another document opens as any file does: at page 1, fit, with the
 /// file's own layers. A file that is gone gives its message and leaves the document as it was.
 #[test]

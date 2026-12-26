@@ -94,6 +94,7 @@ pub use display::{
 pub use error::{ERROR_CODES, Error};
 pub use ifpdf_view_codes::CodeState;
 pub use ifpdf_view_codes::barcodes::guest::BARCODE;
+pub use ifpdf_view_host::watch::Periods;
 
 
 use {
@@ -144,6 +145,7 @@ pub use session::barcodes::{
     BARCODES, BARCODES_COPY, BARCODES_LIST, BARCODES_POPUPS, BARCODES_ROWS, BARCODES_SHOW,
 };
 pub use session::breaks::{BREAK, BREAK_COLOR};
+pub use session::changed::{FileStatus, Hands, Strip};
 pub use session::curve::{
     CHECK_DOT, CURVE_EXTENSIONS, CurveNote, FLEXO_CURVE, FLEXO_INK, FLEXO_PLATES, FLEXO_WAY,
     StoredCurve,
@@ -183,9 +185,10 @@ pub use session::repeat::{
 };
 pub use session::settings::{
     APP_CACHE_CLEAR, APP_CACHE_DISK, APP_CACHE_FREE, APP_CACHE_FREE_DISK, APP_CACHE_MEMORY,
-    APP_EXTENSION, APP_EXTENSIONS, APP_FILES, APP_LANGUAGE, APP_OVERLAY, APP_PIECE, APP_SETTINGS,
-    APP_WHEEL, DiskGib, FilesIn, FilesSettings, LanguageChoice, MemoryMib, OverlayMode, PieceSize,
-    Refused, SettingsPage, SettingsTab, WheelDoes, WheelHeld, WheelSettings, gib_bytes,
+    APP_CHANGED, APP_EXTENSION, APP_EXTENSIONS, APP_FILES, APP_LANGUAGE, APP_OVERLAY, APP_PIECE,
+    APP_SETTINGS, APP_WHEEL, ChangedSettings, DiskGib, FileChanged, FilesIn, FilesSettings,
+    LanguageChoice, MemoryMib, OverlayMode, PieceSize, Refused, SettingsPage, SettingsTab,
+    WheelDoes, WheelHeld, WheelSettings, gib_bytes,
 };
 pub use session::smoothing::{
     APP_SMOOTHING, SMOOTHING, SMOOTHING_GROUP, SMOOTHING_SET, Smoothing, SmoothingMode,
@@ -214,9 +217,9 @@ pub use viewing::{
     AreaPoint, BACK, BackSettings, DRAW_STOP, FactorSettings, HAND, HAND_ICON, MAGNIFIER,
     MAGNIFIER_ICON, MIRROR, MirrorSettings, NaturalSettings, OPEN, ORIENTATION_RESET, OpenSettings,
     PAGE_FIELD, PAGE_FIRST, PAGE_LAST, PAGE_NEXT, PAGE_PREVIOUS, PAN, PLACE_NEXT, PLACE_PREVIOUS,
-    PanSettings, PpiSettings, RECENT_CLEAR, RectSettings, TURN_CLOCKWISE, TURN_COUNTERCLOCKWISE,
-    UNITS_FIELD, ZOOM_FIELD, ZOOM_FIT, ZOOM_IN, ZOOM_NATURAL, ZOOM_OUT, ZOOM_PIXELS, ZOOM_RECT,
-    ZOOM_SET, ZoomSetSettings,
+    PanSettings, PpiSettings, RECENT_CLEAR, RELOAD, RectSettings, TURN_CLOCKWISE,
+    TURN_COUNTERCLOCKWISE, UNITS_FIELD, ZOOM_FIELD, ZOOM_FIT, ZOOM_IN, ZOOM_NATURAL, ZOOM_OUT,
+    ZOOM_PIXELS, ZOOM_RECT, ZOOM_SET, ZoomSetSettings,
 };
 
 #[cfg(test)]

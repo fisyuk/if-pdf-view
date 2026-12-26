@@ -296,6 +296,19 @@ impl Inks {
         }
     }
 
+    /// The ink the person left alone, by a right click or by the eyes: where another file has none
+    /// of its name, nothing of what the person chose would show.
+    pub(crate) fn left_alone(&self) -> Option<&str> {
+        self.lone()
+            .filter(|_| self.alone.is_some() || !self.hidden.is_empty())
+    }
+
+    /// Every ink shown, none alone.
+    pub(crate) fn show_all(&mut self) {
+        self.alone = None;
+        self.hidden.clear();
+    }
+
     /// The ink shown alone.
     pub fn alone(&self) -> Option<&str> {
         self.alone.as_deref()

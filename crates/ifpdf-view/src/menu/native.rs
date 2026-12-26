@@ -491,6 +491,9 @@ mod tests {
         for platform in [Platform::Windows, Platform::MacOs] {
             let (mut shell, w1) = shell(&file);
             let w2 = shell.open_window();
+            // A document in both: Reload is dimmed without one, which makes the bar again.
+            shell.open_path(w2, file.path(), OpenFrom::CommandLine);
+            shell.settle();
             let mut native = Native::new(platform);
             let mut fake = Fake::default();
             let installed: &[WindowId] = match platform {
@@ -984,6 +987,9 @@ mod tests {
         // Windows, two windows: an event from the second window's bar runs in the second.
         let (mut shell, w1) = shell(&file);
         let w2 = shell.open_window();
+        // A document in both: Reload is dimmed without one, which makes the bar again.
+        shell.open_path(w2, file.path(), OpenFrom::CommandLine);
+        shell.settle();
         let mut native = Native::new(Platform::Windows);
         let mut fake = Fake::default();
         for w in [w1, w2] {

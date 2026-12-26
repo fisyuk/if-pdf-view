@@ -95,6 +95,14 @@ impl History {
         }
     }
 
+    /// These places without those on pages past the last of `pages`.
+    pub(crate) fn within(&self, pages: usize) -> History {
+        let mut within = self.clone();
+        within.behind.retain(|spot| spot.page <= pages);
+        within.ahead.retain(|spot| spot.page <= pages);
+        within
+    }
+
     /// As if the view had stood still for long.
     #[cfg(test)]
     pub(crate) fn rested(&mut self) {
