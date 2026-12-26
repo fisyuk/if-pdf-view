@@ -4,6 +4,7 @@
 //! the description stay the widgets they are typed in, set from the draft when it differs (its
 //! clearing); the rows under them are made again whenever what they show ([`Model`]) changes.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -13,10 +14,16 @@ use ifpdf_view_commands::problem::{
     ReportFile, ReportKind, limits,
 };
 use ifpdf_view_commands::{Invocation, Language, Session, TextKey, Texts, units};
+use masonry::accesskit::{Node, Role};
+use masonry::app::RenderRoot;
 use masonry::core::{
-    CollectionWidget, ErasedAction, NewWidget, StyleProperty, Widget, WidgetId, WidgetTag,
+    AccessCtx, ChildrenIds, CollectionWidget, ErasedAction, LayoutCtx, MeasureCtx, NewWidget,
+    PaintCtx, PropertiesMut, PropertiesRef, RegisterCtx, StyleProperty, Update, UpdateCtx, Widget,
+    WidgetId, WidgetPod, WidgetTag,
 };
-use masonry::layout::AsUnit;
+use masonry::imaging::Painter;
+use masonry::kurbo::{Axis, Point, Size};
+use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::parley::OverflowWrap;
 use masonry::peniko::{Blob, Color, ImageAlphaType, ImageData, ImageFormat};
 use masonry::properties::types::CrossAxisAlignment;
@@ -135,6 +142,12 @@ pub(crate) struct State {
     bound: Vec<(WidgetId, Bound)>,
     file: Option<(PathBuf, u64)>,
     thumbnail: Option<ImageData>,
+    /// The field the caret was in last.
+    last: Cell<Option<WidgetId>>,
+    /// Send was pressed since the last round: a sending refused at once is never seen busy.
+    asked: Cell<bool>,
+    /// The field the caret goes back to after a sending that failed or was stopped ([`back`]).
+    back: Option<WidgetId>,
     /// A new snapshot asked after the clearing, until one is taken.
     retaken: bool,
     repaint: Option<Instant>,
@@ -151,6 +164,95 @@ pub(crate) enum Asked {
     Copy(String),
     /// Close the window.
     Close,
+}
+
+/// What [`Held`] says: the caret came into the text area of this id.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Came(WidgetId);
+
+/// A field that says when the caret comes into it: a press of Send takes the focus off
+/// the field before the sending begins.
+struct Held {
+    child: WidgetPod<dyn Widget>,
+    area: WidgetId,
+}
+
+impl Held {
+    fn new(child: NewWidget<impl Widget + ?Sized>, area: WidgetId) -> NewWidget<Held> {
+        let child = child.erased().to_pod();
+        NewWidget::new(Held { child, area })
+    }
+}
+
+impl Widget for Held {
+    type Action = Came;
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _: &mut PropertiesMut<'_>, event: &Update) {
+        if matches!(event, Update::ChildFocusChanged(true)) {
+            ctx.submit_action::<Came>(Came(self.area));
+        }
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.child);
+    }
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _: &PropertiesRef<'_>,
+        axis: Axis,
+        _: LenReq,
+        cross_length: Option<Length>,
+    ) -> Length {
+        ctx.redirect_measurement(&mut self.child, axis, cross_length)
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _: &PropertiesRef<'_>, size: Size) {
+        ctx.run_layout(&mut self.child, size);
+        ctx.place_child(&mut self.child, Point::ORIGIN);
+        ctx.derive_baselines(&self.child);
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::GenericContainer
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.child.id()])
+    }
+}
+
+/// `words` on one line, for the title: each run of line breaks and tabs is one space.
+fn one_line(words: &str) -> String {
+    let breaks = |c: char| matches!(c, '\t'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    let mut line = String::with_capacity(words.len());
+    let mut after = false;
+    for c in words.chars() {
+        let broken = breaks(c);
+        if !broken {
+            line.push(c);
+        } else if !after {
+            line.push(' ');
+        }
+        after = broken;
+    }
+    line
+}
+
+/// How many bytes of `new` stand after the caret, where a text was put into `old`: what the two
+/// have in common at the end, nothing where all of `old` stands before it.
+fn after_caret(old: &str, new: &str) -> usize {
+    if new.starts_with(old) {
+        return 0;
+    }
+    let pairs = old.chars().rev().zip(new.chars().rev());
+    let same = pairs.take_while(|(old, new)| old == new);
+    same.map(|(c, _)| c.len_utf8()).sum()
 }
 
 fn say(texts: &Texts, language: &Language, id: &str, args: &[(&'static str, String)]) -> String {
@@ -283,11 +385,14 @@ pub(crate) fn root(
         .cross_axis_alignment(CrossAxisAlignment::Stretch)
         .with_fixed(row(type_name.with_tag(NAME_TAGS[0]), kind))
         .with_fixed_spacer(GAP.px())
-        .with_fixed(row(title_name.with_tag(NAME_TAGS[1]), title))
+        .with_fixed(row(
+            title_name.with_tag(NAME_TAGS[1]),
+            Held::new(title, title_id),
+        ))
         .with_fixed_spacer(GAP.px())
         .with_fixed(row(
             description_name.with_tag(NAME_TAGS[2]),
-            NewWidget::new(description),
+            Held::new(NewWidget::new(description), description_id),
         ))
         .with_fixed_spacer(GAP.px())
         .with_fixed(lower);
@@ -304,6 +409,9 @@ pub(crate) fn root(
         bound: Vec::new(),
         file: None,
         thumbnail: None,
+        last: Cell::new(None),
+        asked: Cell::new(false),
+        back: None,
         retaken: false,
         repaint: None,
     };
@@ -415,15 +523,22 @@ pub(crate) fn show(
             }
         });
     }
-    for (tag, words) in [
-        (TITLE, &model.title),
-        (DESCRIPTION_FIELD, &model.description),
+    for (tag, words, titles) in [
+        (TITLE, &model.title, true),
+        (DESCRIPTION_FIELD, &model.description, false),
     ] {
         tree.edit(tag, |mut input| {
             input.ctx.set_disabled(model.busy);
             let mut area = TextInput::text_mut(&mut input);
-            if area.widget.text().to_string() != *words {
+            let typed = area.widget.text().to_string();
+            if typed != *words {
                 TextArea::reset_text(&mut area, words);
+                // The title pasted in lines, now in one: the caret stays after what was pasted.
+                let old = (state.shown.as_ref()).map_or("", |shown| shown.title.as_str());
+                if titles && one_line(&typed) == *words {
+                    let at = words.len().saturating_sub(after_caret(old, &typed));
+                    TextArea::select_byte_range(&mut area, at, at);
+                }
             }
         });
     }
@@ -444,6 +559,10 @@ pub(crate) fn show(
         caret(tree, state);
     }
     let cleared = cleared(&model);
+    let sent = state.asked.take() || state.shown.as_ref().is_some_and(|shown| shown.busy);
+    if sent && !cleared && !model.busy {
+        state.back = Some(state.last.get().unwrap_or(state.description));
+    }
     let retake = cleared && !model.shot && model.snapshot && model.window && !state.retaken;
     state.retaken = (state.retaken || retake) && !model.shot;
     state.shown = Some(model);
@@ -464,6 +583,20 @@ pub(crate) fn caret(tree: &mut impl Tree, state: &State) {
             let words = area.widget.text().to_string();
             TextArea::reset_text(&mut area, &words);
         });
+    }
+}
+
+/// After a sending that failed, was refused or was stopped, the caret back in the field it was in, at its place
+/// there; at the end of the description if it was in none. The fields are closed while it goes on.
+pub(crate) fn back(root: &mut RenderRoot, state: &mut State) {
+    if let Some(field) = state.back.take() {
+        let _ = root.focus_on(Some(field));
+        if state.last.get().is_none() {
+            root.edit_widget_with_tag(DESCRIPTION_AREA, |mut area| {
+                let end = area.widget.text().to_string().len();
+                TextArea::select_byte_range(&mut area, end, end);
+            });
+        }
     }
 }
 
@@ -743,6 +876,10 @@ pub(crate) fn title(texts: &Texts, language: &Language) -> String {
 /// `report.edit`; a button its command, its link or its copy; Escape in a text closes the
 /// window.
 pub(crate) fn act(state: &State, (widget, action): (WidgetId, &ErasedAction)) -> Option<Asked> {
+    if let Some(Came(field)) = action.downcast_ref::<Came>() {
+        state.last.set(Some(*field));
+        return None;
+    }
     if let Some(text) = action.downcast_ref::<TextAction>() {
         let field = match widget {
             id if id == state.title => "title",
@@ -750,6 +887,9 @@ pub(crate) fn act(state: &State, (widget, action): (WidgetId, &ErasedAction)) ->
             _ => return None,
         };
         return match text {
+            TextAction::Changed(words) if field == "title" => {
+                Some(Asked::Run(edit(field, json!(one_line(words)))))
+            }
             TextAction::Changed(words) => Some(Asked::Run(edit(field, json!(words)))),
             TextAction::Entered(_) => None,
             // The text area's Escape (its third action, named in Masonry's spelling).
@@ -769,7 +909,10 @@ pub(crate) fn act(state: &State, (widget, action): (WidgetId, &ErasedAction)) ->
             Some(Asked::Run(edit(field, json!(on))))
         }
         (Some(bound), action) if action.is::<ButtonPress>() => match bound {
-            Bound::Run(run) => Some(Asked::Run(run.clone())),
+            Bound::Run(run) => {
+                state.asked.set(run.id == REPORT_SEND.as_str());
+                Some(Asked::Run(run.clone()))
+            }
             Bound::Browse(address) => Some(Asked::Browse(address.clone())),
             Bound::Copy(text) => Some(Asked::Copy(text.clone())),
             Bound::Toggle(_) => None,
@@ -809,11 +952,12 @@ mod tests {
     use masonry::accesskit::{Action, ActionRequest, TreeId};
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
     use masonry::core::{
-        FromDynWidget, KeyboardEvent, Modifiers, TextEvent, Widget, WidgetId, WidgetMut, WidgetTag,
+        FromDynWidget, KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetId,
+        WidgetMut, WidgetTag,
     };
     use masonry::peniko::ImageData;
     use masonry::theme::default_property_set;
-    use masonry::widgets::{Button, Label, Portal, SizedBox};
+    use masonry::widgets::{Button, Label, Portal, SizedBox, TextArea};
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::{Value, json};
 
@@ -1090,6 +1234,126 @@ mod tests {
             );
             assert_eq!(bench.harness.focused_widget_id(), Some(field));
             bench.harness.focus_on(DESCRIPTION_AREA);
+        }
+    }
+
+
+
+
+    #[test]
+    fn a_failed_sending_gives_the_caret_back() {
+        let shot = picture();
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        let idle = Model {
+            title: "Inks".to_string(),
+            description: "None".to_string(),
+            ..full(Language::ENGLISH, &shot)
+        };
+        let failed = Sending::Failed(Error::new("report.network"));
+        let cases = [
+            (
+                Some(TITLE_AREA),
+                vec![(true, Sending::Sending), (false, failed.clone())],
+                json!({ "title": "I!nks" }),
+            ),
+            (
+                Some(DESCRIPTION_AREA),
+                vec![(true, Sending::Sending), (false, Sending::Idle)],
+                json!({ "description": "N!one" }),
+            ),
+            (
+                None,
+                vec![(true, Sending::Sending), (false, failed)],
+                json!({ "description": "None!" }),
+            ),
+            // Refused before anything connects: never busy.
+            (
+                Some(TITLE_AREA),
+                vec![(false, Sending::Idle)],
+                json!({ "title": "I!nks" }),
+            ),
+        ];
+        for (tag, rounds, typed) in cases {
+            let mut bench = bench(idle.clone(), Some(&shot));
+            if let Some(tag) = tag {
+                bench.harness.focus_on(tag);
+                bench.harness.edit_widget(tag, |mut area| {
+                    TextArea::select_byte_range(&mut area, 1, 1);
+                });
+                let _ = acted(&mut bench);
+            }
+            let send = named(&bench, "Send");
+            let place = bench.harness.get_widget_with_id(send).ctx().bounding_box();
+            bench.harness.mouse_move(place.center());
+            bench
+                .harness
+                .mouse_button_press(Some(PointerButton::Primary));
+            bench
+                .harness
+                .mouse_button_release(Some(PointerButton::Primary));
+            assert_eq!(acted(&mut bench), run("report.send", json!({})));
+            for (busy, state) in rounds {
+                let model = Model {
+                    busy,
+                    state,
+                    ..idle.clone()
+                };
+                let Bench { harness, state } = &mut bench;
+                let _ = show(harness, state, model, Some(&shot), texts);
+                super::back(harness.render_root(), state);
+            }
+            bench.harness.keyboard_type_chars("!");
+            assert_eq!(acted(&mut bench), run("report.edit", typed));
+        }
+    }
+
+    /// a text pasted into the title in lines comes in as one, the caret
+    /// after it; Return there still does nothing.
+    #[test]
+    fn a_title_is_one_line() {
+        let shot = picture();
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        for (at, title) in [(4, "Inks a b c!"), (0, " a b c!Inks"), (2, "In a b c!ks")] {
+            let mut model = Model {
+                title: "Inks".to_string(),
+                ..full(Language::ENGLISH, &shot)
+            };
+            let mut bench = bench(model.clone(), Some(&shot));
+            bench.harness.focus_on(TITLE_AREA);
+            bench.harness.edit_widget(TITLE_AREA, |mut area| {
+                TextArea::select_byte_range(&mut area, at, at);
+            });
+            let pasted = TextEvent::ClipboardPaste("\na\r\n\tb\u{2028}c".to_string());
+            bench.harness.process_text_event(pasted);
+            let line = title.replace('!', "");
+            assert_eq!(
+                acted(&mut bench),
+                run("report.edit", json!({ "title": line }))
+            );
+            model.title = line;
+            let _ = show(
+                &mut bench.harness,
+                &mut bench.state,
+                model,
+                Some(&shot),
+                texts,
+            );
+            bench
+                .harness
+                .process_text_event(TextEvent::Keyboard(KeyboardEvent {
+                    state: KeyState::Down,
+                    key: Key::Named(NamedKey::Enter),
+                    code: Code::Enter,
+                    ..KeyboardEvent::default()
+                }));
+            assert_eq!(acted(&mut bench), None, "Return");
+            bench.harness.keyboard_type_chars("!");
+            assert_eq!(
+                acted(&mut bench),
+                run("report.edit", json!({ "title": title }))
+            );
         }
     }
 

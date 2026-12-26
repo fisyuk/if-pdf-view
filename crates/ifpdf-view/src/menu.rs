@@ -21,8 +21,8 @@ use ifpdf_view_commands::updates::UPDATE_CHECK;
 use ifpdf_view_commands::{
     ABOUT, APP_EXTENSIONS, APP_SETTINGS, CHECK_PICK, Chord, Invocation, MenuId, QUIT, RECENT_CLEAR,
     SECTION_FOLD, SECTION_FULL, SECTION_MOVE, SMOOTHING_GROUP, SMOOTHING_SET, SmoothingMode,
-    TOOL_PICK, TextKey, WINDOW_DRAWER, WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR, WindowId,
-    visible_drawers,
+    TOOL_PICK, TextKey, WINDOW_DRAWER, WINDOW_FRONT, WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR,
+    WindowId, visible_drawers,
 };
 pub(crate) use ifpdf_view_commands::{Platform, chord_text};
 use serde_json::json;
@@ -141,6 +141,64 @@ fn run(id: &str, settings: serde_json::Value) -> Invocation {
     Invocation {
         id: id.to_string(),
         settings,
+    }
+}
+
+/// The most rows of open windows in the Window menu.
+const WINDOWS_MOST: usize = 9;
+/// The most characters of a window's name in its row.
+const NAME_MOST: usize = 50;
+
+/// The rows of the open document windows (Windows and Linux; macOS lists them by itself), in the
+/// order they were opened, the one of `window` checked and always among them.
+fn open_windows(shell: &Shell, window: WindowId) -> Vec<Item> {
+    let open = shell.session().windows();
+    let names: Vec<String> = (open.iter())
+        .map(|id| shortened(shell.document_name(*id).unwrap_or(shell.name())))
+        .collect();
+    let mut rows: Vec<(WindowId, String)> = (open.iter().zip(&names).enumerate())
+        .map(|(at, (id, name))| {
+            let same = |names: &[String]| names.iter().filter(|other| *other == name).count();
+            let title = match same(&names) {
+                1 => name.clone(),
+                _ => format!("{name}:{}", same(names.get(..=at).unwrap_or_default())),
+            };
+            (*id, title)
+        })
+        .collect();
+    let own = rows.iter().position(|(id, _)| *id == window);
+    if let Some(own) = own.filter(|own| *own >= WINDOWS_MOST) {
+        rows.swap(WINDOWS_MOST - 1, own);
+    }
+    rows.truncate(WINDOWS_MOST);
+    rows.into_iter()
+        .map(|(id, title)| Item::Run {
+            title,
+            run: run(WINDOW_FRONT.as_str(), json!({ "window": id.0 })),
+            chord: None,
+            checked: Some(id == window),
+            enabled: true,
+        })
+        .collect()
+}
+
+/// `name` of at most [`NAME_MOST`] characters: a longer one loses its middle, so that its end and
+/// the extension stay. On one line.
+fn shortened(name: &str) -> String {
+    let name: Vec<char> = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let half = NAME_MOST / 2;
+    match (
+        name.get(..half),
+        name.get(name.len().saturating_sub(half - 1)..),
+    ) {
+        (Some(start), Some(end)) if name.len() > NAME_MOST => {
+            let [start, end] = [start, end].map(|part| part.iter().collect::<String>());
+            format!("{}…{}", start.trim_end(), end.trim_start())
+        }
+        _ => name.into_iter().collect(),
     }
 }
 
@@ -492,6 +550,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
             help.push(first);
         }
         file.extend(groups);
+        window_menu.push(open_windows(shell, window));
         application = Vec::new();
     }
     let mut out = Vec::new();
@@ -522,13 +581,15 @@ mod tests {
 
     use ifpdf_view_commands::{
         APP_EXTENSION, Chord, Invocation, Key, Language, MINIMIZE, MenuId, Mods, Origin, Registrar,
-        TOOL_PICK, TextKey, ViewExtension, WindowId,
+        TOOL_PICK, TextKey, ViewExtension, WindowId, WindowRequest,
     };
     use ifpdf_view_drawing::EngineRender;
     use ifpdf_view_extension as wire;
     use serde_json::json;
 
-    use super::{Item, Menu, Platform, System, SystemItem, chord_text, model, without_help_keys};
+    use super::{
+        Item, Menu, NAME_MOST, Platform, System, SystemItem, chord_text, model, without_help_keys,
+    };
     use crate::frame::bound_chord;
     use crate::shell::{Shell, ToolbarEntry};
     use crate::view::tests::{File as PdfFile, three_pages};
@@ -943,7 +1004,9 @@ mod tests {
                 "Move Section Up ›",
                 "Move Section Down ›",
                 "-",
-                "Reset Arrangement"
+                "Reset Arrangement",
+                "-",
+                "ifPDF View ✓"
             ]
         );
         for item in &menu(&linux, Window).items {
@@ -1663,6 +1726,97 @@ mod tests {
             found.extend(traces(shell, window, of));
         }
         found.into_iter().collect()
+    }
+
+    /// The rows of the open windows as `platform` shows them in the Window menu of `window`: each
+    /// title with its check, and the window its row runs for.
+    fn window_rows(shell: &Shell, window: WindowId, platform: Platform) -> Vec<(String, u64)> {
+        let menus = model(shell, window, platform);
+        let items = &menu(&menus, MenuId::Window).items;
+        let group = items.rsplit(|item| *item == Item::Separator).next();
+        (group.into_iter().flatten())
+            .filter_map(|item| match item {
+                Item::Run { run, .. } if run.id == "window.front" => {
+                    let of = run.settings.get("window")?.as_u64()?;
+                    Some((line(item), of))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The open windows end the Window menu on Windows and Linux, in the order they were opened, by
+    /// their titles without the program's name; the menu's own window has the check. Two of one
+    /// document are numbered; a long name keeps both its ends. A row runs the command that brings
+    /// its window forward. A closed window's row is gone from the menus of the others.
+    #[test]
+    fn the_open_windows_end_the_window_menu() {
+        let (mut shell, first) = shell();
+        let long = format!("Ink & Paper {}, back.pdf", "folding carton ".repeat(8));
+        let plain = PdfFile::new("open windows", &three_pages());
+        let long = PdfFile::named("open windows", &long, &three_pages());
+        let [second, third, fourth] = [(); 3].map(|()| shell.open_window());
+        for (window, file) in [(second, &plain), (third, &long), (fourth, &plain)] {
+            let settings = json!({ "path": file.path() });
+            let id = "file.open".to_string();
+            shell.run(window, Invocation { id, settings });
+            shell.settle();
+        }
+        for platform in [Platform::Windows, Platform::Linux] {
+            let rows = window_rows(&shell, second, platform);
+            let [empty, one, cut, two] = rows.as_slice() else {
+                panic!("{platform:?}: {rows:?}");
+            };
+            assert_eq!(*empty, ("ifPDF View ·".to_string(), first.0));
+            assert_eq!(*one, ("open windows.pdf:1 ✓".to_string(), second.0));
+            assert_eq!(*two, ("open windows.pdf:2 ·".to_string(), fourth.0));
+            assert_eq!(cut.1, third.0);
+            let (start, end) = cut.0.split_once('…').expect("a long name is cut");
+            assert!(start.starts_with("Ink & Paper folding"), "{start}");
+            assert!(end.ends_with("carton , back.pdf ·"), "{end}");
+            assert!(cut.0.trim_end_matches(" ·").chars().count() <= NAME_MOST);
+        }
+        assert_eq!(window_rows(&shell, second, Platform::MacOs), []);
+
+        let settings = json!({ "window": third.0 });
+        let row = Invocation {
+            id: "window.front".to_string(),
+            settings,
+        };
+        shell.take_requests();
+        shell.menu(second, row.clone());
+        assert_eq!(shell.take_requests(), [WindowRequest::Front(third)]);
+
+        shell.close_window(third);
+        shell.close_window(fourth);
+        let of = |shell: &Shell, window| window_rows(shell, window, Platform::Linux);
+        let left = [("ifPDF View ✓", first.0), ("open windows.pdf ·", second.0)];
+        let left = left.map(|(title, of)| (title.to_string(), of));
+        assert_eq!(of(&shell, first), left);
+        shell.menu(second, row);
+        assert_eq!(shell.take_requests(), [], "no such window any more");
+    }
+
+    /// At most nine windows are listed, in the order they were opened, the menu's own always one.
+    #[test]
+    fn nine_windows_are_listed_the_own_among_them() {
+        let (mut shell, first) = shell();
+        let mut open = vec![first];
+        open.extend((1..12).map(|_| shell.open_window()));
+        for (at, window) in open.iter().enumerate() {
+            let rows = window_rows(&shell, *window, Platform::Linux);
+            let mut listed: Vec<u64> = open.iter().take(9).map(|open| open.0).collect();
+            if at >= 9 {
+                listed.pop();
+                listed.push(window.0);
+            }
+            assert_eq!(rows.iter().map(|(_, of)| *of).collect::<Vec<_>>(), listed);
+            let checked: Vec<u64> = (rows.iter())
+                .filter(|(title, _)| title.ends_with('✓'))
+                .map(|(_, of)| *of)
+                .collect();
+            assert_eq!(checked, [window.0]);
+        }
     }
 
     /// A PDF opened, with the drawer Document.

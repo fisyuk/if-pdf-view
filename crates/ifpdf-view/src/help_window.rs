@@ -18,10 +18,11 @@ use ifpdf_view_commands::{
 use ifpdf_view_help::{Block, Context, Help, Page, Span as Run};
 use masonry::accesskit::{self, Node, NodeId, Role};
 use masonry::app::RenderRoot;
+use masonry::core::keyboard::{Key, KeyState, NamedKey};
 use masonry::core::{
     AccessCtx, BrushIndex, ChildrenIds, CursorIcon, ErasedAction, EventCtx, KeyboardEvent,
-    LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerButton, PointerButtonEvent, PointerEvent,
-    PointerState, PointerUpdate, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx,
+    LayoutCtx, MeasureCtx, Modifiers, NewWidget, PaintCtx, PointerButton, PointerButtonEvent,
+    PointerEvent, PointerState, PointerUpdate, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx,
     StyleProperty, StyleSet, Update, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod, WidgetTag,
     render_text,
 };
@@ -96,6 +97,8 @@ const PULL_MORE: f64 = 10.0;
 const EDGE: f64 = 2.0;
 /// The longest time one step of that scroll makes up for, seconds.
 const PULL_STEP: f64 = 0.05;
+/// How far an arrow key scrolls the page, as the scroll's own.
+const LINE: f64 = 120.0;
 /// How often the window asks a round while a picture draws.
 const POLL: Duration = Duration::from_millis(100);
 
@@ -387,6 +390,48 @@ impl Badge {
     }
 }
 
+/// What a table's column asks for, its cells' padding in: the width of its longest word and of its
+/// longest text on one line.
+#[derive(Clone, Copy, Default)]
+struct Column {
+    word: f64,
+    text: f64,
+}
+
+/// Each table of a sheet: its first row's item and its columns.
+type Asks = Vec<(usize, Vec<Column>)>;
+
+/// The widths of a table's columns in `room`. While the longest words fit side by side,
+/// each column has its longest word and a share of the rest by how much more text it has; with room
+/// for every text on one line, by its text. Else the narrow columns keep their words, and the wide
+/// ones, whose words break, are equal.
+fn shares(columns: &[Column], room: f64) -> Vec<f64> {
+    let sum = |of: fn(&Column) -> f64| columns.iter().map(of).sum::<f64>();
+    let (words, texts) = (sum(|column| column.word), sum(|column| column.text));
+    if texts <= room {
+        let grown = room / texts.max(1.0);
+        return columns.iter().map(|column| column.text * grown).collect();
+    }
+    if words <= room {
+        // More than none: some text is longer than its longest word, or the texts would fit.
+        let part = (room - words) / (texts - words);
+        let share = |column: &Column| column.word + (column.text - column.word) * part;
+        return columns.iter().map(share).collect();
+    }
+    let mut order: Vec<f64> = columns.iter().map(|column| column.word).collect();
+    order.sort_by(f64::total_cmp);
+    let (mut left, mut count) = (room, order.len());
+    for word in order {
+        if word * count as f64 > left {
+            break;
+        }
+        left -= word;
+        count -= 1;
+    }
+    let most = left / count.max(1) as f64;
+    columns.iter().map(|column| column.word.min(most)).collect()
+}
+
 /// The press being held in a sheet.
 struct Held {
     /// Where in the window the press fell, and where the pointer is.
@@ -417,6 +462,11 @@ pub(crate) struct Sheet {
     /// How many times larger than usual its texts and the gaps above them are.
     size: f64,
     laid: Option<Sheet_>,
+    /// As laid out at the width before: its scroll asks two at each layout, with its bar and
+    /// without.
+    spare: Option<Sheet_>,
+    /// What each table's columns ask for, its first row before them; with no page laid, none.
+    asked: Asks,
     /// Its own height, as laid out.
     tall: f64,
     held: Option<Held>,
@@ -437,6 +487,8 @@ impl Sheet {
             line: (role == Role::Document).then_some(PAGE_LINE),
             size: 1.0,
             laid: None,
+            spare: None,
+            asked: Vec::new(),
             tall: 0.0,
             held: None,
             scroll: None,
@@ -458,6 +510,51 @@ impl Sheet {
         self.texts = texts;
         self.items = items;
         self.laid = None;
+        self.spare = None;
+        self.asked.clear();
+    }
+
+    /// The style of a table's texts.
+    fn cell(&self, head: bool) -> Style {
+        Style {
+            size: (f64::from(TEXT_SIZE) * self.size) as f32,
+            bold: head,
+            brush: TEXT_BRUSH,
+            quiet: false,
+            line: self.line,
+        }
+    }
+
+    /// What the columns of every table of the page ask for. A table is a head and the rows after
+    /// it, up to the next head or another item.
+    fn ask(&self, font: &mut FontContext, cx: &mut LayoutContext<BrushIndex>) -> Asks {
+        let mut asked: Asks = Vec::new();
+        let mut inside = false;
+        for (n, item) in self.items.iter().enumerate() {
+            let Item::Row { cells, head, .. } = item else {
+                inside = false;
+                continue;
+            };
+            if *head || !inside {
+                asked.push((n, Vec::new()));
+            }
+            inside = true;
+            let Some((_, columns)) = asked.last_mut() else {
+                continue;
+            };
+            if columns.len() < cells.len() {
+                columns.resize(cells.len(), Column::default());
+            }
+            for (column, cell) in columns.iter_mut().zip(cells) {
+                let (layout, _) = rich(font, cx, cell, self.cell(*head), None);
+                let widths = layout.calculate_content_widths();
+                // Whole pixels, or a rounding would break the word that sets the width.
+                let whole = |width: f32| f64::from(width).ceil() + 2.0 * CELL.0;
+                column.word = column.word.max(whole(widths.min));
+                column.text = column.text.max(whole(widths.max));
+            }
+        }
+        asked
     }
 
     fn set(this: &mut WidgetMut<'_, Sheet>, items: Vec<Item>, name: String, size: f64) {
@@ -487,7 +584,15 @@ impl Sheet {
         if self.laid.as_ref().is_some_and(|laid| laid.width == width) {
             return;
         }
+        std::mem::swap(&mut self.laid, &mut self.spare);
+        if self.laid.as_ref().is_some_and(|laid| laid.width == width) {
+            return;
+        }
+        if self.asked.is_empty() {
+            self.asked = self.ask(font, cx);
+        }
         let inner = (width - 2.0 * MARGIN).max(40.0);
+        let mut columns: Vec<f64> = Vec::new();
         let mut sheet = Sheet_ {
             width,
             ..Sheet_::default()
@@ -559,20 +664,18 @@ impl Sheet {
                     y += height + 2.0 * pad;
                 }
                 Item::Row { cells, head, .. } => {
-                    let column = inner / cells.len().max(1) as f64;
-                    let style = Style {
-                        size: grown(TEXT_SIZE),
-                        bold: *head,
-                        brush: TEXT_BRUSH,
-                        quiet: false,
-                        line: self.line,
-                    };
+                    if let Some((_, asked)) = self.asked.iter().find(|(first, _)| *first == n) {
+                        columns = shares(asked, inner);
+                    }
+                    let style = self.cell(*head);
                     let mut tallest: f64 = 0.0;
-                    for (k, cell) in cells.iter().enumerate() {
+                    let mut x = MARGIN;
+                    for (k, (cell, column)) in cells.iter().zip(&columns).enumerate() {
                         let room = (column - 2.0 * CELL.0).max(10.0);
                         let (layout, links) = rich(font, cx, cell, style, Some(room));
                         tallest = tallest.max(f64::from(layout.height()));
-                        let at = Point::new(MARGIN + k as f64 * column + CELL.0, y + CELL.1);
+                        let at = Point::new(x + CELL.0, y + CELL.1);
+                        x += column;
                         let of = Of::Words { item: n, cell: k };
                         sheet.texts.push(Laid {
                             of,
@@ -1223,11 +1326,29 @@ pub(crate) struct HelpRoot {
     english: WidgetPod<Button>,
     russian: WidgetPod<Button>,
     contents: WidgetPod<Scroll<Sheet>>,
+    /// The sheet in the contents.
+    links: WidgetId,
     page: WidgetPod<Scroll<Sheet>>,
 }
 
 impl Widget for HelpRoot {
     type Action = ();
+
+    /// A press that opens a page, on a button of the bar or in the contents, leaves no focus
+    /// outside the page: the next keys are the page's. A button pressed by a key keeps it.
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        let buttons = [&self.back, &self.forward, &self.english, &self.russian];
+        let target = ctx.target();
+        let opens = target == self.links || buttons.map(WidgetPod::id).contains(&target);
+        if matches!(event, PointerEvent::Up(_)) && opens && ctx.has_focus_target() {
+            ctx.resign_focus();
+        }
+    }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
         ctx.register_child(&mut self.back);
@@ -1443,6 +1564,7 @@ pub(crate) fn root(
     };
     let page = Sheet::new(String::new(), Role::Document);
     let contents = Sheet::new(String::new(), Role::Navigation);
+    let contents = NewWidget::new(contents).with_tag(CONTENTS_SHEET);
     let root = HelpRoot {
         size: 1.0,
         back: button(text(texts, &language, "help-back"), BACK),
@@ -1452,11 +1574,10 @@ pub(crate) fn root(
         larger: icon(LARGER_ICON, LARGER),
         english: button("EN".to_string(), ENGLISH),
         russian: button("RU".to_string(), RUSSIAN),
-        contents: NewWidget::new(Scroll::new(
-            NewWidget::new(contents).with_tag(CONTENTS_SHEET),
-        ))
-        .with_tag(CONTENTS_SCROLL)
-        .to_pod(),
+        links: contents.id(),
+        contents: NewWidget::new(Scroll::new(contents))
+            .with_tag(CONTENTS_SCROLL)
+            .to_pod(),
         page: NewWidget::new(Scroll::new(NewWidget::new(page).with_tag(PAGE)))
             .with_tag(PAGE_SCROLL)
             .to_pod(),
@@ -1945,17 +2066,60 @@ pub(crate) struct Own {
     pub copy: Option<String>,
 }
 
-/// A key press that no widget of the window took: all of the page selected, or the text of the
-/// selection given to be copied; none for any other, and while a text field has the keys, also when
-/// it lets one go by, as when an input method composes. A held key copies once, as in a field.
+/// How far `event` scrolls the page: down and up by a page of it or by a line, to its
+/// start and end; none for any other key.
+fn scrolls(event: &KeyboardEvent, page: f64) -> Option<f64> {
+    let shift = event.modifiers == Modifiers::SHIFT;
+    if event.state != KeyState::Down || !(event.modifiers.is_empty() || shift) {
+        return None;
+    }
+    match &event.key {
+        Key::Character(text) if text == " " => Some(if shift { -page } else { page }),
+        Key::Named(NamedKey::PageDown) => Some(page),
+        Key::Named(NamedKey::PageUp) => Some(-page),
+        Key::Named(NamedKey::ArrowDown) => Some(LINE),
+        Key::Named(NamedKey::ArrowUp) => Some(-LINE),
+        Key::Named(NamedKey::Home) => Some(f64::MIN),
+        Key::Named(NamedKey::End) => Some(f64::MAX),
+        _ => None,
+    }
+}
+
+/// The page scrolled by a key no widget took, unless the contents have the focus or a text field
+/// has; Space is also the button's that has it. Whether the key is one that scrolls.
+fn scroll(root: &mut RenderRoot, event: &KeyboardEvent) -> bool {
+    let own =
+        |tag: WidgetTag<Scroll<Sheet>>| (root.get_widget_with_tag(tag)).map(|scroll| scroll.id());
+    let focused = root.focused_widget();
+    let space = matches!(event.key, Key::Character(_));
+    let page = focused.is_none() || focused == own(PAGE_SCROLL);
+    if (space && !page) || focused.is_some_and(|id| own(CONTENTS_SCROLL) == Some(id)) {
+        return false;
+    }
+    root.edit_widget_with_tag(PAGE_SCROLL, |mut page| {
+        let by = scrolls(event, page.ctx.border_box().height());
+        if let Some(by) = by {
+            Scroll::by(&mut page, by);
+        }
+        by.is_some()
+    })
+}
+
+/// A key press that no widget of the window took: the page scrolled ([`scroll`]), all of it
+/// selected, or the text of the selection given to be copied; none for any other, and while a text
+/// field has the keys, also when it lets one go by, as when an input method composes. A held key
+/// copies once, as in a field.
 pub(crate) fn key(root: &mut RenderRoot, event: &KeyboardEvent) -> Option<Own> {
+    if crate::keys::in_text(root) {
+        return None;
+    }
+    if scroll(root, event) {
+        return Some(Own { copy: None });
+    }
     let chord = Chord::new(
         crate::keys::mods(event.modifiers),
         crate::keys::letter(event)?,
     );
-    if crate::keys::in_text(root) {
-        return None;
-    }
     let copy = match chord {
         HELP_SELECT_ALL => {
             root.edit_widget_with_tag(PAGE, |mut sheet| {
@@ -2038,10 +2202,10 @@ mod tests {
     };
     use ifpdf_view_help::{Help, Span as Run};
     use masonry::accesskit::{Role, TreeId};
-    use masonry::core::keyboard::{Code, Key as Logical, KeyState};
+    use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
     use masonry::core::{
         BrushIndex, ErasedAction, FromDynWidget, KeyboardEvent, Modifiers, NewWidget,
-        PointerButton, Widget, WidgetMut, WidgetTag,
+        PointerButton, TextEvent, Widget, WidgetMut, WidgetTag,
     };
     use masonry::kurbo::{Point, Rect, Vec2};
     use masonry::parley::{Affinity, Cursor, Layout, Selection};
@@ -2467,17 +2631,62 @@ mod tests {
         let harness = TestHarness::create_with_size(default_property_set(), root, (320, 200));
         let root = harness.root_widget();
         let laid = root.inner().laid.as_ref().expect("the sheet is laid out");
-        let room = (320.0 - 2.0 * MARGIN) / 4.0 - 2.0 * CELL.0;
+        let edges = laid.texts.iter().skip(1).map(|text| text.at.x);
+        let edges: Vec<f64> = edges.chain([320.0 - MARGIN + CELL.0]).collect();
         let lines: Vec<usize> = laid.texts.iter().map(|text| text.layout.len()).collect();
         assert!(
             lines[2] > 1 && lines[3] == 1,
             "lines of each word: {lines:?}"
         );
-        for text in &laid.texts {
+        for (text, next) in laid.texts.iter().zip(edges) {
+            let room = next - text.at.x - 2.0 * CELL.0;
             for line in text.layout.lines() {
                 let wide = f64::from(line.metrics().advance);
                 assert!(wide <= room, "{wide} in {room}");
             }
+        }
+    }
+
+    /// a table's columns go by what stands in them. Where the longest words fit
+    /// side by side none breaks, the column of more text is the wider, and every row has the same
+    /// columns, which fill the sheet; a table after another text has its own.
+    #[test]
+    fn a_tables_columns_go_by_their_content() {
+        let long = "What every printed ink covers, taken over the whole page at once";
+        let table = [
+            ["Misregistration", "What it does", "Range"],
+            ["Trim", long, "Simulation"],
+        ];
+        let row = |(n, cells): (usize, [&str; 3])| Item::Row {
+            cells: cells.map(|words| vec![Run::plain(words)]).to_vec(),
+            head: n == 0,
+            before: 0.0,
+        };
+        let mut items: Vec<Item> = table.into_iter().enumerate().map(row).collect();
+        items.push(Item::text(vec![Run::plain("Between")], TEXT_SIZE, 0.0));
+        items.push(row((0, ["A", "B", long])));
+        for size in [1.0, 2.0] {
+            let width = (380.0 * size) as u32;
+            let mut sheet = Sheet::new("table".to_string(), Role::Document);
+            sheet.size = size;
+            sheet.hold(items.clone());
+            let root = NewWidget::new(sheet);
+            let harness = TestHarness::create_with_size(default_property_set(), root, (width, 900));
+            let root = harness.root_widget();
+            let laid = root.inner().laid.as_ref().expect("the sheet is laid out");
+            for (text, words) in laid.texts.iter().zip(&root.inner().texts) {
+                for line in text.layout.lines() {
+                    let end = line.text_range().end;
+                    let whole = end == words.words.len() || words.words[..end].ends_with(' ');
+                    assert!(whole, "{:?} broken at {end}, size {size}", words.words);
+                }
+            }
+            let lefts: Vec<f64> = laid.texts.iter().map(|text| text.at.x).collect();
+            assert_eq!(lefts[..3], lefts[3..6], "the rows' columns");
+            let right = f64::from(width) - MARGIN + CELL.0;
+            let wide = [lefts[1] - lefts[0], lefts[2] - lefts[1], right - lefts[2]];
+            assert!(wide[1] > wide[0] && wide[1] > wide[2], "{wide:?}");
+            assert_ne!(lefts[..3], lefts[7..], "the other table's");
         }
     }
 
@@ -3085,6 +3294,98 @@ mod tests {
         harness.mouse_move(at);
         press_at(&mut harness, at, Button::Primary, false, 1);
         assert_eq!(press(&mut harness, a, primary, false), Some(None));
+    }
+
+    /// with no Tab first the keys scroll the page, after it opens, after one is
+    /// chosen, and after a press on it; in the search field they are the field's.
+    #[test]
+    fn the_keys_scroll_the_page_at_once() {
+        // The page's offset after `key`, given as the driver gives it: to the widgets, then to the
+        // window.
+        fn typed(harness: &mut TestHarness<HelpRoot>, name: &Logical, modifiers: Modifiers) -> f64 {
+            for state in [KeyState::Down, KeyState::Up] {
+                let event = KeyboardEvent {
+                    state,
+                    key: name.clone(),
+                    modifiers,
+                    ..KeyboardEvent::default()
+                };
+                let handled = harness.process_text_event(TextEvent::Keyboard(event.clone()));
+                if !handled.is_handled() {
+                    let _ = key(harness.render_root(), &event);
+                }
+            }
+            harness.edit_widget(PAGE_SCROLL, |scroll| scroll.widget.offset())
+        }
+        // Each key moves the page its way, from its start and back there.
+        fn scrolls(harness: &mut TestHarness<HelpRoot>, when: &str) {
+            let space = Logical::Character(" ".into());
+            let none = Modifiers::empty();
+            let named = Logical::Named;
+            for (down, up, back) in [
+                (named(NamedKey::PageDown), named(NamedKey::PageUp), none),
+                (space.clone(), space, Modifiers::SHIFT),
+                (named(NamedKey::ArrowDown), named(NamedKey::ArrowUp), none),
+                (named(NamedKey::End), named(NamedKey::Home), none),
+            ] {
+                let there = typed(harness, &down, none);
+                assert!(there > 0.0, "{down:?} {when}");
+                assert_eq!(typed(harness, &up, back), 0.0, "{up:?} {when}");
+            }
+        }
+        fn click(harness: &mut TestHarness<HelpRoot>, at: Point) {
+            harness.mouse_move(at);
+            press_at(harness, at, Button::Primary, false, 1);
+        }
+
+        let shell = shell();
+        let (mut harness, mut state) = blocks(&shell, (1000, 300));
+        let harness = &mut harness;
+        scrolls(harness, "after it opens");
+
+        // In the field, then after a press on the page.
+        harness.mouse_move_to_unchecked(SEARCH_FIELD);
+        harness.mouse_button_press(Some(PointerButton::Primary));
+        harness.mouse_button_release(Some(PointerButton::Primary));
+        for name in [NamedKey::PageDown, NamedKey::ArrowDown, NamedKey::End] {
+            let there = typed(harness, &Logical::Named(name), Modifiers::empty());
+            assert_eq!(there, 0.0, "{name:?} in the field");
+        }
+        let space = Logical::Character(" ".into());
+        assert_eq!(typed(harness, &space, Modifiers::empty()), 0.0);
+        let at = point(harness, (0, 0, 0));
+        click(harness, at);
+        scrolls(harness, "after a press on the page");
+
+        // The contents had the keys, by Tab; a link there, then a button of the bar opens a page.
+        let mut open = |harness: &mut TestHarness<HelpRoot>| {
+            let (action, id) = harness.pop_action_erased().expect("a press");
+            act(
+                harness,
+                &mut state,
+                shell.registrar(),
+                shell.texts(),
+                (id, &action),
+            );
+        };
+        harness.focus_on(CONTENTS_SCROLL);
+        let link = harness.edit_widget(CONTENTS_SHEET, |sheet| {
+            let laid = sheet
+                .widget
+                .laid
+                .as_ref()
+                .expect("the contents are laid out");
+            let mut texts = laid.texts.iter().filter(|text| !text.links.is_empty());
+            let text = texts.next().expect("a page in the contents");
+            sheet.ctx.to_window(text.at + Vec2::new(4.0, 4.0))
+        });
+        click(harness, link);
+        open(harness);
+        scrolls(harness, "after a page is chosen");
+        let russian = harness.get_widget(RUSSIAN).ctx().bounding_box().center();
+        click(harness, russian);
+        open(harness);
+        scrolls(harness, "after a button of the bar");
     }
 
     /// a drag past the box's edge scrolls the page with the pointer at rest,

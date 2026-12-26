@@ -39,6 +39,8 @@ use masonry_winit::winit::application::ApplicationHandler;
 use masonry_winit::winit::dpi::PhysicalSize;
 use masonry_winit::winit::dpi::{LogicalSize, Position};
 use masonry_winit::winit::event::{DeviceEvent, DeviceId, KeyEvent, StartCause, WindowEvent};
+#[cfg(target_os = "linux")]
+use masonry_winit::winit::event_loop::AsyncRequestSerial;
 use masonry_winit::winit::event_loop::{ActiveEventLoop, ControlFlow};
 use masonry_winit::winit::keyboard::ModifiersState;
 use masonry_winit::winit::window::{
@@ -480,6 +482,8 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             updating,
             #[cfg(target_os = "windows")]
             raised: Vec::new(),
+            #[cfg(target_os = "linux")]
+            fronting: None,
             shell,
             kinds: {
                 let mut kinds = Windows::new();
@@ -954,6 +958,10 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             _ => None,
         };
         let uncovered = matches!(event, WindowEvent::Occluded(false));
+        #[cfg(target_os = "linux")]
+        if let WindowEvent::ActivationTokenDone { serial, token } = &event {
+            self.driver.fronts_by(*serial, token.clone().into_raw());
+        }
         if let WindowEvent::DroppedFile(path) = &event {
             self.drops.push((handle, path.clone()));
         }
@@ -1286,6 +1294,9 @@ struct Driver {
     /// The windows made for files from outside, to come to the front once they are shown.
     #[cfg(target_os = "windows")]
     raised: Vec<WindowId>,
+    /// The window to come to the front by the token asked for on Wayland ([`Driver::front`]).
+    #[cfg(target_os = "linux")]
+    fronting: Option<(AsyncRequestSerial, WindowId)>,
     shell: Shell,
     /// Every window by kind, the front document window and the routing.
     kinds: Windows<WindowId>,
@@ -1513,6 +1524,11 @@ impl Driver {
                     ctx.window(id).handle().set_minimized(true);
                 }
             }
+            WindowRequest::Front(window) => {
+                if let Some(id) = self.masonry_window(window) {
+                    self.front(id, ctx);
+                }
+            }
             WindowRequest::Show(app) => self.show(app, ctx),
             WindowRequest::Browse { window, address } => {
                 if let Some(id) = self.masonry_window(window) {
@@ -1550,6 +1566,8 @@ impl Driver {
                         crate::help_window::go(
                             root, state, session, registrar, texts, &page, scale,
                         );
+                        // The next keys are the page's.
+                        let _ = ctx.render_root(id).focus_on(None);
                     }
                 }
             }
@@ -1914,6 +1932,7 @@ impl Driver {
                 thumbnail.as_ref(),
                 texts,
             );
+            crate::report_window::back(root, state);
             crate::report_window::repaint(root, state, Instant::now());
             if let Some(at) = crate::report_window::wake(state) {
                 self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
@@ -2378,6 +2397,35 @@ impl Driver {
         let _ = token;
     }
 
+    /// A document window a person picked by its row of the Window menu comes to the front. On
+    /// Wayland by a token asked of the toolkit for the window in front, which
+    /// [`Driver::fronts_by`] uses once it has come.
+    fn front(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
+        #[cfg(target_os = "linux")]
+        if self.wayland(ctx) {
+            use masonry_winit::winit::platform::startup_notify::WindowExtStartupNotify as _;
+            let from = self.kinds.focused().unwrap_or(id);
+            match ctx.window(from).handle().request_activation_token() {
+                Ok(serial) => self.fronting = Some((serial, id)),
+                Err(error) => tracing::info!(%error, "no token to bring the window forward"),
+            }
+            return;
+        }
+        self.bring_forward(id, None, ctx);
+    }
+
+    /// The activation `token` the toolkit was asked for as `serial` has come: the window picked
+    /// last comes to the front by it, if it is still open.
+    #[cfg(target_os = "linux")]
+    fn fronts_by(&mut self, serial: AsyncRequestSerial, token: String) {
+        if let Some((_, id)) = self.fronting.take_if(|(asked, _)| *asked == serial)
+            && self.windows.contains_key(&id)
+            && let Some(drops) = &self.drops
+        {
+            drops.activate(id, token);
+        }
+    }
+
     /// Whether the files of another copy are taken now: the start still waits, and this copy neither
     /// ends nor is being updated, for then the files would go with it.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -2639,7 +2687,7 @@ impl Driver {
     ///
     /// A value typed in a window that closes is taken first, while the document window it runs in is
     /// there. The person's close brings no round of its own: where a command ran, a
-    /// document window that remains is woken to show it.
+    /// document window that remains is woken to show it, and off macOS for its Window menu too.
     fn close(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
         if self.questions.contains_key(&id) && self.question.documents().is_some() {
             // No, whichever way the person closes it. The window stays for the next group that
@@ -2708,7 +2756,8 @@ impl Driver {
         if closed.end || self.windows.is_empty() {
             self.end(ctx);
         } else {
-            self.wake_after(ran);
+            // Its row goes from the Window menu of the windows that remain.
+            self.wake_after(ran || cfg!(not(target_os = "macos")));
         }
     }
 

@@ -4444,6 +4444,9 @@ pub enum WindowRequest {
     Close(WindowId),
     /// Minimize the window.
     Minimize(WindowId),
+    /// Bring the document window to the front, out of the minimized state too; a headless runner
+    /// drops it.
+    Front(WindowId),
     Quit,
     /// Ask the person for the settings of a step whose settings are incomplete; a headless
     /// runner answers from an action's given settings or refuses.

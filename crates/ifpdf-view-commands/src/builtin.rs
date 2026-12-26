@@ -12,7 +12,7 @@ use crate::Error;
 use crate::extension::{Extension, Registrar};
 use crate::keys::{Chord, Key, Mods};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
-use crate::session::{AppWindow, RunContext, WindowRequest};
+use crate::session::{AppWindow, RunContext, WindowId, WindowRequest};
 use crate::texts::Language;
 
 /// View's text tables, compiled in.
@@ -24,6 +24,8 @@ pub const QUIT: CommandId = CommandId::new("app.quit");
 pub const NEW_WINDOW: CommandId = CommandId::new("window.new");
 pub const MINIMIZE: CommandId = CommandId::new("window.minimize");
 pub const CLOSE_WINDOW: CommandId = CommandId::new("window.close");
+/// A document window brought to the front: the rows of the Window menu's open windows.
+pub const WINDOW_FRONT: CommandId = CommandId::new("window.front");
 pub const ABOUT: CommandId = CommandId::new("help.about");
 /// The Help window at a page, or at what the window works with.
 pub const HELP_SHOW: CommandId = CommandId::new("help.show");
@@ -93,6 +95,7 @@ impl Extension for ViewWithout {
                     .ok_or_else(|| Error::new("command.window").arg("id", CLOSE_WINDOW.as_str()))
             },
         })?;
+        r.command(BringToFront)?;
         r.command(Request {
             spec: Spec::new(ABOUT).menu(MenuPlace::new(MenuId::Application, 0, 1)),
             request: |_| Ok(WindowRequest::Show(AppWindow::About)),
@@ -374,9 +377,38 @@ impl Command for ShowHelp {
     }
 }
 
+/// The settings of `window.front`: the number of the window.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FrontSettings {
+    pub window: u64,
+}
+
+/// `window.front`: a document window comes to the front, out of the minimized state too. In no menu
+/// by itself: the Window menu makes a row for each open window.
+struct BringToFront;
+
+impl Command for BringToFront {
+    type Settings = FrontSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(WINDOW_FRONT)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: FrontSettings) -> Result<NoOutput, Error> {
+        let window = WindowId(settings.window);
+        if !cx.session().windows().contains(&window) {
+            return Err(Error::new("command.window").arg("id", WINDOW_FRONT.as_str()));
+        }
+        cx.request(WindowRequest::Front(window));
+        Ok(NoOutput {})
+    }
+}
+
 struct Request {
     spec: Spec,
-    request: fn(Option<crate::session::WindowId>) -> Result<WindowRequest, Error>,
+    request: fn(Option<WindowId>) -> Result<WindowRequest, Error>,
 }
 
 impl Command for Request {

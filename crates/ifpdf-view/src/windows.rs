@@ -174,6 +174,12 @@ impl<W: Copy + Eq> Windows<W> {
         }
     }
 
+    /// The window with the focus.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn focused(&self) -> Option<W> {
+        self.focused
+    }
+
     /// The front document window: the last one focused, itself or by a panel's own window.
     pub(crate) fn front(&self) -> Option<W> {
         self.order.last().copied()

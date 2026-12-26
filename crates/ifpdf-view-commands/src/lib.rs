@@ -85,6 +85,7 @@ pub use availability::{AbsentRow, Action, Availability, Offer, Unavailable};
 pub use builtin::{
     ABOUT, BUILT_IN, BuiltIn, CLOSE_WINDOW, ENGLISH_TEXTS, HELP_NEWS, HELP_SHORTCUTS, HELP_SHOW,
     HelpSettings, MINIMIZE, NEW_WINDOW, QUIT, RUSSIAN_TEXTS, ViewExtension, ViewWithout,
+    WINDOW_FRONT,
 };
 pub use display::{
     APP_DISPLAY_SIZE, DISPLAY_CALIBRATE, Display, DisplayShown, DisplaySizeSettings, KeptDisplay,

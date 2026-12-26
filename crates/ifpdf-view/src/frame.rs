@@ -4051,6 +4051,31 @@ pub(crate) mod tests {
         assert!(status.contains("Page 2 of 3"), "status: {status}");
     }
 
+    /// The Window menu with three open windows, one of a long name, in both languages.
+    #[test]
+    fn the_open_windows_in_the_menu_bar() {
+        let long = "Folding carton 250 × 180 × 60, coated board 300 g, Ink & Paper, back side.pdf";
+        let file = File::in_folder("bar windows", "three", &three_pages());
+        let long = File::named("bar windows", long, &three_pages());
+        let mut bench = bench(Arc::new(Stub), 1200, 750);
+        open(&mut bench, &file);
+        bench.shell.open_window();
+        let third = bench.shell.open_window();
+        (bench.shell).open_path(third, long.path(), crate::shell::OpenFrom::CommandLine);
+        bench.shell.settle();
+        pump(&mut bench);
+        for (language, name) in [("en", "menu_3_windows"), ("ru", "menu_4_windows_ru")] {
+            let settings = json!({ "language": language });
+            run(&mut bench, "app.language", settings);
+            key(&mut bench, Code::F10);
+            for _ in 0..5 {
+                key(&mut bench, Code::ArrowRight);
+            }
+            assert_render_snapshot!(bench.harness, name);
+            key(&mut bench, Code::Escape);
+        }
+    }
+
     /// `test.count`: counts its runs.
     struct Count(Arc<AtomicUsize>);
 

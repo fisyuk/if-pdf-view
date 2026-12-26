@@ -2296,6 +2296,12 @@ impl Shell {
         }
     }
 
+    /// The name of the document of `window`, as the window's title has it before the program's; none
+    /// in an empty window, whose title is the program's name alone.
+    pub(crate) fn document_name(&self, window: WindowId) -> Option<&str> {
+        self.session.view(window)?.document_name()
+    }
+
     /// What the frame of `window` shows; chords are written as `platform` writes them.
     pub(crate) fn frame(&self, window: WindowId, platform: Platform) -> FrameShown {
         let texts = self.registrar.text_tables();
@@ -2316,7 +2322,7 @@ impl Shell {
             None => title.to_string(),
         };
         let view = self.session.view(window);
-        let title = match view.and_then(|view| view.document_name()) {
+        let title = match self.document_name(window) {
             Some(name) => format!("{name} — {}", self.name),
             None => self.name.clone(),
         };
