@@ -9,6 +9,7 @@
 ;
 ;
 ;
+;
 
 !ifndef VERSION
   !error "VERSION must be defined (/DVERSION=...)"
@@ -24,6 +25,11 @@
 !endif
 !ifndef OUTFILE
   !error "OUTFILE must be defined (/DOUTFILE=...)"
+!endif
+; The uninstaller signed before it is packed, by the script that signs the program and the setup. Its
+; first word has no quotes: cmd, which system() calls, would drop them with the last ones of the line.
+!ifdef SIGNER
+  !uninstfinalize 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${SIGNER}" "%1"' = 0
 !endif
 
 Unicode true
