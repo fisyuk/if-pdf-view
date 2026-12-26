@@ -2215,6 +2215,7 @@ dependencies = [
  "crc32fast",
  "ifpdf-geometry",
  "ifpdf-host",
+ "ifpdf-icc",
  "ifpdf-model",
  "ifpdf-preview",
  "ifpdf-render",

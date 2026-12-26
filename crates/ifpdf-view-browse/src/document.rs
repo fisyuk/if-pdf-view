@@ -1,17 +1,18 @@
 //! The Document and Fonts drawers,
 //! the built-in extension `view.document`: the file's name, its page, the
-//! file information's states, its size, version and PDF/X claim, its output intents, color spaces
-//! and profiles of objects as trees; its fonts as blocks. The file information is read by View
-//! ([`Query::Info`]); a long list is capped at [`TREE_CAP`] until View's command
-//! `view.info.whole` shows it whole in the window ([`Query::Whole`]). The page boxes and their
-//! command `view.boxes` stay View's.
+//! file information's states, its size, version and PDF/X claim, its output intents and the profile
+//! its pictures are shown through, color spaces and profiles of objects as trees; its
+//! fonts as blocks. The file information is read by View ([`Query::Info`]); a long list is capped at
+//! [`TREE_CAP`] until View's command `view.info.whole` shows it whole in the window
+//! ([`Query::Whole`]). The page boxes and their command `view.boxes` stay View's.
+//!
 
 use std::sync::Arc;
 
 use ifpdf_view_extension::{
     Answer, Content, Declaration, Fact, Failure, FileFacts, Font, Guest, Icon, Info, Intent,
-    Invocation, Lead, PanelDecl, PanelPlace, Part, Profile, ProfileUse, Query, Reach, Request,
-    Response, Text, TreeNode, UseContext, Whole,
+    IntentUnused, Invocation, Lead, PanelDecl, PanelPlace, Part, Profile, ProfileUse, Query, Reach,
+    Request, Response, Simulation, Text, TreeNode, UseContext, Whole,
 };
 use ifpdf_view_guests::units;
 use serde_json::json;
@@ -274,6 +275,46 @@ fn intent_node(intent: &Intent) -> TreeNode {
     }
 }
 
+/// The profile the pictures are shown through, and why the file's is not used where the row of the
+/// output intents does not say it. The name has a line of
+/// its own under the label: beside it the drawer cuts the name short.
+fn simulation_rows(simulation: &Simulation, rows: &mut Vec<Content>) {
+    let profile = match simulation {
+        Simulation::Own { description } => {
+            let name = (description.as_ref())
+                .map_or_else(|| key("info-profile-nodesc"), |name| plain(name.clone()));
+            Text::Join(vec![name, plain(" "), key("info-simulation-own")])
+        }
+        Simulation::BuiltIn { .. } => key("info-simulation-built-in"),
+    };
+    rows.push(Content::Tree(vec![TreeNode {
+        content: label(key("info-simulation")),
+        children: vec![leaf(label(profile))],
+    }]));
+    let Simulation::BuiltIn {
+        reason: Some(reason),
+    } = simulation
+    else {
+        return;
+    };
+    let reason = match reason {
+        IntentUnused::NoIntent => return,
+        IntentUnused::NoProfile => key("info-unused-no-profile"),
+        IntentUnused::External => key("info-unused-external"),
+        IntentUnused::Space(space) => {
+            Text::message("info-unused-space", vec![("space", space.clone())])
+        }
+        IntentUnused::TooLarge => key("info-unused-large"),
+        IntentUnused::Damaged => key("info-unused-damaged"),
+    };
+    // One text, not a label and its value: a drawer at its least width has no room for the label.
+    rows.push(label(Text::Join(vec![
+        key("info-unused"),
+        plain(" "),
+        reason,
+    ])));
+}
+
 /// A profile's rows, one fact each: "Profile type" (space and class; left out when the
 /// header gives neither), then "ICC version" (left out without a version).
 fn profile_rows(profile: &Profile, children: &mut Vec<TreeNode>) {
@@ -385,6 +426,7 @@ fn document_rows(facts: &FileFacts, pages: usize, whole: &Whole, rows: &mut Vec<
             tree(whole, List::Intents, title, list.len(), nodes, rows);
         }
     }
+    simulation_rows(&facts.simulation, rows);
     rows.push(Content::Rule);
     match &facts.spaces {
         Part::Refused(reason) => rows.push(value("info-spaces-title", refused(reason))),
@@ -413,8 +455,9 @@ fn document_rows(facts: &FileFacts, pages: usize, whole: &Whole, rows: &mut Vec<
 
 /// Document, always whole: the file's name and the page "n / m"
 /// (left out while the page's size is not known, so `Shows` is none), the file information's
-/// states, its size, PDF version and PDF/X claim; then, each after a hairline, the output intents,
-/// the color spaces and the profiles of objects; with no document, the empty view's line.
+/// states, its size, PDF version and PDF/X claim; then, each after a hairline, the output intents
+/// with the profile the pictures are shown through, the color spaces and the profiles of objects;
+/// with no document, the empty view's line.
 fn document(reach: &mut dyn Reach, window: u64) -> Result<Content, Failure> {
     let Some(info) = info(reach, window)? else {
         return Ok(label(key("view-empty")));

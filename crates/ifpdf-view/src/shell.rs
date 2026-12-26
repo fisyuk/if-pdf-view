@@ -2673,7 +2673,7 @@ impl Shell {
                 status.push(text("status-turned", &[("degrees", degrees.to_string())]));
             }
             if view.shown().is_some() {
-                status.push(text("status-preview", &[]));
+                status.push(text(self.session.preview_status(window), &[]));
                 // The inks' state, its parts said one after another.
                 let inks: String = view
                     .inks_status()

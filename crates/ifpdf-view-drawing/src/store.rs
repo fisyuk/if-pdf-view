@@ -22,11 +22,12 @@ use crate::tiles::{Plate, Tile, TileKey, tile_region};
 /// The bound of the disk store in bytes.
 pub const TILE_DISK_BYTES: u64 = 4 << 30;
 
-/// The layout of a tile file; it rises with the layout.
+/// The layout of a tile file; it rises with the layout,
 ///
 ///
+/// and with what the plates are drawn by where neither the key nor the rev tells it.
 ///
-pub const TILE_FORMAT: u32 = 6;
+pub const TILE_FORMAT: u32 = 7;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");

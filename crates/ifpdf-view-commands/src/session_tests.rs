@@ -1259,6 +1259,7 @@ fn opened(path: &Path, name: &str) -> Box<Opened> {
         name: name.to_string(),
         handle: ifpdf_view_host::Handle::new(name),
         document,
+        picture: ifpdf_view_drawing::PictureProfile::BuiltIn(None),
         kept,
         remarks: Vec::new(),
     })
@@ -1924,6 +1925,43 @@ fn block(lines: &[String], name: &str) -> Vec<String> {
         .collect()
 }
 
+/// the words of the status line and the file's facts name the
+/// profile the picture goes through: the output intent's where it is fit, else the built-in one
+/// (`info_pdf`'s profile is a header and a description).
+#[test]
+fn the_words_name_the_profile_of_the_picture() {
+    use ifpdf_view_document::testing::{cmyk_profile, info_pdf, printed_pdf};
+    use ifpdf_view_extension::{Answer, Info, IntentUnused, Query, Simulation};
+    let folder = Folder::new("t5-picture-profile");
+    let mut bench = Bench::new(Stub::new(A4, false), 2);
+    let one = bench.window;
+    let own = Simulation::Own {
+        description: Some("Newsprint".into()),
+    };
+    let built_in = Simulation::BuiltIn {
+        reason: Some(IntentUnused::Damaged),
+    };
+    for (name, pdf, status, simulation) in [
+        (
+            "own.pdf",
+            printed_pdf(Some(cmyk_profile("Newsprint"))),
+            "status-preview-own",
+            own,
+        ),
+        ("damaged.pdf", info_pdf(), "status-preview", built_in),
+    ] {
+        bench.open(&folder.file(name, &pdf));
+        bench.session.settle(&bench.jobs);
+        assert_eq!(bench.session.preview_status(one), status, "{name}");
+        let query = Query::Info { window: one.0 };
+        let facts = match bench.session.answer_for_test(query) {
+            Answer::Info(Some(Info::Ready(facts))) => facts,
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(facts.simulation, simulation, "{name}");
+    }
+}
+
 /// Document whole at once, its lists under their headings, no ink
 /// or font line in it, no full mode; the inks in Ink Details, the fonts in Fonts; the Pages
 /// drawer's boxes on `info_pdf` with the stub's boxes and the engine's information; a second
@@ -1985,6 +2023,9 @@ fn the_file_information_in_the_panels() {
         "  Profile: Test CMYK".to_string(),
         "  Profile type: CMYK output".to_string(),
         "  ICC version: 2.1.0".to_string(),
+        "Simulation profile".to_string(),
+        "  ISO Coated v2 (built-in)".to_string(),
+        "Output intent not used: damaged".to_string(),
         "----".to_string(),
         format!("Color spaces ({spaces})"),
     ];
@@ -2422,7 +2463,8 @@ fn lists(bench: &Bench, window: WindowId) -> Vec<(usize, Option<Value>)> {
 /// Document's three trees and Fonts' blocks
 /// hold 50 of `Long`'s 101, then a button "… and 51 more" that shows that list whole in that
 /// window; a second window and another document in the first stay capped; a profile's contexts
-/// stand one per row; Ink Details is never capped.
+/// stand one per row; Ink Details is never capped. The simulation profile's name under its label is
+/// a tree too, of one node.
 #[test]
 fn long_lists_are_capped() {
     let folder = Folder::new("t-s3-info");
@@ -2454,14 +2496,15 @@ fn long_lists_are_capped() {
         "{document:#?}"
     );
     let capped = |list: &str| (50, Some(json!({ "list": list, "whole": true })));
-    let all = ["intents", "spaces", "profiles", "fonts"]
+    let mut all = ["intents", "spaces", "profiles", "fonts"]
         .map(capped)
         .to_vec();
+    all.insert(1, (1, None));
     assert_eq!(lists(&bench, one), all);
-    let spaces = lists(&bench, one)[1].1.clone().expect("the button");
+    let spaces = lists(&bench, one)[2].1.clone().expect("the button");
     bench.run(crate::INFO_WHOLE.as_str(), spaces.clone());
     let mut whole = all.clone();
-    whole[1] = (101, None);
+    whole[2] = (101, None);
     assert_eq!(lists(&bench, one), whole);
     bench.run(crate::INFO_WHOLE.as_str(), spaces);
     assert_eq!(lists(&bench, one), whole, "a second click changes nothing");
@@ -8063,18 +8106,24 @@ fn the_level_is_planned_at_the_first_picture() {
             std::thread::sleep(Duration::from_millis(1));
             bench.session.poll(&bench.jobs);
         }
-        std::thread::sleep(Duration::from_millis(20));
-        for _ in 0..5 {
-            bench.session.poll(&bench.jobs);
-        }
-        let held = match rest {
+        // The full pass reaches the stub from a thread of its own: waited for, not timed.
+        let held = |bench: &Bench| match rest {
             0 => (0..stub.calls()).any(|i| stub.max_k(i) > 1 && stub.shut(i)),
             _ => bench
                 .session
                 .session_rest()
                 .is_some_and(|at| at > std::time::Instant::now()),
         };
-        assert!(held, "{name}: what holds the blocks back stands");
+        while !held(&bench) {
+            start.check("what holds the blocks back stands");
+            std::thread::sleep(Duration::from_millis(1));
+            bench.session.poll(&bench.jobs);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        for _ in 0..5 {
+            bench.session.poll(&bench.jobs);
+        }
+        assert!(held(&bench), "{name}: what holds the blocks back stands");
         assert!(calls_at(&stub, (1, low)).is_empty(), "{name}: no block");
         assert_eq!(
             bench.session.preparing(w),

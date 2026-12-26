@@ -1,0 +1,337 @@
+//! The profiles a document's plates and picture are made by:
+//! the CMYK profile of the file's output intent
+//! ([`ifpdf_view_document::Document::intent_profile`]) where it is fit, else the engine's built-in
+//! ISO Coated v2. One set serves every document of one profile, for as long as one of them lives.
+
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
+use std::thread;
+
+use ifpdf_icc::{ErrorKind, Intent, Limits, Model, Options, Precalc, Profile, Transform};
+use ifpdf_preview::SrgbLink;
+use ifpdf_render::{Error, Profiles};
+use ifpdf_view_document::{Document, IntentProfile, NotUsed};
+
+use crate::{DrawError, preview_error};
+
+/// What a document's plates and picture are made by.
+pub(crate) struct Colors {
+    /// Into the profile's inks: the objects of a page in RGB, Lab and ICC colors.
+    pub(crate) profiles: Profiles,
+    /// From the profile's inks to the screen.
+    pub(crate) link: SrgbLink,
+}
+
+/// The profile a document's picture is shown through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PictureProfile {
+    /// The file's own, with its description.
+    Own { description: Option<String> },
+    /// The built-in one, and why the file's is not used; no reason for a file that is not a PDF.
+    BuiltIn(Option<NotUsed>),
+}
+
+/// Builds the link of the document's picture, some 40 ms for a profile new to the process, and tells
+/// the profile: for the end of an opening, off the interface's thread. Whoever draws without it gets
+/// the same link at the first call.
+pub fn prepare(document: &Document) -> PictureProfile {
+    let reason = match document.intent_profile() {
+        None => None,
+        Some(Err(reason)) => Some(reason.clone()),
+        Some(Ok(own)) => match own_colors(own) {
+            Ok(_) => {
+                return PictureProfile::Own {
+                    description: own.description.clone(),
+                };
+            }
+            Err(reason) => Some(reason),
+        },
+    };
+    if let Err(error) = built_in() {
+        // Every picture says so too.
+        tracing::warn!(%error, "no link for the built-in profiles");
+    }
+    PictureProfile::BuiltIn(reason)
+}
+
+/// What the document's plates and picture are made by: called for every tile and swatch.
+pub(crate) fn colors(document: &Document) -> Result<Arc<Colors>, DrawError> {
+    match document.intent_profile().and_then(Result::ok) {
+        Some(own) => own_colors(own).or_else(|_| built_in()),
+        None => built_in(),
+    }
+}
+
+/// The engine's own profiles, one set for the process.
+fn built_in_profiles() -> &'static Profiles {
+    static PROFILES: LazyLock<Profiles> = LazyLock::new(Profiles::default);
+    &PROFILES
+}
+
+/// The built-in profiles with their link, built at the first use.
+fn built_in() -> Result<Arc<Colors>, DrawError> {
+    static BUILT_IN: OnceLock<Result<Arc<Colors>, DrawError>> = OnceLock::new();
+    let built = BUILT_IN.get_or_init(|| {
+        let profiles = built_in_profiles().clone();
+        let link = SrgbLink::new(&profiles).map_err(preview_error)?;
+        Ok(Arc::new(Colors { profiles, link }))
+    });
+    built.clone()
+}
+
+/// A profile's colors, or why it is not used.
+type Outcome = Result<Arc<Colors>, NotUsed>;
+
+/// A profile in use, by its bytes' SHA-256.
+struct Entry {
+    sha256: [u8; 32],
+    /// The readings of the documents that use it: with the last one gone the entry goes at the
+    /// next profile new to the table.
+    users: Vec<Weak<IntentProfile>>,
+    outcome: Arc<OnceLock<Outcome>>,
+}
+
+static OWN: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+fn own_colors(own: &Arc<IntentProfile>) -> Outcome {
+    let outcome = {
+        let mut table = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+        match table.iter_mut().find(|entry| entry.sha256 == own.sha256) {
+            Some(entry) => {
+                if !(entry.users.iter()).any(|user| std::ptr::eq(user.as_ptr(), Arc::as_ptr(own))) {
+                    entry.users.retain(|user| user.strong_count() > 0);
+                    entry.users.push(Arc::downgrade(own));
+                }
+                entry.outcome.clone()
+            }
+            None => {
+                table.retain(|entry| entry.users.iter().any(|user| user.strong_count() > 0));
+                let outcome = Arc::new(OnceLock::new());
+                table.push(Entry {
+                    sha256: own.sha256,
+                    users: vec![Arc::downgrade(own)],
+                    outcome: outcome.clone(),
+                });
+                outcome
+            }
+        }
+    };
+    // Outside the table's lock: another profile's documents do not wait for this one's link.
+    outcome.get_or_init(|| build(&own.bytes)).clone()
+}
+
+/// The profile's colors, once the profile gives every link of the plates and the picture.
+fn build(own: &Arc<[u8]>) -> Outcome {
+    let bytes = built_in_profiles().bytes();
+    let profiles = Profiles::new(
+        Arc::from(bytes.gray),
+        Arc::from(bytes.rgb),
+        own.clone(),
+        own.clone(),
+    );
+    let (checked, link) = thread::scope(|scope| {
+        let check = thread::Builder::new()
+            .name("profile check".into())
+            .spawn_scoped(scope, || check(own));
+        let link = SrgbLink::new(&profiles).map_err(|error| match error {
+            Error::Limit { .. } => NotUsed::TooLarge,
+            _ => NotUsed::Damaged,
+        });
+        let checked = match check {
+            Ok(check) => check.join().unwrap_or(Err(NotUsed::Damaged)),
+            // The system gives no thread.
+            Err(_) => self::check(own),
+        };
+        (checked, link)
+    });
+    checked?;
+    Ok(Arc::new(Colors {
+        profiles,
+        link: link?,
+    }))
+}
+
+/// Whether the profile gives its links to sRGB and from it under each rendering intent. The
+/// picture's own link is of one intent and one way alone; without a table of the others the engine
+/// leaves the converted objects out of the page and draws the rest.
+/// Nothing is sampled, so it costs a third of a link.
+fn check(own: &[u8]) -> Result<(), NotUsed> {
+    let refused = |error: ifpdf_icc::Error| {
+        tracing::info!(%error, "the output intent's profile is not used");
+        match error.kind {
+            ErrorKind::Limit => NotUsed::TooLarge,
+            _ => NotUsed::Damaged,
+        }
+    };
+    let limits = Limits::default();
+    let own = Profile::from_bytes(own, &limits).map_err(refused)?;
+    let rgb = Profile::from_bytes(built_in_profiles().bytes().rgb, &limits).map_err(refused)?;
+    for intent in [
+        Intent::Perceptual,
+        Intent::RelativeColorimetric,
+        Intent::Saturation,
+        Intent::AbsoluteColorimetric,
+    ] {
+        let options = Options {
+            intent,
+            black_point_compensation: true,
+            precalc: Precalc::Off,
+        };
+        Transform::new(&own, Model::Cmyk, &rgb, Model::Rgb, &options, &limits).map_err(refused)?;
+        Transform::new(&rgb, Model::Rgb, &own, Model::Cmyk, &options, &limits).map_err(refused)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use ifpdf_host::Cancel;
+    use ifpdf_view_document::testing::{cmyk_profile, converted_pdf, printed_pdf};
+
+    use super::*;
+    use crate::{Drawn, EngineRender, PlatesRequest, Region, Render, ShownInk, ShownInks, Tile};
+
+    fn document(profile: Option<Vec<u8>>) -> Document {
+        Document::open(printed_pdf(profile)).expect("the file opens")
+    }
+
+    /// The page's one tile and its picture in all its inks.
+    fn drawn(document: &Document) -> (Tile, Vec<u8>) {
+        let request = PlatesRequest {
+            page: 1,
+            ppi: 72,
+            region: Region {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 100,
+            },
+            max_k: 1,
+            kept: None,
+            cancel: Cancel::new(),
+            drawn: Drawn::default(),
+            spots: None,
+            ceiling: 4,
+            rough: false,
+        };
+        let tile = EngineRender
+            .plates(document, &request)
+            .expect("the plates")
+            .remove(0);
+        let inks = tile.plates.iter().map(|plate| ShownInk {
+            name: plate.name.clone(),
+            color: None,
+            kind: crate::InkKind::Normal,
+            opacity: 0,
+        });
+        let shown = ShownInks {
+            inks: inks.collect(),
+            black: false,
+            back: false,
+            substrate: crate::Substrate::default(),
+            overlay: crate::Overlay::Simple,
+        };
+        let picture = EngineRender
+            .composite(document, &tile, &shown)
+            .expect("the picture");
+        (tile, picture.rgba)
+    }
+
+    /// The samples of the plates of CMYK at the middle of the tile's left half and of its right one.
+    fn process(tile: &Tile) -> [[u8; 4]; 2] {
+        [50, 150].map(|x| {
+            ["Cyan", "Magenta", "Yellow", "Black"].map(|name| {
+                let plate = tile.plates.iter().find(|plate| plate.name == name);
+                plate.map_or(0, |plate| plate.samples[50 * 200 + x])
+            })
+        })
+    }
+
+    /// the file's profile changes the picture and a swatch, and
+    /// no sample of DeviceCMYK or of a spot ink; the same page without the intent is drawn as ever,
+    /// before the file, after it and beside it. An object tagged with that profile keeps its
+    /// numbers.
+    #[test]
+    fn the_picture_goes_through_the_files_profile_and_leaks_into_no_other() {
+        let (own, twin) = (document(Some(cmyk_profile("T2"))), document(None));
+        assert!(matches!(prepare(&own), PictureProfile::Own { .. }));
+        let before = drawn(&twin);
+        let (ours, beside) = thread::scope(|scope| {
+            let ours = scope.spawn(|| drawn(&own));
+            let beside = scope.spawn(|| drawn(&twin));
+            (ours.join().expect("ours"), beside.join().expect("beside"))
+        });
+        let samples = |tile: &Tile| -> Vec<(String, Vec<u8>)> {
+            (tile.plates.iter())
+                .map(|plate| (plate.name.clone(), plate.samples.to_vec()))
+                .collect()
+        };
+        assert_eq!(samples(&ours.0), samples(&before.0));
+        // A pixel of each half.
+        for at in [50 * 200 + 50, 50 * 200 + 150] {
+            let pixel = |picture: &[u8]| picture[4 * at..4 * at + 4].to_vec();
+            assert_ne!(pixel(&ours.1), pixel(&before.1), "at {at}");
+        }
+
+        let swatch = |document: &Document| EngineRender.swatch(document, [0, 19656, 29484, 0]);
+        assert_ne!(swatch(&own).expect("ours"), swatch(&twin).expect("beside"));
+        for (name, (tile, picture)) in [("beside", beside), ("after", drawn(&twin))] {
+            assert_eq!(samples(&tile), samples(&before.0), "{name}");
+            assert!(picture == before.1, "{name}: the picture");
+        }
+        let tagged = Document::open(converted_pdf(&cmyk_profile("T2"))).expect("the file opens");
+        // The same 20/40/60/10 as DeviceCMYK, over the left half of both pages.
+        let [numbers, _] = process(&before.0);
+        assert_eq!(process(&drawn(&tagged).0)[0], numbers, "ICCBased CMYK");
+    }
+
+    /// a profile without its way into the inks is refused, and the page is drawn by the
+    /// built-in set with its RGB object, which that profile would leave out.
+    #[test]
+    fn a_profile_without_its_way_into_the_inks_loses_no_object() {
+        let mut profile = cmyk_profile("T3");
+        // The first is the tag table's: the signatures stand before the data.
+        let tag = profile.windows(4).position(|name| name == b"B2A0");
+        profile[tag.expect("the tag")..][..4].copy_from_slice(b"none");
+        let document = Document::open(converted_pdf(&profile)).expect("the file opens");
+        assert_eq!(
+            prepare(&document),
+            PictureProfile::BuiltIn(Some(NotUsed::Damaged))
+        );
+        let [_, rgb] = process(&drawn(&document).0);
+        assert_ne!(rgb, [0; 4], "the RGB object is inked");
+    }
+
+    /// the documents of one profile share one set, which lives as long as one of them and no
+    /// longer, and the table holds one reading of each. Its profiles are this test's own.
+    #[test]
+    fn one_set_serves_the_documents_of_one_profile() {
+        let readings = |sha256: [u8; 32]| {
+            let table = OWN.lock().expect("the table");
+            (table.iter().find(|entry| entry.sha256 == sha256)).map(|entry| entry.users.len())
+        };
+        let miss = |name: &str| {
+            let other = document(Some(cmyk_profile(name)));
+            colors(&other).expect("the colors of another profile");
+        };
+        let [first, second] = [(); 2].map(|()| document(Some(cmyk_profile("T4"))));
+        let sha256 = first
+            .intent_profile()
+            .expect("a PDF")
+            .expect("its profile")
+            .sha256;
+        let set = colors(&first).expect("the colors");
+        assert!(!Arc::ptr_eq(&set, &built_in().expect("the built-in")));
+        for _ in 0..5 {
+            for document in [&first, &second] {
+                assert!(Arc::ptr_eq(&set, &colors(document).expect("the colors")));
+            }
+        }
+        assert_eq!(readings(sha256), Some(2));
+        drop(first);
+        miss("T4, a second profile");
+        assert!(Arc::ptr_eq(&set, &colors(&second).expect("the colors")));
+        drop(second);
+        miss("T4, a third profile");
+        assert_eq!(readings(sha256), None);
+    }
+}

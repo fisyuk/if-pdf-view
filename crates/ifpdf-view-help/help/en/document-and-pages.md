@@ -1,7 +1,7 @@
 ---
 covers: panel:view.document, panel:view.pages, cmd:view.thumbnails.size, cmd:view.boxes
 related: ink-details, fonts
-words: PDF version, PDF/X, output intent, ICC profile, color space, page size, trim box, bleed box, media box, crop box, art box, bleed, boxes, box sizes, thumbnails, page pictures, thumbnail size
+words: PDF version, PDF/X, output intent, simulation profile, ICC profile, color space, page size, trim box, bleed box, media box, crop box, art box, bleed, boxes, box sizes, thumbnails, page pictures, thumbnail size
 ---
 # Document and Pages
 
@@ -9,7 +9,7 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 
 ## How to use
 
-1. Open {panel:view.document} from the left edge: the file's name and size, its PDF version, its PDF/X claim, its output intents with their conditions and profiles, its color spaces and the profiles of its objects.
+1. Open {panel:view.document} from the left edge: the file's name and size, its PDF version, its PDF/X claim, its output intents with their conditions and profiles, its Simulation profile, its color spaces and the profiles of its objects.
 2. Unfold a list to see its items; a long list ends with "… and more". {cmd:view.info.whole} shows it whole while this document stays.
 3. Open {panel:view.pages}: the page's size, rotation and user unit, its Media, Crop, Bleed, Trim and Art boxes with their sizes, and the bleed margins.
 4. Turn on Show boxes on the page to draw the boxes over the page, each in its color: {cmd:view.boxes}.
@@ -25,6 +25,11 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 
 ## Good to know
 
+- Simulation profile is the CMYK profile that the picture of the page and the ink values go through. View takes the one embedded in the file's output intent, marked (output intent); of several output intents, a PDF/X one with a CMYK profile goes first. If none is usable, it takes ISO Coated v2 (built-in). A name too long for the drawer ends in "…", and the mark after it is cut off with it.
+- Output intent not used: gives the reason the file's profile is passed over: no embedded profile, profile outside the file, a color space other than CMYK, too large or damaged. A file without an output intent has no such line.
+- Through the file's profile, RGB, Lab and ICC-based colors are converted to its printing condition, so their ink values differ from those through ISO Coated v2. An object tagged with that same profile keeps its numbers. DeviceCMYK, DeviceGray and spot values stay as the file has them, with two exceptions where they can differ: DeviceCMYK for which the file sets a DefaultCMYK color space with another profile, and objects inside a transparency group of another color space.
+- With the file's profile the status line says "sRGB preview by the output intent, not color-managed": the screen is still no proof of color.
+- There is no switch to another profile. Output intents that PDF 2.0 gives single pages are not read.
 - A box the file does not set is shown as the box it falls back to, such as "not set, as Media".
 - Sizes follow the units of the window: {cmd:view.units}.
 - The sizes at the boxes come only while the boxes are drawn and the pointer is at one of their lines. They show each drawn box's name and size, as {panel:view.pages} gives them, at the bottom left inside the outer box, and stay in view when that corner is scrolled out of it. Clicks and the wheel go through them to the page.

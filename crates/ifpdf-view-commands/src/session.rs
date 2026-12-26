@@ -22,7 +22,7 @@ use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{
     CUT_PAGE_BYTES, DrawError, FREED_AT_ONCE, InkKind, KEPT_BYTES, Kept, KeptCounts, OVERVIEW,
-    Render, ShownInks, TILE_CACHE_BYTES, TileCache, ViewImage, overview,
+    PictureProfile, Render, ShownInks, TILE_CACHE_BYTES, TileCache, ViewImage, overview,
 };
 use ifpdf_view_host::disk::DiskHost;
 use ifpdf_view_host::{Documents, Handle, HostError, InkDefinition, Resources, Stop};
@@ -199,6 +199,8 @@ fn kept_limit() -> u64 {
 /// An open document.
 struct Open {
     document: Document,
+    /// The profile its pictures are shown through.
+    picture: PictureProfile,
     kept: Kept,
     /// The split rule's marks, forgotten with the document.
     marks: Marks,
@@ -266,6 +268,7 @@ pub(crate) struct Opened {
     /// The document's handle, which the host's resources are asked for.
     pub handle: Handle,
     pub document: Document,
+    pub picture: PictureProfile,
     pub kept: Kept,
     /// What the maker of a made PDF says of it, errors first ([`crate::remarks`]).
     pub remarks: Vec<Remark>,
@@ -2072,6 +2075,21 @@ impl Session {
         self.info.get(&document)
     }
 
+    /// The profile the pictures of an open document are shown through; `None` for a document no
+    /// view shows.
+    pub fn picture_profile(&self, document: DocumentId) -> Option<&PictureProfile> {
+        self.documents.get(&document).map(|open| &open.picture)
+    }
+
+    /// The status line's words on the picture of a window: by which profile it is.
+    pub fn preview_status(&self, window: WindowId) -> &'static str {
+        let document = self.views.get(&window).and_then(|view| view.document);
+        match document.and_then(|id| self.picture_profile(id)) {
+            Some(PictureProfile::Own { .. }) => "status-preview-own",
+            _ => "status-preview",
+        }
+    }
+
     /// Changes the view of a window by `change`.
     pub(crate) fn with_view(&mut self, window: WindowId, change: impl FnOnce(&mut View)) {
         if let Some(view) = self.views.get_mut(&window) {
@@ -3178,6 +3196,7 @@ impl Session {
             id,
             Open {
                 document: opened.document,
+                picture: opened.picture,
                 kept: opened.kept,
                 marks: Marks::default(),
                 around_grown: 0,
@@ -4091,11 +4110,14 @@ fn opened(
     if stop.is_stopped() {
         return Err(JobError::Stopped);
     }
+    // Here, off the interface's thread, which asks for swatches by the same link.
+    let picture = ifpdf_view_drawing::prepare(&document);
     let kept = Kept::with_cut_pages(&document, limit, CUT_PAGE_BYTES);
     Ok(Box::new(Opened {
         name,
         handle,
         document,
+        picture,
         kept,
         remarks,
     }))

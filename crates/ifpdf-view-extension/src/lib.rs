@@ -164,7 +164,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 18);
+pub const INTERFACE: (u16, u16) = (0, 19);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -3093,7 +3093,7 @@ pub enum Part<T> {
 /// What the Document and Fonts sections show of the file information: its size in bytes, its
 /// version and its header's, the names of the PDF/X parts it is recognized to claim, the PDF/X
 /// version it gives where none is recognized, its output intents, color spaces, profiles of objects
-/// and fonts, and the page ranges it could not read.
+/// and fonts, the page ranges it could not read, and the profile its pictures are shown through.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileFacts {
@@ -3107,6 +3107,7 @@ pub struct FileFacts {
     pub profiles: Part<Vec<ProfileUse>>,
     pub fonts: Part<Vec<Font>>,
     pub unread: Vec<[u32; 2]>,
+    pub simulation: Simulation,
     /// The format of a file that is not a PDF: what only a PDF has is then empty.
     #[serde(default)]
     pub format: Option<FormatFacts>,
@@ -3115,6 +3116,30 @@ pub struct FileFacts {
     /// lists are of the made PDF.
     #[serde(default)]
     pub made: Option<String>,
+}
+
+/// The profile a document's pictures are shown through: the file's own, of its output intent, or
+/// View's built-in one, ISO Coated v2, with why the file's is not used (none for a file that is not
+/// a PDF).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Simulation {
+    Own { description: Option<String> },
+    BuiltIn { reason: Option<IntentUnused> },
+}
+
+/// Why no profile of the output intents is used: there is no intent; it embeds no profile; its
+/// profile lies outside the file; it is of another color space than CMYK (the space's ICC
+/// signature); it is larger than View takes; or it is damaged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum IntentUnused {
+    NoIntent,
+    NoProfile,
+    External,
+    Space(String),
+    TooLarge,
+    Damaged,
 }
 
 /// A file that is not a PDF: its format's name ([`FormatDecl::name`]) and the shown page's name.

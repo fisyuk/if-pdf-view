@@ -14,6 +14,7 @@ testing = []
 crc32fast = { workspace = true }
 ifpdf-geometry = { workspace = true }
 ifpdf-host = { workspace = true }
+ifpdf-icc = { workspace = true }
 ifpdf-model = { workspace = true }
 ifpdf-preview = { workspace = true }
 ifpdf-render = { workspace = true }

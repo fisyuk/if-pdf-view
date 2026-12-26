@@ -6,6 +6,9 @@
 //! [`apply_trial`], [`apply_levels`]); the page's size, raster and boxes, with cancellation and
 //! the engine's store of decoded parts kept between renders ([`Kept`]).
 //!
+//! The picture's color goes through the profile the file names its printing condition by, or the
+//! built-in one.
+//!
 //! It never touches the window or the graphics card: the Window composes the tiles, and a host
 //! builds the same tiles on a server. Every picture is the engine's sRGB preview until View's
 //! own color conversion, never called a proof.
@@ -47,14 +50,15 @@
 )]
 
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ifpdf_host::Cancel;
 use ifpdf_model::BoxKind;
-use ifpdf_preview::{PreviewOptions, SrgbLink};
+use ifpdf_preview::PreviewOptions;
 use ifpdf_render::{ColorLimits, KeptDocument, KeptStats, Limits, Options, Profiles, Window};
 use ifpdf_view_document::{Document, FileInfo};
 
+mod colors;
 mod compose;
 mod cover;
 mod cut;
@@ -79,6 +83,7 @@ mod walk;
 mod wire;
 pub mod work;
 
+pub use colors::{PictureProfile, prepare};
 pub use compose::{
     Beneath, Composite, Look, OVER, ShownInk, ShownInks, ViewImage, apply_trial, black, blend,
     fade_over, fold, mark_over, on_substrate, outline_over, trial_split,
@@ -112,6 +117,7 @@ pub use tiles::{
 };
 pub use wire::wire_mask;
 
+use colors::colors;
 use walk::{Walk, Walks};
 
 /// The side of a tile in device pixels: one grid in memory, on disk and in the surface; an
@@ -557,7 +563,7 @@ impl Render for EngineRender {
 
     fn composite(
         &self,
-        _: &Document,
+        document: &Document,
         tile: &Tile,
         shown: &ShownInks,
     ) -> Result<Composite, DrawError> {
@@ -592,8 +598,9 @@ impl Render for EngineRender {
             shared: None,
         };
         let composed = ifpdf_preview::compose(&plates, 1, width, height, false);
-        let (_, link) = engine_link()?;
-        let rgb = link.convert(&composed.cmyk).map_err(preview_error)?;
+        let rgb = (colors(document)?.link)
+            .convert(&composed.cmyk)
+            .map_err(preview_error)?;
         let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
         for [r, g, b] in rgb.as_chunks::<3>().0 {
             rgba.extend_from_slice(&[*r, *g, *b, 255]);
@@ -603,23 +610,26 @@ impl Render for EngineRender {
         Ok(Composite::of(tile, rgba))
     }
 
-    fn swatch(&self, _: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
+    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
         let cmyk =
             equivalent.map(|e| u8::try_from((255 * u32::from(e) / 32760).min(255)).unwrap_or(255));
-        let (_, link) = engine_link()?;
-        let rgb = link.convert(&cmyk).map_err(preview_error)?;
+        let rgb = (colors(document)?.link)
+            .convert(&cmyk)
+            .map_err(preview_error)?;
         match rgb.as_slice() {
             [r, g, b] => Ok([*r, *g, *b]),
             _ => Err(refused("draw.swatch", "the link gave no color")),
         }
     }
 
-    fn from_lab(&self, _: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        engine_link()?.1.from_lab(lab).map_err(preview_error)
+    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        (colors(document)?.link)
+            .from_lab(lab)
+            .map_err(preview_error)
     }
 
-    fn to_lab(&self, _: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        engine_link()?.1.to_lab(rgb).map_err(preview_error)
+    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        (colors(document)?.link).to_lab(rgb).map_err(preview_error)
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -849,13 +859,13 @@ impl EngineRender {
             Some(_) => grown(region, lines::MARGIN, raster),
             None => region,
         };
-        let (profiles, _) = engine_link()?;
+        let colors = colors(document)?;
         let mut options = preview_options(
             request.ppi,
             region,
             request.kept.as_ref(),
             &request.cancel,
-            profiles,
+            &colors.profiles,
             threads,
         )?;
         options.render.layers = request.drawn.layers.engine();
@@ -979,8 +989,8 @@ fn grown(region: Region, by: u32, raster: (u32, u32)) -> Region {
 /// ppi with the store's bound of its cut page records (with no store, the engine's default), the
 /// crop box, the region as the engine's window, the document's store, the request's own
 /// cancel flag (a clone that shares it), `threads` (the call's grant, at least 2, since a kept
-/// page record serves only renders with more than one thread), and the process's one `Profiles`
-/// value, the one its sRGB link is built from (links compare sets by pointer).
+/// page record serves only renders with more than one thread), and `profiles`, one value for all of a
+/// document's calls (links and the store compare sets by pointer).
 fn preview_options(
     ppi: u32,
     region: Region,
@@ -1002,20 +1012,6 @@ fn preview_options(
         render,
         ..PreviewOptions::default()
     })
-}
-
-
-
-fn engine_link() -> Result<&'static (Profiles, SrgbLink), DrawError> {
-    static LINK: OnceLock<Result<(Profiles, SrgbLink), DrawError>> = OnceLock::new();
-    LINK.get_or_init(|| {
-        let profiles = Profiles::default();
-        SrgbLink::new(&profiles)
-            .map(|link| (profiles, link))
-            .map_err(preview_error)
-    })
-    .as_ref()
-    .map_err(Clone::clone)
 }
 
 fn preview_error(error: impl fmt::Display) -> DrawError {

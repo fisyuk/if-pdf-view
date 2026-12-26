@@ -28,6 +28,7 @@ words: densitometer, eyedropper, color picker, ink values, separation values, pe
 ## Good to know
 
 - A click reads the inks from the file's plates; dragging with the button held reads the picture on the screen.
+- The ink values of RGB, Lab and ICC-based colors depend on the Simulation profile: see {page:document-and-pages}.
 - With {check:view.flexo} on, the box shows each ink in the file and on the print; with {check:view.misregistration} on, it reads where the inks are on the screen.
 - Hold Alt for {cmd:tool.deeper}: see {page:deeper-zoom}.
 - Ink area adds up the area of every ink, so it can be larger than the area you dragged: two inks at 100 % over the same place count twice. A Technical ink, shown in parentheses, is in none of the totals.

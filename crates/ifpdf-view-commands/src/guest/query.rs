@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ifpdf_view_document::FileInfo;
-use ifpdf_view_drawing::Overlay;
+use ifpdf_view_document::{FileInfo, NotUsed};
+use ifpdf_view_drawing::{Overlay, PictureProfile};
 use ifpdf_view_extension as wire;
 use ifpdf_view_qc::Of;
 use serde_json::Value;
@@ -360,7 +360,8 @@ pub(crate) struct Shared {
     facts: Mutex<HashMap<DocumentId, Facts>>,
 }
 
-/// A document's file information and what it was converted to.
+/// A document's file information and what it was converted to; its profile of the picture is the
+/// same as long as it is open.
 type Facts = (Arc<FileInfo>, Arc<wire::FileFacts>);
 
 impl Shared {
@@ -403,14 +404,19 @@ impl Shared {
     }
 
     /// The facts of a document's file information, made at the first ask after it was read.
-    fn facts(&self, document: DocumentId, file: &Arc<FileInfo>) -> Arc<wire::FileFacts> {
+    fn facts(
+        &self,
+        document: DocumentId,
+        file: &Arc<FileInfo>,
+        picture: Option<&PictureProfile>,
+    ) -> Arc<wire::FileFacts> {
         let mut kept = self.facts.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((of, made)) = kept.get(&document)
             && Arc::ptr_eq(of, file)
         {
             return Arc::clone(made);
         }
-        let made = Arc::new(facts(file, 1));
+        let made = Arc::new(facts(file, picture, 1));
         kept.insert(document, (Arc::clone(file), Arc::clone(&made)));
         made
     }
@@ -623,6 +629,7 @@ fn info(session: &Session, window: WindowId) -> Option<wire::Info> {
     use crate::info::InfoState;
     let view = session.view(window)?;
     let document = view.document?;
+    let picture = session.picture_profile(document);
     Some(match session.file_info(document) {
         None | Some(InfoState::Reading) => wire::Info::Reading,
         Some(InfoState::Failed(error)) => {
@@ -630,9 +637,11 @@ fn info(session: &Session, window: WindowId) -> Option<wire::Info> {
         }
         // Of a file that is not a PDF they name the page shown, so they are not the document's alone.
         Some(InfoState::Ready(file)) if file.format.is_some() => {
-            wire::Info::Ready(Arc::new(facts(file, view.page)))
+            wire::Info::Ready(Arc::new(facts(file, picture, view.page)))
         }
-        Some(InfoState::Ready(file)) => wire::Info::Ready(session.shared.facts(document, file)),
+        Some(InfoState::Ready(file)) => {
+            wire::Info::Ready(session.shared.facts(document, file, picture))
+        }
     })
 }
 
@@ -657,9 +666,32 @@ fn profile(profile: &ifpdf_view_document::info::ProfileData) -> wire::Profile {
     }
 }
 
-/// What the Document and Fonts sections read of the file information (`panels.rs`), page `page`
-/// (from 1) shown.
-fn facts(file: &FileInfo, page: usize) -> wire::FileFacts {
+/// The profile of the pictures as the guest's.
+fn simulation(picture: Option<&PictureProfile>) -> wire::Simulation {
+    let reason = match picture {
+        Some(PictureProfile::Own { description }) => {
+            return wire::Simulation::Own {
+                description: description.clone(),
+            };
+        }
+        Some(PictureProfile::BuiltIn(reason)) => reason.as_ref(),
+        None => None,
+    };
+    wire::Simulation::BuiltIn {
+        reason: reason.map(|reason| match reason {
+            NotUsed::NoIntent => wire::IntentUnused::NoIntent,
+            NotUsed::NoProfile => wire::IntentUnused::NoProfile,
+            NotUsed::External => wire::IntentUnused::External,
+            NotUsed::Space(space) => wire::IntentUnused::Space(space.clone()),
+            NotUsed::TooLarge => wire::IntentUnused::TooLarge,
+            NotUsed::Damaged => wire::IntentUnused::Damaged,
+        }),
+    }
+}
+
+/// What the Document and Fonts sections read of the file information (`panels.rs`) and of the
+/// profile of its pictures, page `page` (from 1) shown.
+fn facts(file: &FileInfo, picture: Option<&PictureProfile>, page: usize) -> wire::FileFacts {
     use ifpdf_view_document::info;
     let given = (file.report.as_ref().ok()).and_then(|report| {
         (report.data.metadata.gts_pdfx_version.clone())
@@ -718,6 +750,7 @@ fn facts(file: &FileInfo, page: usize) -> wire::FileFacts {
             pages: font.pages.clone(),
         }),
         unread: file.unread().to_vec(),
+        simulation: simulation(picture),
         format: file.format.as_ref().map(|format| wire::FormatFacts {
             name: format.name.clone(),
             page: (page.checked_sub(1)).and_then(|index| format.pages.get(index)?.clone()),

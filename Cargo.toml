@@ -14,6 +14,7 @@ license = "AGPL-3.0-only"
 ifpdf-conform = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "ca75432b907cccbe871e5d9325dcc1b8664542e5" }
 ifpdf-geometry = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "ca75432b907cccbe871e5d9325dcc1b8664542e5" }
 ifpdf-host = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "ca75432b907cccbe871e5d9325dcc1b8664542e5" }
+ifpdf-icc = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "ca75432b907cccbe871e5d9325dcc1b8664542e5" }
 ifpdf-info = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "ca75432b907cccbe871e5d9325dcc1b8664542e5" }
 ifpdf-inks = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "ca75432b907cccbe871e5d9325dcc1b8664542e5" }
 ifpdf-model = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "ca75432b907cccbe871e5d9325dcc1b8664542e5" }

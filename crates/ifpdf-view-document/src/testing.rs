@@ -9,11 +9,16 @@ use crate::{
     Applied, Dot, FileInk, FileKind, FileOrder, FileValues, Origin, Reading, ScreenLabel, Screens,
 };
 
-/// An ICC v2 output profile of CMYK built by ICC.1:2001-04: the 128-byte header (6.1: the size,
-/// `version` as bytes 8–11, class `prtr`, space `CMYK`, PCS `Lab `, `acsp`), a tag table of one
-/// entry (6.2) and its `desc` tag, a `textDescriptionType` (6.5.17) `description` with empty
-/// Unicode and ScriptCode parts.
-fn profile(description: &str, version: [u8; 4]) -> Vec<u8> {
+/// An ICC v2 output profile of the space `space` built by ICC.1:2001-04: the 128-byte header (6.1:
+/// the size, `version` as bytes 8–11, class `prtr`, PCS `Lab `, `acsp`), the tag table (6.2), then
+/// its `desc` tag, a `textDescriptionType` (6.5.17) `description` with empty Unicode and
+/// ScriptCode parts, and `tags`, each from a multiple of 4 bytes.
+fn icc(
+    description: &str,
+    version: [u8; 4],
+    space: &[u8; 4],
+    tags: Vec<(&[u8; 4], Vec<u8>)>,
+) -> Vec<u8> {
     let mut text = description.as_bytes().to_vec();
     text.push(0);
     let mut tag = b"desc".to_vec();
@@ -25,23 +30,166 @@ fn profile(description: &str, version: [u8; 4]) -> Vec<u8> {
     tag.extend_from_slice(&[0; 2]); // ScriptCode code
     tag.push(0); // ScriptCode count
     tag.extend_from_slice(&[0; 67]); // ScriptCode, always 67 bytes
-    let offset = 128 + 4 + 12;
-    let size = offset + tag.len();
-    let mut out = (size as u32).to_be_bytes().to_vec(); // 0–3: the size
+    let all: Vec<_> = [(b"desc", tag)].into_iter().chain(tags).collect();
+
+    let first = 128 + 4 + 12 * all.len();
+    let mut table = (all.len() as u32).to_be_bytes().to_vec();
+    let mut data = Vec::new();
+    for (name, tag) in &all {
+        data.resize(data.len().next_multiple_of(4), 0);
+        table.extend_from_slice(*name);
+        table.extend_from_slice(&((first + data.len()) as u32).to_be_bytes());
+        table.extend_from_slice(&(tag.len() as u32).to_be_bytes());
+        data.extend_from_slice(tag);
+    }
+    let mut out = ((first + data.len()) as u32).to_be_bytes().to_vec(); // 0–3: the size
     out.extend_from_slice(&[0; 4]); // 4–7: the CMM
     out.extend_from_slice(&version); // 8–11: the version
     out.extend_from_slice(b"prtr"); // 12–15: the class
-    out.extend_from_slice(b"CMYK"); // 16–19: the data space
+    out.extend_from_slice(space); // 16–19: the data space
     out.extend_from_slice(b"Lab "); // 20–23: the PCS
     out.extend_from_slice(&[0; 12]); // 24–35: the date
     out.extend_from_slice(b"acsp"); // 36–39: the file signature
     out.resize(128, 0);
-    out.extend_from_slice(&1u32.to_be_bytes());
-    out.extend_from_slice(b"desc");
-    out.extend_from_slice(&(offset as u32).to_be_bytes());
-    out.extend_from_slice(&(tag.len() as u32).to_be_bytes());
-    out.extend_from_slice(&tag);
+    out.extend_from_slice(&table);
+    out.extend_from_slice(&data);
     out
+}
+
+/// A CMYK profile of a header and a description alone: no color can be made by it.
+fn profile(description: &str, version: [u8; 4]) -> Vec<u8> {
+    icc(description, version, b"CMYK", Vec::new())
+}
+
+/// A `lut8Type` (ICC.1:2001-04, 6.5.7) of `inputs` channels to the channels of `nodes`, on a grid of
+/// 2 whose nodes stand with the last channel changing first; its matrix and curves are the identity.
+fn lut8<const N: usize>(inputs: u8, nodes: &[[u8; N]]) -> Vec<u8> {
+    assert_eq!(nodes.len(), 1 << inputs, "a node for each corner");
+    let mut out = b"mft1".to_vec();
+    out.extend_from_slice(&[0, 0, 0, 0, inputs, N as u8, 2, 0]);
+    for at in 0..9 {
+        let one = if at % 4 == 0 { 1u32 << 16 } else { 0 };
+        out.extend_from_slice(&one.to_be_bytes());
+    }
+    let curves = |channels: usize| (0..channels).flat_map(|_| 0..=255u8);
+    out.extend(curves(usize::from(inputs)));
+    out.extend(nodes.iter().flatten());
+    out.extend(curves(N));
+    out
+}
+
+/// A small CMYK profile a picture can be made by, both ways: a yellowish gray paper with pale inks,
+/// so that its colors are far from the built-in ISO Coated v2. Another `description` is another
+/// profile.
+pub fn cmyk_profile(description: &str) -> Vec<u8> {
+    // The PCS as 8 bits (ICC.1:2001-04, 6.5.7): L of 0 to 100 as 0 to 255, a and b plus 128.
+    let paper: Vec<[u8; 3]> = (0..16u8)
+        .map(|corner| {
+            let [c, m, y, k] = [8, 4, 2, 1].map(|bit| f32::from(u8::from(corner & bit != 0)));
+            let light = 1.0 - 0.7 * k;
+            let l = (85.0 - 15.0 * (c + m + y)) * light;
+            let a = (40.0 * m - 30.0 * c) * light;
+            let b = (15.0 + 45.0 * y - 45.0 * c) * light;
+            [l * 2.55, a + 128.0, b + 128.0].map(|v| v.round() as u8)
+        })
+        .collect();
+    let inks: Vec<[u8; 4]> = (0..8u8)
+        .map(|corner| {
+            let [light, red, yellow] = [4, 2, 1].map(|bit| corner & bit != 0);
+            [!red, red, yellow, !light].map(|on| if on { 255 } else { 0 })
+        })
+        .collect();
+    let white: Vec<u8> = [0.62f64, 0.66, 0.44]
+        .iter()
+        .flat_map(|v| ((v * 65536.0) as u32).to_be_bytes())
+        .collect();
+    let white = [b"XYZ \0\0\0\0".to_vec(), white].concat();
+    icc(
+        description,
+        [0x02, 0x40, 0x00, 0x00],
+        b"CMYK",
+        vec![
+            (b"wtpt", white),
+            (b"A2B0", lut8(4, &paper)),
+            (b"B2A0", lut8(3, &inks)),
+        ],
+    )
+}
+
+/// A profile of a header and a description alone, of the space `space` (its ICC signature).
+#[cfg(test)]
+pub(crate) fn profile_of(description: &str, space: &[u8; 4]) -> Vec<u8> {
+    icc(description, [0x02, 0x10, 0x00, 0x00], space, Vec::new())
+}
+
+/// The profile of an output intent of [`intents_pdf`].
+pub enum Embedded {
+    /// The intent names a condition alone.
+    None,
+    /// `/DestOutputProfileRef` and nothing in the file.
+    External,
+    Profile(Vec<u8>),
+    /// A stream whose filter's data are not that filter's.
+    Undecodable,
+}
+
+/// One empty page and the output intents of the catalog, each a subtype and its profile, in order.
+pub fn intents_pdf(intents: &[(&str, Embedded)]) -> Vec<u8> {
+    intents_page_pdf(intents, "<< >>", "")
+}
+
+/// A page of 200 × 100 points for the printing condition of `profile`, embedded in a `GTS_PDFX`
+/// intent, or without an output intent: DeviceCMYK 20/40/60/10 over its left half, the spot ink
+/// "Spot" at 70 % over its right one.
+pub fn printed_pdf(profile: Option<Vec<u8>>) -> Vec<u8> {
+    let resources = format!(
+        "<< /ColorSpace << /S {} >> >>",
+        separation("Spot", [0.0, 0.6, 0.9, 0.0])
+    );
+    let content = "0.2 0.4 0.6 0.1 k 0 0 100 100 re f /S cs 0.7 scn 100 0 100 100 re f";
+    let intent = profile.map(|profile| ("GTS_PDFX", Embedded::Profile(profile)));
+    intents_page_pdf(intent.as_slice(), &resources, content)
+}
+
+/// The page of [`printed_pdf`] in colors a drawing converts: ICCBased CMYK 20/40/60/10 of `profile`
+/// itself, the output intent's, over its left half, DeviceRGB over its right one.
+pub fn converted_pdf(profile: &[u8]) -> Vec<u8> {
+    // The first embedded profile is object 5.
+    let resources = "<< /ColorSpace << /I [/ICCBased 5 0 R] >> >>";
+    let content = "/I cs 0.2 0.4 0.6 0.1 sc 0 0 100 100 re f 0.2 0.5 0.8 rg 100 0 100 100 re f";
+    let intent = ("GTS_PDFX", Embedded::Profile(profile.to_vec()));
+    intents_page_pdf(&[intent], resources, content)
+}
+
+/// [`intents_pdf`] with the page's resources and content.
+fn intents_page_pdf(intents: &[(&str, Embedded)], resources: &str, content: &str) -> Vec<u8> {
+    let mut streams = Vec::new();
+    let mut listed = String::new();
+    for (subtype, embedded) in intents {
+        let body = match embedded {
+            Embedded::None | Embedded::External => None,
+            Embedded::Profile(bytes) => Some(stream("/N 4", bytes)),
+            Embedded::Undecodable => Some(stream("/N 4 /Filter /FlateDecode", b"no deflate")),
+        };
+        let profile = match body {
+            Some(body) => {
+                streams.push(body);
+                format!("/DestOutputProfile {} 0 R", 4 + streams.len())
+            }
+            None if matches!(embedded, Embedded::External) => {
+                "/DestOutputProfileRef << /ProfileName (Elsewhere) >>".to_string()
+            }
+            None => String::new(),
+        };
+        listed.push_str(&format!(
+            "<< /Type /OutputIntent /S /{subtype} /OutputConditionIdentifier (Custom) {profile} >> "
+        ));
+    }
+    let catalog = match intents {
+        [] => String::new(),
+        _ => format!("/OutputIntents [{listed}]"),
+    };
+    catalog_pdf(&catalog, resources, content, streams)
 }
 
 /// A stream object's body: the dictionary `dict` with its `/Length`, then the bytes.

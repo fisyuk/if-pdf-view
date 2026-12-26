@@ -38,6 +38,7 @@
 //!
 //!
 //!
+//!
 //! a PDF an extension made of a file ([`Document::open_made`]) is a PDF like any other;
 //! [`Document::made`] tells what of.
 
@@ -62,6 +63,7 @@ mod format;
 mod ink_list;
 mod ink_methods;
 mod inks;
+mod intent_profile;
 mod layers;
 mod made;
 mod screens;
@@ -74,6 +76,7 @@ pub use format::{FormatError, FormatFile, FormatInfo, FormatInk, FormatPage, for
 pub use ifpdf_conform::{Carrier, Claim};
 pub use ifpdf_info as info;
 pub use inks::{Ink, InkKind, PROCESS, inks};
+pub use intent_profile::{IntentProfile, NotUsed};
 pub use layers::{Layer, Layers, Node};
 pub use made::MadeOf;
 pub use screens::{Dot, ScreenLabel, Screens};
@@ -93,6 +96,8 @@ pub struct Document {
     hash_time: Duration,
     /// What a made PDF was made of.
     made: Option<Arc<MadeOf>>,
+    /// [`Document::intent_profile`], read at its first call.
+    intent: Arc<intent_profile::Read>,
 }
 
 /// What holds the document. The engine's is in an `Arc`: the engine's page store kept between
@@ -153,6 +158,7 @@ impl Document {
             hash,
             hash_time,
             made: None,
+            intent: Arc::default(),
         })
     }
 
@@ -174,6 +180,7 @@ impl Document {
             hash,
             hash_time,
             made: None,
+            intent: Arc::default(),
         }
     }
 
