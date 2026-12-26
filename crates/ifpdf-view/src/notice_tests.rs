@@ -198,6 +198,8 @@ fn a_text_half_typed_holds_a_version_back() {
     bench.harness.keyboard_type_chars("5");
     let typing = |bench: &Bench| bench.harness.get_widget(ZOOM).inner().typing();
     assert!(typing(&bench));
+    // The session hears of the hands in a round of the window; until then the new version would come.
+    bench.settle();
     file.save(3);
     until(&mut bench, "the change is told", |bench| {
         bench.session().file_status(window) == Some(FileStatus::Changed)

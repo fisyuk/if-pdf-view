@@ -37,7 +37,7 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - "Not Drawn" lists only what the window shows, and always an object whose place is unknown. Zoom away from an object and its row goes; pan onto it and it returns.
 - A plus after the number beside "Not Drawn" says that there may be more objects, whose places are unknown: the engine lists only the first 1,024 it leaves out at a time and counts the rest. A row "There may be more" stands for them. Where the window shows none of the listed objects, "Place unknown" stands instead of the number.
 - "Repaired" holds objects the file gives against the standard: the engine skipped or replaced what is broken and drew them. The file itself is not changed. The list is there while the part of the page the window shows has a repair, and always for one whose place is unknown.
-- A plus after a row's number says that there may be more objects, whose places are unknown.
+- A plus after the number in a row under "Repaired" or "About This File" says that there may be more objects, whose places are unknown.
 - While the drawer is open, the objects of a row are framed before any click. Those of a "Repaired" row or of a message about the file are framed only after a click where more than 25 of them are in the window or not all their places are known.
 - A row whose object has no known place moves and frames nothing.
 - An object that is not drawn at all is listed under "Not Drawn" alone.

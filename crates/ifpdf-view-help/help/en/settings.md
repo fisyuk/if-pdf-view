@@ -5,11 +5,11 @@ words: keyboard shortcuts, hot keys, hotkeys, key bindings, custom shortcuts, re
 ---
 # Settings
 
-The Settings window holds the application's settings in tabs: View, Controls, Log, Memory, Printing Methods and Extensions. The settings of an extension open from its row on the Extensions tab.
+The Settings window holds the application's settings in tabs: View, Controls, Log, Updates (where View checks for updates itself), Memory, Printing Methods and Extensions. The settings of an extension open from its row on the Extensions tab.
 
 ## How to use
 
-1. Choose {menu:app.settings}.
+1. Choose {menu:app.settings} to open the window.
 2. Click a tab and change a setting; it takes effect at once and is kept for the next launch.
 3. For the settings of an extension, click the Extensions tab and then Settings… in the extension's row.
 4. To return to the list, click ‹ Extensions above the settings.
@@ -68,6 +68,10 @@ The Set list above holds Standard and your own sets. Duplicate makes a copy of t
 - On a keyboard layout whose Latin letters sit elsewhere, such as German or French, a key is named by its place on the US keyboard, and on macOS a shortcut with Cmd given there may run the menu command that has the same character instead.
 - The rows of an extension that is off are not shown, and their keys are free; they come back with the extension.
 - {cmd:window.arrangement.reset} keeps your sets.
+
+## Updates
+
+On the **Updates** tab, **Check for Updates** chooses **Automatically**, once a day, or **Only When I Ask**; **Check Now** checks at once. A new version is installed when you say so.
 
 ## Extensions
 
