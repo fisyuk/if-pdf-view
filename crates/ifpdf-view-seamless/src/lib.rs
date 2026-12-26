@@ -209,6 +209,7 @@ fn amount_line(
             decimals: UNITS.map(amount_decimals),
             key: "units".to_string(),
         }),
+        range: None,
         check: None,
     }
 }
@@ -237,6 +238,7 @@ fn size_line(
             decimals: UNITS.map(size_decimals),
             key: "units".to_string(),
         }),
+        range: None,
         check: None,
     }
 }

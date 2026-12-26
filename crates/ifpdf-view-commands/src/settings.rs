@@ -1861,10 +1861,10 @@ fn method_choice(
                 key: field.key,
                 enabled: true,
                 length: None,
+                range: Some([1.0, 99.0]),
                 check: None,
             }),
             step: field.step,
-            range: Some([1.0, 99.0]),
         },
         None => Content::Label(Text::Message {
             key: TextKey::message("picker-opacity-value"),
@@ -2059,6 +2059,7 @@ impl Session {
                 decimals: [1, 3, 1],
                 key: "unit".to_string(),
             }),
+            range: None,
             check: None,
         };
         let reset = Content::Button {

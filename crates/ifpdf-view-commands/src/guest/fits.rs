@@ -57,6 +57,21 @@ pub(super) fn slider(at: f64, max: f64) -> Result<f64, String> {
     }
 }
 
+/// The least and the most of a number field: both finite, in this order. None of a field of a
+/// `length`, whose range is not read.
+pub(super) fn range(
+    range: Option<[f64; 2]>,
+    length: &Option<wire::LengthField>,
+) -> Result<Option<[f64; 2]>, String> {
+    match range {
+        _ if length.is_some() => Ok(None),
+        Some([least, most]) if !(least.is_finite() && most.is_finite() && least <= most) => {
+            Err("a number field's range not finite, or its least above its most".to_string())
+        }
+        range => Ok(range),
+    }
+}
+
 /// A mark: every point and angle finite and near.
 pub(super) fn mark(mark: &wire::Mark) -> Result<(), String> {
     let what = "a mark";

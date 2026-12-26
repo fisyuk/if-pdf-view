@@ -3205,6 +3205,7 @@ impl wire::Guest for Opener {
                     key: "percent".to_string(),
                     enabled,
                     length: None,
+                    range: None,
                     check: None,
                 };
                 wire::Response::Content(given.then(|| wire::Content::Stepped {
@@ -3406,16 +3407,13 @@ fn method_rows(bench: &Bench) -> Vec<MethodRow> {
             let options: Vec<_> = options.iter().enumerate().map(option).collect();
             options.join("; ")
         }
-        Content::Stepped {
-            amount,
-            step,
-            range,
-        } => {
+        Content::Stepped { amount, step } => {
             let Content::Amount {
                 value,
                 unit,
                 run,
                 key,
+                range,
                 ..
             } = amount.as_ref()
             else {

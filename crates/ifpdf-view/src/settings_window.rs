@@ -1237,42 +1237,21 @@ fn slots(texts: &Texts, item: &Content, out: &mut Vec<Slot>) {
                 .map(|bound| Slot::Entry(content::text(texts, value), bound, *focus)),
         ),
         // In `content::build`'s order: the check's run, the tip, the number.
-        Content::Amount {
-            run,
-            key,
-            decimals,
-            length,
-            tip,
-            check,
-            ..
-        } => {
+        Content::Amount { tip, check, .. } => {
             if let Some((_, Some(run))) = check {
                 out.push(Slot::Run(run.clone()));
             }
             if tip.is_some() {
                 out.push(Slot::Tip);
             }
-            out.push(Slot::Amount(Bound::Amount {
-                run: run.clone(),
-                key: key.clone(),
-                decimals: *decimals,
-                length: (length.clone()).map(|field| (field, content::unit_words(texts))),
-                range: None,
-            }));
+            out.extend(content::amount_bound(texts, item).map(Slot::Amount));
         }
-        Content::Stepped {
-            amount,
-            step,
-            range: limits,
-        } => {
+        Content::Stepped { amount, step } => {
             slots(texts, amount, out);
             if let Content::Amount {
                 value, decimals, ..
             } = amount.as_ref()
             {
-                if let Some(Slot::Amount(Bound::Amount { range, .. })) = out.last_mut() {
-                    *range = *limits;
-                }
                 let shown = crate::widgets::amount::shown(*value, *decimals);
                 out.push(Slot::Stepped(shown, Bound::Stepped(*value, *step)));
             }
@@ -3221,6 +3200,7 @@ mod tests {
                             key: "angle".to_string(),
                             enabled: true,
                             length: None,
+                            range: None,
                             check: None,
                         }),
                         step: [1.0, 10.0],

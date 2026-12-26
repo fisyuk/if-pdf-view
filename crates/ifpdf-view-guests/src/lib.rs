@@ -407,6 +407,7 @@ pub mod look {
             key: "percent".to_string(),
             enabled: true,
             length: None,
+            range: None,
             check: None,
         }
     }

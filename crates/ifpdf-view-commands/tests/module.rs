@@ -1754,6 +1754,8 @@ struct Tint {
     declaration: wire::Declaration,
     /// The command of the field it answers with.
     runs: &'static str,
+    /// The range of that field.
+    range: Option<[f64; 2]>,
     /// The inks and the printing methods it was asked of, each with the percent told.
     asked: Asked,
 }
@@ -1814,6 +1816,7 @@ impl wire::Guest for Tint {
                     key: "percent".to_string(),
                     enabled: true,
                     length: None,
+                    range: self.range,
                     check: None,
                 };
                 Response::Content((name != BARE).then(|| wire::Content::Stepped {
@@ -1827,7 +1830,7 @@ impl wire::Guest for Tint {
 }
 
 /// Its maker, declaring the field for an opacity as `opens` says.
-fn tint(opens: bool, runs: &'static str) -> (GuestMaker, Asked) {
+fn tint(opens: bool, runs: &'static str, range: Option<[f64; 2]>) -> (GuestMaker, Asked) {
     let asked = Asked::default();
     let told = asked.clone();
     let make = move || -> Box<dyn wire::Guest> {
@@ -1844,6 +1847,7 @@ fn tint(opens: bool, runs: &'static str) -> (GuestMaker, Asked) {
                 ..shop("shop.tint")
             },
             runs,
+            range,
             asked: told.clone(),
         })
     };
@@ -1881,7 +1885,7 @@ fn an_extension_sets_an_inks_opacity() {
 
     assert_eq!(field(&open("tint-none", None), INK), None, "nobody to ask");
 
-    let (made, asked) = tint(true, TINT);
+    let (made, asked) = tint(true, TINT, None);
     let mut bench = open("tint", Some(made));
     let source = drawn(&bench);
     set(&mut bench, json!(60)).expect("set");
@@ -1920,7 +1924,7 @@ fn an_extension_sets_an_inks_opacity() {
         ("tint-100", true, 100),
         ("tint-undeclared", false, 60),
     ] {
-        let mut bench = open(name, Some(tint(opens, TINT).0));
+        let mut bench = open(name, Some(tint(opens, TINT, None).0));
         let before = drawn(&bench);
         set(&mut bench, json!(percent)).expect_err(name);
         assert!(bench.stopped("shop.tint").is_some(), "{name}");
@@ -1928,10 +1932,15 @@ fn an_extension_sets_an_inks_opacity() {
         assert_eq!(field(&bench, INK), None, "{name}");
     }
 
-    let bench = open("tint-foreign", Some(tint(true, "ink.kind").0));
-    assert_eq!(field(&bench, INK), None);
-    let why = bench.stopped("shop.tint").expect("stopped");
-    assert!(why.contains("ink.kind"), "{why}");
+    for (name, runs, range, told) in [
+        ("tint-foreign", "ink.kind", None, "ink.kind"),
+        ("tint-range", TINT, Some([180.0, -180.0]), "range"),
+    ] {
+        let bench = open(name, Some(tint(true, runs, range).0));
+        assert_eq!(field(&bench, INK), None, "{name}");
+        let why = bench.stopped("shop.tint").expect(name);
+        assert!(why.contains(told), "{why}");
+    }
 }
 
 /// the opacity a printing method brings, from the extension's side: what its effect
@@ -1944,7 +1953,7 @@ fn an_extension_sets_a_methods_opacity() {
         (bench.r.give_points(&mut bench.session)).expect("the points hold");
         bench
     };
-    let made = |opens| with(tint(opens, TINT).0);
+    let made = |opens| with(tint(opens, TINT, None).0);
     // The Printing Methods tab, asked of the session as the window asks it.
     let tab = |bench: &Bench| {
         let content = (bench.session).settings_content(SettingsTab::Methods, None);
@@ -1976,7 +1985,7 @@ fn an_extension_sets_a_methods_opacity() {
         assert_eq!(kept(&bench), json!([]), "{opens} {percent}");
     }
 
-    let (tinted, asked) = tint(true, TINT);
+    let (tinted, asked) = tint(true, TINT, None);
     let mut bench = with(tinted);
     for percent in [50, 60] {
         asked.lock().unwrap().clear();
@@ -1990,7 +1999,7 @@ fn an_extension_sets_a_methods_opacity() {
     }
 
     // Stopped by its answer, and the same call gives the tab without its door.
-    let bench = with(tint(true, "ink.kind").0);
+    let bench = with(tint(true, "ink.kind", None).0);
     let shown = tab(&bench);
     let why = bench.stopped("shop.tint").expect("stopped");
     assert!(why.contains("ink.kind"), "{why}");

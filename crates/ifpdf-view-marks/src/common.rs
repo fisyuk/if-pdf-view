@@ -206,6 +206,7 @@ pub(crate) fn percent_line(label: &str, value: f64, decimals: u8, set: &str) -> 
         key: "percent".to_string(),
         enabled: true,
         length: None,
+        range: None,
         check: None,
     }
 }

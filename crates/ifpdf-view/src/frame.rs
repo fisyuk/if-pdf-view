@@ -7345,6 +7345,7 @@ pub(crate) mod tests {
                             key: "percent".to_string(),
                             enabled: true,
                             length: None,
+                            range: None,
                             check: None,
                         },
                         wire::Content::Toggle {
@@ -14418,6 +14419,7 @@ pub(crate) mod tests {
                         key: "percent".to_string(),
                         enabled: true,
                         length: None,
+                        range: None,
                         check: None,
                     };
                     wire::Response::Content((name != Dye::BARE).then(|| wire::Content::Stepped {
@@ -15614,6 +15616,7 @@ pub(crate) mod tests {
             key: "long".to_string(),
             enabled: true,
             length: None,
+            range: None,
             check: None,
         }
     }
@@ -15676,6 +15679,36 @@ pub(crate) mod tests {
                 assert_eq!(field, 44.0, "{name}, {place}");
             }
         }
+    }
+
+    /// a field that takes negative numbers holds the longest of its range, whatever it shows;
+    /// one that takes none is as wide as with no range.
+    #[test]
+    fn a_field_holds_the_longest_number_of_its_range() {
+        let mut bench = bench(Arc::new(Stub), 720, 400);
+        let longest = widths(&mut bench, ["−180", "−180.0", "−180.00"]);
+        let texts = bench.shell.texts();
+        let laid = |within: Option<[f64; 2]>, places: u8| {
+            let mut content = amount_of(2.0);
+            if let Content::Amount {
+                range, decimals, ..
+            } = &mut content
+            {
+                (*range, *decimals) = (within, places);
+            }
+            let mut bound = Vec::new();
+            let built = crate::content::build(texts, &content, false, &mut bound);
+            Numbered::new(built, &bound, 400.0)
+        };
+        for (places, longest) in (0..).zip(longest) {
+            let inside = laid(Some([-180.0, 180.0]), places).inside();
+            assert!(inside >= longest, "{inside} for {longest}");
+            let none = laid(None, places).parts();
+            assert_eq!(laid(Some([0.0, 180.0]), places).parts(), none);
+        }
+        // A range with no end in practice leaves its label its place.
+        let endless = laid(Some([f64::MIN, f64::MAX]), 0);
+        assert!(endless.holds(), "{:?}", endless.parts());
     }
 
     /// a field grows under a long number typed into it, in the line it has: neither its

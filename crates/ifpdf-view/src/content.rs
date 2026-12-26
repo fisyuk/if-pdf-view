@@ -52,7 +52,7 @@ use masonry::theme::{DISABLED_TEXT_COLOR, ZYNC_800};
 use masonry::widgets::{Align, Button, Checkbox, CheckboxToggled, Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
-use crate::widgets::amount::{Amount, Typed, number};
+use crate::widgets::amount::{Amount, Typed, number, signed};
 use crate::widgets::choice::Choice;
 use crate::widgets::detail::{Detail, Lines};
 use crate::widgets::elided::Elided;
@@ -142,7 +142,7 @@ pub(crate) enum Bound {
     Slide(Invocation, String, f64),
     /// A number field of a tool's settings: Enter runs `run` with the typed number, at
     /// most `decimals` after its point, at `key`; a `length` as [`Bound::Entry`]'s. A number
-    /// outside a `range` runs nothing ([`Content::Stepped`]).
+    /// outside a `range` runs nothing, and one with a least below 0 takes a sign; none of a `length`.
     Amount {
         run: Invocation,
         key: String,
@@ -281,8 +281,8 @@ pub(crate) fn left(run: Invocation, key: String, text: String) -> Option<Invocat
 }
 
 /// An amount's invocation with its typed `text` at `key` (`Bound::Amount`): a number of at most
-/// `decimals` after its point, or a `length` ([`with_length`]); `None` where the text is not a
-/// number the field takes.
+/// `decimals` after its point, with a sign where the `range` has a least below 0, or a `length`
+/// ([`with_length`]); `None` where the text is not a number the field takes.
 pub(crate) fn amount(
     run: Invocation,
     key: String,
@@ -293,7 +293,9 @@ pub(crate) fn amount(
     match length {
         Some(length) => with_length(run, key, &length, text),
         None => {
-            let number = number(text, decimals)?;
+            let negative = range.is_some_and(|[least, _]| least < 0.0);
+            let read = if negative { signed } else { number };
+            let number = read(text, decimals)?;
             let within = range.is_none_or(|[least, most]| (least..=most).contains(&number));
             within.then(|| with_number(run, key, number)).flatten()
         }
@@ -418,15 +420,10 @@ pub(crate) fn entry_bound(texts: &Texts, content: &Content) -> Option<Bound> {
     })
 }
 
-/// A typed angle: a "-" or "−" before the number, [`number`]'s digits
-/// with at most two after the point, a "°" after it; −180 to 180. `None` for anything else.
+/// A typed angle: a [`signed`] number with at most two digits after
+/// the point, a "°" after it; −180 to 180. `None` for anything else.
 fn degrees(text: &str) -> Option<f64> {
-    let text = text.strip_suffix('°').unwrap_or(text).trim();
-    let (sign, rest) = match text.strip_prefix('-').or_else(|| text.strip_prefix('−')) {
-        Some(rest) => (-1.0, rest),
-        None => (1.0, text),
-    };
-    let angle = sign * number(rest, 2)?;
+    let angle = signed(text.strip_suffix('°').unwrap_or(text), 2)?;
     (-180.0..=180.0).contains(&angle).then_some(angle)
 }
 
@@ -487,11 +484,11 @@ fn amount_line(
         decimals,
         unit,
         tip,
-        run,
-        key,
         enabled,
+        range,
         length,
         check,
+        ..
     } = content
     else {
         return None;
@@ -505,6 +502,10 @@ fn amount_line(
         text(texts, unit),
         *enabled,
     );
+    let line = match range {
+        Some(range) if length.is_none() => line.within(*range, *decimals),
+        _ => line,
+    };
     let line = match check {
         Some((on, run)) => {
             let (line, check) = line.checked(*on, run.is_some());
@@ -516,37 +517,47 @@ fn amount_line(
     let line = if bare { line.bare() } else { line };
     bound.extend(line.tip().map(|id| (id, Bound::Tip)));
     let line = NewWidget::new(line);
-    let (run, key, decimals) = (run.clone(), key.clone(), *decimals);
-    let length = length.clone().map(|field| (field, unit_words(texts)));
-    let bind = Bound::Amount {
-        run,
-        key,
-        decimals,
-        length,
-        range: None,
-    };
-    bound.push((line.id(), bind));
+    bound.extend(amount_bound(texts, content).map(|bind| (line.id(), bind)));
     Some(line.erased())
 }
 
+/// The binding of a [`Content::Amount`]'s field; none of any other content.
+pub(crate) fn amount_bound(texts: &Texts, content: &Content) -> Option<Bound> {
+    let Content::Amount {
+        decimals,
+        run,
+        key,
+        length,
+        range,
+        ..
+    } = content
+    else {
+        return None;
+    };
+    Some(Bound::Amount {
+        run: run.clone(),
+        key: key.clone(),
+        decimals: *decimals,
+        length: (length.clone()).map(|field| (field, unit_words(texts))),
+        range: range.filter(|_| length.is_none()),
+    })
+}
+
 /// The line of a [`Content::Stepped`]'s `amount`, as [`amount_line`], its field bound to its steps
-/// and its `range` too.
+/// too.
 fn stepped_line(
     texts: &Texts,
     amount: &Content,
-    (step, range): ([f64; 2], Option<[f64; 2]>),
+    step: [f64; 2],
     bare: bool,
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
     let line = amount_line(texts, amount, bare, bound);
     let line = line.unwrap_or_else(|| build(texts, amount, false, bound));
-    let field = bound.iter_mut().rev().find_map(|(id, bind)| match bind {
-        Bound::Amount { range, .. } => Some((*id, range)),
-        _ => None,
-    });
-    if let (Content::Amount { value, .. }, Some((field, limits))) = (amount, field) {
-        *limits = range;
-        bound.push((field, Bound::Stepped(*value, step)));
+    let mut fields = bound.iter().rev();
+    let field = fields.find(|(_, bind)| matches!(bind, Bound::Amount { .. }));
+    if let (Content::Amount { value, .. }, Some((field, _))) = (amount, field) {
+        bound.push((*field, Bound::Stepped(*value, step)));
     }
     line
 }
@@ -919,13 +930,8 @@ pub(crate) fn build(
                             } if at == 0 => {
                                 Some(setting_pick(texts, label, (options, *chosen), bound))
                             }
-                            Content::Stepped {
-                                amount,
-                                step,
-                                range,
-                            } => {
-                                let steps = (*step, *range);
-                                Some(stepped_line(texts, amount, steps, picks, bound))
+                            Content::Stepped { amount, step } => {
+                                Some(stepped_line(texts, amount, *step, picks, bound))
                             }
                             Content::Label(said) => {
                                 Some(NewWidget::new(Label::new(text(texts, said))).erased())
@@ -1115,11 +1121,7 @@ pub(crate) fn build(
             bound.push((slider.id(), Bound::Rail(run.clone(), key.clone(), *range)));
             NewWidget::new(SizedBox::new(slider).width(RAIL.px())).erased()
         }
-        Content::Stepped {
-            amount,
-            step,
-            range,
-        } => stepped_line(texts, amount, (*step, *range), false, bound),
+        Content::Stepped { amount, step } => stepped_line(texts, amount, *step, false, bound),
         Content::Link { label, tip, run } => {
             let link = NewWidget::new(Link::new(text(texts, label), text(texts, tip)));
             bound.push((link.id(), Bound::Run(run.clone())));

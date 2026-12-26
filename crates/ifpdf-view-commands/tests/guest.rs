@@ -4058,6 +4058,54 @@ fn a_picture_and_a_slider_out_of_place_stop_the_guest() {
     }
 }
 
+/// a number field's range that is not finite or has its least above its most stops the
+/// guest; one of a length is not read.
+#[test]
+fn a_range_no_number_is_in_stops_the_guest() {
+    let shown = |range: [f64; 2], length: Option<wire::LengthField>| {
+        let plain = || wire::Text::Plain(String::new());
+        shown_twice(wire::Content::Stepped {
+            amount: Box::new(wire::Content::Amount {
+                label: plain(),
+                value: 0.0,
+                decimals: 0,
+                unit: plain(),
+                tip: None,
+                run: wire::Invocation {
+                    id: "probe.go".to_string(),
+                    settings: json!({}),
+                },
+                key: "at".to_string(),
+                enabled: true,
+                length,
+                range: Some(range),
+                check: None,
+            }),
+            step: [1.0, 10.0],
+        })
+        .1
+    };
+    for range in [
+        [180.0, -180.0],
+        [f64::NAN, 180.0],
+        [-180.0, f64::NAN],
+        [f64::NEG_INFINITY, 180.0],
+        [-180.0, f64::INFINITY],
+    ] {
+        let why = shown(range, None).expect("stopped");
+        assert!(why.contains("range"), "{range:?}: {why}");
+    }
+    for range in [[-180.0, 180.0], [5.0, 5.0]] {
+        assert_eq!(shown(range, None), None, "{range:?}");
+    }
+    let length = wire::LengthField {
+        shown: wire::Unit::Millimeters,
+        decimals: [1, 3, 1],
+        key: "unit".to_string(),
+    };
+    assert_eq!(shown([180.0, -180.0], Some(length)), None, "a length");
+}
+
 /// The icons of a guest's answers are kept for the process, so they are bounded: 256 paths a
 /// guest, 4096 bytes a path; past them the generic icon, those kept before still shown, and
 /// another guest's not lost.

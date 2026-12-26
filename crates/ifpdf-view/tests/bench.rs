@@ -151,6 +151,7 @@ impl wire::Guest for Boards {
                     key: "long".to_string(),
                     enabled: true,
                     length: None,
+                    range: None,
                     check: None,
                 },
                 Content::Button {
@@ -517,6 +518,7 @@ impl wire::Guest for Sheet {
                     key: "long".to_string(),
                     enabled: true,
                     length: None,
+                    range: None,
                     check: None,
                 },
             ])))),
@@ -1034,8 +1036,11 @@ struct Stock {
     tab: Vec<bool>,
     /// Its panel and its panel's window hold [`lit`]'s row alone.
     lit: bool,
-    /// Its panel holds a field of this size alone, stepped by [`STEP`].
+    /// Its panel, the panel's window and its tab each hold a field of this size, stepped by [`STEP`],
+    /// the first two nothing else.
     stepped: Option<f64>,
+    /// The range of the field, then one of degrees.
+    range: Option<[f64; 2]>,
 }
 
 type Stocked = Arc<Mutex<Stock>>;
@@ -1132,12 +1137,18 @@ impl wire::Guest for Rolls {
                 about: "stock-name".to_string(),
                 ..Default::default()
             },
-            texts: vec![wire::TextTable {
-                language: "en".to_string(),
-                ftl: "stock-name = Rolls\npanel-stock-panel = Rolls\ntool-stock-tool = Rolls\n\
-                      command-stock-window = Rolls in Their Own Window\n"
-                    .to_string(),
-            }],
+            texts: vec![
+                wire::TextTable {
+                    language: "en".to_string(),
+                    ftl: "stock-name = Rolls\npanel-stock-panel = Rolls\ntool-stock-tool = Rolls\n\
+                          command-stock-window = Rolls in Their Own Window\n"
+                        .to_string(),
+                },
+                wire::TextTable {
+                    language: "ru".to_string(),
+                    ftl: "panel-stock-panel = Рулоны\n".to_string(),
+                },
+            ],
             commands: [
                 "ask", "grade", "light", "load", "save", "size", "table", "turn", "typed", "width",
                 "window",
@@ -1188,18 +1199,28 @@ impl wire::Guest for Rolls {
                 .collect(),
             chosen,
         };
+        let (of, unit) = match stock.range {
+            Some(_) => ("Turn", "°"),
+            None => ("Size", "mm"),
+        };
+        let range = stock.range;
         let size = |value| Content::Amount {
-            label: plain("Size"),
+            label: plain(of),
             value,
             decimals: 0,
-            unit: plain("mm"),
+            unit: plain(unit),
             tip: None,
             run: run("stock.size", json!({})),
             key: "size".to_string(),
             enabled: true,
             length: None,
+            range,
             check: None,
         };
+        let stepped = stock.stepped.map(|value| Content::Stepped {
+            amount: Box::new(size(value)),
+            step: STEP,
+        });
         let row = |label: &str, control| Content::Setting {
             label: plain(label),
             control: Box::new(control),
@@ -1229,13 +1250,7 @@ impl wire::Guest for Rolls {
             Request::Shape { .. } => return Ok(Response::Shape(wire::PointerShape::Cross)),
             Request::Options { .. } => vec![width(60, Some(stock.table)), size(40.0)],
             Request::Panel { .. } if stock.lit => vec![lit()],
-            Request::Panel { .. } => vec![match stock.stepped {
-                Some(value) => Content::Stepped {
-                    amount: Box::new(size(value)),
-                    step: STEP,
-                },
-                None => grade(stock.grade),
-            }],
+            Request::Panel { .. } => vec![stepped.unwrap_or_else(|| grade(stock.grade))],
             Request::SettingsTab { .. } => vec![
                 row(
                     "Stock list",
@@ -1245,7 +1260,7 @@ impl wire::Guest for Rolls {
                         enabled: true,
                     },
                 ),
-                row("Size", size(40.0)),
+                row(of, stepped.unwrap_or_else(|| size(40.0))),
                 row("Grade", grade(stock.grade)),
             ],
             Request::Window { .. } => {
@@ -1253,10 +1268,10 @@ impl wire::Guest for Rolls {
                     title: plain("Rolls"),
                     picture: None,
                     above: None,
-                    beside: Some(Content::List(vec![if stock.lit {
-                        lit()
-                    } else {
-                        width(5, None)
+                    beside: Some(Content::List(vec![match stepped {
+                        Some(stepped) => stepped,
+                        None if stock.lit => lit(),
+                        None => width(5, None),
                     }])),
                     status: None,
                 })));
@@ -1576,6 +1591,133 @@ fn a_stepped_field_by_its_keys() {
     let [up, up_by_shift] = STEP;
     let expected = [40.0 + up, 40.0 + up + up_by_shift].map(|size| vec![Some(size)]);
     assert_eq!(sizes, expected);
+}
+
+/// Where a panel's number field stands.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    Drawer,
+    Own,
+    Settings,
+}
+
+/// The sizes `stock.size` was run with since the last question.
+fn sizes(bench: &mut Bench) -> Vec<f64> {
+    let ran = bench.ran().into_iter();
+    let ran = ran.filter(|run| run.id == "stock.size");
+    ran.map(|run| run.settings["size"].as_f64().expect("a number"))
+        .collect()
+}
+
+/// A press on the field of the size in `place` with the size `from` in effect, then `text` typed and
+/// Enter, or the `keys`, each with Shift or not: the sizes run.
+fn in_field(
+    bench: &mut Bench,
+    place: Place,
+    from: f64,
+    text: &str,
+    keys: &[(Key, bool)],
+) -> Vec<f64> {
+    bench.run("stock.size", json!({ "size": from }));
+    bench.ran();
+    macro_rules! act {
+        ($window:expr) => {{
+            let window = &mut $window;
+            window.click(one(&window.find("stock.size", &json!({}))));
+            if !text.is_empty() {
+                window.type_text(text);
+                window.key(Key::Enter);
+            }
+            for (key, shift) in keys {
+                window.key_by(*key, *shift);
+            }
+        }};
+    }
+    match place {
+        Place::Drawer => act!(*bench),
+        Place::Own => act!(bench.panel_window(STOCK).expect("it is open")),
+        Place::Settings => act!(bench.settings().expect("it is open")),
+    }
+    sizes(bench)
+}
+
+/// The bench of a field of degrees of `range`, in every window it stands in.
+fn degrees(shared: &Stocked, range: Option<[f64; 2]>) -> Bench {
+    *shared.lock().unwrap() = Stock {
+        stepped: Some(10.0),
+        range,
+        ..Default::default()
+    };
+    let mut bench = stock(shared);
+    bench.run("app.settings", json!({ "tab": TAB }));
+    bench.run("stock.window", json!({ "on": true }));
+    bench
+}
+
+/// a field whose range has a least below 0 takes a number with a sign, of the range alone; a
+/// field of no range or of a least of 0 takes no sign.
+#[test]
+fn a_negative_number_typed() {
+    let shared = Stocked::default();
+    let turn = Some([-180.0, 180.0]);
+    for place in [Place::Drawer, Place::Own, Place::Settings] {
+        let mut bench = degrees(&shared, turn);
+        for (text, runs) in [
+            ("-45", vec![-45.0]),
+            ("−45", vec![-45.0]),
+            ("- 45", vec![-45.0]),
+            ("-0", vec![0.0]),
+            ("-181", vec![]),
+            ("181", vec![]),
+        ] {
+            let ran = in_field(&mut bench, place, 10.0, text, &[]);
+            assert_eq!(ran, runs, "{text:?}, {place:?}");
+        }
+        for range in [None, Some([0.0, 100.0])] {
+            let mut bench = degrees(&shared, range);
+            let ran = in_field(&mut bench, place, 10.0, "-45", &[]);
+            assert!(ran.is_empty(), "{range:?}, {place:?}: {ran:?}");
+        }
+    }
+}
+
+/// the steps of a field with a range go across 0 and stop at its ends, where they run
+/// nothing. A panel's own window gives its field no steps.
+#[test]
+fn steps_within_a_range() {
+    let shared = Stocked::default();
+    let [small, large] = STEP;
+    let (up, down) = ((Key::Up, false), (Key::Down, false));
+    let (far_up, far_down) = ((Key::Up, true), (Key::Down, true));
+    for place in [Place::Drawer, Place::Settings] {
+        let mut bench = degrees(&shared, Some([-180.0, 180.0]));
+        let ran = in_field(&mut bench, place, 1.0, "", &[down, down, up, up]);
+        let under = 1.0 - small;
+        assert_eq!(ran, [under, under - small, under, 1.0], "{place:?}");
+        for (from, keys, end) in [
+            (180.0 - large + 1.0, [far_up, up], 180.0),
+            (large - 180.0 - 1.0, [far_down, down], -180.0),
+        ] {
+            let ran = in_field(&mut bench, place, from, "", &keys);
+            assert_eq!(ran, [end], "{place:?}, from {from}");
+        }
+    }
+}
+
+/// a drawer's field of degrees at the end of its range and between, in both languages.
+#[test]
+fn pictures_of_a_negative_number() {
+    let shared = Stocked::default();
+    let mut bench = degrees(&shared, Some([-180.0, 180.0]));
+    bench.panel_window(STOCK).expect("it is open").close();
+    for language in ["en", "ru"] {
+        bench.run("app.language", json!({ "language": language }));
+        for size in [-180.0, -45.0] {
+            bench.run("stock.size", json!({ "size": size }));
+            let name = format!("bench_degrees_{}_{language}", -size);
+            bench.compare_section(STOCK, env!("CARGO_MANIFEST_DIR"), &name);
+        }
+    }
 }
 
 /// Settings › View's choice of the window for a file opened from outside View.

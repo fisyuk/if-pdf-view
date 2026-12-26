@@ -67,6 +67,15 @@ pub(crate) fn number(text: &str, decimals: u8) -> Option<f64> {
     number.is_finite().then_some(number)
 }
 
+/// A typed number with a sign or without: a "-" or "−" before a [`number`], spaces around; "-0"
+/// is 0.
+pub(crate) fn signed(text: &str, decimals: u8) -> Option<f64> {
+    match text.trim().strip_prefix(['-', '−']) {
+        Some(rest) => number(rest, decimals).map(|number| 0.0 - number),
+        None => number(text, decimals),
+    }
+}
+
 /// The field's least width for numbers of `decimals`: of two, "10.00"; of more, "0.3937".
 fn field(decimals: u8) -> f64 {
     match decimals {
@@ -78,7 +87,7 @@ fn field(decimals: u8) -> f64 {
 
 /// A value as its field shows it: at most one digit after a point, a whole one without it; of two
 /// `decimals` or more all of them, for there the zeros say how fine it is. With the decimal
-/// sign of the interface's language; [`number`] reads both back.
+/// sign of the interface's language, a negative one with "−", never "−0"; [`signed`] reads it back.
 pub(crate) fn shown(value: f64, decimals: u8) -> String {
     let text = format!("{value:.*}", usize::from(decimals));
     let text = if decimals < 2 && text.contains('.') {
@@ -86,8 +95,34 @@ pub(crate) fn shown(value: f64, decimals: u8) -> String {
     } else {
         &text
     };
-    language().numbers(text)
+    let text = match text.strip_prefix('-') {
+        Some(zero) if zero.bytes().all(|b| matches!(b, b'0' | b'.')) => zero.to_string(),
+        Some(rest) => format!("−{rest}"),
+        None => text.to_string(),
+    };
+    language().numbers(&text)
 }
+
+/// The greatest number a range's field is made wide for: past it a range has no end in practice,
+/// and a longer number widens its field by itself.
+const LONGEST: f64 = 9_999_999.0;
+
+/// Texts as wide as the widest number of a `range` with all its `decimals`: each end with every
+/// digit in the place of its own, for a "1" may be narrower than an "8".
+fn longest(range: [f64; 2], decimals: u8) -> Vec<String> {
+    let ends = range.map(|end| {
+        let end = end.clamp(-LONGEST, LONGEST);
+        let text = format!("{end:.*}", usize::from(decimals)).replace('-', "−");
+        language().numbers(&text)
+    });
+    let digits = |digit: char| {
+        ends.each_ref()
+            .map(|end| end.replace(DIGITS, &digit.to_string()))
+    };
+    DIGITS.into_iter().flat_map(digits).collect()
+}
+
+const DIGITS: [char; 10] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
 /// What the field says to the frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -175,6 +210,8 @@ pub(crate) struct Amount {
     /// The value in effect, as shown, and the least width of its field.
     given: String,
     field: f64,
+    /// The texts the least width is to hold too, until measured ([`Amount::within`]).
+    longest: Vec<String>,
     /// The width of the field that holds the value in effect, once measured.
     wants: Option<f64>,
     name: String,
@@ -224,10 +261,20 @@ impl Amount {
             cut: false,
             given,
             field: field(decimals),
+            longest: Vec::new(),
             wants: None,
             name,
             edit: None,
         }
+    }
+
+    /// The same of a field that takes the numbers of `range` alone: where they may be negative, never
+    /// narrower than the longest of them.
+    pub(crate) fn within(mut self, range: [f64; 2], decimals: u8) -> Amount {
+        if range[0] < 0.0 {
+            self.longest = longest(range, decimals);
+        }
+        self
     }
 
     /// The same with its name not shown, still its name for a screen reader: the short form of a
@@ -249,6 +296,7 @@ impl Amount {
             cut: true,
             given,
             field: COUNT,
+            longest: Vec::new(),
             wants: None,
             name,
             edit: None,
@@ -276,9 +324,18 @@ impl Amount {
         self.tip.as_ref().map_or(0.0, |_| TIP + tip::SIDE)
     }
 
+    /// The least width of the field, with the longest number of its range in it.
+    fn least(&mut self, ctx: &mut impl TextCtx) -> f64 {
+        for text in std::mem::take(&mut self.longest) {
+            self.field = self.field.max(holds(ctx, &text));
+        }
+        self.field
+    }
+
     /// The width of the field that holds the value in effect, never under the least one.
     fn wanted(&mut self, ctx: &mut impl TextCtx) -> f64 {
-        let (given, least) = (&self.given, self.field);
+        let least = self.least(ctx);
+        let given = &self.given;
         *(self.wants).get_or_insert_with(|| holds(ctx, given).max(least))
     }
 
@@ -387,7 +444,7 @@ impl Widget for Amount {
             None,
         );
         let field = match len_req {
-            LenReq::MinContent => self.field,
+            LenReq::MinContent => self.least(ctx),
             _ => self.wanted(ctx),
         };
         (label + self.tip_room() + field + AFTER + unit.get()).px()
@@ -397,7 +454,7 @@ impl Widget for Amount {
     /// beside the least of the rest, and is never under its least width.
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
         let typed = self.edit.as_ref().map_or(0.0, |edit| holds(ctx, edit));
-        let (wanted, least) = (self.wanted(ctx).max(typed), self.field);
+        let (wanted, least) = (self.wanted(ctx).max(typed), self.least(ctx));
         let (axis, none) = (Axis::Horizontal, LayoutSize::NONE);
         let tip = self.tip_room();
         let Some(name) = &mut self.label else {
@@ -571,7 +628,10 @@ impl Widget for Typed {
 
 #[cfg(test)]
 mod tests {
-    use super::number;
+    use ifpdf_view_commands::Language;
+
+    use super::{number, shown, signed};
+    use crate::content::set_language;
 
     /// a point or a comma with digits on one side alone reads as a number,
     /// the digits after it counted as before; a point alone, nothing, a sign or two points do not.
@@ -596,6 +656,39 @@ mod tests {
             ("4..5", 2),
         ] {
             assert_eq!(number(text, decimals), None, "{text:?} at {decimals}");
+        }
+    }
+
+    /// a number as its field shows it reads back to itself in both languages, a negative one
+    /// with "−", and one that rounds to 0 with no sign.
+    #[test]
+    fn a_negative_number_shown_reads_back() {
+        for language in [Language::RUSSIAN, Language::new("en")] {
+            set_language(language.clone());
+            for (value, decimals) in [
+                (-180.0, 0),
+                (-45.5, 1),
+                (-45.0, 2),
+                (-0.25, 2),
+                (-0.0, 0),
+                (0.0, 2),
+                (12.5, 1),
+            ] {
+                let text = shown(value, decimals);
+                assert_eq!(signed(&text, decimals), Some(value), "{text}, {language:?}");
+                assert_eq!(text.starts_with('−'), value < 0.0, "{text}");
+            }
+            for decimals in 0..3 {
+                let text = shown(-0.001, decimals);
+                assert_eq!(text, shown(0.0, decimals), "{language:?}");
+            }
+        }
+        for text in ["-0", "−0"] {
+            let zero = signed(text, 0).expect("a number");
+            assert!(zero == 0.0 && zero.is_sign_positive(), "{text}");
+        }
+        for text in ["--4", "4-", "-", "+4"] {
+            assert_eq!(signed(text, 0), None, "{text}");
         }
     }
 }

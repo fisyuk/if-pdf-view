@@ -629,13 +629,11 @@ pub enum Content {
     },
     /// An [`Content::Amount`] whose field steps the value in effect: with
     /// the focus in it, Up and Down by `step[0]`, with Shift by `step[1]`, each running the
-    /// field's command; everything else is the field's own. Of a `range`, from its least to its
-    /// most, a step stops at the end and runs nothing from there, and a number typed outside runs
-    /// nothing.
+    /// field's command; everything else is the field's own. Of its `range` a step stops at the end
+    /// and runs nothing from there.
     Stepped {
         amount: Box<Content>,
         step: [f64; 2],
-        range: Option<[f64; 2]>,
     },
     /// The zoom under the navigator: minus, a slider with its knob at `at`, 0 to 1, plus,
     /// then the zoom as a text; set in place.
@@ -873,6 +871,10 @@ pub enum Content {
         enabled: bool,
         /// A length: the field reads a unit typed after the number.
         length: Option<LengthField>,
+        /// The least and the most it takes: a number typed outside runs nothing. With a
+        /// least below 0 a "-" or "−" may stand before the number, and the field is wide enough for
+        /// the longest number of the range. With a `length` it is not read.
+        range: Option<[f64; 2]>,
         /// A checkbox in the label's place, the label its own:
         /// on or not, and what a click on it runs; with nothing to run it is disabled and shows
         /// its state, the field as `enabled` says.

@@ -87,6 +87,7 @@ fn fading_line(fading: u32, set: crate::CommandId) -> Content {
         key: "percent".to_string(),
         enabled: true,
         length: None,
+        range: None,
         check: None,
     }
 }

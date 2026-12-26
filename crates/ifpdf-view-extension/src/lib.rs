@@ -164,7 +164,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 19);
+pub const INTERFACE: (u16, u16) = (0, 20);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1123,6 +1123,12 @@ pub enum Content {
         key: String,
         enabled: bool,
         length: Option<LengthField>,
+        /// The least and the most the field takes: a number typed outside runs nothing, and the
+        /// value in effect shows again. With a least below 0 it takes a "-" or "−" before the
+        /// number, and is wide enough for the longest number of the range. None: any number of 0 or
+        /// more. One not finite, or with its least above its most, stops the guest. With a `length`
+        /// it is not read.
+        range: Option<[f64; 2]>,
         check: Option<(bool, Option<Invocation>)>,
     },
     Count {
@@ -1218,7 +1224,8 @@ pub enum Content {
         max: f64,
     },
     /// An [`Content::Amount`] whose field steps the value in effect: with the focus in it, Up and
-    /// Down by `step[0]`, with Shift by `step[1]`, each running the field's command.
+    /// Down by `step[0]`, with Shift by `step[1]`, each running the field's command. Of a `range` a
+    /// step stops at the end and runs nothing from there.
     Stepped {
         amount: Box<Content>,
         step: [f64; 2],

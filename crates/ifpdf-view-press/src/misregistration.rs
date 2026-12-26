@@ -176,6 +176,7 @@ impl Misregistration {
                     decimals: [Unit::Millimeters, Unit::Inches, Unit::Points].map(decimals),
                     key: "units".to_string(),
                 }),
+                range: None,
                 check: None,
             },
             Content::Note(of_unit("misregistration-between")),

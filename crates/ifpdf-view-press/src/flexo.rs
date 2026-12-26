@@ -281,6 +281,7 @@ fn checked(
         key: "percent".to_string(),
         enabled,
         length: None,
+        range: None,
         check,
     }
 }

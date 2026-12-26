@@ -554,11 +554,14 @@ impl Hosted {
             run,
             key,
             enabled,
+            length,
+            range,
             ..
         } = *amount
         else {
             return Err(wrong());
         };
+        fits::range(range, &length)?;
         if !enabled {
             return Ok(None);
         }
@@ -841,7 +844,6 @@ impl Hosted {
             W::Stepped { amount, step } => Content::Stepped {
                 amount: boxed(amount)?,
                 step,
-                range: None,
             },
             W::ZoomRow { at, text: label } => Content::ZoomRow {
                 at,
@@ -1029,6 +1031,7 @@ impl Hosted {
                 key,
                 enabled,
                 length,
+                range,
                 check,
             } => Content::Amount {
                 label: text(label)?,
@@ -1039,6 +1042,7 @@ impl Hosted {
                 run: run(invocation)?,
                 key,
                 enabled,
+                range: fits::range(range, &length)?,
                 length: length.map(|length| crate::LengthField {
                     shown: units(length.shown),
                     decimals: length.decimals,
