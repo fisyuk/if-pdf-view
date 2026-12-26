@@ -23,9 +23,7 @@ use ifpdf_view_commands::jobs::Wake;
 use ifpdf_view_commands::reopen::{Again, Reopen, WindowPlace};
 use ifpdf_view_commands::timing::Parts;
 use ifpdf_view_commands::updates::UpdateState;
-use ifpdf_view_commands::{
-    AppWindow, Chord, FilesIn, Invocation, Key, Mods, TextKey, WindowRequest,
-};
+use ifpdf_view_commands::{AppWindow, Chord, Invocation, Key, Mods, TextKey, WindowRequest};
 use ifpdf_view_drawing::EngineRender;
 use imaging_wgpu::wgpu;
 use masonry::app::RenderRootSignal;
@@ -49,7 +47,9 @@ use masonry_winit::winit::window::{
 
 use crate::frame::{self, Focus};
 use crate::menu::Platform;
+use crate::question::{Held, Question};
 use crate::renderer::{DrawnBy, WindowRenderer, no_picture, past_the_toolkit};
+use crate::shell::groups::{Came, Group};
 use crate::shell::{Input, OpenFrom, Shell, Turn};
 use crate::store::Store;
 use crate::view;
@@ -69,8 +69,8 @@ pub(crate) enum Signal {
     Bind,
     /// The windows to make for those of the run that ended for an update.
     Reopen(Again),
-    /// Paths that came together.
-    Paths(Vec<PathBuf>, OpenFrom),
+    /// Files that came together.
+    Paths(Came),
     /// The files of a copy of the program started beside this one, and where to say whether they
     /// are taken (`copies`). Dropped unanswered, it says they are not.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -116,6 +116,12 @@ pub(crate) enum Signal {
     /// first: masonry_winit 0.5.0 asks a redraw of every window its round noted, and panics for
     /// one closed in it.
     Close,
+    /// Close a window made for a file that did not open, as [`Signal::Close`], if its last opening
+    /// still has this number and it is not the last one.
+    CloseFailed(u64),
+    /// Close the question's window after its last answer, as [`Signal::Close`], but never as a No:
+    /// it stays for a group that came while the windows of those answered Yes opened.
+    CloseAnswered,
     /// Close the own window of a panel that is no longer to have one, by a round of its own as
     /// [`Signal::Close`]; not where a later command of the round before asked it open again.
     ///
@@ -133,6 +139,9 @@ pub(crate) enum Signal {
     /// The clipboard's text did not come for a paste (`platform::wayland`): told as `NotCopied`.
     #[cfg(target_os = "linux")]
     NotPasted,
+    /// The files of a drop could not be read (`platform::wayland`): told as `NotCopied`.
+    #[cfg(target_os = "linux")]
+    NotDropped,
     /// The clipboard's text for the field that asked for it.
     #[cfg(target_os = "linux")]
     Pasted(WidgetId, String),
@@ -238,6 +247,9 @@ const NOT_COPIED: &str = "clipboard.refused";
 /// The code of a paste whose text did not come.
 #[cfg(target_os = "linux")]
 const NOT_PASTED: &str = "clipboard.unread";
+/// The code of a drop whose files could not be read.
+#[cfg(target_os = "linux")]
+const NOT_DROPPED: &str = "drop.unread";
 
 /// How long a round a move owes waits at most: once the
 /// rounds before a redraw are made it waits for that redraw, and a window that is not on the screen may
@@ -480,6 +492,8 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             abouts: HashMap::new(),
             reports: HashMap::new(),
             updates: HashMap::new(),
+            questions: HashMap::new(),
+            question: Question::default(),
             panels: HashMap::new(),
             panel_places: HashMap::new(),
             helps: HashMap::new(),
@@ -791,7 +805,8 @@ impl Application {
         }
         // Where the toolkit draws, it has shown a later window itself.
         let windows = &self.driver.windows;
-        (self.driver.raised).retain(|id| windows.contains_key(id));
+        let question = self.driver.kinds.app(AppWindow::Question);
+        (self.driver.raised).retain(|id| windows.contains_key(id) || question == Some(*id));
         for id in self.driver.raised.clone() {
             self.signal(event_loop, id, Signal::Raise);
         }
@@ -885,8 +900,8 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         if !arguments.is_empty()
             && let Some(front) = self.driver.kinds.front()
         {
-            let paths = Signal::Paths(arguments, OpenFrom::CommandLine);
-            self.signal(event_loop, front, paths);
+            let came = Came::new(arguments, OpenFrom::CommandLine);
+            self.signal(event_loop, front, Signal::Paths(came));
         }
         // The files to open again are asked for by now.
         self.driver.shell.reopened_asked();
@@ -1116,7 +1131,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 let live = match action.downcast_ref::<Signal>() {
                     // Told in the front document window: the one that asked may be closed.
                     #[cfg(target_os = "linux")]
-                    Some(Signal::NotCopied | Signal::NotPasted) => kinds.front(),
+                    Some(Signal::NotCopied | Signal::NotPasted | Signal::NotDropped) => {
+                        kinds.front()
+                    }
                     Some(signal) => kinds.live(id, signal),
                     None => Some(id),
                 };
@@ -1156,7 +1173,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         for (handle, paths) in groups {
             match self.driver.handles.get(&handle) {
                 Some(&window) => {
-                    let signal = Signal::Paths(paths, OpenFrom::Drop);
+                    let signal = Signal::Paths(Came::new(paths, OpenFrom::Drop));
                     let event = MasonryUserEvent::AsyncAction(window, Box::new(signal));
                     self.state
                         .handle_user_event(event_loop, event, &mut self.driver);
@@ -1287,6 +1304,9 @@ struct Driver {
     reports: HashMap<WindowId, crate::report_window::State>,
     /// What the window of the updates keeps beside its widgets.
     updates: HashMap<WindowId, crate::update_window::State>,
+    /// The same of the question before many windows open, and the files it holds.
+    questions: HashMap<WindowId, crate::update_window::State>,
+    question: Question,
     /// What the Help window keeps beside its widgets; one at most.
     helps: HashMap<WindowId, crate::help_window::State>,
     /// What each panel's own window keeps beside its widgets.
@@ -1371,6 +1391,11 @@ impl Driver {
         }
         for request in requests {
             self.ask(request, ctx);
+        }
+        for (window, number) in self.shell.take_closings() {
+            if let Some(id) = self.masonry_window(window) {
+                send(&self.proxy, id, Signal::CloseFailed(number));
+            }
         }
         self.refresh(ctx);
         self.shoot(ctx);
@@ -1610,7 +1635,7 @@ impl Driver {
         true
     }
 
-    /// A failure of the clipboard told in the front document window.
+    /// A failure of the clipboard or of a drop told in the front document window.
     #[cfg(target_os = "linux")]
     fn refuse(&mut self, code: &'static str) {
         if let Some(window) = self.kinds.front_session() {
@@ -1768,6 +1793,18 @@ impl Driver {
             if self.titles.get(id) != Some(&title) {
                 ctx.window(*id).handle().set_title(&title);
                 self.titles.insert(*id, title);
+            }
+        }
+        for (id, state) in &mut self.questions {
+            let root = ctx.render_root(*id);
+            if let Some(documents) = self.question.documents() {
+                let language = self.shell.session().language();
+                let texts = (self.shell.texts(), &language);
+                crate::question::refresh(root, state, texts, documents);
+            }
+            crate::update_window::repaint(root, state, Instant::now());
+            if let Some(at) = crate::update_window::wake(state) {
+                self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
             }
         }
         for (id, state) in &mut self.abouts {
@@ -1973,7 +2010,21 @@ impl Driver {
                         crate::platform::reveal::reveal(path, failed);
                     }
                     Some(Asked::Close) => send(&self.proxy, id, Signal::Close),
-                    None => {}
+                    Some(Asked::Yes) | None => {}
+                }
+                return;
+            }
+            Some(Kind::App(AppWindow::Question)) => {
+                use crate::update_window::Asked;
+                let asked = (self.questions.get(&id))
+                    .and_then(|state| crate::update_window::act(state, (widget, &action)));
+                match asked {
+                    // With nothing left to ask it only closes.
+                    Some(Asked::Yes) if self.answer(true, ctx) => {
+                        send(&self.proxy, id, Signal::CloseAnswered);
+                    }
+                    Some(Asked::Close) => send(&self.proxy, id, Signal::Close),
+                    _ => {}
                 }
                 return;
             }
@@ -2176,37 +2227,89 @@ impl Driver {
         Some(made)
     }
 
-    /// Files opened from outside View, `front` the document window in front: there, or each in a window
-    /// of its own ([`Shell::parted`], [`Windows::for_files`]), which comes to the front, the last
-    /// one's staying there, on Linux by the activation `token`. No files, outside macOS: a window to
-    /// begin in, by the same rule.
-    fn open_outside(
+    /// Files that came together to the window `id`, every way in: each document to a window of its
+    /// own, or all to the window given to ([`Shell::group`]).
+    fn open_files(
         &mut self,
-        front: WindowId,
-        (paths, from): (&[PathBuf], OpenFrom),
+        id: WindowId,
+        mut came: Came,
+        token: Option<String>,
+        ctx: &mut DriverCtx<'_>,
+    ) {
+        let given = self.kinds.given(id, came.from);
+        let Some((id, window, from)) =
+            given.and_then(|(id, from)| Some((id, *self.windows.get(&id)?, from)))
+        else {
+            tracing::info!(
+                files = came.paths.len(),
+                "files for a window that is closed"
+            );
+            return;
+        };
+        came.from = from;
+        let group = self.shell.group(window, came);
+        if crate::question::is_asked_of(&group) {
+            self.question.ask(Held { window, group });
+            self.show_by(AppWindow::Question, token, ctx);
+        } else {
+            self.open_group(id, &group, token, ctx);
+        }
+    }
+
+    /// The question's answer; whether none is left to ask. The groups answered Yes then open, each
+    /// where it was given to, else at the front document window; the question's window is the
+    /// caller's to close.
+    fn answer(&mut self, yes: bool, ctx: &mut DriverCtx<'_>) -> bool {
+        if self.question.documents().is_none() {
+            return false;
+        }
+        let Some(groups) = self.question.answer(yes) else {
+            return false;
+        };
+        for Held { window, mut group } in groups {
+            let id = self.masonry_window(window).or_else(|| {
+                group.leave_tool();
+                self.kinds.front()
+            });
+            if let Some(id) = id {
+                self.open_group(id, &group, None, ctx);
+            }
+        }
+        true
+    }
+
+    /// Opens a group given to the document window `id`, the front one for files from outside View:
+    /// there, or in windows of their own ([`Windows::for_files`]), each coming to the front, the last
+    /// one's staying there, on Linux by the activation `token`.
+    fn open_group(
+        &mut self,
+        id: WindowId,
+        group: &Group,
         mut token: Option<String>,
         ctx: &mut DriverCtx<'_>,
     ) {
-        let macos = cfg!(target_os = "macos");
-        let none = !macos && paths.is_empty();
-        let parts = if none && self.shell.session().files_in() == FilesIn::NewWindow {
-            vec![Vec::new()]
-        } else {
-            self.shell.parted(paths)
+        let Some(&window) = self.windows.get(&id) else {
+            return;
         };
-        if parts.is_empty() {
-            if let Some(&window) = self.windows.get(&front).filter(|_| !none) {
-                self.shell.open_paths(window, paths, from);
-            }
+        let outside = group.from.outside();
+        let mut together = self.shell.open_here(window, group);
+        if group.parts.is_empty() {
+            self.shell.keep(together);
             // macOS brings the program forward itself.
-            if !macos {
-                self.bring_forward(front, token, ctx);
+            if outside && !cfg!(target_os = "macos") {
+                self.bring_forward(id, token, ctx);
             }
             return;
         }
-        let places = (self.kinds).for_files(parts.len(), |window| self.shell.is_empty(window));
-        for (at, (place, files)) in places.into_iter().zip(&parts).enumerate() {
-            let token = token.take_if(|_| at + 1 == parts.len());
+        if !outside {
+            // The new windows stand beside it.
+            self.set_front(id);
+        }
+        let count = group.parts.len();
+        let given = (!outside).then_some(id);
+        let places = (self.kinds).for_files(count, given, |window| self.shell.is_empty(window));
+        for (at, (place, files)) in places.into_iter().zip(&group.parts).enumerate() {
+            let token = token.take_if(|_| at + 1 == count);
             let taken = match place {
                 Some(id) => {
                     self.bring_forward(id, token, ctx);
@@ -2215,7 +2318,7 @@ impl Driver {
                 None => self.new_window(token, ctx),
             };
             let Some((id, window)) = taken else {
-                return;
+                break;
             };
             #[cfg(target_os = "windows")]
             if place.is_none() {
@@ -2227,10 +2330,10 @@ impl Driver {
             if let Some((held, _)) = &mut self.front_held {
                 *held = id;
             }
-            if !files.is_empty() {
-                self.shell.open_paths(window, files, from);
-            }
+            let (made, from) = (place.is_none(), group.from);
+            (self.shell).open_part(window, made, files, from, &mut together);
         }
+        self.shell.keep(together);
     }
 
     /// Brings a document window to the front with the focus, as far as the system lets this
@@ -2523,6 +2626,15 @@ impl Driver {
     /// there. The person's close brings no round of its own: where a command ran, a
     /// document window that remains is woken to show it.
     fn close(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
+        if self.questions.contains_key(&id) && self.question.documents().is_some() {
+            // No, whichever way the person closes it. The window stays for the next group that
+            // waits, filled anew by the round it is woken for: the title bar's button brings none.
+            if self.answer(false, ctx) {
+                self.close_app(id, ctx);
+            }
+            self.wake_after(true);
+            return;
+        }
         if matches!(self.kinds.kind(id), Some(Kind::App(_))) {
             let ran = self.take_typed(id, ctx);
             self.close_app(id, ctx);
@@ -2644,7 +2756,9 @@ impl Driver {
         } else if let Some(state) = self.reports.get_mut(&id) {
             crate::report_window::fronted(state, now);
             crate::report_window::wake(state)
-        } else if let Some(state) = self.updates.get_mut(&id) {
+        } else if let Some(state) =
+            (self.updates.get_mut(&id)).or_else(|| self.questions.get_mut(&id))
+        {
             crate::update_window::fronted(state, now);
             crate::update_window::wake(state)
         } else if let Some(state) = self.helps.get_mut(&id) {
@@ -2669,6 +2783,7 @@ impl Driver {
         self.abouts.remove(&id);
         self.reports.remove(&id);
         self.updates.remove(&id);
+        self.questions.remove(&id);
         // The pictures' thread ends with its state (`help_pictures::Runner`'s drop).
         self.helps.remove(&id);
         #[cfg(target_os = "linux")]
@@ -2684,9 +2799,22 @@ impl Driver {
     /// (unminimized, then focused); under Wayland, where neither works, made again unless it is
     /// the focused one.
     fn show(&mut self, app: AppWindow, ctx: &mut DriverCtx<'_>) {
+        self.show_by(app, None, ctx);
+    }
+
+    /// [`Driver::show`], on Linux by the activation `token` of the start that asked for it.
+    fn show_by(&mut self, app: AppWindow, token: Option<String>, ctx: &mut DriverCtx<'_>) {
         let wayland = self.wayland(ctx);
-        match self.kinds.show(app, wayland) {
-            Show::Make => self.make_app(app, ctx),
+        let mut show = self.kinds.show(app, wayland);
+        // The last of View's windows with the focus may stand behind another program's, whose
+        // start asks for it.
+        if let (Show::Nothing, Some(id)) = (&show, self.kinds.app(app))
+            && !ctx.window(id).handle().has_focus()
+        {
+            show = Show::Remake(id);
+        }
+        match show {
+            Show::Make => self.make_app(app, token, ctx),
             Show::Front(id) => {
                 let handle = ctx.window(id).handle();
                 handle.set_minimized(false);
@@ -2696,7 +2824,7 @@ impl Driver {
             Show::Remake(id) => {
                 self.take_typed(id, ctx);
                 self.close_app(id, ctx);
-                self.make_app(app, ctx);
+                self.make_app(app, token, ctx);
             }
             Show::Nothing => {}
         }
@@ -2704,7 +2832,8 @@ impl Driver {
 
     /// Makes an application window: its root, its size, the document window's base color; its
     /// handle bound at once (masonry_winit makes the winit window in `create_window`).
-    fn make_app(&mut self, app: AppWindow, ctx: &mut DriverCtx<'_>) {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn make_app(&mut self, app: AppWindow, token: Option<String>, ctx: &mut DriverCtx<'_>) {
         let language = self.shell.session().language();
         crate::content::set_language(language.clone());
         let id = WindowId::next();
@@ -2772,6 +2901,20 @@ impl Driver {
                     root.erased(),
                 )
             }
+            AppWindow::Question => {
+                let (root, state) = crate::question::root(Instant::now());
+                self.questions.insert(id, state);
+                // As a start's own window it comes to the front, once it is shown.
+                #[cfg(target_os = "windows")]
+                self.raised.push(id);
+                (
+                    self.identity.name.clone(),
+                    crate::update_window::SIZE,
+                    crate::update_window::MIN_SIZE,
+                    crate::settings_window::WINDOW,
+                    root.erased(),
+                )
+            }
             AppWindow::Help => {
                 let platform = ifpdf_view_commands::Platform::current();
                 let help = self.help;
@@ -2809,6 +2952,8 @@ impl Driver {
             .with_inner_size(LogicalSize::new(width, height))
             .with_min_inner_size(LogicalSize::new(least_width, least_height));
         let attributes = with_identity(attributes, &self.identity);
+        #[cfg(target_os = "linux")]
+        let attributes = with_token(attributes, token);
         #[cfg(target_os = "windows")]
         let attributes = self.hidden(id, attributes);
         ctx.create_window(NewWindow::new_with_id(id, attributes, root).with_base_color(base));
@@ -2938,9 +3083,9 @@ impl Driver {
                         }
                     });
                 }
-                Some(Kind::App(AppWindow::About | AppWindow::Report | AppWindow::Update))
-                    if chord == Chord::new(Mods::NONE, Key::Escape) =>
-                {
+                Some(Kind::App(
+                    AppWindow::About | AppWindow::Report | AppWindow::Update | AppWindow::Question,
+                )) if chord == Chord::new(Mods::NONE, Key::Escape) => {
                     send(&self.proxy, id, Signal::Close);
                 }
                 // The widgets of the Settings and the About window had the key first (Tab,
@@ -3470,6 +3615,18 @@ impl AppDriver for Driver {
                     self.shell.on_pressure(level);
                 }
                 Signal::Close => self.close(id, ctx),
+                Signal::CloseFailed(number) => {
+                    if let Some(&window) = self.windows.get(&id)
+                        && self.shell.closes(window, number)
+                    {
+                        self.close(id, ctx);
+                    }
+                }
+                Signal::CloseAnswered => {
+                    if self.questions.contains_key(&id) && self.question.documents().is_none() {
+                        self.close(id, ctx);
+                    }
+                }
                 Signal::ClosePanel => {
                     let Some(Kind::Panel(window, panel)) = self.kinds.kind(id) else {
                         return;
@@ -3559,6 +3716,8 @@ impl AppDriver for Driver {
                 #[cfg(target_os = "linux")]
                 Signal::NotPasted => self.refuse(NOT_PASTED),
                 #[cfg(target_os = "linux")]
+                Signal::NotDropped => self.refuse(NOT_DROPPED),
+                #[cfg(target_os = "linux")]
                 Signal::Field(asked, held) => {
                     self.field_took = self.field(id, (asked, held), ctx);
                     if !self.field_took {
@@ -3583,22 +3742,10 @@ impl AppDriver for Driver {
                     if !takes || told.is_err() {
                         return;
                     }
-                    let files = (&request.paths[..], OpenFrom::OpenUrls);
-                    self.open_outside(id, files, request.token, ctx);
+                    let came = Came::new(request.paths, OpenFrom::OpenUrls);
+                    self.open_files(id, came, request.token, ctx);
                 }
-                Signal::Paths(paths, OpenFrom::OpenUrls) => {
-                    self.open_outside(id, (&paths, OpenFrom::OpenUrls), None, ctx);
-                }
-                // The file manager of Linux gives all the files chosen to one start.
-                #[cfg(not(target_os = "macos"))]
-                Signal::Paths(paths, OpenFrom::CommandLine) => {
-                    self.open_outside(id, (&paths, OpenFrom::CommandLine), None, ctx);
-                }
-                Signal::Paths(paths, from) => {
-                    if let Some(&window) = self.windows.get(&id) {
-                        self.shell.open_paths(window, &paths, from);
-                    }
-                }
+                Signal::Paths(came) => self.open_files(id, came, None, ctx),
                 Signal::Run(invocation) => {
                     if let Some(&window) = self.windows.get(&id) {
                         self.shell.run(window, invocation);

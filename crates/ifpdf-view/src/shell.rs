@@ -4,7 +4,7 @@
 //! openings and pictures. A picture test drives these functions as the driver does, never a copy.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,13 +14,13 @@ use ifpdf_view_commands::jobs::{JobHandle, Jobs, Wake};
 use ifpdf_view_commands::timing::Graphics;
 use ifpdf_view_commands::{
     Aim, Arrangement, BACK, Button, Chord, CommandId, Content, DEEPER_ICON, DeeperShown, Display,
-    DocumentId, Error, FilePermission, FilesIn, HAND, Icon, Invocation, Key, KeyEvent, Language,
-    MAX_LEVEL, MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD,
-    PagePoint, PanelPlace, PanelView, PointerEvent, PointerKind, PointerShape, Popup, Registrar,
-    Reply, RunContext, SMOOTHING, Session, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag,
-    TextKey, Texts, Tool, ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units,
-    WINDOW_DRAWER, WindowId, WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS,
-    ZOOM_SET, Zoom, path_refused, visible_drawers, visible_sections,
+    DocumentId, Error, FilePermission, HAND, Icon, Invocation, Key, KeyEvent, Language, MAX_LEVEL,
+    MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD, PagePoint,
+    PanelPlace, PanelView, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply,
+    RunContext, SMOOTHING, Session, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey,
+    Texts, Tool, ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER,
+    WindowId, WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom,
+    path_refused, visible_drawers, visible_sections,
 };
 use ifpdf_view_drawing::{Render, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage};
 use serde_json::json;
@@ -30,6 +30,11 @@ use crate::picker::{Form, OwnSwatch, PickerInput, PickerShown, PickerState, Step
 use crate::platform::alt_hold::AltHold;
 use crate::pointer::Look;
 use crate::store::Store;
+
+#[path = "groups.rs"]
+pub(crate) mod groups;
+#[path = "record.rs"]
+pub(crate) mod record;
 
 /// The keys that show inks by place and one by one.
 fn ink_key(key: Key) -> bool {
@@ -55,6 +60,8 @@ fn ink_key(key: Key) -> bool {
 pub(crate) enum OpenFrom {
     CommandLine,
     Drop,
+    /// A drop on a window of the application that shows no document: as from outside View.
+    DropOutside,
     /// Files the system or another copy of the program gives the running one.
     OpenUrls,
     Dialog,
@@ -65,10 +72,18 @@ pub(crate) enum OpenFrom {
 }
 
 impl OpenFrom {
+    /// Whether the files come from outside View: no window of a document is given with them.
+    pub(crate) fn outside(self) -> bool {
+        matches!(
+            self,
+            OpenFrom::CommandLine | OpenFrom::DropOutside | OpenFrom::OpenUrls
+        )
+    }
+
     fn name(self) -> &'static str {
         match self {
             OpenFrom::CommandLine => "command line",
-            OpenFrom::Drop => "drop",
+            OpenFrom::Drop | OpenFrom::DropOutside => "drop",
             OpenFrom::OpenUrls if cfg!(target_os = "macos") => "application:openURLs:",
             OpenFrom::OpenUrls => "another copy",
             OpenFrom::Dialog => "dialog",
@@ -493,6 +508,10 @@ pub(crate) struct Shell {
     /// reads at the start.
     to_screen: HashMap<WindowId, (String, Instant, u64)>,
     requests: Vec<WindowRequest>,
+    /// The files opened together whose openings are not over, and the windows made for one that
+    /// failed, to be closed ([`record`]).
+    together: Vec<record::Together>,
+    closings: Vec<record::Closing>,
     /// Jobs a command started by `RunContext::spawn`, polled for their failures.
     started: Vec<JobHandle>,
     /// The heading of Messages the last press of a sign at the page asked for, and the count of
@@ -642,6 +661,8 @@ impl Shell {
             tiles: None,
             to_screen: HashMap::new(),
             requests: Vec::new(),
+            together: Vec::new(),
+            closings: Vec::new(),
             started: Vec::new(),
             headings: HashMap::new(),
             pickers: HashMap::new(),
@@ -1012,6 +1033,10 @@ impl Shell {
         self.headings.remove(&window);
         self.lent.remove(&window);
         self.wake_if_due();
+        // Files opened together with this window's are told of in the next round.
+        if !self.together.is_empty() {
+            (self.jobs.waker())();
+        }
     }
 
     /// The Settings window shows `tab` now, none once it is closed. A click on a tab runs no command,
@@ -1106,12 +1131,19 @@ impl Shell {
     /// Opens a path in `window` by `file.open` with `path`; the registration with the disk host
     /// happens in the opening job. A path that is not valid Unicode is refused with `open.path`.
     pub(crate) fn open_path(&mut self, window: WindowId, path: &Path, from: OpenFrom) {
-        self.bring_path(window, path, from, false);
+        // The refusal is the window's message already.
+        let _ = self.bring_path(window, path, from, false);
     }
 
     /// [`Shell::open_path`] of a file that comes by itself, or is brought to the window's document
-    /// (`onto_document`).
-    fn bring_path(&mut self, window: WindowId, path: &Path, from: OpenFrom, onto_document: bool) {
+    /// (`onto_document`); a refusal is given back too.
+    fn bring_path(
+        &mut self,
+        window: WindowId,
+        path: &Path,
+        from: OpenFrom,
+        onto_document: bool,
+    ) -> Result<(), Error> {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1126,11 +1158,12 @@ impl Shell {
                     true => Invocation::open_onto_document(text),
                     false => Invocation::open_path(text),
                 };
-                self.run(window, invocation);
+                self.try_run(window, invocation)
             }
             None => {
                 tracing::warn!(source = from.name(), file = %name, "opening refused: the path is not Unicode");
                 self.session.refuse(window, path_refused(path));
+                Err(path_refused(path))
             }
         }
     }
@@ -1155,73 +1188,10 @@ impl Shell {
         }
     }
 
-    /// Files opened together from outside View, parted among windows of their own by the setting "Open
-    /// Files In": each document alone, the first with the files that go to a command, its pair in
-    /// [`Shell::open_paths`]. No part where all go to the front window: by the setting, or with no
-    /// document among them, for a command acts on the one shown.
-    pub(crate) fn parted(&self, paths: &[PathBuf]) -> Vec<Vec<PathBuf>> {
-        let session = &self.session;
-        if session.files_in() == FilesIn::FrontWindow {
-            return Vec::new();
-        }
-        let command = |p: &PathBuf| session.goes_to_command(&p.to_string_lossy());
-        let plain = paths.iter().any(|p| !command(p));
-        let (documents, commands): (Vec<_>, Vec<_>) = paths
-            .iter()
-            .cloned()
-            .partition(|p| !command(p) || (!plain && session.opens(&p.to_string_lossy())));
-        let mut parts: Vec<_> = documents.into_iter().map(|path| vec![path]).collect();
-        if let Some(first) = parts.first_mut() {
-            first.extend(commands);
-        }
-        parts
-    }
-
     /// Whether a document window is empty: it shows no document, and none is being opened in it.
     pub(crate) fn is_empty(&self, window: WindowId) -> bool {
         let shows = |view: &ifpdf_view_commands::View| view.document().is_some() || view.opening();
         !self.session.view(window).is_some_and(shows)
-    }
-
-    /// Paths that came together open the first; the rest are logged and ignored. A path
-    /// dropped on a window whose tool takes it runs what the tool asks instead.
-    pub(crate) fn open_paths(&mut self, window: WindowId, paths: &[PathBuf], from: OpenFrom) {
-        // A document and a file that goes to a command, given together, are a pair:
-        // the first document among them opens, then the first such file goes to its
-        // command, which acts on it. A file with both uses is the document only where no other is
-        // and the group is not dropped on one.
-        let session = &self.session;
-        let command = |p: &&PathBuf| session.goes_to_command(&p.to_string_lossy());
-        let both = |p: &&PathBuf| command(p) && session.opens(&p.to_string_lossy());
-        let onto = from == OpenFrom::Drop && !self.is_empty(window);
-        let plain = paths.iter().find(|p| !command(p));
-        let document = plain.or_else(|| paths.iter().find(|p| !onto && both(p)));
-        let given = (paths.iter())
-            .find(|p| command(p) && (plain.is_some() || !both(p)))
-            .filter(|_| document.is_some());
-        let first = document.or_else(|| paths.first());
-        let first_onto = document.is_none() && first.as_ref().is_some_and(both);
-        let given_onto = given.as_ref().is_some_and(both);
-        if let Some(first) = first {
-            let check = self
-                .session
-                .check(window)
-                .filter(|_| from == OpenFrom::Drop);
-            let taken = (first.to_str()).and_then(|path| check?.takes(path));
-            match taken {
-                Some(run) => {
-                    self.run(window, run);
-                }
-                None => self.bring_path(window, first, from, first_onto),
-            }
-        }
-        if let Some(given) = given {
-            self.bring_path(window, given, from, given_onto);
-        }
-        let taken = |p: &&PathBuf| Some(*p) == first || Some(*p) == given;
-        for path in paths.iter().filter(|p| !taken(p)) {
-            tracing::info!(source = from.name(), file = %path.display(), "ignored: one opening per group of paths");
-        }
     }
 
     /// A key the focused widget left: the command of its chord, else the tool it picks,
@@ -2199,6 +2169,7 @@ impl Shell {
             None => true,
         });
         let ended = self.started.len() < running;
+        changed |= self.end_together();
         self.log();
         if self.ui_reclaim.swap(false, Ordering::AcqRel)
             && let Some(collect) = &self.collect
@@ -2218,6 +2189,7 @@ impl Shell {
                 break;
             }
         }
+        self.end_together();
         self.log();
     }
 
@@ -3165,6 +3137,7 @@ mod tests {
         use ifpdf_view_document::testing::made_csv;
         use serde_json::json;
 
+        use super::groups::Came;
         use super::{OpenFrom, Shell};
         use crate::view::tests::{File, Stub, three_pages};
 
@@ -3190,13 +3163,24 @@ mod tests {
             let id = "check.pick".to_string();
             shell.run(window, Invocation { id, settings });
         };
-        // What a drop or an opening of `path` from `from` ran: what ends at once is not seen
-        // (an opening may end in the poll of its own run).
-        let dropped = |shell: &mut Shell, path: &std::path::Path, from: OpenFrom| {
+        // What a drop or an opening of `paths` from `from` ran, and what was left out: what ends at
+        // once is not seen (an opening may end in the poll of its own run).
+        let together = |shell: &mut Shell, paths: &[&std::path::Path], from: OpenFrom| {
             shell.ran.clear();
-            shell.open_paths(window, &[path.to_path_buf()], from);
+            let paths = paths.iter().map(|path| path.to_path_buf()).collect();
+            let group = shell.group(window, Came::new(paths, from));
+            let mut kept = shell.open_here(window, &group);
+            // A file of the command line gets a window of its own but on macOS; this one stands
+            // for it.
+            for part in &group.parts {
+                shell.open_part(window, false, part, from, &mut kept);
+            }
             shell.settle();
-            std::mem::take(&mut shell.ran)
+            let left: Vec<_> = group.left.into_iter().map(|item| item.path).collect();
+            (std::mem::take(&mut shell.ran), left)
+        };
+        let dropped = |shell: &mut Shell, path: &std::path::Path, from: OpenFrom| {
+            together(shell, &[path], from).0
         };
         let text = |path: &std::path::Path| path.to_str().expect("a Unicode path").to_string();
         let loaded = |path: &std::path::Path| {
@@ -3232,6 +3216,23 @@ mod tests {
         pick(&mut shell, true);
         let pdf_dropped = dropped(&mut shell, pdf.path(), OpenFrom::Drop);
         assert_eq!(pdf_dropped, opened(pdf.path()), "a PDF");
+
+
+        for paths in [[&*lower, pdf.path()], [pdf.path(), &*lower]] {
+            pick(&mut shell, true);
+            let both = [loaded(&lower), opened(pdf.path())].concat();
+            assert_eq!(
+                together(&mut shell, &paths, OpenFrom::Drop),
+                (both, Vec::new()),
+                "{paths:?}"
+            );
+        }
+        pick(&mut shell, true);
+        assert_eq!(
+            together(&mut shell, &[&*lower, &*upper], OpenFrom::Drop),
+            (loaded(&lower), vec![upper.clone()]),
+            "two curves"
+        );
         pick(&mut shell, false);
         let off = dropped(&mut shell, &lower, OpenFrom::Drop);
         assert_eq!(off, opened(&lower), "the tool off");
@@ -3240,6 +3241,9 @@ mod tests {
 
     /// what runs for files that come together, by where they come from and what the window
     /// shows, `.both` with a command and a reader, `.plan` with a command alone.
+    ///
+    /// which of them get windows of their own and which are left out. Defect: a group
+    /// replaces a document, a window gets two command files, a path falls out of every place.
     #[test]
     fn a_file_with_two_uses_among_those_that_come() {
         use std::path::PathBuf;
@@ -3249,8 +3253,9 @@ mod tests {
         use ifpdf_view_extension as wire;
         use serde_json::json;
 
-        use super::OpenFrom::{CommandLine, Drop};
+        use super::OpenFrom::{CommandLine, Dialog, Drop, OpenUrls};
         use super::Shell;
+        use super::groups::{Came, Group, Item};
         use crate::view::tests::{File, Stub, three_pages};
 
         /// Both formats and the command; its reader waits while the lock is held.
@@ -3313,37 +3318,120 @@ mod tests {
             Document,
             Opening,
         }
-        // The files of the rows are not there: what runs is told by their names alone.
-        let alone = |name: &str| Invocation::open_path(name);
+        // The files of the rows, of which `a.pdf` alone is there: a command file beside a document
+        // that failed is not given.
+        let pdf = File::new("two-uses", &three_pages());
+        let folder = pdf.path().parent().expect("its folder");
+        std::fs::write(folder.join("a.pdf"), three_pages()).expect("written");
+        let alone = |name: &str| Invocation::open_path(&folder.join(name).to_string_lossy());
         let onto = |name: &str| Invocation {
             id: "file.open".to_string(),
-            settings: json!({ "path": name, "onto_document": true }),
+            settings: json!({ "path": folder.join(name), "onto_document": true }),
         };
         let (both, plan) = ("b.both", "d.plan");
-        let rows = [
-            (Drop, Shows::Nothing, vec![both], vec![alone(both)]),
-            (Drop, Shows::Document, vec![both], vec![onto(both)]),
-            (Drop, Shows::Opening, vec![both], vec![onto(both)]),
-            (CommandLine, Shows::Document, vec![both], vec![alone(both)]),
+        let three = ["a.pdf", "c.pdf", "e.pdf"];
+        // From where, on what, the files; what runs in the window, the files of each window of their
+        // own, those left out. By Open Files In = Front Window.
+        type Row<'a> = (
+            super::OpenFrom,
+            Shows,
+            &'a [&'a str],
+            Vec<Invocation>,
+            &'a [&'a [&'a str]],
+            &'a [&'a str],
+        );
+        let apart: &[&[&str]] = &[&["a.pdf"], &["c.pdf"], &["e.pdf"]];
+        let rows: [Row<'_>; 13] = [
+            (Drop, Shows::Nothing, &[both], vec![alone(both)], &[], &[]),
+            (Drop, Shows::Document, &[both], vec![onto(both)], &[], &[]),
+            (Drop, Shows::Opening, &[both], vec![onto(both)], &[], &[]),
+            (
+                CommandLine,
+                Shows::Document,
+                &[both],
+                vec![alone(both)],
+                &[],
+                &[],
+            ),
             (
                 CommandLine,
                 Shows::Nothing,
-                vec![both, "a.pdf"],
+                &[both, "a.pdf"],
                 vec![alone("a.pdf"), onto(both)],
+                &[],
+                &[],
             ),
             (
                 Drop,
                 Shows::Nothing,
-                vec![plan, both, "c.both"],
-                vec![alone(both), alone(plan)],
+                &[plan, both, "c.both"],
+                vec![],
+                &[&[both, plan], &["c.both"]],
+                &[],
             ),
             (
                 Drop,
                 Shows::Document,
-                vec![both, "c.both"],
+                &[both, "c.both"],
                 vec![onto(both)],
+                &[],
+                &["c.both"],
+            ),
+            (Drop, Shows::Nothing, &three, vec![], apart, &[]),
+            (Drop, Shows::Document, &three, vec![], apart, &[]),
+            (Dialog, Shows::Nothing, &three, vec![], apart, &[]),
+            (
+                OpenUrls,
+                Shows::Document,
+                &["a.pdf"],
+                vec![alone("a.pdf")],
+                &[],
+                &[],
+            ),
+            (
+                Drop,
+                Shows::Nothing,
+                &[plan, "a.pdf", "e.plan"],
+                vec![alone("a.pdf"), alone(plan)],
+                &[],
+                &["e.plan"],
+            ),
+            (
+                Drop,
+                Shows::Document,
+                &[plan, both],
+                vec![alone(plan)],
+                &[],
+                &[both],
             ),
         ];
+        let paths = |names: &[&str]| -> Vec<PathBuf> {
+            names.iter().map(|name| folder.join(name)).collect()
+        };
+        let plain = |items: &[Item]| -> Vec<PathBuf> {
+            items.iter().map(|item| item.path.clone()).collect()
+        };
+        let parts = |group: &Group| -> Vec<Vec<PathBuf>> {
+            group.parts.iter().map(|part| plain(part)).collect()
+        };
+        // Every path of the group, once for each place it stands in.
+        let places = |group: &Group| {
+            let mut all: Vec<PathBuf> = parts(group).concat();
+            all.extend(group.tool.iter().map(|(item, _)| item.path.clone()));
+            all.extend([plain(&group.here), plain(&group.left)].concat());
+            all.sort();
+            all
+        };
+        let sorted = |names: &[&str]| {
+            let mut all = paths(names);
+            all.sort();
+            all
+        };
+        let files_in = |shell: &mut Shell, window, word: &str| {
+            let id = "app.files".to_string();
+            let settings = json!({ "in": word });
+            shell.run(window, Invocation { id, settings });
+        };
 
         let lock = Arc::new(RwLock::new(()));
         let of = Arc::clone(&lock);
@@ -3357,12 +3445,12 @@ mod tests {
             .expect("the formats register");
         let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
             .expect("the shell starts");
-        let pdf = File::new("two-uses", &three_pages());
         let held = pdf.path().with_extension("both");
         std::fs::write(&held, b"held").expect("written");
-        for (from, shows, files, runs) in rows {
+        for (from, shows, files, runs, windows, left) in rows {
             let row = format!("{from:?}, {shows:?}, {files:?}");
             let window = shell.open_window();
+            files_in(&mut shell, window, "front-window");
             let holds = lock.write().expect("the lock");
             match shows {
                 Shows::Nothing => {}
@@ -3383,34 +3471,46 @@ mod tests {
             let empty = matches!(shows, Shows::Nothing);
             assert_eq!(shell.is_empty(window), empty, "{row}");
             shell.ran.clear();
-            let files: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
-            shell.open_paths(window, &files, from);
+            let group = shell.group(window, Came::new(paths(files), from));
+            assert_eq!(places(&group), sorted(files), "{row}: each path once");
+            let windows: Vec<_> = windows.iter().map(|names| paths(names)).collect();
+            assert_eq!(
+                (parts(&group), plain(&group.left)),
+                (windows, paths(left)),
+                "{row}"
+            );
+            shell.open_here(window, &group);
             assert_eq!(shell.ran, runs, "{row}");
             drop(holds);
             shell.settle();
         }
         std::fs::remove_file(&held).ok();
 
-        // From outside View, by "Open Files In": the files of each window, none for the front one.
-        type Parted<'a> = (&'a [&'a str], &'a [&'a [&'a str]]);
+        // From outside View, by "Open Files In": the files of each window, none for the front one;
+        // the setting speaks of one document.
+        type Parted<'a> = (&'a [&'a str], &'a [&'a [&'a str]], bool);
         let rows: [Parted<'_>; 5] = [
-            (&["a.pdf", "c.pdf"], &[&["a.pdf"], &["c.pdf"]]),
-            (&[both, "a.pdf", "c.pdf"], &[&["a.pdf", both], &["c.pdf"]]),
-            (&[plan, both, "c.both"], &[&[both, plan], &["c.both"]]),
-            (&[both], &[&[both]]),
+            (&["a.pdf", "c.pdf"], &[&["a.pdf"], &["c.pdf"]], true),
+            (
+                &[both, "a.pdf", "c.pdf"],
+                &[&["a.pdf", both], &["c.pdf"]],
+                true,
+            ),
+            (&[plan, both, "c.both"], &[&[both, plan], &["c.both"]], true),
+            (&[both], &[&[both]], false),
             // It acts on the document in front.
-            (&[plan], &[]),
+            (&[plan], &[], false),
         ];
-        let paths = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(PathBuf::from).collect() };
         let window = shell.open_window();
-        for (word, apart) in [("new-window", true), ("front-window", false)] {
-            let id = "app.files".to_string();
-            let settings = json!({ "in": word });
-            shell.run(window, Invocation { id, settings });
-            for (files, windows) in rows {
+        for (word, own) in [("new-window", true), ("front-window", false)] {
+            files_in(&mut shell, window, word);
+            for (files, windows, several) in rows {
+                let row = format!("{word}, {files:?}");
+                let group = shell.group(window, Came::new(paths(files), OpenUrls));
+                assert_eq!(places(&group), sorted(files), "{row}: each path once");
                 let windows: Vec<_> = windows.iter().map(|names| paths(names)).collect();
-                let parts = if apart { windows } else { Vec::new() };
-                assert_eq!(shell.parted(&paths(files)), parts, "{word}, {files:?}");
+                let windows = if own || several { windows } else { Vec::new() };
+                assert_eq!(parts(&group), windows, "{row}");
             }
         }
     }

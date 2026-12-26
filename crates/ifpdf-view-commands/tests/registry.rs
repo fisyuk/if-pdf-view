@@ -1068,6 +1068,13 @@ fn every_text_is_in_english_and_russian() {
         // Told by View on Linux when a copy or a paste fails.
         "error-clipboard-refused",
         "error-clipboard-unread",
+        // Told by View of files opened together, and on Linux of a drop not read.
+        "error-open-several",
+        "error-drop-unread",
+        "open-many-title",
+        "open-many-text",
+        "open-many-cancel",
+        "open-many-open",
         // What the engine left out.
         "status-omitted",
         "omitted-title",

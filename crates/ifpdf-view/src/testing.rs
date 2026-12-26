@@ -40,6 +40,7 @@ use crate::frame::{self, FrameRoot, FrameState, SIDE_SCROLL, Spot, frame, input_
 use crate::menu::Platform;
 use crate::panel_window::{self, PanelRoot};
 use crate::settings_window::{self, SettingsRoot};
+use crate::shell::groups::Came;
 use crate::shell::{FrameShown, Input, OpenFrom, Shell};
 use crate::store::Store;
 use crate::view::{self, Tree};
@@ -496,9 +497,22 @@ impl Bench {
         self.settle();
     }
 
-    /// The files of one drop on the window.
+    /// The files of one drop on the window. Of several documents each opens in a window of its own,
+    /// the first here if the window is empty.
     pub fn drop_files(&mut self, files: &[PathBuf]) {
-        self.shell.open_paths(self.window, files, OpenFrom::Drop);
+        let came = Came::new(files.to_vec(), OpenFrom::Drop);
+        let group = self.shell.group(self.window, came);
+        let mut together = self.shell.open_here(self.window, &group);
+        let mut empty = self.shell.is_empty(self.window);
+        for part in &group.parts {
+            let (window, made) = match std::mem::take(&mut empty) {
+                true => (self.window, false),
+                false => (self.shell.open_window(), true),
+            };
+            let from = OpenFrom::Drop;
+            (self.shell).open_part(window, made, part, from, &mut together);
+        }
+        self.shell.keep(together);
         self.settle();
     }
 

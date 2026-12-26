@@ -19,7 +19,7 @@ command-help-shortcuts = Горячие клавиши
     .description = Открыть в справке список горячих клавиш, разложенный по меню.
 
 command-file-open = Открыть…
-    .description = Открыть с диска PDF или другой файл, который читает View, в этом окне вместо текущего документа.
+    .description = Открыть с диска PDF или другой файл, который читает View: один файл откроется в этом окне вместо текущего документа, несколько — каждый в своём окне.
 command-file-recent-clear = Очистить меню
     .description = Очистить список недавних файлов в меню «Файл › Открыть недавние».
 menu-open-recent = Открыть недавние
@@ -1349,6 +1349,8 @@ error-update-interrupted = Установка прервана.
 # { $command }: команда для терминала.
 error-update-denied = Система не разрешает программе { $app } обновлять себя. Чтобы система спросила снова, выполните эту команду в терминале и нажмите «Повторить»: { $command }
 error-reopen-gone = Не удалось открыть снова: { $files }
+error-open-several = Не удалось открыть: { $files }
+error-drop-unread = Не удалось прочитать перетащенные файлы.
 error-browser-open = Не удалось открыть браузер. Адрес: { $address }
 error-clipboard-refused = Не удалось скопировать: системный буфер обмена не принял текст.
 error-clipboard-unread = Не удалось вставить: в буфере обмена нет текста.
@@ -1821,6 +1823,17 @@ report-pdf-canceled = PDF не отправлен.
 report-pdf-failed = PDF не отправлен: { $reason }
 report-failed = Не отправлено: { $reason }
 report-saved-pdf = Если файлом { $name } можно поделиться, добавьте его на странице загрузки сами.
+
+## The question before many windows open
+
+open-many-title = { $number ->
+    [one] Открыть { $number } документ?
+    [few] Открыть { $number } документа?
+   *[other] Открыть { $number } документов?
+}
+open-many-text = Каждый откроется в своём окне.
+open-many-cancel = Отмена
+open-many-open = Открыть
 
 ## The updates.
 update-sends = { $app } не передаёт никаких сведений о вас и ваших файлах.

@@ -12,6 +12,7 @@ use masonry_winit::winit::window::Window;
 
 use crate::app::{Signal, send};
 use crate::shell::OpenFrom;
+use crate::shell::groups::Came;
 
 /// A dialog over the window `over`.
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
@@ -116,8 +117,9 @@ fn answer(
     }
 }
 
-/// Asks for a PDF for `window`, or a file of one of the `formats` extensions read, each a name and
-/// its file extensions, in capitals too; a chosen path comes back as `Signal::Paths`.
+/// Asks for PDFs for `window`, or files of the `formats` extensions read, each a name and its file
+/// extensions, in capitals too; the chosen paths come back together as `Signal::Paths`, in the
+/// order the system gives them.
 pub(crate) fn choose(
     proxy: EventLoopProxy,
     window: WindowId,
@@ -125,13 +127,14 @@ pub(crate) fn choose(
     formats: &[(&str, &[String])],
 ) {
     let (name, patterns) = openable(formats, cfg!(target_os = "linux"));
-    let dialog = over_window(over).add_filter(name, &patterns).pick_file();
+    let dialog = over_window(over).add_filter(name, &patterns).pick_files();
     let spawned = std::thread::Builder::new()
         .name("file dialog".to_string())
         .spawn(move || {
-            if let Some(file) = pollster::block_on(dialog) {
-                let paths = vec![file.path().to_path_buf()];
-                send(&proxy, window, Signal::Paths(paths, OpenFrom::Dialog));
+            if let Some(files) = pollster::block_on(dialog) {
+                let paths = files.iter().map(|file| file.path().to_path_buf()).collect();
+                let came = Came::new(paths, OpenFrom::Dialog);
+                send(&proxy, window, Signal::Paths(came));
             }
         });
     if let Err(error) = spawned {

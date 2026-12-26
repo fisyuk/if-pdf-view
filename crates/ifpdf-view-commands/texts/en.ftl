@@ -19,7 +19,7 @@ command-help-shortcuts = Keyboard Shortcuts
     .description = Open the help at the list of hot keys, by menu.
 
 command-file-open = Open…
-    .description = Open a PDF, or another file that View reads, from a disk in the window, replacing the document it shows.
+    .description = Open a PDF, or another file that View reads, from a disk: one file replaces the document in the window, several open in a window each.
 command-file-recent-clear = Clear Menu
     .description = Forget the files listed in File › Open Recent.
 menu-open-recent = Open Recent
@@ -1353,6 +1353,8 @@ error-update-interrupted = The installation was interrupted.
 # { $command }: a command for the terminal.
 error-update-denied = Your system does not let { $app } update itself. To be asked again, run this in a terminal, then press Try Again: { $command }
 error-reopen-gone = Did not open again: { $files }
+error-open-several = Did not open: { $files }
+error-drop-unread = The dropped files could not be read.
 error-browser-open = The browser did not open. The address: { $address }
 error-clipboard-refused = Nothing was copied: the system's clipboard did not take the text.
 error-clipboard-unread = Nothing was pasted: the text did not come from the clipboard.
@@ -1824,6 +1826,16 @@ report-pdf-canceled = The PDF was not sent.
 report-pdf-failed = The PDF was not sent: { $reason }
 report-failed = Not sent: { $reason }
 report-saved-pdf = Add { $name } at the upload page yourself if you may share it.
+
+## The question before many windows open
+
+open-many-title = { $number ->
+    [one] Open { $number } document?
+   *[other] Open { $number } documents?
+}
+open-many-text = Each opens in a window of its own.
+open-many-cancel = Cancel
+open-many-open = Open
 
 ## The updates.
 update-sends = { $app } sends nothing about you or your files.

@@ -4,10 +4,14 @@
 //! that document shows ([`Registry::run_asked`]). Where another format opens files of that name too,
 //! the way the file comes decides, and which of the two is on:
 //! [`Session::goes_to_command`] and [`Session::opens`].
+//!
+//! What came of an opening, and of the file that waited for it, is told to who watches it
+//! ([`Session::watch`]): files opened together answer for each other.
+//!
 
 use super::{Session, WindowId};
 use crate::guest::Format;
-use crate::{Registry, RunContext};
+use crate::{Error, Registry, RunContext};
 
 /// A file and the format whose command it goes to.
 pub(crate) struct Given {
@@ -23,6 +27,8 @@ pub(crate) struct Waiting {
     /// The opening ended with its document shown.
     ready: bool,
     given: Given,
+    /// Who watches that opening: told what came of the file.
+    watch: Option<Watch>,
 }
 
 impl Waiting {
@@ -32,7 +38,93 @@ impl Waiting {
     }
 }
 
+/// The next opening of a window, watched from before it begins ([`Session::watch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watch(u64);
+
+/// What came of an opening watched.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Opening {
+    /// Not begun, or not over.
+    Runs,
+    Shown,
+    /// It failed for this reason, being the window's opening of this number
+    /// ([`Session::opening_number`]).
+    Failed(Error, u64),
+    /// The person's own act took its place: a stop, another file, a close.
+    Left,
+}
+
+/// What came of the file that waited for an opening watched.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WaitingFile {
+    Waits,
+    /// Its command refused it for this reason.
+    Refused(Error),
+    /// Given to its command, or dropped with the opening it waited for.
+    Over,
+}
+
+pub(crate) struct Watched {
+    watch: Watch,
+    window: WindowId,
+    /// The opening's generation, moved with it ([`Session::files_follow`]).
+    generation: u64,
+    ended: Option<Opening>,
+    refused: Option<Error>,
+}
+
 impl Session {
+    /// Watches the next opening of `window`, until [`Session::unwatch`].
+    pub fn watch(&mut self, window: WindowId) -> Watch {
+        self.next_watch += 1;
+        let watch = Watch(self.next_watch);
+        self.watched.push(Watched {
+            watch,
+            window,
+            generation: self.opening_number(window).unwrap_or_default() + 1,
+            ended: None,
+            refused: None,
+        });
+        watch
+    }
+
+    /// Watches it no more.
+    pub fn unwatch(&mut self, watch: Watch) {
+        self.watched.retain(|watched| watched.watch != watch);
+    }
+
+    /// The number of the window's last opening, which each opening and each stop raises.
+    pub fn opening_number(&self, window: WindowId) -> Option<u64> {
+        (self.views.get(&window)).map(|view| view.opening_generation)
+    }
+
+    /// What came of an opening watched; one watched no more was left.
+    pub fn opening_watched(&self, watch: Watch) -> Opening {
+        let Some(watched) = self.watched.iter().find(|watched| watched.watch == watch) else {
+            return Opening::Left;
+        };
+        let runs = || {
+            self.opening_number(watched.window)
+                .is_some_and(|now| now <= watched.generation)
+        };
+        match &watched.ended {
+            Some(ended) => ended.clone(),
+            None if runs() => Opening::Runs,
+            None => Opening::Left,
+        }
+    }
+
+    /// What came of the file given while an opening watched ran.
+    pub fn file_watched(&self, watch: Watch) -> WaitingFile {
+        let watched = self.watched.iter().find(|watched| watched.watch == watch);
+        match watched.and_then(|watched| watched.refused.clone()) {
+            Some(error) => WaitingFile::Refused(error),
+            None if self.given.iter().any(|file| file.watch == Some(watch)) => WaitingFile::Waits,
+            None => WaitingFile::Over,
+        }
+    }
+
     /// The format whose command a file of this name goes to, its extension on or not; none for a
     /// command the program leaves out.
     fn given_to(&self, name: &str) -> Option<&Format> {
@@ -77,9 +169,10 @@ impl Session {
         })
     }
 
-    /// The opening of a window ended: its waiting file is ready where the document shows, dropped
-    /// where the opening failed or was replaced.
-    pub(super) fn opening_ended(&mut self, window: WindowId, generation: u64, shown: bool) {
+    /// The opening of a window ended: told to who watches it. Its waiting file is ready where the
+    /// document shows, dropped where the opening failed or was replaced.
+    pub(super) fn opening_ended(&mut self, window: WindowId, generation: u64, ended: Opening) {
+        let shown = ended == Opening::Shown;
         self.given.retain_mut(|file| {
             if file.ready || file.window != window {
                 return true;
@@ -87,13 +180,24 @@ impl Session {
             file.ready = shown && file.generation == generation;
             file.ready
         });
+        for watched in &mut self.watched {
+            if (watched.window, watched.generation) == (window, generation) {
+                watched.ended.get_or_insert_with(|| ended.clone());
+            }
+        }
     }
 
-    /// The opening `from` of a window begins again as `to`: its files wait for that one.
+    /// The opening `from` of a window begins again as `to`: its files wait for that one, and who
+    /// watched it watches that one.
     pub(super) fn files_follow(&mut self, window: WindowId, from: u64, to: u64) {
         for file in &mut self.given {
             if file.window == window && file.generation == from {
                 file.generation = to;
+            }
+        }
+        for watched in &mut self.watched {
+            if (watched.window, watched.generation) == (window, from) {
+                watched.generation = to;
             }
         }
     }
@@ -124,12 +228,16 @@ impl RunContext<'_> {
             .map(|view| view.opening_generation);
         match opening {
             Some(generation) => {
+                let watch = (self.session.watched.iter())
+                    .find(|watched| (watched.window, watched.generation) == (window, generation))
+                    .map(|watched| watched.watch);
                 self.session.given.retain(|file| file.window != window);
                 self.session.given.push(Waiting {
                     window,
                     generation,
                     ready: false,
                     given,
+                    watch,
                 });
             }
             None => self.given = Some(given),
@@ -164,6 +272,12 @@ impl Registry {
             cx.window = of;
             ran = true;
             if let Err(error) = result {
+                tracing::warn!(file = %file.given.path, %error, "the command refused its file");
+                for watched in &mut cx.session.watched {
+                    if file.watch == Some(watched.watch) {
+                        watched.refused = Some(error.clone());
+                    }
+                }
                 cx.session.refuse(window, error);
             }
         }

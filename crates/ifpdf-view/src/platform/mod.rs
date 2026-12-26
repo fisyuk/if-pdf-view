@@ -41,11 +41,11 @@ pub(crate) fn sandbox() -> Option<ifpdf_view_commands::Sandbox> {
 
 /// The local paths of a `text/uri-list`: the path
 /// bytes of each `file:` URI whose host is empty or `localhost` (RFC 8089, section 2), and every
-/// other line for the log. Lines end in CRLF, LF accepted too; a line starting with `#` is a
+/// other line with the number of paths before it. Lines end in CRLF, LF accepted too; a line starting with `#` is a
 /// comment (RFC 2483, section 5); `%XX` is the byte XX, with no UTF-8 decoding and no `+` for a
 /// space (RFC 3986, 2.1).
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn uri_list_paths(bytes: &[u8]) -> (Vec<Vec<u8>>, Vec<String>) {
+pub(crate) fn uri_list_paths(bytes: &[u8]) -> (Vec<Vec<u8>>, Vec<(usize, String)>) {
     let mut paths = Vec::new();
     let mut ignored = Vec::new();
     for line in bytes.split(|&byte| byte == b'\n') {
@@ -55,7 +55,7 @@ pub(crate) fn uri_list_paths(bytes: &[u8]) -> (Vec<Vec<u8>>, Vec<String>) {
         }
         match local_path(line) {
             Some(path) => paths.push(path),
-            None => ignored.push(String::from_utf8_lossy(line).into_owned()),
+            None => ignored.push((paths.len(), String::from_utf8_lossy(line).into_owned())),
         }
     }
     (paths, ignored)
@@ -73,8 +73,14 @@ fn local_path(uri: &[u8]) -> Option<Vec<u8>> {
     if !(host.is_empty() || host.eq_ignore_ascii_case(b"localhost")) {
         return None;
     }
-    let mut decoded = Vec::with_capacity(path.len());
-    let mut bytes = path.iter();
+    decoded(path)
+}
+
+/// The bytes of a part of a URI; `None` for a `%` with no two digits after it.
+#[cfg(any(target_os = "linux", test))]
+fn decoded(part: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(part.len());
+    let mut bytes = part.iter();
     while let Some(&byte) = bytes.next() {
         if byte == b'%' {
             let high = hex(*bytes.next()?)?;
@@ -87,6 +93,17 @@ fn local_path(uri: &[u8]) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
+/// The name a message gives a URI that is no local file: its last part, decoded.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn uri_name(uri: &str) -> String {
+    let uri = uri.trim_end_matches('/');
+    let last = uri.rsplit('/').next().unwrap_or(uri);
+    decoded(last.as_bytes()).map_or_else(
+        || last.to_string(),
+        |name| String::from_utf8_lossy(&name).into_owned(),
+    )
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn hex(digit: u8) -> Option<u8> {
     char::from(digit)
@@ -96,7 +113,7 @@ fn hex(digit: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::uri_list_paths;
+    use super::{uri_list_paths, uri_name};
 
     /// a dropped name decoded byte for byte, a CR not kept, `+` not a space, and a remote
     /// file not taken as a local path.
@@ -134,9 +151,21 @@ mod tests {
         assert_eq!(
             ignored,
             vec![
-                "http://example.com/x.pdf".to_string(),
-                "file://otherhost/y.pdf".to_string()
+                (5, "http://example.com/x.pdf".to_string()),
+                (5, "file://otherhost/y.pdf".to_string())
             ]
         );
+    }
+
+    /// the name a message gives a file that is not on this computer. Defect: the
+    /// message shows a raw address.
+    #[test]
+    fn a_file_on_a_server_is_named_by_its_last_part() {
+        for (uri, name) in [
+            ("sftp://host/a%20b.pdf", "a b.pdf"),
+            ("smb://host/share/My%20Jobs/", "My Jobs"),
+        ] {
+            assert_eq!(uri_name(uri), name, "{uri}");
+        }
     }
 }

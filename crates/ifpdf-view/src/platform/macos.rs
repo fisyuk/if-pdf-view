@@ -20,6 +20,7 @@ use objc2_foundation::{MainThreadMarker, NSArray, NSURL};
 
 use crate::app::{Signal, send};
 use crate::shell::OpenFrom;
+use crate::shell::groups::Came;
 
 /// Where the paths go: the event loop's proxy and the window they open in.
 static TARGET: OnceLock<Mutex<(EventLoopProxy, WindowId)>> = OnceLock::new();
@@ -87,10 +88,7 @@ unsafe extern "C" fn open_urls(
     if let Some(target) = TARGET.get()
         && let Ok(target) = target.lock()
     {
-        send(
-            &target.0,
-            target.1,
-            Signal::Paths(paths, OpenFrom::OpenUrls),
-        );
+        let came = Came::new(paths, OpenFrom::OpenUrls);
+        send(&target.0, target.1, Signal::Paths(came));
     }
 }

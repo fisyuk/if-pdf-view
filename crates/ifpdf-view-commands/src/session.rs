@@ -141,6 +141,7 @@ pub mod timing;
 #[path = "trial.rs"]
 pub(crate) mod trial;
 
+use given::Opening;
 use schedule::{raise_composite, raise_picture};
 use timing::{JobLog, PollStages, Timing};
 
@@ -424,6 +425,9 @@ pub struct Session {
     remaking: HashMap<WindowId, u64>,
     /// The files that go to a command, given while their windows' documents opened.
     given: Vec<given::Waiting>,
+    /// The openings watched, and the number of the last watch.
+    watched: Vec<given::Watched>,
+    next_watch: u64,
     /// The PDF windows' trees of Objects.
     objects: objects::Objects,
     /// The folder of View's settings files; none without a store.
@@ -627,6 +631,8 @@ impl Session {
             remaking: HashMap::new(),
             objects: objects::Objects::default(),
             given: Vec::new(),
+            watched: Vec::new(),
+            next_watch: 0,
             settings_folder: None,
             views: HashMap::new(),
             running: Vec::new(),
@@ -3144,12 +3150,12 @@ impl Session {
                     let error = Error::new("job.panicked").arg("message", "not a document");
                     view.message = Some(error.clone());
                     self.document_line(window, Some(&error));
-                    self.opening_ended(window, generation, false);
+                    self.opening_ended(window, generation, Opening::Failed(error, generation));
                     return true;
                 }
             },
             Err(JobError::Stopped) => {
-                self.opening_ended(window, generation, false);
+                self.opening_ended(window, generation, Opening::Left);
                 return false;
             }
             Err(error) => {
@@ -3160,7 +3166,7 @@ impl Session {
                     unseen.told = lacks.map(|permission| (error.clone(), *permission));
                 }
                 self.document_line(window, Some(&error));
-                self.opening_ended(window, generation, false);
+                self.opening_ended(window, generation, Opening::Failed(error, generation));
                 return true;
             }
         };
@@ -3178,7 +3184,11 @@ impl Session {
         if installed {
             self.opened_recent(path.as_deref());
         }
-        self.opening_ended(window, generation, installed);
+        let ended = match installed {
+            true => Opening::Shown,
+            false => Opening::Left,
+        };
+        self.opening_ended(window, generation, ended);
         installed
     }
 
@@ -4497,6 +4507,8 @@ pub enum AppWindow {
     Update,
     /// The help: one per application, made or brought forward by `WindowRequest::Help`.
     Help,
+    /// The question before files opened together make many windows, made by the Window.
+    Question,
 }
 
 /// What a running command gets.

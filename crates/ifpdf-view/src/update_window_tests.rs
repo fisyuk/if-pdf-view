@@ -337,39 +337,50 @@ impl Bench {
     }
 
     fn head(&self) -> &str {
-        match self.lines().first() {
+        self.state.head()
+    }
+
+    fn buttons(&mut self) -> Vec<(String, Asked)> {
+        pressed(&mut self.harness, &self.state)
+    }
+}
+
+impl State {
+    /// The window's first line, its heading.
+    pub(crate) fn head(&self) -> &str {
+        match self.shown.as_ref().expect("shown").lines.first() {
             Some(Line::Head(text) | Line::Text(text)) => text,
             other => panic!("{other:?}"),
         }
     }
+}
 
-    /// Every button by the name a screen reader gets with what a screen reader's click on it asks.
-    fn buttons(&mut self) -> Vec<(String, Asked)> {
-        let ids: Vec<WidgetId> = self.state.bound.iter().map(|(id, _)| *id).collect();
-        let mut buttons = Vec::new();
-        // The tree is told with the picture.
-        self.harness.render();
-        let row = self.harness.access_node(BUTTONS).expect("the row's node");
-        let names = row.children().map(|node| node.label().unwrap_or_default());
-        let names: Vec<String> = names.collect();
-        assert_eq!(names.len(), ids.len());
-        for (id, name) in ids.into_iter().zip(names) {
-            self.harness.process_access_event(ActionRequest {
-                action: Action::Click,
-                target_tree: TreeId::ROOT,
-                target_node: id.to_raw().into(),
-                data: None,
-            });
-            let (action, widget) = self.harness.pop_action_erased().expect("a press");
-            let bounds = self.harness.get_widget_with_id(id).ctx().bounding_box();
-            assert!(
-                bounds.x1 <= SIZE.0 - MARGIN,
-                "{name} runs out of the window"
-            );
-            buttons.push((name, act(&self.state, (widget, &action)).expect("bound")));
-        }
-        buttons
+/// Every button by the name a screen reader gets with what a screen reader's click on it asks.
+pub(crate) fn pressed(harness: &mut TestHarness<Flex>, state: &State) -> Vec<(String, Asked)> {
+    let ids: Vec<WidgetId> = state.bound.iter().map(|(id, _)| *id).collect();
+    let mut buttons = Vec::new();
+    // The tree is told with the picture.
+    harness.render();
+    let row = harness.access_node(BUTTONS).expect("the row's node");
+    let names = row.children().map(|node| node.label().unwrap_or_default());
+    let names: Vec<String> = names.collect();
+    assert_eq!(names.len(), ids.len());
+    for (id, name) in ids.into_iter().zip(names) {
+        harness.process_access_event(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: id.to_raw().into(),
+            data: None,
+        });
+        let (action, widget) = harness.pop_action_erased().expect("a press");
+        let bounds = harness.get_widget_with_id(id).ctx().bounding_box();
+        assert!(
+            bounds.x1 <= SIZE.0 - MARGIN,
+            "{name} runs out of the window"
+        );
+        buttons.push((name, act(state, (widget, &action)).expect("bound")));
     }
+    buttons
 }
 
 fn run(id: &str) -> Asked {

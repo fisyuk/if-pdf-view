@@ -151,6 +151,7 @@ pub use session::deeper::{
     APP_DEEPER, APP_DEEPER_RETICLE, DEEPER_ICON, DEEPER_SIDE, DeeperShown, Reticle, TOOL_DEEPER,
 };
 pub use session::flexo::{FLEXO, FLEXO_GRAPH, FLEXO_PRINTS, FLEXO_RANGE};
+pub use session::given::{Opening, WaitingFile, Watch};
 pub use session::held_frame::FrameState;
 pub use session::meter::{
     Carried, Live, METER, METER_AREA, METER_CLEAR, METER_ICON, METER_LIVE, METER_MODE, METER_POINT,

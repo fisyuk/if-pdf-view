@@ -9,8 +9,8 @@ use ifpdf_host::Cancel;
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
     Around, Attendant, Attending, Content, DrawState, Error, FrameState, GuestMaker, Language,
-    Live, News, Origin, Overlay, PagePoint, PanelView, Pressure, Registrar, RunContext, Session,
-    Sign, Text, TextKey, ToolView, Turn, ViewExtension, WindowId, Zoom,
+    Live, News, Opening, Origin, Overlay, PagePoint, PanelView, Pressure, Registrar, RunContext,
+    Session, Sign, Text, TextKey, ToolView, Turn, ViewExtension, WindowId, Zoom,
 };
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{
@@ -2796,13 +2796,19 @@ fn an_opening_begins_again_with_the_new_settings() {
     let place = kept(&bench, "placed.wrapped");
     held.store(true, Ordering::SeqCst);
     let made = switches.made.load(Ordering::SeqCst);
+    let watch = bench.session.watch(w);
     bench.open(w, "a.wrapped", &file);
     bench.session.restore(w, &place);
     makes(&mut bench, made + 1);
+    let begun = bench.session.opening_number(w);
     anew(&mut bench, 80);
+    assert_ne!(bench.session.opening_number(w), begun, "it begins again");
+    // Who watched it watches on.
+    assert_eq!(bench.session.opening_watched(watch), Opening::Runs);
     held.store(false, Ordering::SeqCst);
     bench.settle();
     bench.settle();
+    assert_eq!(bench.session.opening_watched(watch), Opening::Shown);
     assert_eq!(bench.message(), None);
     assert_eq!(set_there(&bench, w), set_there(&bench, placed));
     assert_eq!(

@@ -179,18 +179,37 @@ impl<W: Copy + Eq> Windows<W> {
         self.order.last().copied()
     }
 
-    /// The windows for `files` files opened from outside View, each to have one of its own, in the
-    /// order given: the `empty` document windows, the front one first, then by when each was last in
-    /// front; `None`, a new one, for every file after those.
+    /// The document window that files brought to the window `id` go to, and how they count: a
+    /// panel's own window stands for its document's; on an application window they are from outside
+    /// View, for the front document window. `None` with the window gone.
+    pub(crate) fn given(&self, id: W, from: OpenFrom) -> Option<(W, OpenFrom)> {
+        match self.kind(id)? {
+            Kind::Document(_) => Some((id, from)),
+            Kind::Panel(session, _) => Some((self.document(session)?, from)),
+            Kind::App(_) => {
+                let from = match from {
+                    OpenFrom::Drop => OpenFrom::DropOutside,
+                    from => from,
+                };
+                Some((self.front()?, from))
+            }
+        }
+    }
+
+    /// The windows for `files` files that came together, each to have one of its own, in the order
+    /// given. Of files brought to a window (`given`): that one, if it is `empty`; another empty one
+    /// is not taken, for on Wayland it would stay behind.
+    /// Of files from outside View: the empty document windows, the front one first, then by when each
+    /// was last in front. `None`, a new one, for every file after those.
     pub(crate) fn for_files(
         &self,
         files: usize,
+        given: Option<W>,
         empty: impl Fn(SessionId) -> bool,
     ) -> Vec<Option<W>> {
-        let free =
-            self.order.iter().rev().copied().filter(
-                |id| matches!(self.kind(*id), Some(Kind::Document(session)) if empty(session)),
-            );
+        let free = (self.order.iter().rev().copied())
+            .filter(|id| given.is_none_or(|given| given == *id))
+            .filter(|id| matches!(self.kind(*id), Some(Kind::Document(session)) if empty(session)));
         free.map(Some)
             .chain(std::iter::repeat(None))
             .take(files)
@@ -207,13 +226,13 @@ impl<W: Copy + Eq> Windows<W> {
 
     /// The window a signal sent to `id` goes to. The files the system or another copy of the
     /// program gives go to the front document window, whichever they were sent to: the person
-    /// looks at that one, and the setting "Open Files In" is asked there
-    /// (`Driver::open_outside`). A wake and the memory pressure are the whole application's, sent
-    /// to the first window, a wake also to an event's own: they go to `id` while it is open, then
-    /// to the front document window. `None` with none open. Any other signal is its window's alone.
+    /// looks at that one, and the setting "Open Files In" is asked there (`Driver::open_files`).
+    /// A wake and the memory pressure are the whole application's, sent to the first window, a wake
+    /// also to an event's own: they go to `id` while it is open, then to the front document window.
+    /// `None` with none open. Any other signal is its window's alone.
     pub(crate) fn live(&self, id: W, signal: &Signal) -> Option<W> {
         match signal {
-            Signal::Paths(_, OpenFrom::OpenUrls) => self.front(),
+            Signal::Paths(came) if came.from == OpenFrom::OpenUrls => self.front(),
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             Signal::Given(..) => self.front(),
             Signal::Wake | Signal::Pressure(_) if self.kind(id).is_none() => self.front(),
@@ -347,6 +366,7 @@ mod tests {
     use super::{Closed, Fields, KeyRoute, Kind, Route, Show, Windows};
     use crate::app::Signal;
     use crate::shell::OpenFrom;
+    use crate::shell::groups::Came;
 
 
 
@@ -538,10 +558,10 @@ mod tests {
         let applications = [
             Signal::Wake,
             Signal::Pressure(Pressure::Warning),
-            Signal::Paths(Vec::new(), OpenFrom::OpenUrls),
+            Signal::Paths(Came::new(Vec::new(), OpenFrom::OpenUrls)),
         ];
         let own = [
-            Signal::Paths(Vec::new(), OpenFrom::Drop),
+            Signal::Paths(Came::new(Vec::new(), OpenFrom::Drop)),
             Signal::NotRevealed(String::new()),
         ];
         let live = |windows: &Windows<u32>, signals: &[Signal]| -> Vec<Option<u32>> {
@@ -577,7 +597,7 @@ mod tests {
         ];
         for (focused, front, step) in steps {
             windows.focus(focused);
-            let files = Signal::Paths(Vec::new(), OpenFrom::OpenUrls);
+            let files = Signal::Paths(Came::new(Vec::new(), OpenFrom::OpenUrls));
             assert_eq!(windows.live(d1, &files), Some(front), "{step}");
             for signal in [Signal::Wake, Signal::Pressure(Pressure::Warning)] {
                 assert_eq!(windows.live(d1, &signal), Some(d1), "{step}: {signal:?}");
@@ -585,9 +605,12 @@ mod tests {
         }
     }
 
-
-
-
+    ///
+    ///
+    ///
+    ///
+    /// The same files brought to a window. Defect: the first of a drop lands in another
+    /// window than the one dropped on, or a file opens in a window nobody sees.
     #[test]
     fn a_file_from_outside_takes_an_empty_window_or_a_new_one() {
         let mut session = Session::new(Arc::new(crate::view::tests::Stub));
@@ -634,7 +657,27 @@ mod tests {
                 windows.focus(focused);
             }
             let is_empty = |of| (sessions.iter()).any(|(id, one)| *one == of && empty.contains(id));
-            assert_eq!(windows.for_files(files, is_empty), places, "{row}");
+            assert_eq!(windows.for_files(files, None, is_empty), places, "{row}");
         }
+
+        let mut windows = Windows::new();
+        for (id, session) in sessions {
+            windows.add(id, Kind::Document(session));
+        }
+        windows.add(settings, Kind::App(AppWindow::Settings));
+        windows.add(panel, Kind::Panel(sessions[0].1, "acme.board"));
+        windows.focus(3);
+
+        let brought: [(&[u32], [Option<u32>; 2]); 2] =
+            [(&[1, 3], [Some(1), None]), (&[3], [None; 2])];
+        for (empty, places) in brought {
+            let is_empty = |of| (sessions.iter()).any(|(id, one)| *one == of && empty.contains(id));
+            assert_eq!(windows.for_files(2, Some(1), is_empty), places, "{empty:?}");
+        }
+        let given = |id| windows.given(id, OpenFrom::Drop);
+        assert_eq!(given(2), Some((2, OpenFrom::Drop)));
+        assert_eq!(given(panel), Some((1, OpenFrom::Drop)), "a panel of D1");
+        assert_eq!(given(settings), Some((3, OpenFrom::DropOutside)));
+        assert_eq!(given(9), None, "a window gone");
     }
 }

@@ -598,7 +598,9 @@ pub(crate) mod tests {
             let start = begin(channel, bounds, path("a"));
             let took = began.elapsed();
             assert!(took >= bounds.0 + bounds.1, "{took:?}");
-            assert!(took < Duration::from_secs(2), "{took:?}");
+            // Not until the copy wakes, which it does below: far above the bounds, as a loaded
+            // machine has taken 3.7 s.
+            assert!(took < Duration::from_secs(30), "{took:?}");
             assert!(matches!(start, Start::Stay(_)), "{start:?}");
             wake.send(()).expect("it sleeps");
             let took = told.recv_timeout(Duration::from_secs(10));

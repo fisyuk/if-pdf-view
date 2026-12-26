@@ -68,8 +68,9 @@ use wayland_client::{
 use crate::app::{Signal, send};
 use crate::clipboard::{Became, Seen, became};
 use crate::platform::display::{Entered, Output};
-use crate::platform::uri_list_paths;
+use crate::platform::{uri_list_paths, uri_name};
 use crate::shell::OpenFrom;
+use crate::shell::groups::Came;
 
 /// A file list.
 const URI_LIST: &str = "text/uri-list";
@@ -708,6 +709,7 @@ impl Worker {
                 if reading.bytes.len() > LIMIT {
                     tracing::warn!(window = ?reading.window, "a drop abandoned: its list is over 1 MiB");
                     abandon(connection, &reading.offer);
+                    send(&self.proxy, reading.window, Signal::NotDropped);
                     None
                 } else {
                     Some(reading)
@@ -717,6 +719,7 @@ impl Worker {
             Err(error) => {
                 tracing::warn!(window = ?reading.window, %error, "a drop abandoned: its pipe failed");
                 abandon(connection, &reading.offer);
+                send(&self.proxy, reading.window, Signal::NotDropped);
                 None
             }
         }
@@ -752,15 +755,17 @@ impl Worker {
             ignored = ignored.len(),
             "a drop"
         );
-        for line in &ignored {
+        for (_, line) in &ignored {
             tracing::info!(line = %line, "a dropped line ignored: not a local file");
         }
-        if !paths.is_empty() {
-            send(
-                &self.proxy,
-                reading.window,
-                Signal::Paths(paths, OpenFrom::Drop),
-            );
+        if !paths.is_empty() || !ignored.is_empty() {
+            let lost = ignored.iter().map(|(at, line)| (*at, uri_name(line)));
+            let came = Came {
+                paths,
+                lost: lost.collect(),
+                from: OpenFrom::Drop,
+            };
+            send(&self.proxy, reading.window, Signal::Paths(came));
         }
     }
 
@@ -948,6 +953,7 @@ impl Worker {
             Err(error) => {
                 tracing::warn!(%error, "a drop abandoned: no pipe");
                 offer.destroy();
+                send(&self.proxy, window, Signal::NotDropped);
                 return;
             }
         };
@@ -1025,9 +1031,11 @@ fn retrieve(proxy: EventLoopProxy, window: WindowId, key: &[u8]) {
                 ?window,
                 "a drop abandoned: the file transfer key is not text"
             );
+            send(&proxy, window, Signal::NotDropped);
             return;
         }
     };
+    let told = proxy.clone();
     let spawned = std::thread::Builder::new()
         .name("file transfer".to_string())
         .spawn(move || match retrieve_files(&key) {
@@ -1035,15 +1043,18 @@ fn retrieve(proxy: EventLoopProxy, window: WindowId, key: &[u8]) {
                 tracing::info!(?window, paths = files.len(), "a drop: the portal's files");
                 if !files.is_empty() {
                     let paths = files.into_iter().map(PathBuf::from).collect();
-                    send(&proxy, window, Signal::Paths(paths, OpenFrom::Drop));
+                    let came = Came::new(paths, OpenFrom::Drop);
+                    send(&proxy, window, Signal::Paths(came));
                 }
             }
             Err(error) => {
                 tracing::warn!(?window, %error, "a drop abandoned: the file transfer portal failed");
+                send(&proxy, window, Signal::NotDropped);
             }
         });
     if let Err(error) = spawned {
         tracing::warn!(?window, %error, "a drop abandoned: no thread for the portal");
+        send(&told, window, Signal::NotDropped);
     }
 }
 

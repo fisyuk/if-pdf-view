@@ -1,0 +1,603 @@
+//! What came of the files opened together, told once every opening of them is over:
+//! the files that did not open and those left out, in
+//! one message, and the windows made for a document that failed, which close.
+
+use ifpdf_view_commands::{Error, Opening, WaitingFile, Watch, WindowId};
+
+use super::Shell;
+
+/// The files opened together, from the first one's opening on.
+#[derive(Default)]
+pub(crate) struct Together {
+    pub(super) documents: Vec<Document>,
+    /// The file that goes to a command, on the first document or on the window's own.
+    pub(super) file: Option<CommandFile>,
+    /// The names left out, each by its place.
+    pub(super) left: Vec<(usize, String)>,
+}
+
+pub(super) struct Document {
+    pub(super) at: usize,
+    pub(super) name: String,
+    pub(super) window: WindowId,
+    /// The window was made for it.
+    pub(super) made: bool,
+    pub(super) watch: Watch,
+    /// Why its opening never began, and the number of the window's opening then.
+    pub(super) refused: Option<(Error, u64)>,
+}
+
+pub(super) struct CommandFile {
+    pub(super) at: usize,
+    pub(super) name: String,
+    /// Its command refused it at once.
+    pub(super) refused: Option<Error>,
+}
+
+/// A file that did not open: its place and name, and why, unless its document failed before it.
+struct Failed {
+    at: usize,
+    name: String,
+    error: Option<Error>,
+}
+
+/// The files of a [`Together`] that did not open, and the windows made for them with the numbers of
+/// their openings.
+type Ended = (Vec<Failed>, Vec<(WindowId, u64)>);
+
+/// A window made for a document that failed, to be closed while its opening has this number.
+pub(super) struct Closing {
+    window: WindowId,
+    number: u64,
+    /// The driver has it ([`Shell::take_closings`]).
+    sent: bool,
+}
+
+impl Document {
+    /// What came of it.
+    fn ended(&self, shell: &Shell) -> Opening {
+        match &self.refused {
+            Some((error, number)) => Opening::Failed(error.clone(), *number),
+            None => shell.session.opening_watched(self.watch),
+        }
+    }
+
+    pub(super) fn failed(&self, shell: &Shell) -> bool {
+        matches!(self.ended(shell), Opening::Failed(..))
+    }
+}
+
+impl Together {
+    /// Its files that did not open, and the windows made for them; `None` while one still opens.
+    fn ended(&self, shell: &Shell) -> Option<Ended> {
+        let (mut failed, mut made) = (Vec::new(), Vec::new());
+        for document in &self.documents {
+            match document.ended(shell) {
+                Opening::Runs => return None,
+                Opening::Shown | Opening::Left => {}
+                Opening::Failed(error, number) => {
+                    made.extend(document.made.then_some((document.window, number)));
+                    failed.push(Failed {
+                        at: document.at,
+                        name: document.name.clone(),
+                        error: Some(error),
+                    });
+                }
+            }
+        }
+        if let Some(file) = &self.file {
+            let first = self.documents.first();
+            let lost = first.is_some_and(|document| document.failed(shell));
+            let refused =
+                file.refused
+                    .clone()
+                    .or_else(|| match shell.session.file_watched(first?.watch) {
+                        WaitingFile::Refused(error) => Some(error),
+                        WaitingFile::Waits | WaitingFile::Over => None,
+                    });
+            let waits = |document: &Document| {
+                shell.session.file_watched(document.watch) == WaitingFile::Waits
+            };
+            if !lost && first.is_some_and(waits) {
+                return None;
+            }
+            if lost || refused.is_some() {
+                failed.push(Failed {
+                    at: file.at,
+                    name: file.name.clone(),
+                    error: refused,
+                });
+            }
+        }
+        Some((failed, made))
+    }
+}
+
+impl Shell {
+    /// Keeps the record of files opened together where they answer for each other: several
+    /// documents, a command file beside its document, or a file left out.
+    pub(crate) fn keep(&mut self, together: Together) {
+        let documents = together.documents.len();
+        let pair = documents > 0 && together.file.is_some();
+        if documents > 1 || pair || !together.left.is_empty() {
+            self.together.push(together);
+            self.end_together();
+        } else {
+            self.forget(&together);
+        }
+    }
+
+    fn forget(&mut self, together: &Together) {
+        for document in &together.documents {
+            self.session.unwatch(document.watch);
+        }
+    }
+
+    /// Ends each record whose openings are all over. Looked at every round: an opening the person
+    /// stopped or replaced ends without a word. Whether any ended.
+    pub(super) fn end_together(&mut self) -> bool {
+        let mut any = false;
+        for together in std::mem::take(&mut self.together) {
+            match together.ended(self) {
+                Some(ended) => {
+                    self.forget(&together);
+                    self.tell_together(together, ended);
+                    any = true;
+                }
+                None => self.together.push(together),
+            }
+        }
+        any
+    }
+
+    /// Says what did not open in the front one of the document windows that stay. Of the windows
+    /// `made` for documents that failed those that nothing has been opened in since close; with no
+    /// other left the front one stays.
+    fn tell_together(&mut self, together: Together, (failed, made): Ended) {
+        self.closings
+            .extend(made.into_iter().map(|(window, number)| Closing {
+                window,
+                number,
+                sent: false,
+            }));
+        let session = &self.session;
+        let windows = session.windows_by_front();
+        self.closings
+            .retain(|closing| session.opening_number(closing.window) == Some(closing.number));
+        let closes = |window: &WindowId| (self.closings.iter()).any(|it| it.window == *window);
+        let stays = windows.iter().rev().find(|window| !closes(window));
+        let Some(&front) = stays.or(windows.last()) else {
+            return;
+        };
+        self.closings.retain(|closing| closing.window != front);
+
+        let error = match (&failed[..], &together.left[..]) {
+            ([], []) => return,
+            (
+                [
+                    Failed {
+                        error: Some(error), ..
+                    },
+                ],
+                [],
+            ) => error.clone(),
+            _ => {
+                let mut names = together.left;
+                names.extend(failed.into_iter().map(|file| (file.at, file.name)));
+                names.sort_by_key(|(at, _)| *at);
+                let names: Vec<_> = names.into_iter().map(|(_, name)| name).collect();
+                Error::new("open.several").arg("files", names.join(", "))
+            }
+        };
+        tracing::info!(%error, "of files opened together some did not open");
+        self.session.refuse(front, error);
+    }
+
+    /// The windows to close that the driver does not know yet, each with the number
+    /// [`Shell::closes`] is to be asked with.
+    pub(crate) fn take_closings(&mut self) -> Vec<(WindowId, u64)> {
+        let new = self.closings.iter_mut().filter(|closing| !closing.sent);
+        new.map(|closing| {
+            closing.sent = true;
+            (closing.window, closing.number)
+        })
+        .collect()
+    }
+
+    /// Whether a window made for a document that failed closes now: nothing has been opened in it
+    /// since, and another document window is left, for the last one ends the program.
+    pub(crate) fn closes(&mut self, window: WindowId, number: u64) -> bool {
+        let of = |closing: &Closing| (closing.window, closing.number) == (window, number);
+        let asked = self.closings.iter().any(of);
+        self.closings.retain(|closing| !of(closing));
+        asked
+            && self.session.opening_number(window) == Some(number)
+            && self.session.windows().len() > 1
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, RwLock};
+
+    use ifpdf_view_commands::{Error, Invocation, Origin, Registrar, ViewExtension, WindowId};
+    use ifpdf_view_extension as wire;
+    use serde_json::json;
+
+    use crate::shell::groups::{Came, Group};
+    use crate::shell::{OpenFrom, Shell};
+    use crate::view::tests::{File, Stub, three_pages};
+
+    /// Reads `.held` while the lock is not held, then refuses it; takes `.plan` by a command, which
+    /// refuses `no.plan`. How many files the command was given is counted.
+    struct Sample(Arc<RwLock<()>>, Arc<AtomicUsize>);
+
+    impl wire::Guest for Sample {
+        fn declare(&self) -> wire::Declaration {
+            let format = |extension: &str, gives| wire::FormatDecl {
+                id: format!("sample.{extension}"),
+                name: "Sample".to_string(),
+                extensions: vec![extension.to_string()],
+                starts: Vec::new(),
+                gives,
+            };
+            let id = "sample.load".to_string();
+            wire::Declaration {
+                about: wire::About {
+                    id: "sample".to_string(),
+                    ..Default::default()
+                },
+                commands: vec![wire::CommandDecl {
+                    id: id.clone(),
+                    settings: json!({
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } },
+                    }),
+                    output: json!({ "type": "object" }),
+                    ..Default::default()
+                }],
+                formats: vec![
+                    format("plan", wire::Gives::Command { id }),
+                    format("held", wire::Gives::Pages),
+                ],
+                ..Default::default()
+            }
+        }
+
+        fn handle(
+            &mut self,
+            _: &mut dyn wire::Reach,
+            request: wire::Request,
+        ) -> Result<wire::Response, wire::Failure> {
+            match request {
+                wire::Request::Run { settings, .. } => {
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                    let path = settings["path"].as_str().unwrap_or_default();
+                    match path.ends_with("no.plan") {
+                        true => Err(wire::Failure::new("none")),
+                        false => Ok(wire::Response::Output(json!({}))),
+                    }
+                }
+                wire::Request::Describe { .. } => {
+                    let _free = self.0.read();
+                    Err(wire::Failure::new("none"))
+                }
+                _ => Ok(wire::Response::Done),
+            }
+        }
+    }
+
+    /// A shell, and the folder of its files: `a` and `c` open, `b` and `d` are no PDF.
+    pub(crate) struct Bench {
+        pub(crate) shell: Shell,
+        folder: File,
+        lock: Arc<RwLock<()>>,
+        /// The files the command was given.
+        given: Arc<AtomicUsize>,
+        /// The window given to, then those made, in their order.
+        windows: Vec<WindowId>,
+    }
+
+    impl Bench {
+        /// Its first window shows `c.pdf`, or is empty.
+        pub(crate) fn new(shows: bool) -> Bench {
+            let folder = File::named("opened-together", "a.pdf", &three_pages());
+            for (name, bytes) in [
+                ("c.pdf", three_pages()),
+                ("b.pdf", b"wrong".to_vec()),
+                ("d.pdf", b"wrong".to_vec()),
+                ("s.held", b"held".to_vec()),
+            ] {
+                std::fs::write(folder.path().with_file_name(name), bytes).expect("written");
+            }
+            let lock = Arc::new(RwLock::new(()));
+            let given = Arc::new(AtomicUsize::new(0));
+            let of = (Arc::clone(&lock), Arc::clone(&given));
+            let mut registrar = Registrar::new();
+            (registrar.add(&ViewExtension)).expect("View's extension registers");
+            registrar
+                .guest_made(
+                    Origin::BuiltIn,
+                    Arc::new(move || Box::new(Sample(Arc::clone(&of.0), Arc::clone(&of.1)))),
+                )
+                .expect("the formats register");
+            let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+                .expect("the shell starts");
+            let windows = vec![shell.open_window()];
+            let mut bench = Bench {
+                shell,
+                folder,
+                lock,
+                given,
+                windows,
+            };
+            if shows {
+                bench.open(0, "c.pdf");
+                bench.shell.settle();
+            }
+            bench
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.folder.path().with_file_name(name)
+        }
+
+        fn open(&mut self, window: usize, name: &str) {
+            let path = self.path(name);
+            (self.shell).open_path(self.windows[window], &path, OpenFrom::Dialog);
+        }
+
+        /// Files dropped together on the first window, each of the windows made in front in turn.
+        fn drop(&mut self, files: &[&str], lost: &[(usize, &str)]) {
+            let paths = files.iter().map(|name| self.path(name)).collect();
+            self.drop_paths(paths, lost);
+        }
+
+        /// Files dropped on the first window, taken apart but not opened: it and the group.
+        pub(crate) fn group(&self, files: &[&str], lost: &[(usize, &str)]) -> (WindowId, Group) {
+            let paths = files.iter().map(|name| self.path(name)).collect();
+            self.group_of(paths, lost)
+        }
+
+        fn group_of(&self, paths: Vec<PathBuf>, lost: &[(usize, &str)]) -> (WindowId, Group) {
+            let lost = lost.iter().map(|(at, name)| (*at, name.to_string()));
+            let came = Came {
+                paths,
+                lost: lost.collect(),
+                from: OpenFrom::Drop,
+            };
+            (self.windows[0], self.shell.group(self.windows[0], came))
+        }
+
+        fn drop_paths(&mut self, paths: Vec<PathBuf>, lost: &[(usize, &str)]) {
+            let (given, group) = self.group_of(paths, lost);
+            let shell = &mut self.shell;
+            let mut empty = shell.is_empty(given);
+            let mut together = shell.open_here(given, &group);
+            for part in &group.parts {
+                let made = !std::mem::take(&mut empty);
+                if made {
+                    self.windows.push(shell.open_window());
+                }
+                let window = *self.windows.last().expect("a window");
+                shell.set_front(window);
+                shell.open_part(window, made, part, OpenFrom::Drop, &mut together);
+            }
+            shell.keep(together);
+        }
+
+        /// Every opening ended and every window closed that is to: which of [`Bench::windows`] are
+        /// left, each with its message.
+        fn end(&mut self) -> Vec<(usize, Option<Error>)> {
+            self.shell.settle();
+            let closings = self.shell.take_closings();
+            self.close(closings);
+            assert!(self.shell.together.is_empty(), "every record ended");
+            assert!(self.shell.closings.is_empty(), "every closing judged");
+            self.left()
+        }
+
+        fn close(&mut self, closings: Vec<(WindowId, u64)>) {
+            for (window, number) in closings {
+                if self.shell.closes(window, number) {
+                    self.shell.close_window(window);
+                }
+            }
+        }
+
+        fn left(&self) -> Vec<(usize, Option<Error>)> {
+            let windows = self.windows.iter().enumerate();
+            windows
+                .filter_map(|(at, window)| Some((at, self.shell.session().view(*window)?)))
+                .map(|(at, view)| (at, view.message().cloned()))
+                .collect()
+        }
+
+        /// What a window says of the file opened alone.
+        fn alone(&mut self, name: &str) -> Option<Error> {
+            let window = self.shell.open_window();
+            let path = self.path(name);
+            self.shell.open_path(window, &path, OpenFrom::Dialog);
+            self.shell.settle();
+            let view = self.shell.session().view(window);
+            let error = view.and_then(|view| view.message().cloned());
+            self.shell.close_window(window);
+            assert!(error.is_some(), "{name} does not open");
+            error
+        }
+
+        fn shows(&self, window: usize) -> Option<&str> {
+            (self.shell.session().view(self.windows[window])).and_then(|view| view.document_name())
+        }
+    }
+
+    fn several(files: &str) -> Option<Error> {
+        Some(Error::new("open.several").arg("files", files))
+    }
+
+    /// what is told of files opened together, and which windows close. Defects: a file
+    /// is lost in silence, or a failed one leaves an empty window, or its message in one that closes.
+    #[test]
+    fn what_did_not_open_is_told_once() {
+        let own = |name: &str| Bench::new(false).alone(name);
+        let (b, d) = (own("b.pdf"), own("d.pdf"));
+        assert_ne!(b, d, "each names its file");
+
+        // Whether the window given to shows a document, the files, those on a server; the windows
+        // left with their messages.
+        type Row<'a> = (
+            bool,
+            &'a [&'a str],
+            &'a [(usize, &'a str)],
+            Vec<(usize, Option<Error>)>,
+        );
+        let rows: [Row<'_>; 11] = [
+            (false, &["a.pdf", "c.pdf"], &[], vec![(0, None), (1, None)]),
+            (false, &["a.pdf", "b.pdf"], &[], vec![(0, b.clone())]),
+            (
+                false,
+                &["a.pdf", "b.pdf", "c.pdf", "d.pdf"],
+                &[],
+                vec![(0, None), (2, several("b.pdf, d.pdf"))],
+            ),
+            // The window that was there before stays, its own message in it.
+            (
+                false,
+                &["b.pdf", "a.pdf"],
+                &[],
+                vec![(0, b.clone()), (1, b.clone())],
+            ),
+            (
+                false,
+                &["a.pdf", "p.plan", "q.plan"],
+                &[],
+                vec![(0, several("q.plan"))],
+            ),
+            (
+                true,
+                &["a.pdf", "p.plan", "q.plan"],
+                &[],
+                vec![(0, several("q.plan"))],
+            ),
+            (false, &[], &[(0, "r.pdf")], vec![(0, several("r.pdf"))]),
+            (
+                false,
+                &["a.pdf", "b.pdf"],
+                &[(1, "r.pdf")],
+                vec![(0, several("r.pdf, b.pdf"))],
+            ),
+            (
+                false,
+                &["p.plan", "b.pdf"],
+                &[],
+                vec![(0, several("p.plan, b.pdf"))],
+            ),
+            (
+                false,
+                &["b.pdf", "p.plan", "a.pdf"],
+                &[],
+                vec![(0, b.clone()), (1, several("b.pdf, p.plan"))],
+            ),
+            (
+                false,
+                &["a.pdf", "b.pdf", "no.plan"],
+                &[],
+                vec![(0, several("b.pdf, no.plan"))],
+            ),
+        ];
+        for (shows, files, lost, left) in rows {
+            let mut bench = Bench::new(shows);
+            bench.drop(files, lost);
+            assert_eq!(
+                bench.end(),
+                left,
+                "{files:?}, {lost:?}, on a document {shows}"
+            );
+            let first = files.iter().find(|name| name.ends_with(".pdf"));
+            let runs = files.iter().any(|name| name.ends_with(".plan")) && first != Some(&"b.pdf");
+            let given = bench.given.load(Ordering::SeqCst);
+            assert_eq!(given, usize::from(runs), "{files:?}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut bench = Bench::new(false);
+            let name = bench.path("a.pdf");
+            let odd = name.with_file_name(std::ffi::OsStr::from_bytes(b"\xff.pdf"));
+            let error = Some(ifpdf_view_commands::path_refused(&odd));
+            bench.drop_paths(vec![name, odd], &[]);
+            assert_eq!(bench.end(), [(0, error)], "a name that is not Unicode");
+        }
+    }
+
+    /// the person acts while the files open. Defects: a stop is told as a failure, a
+    /// record waits for ever, a window closes with the person's document in it, the last window
+    /// closes and ends the program.
+    #[test]
+    fn the_persons_act_is_no_failure() {
+        let b = Bench::new(false).alone("b.pdf");
+        for closed in [false, true] {
+            let mut bench = Bench::new(false);
+            let lock = Arc::clone(&bench.lock);
+            let holds = lock.write().expect("the lock");
+            bench.drop(&["s.held", "b.pdf", "p.plan"], &[]);
+            let first = bench.windows[0];
+            if closed {
+                bench.shell.close_window(first);
+            } else {
+                let id = "view.draw.stop".to_string();
+                let settings = json!({});
+                bench.shell.run(first, Invocation { id, settings });
+            }
+            std::mem::drop(holds);
+            let left = if closed { 1 } else { 0 };
+            assert_eq!(bench.end(), [(left, b.clone())], "closed: {closed}");
+            assert_eq!(bench.given.load(Ordering::SeqCst), 0, "closed: {closed}");
+        }
+
+        // All fail, the window that was there before closed meanwhile.
+        let mut bench = Bench::new(true);
+        let lock = Arc::clone(&bench.lock);
+        let holds = lock.write().expect("the lock");
+        bench.drop(&["b.pdf", "s.held"], &[]);
+        bench.shell.close_window(bench.windows[0]);
+        std::mem::drop(holds);
+        assert_eq!(bench.end(), [(2, several("b.pdf, s.held"))]);
+
+        // Another file opened in the window of the failed one before the last opening ends.
+        let mut bench = Bench::new(false);
+        let lock = Arc::clone(&bench.lock);
+        let holds = lock.write().expect("the lock");
+        bench.drop(&["a.pdf", "b.pdf", "s.held"], &[]);
+        let failed = bench.windows[1];
+        for _ in 0..5000 {
+            bench.shell.poll();
+            let view = bench.shell.session().view(failed).expect("its window");
+            if view.message().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(bench.left()[1], (1, b.clone()), "its own message till then");
+        bench.open(1, "c.pdf");
+        std::mem::drop(holds);
+        let left = bench.end();
+        assert_eq!(left, [(0, None), (1, several("b.pdf, s.held"))]);
+        assert_eq!(bench.shows(1), Some("c.pdf"));
+
+        // And between the end and the closing.
+        let mut bench = Bench::new(false);
+        bench.drop(&["a.pdf", "b.pdf"], &[]);
+        bench.shell.settle();
+        let closings = bench.shell.take_closings();
+        assert_eq!(closings.len(), 1);
+        bench.open(1, "c.pdf");
+        bench.shell.settle();
+        bench.close(closings);
+        assert_eq!(bench.left(), [(0, b), (1, None)]);
+        assert_eq!(bench.shows(1), Some("c.pdf"));
+    }
+}

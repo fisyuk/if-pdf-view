@@ -1,7 +1,7 @@
 ---
 covers: cmd:file.open, cmd:dxf.background
 related: the-window, messages, settings
-words: open, load, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command
+words: open, load, several files, multiple files, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command
 ---
 # Opening a File
 
@@ -9,8 +9,8 @@ Open a PDF to view and check it, or a DXF drawing to look at it and measure it.
 
 ## How to use
 
-1. Choose {menu:file.open} and pick a PDF or a DXF drawing. Or drag the file from the desktop onto the window. A PDF can also be opened with View from your system's file manager.
-2. A file opened from View or dropped onto a window replaces the document the window shows. To keep both, open {cmd:window.new} first.
+1. Choose {menu:file.open} and pick a PDF or a DXF drawing, or several files at once. Or drag one file or several from the desktop onto the window. A PDF can also be opened with View from your system's file manager.
+2. One file opened from View or dropped onto a window replaces the document the window shows. To keep both, open {cmd:window.new} first. Several files opened together each get a window of their own, and no open document is replaced: the window you opened them from or dropped them on takes the first only if it is empty.
 3. To open a file you opened before, choose File › Open Recent and pick it from the list. {cmd:file.recent.clear} at the end of the list empties it.
 4. A large file shows its first page at once and grows sharper as it draws. {cmd:view.draw.stop} stops the drawing; the next change of the view draws again.
 
@@ -72,6 +72,9 @@ When {cmd:app.prepare} is on in {page:settings}, as it is at first, View draws t
 - A file opened from your system's file manager goes to the View that is running: it takes an empty window or a new one, and your document stays. To have it replace the document in the window in front, set Open Files In to Front Window in {page:settings}.
 - On Windows and Linux, when the running View does not answer, as when it hangs, the file opens after a few seconds in another View, in a window of its own.
 - A View run as administrator on Windows takes no files from the file manager: they open in another View.
+- Before more than ten documents open at once, View asks, for example “Open 11 documents?”. Open opens them all; Cancel or {key:Escape} opens none of them.
+- When some of the files opened together do not open, a message in the window in front names them after “Did not open:”. When just one file fails to open, the message gives the reason, as for a file opened alone.
+- While {check:view.flexo} is on, a curve file dropped together with documents goes to it, and the documents open as they do without the curve.
 - View never writes to the file it shows.
 - A file that cannot be opened gives a message in {panel:view.messages}, never a crash.
 - While a page waits for its tiles, a command that changes the view or acts on the page through a tool is refused with a message, and clicks and drags on the page do nothing. The menus, {page:settings}, other windows and closing the window work.

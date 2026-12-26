@@ -100,6 +100,7 @@ mod panel_window;
 mod picker;
 mod platform;
 mod pointer;
+mod question;
 mod renderer;
 mod report_window;
 mod reticle;

@@ -61,12 +61,14 @@ pub(crate) enum Asked {
     Copy(String),
     /// Show the file in its folder.
     Show(PathBuf),
+    /// Yes to the question of another window of this frame (`question.rs`).
+    Yes,
     Close,
 }
 
 /// A line of the window.
 #[derive(Clone, Debug, PartialEq)]
-enum Line {
+pub(crate) enum Line {
     Head(String),
     Text(String),
     /// A note over the buttons that wants to be read.
@@ -527,7 +529,11 @@ fn hand(reason: Reason) -> &'static str {
 }
 
 /// The window of `lines`, spoken as they stand unless `spoken` says it shorter.
-fn with(lines: Vec<Line>, buttons: Vec<(String, Asked)>, spoken: Option<String>) -> Model {
+pub(crate) fn with(
+    lines: Vec<Line>,
+    buttons: Vec<(String, Asked)>,
+    spoken: Option<String>,
+) -> Model {
     let spoken = spoken.unwrap_or_else(|| {
         let words = lines.iter().filter_map(|line| match line {
             Line::Head(text) | Line::Text(text) | Line::Note(text) => Some(text.as_str()),
@@ -624,7 +630,8 @@ pub(crate) fn refresh(
     show(tree, state, model);
 }
 
-fn show(tree: &mut impl Tree, state: &mut State, model: Model) {
+/// Shows `model` in the window: only what changed is made again.
+pub(crate) fn show(tree: &mut impl Tree, state: &mut State, model: Model) {
     let shown = state.shown.as_ref();
     if shown.is_none_or(|shown| shown.lines != model.lines) {
         tree.edit(BODY, |mut body| {
@@ -775,7 +782,7 @@ impl Widget for Spoken {
 
 #[cfg(test)]
 #[path = "update_window_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod width_tests {
