@@ -12,9 +12,9 @@ The {panel:view.inks} section lists the document's inks in print order and sets 
 1. Click an ink's eye to hide it, and the empty frame in its place to show it again.
 2. Right-click an ink to show it alone; right-click it again to bring back the inks shown before.
 3. To show one ink alone, press the digit of its place in the list, {key:Digit1} to {key:Digit9} unless you changed those keys; {cmd:ink.all} brings all inks back, {cmd:ink.alone.next} and {cmd:ink.alone.previous} go one by one.
-4. Turn on Show one ink in black to see the one ink shown as a gray film, darker where more ink.
+4. Turn on **Show one ink in black** to see the one ink shown as a gray film, darker where more ink.
 5. Click an ink's swatch to open its picker: a display color in RGB or Lab, its kind, its opacity, its printing method and its place in the print order.
-6. Drag an ink up or down to change the print order; Reset print order brings back the document's order.
+6. Drag an ink up or down to change the print order; **Reset print order** brings back the document's order.
 
 ## Ink kinds
 
@@ -28,37 +28,37 @@ The {panel:view.inks} section lists the document's inks in print order and sets 
 
 ## Opacity
 
-Some inks cover only in part: a weak white lets the picture under it show through. The Ink Opacity setting, on the View tab of {page:settings}, says how every window shows such an ink:
+Some inks cover only in part: a weak white lets the picture under it show through. The **Ink Opacity** setting, on the **View** tab of {page:settings}, says how every window shows such an ink:
 
-- Simulation, the choice at first: an ink covers by its opacity, and the inks mix as light. An ink is Semi-opaque from 1 % to 99 %, Opaque at 100 % and Normal under 1 %.
-- Simple: an ink covers fully or not at all. It is Opaque from 50 % up and Normal below; no ink is Semi-opaque.
+- **Simulation**, the choice at first: an ink covers by its opacity, and the inks mix as light. An ink is **Semi-opaque** from 1 % to 99 %, **Opaque** at 100 % and **Normal** under 1 %.
+- **Simple**: an ink covers fully or not at all. It is **Opaque** from 50 % up and **Normal** below; no ink is **Semi-opaque**.
 
-In Simulation the picker of an ink has the row Opacity. For a Semi-opaque ink it shows the percent and where it comes from; for any other kind it shows a dash.
+In **Simulation** the picker of an ink has the row **Opacity**. For a **Semi-opaque** ink it shows the percent and where it comes from; for any other kind it shows a dash.
 
-- A spot ink takes its opacity from the solidity the file gives, from the host, or from its printing method (see below).
-- The Kind list has Semi-opaque only for an ink that the file or the host gives 1 to 99 %, or when an extension lets you set the percentage.
-- Opaque picked for an ink that the file or the host gives 1 to 99 % covers fully, at 100 %. Semi-opaque picked again, or Reset, brings back the percent of the file or the host.
-- A Semi-opaque ink has a mark of its own in the list; point at the mark to read the percent.
-- In Simulation the tints and edges of an Opaque or Semi-opaque ink are mixed as light too, at 100 % as well, so a tint of white over a dark color looks lighter than in Simple.
+- A spot ink takes its opacity from the solidity the file gives, from the program that opened the document in View, or from its printing method (see below).
+- The **Kind** list has **Semi-opaque** only for an ink that the file or that program gives 1 to 99 %, or when an extension lets you set the percentage.
+- **Opaque** picked for an ink that the file or that program gives 1 to 99 % covers fully, at 100 %. **Semi-opaque** picked again, or **Reset**, brings back the percent of the file or that program.
+- A **Semi-opaque** ink has a mark of its own in the list; point at the mark to read the percent.
+- In **Simulation** the tints and edges of an **Opaque** or **Semi-opaque** ink are mixed as light too, at 100 % as well, so a tint of white over a dark color looks lighter than in **Simple**.
 - A white on white paper is drawn in light gray, so that you see it: the lower the opacity, the paler the gray.
-- {check:view.barcodes} reads the inks as in Simple, whatever the setting.
+- {check:view.barcodes} reads the inks as in **Simple**, whatever the setting.
 
 ## Printing methods
 
-One job may be printed by several methods at once. An ink's method is the one the file names for it, or the one you choose under Printing method in its picker: Not Set, one of View's methods or one of your own. Printing Methods… at the end of that list opens their tab in {page:settings}, where each method is Not Set, Normal, Opaque or Semi-opaque with a percentage.
+One job may be printed by several methods at once. An ink's method is the one the file names for it, or the one you choose under **Printing method** in its picker: **Not Set**, one of View's methods or one of your own. **Printing Methods…** at the end of that list opens their tab in {page:settings}, where each method is **Not Set**, **Normal**, **Opaque** or **Semi-opaque** with a percentage.
 
-A method that is Normal, Opaque or Semi-opaque gives that kind to its spot inks:
+A method that is **Normal**, **Opaque** or **Semi-opaque** gives that kind to its spot inks:
 
-- A method you choose in the picker goes over the kind the file or the host gives. It shows its kind at once, also over a kind you set before, and a Semi-opaque method's percentage goes over a percentage of your own.
-- The method the file names counts only where neither the file nor the host says the ink's kind.
+- A method you choose in the picker goes over the kind the file or that program gives. It shows its kind at once, also over a kind you set before, and a **Semi-opaque** method's percentage goes over a percentage of your own.
+- The method the file names counts only where neither the file nor that program says the ink's kind.
 - A kind or a percentage you set yourself after that goes over the method.
-- A method's Semi-opaque counts only while an extension lets you set the percentage, and is Not Set otherwise. With Ink Opacity at Simple it shows as Opaque from 50 % up and Normal below.
-- A process ink keeps its kind, and so does an ink that is Technical or Varnish, whether the file, the host or you made it so.
+- A method's **Semi-opaque** counts only while an extension lets you set the percentage, and is **Not Set** otherwise. With **Ink Opacity** at **Simple** it shows as **Opaque** from 50 % up and **Normal** below.
+- A process ink keeps its kind, and so does an ink that is **Technical** or **Varnish**, whether the file, that program or you made it so.
 
 ## Good to know
 
 - Nothing in the document changes: the colors, kinds, printing methods and order are those of the screen alone. The status line tells when the colors, kinds or order differ from the file; {panel:view.ink.details} marks a method you changed.
 - A method you choose for an ink lasts while the document is open; the list of methods is kept for the next launch.
-- An ink the current page does not use is marked "Not on page".
+- An ink the current page does not use is marked **Not on page**.
 - Point at a long ink name to read it whole.
 - {cmd:ink.all} shows every ink again.

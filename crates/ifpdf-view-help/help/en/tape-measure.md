@@ -11,10 +11,10 @@ words: ruler, measure distance, length, angle, dimension, tape, trap width, snap
 
 ## How to use
 
-1. Pick {tool:view.tape} (1). Its options bar holds Snap to edges and the readings to show; a hint stands under it.
+1. Pick {tool:view.tape} (1). Its options bar holds **Snap to edges** and the readings to show; a hint stands under it.
 2. Drag from one point to the other, or click both ends (2). Near a line or a corner an end snaps to it, and a small square marks the moving end while it is caught.
 3. Hold Shift to keep the line at steps of 45°; an end then snaps only to a place in that direction.
-4. Read the distance and the angle in the label by the line. In the options bar, turn on Width and height or Ends to see more, and Clockwise angle to count the angle the other way.
+4. Read the distance and the angle in the label by the line. In the options bar, turn on **Width and height** or **Ends** to see more, and **Clockwise angle** to count the angle the other way.
 5. Drag the line with the right mouse button to move it whole: whichever end has the closer place to snap to brings the line there.
 6. Press {key:Escape} to clear the line.
 
@@ -24,7 +24,7 @@ words: ruler, measure distance, length, angle, dimension, tape, trap width, snap
 |---|---|---|
 | Snap to edges | An end stops on a corner, a line end, a crossing or a line of the artwork, on the page's edge or on a page box drawn on the page. | on at first |
 | Width and height | Adds the line's width and height to the label. | off at first |
-| Ends | Adds the coordinates of both ends to the label. | off at first |
+| Ends | Adds the coordinates of both ends to the label, counted from the top left corner of the page shown, to the right and down. | off at first |
 | Clockwise angle | Counts the angle clockwise instead of counterclockwise. | off at first |
 
 ## Good to know
@@ -33,9 +33,8 @@ words: ruler, measure distance, length, angle, dimension, tape, trap width, snap
 - A line up to 12 pixels wide on the screen catches by its middle, so the distance from one crease to another is exact; a thin dashed line catches in its gaps too. Zoom in until a line is wider, and its sides and corners catch as well; the outer tip of a sharp corner may not.
 - To place or move an end freely for a moment, hold Cmd on macOS or Ctrl on Windows and Linux.
 - Page boxes catch only while they are drawn: {cmd:view.boxes}. Hidden layers and inks do not catch.
-- Snapping finds lines from the vectors of the file: an image catches by its edges, not by what it shows, and a file that is not a PDF has no artwork lines. In a very dense place of the artwork an end may not snap.
-- Under Staggered cut of {cmd:repeat.on}, an end does not snap to the artwork.
-
+- Snapping finds lines from the vectors of the file: an image catches by its edges, not by what it shows. In a very dense place of the artwork an end may not snap.
+- Under **Staggered cut** of {cmd:repeat.on}, an end does not snap to the artwork.
 - The line stays when you pick another tool and comes back with {tool:view.tape}.
 - Lengths follow the units of the window: {cmd:view.units}.
 - Hold Alt for {cmd:tool.deeper} to place an end exactly: see {page:deeper-zoom}.

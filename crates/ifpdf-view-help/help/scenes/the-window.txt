@@ -5,7 +5,8 @@ run window.drawer {"id":"view.document","open":true}
 crop window
 callout 1 button view.hand
 callout 2 drawer view.document
-callout 3 section view.inks
-callout 4 status
-alt en A document window: the toolbar at the top (1), the Document drawer on the left (2), the side panel on the right (3) and the status line below (4).
-alt ru Окно документа: сверху панель инструментов (1), слева выдвижная панель «Документ» (2), справа боковая панель (3), внизу строка состояния (4).
+callout 3 options
+callout 4 section view.inks
+callout 5 status
+alt en A document window: the toolbar (1), the Document drawer on the left (2), the options bar over the page (3), the side panel (4) and the status line (5).
+alt ru Окно документа: панель инструментов (1), выдвижная панель «Документ» (2), строка параметров (3), боковая панель (4) и строка состояния (5).

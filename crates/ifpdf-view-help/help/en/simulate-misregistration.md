@@ -12,9 +12,9 @@ Moves the inks apart in random directions, up to a distance you set, so you see 
 ## How to use
 
 1. In the {panel:view.quality} section, click {check:view.misregistration} (1).
-2. Type the greatest distance between any two inks into Misregistration up to.
-3. Zoom in on the joints of inks (2): a white gap shows where a trap is missing or too narrow.
-4. Click Shift Again to move the inks in new directions; try about ten.
+2. Type the greatest distance between any two inks into **Misregistration up to**.
+3. Zoom in on the joints of inks: a white gap shows where a trap is missing or too narrow. In the picture the inks of a black patch have parted (2).
+4. Click **Shift Again** to move the inks in new directions; try about ten.
 5. Measure a trap with {tool:view.tape}.
 
 ## Settings

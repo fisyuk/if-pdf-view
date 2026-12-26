@@ -10,7 +10,7 @@ words: loupe, magnifier, zoom lens, reticle, crosshair, chevron, type size, prec
 ## How to use
 
 1. Pick {tool:view.meter}, {tool:view.tape} or {tool:view.gauge}.
-2. Hold Alt, or turn on the Deeper Zoom button in the options bar to keep the loupe on.
+2. Hold Alt, or turn on the **Deeper Zoom** button in the options bar to keep the loupe on.
 3. Move the pointer: the loupe shows the place 2, 4 or 8 times closer than the view, with a reticle at the point.
 4. To move the point more finely, press the arrow keys: each press moves it by one pixel of the loupe, and the mouse pointer stays where it is.
 5. Click as usual: the point is taken where the reticle is.
@@ -20,17 +20,17 @@ words: loupe, magnifier, zoom lens, reticle, crosshair, chevron, type size, prec
 | Setting | What it does | Range |
 |---|---|---|
 | Deeper Zoom | How many times closer than the view, in {page:settings}. | 2, 4, 8; 4 at first |
-| Reticle | What marks the point: Chevron, which also estimates a type size by a capital's height, or Crosshair. | Chevron, Crosshair |
+| Reticle | What marks the point: **Chevron**, which also estimates a type size by a capital's height, or **Crosshair**. | **Chevron**, **Crosshair** |
 
 ## Good to know
 
 - An end, a line or a point near the pointer moves with the arrows: an end of the line of {tool:view.tape}, a line or the whole band of {tool:view.gauge}, a point or a corner of the area of {tool:view.meter}. It moves from its own place, not to the pointer.
 - After the first click with {tool:view.tape} or {tool:view.gauge}, the arrows move the second end or line.
 - The point stays where the arrows put it while the mouse pointer is within 3 pixels of where it was at the first arrow; a longer move gives the point back to the pointer.
-- While you hold Alt for the loupe, Alt with an arrow moves the point; with the Deeper Zoom button on instead, {cmd:view.place.previous} and {cmd:view.place.next} keep their hot keys.
+- While you hold Alt for the loupe, Alt with an arrow moves the point; with the **Deeper Zoom** button on instead, {cmd:view.place.previous} and {cmd:view.place.next} keep their hot keys.
 - With {tool:view.tape}, snapping does not pull an end off a place the arrows brought it to. While an end snaps, the loupe shows the place it snaps to.
 - With {tool:view.gauge}, {cmd:gauge.snap} does not pull a line off a place the arrows brought it to, and a line the arrows moved across has the ± of a loupe pixel, finer than the view's.
-- The loupe is drawn from the same pieces as the document, so it shows what the view shows, sharper.
+- The loupe is drawn from the same tiles (the squares the page is drawn in) as the document, so it shows what the view shows, sharper.
 - With {tool:view.gauge}, the line of the band is drawn over the reticle you chose; it is open close to the point and breaks where it would cross a number or a unit.
 - Near the largest zoom, the loupe magnifies fewer times.
-- When the window rests, it draws ahead, in its free time, the pieces the loupe will need, outward from the pointer, and gives way at once whenever the view or the loupe needs to draw. {cmd:app.deeper.map} in the {panel:view.debug} drawer turns this off or on.
+- When the window rests, it draws ahead, in its free time, the tiles the loupe will need, outward from the pointer, and gives way at once whenever the view or the loupe needs to draw. {cmd:app.deeper.map} in the {panel:view.debug} drawer turns this off or on.

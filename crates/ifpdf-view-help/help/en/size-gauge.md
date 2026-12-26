@@ -11,31 +11,32 @@ words: caliper, gauge, type size, x-height, font size, minimum text size, legibi
 
 ## How to use
 
-1. Pick {tool:view.gauge} (1). In its options bar, the first button sets Height or Width, and a click turns it to the other (from an angle, back to Height). For a band at a slant, type the degrees in the field beside ∠, or press ∠ to take the angle from the artwork with the next clicks.
-2. Click twice on the page or drag: a band appears between two lines (2). For text at a slant, choose Angle, click twice along the text, then once for its height.
-3. Under Size, type a size, choose Free to leave it open, or choose a size from the Sizes list. The star saves the size in the list.
-4. Drag the band or one of its lines onto the next text. Hold Shift to turn the band for one time.
-5. To change the color of the lines, click the color swatch left of Fading: click a ready color, or type or pick any other and press OK. Type the Fading in percent beside it. Right-click the band for Save, {cmd:gauge.snap}, {cmd:gauge.estimate} and {cmd:gauge.reset}.
+1. Pick {tool:view.gauge} (1). In its options bar, the first button sets **Height** or **Width**, and a click turns it to the other (from an angle, back to **Height**). For a band at a slant, type the degrees in the field beside ∠, or press ∠ to take the angle from the artwork with the next clicks.
+2. Click twice on the page or drag: a band appears between two lines (2). For text at a slant, press ∠, click twice along the baseline, then once at the top of the letters.
+3. Under **Size**, type a size, choose **Free** to leave it open, or choose a size from the **Sizes** list. The star saves the size in the list.
+4. Drag the band or one of its lines onto the next text. To measure the other way once, hold Shift while you click or drag a new band: the width instead of the height, or the height instead of the width.
+5. To change the color of the lines, click the color swatch left of **Fading**: click a ready color, or type or pick any other and press **OK**. Type the **Fading** in percent beside it. Right-click the band for **Save**, {cmd:gauge.snap}, {cmd:gauge.estimate} and {cmd:gauge.reset}.
 6. Press {key:Escape} to clear the band.
 
 ## Settings
 
 | Setting | What it does | Range |
 |---|---|---|
-| Height, Width | The first button of the bar: the band's direction; a click turns it to the other, and from an angle to Height. | Height at first |
+| Height, Width | The first button of the bar: the band's direction; a click turns it to the other, and from an angle to **Height**. | **Height** at first |
 | Angle | The ∠ button: clears the band and the field of degrees; the next clicks take the angle, then the height, from the artwork. | — |
 | degrees | The field beside ∠: the band's angle in effect, counterclockwise from the level; empty while the angle is taken from the artwork. | degrees |
-| Size | The band's size, or Free. | a length in the window's units |
-| Sizes | Your saved sizes. | Save, Name, Remove |
+| Size | The band's size, or **Free**. | a length in the window's units |
+| Sizes | Your saved sizes. | **Save**, **Name**, **Remove** |
 | Snap to edges | A line under the pointer stops on the nearest edge of the artwork. | on at first |
 | Type size estimate | Adds the type size to the label of a band under an inch. | off at first |
-| Mark in | The color of the band's lines: the swatch left of Fading, which opens the color picker. | any color; blue at first |
+| Mark in | The color of the band's lines: the swatch left of **Fading**, which opens the color picker. | any color; blue at first |
 | Fading | How pale the page outside the band is: 0 keeps its colors, 100 makes a white sheet. | 0 to 100 %, 50 at first |
 | {cmd:gauge.reset} | In the band's menu: returns the options to their defaults; your saved sizes stay. | — |
 
 ## Good to know
 
+- The ± beside the size tells how exactly the lines could be placed at that zoom. Zoom in and place them again for a smaller one.
 - The list of the Size field also opens from the keyboard: with the cursor in the field, hold Alt (Option on the Mac) and press {key:Down}.
-- Write where a saved size of your own is from in its note: Where it is from.
-- Snap to edges finds the edges from the vectors of the file; under Staggered cut of {cmd:repeat.on} it does not snap.
+- Write where a saved size of your own is from in its note: **Where it is from**.
+- Snap to edges finds the edges from the vectors of the file; under **Staggered cut** of {cmd:repeat.on} it does not snap.
 - Hold Alt for {cmd:tool.deeper}: see {page:deeper-zoom}.

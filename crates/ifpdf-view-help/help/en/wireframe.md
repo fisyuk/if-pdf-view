@@ -12,7 +12,7 @@ Shows only the outlines of the page's objects, on white, so you see how the artw
 ## How to use
 
 1. Click {cmd:view.wireframe} on the toolbar (1), or choose {menu:view.wireframe}.
-2. Clear Image frames in the options bar (2) to leave the images out.
+2. Clear **Image frames** in the options bar (2) to leave the images out.
 3. Click {cmd:view.preview} on the toolbar to see the page as it prints again.
 
 ## Settings
@@ -24,7 +24,7 @@ Shows only the outlines of the page's objects, on white, so you see how the artw
 ## Good to know
 
 - Fills and letters show as their outlines, a stroke as the two edges of its painted width, and a very thin stroke as a single line.
-- Smooth shadings show their frame, whether Image frames is on or off.
+- Smooth shadings show their frame, whether **Image frames** is on or off.
 - Clipping is applied. White objects and objects covered by others are outlined too.
 - Inks and layers you hide leave no outlines.
 - Switching from {cmd:view.preview} to {cmd:view.wireframe} turns {cmd:view.boxes} on; you can turn it off again.

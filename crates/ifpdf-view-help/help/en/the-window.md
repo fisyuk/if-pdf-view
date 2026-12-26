@@ -11,33 +11,33 @@ A document window: the toolbar on top, the drawers on the left, the side panel o
 
 ## Parts
 
-1. The toolbar (1): the tools in two blocks, Navigate and Measure, the zoom field, the page number of a document of two pages or more, the units button and the edge smoothing button. In Navigate, buttons switch how the page is shown, {cmd:view.preview} and {cmd:view.wireframe} among them; the pressed one is the window's mode. See {page:wireframe}.
+1. The toolbar (1): the tools in two blocks, **Navigate** and **Measure**, the zoom field, the page number of a document of two pages or more, the units button and the edge smoothing button. In **Navigate**, buttons switch how the page is shown, {cmd:view.preview} and {cmd:view.wireframe} among them; the pressed one is the window's mode. See {page:wireframe}.
 2. A drawer (2): the file information, the page's objects and messages; while {cmd:app.debug} is on, also {panel:view.timing} and {panel:view.debug}. Click an icon on the left edge to open one; opening one closes the other.
-3. The tool options bar, over the page: the current tool's settings and a hint on how to use it.
-4. The side panel (3): the sections {panel:view.navigator}, {panel:view.quality}, {panel:view.inks} and {panel:view.layers}. Fold a section by its header, close it with its ×, and move it up or down with {cmd:window.section.move}.
-5. The status line (4): the page, the zoom, what the screen shows and the state of the check that is on.
+3. The tool options bar (3), over the page: the current tool's settings and a hint on how to use it.
+4. The side panel (4): the sections {panel:view.navigator}, {panel:view.quality}, {panel:view.inks} and {panel:view.layers}. Fold a section by its header, close it with its ×, and move it up or down with {cmd:window.section.move}.
+5. The status line (5): the page, the zoom, what the screen shows and the state of the check that is on.
 
 ## More Than One Window
 
 1. Choose {menu:window.new}: an empty window opens in front of the one you were in.
 2. In it, choose {menu:file.open} and pick a file, or drag one from the desktop onto the window.
-3. To go to another window, choose its name at the end of the Window menu.
+3. To go to another window, choose its name at the end of the **Window** menu.
 4. Close a window with {cmd:window.close}. Closing the last one ends View.
 
-- A file opened from outside View, as by a double click, goes to the View that is running: it takes an empty window or a new one, which comes to the front. To have it replace the document in the window in front instead, set Open Files In to Front Window in {page:settings}.
-- On Windows and Linux, starting View again while it runs shows an empty window; with Front Window, it brings the window in front forward.
+- A file opened from outside View, as by a double click, goes to the View that is running: it takes an empty window or a new one, which comes to the front. To have it replace the document in the window in front instead, set **Open Files In** to **Front Window** in {page:settings}.
+- On Windows and Linux, starting View again while it runs shows an empty window; with **Front Window**, it brings the window in front forward.
 - Each window has its own document, page, zoom, tool and panels, and the same file can be open in two of them. Menus, hot keys and the toolbar act on the window in front.
-- On Windows and Linux, the Window menu lists up to nine open windows in the order they were opened, with a check mark on the one whose menu it is; a minimized window comes back when you choose it. Windows with the same name are numbered, and a very long name is cut in the middle. On macOS the system keeps its own list there.
+- On Windows and Linux, the **Window** menu lists up to nine open windows in the order they were opened, with a check mark on the one whose menu it is; a minimized window comes back when you choose it. Windows with the same name are numbered, and a very long name is cut in the middle. On macOS the system keeps its own list there.
 - On GNOME with Wayland, choosing a window in this list shows a notification and does not bring the window forward: click the notification.
 - A new window is as large as the one you were in, a little lower and to the side where the screen has room. When that one is maximized or in full screen, the new one gets the usual size instead. On Linux with Wayland the system chooses its place.
 - A new window starts with the panels as you last arranged them, in whichever window that was.
 - When View restarts or closes to install an update, every window with a file opens again with its size, its file, page and zoom, maximized or in full screen if it was, and the window that was in front is in front again. It also gets its place back, except on Linux with Wayland, where the system chooses it. An empty window does not come back.
-- A message names the files that are no longer there. If a file from the file manager starts View then, it follows Open Files In: with New Window it takes the place of no file that comes back, and with Front Window it opens instead of the file in the window in front.
+- A message names the files that are no longer there. If a file from the file manager starts View then, it follows **Open Files In**: with **New Window** it takes the place of no file that comes back, and with **Front Window** it opens instead of the file in the window in front.
 
 ## Good to know
 
 - {cmd:window.toolbar} and {cmd:window.side} hide and show the toolbar and the side panel; {cmd:window.arrangement.reset} brings everything back to its first places.
-- When the window is too narrow for the whole toolbar, the buttons that turn and mirror the page, show its back side and switch the view mode leave it. Their commands stay in the View menu.
+- When the window is too narrow for the whole toolbar, the buttons that turn and mirror the page, show its back side and switch the view mode leave it. Their commands stay in the **View** menu.
 - To change the width of a drawer or of the side panel, drag its edge next to the page: the edge follows the pointer and stops at the least and the greatest width. Press {key:Escape} while the mouse button is still held to get the former width back.
 - The arrangement of the panels and their widths is kept between launches.
 - A status line too long for the window ends in "…": rest the pointer on it to read the whole line.

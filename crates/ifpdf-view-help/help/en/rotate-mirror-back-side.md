@@ -16,6 +16,7 @@ Turn the view of the page, see it as a mirror image, or look at the sheet from i
 
 ## Good to know
 
+- {cmd:view.mirror} only flips the picture. {cmd:view.back} also turns the order of the inks round, as when you look at a film from behind: an opaque white then hides the inks that lie over it on the front.
 - The status line says when the view is turned, mirrored or shown from the back.
 - On the back side, paper, board and metallized film still show as the ground under the inks, and the tint of a clear film lies over the whole print, an opaque white included: see {page:substrate}.
-- All of them are in the View menu: {menu:view.back}.
+- All of them are in the **View** menu: {menu:view.back}.

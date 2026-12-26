@@ -11,10 +11,10 @@ Reads the barcodes you frame on the page, each printing ink by itself, and tells
 
 ## How to use
 
-1. In the {panel:view.quality} section, click the {check:view.barcodes} icon (1). The section opens with Frame pressed: {tool:view.barcode} is in your hand.
+1. In the {panel:view.quality} section, click the {check:view.barcodes} icon (1). The section opens with **Frame** pressed: {tool:view.barcode} is in your hand.
 2. Drag a frame around a code (2). Each code in the frame is read, and its answer opens beside it and in the list.
 3. Click a row of the list to go to its code and open its details: content, check digit and turn.
-4. Click Copy to put the content on the clipboard.
+4. Click **Copy** to put the content on the clipboard.
 5. Press {key:Escape} to clear the frame.
 6. Click the {check:view.barcodes} icon again to close the section and get back the tool you had before.
 
@@ -31,7 +31,7 @@ Reads the barcodes you frame on the page, each printing ink by itself, and tells
 - A code whose check digit or character does not match is wrong: a red outline, its row first with a warning mark, the count in the heading. With several codes in a frame, a short pop-up shows only the wrong lines.
 - A place that looks like a code and could not be read says so.
 - A code is read, not measured: its size, height, quiet zones and contrast are not checked.
-- A control character in a content is shown by its name, as ‹GS› for the group separator; Copy puts the character itself on the clipboard.
-- The status line counts the codes read; with Pop-ups off it also tells the state of the frame held, such as "Barcode: none found".
-- With another tool picked, the section and its list stay, and the frame and outlines leave the page; Frame, or a click on a row, brings them back.
+- A control character in a content is shown by its name, as ‹GS› for the group separator; **Copy** puts the character itself on the clipboard.
+- The status line counts the codes read; with **Pop-ups** off it also tells the state of the frame held, such as **Barcode: none found**.
+- With another tool picked, the section and its list stay, and the frame and outlines leave the page; **Frame**, or a click on a row, brings them back.
 - The codes read are those inside the frame.

@@ -9,8 +9,8 @@ Show the inks on the material they print on: paper or board, clear film or metal
 
 ## How to use
 
-1. In the {panel:view.inks} section, click the Substrate row at the top of the list.
-2. Choose the kind: Paper or board, Clear film or Metallized film. Each kind comes in its default color.
+1. In the {panel:view.inks} section, click the **Substrate** row at the top of the list.
+2. Choose the kind: **Paper or board**, **Clear film** or **Metallized film**. Each kind comes in its default color.
 3. To match your material, set its color in RGB or in Lab; for clear film, the color is its tint.
 4. {cmd:substrate.reset} shows the inks on white paper again.
 
