@@ -27,12 +27,13 @@ use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{ContentColor, Gap, LineBreaking, Padding};
 use masonry::theme::TEXT_COLOR;
-use masonry::widgets::{Button, ButtonPress, Flex, Label, Portal, ProgressBar, SizedBox};
+use masonry::widgets::{Button, ButtonPress, Flex, Label, ProgressBar};
 use serde_json::json;
 use tracing::{Span, trace_span};
 
 use crate::content::SECONDARY;
 use crate::view::Tree;
+use crate::widgets::scroll::Scroll;
 
 /// The window's size in logical pixels, and its least.
 pub(crate) const SIZE: (f64, f64) = (CONTENT + 2.0 * MARGIN, 340.0);
@@ -47,6 +48,7 @@ const HEAD_SIZE: f32 = 16.0;
 const TEXT_SIZE: f32 = 13.0;
 
 const ROOT: WidgetTag<Flex> = WidgetTag::named("update root");
+const SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("update scroll");
 const BODY: WidgetTag<Flex> = WidgetTag::named("update body");
 const BUTTONS: WidgetTag<Flex> = WidgetTag::named("update buttons");
 const SPOKEN: WidgetTag<Spoken> = WidgetTag::named("update spoken");
@@ -587,15 +589,13 @@ pub(crate) fn root(now: Instant) -> (NewWidget<Flex>, State) {
     let body = NewWidget::new(body)
         .with_tag(BODY)
         .with_props(Gap::new(GAP.px()));
-    // The column itself, not its rows: it measures a row's height by its own width.
-    let body = NewWidget::new(SizedBox::new(body).width(CONTENT.px()));
-    let body = Portal::new(body).constrain_horizontal(true);
+    let body = Scroll::new(body).at_most(CONTENT);
     let buttons = NewWidget::new(Flex::row())
         .with_tag(BUTTONS)
         .with_props(Gap::new(GAP.px()));
     let root = Flex::column()
         .cross_axis_alignment(CrossAxisAlignment::Stretch)
-        .with(NewWidget::new(body), 1.0)
+        .with(NewWidget::new(body).with_tag(SCROLL), 1.0)
         .with_fixed(NewWidget::new(Spoken(String::new())).with_tag(SPOKEN))
         .with_fixed(buttons);
     let root = NewWidget::new(root)
@@ -789,25 +789,45 @@ mod width_tests {
     use std::time::Instant;
 
     use masonry::theme::default_property_set;
+    use masonry::widgets::Flex;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
-    use super::{BODY, Line, Model, SIZE, root, show};
+    use super::{BODY, CONTENT, Line, Model, SCROLL, SIZE, root, show};
 
-    /// in a window wider than the content a text that wraps has the room of its lines: no
-    /// row lies on the next one.
-    #[test]
-    fn a_wide_window_keeps_the_rows_apart() {
+    /// The window `times` as wide as at first, showing `lines`.
+    fn window(times: f64, lines: Vec<Line>) -> TestHarness<Flex> {
         let (root, mut state) = root(Instant::now());
         let mut params = TestHarnessParams::default();
-        params.window_size = ((SIZE.0 * 1.4) as u32, SIZE.1 as u32).into();
+        params.window_size = ((SIZE.0 * times) as u32, SIZE.1 as u32).into();
         let mut harness = TestHarness::create_with(default_property_set(), root, params);
-        let words = "A line of the window that is longer than its content is wide, ".repeat(2);
         let model = Model {
-            lines: vec![Line::Text(words), Line::Text("The next one".to_string())],
+            lines,
             buttons: Vec::new(),
             spoken: String::new(),
         };
         show(&mut harness, &mut state, model);
+        harness
+    }
+
+    fn words() -> String {
+        "A line of the window that is longer than its content is wide, ".repeat(2)
+    }
+
+    /// in a window wider than the content a text that wraps has the room of its lines: no
+    /// row lies on the next one, and none is wider than the content.
+    #[test]
+    fn a_wide_window_keeps_the_rows_apart() {
+        let next = Line::Text("The next one".to_string());
+        let harness = window(1.4, vec![Line::Text(words()), next]);
         crate::testing::rows_apart(&harness, BODY);
+        let body = harness.get_widget(BODY).ctx().border_box();
+        assert_eq!(body.width(), CONTENT);
+    }
+
+    /// What's New longer than the window ends before the bar.
+    #[test]
+    fn nothing_lies_under_the_bar() {
+        let harness = window(1.0, vec![Line::Entry("Fixed".to_string(), words()); 12]);
+        crate::widgets::scroll::clear_of_bar(&harness, SCROLL);
     }
 }

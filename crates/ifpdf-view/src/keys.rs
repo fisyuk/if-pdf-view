@@ -72,13 +72,15 @@ fn acts(event: &KeyboardEvent) -> bool {
 /// Whether a text field must not get the key: a press of a character with Ctrl or Cmd held is a
 /// chord, and the toolkit's text area would type the character, in any alphabet. Not select all,
 /// copy, cut and paste with Primary ([`letter`]), on which the toolkit acts; not Ctrl with Alt
-/// outside macOS: that is AltGr, which types.
+/// outside macOS: that is AltGr, which types. On Windows Alt alone too: a character with it is a
+/// menu's access key, which the system acts on besides.
 pub(crate) fn types_nothing(event: &KeyboardEvent) -> bool {
     if !matches!(event.key, Logical::Character(_)) {
         return false;
     }
     let held = event.modifiers;
-    if event.state != KeyState::Down || !(held.ctrl() || held.meta()) {
+    let access = cfg!(windows) && held.alt();
+    if event.state != KeyState::Down || !(held.ctrl() || held.meta() || access) {
         return false;
     }
     let edits = mods(held).primary && letter(event).is_some();
@@ -247,8 +249,8 @@ mod tests {
     use crate::widgets::elided::lay_text;
 
     /// which keys a text field does not get. Defects: a chord's letter typed, in
-    /// another alphabet too; select all, copy, cut or paste, a capital, or a character of AltGr or
-    /// of a Mac's Option lost.
+    /// another alphabet too; on Windows the letter of a menu opened with Alt typed; select
+    /// all, copy, cut or paste, a capital, or a character of AltGr or of a Mac's Option lost.
     #[test]
     fn a_chord_types_nothing() {
         let mac = cfg!(target_os = "macos");
@@ -266,7 +268,8 @@ mod tests {
             ("x", primary, false),
             ("z", Modifiers::empty(), false),
             ("Z", shift, false),
-            ("ß", alt, false),
+            ("ß", alt, cfg!(windows)),
+            ("ф", alt, cfg!(windows)),
             ("e", ctrl | alt, mac),
         ] {
             let press = KeyboardEvent {

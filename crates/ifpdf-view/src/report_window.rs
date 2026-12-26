@@ -30,8 +30,8 @@ use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{Background, ContentColor, Gap, LineBreaking, Padding};
 use masonry::theme::{TEXT_COLOR, ZYNC_800};
 use masonry::widgets::{
-    Button, ButtonPress, CheckboxToggled, Flex, Image, InsertNewline, Label, Portal, SizedBox,
-    TextAction, TextArea, TextInput,
+    Button, ButtonPress, CheckboxToggled, Flex, Image, InsertNewline, Label, SizedBox, TextAction,
+    TextArea, TextInput,
 };
 use serde_json::{Value, json};
 
@@ -39,6 +39,7 @@ use crate::about_window::Link;
 use crate::content::{self, SECONDARY};
 use crate::view::Tree;
 use crate::widgets::choice::Choice;
+use crate::widgets::scroll::Scroll;
 
 /// The window's size in logical pixels, and its least.
 pub(crate) const SIZE: (f64, f64) = (CONTENT + 2.0 * MARGIN, 720.0);
@@ -60,12 +61,14 @@ const TEXT_SIZE: f32 = 13.0;
 /// A file the report service takes at most.
 const PDF_MOST: u64 = 2_147_483_648;
 
-const ROOT: WidgetTag<Portal<SizedBox>> = WidgetTag::named("report root");
+const ROOT: WidgetTag<Scroll<Flex>> = WidgetTag::named("report root");
 const KIND: WidgetTag<SizedBox> = WidgetTag::named("report kind");
 const TITLE: WidgetTag<TextInput> = WidgetTag::named("report title");
 const TITLE_AREA: WidgetTag<TextArea<true>> = WidgetTag::named("report title area");
 const DESCRIPTION_AREA: WidgetTag<TextArea<true>> = WidgetTag::named("report description area");
 const DESCRIPTION_FIELD: WidgetTag<TextInput> = WidgetTag::named("report description");
+const DESCRIPTION_SCROLL: WidgetTag<Scroll<TextInput>> =
+    WidgetTag::named("report description scroll");
 const LOWER: WidgetTag<Flex> = WidgetTag::named("report lower");
 const NAME_TAGS: [WidgetTag<Label>; 3] = [
     WidgetTag::named("report type name"),
@@ -351,11 +354,7 @@ fn linked(
 
 /// The window's root at its first model, in the interface's language. Made at `now`, it asks
 /// its repaint (`fronted`).
-pub(crate) fn root(
-    model: &Model,
-    texts: &Texts,
-    now: Instant,
-) -> (NewWidget<Portal<SizedBox>>, State) {
+pub(crate) fn root(model: &Model, texts: &Texts, now: Instant) -> (NewWidget<Scroll<Flex>>, State) {
     let language = model.language.clone();
     let names = NAME_IDS.map(|id| say(texts, &language, id, &[]));
     let [type_name, title_name, description_name] = names.map(|name| label(name, SECONDARY));
@@ -374,10 +373,8 @@ pub(crate) fn root(
     let description_id = description.id();
     let description =
         NewWidget::new(TextInput::from_text_area(description)).with_tag(DESCRIPTION_FIELD);
-    let description = Portal::new(description)
-        .constrain_horizontal(true)
-        .content_must_fill(true);
-    let description = SizedBox::new(NewWidget::new(description)).height(DESCRIPTION.px());
+    let description = NewWidget::new(Scroll::new(description)).with_tag(DESCRIPTION_SCROLL);
+    let description = SizedBox::new(description).height(DESCRIPTION.px());
     let lower = NewWidget::new(Flex::column().cross_axis_alignment(CrossAxisAlignment::Stretch))
         .with_tag(LOWER)
         .with_props(Gap::ZERO);
@@ -397,9 +394,7 @@ pub(crate) fn root(
         .with_fixed_spacer(GAP.px())
         .with_fixed(lower);
     let body = NewWidget::new(body).with_props((Padding::all(MARGIN.px()), Gap::ZERO));
-    // The column itself, not its rows: it measures a row's height by its own width.
-    let body = NewWidget::new(SizedBox::new(body).width(SIZE.0.px()));
-    let root = Portal::new(body).constrain_horizontal(true);
+    let root = Scroll::new(body).at_most(SIZE.0);
     let mut state = State {
         language,
         shown: None,
@@ -764,8 +759,9 @@ fn lower(
             } else {
                 status.with(label(link.clone(), TEXT_COLOR), 1.0)
             };
+            // No spacer before the button: the row in Russian has no room for it beside the bar.
             let status = add_button(
-                status.with_fixed_spacer(GAP.px()),
+                status,
                 (say("report-copy-link", &[]), true),
                 Bound::Copy(link.clone()),
                 bound,
@@ -955,21 +951,23 @@ mod tests {
         FromDynWidget, KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetId,
         WidgetMut, WidgetTag,
     };
+    use masonry::kurbo::{Rect, Vec2};
     use masonry::peniko::ImageData;
     use masonry::theme::default_property_set;
-    use masonry::widgets::{Button, Label, Portal, SizedBox, TextArea};
+    use masonry::widgets::{Button, Flex, Label, TextArea};
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::{Value, json};
 
     use super::{
-        Asked, Bound, DESCRIPTION_AREA, File, Model, SIZE, State, TITLE_AREA, act, root, show,
-        thumbnail,
+        Asked, Bound, DESCRIPTION_AREA, DESCRIPTION_FIELD, DESCRIPTION_SCROLL, File, MIN_SIZE,
+        Model, ROOT, SIZE, State, TITLE_AREA, act, root, show, thumbnail,
     };
     use crate::settings_window::WINDOW;
+    use crate::widgets::scroll::{Scroll, clear_of_bar};
 
     const LINK: &str = "https://report.ifpdf.app/r/1003-k7x2";
 
-    impl crate::view::Tree for TestHarness<Portal<SizedBox>> {
+    impl crate::view::Tree for TestHarness<Scroll<Flex>> {
         fn edit<W: Widget + FromDynWidget + ?Sized, R>(
             &mut self,
             tag: WidgetTag<W>,
@@ -1074,7 +1072,7 @@ mod tests {
     }
 
     struct Bench {
-        harness: TestHarness<Portal<SizedBox>>,
+        harness: TestHarness<Scroll<Flex>>,
         state: State,
     }
 
@@ -1085,12 +1083,17 @@ mod tests {
 
     /// The same, the window `times` as wide.
     fn sized(model: Model, shot: Option<&ImageData>, times: f64) -> Bench {
+        high(model, shot, (SIZE.0 * times, SIZE.1))
+    }
+
+    /// The same, the window of the size given.
+    fn high(model: Model, shot: Option<&ImageData>, (width, height): (f64, f64)) -> Bench {
         let registrar = registrar();
         crate::content::set_language(model.language.clone());
         let texts = registrar.text_tables();
         let (root, mut state) = root(&model, texts, Instant::now());
         let mut params = TestHarnessParams::default();
-        params.window_size = ((SIZE.0 * times) as u32, SIZE.1 as u32).into();
+        params.window_size = (width as u32, height as u32).into();
         params.background_color = WINDOW;
         params.max_screenshot_size = 96 * TestHarnessParams::KIBIBYTE;
         let mut harness = TestHarness::create_with(default_property_set(), root, params);
@@ -1534,5 +1537,94 @@ mod tests {
         let browsed = (bench.state.bound.iter())
             .any(|(_, bound)| matches!(bound, Bound::Browse(address) if address == LINK));
         assert!(!browsed, "a link that does not open asks no browser");
+    }
+
+    /// A window of 480 points in height with `lines` lines of description: its rows go below its edge.
+    fn low(lines: usize) -> Bench {
+        let shot = picture();
+        let description = vec!["A line of the description"; lines].join("\n");
+        let model = Model {
+            description,
+            ..full(Language::ENGLISH, &shot)
+        };
+        high(model, Some(&shot), (SIZE.0, MIN_SIZE.1))
+    }
+
+    fn box_of(bench: &Bench, id: WidgetId) -> Rect {
+        bench.harness.get_widget_with_id(id).ctx().bounding_box()
+    }
+
+    /// a short description fills its box, with no bar; a long one and the window's rows end
+    /// before their bars.
+    #[test]
+    fn nothing_lies_under_a_bar() {
+        let short = low(1);
+        let ids = |bench: &Bench| {
+            let field = bench.harness.get_widget(DESCRIPTION_FIELD).id();
+            (field, bench.harness.get_widget(DESCRIPTION_SCROLL).id())
+        };
+        let (field, scroll) = ids(&short);
+        assert_eq!(box_of(&short, field), box_of(&short, scroll));
+        let long = low(20);
+        clear_of_bar(&long.harness, DESCRIPTION_SCROLL);
+        clear_of_bar(&long.harness, ROOT);
+        let (field, scroll) = ids(&long);
+        assert_eq!(box_of(&long, scroll).height(), super::DESCRIPTION);
+        assert!(box_of(&long, field).height() > super::DESCRIPTION);
+    }
+
+    /// a sent report's link and Copy Link, the row wider in Russian, stay in the column beside
+    /// the window's bar.
+    #[test]
+    fn a_sent_reports_row_stays_in_its_column() {
+        let shot = picture();
+        let model = sent(Language::RUSSIAN, &shot, true);
+        let bench = high(model, Some(&shot), (SIZE.0, MIN_SIZE.1));
+        clear_of_bar(&bench.harness, ROOT);
+        let title = bench.harness.get_widget(super::TITLE).id();
+        let column = box_of(&bench, title).x1;
+        for (id, bound) in &bench.state.bound {
+            let right = box_of(&bench, *id).x1;
+            assert!(
+                right <= column,
+                "{bound:?} ends at {right}, the column at {column}"
+            );
+        }
+    }
+
+    /// the wheel over the description scrolls it to its end, then the window; a control below
+    /// the edge comes into sight when a screen reader asks.
+    #[test]
+    fn the_description_scrolls_then_the_window() {
+        let mut bench = low(20);
+        let at = |bench: &Bench| {
+            let own = bench
+                .harness
+                .get_widget(DESCRIPTION_SCROLL)
+                .inner()
+                .offset();
+            (own, bench.harness.get_widget(ROOT).inner().offset())
+        };
+        let field = bench.harness.get_widget(DESCRIPTION_FIELD).id();
+        let end = box_of(&bench, field).height() - super::DESCRIPTION;
+        let scroll = bench.harness.get_widget(DESCRIPTION_SCROLL).id();
+        bench.harness.mouse_move(box_of(&bench, scroll).center());
+        bench.harness.mouse_wheel(Vec2::new(0.0, -10.0));
+        assert_eq!(at(&bench), (10.0, 0.0));
+        bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
+        assert_eq!(at(&bench), (end, 0.0), "its end first");
+        bench.harness.mouse_wheel(Vec2::new(0.0, -10.0));
+        assert_eq!(at(&bench), (end, 10.0), "then the window");
+
+        let mut bench = low(1);
+        let send = named(&bench, "Send");
+        assert!(box_of(&bench, send).y1 > MIN_SIZE.1, "below the edge");
+        bench.harness.process_access_event(ActionRequest {
+            action: Action::ScrollIntoView,
+            target_tree: TreeId::ROOT,
+            target_node: send.to_raw().into(),
+            data: None,
+        });
+        assert!(box_of(&bench, send).y1 <= MIN_SIZE.1, "in sight");
     }
 }

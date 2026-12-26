@@ -1,8 +1,8 @@
-//! The scrolling box of a column of the frame (the Pages drawer and the side panel) with its own
-//! bar. The toolkit's `Portal` draws its bar over the content, white, and the bar
-//! covers the right edge of every row. Here the content is narrower by the bar's strip and a
-//! gap while the bar is shown, the bar is a tone of the panel's own, and nothing of the content
-//! lies under it.
+//! The scrolling box of a column (the Pages drawer, the side panel, the application's windows and
+//! the Report window's description) with its own bar. The toolkit's `Portal` draws its bar
+//! over the content, white, and the bar covers the right edge of every row. Here the content is
+//! narrower by the bar's strip and a gap while the bar is shown, the bar is a tone of the panel's
+//! own, and nothing of the content lies under it.
 //!
 //! The bar is shown when the content is higher than the box at the box's full width; the
 //! content is then laid out narrower and may come out higher (a row wraps) or a little lower
@@ -45,6 +45,8 @@ const LIGHT: Color = Color::from_rgb8(0x6e, 0x6e, 0x6e);
 /// A column scrolled up and down, its width the box's less the bar's room while the bar shows.
 pub(crate) struct Scroll<W: Widget + ?Sized> {
     child: WidgetPod<W>,
+    /// The content's greatest width, in however wide a box.
+    most: f64,
     /// How far the content's top is above the box's top.
     offset: f64,
     /// The box's size and the content's height at the last layout.
@@ -65,6 +67,7 @@ impl<W: Widget + ?Sized> Scroll<W> {
     pub(crate) fn new(child: NewWidget<W>) -> Self {
         Scroll {
             child: child.to_pod(),
+            most: f64::INFINITY,
             offset: 0.0,
             view: Size::ZERO,
             content: 0.0,
@@ -72,6 +75,12 @@ impl<W: Widget + ?Sized> Scroll<W> {
             grab: None,
             tell: None,
         }
+    }
+
+    /// The content no wider than `width`, at the box's left edge.
+    pub(crate) fn at_most(mut self, width: f64) -> Self {
+        self.most = width;
+        self
     }
 
     /// How far the content's top is above the box's top.
@@ -335,16 +344,17 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
                 ctx.compute_length(&mut self.child, auto, size.into(), Axis::Vertical, cross);
             length.get()
         };
-        let full = height(ctx, size.width);
+        let wide = size.width.min(self.most);
+        let full = height(ctx, wide);
         let shown = full > size.height;
         let (width, content) = if shown {
-            let width = (size.width - ROOM).max(0.0);
+            let width = (size.width - ROOM).max(0.0).min(self.most);
             // Narrower, a row may wrap and the content come out higher, or come out a little
             // lower (a picture keeps its proportions). `shown` was decided by `full`; the
             // `.max(full)` keeps the range from ending short of what made the bar show.
             (width, height(ctx, width).max(full))
         } else {
-            (size.width, full.max(size.height))
+            (wide, full.max(size.height))
         };
         ctx.run_layout(&mut self.child, Size::new(width, content));
         ctx.place_child(&mut self.child, Point::ZERO);
@@ -423,6 +433,34 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
     fn make_trace_span(&self, id: WidgetId) -> Span {
         trace_span!("Scroll", id = id.trace())
     }
+}
+
+/// The bar of the box `tag` is shown, and every text and field in the box ends left of it.
+#[cfg(test)]
+pub(crate) fn clear_of_bar<R: Widget, W: Widget + FromDynWidget>(
+    harness: &masonry_testing::TestHarness<R>,
+    tag: masonry::core::WidgetTag<Scroll<W>>,
+) {
+    use masonry::core::WidgetRef;
+    use masonry::widgets::{Label, TextInput};
+
+    fn right(widget: WidgetRef<'_, dyn Widget>) -> f64 {
+        let text = widget.downcast::<Label>().is_some() || widget.downcast::<TextInput>().is_some();
+        let own = text.then(|| widget.ctx().bounding_box().x1);
+        let under = widget.children().into_iter().map(right);
+        under.chain(own).fold(f64::NEG_INFINITY, f64::max)
+    }
+    let scroll = harness.get_widget(tag);
+    let thumb = scroll.inner().thumb().expect("the bar is shown");
+    let bar = scroll.ctx().window_transform().transform_rect_bbox(thumb);
+    let content = scroll.children().into_iter().map(right);
+    let right = content.fold(f64::NEG_INFINITY, f64::max);
+    assert!(right.is_finite(), "no text in the box");
+    assert!(
+        right <= bar.x0,
+        "a text ends at {right}, the bar begins at {}",
+        bar.x0
+    );
 }
 
 #[cfg(test)]
