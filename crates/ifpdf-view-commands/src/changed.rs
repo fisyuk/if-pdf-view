@@ -704,6 +704,7 @@ impl Session {
         let (number, anew) = (reload.number, made && reload.by_hand);
         let formats: Vec<_> = self.formats_known().cloned().collect();
         let settings = self.maker_settings(&formats);
+        let guard = self.opening_guard();
         let (readers, render) = (Arc::clone(&self.readers), Arc::clone(&self.render));
         let limit = self.kept_limit;
         let handle = jobs.spawn_apart(Job::new(move |stop| {
@@ -711,7 +712,7 @@ impl Session {
             if same && !anew {
                 return Ok(Box::new(Remade { same, opened: None }));
             }
-            let parsed = parse_file(file, (&formats, &readers, &settings), limit, stop);
+            let parsed = parse_file(file, (&formats, &readers, &settings, guard), limit, stop);
             let opened = match making_of(parsed) {
                 Ok(making) => make_job(making, limit, render.as_ref(), stop)?,
                 Err(result) => result?,

@@ -43,7 +43,8 @@ const MOST_FILES: u64 = 262_144;
 
 
 
-pub const TILE_FORMAT: u32 = 10;
+
+pub const TILE_FORMAT: u32 = 11;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");

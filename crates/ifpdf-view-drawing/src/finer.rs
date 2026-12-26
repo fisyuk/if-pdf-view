@@ -3,7 +3,9 @@
 //! tiles ([`finer`]) and their plates reduced to the cell's ppi
 //! ([`Finer::reduce`]), a stand-in until the cell's own tile is drawn. Where the ratio is the
 //! window's 2 or 4 and the finer tiles are of k 1, it is the own tile, byte for byte: the engine
-//! averages the same samples.
+//! averages the same samples. Lines of width 0, and those thinner than a pixel with `/SA true`,
+//! aside: the own tile has them a pixel wide (`Options::output_pixel`), the finer tiles a pixel of
+//! their own, so here they stay gray until the own tile comes.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};

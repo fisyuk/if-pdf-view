@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use ifpdf_host::Cancel;
-use ifpdf_view_document::Document;
+use ifpdf_view_document::{Document, Guard};
 use ifpdf_view_drawing::{
     CUT_PAGE_BYTES, DrawError, FREED_AT_ONCE, InkKind, KEPT_BYTES, Kept, KeptCounts, OVERVIEW,
     PictureProfile, Render, ShownInks, TILE_CACHE_BYTES, TileCache, ViewImage, overview,
@@ -333,6 +333,8 @@ struct Making {
     bytes: Arc<Vec<u8>>,
     /// The settings of the format's extension as the opening began.
     settings: serde_json::Value,
+    /// The protection against PDF bombs as the opening began.
+    guard: Guard,
 }
 
 /// How a document comes into its window ([`Session::install`]).
@@ -2361,11 +2363,12 @@ impl Session {
         let readers = Arc::clone(&self.readers);
         let formats: Vec<_> = self.formats_known().cloned().collect();
         let settings = self.maker_settings(&formats);
+        let guard = self.opening_guard();
         let sandbox = self.sandbox.clone();
         let lacks = Arc::new(OnceLock::new());
         self.unseen.entry(window).or_default().asked = Arc::clone(&lacks);
         let handle = jobs.spawn(Job::new(move |stop| {
-            let formats = (&formats[..], &readers, &settings);
+            let formats = (&formats[..], &readers, &settings, guard);
             let sandbox = (sandbox.as_deref(), &*lacks);
             open_job(&disk, formats, sandbox, source, limit, stop)
         }));
@@ -4554,10 +4557,11 @@ fn unread(
 /// document of it ([`parse_file`]).
 fn open_job(
     disk: &DiskHost,
-    (formats, readers, settings): (
+    (formats, readers, settings, guard): (
         &[crate::guest::Format],
         &Arc<crate::guest::Readers>,
         &MakerSettings,
+        Guard,
     ),
     (sandbox, lacks): (Option<&Sandbox>, &OnceLock<FilePermission>),
     source: Source,
@@ -4575,7 +4579,7 @@ fn open_job(
     let describe = |handle: &Handle| disk.describe(handle);
     let file = read_file(disk, formats, source.clone(), &describe, &read)
         .map_err(|error| unread(error, &source, sandbox, lacks))?;
-    parse_file(file, (formats, readers, settings), limit, stop)
+    parse_file(file, (formats, readers, settings, guard), limit, stop)
 }
 
 /// The second half of an opening, which touches no disk: the engine's open (not interruptible: a
@@ -4585,10 +4589,11 @@ fn open_job(
 /// it.
 fn parse_file(
     file: FileRead,
-    (formats, readers, settings): (
+    (formats, readers, settings, guard): (
         &[crate::guest::Format],
         &Arc<crate::guest::Readers>,
         &MakerSettings,
+        Guard,
     ),
     limit: u64,
     stop: &JobStop,
@@ -4620,9 +4625,10 @@ fn parse_file(
                 format: format.clone(),
                 bytes,
                 settings,
+                guard,
             }));
         }
-        let document = Document::open_shared(bytes).map_err(|error| no_pdf(&error))?;
+        let document = Document::open_shared(bytes, guard).map_err(|error| no_pdf(&error))?;
         let name = (info.display_name, handle, version);
         return opened(name, document, Vec::new(), limit, stop);
     }
@@ -4645,11 +4651,12 @@ fn parse_file(
                 settings: of(&format),
                 format,
                 bytes,
+                guard,
             }));
         }
         // A reader takes the bytes for its own: copied only where another window's reload has them.
         Some(format) => format.open(Arc::unwrap_or_clone(bytes), readers, stop)?,
-        None => Document::open_shared(bytes).map_err(|error| no_pdf(&error))?,
+        None => Document::open_shared(bytes, guard).map_err(|error| no_pdf(&error))?,
     };
     opened(
         (info.display_name, handle, version),
@@ -4722,8 +4729,9 @@ fn make_job(making: Making, limit: u64, render: &dyn Render, stop: &JobStop) -> 
         format,
         bytes,
         settings,
+        guard,
     } = making;
-    let (document, remarks) = format.make(&name, bytes, &settings, render, stop)?;
+    let (document, remarks) = format.make(&name, bytes, (&settings, guard), render, stop)?;
     opened((name, handle, version), document, remarks, limit, stop)
 }
 

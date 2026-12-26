@@ -79,11 +79,14 @@ A drawing is shown on a black background at first. To change it, choose {menu:ap
 
 ## Prepare on Open
 
-When {cmd:app.prepare} is on in {page:settings}, as it is at first, View draws the whole page at 100 % or more before the page opens, so that every zoom from the whole page to 100 % then shows at once.
+{cmd:app.prepare} is off at first: the page opens without waiting, and View draws its tiles for up to 100 % in the background while the window rests. Once they are drawn, a zoom from the whole page to 100 % shows at once, and its edges are smoothed a moment later.
 
-1. Open the file: the page shows whole.
-2. If the drawing takes more than a moment, the page dims under "Building tiles…", a bar and the percent done, and the status line says "Opening…".
-3. Wait for the page to open, or click Open Now or choose {cmd:view.draw.stop} to open it at once with what is ready.
+Turn it on when you want that zoom ready from the start, as for a file you zoom into as soon as it opens: View then draws the whole page at 100 % or more before the page opens, and you wait for it.
+
+1. Turn on {cmd:app.prepare} in {page:settings}.
+2. Open the file: the page shows whole.
+3. If the drawing takes more than a moment, the page dims under "Building tiles…", a bar and the percent done, and the status line says "Opening…".
+4. Wait for the page to open, or click **Open Now** or choose {cmd:view.draw.stop} to open it at once with what is ready.
 
 ## Good to know
 
@@ -101,5 +104,4 @@ When {cmd:app.prepare} is on in {page:settings}, as it is at first, View draws t
 - View never writes to the file it shows.
 - A file that cannot be opened gives a message in {panel:view.messages}, never a crash.
 - While a page waits for its tiles, a command that changes the view or acts on the page through a tool is refused with a message, and clicks and drags on the page do nothing. The menus, {page:settings}, other windows and closing the window work.
-- When {cmd:app.prepare} is off, the page opens sooner, and the same tiles are drawn while the window rests.
 - The tiles are kept in the disk cache, compressed without loss. The tiles drawn ahead for one document take at most half of Disk Cache, counted before compression; when a large page fills that half, it opens with what is ready.

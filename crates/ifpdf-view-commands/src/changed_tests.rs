@@ -616,6 +616,54 @@ fn a_version_that_does_not_open_leaves_the_old_one() {
     }
 }
 
+/// The protection against PDF bombs at an opening and a reload:
+/// a file that needs it off opens only with it stored off and the Debug panel
+/// shown; with the panel hidden the protection is on.
+#[test]
+fn the_protection_is_off_only_while_the_debug_panel_shows() {
+    let bomb = ifpdf_view_document::testing::many_entries_pdf();
+    let mut file = File::new("changed-guard", &Version::new(0).bytes());
+    let (mut bench, _) = bench_of(&file);
+    let w = bench.window;
+    bench.run("app.guard", json!({ "on": false }));
+    file.save(&bomb);
+    for panel in [false, true] {
+        bench.run("app.debug", json!({ "on": panel }));
+        let old = shown(&bench, w);
+        notice(&mut bench, &file);
+        bench.run("file.reload", json!({}));
+        bench.session.settle(&bench.jobs);
+        let failed = bench.session.file_strip(w).and_then(|strip| strip.failed);
+        assert_eq!(
+            (shown(&bench, w) == old, failed.map(|error| error.code)),
+            if panel {
+                (false, None)
+            } else {
+                (true, Some("open.pdf"))
+            },
+            "a reload, panel shown {panel}"
+        );
+    }
+    for (panel, guard, refused) in [
+        (false, false, true),
+        (true, true, true),
+        (true, false, false),
+    ] {
+        bench.run("app.debug", json!({ "on": panel }));
+        bench.run("app.guard", json!({ "on": guard }));
+        let (mut other, _) = bench_of(&File::new("changed-guard-new", &Version::new(0).bytes()));
+        let arrangement = bench.session.start_arrangement().clone();
+        other.session.set_start_arrangement(arrangement);
+        other.open(&file.path);
+        other.session.settle(&other.jobs);
+        assert_eq!(
+            other.message() == Some("open.pdf"),
+            refused,
+            "an opening, panel shown {panel}, protection on {guard}"
+        );
+    }
+}
+
 /// Test 10: the document shown lives while its file is read anew, and what ends that.
 #[test]
 fn a_reload_runs_beside_the_document_shown() {

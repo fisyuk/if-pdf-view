@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::{
-    Document, FormatError, FormatFile, FormatInk, FormatPage, LONGEST_PDF, MadeOf, format_hash,
-    length_refused, sha256,
+    Document, FormatError, FormatFile, FormatInk, FormatPage, Guard, LONGEST_PDF, MadeOf,
+    format_hash, length_refused, sha256,
 };
 use ifpdf_view_drawing::{Render, canceled};
 use ifpdf_view_extension as wire;
@@ -446,7 +446,7 @@ impl Format {
         &self,
         name: &str,
         bytes: Arc<Vec<u8>>,
-        settings: &Value,
+        (settings, guard): (&Value, Guard),
         render: &dyn Render,
         stop: &JobStop,
     ) -> Result<(Document, Vec<Remark>), JobError> {
@@ -517,7 +517,7 @@ impl Format {
         };
         // The source goes before the PDF is read, which takes memory of its own.
         drop(bytes);
-        let document = Document::open_made(given.whole(), made)
+        let document = Document::open_made_guarded(given.whole(), made, guard)
             .map_err(|error| JobError::Failed(self.no_pdf(name, &error)))?;
         let boxes = |page| guarded(|| render.boxes(&document, page)).ok();
         let pages = document.page_count();
@@ -1062,6 +1062,7 @@ fn page_of(sheet: wire::Sheet, inks: usize) -> Result<FormatPage, String> {
 mod tests {
     use super::*;
     use crate::guest::{built_in_hosted, formats_of};
+    use ifpdf_view_drawing::EngineRender;
 
     type Answer = Result<wire::Response, wire::Failure>;
     type Says = Arc<dyn Fn(&mut dyn Reach) -> Answer + Send + Sync>;
@@ -1096,6 +1097,27 @@ mod tests {
         let make: GuestMaker = Arc::new(move || Box::new(Asked(Arc::clone(&answer))));
         let (hosted, declaration) = built_in_hosted(make());
         (formats_of(&hosted, &declaration, &make).next()).expect("its format")
+    }
+
+    /// the PDF an extension makes is opened with the protection against PDF
+    /// bombs the opening began with.
+    #[test]
+    fn a_made_pdf_takes_the_protection_of_its_opening() {
+        let format = says(|reach| {
+            reach.give(&ifpdf_view_document::testing::many_entries_pdf())?;
+            Ok(wire::Response::Made {
+                remarks: Vec::new(),
+            })
+        });
+        let [on, off] = [Guard::On, Guard::Off].map(|guard| {
+            let bytes = Arc::new(b"one".to_vec());
+            let given = (&Value::Null, guard);
+            let stop = JobStop::new();
+            (format.make("a.one", bytes, given, &EngineRender, &stop))
+                .map(|(document, _)| document.page_count())
+                .map_err(|error| error.to_error().code)
+        });
+        assert_eq!((on, off), (Err("format.pdf"), Ok(1)));
     }
 
     /// the part that takes a PDF over its bound is refused as it comes, nothing of it kept, and

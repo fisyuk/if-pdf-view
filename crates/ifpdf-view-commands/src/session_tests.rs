@@ -6252,8 +6252,8 @@ fn the_debug_setting() {
 }
 
 /// the Debug drawer's Defaults. At the defaults the button is disabled; each of the
-/// three choices alone enables it; `app.debug.defaults` sets the three, applied and stored, and
-/// redraws the window only to give up a fixed piece size.
+/// choices alone enables it; `app.debug.defaults` sets them all, applied and stored, and redraws
+/// the window only to give up a fixed piece size.
 #[test]
 fn the_debug_defaults() {
     use crate::Content;
@@ -6285,8 +6285,16 @@ fn the_debug_defaults() {
         ("app.around", json!({ "size": "off" })),
         ("app.around.order", json!({ "order": "auto" })),
         ("app.deeper.map", json!({ "on": false })),
+        ("app.guard", json!({ "on": false })),
     ];
-    for chosen in [&all[..1], &all[1..2], &all[2..3], &all[3..], &all[..]] {
+    for chosen in [
+        &all[..1],
+        &all[1..2],
+        &all[2..3],
+        &all[3..4],
+        &all[4..],
+        &all[..],
+    ] {
         for (id, settings) in chosen {
             bench.run(id, settings.clone());
         }
@@ -6301,6 +6309,7 @@ fn the_debug_defaults() {
             (crate::Around::Half, crate::RestOrder::Sharp)
         );
         assert!(bench.session.map_on(), "the map on again");
+        assert!(bench.session.start_arrangement().guard, "protected again");
         let written = bench.session.take_arrangement_change().expect("stored");
         assert_eq!(
             (
@@ -8529,6 +8538,33 @@ fn the_wait_ends_by_esc_and_a_failed_block_and_refuses_moves() {
     }
 }
 
+/// an opening with the default of "Prepare on Open" has no wait; On, chosen, is written
+/// to the store, read back on, and an opening with it waits.
+#[test]
+fn prepare_on_open_waits_only_when_chosen() {
+    use crate::Arrangement;
+
+    for (name, chosen) in [("prepare-default", None), ("prepare-chosen", Some(true))] {
+        let (mut bench, stub, _folder, _store) = prepare_bench(
+            name,
+            crate::Prepare::Off,
+            (520.0, 2, true),
+            |bench| match chosen {
+                Some(on) => bench.run("app.prepare", json!({ "on": on })),
+                None => bench
+                    .session
+                    .choose_prepare(Arrangement::defaults(&[]).prepare),
+            },
+        );
+        let stored = bench.session.start_arrangement().to_json();
+        let read = Arrangement::from_json(&stored).expect("the store reads back");
+        assert_eq!(read.prepare, chosen.is_some(), "{name}: {stored}");
+        assert_eq!(bench.view().opening(), chosen.is_some(), "{name}");
+        bench.session.set_prepare(crate::Prepare::Off);
+        bench.drain(&stub);
+    }
+}
+
 
 
 #[test]
@@ -9000,7 +9036,12 @@ fn a_file_too_long_is_refused_unread() {
     let source = super::Source::Path(path.clone());
     let opened = super::open_job(
         &super::DiskHost::new(),
-        (&[], &readers, &std::collections::HashMap::new()),
+        (
+            &[],
+            &readers,
+            &std::collections::HashMap::new(),
+            ifpdf_view_document::Guard::On,
+        ),
         (None, &std::sync::OnceLock::new()),
         source,
         0,

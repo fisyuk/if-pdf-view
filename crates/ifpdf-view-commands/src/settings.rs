@@ -59,8 +59,8 @@ pub const APP_CHANGED: CommandId = CommandId::new("app.changed");
 pub const APP_METHOD_ADD: CommandId = CommandId::new("app.method.add");
 pub const APP_METHOD_KIND: CommandId = CommandId::new("app.method.kind");
 pub const APP_METHOD_REMOVE: CommandId = CommandId::new("app.method.remove");
-/// `app.prepare`: "Prepare on Open", on or off; no menu
-/// place, no chord, no MCP tool.
+/// `app.prepare`: "Prepare on Open", on or off, off at
+/// first; no menu place, no chord, no MCP tool.
 pub const APP_PREPARE: CommandId = CommandId::new("app.prepare");
 /// `app.overlay`: "Ink Opacity", the mode of every window; no
 /// menu place, no chord, no MCP tool.

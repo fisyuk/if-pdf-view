@@ -106,7 +106,7 @@ fn stored_arrangements_merge_and_read_back() {
 /// Layers folded, Document full, Inks and Fonts after them, the drawer Quality Control open.
 /// Against View's panels of today the Navigator and Quality Control, sections new to it, stand
 /// first in their own order, Layers stays folded and before Inks, Document is full, no drawer is open; written and read back it is the
-/// same. with no `prepare` in it, "Prepare on Open" reads on.
+/// same. With no `prepare` in it, "Prepare on Open" reads off.
 #[test]
 fn a_form_from_before_the_move_is_read() {
     let stored = r#"{
@@ -140,9 +140,17 @@ fn a_form_from_before_the_move_is_read() {
     assert!(merged.section("view.layers").is_some_and(|s| s.folded));
     assert!(merged.section("view.document").is_some_and(|s| s.full));
     assert_eq!(merged.drawer, None);
-    assert!(merged.prepare, "Prepare on Open is on in a form without it");
+    assert!(
+        !merged.prepare,
+        "Prepare on Open is off in a form without it"
+    );
     let again = Arrangement::from_json(&merged.to_json()).expect("it reads back");
     assert_eq!(again.merge(session.panels()), merged);
+
+    // A stored `false`, as an earlier View wrote a choice of Off, still reads off.
+    let chosen = stored.replace(r#""version": 1,"#, r#""version": 1, "prepare": false,"#);
+    assert_ne!(chosen, stored);
+    assert!(!Arrangement::from_json(&chosen).expect("it reads").prepare);
 }
 
 /// a store as an earlier View wrote it, with the section, the

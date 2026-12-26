@@ -481,6 +481,51 @@ pub(crate) fn many_objects_pdf(objects: usize) -> Vec<u8> {
     assemble(&all, "")
 }
 
+/// One empty page in a file of under 1 KB whose cross-reference stream (ISO 32000-2:2020,
+/// 7.5.8) declares 200 000 entries in `/Size`, more than View's protected bound for its length.
+pub fn many_entries_pdf() -> Vec<u8> {
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << >> /MediaBox [0 0 300 200] >>".to_vec(),
+    ];
+    let mut pdf = b"%PDF-1.6\n".to_vec();
+    // Rows of `/W [1 4 1]`: the free object 0, then the objects and the stream itself.
+    let mut rows = vec![0, 0, 0, 0, 0, 255];
+    let row = |rows: &mut Vec<u8>, at: usize| {
+        rows.push(1);
+        rows.extend_from_slice(&u32::try_from(at).unwrap_or(u32::MAX).to_be_bytes());
+        rows.push(0);
+    };
+    for (index, body) in objects.iter().enumerate() {
+        row(&mut rows, pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    row(&mut rows, xref);
+    let dict = "/Type /XRef /Size 200000 /Index [0 5] /W [1 4 1] /Root 1 0 R";
+    pdf.extend_from_slice(b"4 0 obj\n");
+    pdf.extend_from_slice(&stream(dict, &rows));
+    pdf.extend_from_slice(format!("\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+/// A PDF whose catalog holds arrays nested 100 deep, past the engine's `Limits::depth`.
+#[cfg(test)]
+pub(crate) fn deep_pdf() -> Vec<u8> {
+    let nest = format!("{}{}", "[".repeat(100), "]".repeat(100));
+    assemble(
+        &[
+            format!("<< /Type /Catalog /Pages 2 0 R /Deep {nest} >>").into_bytes(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << >> /MediaBox [0 0 300 200] >>".to_vec(),
+        ],
+        "",
+    )
+}
+
 /// Two pages. Page 1: MediaBox `[0 0 300 200]`, BleedBox `[10 10 290 190]`, TrimBox
 /// `[20 30 280 180]`, `/Rotate 90`, `/UserUnit 2`; fills in DeviceCMYK and in the Separation
 /// `Spot Red` (alternate DeviceCMYK, a type 2 function to `[0 1 1 0]`), one glyph of Helvetica,

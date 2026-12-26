@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ifpdf_view_document::Guard;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,8 +30,10 @@ pub const APP_AROUND: CommandId = CommandId::new("app.around");
 pub const APP_AROUND_ORDER: CommandId = CommandId::new("app.around.order");
 /// `app.deeper.map`: the map for the lens, all windows.
 pub const APP_DEEPER_MAP: CommandId = CommandId::new("app.deeper.map");
-/// `app.debug.defaults`: Piece Size, the ring, the order at rest and the map for the lens to
-/// their defaults, all windows.
+/// `app.guard`: the protection against PDF bombs, all windows.
+pub const APP_GUARD: CommandId = CommandId::new("app.guard");
+/// `app.debug.defaults`: Piece Size, the ring, the order at rest, the map for the lens and the
+/// protection against PDF bombs to their defaults, all windows.
 pub const APP_DEBUG_DEFAULTS: CommandId = CommandId::new("app.debug.defaults");
 /// The Debug drawer.
 pub const DEBUG: &str = "view.debug";
@@ -66,6 +69,13 @@ pub struct RestOrderSettings {
     pub order: RestOrder,
 }
 
+/// The settings of `app.guard`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GuardSettings {
+    pub on: bool,
+}
+
 /// The settings of `app.deeper.map`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -79,12 +89,23 @@ impl Session {
         self.start.debug_panel
     }
 
-    /// Whether Piece Size, the ring, the order at rest and the map are all the defaults.
-    ///
+    /// What an opening that starts now gets: the protection is off only
+    /// while it is stored off and the Debug panel shows.
+    pub(crate) fn opening_guard(&self) -> Guard {
+        if self.debug_panel() && !self.start.guard {
+            Guard::Off
+        } else {
+            Guard::On
+        }
+    }
+
+    /// Whether Piece Size, the ring, the order at rest, the map and the protection are all the
+    /// defaults.
     fn debug_at_defaults(&self) -> bool {
         self.piece() == PieceSize::default()
             && self.around() == (Around::default(), RestOrder::default())
             && self.map_on()
+            && self.start.guard
     }
 
     /// The ring's size, stored and applied.
@@ -97,6 +118,11 @@ impl Session {
     fn choose_rest_order(&mut self, order: RestOrder) {
         self.set_application(|arrangement| arrangement.rest_order = order.name().into());
         self.set_rest_order(order);
+    }
+
+    /// The protection against PDF bombs, stored; read at the next opening or reload.
+    fn choose_guard(&mut self, on: bool) {
+        self.set_application(|arrangement| arrangement.guard = on);
     }
 
     /// The map for the lens, stored and applied.
@@ -158,6 +184,23 @@ impl Command for SetMap {
     }
 }
 
+/// `app.guard`: as `app.around`; documents already open do not change.
+struct SetGuard;
+
+impl Command for SetGuard {
+    type Settings = GuardSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_GUARD)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: GuardSettings) -> Result<NoOutput, Error> {
+        cx.session().choose_guard(settings.on);
+        Ok(NoOutput {})
+    }
+}
+
 /// `app.debug.defaults`: as `app.debug`, no menu place, no chord, no MCP tool. A fixed Piece Size
 /// given up redraws the window it runs in, as `app.piece`; with Auto already nothing redraws.
 struct Defaults;
@@ -179,6 +222,7 @@ impl Command for Defaults {
         session.choose_around(Around::default());
         session.choose_rest_order(RestOrder::default());
         session.choose_map(true);
+        session.choose_guard(true);
         Ok(NoOutput {})
     }
 }
@@ -212,6 +256,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(SetAround)?;
     r.command(SetRestOrder)?;
     r.command(SetMap)?;
+    r.command(SetGuard)?;
     r.command(Defaults)
 }
 
@@ -432,8 +477,8 @@ fn invocation(id: CommandId, settings: serde_json::Value) -> Invocation {
 }
 
 /// The drawer's controls, from the session at every call: the window's smoothing, the
-/// application's Piece Size, ring, order and map for the lens, Defaults for those four
-/// (disabled while they are the defaults), Stop Drawing, Clear Cache, Keep Timing Logs.
+/// application's Piece Size, ring, order, map for the lens and protection against PDF bombs (a
+/// line under it while off), Defaults for those five (disabled while they are the defaults), Stop Drawing, Clear Cache, Keep Timing Logs.
 fn controls(cx: &PanelView<'_>) -> Vec<Content> {
     let session = cx.session();
     let mode = session
@@ -445,7 +490,8 @@ fn controls(cx: &PanelView<'_>) -> Vec<Content> {
         enabled,
     };
     let keep = session.timing().keep();
-    vec![
+    let guard = session.start.guard;
+    let mut rows = vec![
         Content::Label(key("debug-smoothing")),
         Content::Choice {
             label: key("debug-smoothing"),
@@ -492,6 +538,26 @@ fn controls(cx: &PanelView<'_>) -> Vec<Content> {
                 .into(),
             chosen: Some(usize::from(session.map_on())),
         },
+        Content::Whole(key("debug-guard")),
+        Content::Choice {
+            label: key("debug-guard"),
+            options: [false, true]
+                .map(|on| {
+                    let name = if on {
+                        "debug-guard-on"
+                    } else {
+                        "debug-guard-off"
+                    };
+                    (key(name), invocation(APP_GUARD, json!({ "on": on })))
+                })
+                .into(),
+            chosen: Some(usize::from(guard)),
+        },
+    ];
+    if !guard {
+        rows.push(Content::Note(key("debug-guard-note")));
+    }
+    rows.extend([
         button(APP_DEBUG_DEFAULTS, !session.debug_at_defaults()),
         button(crate::DRAW_STOP, true),
         // a hairline between stopping and dropping the cache.
@@ -504,5 +570,6 @@ fn controls(cx: &PanelView<'_>) -> Vec<Content> {
             enabled: true,
             hint: None,
         },
-    ]
+    ]);
+    rows
 }

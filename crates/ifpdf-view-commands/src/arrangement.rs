@@ -235,7 +235,8 @@ pub struct Arrangement {
     )]
     pub rest_order: String,
     /// "Prepare on Open", one for the application: on, a
-    /// window waits for its page's tiles up to 100 % before it shows; absent, on.
+    /// window waits for its page's tiles up to 100 % before it shows; off, the page shows at once
+    /// and those tiles are drawn at rest; absent, off.
     #[serde(
         default = "prepare_default",
         skip_serializing_if = "is_prepare_default"
@@ -448,6 +449,10 @@ pub struct Arrangement {
         skip_serializing_if = "is_deeper_map_default"
     )]
     pub deeper_map: bool,
+    /// Whether the bounds against PDF bombs hold at an opening;
+    /// absent, on. Off acts only while the Debug panel shows. Stored only while off.
+    #[serde(default = "guard_default", skip_serializing_if = "is_guard_default")]
+    pub guard: bool,
     /// The width of a page's picture in Pages, logical pixels ([`THUMBNAIL_SIZE`]); absent, the
     /// default. Stored only while not the default.
     #[serde(
@@ -694,6 +699,10 @@ fn is_piece_default(piece: &u32) -> bool {
 
 fn is_deeper_map_default(on: &bool) -> bool {
     *on == deeper_map_default()
+}
+
+fn is_guard_default(on: &bool) -> bool {
+    *on == guard_default()
 }
 
 fn is_thumbnail_size_default(size: &f64) -> bool {
@@ -1032,6 +1041,10 @@ fn deeper_map_default() -> bool {
     true
 }
 
+fn guard_default() -> bool {
+    true
+}
+
 fn thumbnail_size_default() -> f64 {
     THUMBNAIL_SIZE[0]
 }
@@ -1045,7 +1058,7 @@ fn around_default() -> String {
 }
 
 fn prepare_default() -> bool {
-    true
+    false
 }
 
 fn object_profiles_default() -> bool {
@@ -1176,6 +1189,7 @@ impl Arrangement {
             deeper: deeper_default(),
             deeper_reticle: reticle_default(),
             deeper_map: deeper_map_default(),
+            guard: guard_default(),
             thumbnail_size: thumbnail_size_default(),
             help_text: help_text_default(),
             misregistration: misregistration_default(),
@@ -1839,6 +1853,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     deeper: a.deeper,
                     deeper_reticle: std::mem::take(&mut a.deeper_reticle),
                     deeper_map: a.deeper_map,
+                    guard: a.guard,
                     thumbnail_size: a.thumbnail_size,
                     help_text: a.help_text,
                     misregistration: a.misregistration,
@@ -2559,6 +2574,7 @@ mod tests {
                 "deeper",
                 "deeper_reticle",
                 "deeper_map",
+                "guard",
                 "thumbnail_size",
                 "help_text",
                 "repeat_by",
@@ -2795,6 +2811,12 @@ mod tests {
                 json!({ "on": false }),
                 json!({ "on": true }),
                 ("deeper_map", json!(false)),
+            ),
+            (
+                "app.guard",
+                json!({ "on": false }),
+                json!({ "on": true }),
+                ("guard", json!(false)),
             ),
             (
                 "view.thumbnails.size",
