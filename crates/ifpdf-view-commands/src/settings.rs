@@ -66,6 +66,9 @@ pub const APP_OVERLAY: CommandId = CommandId::new("app.overlay");
 pub const APP_CACHE_CLEAR: CommandId = CommandId::new("app.cache.clear");
 /// `app.cache.free`: whether closing a document's last window drops its cached tiles.
 pub const APP_CACHE_FREE: CommandId = CommandId::new("app.cache.free");
+/// `app.cache.free.disk`: whether closing a document's last window deletes its cached tiles from
+/// the disk.
+pub const APP_CACHE_FREE_DISK: CommandId = CommandId::new("app.cache.free.disk");
 
 /// A Piece Size: Auto (the measured rule) or the side of one call's block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -201,7 +204,7 @@ pub struct RemoveMethodSettings {
     pub method: String,
 }
 
-/// The settings of `app.cache.free`.
+/// The settings of `app.cache.free` and of `app.cache.free.disk`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FreeOnCloseSettings {
@@ -774,15 +777,35 @@ impl Session {
         if !on {
             return;
         }
-        let open: HashSet<[u8; 32]> = (self.documents.values())
-            .map(|open| open.document.hash())
-            .collect();
+        let open = self.open_contents();
         let dropped: Vec<Dropped> = (std::mem::take(&mut self.closed_kept).difference(&open))
             .map(|hash| self.cache.forget_later(hash))
             .collect();
         let tiles: usize = dropped.iter().map(Dropped::len).sum();
         if tiles > 0 {
             self.drop_and_reclaim(dropped, tiles > FREED_AT_ONCE);
+        }
+    }
+
+    /// The contents of the open documents.
+    fn open_contents(&self) -> HashSet<[u8; 32]> {
+        (self.documents.values())
+            .map(|open| open.document.hash())
+            .collect()
+    }
+
+    /// `app.cache.free.disk`: whether a closed document's tiles leave the disk store. Turned on, it
+    /// deletes at once those of every file not open now.
+    pub(crate) fn set_free_disk_on_close(&mut self, on: bool) {
+        self.set_application(|arrangement| arrangement.free_disk_on_close = on);
+        self.keep_open_tiles();
+    }
+
+    /// Tells the disk store which documents are open and whether the others' tiles go: at each
+    /// change of any of it, the store itself included.
+    pub(crate) fn keep_open_tiles(&self) {
+        if let Some(store) = self.cache.store() {
+            store.keep(self.open_contents(), self.start.free_disk_on_close);
         }
     }
 
@@ -1672,6 +1695,27 @@ impl Command for CacheFree {
     }
 }
 
+/// `app.cache.free.disk`.
+struct CacheFreeDisk;
+
+impl Command for CacheFreeDisk {
+    type Settings = FreeOnCloseSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_CACHE_FREE_DISK)
+    }
+
+    fn run(
+        &self,
+        cx: &mut RunContext<'_>,
+        settings: FreeOnCloseSettings,
+    ) -> Result<NoOutput, Error> {
+        cx.session().set_free_disk_on_close(settings.on);
+        Ok(NoOutput {})
+    }
+}
+
 /// `app.cache.clear`.
 struct CacheClear;
 
@@ -1706,6 +1750,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(CacheMemory)?;
     r.command(CacheDisk)?;
     r.command(CacheFree)?;
+    r.command(CacheFreeDisk)?;
     r.command(Wheel)?;
     r.command(OpenFilesIn)?;
     r.command(CacheClear)
@@ -2317,6 +2362,19 @@ impl Session {
                         },
                         Some(key("settings-note-free-on-close")),
                     ),
+                    Content::Setting {
+                        label: Text::Plain(String::new()),
+                        control: Box::new(Content::Toggle {
+                            label: Text::Key(TextKey::command_title(APP_CACHE_FREE_DISK)),
+                            on: start.free_disk_on_close,
+                            run: invocation(
+                                APP_CACHE_FREE_DISK,
+                                json!({ "on": !start.free_disk_on_close }),
+                            ),
+                            enabled: true,
+                        }),
+                        note: Some(key("settings-note-free-disk-on-close")),
+                    },
                     Content::Setting {
                         label: Text::Plain(String::new()),
                         control: Box::new(Content::Button {

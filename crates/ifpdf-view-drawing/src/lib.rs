@@ -1165,6 +1165,7 @@ mod tests {
         };
         let request = PlatesRequest {
             region: whole,
+            max_k: 1, // the call waits for the walk at 1 alone
             kept: Some(small.clone()),
             ..crate::tiles::tests::need(0, 0, 1, 1)
         };

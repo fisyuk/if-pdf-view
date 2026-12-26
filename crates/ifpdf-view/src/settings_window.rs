@@ -1697,7 +1697,8 @@ mod tests {
         assert_eq!(says(&mut bench, disk), ("16 GB".to_string(), false));
     }
 
-    /// in the Memory tab the row's label stands on one line with its checkbox's text.
+    /// in the Memory tab the row's label stands on one line with its checkbox's text;
+    /// the disk's checkbox stands below it, under the same label.
     /// Defect: the label 3 lower, as it stands beside a control of 26.
     #[test]
     fn a_checkbox_and_its_label_on_one_line() {
@@ -1725,9 +1726,23 @@ mod tests {
         let label = all.iter().find(|(_, text, _)| text == "On Close:");
         let (_, _, label) = label.expect("the row's label");
         let checks: Vec<_> = all.iter().filter(|(held, ..)| *held).collect();
-        assert_eq!(checks.len(), 1, "the tab's one checkbox: {checks:?}");
-        let check = checks[0].2;
-        assert!((label - check).abs() <= 0.5, "{label} and {check}");
+        let [(_, _, memory), (_, _, disk)] = checks[..] else {
+            panic!("the tab's two checkboxes: {checks:?}");
+        };
+        assert!((label - memory).abs() <= 0.5, "{label} and {memory}");
+        assert!(disk > memory, "{disk} below {memory}");
+    }
+
+    /// the Memory tab in Russian, the longest: both checkboxes stand whole in the window.
+    #[test]
+    fn the_memory_tab_fits_in_russian() {
+        let mut bench = bench();
+        let widget = tab(&bench, SettingsTab::Memory);
+        click(&mut bench, widget);
+        let russian = run("app.language", json!({ "language": "ru" }));
+        bench.shell.run(bench.window, russian);
+        round(&mut bench);
+        assert_render_snapshot!(bench.harness, "settings_4_memory_russian");
     }
 
     /// the open list of Memory Cache; a click on a row runs it and closes the list.

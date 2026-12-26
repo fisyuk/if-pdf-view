@@ -256,6 +256,11 @@ const NOT_DROPPED: &str = "drop.unread";
 /// get none.
 const OWED: Duration = Duration::from_millis(100);
 
+/// The most quitting waits for what ends on other threads, one bound for the timing logs and for the
+/// deletion of the closed documents' tiles. It repeats `END_WAIT` of the commands crate's
+/// `timing.rs`, by which the logs still wait, and must follow it: a change of one is a change of both.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
+
 /// The attributes of a document window of the last run, its size as `place` has it; where it stands
 /// is set apart, by [`place::back`].
 fn kept_attributes(identity: &Identity, place: Option<WindowPlace>) -> WindowAttributes {
@@ -1231,11 +1236,15 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         self.driver.shell.save_arrangement();
         self.driver.shell.save_kept_recent();
         self.driver.shell.quit();
+        // One for the two waits below: the deletion of the closed documents' tiles runs
+        // while the logs end, and quitting takes no longer than by them alone.
+        let deadline = Instant::now() + EXIT_WAIT;
         self.driver.shell.write_closed();
         // The timing logs' writer ends here, after the windows' last lines: on macOS
         // AppKit's terminate calls `exiting`, then never returns from `run_app`, so nothing
         // the application holds is dropped. Its wait is bounded: a hung disk does not hang quit.
         self.driver.shell.set_log_folder(None);
+        self.driver.shell.finish_tiles(deadline);
         // Before winit drops its connection: `run_app` consumes the event loop.
         #[cfg(target_os = "linux")]
         if let Some(drops) = self.driver.drops.take() {

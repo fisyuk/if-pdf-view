@@ -176,10 +176,10 @@ pub use session::repeat::{
     REPEAT_STAGGER, REPEAT_STEP, REPEAT_TRIM, RepeatBox, RepeatCopies,
 };
 pub use session::settings::{
-    APP_CACHE_CLEAR, APP_CACHE_DISK, APP_CACHE_FREE, APP_CACHE_MEMORY, APP_EXTENSION,
-    APP_EXTENSIONS, APP_FILES, APP_LANGUAGE, APP_OVERLAY, APP_PIECE, APP_SETTINGS, APP_WHEEL,
-    DiskGib, FilesIn, FilesSettings, LanguageChoice, MemoryMib, OverlayMode, PieceSize, Refused,
-    SettingsPage, SettingsTab, WheelDoes, WheelHeld, WheelSettings, gib_bytes,
+    APP_CACHE_CLEAR, APP_CACHE_DISK, APP_CACHE_FREE, APP_CACHE_FREE_DISK, APP_CACHE_MEMORY,
+    APP_EXTENSION, APP_EXTENSIONS, APP_FILES, APP_LANGUAGE, APP_OVERLAY, APP_PIECE, APP_SETTINGS,
+    APP_WHEEL, DiskGib, FilesIn, FilesSettings, LanguageChoice, MemoryMib, OverlayMode, PieceSize,
+    Refused, SettingsPage, SettingsTab, WheelDoes, WheelHeld, WheelSettings, gib_bytes,
 };
 pub use session::smoothing::{
     APP_SMOOTHING, SMOOTHING, SMOOTHING_GROUP, SMOOTHING_SET, Smoothing, SmoothingMode,

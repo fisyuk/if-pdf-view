@@ -8,9 +8,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use ifpdf_host::Cancel;
 
@@ -19,6 +19,10 @@ use crate::lines::Lines;
 use crate::notes::{Kind, PageNote, PageNotes, Record, Told};
 use crate::tiles::{Plate, Tile, TileKey, tile_region};
 use crate::work::{Budget, beside_last_grant};
+
+use deletion::{Asked, Deletion};
+
+mod deletion;
 
 /// The bound of the disk store in bytes.
 pub const TILE_DISK_BYTES: u64 = 4 << 30;
@@ -71,8 +75,8 @@ enum Message {
     /// ceiling and the generation as above.
     Packed(TileKey, Vec<u8>, u8, u64),
     Used(PathBuf, SystemTime),
-    /// Wakes the thread to read the bound and the clear generation: its loss to a full queue
-    /// does not matter, the queued messages wake it.
+    /// Wakes the thread to read the bound, the clear generation and the state asked by
+    /// [`TileStore::keep`]: its loss to a full queue does not matter, the queued messages wake it.
     Wake,
 }
 
@@ -83,29 +87,48 @@ impl Message {
     }
 }
 
-/// Counts the messages not yet handled, for [`TileStore::settle`].
+/// What the thread has still to do, for [`TileStore::settle`] and [`TileStore::finish`].
 #[derive(Default)]
 struct Pending {
-    count: Mutex<usize>,
+    left: Mutex<Left>,
     done: Condvar,
 }
 
+#[derive(Default)]
+struct Left {
+    /// The messages not yet handled.
+    messages: usize,
+    /// The number of the last state whose deletion is worked off: it is not done while the state
+    /// asked has another ([`Shared::asks`]).
+    deleted: u64,
+}
+
 impl Pending {
+    fn left(&self) -> MutexGuard<'_, Left> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn add(&self) {
-        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.left().messages += 1;
     }
 
     fn finish(&self) {
-        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
-        *count = count.saturating_sub(1);
-        if *count == 0 {
+        let mut left = self.left();
+        left.messages = left.messages.saturating_sub(1);
+        if left.messages == 0 {
             self.done.notify_all();
         }
     }
+
+    /// The deletion of the state `count` is worked off.
+    fn deleted(&self, count: u64) {
+        self.left().deleted = count;
+        self.done.notify_all();
+    }
 }
 
-/// A gate the writer passes before each message and waits at before each write: the tests hold
-/// it shut; closed, it ends the thread (the store's last handle dropped).
+/// A gate the writer passes before each message and waits at before each write and each slice of
+/// a deletion: the tests hold it shut; closed, it ends the thread (the store's last handle dropped).
 #[derive(Default)]
 struct Gate {
     state: Mutex<GateState>,
@@ -126,7 +149,7 @@ struct GateState {
 }
 
 impl Gate {
-    /// Waits, before a `write`, while the gate is shut; `false`: the thread ends (the gate
+    /// Waits, before a `write` or a slice of a deletion, while the gate is shut; `false`: the thread ends (the gate
     /// closed, or a test's quit).
     fn pass(&self, write: bool) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -212,6 +235,11 @@ struct Shared {
     bound: AtomicU64,
     /// Raised by each Clear, read by the thread before each message.
     generation: AtomicU64,
+    /// The state [`TileStore::keep`] asked last; the lock is held for its swap and its reading alone.
+    asked: Mutex<Asked>,
+    /// The number of that state, raised with it, read by the thread before each message and each
+    /// slice of a deletion; the start's is 1.
+    asks: AtomicU64,
     /// The bytes of the files on the disk, as the thread's running total publishes them.
     used: AtomicU64,
     /// The `Write` messages a full queue refused (no other message counts).
@@ -266,6 +294,14 @@ struct Owner {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+impl Shared {
+    /// Whether a deletion is asked and not done, `left` being what the thread has still to do; one
+    /// that ended does no more.
+    fn deleting(&self, left: &Left) -> bool {
+        left.deleted != self.asks.load(Ordering::SeqCst) && self.alive.load(Ordering::SeqCst)
+    }
+}
+
 impl std::ops::Deref for Owner {
     type Target = Shared;
 
@@ -318,6 +354,8 @@ impl TileStore {
             gate: Gate::default(),
             bound: AtomicU64::new(bound),
             generation: AtomicU64::new(0),
+            asked: Mutex::default(),
+            asks: AtomicU64::new(1),
             used: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             alive: AtomicBool::new(true),
@@ -329,7 +367,7 @@ impl TileStore {
         let started = std::thread::Builder::new()
             .name("tile store".to_string())
             .spawn(move || {
-                let _alive = Alive(&writer.alive);
+                let _alive = Alive(&writer);
                 run(&writer, &folder, &name, &receiver);
             });
         match started {
@@ -472,6 +510,23 @@ impl TileStore {
         self.send(Message::Wake);
     }
 
+    /// Tells which documents are `open` and whether the others' tiles are deleted: with
+    /// `delete`, the thread removes them file by file between its messages and writes no tile of
+    /// theirs. It says what is so, not what happened: a call that changes nothing does nothing. It
+    /// waits for no deletion; [`TileStore::finish`] does.
+    pub fn keep(&self, open: HashSet<[u8; 32]>, delete: bool) {
+        let new = Asked { open, delete };
+        {
+            let mut asked = (self.0.asked.lock()).unwrap_or_else(PoisonError::into_inner);
+            if *asked == new {
+                return;
+            }
+            *asked = new;
+            self.0.asks.fetch_add(1, Ordering::SeqCst);
+        }
+        self.send(Message::Wake);
+    }
+
     /// The bytes the store's files take on the disk, as its thread last counted them.
     pub fn used(&self) -> u64 {
         self.0.used.load(Ordering::SeqCst)
@@ -482,18 +537,13 @@ impl TileStore {
         self.0.bound.load(Ordering::SeqCst)
     }
 
-    /// Whether the thread has work in hand (its sweep, a Clear, a bound, a write): [`used`] may
+    /// Whether the thread has work in hand (its sweep, a Clear, a bound, a write, a deletion): [`used`] may
     /// still change.
     ///
     /// [`used`]: TileStore::used
     pub fn busy(&self) -> bool {
-        *self
-            .0
-            .pending
-            .count
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            > 0
+        let left = self.0.pending.left();
+        left.messages > 0 || self.0.deleting(&left)
     }
 
     /// Sends a message; `false` when it was not queued (a full queue or no thread).
@@ -516,14 +566,9 @@ impl TileStore {
         }
     }
 
-    /// The messages queued and not yet handled, the one in hand included.
+    /// The messages queued and not yet handled, the one in hand included; a deletion is none.
     pub fn pending(&self) -> usize {
-        *self
-            .0
-            .pending
-            .count
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.0.pending.left().messages
     }
 
     /// The `Write` messages a full queue refused since the store opened, the screen's and the
@@ -595,16 +640,34 @@ impl TileStore {
         }
     }
 
-    /// Waits until every queued message is handled (tests and `tile_time`).
+    /// Waits until every queued message is handled and the deletion asked done (tests and
+    /// `tile_time`).
     pub fn settle(&self) {
         let pending = &self.0.pending;
-        let mut count = pending.count.lock().unwrap_or_else(PoisonError::into_inner);
-        while *count > 0 {
-            count = pending
-                .done
-                .wait(count)
-                .unwrap_or_else(PoisonError::into_inner);
+        let mut left = pending.left();
+        while left.messages > 0 || self.0.deleting(&left) {
+            left = (pending.done.wait(left)).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// Waits for the deletion asked by [`TileStore::keep`], until `deadline` at most;
+    /// whether it is done. At once when none is asked or the thread has ended.
+    pub fn finish(&self, deadline: Instant) -> bool {
+        let asked = self.0.asked.lock();
+        if !asked.unwrap_or_else(PoisonError::into_inner).delete {
+            return true;
+        }
+        let pending = &self.0.pending;
+        let mut left = pending.left();
+        while self.0.deleting(&left) {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return false;
+            }
+            let waited = pending.done.wait_timeout(left, wait);
+            left = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        left.deleted == self.0.asks.load(Ordering::SeqCst)
     }
 
     /// Whether the file of `key` is on disk (not read: [`TileStore::read`] checks it).
@@ -626,12 +689,16 @@ pub struct Queued {
     pub unwritten: usize,
 }
 
-/// Clears the store's `alive` flag when its thread ends, however it ends.
-struct Alive<'a>(&'a AtomicBool);
+/// Clears the store's `alive` flag when its thread ends, however it ends, and ends the waits for
+/// it.
+struct Alive<'a>(&'a Shared);
 
 impl Drop for Alive<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.alive.store(false, Ordering::SeqCst);
+        // Under the lock: no wait begins between its look at the flag and this.
+        let _left = self.0.pending.left();
+        self.0.pending.done.notify_all();
     }
 }
 
@@ -673,11 +740,15 @@ fn make_folder(folder: &Path) -> io::Result<()> {
 }
 
 /// The store's thread: the sweep at opening, then the queue's messages, until the gate is
-/// closed. Before each (for a write, after the test gate) it reads the clear generation and the
-/// bound: a raised generation removes every tile and record file, a write of an
-/// older one is skipped, and the files are evicted down to the bound.
+/// closed. Before each (for a write, after the test gate) it reads the clear generation, the
+/// bound and the state asked by [`TileStore::keep`]: a raised generation removes every
+/// tile and record file, a write of an older one or of a closed document whose tiles go is
+/// skipped, and the files are evicted down to the bound. A deletion goes on in slices: one after
+/// another while the queue is empty, one after a message only while at most half the queue is
+/// unhandled, so that it never fills up behind them; the work ahead keeps to that half
+/// ([`TileStore::write_waiting`]).
 fn run(shared: &Shared, folder: &Path, name: &str, receiver: &Receiver<Message>) {
-    let Some(files) = sweep(folder, name, &shared.root, || shared.gate.closed()) else {
+    let Some(files) = sweep(&shared.root, || shared.gate.closed()) else {
         return;
     };
     let mut index = Index { files, total: 0 };
@@ -698,60 +769,103 @@ fn run(shared: &Shared, folder: &Path, name: &str, receiver: &Receiver<Message>)
         &shared.cells,
     );
     shared.used.store(index.total, Ordering::SeqCst);
+    let mut deletion = Deletion::at_start(folder, name);
+    let mut deleted = 0;
     shared.pending.finish();
-    for message in receiver {
-        if !shared.gate.pass(message.writes()) {
+    loop {
+        if deletion.is_empty() && deleted != deletion.count {
+            deleted = deletion.count;
+            shared.pending.deleted(deleted);
+        }
+        let message = if deletion.is_empty() {
+            receiver.recv().map_err(|_| TryRecvError::Disconnected)
+        } else {
+            receiver.try_recv()
+        };
+        let message = match message {
+            Ok(message) => Some(message),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => return,
+        };
+        if let Some(message) = message {
+            if !shared.gate.pass(message.writes()) {
+                return;
+            }
+            deletion.look(shared);
+            handle(shared, message, &mut index, &mut generation, &deletion);
+            shared.pending.finish();
+            if shared.pending.left().messages > QUEUE / 2 {
+                continue;
+            }
+        }
+        if deletion.is_empty() {
+            continue;
+        }
+        if !shared.gate.pass(true) {
             return;
         }
-        let now = shared.generation.load(Ordering::SeqCst);
-        if now != generation {
-            generation = now;
-            clear(&shared.root, &mut index);
+        deletion.look(shared);
+        deletion.slice(&mut index, &shared.cells);
+        shared.used.store(index.total, Ordering::SeqCst);
+    }
+}
+
+/// Handles one message of the queue ([`run`]).
+fn handle(
+    shared: &Shared,
+    message: Message,
+    index: &mut Index,
+    generation: &mut u64,
+    deletion: &Deletion,
+) {
+    let now = shared.generation.load(Ordering::SeqCst);
+    if now != *generation {
+        *generation = now;
+        clear(&shared.root, index);
+        shared
+            .cells
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+    let bound = shared.bound.load(Ordering::SeqCst);
+    let mut keep = None;
+    let wanted = |key: &TileKey, sent: u64| sent >= *generation && !deletion.skips(&key.hash);
+    let write = match message {
+        Message::Write(tile, notes, ceiling, sent) if wanted(&tile.key, sent) => {
+            Some((tile.key, encode(&tile, &notes), ceiling))
+        }
+        Message::Packed(key, file, ceiling, sent) if wanted(&key, sent) => {
+            Some((key, file, ceiling))
+        }
+        Message::Write(..) | Message::Packed(..) | Message::Wake => None,
+        Message::Used(path, when) => {
+            if let Some(entry) = index.files.get_mut(&path) {
+                entry.1 = when;
+            }
+            None
+        }
+    };
+    if let Some((key, file, ceiling)) = write
+        && let Some((path, bytes)) = store(&shared.root, &key, file, ceiling)
+    {
+        if let Some((old, _)) = index.files.insert(path.clone(), (bytes, SystemTime::now())) {
+            index.total = index.total.saturating_sub(old);
+        }
+        index.total = index.total.saturating_add(bytes);
+        if key.k == 1 {
             shared
                 .cells
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .clear();
+                .entry(StoredLevel::of(&key))
+                .or_default()
+                .insert((key.column, key.row));
         }
-        let bound = shared.bound.load(Ordering::SeqCst);
-        let mut keep = None;
-        let write = match message {
-            Message::Write(tile, notes, ceiling, sent) if sent >= generation => {
-                Some((tile.key, encode(&tile, &notes), ceiling))
-            }
-            Message::Packed(key, file, ceiling, sent) if sent >= generation => {
-                Some((key, file, ceiling))
-            }
-            Message::Write(..) | Message::Packed(..) | Message::Wake => None,
-            Message::Used(path, when) => {
-                if let Some(entry) = index.files.get_mut(&path) {
-                    entry.1 = when;
-                }
-                None
-            }
-        };
-        if let Some((key, file, ceiling)) = write
-            && let Some((path, bytes)) = store(&shared.root, &key, file, ceiling)
-        {
-            if let Some((old, _)) = index.files.insert(path.clone(), (bytes, SystemTime::now())) {
-                index.total = index.total.saturating_sub(old);
-            }
-            index.total = index.total.saturating_add(bytes);
-            if key.k == 1 {
-                shared
-                    .cells
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .entry(StoredLevel::of(&key))
-                    .or_default()
-                    .insert((key.column, key.row));
-            }
-            keep = Some(path);
-        }
-        evict(&mut index, bound, keep.as_deref(), &shared.cells);
-        shared.used.store(index.total, Ordering::SeqCst);
-        shared.pending.finish();
+        keep = Some(path);
     }
+    evict(index, bound, keep.as_deref(), &shared.cells);
+    shared.used.store(index.total, Ordering::SeqCst);
 }
 
 /// The bytes a file of `length` takes on the disk, by whole blocks: the writer's count and the
@@ -836,27 +950,11 @@ fn clear(root: &Path, index: &mut Index) {
     index.total = 0;
 }
 
-/// At opening: removes the folders of other formats and engine revs, stale `.tmp` files, the
-/// k records with no tile left and emptied document folders, and indexes the tiles; `None` once
-/// `closed`, so that the last handle's drop does not wait for many files.
-fn sweep(
-    folder: &Path,
-    name: &str,
-    root: &Path,
-    closed: impl Fn() -> bool,
-) -> Option<HashMap<PathBuf, (u64, SystemTime)>> {
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-        let other = entry.file_name().to_string_lossy().into_owned();
-        let ours = other.split_once('-').is_some_and(|(format, rev)| {
-            !format.is_empty()
-                && format.bytes().all(|b| b.is_ascii_digit())
-                && rev.len() == 12
-                && rev.bytes().all(|b| b.is_ascii_hexdigit())
-        });
-        if ours && other != name {
-            fs::remove_dir_all(entry.path()).ok();
-        }
-    }
+/// At opening: removes stale `.tmp` files, the k records with no tile left and emptied document
+/// folders, and indexes the tiles; `None` once `closed`, so that the last handle's drop does not
+/// wait for many files. The folders of other formats and engine revs go after it
+/// ([`Deletion::at_start`]).
+fn sweep(root: &Path, closed: impl Fn() -> bool) -> Option<HashMap<PathBuf, (u64, SystemTime)>> {
     let mut index = HashMap::new();
     let now = SystemTime::now();
     for document in fs::read_dir(root).into_iter().flatten().flatten() {
@@ -1419,7 +1517,6 @@ mod tests {
     use crate::tiles::{PlatesRequest, TileCache, fetch, quick_first};
     use crate::{Render, TILE_SIDE};
     use ifpdf_view_document::Document;
-    use std::time::Instant;
 
     const ONE_FILE: u64 = (TILE_SIDE * TILE_SIDE) as u64 + 200;
 
@@ -2296,8 +2393,8 @@ mod tests {
         fs::create_dir_all(folder.join("a/b")).unwrap();
         fs::write(folder.join("a/b/c.tile"), [0]).unwrap();
         let root = folder.join("a");
-        assert!(sweep(&folder, "a", &root, || true).is_none());
-        assert_eq!(sweep(&folder, "a", &root, || false).unwrap().len(), 1);
+        assert!(sweep(&root, || true).is_none());
+        assert_eq!(sweep(&root, || false).unwrap().len(), 1);
         fs::remove_dir_all(&folder).ok();
     }
 
@@ -2362,5 +2459,231 @@ mod tests {
             1
         );
         fs::remove_file(&file).ok();
+    }
+
+    /// The tile `column` of page 1 of the document whose hash is `hash` 32 times, at k 1.
+    fn tile_of(hash: u8, column: u32) -> Arc<Tile> {
+        Arc::new(Tile {
+            key: TileKey {
+                hash: [hash; 32],
+                options: 0xab,
+                page: 1,
+                ppi: 72,
+                k: 1,
+                column,
+                row: 0,
+            },
+            region: tile_region(column, 0, (2048, 2048)),
+            plates: vec![Plate {
+                name: "P0".to_owned(),
+                equivalent: None,
+                samples: vec![7; (TILE_SIDE * TILE_SIDE) as usize],
+            }],
+            lines: None,
+        })
+    }
+
+    /// Writes three tiles of a document with the records of both ceilings and leaves a crashed
+    /// writer's temporaries beside them; its folder's seven files.
+    fn fill(store: &TileStore, hash: u8) -> Vec<PathBuf> {
+        for (column, ceiling) in [(0, 4), (1, 2), (2, 1)] {
+            store.write(tile_of(hash, column), Arc::default(), ceiling);
+        }
+        store.settle();
+        let document = document_folder(store, hash);
+        for name in [tile_name(&tile_of(hash, 0).key), record_name()] {
+            fs::write(document.join(format!("{name}.1.tmp")), [1]).unwrap();
+        }
+        let files = names(&document);
+        assert_eq!(files.len(), 7, "{files:?}");
+        files
+    }
+
+    fn record_name() -> String {
+        k_name(0xab, 1, 72, 4).unwrap()
+    }
+
+    fn document_folder(store: &TileStore, hash: u8) -> PathBuf {
+        store.0.root.join(hex(&[hash; 32]))
+    }
+
+    /// What `folder` holds, in order; nothing when it is not there.
+    fn names(folder: &Path) -> Vec<PathBuf> {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+        let mut names: Vec<PathBuf> = entries.map(|entry| entry.path()).collect();
+        names.sort();
+        names
+    }
+
+    /// The documents whose hashes are these bytes 32 times.
+    fn open(hashes: &[u8]) -> HashSet<[u8; 32]> {
+        hashes.iter().map(|hash| [*hash; 32]).collect()
+    }
+
+    /// a document that is no longer open leaves the disk whole, another one stays whole,
+    /// and the counts follow; its tile sent late leaves nothing. Without the setting all stays.
+    #[test]
+    fn a_closed_document_leaves_the_disk() {
+        let folder = folder("closed-document");
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        store.keep(open(&[1, 2]), true);
+        let (one, two) = (fill(&store, 1), fill(&store, 2));
+        let cells = |hash: u8| {
+            let level = StoredLevel::of(&tile_of(hash, 0).key);
+            store.cells_k1(&level).len()
+        };
+        let agrees = || {
+            assert_eq!(store.used(), on_disk(&store).0, "the count is the disk's");
+            for hash in [1, 2] {
+                let tiles = (names(&document_folder(&store, hash)).iter())
+                    .filter(|path| path.extension().is_some_and(|e| e == "tile"))
+                    .count();
+                assert_eq!(cells(hash), tiles, "the cells of {hash}");
+            }
+        };
+
+        store.keep(open(&[2]), false);
+        store.write(tile_of(1, 0), Arc::default(), 4);
+        store.settle();
+        assert_eq!(names(&document_folder(&store, 1)), one, "not asked to go");
+        agrees();
+
+        store.keep(open(&[2]), true);
+        store.settle();
+        assert!(!document_folder(&store, 1).exists());
+        assert_eq!(names(&document_folder(&store, 2)), two);
+        assert_eq!((cells(1), cells(2)), (0, 3));
+        agrees();
+
+        store.write(tile_of(1, 3), Arc::default(), 4);
+        let stop = Cancel::new();
+        stop.cancel();
+        let late = store.write_waiting([tile_of(1, 4)], &Arc::default(), 1, &stop);
+        assert_eq!(late.written, 1, "queued though stopped");
+        store.settle();
+        assert!(!document_folder(&store, 1).exists(), "a late tile");
+        agrees();
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// the deletion goes by our names of plain files and folders: what else lies in the
+    /// folder of tiles stays, in another revision's folder too, and no link is followed out of it.
+    #[test]
+    fn the_deletion_takes_only_our_files() {
+        let folder = folder("only-ours");
+        let other = folder.join(format!("{TILE_FORMAT}-{}", "a".repeat(12)));
+        let tile = tile_name(&tile_of(1, 0).key);
+        let old = |hash: u8| other.join(hex(&[hash; 32]));
+        for hash in [1, 2] {
+            fs::create_dir_all(old(hash)).unwrap();
+            for name in [tile.clone(), record_name()] {
+                fs::write(old(hash).join(name), [1]).unwrap();
+            }
+        }
+        fs::write(old(1).join("notes.k"), [1]).unwrap();
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        store.settle();
+        assert_eq!(names(&other), [old(1)], "a document whole of ours went");
+        assert_eq!(names(&old(1)), [old(1).join("notes.k")]);
+
+        fill(&store, 1);
+        // The sweep at the opening takes any `.k`: put here after it.
+        let document = document_folder(&store, 1);
+        fs::write(document.join("notes.k"), [1]).unwrap();
+        let foreign = store.0.root.join("notes");
+        fs::create_dir(&foreign).unwrap();
+        fs::write(foreign.join(&tile), [1]).unwrap();
+        #[cfg(unix)]
+        let outside = {
+            let outside = folder.join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join(&tile), [1]).unwrap();
+            std::os::unix::fs::symlink(&outside, document_folder(&store, 3)).unwrap();
+            outside
+        };
+        store.keep(HashSet::new(), true);
+        store.settle();
+        assert_eq!(names(&document), [document.join("notes.k")]);
+        assert_eq!(names(&foreign), [foreign.join(&tile)]);
+        #[cfg(unix)]
+        {
+            assert_eq!(names(&outside), [outside.join(&tile)], "the link's target");
+            assert!(document_folder(&store, 3).is_symlink());
+        }
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// a document opened again before its deletion began keeps every file.
+    #[test]
+    fn a_document_opened_again_keeps_its_tiles() {
+        let folder = folder("opened-again");
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        let files = fill(&store, 1);
+        store.0.gate.set(true);
+        store.keep(HashSet::new(), true);
+        store.0.gate.held();
+        store.keep(open(&[1]), true);
+        store.0.gate.set(false);
+        store.settle();
+        assert_eq!(names(&document_folder(&store, 1)), files);
+        for column in 0..3 {
+            let tile = tile_of(1, column);
+            let read = store.read(&tile.key, (2048, 2048)).map(|(tile, _)| tile);
+            assert_eq!(read.as_ref(), Some(&*tile));
+        }
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// `act`'s answer, which must come though the store's thread is held.
+    fn returns<T: Send + 'static>(what: &str, act: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(act()));
+        let answer = receiver.recv_timeout(Duration::from_secs(5));
+        answer.unwrap_or_else(|_| panic!("{what} does not return"))
+    }
+
+    /// with the store's thread held neither the closing of a document nor the end's wait
+    /// holds the caller past its deadline, and the wait says that files are left; the next store
+    /// deletes them.
+    #[test]
+    fn the_deletion_holds_nobody_and_leftovers_go_at_the_next_start() {
+        let folder = folder("leftovers");
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        let files = fill(&store, 1);
+        store.0.gate.set(true);
+        store.write(tile_of(2, 0), Arc::default(), 4);
+        store.0.gate.held();
+        let keep = |delete: bool| {
+            let store = store.clone();
+            returns("keep", move || store.keep(HashSet::new(), delete));
+        };
+        let finish = |wait: Duration| {
+            let store = store.clone();
+            returns("finish", move || store.finish(Instant::now() + wait))
+        };
+        let shut = || store.0.gate.state.lock().unwrap().shut;
+        keep(true);
+        assert!(!finish(Duration::from_millis(50)), "files are left");
+        assert!(shut() && names(&document_folder(&store, 1)) == files);
+        keep(false);
+        assert!(finish(Duration::from_secs(60)), "nothing is to go");
+        assert!(shut());
+
+        // The thread waits at the gate with the write, then with a slice.
+        store.0.gate.set(false);
+        store.settle();
+        store.0.gate.set(true);
+        keep(true);
+        store.0.gate.held();
+        returns("the last handle's drop", move || drop(store));
+        let left = folder.join(format!("{TILE_FORMAT}-{}", &ENGINE_REV[..12]));
+        assert_eq!(names(&left.join(hex(&[1; 32]))), files);
+
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        store.keep(HashSet::new(), true);
+        assert!(store.finish(Instant::now() + Duration::from_secs(60)));
+        assert_eq!(names(&store.0.root), [] as [PathBuf; 0]);
+        assert_eq!(store.used(), 0);
+        fs::remove_dir_all(&folder).ok();
     }
 }

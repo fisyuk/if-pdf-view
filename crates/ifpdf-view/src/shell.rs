@@ -722,6 +722,17 @@ impl Shell {
         self.tiles = store;
     }
 
+    /// Waits until `deadline` at most for the tiles of the closed documents to leave the disk, where
+    /// the setting asks it: `App::exiting`'s last call, after [`Shell::quit`]. What is left
+    /// goes at the next start.
+    pub(crate) fn finish_tiles(&self, deadline: Instant) {
+        if let Some(store) = &self.tiles
+            && !store.finish(deadline)
+        {
+            tracing::info!("tiles of closed documents are left on the disk until the next start");
+        }
+    }
+
     /// The folder of the timing logs of files; `None` ends
     /// the writer, as `App::exiting` does at quit.
     pub(crate) fn set_log_folder(&mut self, folder: Option<std::path::PathBuf>) {
@@ -4986,6 +4997,76 @@ mod tests {
         let cache = shell.session().tile_cache();
         assert_eq!(cache.stats().bound, 2 << 30);
         assert_eq!(cache.store().expect("the store opens").bound(), 16 << 30);
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// with `app.cache.free.disk` stored on, what an earlier run left on the disk goes as the
+    /// store opens, and quitting deletes the tiles of the documents it closes.
+    #[test]
+    fn the_start_and_the_quit_delete_the_tiles() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use ifpdf_view_commands::{Arrangement, Registrar, ViewExtension};
+
+        use super::{Input, OpenFrom, Shell};
+        use crate::store::Store;
+        use crate::view::tests::{File, Stub, three_pages};
+
+        let folder = std::env::temp_dir().join(format!("ifpdf-view-quit-{}", std::process::id()));
+        std::fs::remove_dir_all(&folder).ok();
+        let tiles = folder.join("tiles");
+        let file = File::new("quit-tiles", &three_pages());
+        // The folders of the documents in the one folder of the store.
+        let documents = || {
+            let inside = |folder: std::path::PathBuf| {
+                let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+                entries.map(|entry| entry.path()).collect::<Vec<_>>()
+            };
+            inside(tiles.clone()).into_iter().flat_map(inside).count()
+        };
+        let start = |on: bool| {
+            let store = Store::at(&folder.join("arrangement"));
+            let arrangement = Arrangement {
+                free_disk_on_close: on,
+                ..Arrangement::defaults(&[])
+            };
+            store.write(&arrangement).expect("it is written");
+            let mut registrar = Registrar::new();
+            (registrar.add(&ViewExtension)).expect("View's extension registers");
+            let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, Some(store))
+                .expect("the shell starts");
+            shell.set_tile_folder(Some(&tiles));
+            shell.tiles.as_ref().expect("the store opens").settle();
+            shell
+        };
+        let show = |shell: &mut Shell| {
+            let window = shell.open_window();
+            let area = Input::Area {
+                width: 800.0,
+                height: 600.0,
+                scale: 1.0,
+            };
+            shell.input(window, area);
+            shell.open_path(window, file.path(), OpenFrom::CommandLine);
+            shell.settle();
+            shell.tiles.as_ref().expect("the store").settle();
+        };
+        let end = |mut shell: Shell| {
+            shell.quit();
+            shell.finish_tiles(Instant::now() + Duration::from_secs(60));
+        };
+
+        let mut shell = start(false);
+        show(&mut shell);
+        end(shell);
+        assert_eq!(documents(), 1, "off: they stay");
+        let mut shell = start(true);
+        assert_eq!(documents(), 0, "what the earlier run left");
+        show(&mut shell);
+        assert_eq!(documents(), 1, "an open one's");
+        end(shell);
+        assert_eq!(documents(), 0, "quitting closes it");
         std::fs::remove_dir_all(&folder).ok();
     }
 

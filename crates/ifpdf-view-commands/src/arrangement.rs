@@ -215,6 +215,10 @@ pub struct Arrangement {
         skip_serializing_if = "is_free_on_close_default"
     )]
     pub free_on_close: bool,
+    /// Whether closing a document's last window deletes its tiles from the disk; absent,
+    /// off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free_disk_on_close: bool,
     /// The setting "Show Debug Panel": the Timing
     /// Summary and Debug drawers in every document window; absent in the older stored forms, read as off.
     #[serde(default)]
@@ -1092,6 +1096,7 @@ impl Arrangement {
             tile_memory_mib: tile_memory_default(),
             tile_disk_gib: tile_disk_default(),
             free_on_close: free_on_close_default(),
+            free_disk_on_close: false,
             debug_panel: false,
             around: around_default(),
             rest_order: rest_order_default(),
@@ -1749,6 +1754,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     tile_memory_mib: a.tile_memory_mib,
                     tile_disk_gib: a.tile_disk_gib,
                     free_on_close: a.free_on_close,
+                    free_disk_on_close: a.free_disk_on_close,
                     debug_panel: a.debug_panel,
                     around: std::mem::take(&mut a.around),
                     rest_order: std::mem::take(&mut a.rest_order),

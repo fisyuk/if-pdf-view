@@ -1512,9 +1512,11 @@ impl Session {
             .unwrap_or_default()
     }
 
-    /// Draws from `cache` (the application's, over its disk store) from now on.
+    /// Draws from `cache` (the application's, over its disk store) from now on; with
+    /// `app.cache.free.disk` on, what an earlier run left in the store goes now.
     pub fn set_tile_cache(&mut self, cache: TileCache) {
         self.cache = cache;
+        self.keep_open_tiles();
     }
 
     /// Sets the extension of each id of a command, a tool or a quality control tool: the
@@ -3752,6 +3754,7 @@ impl Session {
         if had_work {
             self.drop_and_reclaim((dropped_view, removed_docs, forgotten), true);
         }
+        self.keep_open_tiles();
     }
 
     /// The jobs in flight of a window, of a kind: for the tests of this crate.

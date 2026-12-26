@@ -699,3 +699,108 @@ fn free_on_close_setting_persists_and_controls_tile_forgetting() {
     assert_eq!(strong, Some(0), "forgotten tiles dropped before reclaim");
     assert_eq!(cache.stats().tiles, 0);
 }
+
+/// The names of the documents' folders that hold a tile in the store's folder `tiles`, the
+/// store's work done.
+fn on_disk(store: &TileStore, tiles: &Path) -> Vec<String> {
+    let inside = |folder: &Path| -> Vec<std::path::PathBuf> {
+        let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path()).collect()
+    };
+    store.settle();
+    let documents = inside(tiles).into_iter().flat_map(|root| inside(&root));
+    let mut held: Vec<String> = documents
+        .filter(|document| {
+            (inside(document).iter()).any(|file| file.extension().is_some_and(|e| e == "tile"))
+        })
+        .map(|document| document.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    held.sort();
+    held
+}
+
+/// `app.cache.free.disk` (`free_disk_on_close`) is off at first, absent from the JSON
+/// then, stays over a reset of the panels and has its row under the memory's.
+#[test]
+fn the_disk_s_switch_is_off_and_kept() {
+    let read = |json: &str| Arrangement::from_json(json).unwrap().merge(&[]);
+    let default = Arrangement::defaults(&[]).to_json();
+    assert!(!default.contains("free_disk_on_close"));
+    assert!(!read(&default).free_disk_on_close);
+
+    let mut bench = machine(None);
+    let row = |bench: &Bench| {
+        let Content::List(rows) = bench.session.settings_content(SettingsTab::Memory, None) else {
+            panic!("a list");
+        };
+        let Content::Setting { control, .. } = &rows[3] else {
+            panic!("{:?}", rows[3]);
+        };
+        match &**control {
+            Content::Toggle { on, run, .. } => (*on, run.id.clone(), run.settings.clone()),
+            other => panic!("{other:?}"),
+        }
+    };
+    let id = || "app.cache.free.disk".to_string();
+    assert_eq!(row(&bench), (false, id(), json!({ "on": true })));
+    bench.run(&id(), json!({ "on": true }));
+    bench.run("window.arrangement.reset", json!({}));
+    assert_eq!(row(&bench), (true, id(), json!({ "on": false })));
+    let stored = bench.session.start_arrangement().to_json();
+    assert!(read(&stored).free_disk_on_close);
+}
+
+/// with `app.cache.free.disk` on, a document's tiles leave the disk with its last window:
+/// not while another window shows it or a file of the same content; another document opened in its
+/// window closes it too. Turned on, it deletes those of the files closed before, never an open
+/// one's.
+#[test]
+fn a_closed_document_leaves_the_disk_when_asked() {
+    let folder = Folder::new("free-disk");
+    let one = folder.file("one.pdf", &pdf(&[[595, 842]]));
+    let copy = folder.file("copy.pdf", &pdf(&[[595, 842]]));
+    let other = folder.file("other.pdf", &pdf(&[[595, 842], [595, 842]]));
+    let earlier = folder.file("earlier.pdf", &pdf(&[[842, 595]]));
+    let stub = Stub::new(A4, false);
+    let mut bench = Bench::new(stub.clone(), 1);
+    let tiles = folder.0.join("tiles");
+    let store = TileStore::open(&tiles, TILE_DISK_BYTES).expect("the store opens");
+    (bench.session).set_tile_cache(TileCache::new(GIB, Some(store.clone())));
+    let held = || on_disk(&store, &tiles);
+    let hash = |bench: &Bench, window: WindowId| -> String {
+        let id = bench.session.views[&window].document.unwrap();
+        let hash = bench.session.documents[&id].document.hash();
+        hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+
+    let window = bench.window;
+    show(&mut bench, &stub, window, &earlier);
+    let closed = hash(&bench, window);
+    bench.session.close_window(window);
+    let first = bench.session.open_window();
+    show(&mut bench, &stub, first, &one);
+    let one_hash = hash(&bench, first);
+    let one_alone = vec![one_hash.clone()];
+    let mut both = vec![closed, one_hash];
+    both.sort();
+    assert_eq!(held(), both, "off: the closed one's stay");
+    bench.run_in(first, "app.cache.free.disk", json!({ "on": true }));
+    assert_eq!(held(), one_alone, "turned on: the open one's alone");
+
+    let [second, third] = [&one, &copy].map(|path| {
+        let window = bench.session.open_window();
+        show(&mut bench, &stub, window, path);
+        window
+    });
+    bench.session.close_window(first);
+    bench.session.close_window(second);
+    assert_eq!(held(), one_alone, "a file of the same content is open");
+    bench.session.close_window(third);
+    assert_eq!(held(), [] as [String; 0]);
+
+    let window = bench.session.open_window();
+    show(&mut bench, &stub, window, &one);
+    assert_eq!(held(), one_alone);
+    show(&mut bench, &stub, window, &other);
+    assert_eq!(held(), [hash(&bench, window)], "the one it replaced went");
+}

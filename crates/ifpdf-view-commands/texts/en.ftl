@@ -1543,8 +1543,10 @@ command-app-cache-disk = Disk Cache
     .description = Set how much disk space drawn pieces may take.
 command-app-cache-clear = Clear Cache
     .description = Drop the drawn pieces no window shows, in memory and on disk.
-command-app-cache-free = Free Cached Tiles on Document Close
+command-app-cache-free = Free Cached Tiles from Memory on Document Close
     .description = Drop a closed document's cached tiles from memory when its last window closes.
+command-app-cache-free-disk = Delete Cached Tiles from Disk on Document Close
+    .description = Delete a closed document's cached tiles from the disk when its last window closes.
 
 ## The Settings window
 
@@ -1627,6 +1629,7 @@ settings-note-piece = The side, in screen pixels, of the square one drawing call
 settings-note-unlimited = Up to half of this computer's memory: { $n } GB
 settings-note-disk = The disk keeps drawn pieces of heavy files: more makes reopening faster, less takes less space.
 settings-note-free-on-close = On: returns the memory of a closed document's cached tiles to the system.
+settings-note-free-disk-on-close = On: once a document is closed, none of its tiles stay on the disk; those of files closed before go too. The next opening draws the page anew.
 settings-in-use = In use: { $memory } { $memory-unit ->
         [mb] MB
        *[gb] GB
