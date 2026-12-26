@@ -9,7 +9,7 @@ The {panel:view.inks} section lists the document's inks in print order and sets 
 
 ## How to use
 
-1. Click an ink's eye to hide or show it.
+1. Click an ink's eye to hide it, and the empty frame in its place to show it again.
 2. Right-click an ink to show it alone; right-click it again to bring back the inks shown before.
 3. Press {key:Digit1} to {key:Digit9} to show the ink of that place alone, {key:Digit0} for all inks, {key:Period} and {key:Comma} to go one by one: {cmd:ink.alone.next}, {cmd:ink.alone.previous}.
 4. Turn on Show one ink in black to see the one ink shown as a gray film, darker where more ink.

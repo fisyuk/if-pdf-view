@@ -503,7 +503,7 @@ impl Overlaps {
     }
 
     /// Not checked yet, first: until a file just opened lists its inks, "fewer inks shown" would be
-    /// said of one with all its inks shown. Then why nothing can be marked: every eye is closed, or
+    /// said of one with all its inks shown. Then why nothing can be marked: every row is hidden, or
     /// fewer printing inks are shown than any open row asks; checked, they are those the marking
     /// shown was made of.
     fn status(reach: &mut dyn Reach, window: u64) -> Result<Text, Failure> {

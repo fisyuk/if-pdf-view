@@ -988,7 +988,7 @@ fn the_list_of_numbers(bench: &mut Bench, stub: &Stub, other: WindowId, note: &s
     assert_eq!(asked, 7, "the inks shown");
 
     let (plain, few) = ("", ": fewer than 9 inks shown");
-    let closed = ": every eye in its list is closed";
+    let closed = ": every row in its list is hidden";
     let plates = stub.calls();
     let free = "#7426cf";
     let any: Row<'_> = ("", "Magenta", true);

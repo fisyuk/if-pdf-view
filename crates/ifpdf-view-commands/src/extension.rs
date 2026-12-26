@@ -702,9 +702,9 @@ pub enum Content {
         first: (Text, Invocation),
         second: Option<(Text, Invocation)>,
     },
-    /// The eye: open while `on`, closed with a stroke else; a 24 × 24 hit box whose left click
-    /// runs `run`; `label` is its accessible name. Not `enabled`: at half opacity, no click,
-    /// accessible as disabled.
+    /// The eye: a framed cell with an eye in it while `on`, empty else; a 24 × 24 hit box whose
+    /// left click runs `run`; `label` is its accessible name. Not `enabled`: at half opacity, no
+    /// click, accessible as disabled.
     Eye {
         label: Text,
         on: bool,

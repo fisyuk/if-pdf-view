@@ -8,8 +8,9 @@
 //! to what it runs. A label, a value, a swatch's label and a group's title end in "…" when the
 //! panel is narrower than their text: the panel keeps its width.
 //! `Row` a row of 24 bound to its left and right
-//! clicks; `Eye` our eye icon; `Swatch` with no color an empty square; `Swatches` the square in
-//! quadrants; `Meter` a value of the ink meter's area; `Note` a wrapping secondary line.
+//! clicks; `Eye` a framed cell, our eye in it while on; `Swatch` with no color an empty
+//! square; `Swatches` the square in quadrants; `Meter` a value of the ink meter's area; `Note`
+//! a wrapping secondary line.
 //! `KindMark` an ink kind's mark; `Sortable` rows reordered by dragging, bound to what a drop
 //! runs. `SubstrateRow` an ink row with no eye, its swatch bound to what it runs,
 //! a hairline under it. `Row` with `tree` a tree item
@@ -636,11 +637,6 @@ pub(crate) const fn level_color(level: Level) -> masonry::peniko::Color {
 pub(crate) const SECONDARY: masonry::peniko::Color =
     masonry::peniko::Color::from_rgb8(0xa0, 0xa0, 0xa0);
 
-/// The eye, open: an eye's outline and its pupil, in the icons' 24-unit box.
-const EYE_OPEN: Icon =
-    Icon("M2 12C5 6.5 19 6.5 22 12C19 17.5 5 17.5 2 12Z M15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12Z");
-/// The eye, closed: the outline struck through.
-const EYE_CLOSED: Icon = Icon("M2 12C5 6.5 19 6.5 22 12C19 17.5 5 17.5 2 12Z M4 4L20 20");
 /// Where the folds of a tree's rows begin: after the eye of 24 and the printer of 16, 4 after each.
 const FOLD_AT: f64 = 48.0;
 
@@ -1318,9 +1314,7 @@ pub(crate) fn build(
             run,
             enabled,
         } => {
-            let icon = if *on { EYE_OPEN } else { EYE_CLOSED };
-            let button = IconButton::new(icon, &text(texts, label), false, 24.0, 16.0);
-            let button = button.tip(Side::Left);
+            let button = IconButton::eye(&text(texts, label), *on).tip(Side::Left);
             let eye = NewWidget::new(if *enabled { button } else { button.disabled() });
             bound.push((eye.id(), Bound::Run(run.clone())));
             eye.erased()
@@ -2138,10 +2132,76 @@ impl<A: Send + std::fmt::Debug + 'static> Widget for Bare<A> {
 mod tests {
     use ifpdf_view_commands::Units::{self, Inches, Millimeters};
     use ifpdf_view_commands::{
-        Language, LengthField, Registrar, TextKey, ViewExtension, angle_text,
+        Content, Icon, Invocation, Language, LengthField, Registrar, Text, TextKey, ViewExtension,
+        angle_text,
     };
+    use ifpdf_view_extension::Level;
+    use masonry_testing::TestHarness;
 
-    use super::{degrees, typed};
+    use super::{Align, NewWidget, PointerButton, degrees, typed};
+    use crate::widgets::icon::Pressed;
+
+    /// a shown and a hidden thing have one frame in one place, the eye only of the shown one
+    /// in it; a row with no eye has no frame; the empty cell takes a click as the full one.
+    #[test]
+    fn a_hidden_thing_has_an_empty_cell() {
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View registers");
+        let plain = |text: &str| Text::Plain(text.to_string());
+        // The row's first 24 × 24, the frame apart from the 16 × 16 in it; whether a click presses.
+        let cell = |first: Content| {
+            let row = Content::Row {
+                items: vec![first, Content::Label(plain("Cyan"))],
+                selected: false,
+                dimmed: false,
+                tooltip: None,
+                run: None,
+                context: None,
+                tree: None,
+                hover: None,
+            };
+            let row = super::build(registrar.text_tables(), &row, false, &mut Vec::new());
+            let row = NewWidget::new(Align::left(row));
+            let theme = masonry::theme::default_property_set();
+            let mut harness = TestHarness::create_with_size(theme, row, (100, 24));
+            let picture = harness.render();
+            let places = (0..24).flat_map(|y| (0..24).map(move |x| (x, y)));
+            let (inside, frame): (Vec<_>, Vec<_>) =
+                places.partition(|(x, y)| (4..20).contains(x) && (4..20).contains(y));
+            let pixels = |places: Vec<(u32, u32)>| -> Vec<[u8; 4]> {
+                (places.iter().map(|&(x, y)| picture.get_pixel(x, y).0)).collect()
+            };
+            let (frame, inside) = (pixels(frame), pixels(inside));
+            harness.mouse_move((12.0, 12.0));
+            harness.mouse_button_press(Some(PointerButton::Primary));
+            harness.mouse_button_release(Some(PointerButton::Primary));
+            let actions = std::iter::from_fn(|| harness.pop_action_erased());
+            let pressed = actions.filter(|(action, _)| action.is::<Pressed>()).count();
+            (frame, inside, pressed)
+        };
+        let eye = |on: bool| Content::Eye {
+            label: plain("Cyan"),
+            on,
+            run: Invocation {
+                id: "test.count".to_string(),
+                settings: serde_json::json!({}),
+            },
+            enabled: true,
+        };
+        let (shown, hidden) = (cell(eye(true)), cell(eye(false)));
+        let none = cell(Content::Mark {
+            icon: Icon::NONE,
+            label: plain(""),
+            level: Level::Note,
+        });
+        assert_eq!(shown.0, hidden.0, "one frame");
+        assert_ne!(hidden.0, none.0, "no frame where there is no eye");
+        let ground = none.0[0];
+        assert!(none.0.iter().chain(&none.1).all(|pixel| *pixel == ground));
+        assert_eq!(hidden.1, none.1, "nothing in the frame");
+        assert_ne!(shown.1, hidden.1, "the eye in it");
+        assert_eq!([shown.2, hidden.2, none.2], [1, 1, 0], "the presses");
+    }
 
     /// the field of degrees reads back the text it shows of an angle, in both languages.
     #[test]

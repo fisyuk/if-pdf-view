@@ -2,7 +2,9 @@
 //! text color, crisp at any scale; a path that does not parse draws an empty box and logs. Its
 //! title shows in a tooltip beside it. A [`focusable`](IconButton::focusable) one takes
 //! the focus as masonry's `Button` does: at a press and by Tab, Space or Enter pressing it, a ring
-//! of 2 around it.
+//! of 2 around it. An [`eye`](IconButton::eye) is
+//! a thin frame, the same in both its states, with a solid eye in it while its thing is shown and
+//! nothing while it is hidden.
 
 use std::cell::Cell;
 
@@ -17,7 +19,7 @@ use masonry::core::{
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, BezPath, Rect, RoundedRect, Size, Stroke};
 use masonry::layout::{AsUnit, LenReq, Length};
-use masonry::peniko::Color;
+use masonry::peniko::{Color, Fill};
 use masonry::theme::FOCUS_COLOR;
 use tracing::{Span, trace_span};
 
@@ -33,6 +35,16 @@ pub(crate) const HOVER: Color = Color::from_rgb8(0x45, 0x45, 0x45);
 /// A palette's button at rest: a step lighter than the drawer.
 pub(crate) const TILE: Color = Color::from_rgb8(0x33, 0x33, 0x33);
 
+/// The eye in its button's 24 × 24: a solid shape 16 × 10 with a round hole of 6 around a pupil of
+/// 2, every side even about the middle, so that its extremes stand on whole pixels at scale 1.
+const EYE: &str = "M4 12C7.5 5.33 16.5 5.33 20 12C16.5 18.67 7.5 18.67 4 12Z\
+    M9 12A3 3 0 1 0 15 12A3 3 0 1 0 9 12Z\
+    M11 12A1 1 0 1 0 13 12A1 1 0 1 0 11 12Z";
+/// The eye's frame: from the button's edge to the middle of its line of 1, and its strength over
+/// whatever ground the row has.
+const CELL: f64 = 2.5;
+const CELL_INK: f32 = 0.25;
+
 /// The button was pressed and released over it with the primary button, or by Space or Enter with
 /// the focus on it; `twice`: the second click of a double one.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +55,8 @@ pub(crate) struct Pressed {
 /// A square icon button.
 pub(crate) struct IconButton {
     path: Option<BezPath>,
+    /// An eye's button, the eye `path` or, of a hidden thing, none: no icon is stroked.
+    eye: bool,
     title: String,
     current: bool,
     /// The button's side and the icon's, logical pixels.
@@ -86,6 +100,7 @@ impl IconButton {
     pub(crate) fn new(icon: Icon, title: &str, current: bool, side: f64, size: f64) -> Self {
         IconButton {
             path: path_of(icon),
+            eye: false,
             title: title.to_string(),
             current,
             side,
@@ -98,6 +113,14 @@ impl IconButton {
             focusable: false,
             one_of_several: false,
         }
+    }
+
+    /// The eye of a row, 24 × 24: its frame, and the eye in it while the thing is `shown`.
+    pub(crate) fn eye(title: &str, shown: bool) -> Self {
+        let mut button = IconButton::new(Icon(EYE), title, false, 24.0, 24.0);
+        button.eye = true;
+        button.path = button.path.filter(|_| shown);
+        button
     }
 
     /// The button at half opacity, never pressed, accessible as disabled.
@@ -276,14 +299,19 @@ impl Widget for IconButton {
         } else if self.palette.is_some() {
             painter.fill(back, TILE).draw();
         }
-        let ink = if self.enabled {
-            INK
-        } else {
-            INK.with_alpha(0.5)
-        };
+        let strength = if self.enabled { 1.0 } else { 0.5 };
+        let ink = INK.with_alpha(strength);
         let inset = (area.width().min(area.height()) - self.icon) / 2.0;
         let box_ = Rect::new(inset, inset, inset + self.icon, inset + self.icon);
         match &self.path {
+            eye if self.eye => {
+                let cell = RoundedRect::from_rect(area.inset(-CELL), 2.0);
+                let line = INK.with_alpha(CELL_INK * strength);
+                painter.stroke(cell, &Stroke::new(1.0), line).draw();
+                if let Some(eye) = eye {
+                    painter.fill(eye, ink).fill_rule(Fill::EvenOdd).draw();
+                }
+            }
             Some(path) => {
                 let at = Affine::translate((box_.x0, box_.y0)) * Affine::scale(self.icon / 24.0);
                 painter
