@@ -1,7 +1,7 @@
 ---
 covers: cmd:file.open, cmd:dxf.background
 related: the-window, messages, settings
-words: open, load, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines
+words: open, load, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command
 ---
 # Opening a File
 
@@ -13,6 +13,27 @@ Open a PDF to view and check it, or a DXF drawing to look at it and measure it.
 2. A file opened from View or dropped onto a window replaces the document the window shows. To keep both, open {cmd:window.new} first.
 3. To open a file you opened before, choose File › Open Recent and pick it from the list. {cmd:file.recent.clear} at the end of the list empties it.
 4. A large file shows its first page at once and grows sharper as it draws. {cmd:view.draw.stop} stops the drawing; the next change of the view draws again.
+
+## Opening from a Terminal with Flatpak
+
+On Linux, View installed as a Flatpak package has no access to your folders. A file you pick with {menu:file.open}, drag onto the window or open from the file manager opens as usual. A path typed in a terminal does not: View says that the file was not found, or Flatpak does not let View see it. If you work from a terminal, allow View to read your files once:
+
+1. In the window without a document, click Copy the Command under the message.
+2. Paste the command into a terminal and run it.
+3. Close View and start it again.
+
+For a file in your home folder the command is:
+
+flatpak override --user --filesystem=home:ro app.ifpdf.view
+
+For a file elsewhere, such as on another disk, it has host:ro in place of home:ro, and that one command serves every disk. With either, View can read the files and not change them.
+
+- For a file outside your home folder give the whole path, until View has the host:ro permission. With a short path View cannot tell which folder you are in, and offers the command for the home folder, which does not open that file.
+- No such command opens a file in /tmp or in a system folder such as /etc: open it with {menu:file.open} or from the file manager.
+- The command and its button are only in the window without a document. With a document open, take the command from this page.
+- When View already has the permission and still does not find the file, it says only that the file was not found: check the path.
+- Updates install as before with the permission.
+- To take the permission back, run flatpak override --user --reset app.ifpdf.view. It removes every override you set for View.
 
 ## DXF Drawings
 

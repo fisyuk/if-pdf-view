@@ -35,6 +35,7 @@ pub(crate) mod sortable;
 pub(crate) mod swatch;
 pub(crate) mod thumbnails;
 pub(crate) mod tip;
+pub(crate) mod told;
 pub(crate) mod tool_menu;
 pub(crate) mod toolbar;
 pub(crate) mod tree;

@@ -14,13 +14,13 @@ use ifpdf_view_commands::jobs::{JobHandle, Jobs, Wake};
 use ifpdf_view_commands::timing::Graphics;
 use ifpdf_view_commands::{
     Aim, Arrangement, BACK, Button, Chord, CommandId, Content, DEEPER_ICON, DeeperShown, Display,
-    DocumentId, Error, FilesIn, HAND, Icon, Invocation, Key, KeyEvent, Language, MAX_LEVEL,
-    MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD, PagePoint,
-    PanelPlace, PanelView, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply,
-    RunContext, SMOOTHING, Session, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey,
-    Texts, Tool, ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER,
-    WindowId, WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom,
-    path_refused, visible_drawers, visible_sections,
+    DocumentId, Error, FilePermission, FilesIn, HAND, Icon, Invocation, Key, KeyEvent, Language,
+    MAX_LEVEL, MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD,
+    PagePoint, PanelPlace, PanelView, PointerEvent, PointerKind, PointerShape, Popup, Registrar,
+    Reply, RunContext, SMOOTHING, Session, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag,
+    TextKey, Texts, Tool, ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units,
+    WINDOW_DRAWER, WindowId, WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS,
+    ZOOM_SET, Zoom, path_refused, visible_drawers, visible_sections,
 };
 use ifpdf_view_drawing::{Render, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage};
 use serde_json::json;
@@ -83,6 +83,8 @@ impl OpenFrom {
 pub(crate) enum Input {
     /// The "Open…" button of the empty view.
     Open,
+    /// The button at a command for a terminal: its text for the clipboard.
+    Copy(String),
     /// The document surface's size in logical pixels and the display scale.
     Area { width: f64, height: f64, scale: f64 },
     /// A pointer event over the document surface.
@@ -172,6 +174,8 @@ pub(crate) struct Shown {
     pub status: String,
     /// The window's last message, as text; empty if none.
     pub message: String,
+    /// The command for a terminal that mends what the message tells.
+    pub command: Option<String>,
     /// The pictures, bottom first: the shown image alone
     /// once it is on screen; while tiles are missing, a coarser level under the tiles in.
     pub pictures: Vec<Arc<ViewImage>>,
@@ -460,6 +464,10 @@ pub(crate) enum Turn {
 pub(crate) struct Shell {
     /// The application's name.
     name: String,
+    /// The text of [`Input::Copy`] until it is taken.
+    copied: Option<String>,
+    /// The id of the Flatpak the program runs in.
+    flatpak: Option<String>,
     registrar: Registrar,
     /// Where the arrangement is kept; `None` in tests and when the system names no folder.
     store: Option<Store>,
@@ -617,8 +625,10 @@ impl Shell {
             });
             session.set_reclaim(Some(reclaim));
         }
-        Ok(Shell {
+        let mut shell = Shell {
             name: name.to_string(),
+            copied: None,
+            flatpak: None,
             registrar,
             store,
             recent_file: None,
@@ -652,7 +662,30 @@ impl Shell {
             rounds: 0,
             #[cfg(any(test, feature = "testing"))]
             ran: Vec::new(),
-        })
+        };
+        shell.set_sandbox(crate::platform::sandbox());
+        Ok(shell)
+    }
+
+    /// The Flatpak sandbox the program runs in.
+    pub(crate) fn set_sandbox(&mut self, sandbox: Option<ifpdf_view_commands::Sandbox>) {
+        let id = sandbox.as_ref().and_then(|sandbox| sandbox.id());
+        self.flatpak = id.map(str::to_string);
+        self.session.set_sandbox(sandbox);
+    }
+
+    /// The command for a terminal that shows the program the file the window's opening did not find.
+    /// Made here from the opening's own word and the sandbox's id alone: a person pastes it, so no
+    /// text of a message, which an extension may tell, comes near it.
+    fn command(&self, window: WindowId) -> Option<String> {
+        let place = match self.session.lacking(window)? {
+            FilePermission::Home => "home",
+            FilePermission::Host => "host",
+        };
+        let id = self.flatpak.as_deref()?;
+        Some(format!(
+            "flatpak override --user --filesystem={place}:ro {id}"
+        ))
     }
 
     /// Draws through a memory cache over the disk store in `folder`, both at the stored
@@ -1049,9 +1082,9 @@ impl Shell {
         result.map(|_| ())
     }
 
-    /// The text a command gave for the clipboard, once.
+    /// The text a command or the button of [`Input::Copy`] gave for the clipboard, once.
     pub(crate) fn take_copy(&mut self) -> Option<String> {
-        self.session.take_copy()
+        self.copied.take().or_else(|| self.session.take_copy())
     }
 
     /// An item of a menu chosen, native or the Linux bar's: a recent file (`file.open` whose
@@ -1503,6 +1536,7 @@ impl Shell {
     pub(crate) fn input(&mut self, window: WindowId, input: Input) {
         match input {
             Input::Open => self.run(window, Invocation::bare(ifpdf_view_commands::OPEN.as_str())),
+            Input::Copy(text) => self.copied = Some(text),
             Input::Area {
                 width,
                 height,
@@ -2769,6 +2803,7 @@ impl Shell {
             document,
             status: status.join("   "),
             message,
+            command: self.command(window),
             pictures: self.session.pictures(window),
             ppi: view.ppi(),
             lines: view.lines(),

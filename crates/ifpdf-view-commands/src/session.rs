@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use ifpdf_host::Cancel;
@@ -447,6 +447,10 @@ pub struct Session {
     /// The last message an attendant told in a window, and its id: what it may take back while the
     /// window's message is still that one.
     told_by: HashMap<WindowId, (&'static str, Error)>,
+    /// The Flatpak sandbox the program runs in; none outside one.
+    sandbox: Option<Arc<Sandbox>>,
+    /// What each window's opening lacked to see its file.
+    unseen: HashMap<WindowId, Unseen>,
     /// The tab the Settings window shows, as it last said.
     pub(crate) settings_shown: Option<crate::SettingsTab>,
     /// The lengths of a ruler taken for a display ([`Session::lengths_taken`]).
@@ -633,6 +637,8 @@ impl Session {
             gates: HashMap::new(),
             settings_asked: (0, None),
             told_by: HashMap::new(),
+            sandbox: None,
+            unseen: HashMap::new(),
             settings_shown: None,
             lengths_taken: 0,
             listing: settings::Listing::default(),
@@ -2020,6 +2026,7 @@ impl Session {
         self.opening_sources.remove(&id);
         self.remaking.remove(&id);
         self.told_by.remove(&id);
+        self.unseen.remove(&id);
         self.drop_unused_with(removed_view);
         self.windows.len() != before
     }
@@ -2101,9 +2108,25 @@ impl Session {
     /// (a path that is not Unicode).
     pub fn refuse(&mut self, window: WindowId, error: Error) {
         self.told_by.remove(&window);
+        if let Some(unseen) = self.unseen.get_mut(&window) {
+            unseen.told = None;
+        }
         if let Some(view) = self.views.get_mut(&window) {
             view.message = Some(error);
         }
+    }
+
+    /// The Flatpak sandbox the program runs in, which the Window reads at its start.
+    pub fn set_sandbox(&mut self, sandbox: Option<Sandbox>) {
+        self.sandbox = sandbox.map(Arc::new);
+    }
+
+    /// The permission that would have shown the program the file of the window's last opening, while
+    /// the window's message is that opening's failure. It is the opening's own word, never an
+    /// argument of the message: an extension may tell any message.
+    pub fn lacking(&self, window: WindowId) -> Option<FilePermission> {
+        let (error, permission) = self.unseen.get(&window)?.told.as_ref()?;
+        (self.view(window)?.message() == Some(error)).then_some(*permission)
     }
 
     /// The Window reports the document area of a window: logical pixels and its display scale.
@@ -2225,8 +2248,13 @@ impl Session {
             .map(crate::guest::Format::extension)
             .map(|id| (id, of_makers.get(id).cloned().unwrap_or_default()))
             .collect();
+        let sandbox = self.sandbox.clone();
+        let lacks = Arc::new(OnceLock::new());
+        self.unseen.entry(window).or_default().asked = Arc::clone(&lacks);
         let handle = jobs.spawn(Job::new(move |stop| {
-            open_job(&disk, (&formats, &readers, &settings), source, limit, stop)
+            let formats = (&formats[..], &readers, &settings);
+            let sandbox = (sandbox.as_deref(), &*lacks);
+            open_job(&disk, formats, sandbox, source, limit, stop)
         }));
         let log = self.job_spawned(Some(window), "opening", Vec::new());
         self.running.push(Running {
@@ -3127,6 +3155,10 @@ impl Session {
             Err(error) => {
                 let error = error.to_error();
                 view.message = Some(error.clone());
+                if let Some(unseen) = self.unseen.get_mut(&window) {
+                    let lacks = unseen.asked.get();
+                    unseen.told = lacks.map(|permission| (error.clone(), *permission));
+                }
                 self.document_line(window, Some(&error));
                 self.opening_ended(window, generation, false);
                 return true;
@@ -3982,12 +4014,235 @@ pub fn path_refused(path: &Path) -> Error {
     Error::new("open.path").arg("path", path.to_string_lossy())
 }
 
+/// The least permission of a Flatpak that shows the program a file it does not see: the home
+/// folder, or every place of the person's disks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilePermission {
+    Home,
+    Host,
+}
+
+/// What a window's opening lacked to see its file: said by the job as it fails, kept with the
+/// failure it is told by.
+#[derive(Default)]
+struct Unseen {
+    asked: Arc<OnceLock<FilePermission>>,
+    told: Option<(Error, FilePermission)>,
+}
+
+/// The Flatpak sandbox the program runs in: its name, and which files it was given to see.
+#[derive(Clone, Debug)]
+pub struct Sandbox {
+    /// Its `/.flatpak-info`, which Flatpak writes there with the permissions in force
+    /// (<https://docs.flatpak.org/en/latest/flatpak-command-reference.html#flatpak-metadata>).
+    info: String,
+    home: Option<PathBuf>,
+}
+
+/// The folders of the host that no permission shows
+/// (<https://docs.flatpak.org/en/latest/sandbox-permissions.html#reserved-paths>).
+const RESERVED: [&str; 12] = [
+    "/app",
+    "/bin",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/proc",
+    "/run/flatpak",
+    "/run/host",
+    "/sbin",
+    "/usr",
+];
+
+/// The folders `--filesystem=host` does not give, only a permission that names them or a folder in
+/// them (the same page), an inner one before its outer; of `/run`, `host` gives `/run/media` alone.
+///
+const BY_NAME: [&str; 8] = [
+    "/boot",
+    "/efi",
+    "/root",
+    "/run",
+    "/sys",
+    "/tmp",
+    "/var/lib/flatpak",
+    "/var",
+];
+
+/// The same in the home folder: of other programs and of Flatpak itself.
+const BY_NAME_HOME: [&str; 2] = [".var/app", ".local/share/flatpak"];
+
+/// The most links [`followed`] goes through on one path, the kernel's own bound
+/// (<https://man7.org/linux/man-pages/man7/path_resolution.7.html>).
+const LINKS: usize = 40;
+
+impl Sandbox {
+    /// Of the text of its `/.flatpak-info` and the person's home folder.
+    pub fn new(info: String, home: Option<PathBuf>) -> Sandbox {
+        Sandbox { info, home }
+    }
+
+    /// The application id of the running package; none where the name is not of the form of one, a
+    /// bus name of D-Bus (<https://docs.flatpak.org/en/latest/conventions.html>,
+    /// <https://dbus.freedesktop.org/doc/dbus-specification.html#message-protocol-names>): a person
+    /// pastes it into a terminal.
+    pub fn id(&self) -> Option<&str> {
+        let id = self.value("[Application]", "name")?;
+        let element = |element: &str| {
+            let first = element.chars().next();
+            first.is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && (element.chars()).all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        };
+        (id.len() <= 255 && id.contains('.') && id.split('.').all(element)).then_some(id)
+    }
+
+    /// The value of `key` in the group `group`, whole.
+    fn value(&self, group: &str, key: &str) -> Option<&str> {
+        let lines = self.info.lines().map(str::trim);
+        let mut of_group = lines
+            .skip_while(move |line| *line != group)
+            .skip(1)
+            .take_while(|line| !line.starts_with('['));
+        of_group.find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+    }
+
+    /// Why no file is found at `path`: `None` where the sandbox sees the place, so the file is not
+    /// there; else the permission that shows the place to the program, if there is one. The place is
+    /// where the links the sandbox sees lead: a link in a folder it was given may point out of it. A
+    /// folder the sandbox does not see is not the working directory either: Flatpak starts the
+    /// program in the home folder then, so a relative path counts from there.
+    ///
+    fn hides(&self, path: &Path) -> Option<Option<FilePermission>> {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let home = (self.home.as_deref()).map(|home| followed(home, None));
+        let home = home.as_deref();
+        let path = followed(&path, home);
+        let in_home = home.is_some_and(|home| path.starts_with(home));
+        let withheld = withheld(&path, home);
+        // Flatpak shows the target of a link a permission names.
+        let named = |folder: &Path| {
+            let folder = followed(folder, home);
+            path.starts_with(&folder)
+                && (withheld.as_ref()).is_none_or(|own| {
+                    folder.starts_with(own) && !RESERVED.iter().any(|kept| own == Path::new(kept))
+                })
+        };
+        let given = |value: &str| {
+            let place = value.rsplit_once(':').map_or(value, |(place, _)| place);
+            match (place, place.strip_prefix("~/")) {
+                ("host", _) => withheld.is_none(),
+                ("home", _) => withheld.is_none() && in_home,
+                (_, Some(under)) => home.is_some_and(|home| named(&home.join(under))),
+                _ => place.starts_with('/') && named(Path::new(place)),
+            }
+        };
+        let filesystems = self.value("[Context]", "filesystems").unwrap_or_default();
+        if filesystems.split(';').any(given) {
+            return None;
+        }
+        Some(match (withheld, in_home) {
+            (Some(_), _) => None,
+            (None, true) => Some(FilePermission::Home),
+            (None, false) => Some(FilePermission::Host),
+        })
+    }
+}
+
+/// The folder `path` is in that neither `home` nor `host` gives to a sandbox.
+fn withheld(path: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(home) = home.filter(|home| path.starts_with(home)) {
+        let mut own = BY_NAME_HOME.iter().map(|own| home.join(own));
+        return own.find(|own| path.starts_with(own));
+    }
+    if path.starts_with("/run/media") {
+        return None;
+    }
+    let mut own = RESERVED.iter().chain(&BY_NAME).map(PathBuf::from);
+    own.find(|own| path.starts_with(own))
+}
+
+/// The place of an absolute path, without `.` and `..`: a link the program sees is followed, except
+/// in the folders withheld, where the sandbox has its own and not the host's. The home folders keep
+/// their usual name: `/home` itself is not followed, and `/var/home`, where it leads on an
+/// image-based system
+/// (<https://docs.fedoraproject.org/en-US/fedora-silverblue/technical-information/>), is `/home`.
+fn followed(path: &Path, home: Option<&Path>) -> PathBuf {
+    let parts = |path: &Path| {
+        let parts = path.components().rev();
+        parts
+            .map(|part| part.as_os_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let usual = |path: &Path| match path.strip_prefix("/var/home") {
+        Ok(under) => Path::new("/home").join(under),
+        Err(_) => path.to_path_buf(),
+    };
+    let mut place = PathBuf::new();
+    let mut links = 0;
+    let mut left = parts(path);
+    while let Some(part) = left.pop() {
+        if part == ".." {
+            place.pop();
+        } else if part != "." {
+            // The root of a link's absolute target takes the place of all before it.
+            place.push(part);
+            if links < LINKS
+                && place != Path::new("/home")
+                && withheld(&usual(&place), home).is_none()
+                && let Ok(target) = std::fs::read_link(&place)
+            {
+                links += 1;
+                place.pop();
+                left.extend(parts(&target));
+            }
+        }
+    }
+    usual(&place)
+}
+
+/// The refusal of the host to give the file `name`, at `path` where it was asked for by one:
+/// `reason` is the host's own, for a log; `why` picks the words a person reads, `message` stands in
+/// those of a system or a host with a message of its own. A path not found in Flatpak may be there
+/// and not shown to the program, which cannot tell the two apart; the permission then shows it.
+fn host_refused(
+    name: &str,
+    error: &HostError,
+    path: Option<&Path>,
+    sandbox: Option<&Sandbox>,
+) -> (Error, Option<FilePermission>) {
+    let mut lacks = None;
+    let (why, message) = match error {
+        HostError::NotFound => match path.zip(sandbox).and_then(|(path, of)| of.hides(path)) {
+            Some(permission) => {
+                lacks = permission;
+                ("flatpak", None)
+            }
+            None => ("not-found", None),
+        },
+        HostError::Changed => ("changed", None),
+        HostError::Expired => ("expired", None),
+        HostError::Refused(message) => ("refused", Some(message)),
+        HostError::Io(message) => ("io", Some(message)),
+        // No opening meets them; the words say that the file cannot be read, and no code.
+        _ => ("other", None),
+    };
+    let mut refused = Error::new("open.host")
+        .arg("name", name)
+        .arg("reason", error)
+        .arg("why", why);
+    if let Some(message) = message {
+        refused = refused.arg("message", message);
+    }
+    (refused, lacks)
+}
+
 /// The opening job: everything that touches the disk is here: the registration of a
 /// path with the disk host, the read (stopped through the host's `Stop`), the engine's open (not
 /// interruptible: a stop during it takes effect when it returns) or that of the reader of the
 /// format the file is of `formats`, one of the
 /// session's `readers`, and the document's store. Of a format that gives a PDF it ends with the
-/// [`Making`], for the job that makes it.
+/// [`Making`], for the job that makes it. A file the `sandbox` does not show sets `lacks`.
 fn open_job(
     disk: &DiskHost,
     (formats, readers, settings): (
@@ -3995,6 +4250,7 @@ fn open_job(
         &Arc<crate::guest::Readers>,
         &MakerSettings,
     ),
+    (sandbox, lacks): (Option<&Sandbox>, &OnceLock<FilePermission>),
     source: Source,
     limit: u64,
     stop: &JobStop,
@@ -4004,17 +4260,20 @@ fn open_job(
         let host_stop = host_stop.clone();
         move || host_stop.stop()
     });
-    let shown_name = match &source {
-        Source::Path(path) => path.to_string_lossy().into_owned(),
-        Source::Handle(handle) => handle.as_str().to_string(),
+    let (shown_name, path) = match &source {
+        Source::Path(path) => (path.to_string_lossy().into_owned(), Some(path.clone())),
+        Source::Handle(handle) => (handle.as_str().to_string(), None),
     };
     let host = |error: HostError| match error {
         HostError::Stopped => JobError::Stopped,
-        error => JobError::Failed(
-            Error::new("open.host")
-                .arg("name", &shown_name)
-                .arg("reason", error),
-        ),
+        error => {
+            let (refused, lacking) = host_refused(&shown_name, &error, path.as_deref(), sandbox);
+            if let Some(permission) = lacking {
+                // The first word stands: a job ends at its first failure.
+                let _ = lacks.set(permission);
+            }
+            JobError::Failed(refused)
+        }
     };
     let handle = match source {
         Source::Path(path) => disk.handle(&path).map_err(host)?,

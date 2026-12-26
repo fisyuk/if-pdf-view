@@ -500,6 +500,8 @@ toolbar-measure = Measure
 
 view-empty = No document is open.
 view-open = Open…
+# Over a command of Flatpak that lets View see the folder.
+view-terminal = To open files from a terminal, run this command there once, then close View and start it again:
 status-page = Page { $page } of { $pages }
 status-zoom = { $percent } %
 status-omitted = Drawn with omissions ({ $number ->
@@ -1161,7 +1163,16 @@ error-text-taken = The text “{ $id }” ({ $language }) of { $second } is alre
 error-job-panicked = A background task failed inside: { $message }.
 error-job-stopped = A background task was stopped.
 error-frame-stopped = Stopped before the whole frame was read.
-error-open-host = The file “{ $name }” cannot be read: { $reason }.
+error-open-host =
+    { $why ->
+        [not-found] The file “{ $name }” was not found.
+        [flatpak] The file “{ $name }” was not found, or Flatpak does not let View see it. Open it with “{ view-open }” or from the file manager.
+        [changed] The file “{ $name }” changed while View was reading it. Open it again.
+        [expired] View may no longer read the file “{ $name }”. Open it again from the program it came from.
+        [refused] The program the file “{ $name }” comes from did not give it: { $message }.
+        [io] The file “{ $name }” cannot be read: { $message }.
+       *[other] The file “{ $name }” cannot be read.
+    }
 error-open-pdf = The file “{ $name }” cannot be opened as a PDF: { $reason }.
 error-structure-read = The page could not be read: { $reason }.
 error-file-reveal = The file manager did not show the file. The file: { $path }

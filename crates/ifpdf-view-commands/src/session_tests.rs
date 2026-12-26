@@ -15,8 +15,11 @@ use ifpdf_view_drawing::{
     OVERVIEW, PageBoxes, PlatesRequest, Region, Render, ShownBox, ShownInks, ShownRect, TILE_SIDE,
     Tile, TileKey, ViewImage, center_out, overview, testing, tile_cells, tile_region,
 };
+use ifpdf_view_host::HostError;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+use super::FilePermission;
 use super::{Kind, Opened, Session, WindowId};
 use crate::info::InfoState;
 use crate::jobs::{JobStop, Jobs};
@@ -8736,6 +8739,169 @@ fn a_dropped_bench_leaves_no_folder() {
     assert!(!path.exists(), "the folder is gone");
 }
 
+/// Flatpak's `/.flatpak-info` of a package `app.test.view` with the permissions `filesystems`.
+fn sandbox(filesystems: &str) -> super::Sandbox {
+    let given = match filesystems {
+        "" => String::new(),
+        given => format!("filesystems={given};\n"),
+    };
+    let info = format!(
+        "[Application]\nname=app.test.view\nruntime=runtime/org.test/x86_64/1\n\n[Instance]\n\
+         app-path=/a\n\n[Context]\nshared=network;\n{given}\n[Session Bus Policy]\nname=talk\n"
+    );
+    super::Sandbox::new(info, Some("/home/a person".into()))
+}
+
+/// Why a host gave no file, in words: each reason has its own in both languages, with the file's
+/// name and the system's message and without a code of the host; the log keeps the host's own.
+#[test]
+fn a_file_the_host_does_not_give_is_told_in_words() {
+    let mut registrar = crate::Registrar::new();
+    (registrar.add(&crate::ViewExtension)).expect("View's extension registers");
+    let texts = registrar.text_tables();
+    let cases = [
+        (HostError::NotFound, false),
+        (HostError::NotFound, true),
+        (HostError::Changed, false),
+        (HostError::Expired, false),
+        (HostError::Refused("the system's words".to_string()), false),
+        (HostError::Io("the system's words".to_string()), false),
+        (HostError::Range, false),
+    ];
+    for language in [crate::Language::ENGLISH, crate::Language::RUSSIAN] {
+        let mut told = std::collections::BTreeSet::new();
+        for (reason, flatpak) in &cases {
+            let sandbox = flatpak.then(|| sandbox(""));
+            let path = Some(Path::new("/tmp/a.pdf"));
+            let (error, _) = super::host_refused("/tmp/a.pdf", reason, path, sandbox.as_ref());
+            assert_eq!(error.get("reason"), Some(reason.to_string().as_str()));
+            let words = texts.error(&language, &error);
+            assert!(words.contains("/tmp/a.pdf"), "{words}");
+            assert!(!words.contains("host."), "{words}");
+            let own = matches!(reason, HostError::Refused(_) | HostError::Io(_));
+            assert_eq!(words.contains("the system's words"), own, "{words}");
+            assert_eq!(words.contains("Flatpak"), *flatpak, "{words}");
+            told.insert(words);
+        }
+        assert_eq!(told.len(), cases.len(), "{told:#?}");
+    }
+}
+
+/// A path not found in Flatpak lacks the least permission that shows the file, the home folder's for
+/// a file there; none where no permission of the two does; and where the permission
+/// is there already, or outside Flatpak, the file is just not found.
+#[cfg(unix)]
+#[test]
+fn a_path_not_found_in_flatpak_lacks_the_least_permission() {
+    let told = |filesystems: &str, path: &str| {
+        let sandbox = sandbox(filesystems);
+        let path = Some(Path::new(path));
+        let refused = super::host_refused("a.pdf", &HostError::NotFound, path, Some(&sandbox));
+        let why = refused.0.get("why").expect("a reason").to_string();
+        (why, refused.1)
+    };
+    let shows = |permission| ("flatpak".to_string(), Some(permission));
+    let nothing = ("flatpak".to_string(), None);
+    let absent = ("not-found".to_string(), None);
+    let home = "/home/a person/jobs/a.pdf";
+    for (filesystems, path, expected) in [
+        ("", home, shows(FilePermission::Home)),
+        ("", "/var/home/a person/a.pdf", shows(FilePermission::Home)),
+        (
+            "",
+            "/mnt/../home/a person/a.pdf",
+            shows(FilePermission::Home),
+        ),
+        (
+            "",
+            "/home/a person/../another/a.pdf",
+            shows(FilePermission::Host),
+        ),
+        ("", "/mnt/a.pdf", shows(FilePermission::Host)),
+        (
+            "",
+            "/run/media/a person/disk/a.pdf",
+            shows(FilePermission::Host),
+        ),
+        ("", "/tmp/a.pdf", nothing.clone()),
+        ("host", "/var/tmp/a.pdf", nothing.clone()),
+        ("host", "/run/user/1000/doc/1/a.pdf", nothing.clone()),
+        (
+            "home",
+            "/home/a person/.var/app/another/a.pdf",
+            nothing.clone(),
+        ),
+        ("/tmp:ro", "/tmp/a.pdf", absent.clone()),
+        ("/etc:ro", "/etc/a.pdf", nothing),
+        ("xdg-download", home, shows(FilePermission::Home)),
+        ("home:ro", home, absent.clone()),
+        ("home:ro", "/mnt/a.pdf", shows(FilePermission::Host)),
+        ("home:ro;host:ro", "/mnt/a.pdf", absent.clone()),
+        ("host:ro", home, absent.clone()),
+        ("~/jobs", home, absent.clone()),
+        ("/mnt/jobs:ro", "/mnt/jobs/a.pdf", absent.clone()),
+        ("/mnt/jobs:ro", "/mnt/a.pdf", shows(FilePermission::Host)),
+    ] {
+        assert_eq!(told(filesystems, path), expected, "{filesystems}: {path}");
+    }
+    let path = Some(Path::new(home));
+    let outside = super::host_refused("a.pdf", &HostError::NotFound, path, None);
+    assert_eq!((outside.0.get("why"), outside.1), (Some("not-found"), None));
+}
+
+/// A link the sandbox sees leads to the place that counts: with the home folder given, a file behind
+/// a link out of it lacks the permission of the link's target.
+#[cfg(unix)]
+#[test]
+fn a_path_through_a_link_in_flatpak_lacks_the_permission_of_its_target() {
+    let home = Folder::new("flatpak-link");
+    let target = Path::new("/an unseen disk/jobs");
+    std::os::unix::fs::symlink(target, home.0.join("jobs")).expect("the link is made");
+    let path = home.0.join("jobs/a.pdf");
+    for (filesystems, expected) in [
+        ("home:ro", ("flatpak", Some(FilePermission::Host))),
+        ("host:ro", ("not-found", None)),
+        ("~/jobs:ro", ("not-found", None)),
+    ] {
+        let info = format!("[Context]\nfilesystems={filesystems};\n");
+        let sandbox = super::Sandbox::new(info, Some(home.0.clone()));
+        let refused =
+            super::host_refused("a.pdf", &HostError::NotFound, Some(&path), Some(&sandbox));
+        let told = (refused.0.get("why").expect("a reason"), refused.1);
+        assert_eq!(told, expected, "{filesystems}");
+    }
+}
+
+/// The name in `/.flatpak-info` is an id only in the form of a bus name: a person pastes it.
+#[test]
+fn a_sandbox_names_only_an_application_id() {
+    let id = |name: &str| {
+        let info = format!("[Application]\nname={name}\n\n[Context]\nname=org.test.Other\n");
+        let sandbox = super::Sandbox::new(info, None);
+        sandbox.id().map(str::to_string)
+    };
+    for name in ["app.ifpdf.view", "org.test._a1.View-2"] {
+        assert_eq!(id(name).as_deref(), Some(name));
+    }
+    let long = format!("org.{}", "a".repeat(252));
+    for name in [
+        "",
+        "view",
+        "app..view",
+        ".app.view",
+        "app.view.",
+        "app.1view",
+        "app.-view",
+        "--user.a",
+        "app.view; reboot",
+        "app.view $(a)",
+        "app.v\u{ef}ew",
+        &long,
+    ] {
+        assert_eq!(id(name), None, "{name}");
+    }
+}
+
 /// a file a byte longer than a PDF may be is refused as such by
 /// a job stopped before it began, so nothing of the file was read: the read looks at the stop first.
 #[cfg(unix)]
@@ -8752,6 +8918,7 @@ fn a_file_too_long_is_refused_unread() {
     let opened = super::open_job(
         &super::DiskHost::new(),
         (&[], &readers, &std::collections::HashMap::new()),
+        (None, &std::sync::OnceLock::new()),
         source,
         0,
         &stop,

@@ -1,10 +1,10 @@
 //! The main view: the document surface and the status line (page n
 //! of m, the zoom in percent of natural size at 72 ppi, the not-color-managed mark, "Drawing…"
 //! or "Drawing stopped", the last message); with no document, the empty view: a line of text,
-//! the last message and an "Open…" button that runs `file.open`. Every type of Masonry stays in
-//! the Window crate (G3).
+//! the last message after the red triangle of an error, with the command for a terminal that mends
+//! it, and an "Open…" button that runs `file.open`. Every type of Masonry stays in the Window crate
+//! (G3).
 
-use masonry::TextAlign;
 use masonry::app::RenderRoot;
 use masonry::core::keyboard::{Code, KeyState};
 use masonry::core::{
@@ -15,13 +15,21 @@ use masonry::properties::types::{CrossAxisAlignment, MainAxisAlignment};
 use masonry::properties::{LineBreaking, Padding};
 use masonry::widgets::{Button, ButtonPress, Flex, IndexedStack, Label, TextArea};
 
+use crate::content::level_color;
 use crate::shell::{Input, Shell, Shown};
 use crate::surface::{Surface, SurfaceInput};
-use ifpdf_view_commands::{INK_ALONE, Mods, Texts, WindowId};
+use crate::widgets::told::Told;
+use crate::widgets::tree::IconMark;
+use ifpdf_view_commands::{INK_ALONE, Icon, Mods, Text, TextKey, Texts, WRONG_ICON, WindowId};
+use ifpdf_view_extension::Level;
 
 pub(crate) const STACK: WidgetTag<IndexedStack> = WidgetTag::named("main-stack");
 pub(crate) const SURFACE: WidgetTag<Surface> = WidgetTag::named("surface");
 pub(crate) const MESSAGE: WidgetTag<Label> = WidgetTag::named("message");
+/// The message with all that stands beside it and under it.
+pub(crate) const TOLD: WidgetTag<Told> = WidgetTag::named("told");
+/// The triangle before the message; empty while there is none.
+pub(crate) const MESSAGE_SIGN: WidgetTag<IconMark> = WidgetTag::named("message-sign");
 pub(crate) const OPEN_BUTTON: WidgetTag<Button> = WidgetTag::named("open");
 pub(crate) const EMPTY_TEXT: WidgetTag<Label> = WidgetTag::named("empty-text");
 
@@ -30,13 +38,21 @@ pub(crate) const EMPTY_TEXT: WidgetTag<Label> = WidgetTag::named("empty-text");
 pub(crate) fn center(empty: &str, open: &str) -> (NewWidget<Flex>, WidgetId, WidgetId) {
     let button = NewWidget::new(Button::with_text(open.to_string())).with_tag(OPEN_BUTTON);
     let open_id = button.id();
+    // In the form of an error about the file in Messages.
+    let sign = IconMark::new(Icon::NONE, String::new(), level_color(Level::Error));
+    let message = Told::new(
+        NewWidget::new(sign).with_tag(MESSAGE_SIGN),
+        NewWidget::new(Label::new(""))
+            .with_tag(MESSAGE)
+            .with_props(LineBreaking::WordWrap),
+    );
     let empty_view = Flex::column()
         .main_axis_alignment(MainAxisAlignment::Center)
         .with_fixed(NewWidget::new(Label::new(empty.to_string())).with_tag(EMPTY_TEXT))
         .with_fixed(
-            NewWidget::new(Label::new("").with_text_alignment(TextAlign::Center))
-                .with_tag(MESSAGE)
-                .with_props((LineBreaking::WordWrap, Padding::from_vh(0.0.px(), 8.0.px()))),
+            NewWidget::new(message)
+                .with_tag(TOLD)
+                .with_props(Padding::from_vh(0.0.px(), 16.0.px())),
         )
         .with_fixed(button);
     let surface = NewWidget::new(Surface::default()).with_tag(SURFACE);
@@ -164,6 +180,20 @@ pub(crate) fn refresh(tree: &mut impl Tree, shown: &Shown, texts: &Texts) {
             Label::set_text(&mut label, shown.message.clone());
         }
     });
+    let (icon, name) = if shown.message.is_empty() {
+        (Icon::NONE, String::new())
+    } else {
+        let name = Text::Key(TextKey::message("remark-error"));
+        (WRONG_ICON, crate::content::text(texts, &name))
+    };
+    tree.edit(MESSAGE_SIGN, |mut sign| {
+        IconMark::set(&mut sign, icon, name)
+    });
+    let text = |id: &str| crate::content::text(texts, &Text::Key(TextKey::message(id)));
+    let around = (text("view-terminal"), text("update-copy"));
+    tree.edit(TOLD, |mut told| {
+        Told::set_command(&mut told, shown.command.as_deref(), around)
+    });
 }
 
 /// The input of a widget's action, free of the toolkit's types; `open`: the action is the
@@ -226,8 +256,12 @@ pub(crate) mod tests {
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::json;
 
+    #[cfg(unix)]
+    use super::set_center;
     use super::{OPEN_BUTTON, SURFACE, Tree, center, input_of, refresh, text_event};
     use crate::shell::Shell;
+    #[cfg(unix)]
+    use crate::widgets::told::COPY_BUTTON;
 
     impl Tree for TestHarness<Flex> {
         fn edit<W: Widget + masonry::core::FromDynWidget + ?Sized, R>(
@@ -685,5 +719,101 @@ pub(crate) mod tests {
             Some("open.host")
         );
         assert_render_snapshot!(bench.0, "missing_path_message");
+    }
+
+    /// The sandbox of a Flatpak named `id` with the permissions `filesystems`.
+    #[cfg(unix)]
+    fn sandbox(id: &str, filesystems: &str) -> Option<ifpdf_view_commands::Sandbox> {
+        let info = format!("[Application]\nname={id}\n\n[Context]\nfilesystems={filesystems};\n");
+        let home = Some("/home/anna".into());
+        Some(ifpdf_view_commands::Sandbox::new(info, home))
+    }
+
+    /// A path not found in Flatpak, in both languages: with a command for a home file and for one on
+    /// another disk, each on one line, that its button copies; without one, and where the file is just
+    /// not there, no button is left to press.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_not_found_in_flatpak() {
+        let id = "app.ifpdf.view";
+        let home = "/home/anna/Jobs/label.pdf";
+        let cases = [
+            ("home", home, "", Some("home")),
+            ("disk", "/mnt/jobs/label.pdf", "", Some("host")),
+            ("tmp", "/tmp/jobs/label.pdf", "", None),
+            ("absent", home, "home:ro", None),
+        ];
+        let mut bench = bench(Arc::new(EngineRender), 1.0);
+        for (case, path, filesystems, place) in cases {
+            bench.1.set_sandbox(sandbox(id, filesystems));
+            bench.1.run(bench.2, Invocation::open_path(path));
+            pump(&mut bench);
+            assert_render_snapshot!(bench.0, &format!("flatpak_{case}"));
+            assert_eq!(bench.1.take_copy(), None);
+            let copy = bench.0.get_widget(COPY_BUTTON);
+            assert_eq!(copy.ctx().is_stashed(), place.is_none(), "{case}");
+            if let Some(place) = place {
+                (bench.0).mouse_click_on(COPY_BUTTON, Some(PointerButton::Primary));
+                pump(&mut bench);
+                let command = format!("flatpak override --user --filesystem={place}:ro {id}");
+                assert_eq!(bench.1.take_copy(), Some(command), "{case}");
+            }
+
+            let russian = Language::RUSSIAN;
+            crate::content::set_language(russian.clone());
+            let text = |id: &str| {
+                let texts = bench.1.texts();
+                (texts.get(&russian, &TextKey::message(id), &[])).expect("the text exists")
+            };
+            set_center(&mut bench.0, &text("view-empty"), &text("view-open"));
+            let mut shown = bench.1.shown(bench.2);
+            let view = bench.1.session().view(bench.2).expect("the window's view");
+            let error = view.message().expect("the opening's failure");
+            shown.message = bench.1.texts().error(&russian, error);
+            refresh(&mut bench.0, &shown, bench.1.texts());
+            bench.0.mouse_move(Point::ORIGIN);
+            assert_render_snapshot!(bench.0, &format!("flatpak_{case}_russian"));
+            crate::content::set_language(Language::ENGLISH);
+            let text = |id: &str| {
+                let texts = bench.1.texts();
+                (texts.get(&Language::ENGLISH, &TextKey::message(id), &[]))
+                    .expect("the text exists")
+            };
+            set_center(&mut bench.0, &text("view-empty"), &text("view-open"));
+        }
+    }
+
+    /// The line a person pastes into a terminal is View's own alone: a failure an extension tells
+    /// shows none, whatever its code and arguments, even right after an opening that showed one; and
+    /// none is made with a name that is no application id.
+    #[cfg(unix)]
+    #[test]
+    fn only_view_writes_the_command() {
+        use ifpdf_view_commands::Error;
+
+        let mut bench = bench(Arc::new(EngineRender), 1.0);
+        let told = |bench: &mut (_, Shell, _), id: Option<&str>, error: Option<Error>| {
+            if let Some(id) = id {
+                bench.1.set_sandbox(sandbox(id, ""));
+                (bench.1).run(bench.2, Invocation::open_path("/home/anna/label.pdf"));
+            }
+            if let Some(error) = error {
+                bench.1.refuse(bench.2, error);
+            }
+            pump(bench);
+            assert!(!bench.1.shown(bench.2).message.is_empty());
+            let button = !bench.0.get_widget(COPY_BUTTON).ctx().is_stashed();
+            assert_eq!(bench.1.shown(bench.2).command.is_some(), button);
+            button
+        };
+        let own = Some("app.ifpdf.view");
+        let of = |code| Error::new(code).arg("name", "a.pdf").arg("why", "flatpak");
+        for code in ["open.host", "asking.bad"] {
+            let error = of(code).arg("command", "rm -r ~");
+            assert!(!told(&mut bench, None, Some(error.clone())), "{code}");
+            assert!(told(&mut bench, own, None), "the opening's own");
+            assert!(!told(&mut bench, None, Some(error)), "{code} after it");
+        }
+        assert!(!told(&mut bench, Some("app.ifpdf.view; rm -r ~"), None));
     }
 }

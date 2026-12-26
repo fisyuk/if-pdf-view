@@ -775,7 +775,7 @@ const RING_ICON: Icon = Icon(
      12C15 13.7 13.7 15 12 15C10.3 15 9 13.7 9 12C9 10.3 10.3 9 12 9Z",
 );
 /// A triangle with an exclamation mark: a barcode's fault, a page drawn with omissions.
-pub(crate) const WRONG_ICON: Icon = Icon("M12 4L21 20H3ZM12 10V14.5M12 17V17.5");
+pub const WRONG_ICON: Icon = Icon("M12 4L21 20H3ZM12 10V14.5M12 17V17.5");
 /// Our "differs" mark: a layer prints otherwise than the file's default view.
 const DIFFERS_ICON: Icon = Icon("M12 3L22 20H2ZM12 9V14M12 16V18");
 

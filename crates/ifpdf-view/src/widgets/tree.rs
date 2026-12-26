@@ -8,7 +8,7 @@ use ifpdf_view_commands::Icon;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ChildrenIds, LayoutCtx, MeasureCtx, PaintCtx, PropertiesRef, RegisterCtx, Widget,
-    WidgetId,
+    WidgetId, WidgetMut,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, BezPath, Size, Stroke};
@@ -34,6 +34,16 @@ impl IconMark {
             color,
             label,
         }
+    }
+
+    /// Another icon and name in the same place and color; the same name keeps the icon.
+    pub(crate) fn set(this: &mut WidgetMut<'_, Self>, icon: Icon, label: String) {
+        if this.widget.label == label {
+            return;
+        }
+        let color = this.widget.color;
+        *this.widget = IconMark::new(icon, label, color);
+        this.ctx.request_render();
     }
 }
 

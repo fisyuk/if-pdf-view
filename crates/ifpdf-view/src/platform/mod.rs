@@ -25,6 +25,20 @@ pub(crate) mod wayland;
 #[cfg(target_os = "windows")]
 pub(crate) mod window_dc;
 
+/// The Flatpak sandbox the program runs in, by the file Flatpak writes there; none outside one.
+pub(crate) fn sandbox() -> Option<ifpdf_view_commands::Sandbox> {
+    #[cfg(target_os = "linux")]
+    {
+        let info = std::fs::read_to_string(flatpak::INFO).ok()?;
+        Some(ifpdf_view_commands::Sandbox::new(
+            info,
+            std::env::home_dir(),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// The local paths of a `text/uri-list`: the path
 /// bytes of each `file:` URI whose host is empty or `localhost` (RFC 8089, section 2), and every
 /// other line for the log. Lines end in CRLF, LF accepted too; a line starting with `#` is a

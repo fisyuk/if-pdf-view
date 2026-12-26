@@ -502,6 +502,8 @@ toolbar-measure = Измерения
 
 view-empty = Документ не открыт.
 view-open = Открыть…
+# Над командой Flatpak, после которой View видит папку.
+view-terminal = Чтобы открывать файлы из терминала, один раз выполните в нём эту команду, затем закройте View и запустите снова:
 status-page = Страница { $page } из { $pages }
 status-zoom = { NUMBER($percent) } %
 status-omitted = Показано не всё (пропущено объектов: { $number }), см. «Сообщения»
@@ -1154,7 +1156,16 @@ error-text-taken = Текст «{ $id }» ({ $language }) из { $second } уж�
 error-job-panicked = Внутренняя ошибка фоновой задачи: { $message }.
 error-job-stopped = Фоновая задача остановлена.
 error-frame-stopped = Чтение остановлено: рамка прочитана не полностью.
-error-open-host = Не удалось прочитать файл «{ $name }»: { $reason }.
+error-open-host =
+    { $why ->
+        [not-found] Файл «{ $name }» не найден.
+        [flatpak] Файл «{ $name }» не найден, или Flatpak не даёт View его увидеть. Откройте файл через «{ view-open }» или из файлового менеджера.
+        [changed] Файл «{ $name }» изменился, пока View его читал. Откройте его ещё раз.
+        [expired] У View больше нет доступа к файлу «{ $name }». Откройте его ещё раз из той программы, из которой открывали.
+        [refused] Программа, из которой открыт файл «{ $name }», не передала его: { $message }.
+        [io] Не удалось прочитать файл «{ $name }»: { $message }.
+       *[other] Не удалось прочитать файл «{ $name }».
+    }
 error-open-pdf = Не удалось открыть «{ $name }» как PDF: { $reason }.
 error-structure-read = Не удалось прочитать страницу: { $reason }.
 error-file-reveal = Не удалось показать файл в файловом менеджере. Файл: { $path }
