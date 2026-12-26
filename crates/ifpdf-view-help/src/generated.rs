@@ -1,55 +1,38 @@
 //! The pages made whole from the registry: Keyboard Shortcuts and All
-//! Commands. The `also` chords of a command are shown nowhere, as `Spec` says.
+//! Commands, with the keys in effect.
 
 use ifpdf_view_commands::{
-    HELP_COPY, HELP_SELECT_ALL, HelpTextStep, Key, MenuId, Spec, TextKey, chord_text, key_text,
+    ByMenu, HELP_COPY, HELP_SELECT_ALL, HelpTextStep, Key, MenuId, Platform, RowId, Spec, TextKey,
+    by_menu, chord_text, key_text,
 };
 
 use crate::page::Block;
-use crate::render::{MENUS, command_title, item_title, menu_path, menu_title, place};
+use crate::render::{command_title, menu_path, menu_title};
 use crate::{Context, Help, Span};
 
-/// By which menus a page groups the commands.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Menus {
-    /// Those of the context's system, as the program shows them.
-    OfSystem,
-    /// Those the commands declare, the same for all systems: the site shows one page for all.
-    Declared,
+/// The commands offered ([`Offer::lists`](ifpdf_view_commands::Offer::lists)) by the menus of a
+/// system, as the program shows them, or with none by those the commands declare: the site shows
+/// one page for all systems.
+fn commands<'a>(cx: &Context<'a>, menus: Option<Platform>) -> ByMenu<'a> {
+    by_menu(cx.registrar.registry(), |id| cx.offer.lists(id), menus)
 }
 
-/// A command placed in a menu: the sort key (menu, group, order, registry order), the menu, the
-/// spec.
-type Placed<'a> = ((usize, u16, u16, usize), MenuId, &'a Spec);
+/// The rows of the page Keyboard Shortcuts for what `of` picks: the name and the keys in effect.
+fn keyed(cx: &Context<'_>, of: impl Fn(&RowId) -> bool) -> Vec<Vec<Vec<Span>>> {
+    let texts = cx.registrar.text_tables();
+    (cx.keys.rows().iter())
+        .filter(|row| of(&row.id))
+        .filter_map(|row| {
+            let name = row.id.name(texts, &cx.language, cx.platform, cx.app);
+            let keys = chord_text(row.keys?, cx.platform);
+            Some(vec![cell(name), key_cell(keys)])
+        })
+        .collect()
+}
 
-/// The commands offered ([`Offer::lists`](ifpdf_view_commands::Offer::lists)) with a menu place, by
-/// menu, each menu's in its order; then those without, in the registry's order.
-fn by_menu<'a>(cx: &Context<'a>, menus: Menus) -> (Vec<(MenuId, Vec<&'a Spec>)>, Vec<&'a Spec>) {
-    let mut placed: Vec<Placed<'_>> = Vec::new();
-    let mut other = Vec::new();
-    let specs = (cx.registrar.registry().specs()).filter(|spec| cx.offer.lists(spec.id.as_str()));
-    for (seq, spec) in specs.enumerate() {
-        let at = match menus {
-            Menus::OfSystem => place(cx, spec),
-            Menus::Declared => spec.menu.map(|at| (at.menu, at.group, at.order)),
-        };
-        match at {
-            Some((menu, group, order)) => {
-                let at = MENUS.iter().position(|m| *m == menu).unwrap_or(MENUS.len());
-                placed.push(((at, group, order, seq), menu, spec));
-            }
-            None => other.push(spec),
-        }
-    }
-    placed.sort_by_key(|(key, _, _)| *key);
-    let mut menus: Vec<(MenuId, Vec<&Spec>)> = Vec::new();
-    for (_, menu, spec) in placed {
-        match menus.last_mut() {
-            Some((last, list)) if *last == menu => list.push(spec),
-            _ => menus.push((menu, vec![spec])),
-        }
-    }
-    (menus, other)
+/// Whether a row is one of the command of `spec`.
+fn is_of(row: &RowId, spec: &Spec) -> bool {
+    matches!(row, RowId::Command { command, .. } if command == spec.id.as_str())
 }
 
 fn cell(text: String) -> Vec<Span> {
@@ -79,79 +62,44 @@ fn point_keys(cx: &Context<'_>) -> Block<Span> {
     }
 }
 
-/// Keyboard Shortcuts: every command and tool offered with a shown chord, by menu, in the menu's
-/// order; the tools apart, as a table of their own at the head of the Tools menu, where the
-/// menus place them, and the deeper zoom's arrows after it; last the keys of the Help window.
-pub(crate) fn keyboard_shortcuts(cx: &Context<'_>, by: Menus) -> Vec<Block<Span>> {
-    let heads = |first: &str| vec![cell(cx.message(first)), cell(cx.message("help-column-key"))];
-    let chord = |spec: &Spec| spec.chord.map(|c| chord_text(c, cx.platform));
-    let (menus, other) = by_menu(cx, by);
+/// Keyboard Shortcuts: every row that has keys, by menu, in the menu's order, a command's further
+/// keys after its first; the tools, quality control tools among them, apart, as a table of their
+/// own at the head of the Tools menu, where the menus place them, and the deeper zoom's arrows
+/// after it, whatever keys the tools have; last the keys of the Help window.
+pub(crate) fn keyboard_shortcuts(cx: &Context<'_>, by: Option<Platform>) -> Vec<Block<Span>> {
+    let table = |first: &str, rows: Vec<Vec<Vec<Span>>>| {
+        let heads = vec![cell(cx.message(first)), cell(cx.message("help-column-key"))];
+        (!rows.is_empty()).then_some(Block::Table { heads, rows })
+    };
+    let (mut menus, other) = commands(cx, by);
+    if !menus.iter().any(|(menu, _)| *menu == MenuId::Tools) {
+        menus.push((MenuId::Tools, Vec::new()));
+    }
     let mut out = Vec::new();
-    let tools: Vec<Vec<Vec<Span>>> = cx
-        .registrar
-        .tools()
-        .filter(|(_, tool)| cx.offer.lists(tool.id))
-        .filter_map(|(_, tool)| {
-            let key = chord_text(tool.chord?, cx.platform);
-            let title = cx
-                .registrar
-                .text_tables()
-                .get(&cx.language, &TextKey::tool_title(tool.id), &[])
-                .unwrap_or_else(|| tool.id.to_string());
-            Some(vec![cell(title), key_cell(key)])
-        })
-        .collect();
-    let mut tools_shown = false;
-    let section = |title: String, rows: Vec<Vec<Vec<Span>>>, out: &mut Vec<Block<Span>>| {
-        if !rows.is_empty() {
+    let section = |title: String, tables: Vec<Block<Span>>, out: &mut Vec<Block<Span>>| {
+        if !tables.is_empty() {
             out.push(Block::Heading(cell(title)));
-            out.push(Block::Table {
-                heads: heads("help-column-command"),
-                rows,
-            });
+            out.extend(tables);
         }
     };
     for (menu, specs) in menus {
-        let rows: Vec<_> = specs
-            .iter()
-            .filter_map(|s| Some(vec![cell(item_title(cx, s)), key_cell(chord(s)?)]))
+        let rows: Vec<_> = (specs.iter())
+            .flat_map(|spec| keyed(cx, |row| is_of(row, spec)))
             .collect();
-        if menu == MenuId::Tools && !tools.is_empty() {
-            out.push(Block::Heading(cell(menu_title(cx, menu))));
-            out.push(Block::Table {
-                heads: heads("help-column-tool"),
-                rows: tools.clone(),
-            });
-            out.push(point_keys(cx));
-            tools_shown = true;
-            if !rows.is_empty() {
-                out.push(Block::Table {
-                    heads: heads("help-column-command"),
-                    rows,
-                });
-            }
-            continue;
+        let mut tables = Vec::new();
+        if menu == MenuId::Tools {
+            let tools = keyed(cx, |row| !matches!(row, RowId::Command { .. }));
+            tables.extend(table("help-column-tool", tools));
+            tables.push(point_keys(cx));
         }
-        section(menu_title(cx, menu), rows, &mut out);
+        tables.extend(table("help-column-command", rows));
+        section(menu_title(cx, menu), tables, &mut out);
     }
-    if !tools_shown && !tools.is_empty() {
-        out.push(Block::Heading(cell(menu_title(cx, MenuId::Tools))));
-        out.push(Block::Table {
-            heads: heads("help-column-tool"),
-            rows: tools,
-        });
-        out.push(point_keys(cx));
-    }
-    let rows: Vec<_> = other
-        .iter()
-        .filter_map(|s| {
-            Some(vec![
-                cell(command_title(cx, s.id.as_str())),
-                key_cell(chord(s)?),
-            ])
-        })
+    let rows: Vec<_> = (other.iter())
+        .flat_map(|spec| keyed(cx, |row| is_of(row, spec)))
         .collect();
-    section(cx.message("help-other"), rows, &mut out);
+    let tables = Vec::from_iter(table("help-column-command", rows));
+    section(cx.message("help-other"), tables, &mut out);
     out.push(Block::Heading(cell(cx.message("help-keys-help"))));
     out.push(help_keys(cx));
     out
@@ -186,7 +134,11 @@ fn help_keys(cx: &Context<'_>) -> Block<Span> {
 
 /// All Commands: every command offered once, with title, description, menu path and hot key, by menu;
 /// those without a menu last, under "Other". A covered command links its page.
-pub(crate) fn all_commands(help: &Help, cx: &Context<'_>, by: Menus) -> Vec<Block<Span>> {
+pub(crate) fn all_commands(
+    help: &Help,
+    cx: &Context<'_>,
+    by: Option<Platform>,
+) -> Vec<Block<Span>> {
     let heads = [
         "help-column-command",
         "help-column-description",
@@ -208,13 +160,21 @@ pub(crate) fn all_commands(help: &Help, cx: &Context<'_>, by: Menus) -> Vec<Bloc
             .get(&cx.language, &TextKey::command_description(spec.id), &[])
             .unwrap_or_default();
         let path = menu_path(cx, id).map(|p| p.join(" › ")).unwrap_or_default();
-        let key = spec
-            .chord
-            .map(|c| chord_text(c, cx.platform))
-            .unwrap_or_default();
-        vec![vec![title], cell(description), cell(path), key_cell(key)]
+        let mut keys = Vec::new();
+        for row in cx.keys.rows().iter().filter(|row| is_of(&row.id, spec)) {
+            if let Some(chord) = row.keys {
+                if !keys.is_empty() {
+                    keys.push(Span::plain(" "));
+                }
+                keys.push(Span::key(chord_text(chord, cx.platform)));
+            }
+        }
+        if keys.is_empty() {
+            keys = key_cell(String::new());
+        }
+        vec![vec![title], cell(description), cell(path), keys]
     };
-    let (menus, other) = by_menu(cx, by);
+    let (menus, other) = commands(cx, by);
     let mut out = Vec::new();
     let sections = menus
         .into_iter()

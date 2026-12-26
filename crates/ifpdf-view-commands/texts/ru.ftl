@@ -735,8 +735,17 @@ layers-unfold = Развернуть «{ $layer }»
 layers-fold-outside = Свернуть слои, которых нет в списке слоёв файла
 layers-unfold-outside = Развернуть слои, которых нет в списке слоёв файла
 inks-all = Все краски
-inks-alone-key = { $ink } · клавиша { $place }: только она
-inks-all-key = Все краски: клавиша 0. По одной: клавиши «.» и «,»
+inks-alone-key = { $ink } · клавиша { $key }: только она
+inks-all-key = Все краски{ $all ->
+        [none] {""}
+       *[other] : клавиша { $all }
+    }{ $step ->
+        [none] {""}
+       *[other] { $both ->
+            [true] . По одной: клавиши «{ $step }» и «{ $previous }»
+           *[other] . По одной: клавиша «{ $step }»
+        }
+    }
 inks-hide = Скрыть «{ $ink }»
 inks-show = Показать «{ $ink }»
 inks-not-on-page = Нет на странице { $page }
@@ -1134,6 +1143,10 @@ error-command-output = Не удалось передать результат �
 error-command-panicked = Внутренняя ошибка команды «{ $id }»: { $message }.
 error-command-window = Для команды «{ $id }» нужно открытое окно.
 error-command-reserved = Сочетание клавиш { $chord } команды «{ $id }» занято системными меню.
+error-keys-refused = Клавиши { $keys } нельзя назначить для «{ $row }».
+error-keys-taken = Клавиши { $keys } уже заняты: «{ $taken }».
+error-keys-unknown = Нет такой команды, набора или клавиши: «{ $what }».
+error-keys-ready = Готовый набор клавиш нельзя переименовать или удалить.
 error-panel-unknown = Панели «{ $id }» нет.
 error-tool-unknown = Инструмента «{ $id }» нет.
 error-tool-unavailable = Инструмент «{ $id }» сейчас недоступен.
@@ -1555,6 +1568,7 @@ settings-tab-log = Журнал
 settings-tab-updates = Обновления
 settings-tab-memory = Память
 settings-tab-methods = Способы печати
+settings-tab-shortcuts = Горячие клавиши
 settings-tab-extensions = Расширения
 settings-tab-dxf = DXF
 settings-note-methods = Какой вид получают краски, которые печатаются этим способом, если его не задали ни вы, ни файл, ни программа, из которой открыт документ. Способ печати, выбранный для краски вручную, важнее указанного в файле.
@@ -1600,6 +1614,57 @@ settings-reticle = Прицел:
 reticle-chevron = Шеврон
 reticle-crosshair = Перекрестие
 reticle-note = По шеврону можно прикинуть и кегль: по высоте прописной буквы
+command-app-keys-set = Набор горячих клавиш
+    .description = Выбрать набор горячих клавиш для всех окон.
+command-app-keys-duplicate = Дублировать набор клавиш
+    .description = Сделать копию выбранного набора горячих клавиш и перейти на неё.
+command-app-keys-rename = Переименовать набор клавиш
+    .description = Дать своему набору горячих клавиш другое название.
+command-app-keys-delete = Удалить набор клавиш
+    .description = Удалить свой набор горячих клавиш и вернуться к стандартному.
+command-app-keys-give = Изменить горячую клавишу
+    .description = Назначить команде или инструменту другие клавиши или убрать их.
+command-app-keys-back = Вернуть горячую клавишу
+    .description = Вернуть команде или инструменту исходные клавиши.
+keys-my-set = Мой набор
+keys-standard = Стандартный
+# The name of a command's row with one more hot key of it: "Previous View, second keys".
+keys-more = { $name }, { $slot ->
+        [second] вторые клавиши
+       *[other] клавиши { $slot }
+    }
+keys-refused-stop = Esc останавливает рисование и прерывает любое начатое действие.
+keys-refused-minimize = Этими клавишами macOS сворачивает окно.
+keys-refused-windows = Этой клавишей управляют окнами View и система.
+keys-refused-alt = Эта клавиша включает лупу, открывает меню и вводит символы.
+keys-refused-editing = Этими клавишами правят текст в полях.
+keys-refused-system = Эти клавиши занимает система.
+keys-refused-typing = На многих клавиатурах Ctrl+Alt вводит символы.
+keys-refused-unknown = View не знает такой клавиши.
+# The bar of the sets, over the list.
+keys-sets-label = Набор:
+keys-sets = Набор клавиш
+keys-sets-ready = Готовые наборы
+keys-sets-own = Ваши наборы
+keys-sets-duplicate = Дублировать
+keys-sets-rename = Переименовать…
+keys-sets-delete = Удалить
+keys-sets-delete-ask = Удалить «{ $name }»?
+keys-sets-name = Название набора
+keys-find = Найдите команду или нажмите её клавиши
+keys-nothing = Нет команды с таким названием или с такими клавишами.
+keys-set = Задать…
+keys-waiting = Нажмите клавиши…
+keys-cell-waiting = { $row }, нажмите клавиши
+# Under the row that is given another command's keys.
+keys-taken = Клавиши { $keys } уже заняты: «{ $taken }».
+keys-use = Забрать сюда
+keys-cancel = Отмена
+# What a screen reader calls a row's cell with its keys, and its button that brings the first ones back.
+keys-cell = { $row }, { $keys }
+keys-cell-none = { $row }, без клавиш
+keys-back = { $row }, вернуть { $keys }
+keys-back-none = { $row }, вернуть как было, без клавиш
 command-app-wheel = Колесо мыши
     .description = Задать, что делает колесо мыши без клавиш, с Shift и с ⌘ или Ctrl: двигает страницу вверх и вниз, влево и вправо или меняет масштаб.
 settings-wheel = Колесо:

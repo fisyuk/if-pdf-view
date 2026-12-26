@@ -1,0 +1,786 @@
+//! What runs by which keys: the rows a key can run, Standard's keys
+//! as the commands and the tools declare them, the person's own over them, and the map in effect,
+//! which every reader of a key asks. And the order of the commands by menu, one for the list of the
+//! Settings window and the help's pages.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::arrangement::{TOOL_PICK, WINDOW_SIDE, WINDOW_TOOLBAR};
+use crate::extension::{Invocation, Registrar};
+use crate::keys::{Chord, Key, Mods, Platform};
+use crate::registry::{MenuId, Registry, Spec};
+use crate::session::quality::CHECK_PICK;
+use crate::session::settings::APP_SETTINGS;
+use crate::texts::{Language, TextKey, Texts};
+use crate::{ABOUT, DRAW_STOP, Error, MINIMIZE, Offer, QUIT};
+
+/// The menus in the order of the menu bar.
+const MENUS: [MenuId; 8] = [
+    MenuId::Application,
+    MenuId::File,
+    MenuId::Edit,
+    MenuId::View,
+    MenuId::Document,
+    MenuId::Tools,
+    MenuId::Window,
+    MenuId::Help,
+];
+
+/// Where a command stands in the menus of `platform`: the menu, the group and the order, as the
+/// menu model of the Window crate places it (`crates/ifpdf-view/src/menu.rs`, `model`). Off
+/// macOS the Application menu's first group ends the Help menu and its other groups end the File
+/// menu; Settings stands in Edit there.
+pub fn menu_place(
+    registry: &Registry,
+    spec: &Spec,
+    platform: Platform,
+) -> Option<(MenuId, u16, u16)> {
+    let at = spec.menu?;
+    let mac = platform == Platform::MacOs;
+    if spec.id == APP_SETTINGS {
+        return Some(if mac {
+            (MenuId::Application, 0, u16::MAX)
+        } else {
+            (MenuId::Edit, 0, 0)
+        });
+    }
+    if mac && (spec.id == WINDOW_TOOLBAR || spec.id == WINDOW_SIDE) {
+        return Some((MenuId::View, u16::MAX, at.order));
+    }
+    if !mac && at.menu == MenuId::Application {
+        let first = (registry.specs())
+            .filter(|s| s.id != APP_SETTINGS)
+            .filter_map(|s| s.menu)
+            .filter(|p| p.menu == MenuId::Application)
+            .map(|p| p.group)
+            .min();
+        return Some(if Some(at.group) == first {
+            (MenuId::Help, u16::MAX, at.order)
+        } else {
+            (MenuId::File, u16::MAX - 1, at.order)
+        });
+    }
+    Some((at.menu, at.group, at.order))
+}
+
+/// Commands by menu: each menu with its own in their order, then those without a menu.
+pub type ByMenu<'a> = (Vec<(MenuId, Vec<&'a Spec>)>, Vec<&'a Spec>);
+
+/// The commands `listed` with a menu place, by menu, each menu's in its order; then those without,
+/// in the registry's order. The menus are those of `platform`, or with none the declared ones, the
+/// same for all systems.
+pub fn by_menu<'a>(
+    registry: &'a Registry,
+    listed: impl Fn(&str) -> bool,
+    platform: Option<Platform>,
+) -> ByMenu<'a> {
+    let mut placed = Vec::new();
+    let mut other = Vec::new();
+    let specs = registry.specs().filter(|spec| listed(spec.id.as_str()));
+    for (seq, spec) in specs.enumerate() {
+        let at = match platform {
+            Some(platform) => menu_place(registry, spec, platform),
+            None => spec.menu.map(|at| (at.menu, at.group, at.order)),
+        };
+        match at {
+            Some((menu, group, order)) => {
+                let at = MENUS.iter().position(|m| *m == menu).unwrap_or(MENUS.len());
+                placed.push(((at, group, order, seq), menu, spec));
+            }
+            None => other.push(spec),
+        }
+    }
+    placed.sort_by_key(|(key, _, _)| *key);
+    let mut menus: Vec<(MenuId, Vec<&Spec>)> = Vec::new();
+    for (_, menu, spec) in placed {
+        match menus.last_mut() {
+            Some((last, list)) if *last == menu => list.push(spec),
+            _ => menus.push((menu, vec![spec])),
+        }
+    }
+    (menus, other)
+}
+
+/// The title of a command as its menu item shows it on `platform`, `app` the program's name.
+pub fn item_title(
+    texts: &Texts,
+    language: &Language,
+    platform: Platform,
+    app: &str,
+    id: &str,
+) -> String {
+    let message = match id {
+        id if id == ABOUT.as_str() => Some("menu-about"),
+        id if id == QUIT.as_str() => match platform {
+            Platform::MacOs => Some("menu-quit"),
+            Platform::Windows => Some("menu-exit"),
+            Platform::Linux => None,
+        },
+        _ => None,
+    };
+    let key = match message {
+        Some(message) => TextKey::message(message),
+        None => TextKey::message(format!("command-{}", id.replace('.', "-"))),
+    };
+    (texts.get(language, &key, &[("app", app.to_string())]))
+        .unwrap_or_else(|| id.to_string())
+        .replace('&', "")
+}
+
+/// The title of a menu, `app` the program's name: that of a group of the commands.
+pub fn menu_title(texts: &Texts, language: &Language, menu: MenuId, app: &str) -> String {
+    if menu == MenuId::Application {
+        return app.to_string();
+    }
+    let id = format!("menu-{}", format!("{menu:?}").to_lowercase());
+    (texts.get(language, &TextKey::message(&id), &[]))
+        .unwrap_or(id)
+        .replace('&', "")
+}
+
+fn first() -> u32 {
+    1
+}
+
+fn is_first(slot: &u32) -> bool {
+    *slot == 1
+}
+
+/// What a row of the list runs, as the settings and the stored sets name it: a command with its
+/// settings, a tool taken in hand, a quality control tool. `slot` tells the rows of one command
+/// with the same settings apart, the first of them 1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RowId {
+    Command {
+        command: String,
+        #[serde(default = "first", skip_serializing_if = "is_first")]
+        slot: u32,
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        settings: Map<String, Value>,
+    },
+    Tool {
+        tool: String,
+    },
+    Check {
+        check: String,
+    },
+}
+
+impl Default for RowId {
+    fn default() -> RowId {
+        RowId::command("")
+    }
+}
+
+impl RowId {
+    /// The first row of the command `id`, run bare.
+    pub fn command(id: impl Into<String>) -> RowId {
+        RowId::Command {
+            command: id.into(),
+            slot: 1,
+            settings: Map::new(),
+        }
+    }
+
+    pub fn tool(id: impl Into<String>) -> RowId {
+        RowId::Tool { tool: id.into() }
+    }
+
+    pub fn check(id: impl Into<String>) -> RowId {
+        RowId::Check { check: id.into() }
+    }
+
+    /// The id of its command, tool or quality control tool: what is offered or not.
+    pub fn id(&self) -> &str {
+        match self {
+            RowId::Command { command, .. } => command,
+            RowId::Tool { tool } => tool,
+            RowId::Check { check } => check,
+        }
+    }
+
+    /// The invocation of the row.
+    pub fn run(&self) -> Invocation {
+        let (id, settings) = match self {
+            RowId::Command {
+                command, settings, ..
+            } => (command.as_str(), Value::Object(settings.clone())),
+            RowId::Tool { tool } => (TOOL_PICK.as_str(), json!({ "id": tool })),
+            RowId::Check { check } => (CHECK_PICK.as_str(), json!({ "id": check })),
+        };
+        Invocation {
+            id: id.to_string(),
+            settings,
+        }
+    }
+
+    /// The row as the list names it.
+    pub fn name(
+        &self,
+        texts: &Texts,
+        language: &Language,
+        platform: Platform,
+        app: &str,
+    ) -> String {
+        let titled = |key: TextKey| {
+            (texts.get(language, &key, &[])).unwrap_or_else(|| self.id().to_string())
+        };
+        let (command, slot, settings) = match self {
+            RowId::Tool { tool } => return titled(TextKey::tool_title(tool)),
+            RowId::Check { check } => return titled(TextKey::check_menu(check)),
+            RowId::Command {
+                command,
+                slot,
+                settings,
+            } => (command, *slot, settings),
+        };
+        let mut name = item_title(texts, language, platform, app, command);
+        if !settings.is_empty() {
+            let values = settings.values().map(|value| match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            });
+            name = format!("{name}: {}", values.collect::<Vec<_>>().join(", "));
+        }
+        if slot > 1 {
+            let slot = match slot {
+                2 => "second".to_string(),
+                more => more.to_string(),
+            };
+            let key = TextKey::message("keys-more");
+            let args = [("name", name.clone()), ("slot", slot)];
+            name = texts.get(language, &key, &args).unwrap_or(name);
+        }
+        name
+    }
+}
+
+/// Why keys cannot be given to a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Escape is Stop Drawing's: it ends a drag, a mark, a list and a wait everywhere.
+    Stop,
+    /// ⌘M is that of the system's own item Minimize, on macOS.
+    Minimize,
+    /// The windows are worked by it.
+    Windows,
+    /// Alt holds the magnifier, opens the menus and types characters.
+    Alt,
+    /// It edits text in fields.
+    Editing,
+    /// It belongs to the system.
+    System,
+    /// Ctrl+Alt types characters on many keyboards.
+    Typing,
+    /// [`Key`] has no name for it.
+    Unknown,
+}
+
+impl Refusal {
+    /// The message that says it.
+    pub fn text(self) -> TextKey {
+        TextKey::message(match self {
+            Refusal::Stop => "keys-refused-stop",
+            Refusal::Minimize => "keys-refused-minimize",
+            Refusal::Windows => "keys-refused-windows",
+            Refusal::Alt => "keys-refused-alt",
+            Refusal::Editing => "keys-refused-editing",
+            Refusal::System => "keys-refused-system",
+            Refusal::Typing => "keys-refused-typing",
+            Refusal::Unknown => "keys-refused-unknown",
+        })
+    }
+}
+
+/// The chords of macOS itself: Hide, Hide Others, and the Help menu, which take them before any
+/// window.
+const OF_MACOS: [Chord; 3] = [
+    Chord::new(Mods::PRIMARY, Key::H),
+    Chord::new(Mods::PRIMARY.with(Mods::ALT), Key::H),
+    Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::Slash),
+];
+
+/// Whether a key alone types a character.
+fn types(key: Key) -> bool {
+    key as usize <= Key::Digit9 as usize
+        || matches!(
+            key,
+            Key::Minus
+                | Key::Equal
+                | Key::BracketLeft
+                | Key::BracketRight
+                | Key::Comma
+                | Key::Period
+                | Key::Slash
+                | Key::Space
+        )
+}
+
+/// Why nobody's own keys may be `chord` on `platform`, whatever the row; the chords the rows
+/// declare are not asked.
+fn never(chord: Chord, platform: Platform) -> Option<Refusal> {
+    let Chord { mods, key } = chord;
+    let mac = platform == Platform::MacOs;
+    match key {
+        Key::Escape
+        | Key::Tab
+        | Key::Space
+        | Key::Enter
+        | Key::Backspace
+        | Key::Left
+        | Key::Right
+        | Key::Up
+        | Key::Down
+        | Key::F10 => return Some(Refusal::Windows),
+        _ => {}
+    }
+    if mods.alt && !mods.primary && !mods.control {
+        return Some(Refusal::Alt);
+    }
+    let plain = Mods {
+        shift: false,
+        ..mods
+    };
+    let edits = match key {
+        Key::A | Key::C | Key::V | Key::X | Key::Z => mods == Mods::PRIMARY,
+        Key::Home | Key::End | Key::Delete => plain == Mods::PRIMARY,
+        _ => false,
+    };
+    if edits {
+        return Some(Refusal::Editing);
+    }
+    if mac {
+        return OF_MACOS.contains(&chord).then_some(Refusal::System);
+    }
+    if mods.control {
+        return Some(Refusal::System);
+    }
+    (mods.primary && mods.alt && types(key)).then_some(Refusal::Typing)
+}
+
+/// A row as the extensions declare it.
+#[derive(Clone, Debug, PartialEq)]
+struct DeclaredRow {
+    id: RowId,
+    group: Option<MenuId>,
+    standard: Option<Chord>,
+    /// Its keys never change, for this reason.
+    fixed: Option<Refusal>,
+}
+
+/// The rows declared, in the list's order, for each system.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Declared {
+    systems: Vec<(Platform, Vec<DeclaredRow>)>,
+    /// The name of a set made from Standard and Standard's own, by the language.
+    names: Vec<(&'static str, String, String)>,
+}
+
+impl Declared {
+    /// The rows of everything registered.
+    pub(crate) fn of(registrar: &Registrar) -> Declared {
+        let systems = [Platform::MacOs, Platform::Windows, Platform::Linux]
+            .map(|platform| (platform, declared_rows(registrar, platform)));
+        let texts = registrar.text_tables();
+        let named = |language: &str, id: &str| {
+            let language = Language::new(language.to_string());
+            texts.get(&language, &TextKey::message(id), &[])
+        };
+        let names = crate::arrangement::LANGUAGES.into_iter().filter_map(|tag| {
+            Some((
+                tag,
+                named(tag, "keys-my-set")?,
+                named(tag, "keys-standard")?,
+            ))
+        });
+        Declared {
+            systems: systems.to_vec(),
+            names: names.collect(),
+        }
+    }
+
+    fn rows(&self, platform: Platform) -> &[DeclaredRow] {
+        (self.systems.iter())
+            .find(|(of, _)| *of == platform)
+            .map_or(&[], |(_, rows)| rows)
+    }
+
+    /// The name of a set made from Standard, in `language`.
+    pub(crate) fn own_name(&self, language: &str) -> &str {
+        (self.names.iter().find(|(tag, ..)| *tag == language))
+            .or(self.names.first())
+            .map_or("My Set", |(_, own, _)| own)
+    }
+
+    /// The names of the ready sets, in every language.
+    pub(crate) fn ready_names(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(|(_, _, ready)| ready.as_str())
+    }
+}
+
+/// The rows of a system: the group Tools first, its tools, quality control tools and commands,
+/// then the other menus, last the commands without a menu.
+fn declared_rows(registrar: &Registrar, platform: Platform) -> Vec<DeclaredRow> {
+    let held = |id: &str| {
+        registrar
+            .checks()
+            .any(|(_, check)| check.tool() == Some(id))
+    };
+    let tools = (registrar.tools())
+        .filter(|(_, tool)| tool.chord.is_some() || !held(tool.id))
+        .map(|(_, tool)| (RowId::tool(tool.id), tool.chord));
+    let checks = (registrar.checks()).map(|(_, check)| (RowId::check(check.spec().id), None));
+    let mut rows: Vec<DeclaredRow> = tools
+        .chain(checks)
+        .map(|(id, standard)| DeclaredRow {
+            id,
+            group: Some(MenuId::Tools),
+            standard,
+            fixed: None,
+        })
+        .collect();
+    let (mut menus, other) = by_menu(registrar.registry(), |_| true, Some(platform));
+    menus.sort_by_key(|(menu, _)| *menu != MenuId::Tools);
+    let groups = (menus.into_iter().map(|(menu, specs)| (Some(menu), specs)))
+        .chain(std::iter::once((None, other)));
+    for (group, specs) in groups {
+        for spec in specs {
+            command_rows(spec, group, platform, &mut rows);
+        }
+    }
+    rows
+}
+
+/// The rows of one command: bare, where a menu, the toolbar or a key runs it so, then one of each
+/// further chord.
+fn command_rows(
+    spec: &Spec,
+    group: Option<MenuId>,
+    platform: Platform,
+    rows: &mut Vec<DeclaredRow>,
+) {
+    let mac = platform == Platform::MacOs;
+    if spec.menu.is_some() || spec.toolbar.is_some() || spec.chord.is_some() {
+        let fixed = match spec.id {
+            id if id == DRAW_STOP => Some(Refusal::Stop),
+            id if mac && id == MINIMIZE => Some(Refusal::Minimize),
+            _ => None,
+        };
+        rows.push(DeclaredRow {
+            id: RowId::command(spec.id.as_str()),
+            group,
+            standard: spec.chord,
+            fixed,
+        });
+    }
+    let mut more: Vec<(&Value, u32)> = Vec::new();
+    for (chord, with) in &spec.also {
+        let settings = with.as_object().cloned().unwrap_or_default();
+        let slot = match more.iter_mut().find(|(before, _)| *before == with) {
+            Some((_, slot)) => {
+                *slot += 1;
+                *slot
+            }
+            None => {
+                let slot = if settings.is_empty() { 2 } else { 1 };
+                more.push((with, slot));
+                slot
+            }
+        };
+        // The system's own chord never arrives: no row stands for it.
+        if mac && OF_MACOS.contains(chord) {
+            continue;
+        }
+        rows.push(DeclaredRow {
+            id: RowId::Command {
+                command: spec.id.as_str().to_string(),
+                slot,
+                settings,
+            },
+            group,
+            standard: Some(*chord),
+            fixed: None,
+        });
+    }
+}
+
+/// An entry of a set: a row and its own keys, none for a row without.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OwnKeys {
+    pub row: RowId,
+    pub keys: Option<Chord>,
+}
+
+/// What is asked of a set: the row's own keys, or with `None` no entry of it.
+pub(crate) type Change = (RowId, Option<Option<Chord>>);
+
+/// A row of the list with its keys in effect.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShortcutRow {
+    pub id: RowId,
+    /// The menu it is listed under; none: the last group, Other.
+    pub group: Option<MenuId>,
+    /// Its keys in effect.
+    pub keys: Option<Chord>,
+    /// Standard's.
+    pub standard: Option<Chord>,
+    /// Its keys never change, for this reason.
+    pub fixed: Option<Refusal>,
+    /// The set's own entry for it, in effect or taken by a later one.
+    own: Option<Option<Chord>>,
+}
+
+impl ShortcutRow {
+    /// Its keys in effect are not Standard's: they can be brought back.
+    pub fn changed(&self) -> bool {
+        self.keys != self.standard
+    }
+}
+
+/// The map in effect: what each chord runs and each row's keys. Made anew when the set, the rows,
+/// the system or what is offered changes, never on a key press.
+#[derive(Clone, Debug)]
+pub struct Shortcuts {
+    platform: Platform,
+    declared: Arc<Declared>,
+    rows: Vec<ShortcutRow>,
+    by_chord: HashMap<Chord, (usize, Invocation)>,
+}
+
+impl Default for Shortcuts {
+    /// No rows: a session given none.
+    fn default() -> Shortcuts {
+        Shortcuts::made(&Arc::default(), |_| true, Platform::current(), &[])
+    }
+}
+
+impl PartialEq for Shortcuts {
+    /// The same rows with the same keys: the rest follows from them.
+    fn eq(&self, other: &Shortcuts) -> bool {
+        self.platform == other.platform
+            && self.rows == other.rows
+            && self.declared == other.declared
+    }
+}
+
+impl Shortcuts {
+    /// Standard's keys of what `offer` lists, with no session: the help's pages for a site.
+    pub fn standard(registrar: &Registrar, offer: &Offer, platform: Platform) -> Shortcuts {
+        let declared = Arc::new(Declared::of(registrar));
+        Shortcuts::made(&declared, |id| offer.lists(id), platform, &[])
+    }
+
+    /// The map of the rows `offered`, `own` over Standard's: of two own alike the later wins, and
+    /// a row whose Standard's keys an own one holds is left without.
+    pub(crate) fn made(
+        declared: &Arc<Declared>,
+        offered: impl Fn(&str) -> bool,
+        platform: Platform,
+        own: &[OwnKeys],
+    ) -> Shortcuts {
+        let all = declared.rows(platform);
+        let mut rows: Vec<ShortcutRow> = (all.iter())
+            .filter(|row| offered(row.id.id()))
+            .map(|row| ShortcutRow {
+                id: row.id.clone(),
+                group: row.group,
+                keys: None,
+                standard: row.standard,
+                fixed: row.fixed,
+                own: None,
+            })
+            .collect();
+        let mut by_chord = HashMap::new();
+        for entry in own.iter().rev() {
+            let refused = (entry.keys).and_then(|chord| refused(all, &entry.row, chord, platform));
+            let at = (rows.iter())
+                .position(|row| row.id == entry.row && row.fixed.is_none() && row.own.is_none());
+            let (Some(at), None) = (at, refused) else {
+                continue;
+            };
+            let Some(row) = rows.get_mut(at) else {
+                continue;
+            };
+            row.own = Some(entry.keys);
+            if let Some(chord) = entry.keys
+                && !by_chord.contains_key(&chord)
+            {
+                row.keys = Some(chord);
+                by_chord.insert(chord, (at, row.id.run()));
+            }
+        }
+        for (at, row) in rows.iter_mut().enumerate() {
+            if row.own.is_none()
+                && let Some(chord) = row.standard
+                && !by_chord.contains_key(&chord)
+            {
+                row.keys = Some(chord);
+                by_chord.insert(chord, (at, row.id.run()));
+            }
+        }
+        Shortcuts {
+            platform,
+            declared: Arc::clone(declared),
+            rows,
+            by_chord,
+        }
+    }
+
+    /// The system whose map it is.
+    pub fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    /// The rows, in the list's order.
+    pub fn rows(&self) -> &[ShortcutRow] {
+        &self.rows
+    }
+
+    /// The row `id`, if it is offered now.
+    pub fn row(&self, id: &RowId) -> Option<&ShortcutRow> {
+        self.rows.iter().find(|row| row.id == *id)
+    }
+
+    /// Whether a stored entry can act on this system, its row offered now or not.
+    pub(crate) fn may_hold(&self, own: &OwnKeys) -> bool {
+        (self.declared.rows(self.platform).iter())
+            .any(|row| row.id == own.row && row.fixed.is_none())
+            && (own.keys).is_none_or(|chord| self.refusal(&own.row, chord).is_none())
+    }
+
+    /// What a chord runs: a command with its settings, `tool.pick`, `check.pick`.
+    pub fn run_of(&self, chord: Chord) -> Option<&Invocation> {
+        self.by_chord.get(&chord).map(|(_, run)| run)
+    }
+
+    /// The row a chord runs.
+    pub fn by_chord(&self, chord: Chord) -> Option<&ShortcutRow> {
+        (self.by_chord.get(&chord)).and_then(|(at, _)| self.rows.get(*at))
+    }
+
+    /// The keys shown for the command `id` run bare: of its first row that has any.
+    pub fn of_command(&self, id: &str) -> Option<Chord> {
+        (self.rows.iter())
+            .filter(|row| {
+                matches!(&row.id, RowId::Command { command, settings, .. }
+                    if command == id && settings.is_empty())
+            })
+            .find_map(|row| row.keys)
+    }
+
+    /// The keys of the tool `id`.
+    pub fn of_tool(&self, id: &str) -> Option<Chord> {
+        self.keys_of(|row| matches!(row, RowId::Tool { tool } if tool == id))
+    }
+
+    /// The keys of the quality control tool `id`.
+    pub fn of_check(&self, id: &str) -> Option<Chord> {
+        self.keys_of(|row| matches!(row, RowId::Check { check } if check == id))
+    }
+
+    fn keys_of(&self, is: impl Fn(&RowId) -> bool) -> Option<Chord> {
+        self.rows.iter().find(|row| is(&row.id))?.keys
+    }
+
+    /// Why `row` cannot be given `chord`; none: it can.
+    pub fn refusal(&self, row: &RowId, chord: Chord) -> Option<Refusal> {
+        refused(self.declared.rows(self.platform), row, chord, self.platform)
+    }
+
+    /// The other row that holds `chord`.
+    pub fn taken(&self, row: &RowId, chord: Chord) -> Option<&ShortcutRow> {
+        self.by_chord(chord).filter(|holder| holder.id != *row)
+    }
+
+    fn changeable(&self, id: &RowId) -> Result<&ShortcutRow, Error> {
+        let row = (self.row(id)).ok_or_else(|| Error::new("keys.unknown").arg("what", id.id()))?;
+        match (row.fixed, row.standard) {
+            (Some(_), keys) => Err(refused_error(id, keys)),
+            _ => Ok(row),
+        }
+    }
+
+    /// The changes of the set that give `row` the keys `keys`, none for no keys; with `take` they
+    /// are taken from the row that holds them, which is `keys.taken` else. Empty: nothing changes.
+    pub(crate) fn give(
+        &self,
+        id: &RowId,
+        keys: Option<Chord>,
+        take: bool,
+    ) -> Result<Vec<Change>, Error> {
+        let row = self.changeable(id)?;
+        if let Some(chord) = keys
+            && self.refusal(id, chord).is_some()
+        {
+            return Err(refused_error(id, keys));
+        }
+        let mut changes = self.freed(id, keys, take)?;
+        // Keys equal to Standard's are no entry.
+        let own = (keys != row.standard).then_some(keys);
+        if own != row.own {
+            changes.push((id.clone(), own));
+        }
+        Ok(changes)
+    }
+
+    /// The changes of the set that bring Standard's keys of `row` back, as [`Shortcuts::give`].
+    pub(crate) fn back(&self, id: &RowId, take: bool) -> Result<Vec<Change>, Error> {
+        let standard = self.changeable(id)?.standard;
+        self.give(id, standard, take)
+    }
+
+    /// The change that takes `keys` from the row that holds them, for `id`. Against Standard's keys
+    /// it is none: that row is left without while they are another's own.
+    fn freed(&self, id: &RowId, keys: Option<Chord>, take: bool) -> Result<Vec<Change>, Error> {
+        match keys.and_then(|chord| Some((chord, self.taken(id, chord)?))) {
+            None => Ok(Vec::new()),
+            Some((chord, holder)) if !take => Err(Error::new("keys.taken")
+                .arg("keys", chord)
+                .arg("row", id.id())
+                .arg("taken", holder.id.id())),
+            Some((_, holder)) if holder.own.is_some() => Ok(vec![(holder.id.clone(), Some(None))]),
+            Some(_) => Ok(Vec::new()),
+        }
+    }
+}
+
+fn refused_error(row: &RowId, keys: Option<Chord>) -> Error {
+    Error::new("keys.refused")
+        .arg(
+            "keys",
+            keys.map(|chord| chord.to_string()).unwrap_or_default(),
+        )
+        .arg("row", row.id())
+}
+
+/// Why `row` cannot be given `chord`, among the `declared` rows of `platform`: a fixed row's keys
+/// go to nobody else; those Standard gives a row that can be changed may go back to it, whatever
+/// else is refused; then [`never`].
+fn refused(
+    declared: &[DeclaredRow],
+    row: &RowId,
+    chord: Chord,
+    platform: Platform,
+) -> Option<Refusal> {
+    let of_row = declared.iter().find(|one| one.id == *row);
+    let fixed = of_row.and_then(|one| one.fixed).or_else(|| {
+        (declared.iter().filter(|one| one.standard == Some(chord))).find_map(|one| one.fixed)
+    });
+    if fixed.is_some() {
+        return fixed;
+    }
+    match declared.iter().any(|one| one.standard == Some(chord)) {
+        true => None,
+        false => never(chord, platform),
+    }
+}
+
+#[cfg(test)]
+#[path = "shortcuts_tests.rs"]
+mod tests;

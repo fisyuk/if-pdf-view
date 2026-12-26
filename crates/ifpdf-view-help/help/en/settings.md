@@ -1,11 +1,11 @@
 ---
 covers: cmd:app.settings, cmd:app.extensions, cmd:app.extension, cmd:app.method.add, cmd:app.method.kind, cmd:app.method.remove, cmd:app.files, panel:view.timing, panel:view.debug
 related: zoom-and-pages, deeper-zoom, inkspector, inks
-words: DXF, background of DXF drawings, preferences, options, settings, language, units, cache, memory, anti-aliasing, edge smoothing, ink opacity, semi-opaque ink, simulation, timing log, report a problem, debug, display size, screen size, ruler, calibrate, DPI, extensions, plug-ins, plugins, add-ons, switch off a tool, hide a tool, hide a panel, turn off a panel, prepare on open, building tiles, tiles, render ahead, prerender, free memory, on close, close document, disk cache, disk space, delete cached tiles, printing methods, ink kind, opaque ink, open files in, new window, front window, double click
+words: keyboard shortcuts, hot keys, hotkeys, key bindings, custom shortcuts, remap keys, shortcut set, DXF, background of DXF drawings, preferences, options, settings, language, units, cache, memory, anti-aliasing, edge smoothing, ink opacity, semi-opaque ink, simulation, timing log, report a problem, debug, display size, screen size, ruler, calibrate, DPI, extensions, plug-ins, plugins, add-ons, switch off a tool, hide a tool, hide a panel, turn off a panel, prepare on open, building tiles, tiles, render ahead, prerender, free memory, on close, close document, disk cache, disk space, delete cached tiles, printing methods, ink kind, opaque ink, open files in, new window, front window, double click
 ---
 # Settings
 
-The Settings window holds the application's settings in tabs: View, Log, Memory, Printing Methods and Extensions. The settings of an extension open from its row on the Extensions tab.
+The Settings window holds the application's settings in tabs: View, Log, Memory, Printing Methods, Shortcuts and Extensions. The settings of an extension open from its row on the Extensions tab.
 
 ## How to use
 
@@ -50,6 +50,23 @@ The Printing Methods tab lists View's methods — Offset, Gravure, Flexo, Letter
 - A method that an open document names and the list lacks has a row too. Where kinds can be chosen, it is kept once you choose what it brings.
 - The list is kept for the next launch, and {cmd:window.arrangement.reset} leaves it as it is.
 
+## Shortcuts
+
+The Shortcuts tab gives commands and tools your own hot keys. It lists everything a key can run, in groups, the tools first. A row has a name, a cell with its keys, or Set… where it has none, and ↺ where the keys differ from those of the Standard set.
+
+1. To find a row, type its name into the field above the list, or press its keys there: a combination with Cmd or Ctrl, or a function key. {key:Escape} empties the field.
+2. Click the cell of a row and press the new keys. {key:Escape} leaves the row as it was; {key:Backspace} leaves it without keys.
+3. If the keys belong to another row, a line under the row says so. Click Use Here to move them, or Cancel.
+4. To return to the keys of the Standard set, click ↺.
+
+The Set list above holds Standard and your own sets. Duplicate makes a copy of the chosen set; Rename… and Delete work on your own sets, and Delete asks first if the set has changes. The first change you make in Standard creates My Set and switches to it. The chosen set works at once in every window, in menus, tooltips and help, and at the next launch.
+
+- Some keys cannot be given, and the row says why: {key:Escape}, {key:Tab}, {key:Space}, {key:Enter}, {key:Backspace}, the arrows and F10, Alt (Option) without Cmd or Ctrl, the keys that edit text in fields and those the system takes. A combination the Standard set already uses can be given, except the keys of {cmd:view.draw.stop} and, on macOS, of {cmd:window.minimize}: these commands keep their keys, and no other row can have them. On Windows and Linux, Ctrl+Alt with a character is refused too.
+- The macOS menu bar shows only shortcuts with Cmd. Other keys, such as a single letter given to a tool, still work and show in tooltips and help.
+- On a keyboard layout whose Latin letters sit elsewhere, such as German or French, a key is named by its place on the US keyboard, and on macOS a shortcut with Cmd given there may run the menu command that has the same character instead.
+- The rows of an extension that is off are not shown, and their keys are free; they come back with the extension.
+- {cmd:window.arrangement.reset} keeps your sets.
+
 ## Extensions
 
 {menu:app.extensions} opens the Settings window at its Extensions tab. Each row has a name, a line on what it does and a switch:
@@ -83,4 +100,4 @@ Some rows have one switch for two functions: {check:view.barcodes} with its fram
 ## Good to know
 
 - A number or a length typed in a field is applied when the window closes, as when you leave the field; a text that is no value of the field is dropped. A name typed into Add Method, where the tab has that field, is added only by {key:Enter}.
-- {cmd:window.close} and most other hot keys with Cmd or Ctrl work with the cursor in a field; copy, cut, paste and select all stay with the field.
+- {cmd:window.close} and most other hot keys with Cmd or Ctrl work with the cursor in a field; copy, cut, paste and select all stay with the field. The find field of the Shortcuts tab is different: it takes such keys, {cmd:window.close} included, to find their row.

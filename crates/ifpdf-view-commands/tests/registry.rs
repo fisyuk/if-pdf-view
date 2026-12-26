@@ -8,9 +8,9 @@ use std::time::Duration;
 use ifpdf_view_commands::jobs::{Job, JobError, Jobs};
 use ifpdf_view_commands::{
     Chord, Command, CommandId, Content, ERROR_CODES, Error, Extension, GuestMaker, HAND, Icon, Key,
-    Language, MINIMIZE, MIRROR, Mods, NoOutput, NoSettings, Panel, PanelContext, PanelSpec,
-    PanelView, PointerEvent, PointerShape, Registrar, Registry, Reply, RunContext, Session, Spec,
-    TextKey, Tool, ToolContext, ToolSpec, ViewExtension,
+    Language, MINIMIZE, MIRROR, Mods, NoOutput, NoSettings, Offer, Panel, PanelContext, PanelSpec,
+    PanelView, Platform, PointerEvent, PointerShape, Registrar, Registry, Reply, RunContext,
+    Session, Shortcuts, Spec, TextKey, Tool, ToolContext, ToolSpec, ViewExtension,
 };
 use ifpdf_view_extension as wire;
 use schemars::JsonSchema;
@@ -221,8 +221,14 @@ fn registration_refusals_name_both_sides() {
             Spec::new(CommandId::new("view.more")).also(more, place.clone()),
         ))
         .expect("a further chord registers");
-    let run = registry.run_of(more).expect("the further chord is bound");
-    assert_eq!((run.id.as_str(), run.settings), ("view.more", place));
+    let mut own = Registrar::new();
+    own.command(Plain(
+        Spec::new(CommandId::new("view.more")).also(more, place.clone()),
+    ))
+    .expect("a further chord registers");
+    let keys = Shortcuts::standard(&own, &Offer::default(), Platform::current());
+    let run = keys.run_of(more).expect("the further chord is bound");
+    assert_eq!((run.id.as_str(), &run.settings), ("view.more", &place));
     let further = Spec::new(CommandId::new("view.further"));
     for (spec, taken) in [
         (further.clone().also(zoom, json!({})), "view.zoom.in"),
@@ -580,7 +586,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        382,
+        394,
         "nine built-in commands, among them three of the help, twenty-two of viewing, three of edge smoothing, eighteen of \
          the application's settings, five of the debug panel, twelve of the \
          frame, three of the information, thirteen of the inks, five of the layers, four of the \
@@ -599,7 +605,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        382 + 12 + 12,
+        394 + 12 + 12,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
          description, and twelve panels, the navigator one, Ink Details and Fonts"
     );
@@ -1165,15 +1171,11 @@ fn primary_m_is_minimize_only() {
         .map(|spec| spec.id)
         .collect();
     assert_eq!(bound, [MINIMIZE]);
-    assert_eq!(
-        registry.by_chord(primary_m).map(|spec| spec.id),
-        Some(MINIMIZE)
-    );
+    let keys = Shortcuts::standard(&r, &Offer::default(), Platform::current());
+    let of = |chord| keys.by_chord(chord).map(|row| row.id.id());
+    assert_eq!(of(primary_m), Some(MINIMIZE.as_str()));
     let primary_shift_m = Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::M);
-    assert_eq!(
-        registry.by_chord(primary_shift_m).map(|spec| spec.id),
-        Some(MIRROR)
-    );
+    assert_eq!(of(primary_shift_m), Some(MIRROR.as_str()));
 }
 
 /// a command whose button goes from a narrow window's toolbar is in a menu.

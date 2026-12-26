@@ -2365,7 +2365,7 @@ impl Registrar {
     }
 
     /// The tool whose chord is `chord`.
-    pub fn tool_by_chord(&self, chord: Chord) -> Option<&ToolSpec> {
+    pub(crate) fn tool_by_chord(&self, chord: Chord) -> Option<&ToolSpec> {
         self.tools
             .iter()
             .find(|t| t.spec.chord == Some(chord))
@@ -2453,6 +2453,7 @@ impl Registrar {
             self.left_out,
             self.availability.as_ref().map(|(_, by)| by.clone()),
         );
+        session.declare_shortcuts(self);
         session.set_points(tools, panels)?;
         let attendants = std::mem::take(
             &mut *(self.attendants.lock()).unwrap_or_else(std::sync::PoisonError::into_inner),

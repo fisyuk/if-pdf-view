@@ -7,9 +7,9 @@ use std::sync::{Arc, LazyLock};
 
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
-    AbsentRow, Availability, HELP_COPY, HELP_SELECT_ALL, HelpTextStep, INKS, Key, Language,
-    MAGNIFIER, Offer, Platform, Registrar, RunContext, Session, TAPE, Text, TextKey, Unavailable,
-    ViewExtension, ZOOM_IN, chord_text, key_text,
+    AbsentRow, Availability, Chord, HELP_COPY, HELP_SELECT_ALL, HelpTextStep, INKS, Key, Language,
+    MAGNIFIER, Mods, Offer, Platform, Registrar, RunContext, Session, Shortcuts, TAPE, Text,
+    TextKey, Unavailable, ViewExtension, ZOOM_IN, chord_text, key_text,
 };
 use ifpdf_view_extension as wire;
 use ifpdf_view_help::site::{self, Drawn, Pictures, Stamp};
@@ -29,11 +29,17 @@ fn registrar() -> Registrar {
     registrar
 }
 
+/// Standard's keys of what `offer` lists, for a context of a test.
+fn standard(registrar: &Registrar, offer: &Offer, platform: Platform) -> &'static Shortcuts {
+    Box::leak(Box::new(Shortcuts::standard(registrar, offer, platform)))
+}
+
 fn cx(registrar: &Registrar, language: Language, platform: Platform) -> Context<'_> {
     static EVERYTHING: LazyLock<Offer> = LazyLock::new(Offer::default);
     Context {
         registrar,
         offer: &EVERYTHING,
+        keys: standard(registrar, &EVERYTHING, platform),
         language,
         platform,
         app: APP,
@@ -382,11 +388,18 @@ fn generated() {
         });
         assert_eq!(last, Some(cx.message("help-other")));
 
+        let help_menu = Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::Slash);
         let mut shown: Vec<String> = registrar
             .registry()
             .specs()
-            .filter_map(|s| s.chord)
+            .flat_map(|s| {
+                s.chord
+                    .into_iter()
+                    .chain(s.also.iter().map(|(chord, _)| *chord))
+            })
             .chain(registrar.tools().filter_map(|(_, t)| t.chord))
+            // The system's Help menu has it on macOS.
+            .filter(|c| platform != Platform::MacOs || *c != help_menu)
             .map(|c| chord_text(c, platform))
             .collect();
         let blocks = help.page(KEYBOARD_SHORTCUTS, &cx).blocks;
@@ -1028,7 +1041,8 @@ fn named_in(page: &ifpdf_view_help::Page) -> Vec<String> {
 }
 
 /// the two lists leave out a withheld command and what an unavailable extension has, not what the
-/// user switched off; a page that names a withheld command shows it as before.
+/// user switched off; a page that names a withheld command shows it as before, but for its keys, which
+/// run nothing then.
 #[test]
 fn the_lists_follow_the_offer() {
     let pages: Pages = &[("en/numbers.md", NUMBERS), ("ru/numbers.md", NUMBERS_RU)];
@@ -1057,11 +1071,12 @@ fn the_lists_follow_the_offer() {
         ("withheld", withheld, true, &["Count", "List"]),
         ("unavailable", unavailable, true, &[]),
     ];
-    let mut page = None;
+    let mut pages = [None, None];
     for (row, says, on, listed) in rows {
         let (registrar, offer) = offered(says, on);
         let cx = Context {
             offer: &offer,
+            keys: standard(&registrar, &offer, Platform::Linux),
             ..cx(&registrar, Language::ENGLISH, Platform::Linux)
         };
         assert_eq!(
@@ -1079,14 +1094,16 @@ fn the_lists_follow_the_offer() {
             "{row}"
         );
         let numbers = help.page("numbers", &cx);
-        assert!(
-            spans_text(match &numbers.blocks[0] {
-                Block::Paragraph(spans) => spans,
-                other => panic!("{other:?}"),
-            })
-            .starts_with("Use Sum ("),
-            "{row}"
-        );
+        let text = spans_text(match &numbers.blocks[0] {
+            Block::Paragraph(spans) => spans,
+            other => panic!("{other:?}"),
+        });
+        // Its keys, where they run it.
+        let keyed = listed.contains(&"Sum");
+        let expected = ["Use Sum", "Use Sum ("][usize::from(keyed)];
+        assert!(text.starts_with(expected), "{row}: {text}");
+        assert_eq!(text.contains('('), keyed, "{row}: {text}");
+        let page = &mut pages[usize::from(keyed)];
         assert_eq!(*page.get_or_insert(numbers.clone()), numbers, "{row}");
     }
 }

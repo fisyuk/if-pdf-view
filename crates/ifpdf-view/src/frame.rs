@@ -2743,12 +2743,9 @@ pub(crate) fn step_in<'a>(
     Some(run)
 }
 
-/// Whether the registry or a tool binds a chord, its extension on.
+/// Whether a row offered now holds a chord.
 pub(crate) fn bound_chord(shell: &Shell, chord: Chord) -> bool {
-    let registrar = shell.registrar();
-    let offered = |id: &str| shell.session().offers(id);
-    (registrar.registry().by_chord(chord)).is_some_and(|spec| offered(spec.id.as_str()))
-        || (registrar.tool_by_chord(chord)).is_some_and(|tool| offered(tool.id))
+    shell.session().shortcuts().run_of(chord).is_some()
 }
 
 /// A chord [`takes_key`] took from the field in use: the field's edit taken as its leaving takes
@@ -3102,9 +3099,9 @@ pub(crate) mod tests {
         WINDOW_DRAWER, WINDOW_SECTION, WINDOW_WIDTH,
     };
     use ifpdf_view_commands::{
-        CLOSE_WINDOW, INK_ALL, INK_ALONE, INK_ALONE_NEXT, MIRROR, PAGE_NEXT, PAGE_PREVIOUS,
-        PLACE_PREVIOUS, QUIT, TextKey, WindowRequest, ZOOM_FIT, ZOOM_IN, ZOOM_NATURAL, ZOOM_OUT,
-        ZOOM_PIXELS, ZOOM_SET, Zoom,
+        CLOSE_WINDOW, INK_ALL, INK_ALONE, INK_ALONE_NEXT, KEYS_GIVE, MAGNIFIER, MIRROR, PAGE_NEXT,
+        PAGE_PREVIOUS, PLACE_PREVIOUS, QUIT, TextKey, WindowRequest, ZOOM_FIT, ZOOM_IN,
+        ZOOM_NATURAL, ZOOM_OUT, ZOOM_PIXELS, ZOOM_SET, Zoom,
     };
     use ifpdf_view_document::{Applied, FileKind};
     use ifpdf_view_drawing::{EngineRender, InkKind, Render, SubstrateKind};
@@ -3321,7 +3318,7 @@ pub(crate) mod tests {
     }
 
     /// The label under a tagged widget that reads `text`.
-    fn label_id<W: Widget + FromDynWidget + ?Sized>(
+    pub(crate) fn label_id<W: Widget + FromDynWidget + ?Sized>(
         bench: &Bench,
         tag: WidgetTag<W>,
         text: &str,
@@ -6772,7 +6769,7 @@ pub(crate) mod tests {
 
     /// The text and the place of the box of a widget's tooltip, if it shows: in the one subwindow
     /// over the main one.
-    fn tooltip(bench: &mut Bench, widget: WidgetId) -> Option<(String, Rect)> {
+    pub(crate) fn tooltip(bench: &mut Bench, widget: WidgetId) -> Option<(String, Rect)> {
         type Found<'a> = masonry::core::WidgetRef<'a, dyn Widget>;
         fn text(widget: Found<'_>) -> Option<String> {
             label_text(&widget).or_else(|| widget.children().into_iter().find_map(text))
@@ -6795,7 +6792,7 @@ pub(crate) mod tests {
     }
 
     /// The pointer brought onto a widget and left there until its tooltip is due.
-    fn rest_on(bench: &mut Bench, widget: WidgetId) {
+    pub(crate) fn rest_on(bench: &mut Bench, widget: WidgetId) {
         let center = rect(bench, widget).center();
         rest_at(bench, widget, center);
     }
@@ -12247,7 +12244,7 @@ pub(crate) mod tests {
     }
 
 
-    fn inks_bench(width: u32, height: u32) -> (Bench, File) {
+    pub(crate) fn inks_bench(width: u32, height: u32) -> (Bench, File) {
         let file = File::new("inks", &ifpdf_view_document::testing::inks_pdf());
         let mut bench = bench(Arc::new(Stub), width, height);
         open(&mut bench, &file);
@@ -16139,6 +16136,21 @@ pub(crate) mod tests {
         ran(&mut bench);
         chord(&mut bench, Code::Digit5, "5", none);
         assert_eq!(ran(&mut bench), [], "the picker is open");
+
+        // Whatever row holds the digit; another key runs.
+        let to_hand = json!({ "row": { "tool": "view.hand" }, "keys": "Digit5", "take": true });
+        run(&mut bench, KEYS_GIVE.as_str(), to_hand);
+        ran(&mut bench);
+        let picks = |tool: &str| invocation(TOOL_PICK.as_str(), json!({ "id": tool }));
+        chord(&mut bench, Code::Digit5, "5", none);
+        assert_eq!(ran(&mut bench), [], "Hand's digit, the picker open");
+        chord(&mut bench, Code::KeyZ, "z", none);
+        assert_eq!(ran(&mut bench), [picks(MAGNIFIER)]);
+        named(&mut bench, NamedKey::Escape);
+        assert_eq!(bench.state.picker.widget(), None, "closed");
+        ran(&mut bench);
+        chord(&mut bench, Code::Digit5, "5", none);
+        assert_eq!(ran(&mut bench), [picks("view.hand")]);
     }
 
     /// Whether [`takes_key`] takes Primary+O now.

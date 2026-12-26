@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ifpdf_view_commands::{
-    AppWindow, Button, CLOSE_WINDOW, Chord, Error, Invocation, Key, KeyEvent, Registrar, Session,
-    Texts, WindowId, WindowRequest, key_text,
+    AppWindow, Button, Chord, Error, Invocation, Key, KeyEvent, Registrar, Session, Texts,
+    WindowId, WindowRequest, key_text,
 };
 use ifpdf_view_drawing::{EngineRender, Render};
 use masonry::accesskit::Action;
@@ -48,6 +48,7 @@ use crate::widgets::amount::{Amount, Typed};
 use crate::widgets::picture::PictureView;
 use crate::widgets::thumbnails::Grid;
 use crate::widgets::zoom_field::{Listed, ZoomField, ZoomList};
+use crate::windows::{KeyRoute, Kind, Route, Windows};
 
 impl frame::Focus for TestHarness<FrameRoot> {
     fn focus(&mut self, id: WidgetId) -> bool {
@@ -642,20 +643,47 @@ impl Bench {
         self.settle();
     }
 
-    /// A chord a field of Settings or of a panel's own window gave away, by the application's road
-    /// (`app.rs`, `Signal::Key`): the text typed is run, then the chord; whether it closes that window.
-    fn app_chord(&mut self, typed: Option<Invocation>, chord: Chord, key: &KeyEvent) -> bool {
+    /// A chord pressed in Settings or in a panel's own window, `from`, by the application's road
+    /// (`app.rs`, `app_chord`): the text typed is run, then the chord by the windows' routing;
+    /// whether it closes that window.
+    fn app_chord(
+        &mut self,
+        from: Kind,
+        typed: Option<Invocation>,
+        chord: Chord,
+        key: &KeyEvent,
+    ) -> bool {
         if let Some(run) = typed {
             self.shell.run(self.window, run);
         }
-        let registry = self.shell.registrar().registry();
-        let closes = registry
-            .by_chord(chord)
-            .is_some_and(|spec| spec.id == CLOSE_WINDOW);
-        if !closes {
-            self.shell.key(self.window, chord, key);
+        let mut windows = Windows::new();
+        windows.add(0, Kind::Document(self.window));
+        windows.focus(0);
+        windows.add(1, from);
+        let bound = |chord| frame::bound_chord(&self.shell, chord);
+        let run = self.shell.session().shortcuts().run_of(chord);
+        let (KeyRoute::Command, Some(run)) = (windows.key(1, chord, bound), run) else {
+            return false;
+        };
+        match windows.command(1, &run.id) {
+            Route::Run(window) => {
+                self.shell.key(window, chord, key);
+                false
+            }
+            route => matches!(route, Route::Close(_)),
         }
-        closes
+    }
+
+    /// The keys of `events`, left by the widgets of the window `from`, by [`Bench::app_chord`];
+    /// whether one closes it.
+    fn app_keys(&mut self, from: Kind, events: Vec<TextEvent>) -> bool {
+        events.into_iter().any(|event| {
+            let TextEvent::Keyboard(key) = event else {
+                return false;
+            };
+            let taken = crate::keys::of(&key);
+            taken.is_some_and(|(chord, key)| self.app_chord(from, None, chord, &key))
+        })
     }
 
     /// The commands the window ran since the last question: by a widget, a key, a file or the bench.
@@ -750,6 +778,11 @@ impl PanelBench<'_> {
         let bound = |chord| frame::bound_chord(shell, chord);
         let Some((chord, key)) = panel_window::gives_key(&own.state, &event, bound) else {
             give(&mut own.harness, event);
+            let left = left_over(&mut own.harness);
+            if self.bench.app_keys(self.kind(), left) {
+                let (bench, panel) = (&mut *self.bench, self.panel);
+                PanelBench { bench, panel }.close();
+            }
             return self.settle();
         };
         if let Some(field) = panel_window::takes_key(&own.state, chord) {
@@ -763,11 +796,15 @@ impl PanelBench<'_> {
             return self.settle();
         }
         let typed = panel_window::closing(&mut own.harness, &own.state, shell.session());
-        if self.bench.app_chord(typed, chord, &key) {
+        if (self.bench).app_chord(self.kind(), typed, chord, &key) {
             let (bench, panel) = (&mut *self.bench, self.panel);
             PanelBench { bench, panel }.close();
         }
         self.settle();
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::Panel(self.bench.window, self.panel)
     }
 
     /// Its widgets and its state.
@@ -884,9 +921,20 @@ impl SettingsBench<'_> {
         let own = self.bench.settings.as_mut();
         let own = own.expect("the settings window is closed");
         let shell = &mut self.bench.shell;
+        if let Some(heard) = settings_window::hears(&own.state, &event) {
+            let run = settings_window::heard(&mut own.harness, &mut own.state, heard);
+            if let Some(run) = run {
+                shell.run(self.bench.window, run);
+            }
+            return self.settle();
+        }
         let bound = |chord| frame::bound_chord(shell, chord);
         let Some((chord, key)) = settings_window::gives_key(&own.state, &event, bound) else {
             give(&mut own.harness, event);
+            let left = left_over(&mut own.harness);
+            if self.bench.app_keys(Kind::App(AppWindow::Settings), left) {
+                SettingsBench { bench: self.bench }.close();
+            }
             return self.settle();
         };
         if let Some(field) = settings_window::takes_key(&own.state, chord) {
@@ -900,7 +948,8 @@ impl SettingsBench<'_> {
             return self.settle();
         }
         let typed = settings_window::closing(&mut own.harness, &own.state);
-        if self.bench.app_chord(typed, chord, &key) {
+        let from = Kind::App(AppWindow::Settings);
+        if self.bench.app_chord(from, typed, chord, &key) {
             SettingsBench { bench: self.bench }.close();
         }
         self.settle();
@@ -922,13 +971,14 @@ impl SettingsBench<'_> {
 }
 
 impl Settings {
-    fn new(scale: f64) -> Settings {
+    fn new(session: &Session, scale: f64) -> Settings {
         let (root, state) = settings_window::root(std::time::Instant::now());
-        let (wide, high) = settings_window::SIZE;
+        let (wide, high) = settings_window::size(session);
         let mut params = TestHarnessParams::default();
         params.window_size = (wide as u32, high as u32).into();
         params.scale_factor = scale;
         params.background_color = settings_window::WINDOW;
+        params.max_screenshot_size = 256 * TestHarnessParams::KIBIBYTE;
         let harness = TestHarness::create_with(default_property_set(), root, params);
         Settings { harness, state }
     }
@@ -979,6 +1029,11 @@ fn give<R: Widget>(harness: &mut TestHarness<R>, event: KeyboardEvent) {
     if !(crate::keys::types_nothing(&event) && crate::keys::in_text(harness.render_root())) {
         harness.process_text_event(TextEvent::Keyboard(event));
     }
+}
+
+/// The events no widget of the window took.
+fn left_over<R: Widget>(harness: &mut TestHarness<R>) -> Vec<TextEvent> {
+    std::iter::from_fn(|| harness.pop_root_text_event()).collect()
 }
 
 /// The fields with a list, or that could have one, that show in a window.
@@ -1230,6 +1285,27 @@ fn pressed(key: Key, shift: bool) -> (Code, Logical) {
     (name.parse().expect("a key's code"), logical)
 }
 
+/// A press of a chord and its release, as the window system gives them.
+#[cfg(test)]
+pub(crate) fn chord_strokes(chord: Chord) -> [KeyboardEvent; 2] {
+    let (code, logical) = pressed(chord.key, chord.mods.shift);
+    let mac = cfg!(target_os = "macos");
+    let primary = if mac {
+        Modifiers::META
+    } else {
+        Modifiers::CONTROL
+    };
+    let mods = [
+        (chord.mods.primary, primary),
+        (chord.mods.control, Modifiers::CONTROL),
+        (chord.mods.alt, Modifiers::ALT),
+        (chord.mods.shift, Modifiers::SHIFT),
+    ];
+    let held = mods.into_iter().filter(|(held, _)| *held);
+    let modifiers = held.fold(Modifiers::default(), |all, (_, one)| all | one);
+    strokes(code, &logical, false).map(|event| KeyboardEvent { modifiers, ..event })
+}
+
 /// What a key that types `typed` types with Shift on the US layout.
 fn shifted(typed: &str) -> String {
     let mut signs = "0123456789-=[],./".chars().zip(")!@#$%^&*(_+{}<>?".chars());
@@ -1434,7 +1510,9 @@ fn take_asked(bench: &mut Bench) {
     for request in bench.shell.take_requests() {
         if request == WindowRequest::Show(AppWindow::Settings) {
             let scale = bench.scale;
-            bench.settings.get_or_insert_with(|| Settings::new(scale));
+            bench
+                .settings
+                .get_or_insert_with(|| Settings::new(bench.shell.session(), scale));
         }
         bench.asked.push(request);
     }
@@ -1450,7 +1528,7 @@ fn settings_round(bench: &mut Bench) -> bool {
     let action = own.harness.pop_action_erased();
     let acted = action.is_some();
     if let Some((action, widget)) = action {
-        let run = settings_window::act(&mut own.state, widget, action);
+        let run = settings_window::act(&mut own.harness, &mut own.state, widget, action);
         settings_window::into_view(own.harness.render_root(), &mut own.state);
         if let Some(run) = run {
             bench.shell.run(bench.window, run);

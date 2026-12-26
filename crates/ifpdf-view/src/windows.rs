@@ -6,8 +6,7 @@
 //! in `app.rs`, numbers in the tests).
 
 use ifpdf_view_commands::{
-    AppWindow, CLOSE_WINDOW, Chord, HelpTextStep, Key, MINIMIZE, Mods, SettingsTab,
-    WindowId as SessionId,
+    AppWindow, CLOSE_WINDOW, Chord, HelpTextStep, Key, MINIMIZE, SettingsTab, WindowId as SessionId,
 };
 
 use crate::app::Signal;
@@ -89,6 +88,16 @@ pub(crate) enum Fields {
     Settings,
     Help,
     Nobody,
+}
+
+/// A function key: it types nothing and works no widget.
+fn is_function(key: Key) -> bool {
+    (Key::F1 as usize..=Key::F12 as usize).contains(&(key as usize))
+}
+
+/// A chord that types nothing and works no widget: with Primary or Control, or of a function key.
+pub(crate) fn is_chord(chord: Chord) -> bool {
+    chord.mods.primary || chord.mods.control || is_function(chord.key)
 }
 
 impl<W: Copy + Eq> Windows<W> {
@@ -294,12 +303,14 @@ impl<W: Copy + Eq> Windows<W> {
     }
 
     /// Where a key pressed in `from` goes: in an application window or a panel's own a chord with
-    /// Primary, and F1, that the registry binds (`bound`) is routed as its command, every other key,
-    /// a tool's letter and a page key among them, goes to the window's widgets.
+    /// Primary or Control, or of a function key, that the map in effect binds (`bound`) is routed
+    /// as its command, every other key, a tool's letter and a page key among them, goes to the
+    /// window's widgets.
     pub(crate) fn key(&self, from: W, chord: Chord, bound: impl Fn(Chord) -> bool) -> KeyRoute {
-        let command = chord.mods.primary || chord == Chord::new(Mods::NONE, Key::F1);
         match self.kind(from) {
-            Some(Kind::App(_) | Kind::Panel(..)) if command && bound(chord) => KeyRoute::Command,
+            Some(Kind::App(_) | Kind::Panel(..)) if is_chord(chord) && bound(chord) => {
+                KeyRoute::Command
+            }
             Some(Kind::App(_) | Kind::Panel(..)) => KeyRoute::Widgets,
             _ => KeyRoute::Document,
         }
@@ -365,8 +376,8 @@ mod tests {
     use std::sync::Arc;
 
     use ifpdf_view_commands::{
-        AppWindow, Chord, HelpTextStep, Key, Mods, Pressure, Registrar, Session, SettingsTab,
-        ViewExtension,
+        AppWindow, Chord, HelpTextStep, Key, Mods, Offer, Platform, Pressure, Registrar, Session,
+        SettingsTab, Shortcuts, ViewExtension,
     };
 
     use super::{Closed, Fields, KeyRoute, Kind, Route, Show, Windows};
@@ -385,17 +396,10 @@ mod tests {
     fn the_application_window() {
         let mut registrar = Registrar::new();
         registrar.add(&ViewExtension).expect("View registers");
-        let bound = |chord: Chord| {
-            registrar.registry().by_chord(chord).is_some()
-                || registrar.tool_by_chord(chord).is_some()
-        };
-        let command = |chord: Chord| {
-            registrar
-                .registry()
-                .by_chord(chord)
-                .map(|spec| spec.id.as_str().to_string())
-                .expect("a bound chord")
-        };
+        let keys = Shortcuts::standard(&registrar, &Offer::default(), Platform::current());
+        let bound = |chord: Chord| keys.run_of(chord).is_some();
+        let command =
+            |chord: Chord| (keys.run_of(chord).map(|run| run.id.clone())).expect("a bound chord");
         let mut session = Session::new(Arc::new(crate::view::tests::Stub));
         let (s1, s2) = (session.open_window(), session.open_window());
         let (d1, d2, t) = (1_u32, 2_u32, 3_u32);
@@ -488,10 +492,8 @@ mod tests {
     fn the_help_by_the_window_in_front() {
         let mut registrar = Registrar::new();
         registrar.add(&ViewExtension).expect("View registers");
-        let bound = |chord: Chord| {
-            registrar.registry().by_chord(chord).is_some()
-                || registrar.tool_by_chord(chord).is_some()
-        };
+        let keys = Shortcuts::standard(&registrar, &Offer::default(), Platform::current());
+        let bound = |chord: Chord| keys.run_of(chord).is_some();
         let mut session = Session::new(Arc::new(crate::view::tests::Stub));
         let document = session.open_window();
         let mut windows = Windows::new();

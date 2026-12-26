@@ -28,6 +28,8 @@ pub(crate) use ifpdf_view_commands::{Platform, chord_text};
 use serde_json::json;
 
 use crate::shell::Shell;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+use crate::windows::Fields;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) mod layer;
@@ -202,22 +204,28 @@ fn shortened(name: &str) -> String {
     }
 }
 
-/// `menus` as macOS has them while the Help window is in front: without the key equivalents that are
-/// the help's own keys there, which the menu bar would take before the window.
+/// `menus` as macOS has them with a window of `front` in front, which would lose to the menu bar the
+/// keys it takes itself: the Help window its own, the Settings window every key
+/// while its tab Shortcuts `takes` them. The items run as before; the system's keep theirs.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
-pub(crate) fn without_help_keys(mut menus: Vec<Menu>) -> Vec<Menu> {
-    fn strip(items: &mut [Item]) {
+pub(crate) fn of_front(mut menus: Vec<Menu>, front: Fields, takes: bool) -> Vec<Menu> {
+    fn strip(items: &mut [Item], keeps: &dyn Fn(Chord) -> bool) {
         for item in items {
             match item {
-                Item::Run { chord, .. } => {
-                    *chord = chord.filter(|c| HelpTextStep::of(*c).is_none())
-                }
-                Item::Submenu { items, .. } => strip(items),
+                Item::Run { chord, .. } => *chord = chord.filter(|chord| keeps(*chord)),
+                Item::Submenu { items, .. } => strip(items, keeps),
                 Item::Separator | Item::System(_) => {}
             }
         }
     }
-    menus.iter_mut().for_each(|menu| strip(&mut menu.items));
+    let keeps: &dyn Fn(Chord) -> bool = match front {
+        Fields::Help => &|chord| HelpTextStep::of(chord).is_none(),
+        Fields::Settings if takes => &|_| false,
+        _ => return menus,
+    };
+    menus
+        .iter_mut()
+        .for_each(|menu| strip(&mut menu.items, keeps));
     menus
 }
 
@@ -245,6 +253,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
             title: named(item.message()),
         })
     };
+    let keys = session.shortcuts();
     let arrangement = session.arrangement(window);
     let current = session.tool(window).unwrap_or_default();
     let mac = platform == Platform::MacOs;
@@ -305,7 +314,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
         let mut item = Item::Run {
             title,
             run: Invocation::bare(spec.id.as_str()),
-            chord: spec.chord,
+            chord: keys.of_command(spec.id.as_str()),
             checked,
             enabled: session.command_available(window, spec.id.as_str()),
         };
@@ -386,7 +395,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
         let item = Item::Run {
             title: text(&TextKey::tool_title(tool.id)),
             run: run(TOOL_PICK.as_str(), json!({ "id": tool.id })),
-            chord: tool.chord,
+            chord: keys.of_tool(tool.id),
             checked: Some(tool.id == current),
             enabled: session.tool_available(window, tool.id),
         };
@@ -399,7 +408,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
         let item = Item::Run {
             title: text(&TextKey::check_menu(id)),
             run: run(CHECK_PICK.as_str(), json!({ "id": id })),
-            chord: None,
+            chord: keys.of_check(id),
             checked: Some(on == Some(id)),
             enabled: true,
         };
@@ -587,12 +596,11 @@ mod tests {
     use ifpdf_view_extension as wire;
     use serde_json::json;
 
-    use super::{
-        Item, Menu, NAME_MOST, Platform, System, SystemItem, chord_text, model, without_help_keys,
-    };
+    use super::{Item, Menu, NAME_MOST, Platform, System, SystemItem, chord_text, model, of_front};
     use crate::frame::bound_chord;
     use crate::shell::{Shell, ToolbarEntry};
     use crate::view::tests::{File as PdfFile, three_pages};
+    use crate::windows::Fields;
 
     fn shell() -> (Shell, WindowId) {
         let mut registrar = Registrar::new();
@@ -655,7 +663,7 @@ mod tests {
         }
         let (shell, window) = shell();
         let whole = model(&shell, window, Platform::MacOs);
-        let mut help = without_help_keys(whole.clone());
+        let mut help = of_front(whole.clone(), Fields::Help, false);
         let [mut before, mut after] = [Vec::new(), Vec::new()];
         whole.iter().for_each(|menu| runs(&menu.items, &mut before));
         help.iter().for_each(|menu| runs(&menu.items, &mut after));

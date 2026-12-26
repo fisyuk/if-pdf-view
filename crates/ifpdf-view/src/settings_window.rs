@@ -41,6 +41,7 @@ use tracing::{Span, trace_span};
 
 use crate::content::{self, Bound};
 use crate::frame::{Focus, areas, closing_run, field_chord, of_field, step_in, stepped, typed_run};
+use crate::shortcuts_page::{self, Heard, KeysFocus, Page};
 use crate::view::Tree;
 use crate::widgets::amount::{Amount, AmountAct, Typed};
 use crate::widgets::choice::Choice;
@@ -49,12 +50,21 @@ use crate::widgets::menu_bar::Row;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::zoom_field::{ZoomAct, ZoomField, opens_list};
 
-/// The window's first inner size and its least: as wide as the row of tabs in Russian with the
-/// updates and one more tab, in one line.
+/// The window's first inner size and its least: as wide as the row of View's own tabs in
+/// Russian with the updates, in one line, with a reserve for the systems' fonts; a
+/// program whose extensions have tabs in the row is as wide as [`size`] says.
 ///
 ///
-pub(crate) const SIZE: (f64, f64) = (720.0, 670.0);
-pub(crate) const MIN_SIZE: (f64, f64) = SIZE;
+pub(crate) const SIZE: (f64, f64) = (760.0, 670.0);
+/// The width with an extension's tab in the row.
+const WIDER: f64 = 860.0;
+
+/// The window's first inner size and its least, by the tabs in its row.
+pub(crate) fn size(session: &Session) -> (f64, f64) {
+    let tabs = session.settings_tabs();
+    let more = (tabs.iter()).any(|(tab, _)| matches!(tab, SettingsTab::Module(_)));
+    (if more { WIDER } else { SIZE.0 }, SIZE.1)
+}
 
 /// The layout's colors.
 pub(crate) const WINDOW: Color = Color::from_rgb8(0x2a, 0x2a, 0x2a);
@@ -493,6 +503,10 @@ pub(crate) struct State {
     /// The session's count of lengths taken this one has seen.
     taken: u64,
     shown: Option<(SettingsTab, Language, Content)>,
+    /// The tab Shortcuts while it shows, a page of its own.
+    pub(crate) page: Option<Page>,
+    /// The program's name, for its commands of that tab.
+    app: String,
     bound: Vec<(WidgetId, Bound)>,
     /// The head of the page of an extension's settings the body shows.
     head: Option<Head>,
@@ -583,6 +597,9 @@ pub(crate) fn round(
     state: &mut State,
     shell: &mut crate::shell::Shell,
 ) {
+    if state.app != shell.name() {
+        state.app = shell.name().to_string();
+    }
     refresh(tree, state, shell.session(), shell.texts());
     shell.settings_shown(Some(state.tab));
 }
@@ -641,7 +658,10 @@ pub(crate) fn refresh(
     let last = state.shown.take();
     let (same_tab, same_language) = match &last {
         Some((tab, shown, _)) => (*tab == state.tab, *shown == language),
-        None => (false, false),
+        None => {
+            let stays = state.tab == SettingsTab::Shortcuts && state.page.is_some();
+            (stays, stays)
+        }
     };
     // What had the focus and goes with the tab gives it to what comes.
     let held = !same_tab && {
@@ -665,6 +685,17 @@ pub(crate) fn refresh(
     // Another tab opens at its top, not at the last one's place.
     if !same_tab || from_top {
         tree.edit(SCROLL, |mut scroll| Scroll::to_top(&mut scroll));
+    }
+    if state.tab == SettingsTab::Shortcuts {
+        if state.page.is_none() {
+            set_head(tree, state, texts, None);
+            (state.bound, state.field, state.place) = (Vec::new(), None, None);
+        }
+        state.waits = false;
+        return shortcuts_page::refresh(tree, &mut state.page, session, texts, &state.app);
+    }
+    if state.page.take().is_some() {
+        shortcuts_page::leave(tree);
     }
     let left = set_head(tree, state, texts, page);
     // The place is of the list the shown page stands for.
@@ -1002,7 +1033,12 @@ pub(crate) fn wake(state: &State, session: &Session, now: Instant) -> Option<Ins
 
 /// What a widget's action asks: a tab pressed is shown at the next refresh and runs nothing; a
 /// bound widget's invocation (a field's with its entered text at its key).
-pub(crate) fn act(state: &mut State, widget: WidgetId, action: ErasedAction) -> Option<Invocation> {
+pub(crate) fn act(
+    tree: &mut (impl Tree + Focus),
+    state: &mut State,
+    widget: WidgetId,
+    action: ErasedAction,
+) -> Option<Invocation> {
     let action = match action.downcast::<TabPicked>() {
         Ok(picked) => {
             state.tab = picked.0;
@@ -1010,6 +1046,18 @@ pub(crate) fn act(state: &mut State, widget: WidgetId, action: ErasedAction) -> 
         }
         Err(action) => action,
     };
+    if let Some(focus) = shortcuts_page::focus_of(&action) {
+        if focus == KeysFocus::Came {
+            state.focused = Some(widget);
+        }
+        if let Some(page) = &mut state.page {
+            shortcuts_page::focus_moved(tree, page, focus);
+        }
+        return None;
+    }
+    if let Some(page) = &mut state.page {
+        return shortcuts_page::act(tree, page, widget, action);
+    }
     let bound = (state.bound())
         .find(|(id, _)| *id == widget)
         .map(|(_, bound)| bound.clone())?;
@@ -1068,6 +1116,9 @@ pub(crate) fn act(state: &mut State, widget: WidgetId, action: ErasedAction) -> 
 /// What the window runs as it closes, or at a chord its field in use gives away: the value typed
 /// and not taken yet, as at leaving its field.
 pub(crate) fn closing(tree: &mut impl Tree, state: &State) -> Option<Invocation> {
+    if let Some(page) = &state.page {
+        return shortcuts_page::take_name(tree, page);
+    }
     closing_run(tree, state.bound.iter().map(|(id, bound)| (*id, bound)))
 }
 
@@ -1089,10 +1140,35 @@ pub(crate) fn gives_key(
     event: &KeyboardEvent,
     bound: impl Fn(Chord) -> bool,
 ) -> Option<(Chord, KeyEvent)> {
+    if state.page.as_ref().is_some_and(Page::is_naming) {
+        return field_chord(event, bound);
+    }
     state.field?;
     (crate::keys::of(event).filter(|(chord, _)| takes_key(state, *chord).is_some()))
         .or_else(|| stepped(of_field(state.bound(), state.field), event))
         .or_else(|| field_chord(event, bound))
+}
+
+/// A key the tab Shortcuts takes before the window's widgets ([`shortcuts_page::hears`]).
+pub(crate) fn hears(state: &State, event: &KeyboardEvent) -> Option<Heard> {
+    let page = state.page.as_ref()?;
+    shortcuts_page::hears(page, event)
+}
+
+/// Whether every key of the window goes to the tab Shortcuts, and none to a menu.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn takes_keys(state: &State) -> bool {
+    state.page.as_ref().is_some_and(Page::takes_keys)
+}
+
+/// What a key [`hears`] took runs.
+pub(crate) fn heard(
+    tree: &mut (impl Tree + Focus),
+    state: &mut State,
+    heard: Heard,
+) -> Option<Invocation> {
+    let page = state.page.as_mut()?;
+    shortcuts_page::heard(tree, page, heard)
 }
 
 /// What a step of the number of the field in use runs, by [`step_in`].
@@ -1108,7 +1184,9 @@ pub(crate) fn step(
 /// body's `Scroll` to pan only on a screen reader's request, not when Tab moves the focus, so the
 /// window asks it as a screen reader would.
 pub(crate) fn into_view(root: &mut RenderRoot, state: &mut State) {
-    if let Some(widget) = state.focused.take() {
+    // A strip of the tab Shortcuts may be gone again by now.
+    let focused = state.focused.take();
+    if let Some(widget) = focused.filter(|widget| root.has_widget(*widget)) {
         root.handle_access_event(ActionRequest {
             action: Action::ScrollIntoView,
             target_tree: TreeId::ROOT,
@@ -1386,12 +1464,13 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        DISPLAY_CALIBRATE, SCROLL, SettingsRoot, State, TABS, WINDOW, act, closing, fronted,
-        into_view, refresh, repaint, root, set_display, wake,
+        DISPLAY_CALIBRATE, SCROLL, SIZE, SettingsRoot, State, TABS, WINDOW, act, closing, fronted,
+        into_view, refresh, repaint, root, set_display, size, wake,
     };
     use crate::content::Bound;
     use crate::frame::tests::{Dye, kept_methods};
     use crate::shell::Shell;
+    use crate::shortcuts_page::Page;
     use crate::view::tests::{File, Stub};
     use crate::widgets::amount::{Amount, Typed};
     use crate::widgets::choice::Segment;
@@ -1438,7 +1517,8 @@ mod tests {
         let (root, mut state) = root(made);
         set_display(&mut state, display);
         let mut params = TestHarnessParams::default();
-        params.window_size = (super::SIZE.0 as u32, super::SIZE.1 as u32).into();
+        let (wide, high) = size(shell.session());
+        params.window_size = (wide as u32, high as u32).into();
         params.scale_factor = scale;
         params.background_color = WINDOW;
         params.max_screenshot_size = 256 * TestHarnessParams::KIBIBYTE;
@@ -1469,7 +1549,7 @@ mod tests {
     fn round(bench: &mut Bench) -> Vec<Invocation> {
         let mut ran = Vec::new();
         while let Some((action, widget)) = bench.harness.pop_action_erased() {
-            let run = act(&mut bench.state, widget, action);
+            let run = act(&mut bench.harness, &mut bench.state, widget, action);
             into_view(bench.harness.render_root(), &mut bench.state);
             if let Some(run) = run {
                 ran.push(run.clone());
@@ -1882,7 +1962,7 @@ mod tests {
         let longest = option(&bench, "Белый, светлые линии темнее");
         for widget in [last, longest] {
             let widget = placed(&bench, widget);
-            assert!(widget.x1 <= super::MIN_SIZE.0, "{widget:?}");
+            assert!(widget.x1 <= SIZE.0, "{widget:?}");
         }
         assert_render_snapshot!(bench.harness, "settings_12_dxf_russian");
     }
@@ -2093,7 +2173,9 @@ mod tests {
             let at = tab(&bench, shown);
             click(&mut bench, at);
             let ids = |bench: &Bench| -> Vec<WidgetId> {
-                bench.state.bound.iter().map(|(id, _)| *id).collect()
+                let page = bench.state.page.iter().flat_map(Page::widgets);
+                let bound = bench.state.bound.iter().map(|(id, _)| *id);
+                bound.chain(page).collect()
             };
             let before = ids(&bench);
             assert!(!before.is_empty(), "{shown:?}: a tab with nothing to press");
@@ -2957,7 +3039,7 @@ mod tests {
                 (body.ctx().window_transform()).transform_rect_bbox(body.ctx().content_box());
             let button = placed(bench, removes(bench));
             assert!(button.x1 <= body.x1, "{button:?} {body:?}");
-            assert!(body.x1 <= super::MIN_SIZE.0, "{body:?}");
+            assert!(body.x1 <= SIZE.0, "{body:?}");
         };
         within(&open);
         assert_render_snapshot!(open.harness, "settings_10_methods_open");
@@ -3117,7 +3199,7 @@ mod tests {
         };
         use serde_json::Value;
 
-        use super::super::{BODY, SIZE};
+        use super::super::BODY;
         use super::*;
         use crate::view::Tree;
         use crate::widgets::zoom_field::ZoomField;
@@ -3464,7 +3546,10 @@ mod tests {
         #[test]
         fn a_tab_stands_behind_views_and_goes_with_its_extension() {
             let mut bench = shelves(json!({ "size": 1 }));
-            let own = |titles: Vec<String>| titles.into_iter().skip(5).collect::<Vec<_>>();
+            let own = |titles: Vec<String>| {
+                let own = titles.into_iter().skip(SettingsTab::ALL.len());
+                own.collect::<Vec<_>>()
+            };
             for (language, titles) in [("ru", ["Имена", "Размеры"]), ("en", ["Names", "Sizes"])]
             {
                 command(&mut bench, "app.language", json!({ "language": language }));
@@ -3473,7 +3558,8 @@ mod tests {
                 let row = bench.harness.get_widget(TABS).id();
                 let row = placed(&bench, row);
                 for tab in boxes {
-                    let inside = tab.x0 >= 0.0 && tab.x1 <= SIZE.0 && tab.y1 <= row.y1;
+                    let wide = size(bench.shell.session()).0;
+                    let inside = tab.x0 >= 0.0 && tab.x1 <= wide && tab.y1 <= row.y1;
                     assert!(inside, "{language}: {tab:?} in {row:?}");
                 }
             }
@@ -3695,17 +3781,22 @@ mod tests {
             }
         }
 
-        /// the row of tabs is one line, in English and in Russian, with the updates and an
-        /// extension's own tab at its end.
+
+
         #[test]
         fn the_tabs_stand_in_one_line() {
-            for (language, title) in [("en", "Account"), ("ru", "Учётная запись")] {
+            let modules = [("en", Some("Account")), ("ru", Some("Учётная запись"))];
+            for (language, title) in modules.into_iter().chain([("en", None), ("ru", None)]) {
                 let mut registrar = Registrar::new();
                 (registrar.add(&ViewExtension)).expect("View's extension registers");
-                let make: GuestMaker =
-                    Arc::new(move || Box::new(Paged(Own("sample", "Sample"), title, true)));
-                registrar.guest_module(make).expect("the module registers");
+                if let Some(title) = title {
+                    let make: GuestMaker =
+                        Arc::new(move || Box::new(Paged(Own("sample", "Sample"), title, true)));
+                    registrar.guest_module(make).expect("the module registers");
+                }
                 let mut bench = bench_of(registrar, None);
+                let wide = size(bench.shell.session()).0;
+                assert_eq!(wide, if title.is_some() { 860.0 } else { 760.0 });
                 bench
                     .shell
                     .set_updates(ifpdf_view_commands::updates::Setup {
@@ -3730,10 +3821,11 @@ mod tests {
                     });
                 command(&mut bench, "app.language", json!({ "language": language }));
                 let (titles, boxes) = tab_row(&bench);
-                assert_eq!(titles.len(), SettingsTab::ALL.len() + 2, "{titles:?}");
-                assert_eq!(titles.last().map(String::as_str), Some(title));
+                let more = 1 + usize::from(title.is_some());
+                assert_eq!(titles.len(), SettingsTab::ALL.len() + more, "{titles:?}");
+                assert!(title.is_none_or(|title| titles.last().is_some_and(|last| last == title)));
                 for tab in &boxes {
-                    let is_in_line = tab.y0 == boxes[0].y0 && tab.x1 <= SIZE.0;
+                    let is_in_line = tab.y0 == boxes[0].y0 && tab.x1 <= wide;
                     assert!(is_in_line, "{language}: {titles:?} {boxes:?}");
                 }
             }

@@ -969,6 +969,7 @@ impl Session {
         };
         change(self);
         self.tell_switches();
+        self.remake_shortcuts();
         self.switch_reader(id);
         if !on {
             self.give_way(|owner| owner == id);
@@ -1738,6 +1739,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(ShowSettings)?;
     r.command(ShowExtensions)?;
     r.command(SwitchExtension)?;
+    super::key_sets::register(r)?;
     super::deeper::register(r)?;
     r.command(Piece)?;
     r.command(PrepareOnOpen)?;
@@ -1784,6 +1786,8 @@ pub enum SettingsTab {
     Memory,
     /// The library of printing methods.
     Methods,
+    /// The keyboard shortcuts.
+    Shortcuts,
     Extensions,
     /// An extension's, by its id.
     Module(&'static str),
@@ -1792,11 +1796,12 @@ pub enum SettingsTab {
 impl SettingsTab {
     /// View's own tabs in the window's order, but [`SettingsTab::Updates`], which not every
     /// program has: it stands after the log.
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::View,
         SettingsTab::Log,
         SettingsTab::Memory,
         SettingsTab::Methods,
+        SettingsTab::Shortcuts,
         SettingsTab::Extensions,
     ];
 
@@ -1808,6 +1813,7 @@ impl SettingsTab {
             SettingsTab::Updates => "updates",
             SettingsTab::Memory => "memory",
             SettingsTab::Methods => "methods",
+            SettingsTab::Shortcuts => "shortcuts",
             SettingsTab::Extensions => "extensions",
             SettingsTab::Module(id) => id,
         }
@@ -2387,6 +2393,8 @@ impl Session {
                 ]
             }
             SettingsTab::Methods => self.methods_content(),
+            // The Window makes this page itself.
+            SettingsTab::Shortcuts => return Content::List(Vec::new()),
             SettingsTab::Extensions => self.extensions_content(),
             SettingsTab::Module(id) => {
                 let guest = (self.tab_guest(id)).filter(|(guest, _)| self.extension_on(guest.id()));

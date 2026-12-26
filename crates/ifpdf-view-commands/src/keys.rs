@@ -215,6 +215,26 @@ impl Chord {
     pub const fn new(mods: Mods, key: Key) -> Chord {
         Chord { mods, key }
     }
+
+    /// The chord whose text, as `Display` writes it, is `text`; none for any other text.
+    pub fn read(text: &str) -> Option<Chord> {
+        let mut parts = text.split('+').rev();
+        let key = Key::named(parts.next()?)?;
+        let mut mods = Mods::NONE;
+        for part in parts {
+            let on = match part {
+                "Primary" => &mut mods.primary,
+                "Control" => &mut mods.control,
+                "Alt" => &mut mods.alt,
+                "Shift" => &mut mods.shift,
+                _ => return None,
+            };
+            if std::mem::replace(on, true) {
+                return None;
+            }
+        }
+        Some(Chord { mods, key })
+    }
 }
 
 impl fmt::Display for Chord {

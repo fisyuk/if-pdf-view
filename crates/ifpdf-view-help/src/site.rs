@@ -44,12 +44,12 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use ifpdf_view_commands::{Language, Offer, Platform, Registrar};
+use ifpdf_view_commands::{Language, Offer, Platform, Registrar, Shortcuts};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::entry_name::without_task;
-use crate::generated::{self, Menus};
+use crate::generated;
 use crate::{
     ALL_COMMANDS, Block, Context, Entry, Help, KEYBOARD_SHORTCUTS, Kind, RESERVED, Span, WHATS_NEW,
     parse_scene, render,
@@ -275,6 +275,52 @@ fn runs(each: [&Vec<Span>; 3]) -> Option<Vec<Run>> {
     together(each, Run::of)
 }
 
+/// The same runs without their texts, for a system that has none of them.
+fn silent(runs: &[Span]) -> Vec<Span> {
+    let silent = |span: &Span| Span {
+        text: String::new(),
+        ..span.clone()
+    };
+    runs.iter().map(silent).collect()
+}
+
+/// The runs of a cell on every system; one that has fewer, as a command with one hot key less,
+/// says nothing there.
+fn cell(each: [&Vec<Span>; 3]) -> Option<Vec<Run>> {
+    let longest = each.into_iter().max_by_key(|runs| runs.len())?;
+    let [mac, windows, linux] = each.map(|runs| {
+        let rest = longest.get(runs.len()..).unwrap_or_default();
+        [runs.clone(), silent(rest)].concat()
+    });
+    runs([&mac, &windows, &linux])
+}
+
+/// The rows of a table on every system. A row that a system lacks, as that of hot keys the system
+/// keeps for itself, stands there with its name and no keys.
+fn rows(each: [&Vec<Vec<Vec<Span>>>; 3]) -> Option<Vec<Vec<Vec<Run>>>> {
+    let longest = each.into_iter().max_by_key(|rows| rows.len())?;
+    let whole = |own: &Vec<Vec<Vec<Span>>>| {
+        let mut own = own.iter().peekable();
+        let mut whole = Vec::new();
+        for (at, row) in longest.iter().enumerate() {
+            let all_left = own.len() == longest.len() - at;
+            match own.next_if(|own| all_left || own.first() == row.first()) {
+                Some(own) => whole.push(own.clone()),
+                None => {
+                    let mut row = row.clone();
+                    for keys in row.iter_mut().skip(1) {
+                        *keys = silent(keys);
+                    }
+                    whole.push(row);
+                }
+            }
+        }
+        own.next().is_none().then_some(whole)
+    };
+    let [mac, windows, linux] = each.map(whole);
+    together([&mac?, &windows?, &linux?], |row| together(row, cell))
+}
+
 /// A block on every system, if its parts are the same in number.
 fn block(each: [&Block<Span>; 3]) -> Option<Block<Run>> {
     Some(match each {
@@ -301,7 +347,7 @@ fn block(each: [&Block<Span>; 3]) -> Option<Block<Run>> {
             Block::Table { heads: c, rows: f },
         ] => Block::Table {
             heads: together([a, b, c], runs)?,
-            rows: together([d, e, f], |row| together(row, runs))?,
+            rows: rows([d, e, f])?,
         },
         [Block::Picture(a), Block::Picture(b), Block::Picture(c)] if a == b && a == c => {
             Block::Picture(a.clone())
@@ -539,6 +585,7 @@ impl<'a> Site<'a> {
             let cx = Context {
                 registrar: self.registrar,
                 offer: self.offer,
+                keys: &Shortcuts::standard(self.registrar, self.offer, platform),
                 language: Language::new(language),
                 platform,
                 app: self.app,
@@ -554,11 +601,11 @@ impl<'a> Site<'a> {
                 }
                 (KEYBOARD_SHORTCUTS, _) => (
                     help.title(id, &cx),
-                    generated::keyboard_shortcuts(&cx, Menus::Declared),
+                    generated::keyboard_shortcuts(&cx, None),
                 ),
                 (ALL_COMMANDS, _) => (
                     help.title(id, &cx),
-                    generated::all_commands(help, &cx, Menus::Declared),
+                    generated::all_commands(help, &cx, None),
                 ),
                 // What's New is no fragment.
                 _ => (help.title(id, &cx), Vec::new()),

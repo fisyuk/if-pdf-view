@@ -1229,25 +1229,12 @@ impl Shell {
         if self.nudge(window, chord) {
             return true;
         }
-        // The chords of an extension switched off are not offered.
-        let offered = |id: &str| self.session.offers(id);
-        if let Some(invocation) =
-            (self.registrar.registry().run_of(chord)).filter(|invocation| offered(&invocation.id))
-        {
-            self.run(window, invocation);
-            return true;
-        }
-        let pressed = self
-            .lent
-            .get(&window)
-            .is_some_and(|lent| lent.press.is_some());
-        let tool = self.registrar.tool_by_chord(chord);
-        if let Some(tool) = tool.filter(|tool| !pressed && self.session.offers(tool.id)) {
-            let invocation = Invocation {
-                id: TOOL_PICK.as_str().to_string(),
-                settings: json!({ "id": tool.id }),
-            };
-            self.run(window, invocation);
+        // What the map in effect gives the chord; a tool not during a press.
+        let pressed = (self.lent.get(&window)).is_some_and(|lent| lent.press.is_some());
+        let run = self.session.shortcuts().run_of(chord);
+        let run = run.filter(|run| !pressed || run.id != TOOL_PICK.as_str());
+        if let Some(run) = run.cloned() {
+            self.run(window, run);
             return true;
         }
         if escape {
@@ -2338,6 +2325,7 @@ impl Shell {
             (ToolbarPlace::new(group, 0), ToolbarEntry::Name(name))
         })
         .into();
+        let keys = self.session.shortcuts();
         // The buttons of an extension switched off are not offered.
         let specs = self.registrar.registry().specs();
         for spec in specs.filter(|spec| self.session.offers(spec.id.as_str())) {
@@ -2355,7 +2343,7 @@ impl Shell {
                 };
                 let item = ToolbarItem {
                     icon,
-                    tooltip: tooltip(&named, spec.chord),
+                    tooltip: tooltip(&named, keys.of_command(spec.id.as_str())),
                     title,
                     // A switch's button sets: pressed already, it changes nothing.
                     run: Invocation {
@@ -2385,7 +2373,7 @@ impl Shell {
                 let title = text(&TextKey::tool_title(tool.id), &[]);
                 let item = ToolbarItem {
                     icon: tool.icon,
-                    tooltip: tooltip(&title, tool.chord),
+                    tooltip: tooltip(&title, keys.of_tool(tool.id)),
                     title,
                     run: Invocation {
                         id: TOOL_PICK.as_str().to_string(),
@@ -2408,10 +2396,8 @@ impl Shell {
         let word =
             |id: &str, unit: Units| text(&TextKey::message(format!("{id}-{}", unit.short())), &[]);
         let name = text(&TextKey::message("frame-units"), &[]);
-        let mut specs = self.registrar.registry().specs();
-        let chord = specs.find(|spec| spec.id == UNITS).and_then(|s| s.chord);
         let shown = UnitsShown {
-            tooltip: tooltip(&name, chord),
+            tooltip: tooltip(&name, keys.of_command(UNITS.as_str())),
             name,
             list_name: text(&TextKey::message("frame-units-list"), &[]),
             faces: Units::ALL.map(|unit| word("gauge-unit", unit)),

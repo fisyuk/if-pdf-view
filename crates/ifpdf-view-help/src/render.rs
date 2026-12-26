@@ -2,82 +2,20 @@
 //! a reference shows the current name, so a renamed command or a
 //! changed key never leaves the help behind.
 
-use ifpdf_view_commands::{
-    ABOUT, APP_SETTINGS, MenuId, Platform, QUIT, Spec, TextKey, WINDOW_SIDE, WINDOW_TOOLBAR,
-    chord_text, key_text,
-};
+use ifpdf_view_commands::{MenuId, Spec, TextKey, chord_text, key_text, menu_place};
 
 use crate::page::{Block, Inline, Reference};
 use crate::{Context, Help, Span};
 
-/// The menus in the order of the menu bar.
-pub(crate) const MENUS: [MenuId; 8] = [
-    MenuId::Application,
-    MenuId::File,
-    MenuId::Edit,
-    MenuId::View,
-    MenuId::Document,
-    MenuId::Tools,
-    MenuId::Window,
-    MenuId::Help,
-];
-
-/// Where a command stands in the menus of `platform`: the menu, the group and the order, as the
-/// menu model of the Window crate places it (`crates/ifpdf-view/src/menu.rs`, `model`). Off
-/// macOS the Application menu's first group ends the Help menu and its other groups end the File
-/// menu; Settings stands in Edit there.
-pub(crate) fn place(cx: &Context<'_>, spec: &Spec) -> Option<(MenuId, u16, u16)> {
-    let at = spec.menu?;
-    let mac = cx.platform == Platform::MacOs;
-    if spec.id == APP_SETTINGS {
-        return Some(if mac {
-            (MenuId::Application, 0, u16::MAX)
-        } else {
-            (MenuId::Edit, 0, 0)
-        });
-    }
-    if mac && (spec.id == WINDOW_TOOLBAR || spec.id == WINDOW_SIDE) {
-        return Some((MenuId::View, u16::MAX, at.order));
-    }
-    if !mac && at.menu == MenuId::Application {
-        let first = cx
-            .registrar
-            .registry()
-            .specs()
-            .filter(|s| s.id != APP_SETTINGS)
-            .filter_map(|s| s.menu)
-            .filter(|p| p.menu == MenuId::Application)
-            .map(|p| p.group)
-            .min();
-        return Some(if Some(at.group) == first {
-            (MenuId::Help, u16::MAX, at.order)
-        } else {
-            (MenuId::File, u16::MAX - 1, at.order)
-        });
-    }
-    Some((at.menu, at.group, at.order))
-}
-
 /// The title of a menu.
 pub(crate) fn menu_title(cx: &Context<'_>, menu: MenuId) -> String {
-    match menu {
-        MenuId::Application => cx.app.to_string(),
-        _ => cx
-            .message(&format!("menu-{}", format!("{menu:?}").to_lowercase()))
-            .replace('&', ""),
-    }
+    ifpdf_view_commands::menu_title(cx.registrar.text_tables(), &cx.language, menu, cx.app)
 }
 
 /// The title of a command as its menu item shows it.
 pub(crate) fn item_title(cx: &Context<'_>, spec: &Spec) -> String {
-    let app = [("app", cx.app.to_string())];
-    let title = match spec.id {
-        id if id == ABOUT => cx.message_with("menu-about", &app),
-        id if id == QUIT && cx.platform == Platform::MacOs => cx.message_with("menu-quit", &app),
-        id if id == QUIT && cx.platform == Platform::Windows => cx.message_with("menu-exit", &app),
-        id => command_title(cx, id.as_str()),
-    };
-    title.replace('&', "")
+    let texts = cx.registrar.text_tables();
+    ifpdf_view_commands::item_title(texts, &cx.language, cx.platform, cx.app, spec.id.as_str())
 }
 
 /// The title of a command.
@@ -101,7 +39,7 @@ pub fn menu_path(cx: &Context<'_>, id: &str) -> Option<Vec<String>> {
         .registry()
         .specs()
         .find(|s| s.id.as_str() == id)?;
-    let (menu, _, _) = place(cx, spec)?;
+    let (menu, _, _) = menu_place(cx.registrar.registry(), spec, cx.platform)?;
     Some(vec![menu_title(cx, menu), item_title(cx, spec)])
 }
 
@@ -140,7 +78,7 @@ fn reference(
                 &format!("`{{cmd:{id}}}`"),
                 problems,
             );
-            if let Some(chord) = spec.chord {
+            if let Some(chord) = cx.keys.of_command(id) {
                 return vec![
                     Span::plain(format!("{title} (")),
                     Span::key(chord_text(chord, cx.platform)),

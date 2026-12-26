@@ -64,6 +64,7 @@ mod registry;
 mod remarks;
 pub mod reopen;
 mod session;
+mod shortcuts;
 mod split;
 mod substrate;
 mod tape;
@@ -154,6 +155,10 @@ pub use session::deeper::{
 pub use session::flexo::{FLEXO, FLEXO_GRAPH, FLEXO_PRINTS, FLEXO_RANGE};
 pub use session::given::{Opening, WaitingFile, Watch};
 pub use session::held_frame::FrameState;
+pub use session::key_sets::{
+    KEYS_BACK, KEYS_DELETE, KEYS_DUPLICATE, KEYS_GIVE, KEYS_RENAME, KEYS_SET, KeySet,
+    KeysBackSettings, KeysGiveSettings, KeysRenameSettings, KeysSetSettings, STANDARD,
+};
 pub use session::meter::{
     Carried, Live, METER, METER_AREA, METER_CLEAR, METER_ICON, METER_LIVE, METER_MODE, METER_POINT,
     METER_POINTS, METER_PPI_SET, MeterMark, MeterMode, MeterState, Reading,
@@ -191,6 +196,9 @@ pub use session::timing;
 pub use session::{
     AppWindow, FilePermission, Pressure, RunContext, Sandbox, Session, Source, WindowId,
     WindowRequest, path_refused,
+};
+pub use shortcuts::{
+    ByMenu, Refusal, RowId, ShortcutRow, Shortcuts, by_menu, item_title, menu_place, menu_title,
 };
 pub use split::{CallMark, CallRule, Estimate};
 pub use substrate::{

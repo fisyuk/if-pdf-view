@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Error;
-use crate::extension::Invocation;
 use crate::jobs::panic_message;
 use crate::keys::Chord;
 use crate::session::given::Given;
@@ -155,7 +154,7 @@ pub struct Spec {
     /// The default hot key, the one the menus and the tooltips show.
     pub chord: Option<Chord>,
     /// More default hot keys, each with the settings it runs the command with: bound as
-    /// `chord` is, shown nowhere.
+    /// `chord` is, each a row of its own ([`crate::Shortcuts`]).
     pub also: Vec<(Chord, Value)>,
     /// The place on the toolbar and the button's icon.
     pub toolbar: Option<(ToolbarPlace, Icon)>,
@@ -275,8 +274,9 @@ struct Entry {
 pub struct Registry {
     entries: Vec<Entry>,
     by_id: HashMap<&'static str, usize>,
-    /// The command of a chord and the settings the chord runs it with.
-    by_chord: HashMap<Chord, (usize, Value)>,
+    /// The command that declares a chord: what registration refuses by. What a key runs is asked of
+    /// the map in effect ([`crate::Shortcuts`]).
+    by_chord: HashMap<Chord, usize>,
 }
 
 impl Registry {
@@ -368,12 +368,8 @@ impl Registry {
             .unwrap_or_default();
         let at = self.entries.len();
         self.by_id.insert(id, at);
-        if let Some(chord) = spec.chord {
-            let bare = Value::Object(serde_json::Map::new());
-            self.by_chord.insert(chord, (at, bare));
-        }
-        for (chord, settings) in &spec.also {
-            self.by_chord.insert(*chord, (at, settings.clone()));
+        for chord in spec.chords() {
+            self.by_chord.insert(chord, at);
         }
         self.entries.push(Entry {
             spec,
@@ -424,20 +420,11 @@ impl Registry {
     }
 
     /// The command one of whose default chords is `chord`.
-    pub fn by_chord(&self, chord: Chord) -> Option<&Spec> {
+    pub(crate) fn by_chord(&self, chord: Chord) -> Option<&Spec> {
         self.by_chord
             .get(&chord)
-            .and_then(|(at, _)| self.entries.get(*at))
+            .and_then(|at| self.entries.get(*at))
             .map(|entry| &entry.spec)
-    }
-
-    /// What a chord runs: its command with the chord's settings.
-    pub fn run_of(&self, chord: Chord) -> Option<Invocation> {
-        let (at, settings) = self.by_chord.get(&chord)?;
-        Some(Invocation {
-            id: self.entries.get(*at)?.spec.id.as_str().to_string(),
-            settings: settings.clone(),
-        })
     }
 
     /// Runs the command `id` with JSON settings (an object; `null` is the empty one). A key the

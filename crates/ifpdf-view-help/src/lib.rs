@@ -36,9 +36,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::OnceLock;
 
-use ifpdf_view_commands::{Language, Offer, Platform, Registrar, TextKey};
-
-use generated::Menus;
+use ifpdf_view_commands::{Language, Offer, Platform, Registrar, Shortcuts, TextKey};
 
 pub use added::Added;
 pub use check::functions;
@@ -173,6 +171,8 @@ pub fn spans_text(spans: &[Span]) -> String {
 pub struct Context<'a> {
     pub registrar: &'a Registrar,
     pub offer: &'a Offer,
+    /// The keys in effect ([`ifpdf_view_commands::Session::shortcuts`]), or Standard's on `platform`.
+    pub keys: &'a Shortcuts,
     pub language: Language,
     pub platform: Platform,
     pub app: &'a str,
@@ -505,12 +505,12 @@ impl Help {
         let mut problems = Vec::new();
         let (mut blocks, fallback, related) = match id {
             KEYBOARD_SHORTCUTS => (
-                generated::keyboard_shortcuts(cx, Menus::OfSystem),
+                generated::keyboard_shortcuts(cx, Some(cx.platform)),
                 false,
                 Vec::new(),
             ),
             ALL_COMMANDS => (
-                generated::all_commands(self, cx, Menus::OfSystem),
+                generated::all_commands(self, cx, Some(cx.platform)),
                 false,
                 Vec::new(),
             ),

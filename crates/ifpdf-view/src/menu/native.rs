@@ -397,15 +397,17 @@ mod tests {
     use ifpdf_view_commands::{
         BOXES, Chord, Content, DRAW_STOP, Error, Extension, HAND, Icon, Invocation, Key, Language,
         MenuId, Mods, NEW_WINDOW, OPEN, PAGE_NEXT, Panel, PanelContext, PanelSpec, PanelView,
-        PointerEvent, Registrar, Reply, SECTION_FULL, TOOL_PICK, TextKey, Tool, ToolContext,
-        ToolSpec, ViewExtension, WINDOW_TOOLBAR, WindowId,
+        PointerEvent, Registrar, Reply, RowId, SECTION_FULL, TOOL_PICK, TURN_CLOCKWISE, TextKey,
+        Tool, ToolContext, ToolSpec, ViewExtension, WINDOW_TOOLBAR, WindowId,
     };
     use serde_json::json;
 
     use super::{Backend, Native, NativeMenu, Node, Shortcut, tree};
     use crate::menu::{Item, Menu, Platform, model};
     use crate::shell::{OpenFrom, Shell};
+    use crate::testing;
     use crate::view::tests::{File, Stub, three_pages};
+    use crate::windows::Fields;
 
     /// A call the backend received.
     #[derive(Clone, Debug, PartialEq)]
@@ -816,6 +818,82 @@ mod tests {
             .iter()
             .position(|menu| menu.id == MenuId::Window)
             .expect("a Window menu")
+    }
+
+
+
+
+
+    #[test]
+    fn the_menu_follows_the_keys() {
+        use crate::shortcuts_tests::{give, open_tab, wait};
+        fn chords(items: &[Item], all: &mut Vec<Chord>) {
+            for item in items {
+                match item {
+                    Item::Run { chord, .. } => all.extend(*chord),
+                    Item::Submenu { items, .. } => chords(items, all),
+                    Item::Separator | Item::System(_) => {}
+                }
+            }
+        }
+        let bare = |menus: &[Menu]| {
+            let mut all = Vec::new();
+            menus.iter().for_each(|menu| chords(&menu.items, &mut all));
+            all.is_empty()
+        };
+        let system = |menus: &[Menu]| -> Vec<String> {
+            let items = menus.iter().flat_map(|menu| &menu.items);
+            let system = items.filter(|item| matches!(item, Item::System(_)));
+            system.map(|item| format!("{item:?}")).collect()
+        };
+        let clockwise = RowId::command(TURN_CLOCKWISE.as_str());
+        for platform in [Platform::MacOs, Platform::Windows] {
+            let (mut bench, _file) = crate::frame::tests::inks_bench(1200, 750);
+            let window = bench.window;
+            let mut native = Native::new(platform);
+            let mut fake = Fake::default();
+            native.update(window, &model(&bench.shell, window, platform), &mut fake);
+            fake.take();
+            give(&mut bench, &clockwise, "Primary+Shift+K");
+            native.update(window, &model(&bench.shell, window, platform), &mut fake);
+            let changes = fake.take();
+            match platform {
+                Platform::MacOs => assert_eq!(changes, [Call::Install(window)]),
+                _ => assert!(matches!(changes[..], [Call::Replace(..)]), "{changes:?}"),
+            }
+
+            open_tab(&mut bench);
+            let whole = model(&bench.shell, window, platform);
+            let shown = |bench: &mut testing::Bench, front| {
+                let menus = model(&bench.shell, window, platform);
+                let mut settings = bench.settings().expect("Settings is open");
+                let takes = crate::settings_window::takes_keys(settings.parts().1);
+                crate::menu::of_front(menus, front, takes)
+            };
+            assert_eq!(shown(&mut bench, Fields::Settings), whole);
+            wait(&mut bench, &clockwise);
+            let without = shown(&mut bench, Fields::Settings);
+            assert!(bare(&without) && !bare(&whole));
+            assert_eq!(system(&without), system(&whole));
+            // Until the key is let go: its repeats are no menu's.
+            let [press, release] = testing::chord_strokes(Chord::new(Mods::NONE, Key::Escape));
+            bench.settings().expect("open").key_event(press);
+            assert!(bare(&shown(&mut bench, Fields::Settings)));
+            bench.settings().expect("open").key_event(release);
+            assert_eq!(shown(&mut bench, Fields::Settings), whole);
+
+            let mut settings = bench.settings().expect("open");
+            let (harness, _) = settings.parts();
+            let area = harness.edit_widget(crate::shortcuts_page::FIND, |mut field| {
+                masonry::widgets::TextInput::text_mut(&mut field)
+                    .ctx
+                    .widget_id()
+            });
+            harness.render_root().focus_on(Some(area));
+            settings.type_text("z");
+            assert!(bare(&shown(&mut bench, Fields::Settings)));
+            assert_eq!(shown(&mut bench, Fields::Document), whole);
+        }
     }
 
     /// the plan and the events through the fake backend: checks and titles set in place

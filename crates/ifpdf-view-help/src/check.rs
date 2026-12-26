@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use ifpdf_view_commands::{Language, Offer, Platform, Registrar, SettingsTab};
+use ifpdf_view_commands::{Language, Offer, Platform, Registrar, SettingsTab, Shortcuts};
 
 use crate::page::{Block, Inline, Source};
 use crate::{Context, Help, PICTURES};
@@ -33,10 +33,13 @@ impl Help {
 
     pub fn check(&self, registrar: &Registrar, covered: &[String]) -> Vec<String> {
         let mut out: Vec<String> = self.problems().iter().map(ToString::to_string).collect();
+        let offer = Offer::default();
+        let keys = Shortcuts::standard(registrar, &offer, Platform::Linux);
         for language in ["en", "ru"] {
             let cx = Context {
                 registrar,
-                offer: &Offer::default(),
+                offer: &offer,
+                keys: &keys,
                 language: Language::new(language),
                 platform: Platform::Linux,
                 app: "ifPDF View",

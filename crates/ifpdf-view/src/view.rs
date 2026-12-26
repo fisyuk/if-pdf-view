@@ -225,9 +225,10 @@ pub(crate) fn text_event(shell: &mut Shell, window: WindowId, event: &TextEvent)
         }
     }
     if let Some((chord, pressed)) = crate::keys::of(key) {
-        // A held digit shows its ink alone once: its repeats would flicker.
-        let run = shell.registrar().registry().by_chord(chord);
-        if key.repeat && run.is_some_and(|spec| spec.id == INK_ALONE) {
+        // A held key of Show Ink Alone shows its ink alone once: its repeats
+        // would flicker.
+        let run = shell.session().shortcuts().run_of(chord);
+        if key.repeat && run.is_some_and(|run| run.id == INK_ALONE.as_str()) {
             return;
         }
         shell.key(window, chord, &pressed);

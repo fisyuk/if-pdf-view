@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use serde_json::json;
+use serde_json::{Map, json};
 
 use ifpdf_view_document::{
     Applied, Dot, FileInfo, Layers, Node, Origin, Reading, ScreenLabel, info,
@@ -22,11 +22,13 @@ use crate::extension::{
     Content, Fact, Hover, Invocation, Lead, Panel, PanelSpec, PanelView, Registrar, Text, TreeItem,
 };
 use crate::info::{BOXES, InfoState, UNITS};
-use crate::inks::{Inks, PLACE_KEYS, ShownKind, ValueSource, percent};
+use crate::inks::{Inks, ShownKind, ValueSource, percent};
+use crate::keys::chord_text;
 use crate::layers::{
     LAYER_ALL, LAYER_ALONE, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE, ViewLayers, name, path_text,
 };
 use crate::registry::Icon;
+use crate::shortcuts::{RowId, Shortcuts};
 use crate::texts::TextKey;
 use crate::units;
 use crate::view::View;
@@ -139,6 +141,36 @@ pub const SUBSTRATE_PICKER: &str = "substrate.picker";
 /// `id` and `settings` without the color; `Session::mark_pick` says what the picker shows by them.
 pub const MARK_PICKER: &str = "mark.picker";
 
+/// The keys of the row that shows the ink at `place` alone.
+fn alone_key(keys: &Shortcuts, place: usize) -> Option<String> {
+    let row = RowId::Command {
+        command: crate::INK_ALONE.as_str().to_string(),
+        slot: 1,
+        settings: Map::from_iter([("place".to_string(), json!(place))]),
+    };
+    Some(chord_text(keys.row(&row)?.keys?, keys.platform()))
+}
+
+/// The hint of the row All inks: its keys and those that show the inks one by one, each part left
+/// out where its row has none.
+fn all_keys(keys: &Shortcuts) -> Text {
+    let of = |id: crate::CommandId| {
+        let keys = (keys.of_command(id.as_str())).map(|chord| chord_text(chord, keys.platform()));
+        keys.unwrap_or_else(|| "none".to_string())
+    };
+    let steps = [crate::INK_ALONE_NEXT, crate::INK_ALONE_PREVIOUS].map(of);
+    let [next, previous] = steps;
+    let both = next != "none" && previous != "none";
+    let step = if next == "none" { &previous } else { &next }.clone();
+    let args = vec![
+        ("all", of(crate::INK_ALL)),
+        ("both", both.to_string()),
+        ("step", step),
+        ("previous", previous),
+    ];
+    message("inks-all-key", args)
+}
+
 /// The inks section: the "All inks" row, a row per
 /// listed ink in print order (eye, swatch, name), the black toggle.
 /// the ink rows sortable by dragging, each kind but
@@ -177,7 +209,7 @@ fn inks(cx: &PanelView<'_>) -> Content {
         ],
         selected: every && inks.alone().is_none(),
         dimmed: false,
-        tooltip: Some(key("inks-all-key")),
+        tooltip: Some(all_keys(cx.session().shortcuts())),
         run: Some(all),
         context: None,
         tree: None,
@@ -245,9 +277,8 @@ fn inks(cx: &PanelView<'_>) -> Content {
             // The one place on macOS that tells the keys of the inks.
             tooltip: Some(if !ink.on_page {
                 message("inks-not-on-page", vec![("page", view.page().to_string())])
-            } else if place <= PLACE_KEYS.len() {
-                let args = vec![("ink", name.clone()), ("place", place.to_string())];
-                message("inks-alone-key", args)
+            } else if let Some(key) = alone_key(cx.session().shortcuts(), place) {
+                message("inks-alone-key", vec![("ink", name.clone()), ("key", key)])
             } else {
                 plain(name.clone())
             }),

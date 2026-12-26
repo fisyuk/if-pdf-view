@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::{
     Chord, HELP_COPY, HELP_SELECT_ALL, HELP_TEXT, HELP_TEXT_SIZE, HelpTextStep, Icon, Invocation,
-    Language, Offer, Platform, Registrar, Session, TextKey, Texts, chord_text,
+    Language, Offer, Platform, Registrar, Session, Shortcuts, TextKey, Texts, chord_text,
 };
 use ifpdf_view_help::{Block, Context, Help, Page, Span as Run};
 use masonry::accesskit::{self, Node, NodeId, Role};
@@ -1463,6 +1463,8 @@ pub(crate) struct State {
     help: &'static Help,
     /// What the program offered at the last look ([`take_offer`]): the index is of it.
     offer: Offer,
+    /// The keys the page shows: another `Arc` is another offer.
+    keys: Arc<Shortcuts>,
     /// The window's own language.
     language: Language,
     /// The size of its text, percent, as the program had it at the last look.
@@ -1592,6 +1594,7 @@ pub(crate) fn root(
         sizes,
         help: made.help,
         offer: Offer::default(),
+        keys: Arc::default(),
         language,
         size: HELP_TEXT[0],
         platform: made.platform,
@@ -1616,6 +1619,7 @@ fn context<'a>(state: &'a State, registrar: &'a Registrar) -> Context<'a> {
     Context {
         registrar,
         offer: &state.offer,
+        keys: &state.keys,
         language: state.language.clone(),
         platform: state.platform,
         app: &state.app,
@@ -1623,13 +1627,16 @@ fn context<'a>(state: &'a State, registrar: &'a Registrar) -> Context<'a> {
     }
 }
 
-/// Keeps what the program offers now; the search's index goes with another. Whether it is another.
+/// Keeps what the program offers now, and by which keys; the search's index goes with another.
+/// Whether it is another.
 fn take_offer(state: &mut State, session: &Session) -> bool {
     let offer = session.offer();
-    if state.offer == offer {
+    let keys = session.shortcuts();
+    if state.offer == offer && Arc::ptr_eq(&state.keys, keys) {
         return false;
     }
     state.offer = offer;
+    state.keys = Arc::clone(keys);
     state.index = None;
     true
 }
@@ -2212,6 +2219,7 @@ mod tests {
     use masonry::theme::default_property_set;
     use masonry::widgets::ButtonPress;
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
+    use serde_json::{Value, json};
 
     use super::{
         BACK, BAR, CELL, CONTENTS_SCROLL, CONTENTS_SHEET, ENGLISH, FORWARD, HEADING_SIZE, HelpRoot,
@@ -2981,6 +2989,43 @@ mod tests {
             !has(&find(&shell, &mut second, "quuxes")),
             "an index before it"
         );
+
+        // The keys in effect are of the offer.
+        let session = shell.open_window();
+        let keys = |shell: &mut Shell, id: &str, settings: Value| {
+            let id = id.to_string();
+            shell.run(session, Invocation { id, settings });
+        };
+        let row = json!({ "command": "view.turn.clockwise" });
+        let given = json!({ "row": row, "keys": "Primary+Shift+F7" });
+        keys(&mut shell, "app.keys.give", given);
+        keys(&mut shell, "app.keys.set", json!({ "id": "standard" }));
+        let page = ifpdf_view_help::KEYBOARD_SHORTCUTS;
+        open(&shell, &mut second, page);
+        let title = said(&mut second.0)[0].clone();
+        let found = |shell: &Shell, window: &mut Window, keys: &str| {
+            find(shell, window, keys).contains(&title)
+        };
+        let shows = |(harness, _): &mut Window, keys: &str| {
+            harness.edit_widget(PAGE, |sheet| {
+                (sheet.widget.items.iter()).any(|item| match item {
+                    Item::Row { cells, .. } => cells.iter().flatten().any(|run| run.text == keys),
+                    _ => false,
+                })
+            })
+        };
+        assert!(!found(&shell, &mut second, "F7"));
+        second.0.mouse_move(Point::new(600.0, 300.0));
+        second.0.mouse_wheel(Vec2::new(0.0, -300.0));
+        let scrolled = top(&mut second);
+        assert!(scrolled < 0.0, "scrolled: {scrolled}");
+        assert!(shows(&mut second, "Ctrl+R") && !shows(&mut second, "Ctrl+Shift+F7"));
+
+        keys(&mut shell, "app.keys.set", json!({ "id": "1" }));
+        round(&shell, &mut second);
+        assert_eq!(top(&mut second), scrolled, "the page stands where it stood");
+        assert!(shows(&mut second, "Ctrl+Shift+F7") && !shows(&mut second, "Ctrl+R"));
+        assert!(found(&shell, &mut second, "F7"));
     }
 
     /// Report 1018: a list's number and its bullet stand on the baseline of their item's first

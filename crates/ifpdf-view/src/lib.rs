@@ -107,6 +107,9 @@ mod reticle;
 mod scene;
 mod settings_window;
 mod shell;
+mod shortcuts_page;
+#[cfg(test)]
+mod shortcuts_tests;
 mod sizes;
 mod store;
 mod surface;

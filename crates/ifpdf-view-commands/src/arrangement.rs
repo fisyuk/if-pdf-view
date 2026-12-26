@@ -598,6 +598,16 @@ pub struct Arrangement {
     /// Reset Layout keeps them. Stored only while there are any.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, bool>,
+    /// The chosen set of keyboard shortcuts, by its id; absent, or
+    /// one that names no set, Standard. The two are kept as they were read, whatever this build
+    /// does not know in them, and read piece by piece ([`crate::Session::key_sets`]). Reset Layout
+    /// keeps them. Stored only while there are any.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub key_set: Value,
+    /// The person's own sets, each with its id, its name and its entries in the order they were
+    /// made: a row and its keys.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub key_sets: Value,
     /// The form stores only choices for `piece`, `around` and `rest_order`: absent in
     /// the older stored forms, whose `off` and `auto` may be the defaults before 2026-12-16
     /// ([`Arrangement::from_json`] drops them once). A mark and not a new `version`: a build
@@ -1163,6 +1173,8 @@ impl Arrangement {
             barcode_popups: barcode_popups_default(),
             extension_settings: BTreeMap::new(),
             extensions: BTreeMap::new(),
+            key_set: Value::Null,
+            key_sets: Value::Null,
             choices_only: true,
             choices_only_all: true,
             modes_parted: true,
@@ -1821,6 +1833,8 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     barcode_popups: a.barcode_popups,
                     extension_settings: std::mem::take(&mut a.extension_settings),
                     extensions: std::mem::take(&mut a.extensions),
+                    key_set: std::mem::take(&mut a.key_set),
+                    key_sets: std::mem::take(&mut a.key_sets),
                     ..Arrangement::defaults(panels)
                 };
                 Ok(())

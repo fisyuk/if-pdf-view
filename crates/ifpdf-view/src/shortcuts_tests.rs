@@ -1,0 +1,1063 @@
+//! Every reader of the keys asks the map in effect:
+//! what the bench presses, the menus, the hints and the help follow the chosen set.
+
+use std::sync::Arc;
+
+use ifpdf_view_commands::{
+    CLOSE_WINDOW, Chord, DRAW_STOP, HAND, INK_ALL, INK_ALONE, INK_ALONE_NEXT, INK_ALONE_PREVIOUS,
+    Invocation, KEYS_DELETE, KEYS_DUPLICATE, KEYS_GIVE, KEYS_RENAME, KEYS_SET, Language, MAGNIFIER,
+    Platform, RowId, STANDARD, Shortcuts, TAPE, TOOL_PICK, TURN_CLOCKWISE, UNITS, chord_text,
+};
+use ifpdf_view_help::{Block, Context, Help};
+use masonry::accesskit::{Live, NodeId, Role, TreeId};
+use masonry::core::keyboard::{Code, Key as Logical, NamedKey};
+use masonry::core::{KeyboardEvent, TextEvent, WidgetId};
+use masonry::widgets::TextInput;
+use masonry_testing::{TestHarness, assert_render_snapshot};
+use serde_json::json;
+
+use crate::frame::tests::{inks_bench, label_id, rest_on, tooltip};
+use crate::frame::{SIDE, bound_chord};
+use crate::menu::{Item, model};
+use crate::settings_window::{self, SettingsRoot};
+use crate::shell::ToolbarEntry;
+use crate::shortcuts_page::{self, FIND, ListedKeys};
+use crate::testing::{self, Bench, Own, acme, chord_strokes, data};
+
+const LANGUAGES: [(&str, &str); 2] = [("en", ""), ("ru", "_russian")];
+
+const SYSTEMS: [Platform; 3] = [Platform::MacOs, Platform::Windows, Platform::Linux];
+
+fn read(text: &str) -> Chord {
+    Chord::read(text).expect("a chord")
+}
+
+/// Gives `row` the keys `keys`, whoever holds them.
+pub(crate) fn give(bench: &mut Bench, row: &RowId, keys: &str) {
+    let settings = json!({ "row": row, "keys": keys, "take": true });
+    bench.run(KEYS_GIVE.as_str(), settings);
+    assert_eq!(bench.message(), None, "{row:?} by {keys}");
+    bench.ran();
+}
+
+fn alone(place: u32) -> RowId {
+    let row = json!({ "command": INK_ALONE.as_str(), "settings": { "place": place } });
+    serde_json::from_value(row).expect("a row")
+}
+
+/// What a press of `keys` in the document window runs.
+fn press(bench: &mut Bench, keys: &str) -> Vec<Invocation> {
+    for event in chord_strokes(read(keys)) {
+        bench.key_event(event);
+    }
+    bench.ran()
+}
+
+/// Test 8: a set chosen acts in every window: the new keys run in both, the old ones in neither; a
+/// held key given to a row of Show Ink Alone runs once. Defects: a window left with the old keys; a
+/// repeat still told by the digit.
+#[test]
+fn a_chosen_set_acts_in_every_window() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    let turn = RowId::command(TURN_CLOCKWISE.as_str());
+    let old = bench.session().shortcuts().row(&turn).expect("a row").keys;
+    let old = old.expect("Standard's").to_string();
+    give(&mut bench, &turn, "Primary+Shift+K");
+    give(&mut bench, &alone(3), "F6");
+    let own = bench.session().key_set().expect("an own set").id;
+    bench.run(KEYS_SET.as_str(), json!({ "id": "standard" }));
+    let first = bench.window();
+    let second = bench.new_window();
+    bench.ran();
+    assert_eq!(press(&mut bench, "Primary+Shift+K"), []);
+    assert_eq!(press(&mut bench, &old), [turn.run()], "Standard's");
+
+    bench.run(KEYS_SET.as_str(), json!({ "id": own }));
+    for window in [second, first] {
+        bench.go_to(window);
+        bench.ran();
+        assert_eq!(press(&mut bench, "Primary+Shift+K"), [turn.run()]);
+        assert_eq!(press(&mut bench, &old), [], "the old keys");
+    }
+    let [down, up] = chord_strokes(read("F6"));
+    let mut held = down.clone();
+    held.repeat = true;
+    for event in [down, held.clone(), held, up] {
+        bench.key_event(event);
+    }
+    assert_eq!(bench.ran(), [alone(3).run()], "held");
+}
+
+/// The chords of the menus of `platform`, with the title each stands by.
+fn in_menus(bench: &mut Bench, platform: Platform) -> Vec<(String, Chord)> {
+    fn walk(items: &[Item], found: &mut Vec<(String, Chord)>) {
+        for item in items {
+            match item {
+                Item::Run { title, chord, .. } => {
+                    found.extend(chord.map(|chord| (title.clone(), chord)));
+                }
+                Item::Submenu { items, .. } => walk(items, found),
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for menu in model(&bench.shell, bench.window, platform) {
+        walk(&menu.items, &mut found);
+    }
+    found
+}
+
+/// The hints of the toolbar and its units, and of the rows of the inks.
+fn hints(bench: &mut Bench) -> [Vec<String>; 2] {
+    let toolbar = (data(bench).toolbar.into_iter())
+        .filter_map(|(_, entry)| match entry {
+            ToolbarEntry::Button(item) => Some(item.tooltip),
+            ToolbarEntry::Units(units) => Some(units.tooltip),
+            _ => None,
+        })
+        .collect();
+    let inks = ["All inks", "Yellow"].map(|name| {
+        let row = label_id(bench, SIDE, name);
+        rest_on(bench, row);
+        let tip = tooltip(bench, row).map(|(text, _)| text);
+        bench.harness.mouse_move((600.0, 300.0));
+        tip.unwrap_or_default()
+            .replace(['\u{2068}', '\u{2069}'], "")
+    });
+    [toolbar, inks.to_vec()]
+}
+
+/// The keys the help shows by `keys` in its two generated pages, and by `{cmd:}` in a written one.
+fn in_help(bench: &Bench, keys: &Shortcuts) -> [Vec<String>; 3] {
+    let written = format!(
+        "# A\n\n{{cmd:{}}}, {{cmd:{}}}.\n",
+        TURN_CLOCKWISE.as_str(),
+        INK_ALL.as_str()
+    );
+    let written = Help::new(&[("en/a.md", written.as_bytes())], &[]);
+    let offer = bench.session().offer();
+    let context = Context {
+        registrar: bench.shell.registrar(),
+        offer: &offer,
+        keys,
+        language: Language::new("en"),
+        platform: keys.platform(),
+        app: "ifPDF View",
+        since: None,
+    };
+    let builtin = Help::builtin();
+    [
+        (builtin, ifpdf_view_help::KEYBOARD_SHORTCUTS),
+        (builtin, ifpdf_view_help::ALL_COMMANDS),
+        (&written, "a"),
+    ]
+    .map(|(help, page)| {
+        let mut spans = Vec::new();
+        for block in help.page(page, &context).blocks {
+            match block {
+                Block::Table { rows, .. } => spans.extend(rows.into_iter().flatten().flatten()),
+                Block::Paragraph(runs) => spans.extend(runs),
+                _ => {}
+            }
+        }
+        let keys = spans.into_iter().filter(|span| span.key);
+        keys.map(|span| span.text).collect()
+    })
+}
+
+/// `all` without one of each of `known`: what `known` does not account for.
+fn beyond(mut all: Vec<String>, known: &[String]) -> Vec<String> {
+    for one in known {
+        if let Some(at) = all.iter().position(|text| text == one) {
+            all.remove(at);
+        }
+    }
+    all
+}
+
+/// Test 9: with a set that clears every row that can be, no Standard's keys act or are shown
+/// anywhere but a fixed row's; keys given then to a row of each kind stand in every place that
+/// shows its keys. Defect: a place left on the declaration.
+#[test]
+fn every_place_asks_the_map() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    let window = bench.window;
+    // Every row that macOS has stands there too, Minimize among those that can be changed.
+    bench.shell.session_mut().set_platform(Platform::Linux);
+    let rows = bench.session().shortcuts().rows().to_vec();
+    for row in rows.iter().filter(|row| row.fixed.is_none()) {
+        let id = KEYS_GIVE.as_str().to_string();
+        let settings = json!({ "row": row.id, "keys": "" });
+        bench.shell.run(window, Invocation { id, settings });
+    }
+    bench.settle();
+    assert_eq!(bench.message(), None);
+    let on = |bench: &mut Bench, platform| {
+        bench.shell.session_mut().set_platform(platform);
+        bench.settle();
+        Arc::clone(bench.session().shortcuts())
+    };
+    let given = [
+        (RowId::command(TURN_CLOCKWISE.as_str()), "Primary+Shift+K"),
+        (RowId::command(UNITS.as_str()), "Primary+Shift+Y"),
+        (RowId::command(INK_ALL.as_str()), "Primary+Shift+J"),
+        (RowId::command(INK_ALONE_NEXT.as_str()), "F6"),
+        (RowId::command(INK_ALONE_PREVIOUS.as_str()), "F7"),
+        (alone(3), "F8"),
+        (RowId::tool(HAND), "F9"),
+        (RowId::check("view.coverage"), "F11"),
+    ];
+
+    // Cleared.
+    let mut before = Vec::new();
+    for platform in SYSTEMS {
+        let keys = on(&mut bench, platform);
+        let fixed: Vec<Chord> = (keys.rows().iter())
+            .filter(|row| row.fixed.is_some())
+            .filter_map(|row| row.standard)
+            .collect();
+        for chord in rows.iter().filter_map(|row| row.standard) {
+            let bound = bound_chord(&bench.shell, chord);
+            assert_eq!(bound, fixed.contains(&chord), "{chord} on {platform:?}");
+        }
+        for (title, chord) in in_menus(&mut bench, platform) {
+            assert!(fixed.contains(&chord), "{title}: {chord} on {platform:?}");
+        }
+        let shown = in_help(&bench, &keys);
+        let standard = |row: &RowId| rows.iter().find(|one| one.id == *row)?.standard;
+        for chord in given.iter().filter_map(|(row, _)| standard(row)) {
+            let text = chord_text(chord, platform);
+            let at = shown.iter().position(|keys| keys.contains(&text));
+            assert_eq!(at, None, "{text} in the help on {platform:?}");
+        }
+        assert_eq!(shown[2], Vec::<String>::new(), "by a command's reference");
+        before.push(shown);
+    }
+    let [toolbar, inks] = hints(&mut bench);
+    for chord in rows.iter().filter_map(|row| row.standard) {
+        let text = format!("({})", chord_text(chord, Platform::Linux));
+        let told = toolbar.iter().find(|hint| hint.contains(&text));
+        assert_eq!(told, None, "{text}");
+    }
+    assert!(inks.iter().all(|hint| !hint.contains("key")), "{inks:?}");
+
+    // Given.
+    for (row, keys) in &given {
+        give(&mut bench, row, keys);
+    }
+    for (platform, before) in SYSTEMS.into_iter().zip(before) {
+        let keys = on(&mut bench, platform);
+        let name = |row: &RowId| {
+            let texts = bench.shell.texts();
+            row.name(texts, &Language::new("en"), platform, "ifPDF View")
+        };
+        let text = |keys: &str| chord_text(read(keys), platform);
+        let named: Vec<_> = (given.iter())
+            .map(|(row, keys)| (name(row), read(keys)))
+            .collect();
+        let menus = in_menus(&mut bench, platform);
+        for (at, (row, _)) in given.iter().enumerate() {
+            assert!(bound_chord(&bench.shell, named[at].1));
+            // Show Ink Alone has no item of its own.
+            if *row != alone(3) {
+                assert!(menus.contains(&named[at]), "{:?}: {menus:?}", named[at]);
+            }
+        }
+        let [listed, commands, written] = in_help(&bench, &keys);
+        let [was_listed, was_commands, _] = before;
+        let mut all: Vec<_> = given.iter().map(|(_, keys)| text(keys)).collect();
+        let mut new = beyond(listed, &was_listed);
+        new.sort();
+        all.sort();
+        assert_eq!(new, all, "Keyboard Shortcuts on {platform:?}");
+        // The page of the commands alone has no tools.
+        let mut new = beyond(commands, &was_commands);
+        new.sort();
+        let tools = ["F9", "F11"].map(text);
+        assert_eq!(new, beyond(all, &tools), "All Commands on {platform:?}");
+        assert_eq!(written, ["Primary+Shift+K", "Primary+Shift+J"].map(text));
+    }
+    let [toolbar, inks] = hints(&mut bench);
+    for keys in ["Primary+Shift+K", "Primary+Shift+Y", "F9"] {
+        let text = format!("({})", chord_text(read(keys), Platform::Linux));
+        let told = toolbar.iter().any(|hint| hint.ends_with(&text));
+        assert!(told, "{text}: {toolbar:?}");
+    }
+    let all = "All inks · key Ctrl+Shift+J; one by one · keys F6 and F7";
+    assert_eq!(inks, [all, "Yellow · key F8: alone"]);
+}
+
+/// Test 10: neither a press of a key nor a refresh makes the map anew, a change of the keys does.
+/// Defect: a map built a frame.
+#[test]
+fn the_map_stays_over_a_press_and_a_refresh() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    let keys = Arc::clone(bench.session().shortcuts());
+    press(&mut bench, "Primary+R");
+    press(&mut bench, "Digit3");
+    bench.shell.poll();
+    bench.settle();
+    assert!(Arc::ptr_eq(&keys, bench.session().shortcuts()));
+    give(&mut bench, &RowId::tool(HAND), "H");
+    assert!(!Arc::ptr_eq(&keys, bench.session().shortcuts()));
+}
+
+/// Test 12: from Settings and from a panel's own window a function key runs its command, a chord
+/// with Primary takes a tool in the front document window; Close Window's own keys close Settings
+/// and its old ones do nothing; a tool's plain letter types in a text field. Defect: routing by
+/// Primary and F1 alone.
+#[test]
+fn own_keys_from_the_other_windows() {
+    let beside = acme::Beside::default();
+    *beside.lock().expect("whole") = Some(vec![acme::number()]);
+    let (registrar, _) = acme::registrar_with(acme::Says::default(), beside);
+    let render = Arc::new(ifpdf_view_drawing::EngineRender);
+    let folder: Option<Own> = None;
+    let mut bench = testing::bench_at("ifPDF View", registrar, render, (1200, 750), 1.0, folder);
+    let units = RowId::command(UNITS.as_str());
+    let hand = RowId::tool(HAND);
+    give(&mut bench, &units, "F6");
+    give(&mut bench, &RowId::tool(MAGNIFIER), "Primary+Shift+K");
+    give(&mut bench, &hand, "H");
+    give(&mut bench, &RowId::command(CLOSE_WINDOW.as_str()), "F8");
+    let picks = |tool: &str| Invocation {
+        id: TOOL_PICK.as_str().to_string(),
+        settings: json!({ "id": tool }),
+    };
+
+    bench.run(acme::WINDOW, json!({}));
+    bench.ran();
+    for (keys, run) in [
+        ("F6", vec![units.run()]),
+        ("Primary+Shift+K", vec![picks(MAGNIFIER)]),
+        ("H", vec![]),
+    ] {
+        for event in chord_strokes(read(keys)) {
+            let mut panel = bench.panel_window(acme::PANEL).expect("it is open");
+            panel.key_event(event);
+        }
+        assert_eq!(bench.ran(), run, "{keys} in a panel's window");
+    }
+
+    bench.run("app.settings", json!({ "tab": "view" }));
+    bench.ran();
+    let in_settings = |bench: &mut Bench, keys: &str| {
+        for event in chord_strokes(read(keys)) {
+            if let Some(mut settings) = bench.settings() {
+                settings.key_event(event);
+            }
+        }
+        bench.ran()
+    };
+    assert_eq!(in_settings(&mut bench, "F6"), [units.run()]);
+    let taken = in_settings(&mut bench, "Primary+Shift+K");
+    assert_eq!(taken, [picks(MAGNIFIER)]);
+    let tool = bench.session().tool(bench.window()).unwrap_or_default();
+    assert_eq!(tool, MAGNIFIER, "in the front document window");
+
+    let mut settings = bench.settings().expect("Settings is open");
+    let over = settings.find("app.overlay", &json!({ "mode": "simple" }))[0];
+    settings.wheel(over, [0.0, -300.0]);
+    let field = settings.find("meter.ppi", &json!({}))[0];
+    settings.click(field);
+    let text = |bench: &mut Bench| {
+        let mut settings = bench.settings().expect("Settings is open");
+        let (harness, _) = settings.parts();
+        let area = harness.focused_widget_id().expect("the field has the keys");
+        let area = harness.get_widget_with_id(area);
+        let area = area.downcast::<masonry::widgets::TextArea<true>>();
+        area.expect("a text area").inner().text().to_string()
+    };
+    let before = text(&mut bench);
+    assert_eq!(in_settings(&mut bench, "H"), []);
+    assert_ne!(text(&mut bench), before, "the letter is typed");
+    assert_eq!(in_settings(&mut bench, "Primary+W"), []);
+    assert!(bench.settings().is_some(), "its old keys");
+    in_settings(&mut bench, "F8");
+    assert!(bench.settings().is_none(), "its own keys");
+}
+
+/// Settings opened on its tab Shortcuts.
+pub(crate) fn open_tab(bench: &mut Bench) {
+    bench.run("app.settings", json!({ "tab": "shortcuts" }));
+    bench.ran();
+}
+
+/// The list as it shows: the captions and the rows with their keys.
+fn listed(bench: &mut Bench) -> Vec<(String, ListedKeys)> {
+    let mut settings = bench.settings().expect("Settings is open");
+    let (_, state) = settings.parts();
+    state.page.as_ref().expect("the tab shows").listed()
+}
+
+fn names(bench: &mut Bench) -> Vec<String> {
+    let rows = listed(bench).into_iter();
+    rows.filter_map(|(name, row)| row.map(|_| name)).collect()
+}
+
+/// The text of the find field, and whether it has the focus.
+fn field(bench: &mut Bench) -> (String, bool) {
+    let mut settings = bench.settings().expect("Settings is open");
+    let (harness, _) = settings.parts();
+    let focused = harness.focused_widget_id();
+    let (area, text) = harness.edit_widget(FIND, |mut field| {
+        let area = TextInput::text_mut(&mut field);
+        (area.ctx.widget_id(), area.widget.text().to_string())
+    });
+    (text, focused == Some(area))
+}
+
+fn in_settings(bench: &mut Bench, keys: &str) -> Vec<Invocation> {
+    for event in chord_strokes(read(keys)) {
+        bench.settings().expect("open").key_event(event);
+    }
+    bench.ran()
+}
+
+/// Test 13: the tab lists the map's rows by its groups, and finds one by a part of its name in
+/// Russian, by a typed key and by a pressed chord, which runs nothing; the field keeps its text and
+/// the focus as the list is built anew. Defects: a row the map has and the list has not; a chord
+/// that runs its command from the field.
+#[test]
+fn the_tab_lists_and_finds() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    open_tab(&mut bench);
+    let map = Arc::clone(bench.session().shortcuts());
+    let all = listed(&mut bench);
+    let shown = |keys: Option<Chord>| keys.map(|chord| chord_text(chord, map.platform()));
+    let rows: Vec<_> = (map.rows().iter())
+        .map(|row| {
+            let texts = bench.shell.texts();
+            let name = (row.id).name(texts, &Language::new("en"), map.platform(), "ifPDF View");
+            (name, Some((shown(row.keys), false)))
+        })
+        .collect();
+    let own: Vec<_> = (all.iter())
+        .filter(|(_, row)| row.is_some())
+        .cloned()
+        .collect();
+    assert_eq!(own, rows);
+    let captions = all.iter().filter(|(_, row)| row.is_none()).count();
+    let mut groups: Vec<_> = map.rows().iter().map(|row| row.group).collect();
+    groups.dedup();
+    assert_eq!(captions, groups.len());
+    assert_eq!(all[0], ("Tools".to_string(), None));
+
+    bench.run("app.language", json!({ "language": "ru" }));
+    bench.ran();
+    let mut settings = bench.settings().expect("open");
+    let (harness, _) = settings.parts();
+    let area = harness.edit_widget(FIND, |mut field| {
+        TextInput::text_mut(&mut field).ctx.widget_id()
+    });
+    assert_ne!(harness.focused_widget_id(), Some(area), "not by itself");
+    harness.render_root().focus_on(Some(area));
+    settings.type_text("По Часовой");
+    assert_eq!(names(&mut bench), ["Повернуть по часовой стрелке"]);
+    assert_eq!(field(&mut bench), ("По Часовой".to_string(), true));
+
+    assert_eq!(in_settings(&mut bench, "Escape"), []);
+    assert_eq!(field(&mut bench), (String::new(), true));
+    assert_eq!(names(&mut bench).len(), rows.len());
+    // By a typed letter of its keys, in any case.
+    bench.settings().expect("open").type_text("z");
+    let magnifier = RowId::tool(MAGNIFIER);
+    let magnifier = magnifier.name(
+        bench.shell.texts(),
+        &Language::new("ru"),
+        map.platform(),
+        "ifPDF View",
+    );
+    assert!(!magnifier.to_lowercase().contains('z'));
+    assert!(names(&mut bench).contains(&magnifier));
+
+    let keys = Chord::read("Primary+R").expect("a chord");
+    assert_eq!(in_settings(&mut bench, "Primary+R"), [], "it runs nothing");
+    let text = chord_text(keys, map.platform());
+    assert_eq!(field(&mut bench), (text, true));
+    assert_eq!(names(&mut bench), ["Повернуть по часовой стрелке"]);
+
+    in_settings(&mut bench, "Escape");
+    bench.settings().expect("open").type_text("qqq");
+    assert_eq!(listed(&mut bench), []);
+    assert_eq!(field(&mut bench), ("qqq".to_string(), true));
+}
+
+/// Test 14: the list scrolled, keys given to a row are set in place: neither the scroll nor the
+/// focus moves, and ↺ brings the first ones back; a row found by its keys stays when it gets others.
+/// Defects: a list built anew at a change; one filtered again by the keys the row no longer has.
+#[test]
+fn keys_change_in_place() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    open_tab(&mut bench);
+    let row = RowId::command(TURN_CLOCKWISE.as_str());
+    let mut settings = bench.settings().expect("open");
+    let cell = {
+        let (harness, state) = settings.parts();
+        let page = state.page.as_ref().expect("the tab shows");
+        let cell = shortcuts_page::cell(harness, page, &row).expect("its row");
+        harness.render_root().focus_on(Some(cell));
+        // The toolkit tells its widgets of the focus with the next event or edit.
+        harness.edit_widget(settings_window::SCROLL, |_| {});
+        cell
+    };
+    settings.settle_all();
+    let place = |bench: &mut Bench| {
+        let mut settings = bench.settings().expect("open");
+        let (harness, _) = settings.parts();
+        let offset = harness.edit_widget(settings_window::SCROLL, |s| s.widget.offset());
+        (offset, harness.focused_widget_id())
+    };
+    let before = place(&mut bench);
+    assert!(before.0 > 0.0, "the cell with the focus scrolled into view");
+    assert_eq!(before.1, Some(cell));
+    let of_row = |bench: &mut Bench| {
+        let (_, row) = (listed(bench).into_iter())
+            .find(|(name, _)| name == "Rotate Clockwise")
+            .expect("its row");
+        row.expect("a row")
+    };
+    let standard = of_row(&mut bench);
+    give(&mut bench, &row, "F6");
+    assert_eq!(of_row(&mut bench), (Some("F6".to_string()), true));
+    assert_eq!(place(&mut bench), before);
+
+    let mut settings = bench.settings().expect("open");
+    let (harness, state) = settings.parts();
+    let back = state.page.as_ref().expect("it shows").back(harness, &row);
+    testing::acme::ask(harness, back, masonry::accesskit::Action::Click);
+    settings.settle_all();
+    let ran = bench.ran();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(of_row(&mut bench), standard);
+    assert_eq!(place(&mut bench).0, before.0);
+
+    // Found by the keys it is about to lose.
+    let mut settings = bench.settings().expect("open");
+    let (harness, _) = settings.parts();
+    let area = harness.edit_widget(FIND, |mut field| {
+        TextInput::text_mut(&mut field).ctx.widget_id()
+    });
+    harness.render_root().focus_on(Some(area));
+    harness.edit_widget(settings_window::SCROLL, |_| {});
+    settings.settle_all();
+    in_settings(&mut bench, "Primary+R");
+    assert_eq!(names(&mut bench), ["Rotate Clockwise"]);
+    wait(&mut bench, &row);
+    assert_eq!(in_settings(&mut bench, "F6"), given(&row, "F6", false));
+    assert_eq!(names(&mut bench), ["Rotate Clockwise"]);
+    assert_eq!(of_row(&mut bench), (Some("F6".to_string()), true));
+    assert_eq!(row_shown(&mut bench, &row), idle());
+}
+
+/// The row's cell, as a screen reader names it, with its strip's text and its buttons.
+fn row_shown(bench: &mut Bench, row: &RowId) -> RowShown {
+    let mut settings = bench.settings().expect("open");
+    let (harness, state) = settings.parts();
+    let page = state.page.as_ref().expect("the tab shows");
+    let shown = page.shown(harness, row);
+    let focused = harness.focused_widget_id();
+    RowShown {
+        waits: shown.waits,
+        strip: shown.strip,
+        focus: match focused {
+            Some(id) if id == shown.cell => "cell",
+            Some(id) if shown.asked == Some(id) => "yes",
+            _ => "elsewhere",
+        },
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct RowShown {
+    /// The text of a cell that waits or asks.
+    waits: Option<String>,
+    strip: Option<String>,
+    focus: &'static str,
+}
+
+/// `widget` pressed as a screen reader does, the focus with it.
+fn click(bench: &mut Bench, widget: WidgetId) {
+    let mut settings = bench.settings().expect("open");
+    let (harness, _) = settings.parts();
+    acme::ask(harness, widget, masonry::accesskit::Action::Click);
+    settings.settle_all();
+}
+
+/// The cell of `row` clicked: it waits.
+pub(crate) fn wait(bench: &mut Bench, row: &RowId) {
+    let mut settings = bench.settings().expect("open");
+    let (harness, state) = settings.parts();
+    let page = state.page.as_ref().expect("the tab shows");
+    let cell = page.shown(harness, row).cell;
+    click(bench, cell);
+}
+
+const WAITS: &str = "Press keys…";
+
+fn waiting(strip: Option<&str>) -> RowShown {
+    RowShown {
+        waits: Some(WAITS.to_string()),
+        strip: strip.map(str::to_string),
+        focus: "cell",
+    }
+}
+
+fn idle() -> RowShown {
+    RowShown {
+        waits: None,
+        strip: None,
+        focus: "cell",
+    }
+}
+
+fn given(row: &RowId, keys: &str, take: bool) -> Vec<Invocation> {
+    let id = KEYS_GIVE.as_str().to_string();
+    let settings = json!({ "row": row, "keys": keys, "take": take });
+    vec![Invocation { id, settings }]
+}
+
+/// Test 15: what a waiting row does with each key, though the chords pressed run commands. Defects:
+/// a key that goes past the wait to its command, or runs what it was just given to while it is held;
+/// the release of a taken Enter that starts the wait
+/// anew; a wait that outlives the focus.
+#[test]
+fn a_row_waits_for_keys() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    bench.shell.session_mut().set_platform(Platform::Linux);
+    open_tab(&mut bench);
+    let row = RowId::tool(HAND);
+    wait(&mut bench, &row);
+    assert_eq!(row_shown(&mut bench, &row), waiting(None));
+
+    // A chord nobody has; Shift with it, first by itself, and the key held.
+    let [press, release] = chord_strokes(read("Primary+Shift+K"));
+    let shift = KeyboardEvent {
+        code: Code::ShiftLeft,
+        key: Logical::Named(NamedKey::Shift),
+        ..press.clone()
+    };
+    let held = KeyboardEvent {
+        repeat: true,
+        ..press.clone()
+    };
+    for event in [shift, held] {
+        bench.settings().expect("open").key_event(event);
+        assert_eq!(bench.ran(), []);
+        assert_eq!(row_shown(&mut bench, &row), waiting(None));
+    }
+    let held = KeyboardEvent {
+        repeat: true,
+        ..press.clone()
+    };
+    bench.settings().expect("open").key_event(press.clone());
+    assert_eq!(bench.ran(), given(&row, "Primary+Shift+K", false));
+    // Held on, the keys just given run nothing; let go and pressed again, they do.
+    bench.settings().expect("open").key_event(held);
+    assert_eq!(bench.ran(), []);
+    bench.settings().expect("open").key_event(release.clone());
+    assert_eq!(bench.ran(), []);
+    assert_eq!(row_shown(&mut bench, &row), idle());
+    assert_eq!(
+        bench.session().shortcuts().row(&row).expect("its row").keys,
+        Some(read("Primary+Shift+K"))
+    );
+
+    // By its place under a Russian layout.
+    wait(&mut bench, &row);
+    for event in chord_strokes(read("H")) {
+        let key = Logical::Character("р".into());
+        bench
+            .settings()
+            .expect("open")
+            .key_event(KeyboardEvent { key, ..event });
+    }
+    assert_eq!(bench.ran(), given(&row, "H", false));
+
+    wait(&mut bench, &row);
+    assert_eq!(in_settings(&mut bench, "Escape"), []);
+    assert_eq!(row_shown(&mut bench, &row), idle());
+
+    // Refused, it waits on; the release of Enter presses nothing.
+    wait(&mut bench, &row);
+    let refusal = |bench: &Bench, keys: &str| {
+        let why = bench.session().shortcuts().refusal(&row, read(keys));
+        let texts = bench.shell.texts();
+        let why = why.expect("refused").text();
+        texts.get(&Language::new("en"), &why, &[]).expect("a text")
+    };
+    for keys in ["Enter", "Space", "Tab", "Alt+K"] {
+        let why = refusal(&bench, keys);
+        assert_eq!(in_settings(&mut bench, keys), [], "{keys}");
+        assert_eq!(row_shown(&mut bench, &row), waiting(Some(&why)), "{keys}");
+    }
+    let [press, release] = chord_strokes(read("Enter"));
+    bench.settings().expect("open").key_event(press);
+    in_settings(&mut bench, "Escape");
+    bench.settings().expect("open").key_event(release);
+    assert_eq!(
+        row_shown(&mut bench, &row),
+        idle(),
+        "Enter let go after the wait"
+    );
+
+    wait(&mut bench, &row);
+    assert_eq!(in_settings(&mut bench, "Backspace"), given(&row, "", false));
+    assert_eq!(row_shown(&mut bench, &row), idle());
+
+    // The focus lost: to a field, to another row, and with the window's keys.
+    wait(&mut bench, &row);
+    let mut settings = bench.settings().expect("open");
+    let (harness, _) = settings.parts();
+    let area = harness.edit_widget(FIND, |mut field| {
+        TextInput::text_mut(&mut field).ctx.widget_id()
+    });
+    harness.render_root().focus_on(Some(area));
+    harness.edit_widget(settings_window::SCROLL, |_| {});
+    settings.settle_all();
+    assert_eq!(row_shown(&mut bench, &row).waits, None);
+    wait(&mut bench, &row);
+    let other = RowId::command(TURN_CLOCKWISE.as_str());
+    wait(&mut bench, &other);
+    assert_eq!(row_shown(&mut bench, &row).waits, None);
+    assert_eq!(row_shown(&mut bench, &other), waiting(None));
+    let mut settings = bench.settings().expect("open");
+    let away = TextEvent::WindowFocusChange(false);
+    settings.parts().0.process_text_event(away);
+    settings.settle_all();
+    assert_eq!(row_shown(&mut bench, &other), idle());
+    assert_eq!(bench.ran(), []);
+}
+
+/// Test 16: keys of another row ask; Use Here by Enter takes them, Escape cancels, another chord is
+/// a new try, and so does ↺ whose first keys another row took. Defects: the focus left nowhere; a
+/// chord that answers the question of the one before it.
+#[test]
+fn taken_keys_ask() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    bench.shell.session_mut().set_platform(Platform::Linux);
+    open_tab(&mut bench);
+    let row = RowId::tool(HAND);
+    let clockwise = RowId::command(TURN_CLOCKWISE.as_str());
+    let standard = |bench: &Bench, row: &RowId| {
+        let row = bench.session().shortcuts().row(row).expect("a row").clone();
+        row.standard.expect("its keys").to_string()
+    };
+    let turn = standard(&bench, &clockwise);
+    let asks = |keys: &str, of: &str| {
+        let keys = chord_text(read(keys), Platform::Linux);
+        RowShown {
+            strip: Some(format!("{keys} belongs to {of}.")),
+            waits: Some(keys),
+            focus: "yes",
+        }
+    };
+    wait(&mut bench, &row);
+    assert_eq!(in_settings(&mut bench, &turn), []);
+    assert_eq!(row_shown(&mut bench, &row), asks(&turn, "Rotate Clockwise"));
+
+    let zoom = standard(&bench, &RowId::tool(MAGNIFIER));
+    assert_eq!(in_settings(&mut bench, &zoom), []);
+    assert_eq!(row_shown(&mut bench, &row), asks(&zoom, "Magnifier"));
+    assert_eq!(in_settings(&mut bench, "Escape"), []);
+    assert_eq!(row_shown(&mut bench, &row), idle());
+
+    wait(&mut bench, &row);
+    in_settings(&mut bench, &turn);
+    assert_eq!(in_settings(&mut bench, "Enter"), given(&row, &turn, true));
+    assert_eq!(row_shown(&mut bench, &row), idle());
+    let keys = |bench: &Bench, row: &RowId| {
+        let row = bench.session().shortcuts().row(row).expect("a row").clone();
+        row.keys.map(|keys| keys.to_string())
+    };
+    assert_eq!(keys(&bench, &row), Some(turn.clone()));
+    assert_eq!(keys(&bench, &clockwise), None);
+
+    // ↺ of the row that lost them.
+    let mut settings = bench.settings().expect("open");
+    let (harness, state) = settings.parts();
+    let back = state
+        .page
+        .as_ref()
+        .expect("it shows")
+        .back(harness, &clockwise);
+    click(&mut bench, back);
+    assert_eq!(bench.ran(), []);
+    assert_eq!(row_shown(&mut bench, &clockwise), asks(&turn, "Hand"));
+    let ran = in_settings(&mut bench, "Enter");
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(keys(&bench, &clockwise), Some(turn));
+    assert_eq!(keys(&bench, &row), None);
+    assert_eq!(row_shown(&mut bench, &clockwise), idle());
+}
+
+/// The bar's drop-down or field, Duplicate, Rename…, Delete.
+fn bar(bench: &mut Bench) -> [WidgetId; 4] {
+    let mut settings = bench.settings().expect("open");
+    let (_, state) = settings.parts();
+    state.page.as_ref().expect("the tab shows").bar()
+}
+
+fn click_bar(bench: &mut Bench, part: usize) -> Vec<Invocation> {
+    let widget = bar(bench)[part];
+    click(bench, widget);
+    bench.ran()
+}
+
+fn asked(bench: &mut Bench) -> Option<[WidgetId; 2]> {
+    let mut settings = bench.settings().expect("open");
+    let (_, state) = settings.parts();
+    state.page.as_ref().expect("the tab shows").asked()
+}
+
+/// The focus, by its place in the bar.
+fn in_bar(bench: &mut Bench) -> Option<usize> {
+    let parts = bar(bench);
+    let mut settings = bench.settings().expect("open");
+    let focused = settings.parts().0.focused_widget_id();
+    parts.iter().position(|part| Some(*part) == focused)
+}
+
+/// Test 19: the bar of the sets: a set chosen in the drop-down, renamed by Enter and by leaving the
+/// field and not by Escape; Delete asks for a set with entries and for an empty one does not.
+/// Defects: a name lost by a click elsewhere, or taken by Escape; work deleted with no question.
+#[test]
+fn the_bar_of_the_sets() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    open_tab(&mut bench);
+    let chosen = |bench: &Bench| bench.session().key_set().map(|set| set.name);
+    let bare = |id: &str| vec![Invocation::bare(id)];
+    let rename = |name: &str| {
+        let id = KEYS_RENAME.as_str().to_string();
+        let settings = json!({ "name": name });
+        vec![Invocation { id, settings }]
+    };
+    give(&mut bench, &RowId::tool(HAND), "H");
+    assert_eq!(chosen(&bench).as_deref(), Some("My Set"));
+
+    assert_eq!(click_bar(&mut bench, 1), bare(KEYS_DUPLICATE.as_str()));
+    assert_eq!(in_bar(&mut bench), Some(1));
+    let copy = chosen(&bench).expect("the copy");
+    assert_ne!(copy, "My Set");
+
+    assert_eq!(click_bar(&mut bench, 2), []);
+    bench.settings().expect("open").type_text("Left");
+    assert_eq!(in_settings(&mut bench, "Escape"), []);
+    assert_eq!(chosen(&bench), Some(copy));
+    assert_eq!(in_bar(&mut bench), Some(0), "the drop-down again");
+    click_bar(&mut bench, 2);
+    bench.settings().expect("open").type_text("Left");
+    assert_eq!(in_settings(&mut bench, "Enter"), rename("Left"));
+    assert_eq!(chosen(&bench).as_deref(), Some("Left"));
+    assert_eq!(in_bar(&mut bench), Some(0));
+    click_bar(&mut bench, 2);
+    bench.settings().expect("open").type_text("Right");
+    let mut settings = bench.settings().expect("open");
+    let (harness, _) = settings.parts();
+    let area = harness.edit_widget(FIND, |mut field| {
+        TextInput::text_mut(&mut field).ctx.widget_id()
+    });
+    harness.render_root().focus_on(Some(area));
+    harness.edit_widget(settings_window::SCROLL, |_| {});
+    settings.settle_all();
+    assert_eq!(bench.ran(), rename("Right"));
+    assert_eq!(chosen(&bench).as_deref(), Some("Right"));
+    assert_eq!(
+        field(&mut bench),
+        (String::new(), true),
+        "the focus where it went"
+    );
+
+    // The list by its keys: the set above the chosen one, then Standard past a caption.
+    let set = |id: &str| {
+        let settings = json!({ "id": id });
+        let id = KEYS_SET.as_str().to_string();
+        vec![Invocation { id, settings }]
+    };
+    let mine = bench.session().key_sets()[0].id.clone();
+    let choose = |bench: &mut Bench, keys: &[&str]| {
+        let choice = bar(bench)[0];
+        let mut settings = bench.settings().expect("open");
+        settings.parts().0.render_root().focus_on(Some(choice));
+        in_settings(bench, "Space");
+        let ran = keys.iter().map(|keys| in_settings(bench, keys));
+        ran.last().expect("a key")
+    };
+    assert_eq!(choose(&mut bench, &["Up", "Enter"]), set(&mine));
+    assert_eq!(chosen(&bench).as_deref(), Some("My Set"));
+    assert_eq!(in_bar(&mut bench), Some(0));
+
+    assert_eq!(click_bar(&mut bench, 3), []);
+    assert!(asked(&mut bench).is_some());
+    assert_eq!(in_settings(&mut bench, "Escape"), []);
+    assert_eq!(asked(&mut bench), None);
+    assert_eq!(in_bar(&mut bench), Some(3));
+    click_bar(&mut bench, 3);
+    let [yes, _] = asked(&mut bench).expect("the question");
+    click(&mut bench, yes);
+    assert_eq!(bench.ran(), bare(KEYS_DELETE.as_str()));
+    assert_eq!(chosen(&bench), None);
+    assert_eq!(asked(&mut bench), None);
+    assert_eq!(in_bar(&mut bench), Some(0));
+    // Nothing of Standard is renamed or deleted.
+    for part in [2, 3] {
+        let widget = bar(&mut bench)[part];
+        let mut settings = bench.settings().expect("open");
+        let (harness, _) = settings.parts();
+        let widget = harness.get_widget_with_id(widget);
+        assert!(widget.ctx().is_disabled(), "{part}");
+    }
+
+    let right = bench.session().key_sets()[0].id.clone();
+    assert_eq!(choose(&mut bench, &["Down", "Enter"]), set(&right));
+    assert_eq!(choose(&mut bench, &["Up", "Enter"]), set(STANDARD));
+    click_bar(&mut bench, 1);
+    assert!(!bench.session().key_set().expect("a copy").filled);
+    assert_eq!(click_bar(&mut bench, 3), bare(KEYS_DELETE.as_str()));
+    assert_eq!(asked(&mut bench), None);
+}
+
+/// The tab in `language` with the keys of Linux, whatever system the test runs on: the pictures'
+/// font has no signs of macOS.
+fn pictured(language: &str) -> Bench {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    bench.shell.session_mut().set_platform(Platform::Linux);
+    bench.run("app.language", json!({ "language": language }));
+    open_tab(&mut bench);
+    bench
+}
+
+/// The tab in English and in Russian, for a person to look at.
+#[test]
+fn the_tab_pictured() {
+    for (language, tail) in LANGUAGES {
+        let mut bench = pictured(language);
+        let mut settings = bench.settings().expect("open");
+        let (harness, _) = settings.parts();
+        let name = format!("settings_16_shortcuts{tail}");
+        assert_render_snapshot!(harness, &name);
+    }
+}
+
+/// The tab as a row waits, as it asks about taken keys, and with the list of the sets open.
+#[test]
+fn the_states_of_the_tab_pictured() {
+    let picture = |bench: &mut Bench, name: &str| {
+        let mut settings = bench.settings().expect("open");
+        let (harness, _) = settings.parts();
+        assert_render_snapshot!(harness, name);
+    };
+    for (language, tail) in LANGUAGES {
+        let mut bench = pictured(language);
+        give(&mut bench, &RowId::tool(HAND), "H");
+        wait(&mut bench, &RowId::tool(TAPE));
+        let name = |state: &str| format!("settings_{state}{tail}");
+        picture(&mut bench, &name("17_shortcuts_waiting"));
+        in_settings(&mut bench, "Primary+R");
+        picture(&mut bench, &name("18_shortcuts_taken"));
+        in_settings(&mut bench, "Escape");
+        let choice = bar(&mut bench)[0];
+        let mut settings = bench.settings().expect("open");
+        settings.parts().0.render_root().focus_on(Some(choice));
+        in_settings(&mut bench, "Space");
+        picture(&mut bench, &name("19_shortcuts_sets"));
+    }
+}
+
+/// Test 20: what a screen reader hears of the tab: a cell, ↺, a caption, a fixed row with its
+/// reason, and the strip, which is told as it comes.
+#[test]
+fn the_names_of_the_tab() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    bench.shell.session_mut().set_platform(Platform::Linux);
+    open_tab(&mut bench);
+    let clockwise = RowId::command(TURN_CLOCKWISE.as_str());
+    let first = bench
+        .session()
+        .shortcuts()
+        .of_command(TURN_CLOCKWISE.as_str());
+    let first = chord_text(first.expect("its keys"), Platform::Linux);
+    give(&mut bench, &clockwise, "F6");
+    let mut settings = bench.settings().expect("open");
+    let (harness, state) = settings.parts();
+    let page = state.page.as_ref().expect("the tab shows");
+    let [cell, back] = [
+        page.shown(harness, &clockwise).cell,
+        page.back(harness, &clockwise),
+    ];
+    let hand = page.shown(harness, &RowId::tool(HAND)).cell;
+    assert_eq!(
+        heard(harness, cell),
+        (Role::Button, "Rotate Clockwise, F6".to_string())
+    );
+    let said = format!("Rotate Clockwise, back to {first}");
+    assert_eq!(heard(harness, back), (Role::Button, said));
+    assert_eq!(
+        heard(harness, hand),
+        (Role::Button, "Hand, no keys".to_string())
+    );
+    let caption = page.widgets().next().expect("a caption");
+    assert_eq!(
+        heard(harness, caption),
+        (Role::Heading, "Tools".to_string())
+    );
+
+    let stop = RowId::command(DRAW_STOP.as_str());
+    let fixed = page.widget(&stop);
+    let (role, said) = heard(harness, fixed);
+    assert_eq!((role, said.as_str()), (Role::Group, "Stop Drawing, Esc"));
+    let tree = harness.access_tree();
+    let node = tree
+        .state()
+        .node_by_tree_local_id(NodeId::from(fixed), TreeId::ROOT);
+    let why = node
+        .expect("a node")
+        .data()
+        .description()
+        .map(str::to_string);
+    assert!(why.is_some_and(|why| why.starts_with("Esc stops drawing")));
+
+    let waits = wait_named(&mut bench, &clockwise);
+    let said = "Rotate Clockwise, press keys".to_string();
+    assert_eq!(waits, (Role::Button, said));
+    in_settings(&mut bench, "Z");
+    let mut settings = bench.settings().expect("open");
+    let (harness, _) = settings.parts();
+    harness.redraw();
+    let mut lives = Vec::new();
+    let mut nodes = vec![harness.access_tree().state().root()];
+    while let Some(node) = nodes.pop() {
+        nodes.extend(node.children());
+        if node.data().live() == Some(Live::Polite) {
+            lives.extend(
+                node.data()
+                    .value()
+                    .or(node.data().label())
+                    .map(str::to_string),
+            );
+        }
+    }
+    assert!(lives.contains(&"Z belongs to Magnifier.".to_string()));
+}
+
+/// The cell of the row `id` as a screen reader hears it while the row waits.
+fn wait_named(bench: &mut Bench, id: &RowId) -> (Role, String) {
+    wait(bench, id);
+    let mut settings = bench.settings().expect("open");
+    let (harness, state) = settings.parts();
+    let page = state.page.as_ref().expect("the tab shows");
+    let cell = page.shown(harness, id).cell;
+    heard(harness, cell)
+}
+
+/// The role and the name of a widget.
+#[track_caller]
+fn heard(harness: &mut TestHarness<SettingsRoot>, id: WidgetId) -> (Role, String) {
+    harness.redraw();
+    let tree = harness.access_tree();
+    let node = (tree.state()).node_by_tree_local_id(NodeId::from(id), TreeId::ROOT);
+    let node = node.expect("an accessibility node");
+    let label = node.data().label().unwrap_or_default().to_string();
+    (node.data().role(), label)
+}

@@ -745,8 +745,17 @@ layers-unfold = Unfold { $layer }
 layers-fold-outside = Fold the layers not in the file's layer list
 layers-unfold-outside = Unfold the layers not in the file's layer list
 inks-all = All inks
-inks-alone-key = { $ink } · key { $place }: alone
-inks-all-key = All inks · key 0; one by one · keys . and ,
+inks-alone-key = { $ink } · key { $key }: alone
+inks-all-key = All inks{ $all ->
+        [none] {""}
+       *[other] {" "}· key { $all }
+    }{ $step ->
+        [none] {""}
+       *[other] { $both ->
+            [true] ; one by one · keys { $step } and { $previous }
+           *[other] ; one by one · key { $step }
+        }
+    }
 inks-hide = Hide { $ink }
 inks-show = Show { $ink }
 inks-not-on-page = Not on page { $page }
@@ -1141,6 +1150,10 @@ error-command-output = The command “{ $id }” gave an output that cannot be s
 error-command-panicked = The command “{ $id }” failed inside: { $message }.
 error-command-window = The command “{ $id }” needs a window.
 error-command-reserved = The hot key { $chord } of “{ $id }” belongs to the menus of the systems.
+error-keys-refused = The keys { $keys } cannot be given to “{ $row }”.
+error-keys-taken = The keys { $keys } belong to “{ $taken }”.
+error-keys-unknown = There is no command, set or key “{ $what }”.
+error-keys-ready = A ready set of keys is not renamed or deleted.
 error-panel-unknown = There is no panel “{ $id }” of that kind.
 error-tool-unknown = There is no tool “{ $id }”.
 error-tool-unavailable = The tool “{ $id }” is unavailable now.
@@ -1559,6 +1572,7 @@ settings-tab-log = Log
 settings-tab-updates = Updates
 settings-tab-memory = Memory
 settings-tab-methods = Printing Methods
+settings-tab-shortcuts = Shortcuts
 settings-tab-extensions = Extensions
 settings-tab-dxf = DXF
 settings-note-methods = What a method brings to the inks printed by it, where neither you nor the file nor the host says otherwise. A method you pick for an ink yourself goes over the file and the host.
@@ -1604,6 +1618,57 @@ settings-reticle = Reticle:
 reticle-chevron = Chevron
 reticle-crosshair = Crosshair
 reticle-note = Chevron also estimates a type size by a capital's height
+command-app-keys-set = Keyboard Shortcut Set
+    .description = Choose the set of keyboard shortcuts for every window.
+command-app-keys-duplicate = Duplicate Shortcut Set
+    .description = Make a copy of the chosen set of keyboard shortcuts and choose it.
+command-app-keys-rename = Rename Shortcut Set
+    .description = Give your chosen set of keyboard shortcuts another name.
+command-app-keys-delete = Delete Shortcut Set
+    .description = Delete your chosen set of keyboard shortcuts and return to the standard one.
+command-app-keys-give = Change Keyboard Shortcut
+    .description = Give a command or a tool other keys, or none.
+command-app-keys-back = Restore Keyboard Shortcut
+    .description = Give a command or a tool its first keys back.
+keys-my-set = My Set
+keys-standard = Standard
+# The name of a command's row with one more hot key of it: "Previous View, second keys".
+keys-more = { $name }, { $slot ->
+        [second] second keys
+       *[other] keys { $slot }
+    }
+keys-refused-stop = Esc stops drawing and ends whatever is going on.
+keys-refused-minimize = macOS minimizes a window with these keys.
+keys-refused-windows = View and the system work the windows with this key.
+keys-refused-alt = This key holds the magnifier, opens the menus and types characters.
+keys-refused-editing = These keys edit text in fields.
+keys-refused-system = These keys belong to the system.
+keys-refused-typing = On many keyboards Ctrl+Alt types characters.
+keys-refused-unknown = View does not know this key.
+# The bar of the sets, over the list.
+keys-sets-label = Set:
+keys-sets = Shortcut Set
+keys-sets-ready = Ready sets
+keys-sets-own = Your sets
+keys-sets-duplicate = Duplicate
+keys-sets-rename = Rename…
+keys-sets-delete = Delete
+keys-sets-delete-ask = Delete { $name }?
+keys-sets-name = Set Name
+keys-find = Find a command or press its keys
+keys-nothing = No command has this name or these keys.
+keys-set = Set…
+keys-waiting = Press keys…
+keys-cell-waiting = { $row }, press keys
+# Under the row that is given another command's keys.
+keys-taken = { $keys } belongs to { $taken }.
+keys-use = Use Here
+keys-cancel = Cancel
+# What a screen reader calls a row's cell with its keys, and its button that brings the first ones back.
+keys-cell = { $row }, { $keys }
+keys-cell-none = { $row }, no keys
+keys-back = { $row }, back to { $keys }
+keys-back-none = { $row }, back to no keys
 command-app-wheel = Mouse Wheel
     .description = Set what the mouse wheel does alone, with Shift and with ⌘ or Ctrl: move the page up and down, left and right, or zoom.
 settings-wheel = Wheel:

@@ -82,6 +82,8 @@ pub(crate) enum Signal {
     Menu(String),
     /// A chord taken from the field in use before Masonry saw its key (`Driver::takes_key`).
     Key(ifpdf_view_commands::Chord, ifpdf_view_commands::KeyEvent),
+    /// A key the Settings window's tab Shortcuts took the same way.
+    Heard(crate::shortcuts_page::Heard),
     /// Whether the keys of the window go to a text field (`Application::in_text`).
     InText,
     /// The window got this size: whether it is short of its least (`Application::whole`).
@@ -1729,12 +1731,9 @@ impl Driver {
                     let shown = focused.and_then(|focused| self.kinds.menu_window(focused));
                     let shows = self.platform != Platform::MacOs || shown == Some(window);
                     if shows && self.menus.is_installed(window) {
-                        // The Help window keeps three keys for itself.
-                        let helps = focused.is_some_and(|id| self.kinds.fields(id) == Fields::Help);
-                        let menus = if helps && self.platform == Platform::MacOs {
-                            crate::menu::without_help_keys(data.menus)
-                        } else {
-                            data.menus
+                        let menus = match focused.filter(|_| self.platform == Platform::MacOs) {
+                            Some(front) => self.of_front(front, data.menus),
+                            None => data.menus,
                         };
                         self.menus.update(window, &menus);
                     }
@@ -1986,7 +1985,8 @@ impl Driver {
                 let Some(state) = self.settings.get_mut(&id) else {
                     return;
                 };
-                let run = crate::settings_window::act(state, widget, action);
+                let root = ctx.render_root(id);
+                let run = crate::settings_window::act(root, state, widget, action);
                 crate::settings_window::into_view(ctx.render_root(id), state);
                 if let Some(run) = run {
                     let command = run.id.clone();
@@ -2133,6 +2133,11 @@ impl Driver {
     ) -> Option<(WindowId, Signal)> {
         let id = *self.handles.get(&handle)?;
         let event = ui_events_winit::keyboard::from_winit_keyboard_event(key.clone(), modifiers);
+        let settings = self.settings.get(&id);
+        if let Some(heard) = settings.and_then(|state| crate::settings_window::hears(state, &event))
+        {
+            return Some((id, Signal::Heard(heard)));
+        }
         let bound = |chord| frame::bound_chord(&self.shell, chord);
         let (chord, key) = match self.kinds.fields(id) {
             Fields::Document => frame::takes_key(self.frames.get(&id)?, &event, bound)?,
@@ -2919,8 +2924,8 @@ impl Driver {
                 self.settings.insert(id, state);
                 (
                     crate::settings_window::title(texts, &language),
-                    crate::settings_window::SIZE,
-                    crate::settings_window::MIN_SIZE,
+                    crate::settings_window::size(self.shell.session()),
+                    crate::settings_window::size(self.shell.session()),
                     crate::settings_window::WINDOW,
                     root.erased(),
                 )
@@ -3087,9 +3092,9 @@ impl Driver {
         }
     }
 
-    /// A key no widget of an application window took: a Primary chord the registry binds runs as
-    /// its command (Windows, Linux), every other key goes to the window's widgets; Escape alone
-    /// closes the About window.
+    /// A key no widget of an application window took: a chord with Primary or Control, or of a
+    /// function key, that the map in effect binds runs as its command, every other key goes to the
+    /// window's widgets; Escape alone closes the About window.
     fn app_key(&mut self, id: WindowId, event: &TextEvent, ctx: &mut DriverCtx<'_>) {
         let TextEvent::Keyboard(key) = event else {
             return;
@@ -3122,9 +3127,8 @@ impl Driver {
             .key(id, chord, |chord| frame::bound_chord(shell, chord))
         {
             KeyRoute::Command => {
-                let Some(command) = (self.shell.registrar().registry().by_chord(chord))
-                    .map(|spec| spec.id.as_str().to_string())
-                else {
+                let run = self.shell.session().shortcuts().run_of(chord);
+                let Some(command) = run.map(|run| run.id.clone()) else {
                     return;
                 };
                 self.run_from(
@@ -3465,12 +3469,18 @@ impl Driver {
         if let Some(window) = self.kinds.menu_window(id)
             && self.menus.is_installed(window)
         {
-            let mut model = crate::menu::model(&self.shell, window, self.platform);
-            if self.kinds.fields(id) == Fields::Help {
-                model = crate::menu::without_help_keys(model);
-            }
+            let model = crate::menu::model(&self.shell, window, self.platform);
+            let model = self.of_front(id, model);
             self.menus.update(window, &model);
         }
+    }
+
+    /// The menu bar's `menus` as macOS has them with the window `front` in front.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn of_front(&self, front: WindowId, menus: Vec<crate::menu::Menu>) -> Vec<crate::menu::Menu> {
+        let state = self.settings.get(&front);
+        let takes = state.is_some_and(crate::settings_window::takes_keys);
+        crate::menu::of_front(menus, self.kinds.fields(front), takes)
     }
 
     /// The menus of a document window installed: on macOS its model for the one menu bar; on Windows
@@ -3845,6 +3855,12 @@ impl AppDriver for Driver {
                     }
                     Fields::Nobody => {}
                 },
+                Signal::Heard(heard) => {
+                    let run = self.settings.get_mut(&id).and_then(|state| {
+                        crate::settings_window::heard(ctx.render_root(id), state, heard)
+                    });
+                    self.run_asked(id, run, ctx);
+                }
 
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 Signal::Menu(item) => match self.menus.resolve(&item) {

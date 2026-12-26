@@ -69,6 +69,7 @@ impl Index {
         let english = Context {
             registrar: cx.registrar,
             offer: cx.offer,
+            keys: cx.keys,
             language: ifpdf_view_commands::Language::ENGLISH,
             platform: cx.platform,
             app: cx.app,

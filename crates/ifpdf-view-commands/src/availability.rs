@@ -359,6 +359,7 @@ impl Session {
         self.listing.lacking.absent = answers.absent;
         // Another reason of one unavailable still is what its guest refuses by.
         self.tell_switches();
+        self.remake_shortcuts();
         true
     }
 

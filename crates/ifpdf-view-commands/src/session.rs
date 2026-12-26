@@ -94,6 +94,8 @@ pub(crate) mod geometry;
 pub(crate) mod given;
 #[path = "held_frame.rs"]
 pub(crate) mod held_frame;
+#[path = "key_sets.rs"]
+pub(crate) mod key_sets;
 #[path = "letters.rs"]
 pub(crate) mod letters;
 #[path = "meter.rs"]
@@ -491,6 +493,11 @@ pub struct Session {
     /// The arrangement a new window starts with: the store's at start, then the one last
     /// changed in any window.
     start: Arrangement,
+    /// The system whose keys are in effect, the rows a key can run, and the map of the two with the
+    /// chosen set, made anew only as one of them changes.
+    platform: crate::Platform,
+    declared_keys: Arc<crate::shortcuts::Declared>,
+    shortcuts: Arc<crate::Shortcuts>,
     /// An arrangement changed since the last [`Session::take_arrangement_change`].
     changed: bool,
     /// The file information of each open document.
@@ -661,6 +668,9 @@ impl Session {
             reads: Vec::new(),
             frames: HashMap::new(),
             start: Arrangement::defaults(&[]),
+            platform: crate::Platform::current(),
+            declared_keys: Arc::default(),
+            shortcuts: Arc::default(),
             changed: false,
             info: HashMap::new(),
             shared: Default::default(),
@@ -1744,6 +1754,8 @@ impl Session {
         // The store is read after the extensions registered: a built-in one's settings come from
         // the keys it kept before, once and here alone.
         self.settings_from_before();
+        self.remake_shortcuts();
+        self.tell_unread_keys();
     }
 
     /// The arrangement a new window starts with.
