@@ -730,8 +730,8 @@ pub(crate) fn entry_list(
 
 /// An item of a tool's bar, built as in a row: its `Press` takes the focus as masonry's `Button`
 /// does. Elsewhere they stay out of the Tab order: `frame::refocus`
-/// gives the focus back to a text area and a choice from a list alone, so a
-/// focusable button in rows that Tab's command makes anew would lose it.
+/// gives the focus back to a text area, a choice from a list and a row
+/// alone, so a focusable button in rows that Tab's command makes anew would lose it.
 pub(crate) fn bar_item(
     texts: &Texts,
     item: &Content,
@@ -1771,7 +1771,9 @@ pub(crate) fn build(
                 )
                 .tree(tree.map(|tree| (tree.level, tree.expanded)))
                 .hover(hover.is_some())
-                .grows(says.is_some() || button),
+                .grows(says.is_some() || button)
+                // A tree waits for the keys that fold it too.
+                .keys(run.is_some() && tree.is_none()),
             );
             bound.push((
                 row.id(),

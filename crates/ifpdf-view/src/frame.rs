@@ -36,7 +36,8 @@ use masonry::core::keyboard::{Code, Key as Logical, KeyState};
 use masonry::core::{
     AccessCtx, ActionCtx, ChildrenIds, CollectionWidget, ErasedAction, EventCtx, KeyboardEvent,
     LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerEvent, PropertiesMut, PropertiesRef,
-    RegisterCtx, SubwindowType, TextEvent, Widget, WidgetId, WidgetMut, WidgetPod, WidgetTag,
+    QueryCtx, RegisterCtx, Subwindow, SubwindowType, TextEvent, Widget, WidgetId, WidgetMut,
+    WidgetPod, WidgetRef, WidgetTag, find_widget_under_pointer,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Line, Point, Rect, Size, Stroke};
@@ -62,7 +63,7 @@ use crate::widgets::elided::Elided;
 use crate::widgets::graph::{GraphAct, GraphView};
 use crate::widgets::handle::{Dragged, Handle};
 use crate::widgets::icon::{IconButton, Pressed};
-use crate::widgets::ink_row::{Cells, Meter, ROW, RowClick, hold_click};
+use crate::widgets::ink_row::{Cells, Meter, PressedAgain, ROW, RowAct, SecondPress, hold_click};
 use crate::widgets::menu_bar::{MenuBar, Picked, Row, bar_menus, bar_rows};
 use crate::widgets::navigator::{NavigatorView, ZoomSlider};
 use crate::widgets::notice::{Notice, NoticeShown};
@@ -187,6 +188,8 @@ pub(crate) struct FrameRoot {
     /// The row whose click is held back until the field the press leaves has given its text,
     /// shared with [`FrameState`].
     clicked: Rc<Cell<Option<WidgetId>>>,
+    /// Shared with [`FrameState`].
+    second: Rc<SecondPress>,
     /// The document surface, and the center's place at the last layout.
     surface: WidgetId,
     center_at: Option<Point>,
@@ -278,7 +281,7 @@ impl FrameRoot {
 }
 
 impl Widget for FrameRoot {
-    type Action = masonry::core::NoAction;
+    type Action = PressedAgain;
 
     /// Keeps the widget of a column a pointer is let go on: its action comes right after.
     fn on_pointer_event(
@@ -502,6 +505,21 @@ impl Widget for FrameRoot {
         );
     }
 
+    fn as_subwindow(&mut self) -> Option<&mut dyn Subwindow> {
+        Some(self)
+    }
+
+    fn find_widget_under_pointer<'c>(
+        &'c self,
+        ctx: QueryCtx<'c>,
+        pos: Point,
+    ) -> Option<WidgetRef<'c, dyn Widget>> {
+        if self.second.hides() {
+            return None;
+        }
+        find_widget_under_pointer(self, ctx, pos)
+    }
+
     fn accessibility_role(&self) -> Role {
         Role::GenericContainer
     }
@@ -540,6 +558,21 @@ impl Widget for FrameRoot {
 
     fn make_trace_span(&self, id: WidgetId) -> Span {
         trace_span!("FrameRoot", id = id.trace())
+    }
+}
+
+/// Sees the second press of a double click on a row before the widget now under the pointer
+/// ([`SecondPress`]).
+impl Subwindow for FrameRoot {
+    fn capture_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        if let Some(again) = self.second.capture(event) {
+            ctx.submit_action::<PressedAgain>(again);
+        }
     }
 }
 
@@ -609,6 +642,8 @@ pub(crate) struct FrameState {
     /// The row whose click is yet to come, shared with the root: until it does, a refresh
     /// leaves the row's part as shown.
     clicked: Rc<Cell<Option<WidgetId>>>,
+    /// The second press of a double click on a row, shared with the root.
+    second: Rc<SecondPress>,
     /// The part a press holds shows less than the shell gave it: a release off
     /// the control runs nothing and asks for no refresh, so [`wake`] asks for one.
     waits: bool,
@@ -642,6 +677,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
     let drag = Rc::new(Cell::new(None));
     let side_rect = Rc::new(Cell::new(Rect::ZERO));
     let clicked = Rc::new(Cell::new(None));
+    let second = Rc::new(SecondPress::default());
     let drawer_handle = NewWidget::new(Handle::new(BOUNDARY - 1.5));
     let side_handle = NewWidget::new(Handle::new(1.5));
     let mut bound = vec![
@@ -706,6 +742,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         side_rect: side_rect.clone(),
         released: None,
         clicked: clicked.clone(),
+        second: second.clone(),
         surface,
         center_at: None,
     };
@@ -731,6 +768,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         field: Cell::new(None),
         typed: Cell::new(false),
         clicked,
+        second,
         language: content::language(),
         waits: false,
         focused: Cell::new(None),
@@ -1041,6 +1079,7 @@ pub(crate) fn refresh(
     state: &mut FrameState,
 ) -> Option<Invocation> {
     content::set_language(shown.language.clone());
+    state.second.brought(shown.brought.as_ref());
     let picking = state.picker.widget().is_some();
     if shown.language != state.language {
         // a language change rebuilds every part, as at the first refresh, and the
@@ -1084,7 +1123,8 @@ pub(crate) fn refresh(
     let place = (last.as_ref())
         .filter(|_| held.is_none() && state.typed.replace(false))
         .and_then(|last| focused_place(tree, state, last, tree.focused()?))
-        .or_else(|| focused_choice(tree, state, last.as_ref()?, held, tree.focused()?));
+        .or_else(|| focused_choice(tree, state, last.as_ref()?, held, tree.focused()?))
+        .or_else(|| focused_row(state, last.as_ref()?, held, tree.focused()?));
     let swatch = (tree.pressed()).filter(|id| {
         let swatch = |(_, of, bound): &(Part, WidgetId, Bound)| {
             of == id && matches!(bound, Bound::Swatch(_))
@@ -1552,6 +1592,8 @@ enum At {
     /// its rows run, and how many alike stand before it, so that the focus never goes to a
     /// neighbor.
     Choice(Option<String>, usize),
+    /// A row, by the command it runs, and how many that run the same stand before it.
+    Row(Invocation, usize),
 }
 
 /// Where the focus was at the press on a swatch: the widget, and in a panel its place there with the
@@ -1667,6 +1709,44 @@ fn focused_choice(
     })
 }
 
+/// The place of the row `focused`, as [`focused_choice`]: its own command, or a job's end, makes its
+/// list anew.
+fn focused_row(
+    state: &FrameState,
+    last: &FrameShown,
+    held: Option<Part>,
+    focused: WidgetId,
+) -> Option<Place> {
+    let (part, panel, bound) = (panels(state, last).into_iter()).find(|(part, _, bound)| {
+        Some(*part) != held && bound.iter().any(|(id, _)| *id == focused)
+    })?;
+    let runs = rows(&bound);
+    let (_, run) = runs.iter().find(|(id, _)| *id == focused)?;
+    let before = runs.iter().take_while(|(id, _)| *id != focused);
+    let before = before.filter(|(_, of)| of == run).count();
+    Some(Place {
+        part,
+        panel,
+        widget: focused,
+        at: At::Row((*run).clone(), before),
+    })
+}
+
+/// The rows among `bound` that run a command, in its order, each with the command.
+fn rows(bound: &[(WidgetId, Bound)]) -> Vec<(WidgetId, &Invocation)> {
+    let row = |(id, bound)| match bound {
+        &Bound::Row {
+            run: Some(ref run), ..
+        } => Some((id, run)),
+        _ => None,
+    };
+    bound
+        .iter()
+        .map(|(id, bound)| (*id, bound))
+        .filter_map(row)
+        .collect()
+}
+
 /// What F1 asks the help for, a reference the help resolves: the panel, a side
 /// section or the drawer, that holds the keyboard focus; else the Quality Control check that is
 /// on, `check`; else the current tool; with no document window, `front` none, Start. The focus is
@@ -1724,6 +1804,14 @@ fn refocus(tree: &mut (impl Tree + Focus), state: &FrameState, shown: &FrameShow
                 && tree.focus(choice)
             {
                 state.given_back.set(Some(choice));
+            }
+        }
+        At::Row(run, before) => {
+            let mut alike = rows(&bound).into_iter().filter(|(_, of)| *of == run);
+            if let Some((row, _)) = alike.nth(*before)
+                && tree.focus(row)
+            {
+                state.given_back.set(Some(row));
             }
         }
     }
@@ -2425,6 +2513,9 @@ pub(crate) fn input_of(
     widget: WidgetId,
     action: ErasedAction,
 ) -> Option<Input> {
+    if let Some(PressedAgain(run)) = action.downcast_ref() {
+        return Some(Input::Again(run.clone()));
+    }
     if widget == state.zoom || widget == state.page {
         return field_input(state, widget, action);
     }
@@ -2554,25 +2645,38 @@ pub(crate) fn input_of(
             context,
             hover,
         }) => {
-            let click = action.downcast::<RowClick>().ok()?;
             // A row's hover: `enter` as the pointer comes onto it,
             // `leave` as it goes off.
             // The `leave` of a row other than the one entered last comes after that one's
             // `enter`: it would take the newer row's drawing away, so it runs nothing.
-            if let Some(on) = click.hover {
-                let hover = hover?;
-                let mut hovered = state.hovered.borrow_mut();
-                if on {
-                    *hovered = Some((widget, hover.leave));
-                    return Some(Input::Hover(hover.enter));
+            let click = match *action.downcast::<RowAct>().ok()? {
+                RowAct::Click(click) => click,
+                RowAct::Hover(on) => {
+                    let hover = hover?;
+                    let mut hovered = state.hovered.borrow_mut();
+                    if on {
+                        *hovered = Some((widget, hover.leave));
+                        return Some(Input::Hover(hover.enter));
+                    }
+                    let (_, leave) = hovered.take_if(|(row, _)| *row == widget)?;
+                    return Some(Input::Hover(leave));
                 }
-                let (_, leave) = hovered.take_if(|(row, _)| *row == widget)?;
-                return Some(Input::Hover(leave));
-            }
+                RowAct::Focused => {
+                    if state.given_back.take() != Some(widget) {
+                        state.focused.set(Some(widget));
+                    }
+                    return None;
+                }
+            };
             state.clicked.set(None);
             // a right click, or on macOS a Control-click, shows the ink alone.
             let secondary = click.secondary || (click.control && state.platform == Platform::MacOs);
-            if secondary { context } else { run }.map(Input::Run)
+            state.second.clicked(run.as_ref().filter(|_| !secondary));
+            match click.again {
+                _ if secondary => context.map(Input::Run),
+                true => run.map(Input::Again),
+                false => run.map(Input::Run),
+            }
         }
         Some(Bound::Navigate) => Some(Input::Navigate(*action.downcast().ok()?)),
         Some(Bound::Thumbnails(run)) => match *action.downcast::<Act>().ok()? {
@@ -7456,8 +7560,8 @@ pub(crate) mod tests {
         assert_eq!(marks(&bench).len(), 7, "a frame a code");
         assert_eq!(strong(&bench), None);
 
-        // The row with the wrong digit is the first: a click opens it and goes to its code, the
-        // next one, on Next, to the other. The widget in sight: the open row's details may put
+        // The row with the wrong digit is the first: a click opens it and frames its code, the
+        // next one, on Next, the other. The widget in sight: the open row's details may put
         // Next and Copy past the panel's end, so the panel is scrolled to them.
         let row = |bench: &Bench, row: usize| {
             let settings = json!({ "row": row, "page": 1 });
@@ -7498,8 +7602,8 @@ pub(crate) mod tests {
             seen.push(place(&bench));
         }
         assert_ne!(frames[0], frames[1]);
-        assert!(seen[0].0 < seen[1].0 && seen[1].0 == seen[2].0, "{seen:?}");
-        assert_ne!(seen[1].1, seen[2].1, "{seen:?}");
+        // Both are whole in the window: the page stays.
+        assert!(seen.iter().all(|place| *place == seen[0]), "{seen:?}");
         bench.harness.mouse_move(DOCUMENT);
         pump(&mut bench);
         assert_render_snapshot!(bench.harness, "barcodes_1_list");
@@ -12506,6 +12610,25 @@ pub(crate) mod tests {
             });
         }
         pump(bench);
+    }
+
+    /// a double click on a row whose command showed no place runs it at each press.
+    #[test]
+    fn a_double_click_on_a_row_without_a_place_is_two_clicks() {
+        let (mut bench, _file) = inks_bench(1200, 750);
+        let (row, runs) = (bench.state.bound.iter())
+            .find_map(|(_, id, bound)| match bound {
+                Bound::Row { run: Some(run), .. } => Some((*id, run.clone())),
+                _ => None,
+            })
+            .expect("a row that runs a command");
+        let at = rect(&bench, row);
+        let at = Point::new(at.x0 + 60.0, at.center().y);
+        ran(&mut bench);
+        for count in [1, 2] {
+            press_counted(&mut bench, at, PointerButton::Primary, false, count);
+        }
+        assert_eq!(ran(&mut bench), [runs.clone(), runs]);
     }
 
     /// a double click on the Zoom tool's button in the toolbar picks the tool and fits the
@@ -18878,18 +19001,22 @@ pub(crate) mod tests {
         /// The window's rectangle of a rectangle of a page of `codes_page_pdf` in mm of its own
         /// space, its unit `unit` / 72 inch.
         fn on_page(bench: &Bench, [left, bottom, right, top]: [f32; 4], unit: f32) -> Rect {
+            // The page's content draws in mm.
+            let unit = f64::from(ifpdf_view_document::testing::mm(1.0) / unit);
+            let [left, bottom, right, top] = [left, bottom, right, top].map(f64::from);
+            let corners = [[left, bottom], [left, top], [right, top], [right, bottom]];
+            user_on_window(bench, corners.map(|at| at.map(|x| x * unit)))
+        }
+
+        /// The bounds on the window of corners in the page's default user space.
+        fn user_on_window(bench: &Bench, corners: [[f64; 2]; 4]) -> Rect {
             let view = bench.shell.session().view(bench.window).expect("a view");
             let boxes = view
                 .page_boxes()
                 .and_then(|boxes| boxes.as_ref().ok().copied());
             let [a, b, c, d, e, f] = boxes.expect("the page's boxes").device;
             let surface = rect(bench, bench.harness.get_widget(crate::view::SURFACE).id());
-            // The page's content draws in mm.
-            let unit = f64::from(ifpdf_view_document::testing::mm(1.0) / unit);
-            let [left, bottom, right, top] = [left, bottom, right, top].map(f64::from);
-            let corners = [[left, bottom], [left, top], [right, top], [right, bottom]];
             let points = corners.map(|[x, y]| {
-                let (x, y) = (x * unit, y * unit);
                 let page = [a * x + c * y + e, b * x + d * y + f];
                 let [x, y] = view.area_point(page).expect("a page shown");
                 Point::new(surface.x0 + x, surface.y0 + y)
@@ -19260,6 +19387,200 @@ pub(crate) mod tests {
                 .expect("a code");
             let pdf = codes_page_pdf(&codes, [200.0, 200.0], (1.0, ""));
             (pdf, [l - 3.0, b - 3.0, r + 3.0, t + 3.0])
+        }
+
+        /// The row of the list that runs `run`, a rebuilt list's too, and the middle of its words.
+        fn row_at(bench: &Bench, run: &Invocation) -> (WidgetId, Point) {
+            let row = bench.state.bound.iter().find_map(|(_, id, bound)| {
+                matches!(bound, Bound::Row { run: Some(own), .. } if own == run).then_some(*id)
+            });
+            let row = row.expect("a row of the list");
+            let at = rect(bench, row);
+            (row, Point::new(at.x0 + 60.0, at.center().y))
+        }
+
+        /// Two equal codes, one row of the list, and a third, read: the bench, its file, the rectangles
+        /// of the two in mm and the command of their row.
+        fn two_equal_codes() -> (Bench, File, [[f32; 4]; 2], Invocation) {
+            use ifpdf_view_commands::BARCODE;
+            use ifpdf_view_document::testing::{CodeDrawn, codes_page_pdf};
+            let page = [
+                CodeDrawn::of("4006381333931", "ean13", [10.0, 100.0], (0.33, 15.0), 0.0),
+                CodeDrawn::of("4006381333931", "ean13", [50.0, 60.0], (0.33, 15.0), 0.0),
+                CodeDrawn::of("IFPDF VIEW 1", "qr", [10.0, 20.0], (0.5, 0.0), 0.0),
+            ];
+            let pdf = codes_page_pdf(&page, [100.0, 140.0], (1.0, ""));
+            let file = File::new("codes-equal", &pdf);
+            let mut bench = bench(Arc::new(EngineRender), 1200, 750);
+            open(&mut bench, &file);
+            run(&mut bench, "view.smoothing.set", json!({ "mode": "off" }));
+            run(&mut bench, TOOL_PICK.as_str(), json!({ "id": BARCODE }));
+            run(&mut bench, "barcodes.frame", frame_of_the_page());
+            bench.shell.set_reduced_motion(|| true);
+            let codes = [page[0].rect(), page[1].rect()];
+            let row = bench
+                .state
+                .bound
+                .iter()
+                .find_map(|(_, _, bound)| match bound {
+                    Bound::Row { run: Some(run), .. } if run.id == BARCODES_SHOW.as_str() => {
+                        Some(run.clone())
+                    }
+                    _ => None,
+                });
+            let row = row.expect("a row of the list");
+            (bench, file, codes, row)
+        }
+
+        /// The frame of View's own, the last mark of all, on the window; `None` where there is none.
+        fn own_frame(bench: &Bench) -> Option<Rect> {
+            let overlay = bench.shell.shown(bench.window).overlay;
+            let own = |mark: &ifpdf_view_commands::Mark| match (&mark.style, &mark.shape) {
+                (
+                    ifpdf_view_commands::Style::Sign(_),
+                    ifpdf_view_commands::Shape::Frame { corners, .. },
+                ) => Some(*corners),
+                _ => None,
+            };
+            let last = overlay.last().and_then(own);
+            let count = overlay.iter().filter_map(own).count();
+            assert_eq!(count, usize::from(last.is_some()), "one, over all");
+            Some(user_on_window(bench, last?))
+        }
+
+        /// a click on a row leaves the page where it is and frames its first code, over the
+        /// frames of the extension; the second press of a double click brings that code to the middle,
+        /// larger, though the list was made anew, and does not go to the next equal one; a slow second
+        /// click does, the zoom unmoved; a press on the page takes the frame away.
+        #[test]
+        fn a_double_click_on_a_row_brings_its_place_nearer() {
+            let at_code = |bench: &Bench, framed: Rect, code: [f32; 4]| {
+                let (a, b, by) = (framed, on_page(bench, code, 1.0), 3.0);
+                let same = a.inflate(by, by).contains_rect(b) && b.inflate(by, by).contains_rect(a);
+                assert!(same, "{a:?}, not {b:?}");
+            };
+            for quick in [true, false] {
+                let (mut bench, _file, codes, row) = two_equal_codes();
+                let scale = |bench: &Bench| {
+                    (bench.shell.session().view(bench.window).expect("a view")).scale()
+                };
+                let (fit, surface) = (
+                    scale(&bench),
+                    rect(&bench, bench.harness.get_widget(crate::view::SURFACE).id()),
+                );
+                let primary = PointerButton::Primary;
+                let at = row_at(&bench, &row).1;
+                press_counted(&mut bench, at, primary, false, 1);
+                pump(&mut bench);
+                assert_eq!(scale(&bench), fit, "a click keeps the zoom");
+                let framed = own_frame(&bench).expect("the first code framed");
+                at_code(&bench, framed, codes[0]);
+
+                let at = row_at(&bench, &row).1;
+                press_counted(&mut bench, at, primary, false, if quick { 2 } else { 1 });
+                pump(&mut bench);
+                let framed = own_frame(&bench).expect("a code framed");
+                if quick {
+                    assert!(scale(&bench) > fit, "nearer");
+                    let off = framed.center() - surface.center();
+                    assert!(off.hypot() < 1.0, "in the middle: {off:?}");
+                    let part = framed.size() / surface.size().height;
+                    assert!(part.width > 0.4, "{part:?}");
+                    at_code(&bench, framed, codes[0]);
+                } else {
+                    assert_eq!(scale(&bench), fit, "a slow click keeps the zoom");
+                    at_code(&bench, framed, codes[1]);
+                }
+                press_at(&mut bench, surface.center(), primary, false);
+                assert_eq!(own_frame(&bench), None, "a press on the page");
+            }
+        }
+
+        /// a double click on a row under an open one, whose details close at the first press: the
+        /// second one, at the same point, is still of that row, not of what stands there now (Copy or
+        /// another row). Its code comes nearer, and nothing runs but the row, once.
+        #[test]
+        fn a_double_click_under_an_open_row_is_of_the_row_pressed() {
+            let (mut bench, _file, codes, open) = two_equal_codes();
+            let below = bench
+                .state
+                .bound
+                .iter()
+                .rev()
+                .find_map(|(_, _, bound)| match bound {
+                    Bound::Row { run: Some(run), .. } if run.id == open.id => Some(run.clone()),
+                    _ => None,
+                });
+            let below = below.expect("a second row");
+            assert_ne!(below, open);
+            let primary = PointerButton::Primary;
+            let at = row_at(&bench, &open).1;
+            press_at(&mut bench, at, primary, false);
+            pump(&mut bench);
+            let scale =
+                |bench: &Bench| (bench.shell.session().view(bench.window).expect("a view")).scale();
+            let (fit, at) = (scale(&bench), row_at(&bench, &below).1);
+            super::ran(&mut bench);
+
+            press_counted(&mut bench, at, primary, false, 1);
+            pump(&mut bench);
+            let (row, _) = row_at(&bench, &below);
+            assert!(
+                !rect(&bench, row).contains(at),
+                "the row went from the pointer"
+            );
+            assert_eq!(scale(&bench), fit, "a click keeps the zoom");
+            let framed = own_frame(&bench).expect("a code framed").center();
+            press_counted(&mut bench, at, primary, false, 2);
+            pump(&mut bench);
+            assert_eq!(super::ran(&mut bench), [below]);
+            assert!(scale(&bench) > fit, "nearer");
+            let nearer = own_frame(&bench).expect("a code framed").center();
+            let surface = rect(&bench, bench.harness.get_widget(crate::view::SURFACE).id());
+            assert!((nearer - surface.center()).hypot() < 1.0, "{nearer:?}");
+            let others = codes.map(|code| on_page(&bench, code, 1.0));
+            assert!(others.iter().all(|other| !other.contains(nearer)));
+            assert_ne!(framed, nearer);
+        }
+
+        /// Tab comes to a row; Enter and Space there do what a click does, the row keeping the
+        /// focus though its list is made anew.
+        #[test]
+        fn a_row_is_pressed_by_the_keyboard() {
+            let (mut bench, _file, codes, row) = two_equal_codes();
+            let mut tabs = 0;
+            while bench.harness.focused_widget().map(|widget| widget.id())
+                != Some(row_at(&bench, &row).0)
+            {
+                tab(&mut bench, false);
+                tabs += 1;
+                assert!(tabs < 100, "Tab never comes to the row");
+            }
+            super::ran(&mut bench);
+            for (key, code) in [NamedKey::Enter.into(), Logical::Character(" ".into())]
+                .into_iter()
+                .zip(codes)
+            {
+                for state in [KeyState::Down, KeyState::Up] {
+                    let event = KeyboardEvent {
+                        state,
+                        key: Clone::clone(&key),
+                        ..KeyboardEvent::default()
+                    };
+                    bench.harness.process_text_event(TextEvent::Keyboard(event));
+                }
+                pump(&mut bench);
+                assert_eq!(
+                    super::ran(&mut bench),
+                    std::slice::from_ref(&row),
+                    "{key:?}"
+                );
+                let framed = own_frame(&bench).expect("a code framed").center();
+                let code = on_page(&bench, code, 1.0).center();
+                assert!((framed - code).hypot() < 1.0, "{key:?}");
+                let focused = bench.harness.focused_widget().map(|widget| widget.id());
+                assert_eq!(focused, Some(row_at(&bench, &row).0), "{key:?}");
+            }
         }
 
 

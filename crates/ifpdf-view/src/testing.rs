@@ -132,6 +132,10 @@ impl Tree for TestHarness<PanelRoot> {
     fn pressed(&self) -> Option<WidgetId> {
         self.pointer_capture_target_id()
     }
+
+    fn focused(&self) -> Option<WidgetId> {
+        self.focused_widget_id()
+    }
 }
 
 impl frame::Focus for TestHarness<PanelRoot> {

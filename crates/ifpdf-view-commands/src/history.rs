@@ -103,9 +103,8 @@ impl History {
         within
     }
 
-    /// As if the view had stood still for long.
-    #[cfg(test)]
-    pub(crate) fn rested(&mut self) {
+    /// As if the view had stood still for long: the next move is a step of its own.
+    pub(crate) fn settle(&mut self) {
         self.since = None;
     }
 }

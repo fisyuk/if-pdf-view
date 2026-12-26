@@ -108,6 +108,9 @@ pub(crate) enum Input {
     Pointer(PointerEvent),
     /// A widget of the frame runs an invocation.
     Run(Invocation),
+    /// The second press of a double click on a row that runs the invocation: brings the place
+    /// the first one led to nearer, or, with no such place, is `Run`.
+    Again(Invocation),
     /// The cross of the strip that tells of the document's file.
     CloseNotice,
     /// What a row under the pointer runs as the pointer comes onto it and goes off: as `Run`, but no
@@ -138,6 +141,18 @@ pub(crate) enum Input {
         opening: u64,
         run: Option<Invocation>,
     },
+}
+
+impl Input {
+    /// Whether it is a click, or a key that does the same: the frame round the place shown last goes
+    /// with it. The second press of a double click belongs to its first.
+    fn clicks(&self) -> bool {
+        match self {
+            Input::Area { .. } | Input::Hover(_) | Input::Near(_) | Input::Again(_) => false,
+            Input::Pointer(event) => event.kind == PointerKind::Down,
+            _ => true,
+        }
+    }
 }
 
 /// Where a tool's menu opens.
@@ -386,6 +401,8 @@ pub(crate) struct FrameShown {
     pub status: String,
     /// The bytes of the status line told in the color of a warning.
     pub status_warning: Option<Range<usize>>,
+    /// The command that showed the place the window was brought to last.
+    pub brought: Option<Invocation>,
     pub toolbar: Vec<(ToolbarPlace, ToolbarEntry)>,
     pub zoom: ZoomShown,
     pub page: PageShown,
@@ -1518,6 +1535,9 @@ impl Shell {
 
     /// An input of the main view's widgets.
     pub(crate) fn input(&mut self, window: WindowId, input: Input) {
+        if input.clicks() {
+            self.session.forget_brought(window);
+        }
         match input {
             Input::Open => self.run(window, Invocation::bare(ifpdf_view_commands::OPEN.as_str())),
             Input::CloseNotice => self.session.close_file_strip(window),
@@ -1531,6 +1551,15 @@ impl Shell {
                 self.poll();
             }
             Input::Run(invocation) => self.run(window, invocation),
+            Input::Again(invocation) => {
+                if self.session.bring_nearer(window, &invocation) {
+                    self.session.drop_saved_word(window);
+                    self.aimed(window);
+                    self.poll_or_owe();
+                } else {
+                    self.input(window, Input::Run(invocation));
+                }
+            }
             Input::Hover(invocation) => {
                 // The refusal is the window's message already.
                 let _ = self.perform(window, invocation, false);
@@ -2573,6 +2602,7 @@ impl Shell {
             title,
             status: shown.status,
             status_warning: shown.status_warning,
+            brought: self.session.brought_by(window).cloned(),
             toolbar,
             zoom: self.zoom(window),
             page,
@@ -2846,6 +2876,8 @@ impl Shell {
                 aside.overlay(&tool_view, &mut overlay);
             }
         }
+        // The frame of View's own round the place a row led to, over all.
+        self.session.brought_overlay(window, &mut overlay);
         let popup = tool.and_then(|tool| tool.popup(&tool_view));
         let tags = tool.and_then(|tool| tool.tags(&tool_view));
         Shown {

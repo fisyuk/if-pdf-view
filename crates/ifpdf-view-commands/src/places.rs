@@ -3,6 +3,10 @@
 //! one, which blinks; the next click on the same row the next one, round. Here are the open row with
 //! its turn ([`Open`]), the move ([`Session::bring_place`]), the steps of the blinking ([`step`]) and
 //! `remarks.show`; what the three lists hold is `omitted.rs`'s and `remarks.rs`'s.
+//!
+//! And the place a command of an extension's showed: moved to by the
+//! same rules, a frame of View's own round it that blinks as long and goes ([`Brought`]), and a double
+//! click on the row of that command, which brings it nearer.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,11 +18,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::omitted::{Sight, at_least};
-use super::{Session, WindowId, meter};
+use super::{Session, WindowId, meter, omitted};
 use crate::panels::MESSAGES;
 use crate::registry::CommandId;
 use crate::view::{View, apply, invert};
-use crate::{Content, Error, PageRect, Text, TextKey};
+use crate::{Content, Error, Invocation, Overlay, PageRect, Text, TextKey};
 
 /// `remarks.show`: an object an error or a warning about the file is about, shown.
 pub const REMARKS_SHOW: CommandId = CommandId::new("remarks.show");
@@ -52,6 +56,56 @@ pub(crate) fn step(since: Duration) -> (bool, Option<Duration>) {
         (false, Some(began + period))
     } else {
         (true, None)
+    }
+}
+
+/// Whether the frame round a [`Brought`] place is there `since` the click, and when after the click
+/// that changes next: the steps of [`step`] up to the end of the last lit one, or lit all that time
+/// where it does not blink; then gone, and nothing changes any more.
+pub(crate) fn passing(since: Duration, blinks: bool) -> (bool, Option<Duration>) {
+    let end = (LIT + DARK) * (TIMES - 1) + LIT;
+    if since >= end {
+        (false, None)
+    } else if blinks {
+        step(since)
+    } else {
+        (true, Some(end))
+    }
+}
+
+/// The place an extension's command showed last in a window ([`Session::show_place`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Brought {
+    place: PageRect,
+    /// The command that led to it: a second press on a row that runs the same one is about it.
+    by: Invocation,
+    at: Instant,
+    /// Whether the frame round it blinks, else stands still; `None`: there is none, in a session told
+    /// nothing of motion, whose picture would hold it or not by the time the picture took.
+    blinks: Option<bool>,
+    /// When the window's overlay was last asked for with it ([`Session::brought_overlay`]).
+    looked: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Brought {
+    /// The place `by` leads to now.
+    pub fn new(place: PageRect, by: Invocation, blinks: Option<bool>) -> Brought {
+        Brought {
+            place,
+            by,
+            at: Instant::now(),
+            blinks,
+            looked: Arc::default(),
+        }
+    }
+
+    fn looked(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.looked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub fn clicked_at(&mut self, at: Instant) {
+        self.at = at;
     }
 }
 
@@ -155,11 +209,12 @@ pub(crate) fn part_shown(view: &View, rect: PageRect) -> PageRect {
 }
 
 impl Session {
-    /// Gives the session the system's word on motion, asked at each click on a row of Messages:
-    /// `true` where it is reduced. A session told nothing takes it for reduced, so that no test and
-    /// no headless run waits for a blink or takes a picture in the dark.
+    /// Gives the session the system's word on motion, asked at each click on a row of Messages and
+    /// at each place an extension shows: `true` where it is reduced. A session told nothing takes it
+    /// for reduced, so that no test and no headless run waits for a blink or takes a picture in the
+    /// dark, and draws no frame that goes by the clock.
     pub fn set_reduced_motion(&mut self, reduced: impl Fn() -> bool + Send + Sync + 'static) {
-        self.reduced_motion = Box::new(reduced);
+        self.reduced_motion = Some(Box::new(reduced));
     }
 
     /// The places of `row`, of `page` where the page's lists have it; `None` where there is no such
@@ -253,7 +308,7 @@ impl Session {
         if let Some(place) = shown {
             self.bring_place(window, place);
         }
-        let blinks = !(self.reduced_motion)();
+        let blinks = self.blinks() == Some(true);
         if let (Some(view), Some(history)) = (self.views.get_mut(&window), history) {
             view.history = history;
             let sight = Sight::of(view);
@@ -281,7 +336,7 @@ impl Session {
     /// part of it the page shows, as it stands on the screen, stays where it is while it is whole in
     /// the area and large enough to be seen; else it goes to the middle, the zoom unmoved; one too
     /// small is brought nearer with what is around it, one larger than the area farther.
-    fn bring_place(&mut self, window: WindowId, place: PageRect) {
+    pub(super) fn bring_place(&mut self, window: WindowId, place: PageRect) {
         let Some(view) = self.views.get(&window) else {
             return;
         };
@@ -372,6 +427,77 @@ impl Session {
                 at.saturating_duration_since(open.clicked)
             });
             Some(open.clicked + step(since).1?)
+        };
+        self.windows.iter().filter_map(of).min()
+    }
+
+    /// Whether a frame may blink by the system's word on motion; `None` where the session was told
+    /// nothing.
+    pub(super) fn blinks(&self) -> Option<bool> {
+        self.reduced_motion.as_ref().map(|reduced| !reduced())
+    }
+
+    /// The place an extension's command showed last in `window`. A click, another page, another tool
+    /// and another document take it away.
+    fn brought(&self, window: WindowId) -> Option<(&View, &Brought)> {
+        let view = self.views.get(&window)?;
+        Some((view, view.brought.as_ref()?))
+    }
+
+    /// The command that showed the place `window` was brought to last, while that place is what a
+    /// double click is about.
+    pub fn brought_by(&self, window: WindowId) -> Option<&Invocation> {
+        Some(&self.brought(window)?.1.by)
+    }
+
+    /// Takes the frame round the place shown last away, and with it what a double click is about: a
+    /// click anywhere.
+    pub fn forget_brought(&mut self, window: WindowId) {
+        if let Some(view) = self.views.get_mut(&window) {
+            view.brought = None;
+        }
+    }
+
+    /// The second press of a double click on a row that runs `by`: where the first one's command
+    /// showed a place, brings it to the middle, half the area large ([`Session::bring`]), a step of
+    /// the history of its own; whether it did. Else the press is one more click on the row.
+    pub fn bring_nearer(&mut self, window: WindowId, by: &Invocation) -> bool {
+        let brought = self.brought(window).filter(|(_, of)| of.by == *by);
+        let Some(place) = brought.map(|(_, brought)| brought.place) else {
+            return false;
+        };
+        self.with_view(window, |view| view.history.settle());
+        self.bring(window, place);
+        true
+    }
+
+    /// The frame round the place an extension's command showed last, in the look of a warning's bold
+    /// one of Messages, which is told from a page, light or dark, and from the frames of the
+    /// extensions; pushed last, over theirs, and not there in a dark step nor past the end
+    /// ([`passing`]).
+    pub fn brought_overlay(&self, window: WindowId, overlay: &mut Overlay) {
+        let Some((view, brought)) = self.brought(window) else {
+            return;
+        };
+        let Some(blinks) = brought.blinks else {
+            return;
+        };
+        let now = Instant::now();
+        *brought.looked() = Some(now);
+        if passing(now.saturating_duration_since(brought.at), blinks).0 {
+            overlay.push(omitted::frame(view, brought.place, true, Level::Warning));
+        }
+    }
+
+    /// When a frame round a place shown changes next, by the rule of [`Session::blink_wake`]; none
+    /// once a look has seen it gone.
+    pub(crate) fn brought_wake(&self) -> Option<Instant> {
+        let of = |window: &WindowId| {
+            let (_, brought) = self.brought(*window)?;
+            let since = brought.looked().map_or(Duration::ZERO, |at| {
+                at.saturating_duration_since(brought.at)
+            });
+            Some(brought.at + passing(since, brought.blinks?).1?)
         };
         self.windows.iter().filter_map(of).min()
     }

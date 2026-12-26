@@ -1046,7 +1046,7 @@ fn the_view_goes_back_and_forward() {
     ] {
         bench.run(id, settings);
         stops.push(stop(&bench));
-        bench.session.with_view(w, |view| view.history.rested());
+        bench.session.with_view(w, |view| view.history.settle());
     }
     let middle = bench.view().page_point([400.0, 300.0]).expect("a page");
     for _ in 0..3 {
@@ -2646,6 +2646,9 @@ mod overlaps;
 #[path = "navigator_tests.rs"]
 mod navigator;
 
+/// the place an extension's command shows.
+#[path = "brought_tests.rs"]
+mod brought;
 #[path = "place_tests.rs"]
 mod places;
 

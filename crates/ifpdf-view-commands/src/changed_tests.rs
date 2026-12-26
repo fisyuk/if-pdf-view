@@ -478,7 +478,7 @@ fn a_reload_falls_back_where_the_file_has_less() {
             .views
             .get_mut(&bench.window)
             .expect("the window");
-        view.history.rested();
+        view.history.settle();
         bench.run(id, json!({}));
     }
     let start = bench.view().origin();

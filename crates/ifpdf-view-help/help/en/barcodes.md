@@ -1,7 +1,7 @@
 ---
 covers: check:view.barcodes, tool:view.barcode
 related: inks, quality-control
-words: barcode, bar code, EAN-13, EAN-8, UPC-A, UPC-E, ITF-14, Code 128, GS1-128, Code 39, Pharmacode, QR code, Data Matrix, GTIN, SSCC, check digit, scan, verify
+words: barcode, bar code, EAN-13, EAN-8, UPC-A, UPC-E, ITF-14, Code 128, GS1-128, Code 39, Pharmacode, QR code, Data Matrix, GTIN, SSCC, check digit, scan, verify, find a code, zoom, double click
 ---
 # Barcodes
 
@@ -13,10 +13,11 @@ Reads the barcodes you frame on the page, each printing ink by itself, and tells
 
 1. In the {panel:view.quality} section, click the {check:view.barcodes} icon (1). The section opens with **Frame** pressed: {tool:view.barcode} is in your hand.
 2. Drag a frame around a code (2). Each code in the frame is read, and its answer opens beside it and in the list.
-3. Click a row of the list to go to its code and open its details: content, check digit and rotation.
-4. Click **Copy** to put the content on the clipboard.
-5. Press {key:Escape} to clear the frame.
-6. Click the {check:view.barcodes} icon again to close the section and get back the tool you had before.
+3. Click a row of the list to open its details (content, check digit and rotation) and see where its code stands: a frame shows round it for a moment.
+4. Double-click the row to bring the code nearer.
+5. Click **Copy** to put the content on the clipboard.
+6. Press {key:Escape} to clear the frame.
+7. Click the {check:view.barcodes} icon again to close the section and get back the tool you had before.
 
 ## Settings
 
@@ -30,6 +31,8 @@ Reads the barcodes you frame on the page, each printing ink by itself, and tells
 - Every printing ink is looked at by itself, hidden ones too, so a code in a spot ink is found. Not found: a code whose bars are a tint under 50 %.
 - A code whose check digit or character does not match is wrong: a red outline, its row first with a warning mark, the count in the heading. With several codes in a frame, a short pop-up shows only the wrong lines.
 - A place that looks like a code and could not be read says so.
+- A click on a row keeps the zoom. A code already whole in the window and large enough to see stays where it is; otherwise it is brought to the middle. The zoom changes only for a code too small to make out or larger than the window.
+- Equal codes share a row: each click goes to the next of them, and a double click brings nearer the one its first click showed.
 - A code is read, not measured: its size, bar height, quiet zones and contrast are not checked. This is not a barcode verification, and no grade is given.
 - A control character in a content is shown by its name, as ‹GS› for the group separator; **Copy** puts the character itself on the clipboard.
 - The status line counts the codes read; with **Pop-ups** off it also tells the state of the frame held, such as **Barcode: none found**.

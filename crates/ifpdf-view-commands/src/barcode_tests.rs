@@ -626,6 +626,7 @@ fn a_row_goes_to_its_codes_and_gives_its_content() {
 
     bench.frame_page();
     let found = bench.session.codes_read(w, 1);
+    let fit = bench.session.view(w).unwrap().scale();
     let mut scales = Vec::new();
     for at in [0, 1, 2, 0] {
         bench.run("barcodes.show", json!({ "row": 2 }));
@@ -638,17 +639,28 @@ fn a_row_goes_to_its_codes_and_gives_its_content() {
             (sides[0] + sides[2]) / 2.0
         });
         let [x, y] = view.area_point([x, y]).unwrap();
-        // In the window: in its middle.
+        // In the window, the zoom unmoved.
         assert!(
             (0.0..250.0).contains(&x) && (0.0..250.0).contains(&y),
             "{at}: {x} {y}"
         );
         scales.push(view.scale());
     }
-    assert!(
-        scales[0] > 1.25 && scales.iter().all(|scale| *scale == scales[0]),
-        "{scales:?}"
-    );
+    assert!(scales.iter().all(|scale| *scale == fit), "{scales:?}");
+
+    // A double click: the second press brings the code of the first one nearer, the next of
+    // the equal ones not gone to; a click after it goes on.
+    let scale = |bench: &Bench| bench.session.view(w).unwrap().scale();
+    let show = crate::Invocation {
+        id: "barcodes.show".to_string(),
+        settings: json!({ "row": 2 }),
+    };
+    assert!(bench.session.bring_nearer(w, &show));
+    assert!(scale(&bench) > fit);
+    assert_eq!(bench.session.open_code(w, 1, &found), Some((1, 0)));
+    bench.run("barcodes.show", json!({ "row": 2 }));
+    assert_eq!(bench.session.open_code(w, 1, &found), Some((1, 1)));
+
     bench.run("barcodes.show", json!({}));
     assert_eq!(bench.session.open_code(w, 1, &found), None);
 

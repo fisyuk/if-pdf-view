@@ -869,6 +869,8 @@ pub struct View {
     pub(crate) held_frame: crate::session::held_frame::FrameHeld,
     /// The other notes unfolded in Messages, and every row shown.
     pub(crate) omitted: crate::session::omitted::OmittedShown,
+    /// The place an extension's command showed last: of this page and this tool.
+    pub(crate) brought: Option<crate::session::places::Brought>,
     /// The own frame's sides in the hand, from a press to its release or Escape.
     ///
     pub(crate) sides: Option<crate::session::repeat::SideHold>,
@@ -1024,6 +1026,7 @@ impl View {
             map: _,
             held_frame: _,
             omitted: _,
+            brought: _,
             sides: _,
             die: _,
             die_generation: _,
@@ -1133,6 +1136,7 @@ impl Default for View {
             search: crate::session::search::SearchState::default(),
             held_frame: crate::session::held_frame::FrameHeld::default(),
             omitted: crate::session::omitted::OmittedShown::default(),
+            brought: None,
             sides: None,
             die: None,
             die_generation: 0,

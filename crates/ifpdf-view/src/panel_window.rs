@@ -16,9 +16,10 @@ use ifpdf_view_commands::{
 };
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
-    AccessCtx, ActionCtx, ChildrenIds, CollectionWidget, ErasedAction, KeyboardEvent, LayoutCtx,
-    MeasureCtx, NewWidget, PaintCtx, PropertiesMut, PropertiesRef, RegisterCtx, Widget, WidgetId,
-    WidgetMut, WidgetPod, WidgetTag,
+    AccessCtx, ActionCtx, ChildrenIds, CollectionWidget, ErasedAction, EventCtx, KeyboardEvent,
+    LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerEvent, PropertiesMut, PropertiesRef,
+    QueryCtx, RegisterCtx, Subwindow, Widget, WidgetId, WidgetMut, WidgetPod, WidgetRef, WidgetTag,
+    find_widget_under_pointer,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Size};
@@ -40,7 +41,7 @@ use crate::shell::{Input, Shell};
 use crate::view::Tree;
 use crate::widgets::amount::AmountAct;
 use crate::widgets::graph::GraphAct;
-use crate::widgets::ink_row::{RowClick, hold_click};
+use crate::widgets::ink_row::{PressedAgain, RowAct, SecondPress, hold_click};
 use crate::widgets::picture::PictureView;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::swatch::SwatchPressed;
@@ -81,8 +82,12 @@ pub(crate) struct State {
     field: Cell<Option<WidgetId>>,
     /// A choice from a list that took the focus, to be scrolled into view ([`into_view`]).
     focused: Cell<Option<WidgetId>>,
+    /// The row [`round`] gave the focus back to, whose next `Focused` scrolls nothing.
+    given_back: Cell<Option<WidgetId>>,
     /// The row whose click is held back, shared with [`PanelRoot`].
     clicked: Rc<Cell<Option<WidgetId>>>,
+    /// The second press of a double click on a row, shared with [`PanelRoot`].
+    second: Rc<SecondPress>,
     /// A part held as it is shown differs from what is to be shown ([`wake`]).
     waits: bool,
     /// The color picker, where a swatch of this window opened it.
@@ -105,6 +110,8 @@ pub(crate) struct PanelRoot {
     /// The row whose click is held back until the field the press leaves has given its text, as a
     /// document window's.
     clicked: Rc<Cell<Option<WidgetId>>>,
+    /// Shared with [`State`].
+    second: Rc<SecondPress>,
 }
 
 /// The parts the panel gives.
@@ -143,6 +150,7 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
     let status =
         NewWidget::new(SizedBox::new(line)).with_props(Padding::from_vh(3.0.px(), 8.0.px()));
     let clicked = Rc::new(Cell::new(None));
+    let second = Rc::new(SecondPress::default());
     let root = PanelRoot {
         above: above.to_pod(),
         picture: picture.to_pod(),
@@ -156,6 +164,7 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
             status: true,
         },
         clicked: clicked.clone(),
+        second: second.clone(),
     };
     let state = State {
         window,
@@ -167,7 +176,9 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
         beside: Vec::new(),
         field: Cell::new(None),
         focused: Cell::new(None),
+        given_back: Cell::new(None),
         clicked,
+        second,
         waits: false,
         picker: OpenPicker::default(),
         before: Cell::new(None),
@@ -191,6 +202,7 @@ pub(crate) fn round(
 ) -> String {
     let (window, panel) = (state.window, state.panel);
     let (session, texts) = (shell.session(), shell.texts());
+    state.second.brought(session.brought_by(window));
     let content = session.window_content(window, panel);
     let title = title(texts, &content);
     if state.language.as_ref() != Some(&session.language()) {
@@ -200,6 +212,12 @@ pub(crate) fn round(
     let widgets = |state: &State| Vec::from_iter(state.bound().map(|(id, _)| id));
     let old = widgets(state);
     let field = (state.stepped.get()).then(|| place(state, state.field.get()?));
+    let row = tree.focused().and_then(|focused| {
+        let (id, bound) = state.bound().find(|(id, _)| *id == focused)?;
+        let before = state.bound().take_while(|(id, _)| *id != focused);
+        let before = before.filter(|(_, other)| *other == bound).count();
+        matches!(bound, Bound::Row { .. }).then(|| (id, bound.clone(), before))
+    });
     refresh(tree, state, session, texts, content);
     // A part held as it was shown is made anew by a later refresh, which the mark waits for.
     if !state.waits {
@@ -207,6 +225,14 @@ pub(crate) fn round(
         if let Some(place) = field.flatten() {
             refocus(tree, state, &place);
         }
+    }
+    // A row keeps the keys when its list is made anew by its own command, or as a job ends.
+    if let Some((id, run, before)) = row
+        && tree.edit_id(id, |_| ()).is_none()
+        && let Some((row, _)) = (state.bound().filter(|(_, other)| **other == run)).nth(before)
+        && tree.focus(row)
+    {
+        state.given_back.set(Some(row));
     }
     // Its row may be built anew: a text typed or a color picked is shown so.
     let new = widgets(state);
@@ -478,6 +504,9 @@ pub(crate) fn into_view(tree: &mut impl Focus, state: &State) {
 /// of content of a panel as [`crate::frame::input_of`] has them in a section, but for a row's hover; a
 /// swatch opens the color picker in this window, under itself, and what the picker does.
 pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Input> {
+    if let Some(PressedAgain(run)) = action.downcast_ref() {
+        return Some(Input::Again(run.clone()));
+    }
     if state.picker.widget() == Some(widget) {
         return Some(Input::Picker(*action.downcast::<PickerInput>().ok()?));
     }
@@ -547,14 +576,29 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
             _ => None,
         },
         Bound::Row { run, context, .. } => {
-            let click = action.downcast::<RowClick>().ok()?;
-            if click.hover.is_some() {
-                return None;
-            }
+            let click = match *action.downcast::<RowAct>().ok()? {
+                RowAct::Click(click) => click,
+                RowAct::Focused => {
+                    if state.given_back.take() != Some(widget) {
+                        state.focused.set(Some(widget));
+                    }
+                    return None;
+                }
+                RowAct::Hover(_) => return None,
+            };
             state.clicked.set(None);
             let secondary = click.secondary || (click.control && cfg!(target_os = "macos"));
             // One with no context answers a right click as a left one.
-            context.filter(|_| secondary).or(run).map(Input::Run)
+            let context = context.filter(|_| secondary);
+            (state.second).clicked(run.as_ref().filter(|_| context.is_none()));
+            match context {
+                Some(context) => Some(Input::Run(context)),
+                None => run.map(if click.again {
+                    Input::Again
+                } else {
+                    Input::Run
+                }),
+            }
         }
         Bound::Swatch(run) if run.id == MARK_PICKER => {
             let pressed = action.downcast::<SwatchPressed>().ok()?;
@@ -585,7 +629,7 @@ impl PanelRoot {
 }
 
 impl Widget for PanelRoot {
-    type Action = ();
+    type Action = PressedAgain;
 
     fn on_action(
         &mut self,
@@ -660,6 +704,21 @@ impl Widget for PanelRoot {
         painter.fill_rect(ctx.content_box(), WINDOW);
     }
 
+    fn as_subwindow(&mut self) -> Option<&mut dyn Subwindow> {
+        Some(self)
+    }
+
+    fn find_widget_under_pointer<'c>(
+        &'c self,
+        ctx: QueryCtx<'c>,
+        pos: Point,
+    ) -> Option<WidgetRef<'c, dyn Widget>> {
+        if self.second.hides() {
+            return None;
+        }
+        find_widget_under_pointer(self, ctx, pos)
+    }
+
     fn accessibility_role(&self) -> Role {
         Role::GenericContainer
     }
@@ -680,11 +739,28 @@ impl Widget for PanelRoot {
     }
 }
 
+/// Sees the second press of a double click on a row before the widget now under the pointer
+/// ([`SecondPress`]).
+impl Subwindow for PanelRoot {
+    fn capture_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        if let Some(again) = self.second.capture(event) {
+            ctx.submit_action::<PressedAgain>(again);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use ifpdf_view_commands::{Content, Invocation, Key, MARK_PICKER, WindowId as SessionId};
+    use ifpdf_view_commands::{
+        Button, Content, Invocation, Key, MARK_PICKER, WindowId as SessionId,
+    };
     use masonry::core::keyboard::{Code, Key as Logical, NamedKey};
     use masonry::core::{KeyboardEvent, Modifiers, PointerButton, Widget, WidgetId, WindowEvent};
     use masonry::dpi::PhysicalSize;
@@ -698,7 +774,7 @@ mod tests {
     use crate::picker::PickerInput;
     use crate::shell::Input;
     use crate::testing::acme::{self, alt_down, listed, state};
-    use crate::testing::{Bench, bench_at};
+    use crate::testing::{Bench, bench_at, press_at};
     use crate::widgets::picker::Picker;
 
 
@@ -836,6 +912,93 @@ mod tests {
         assert_eq!(words(&mut bench), two("Off", "Third"));
         let mut own = bench.panel_window(acme::PANEL).expect("it is open");
         assert_eq!(state(own.parts().0, pick), (true, false), "still open");
+    }
+
+
+
+
+    #[test]
+    fn a_row_in_a_panels_own_window() {
+        use crate::testing::acme::{Beside, LIST, Says, registrar_with};
+        use ifpdf_view_extension as wire;
+
+        let rows = |ons: &[bool]| {
+            let row = |on: &bool| wire::Content::Row {
+                items: vec![wire::Content::Label(wire::Text::Plain(on.to_string()))],
+                selected: false,
+                dimmed: false,
+                tooltip: None,
+                run: Some(wire::Invocation {
+                    id: LIST.to_string(),
+                    settings: listed(*on).settings,
+                }),
+                context: None,
+                tree: None,
+                hover: None,
+            };
+            Some(ons.iter().map(row).collect::<Vec<_>>())
+        };
+        let beside = Beside::default();
+        *beside.lock().expect("whole") = rows(&[true, false]);
+        let (registrar, _) = registrar_with(Says::default(), Arc::clone(&beside));
+        let render = Arc::new(crate::view::tests::Stub);
+        let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+        bench.run(acme::WINDOW, json!({}));
+        bench.ran();
+        let row = |bench: &mut Bench, on: bool| {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (_, shown) = own.parts();
+            let of = |bound: &Bound| matches!(bound, Bound::Row { run: Some(run), .. } if *run == listed(on));
+            let row = shown.beside.iter().find(|(_, bound)| of(bound));
+            row.expect("a row").0
+        };
+        let pressed = row(&mut bench, false);
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        let (harness, _) = own.parts();
+        for _ in 0..9 {
+            if harness.focused_widget_id() != Some(pressed) {
+                harness.press_tab_key(false);
+            }
+        }
+        assert_eq!(harness.focused_widget_id(), Some(pressed));
+        *beside.lock().expect("whole") = rows(&[true, true, false]);
+        own.key(Key::Enter);
+        assert_eq!(bench.ran(), [listed(false)]);
+        let anew = row(&mut bench, false);
+        assert_ne!(anew, pressed, "the list is made anew");
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        assert_eq!(own.parts().0.focused_widget_id(), Some(anew));
+
+        for leads in [true, false] {
+            *beside.lock().expect("whole") = rows(&[false, true]);
+            bench.settle();
+            let first = row(&mut bench, false);
+            *beside.lock().expect("whole") = rows(&[true, false]);
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (harness, _) = own.parts();
+            let at = harness
+                .get_widget_with_id(first)
+                .ctx()
+                .bounding_box()
+                .center();
+            harness.mouse_move(at);
+            press_at(harness, at, Button::Primary, false, 1);
+            bench.settle();
+            assert_eq!(bench.ran(), [listed(false)]);
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (harness, shown) = own.parts();
+            // Only a built-in extension's command shows a place: said here for one.
+            shown.second.brought(leads.then(|| listed(false)).as_ref());
+            press_at(harness, at, Button::Primary, false, 2);
+            let again = std::iter::from_fn(|| harness.pop_action_erased())
+                .filter_map(|(action, widget)| super::act(shown, widget, action));
+            let again = Vec::from_iter(again);
+            let of = listed(!leads);
+            assert!(
+                matches!(again.as_slice(), [Input::Again(run)] if *run == of),
+                "{leads}: {again:?}"
+            );
+        }
     }
 
 

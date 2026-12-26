@@ -1,26 +1,30 @@
 //! A row of a panel's items: 24 high, one of words that wrap
 //! as high as they, the panel's width; the selection background when selected, the items at half
 //! opacity when dimmed (the panel's background at half opacity over them), a hairline under a
-//! list's summary row. A left click on its free area and a right click anywhere on it, its items
-//! included (events bubble to it from the items that leave them), are its actions; the frame
-//! decides by the platform whether a Control-click counts as a right click. And the values of the
-//! ink meter's pop-up: an area's percent and covered area, a column for each point.
+//! list's summary row, the focus ring where Tab brought the focus to it. A left click on its free
+//! area and a right click anywhere on it, its items included (events bubble to it from the items
+//! that leave them), are its actions; the frame decides by the platform whether a Control-click
+//! counts as a right click. And the values of the ink meter's pop-up: an area's percent and covered
+//! area, a column for each point.
 //! And an ink's block of Ink Details.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
-use masonry::accesskit::{Node, Role};
+use ifpdf_view_commands::Invocation;
+use masonry::accesskit::{Action, Node, Role};
+use masonry::core::keyboard::{Key, NamedKey};
 use masonry::core::{
-    AccessCtx, ActionCtx, ChildrenIds, ErasedAction, EventCtx, LayoutCtx, MeasureCtx, NewWidget,
-    PaintCtx, PointerButton, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, Update,
-    UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
+    AccessCtx, AccessEvent, ActionCtx, ChildrenIds, ErasedAction, EventCtx, LayoutCtx, MeasureCtx,
+    NewWidget, PaintCtx, PointerButton, PointerButtonEvent, PointerEvent, PropertiesMut,
+    PropertiesRef, RegisterCtx, TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut,
+    WidgetPod,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, Line, Point, Size, Stroke};
+use masonry::kurbo::{Axis, Line, Point, RoundedRect, Size, Stroke};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::peniko::Color;
 use masonry::properties::ContentColor;
-use masonry::theme;
+use masonry::theme::{self, FOCUS_COLOR};
 use masonry::widgets::Label;
 use tracing::{Span, trace_span};
 
@@ -32,14 +36,95 @@ pub(crate) const ROW: f64 = 24.0;
 const DIM: Color = Color::from_rgba8(0x29, 0x29, 0x29, 0x80);
 const HAIRLINE: Color = Color::from_rgb8(0x4a, 0x4a, 0x4a);
 
-/// A click on a row: the button and whether Control was held.
+/// What a row tells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowAct {
+    Click(RowClick),
+    /// A row that tells its hover: `true` as the pointer comes onto it,
+    /// `false` as it goes off.
+    Hover(bool),
+    /// It took the focus.
+    Focused,
+}
+
+/// A click on a row: the button and whether Control was held; by the keyboard or a screen reader a
+/// plain one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowClick {
     pub secondary: bool,
     pub control: bool,
-    /// A row that tells its hover: `Some(true)` as the pointer comes
-    /// onto it, `Some(false)` as it goes off; no click then.
-    pub hover: Option<bool>,
+    /// The second press of a double click, or a later one.
+    pub again: bool,
+}
+
+impl RowClick {
+    /// The press `e` of the left or the right button; none by another.
+    fn of(e: &PointerButtonEvent) -> Option<RowClick> {
+        let secondary = match e.button {
+            Some(PointerButton::Secondary) => true,
+            Some(PointerButton::Primary) => false,
+            _ => return None,
+        };
+        Some(RowClick {
+            secondary,
+            control: e.state.modifiers.ctrl(),
+            again: !secondary && e.state.count > 1,
+        })
+    }
+}
+
+/// The second press of a double click on a row whose command showed a place, taken by the root of a
+/// window with rows before a widget sees it: the first press may have made the list anew, so
+/// that another row or a button stands under the pointer now. Shared by the root and what the window
+/// keeps beside its widgets.
+#[derive(Default)]
+pub(crate) struct SecondPress {
+    /// What the row pressed last runs; none once anything else is pressed.
+    row: RefCell<Option<Invocation>>,
+    /// Whether that showed the place the window was brought to last, as of the last refresh.
+    leads: Cell<bool>,
+    /// The press now under way is one: the root lets no widget be found under it.
+    taken: Cell<bool>,
+}
+
+/// Such a press, of the row that runs this.
+#[derive(Debug)]
+pub(crate) struct PressedAgain(pub Invocation);
+
+impl SecondPress {
+    /// A row that runs `run` was clicked.
+    pub(crate) fn clicked(&self, run: Option<&Invocation>) {
+        self.row.replace(run.cloned());
+    }
+
+    /// A refresh: `by` showed the place the window was brought to last.
+    pub(crate) fn brought(&self, by: Option<&Invocation>) {
+        self.leads
+            .set(by.is_some() && self.row.borrow().as_ref() == by);
+    }
+
+    /// The root sees `event` before it goes to a widget. A press with Control goes there: it may be a
+    /// right click.
+    pub(crate) fn capture(&self, event: &PointerEvent) -> Option<PressedAgain> {
+        self.taken.set(false);
+        let PointerEvent::Down(down) = event else {
+            return None;
+        };
+        let second = RowClick::of(down).is_some_and(|click| click.again && !click.control);
+        if second && self.leads.get() {
+            self.taken.set(true);
+            return self.row.borrow().clone().map(PressedAgain);
+        }
+        self.row.take();
+        self.leads.set(false);
+        None
+    }
+
+    /// Whether the search for the widget under the pointer is that of a press taken: once a press, for
+    /// the hover is searched for the same way after it.
+    pub(crate) fn hides(&self) -> bool {
+        self.taken.take()
+    }
 }
 
 /// A row's click held back and said again, by the root of a window with fields: a row acts
@@ -52,13 +137,12 @@ pub(crate) fn hold_click(
     action: &ErasedAction,
     source: WidgetId,
 ) {
-    if let Some(&click) = action.downcast_ref::<RowClick>()
-        && click.hover.is_none()
+    if let Some(&act @ RowAct::Click(_)) = action.downcast_ref::<RowAct>()
         && clicked.get().is_none()
     {
         clicked.set(Some(source));
         ctx.mutate_later(source, move |mut row| {
-            row.ctx.submit_action::<RowClick>(click);
+            row.ctx.submit_action::<RowAct>(act);
         });
         ctx.set_handled();
     }
@@ -77,6 +161,8 @@ pub(crate) struct InkRow {
     hovered: bool,
     /// Whether the row is as high as its wrapped text asks.
     grows: bool,
+    /// Whether it takes the focus by Tab, and Enter or Space there is a click.
+    keys: bool,
 }
 
 /// Over and under a row's wrapped text: one line of it stands as in a row of [`ROW`].
@@ -100,7 +186,15 @@ impl InkRow {
             hover: false,
             hovered: false,
             grows: false,
+            keys: false,
         }
+    }
+
+    /// The row is a stop of Tab: Enter, Space and a screen reader's press do there what a click
+    /// does.
+    pub(crate) fn keys(mut self, keys: bool) -> Self {
+        self.keys = keys;
+        self
     }
 
     /// The row grows with its text, [`ROW`] high at least.
@@ -123,7 +217,11 @@ impl InkRow {
 }
 
 impl Widget for InkRow {
-    type Action = RowClick;
+    type Action = RowAct;
+
+    fn accepts_focus(&self) -> bool {
+        self.keys
+    }
 
     fn on_pointer_event(
         &mut self,
@@ -131,26 +229,60 @@ impl Widget for InkRow {
         _props: &mut PropertiesMut<'_>,
         event: &PointerEvent,
     ) {
-        if let PointerEvent::Down(e) = event {
-            let secondary = match e.button {
-                Some(PointerButton::Secondary) => true,
-                Some(PointerButton::Primary) => false,
-                _ => return,
-            };
-            let control = e.state.modifiers.ctrl();
-            ctx.submit_action::<RowClick>(RowClick {
-                secondary,
-                control,
-                hover: None,
-            });
+        if let PointerEvent::Down(e) = event
+            && let Some(click) = RowClick::of(e)
+        {
+            // The keys stay with the document after a click, as after a button's in a column.
+            if ctx.is_focus_target() {
+                ctx.resign_focus();
+            }
+            ctx.submit_action::<RowAct>(RowAct::Click(click));
             // A primary press goes on to a sortable list: it may start a drag.
-            if secondary {
+            if click.secondary {
                 ctx.set_handled();
             }
         }
     }
 
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        // Its own keys alone: a field's in the row bubble to it too. Pressed at the key's release, as
+        // a button is.
+        if let TextEvent::Keyboard(key) = event
+            && ctx.is_focus_target()
+            && (matches!(&key.key, Key::Character(c) if c == " ")
+                || key.key == Key::Named(NamedKey::Enter))
+        {
+            if key.state.is_up() {
+                ctx.submit_action::<RowAct>(RowAct::Click(RowClick::default()));
+            }
+            ctx.set_handled();
+        }
+    }
+
+    fn on_access_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &AccessEvent,
+    ) {
+        if self.keys && event.action == Action::Click && ctx.target() == ctx.widget_id() {
+            ctx.submit_action::<RowAct>(RowAct::Click(RowClick::default()));
+            ctx.set_handled();
+        }
+    }
+
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        if let Update::FocusChanged(on) = event {
+            ctx.request_render();
+            if *on {
+                ctx.submit_action::<RowAct>(RowAct::Focused);
+            }
+        }
         // The toolkit tells `ChildHoveredChanged` before it keeps the new state: its value is
         // the row's; `HoveredChanged` comes after it is kept.
         let hovered = match event {
@@ -160,11 +292,7 @@ impl Widget for InkRow {
         };
         if self.hover && hovered != self.hovered {
             self.hovered = hovered;
-            ctx.submit_action::<RowClick>(RowClick {
-                secondary: false,
-                control: false,
-                hover: Some(self.hovered),
-            });
+            ctx.submit_action::<RowAct>(RowAct::Hover(self.hovered));
         }
     }
 
@@ -228,6 +356,11 @@ impl Widget for InkRow {
                 )
                 .draw();
         }
+        // Inside the row, which its column cuts at the sides.
+        if ctx.is_focus_target() {
+            let ring = RoundedRect::from_rect(area.inset(-1.0), 3.0);
+            painter.stroke(ring, &Stroke::new(2.0), FOCUS_COLOR).draw();
+        }
     }
 
     fn accessibility_role(&self) -> Role {
@@ -246,6 +379,9 @@ impl Widget for InkRow {
     ) {
         if self.selected {
             node.set_selected(true);
+        }
+        if self.keys {
+            node.add_action(Action::Click);
         }
         if let Some((level, expanded)) = self.tree {
             node.set_level(level as usize);
@@ -284,7 +420,7 @@ impl UnderRow {
 }
 
 impl Widget for UnderRow {
-    type Action = RowClick;
+    type Action = RowAct;
 
     fn on_pointer_event(
         &mut self,
@@ -294,12 +430,9 @@ impl Widget for UnderRow {
     ) {
         if let PointerEvent::Down(e) = event
             && e.button == Some(PointerButton::Primary)
+            && let Some(click) = RowClick::of(e)
         {
-            ctx.submit_action::<RowClick>(RowClick {
-                secondary: false,
-                control: e.state.modifiers.ctrl(),
-                hover: None,
-            });
+            ctx.submit_action::<RowAct>(RowAct::Click(click));
         }
     }
 

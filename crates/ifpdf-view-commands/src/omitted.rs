@@ -515,7 +515,7 @@ impl Repaired {
 
 /// The frame of the object at `place`, on the page `view` shows, in the colors of `level`; `strong`
 /// for the open row's in turn. It goes round the part of it the page shows.
-fn frame(view: &View, place: PageRect, strong: bool, level: Level) -> Mark {
+pub(super) fn frame(view: &View, place: PageRect, strong: bool, level: Level) -> Mark {
     let PageRect {
         page,
         left,

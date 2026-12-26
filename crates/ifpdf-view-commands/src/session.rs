@@ -480,7 +480,7 @@ pub struct Session {
     /// When each window's overlay was last asked for.
     looked: places::Looked,
     /// The system's word on motion ([`Session::set_reduced_motion`]).
-    reduced_motion: Box<dyn Fn() -> bool + Send + Sync>,
+    reduced_motion: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     disk: Arc<DiskHost>,
     /// The library of printing methods of the application settings, given to
     /// every window's inks.
@@ -704,7 +704,7 @@ impl Session {
             repaired: omitted::KeptRepaired::default(),
             notches: std::sync::Mutex::default(),
             looked: places::Looked::default(),
-            reduced_motion: Box::new(|| true),
+            reduced_motion: None,
             resources: Arc::clone(&disk) as Arc<dyn Resources>,
             disk,
             host_queue: Vec::new(),
@@ -1024,7 +1024,7 @@ impl Session {
 
     /// A change of a waiting window's view refused: `view.preparing` as its message, and
     /// nothing changed. Whether it waits.
-    fn refused_waiting(&mut self, window: WindowId) -> bool {
+    pub(crate) fn refused_waiting(&mut self, window: WindowId) -> bool {
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
@@ -1229,6 +1229,7 @@ impl Session {
             .chain(readers)
             // A measurement does not wait for the end of a blinking either.
             .chain(self.blink_wake().filter(|_| with_map))
+            .chain(self.brought_wake().filter(|_| with_map))
             .chain(self.frame_wakes(now))
             .chain(self.attendance_waits().then_some(now))
             .chain(self.attendance_wakes())
@@ -1955,6 +1956,9 @@ impl Session {
         if was != tool && clears {
             self.clear_frame(window);
         }
+        if was != tool {
+            self.forget_brought(window);
+        }
         if let Some(frame) = self.frames.get_mut(&window) {
             frame.tool = tool.to_string();
         }
@@ -2484,6 +2488,7 @@ impl Session {
             return;
         };
         view.page = page;
+        view.brought = None;
         view.boxes = boxes;
         view.shown = None;
         view.shown_key = None;

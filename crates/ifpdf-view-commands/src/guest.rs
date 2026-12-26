@@ -317,9 +317,10 @@ impl Hosted {
         &self,
         cx: &mut RunContext<'_>,
         window: Option<WindowId>,
-        id: &str,
+        ran: &crate::Invocation,
         effects: Vec<wire::Effect>,
     ) -> Result<(), Error> {
+        let id = ran.id.as_str();
         let mut requests = Vec::new();
         let mut deeds = Vec::new();
         let mut copied = None;
@@ -475,7 +476,7 @@ impl Hosted {
             cx.session().copy(text);
         }
         for (window, tool, rect) in shown {
-            cx.session().show_place(window, tool.as_deref(), rect);
+            (cx.session()).show_place(window, tool.as_deref(), rect, ran.clone());
         }
         for (window, check) in checked {
             cx.session().put_check_on(window, &check);
@@ -2538,17 +2539,21 @@ impl Proxies {
         }
         let hosted = Arc::clone(&self.hosted);
         let run: Runner = Box::new(move |cx, settings| {
+            let ran = crate::Invocation {
+                id: id.to_string(),
+                settings,
+            };
             let request = wire::Request::Run {
                 window: cx.window().map(|w| w.0),
-                command: id.to_string(),
-                settings,
+                command: ran.id.clone(),
+                settings: ran.settings.clone(),
             };
             let window = cx.window();
             let mut reach = Act { id: hosted.id, cx };
             let result = match hosted.call(&mut reach, request) {
                 Ok(wire::Response::Output(output)) if output.is_object() => Ok(output),
                 Ok(wire::Response::Ran { output, effects }) if output.is_object() => {
-                    hosted.effects(cx, window, id, effects).map(|()| output)
+                    hosted.effects(cx, window, &ran, effects).map(|()| output)
                 }
                 Ok(_) => Err(hosted.wrong(id)),
                 Err(error) => Err(error),

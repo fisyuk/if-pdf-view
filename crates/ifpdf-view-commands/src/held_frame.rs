@@ -14,6 +14,7 @@ use ifpdf_view_extension as wire;
 
 use super::barcodes::{BLOCK, Lit, bound, tiles_around};
 use super::meter::shown_rect;
+use super::places::Brought;
 use super::quality::key;
 use super::schedule::{census_spots, plates_counted, plates_request};
 use super::{Kind, Pressure, Running, Session, WindowId, draw_error, guarded};
@@ -21,7 +22,7 @@ use crate::extension::Tag;
 use crate::jobs::{Job, JobError, JobResult, Jobs};
 use crate::registry::CommandId;
 use crate::view::{DocumentId, DrawState, apply, invert};
-use crate::{Content, Error, Mark, PageRect, Shape, Space, Style, Text, TextKey};
+use crate::{Content, Error, Invocation, Mark, PageRect, Shape, Space, Style, Text, TextKey};
 
 /// How long a frame reads before "Reading…" shows.
 pub(crate) const READING: Duration = Duration::from_millis(300);
@@ -889,10 +890,17 @@ impl Session {
         }
     }
 
-    /// A guest's [`wire::Effect::Show`]: goes to the page of `rect` and brings it into view, one
-    /// step of the history; `tool` picked first where another is in hand, with no read by Whole
-    /// page at once: a row is no ask.
-    pub(crate) fn show_place(&mut self, window: WindowId, tool: Option<&str>, rect: PageRect) {
+    /// A guest's [`wire::Effect::Show`]: goes to the page of `rect` and brings it into view by the
+    /// rules of a row of Messages ([`Session::bring_place`]), one step of the history, and marks it
+    /// for a moment ([`Session::brought_overlay`]); `by` is the command that asked. `tool` is picked
+    /// first where another is in hand, with no read by Whole page at once: a row is no ask.
+    pub(crate) fn show_place(
+        &mut self,
+        window: WindowId,
+        tool: Option<&str>,
+        rect: PageRect,
+        by: Invocation,
+    ) {
         // A row clicked with another tool in the hand takes the section's tool back, so its
         // block has its frame.
         if let Some(tool) = tool
@@ -901,17 +909,18 @@ impl Session {
             // A tool not registered (a bench's session): the row is shown alone.
             _ = self.pick_tool_by(window, tool, false);
         }
+        if self.refused_waiting(window) {
+            return;
+        }
         let from = self.spot(window);
-        let view = self.views.get(&window);
-        let other = view.is_some_and(|view| view.page != rect.page);
         // The moves below are one step: they write into a history that is dropped.
         let history = (self.views.get_mut(&window)).map(|view| std::mem::take(&mut view.history));
-        if other {
-            self.go_to_page(window, |_, _| rect.page);
-        }
-        self.bring(window, rect);
+        self.go_to_page(window, |_, _| rect.page);
+        self.bring_place(window, rect);
+        let blinks = self.blinks();
         if let (Some(view), Some(history)) = (self.views.get_mut(&window), history) {
             view.history = history;
+            view.brought = Some(Brought::new(rect, by, blinks));
         }
         self.moved_from(window, from);
     }

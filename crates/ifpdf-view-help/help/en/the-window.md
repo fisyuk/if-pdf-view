@@ -43,5 +43,6 @@ A document window: the toolbar on top, the drawers on the left, the side panel o
 - A status line too long for the window ends in "…": rest the pointer on it to read the whole line.
 - The "?" button on a section header, a drawer's title line and, where there is room, the options bar opens its help page.
 - A choice from a list in the side panel, a drawer or the options bar also works from the keyboard. {key:Tab} comes to it; {key:Space}, {key:Enter}, {key:Down} or {key:Up} opens the list; {key:Down} and {key:Up} mark a row, {key:Enter} picks it and {key:Escape} closes the list. {key:Escape} on the closed choice leaves it.
+- A row that a click acts on also works from the keyboard, such as a code in the list of {check:view.barcodes} or a row of {panel:view.messages} that leads to an object: {key:Tab} comes to it, and {key:Enter} or {key:Space} does what a click does. The rows of a tree, as in {panel:view.objects}, do not.
 - An open list stays inside the window: near the right edge it moves left, and where it does not fit under its field it opens over it if there is more room there, and scrolls if it is still too long.
 - A tool's settings that do not fit into one row of the options bar go on in the next row.
