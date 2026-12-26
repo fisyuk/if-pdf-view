@@ -1,7 +1,7 @@
 ---
 covers: check:view.coverage, cmd:meter.limit, cmd:coverage.measured
 related: inkspector, highlight-break, inks
-words: TAC, total area coverage, total ink limit, ink limit, maximum ink, ink sum, ink density, 300 %, over-inking
+words: TAC, total area coverage, total ink limit, ink limit, maximum ink, ink sum, tone value sum, ink density, 300 %, over-inking
 ---
 # Total Ink Coverage
 

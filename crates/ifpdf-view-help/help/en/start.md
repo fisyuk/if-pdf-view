@@ -4,7 +4,7 @@ words: welcome, overview, getting started, viewer, preflight, text size, font si
 ---
 # Start
 
-ifPDF View shows a production PDF for print and checks it: its inks and layers, its boxes, fonts and color data, sizes and ink values, and the places that will print badly.
+ifPDF View shows a production PDF for print and checks it: its inks and layers, its page boxes, fonts and color data, sizes and ink values, and the places that will print badly.
 
 ## First steps
 

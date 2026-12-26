@@ -17,5 +17,5 @@ Show the inks on the material they print on: paper or board, clear film or metal
 ## Good to know
 
 - The substrate's color is multiplied under the inks. Nothing in the document changes.
-- On the back side, paper, board and metallized film still show as the ground under the inks, and the tint of a clear film lies over the whole print, an opaque white included: see {page:rotate-mirror-back-side}.
+- On the back side, paper, board and metallized film still show as the background under the inks, and the tint of a clear film lies over the whole print, an opaque white included: see {page:rotate-mirror-back-side}.
 - The status line tells when the substrate differs from white paper.

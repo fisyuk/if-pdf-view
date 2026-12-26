@@ -5,7 +5,7 @@ words: ink details, spot color, alternate color space, Lab values, CMYK equivale
 ---
 # Ink Details
 
-The {panel:view.ink.details} drawer tells what the file says about each ink: its color, screening, solidity and place in the print order.
+The {panel:view.ink.details} drawer tells what the file says about each ink: its color, screening, solidity (the PDF's number for how opaque the ink is) and place in the print order.
 
 ## How to use
 

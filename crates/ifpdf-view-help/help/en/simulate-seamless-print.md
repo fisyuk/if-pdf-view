@@ -1,11 +1,11 @@
 ---
 covers: cmd:repeat.on, cmd:repeat.lines, cmd:repeat.stagger, cmd:repeat.faults, cmd:repeat.size, cmd:repeat.ink, cmd:repeat.step
 related: opening-a-file, inks, tape-measure
-words: seamless, step and repeat, repeat, wallpaper, continuous pattern, cylinder, sleeve, gravure, flexo, seam, tiling, staggered cut, nesting, labels, die line, plate trim, overhang, layout faults, frame by ink, custom frame
+words: seamless, step and repeat, repeat, wallpaper, continuous pattern, cylinder, sleeve, gravure, flexo, seam, tiling, staggered cut, nesting, labels, die line, plate trim, overhang, layout faults, frame by ink, custom frame, continuous printing, repeat length, stepped and repeated
 ---
 # Simulate Seamless Print
 
-Shows the page among copies of itself, edge to edge, as it prints round a cylinder or step and repeat, so you see whether the pattern meets at the seams.
+Shows the page among copies of itself, edge to edge, as it prints round a cylinder, or stepped and repeated, so you see whether the pattern meets at the seams.
 
 {scene:simulate-seamless-print}
 
@@ -25,7 +25,7 @@ Shows the page among copies of itself, edge to edge, as it prints round a cylind
 ## Trim, overhang and staggered cut
 
 1. Turn on **Plate trim** to cut the plate's technical margins before the copies meet, or **Overhang** to step the copies closer by the amount, so that each overlaps its neighbor; each by side: **Left and right**, **Top and bottom**.
-2. Turn on **Staggered cut** to cut each copy by a die line in steps that lock into each other; choose the die line's ink under **Die line**.
+2. Turn on **Staggered cut** to cut each copy by a die line with interlocking steps; choose the die line's ink under **Die line**.
 
 ## Settings
 

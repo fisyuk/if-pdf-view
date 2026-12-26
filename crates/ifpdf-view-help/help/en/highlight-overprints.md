@@ -5,7 +5,7 @@ words: overprint, overprinting, trapping, trap, spread, choke, ink overlap, knoc
 ---
 # Highlight Overprints
 
-Marks the places where inks lie over each other, so every overprint and every trap of the page shows at once. Colors mixed of several inks and color pictures are marked too.
+Marks the places where inks lie over each other, so every overprint and every trap of the page shows at once. Colors mixed of several inks and color images are marked too.
 
 {scene:highlight-overprints}
 
@@ -28,6 +28,6 @@ Marks the places where inks lie over each other, so every overprint and every tr
 ## Good to know
 
 - Only the inks shown are checked, Technical ones never: hide inks one by one to find which one makes a mark. Over a white underprint the whole print is marked: hide the white in {panel:view.inks} to see where the other inks overprint.
-- The page is checked at the view's resolution, without edge smoothing. A line one pixel wide may be only a joint of two shapes or a narrow gap between them: zoom in, and a real overlap grows wider.
+- The page is checked at the view's resolution, without edge smoothing. A line one pixel wide may be only a place where two shapes meet or a narrow gap between them: zoom in, and a real overlap grows wider.
 - A pixel counts the ink of every shape that touches it, so a narrow line between two places may take the color of a greater number. Inside images and small letters a pixel may count fewer. Zoom in to tell.
 - Ink under 0.4 % does not count.

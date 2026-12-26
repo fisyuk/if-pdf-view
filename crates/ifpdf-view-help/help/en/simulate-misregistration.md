@@ -13,7 +13,7 @@ Moves the inks apart in random directions, up to a distance you set, so you see 
 
 1. In the {panel:view.quality} section, click {check:view.misregistration} (1).
 2. Type the greatest distance between any two inks into **Misregistration up to**.
-3. Zoom in on the joints of inks: a white gap shows where a trap is missing or too narrow. In the picture the inks of a black patch have parted (2).
+3. Zoom in where two inks meet: a white gap shows where a trap is missing or too narrow. In the picture the inks of a black patch have parted (2).
 4. Click **Shift Again** to move the inks in new directions; try about ten.
 5. Measure a trap with {tool:view.tape}.
 
@@ -25,7 +25,7 @@ Moves the inks apart in random directions, up to a distance you set, so you see 
 
 ## Good to know
 
-- The distance is between two inks: a tolerance of ±0.1 mm per ink is 0.2 here.
-- At a small zoom the shift is under a pixel and does not show: zoom in on a joint.
+- The distance is between two inks: a registration tolerance of ±0.1 mm per ink is 0.2 here.
+- At a small zoom the shift is under a pixel and does not show: zoom in where two inks meet.
 - With one ink shown there is nothing to part.
 - {tool:view.meter} reads the inks where they are on the screen, shifted.
