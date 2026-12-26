@@ -496,7 +496,7 @@ fn every_russian_number_has_the_comma() {
         "lpi",
     ];
     // Of each message, or of its three in the units ("*"), the numbers with no unit after them.
-    let unitless: [(&str, &[&str]); 19] = [
+    let unitless: [(&str, &[&str]); 20] = [
         ("margins-across-*", &["left"]),
         ("margins-down-*", &["top"]),
         ("objects-at-*", &["x"]),
@@ -515,6 +515,7 @@ fn every_russian_number_has_the_comma() {
         ("error-repeat-own", &["least"]),
         ("error-repeat-step", &["least", "most"]),
         ("source-file-value", &["value"]),
+        ("profiles-black", &["c", "m", "y", "k"]),
         ("source-host-value", &["value"]),
     ];
     let ftl = include_str!("../texts/ru.ftl");
@@ -586,10 +587,10 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        398,
-        "nine built-in commands, among them three of the help, twenty-three of viewing, three of edge smoothing, nineteen of \
+        402,
+        "nine built-in commands, among them three of the help, twenty-three of viewing, three of edge smoothing, twenty of \
          the application's settings, five of the debug panel, twelve of the \
-         frame, three of the information, thirteen of the inks, five of the layers, four of the \
+         frame, three of the information, thirteen of the inks, five of the layers, one of the embedded profiles, four of the \
          substrate, seven of the meter and twenty-two of quality control, eight of the barcodes, thirteen of the repeat, \
          four of the tape, twelve of the gauge, three of the deeper zoom, the size of the help's text and four of \
          the timing log, seven of \
@@ -605,7 +606,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        398 + 12 + 12,
+        402 + 12 + 12,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
          description, and twelve panels, the navigator one, Ink Details and Fonts"
     );
@@ -902,17 +903,17 @@ fn every_text_is_in_english_and_russian() {
         "info-claim-unrecognized",
         "info-claims-several",
         "info-intent",
-        "info-intent-one",
         "info-intents",
-        "info-condition",
         "info-profile",
         "info-profile-nodesc",
         "info-profile-external",
         "info-profile-none",
-        "info-profile-type",
-        "info-profile-version",
         "info-registry",
         "info-simulation",
+        "info-profile-converted",
+        "info-profile-ignored",
+        "info-icc",
+        "info-profiles-use",
         "info-simulation-own",
         "info-simulation-built-in",
         "info-unused",
@@ -925,8 +926,6 @@ fn every_text_is_in_english_and_russian() {
         "info-spaces",
         "info-profiles-title",
         "info-profiles",
-        "info-profile-used",
-        "info-context-page",
         "info-context-annotation",
         "info-context-smask",
         "info-not-painted",
@@ -1019,6 +1018,36 @@ fn every_text_is_in_english_and_russian() {
         "settings-prepare-on",
         "settings-prepare-off",
         "settings-note-prepare",
+        "command-profiles-used-hint",
+        "meter-original",
+        "meter-converted-short",
+        "meter-converted",
+        "meter-converted-unnamed",
+        "meter-converted-file",
+        "meter-converted-mixed",
+        "meter-converted-mixed-short",
+        "profiles-objects-page",
+        "profiles-objects-pages",
+        "profiles-objects-all",
+        "profiles-have",
+        "profiles-converted",
+        "profiles-uses-page",
+        "profiles-uses-pages",
+        "profiles-uses-all",
+        "profiles-embedded",
+        "profiles-embedded-many",
+        "profiles-colors",
+        "profiles-unnamed",
+        "profiles-take-numbers",
+        "profiles-mark",
+        "profiles-mark-tip",
+        "status-profiles-ignored",
+        "error-profiles-none",
+        "error-profiles-reading",
+        "settings-profiles",
+        "settings-profiles-on",
+        "settings-profiles-off",
+        "settings-note-profiles",
         "prepare-mark",
         "prepare-now",
         "settings-wheel",

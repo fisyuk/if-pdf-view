@@ -241,6 +241,13 @@ pub struct Arrangement {
         skip_serializing_if = "is_prepare_default"
     )]
     pub prepare: bool,
+    /// Files open with the embedded profiles of CMYK objects honored,
+    /// one for the application; absent, they do.
+    #[serde(
+        default = "object_profiles_default",
+        skip_serializing_if = "is_object_profiles_default"
+    )]
+    pub object_profiles: bool,
     /// "Ink Opacity", one for the application: how an ink of an
     /// opacity between none and full is shown, by [`crate::OverlayMode::name`]; absent, or another
     /// value, `simulation`.
@@ -709,6 +716,10 @@ fn is_prepare_default(on: &bool) -> bool {
     *on == prepare_default()
 }
 
+fn is_object_profiles_default(on: &bool) -> bool {
+    *on == object_profiles_default()
+}
+
 fn is_overlay_default(mode: &String) -> bool {
     *mode == overlay_default()
 }
@@ -1037,6 +1048,10 @@ fn prepare_default() -> bool {
     true
 }
 
+fn object_profiles_default() -> bool {
+    true
+}
+
 fn overlay_default() -> String {
     crate::OverlayMode::default().name().to_string()
 }
@@ -1126,6 +1141,7 @@ impl Arrangement {
             around: around_default(),
             rest_order: rest_order_default(),
             prepare: prepare_default(),
+            object_profiles: object_profiles_default(),
             overlay: overlay_default(),
             minimum_dot: minimum_dot_default(),
             break_color: mark_color_default(),
@@ -1788,6 +1804,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     around: std::mem::take(&mut a.around),
                     rest_order: std::mem::take(&mut a.rest_order),
                     prepare: a.prepare,
+                    object_profiles: a.object_profiles,
                     overlay: std::mem::take(&mut a.overlay),
                     minimum_dot: a.minimum_dot,
                     break_color: std::mem::take(&mut a.break_color),

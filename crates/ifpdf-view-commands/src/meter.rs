@@ -27,6 +27,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::originals::Original;
 use super::schedule::{census_spots, plates_request, raise_composite};
 use super::{Kind, RunContext, Running, Session, WindowId, guarded};
 use crate::extension::{PagePoint, PageRect, TreatField};
@@ -89,6 +90,11 @@ pub struct MeterState {
     /// Of the held points in their order, or of the area; shorter while the last ones are not
     /// read.
     pub readings: Vec<Reading>,
+    /// The k of the tile each reading is of; none of one read at several places.
+    pub ks: Vec<Option<u8>>,
+    /// What the points have in the file (`originals.rs`), in the order of their readings; shorter
+    /// while the last ones are not compared.
+    pub originals: Vec<Original>,
     pub carried: Option<Carried>,
     pub mode: MeterMode,
     /// Raised wherever a press is cut from outside the tool: another tool, page or file.
@@ -102,6 +108,13 @@ impl MeterState {
             Some(MeterMark::Points(points)) => points,
             _ => &[],
         }
+    }
+
+    /// Keeps the first `n` readings with what goes with them.
+    fn keep(&mut self, n: usize) {
+        self.readings.truncate(n);
+        self.ks.truncate(n);
+        self.originals.truncate(n);
     }
 
     /// No point can be added.
@@ -425,10 +438,16 @@ impl Session {
     pub(crate) fn raise_meter(&mut self, window: WindowId) {
         if let Some(view) = self.views.get_mut(&window) {
             view.meter_generation += 1;
-            view.meter.readings.clear();
+            view.meter.keep(0);
             view.meter_halted = false;
         }
+        self.stop_meter(window);
+    }
+
+    /// Stops the jobs of a window's meter.
+    pub(super) fn stop_meter(&mut self, window: WindowId) {
         self.stop_jobs(window, Some(Kind::Meter));
+        self.stop_jobs(window, Some(Kind::Original));
     }
 
     /// Stop Drawing and a failed reading, when something held lacks its reading: nothing
@@ -441,6 +460,8 @@ impl Session {
             return;
         };
         if !view.meter.lacks() {
+            // A comparison of a point read stops too; its reading stays.
+            view.meter_halted |= view.meter.originals.len() < view.meter.readings.len();
             return;
         }
         view.meter_generation += 1;
@@ -456,7 +477,7 @@ impl Session {
             view.meter.mark = None;
             view.meter_read = 0;
         }
-        self.stop_jobs(window, Some(Kind::Meter));
+        self.stop_meter(window);
     }
 
     /// Cuts a press of the meter from outside its tool: a carried point goes, and an area's
@@ -577,11 +598,11 @@ impl Session {
                 if let Some(held) = points.get_mut(n - 1) {
                     *held = point;
                 }
-                view.meter.readings.truncate(n - 1);
+                view.meter.keep(n - 1);
                 view.meter_generation += 1;
                 view.meter_halted = false;
             }
-            self.stop_jobs(window, Some(Kind::Meter));
+            self.stop_meter(window);
             return Ok(());
         }
         if add
@@ -935,7 +956,10 @@ impl Session {
                     && !self.running.iter().any(reads)
             });
             if asks {
+                self.stop_jobs(window, Some(Kind::Original));
                 self.start_meter(window, jobs);
+            } else {
+                self.schedule_original(window, jobs);
             }
         }
         changed
@@ -1030,7 +1054,7 @@ impl Session {
                 }
                 let pair = (&field, cut.as_deref(), places.as_slice());
                 let reading = read_printed((page, ppi), &tiles, region, pair, &inks);
-                return Ok(Box::new(reading));
+                return Ok(Box::new((reading, None::<u8>)));
             }
             if let Some(shift) = shift {
                 let under = super::repeat::pixel_under(stage, raster, [at[0], at[1]], ppi)
@@ -1049,7 +1073,8 @@ impl Session {
                     tiles.extend(found.map_err(failed)?);
                 }
                 let reading = read_origins((page, ppi), &tiles, region, &origins, &cancel);
-                return Ok(Box::new(reading.map_err(|_| JobError::Stopped)?));
+                let reading = reading.map_err(|_| JobError::Stopped)?;
+                return Ok(Box::new((reading, None::<u8>)));
             }
             let mut request =
                 plates_request(page, ppi, region, (1, 4), &kept, drawn, cancel.clone());
@@ -1057,7 +1082,8 @@ impl Session {
             let tiles = fetch(&cache, render.as_ref(), &document, &request).map_err(failed)?;
             let reading =
                 read(page, ppi, &tiles, region, &inks, &cancel).map_err(|_| JobError::Stopped)?;
-            Ok(Box::new(reading))
+            let k = tiles.first().map(|tile| tile.key.k).filter(|_| point);
+            Ok(Box::new((reading, k)))
         }));
         let log = self.job_spawned(Some(window), "meter", Vec::new());
         self.running.push(Running {
@@ -1086,9 +1112,11 @@ impl Session {
             return false;
         }
         match result {
-            Ok(value) => match value.downcast::<Reading>() {
-                Ok(reading) => {
-                    view.meter.readings.push(*reading);
+            Ok(value) => match value.downcast::<(Reading, Option<u8>)>() {
+                Ok(read) => {
+                    let (reading, k) = *read;
+                    view.meter.readings.push(reading);
+                    view.meter.ks.push(k);
                     view.meter_read = view.meter_read.max(view.meter.readings.len());
                     true
                 }

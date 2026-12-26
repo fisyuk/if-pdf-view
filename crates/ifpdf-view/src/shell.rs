@@ -4,6 +4,7 @@
 //! openings and pictures. A picture test drives these functions as the driver does, never a copy.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -190,6 +191,8 @@ pub(crate) struct Shown {
     pub document: bool,
     /// The status line: page, zoom, the not-color-managed mark, the drawing state, the message.
     pub status: String,
+    /// The bytes of the status line told in the color of a warning.
+    pub status_warning: Option<Range<usize>>,
     /// The window's last message, as text; empty if none.
     pub message: String,
     /// The command for a terminal that mends what the message tells.
@@ -323,6 +326,8 @@ pub(crate) struct PageShown {
     pub pages: usize,
 }
 
+/// Between two parts of the status line.
+const BETWEEN: &str = "   ";
 /// The percentages of the zoom field's list.
 const ZOOM_PERCENTS: [u32; 9] = [25, 50, 100, 200, 400, 800, 1600, 3200, 6400];
 
@@ -379,6 +384,8 @@ pub(crate) struct FrameShown {
     /// `<document name> — <application name>`, or the application's name.
     pub title: String,
     pub status: String,
+    /// The bytes of the status line told in the color of a warning.
+    pub status_warning: Option<Range<usize>>,
     pub toolbar: Vec<(ToolbarPlace, ToolbarEntry)>,
     pub zoom: ZoomShown,
     pub page: PageShown,
@@ -2561,9 +2568,11 @@ impl Shell {
                 rank: 0,
             }
         });
+        let shown = self.shown(window);
         FrameShown {
             title,
-            status: self.shown(window).status,
+            status: shown.status,
+            status_warning: shown.status_warning,
             toolbar,
             zoom: self.zoom(window),
             page,
@@ -2710,6 +2719,7 @@ impl Shell {
             .unwrap_or_default();
         let document = view.document().is_some();
         let mut status = Vec::new();
+        let mut warned = None;
         if document {
             status.push(text(
                 "status-page",
@@ -2759,6 +2769,11 @@ impl Shell {
             }
             if view.shown().is_some() {
                 status.push(text(self.session.preview_status(window), &[]));
+                // The embedded profiles of CMYK objects left out, in yellow.
+                if let Some(id) = self.session.profiles_status(window) {
+                    warned = Some(status.len());
+                    status.push(text(id, &[]));
+                }
                 // The inks' state, its parts said one after another.
                 let inks: String = view
                     .inks_status()
@@ -2852,7 +2867,15 @@ impl Shell {
             look: crate::pointer::look(self.shape(window), self.platform),
             preparing: self.session.preparing(window),
             document,
-            status: status.join("   "),
+            status_warning: warned.map(|at| {
+                let start = status
+                    .iter()
+                    .take(at)
+                    .map(|part| part.len() + BETWEEN.len())
+                    .sum();
+                start..start + status.get(at).map_or(0, String::len)
+            }),
+            status: status.join(BETWEEN),
             message,
             command: self.command(window),
             pictures: self.session.pictures(window),

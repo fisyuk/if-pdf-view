@@ -128,6 +128,7 @@ impl Extension for ViewWithout {
         crate::info::register(r)?;
         crate::inks::register(r)?;
         crate::layers::register(r)?;
+        crate::session::object_profiles::register(r)?;
         crate::substrate::register(r)?;
         crate::session::quality::register(r)?;
         // The press's minimum dot, which Highlight Break and Simulate Flexo both read.

@@ -76,7 +76,7 @@ impl GuestFinder {
     ) -> Option<(u64, u64)> {
         let view = session.view(window)?;
         let mut key = DefaultHasher::new();
-        (view.document, &view.layers.choice).hash(&mut key);
+        (view.document, view.read_as()).hash(&mut key);
         if piece.red {
             format!("{:?}", Lit::of(view)).hash(&mut key);
         }

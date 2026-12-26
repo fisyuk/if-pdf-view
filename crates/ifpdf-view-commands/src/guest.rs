@@ -37,6 +37,7 @@ mod format;
 mod native;
 mod panel;
 mod query;
+pub(crate) use query::values as reading_values;
 mod readers;
 mod switch;
 pub(crate) use border::Border;
@@ -97,6 +98,8 @@ impl Origin {
 /// one's are one set for all, View's tables' and every module's, read at the call: a text of one
 /// passes in another's answer, whichever registered first.
 pub(crate) type Names = Arc<RwLock<BTreeSet<&'static str>>>;
+/// The hints of the commands' checkboxes ([`crate::registry::Spec::hint`]), by the command's id.
+pub(crate) type Hints = Arc<RwLock<BTreeMap<&'static str, &'static str>>>;
 
 /// The argument names of View's own tables.
 pub(crate) fn view_names() -> BTreeSet<&'static str> {
@@ -146,6 +149,7 @@ pub struct Hosted {
     /// Its finders: their pieces of a page are planned again after its tool is shown.
     finders: Vec<Finder>,
     names: Names,
+    hints: Hints,
     /// The error codes it may fail with.
     codes: ErrorCodes,
     /// The windows' pages whose search its finders ended, by document; a run of one of its
@@ -784,6 +788,10 @@ impl Hosted {
             } => Content::Toggle {
                 label: text(label)?,
                 on,
+                // The interface's checkbox has none: the command brings it.
+                hint: (self.hints.read().unwrap_or_else(PoisonError::into_inner))
+                    .get(invocation.id.as_str())
+                    .map(|hint| Text::Key(TextKey::message(*hint))),
                 run: run(invocation)?,
                 enabled,
             },
@@ -952,7 +960,10 @@ impl Hosted {
                 text: text(reading)?,
                 area: maybe(area)?,
             },
-            W::Cells(cells) => Content::Cells(self.texts(cells)?),
+            W::Cells(cells) => Content::Cells {
+                texts: self.texts(cells)?,
+                original: false,
+            },
             W::Rule => Content::Rule,
             W::Part { text: part, mark } => Content::Part {
                 text: text(part)?,
@@ -2057,7 +2068,15 @@ impl Tool for GuestTool {
             _ => Some(Err("an answer out of place to `popup`".to_string())),
         };
         match popup? {
-            Ok(popup) => Some(popup),
+            Ok(mut popup) => {
+                // The interface's cells have no color: View's own dim the column Original.
+                if self.hosted.id == crate::session::meter::METER
+                    && cx.session().has_original(cx.window())
+                {
+                    first_is_original(&mut popup.rows);
+                }
+                Some(popup)
+            }
             Err(reason) => {
                 self.hosted.stop(reason);
                 None
@@ -2423,6 +2442,7 @@ fn built_in_hosted(guest: Box<dyn Guest>) -> (Arc<Hosted>, wire::Declaration) {
         checks: Vec::new(),
         finders: Vec::new(),
         names,
+        hints: Hints::default(),
         codes,
         searched: Mutex::default(),
         read: Mutex::default(),
@@ -2976,6 +2996,8 @@ impl Registrar {
             Origin::Outside => Arc::new(RwLock::new(std::mem::take(&mut own_names))),
             _ => Arc::clone(self.native_names()),
         };
+        // An extension from outside runs its own commands alone, which have none.
+        let hints = Arc::clone(self.hints());
         let name = keep(id);
         let hosted = Arc::new(Hosted {
             id: name,
@@ -2991,6 +3013,7 @@ impl Registrar {
                 .map(|decl| Finder(keep(decl.id.clone())))
                 .collect(),
             names,
+            hints,
             codes,
             searched: Mutex::default(),
             read: Mutex::default(),
@@ -3572,6 +3595,15 @@ impl Session {
     pub(crate) fn answer_for_test(&self, query: wire::Query) -> wire::Answer {
         look("test", self, query).expect("an answer")
     }
+
+    /// What tells a piece read in `window` from another.
+    pub(crate) fn piece_key_for_test(
+        &self,
+        window: WindowId,
+        piece: &wire::Piece,
+    ) -> Option<(u64, u64)> {
+        finder::GuestFinder::piece_key(self, window, piece)
+    }
 }
 
 #[cfg(test)]
@@ -3601,6 +3633,17 @@ impl Hosted {
             session,
         };
         self.call(&mut As { look, tool }, request)
+    }
+}
+
+/// Marks the first column of every row's cells in `content` as the Inkspector's Original.
+fn first_is_original(content: &mut Content) {
+    match content {
+        Content::List(items) | Content::Row { items, .. } => {
+            items.iter_mut().for_each(first_is_original);
+        }
+        Content::Cells { original, .. } => *original = true,
+        _ => {}
     }
 }
 

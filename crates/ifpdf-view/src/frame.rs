@@ -1432,6 +1432,8 @@ pub(crate) fn refresh(
     if changed(&|last| last.status != shown.status) {
         tree.edit(STATUS_LINE, |mut label| {
             Elided::set_text(&mut label, shown.status.clone());
+            let part = shown.status_warning.clone();
+            Elided::set_part(&mut label, part.map(|part| (part, crate::content::WARNING)));
         });
     }
     if changed(&|last| last.notice != shown.notice) {
@@ -2367,10 +2369,16 @@ fn section_item(
             on,
             run,
             enabled,
+            hint: None,
         } => {
             let text = content::text(texts, label);
             content::toggle(&text, (*on, *enabled), run, LineBreaking::WordWrap, bound)
         }
+        Content::Button {
+            label,
+            run,
+            enabled,
+        } if !rows => content::wrapped_button(&content::text(texts, label), *enabled, run, bound),
         _ => content::build(texts, item, false, bound),
     };
     if nearer > 0.0 {
@@ -2962,7 +2970,7 @@ fn field_typed(state: &FrameState, field: WidgetId, text: &str) -> Option<Input>
 /// a note or the note behind an amount's mark.
 pub(crate) enum Shows {
     Meter(String, Option<String>),
-    Cells(Vec<String>),
+    Cells(Vec<String>, bool),
     Note(String),
     Tip(String),
     Navigator(Navigator),
@@ -2982,7 +2990,9 @@ pub(crate) enum Shows {
 pub(crate) fn show(mut widget: WidgetMut<'_, dyn Widget>, now: Shows) {
     match now {
         Shows::Meter(text, area) => Meter::set(&mut widget.downcast::<Meter>(), text, area),
-        Shows::Cells(texts) => Cells::set(&mut widget.downcast::<Cells>(), texts),
+        Shows::Cells(texts, original) => {
+            Cells::set(&mut widget.downcast::<Cells>(), texts, original);
+        }
         Shows::Note(text) => Label::set_text(&mut widget.downcast::<Label>(), text),
         Shows::Tip(text) => Tip::set(&mut widget.downcast::<Tip>(), text),
         Shows::Navigator(now) => {
@@ -3012,9 +3022,12 @@ pub(crate) fn shows(texts: &Texts, item: &Content, out: &mut Vec<Shows>) {
             content::text(texts, text),
             area.as_ref().map(|area| content::text(texts, area)),
         )),
-        Content::Cells(cells) => {
+        Content::Cells {
+            texts: cells,
+            original,
+        } => {
             let cells = cells.iter().map(|cell| content::text(texts, cell));
-            out.push(Shows::Cells(cells.collect()));
+            out.push(Shows::Cells(cells.collect(), *original));
         }
         Content::Under { text, .. } => shows(texts, text, out),
         Content::Note(note) | Content::Warning(note) => {
@@ -3102,7 +3115,13 @@ pub(crate) fn blank(item: &Content) -> Content {
                 *area = none();
             }
         }
-        Content::Cells(cells) => cells.fill(none()),
+        Content::Cells {
+            texts: cells,
+            original,
+        } => {
+            cells.fill(none());
+            *original = false;
+        }
         Content::Under { text, .. } => **text = blank(text),
         Content::Note(note)
         | Content::Warning(note)
@@ -4216,6 +4235,7 @@ pub(crate) mod tests {
                     on: false,
                     run: count(),
                     enabled: true,
+                    hint: None,
                 },
             ]))
         }
@@ -4245,6 +4265,7 @@ pub(crate) mod tests {
                     on: true,
                     run: count(),
                     enabled: true,
+                    hint: None,
                 },
                 Content::Button {
                     label: plain("A button"),
@@ -4848,6 +4869,44 @@ pub(crate) mod tests {
             let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("screenshots");
             let name = format!("color_warnings_{language}");
             testing::Picture::of(&mut bench.harness, place).check(&folder, &name);
+        }
+    }
+
+    /// Document under both choices and Messages, of a file with
+    /// two embedded profiles, one of them on two ranges of pages, in both languages; at the drawer's
+    /// least width nothing of either stands out of it.
+    #[test]
+    fn the_profiles_of_cmyk_objects() {
+        let pdf = ifpdf_view_document::testing::two_profiles_pdf();
+        let file = File::new("two-profiles", &pdf);
+        let mut bench = bench(Arc::new(EngineRender), 1560, 1200);
+        open(&mut bench, &file);
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("screenshots");
+        let shown = [
+            ("view.document", "used", true),
+            ("view.document", "ignored", false),
+            ("view.messages", "messages", true),
+        ];
+        let mut open = "";
+        for language in ["en", "ru"] {
+            run(&mut bench, "app.language", json!({ "language": language }));
+            for (panel, name, on) in shown {
+                run(&mut bench, "profiles.used", json!({ "on": on }));
+                // The command closes the panel that is open.
+                if std::mem::replace(&mut open, panel) != panel {
+                    run(&mut bench, WINDOW_DRAWER.as_str(), json!({ "id": panel }));
+                }
+                let place = rect(&bench, bench.harness.get_widget(DRAWER_SCROLL).id());
+                let name = format!("profiles_{name}_{language}");
+                testing::Picture::of(&mut bench.harness, place).check(&folder, &name);
+                for (width, least) in [(160, true), (240, false)] {
+                    let settings = json!({ "place": "drawer", "width": width });
+                    run(&mut bench, WINDOW_WIDTH.as_str(), settings);
+                    if least {
+                        fits_the_drawer(&mut bench);
+                    }
+                }
+            }
         }
     }
 
@@ -16453,7 +16512,7 @@ pub(crate) mod tests {
         let mut settings = bench.settings().expect("Settings is open");
         // The field stands below the window's edge.
         let over = settings.find("app.overlay", &json!({ "mode": "simple" }))[0];
-        settings.wheel(over, [0.0, -600.0]);
+        settings.wheel(over, [0.0, -720.0]);
         let field = settings.find("meter.ppi", &json!({}))[0];
         settings.click(field);
         settings.type_text("5");

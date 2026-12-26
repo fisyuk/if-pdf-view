@@ -1,7 +1,7 @@
 ---
-covers: panel:view.document, panel:view.pages, cmd:view.thumbnails.size, cmd:view.boxes
+covers: panel:view.document, panel:view.pages, cmd:view.thumbnails.size, cmd:view.boxes, cmd:profiles.used
 related: ink-details, fonts
-words: PDF version, PDF/X, output intent, simulation profile, ICC profile, color space, page size, trim box, bleed box, media box, crop box, art box, bleed, boxes, box sizes, thumbnails, page pictures, thumbnail size, black point compensation, BPC
+words: PDF version, PDF/X, output intent, simulation profile, ICC profile, color space, page size, trim box, bleed box, media box, crop box, art box, bleed, boxes, box sizes, thumbnails, page pictures, thumbnail size, black point compensation, BPC, embedded profile, CMYK profile of an object, embedded CMYK profiles ignored
 ---
 # Document and Pages
 
@@ -10,25 +10,30 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 ## How to use
 
 1. Open {panel:view.document} from the left edge: the file's name and size, its PDF version, its PDF/X claim, its output intents with their conditions and profiles, its Simulation profile, its color spaces and the profiles of its objects.
-2. Unfold a list to see its items; a long list ends with "… and more". {cmd:view.info.whole} shows it whole while this document stays.
+2. A long list ends with "… and more". {cmd:view.info.whole} shows it whole while this document stays.
 3. Open {panel:view.pages}: the page's size, rotation and user unit, its Media, Crop, Bleed, Trim and Art boxes with their sizes, and the bleed margins.
 4. Turn on Show boxes on the page to draw the boxes over the page, each in its color: {cmd:view.boxes}.
 5. Point at a line of any box to read the sizes of the boxes on the page itself.
 6. Under All pages, click a page's picture to go to it.
 7. Drag the slider beside All pages, {cmd:view.thumbnails.size}, to make the pictures smaller or larger; a row holds as many as fit.
+8. To take the ink values of CMYK objects as the file has them, turn off the checkbox Use embedded profiles of CMYK objects under Profiles of objects in {panel:view.document}, or use {menu:profiles.used}.
 
 ## Settings
 
 | Setting | What it does | Range |
 |---|---|---|
 | {cmd:view.thumbnails.size} | The width of a page's picture in {panel:view.pages}, one for all documents and kept between starts. | 48 to 202 pixels, 96 at first |
+| {cmd:profiles.used} | On: a CMYK object whose embedded profile differs from the Simulation profile is converted to it. Off: its ink values are those in the file. It belongs to one window; how files open is set in {page:settings}. | on, off; on at first |
 
 ## Good to know
 
 - Simulation profile is the CMYK profile that the picture of the page and the ink values go through. View takes the one embedded in the file's output intent, marked “output intent” on the line under its name; of several output intents, a PDF/X one with a CMYK profile goes first. If none is usable, it takes ISO Coated v2 (built-in). A name too long for the drawer ends in "…"; the mark under it stays in view.
 - Output intent not used: gives the reason the file's profile is passed over: no embedded profile, profile outside the file, a color space other than CMYK, too large or damaged. A file without an output intent has no such line.
-- Through the file's profile, RGB, Lab and ICC-based colors are converted to its printing condition, so their ink values differ from those through ISO Coated v2. An object tagged with that same profile keeps its numbers. DeviceCMYK, DeviceGray and spot values stay as the file has them, with two exceptions where they can differ: DeviceCMYK for which the file sets a DefaultCMYK color space with another profile, and objects inside a transparency group of another color space.
+- Through the file's profile, RGB, Lab and ICC-based colors are converted to its printing condition, so their ink values differ from those through ISO Coated v2. An object tagged with that same profile keeps its numbers. A CMYK object with another embedded profile is converted too, while {cmd:profiles.used} is on. DeviceCMYK, DeviceGray and spot values stay as the file has them, with two exceptions where they can differ: DeviceCMYK for which the file sets a DefaultCMYK color space with another profile, and objects inside a transparency group of another color space.
 - RGB, Lab and ICC-based colors are converted with black point compensation, so dark shades stay apart, in the ink values and on screen alike. Where the file turns it on or off for an object, the file's choice is used. DeviceCMYK and spot values are not changed by it, but for the two exceptions above.
+- {cmd:profiles.used} is there when the file has a CMYK object with an embedded profile other than the Simulation profile. It acts on the picture of the page, its separations, total ink coverage and {tool:view.meter} alike; the file does not change. Pictures of pages in {panel:view.pages} always use the profiles.
+- Under Profiles of objects each profile has its name and, under it, Converted or Ignored with its pages. A profile that is not CMYK, or is the Simulation profile itself, has neither word.
+- While the profiles are ignored, the status line says "Embedded CMYK profiles ignored" in yellow. An ignored profile leaves the object as DeviceCMYK, overprint mode 1 included, so more than the ink values may change.
 - With the file's profile the status line says "sRGB preview by the output intent, not color-managed": the screen is still no proof of color.
 - There is no switch to another profile. Output intents that PDF 2.0 gives single pages are not read.
 - A box the file does not set is shown as the box it falls back to, such as "not set, as Media".

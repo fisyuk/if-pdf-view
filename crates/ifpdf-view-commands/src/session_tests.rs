@@ -1936,8 +1936,8 @@ fn block(lines: &[String], name: &str) -> Vec<String> {
 
 /// the words of the status line and the file's facts name the
 /// profile the picture goes through: the output intent's where it is fit, else the built-in one
-/// (`info_pdf`'s profile is a header and a description). In Document the mark of the file's own has a
-/// row of its own under the name.
+/// (`info_pdf`'s profile is a header and a description). In Document the mark of the file's own stands
+/// in a gray line of its own under the name.
 #[test]
 fn the_words_name_the_profile_of_the_picture() {
     use ifpdf_view_document::testing::{cmyk_profile, info_pdf, printed_pdf};
@@ -1958,7 +1958,7 @@ fn the_words_name_the_profile_of_the_picture() {
             printed_pdf(Some(cmyk_profile("Newsprint"))),
             "status-preview-own",
             own,
-            ["Simulation profile", "  Newsprint", "  output intent"],
+            ["Simulation profile", "-", "  Newsprint", "output intent"],
         ),
         (
             "damaged.pdf",
@@ -1966,9 +1966,10 @@ fn the_words_name_the_profile_of_the_picture() {
             "status-preview",
             built_in,
             [
-                "Simulation profile",
+                "-",
                 "  ISO Coated v2 (built-in)",
                 "Output intent not used: damaged",
+                "----",
             ],
         ),
     ] {
@@ -2094,12 +2095,13 @@ fn the_file_information_in_the_panels() {
         format!("PDF version: {}", info.version),
         "PDF/X claim: PDF/X-3:2002".to_string(),
         "----".to_string(),
-        "Output intent: FOGRA39".to_string(),
-        "FOGRA39 · PDF/X".to_string(),
-        "  Profile: Test CMYK".to_string(),
-        "  Profile type: CMYK output".to_string(),
-        "  ICC version: 2.1.0".to_string(),
+        "Output intent".to_string(),
+        "-".to_string(),
+        "  FOGRA39 · PDF/X".to_string(),
+        "Profile: Test CMYK".to_string(),
+        "CMYK output · ICC 2.1.0".to_string(),
         "Simulation profile".to_string(),
+        "-".to_string(),
         "  ISO Coated v2 (built-in)".to_string(),
         "Output intent not used: damaged".to_string(),
         "----".to_string(),
@@ -2112,11 +2114,9 @@ fn the_file_information_in_the_panels() {
             &[
                 "----",
                 "Profiles of objects (1)",
-                "Test Object CMYK",
-                "  Profile type: CMYK output",
-                "  ICC version: 2.4.0",
-                "  page 1",
-                "  Used in: page content"
+                "-",
+                "  Test Object CMYK",
+                "page 1 · CMYK output · ICC 2.4.0"
             ]
         ),
         "{document:#?}"
@@ -2223,7 +2223,7 @@ fn the_file_information_in_the_panels() {
     // The gs reading View opens by reads an `/S` that is not a name as no `/S`, the intent
     // kept; no malformed `/OutputIntents` that opens is refused under it,
     // so the refusal below is a constructed one.
-    for line in ["Output intent: FOGRA39", "Profiles of objects (1)"] {
+    for line in ["  FOGRA39", "Profiles of objects (1)"] {
         assert!(document.contains(&line.to_string()), "{document:#?}");
     }
     let inks = bench.panel(two, crate::INK_DETAILS);
@@ -2435,16 +2435,6 @@ impl Render for Long {
     }
 }
 
-/// The trees of a content, at any depth.
-fn trees(content: &crate::Content) -> Vec<&Vec<crate::TreeNode>> {
-    match content {
-        crate::Content::Tree(nodes) => vec![nodes],
-        crate::Content::List(items) => items.iter().flat_map(trees).collect(),
-        crate::Content::Group { content, .. } => trees(content),
-        _ => Vec::new(),
-    }
-}
-
 /// the Fonts drawer on `info_pdf()`'s font, not embedded, with two
 /// embedded ones listed before it, a subset and a whole one, each with the first's substitute:
 /// the sum; the font not embedded first, its name and its embedding warned, the font shown in
@@ -2502,7 +2492,7 @@ fn the_fonts_drawer() {
     }
 }
 
-/// Document's trees and Fonts' blocks in `window`: each list's count of items and the settings
+/// Document's lists and Fonts' blocks in `window`: each list's count of items and the settings
 /// of the button after them, bound to `view.info.whole` and saying "… and 51 more" (`Long`'s 101
 /// lists, 50 shown).
 fn lists(bench: &Bench, window: WindowId) -> Vec<(usize, Option<Value>)> {
@@ -2521,10 +2511,16 @@ fn lists(bench: &Bench, window: WindowId) -> Vec<(usize, Option<Value>)> {
         _ => None,
     };
     let mut out = Vec::new();
-    let document = content(crate::DOCUMENT);
-    for nodes in trees(&document) {
-        let more = nodes.last().and_then(|node| button(&node.content));
-        out.push((nodes.len() - usize::from(more.is_some()), more));
+    let crate::Content::List(rows) = content(crate::DOCUMENT) else {
+        panic!("Document is a list");
+    };
+    // Its entries stand each as a list, those of one heading in a row.
+    let entry = |row: &crate::Content| matches!(row, crate::Content::List(_));
+    for run in rows.chunk_by(|a, b| entry(a) && !matches!(b, crate::Content::Note(_))) {
+        let entries = run.iter().filter(|row| entry(row)).count();
+        if entries > 0 {
+            out.push((entries, run.last().and_then(button)));
+        }
     }
     let crate::Content::List(rows) = content(crate::FONTS) else {
         panic!("Fonts is a list");
@@ -2536,11 +2532,11 @@ fn lists(bench: &Bench, window: WindowId) -> Vec<(usize, Option<Value>)> {
     out
 }
 
-/// Document's three trees and Fonts' blocks
+/// Document's three lists and Fonts' blocks
 /// hold 50 of `Long`'s 101, then a button "… and 51 more" that shows that list whole in that
 /// window; a second window and another document in the first stay capped; a profile's contexts
-/// stand one per row; Ink Details is never capped. The simulation profile's name under its label is
-/// a tree too, of one node.
+/// other than the page stand in its gray line; Ink Details is never capped. The simulation
+/// profile under its heading is a list too, of one entry.
 #[test]
 fn long_lists_are_capped() {
     let folder = Folder::new("t-s3-info");
@@ -2560,13 +2556,8 @@ fn long_lists_are_capped() {
         holds(
             &document,
             &[
-                "Profile 0",
-                "  Profile type: CMYK output",
-                "  ICC version: 2.4.0",
-                "  page 1",
-                "  Used in: page content",
-                "  annotations",
-                "  soft masks"
+                "  Profile 0",
+                "page 1 · CMYK output · ICC 2.4.0 · annotations · soft masks"
             ]
         ),
         "{document:#?}"
@@ -2631,6 +2622,8 @@ mod flexo;
 
 #[path = "ink_tests.rs"]
 mod inks;
+#[path = "profiles_tests.rs"]
+mod profiles;
 
 #[path = "layer_tests.rs"]
 mod layers;

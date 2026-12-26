@@ -445,6 +445,7 @@ pub(crate) fn short(
         on,
         run,
         enabled,
+        ..
     } = content
     {
         let name = text(texts, label);
@@ -625,7 +626,8 @@ const NAME: f64 = 86.0;
 const WRONG: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(255, 110, 100);
 /// A warned name or value of a block of facts:
 /// `#f0c04a`, the picture's.
-const WARNING: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(0xf0, 0xc0, 0x4a);
+pub(crate) const WARNING: masonry::peniko::Color =
+    masonry::peniko::Color::from_rgb8(0xf0, 0xc0, 0x4a);
 
 /// The color of a mark of `level` in a panel.
 pub(crate) const fn level_color(level: Level) -> masonry::peniko::Color {
@@ -835,23 +837,31 @@ pub(crate) fn build(
             run,
             enabled,
         } => {
-            let mut button =
-                NewWidget::new(Button::with_text(text(texts, label))).disabled(!*enabled);
-            if !*enabled {
-                // The text dims; the toolkit's own black would stand out more than the enabled.
-                button = button.with_props(Background::Color(ZYNC_800));
-            }
-            bound.push((button.id(), Bound::Run(run.clone())));
-            button.erased()
+            let label = NewWidget::new(Label::new(text(texts, label)));
+            button(label, *enabled, run, bound)
         }
         Content::Toggle {
             label,
             on,
             run,
             enabled,
+            hint,
         } => {
             let label = text(texts, label);
-            toggle(&label, (*on, *enabled), run, LineBreaking::Overflow, bound)
+            let state = (*on, *enabled);
+            let Some(hint) = hint else {
+                return toggle(&label, state, run, LineBreaking::Overflow, bound);
+            };
+            let name = text(texts, &Text::Key(TextKey::message("check-note")));
+            let mark = NewWidget::new(Tip::new(name, text(texts, hint)));
+            let toggle = toggle(&label, state, run, LineBreaking::WordWrap, bound);
+            let line = Flex::row()
+                .with(toggle, 1.0)
+                .with_fixed_spacer(4.0.px())
+                .with_fixed(mark);
+            // The spacer is the gap: the toolkit's own on both its sides is too much for a drawer at
+            // its least width.
+            NewWidget::new(line).with_props(Gap::ZERO).erased()
         }
         Content::Choice {
             label,
@@ -1361,9 +1371,12 @@ pub(crate) fn build(
             bound.push((meter.id(), Bound::Meter));
             meter.erased()
         }
-        Content::Cells(cells) => {
+        Content::Cells {
+            texts: cells,
+            original,
+        } => {
             let cells = cells.iter().map(|cell| text(texts, cell)).collect();
-            let cells = NewWidget::new(Cells::new(cells));
+            let cells = NewWidget::new(Cells::new(cells, *original));
             bound.push((cells.id(), Bound::Cells));
             cells.erased()
         }
@@ -1644,6 +1657,8 @@ pub(crate) fn build(
                 }
                 _ => None,
             };
+            let notes =
+                (items.iter()).all(|item| matches!(item, Content::Note(_) | Content::Warning(_)));
             // The buttons of an extension's row, one or two alone under it: as high as they, clear
             // of the rows above and under by as much as their texts are.
             let button = matches!(
@@ -1678,6 +1693,7 @@ pub(crate) fn build(
                         on,
                         run,
                         enabled,
+                        ..
                     } if owner.is_some() => {
                         let (label, state) = (text(texts, label), (*on, *enabled));
                         let switch = toggle(&label, state, run, LineBreaking::Clip, bound);
@@ -1724,6 +1740,12 @@ pub(crate) fn build(
                     }
                     Content::Label(_) | Content::Middle(_) | Content::Count { .. } => {
                         line.with(build(texts, item, false, bound), 1.0)
+                    }
+                    // After a word of the same line, what says more of it takes the rest and is cut
+                    // at the row's end.
+                    Content::Note(note) if notes && index > 0 && index + 1 == items.len() => {
+                        let more = Elided::told(text(texts, note)).color(SECONDARY);
+                        line.with(NewWidget::new(more), 1.0)
                     }
                     _ => line.with_fixed(build(texts, item, false, bound)),
                 };
@@ -1896,6 +1918,33 @@ impl Widget for Said {
     fn make_trace_span(&self, id: WidgetId) -> Span {
         trace_span!("Said", id = id.trace())
     }
+}
+
+fn button(
+    label: NewWidget<Label>,
+    enabled: bool,
+    run: &Invocation,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let mut button = NewWidget::new(Button::new(label)).disabled(!enabled);
+    if !enabled {
+        // The text dims; the toolkit's own black would stand out more than the enabled.
+        button = button.with_props(Background::Color(ZYNC_800));
+    }
+    bound.push((button.id(), Bound::Run(run.clone())));
+    button.erased()
+}
+
+/// A button on a line of its own, its text on more lines where the place is narrower.
+pub(crate) fn wrapped_button(
+    label: &str,
+    enabled: bool,
+    run: &Invocation,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let label = Label::new(label).with_text_alignment(TextAlign::Center);
+    let label = NewWidget::new(label).with_props(LineBreaking::WordWrap);
+    button(label, enabled, run, bound)
 }
 
 /// A checkbox with its text, broken as `breaking` says, bound to `run`; `on`, and `enabled`: not,

@@ -423,6 +423,40 @@ fn a_reload_brings_the_warnings_of_its_version() {
     assert_eq!(bench.session.remarks(one).len(), 0);
 }
 
+/// The embedded profiles of CMYK objects are of the version shown too,
+/// and the choice about them is the window's: a new version does not take it back.
+#[test]
+fn a_reload_brings_the_profiles_and_keeps_the_choice() {
+    use ifpdf_view_document::testing::{cmyk_profile, fields_pdf};
+    let profile = cmyk_profile("Shop");
+    let field = |color: &str| fields_pdf(&[(&profile, "")], &[&[&format!("/P0 cs {color} sc")]]);
+    let plain = Version::new(0);
+    let mut file = File::new("changed-profiles", &plain.bytes());
+    let (mut bench, _) = bench_of(&file);
+    let one = bench.window;
+    let told = |bench: &Bench| {
+        let ignored = bench.session.profiles_status(one).is_some();
+        (bench.session.profile_remarks(one).len(), ignored)
+    };
+    assert_eq!(told(&bench), (0, false));
+    // A layer hidden by hand has the information gathered before the version is shown.
+    set_by_hand(&mut bench, &plain);
+    let reload = |bench: &mut Bench, file: &mut File, bytes: &[u8]| {
+        file.save(bytes);
+        notice(bench, file);
+        bench.run("file.reload", json!({}));
+        bench.session.settle(&bench.jobs);
+    };
+    reload(&mut bench, &mut file, &field("0.2 0.4 0.6 0.2"));
+    assert_eq!(told(&bench), (1, false));
+    bench.run("profiles.used", json!({ "on": false }));
+    bench.session.settle(&bench.jobs);
+    reload(&mut bench, &mut file, &field("0.6 0.4 0.2 0"));
+    assert_eq!(told(&bench), (0, true));
+    reload(&mut bench, &mut file, &plain.bytes());
+    assert_eq!(told(&bench), (0, false));
+}
+
 /// Test 7: what cannot hold falls back.
 #[test]
 fn a_reload_falls_back_where_the_file_has_less() {

@@ -17,6 +17,7 @@ use ifpdf_view_extension::{Level, PLACES_MAX, REMARKS_MAX, disturbs};
 use serde_json::json;
 
 use crate::panels::WRONG_ICON;
+use crate::session::object_profiles::{ObjectProfile, PROFILES_USED};
 use crate::session::omitted::at_least;
 use crate::session::places::{REMARKS_SHOW, turn_note};
 use crate::session::{Session, WindowId, meter};
@@ -194,6 +195,89 @@ pub(crate) fn of_colors(
         .collect()
 }
 
+/// The warnings of the embedded profiles of CMYK objects that convert them, one a profile,
+/// of a document of `pages` pages drawn by
+/// `picture`.
+pub(crate) fn of_profiles(
+    profiles: &[ObjectProfile],
+    picture: &PictureProfile,
+    pages: usize,
+) -> Vec<Remark> {
+    let text = |of: &ObjectProfile| {
+        let all = pages > 1 && of.pages.first() == Some(&[1, u32::try_from(pages).ok()?]);
+        let one = matches!(of.pages.as_slice(), [[first, last]] if first == last);
+        let count = match (all, one) {
+            (true, _) => "all",
+            (false, true) => "page",
+            (false, false) => "pages",
+        };
+        // What the information does not name is known by the engine's answer alone: neither its bytes
+        // nor what uses it.
+        let [on, have, converted] = match of.by_info {
+            true => ["profiles-objects", "profiles-have", "profiles-converted"],
+            false => ["profiles-uses", "profiles-embedded", "profiles-colors"],
+        };
+        let mut parts = vec![key(&format!("{on}-{count}")), plain(" ")];
+        if !all {
+            parts.extend([units::page_numbers(&of.pages), plain(" ")]);
+        }
+        let have = if of.by_info || one {
+            have.into()
+        } else {
+            format!("{have}-many")
+        };
+        let name = of.description.as_deref().and_then(named);
+        let called = (name.clone()).map_or_else(|| key("info-profile-nodesc"), Text::Plain);
+        parts.extend([key(&have), plain(" "), called, plain(". ")]);
+        parts.extend([
+            key(converted),
+            plain(" "),
+            simulation(picture, name.as_deref()),
+        ]);
+        if let Some(black) = of.black.map(percents)
+            && black != [0, 0, 0, 100]
+        {
+            let [c, m, y, k] = black.map(|ink| ink.to_string());
+            parts.push(plain("; "));
+            parts.push(Text::Message {
+                key: TextKey::message("profiles-black"),
+                args: vec![("c", c), ("m", m), ("y", y), ("k", k)],
+            });
+        }
+        parts.push(plain("."));
+        Some(Text::Join(parts))
+    };
+    (profiles.iter().filter_map(text))
+        .map(|text| Remark {
+            level: Level::Warning,
+            text,
+            places: Vec::new(),
+            more: false,
+        })
+        .collect()
+}
+
+/// Samples of 255 in whole percent.
+fn percents(samples: [u8; 4]) -> [u32; 4] {
+    samples.map(|sample| (u32::from(sample) * 100 + 127) / 255)
+}
+
+/// The simulation profile in a sentence on a profile of an object called `object`, by its name in
+/// the drawer Document; one of the very same name says so.
+fn simulation(picture: &PictureProfile, object: Option<&str>) -> Text {
+    let PictureProfile::Own { description } = picture else {
+        return key("info-simulation-built-in");
+    };
+    match description.as_deref().and_then(named) {
+        Some(name) if object == Some(&*name) => Text::Message {
+            key: TextKey::message("profiles-same-name"),
+            args: vec![("profile", name)],
+        },
+        Some(name) => Text::Plain(name),
+        None => key("profiles-unnamed"),
+    }
+}
+
 /// To what the ink values are converted, by the profile's name in the drawer Document.
 fn conversion(picture: &PictureProfile) -> Text {
     let PictureProfile::Own { description } = picture else {
@@ -322,8 +406,12 @@ fn plain(text: &str) -> Text {
 /// triangle in the color of its level and the word of it; nothing where there are no remarks. One with
 /// places runs `remarks.show`, a press on its text too, and has their number; the open one, `turn`, by
 /// its index and its place in turn, says which of them is shown.
-pub(crate) fn messages(remarks: &[Remark], turn: Option<(usize, usize)>) -> Vec<Content> {
-    if remarks.is_empty() {
+pub(crate) fn messages<'a>(
+    remarks: impl IntoIterator<Item = &'a Remark>,
+    turn: Option<(usize, usize)>,
+) -> Vec<Content> {
+    let mut remarks = remarks.into_iter().enumerate().peekable();
+    if remarks.peek().is_none() {
         return Vec::new();
     }
     let mut rows = vec![Content::Heading {
@@ -332,7 +420,7 @@ pub(crate) fn messages(remarks: &[Remark], turn: Option<(usize, usize)>) -> Vec<
         right: None,
         button: None,
     }];
-    for (index, remark) in remarks.iter().enumerate() {
+    for (index, remark) in remarks {
         let run = (!remark.places.is_empty()).then(|| Invocation {
             id: REMARKS_SHOW.as_str().to_string(),
             settings: json!({ "remark": index + 1 }),
@@ -384,7 +472,30 @@ pub(crate) fn messages(remarks: &[Remark], turn: Option<(usize, usize)>) -> Vec<
     rows
 }
 
+/// The button under the last warning on a profile.
+pub(crate) fn numbers_button() -> Content {
+    Content::Button {
+        label: key("profiles-take-numbers"),
+        run: Invocation {
+            id: PROFILES_USED.as_str().to_string(),
+            settings: json!({ "on": false }),
+        },
+        enabled: true,
+    }
+}
+
 impl Session {
+    /// The warnings of the embedded profiles that convert CMYK objects in `window`.
+    pub(crate) fn profile_remarks(&self, window: WindowId) -> Vec<Remark> {
+        let converting = self.converting(window);
+        let id = self.view(window).and_then(crate::View::document);
+        let Some(picture) = id.and_then(|id| self.picture_profile(id)) else {
+            return Vec::new();
+        };
+        let pages = self.view(window).map_or(0, crate::View::pages);
+        of_profiles(converting, picture, pages)
+    }
+
     /// The status line's part on the remarks of the PDF `window` shows: its errors, its warnings or
     /// both, by their numbers; none where there are notes alone.
     pub fn remarks_status(&self, window: WindowId) -> Option<Text> {

@@ -12,8 +12,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ifpdf_view_drawing::{
-    Composite, Drawn, Field, ImageFilter, InkKind, Look, Offsets, Overlay, PageBoxes, Print,
-    ROUGH_K, Region, Repeat, ShownInks, TILE_SIDE, Tile, TileKey, ViewImage,
+    Composite, Drawn, Field, ImageFilter, InkKind, Look, ObjectProfiles, Offsets, Overlay,
+    PageBoxes, Print, ROUGH_K, Region, Repeat, ShownInks, TILE_SIDE, Tile, TileKey, ViewImage,
 };
 use ifpdf_view_qc::{Apart, Flexo, Marks};
 
@@ -762,6 +762,9 @@ pub struct View {
     pub(crate) inks: Inks,
     /// The layers of the view.
     pub(crate) layers: ViewLayers,
+    /// The embedded profiles of CMYK objects: the window's choice, at first the setting's
+    /// ([`crate::profiles`]).
+    pub(crate) profiles: ObjectProfiles,
     /// The swatches and their Lab known, by ink name, so each is computed once a document.
     pub(crate) swatches: HashMap<String, ([u8; 3], [f32; 3])>,
     /// The shades near the substrate and their Lab, by ink name, computed with the swatches.
@@ -901,6 +904,7 @@ impl View {
             kept: old.kept,
             history: old.history.clone(),
             layers: old.layers.clone(),
+            profiles: old.profiles,
             inks: self.inks.set_as(&old.inks),
             substrate: old.substrate,
             whole: old.whole,
@@ -944,6 +948,7 @@ impl View {
             origin,
             kept,
             history,
+            profiles,
             inks,
             substrate,
             whole,
@@ -1038,6 +1043,7 @@ impl View {
             kept: *kept,
             history: history.within(crossing.pages),
             layers: crossing.layers,
+            profiles: *profiles,
             inks,
             substrate: *substrate,
             whole: *whole,
@@ -1082,6 +1088,7 @@ impl Default for View {
             standing: None,
             inks: Inks::default(),
             layers: ViewLayers::default(),
+            profiles: ObjectProfiles::default(),
             swatches: HashMap::new(),
             shades: HashMap::new(),
             substrate: ViewSubstrate::default(),
@@ -1447,9 +1454,24 @@ impl View {
     /// How the window draws its page: the view's layers and [`View::images`].
     pub(crate) fn drawn(&self) -> Drawn {
         Drawn {
-            layers: self.layers.choice.clone(),
             images: self.images(),
+            ..self.read_as()
         }
+    }
+
+    /// How the page is drawn for what reads its plates, whatever the window's tool: the view's
+    /// layers and profiles, and the file's filter of images.
+    pub(crate) fn read_as(&self) -> Drawn {
+        Drawn {
+            layers: self.layers.choice.clone(),
+            profiles: self.profiles,
+            ..Drawn::default()
+        }
+    }
+
+    /// How the window takes the embedded profiles of CMYK objects.
+    pub fn profiles(&self) -> ObjectProfiles {
+        self.profiles
     }
 
     /// Whether an opening of the window is in flight, or the window waits for its level ahead:

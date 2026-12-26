@@ -916,6 +916,33 @@ pub struct PageNotes {
     repaired: Records<Repair>,
     defects: Vec<Defect>,
     unlisted: Vec<RepairReason>,
+    /// By digest, each once.
+    profiles: Vec<CmykProfile>,
+}
+
+/// A CMYK profile the drawing met outside soft masks, other than the simulation profile
+/// (`ifpdf_render::CmykSource`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CmykProfile {
+    /// The SHA-256 of its bytes.
+    pub sha256: [u8; 32],
+    pub description: Option<String>,
+    /// Every space with it was read as `DeviceCMYK`: false while the profiles are honored, and for
+    /// a space the engine converts all the same (a `/Range` of its own).
+    pub replaced: bool,
+}
+
+impl CmykProfile {
+    pub(crate) fn of_engine(dependence: &ifpdf_render::OutputDependence) -> Vec<CmykProfile> {
+        (dependence.cmyk_sources.iter())
+            .filter(|source| !source.equals_output)
+            .map(|source| CmykProfile {
+                sha256: source.sha256,
+                description: source.description.clone(),
+                replaced: source.replaced,
+            })
+            .collect()
+    }
 }
 
 impl PageNotes {
@@ -956,6 +983,31 @@ impl PageNotes {
         };
         set.find_defects();
         set
+    }
+
+    /// The same with the CMYK profiles `profiles`, joined by digest ([`PageNotes::union`]).
+    pub fn with_profiles(mut self, profiles: impl IntoIterator<Item = CmykProfile>) -> Self {
+        for profile in profiles {
+            self.add_profile(&profile);
+        }
+        self
+    }
+
+    /// Joins a profile: replaced only where every answer says so. Whether the set changed.
+    fn add_profile(&mut self, profile: &CmykProfile) -> bool {
+        let found = (self.profiles).binary_search_by(|known| known.sha256.cmp(&profile.sha256));
+        match found.map(|at| self.profiles.get_mut(at)) {
+            Ok(Some(known)) => {
+                let changed = known.replaced && !profile.replaced;
+                known.replaced &= profile.replaced;
+                changed
+            }
+            Ok(None) => false,
+            Err(at) => {
+                self.profiles.insert(at, profile.clone());
+                true
+            }
+        }
     }
 
     /// The set of an engine call: its warnings without [`NO_AA`], which speaks of the call's
@@ -1059,7 +1111,8 @@ impl PageNotes {
     /// The union with the set of another call of the same page key; whether this set gained.
     /// Notes: those of `other` this set lacks, appended in their order. The records of each set:
     /// a multiset that only appends, and per reason the larger count of those past the list, so an
-    /// omission's index and a defect's number never change.
+    /// omission's index and a defect's number never change. The profiles: by digest, replaced only where
+    /// both sets say so.
     pub fn union(&mut self, other: &PageNotes) -> bool {
         let mut gained = false;
         for note in &other.notes {
@@ -1070,7 +1123,15 @@ impl PageNotes {
         if omitted || repaired {
             self.find_defects();
         }
+        for profile in &other.profiles {
+            gained |= self.add_profile(profile);
+        }
         gained | omitted | repaired
+    }
+
+    /// The CMYK profiles of the page's objects other than the simulation profile, by digest.
+    pub fn profiles(&self) -> &[CmykProfile] {
+        &self.profiles
     }
 
     /// The notes in order.

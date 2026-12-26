@@ -304,6 +304,7 @@ fn inks(cx: &PanelView<'_>) -> Content {
             settings: json!({ "on": !inks.black() }),
         },
         enabled: true,
+        hint: None,
     });
     if inks.order_changed() {
         rows.push(Content::Button {
@@ -859,6 +860,7 @@ fn layers(cx: &PanelView<'_>) -> Content {
         on: state.all(),
         run: run(LAYER_ALL, json!({ "on": !state.all() })),
         enabled: true,
+        hint: None,
     });
     Content::List(rows)
 }
@@ -1188,7 +1190,10 @@ fn object_rows(
             items: vec![
                 fold,
                 Content::Label(title.clone()),
-                Content::Cells(vec![object_summary(node, (index, nodes.len()), unit)]),
+                Content::Cells {
+                    texts: vec![object_summary(node, (index, nodes.len()), unit)],
+                    original: false,
+                },
             ],
             selected: state.is_some_and(|state| state.selected == Some(id)),
             dimmed: false,
@@ -1458,7 +1463,8 @@ fn not_checked(label: &str, value: String) -> Content {
 
 /// Messages: the window's last message; with a document, then the remarks about its file, a made
 /// PDF's maker's or View's own warnings of the colors it
-/// converts, what the engine left out of the part of the page the
+/// converts, then those of the embedded profiles of CMYK objects with
+/// their button, what the engine left out of the part of the page the
 /// window shows and what it repaired there; with
 /// neither, "No messages".
 fn messages(cx: &PanelView<'_>) -> Content {
@@ -1470,10 +1476,14 @@ fn messages(cx: &PanelView<'_>) -> Content {
         }));
     }
     let turn = cx.session().remark_turn(cx.window());
+    let profiles = cx.session().profile_remarks(cx.window());
     rows.extend(crate::remarks::messages(
-        cx.session().remarks(cx.window()),
+        cx.session().remarks(cx.window()).iter().chain(&profiles),
         turn,
     ));
+    if !profiles.is_empty() {
+        rows.push(crate::remarks::numbers_button());
+    }
     match cx.session().omitted(cx.window()) {
         Some(omitted) => {
             let repaired = cx.session().repaired(cx.window());
@@ -1648,6 +1658,7 @@ fn pages(cx: &PanelView<'_>) -> Content {
                 settings: json!({}),
             },
             enabled: true,
+            hint: None,
         },
     ];
     if let Some(pages) = cx.session().thumbnails(cx.window()) {
@@ -2152,7 +2163,7 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 )),
                 None => out.push(format!("{pad}| {}", text(texts, shown))),
             },
-            Content::Cells(cells) => {
+            Content::Cells { texts: cells, .. } => {
                 let cells: Vec<String> = cells.iter().map(|cell| text(texts, cell)).collect();
                 out.push(format!("{pad}| {}", cells.join(" ")));
             }

@@ -61,6 +61,55 @@ pub(crate) fn colors(document: &Document) -> Result<Arc<Colors>, DrawError> {
     }
 }
 
+/// The SHA-256 of the document's simulation profile: the one its plates are made by. A CMYK object
+/// with these very bytes keeps its numbers.
+pub fn simulation_sha256(document: &Document) -> [u8; 32] {
+    static BUILT_IN: LazyLock<[u8; 32]> =
+        LazyLock::new(|| ifpdf_view_document::sha256(built_in_profiles().bytes().output));
+    match document.intent_profile().and_then(Result::ok) {
+        Some(own) if own_colors(own).is_ok() => own.sha256,
+        _ => *BUILT_IN,
+    }
+}
+
+/// From the inks of an object's profile to the inks of the document's simulation profile, by the
+/// options the engine draws with, not by those of [`check`].
+/// An object with a rendering intent or a black point key of its own is drawn by others.
+pub struct Conversion(Transform);
+
+impl Conversion {
+    /// None for a profile that gives no such conversion. Some 40 ms: off the interface's thread.
+    pub fn new(document: &Document, profile: &[u8]) -> Option<Conversion> {
+        let limits = Limits::default();
+        let colors = colors(document).ok()?;
+        let from = Profile::from_bytes(profile, &limits).ok()?;
+        let to = Profile::from_bytes(colors.profiles.bytes().output, &limits).ok()?;
+        let options = Options {
+            intent: Intent::RelativeColorimetric,
+            black_point_compensation: true,
+            precalc: Precalc::High,
+        };
+        (Transform::new(&from, Model::Cmyk, &to, Model::Cmyk, &options, &limits).ok())
+            .map(Conversion)
+    }
+
+    /// The samples of the plates of CMYK for the ink values `inks` of 255, as the file has them.
+    pub fn convert(&self, inks: [u8; 4]) -> Option<[u8; 4]> {
+        let mut out = [0; 4];
+        self.0
+            .apply(&inks.map(|ink| u16::from(ink) * 257), &mut out)
+            .ok()?;
+        // 16 bits to 8, to the nearest.
+        Some(out.map(|ink| u8::try_from((u32::from(ink) + 128) / 257).unwrap_or(u8::MAX)))
+    }
+}
+
+impl std::fmt::Debug for Conversion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Conversion")
+    }
+}
+
 /// The engine's own profiles, one set for the process.
 fn built_in_profiles() -> &'static Profiles {
     static PROFILES: LazyLock<Profiles> = LazyLock::new(Profiles::default);
@@ -186,11 +235,14 @@ fn check(own: &[u8]) -> Result<(), NotUsed> {
 mod tests {
     use ifpdf_host::Cancel;
     use ifpdf_view_document::testing::{
-        black_points_pdf, cmyk_profile, converted_pdf, printed_pdf,
+        black_points_pdf, cmyk_profile, converted_pdf, fields_pdf, pale_cmyk_profile, printed_pdf,
     };
 
     use super::*;
-    use crate::{Drawn, EngineRender, PlatesRequest, Region, Render, ShownInk, ShownInks, Tile};
+    use crate::{
+        Drawn, EngineRender, ObjectProfiles, PlatesRequest, Region, Render, ShownInk, ShownInks,
+        Tile,
+    };
 
     fn document(profile: Option<Vec<u8>>) -> Document {
         Document::open(printed_pdf(profile)).expect("the file opens")
@@ -198,6 +250,11 @@ mod tests {
 
     /// The one tile of a page of `width` × 100 points.
     fn tile_of(document: &Document, width: u32) -> Tile {
+        drawn_as(document, width, Drawn::default())
+    }
+
+    /// The same drawn as `drawn` says.
+    fn drawn_as(document: &Document, width: u32, drawn: Drawn) -> Tile {
         let request = PlatesRequest {
             page: 1,
             ppi: 72,
@@ -210,7 +267,7 @@ mod tests {
             max_k: 1,
             kept: None,
             cancel: Cancel::new(),
-            drawn: Drawn::default(),
+            drawn,
             spots: None,
             ceiling: 4,
             rough: false,
@@ -304,6 +361,58 @@ mod tests {
         let [open, on, off] = process(&tile_of(&document, 240));
         assert_eq!(open, on);
         assert_ne!(open, off);
+    }
+
+    /// with the profiles ignored an object with another profile
+    /// has its numbers, those of the untagged field beside it, and nothing else changes: not an
+    /// object with the simulation profile, not DeviceCMYK, not RGB.
+    #[test]
+    fn an_ignored_profile_gives_the_objects_numbers() {
+        let own = cmyk_profile("Own of the fields");
+        let simulation = built_in_profiles().bytes().output;
+        let document = Document::open(fields_pdf(
+            &[(&own, ""), (simulation, "")],
+            &[
+                &["/P0 cs 0.2 0.4 0.6 0.1 sc"],
+                &["/P1 cs 0.2 0.4 0.6 0.1 sc"],
+                &["0.2 0.4 0.6 0.1 k"],
+                &["0.2 0.5 0.8 rg"],
+            ],
+        ))
+        .expect("the file opens");
+        let used: [_; 4] = process(&tile_of(&document, 200));
+        let ignored = Drawn {
+            profiles: ObjectProfiles::Ignored,
+            ..Drawn::default()
+        };
+        let ignored: [_; 4] = process(&drawn_as(&document, 200, ignored));
+        assert_ne!(used[0], used[2]);
+        assert_eq!(ignored[0], ignored[2]);
+        assert_eq!(used[1..], ignored[1..]);
+    }
+
+    /// the conversion kept for the texts and for the name of a
+    /// point's profile gives the numbers of the plates.
+    #[test]
+    fn the_kept_conversion_is_the_drawings() {
+        let own = pale_cmyk_profile("Own, for the conversion");
+        let document = Document::open(fields_pdf(
+            &[(&own, "")],
+            &[&["/P0 cs 0 0 0 1 sc"], &["/P0 cs 0.9 0.9 0.7 0.4 sc"]],
+        ))
+        .expect("the file opens");
+        let drawn: [_; 2] = process(&tile_of(&document, 200));
+        // The second color tells the engine's precalculated table from none, by 14 of 255.
+        let bytes = document.embedded_profile("5 0").expect("its bytes");
+        let conversion = Conversion::new(&document, &bytes).expect("a conversion");
+        for (inks, drawn) in [[0, 0, 0, 255], [230, 230, 179, 102]]
+            .into_iter()
+            .zip(drawn)
+        {
+            let told = conversion.convert(inks).expect("the numbers");
+            let near = told.iter().zip(drawn).all(|(a, b)| a.abs_diff(b) <= 1);
+            assert!(near, "{inks:?}: {told:?} told, {drawn:?} drawn");
+        }
     }
 
     /// a profile without its way into the inks is refused, and the page is drawn by the

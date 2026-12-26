@@ -12,7 +12,7 @@ use std::time::Instant;
 use ifpdf_host::Cancel;
 use ifpdf_view_codes::barcodes::{meet, middle};
 use ifpdf_view_document::Document;
-use ifpdf_view_drawing::{LayerChoice, Region, Render, TILE_SIDE, Tile, tile_region};
+use ifpdf_view_drawing::{Drawn, Region, Render, TILE_SIDE, Tile, tile_region};
 use ifpdf_view_extension as wire;
 
 use super::barcodes::{bound, drawing, to_page, trim};
@@ -42,7 +42,7 @@ pub(crate) struct Passes {
 struct Reading {
     window: WindowId,
     of: (DocumentId, Finder),
-    layers: LayerChoice,
+    how: Drawn,
     page: usize,
     urgent: bool,
 }
@@ -66,13 +66,13 @@ struct Run {
 #[derive(Clone, PartialEq)]
 struct Work {
     window: WindowId,
-    layers: LayerChoice,
+    how: Drawn,
     page: usize,
 }
 
 /// The pages begun under one choice of layers.
 struct Records {
-    layers: LayerChoice,
+    how: Drawn,
     pages: HashMap<usize, PageRun>,
 }
 
@@ -111,9 +111,9 @@ struct Seen {
 }
 
 /// What a block of a pass gives.
-struct Drawn {
+struct BlockDrawn {
     of: (DocumentId, Finder),
-    layers: LayerChoice,
+    how: Drawn,
     page: usize,
     block: usize,
     /// [`PageRun::begun`] as its job began, and the job's stop.
@@ -126,14 +126,16 @@ struct Drawn {
 /// What a reading of a pass gives.
 struct Read {
     of: (DocumentId, Finder),
-    layers: LayerChoice,
+    how: Drawn,
     page: usize,
     made: wire::Native,
     log: CallLog,
 }
 
 pub(super) fn call_log(value: &(dyn std::any::Any + Send)) -> Option<CallLog> {
-    let drawn = value.downcast_ref::<Drawn>().map(|drawn| drawn.log.clone());
+    let drawn = value
+        .downcast_ref::<BlockDrawn>()
+        .map(|drawn| drawn.log.clone());
     drawn.or_else(|| value.downcast_ref::<Read>().map(|read| read.log.clone()))
 }
 
@@ -245,13 +247,13 @@ impl PageRun {
     fn told(
         &self,
         document: DocumentId,
-        layers: &LayerChoice,
+        how: &Drawn,
         page: usize,
         shown: Vec<usize>,
     ) -> wire::PassPage {
         wire::PassPage {
             document: document.0,
-            layers: layers.options(),
+            layers: how.options(),
             page,
             ppi: self.ppi,
             raster: self.raster,
@@ -335,7 +337,7 @@ impl Records {
         let Some(of) = self.pages.get_mut(&page) else {
             return;
         };
-        let told = of.told(id, &self.layers, page, Vec::new());
+        let told = of.told(id, &self.how, page, Vec::new());
         _ = called(find, || pass.let_tiles_go(&told));
         of.drawn.fill(false);
         of.begun = Arc::default();
@@ -343,7 +345,7 @@ impl Records {
 
     fn forget(&self, id: DocumentId, (find, pass): (&dyn Find, &Pass)) {
         for (page, of) in &self.pages {
-            let told = of.told(id, &self.layers, *page, Vec::new());
+            let told = of.told(id, &self.how, *page, Vec::new());
             _ = called(find, || pass.forget(&told));
         }
     }
@@ -353,14 +355,14 @@ type Pass = dyn wire::TilePass;
 
 impl Run {
     /// The pages under a choice of layers.
-    fn of(&self, layers: &LayerChoice) -> Option<&HashMap<usize, PageRun>> {
+    fn of(&self, how: &Drawn) -> Option<&HashMap<usize, PageRun>> {
         let mut records = self.choices.iter();
-        (records.find(|records| records.layers == *layers)).map(|records| &records.pages)
+        (records.find(|records| records.how == *how)).map(|records| &records.pages)
     }
 
-    fn of_mut(&mut self, layers: &LayerChoice) -> Option<&mut HashMap<usize, PageRun>> {
+    fn of_mut(&mut self, how: &Drawn) -> Option<&mut HashMap<usize, PageRun>> {
         let mut records = self.choices.iter_mut();
-        (records.find(|records| records.layers == *layers)).map(|records| &mut records.pages)
+        (records.find(|records| records.how == *how)).map(|records| &mut records.pages)
     }
 
     /// The pages of a choice of layers that something is read under now: it becomes the present
@@ -368,14 +370,14 @@ impl Run {
     fn present(
         &mut self,
         id: DocumentId,
-        layers: &LayerChoice,
+        how: &Drawn,
         find: &dyn Find,
     ) -> Option<&mut HashMap<usize, PageRun>> {
-        let at = (self.choices.iter()).position(|records| records.layers == *layers);
+        let at = (self.choices.iter()).position(|records| records.how == *how);
         let records = match at {
             Some(at) => self.choices.remove(at),
             None => Records {
-                layers: layers.clone(),
+                how: how.clone(),
                 pages: HashMap::new(),
             },
         };
@@ -400,19 +402,19 @@ impl Run {
     fn let_others_go(
         &mut self,
         id: DocumentId,
-        layers: &LayerChoice,
+        how: &Drawn,
         page: usize,
         reads: Option<usize>,
         find: &dyn Find,
     ) {
         let pass = Arc::clone(&self.pass);
-        let of = self.choices.iter_mut().find(|of| of.layers == *layers);
+        let of = self.choices.iter_mut().find(|of| of.how == *how);
         let Some(records) = of else { return };
         let left = |(at, of): (&usize, &PageRun)| {
             if *at == page || of.count() == 0 {
                 return None;
             }
-            let mut told = of.told(id, layers, *at, Vec::new());
+            let mut told = of.told(id, how, *at, Vec::new());
             let next = |told: &wire::PassPage| {
                 if reads == Some(*at) {
                     return Some(true);
@@ -468,26 +470,24 @@ impl Session {
     /// A page of a finder's pass under the layers the view has chosen.
     pub(super) fn page_run(&self, view: &View, finder: Finder, page: usize) -> Option<&PageRun> {
         (self.pass_run(view, finder)?)
-            .of(&view.layers.choice)?
+            .of(&view.read_as())?
             .get(&page)
     }
 
     fn page_run_mut(
         &mut self,
         of: (DocumentId, Finder),
-        layers: &LayerChoice,
+        how: &Drawn,
         page: usize,
     ) -> Option<&mut PageRun> {
-        (self.passes.runs.get_mut(&of)?)
-            .of_mut(layers)?
-            .get_mut(&page)
+        (self.passes.runs.get_mut(&of)?).of_mut(how)?.get_mut(&page)
     }
 
     /// The page in work of a finder's pass in a window, under the layers it shows.
     pub(super) fn in_work(&self, window: WindowId, finder: Finder) -> Option<usize> {
         let view = self.views.get(&window)?;
         let work = self.pass_run(view, finder)?.work.as_ref()?;
-        (work.window == window && work.layers == view.layers.choice).then_some(work.page)
+        (work.window == window && work.how == view.read_as()).then_some(work.page)
     }
 
     /// Whether a finder has a page in work by a pass in a window, whatever the layers it shows.
@@ -510,8 +510,8 @@ impl Session {
         else {
             return wire::PassFar::default();
         };
-        let layers = &view.layers.choice;
-        let pages = (self.pass_run(view, finder)).and_then(|run| run.of(layers));
+        let how = &view.read_as();
+        let pages = (self.pass_run(view, finder)).and_then(|run| run.of(how));
         let mut pages: Vec<wire::PageFar> = (pages.into_iter().flatten())
             .map(|(page, of)| {
                 let seen = of.seen(view, *page);
@@ -519,7 +519,7 @@ impl Session {
                     seen: seen.rect,
                     next: of.next_block(&seen).map(|(_, shown)| shown),
                     failed: of.error().map(read_error),
-                    page: of.told(id, layers, *page, seen.blocks),
+                    page: of.told(id, how, *page, seen.blocks),
                 }
             })
             .collect();
@@ -571,7 +571,7 @@ impl Session {
         let (Some(view), Some(find)) = (self.views.get(&window), self.find(finder)) else {
             return;
         };
-        let (Some(id), layers) = (view.document, view.layers.choice.clone()) else {
+        let (Some(id), how) = (view.document, view.read_as()) else {
             return;
         };
         let held = self.frame_holds_store(id, finder);
@@ -597,18 +597,18 @@ impl Session {
         };
         let work = Work {
             window,
-            layers: layers.clone(),
+            how: how.clone(),
             page,
         };
         // A page's end: the store has done its work for it.
         let another = run.work.as_ref() != Some(&work) && run.work.replace(work).is_some();
         let pass = Arc::clone(&run.pass);
         if asked
-            && let Some(pages) = run.of_mut(&layers)
+            && let Some(pages) = run.of_mut(&how)
             && let Some(of) = pages.remove(&page)
         {
             if of.end.is_some() && of.drawn.is_empty() {
-                let told = of.told(id, &layers, page, Vec::new());
+                let told = of.told(id, &how, page, Vec::new());
                 _ = called(find.as_ref(), || pass.forget(&told));
             } else {
                 pages.insert(page, PageRun { end: None, ..of });
@@ -709,14 +709,14 @@ impl Session {
         let (Some(view), Some(find)) = (self.views.get(&window), self.find(finder)) else {
             return false;
         };
-        let (Some(id), layers) = (view.document, view.layers.choice.clone()) else {
+        let (Some(id), how) = (view.document, view.read_as()) else {
             return false;
         };
         let known = self.page_run(view, finder, page).is_some();
         let plates = self.code_plates(view, page);
         let runs = self.running.iter().any(|job| job.kind == Kind::Codes);
         let reads = (self.passes.reading.as_ref())
-            .filter(|of| runs && of.urgent && of.of == (id, finder) && of.layers == layers)
+            .filter(|of| runs && of.urgent && of.of == (id, finder) && of.how == how)
             .map(|of| of.page);
         let render = Arc::clone(&self.render);
         let (Some(open), Some(run)) = (
@@ -728,11 +728,11 @@ impl Session {
         if !known {
             let with = (render.as_ref(), find.as_ref());
             let new = PageRun::new(with, run.pass.as_ref(), &open.document, page, plates);
-            if let Some(pages) = run.present(id, &layers, find.as_ref()) {
+            if let Some(pages) = run.present(id, &how, find.as_ref()) {
                 pages.insert(page, new);
             }
         }
-        run.let_others_go(id, &layers, page, reads, find.as_ref());
+        run.let_others_go(id, &how, page, reads, find.as_ref());
         !known
     }
 
@@ -796,7 +796,7 @@ impl Session {
         let Some((view, find)) = self.views.get(&window).zip(self.find(finder)) else {
             return false;
         };
-        let (Some(id), layers) = (view.document, view.layers.choice.clone()) else {
+        let (Some(id), how) = (view.document, view.read_as()) else {
             return false;
         };
         let reads = self.running.iter().any(|job| job.kind == Kind::Codes);
@@ -810,9 +810,9 @@ impl Session {
             return false;
         };
         let pass = Arc::clone(&run.pass);
-        let mut pages: Vec<wire::PassPage> = (run.of(&layers).into_iter().flatten())
+        let mut pages: Vec<wire::PassPage> = (run.of(&how).into_iter().flatten())
             .filter(|(page, of)| Some(**page) == searched || of.end.is_some())
-            .map(|(page, of)| of.told(id, &layers, *page, of.seen(view, *page).blocks))
+            .map(|(page, of)| of.told(id, &how, *page, of.seen(view, *page).blocks))
             .collect();
         pages.sort_unstable_by_key(|told| told.page);
         let (mut next, mut broke) = (None, None);
@@ -828,7 +828,7 @@ impl Session {
             }
         }
         if let Some((page, error)) = broke {
-            if let Some(of) = self.page_run_mut((id, finder), &layers, page) {
+            if let Some(of) = self.page_run_mut((id, finder), &how, page) {
                 of.end = Some(End::Broken(error));
             }
             return true;
@@ -846,7 +846,7 @@ impl Session {
         self.passes.reading = Some(Reading {
             window,
             of,
-            layers: layers.clone(),
+            how: how.clone(),
             page,
             urgent,
         });
@@ -855,7 +855,7 @@ impl Session {
             let made = called(find.as_ref(), || run(&|| stop.is_stopped()));
             Ok(Box::new(Read {
                 of,
-                layers,
+                how,
                 page,
                 made: made.map_err(JobError::Failed)?.ok_or(JobError::Stopped)?,
                 log: took(start),
@@ -882,14 +882,14 @@ impl Session {
         let (Some(view), Some(find)) = (self.views.get(&window), self.find(finder)) else {
             return false;
         };
-        let (Some(id), layers) = (view.document, view.layers.choice.clone()) else {
+        let (Some(id), how) = (view.document, view.read_as()) else {
             return false;
         };
         let Some(run) = self.pass_run(view, finder) else {
             return false;
         };
         let pass = Arc::clone(&run.pass);
-        let pages = run.of(&layers);
+        let pages = run.of(&how);
         let Some(of) = (pages.and_then(|pages| pages.get(&page))).filter(|of| of.end.is_none())
         else {
             return false;
@@ -903,7 +903,7 @@ impl Session {
         let Some((block, _)) = of.next_block(&seen) else {
             return false;
         };
-        let told = of.told(id, &layers, page, seen.blocks);
+        let told = of.told(id, &how, page, seen.blocks);
         let ([x0, y0, x1, y1], ppi) = (of.block(block), of.ppi);
         let generation = view.search.generation;
         let spots = census_spots(self.info.get(&id), page);
@@ -928,19 +928,15 @@ impl Session {
             };
             // The page is read as the file draws it, whatever the window's tool: the file's filter
             // of images.
-            let drawn = ifpdf_view_drawing::Drawn {
-                layers: layers.clone(),
-                ..Default::default()
-            };
-            let mut request = plates_request(page, ppi, region, (1, 4), &kept, drawn, cancel);
+            let mut request = plates_request(page, ppi, region, (1, 4), &kept, how.clone(), cancel);
             request.spots = spots;
             let tiles = render.plates(&document, &request).map_err(drawing)?;
             let made = called(find.as_ref(), || {
                 pass.take(&told, block, &pass_tiles(&tiles, told.raster))
             });
-            Ok(Box::new(Drawn {
+            Ok(Box::new(BlockDrawn {
                 of: (id, finder),
-                layers,
+                how,
                 page,
                 block,
                 begun,
@@ -982,25 +978,21 @@ impl Session {
             Ok(value) => value,
             Err(error) => {
                 let id = self.views.get(&window).and_then(|view| view.document);
-                let layers = self
-                    .views
-                    .get(&window)
-                    .map(|view| view.layers.choice.clone());
-                let (Some(page), Some(id), Some(layers)) =
-                    (self.in_work(window, finder), id, layers)
+                let how = self.views.get(&window).map(|view| view.read_as());
+                let (Some(page), Some(id), Some(how)) = (self.in_work(window, finder), id, how)
                 else {
                     return Ok(Err(error));
                 };
                 if matches!(error, JobError::Stopped) {
                     return Err(false);
                 }
-                if let Some(of) = self.page_run_mut((id, finder), &layers, page) {
+                if let Some(of) = self.page_run_mut((id, finder), &how, page) {
                     of.end = Some(End::Failed(error.to_error()));
                 }
                 return Err(true);
             }
         };
-        let drawn = match value.downcast::<Drawn>() {
+        let drawn = match value.downcast::<BlockDrawn>() {
             Ok(drawn) => *drawn,
             Err(value) => return Ok(Ok(value)),
         };
@@ -1011,7 +1003,7 @@ impl Session {
         }) else {
             return Err(false);
         };
-        let Some(of) = self.page_run_mut(drawn.of, &drawn.layers, drawn.page) else {
+        let Some(of) = self.page_run_mut(drawn.of, &drawn.how, drawn.page) else {
             return Err(false);
         };
         // From the top no block is told out of its turn: neither one stopped once its page had gone
@@ -1024,7 +1016,7 @@ impl Session {
         if let Some(block) = of.drawn.get_mut(drawn.block) {
             *block = true;
         }
-        let told = of.told(id, &drawn.layers, drawn.page, Vec::new());
+        let told = of.told(id, &drawn.how, drawn.page, Vec::new());
         let taken = called(find.as_ref(), || {
             pass.taken(&told, drawn.block, drawn.made);
         });
@@ -1044,7 +1036,7 @@ impl Session {
                 let Some(reading) = self.passes.reading.take() else {
                     return false;
                 };
-                let of = self.page_run_mut(reading.of, &reading.layers, reading.page);
+                let of = self.page_run_mut(reading.of, &reading.how, reading.page);
                 // Of a page let go meanwhile nothing is read.
                 if let Some(of) = of.filter(|of| of.count() > 0) {
                     of.end = Some(End::Broken(error.to_error()));
@@ -1063,7 +1055,7 @@ impl Session {
             return false;
         };
         let Some((run, of)) = (self.passes.runs.get(&read.of)).and_then(|run| {
-            let of = run.of(&read.layers)?.get(&read.page)?;
+            let of = run.of(&read.how)?.get(&read.page)?;
             (!matches!(of.end, Some(End::Broken(_)))).then_some((run, of))
         }) else {
             return false;
@@ -1144,9 +1136,9 @@ impl Session {
             self.stop_reading(window, finder, |reading| !reading.urgent);
             self.begin_page(window, finder, page);
             let view = self.views.get(&window);
-            let of = view.and_then(|view| Some((view.document?, view.layers.choice.clone())));
-            if let Some((id, layers)) = of
-                && let Some(of) = self.page_run_mut((id, finder), &layers, page)
+            let of = view.and_then(|view| Some((view.document?, view.read_as())));
+            if let Some((id, how)) = of
+                && let Some(of) = self.page_run_mut((id, finder), &how, page)
             {
                 of.end = Some(End::Stopped);
             }

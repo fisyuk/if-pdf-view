@@ -82,11 +82,21 @@ fn lut8<const N: usize>(inputs: u8, nodes: &[[u8; N]]) -> Vec<u8> {
 /// so that its colors are far from the built-in ISO Coated v2. Another `description` is another
 /// profile.
 pub fn cmyk_profile(description: &str) -> Vec<u8> {
+    cmyk_profile_of(description, 0.7)
+}
+
+/// [`cmyk_profile`] with other tables: its black is paler, so a color goes to other inks.
+pub fn pale_cmyk_profile(description: &str) -> Vec<u8> {
+    cmyk_profile_of(description, 0.35)
+}
+
+/// The profile whose black takes the part `black` of the light.
+fn cmyk_profile_of(description: &str, black: f32) -> Vec<u8> {
     // The PCS as 8 bits (ICC.1:2001-04, 6.5.7): L of 0 to 100 as 0 to 255, a and b plus 128.
     let paper: Vec<[u8; 3]> = (0..16u8)
         .map(|corner| {
             let [c, m, y, k] = [8, 4, 2, 1].map(|bit| f32::from(u8::from(corner & bit != 0)));
-            let light = 1.0 - 0.7 * k;
+            let light = 1.0 - black * k;
             let l = (85.0 - 15.0 * (c + m + y)) * light;
             let a = (40.0 * m - 30.0 * c) * light;
             let b = (15.0 + 45.0 * y - 45.0 * c) * light;
@@ -236,6 +246,143 @@ pub fn mixed_colors_pdf() -> Vec<u8> {
         ("GTS_PDFX", "Custom", whole("Coated 39")),
     ];
     intents_page_pdf(&intents, resources, content, Vec::new())
+}
+
+/// A page of 200 × 100 points without an output intent, of equal fields side by side, each painted
+/// whole by its paints in order, one over another: what stands before the path of the field. The
+/// paints have the color spaces `/P0`, `/P1` … of `profiles`, each its bytes and more of its
+/// stream's dictionary, and `/S`, the spot ink "Spot"; the graphics states `/Half`, opacity 0.5,
+/// and `/Over`, overprint of mode 1.
+pub fn fields_pdf(profiles: &[(&[u8], &str)], fields: &[&[&str]]) -> Vec<u8> {
+    let spaces: String = (0..profiles.len())
+        .map(|at| format!("/P{at} [/ICCBased {} 0 R] ", 5 + at))
+        .collect();
+    let resources = format!(
+        "<< /ColorSpace << {spaces} /S {} >> /ExtGState << /Half << /ca 0.5 >> \
+         /Over << /op true /OP true /OPM 1 >> >> >>",
+        separation("Spot", [0.0, 0.6, 0.9, 0.0])
+    );
+    let width = 200.0 / fields.len() as f32;
+    let content: String = (fields.iter().enumerate())
+        .flat_map(|(at, paints)| paints.iter().map(move |paint| (at as f32 * width, paint)))
+        .map(|(x, paint)| format!("q {paint} {x} 0 {width} 100 re f Q "))
+        .collect();
+    let objects = (profiles.iter())
+        .map(|(profile, more)| stream(&format!("/N 4 {more}"), profile))
+        .collect();
+    intents_page_pdf(&[], &resources, &content, objects)
+}
+
+/// Five pages of 300 × 200 points for CMYK print by "Coated FOGRA39": page 1 has objects with
+/// "Uncoated yellowish 2015", an image half under a shadow, a path, a text, a form in a group at half
+/// opacity and a black that overprints (mode 1) a field of DeviceCMYK, beside fields with the output
+/// intent's profile, of DeviceCMYK and of DeviceRGB; pages 2, 4 and 5 a field with "Newsprint 26";
+/// page 3 is empty.
+pub fn two_profiles_pdf() -> Vec<u8> {
+    let first = "/P0 cs 0.1 0.6 0.8 0.05 sc 110 110 50 70 re f \
+                 BT /T 48 Tf 0 0 0 1 sc 180 120 Td (Aa) Tj ET \
+                 q 70 0 0 70 20 110 cm /I Do Q q /Shade gs 0 0 0 1 k 55 100 45 60 re f Q \
+                 q /Half gs /G Do Q \
+                 /P2 cs 0.6 0.1 0.3 0 sc 80 20 40 70 re f \
+                 0.6 0.1 0.3 0 k 130 20 40 70 re f 0.2 0.5 0.8 rg 180 20 40 70 re f \
+                 0.1 0.2 0.5 0 k 230 20 50 70 re f \
+                 q /Over gs /P0 cs 0 0 0 0.8 sc 240 30 30 50 re f Q";
+    let field = "/P1 cs 0.8 0.3 0.1 0.1 sc 30 30 240 140 re f";
+    let contents = [first, field, "", field, field];
+    // Pages from object 3, each with its content; then what they share.
+    let shared = 3 + 2 * contents.len();
+    let at = |index: usize| shared + index;
+    let resources = format!(
+        "<< /ColorSpace << /P0 [/ICCBased {} 0 R] /P1 [/ICCBased {} 0 R] /P2 [/ICCBased {} 0 R] >> \
+         /XObject << /I {} 0 R /G {} 0 R >> /Font << /T << /Type /Font /Subtype /Type1 \
+         /BaseFont /Helvetica >> >> /ExtGState << /Half << /ca 0.5 >> \
+         /Shade << /ca 0.4 /BM /Multiply >> /Over << /op true /OP true /OPM 1 >> >> >>",
+        at(0),
+        at(1),
+        at(2),
+        at(3),
+        at(4)
+    );
+    let kids: String = (0..contents.len())
+        .map(|index| format!("{} 0 R ", 3 + 2 * index))
+        .collect();
+    let mut objects = vec![
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX \
+             /OutputConditionIdentifier (FOGRA39) /DestOutputProfile {} 0 R >>] >>",
+            at(2)
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Pages /Kids [{kids}] /Count {} >>",
+            contents.len()
+        )
+        .into_bytes(),
+    ];
+    for (index, content) in contents.iter().enumerate() {
+        let page = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources {resources} \
+             /Contents {} 0 R >>",
+            4 + 2 * index
+        );
+        objects.push(page.into_bytes());
+        objects.push(stream("", content.as_bytes()));
+    }
+    let space = format!("[/ICCBased {} 0 R]", at(0));
+    let samples = [
+        [40, 150, 200, 20],
+        [160, 60, 20, 30],
+        [20, 40, 180, 0],
+        [90, 90, 90, 90],
+    ];
+    objects.extend([
+        icc_stream(&pale_cmyk_profile("Uncoated yellowish 2015")),
+        icc_stream(&pale_cmyk_profile("Newsprint 26")),
+        icc_stream(&cmyk_profile("Coated FOGRA39")),
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 \
+                 /ColorSpace {space}"
+            ),
+            &samples.concat(),
+        ),
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Resources << /ColorSpace << \
+                 /C {space} >> >> /Group << /S /Transparency /I true >>"
+            ),
+            b"/C cs 0 0 0 0.6 sc 20 20 50 70 re f",
+        ),
+    ]);
+    objects.push(b"<< /GTS_PDFXVersion (PDF/X-3:2003) >>".to_vec());
+    assemble(&objects, &format!(" /Info {} 0 R", objects.len()))
+}
+
+/// A page of 200 × 100 points whose one use of the CMYK profile `profile` is the space of a
+/// transparency group, or with `mask` the colors of a soft mask over a field of DeviceCMYK.
+pub fn inner_profile_pdf(profile: &[u8], mask: bool) -> Vec<u8> {
+    let (group, colors, content) = if mask {
+        (
+            "/DeviceCMYK",
+            "<< /P [/ICCBased 5 0 R] >>",
+            "/P cs 0 0 0 0.5 sc",
+        )
+    } else {
+        ("[/ICCBased 5 0 R]", "<< >>", "0.2 0.4 0.6 0.1 k")
+    };
+    let dict = format!(
+        "/Type /XObject /Subtype /Form /BBox [0 0 200 100] /Resources << /ColorSpace {colors} >> \
+         /Group << /S /Transparency /I true /CS {group} >>"
+    );
+    let form = stream(&dict, format!("{content} 0 0 200 100 re f").as_bytes());
+    let resources = "<< /XObject << /F 6 0 R >> /ExtGState << /M << /SMask << /Type /Mask \
+                     /S /Luminosity /G 6 0 R >> >> /H << /ca 0.5 >> >> >>";
+    let content = if mask {
+        "/M gs 0.2 0.4 0.6 0.1 k 0 0 200 100 re f"
+    } else {
+        "/H gs /F Do"
+    };
+    intents_page_pdf(&[], resources, content, vec![icc_stream(profile), form])
 }
 
 /// The stream object of a profile, `/N` by its data space (ICC.1:2022, 7.2.6).

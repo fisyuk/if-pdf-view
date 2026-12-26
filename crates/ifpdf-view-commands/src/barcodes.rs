@@ -17,8 +17,8 @@ use ifpdf_view_codes::barcodes::{
 };
 use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{
-    DrawError, InkKind, Kept, LayerChoice, Overlay, Region, Render, ShownInk, ShownInks, TILE_SIDE,
-    Tile, tile_region, work::Budget,
+    DrawError, Drawn, InkKind, Kept, Overlay, Region, Render, ShownInk, ShownInks, TILE_SIDE, Tile,
+    tile_region, work::Budget,
 };
 use ifpdf_view_extension as wire;
 
@@ -342,7 +342,7 @@ impl Session {
             area: plan.area,
             within: plan.within,
             kept,
-            layers: frame.layers.clone(),
+            how: frame.how.clone(),
             spots,
             calls: Arc::clone(&calls),
         };
@@ -352,7 +352,7 @@ impl Session {
             self.stop_deeper(other);
         }
         let render = Arc::clone(&self.render);
-        let (of, layers) = (frame.document.0, frame.layers.options());
+        let (of, layers) = (frame.document.0, frame.how.options());
         let handle = jobs.spawn(Job::new(move |stop| {
             let handed = Handed {
                 document: of,
@@ -424,7 +424,7 @@ struct FrameInput {
     area: [u32; 4],
     within: [f64; 4],
     kept: Kept,
-    layers: LayerChoice,
+    how: Drawn,
     spots: Option<usize>,
     calls: Arc<Calls>,
 }
@@ -623,10 +623,7 @@ fn read_frame(
         let flag = cancel.clone();
         job.on_stop(move || flag.cancel());
         // As the command's search: the file's filter of images, whatever the window's tool.
-        let drawn = ifpdf_view_drawing::Drawn {
-            layers: input.layers.clone(),
-            ..Default::default()
-        };
+        let drawn = input.how.clone();
         let mut request = plates_request(page, ppi, region, (1, 4), &input.kept, drawn, cancel);
         request.spots = input.spots;
         let tiles = guarded(|| render.plates(&input.document, &request)).map_err(drawing)?;

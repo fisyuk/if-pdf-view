@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod ask;
 mod popup;
 
 use std::collections::BTreeMap;
@@ -21,7 +22,8 @@ use ifpdf_view_extension::{
 };
 use serde_json::{Value, json};
 
-pub use popup::{OnPrint, Rect, area_block, percent, points_block, tenths};
+pub use ask::{By, OriginalsAsk, Outcome};
+pub use popup::{OnPrint, POPUP_ORIGINAL, Rect, area_block, percent, points_block, tenths};
 
 /// The tool's id, and the extension's.
 pub const METER: &str = "view.meter";

@@ -21,8 +21,8 @@ use ifpdf_view_host::watch::{Look, Mark, Periods};
 use ifpdf_view_host::{Digest, HostError, Stop};
 
 use super::{
-    FileRead, Kind, Opened, Running, Session, Source, Unread, Way, WindowId, make_job, making_of,
-    parse_file, unread,
+    Arrived, FileRead, Kind, Opened, Running, Session, Source, Unread, Way, WindowId, make_job,
+    making_of, parse_file, unread,
 };
 use crate::Error;
 use crate::history::Spot;
@@ -88,7 +88,7 @@ enum Phase {
     /// Its information is gathered.
     Gathering(Box<Opened>),
     /// It waits for the hands, with its information where that was asked for.
-    Ready(Box<Opened>, Option<InfoState>),
+    Ready(Box<Opened>, Option<Arrived>),
 }
 
 /// What the lane apart gives of a file read: its document, but of the bytes shown none, unless the
@@ -784,13 +784,16 @@ impl Session {
         };
         let phase = std::mem::replace(&mut reload.phase, Phase::Making);
         if let Phase::Gathering(opened) = phase {
+            let mut profiles = Vec::new();
             let state = match result {
-                Ok(value) => value
-                    .downcast::<Arc<ifpdf_view_document::FileInfo>>()
-                    .map_or_else(
-                        |_| InfoState::Failed(Error::new("info.read").arg("reason", "")),
-                        |information| InfoState::Ready(*information),
-                    ),
+                Ok(value) => match value.downcast::<super::GatheredInfo>() {
+                    Ok(gathered) => {
+                        let (information, read) = *gathered;
+                        profiles = read;
+                        InfoState::Ready(information)
+                    }
+                    Err(_) => InfoState::Failed(Error::new("info.read").arg("reason", "")),
+                },
                 Err(JobError::Stopped) => {
                     self.reload_ended(window, "the reload is stopped");
                     return true;
@@ -799,7 +802,7 @@ impl Session {
                     InfoState::Failed(Error::new("info.read").arg("reason", error.to_error().code))
                 }
             };
-            reload.phase = Phase::Ready(opened, Some(state));
+            reload.phase = Phase::Ready(opened, Some(Arrived { state, profiles }));
             return true;
         }
         let remade = match result {

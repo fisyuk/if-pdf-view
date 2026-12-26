@@ -502,6 +502,7 @@ fn controls(cx: &PanelView<'_>) -> Vec<Content> {
             on: keep,
             run: invocation(super::timing::LOG_KEEP, json!({ "on": !keep })),
             enabled: true,
+            hint: None,
         },
     ]
 }

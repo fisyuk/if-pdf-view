@@ -577,6 +577,8 @@ pub enum Content {
         on: bool,
         run: Invocation,
         enabled: bool,
+        /// Told by a mark beside it, as an amount's note is.
+        hint: Option<Text>,
     },
     /// A text button. Not `enabled`: no click and no key, accessible as disabled.
     Button {
@@ -743,7 +745,12 @@ pub enum Content {
     },
     /// A row's values in right-aligned columns, each 52 wide, wider where its text needs it.
     ///
-    Cells(Vec<Text>),
+    Cells {
+        texts: Vec<Text>,
+        /// The first column stands in the secondary color, and each is wider, 72: the Inkspector's
+        /// Original.
+        original: bool,
+    },
     /// A hairline across.
     Rule,
     /// The line a ruler is held to: an end mark at each end,
@@ -1669,6 +1676,8 @@ pub struct Registrar {
     attending: Vec<(&'static str, &'static str)>,
     /// The argument names of the native guests' texts.
     names: crate::guest::Names,
+    /// The hints of the commands' checkboxes, by the command's id.
+    hints: crate::guest::Hints,
     /// Who says what the extensions not of View's lack, and who registered it.
     availability: Option<(&'static str, crate::availability::Provider)>,
 }
@@ -1701,6 +1710,7 @@ impl Default for Registrar {
             attendants: std::sync::Mutex::default(),
             attending: Vec::new(),
             names: Arc::new(std::sync::RwLock::new(crate::guest::view_names())),
+            hints: crate::guest::Hints::default(),
             availability: None,
         }
     }
@@ -1888,11 +1898,22 @@ impl Registrar {
         &self.names
     }
 
+    /// The hints of the commands' checkboxes, those registered later too.
+    pub(crate) fn hints(&self) -> &crate::guest::Hints {
+        &self.hints
+    }
+
     /// Registers a command; of every chord of it refuses one the systems' menus own
     /// (`command.reserved`), plain Space and one a tool already holds (`command.chord`), then
     /// whatever [`Registry::add`] refuses.
     pub fn command<C: Command>(&mut self, command: C) -> Result<(), Error> {
-        self.chords_free(&command.spec())?;
+        let spec = command.spec();
+        self.chords_free(&spec)?;
+        if let Some(hint) = spec.hint {
+            (self.hints.write())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(spec.id.as_str(), hint);
+        }
         match &self.border {
             Some(border) => (self.registry).add_from(self.current, border.command(command)),
             None => self.registry.add_from(self.current, command),

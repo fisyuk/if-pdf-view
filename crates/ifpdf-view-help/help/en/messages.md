@@ -1,7 +1,7 @@
 ---
 covers: panel:view.messages
 related: opening-a-file
-words: messages, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion
+words: messages, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, pure black in four inks
 ---
 # Messages
 
@@ -27,9 +27,10 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - A row under "About This File" leads to an object only where the message has a place on a page. One with several objects says how many, such as "3 places".
 - In a file for CMYK print, "About This File" warns of RGB objects, of Lab objects and of output intents that differ, as soon as the file information is read. A file counts as one for CMYK print when it has an output intent with a CMYK profile, a color space of four components, or a painted spot or registration color.
 - The warnings of RGB and Lab objects name the profile their ink values are converted to and, in a file of several pages, the pages; another program may give other values. Gray, spot inks with an RGB or Lab alternate and colors used only in a soft mask do not count, nor does a JPEG 2000 image that names no color space. No warning says that the file breaks a standard.
-- A file that an extension turned into a PDF, such as a DXF drawing, gets none of these color warnings, only the extension's own messages.
+- While {cmd:profiles.used} is on, "About This File" also warns of CMYK objects with an embedded profile other than the Simulation profile: the pages, the profile, the profile their ink values are converted to and, where it is known, what pure black becomes. Take Their Numbers as They Are, under these warnings, turns {cmd:profiles.used} off.
+- A file that an extension turned into a PDF, such as a DXF drawing, gets no warnings of RGB objects, Lab objects or output intents. It has the extension's own messages and, where such profiles are in it, the warnings of embedded profiles.
 - Output intents differ when they embed different profiles or, without profiles, name different conditions. The warning names the one in use and the others, three at most by name; when none is in use, the ink values are for ISO Coated v2 (built-in).
-- Warnings about the file also put a yellow triangle at the page's corner, red where something is not drawn, and the status line gives their number.
+- Warnings about the file also put a yellow triangle at the page's corner, red where the file has an error or something is not drawn. The status line gives the number of warnings about the file, without those on embedded profiles.
 - After a click the rows of "Not Drawn" and "Repaired" stay where they are until you move the page yourself; a dimmed row has nothing in the window.
 - The message of a save that failed goes once a later save in the window succeeds; the status line then tells the name of the saved file.
 - A page with an object the engine does not draw yet is drawn without it. Its row says the object is in the file and only the screen lacks it; it is not a fault of the file.
@@ -40,6 +41,6 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - While the drawer is open, the objects of a row are framed before any click. Those of a "Repaired" row or of a message about the file are framed only after a click where more than 25 of them are in the window or not all their places are known.
 - A row whose object has no known place moves and frames nothing.
 - An object that is not drawn at all is listed under "Not Drawn" alone.
-- A red warning triangle at the page's corner stands for what is not drawn, wholly or in part, a yellow wrench for what is drawn with a repair. Rest the pointer on a sign to read what it says; a screen reader finds the two as buttons.
-- A click on the triangle opens {panel:view.messages} at "Not Drawn", one on the wrench at "Repaired", also when the drawer is open and scrolled elsewhere.
+- The warning triangle at the page's corner is red for an error of the file or for what is not drawn, wholly or in part, and yellow for warnings about the file alone. A yellow wrench stands for what is drawn with a repair. Rest the pointer on a sign to read what it says; a screen reader finds the two as buttons.
+- A click on the triangle opens {panel:view.messages} at "About This File" where the file has an error, else at "Not Drawn" where something is not drawn, else at "About This File"; one on the wrench at "Repaired", also when the drawer is open and scrolled elsewhere.
 - The same signs, as red and yellow outlines, mark the page in {panel:view.pages} and stand at the rows of the drawer, and the status line counts the repairs by defect.

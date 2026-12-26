@@ -167,6 +167,8 @@ pub struct Spec {
     /// Refused while its window waits for its level, as an extension's says of itself; View's own
     /// are listed ([`crate::session::REFUSED_WAITING`]).
     pub(crate) refused_waiting: bool,
+    /// The text key of the hint of the command's checkbox in a panel.
+    pub(crate) hint: Option<&'static str>,
 }
 
 impl Spec {
@@ -183,7 +185,14 @@ impl Spec {
             switch: None,
             rank: 0,
             refused_waiting: false,
+            hint: None,
         }
+    }
+
+    /// The hint of the command's checkbox in a panel, by its text key.
+    pub(crate) fn hint(mut self, hint: &'static str) -> Spec {
+        self.hint = Some(hint);
+        self
     }
 
     pub fn writes(mut self) -> Spec {

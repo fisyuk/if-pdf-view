@@ -55,6 +55,7 @@ use crate::view::{
 /// extension's says it of itself ([`ifpdf_view_extension::CommandDecl::refused_waiting`]).
 pub(crate) const REFUSED_WAITING: &[&str] = &[
     "layer.",
+    "profiles.used",
     "ink.visible",
     "ink.alone",
     "ink.alone.next",
@@ -107,12 +108,16 @@ pub(crate) mod meter;
 pub(crate) mod misregistration;
 #[path = "modes.rs"]
 pub(crate) mod modes;
+#[path = "object_profiles.rs"]
+pub(crate) mod object_profiles;
 #[path = "objects.rs"]
 pub(crate) mod objects;
 #[path = "omitted.rs"]
 pub(crate) mod omitted;
 #[path = "open_files.rs"]
 pub(crate) mod open_files;
+#[path = "originals.rs"]
+pub(crate) mod originals;
 #[path = "overlaps.rs"]
 pub(crate) mod overlaps;
 #[path = "panel_window.rs"]
@@ -260,6 +265,8 @@ struct Open {
     shapes: std::sync::OnceLock<Arc<thumbnails::Shapes>>,
     /// Its pages in small.
     small: thumbnails::Small,
+    /// What is known of the embedded profiles of its CMYK objects.
+    profiles: object_profiles::Known,
 }
 
 impl Open {
@@ -286,6 +293,19 @@ impl Open {
             self.remarks = crate::remarks::of_colors(&colors, &self.picture, pages);
         }
     }
+}
+
+/// What the gathering of a document's information gives.
+type GatheredInfo = (
+    Arc<ifpdf_view_document::FileInfo>,
+    Vec<object_profiles::Read>,
+);
+
+/// The information gathered before its version is shown ([`Way::Version`]), with the profiles read
+/// by it.
+pub(crate) struct Arrived {
+    pub state: InfoState,
+    pub profiles: Vec<object_profiles::Read>,
 }
 
 /// What an opening job gives.
@@ -325,7 +345,7 @@ enum Way {
     /// It is what the file of the one shown holds now: made anew, or another version, of which the
     /// window keeps what holds there ([`View::reloaded`]); with its information where that is
     /// gathered.
-    Version(Option<InfoState>),
+    Version(Option<Arrived>),
 }
 
 /// The settings of the extensions that make PDFs, by the extension.
@@ -345,6 +365,9 @@ enum Kind {
     Reload,
     /// A held place's reading of the ink meter, under the window's meter generation.
     Meter,
+    /// A held point read once more with the embedded profiles ignored, under the same generation.
+    ///
+    Original,
     /// A ground's plates job, under the ground's own generation.
     Ground,
     /// The host's ink definitions of an opening's document, under the opening generation.
@@ -445,6 +468,8 @@ pub struct Session {
     /// The cache's count of changed page notes at the last poll: a change refreshes the panels.
     ///
     notes_seen: u64,
+    /// The same count when the profiles were last heard ([`Session::hear_profiles`]).
+    profiles_heard: u64,
     /// The windows' repairs as last asked, each kept while its page's set and its sight hold.
     ///
     repaired: omitted::KeptRepaired,
@@ -670,6 +695,7 @@ impl Session {
             render,
             cache: TileCache::new(TILE_CACHE_BYTES, None),
             notes_seen: 0,
+            profiles_heard: 0,
             methods: Arc::default(),
             repaired: omitted::KeptRepaired::default(),
             looked: places::Looked::default(),
@@ -1608,7 +1634,8 @@ impl Session {
     /// Whether the command `id` has anything to act on in `window` now: not one of those that ask
     /// what no reader of a format gives, smoothing and outlines, over a document that is not a PDF,
     /// the modes' by any extension; nor
-    /// smoothing over pages of lines alone, which are drawn with none ([`View::ceiling`]). The one
+    /// smoothing over pages of lines alone, which are drawn with none ([`View::ceiling`]); nor the
+    /// embedded profiles of CMYK objects where the document has none that differs. The one
     /// predicate of the menus' and the toolbar's graying and of the window's run of a command, by a
     /// key too.
     pub fn command_available(&self, window: WindowId, id: &str) -> bool {
@@ -1620,6 +1647,9 @@ impl Session {
         let Some(view) = self.views.get(&window) else {
             return true;
         };
+        if object_profiles::PROFILES_USED.as_str() == id {
+            return self.has_object_profiles(window);
+        }
         !((view.means || view.lines) && smooths() || view.means && self.mode_entry(id).is_some())
     }
 
@@ -2768,6 +2798,7 @@ impl Session {
                     }
                     changed
                 }
+                Kind::Original => self.apply_original(job.window, job.generation, result),
                 Kind::Ground => self.apply_ground(job.window, job.generation, result),
                 Kind::Host => self.apply_host(job.window, job.generation, result),
                 Kind::Around => self.apply_around(job.window, job.generation, result),
@@ -2784,6 +2815,8 @@ impl Session {
             };
         }
         changed |= self.apply_info();
+        // Before the points are read again: they ask whether the page has such a profile.
+        self.hear_profiles(false);
         changed |= self.apply_dies();
         changed |= self.poll_saves();
         changed |= self.report.poll(jobs, &mut self.timing);
@@ -2851,7 +2884,7 @@ impl Session {
             Kind::Plates => view.picture_generation,
             Kind::Composite => view.composite_generation,
             Kind::Opening | Kind::Host => view.opening_generation,
-            Kind::Meter => view.meter_generation,
+            Kind::Meter | Kind::Original => view.meter_generation,
             Kind::Ground => view.ground.generation,
             Kind::Around => view.around.generation,
             Kind::Prepare => view.prepare.generation,
@@ -3042,9 +3075,14 @@ impl Session {
             self.drop_and_reclaim((), false);
             return false;
         };
+        let mut profiles = Vec::new();
         *state = match result {
-            Ok(value) => match value.downcast::<Arc<ifpdf_view_document::FileInfo>>() {
-                Ok(info) => InfoState::Ready(*info),
+            Ok(value) => match value.downcast::<GatheredInfo>() {
+                Ok(gathered) => {
+                    let (info, read) = *gathered;
+                    profiles = read;
+                    InfoState::Ready(info)
+                }
                 Err(_) => {
                     InfoState::Failed(Error::new("info.read").arg("reason", "not the information"))
                 }
@@ -3063,7 +3101,9 @@ impl Session {
         };
         if let (InfoState::Ready(info), Some(open)) = (&*state, self.documents.get_mut(&id)) {
             open.warn_of_colors(info);
+            open.profiles.set_read(profiles);
         }
+        self.hear_profiles(true);
         let windows: Vec<WindowId> = self
             .views
             .iter()
@@ -3300,7 +3340,13 @@ impl Session {
             _ => None,
         };
         let crossing = (reloads && !made_anew)
-            .then(|| self.crossing(window, &opened.document, information.as_ref()))
+            .then(|| {
+                self.crossing(
+                    window,
+                    &opened.document,
+                    information.as_ref().map(|of| &of.state),
+                )
+            })
             .flatten();
         self.release_map(window);
         self.near.remove(&window);
@@ -3318,7 +3364,7 @@ impl Session {
         let (at, old) = (view.page, view.document.filter(|_| made_anew));
         self.stop_jobs(window, Some(Kind::Plates));
         self.stop_jobs(window, Some(Kind::Composite));
-        self.stop_jobs(window, Some(Kind::Meter));
+        self.stop_meter(window);
         self.stop_jobs(window, Some(Kind::Ground));
         self.next_document += 1;
         let id = DocumentId(self.next_document);
@@ -3364,6 +3410,7 @@ impl Session {
                 held: HashMap::new(),
                 shapes: std::sync::OnceLock::new(),
                 small: thumbnails::Small::default(),
+                profiles: object_profiles::Known::default(),
                 source,
                 anew_of,
                 file,
@@ -3372,14 +3419,14 @@ impl Session {
             },
         );
         match information {
-            Some(information) => {
+            Some(Arrived { state, profiles }) => {
                 // Arrived with the version, not by the job of the information: the same warnings.
-                if let (InfoState::Ready(info), Some(open)) =
-                    (&information, self.documents.get_mut(&id))
+                if let (InfoState::Ready(info), Some(open)) = (&state, self.documents.get_mut(&id))
                 {
                     open.warn_of_colors(info);
+                    open.profiles.set_read(profiles);
                 }
-                self.info.insert(id, information);
+                self.info.insert(id, state);
             }
             None => {
                 self.info.insert(id, InfoState::Reading);
@@ -3399,6 +3446,7 @@ impl Session {
         let waits = (self.prepare == Prepare::Open && self.cache.store().is_some() && opens)
             .then(std::time::Instant::now);
         let mut old_view = None;
+        let profiles = self.opening_profiles();
         if let Some(view) = self.views.get_mut(&window) {
             let area = view.area;
             let next = View {
@@ -3451,6 +3499,7 @@ impl Session {
                 display_ppi: view.display_ppi,
                 measure: view.measure,
                 inks: Inks::of(Arc::clone(&self.methods), view.inks.overlay),
+                profiles,
                 ..View::default()
             };
             let crosses = crossing.is_some();
@@ -3484,7 +3533,9 @@ impl Session {
         self.drop_unused_with(old_view);
         self.refresh_inks(window);
         if reloads {
-            // The information may be there already: the first picture is drawn by it.
+            // The information may be there already: the first picture is drawn by it, and the
+            // engine's answers kept of this version are heard.
+            self.hear_profiles(true);
             self.relayer(window);
         }
         self.document_line(window, None);
@@ -3807,6 +3858,19 @@ impl Session {
     fn moving(&self, view: &View, now: Option<std::time::Instant>) -> bool {
         now.zip(view.moved.as_ref())
             .is_some_and(|(now, (_, moved))| now < *moved + self.rest)
+    }
+
+    /// Draws the view of a window again after `change` of what its page is drawn with: the picture
+    /// generation raised, the shown image kept, a refused or stopped page asked again, the held
+    /// reading dropped.
+    pub(crate) fn draw_anew(&mut self, window: WindowId, change: impl FnOnce(&mut View)) {
+        self.restart_picture(window, |view| {
+            change(view);
+            if (view.message.as_ref()).is_some_and(|message| message.code.starts_with("draw.")) {
+                view.message = None;
+            }
+        });
+        self.raise_meter(window);
     }
 
     /// Draws a window's view again after `change`: the picture generation raised,
@@ -4602,7 +4666,7 @@ fn gathered(
     render: &dyn Render,
     document: &Document,
     stop: &JobStop,
-) -> Result<Arc<ifpdf_view_document::FileInfo>, JobError> {
+) -> Result<GatheredInfo, JobError> {
     let cancel = Cancel::new();
     stop.on_stop({
         let cancel = cancel.clone();
@@ -4617,7 +4681,11 @@ fn gathered(
             tracing::debug!(code = %note.code, page = ?note.page, "{}", note.text);
         }
     }
-    Ok(Arc::new(info))
+    let profiles = object_profiles::read(document, &info, || stop.is_stopped());
+    if stop.is_stopped() {
+        return Err(JobError::Stopped);
+    }
+    Ok((Arc::new(info), profiles))
 }
 
 /// The end of an opening: the document with its store.

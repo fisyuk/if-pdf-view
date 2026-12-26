@@ -1,7 +1,7 @@
 ---
 covers: tool:view.meter
-related: total-ink-coverage, simulate-flexo, deeper-zoom
-words: densitometer, eyedropper, color picker, ink values, separation values, percentages, dot percentage, TAC, total area coverage, ink area, ink sum, read point
+related: total-ink-coverage, simulate-flexo, deeper-zoom, document-and-pages
+words: densitometer, eyedropper, color picker, ink values, separation values, percentages, dot percentage, TAC, total area coverage, ink area, ink sum, read point, original values, converted values, embedded profile
 ---
 # Inkspector
 
@@ -29,6 +29,9 @@ words: densitometer, eyedropper, color picker, ink values, separation values, pe
 
 - A click reads the inks from the file's plates; dragging with the button held reads the picture on the screen.
 - The ink values of RGB, Lab and ICC-based colors depend on the Simulation profile: see {page:document-and-pages}.
+- Click a CMYK object converted by its embedded profile: the box has the columns Original and Converted, a total for each and a line with the profile. Original is what the plates hold with {cmd:profiles.used} off. With {check:view.flexo} on there is a third column, Print.
+- Where transparency mixes the colors, there is no column Original, and a line says so. With several points there is none either: lines under the table tell which points are converted and by which profile.
+- Original does not show while you drag, in an area reading, with {check:view.misregistration} on, at a point that {cmd:repeat.on} reads in several places, or while the profiles are ignored.
 - With {check:view.flexo} on, the box shows each ink in the file and on the print; with {check:view.misregistration} on, it reads where the inks are on the screen.
 - Hold Alt for {cmd:tool.deeper}: see {page:deeper-zoom}.
 - Ink area adds up the area of every ink, so it can be larger than the area you dragged: two inks at 100 % over the same place count twice. A Technical ink, shown in parentheses, is in none of the totals.

@@ -5,11 +5,13 @@
 //! text's width at most and for the width of "…" at least; laid out narrower than its text it
 //! shows the longest start of the text that fits with "…" after it.
 
+use std::ops::Range;
+
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ArcStr, BrushIndex, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, MutateCtx,
-    PaintCtx, PropertiesMut, PropertiesRef, RegisterCtx, StyleSet, Update, UpdateCtx, Widget,
-    WidgetId, WidgetMut, render_text,
+    PaintCtx, PropertiesMut, PropertiesRef, RegisterCtx, StyleProperty, StyleSet, Update,
+    UpdateCtx, Widget, WidgetId, WidgetMut, render_text,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, Size};
@@ -24,6 +26,9 @@ use super::tip;
 /// The mark of an elided end.
 const ELLIPSIS: &str = "…";
 
+/// The brush of a part of a text in a color of its own; the rest has brush 0.
+const PART: BrushIndex = BrushIndex(1);
+
 /// `text` laid out as a masonry `Label` in `styles` lays it out, its lines broken at `width`.
 pub(crate) fn lay_text(
     font: &mut FontContext,
@@ -32,9 +37,24 @@ pub(crate) fn lay_text(
     text: &str,
     width: Option<f32>,
 ) -> Layout<BrushIndex> {
+    lay_part(font, layout, styles, text, width, None)
+}
+
+/// The same, the bytes `part` of `text` painted with the brush [`PART`].
+fn lay_part(
+    font: &mut FontContext,
+    layout: &mut LayoutContext<BrushIndex>,
+    styles: &StyleSet,
+    text: &str,
+    width: Option<f32>,
+    part: Option<Range<usize>>,
+) -> Layout<BrushIndex> {
     let mut builder = layout.ranged_builder(font, text, 1.0, true);
     for style in styles.inner().values() {
         builder.push_default(style.to_owned());
+    }
+    if let Some(part) = part {
+        builder.push(StyleProperty::Brush(PART), part);
     }
     let mut built = Layout::new();
     builder.build_into(&mut built, text);
@@ -103,6 +123,8 @@ pub(crate) struct Elided {
     /// Cut in its middle: its end stays.
     middle: bool,
     color: Color,
+    /// The bytes of the text drawn in a color of their own.
+    part: Option<(Range<usize>, Color)>,
 }
 
 impl Elided {
@@ -119,6 +141,7 @@ impl Elided {
             told: false,
             middle: false,
             color: theme::TEXT_COLOR,
+            part: None,
         }
     }
 
@@ -160,6 +183,16 @@ impl Elided {
     /// Another text: laid out again.
     pub(crate) fn set_text(this: &mut WidgetMut<'_, Self>, text: impl Into<ArcStr>) {
         this.widget.text = text.into();
+        this.widget.part = None;
+        this.widget.whole = None;
+        this.widget.shown = None;
+        this.ctx.request_layout();
+    }
+
+    /// The bytes `part` of the text drawn in a color of their own, until another text; a text cut in
+    /// its middle has none.
+    pub(crate) fn set_part(this: &mut WidgetMut<'_, Self>, part: Option<(Range<usize>, Color)>) {
+        this.widget.part = part;
         this.widget.whole = None;
         this.widget.shown = None;
         this.ctx.request_layout();
@@ -184,14 +217,21 @@ impl Elided {
         font: &mut FontContext,
         layout: &mut LayoutContext<BrushIndex>,
         text: &str,
+        kept: usize,
     ) -> Layout<BrushIndex> {
-        lay_text(font, layout, &self.styles, text, None)
+        // Of a cut text the part ends where its start does.
+        let part = self.part.as_ref().map(|(part, _)| {
+            let end = part.end.min(kept);
+            part.start.min(end)..end
+        });
+        let part = part.filter(|part| !part.is_empty() && !self.middle);
+        lay_part(font, layout, &self.styles, text, None, part)
     }
 
     fn ensure_whole(&mut self, font: &mut FontContext, layout: &mut LayoutContext<BrushIndex>) {
         if self.whole.is_none() {
-            let whole = self.lay(font, layout, &self.text);
-            self.least = f64::from(self.lay(font, layout, ELLIPSIS).width());
+            let whole = self.lay(font, layout, &self.text, self.text.len());
+            self.least = f64::from(self.lay(font, layout, ELLIPSIS, 0).width());
             self.whole = Some(whole);
         }
     }
@@ -266,7 +306,7 @@ impl Widget for Elided {
             // the middle, as many characters in two halves, the first the longer by one.
             let ends: Vec<usize> = self.text.char_indices().map(|(at, _)| at).collect();
             let (mut low, mut high) = (0, ends.len());
-            let mut best = self.lay(font, layout, ELLIPSIS);
+            let mut best = self.lay(font, layout, ELLIPSIS, 0);
             while low < high {
                 let mid = (low + high).div_ceil(2);
                 let at = |index: usize| ends.get(index).copied().unwrap_or(self.text.len());
@@ -277,7 +317,12 @@ impl Widget for Elided {
                     .unwrap_or_default()
                     .trim_end();
                 let end = self.text.get(at(ends.len() - tail)..).unwrap_or_default();
-                let tried = self.lay(font, layout, &format!("{start}{ELLIPSIS}{end}"));
+                let tried = self.lay(
+                    font,
+                    layout,
+                    &format!("{start}{ELLIPSIS}{end}"),
+                    start.len(),
+                );
                 if f64::from(tried.width()) <= width + 0.01 {
                     best = tried;
                     low = mid;
@@ -308,11 +353,12 @@ impl Widget for Elided {
     ) {
         let shown = self.shown.as_ref().map(|(_, shown)| shown);
         if let Some(layout) = shown.or(self.whole.as_ref()) {
+            let part = self.part.as_ref().map_or(self.color, |(_, color)| *color);
             render_text(
                 painter,
                 Affine::IDENTITY,
                 layout,
-                &[self.color.into()],
+                &[self.color.into(), part.into()],
                 true,
             );
         }

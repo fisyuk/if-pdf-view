@@ -292,7 +292,7 @@ fn layers(session: &Session, window: WindowId) -> Option<wire::Layers> {
     let view = session.view(window)?;
     Some(wire::Layers {
         off: session.layers_off(window),
-        key: view.layers.choice.options(),
+        key: view.read_as().options(),
     })
 }
 
@@ -769,7 +769,7 @@ fn reading(live: Live) -> wire::Reading {
 }
 
 /// A reading's values as the guest's.
-fn values(r: &crate::session::meter::Reading) -> wire::Values {
+pub(crate) fn values(r: &crate::session::meter::Reading) -> wire::Values {
     wire::Values {
         page: r.page,
         ppi: r.ppi,

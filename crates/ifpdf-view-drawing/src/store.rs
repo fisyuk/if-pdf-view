@@ -16,7 +16,7 @@ use ifpdf_host::Cancel;
 
 use crate::Region;
 use crate::lines::Lines;
-use crate::notes::{Kind, PageNote, PageNotes, Record, Told};
+use crate::notes::{CmykProfile, Kind, PageNote, PageNotes, Record, Told};
 use crate::tiles::{Plate, Tile, TileKey, tile_region};
 use crate::work::{Budget, beside_last_grant};
 
@@ -36,13 +36,14 @@ const BLOCK: u64 = 4096;
 const BOUND_PER_FILE: u64 = 64 << 10;
 const MOST_FILES: u64 = 262_144;
 
-/// The layout of a tile file; it rises with the layout,
-///
-///
-/// and with what the plates are drawn by where neither the key nor the rev tells it.
-///
-///
-pub const TILE_FORMAT: u32 = 9;
+
+
+
+
+
+
+
+pub const TILE_FORMAT: u32 = 10;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");
@@ -1116,7 +1117,9 @@ fn encode_all(tiles: &[Arc<Tile>], notes: &PageNotes) -> Vec<Vec<u8>> {
 /// The file: the magic, the format, the key, the region, the planes' names and equivalents, the
 /// page's notes (a count, then per note its code and text, each a length and its UTF-8 bytes,
 /// and its object, a flag and two numbers), the page's omissions, then its repairs
-/// ([`encode_records`]), the flag of the lines and with them the ground's values, the samples of each
+/// ([`encode_records`]), its CMYK profiles (a count, then per profile the 32 bytes of its digest,
+/// the flag whether it was replaced, the flag of a description and that text, a length and its
+/// UTF-8 bytes), the flag of the lines and with them the ground's values, the samples of each
 /// plate and with lines the share, each as an LZ4 block after its length ([`encode_samples`]), a
 /// CRC-32 of all before it, the blocks as they are stored; integers little-endian.
 fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
@@ -1171,6 +1174,16 @@ fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
     }
     encode_records(&mut out, notes.omissions(), notes.more());
     encode_records(&mut out, notes.repairs(), notes.more_repairs());
+    let count = u32::try_from(notes.profiles().len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&count.to_le_bytes());
+    for profile in notes.profiles() {
+        out.extend_from_slice(&profile.sha256);
+        out.push(u8::from(profile.replaced));
+        out.push(u8::from(profile.description.is_some()));
+        let text = profile.description.as_deref().unwrap_or_default();
+        out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
     out.push(u8::from(tile.lines.is_some()));
     if let Some(lines) = &tile.lines {
         out.extend_from_slice(&lines.ground);
@@ -1474,9 +1487,25 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
     }
     let (omissions, more) = decode_records(&mut at)?;
     let (repairs, more_repairs) = decode_records(&mut at)?;
+    let mut profiles = Vec::new();
+    for _ in 0..at.u32()? {
+        let sha256 = at.array()?;
+        let [replaced, described] = at.array()?;
+        if replaced > 1 || described > 1 {
+            return None;
+        }
+        let length = at.u32()? as usize;
+        let text = String::from_utf8(at.take(length)?.to_vec()).ok()?;
+        profiles.push(CmykProfile {
+            sha256,
+            description: (described == 1).then_some(text),
+            replaced: replaced == 1,
+        });
+    }
     let notes = PageNotes::new(notes)
         .with_omissions(omissions, more)
-        .with_repairs(repairs, more_repairs);
+        .with_repairs(repairs, more_repairs)
+        .with_profiles(profiles);
     let ground = match at.array::<1>()?[0] {
         0 => None,
         1 => Some(at.take(count)?.to_vec()),

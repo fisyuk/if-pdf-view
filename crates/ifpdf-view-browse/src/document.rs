@@ -1,7 +1,7 @@
 //! The Document and Fonts drawers,
 //! the built-in extension `view.document`: the file's name, its page, the
 //! file information's states, its size, version and PDF/X claim, its output intents and the profile
-//! its pictures are shown through, color spaces and profiles of objects as trees; its
+//! its pictures are shown through, color spaces and profiles of objects as lists; its
 //! fonts as blocks. The file information is read by View ([`Query::Info`]); a long list is capped at
 //! [`TREE_CAP`] until View's command `view.info.whole` shows it whole in the window
 //! ([`Query::Whole`]). The page boxes and their command `view.boxes` stay View's.
@@ -11,12 +11,13 @@ use std::sync::Arc;
 
 use ifpdf_view_extension::{
     Answer, Content, Declaration, Fact, Failure, FileFacts, Font, Guest, Icon, Info, Intent,
-    IntentUnused, Invocation, Lead, PanelDecl, PanelPlace, Part, Profile, ProfileUse, Query, Reach,
-    Request, Response, Simulation, Text, TreeNode, UseContext, Whole,
+    IntentUnused, Invocation, Lead, Native, PanelDecl, PanelPlace, Part, Profile, ProfileUse,
+    Query, Reach, Request, Response, Simulation, Text, UseContext, Whole,
 };
 use ifpdf_view_guests::units;
 use serde_json::json;
 
+use crate::ask::{ObjectProfiles, ProfilesAsk};
 use crate::{about, out_of_place, shows};
 
 /// The Document drawer's id, its extension's too.
@@ -26,7 +27,10 @@ pub const FONTS: &str = "view.fonts";
 /// View's command that shows a long list whole in the window.
 const INFO_WHOLE: &str = "view.info.whole";
 
-/// The most top-level nodes a tree of the file information holds; then "… and n more". At 100
+/// View's command of the choice about the embedded profiles of CMYK objects.
+const PROFILES_USED: &str = "profiles.used";
+
+/// The most entries a list of the file information holds; then "… and n more". At 100
 /// an open Document cost a move of the pointer more than 1 ms at p95; at 50 under it, Fonts too.
 ///
 pub const TREE_CAP: usize = 50;
@@ -95,11 +99,49 @@ fn value(label: &str, value: Text) -> Content {
     }
 }
 
-fn leaf(content: Content) -> TreeNode {
-    TreeNode {
-        content,
-        children: Vec::new(),
+/// A gray line.
+fn note(text: Text) -> Content {
+    Content::Note(text)
+}
+
+/// Parts of one line: "CMYK output · ICC 2.4.0".
+fn dotted(parts: Vec<Text>) -> Text {
+    let mut line = Vec::new();
+    for part in parts {
+        if !line.is_empty() {
+            line.push(plain(" · "));
+        }
+        line.push(part);
     }
+    Text::Join(line)
+}
+
+/// A row of an entry; `whole` is its text where the drawer cuts it.
+fn row(items: Vec<Content>, whole: Option<Text>) -> Content {
+    Content::Row {
+        items,
+        selected: false,
+        dimmed: false,
+        tooltip: whole,
+        run: None,
+        context: None,
+        tree: None,
+        hover: None,
+    }
+}
+
+/// An entry of a list: its name, then `rows` under it, all
+/// from one left edge; a list of its own, so that its lines stand nearer to each other than to the
+/// next entry.
+fn entry(name: Text, rows: Vec<Content>) -> Content {
+    let mut lines = vec![row(vec![label(name.clone())], Some(name))];
+    lines.extend(rows);
+    Content::List(lines)
+}
+
+/// The gray line of an entry, none with no part.
+fn gray(parts: Vec<Text>) -> Option<Content> {
+    (!parts.is_empty()).then(|| note(dotted(parts)))
 }
 
 fn line(name: Text, value: Text, warn: bool) -> Fact {
@@ -116,6 +158,15 @@ fn info(reach: &mut dyn Reach, window: u64) -> Result<Option<Info>, Failure> {
     match reach.ask(Query::Info { window })? {
         Answer::Info(info) => Ok(info),
         _ => Err(out_of_place(DOCUMENT, "info")),
+    }
+}
+
+/// The window's choice about the profiles of CMYK objects; none while it is about no profile.
+fn objects(reach: &mut dyn Reach, window: u64) -> Result<Option<ObjectProfiles>, Failure> {
+    match reach.ask(Query::Native(Native::new(ProfilesAsk(window))))? {
+        Answer::Native(answer) => (answer.of::<Option<ObjectProfiles>>().cloned())
+            .ok_or_else(|| out_of_place(DOCUMENT, "profiles")),
+        _ => Err(out_of_place(DOCUMENT, "profiles")),
     }
 }
 
@@ -183,20 +234,17 @@ fn capped<T>(
     (items.take(TREE_CAP).collect(), Some(more))
 }
 
-/// A list of Document under its heading: the heading in the text color,
-/// its tree under it, capped.
-fn tree(
+/// A list of Document under its gray heading, capped.
+fn listed(
     whole: &Whole,
     list: List,
-    title: Text,
     total: usize,
-    nodes: impl Iterator<Item = TreeNode>,
+    entries: impl Iterator<Item = Content>,
     rows: &mut Vec<Content>,
 ) {
-    rows.push(label(title));
-    let (mut nodes, more) = capped(whole, list, total, nodes);
-    nodes.extend(more.map(leaf));
-    rows.push(Content::Tree(nodes));
+    let (entries, more) = capped(whole, list, total, entries);
+    rows.extend(entries);
+    rows.extend(more);
 }
 
 fn version_text(facts: &FileFacts) -> Text {
@@ -236,7 +284,16 @@ fn intent_name(intent: &Intent) -> Text {
         .map_or_else(|| key("info-unnamed"), |name| plain(name.clone()))
 }
 
-fn intent_node(intent: &Intent) -> TreeNode {
+fn named(name: &str, value: Text) -> Text {
+    Text::Join(vec![key(name), plain(": "), value])
+}
+
+/// A profile's description, "no description" without one.
+fn description(description: Option<&String>) -> Text {
+    description.map_or_else(|| key("info-profile-nodesc"), |name| plain(name.clone()))
+}
+
+fn intent_entry(intent: &Intent) -> Content {
     let name = intent_name(intent);
     let title = match intent.subtype.as_deref() {
         Some(subtype) => {
@@ -245,120 +302,151 @@ fn intent_node(intent: &Intent) -> TreeNode {
         }
         None => name.clone(),
     };
-    let mut children = Vec::new();
+    let mut rows = Vec::new();
     if let Some(condition) = &intent.condition
         && name != plain(condition.clone())
     {
-        children.push(leaf(value("info-condition", plain(condition.clone()))));
+        rows.push(note(plain(condition.clone())));
     }
     let profile = match (&intent.profile, intent.profile_ref) {
-        (Some(profile), _) => (profile.description.as_ref())
-            .map_or_else(|| key("info-profile-nodesc"), |d| plain(d.clone())),
+        (Some(profile), _) => description(profile.description.as_ref()),
         (None, true) => key("info-profile-external"),
         (None, false) => key("info-profile-none"),
     };
-    children.push(leaf(value("info-profile", profile)));
-    if let Some(profile) = &intent.profile {
-        profile_rows(profile, &mut children);
-    }
+    rows.push(note(named("info-profile", profile)));
+    rows.extend(gray(
+        (intent.profile.as_ref()).map_or_else(Vec::new, profile_parts),
+    ));
     if let Some(registry) = &intent.registry_name {
-        children.push(leaf(value("info-registry", plain(registry.clone()))));
+        rows.push(note(named("info-registry", plain(registry.clone()))));
     }
-    TreeNode {
-        content: label(title),
-        children,
-    }
+    entry(title, rows)
 }
 
-/// The profile the pictures are shown through, and why the file's is not used where the row of the
-/// output intents does not say it. The name has a line of
-/// its own under the label, and the mark of the file's own profile one under the name: beside them the
-/// drawer cuts the name short, and the mark with it.
+/// The profile the pictures are shown through, with the mark of the file's own, and why the file's is
+/// not used where the entry of the output intents does not say it.
+///
 fn simulation_rows(simulation: &Simulation, rows: &mut Vec<Content>) {
-    let profile = match simulation {
-        Simulation::Own { description } => {
-            let name = (description.as_ref())
-                .map_or_else(|| key("info-profile-nodesc"), |name| plain(name.clone()));
-            vec![name, key("info-simulation-own")]
-        }
-        Simulation::BuiltIn { .. } => vec![key("info-simulation-built-in")],
+    rows.push(note(key("info-simulation")));
+    // The mark of the file's own profile has a line of its own: beside a long name it would be cut.
+    let (name, mark) = match simulation {
+        Simulation::Own { description: name } => (
+            description(name.as_ref()),
+            Some(note(key("info-simulation-own"))),
+        ),
+        Simulation::BuiltIn { .. } => (key("info-simulation-built-in"), None),
     };
-    rows.push(Content::Tree(vec![TreeNode {
-        content: label(key("info-simulation")),
-        children: profile.into_iter().map(|text| leaf(label(text))).collect(),
-    }]));
-    let Simulation::BuiltIn {
-        reason: Some(reason),
-    } = simulation
-    else {
+    let reason = match simulation {
+        Simulation::BuiltIn {
+            reason: Some(reason),
+        } => match reason {
+            IntentUnused::NoIntent => None,
+            IntentUnused::NoProfile => Some(key("info-unused-no-profile")),
+            IntentUnused::External => Some(key("info-unused-external")),
+            IntentUnused::Space(space) => {
+                let space = vec![("space", space.clone())];
+                Some(Text::message("info-unused-space", space))
+            }
+            IntentUnused::TooLarge => Some(key("info-unused-large")),
+            IntentUnused::Damaged => Some(key("info-unused-damaged")),
+        },
+        _ => None,
+    };
+    let reason =
+        reason.map(|reason| note(Text::Join(vec![key("info-unused"), plain(" "), reason])));
+    rows.push(entry(name, mark.into_iter().chain(reason).collect()));
+}
+
+/// What a profile's header gives: its type (space and class), its ICC version.
+fn profile_parts(profile: &Profile) -> Vec<Text> {
+    let class = profile.class.as_ref().map(|class| units::icc_class(class));
+    let mut kind: Vec<Text> = profile.space.iter().map(plain).collect();
+    if !kind.is_empty() && class.is_some() {
+        kind.push(plain(" "));
+    }
+    kind.extend(class);
+    let version = (profile.version.as_ref())
+        .map(|version| Text::message("info-icc", vec![("version", version.clone())]));
+    let kind = (!kind.is_empty()).then_some(Text::Join(kind));
+    kind.into_iter().chain(version).collect()
+}
+
+/// A profile of objects: its name; where the window's
+/// choice is about it, whether its objects are `converted`, with its pages beside where those are one
+/// range; then a gray line, begun by the pages in any other case.
+fn profile_entry(
+    name: Option<&String>,
+    pages: (&[[u32; 2]], usize),
+    converted: Option<bool>,
+    mut parts: Vec<Text>,
+) -> Content {
+    let on = units::pages(pages.0, pages.1);
+    let state = converted.map(|converted| match converted {
+        true => Content::Warning(key("info-profile-converted")),
+        false => note(key("info-profile-ignored")),
+    });
+    let mut rows = Vec::new();
+    let beside = state.is_some() && matches!(pages.0, [_]);
+    if beside {
+        let on = Text::Join(vec![plain("· "), on]);
+        rows.push(row(state.into_iter().chain([note(on)]).collect(), None));
+    } else {
+        rows.extend(state.map(|state| row(vec![state], None)));
+        parts.insert(0, on);
+    }
+    rows.extend(gray(parts));
+    entry(description(name), rows)
+}
+
+/// The profiles of objects under their heading: those of the information, then those the drawing
+/// alone found; with the window's choice about them.
+fn profile_rows(
+    list: &[ProfileUse],
+    objects: Option<&ObjectProfiles>,
+    pages: usize,
+    whole: &Whole,
+    rows: &mut Vec<Content>,
+) {
+    let others = objects.map_or(&[][..], |objects| &objects.others);
+    let total = list.len() + others.len();
+    if total == 0 {
+        rows.push(value("info-profiles-title", key("info-none")));
         return;
-    };
-    let reason = match reason {
-        IntentUnused::NoIntent => return,
-        IntentUnused::NoProfile => key("info-unused-no-profile"),
-        IntentUnused::External => key("info-unused-external"),
-        IntentUnused::Space(space) => {
-            Text::message("info-unused-space", vec![("space", space.clone())])
-        }
-        IntentUnused::TooLarge => key("info-unused-large"),
-        IntentUnused::Damaged => key("info-unused-damaged"),
-    };
-    // One text, not a label and its value: a drawer at its least width has no room for the label.
-    rows.push(label(Text::Join(vec![
-        key("info-unused"),
-        plain(" "),
-        reason,
-    ])));
-}
-
-/// A profile's rows, one fact each: "Profile type" (space and class; left out when the
-/// header gives neither), then "ICC version" (left out without a version).
-fn profile_rows(profile: &Profile, children: &mut Vec<TreeNode>) {
-    let mut parts = Vec::new();
-    if let Some(space) = &profile.space {
-        parts.push(plain(space.clone()));
     }
-    if let Some(class) = &profile.class {
-        if !parts.is_empty() {
-            parts.push(plain(" "));
-        }
-        parts.push(units::icc_class(class));
-    }
-    if !parts.is_empty() {
-        children.push(leaf(value("info-profile-type", Text::Join(parts))));
-    }
-    if let Some(version) = &profile.version {
-        children.push(leaf(value("info-profile-version", plain(version.clone()))));
-    }
-}
-
-/// A profile of objects: its description; its rows as an output intent's profile, its
-/// pages, then where it is used, one context per row.
-fn profile_node(used: &ProfileUse, pages: usize) -> TreeNode {
-    let title = (used.profile.description.as_ref())
-        .map_or_else(|| key("info-profile-nodesc"), |d| plain(d.clone()));
-    let mut children = Vec::new();
-    profile_rows(&used.profile, &mut children);
-    children.push(leaf(label(units::pages(&used.pages, pages))));
-    for (index, context) in used.contexts.iter().enumerate() {
-        let context = key(match context {
-            UseContext::Page => "info-context-page",
-            UseContext::Annotation => "info-context-annotation",
-            UseContext::Smask => "info-context-smask",
+    let title = Text::message("info-profiles", vec![("n", total.to_string())]);
+    rows.push(note(title));
+    if let Some(objects) = objects {
+        rows.push(Content::Toggle {
+            label: key("info-profiles-use"),
+            on: objects.used,
+            run: Invocation {
+                id: PROFILES_USED.to_string(),
+                settings: json!({ "on": !objects.used }),
+            },
+            enabled: true,
         });
-        children.push(leaf(if index == 0 {
-            value("info-profile-used", context)
-        } else {
-            label(context)
+    }
+    let known = list.iter().enumerate().map(|(index, used)| {
+        let object = objects.and_then(|objects| objects.listed.get(index)?.as_ref());
+        let converted = object.map(|of| of.converted);
+        let on = object.map_or(&used.pages, |of| &of.pages);
+        let mut parts = profile_parts(&used.profile);
+        parts.extend(used.contexts.iter().filter_map(|context| match context {
+            UseContext::Page => None,
+            UseContext::Annotation => Some(key("info-context-annotation")),
+            UseContext::Smask => Some(key("info-context-smask")),
         }));
-    }
-    TreeNode {
-        content: label(title),
-        children,
-    }
+        let name = used.profile.description.as_ref();
+        profile_entry(name, (on, pages), converted, parts)
+    });
+    let found = others.iter().map(|of| {
+        let name = of.description.as_ref();
+        profile_entry(name, (&of.pages, pages), Some(of.converted), Vec::new())
+    });
+    listed(whole, List::Profiles, total, known.chain(found), rows);
 }
 
-fn space_node(space: &ifpdf_view_extension::ColorSpace, pages: usize) -> TreeNode {
+fn space_entry(space: &ifpdf_view_extension::ColorSpace, pages: usize) -> Content {
     let title = if space.family == "ICCBased" {
         match space.components {
             1 => "ICCBased Gray".to_string(),
@@ -369,10 +457,7 @@ fn space_node(space: &ifpdf_view_extension::ColorSpace, pages: usize) -> TreeNod
     } else {
         space.family.clone()
     };
-    TreeNode {
-        content: label(plain(title)),
-        children: vec![leaf(label(units::pages(&space.pages, pages)))],
-    }
+    entry(plain(title), vec![note(units::pages(&space.pages, pages))])
 }
 
 /// The rows of a read information after its states: `pages`, the document's pages. Of a file
@@ -380,7 +465,13 @@ fn space_node(space: &ifpdf_view_extension::ColorSpace, pages: usize) -> TreeNod
 /// Of a file a PDF was made of, its format, and in place
 /// of the version and the claim of a PDF that is no file the same words; the lists are the made PDF's,
 /// which is what the window shows.
-fn document_rows(facts: &FileFacts, pages: usize, whole: &Whole, rows: &mut Vec<Content>) {
+fn document_rows(
+    facts: &FileFacts,
+    objects: Option<&ObjectProfiles>,
+    pages: usize,
+    whole: &Whole,
+    rows: &mut Vec<Content>,
+) {
     rows.push(value("info-size", units::file_size(facts.bytes)));
     if let Some(format) = &facts.format {
         rows.push(value("info-format", plain(format.name.clone())));
@@ -414,12 +505,12 @@ fn document_rows(facts: &FileFacts, pages: usize, whole: &Whole, rows: &mut Vec<
         Part::Refused(reason) => rows.push(value("info-intent", refused(reason))),
         Part::Read(list) if list.is_empty() => rows.push(value("info-intent", key("info-none"))),
         Part::Read(list) => {
-            let title = match list.as_slice() {
-                [one] => Text::Join(vec![key("info-intent-one"), plain(" "), intent_name(one)]),
-                _ => Text::message("info-intents", vec![("n", list.len().to_string())]),
-            };
-            let nodes = list.iter().map(intent_node);
-            tree(whole, List::Intents, title, list.len(), nodes, rows);
+            rows.push(note(match list.len() {
+                1 => key("info-intent"),
+                n => Text::message("info-intents", vec![("n", n.to_string())]),
+            }));
+            let entries = list.iter().map(intent_entry);
+            listed(whole, List::Intents, list.len(), entries, rows);
         }
     }
     simulation_rows(&facts.simulation, rows);
@@ -431,21 +522,15 @@ fn document_rows(facts: &FileFacts, pages: usize, whole: &Whole, rows: &mut Vec<
         }
         Part::Read(list) => {
             let title = Text::message("info-spaces", vec![("n", list.len().to_string())]);
-            let nodes = list.iter().map(|space| space_node(space, pages));
-            tree(whole, List::Spaces, title, list.len(), nodes, rows);
+            rows.push(note(title));
+            let entries = list.iter().map(|space| space_entry(space, pages));
+            listed(whole, List::Spaces, list.len(), entries, rows);
         }
     }
     rows.push(Content::Rule);
     match &facts.profiles {
         Part::Refused(reason) => rows.push(value("info-profiles-title", refused(reason))),
-        Part::Read(list) if list.is_empty() => {
-            rows.push(value("info-profiles-title", key("info-none")));
-        }
-        Part::Read(list) => {
-            let title = Text::message("info-profiles", vec![("n", list.len().to_string())]);
-            let nodes = list.iter().map(|used| profile_node(used, pages));
-            tree(whole, List::Profiles, title, list.len(), nodes, rows);
-        }
+        Part::Read(list) => profile_rows(list, objects, pages, whole, rows),
     }
 }
 
@@ -470,7 +555,9 @@ fn document(reach: &mut dyn Reach, window: u64) -> Result<Content, Failure> {
     }
     if let Some(facts) = states(info, &mut rows) {
         let pages = shown.map_or(0, |shown| shown.pages);
-        document_rows(&facts, pages, &whole(reach, window)?, &mut rows);
+        let objects = objects(reach, window)?;
+        let whole = whole(reach, window)?;
+        document_rows(&facts, objects.as_ref(), pages, &whole, &mut rows);
     }
     Ok(Content::List(rows))
 }

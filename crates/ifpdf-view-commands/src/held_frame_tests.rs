@@ -36,6 +36,8 @@ struct Told {
     read: usize,
     percents: Vec<Option<usize>>,
     worked: Vec<([u32; 4], usize)>,
+    /// The sum of the plates at each piece's first pixel.
+    sums: Vec<u64>,
 }
 
 /// Whether the region of a piece holds nothing, as given.
@@ -167,7 +169,11 @@ impl wire::Guest for Strips {
             Request::Run { .. } => Response::Output(json!({})),
             Request::Work { piece, plates, .. } => {
                 let worked = (piece.region, plates.len());
-                self.0.lock().unwrap().worked.push(worked);
+                let first =
+                    |plate: &wire::Plate| plate.samples.first().copied().map_or(0, u64::from);
+                let mut told = self.0.lock().unwrap();
+                told.worked.push(worked);
+                told.sums.push(plates.iter().map(first).sum());
                 Response::Native(wire::Native::new(()))
             }
             Request::Found { .. } => {
@@ -320,6 +326,38 @@ fn a_frame_of_native_pieces_goes_by_what_its_guest_says() {
         [None, part(1), part(2), part(3), part(4)]
     );
     assert_eq!(bench.stores(), []);
+}
+
+
+
+#[test]
+fn a_switch_of_the_profiles_reads_the_frame_again() {
+    use ifpdf_view_document::testing::{cmyk_profile, fields_pdf};
+    let mut bench = Bench::new();
+    let pdf = fields_pdf(
+        &[(&cmyk_profile("Shop"), "")],
+        &[&["/P0 cs 0.2 0.4 0.6 0.2 sc"]],
+    );
+    let name = format!("ifpdf-frame-profiles-{}.pdf", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, pdf).unwrap();
+    bench.run("file.open", json!({ "path": path.to_str().unwrap() }));
+    bench.session.settle(&bench.jobs);
+    std::fs::remove_file(&path).unwrap();
+    bench.frame(1);
+    bench.until("the frame read", Bench::read);
+    let strip = piece_of(([0, 0, 16, 16], 72, false), 1, false);
+    let key = |bench: &Bench| bench.session.piece_key_for_test(bench.window, &strip);
+    let before = key(&bench);
+    bench.told.lock().unwrap().read = 0;
+    bench.run("profiles.used", json!({ "on": false }));
+    bench.until("the frame read again", |bench| {
+        bench.told.lock().unwrap().sums.len() == 2 && bench.read()
+    });
+    let sums = bench.told.lock().unwrap().sums.clone();
+    assert_ne!(sums[0], 51 + 102 + 153 + 51);
+    assert_eq!(sums[1], 51 + 102 + 153 + 51);
+    assert_ne!(key(&bench), before);
 }
 
 /// a marked piece of at most 4 tiles a side draws through the document's store
@@ -903,7 +941,7 @@ fn other_layers_and_other_inks_begin_with_nothing_shown() {
         *shows.told.seen.lock().unwrap() = Seen::default();
         match other {
             "layers" => shows.bench.session.with_view(window, |view| {
-                view.layers.choice = LayerChoice::Absent;
+                view.layers.choice = ifpdf_view_drawing::LayerChoice::Absent;
             }),
             _ => shows.bench.run(
                 "ink.color.rgb",
@@ -936,7 +974,7 @@ fn other_layers_and_other_inks_begin_with_nothing_shown() {
         assert_eq!(shows.series(), [true], "{other}");
         match other {
             "layers" => shows.bench.session.with_view(window, |view| {
-                view.layers.choice = LayerChoice::Absent;
+                view.layers.choice = ifpdf_view_drawing::LayerChoice::Absent;
             }),
             _ => shows.bench.run(
                 "finds.codes.frame",

@@ -1072,6 +1072,7 @@ mod tests {
                 "Previous Ink",
                 "Layers as Printed",
                 "Show All Layers ·",
+                "Use Embedded Profiles of CMYK Objects ✓",
                 "-",
                 "Page Boxes ·",
                 "Switch Units"

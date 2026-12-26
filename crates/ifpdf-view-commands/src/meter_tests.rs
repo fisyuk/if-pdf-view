@@ -57,7 +57,10 @@ fn of_guest(rows: Vec<wire::Content>) -> Vec<Content> {
         },
         wire::Content::Label(label) => Content::Label(text(label)),
         wire::Content::Note(note) => Content::Note(text(note)),
-        wire::Content::Cells(cells) => Content::Cells(cells.into_iter().map(text).collect()),
+        wire::Content::Cells(cells) => Content::Cells {
+            texts: cells.into_iter().map(text).collect(),
+            original: false,
+        },
         wire::Content::Swatch { color, label, .. } => Content::Swatch {
             color,
             label: text(label),
@@ -509,7 +512,7 @@ fn a_capped_area_names_its_resolution() {
     let low = setting / 2;
     let capped = brute(low, rect, |_| true);
     let generation = bench.session.views[&w].meter_generation;
-    let result: Box<dyn std::any::Any + Send> = Box::new(capped.clone());
+    let result: Box<dyn std::any::Any + Send> = Box::new((capped.clone(), None::<u8>));
     assert!(bench.session.apply_meter(w, generation, Ok(result)));
     let mut expected = expected_area(&bench, rect, &capped, Units::Millimeters);
     expected.push(format!(
@@ -1569,11 +1572,14 @@ fn the_box_lists_twelve() {
         (inks, more)
     };
     let fewer = [Some(reading(1, &[2, 5, 9])), Some(reading(1, &[2, 5]))];
-    assert_eq!(listed(&points_block(&inks, 0, &fewer, None)), (12, None));
+    assert_eq!(
+        listed(&points_block(&inks, 0, &fewer, None, &[])),
+        (12, None)
+    );
     let every = [Some(reading(1, &[])), Some(reading(1, &[]))];
     let more = Some("+ 2 more".to_string());
     assert_eq!(
-        listed(&points_block(&inks, 0, &every, None)),
+        listed(&points_block(&inks, 0, &every, None, &[])),
         (12, more.clone())
     );
 

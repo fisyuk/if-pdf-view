@@ -67,6 +67,15 @@ impl Document {
         let engine = self.engine()?;
         Some(self.intent.get_or_init(|| read(engine)).as_ref())
     }
+
+    /// The bytes of the profile whose stream is the object `object`, `"N G"` as the file
+    /// information names it (`ifpdf_info::ProfileUseData::object`); none where they do not decode.
+    /// Read at each call, off the interface's thread.
+    pub fn embedded_profile(&self, object: &str) -> Option<Vec<u8>> {
+        let (number, generation) = object.split_once(' ')?;
+        let id = ifpdf_model::ObjId::new(number.parse().ok()?, generation.parse().ok()?);
+        decoded(self.engine()?, id).ok()
+    }
 }
 
 fn read(engine: &ifpdf_model::Document) -> Result<Arc<IntentProfile>, NotUsed> {

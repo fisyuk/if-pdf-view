@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_drawing::{
-    DrawError, Drawn, Kept, LayerChoice, Region, TILE_SIDE,
+    DrawError, Drawn, Kept, Region, TILE_SIDE,
     work::{Budget, last_grant, with_call_want},
 };
 use ifpdf_view_marks::ask::{PageCheck, PageState};
@@ -40,7 +40,7 @@ const ALL_BYTES: u64 = 256 << 20;
 struct Key {
     document: DocumentId,
     page: usize,
-    layers: LayerChoice,
+    how: Drawn,
     ppi: u32,
     /// The listed inks of the kind Technical.
     left_out: BTreeSet<String>,
@@ -188,7 +188,7 @@ impl Session {
         Some(Key {
             document: view.document?,
             page: view.page,
-            layers: view.layers.choice.clone(),
+            how: view.read_as(),
             ppi: self.meter_ppi(window),
             left_out: left_out.map(|ink| ink.name).collect(),
         })
@@ -490,10 +490,7 @@ impl Session {
         let other = (self.coverage.store).take_if(|(id, _)| *id != key.document);
         let (_, kept) =
             (self.coverage.store).get_or_insert_with(|| (key.document, Kept::new(&document, most)));
-        let drawn = Drawn {
-            layers: key.layers.clone(),
-            ..Drawn::default()
-        };
+        let drawn = key.how.clone();
         let mut request = plates_request(
             key.page,
             key.ppi,
@@ -596,6 +593,16 @@ impl Session {
         let pages = self.coverage.pages.iter();
         let pages = pages.map(|page| (page.key.page, page.cell, page.bytes()));
         (pages.collect(), self.coverage.store.is_some())
+    }
+
+    /// The cells of a window's page checked, block by block: for the tests of this crate.
+    #[cfg(test)]
+    pub(crate) fn check_cells(&self, window: WindowId) -> Vec<u16> {
+        let page = (self.check_key(window)).and_then(|key| self.coverage.page(&key));
+        let blocks = page
+            .into_iter()
+            .flat_map(|page| page.blocks.iter().flatten());
+        blocks.flat_map(|cells| cells.iter().copied()).collect()
     }
 
     /// Small blocks and small bounds: for the tests of this crate.

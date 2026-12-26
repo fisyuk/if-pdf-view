@@ -90,31 +90,52 @@ pub enum ImageFilter {
     Off,
 }
 
-/// How a page is drawn: its layers and the filter of its images. Part of every tile's key.
+/// How the embedded profiles of CMYK objects are taken: View's own of `ifpdf_render::IccCmyk`.
+///
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ObjectProfiles {
+    /// Honored: the objects are converted where the profile differs from the simulation profile.
+    #[default]
+    Used,
+    /// Ignored: the objects are `DeviceCMYK`, so the plates hold their numbers.
+    Ignored,
+}
+
+/// How a page is drawn: its layers, the filter of its images and the profiles of its CMYK objects.
+/// Part of every tile's key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Drawn {
     pub layers: LayerChoice,
     pub images: ImageFilter,
+    pub profiles: ObjectProfiles,
+    /// Transparency off, overprint as it is: tells whether transparency mixes a point's numbers.
+    /// Never set for a picture.
+    pub opaque: bool,
 }
 
 impl Drawn {
-    /// The value of [`TileKey::options`]: under [`ImageFilter::Document`] that of the layers
-    /// ([`LayerChoice::options`]), so every tile kept on disk stays good; under
-    /// [`ImageFilter::Off`] the first 8 bytes, big-endian, of SHA-256 over that value as 8 bytes
-    /// big-endian, then `I`. Stable across processes.
+    /// The value of [`TileKey::options`]: by default that of the layers
+    /// ([`LayerChoice::options`]), so every tile kept on disk stays good. Each of
+    /// [`ImageFilter::Off`], [`ObjectProfiles::Ignored`] and `opaque`, in this order, makes of it
+    /// the first 8 bytes, big-endian, of SHA-256 over that value as 8 bytes big-endian, then its
+    /// letter: `I`, `P`, `O`. Stable across processes.
     pub fn options(&self) -> u64 {
-        let layers = self.layers.options();
-        match self.images {
-            ImageFilter::Document => layers,
-            ImageFilter::Off => {
-                let mut bytes = layers.to_be_bytes().to_vec();
-                bytes.push(b'I');
+        let letters = [
+            (self.images == ImageFilter::Off, b'I'),
+            (self.profiles == ObjectProfiles::Ignored, b'P'),
+            (self.opaque, b'O'),
+        ];
+        (letters.into_iter().filter(|(set, _)| *set)).fold(
+            self.layers.options(),
+            |value, (_, letter)| {
+                let mut bytes = value.to_be_bytes().to_vec();
+                bytes.push(letter);
                 let hash = ifpdf_view_document::sha256(&bytes);
                 let mut head = [0; 8];
                 head.copy_from_slice(hash.get(..8).unwrap_or(&[0; 8]));
                 u64::from_be_bytes(head)
-            }
-        }
+            },
+        )
     }
 }
 
@@ -1833,7 +1854,7 @@ pub(crate) mod tests {
     /// the layer choice in the tiles' key, no engine.
     #[test]
     fn the_layer_choice_keys_the_tiles() {
-        use super::{Drawn, ImageFilter, LayerChoice, PREVIEW_OPTIONS};
+        use super::{Drawn, ImageFilter, LayerChoice, ObjectProfiles, PREVIEW_OPTIONS};
         assert_eq!(LayerChoice::Document.options(), PREVIEW_OPTIONS);
         // `printf '\x00\x01\x52\x47\x42\x50\x00\x01S\x00\x00\x00\x05\x00\x00\x00\x00\x01' |
         // shasum -a 256`, its first 8 bytes.
@@ -1847,18 +1868,35 @@ pub(crate) mod tests {
         assert_ne!(LayerChoice::Absent.options(), PREVIEW_OPTIONS);
         // the filter of images in the key. The default keeps every tile on
         // disk; `Off` is a key of its own over the file's layers and over `Absent`.
+        // so are the profiles ignored, and transparency off beside them.
         assert_eq!(Drawn::default().options(), PREVIEW_OPTIONS);
         for layers in [LayerChoice::Document, LayerChoice::Absent] {
-            let document = Drawn {
-                layers: layers.clone(),
-                images: ImageFilter::Document,
-            };
-            let off = Drawn {
-                layers,
-                images: ImageFilter::Off,
-            };
-            assert_eq!(document.options(), document.layers.options());
-            assert_ne!(off.options(), document.options(), "{:?}", off.layers);
+            let mut seen = Vec::new();
+            for images in [ImageFilter::Document, ImageFilter::Off] {
+                for (profiles, opaque) in [
+                    (ObjectProfiles::Used, false),
+                    (ObjectProfiles::Ignored, false),
+                    (ObjectProfiles::Ignored, true),
+                ] {
+                    let drawn = Drawn {
+                        layers: layers.clone(),
+                        images,
+                        profiles,
+                        opaque,
+                    };
+                    seen.push(drawn.options());
+                }
+            }
+            assert_eq!(seen[0], layers.options());
+            // The value the filter had before the profiles joined the key, kept on disk: the
+            // layers' 8 bytes, then `I`.
+            let mut off = layers.options().to_be_bytes().to_vec();
+            off.push(b'I');
+            let off = ifpdf_view_document::sha256(&off);
+            assert_eq!(seen[3].to_be_bytes(), off[..8]);
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), 6, "{layers:?}: a key for each");
         }
     }
 
@@ -1931,7 +1969,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// a page's notes, omissions and repairs come back
+    /// a page's notes, omissions, repairs and
+    /// CMYK profiles come back
     /// with its tiles from the disk in a new process's cache, equal to the engine's, so the engine's
     /// next call of the same set leaves it as it is. Defect: the mark "Drawn with omissions"
     /// vanishing after a relaunch; the set not written with the tile, a field lost by the encoder or
@@ -1976,7 +2015,19 @@ pub(crate) mod tests {
                 Repair::new(Kind::Fill, "operands", "test.other", "no field"),
             ],
             [("operands".to_string(), 4)],
-        );
+        )
+        .with_profiles([
+            crate::CmykProfile {
+                sha256: [7; 32],
+                description: Some("Uncoated".into()),
+                replaced: true,
+            },
+            crate::CmykProfile {
+                sha256: [3; 32],
+                description: None,
+                replaced: false,
+            },
+        ]);
         let store = TileStore::open(&folder, crate::TILE_DISK_BYTES).unwrap();
         let first = TileCache::new(1 << 30, Some(store.clone()));
         fetch(&first, &render, &one, &request).unwrap();

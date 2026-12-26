@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_barcodes::Bits;
-use ifpdf_view_drawing::{DrawError, LayerChoice, Region, TILE_SIDE};
+use ifpdf_view_drawing::{DrawError, Drawn, Region, TILE_SIDE};
 use ifpdf_view_extension as wire;
 
 use super::barcodes::{BLOCK, Lit, bound, tiles_around};
@@ -145,7 +145,7 @@ pub struct HeldFrame {
     /// Whose it is.
     pub(crate) finder: Finder,
     /// The choice of layers it is read under.
-    pub(crate) layers: LayerChoice,
+    pub(crate) how: Drawn,
     pub state: FrameState,
     /// A store beside the document's that one of its calls went through: let go at the frame's
     /// end.
@@ -413,7 +413,7 @@ impl Session {
                 top: a[1].max(b[1]),
             }
         });
-        let layers = view.layers.choice.clone();
+        let how = view.read_as();
         self.clear_frame(window);
         self.with_view(window, |view| {
             view.held_frame.frame = Some(HeldFrame {
@@ -421,7 +421,7 @@ impl Session {
                 home,
                 document,
                 finder,
-                layers,
+                how,
                 state: FrameState::Reading {
                     since: Instant::now(),
                 },
@@ -565,12 +565,12 @@ impl Session {
             // as another choice of layers reads it again.
             let measured = !matches!(frame.state, FrameState::Read)
                 || !(self.find(frame.finder)).is_some_and(|find| find.stale(self, window));
-            if frame.layers != view.layers.choice || !measured {
-                let layers = view.layers.choice.clone();
+            if frame.how != view.read_as() || !measured {
+                let how = view.read_as();
                 self.let_frame_go(window);
                 self.with_view(window, |view| {
                     if let Some(frame) = &mut view.held_frame.frame {
-                        frame.layers = layers;
+                        frame.how = how;
                         frame.calls = Arc::default();
                         frame.showing = false;
                         frame.state = FrameState::Reading {
@@ -1003,7 +1003,7 @@ impl Session {
                 .arg("id", finder.0)
                 .arg("reason", "a piece of a page the document has not"));
         }
-        let layers = view.layers.choice.clone();
+        let how = view.read_as();
         let generation = if whole {
             view.search.generation
         } else {
@@ -1113,12 +1113,8 @@ impl Session {
                 let cancel = Cancel::new();
                 let flag = cancel.clone();
                 stop.on_stop(move || flag.cancel());
-                let drawn = ifpdf_view_drawing::Drawn {
-                    layers,
-                    ..Default::default()
-                };
                 let mut request =
-                    plates_request(piece.page, piece.ppi, grid, (1, 4), &kept, drawn, cancel);
+                    plates_request(piece.page, piece.ppi, grid, (1, 4), &kept, how, cancel);
                 request.spots = spots;
                 let failed = |error| match error {
                     DrawError::Canceled => JobError::Stopped,

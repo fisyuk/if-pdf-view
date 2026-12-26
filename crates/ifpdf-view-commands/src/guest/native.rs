@@ -1,9 +1,11 @@
 //! The answers to the built-in guests' own questions:
 //! native values of the types a guest shares with View, in `Arc`s, only what its rows read.
 
+use ifpdf_view_browse::ProfilesAsk;
 use ifpdf_view_codes::barcodes::CodesAsk;
 use ifpdf_view_extension as wire;
 use ifpdf_view_marks::ask::CoverageAsk;
+use ifpdf_view_meter::OriginalsAsk;
 
 use crate::session::{Session, WindowId};
 
@@ -21,6 +23,14 @@ pub(super) fn answer(
     if let Some(CoverageAsk(window)) = question.of::<CoverageAsk>() {
         let check = session.page_check(WindowId(*window));
         return Ok(wire::Answer::Native(wire::Native::new(check)));
+    }
+    if let Some(ProfilesAsk(window)) = question.of::<ProfilesAsk>() {
+        let profiles = session.profiles_told(WindowId(*window));
+        return Ok(wire::Answer::Native(wire::Native::new(profiles)));
+    }
+    if let Some(OriginalsAsk(window)) = question.of::<OriginalsAsk>() {
+        let originals = session.originals(WindowId(*window));
+        return Ok(wire::Answer::Native(wire::Native::new(originals)));
     }
     Err(wire::Failure::new(wire::STOPPED)
         .arg("id", id)

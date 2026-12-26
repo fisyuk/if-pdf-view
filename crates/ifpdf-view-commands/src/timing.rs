@@ -2000,6 +2000,7 @@ impl Session {
             Kind::Opening => "opening",
             Kind::Reload => "reload",
             Kind::Meter => "meter",
+            Kind::Original => "original",
             Kind::Ground => "ground",
             Kind::Host => "host",
             Kind::Around => "around",

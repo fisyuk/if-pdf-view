@@ -2,11 +2,12 @@
 //! points or the held area, from View's meter, its inks and what the window shows.
 
 use ifpdf_view_extension::{
-    Answer, Content, Failure, InkKind, ListedInk, Meter, MeterPrint, PagePoint, Popup, Query,
-    Reach, ReadAt, Reading, Text, Unit, Values, apply,
+    Answer, Content, Failure, InkKind, ListedInk, Meter, MeterPrint, Native, PagePoint, Popup,
+    Query, Reach, ReadAt, Reading, Text, Unit, Values, apply,
 };
 use ifpdf_view_guests::units::{covered, in_unit, length};
 
+use crate::ask::{By, OriginalsAsk, Outcome};
 use crate::{METER_POINTS, NEAR, on_surface, out_of_place, shown, shown_area, shows};
 
 /// What the pop-up of an area keeps clear around its rectangle, logical pixels.
@@ -18,9 +19,14 @@ const POPUP_INKS: usize = 12;
 /// too.
 const POPUP_NAMES: f64 = 184.0;
 const POPUP_COLUMN: f64 = 52.0;
+/// A column's width beside the column Original, for the longer heads; View's cells take the same.
+pub const POPUP_ORIGINAL: f64 = 72.0;
 const POPUP_AREA: f64 = 352.0;
 /// The most points the pop-up lists with two columns each, in the file and on the print.
 const POPUP_PRINTED: usize = 4;
+
+/// The most characters of a profile's name in a line, as in Messages.
+const PROFILE_NAME: usize = 80;
 
 /// An area of a page, in its default user space: left, bottom, right, top.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,11 +132,24 @@ pub(crate) fn popup(reach: &mut dyn Reach, window: u64) -> Result<Option<Popup>,
         readings.push(value(reach, window, point, reading)?);
     }
     let inks = listed(reach, window)?;
-    let columns = readings.len() * if print.is_some() { 2 } else { 1 };
+    let outcomes: Vec<Outcome> = originals(reach, window)?.into_iter().skip(passed).collect();
+    let original = original(&readings, &outcomes).is_some();
+    let columns = readings.len() * if print.is_some() { 2 } else { 1 } + usize::from(original);
+    let column = if original {
+        POPUP_ORIGINAL
+    } else {
+        POPUP_COLUMN
+    };
     let mut rows: Vec<Content> = moved_line(&meter).into_iter().collect();
-    rows.extend(points_block(&inks, passed, &readings, print.as_ref()));
+    rows.extend(points_block(
+        &inks,
+        passed,
+        &readings,
+        print.as_ref(),
+        &outcomes,
+    ));
     Ok(Some(Popup {
-        width: POPUP_NAMES + POPUP_COLUMN * columns as f64,
+        width: POPUP_NAMES + column * columns as f64,
         rows: Content::List(rows),
         target,
         clear,
@@ -143,6 +162,71 @@ fn listed(reach: &mut dyn Reach, window: u64) -> Result<Vec<ListedInk>, Failure>
         Answer::Inks(inks) => Ok(inks.map(|inks| inks.listed).unwrap_or_default()),
         _ => Err(out_of_place("inks")),
     }
+}
+
+/// The outcomes of the window's held points; none while one is carried.
+fn originals(reach: &mut dyn Reach, window: u64) -> Result<Vec<Outcome>, Failure> {
+    match reach.ask(Query::Native(Native::new(OriginalsAsk(window))))? {
+        Answer::Native(answer) => {
+            (answer.of::<Vec<Outcome>>().cloned()).ok_or_else(|| out_of_place("originals"))
+        }
+        _ => Err(out_of_place("originals")),
+    }
+}
+
+/// The values of the column Original: of one point alone, converted.
+fn original<'a>(readings: &[Option<Values>], outcomes: &'a [Outcome]) -> Option<&'a Values> {
+    match (readings, outcomes) {
+        ([Some(_)], [Outcome::Converted { original, .. }]) => Some(original),
+        _ => None,
+    }
+}
+
+/// The lines under the table on the points an embedded profile converts, alike ones together; of
+/// several points each line begins with their numbers.
+fn converted_lines(passed: usize, points: usize, outcomes: &[Outcome]) -> Vec<Content> {
+    let named = |id: &str, name: &Option<String>| {
+        let name = match name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) => plain(name.chars().take(PROFILE_NAME).collect::<String>()),
+            None => key("info-profile-nodesc"),
+        };
+        Text::Join(vec![key(id), plain(" "), name])
+    };
+    let mut lines: Vec<(Text, Vec<String>)> = Vec::new();
+    for (index, outcome) in outcomes.iter().enumerate() {
+        let line = match outcome {
+            Outcome::Same => continue,
+            Outcome::Mixed if points > 1 => key("meter-converted-mixed-short"),
+            Outcome::Mixed => key("meter-converted-mixed"),
+            Outcome::Converted { by, .. } => match by {
+                By::Object(name) => named("meter-converted", name),
+                By::Unnamed => key("meter-converted-unnamed"),
+                By::File(name) => named("meter-converted-file", name),
+            },
+        };
+        let number = (passed + index + 1).to_string();
+        match lines.iter_mut().find(|(of, _)| *of == line) {
+            Some((_, numbers)) => numbers.push(number),
+            None => lines.push((line, vec![number])),
+        }
+    }
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let note = |(line, numbers): (Text, Vec<String>)| {
+        Content::Note(if points > 1 {
+            Text::Join(vec![plain(format!("{}: ", numbers.join(", "))), line])
+        } else {
+            line
+        })
+    };
+    std::iter::once(Content::Rule)
+        .chain(lines.into_iter().map(note))
+        .collect()
 }
 
 /// What is shown for a point: its reading at the measurement resolution, else the value of
@@ -307,19 +391,23 @@ fn more(n: usize) -> Content {
 /// zeros too, the total. With `print` a point has two columns, in the file and on the print, and
 /// one alone no number.
 /// Of more than [`POPUP_INKS`] such inks only those above 0.0 at a point at least, the first of
-/// them, then "+ n more".
+/// them, then "+ n more". By `outcomes`, those of the points in the same order, one point that an
+/// embedded profile converts has one more column, before its others: Original; and under the table
+/// lines tell which points are converted.
 pub fn points_block(
     inks: &[ListedInk],
     passed: usize,
     readings: &[Option<Values>],
     print: Option<&OnPrint>,
+    outcomes: &[Outcome],
 ) -> Vec<Content> {
+    let original = original(readings, outcomes);
     let on_page = inks.iter().filter(|ink| ink.on_page);
     let mut names: Vec<&str> = on_page.map(|ink| ink.name.as_str()).collect();
     let mut over = 0;
     if names.len() > POPUP_INKS {
         names.retain(|name| {
-            readings.iter().flatten().any(|reading| {
+            readings.iter().flatten().chain(original).any(|reading| {
                 let sum = reading.sums.get(*name);
                 sum.is_some_and(|sum| tenths(*sum, reading.pixels) > 0)
             })
@@ -329,7 +417,7 @@ pub fn points_block(
     }
     // A cell for each reading by `file`, with `print` one more by `printed`.
     let cells = |file: &dyn Fn(&Values) -> Text, printed: &dyn Fn(&OnPrint, &Values) -> Text| {
-        let mut cells = Vec::new();
+        let mut cells: Vec<Text> = original.map(file).into_iter().collect();
         for reading in readings {
             let reading = reading.as_ref();
             cells.push(reading.map_or_else(|| plain("…"), file));
@@ -341,7 +429,11 @@ pub fn points_block(
     };
     let head = |cells: Vec<Text>| popup_row(vec![Content::Label(plain("")), Content::Cells(cells)]);
     let mut rows = Vec::new();
-    if print.is_none() || readings.len() > 1 {
+    if original.is_some() {
+        let heads = ["meter-original", "meter-converted-short"].map(key);
+        let print = print.map(|_| key("meter-print"));
+        rows.push(head(heads.into_iter().chain(print).collect()));
+    } else if print.is_none() || readings.len() > 1 {
         let numbers = (passed + 1..).take(readings.len());
         rows.push(head(match print {
             None => numbers.map(|n| plain(n.to_string())).collect(),
@@ -350,7 +442,7 @@ pub fn points_block(
                 .collect(),
         }));
     }
-    if print.is_some() {
+    if print.is_some() && original.is_none() {
         let pair = ["meter-file", "meter-print"].map(key);
         rows.push(head(readings.iter().flat_map(|_| pair.clone()).collect()));
     }
@@ -379,6 +471,7 @@ pub fn points_block(
             &|print, reading| print.total(inks, reading),
         ),
     ]));
+    rows.extend(converted_lines(passed, readings.len(), outcomes));
     rows
 }
 

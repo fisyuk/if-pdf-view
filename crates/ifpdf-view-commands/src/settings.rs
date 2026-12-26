@@ -18,6 +18,7 @@ use ifpdf_view_drawing::Overlay;
 use ifpdf_view_extension::Level;
 use serde_json::json;
 
+use super::object_profiles::APP_PROFILES;
 use super::{AppWindow, RunContext, Session, WindowId, WindowRequest};
 use crate::arrangement::{Arrangement, NO_TILE_MEMORY, TILE_DISK_GIB, TILE_MEMORY_MIB};
 use crate::availability::Lacking;
@@ -1427,6 +1428,7 @@ impl Session {
                 on,
                 run: invocation(APP_EXTENSION, json!({ "id": id, "on": !on })),
                 enabled: matches!(switch, RowSwitch::At(_)),
+                hint: None,
             },
         };
         let dimmed = !matches!(switch, RowSwitch::At(_));
@@ -2325,6 +2327,22 @@ impl Session {
                         Some(key("settings-note-prepare")),
                     ),
                     setting(
+                        "settings-profiles",
+                        choice(
+                            "settings-profiles",
+                            [true, false]
+                                .map(|on| {
+                                    let name = if on { "on" } else { "off" };
+                                    let text = key(&format!("settings-profiles-{name}"));
+                                    let run = invocation(APP_PROFILES, json!({ "on": on }));
+                                    (text, run)
+                                })
+                                .to_vec(),
+                            Some(usize::from(!start.object_profiles)),
+                        ),
+                        Some(key("settings-note-profiles")),
+                    ),
+                    setting(
                         "settings-ppi",
                         Content::Field {
                             label: Text::Plain(String::new()),
@@ -2360,6 +2378,7 @@ impl Session {
                             on,
                             run: invocation(super::timing::LOG_KEEP, json!({ "on": !on })),
                             enabled: true,
+                            hint: None,
                         },
                         None,
                     ),
@@ -2370,6 +2389,7 @@ impl Session {
                             on: debug,
                             run: invocation(super::debug::APP_DEBUG, json!({ "on": !debug })),
                             enabled: true,
+                            hint: None,
                         },
                         Some(key("settings-note-debug")),
                     ),
@@ -2456,6 +2476,7 @@ impl Session {
                             on: start.free_on_close,
                             run: invocation(APP_CACHE_FREE, json!({ "on": !start.free_on_close })),
                             enabled: true,
+                            hint: None,
                         },
                         Some(key("settings-note-free-on-close")),
                     ),
@@ -2469,6 +2490,7 @@ impl Session {
                                 json!({ "on": !start.free_disk_on_close }),
                             ),
                             enabled: true,
+                            hint: None,
                         }),
                         note: Some(key("settings-note-free-disk-on-close")),
                     },

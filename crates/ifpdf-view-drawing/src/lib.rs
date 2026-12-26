@@ -84,7 +84,7 @@ mod walk;
 mod wire;
 pub mod work;
 
-pub use colors::{PictureProfile, prepare};
+pub use colors::{Conversion, PictureProfile, prepare, simulation_sha256};
 pub use compose::{
     Beneath, Composite, Look, OVER, ShownInk, ShownInks, ViewImage, apply_trial, black, blend,
     fade_over, fold, mark_over, on_substrate, outline_over, trial_split,
@@ -101,7 +101,8 @@ pub use letters::{LETTER_GLYPHS, LetterFont, LetterRun, Letters};
 pub use light::{LeveledBase, Overlay, TrialLevels, apply_levels, shaded, simulate, trial_levels};
 pub use lines::{Lines, lines_over};
 pub use notes::{
-    Defect, Kind, NOT_DRAWN_YET_CODE, Omission, PageNote, PageNotes, Reason, Repair, RepairReason,
+    CmykProfile, Defect, Kind, NOT_DRAWN_YET_CODE, Omission, PageNote, PageNotes, Reason, Repair,
+    RepairReason,
 };
 pub use overview::{OVERVIEW, overview};
 pub use print::{Print, Table, print};
@@ -111,10 +112,10 @@ pub use store::{
 };
 pub use tiles::{
     AroundCall, CacheStats, Drawn, Dropped, FREED_AT_ONCE, GROUND_PIXELS, GROUND_SIDE, ImageFilter,
-    LayerChoice, MapCall, PREVIEW_OPTIONS, Plate, PlatesRequest, ROUGH_K, TILE_CACHE_BYTES, Tile,
-    TileCache, TileKey, blocks, cells_area, center_out, fetch, ground_ppi, in_map_call, in_memory,
-    lacking, lookup, quick_first, render_around, render_level, render_map, render_missing,
-    tile_cells, tile_region,
+    LayerChoice, MapCall, ObjectProfiles, PREVIEW_OPTIONS, Plate, PlatesRequest, ROUGH_K,
+    TILE_CACHE_BYTES, Tile, TileCache, TileKey, blocks, cells_area, center_out, fetch, ground_ppi,
+    in_map_call, in_memory, lacking, lookup, quick_first, render_around, render_level, render_map,
+    render_missing, tile_cells, tile_region,
 };
 pub use wire::wire_mask;
 
@@ -874,6 +875,11 @@ impl EngineRender {
             ImageFilter::Document => ifpdf_render::ImageFilter::Document,
             ImageFilter::Off => ifpdf_render::ImageFilter::Off,
         };
+        options.render.icc_cmyk = match request.drawn.profiles {
+            ObjectProfiles::Used => ifpdf_render::IccCmyk::Convert,
+            ObjectProfiles::Ignored => ifpdf_render::IccCmyk::Device,
+        };
+        options.render.keys.force.opaque = request.drawn.opaque;
         if let Some(spots) = request.spots {
             options.render.color.spots = spots;
         }
@@ -888,7 +894,8 @@ impl EngineRender {
             ifpdf_render::Error::Limit { what: "spots", .. } => Failure::Spots(engine_error(error)),
             error => Failure::Other(engine_error(error)),
         })?;
-        let notes = PageNotes::of_engine(&preview.warnings, &preview.omitted, &preview.repaired);
+        let notes = PageNotes::of_engine(&preview.warnings, &preview.omitted, &preview.repaired)
+            .with_profiles(CmykProfile::of_engine(&preview.output_dependence));
         let plates = preview.plates;
         if plates.width != region.width || plates.height != region.height {
             return Err(refused(

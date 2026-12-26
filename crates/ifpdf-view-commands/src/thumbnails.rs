@@ -115,7 +115,8 @@ impl Session {
         let signs = self.omitted(window).and_then(|omitted| {
             let repaired = self.repaired(window);
             let file = crate::remarks::worst(self.remarks(window));
-            omitted::marked_page(file, &omitted, repaired.as_deref())
+            let converted = self.converted_on(window, view.page());
+            omitted::marked_page(file, &omitted, repaired.as_deref(), converted)
         });
         Some(Thumbnails {
             document,

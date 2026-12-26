@@ -371,8 +371,7 @@ impl Session {
     }
 
     /// Makes the window's choice the one of its layer state and information; a changed choice
-    /// draws the view again: the picture generation raised, the shown image kept, a
-    /// refused or stopped page asked again, the held reading dropped.
+    /// draws the view again.
     pub(crate) fn relayer(&mut self, window: WindowId) {
         let Some(view) = self.view(window) else {
             return;
@@ -381,17 +380,7 @@ impl Session {
         if view.layers.choice == choice {
             return;
         }
-        self.restart_picture(window, |view| {
-            view.layers.choice = choice;
-            if view
-                .message
-                .as_ref()
-                .is_some_and(|m| m.code.starts_with("draw."))
-            {
-                view.message = None;
-            }
-        });
-        self.raise_meter(window);
+        self.draw_anew(window, |view| view.layers.choice = choice);
     }
 }
 

@@ -19,6 +19,8 @@ use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Line, Point, Size, Stroke};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::peniko::Color;
+use masonry::properties::ContentColor;
+use masonry::theme;
 use masonry::widgets::Label;
 use tracing::{Span, trace_span};
 
@@ -569,6 +571,8 @@ impl Widget for Meter {
 pub(crate) struct Cells {
     cells: Vec<WidgetPod<Label>>,
     shown: Vec<String>,
+    /// The first column is the Inkspector's Original: dim, and every column wider.
+    original: bool,
 }
 
 /// A value's column, logical pixels.
@@ -576,23 +580,51 @@ const CELL: f64 = 52.0;
 /// The least room between two values, logical pixels.
 const CELL_GAP: f64 = 4.0;
 
-/// The column of a value `text` wide.
-fn cell_width(text: f64) -> f64 {
-    CELL.max(text + CELL_GAP)
+/// The column of a value `text` wide, `least` at least.
+fn cell_width(text: f64, least: f64) -> f64 {
+    least.max(text + CELL_GAP)
+}
+
+/// The color of the column `index`.
+fn cell_color(index: usize, original: bool) -> ContentColor {
+    ContentColor::new(if original && index == 0 {
+        crate::content::SECONDARY
+    } else {
+        theme::TEXT_COLOR
+    })
 }
 
 impl Cells {
-    pub(crate) fn new(texts: Vec<String>) -> Self {
+    pub(crate) fn new(texts: Vec<String>, original: bool) -> Self {
+        let cell = |(index, text): (usize, &String)| {
+            let label = NewWidget::new(Label::new(text.clone()));
+            label.with_props(cell_color(index, original)).to_pod()
+        };
         Cells {
-            cells: (texts.iter())
-                .map(|text| NewWidget::new(Label::new(text.clone())).to_pod())
-                .collect(),
+            cells: texts.iter().enumerate().map(cell).collect(),
             shown: texts,
+            original,
+        }
+    }
+
+    /// The least column.
+    fn least(&self) -> f64 {
+        if self.original {
+            ifpdf_view_commands::CELL_ORIGINAL
+        } else {
+            CELL
         }
     }
 
     /// Sets the texts in place, as many as there are columns; the row keeps its widgets.
-    pub(crate) fn set(this: &mut WidgetMut<'_, Self>, texts: Vec<String>) {
+    pub(crate) fn set(this: &mut WidgetMut<'_, Self>, texts: Vec<String>, original: bool) {
+        if this.widget.original != original {
+            this.widget.original = original;
+            if let Some(first) = this.widget.cells.first_mut() {
+                this.ctx.get_mut(first).insert_prop(cell_color(0, original));
+            }
+            this.ctx.request_layout();
+        }
         let cells = this.widget.cells.iter_mut().zip(&mut this.widget.shown);
         let mut changed = false;
         for ((cell, shown), text) in cells.zip(texts) {
@@ -628,8 +660,11 @@ impl Widget for Cells {
     ) -> Length {
         match axis {
             Axis::Horizontal => {
+                let least = self.least();
                 let columns = self.cells.iter_mut();
-                let width: f64 = columns.map(|cell| cell_width(natural!(ctx, cell))).sum();
+                let width: f64 = columns
+                    .map(|cell| cell_width(natural!(ctx, cell), least))
+                    .sum();
                 (width + INSET).px()
             }
             Axis::Vertical => ROW.px(),
@@ -637,6 +672,7 @@ impl Widget for Cells {
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        let least = self.least();
         let mut right = size.width - INSET;
         for cell in self.cells.iter_mut().rev() {
             let width = natural!(ctx, cell);
@@ -654,7 +690,7 @@ impl Widget for Cells {
                 cell,
                 Point::new(right - width, (size.height - height) / 2.0),
             );
-            right -= cell_width(width);
+            right -= cell_width(width, least);
         }
     }
 

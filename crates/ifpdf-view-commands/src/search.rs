@@ -45,6 +45,7 @@ fn busy(kind: Kind) -> bool {
         | Kind::Map
         | Kind::Opening
         | Kind::Meter
+        | Kind::Original
         | Kind::Coverage
         | Kind::Search
         | Kind::Frame
