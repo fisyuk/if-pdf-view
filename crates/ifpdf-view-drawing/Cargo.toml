@@ -20,6 +20,7 @@ ifpdf-preview = { workspace = true }
 ifpdf-render = { workspace = true }
 ifpdf-text = { workspace = true }
 ifpdf-view-document = { path = "../ifpdf-view-document" }
+lz4_flex = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

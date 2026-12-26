@@ -1963,9 +1963,33 @@ pub(crate) fn piece_options() -> Vec<(Text, Invocation)> {
 
 const GIB: f64 = (1u64 << 30) as f64;
 
-/// A size in GiB, one decimal, a point in every language: the texts give the language's sign.
-fn gib(bytes: u64) -> String {
-    format!("{:.1}", bytes as f64 / GIB)
+/// A size with the name of its unit: under 1 GB in whole MB, from there on in GB with one decimal,
+/// a point in every language: the texts give the language's sign and the unit's.
+fn size_in_use(bytes: u64) -> (String, String) {
+    let mib = (bytes as f64 / f64::from(1u32 << 20)).round();
+    if mib < 1024.0 {
+        (format!("{mib:.0}"), "mb".to_string())
+    } else {
+        (format!("{:.1}", bytes as f64 / GIB), "gb".to_string())
+    }
+}
+
+/// The Memory tab's line "In use": the bytes in memory, and on the disk where there is a store.
+pub(crate) fn in_use(memory: u64, disk: Option<u64>) -> Text {
+    let (memory, unit) = size_in_use(memory);
+    let mut args = vec![("memory", memory), ("memory-unit", unit)];
+    let key = match disk {
+        Some(disk) => {
+            let (disk, unit) = size_in_use(disk);
+            args.extend([("disk", disk), ("disk-unit", unit)]);
+            "settings-in-use"
+        }
+        None => "settings-in-use-memory",
+    };
+    Text::Message {
+        key: TextKey::message(key),
+        args,
+    }
 }
 
 /// The longest of these lengths of the ruler's line that is at most `LINE_MOST` logical pixels.
@@ -2248,17 +2272,8 @@ impl Session {
                         (size(gib, "settings-gb"), run)
                     })
                     .collect();
-                let in_memory = gib(self.cache.stats().bytes);
-                let in_use = match self.cache.store() {
-                    Some(store) => Text::Message {
-                        key: TextKey::message("settings-in-use"),
-                        args: vec![("memory", in_memory), ("disk", gib(store.used()))],
-                    },
-                    None => Text::Message {
-                        key: TextKey::message("settings-in-use-memory"),
-                        args: vec![("memory", in_memory)],
-                    },
-                };
+                let on_disk = self.cache.store().map(|store| store.used());
+                let in_use = in_use(self.cache.stats().bytes, on_disk);
                 // Its line stands under every size where Unlimited is offered, so that nothing
                 // moves with the choice.
                 let unlimited = offered.contains(&UNLIMITED).then(|| {

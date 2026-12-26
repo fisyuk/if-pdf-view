@@ -344,7 +344,7 @@ mod tests {
 
     use super::*;
     use crate::cover::cover;
-    use crate::tiles::tests::document;
+    use crate::tiles::tests::{document, noise};
     use crate::{
         Cut, CutFace, Drawn, EngineRender, Field, InkKind, Offsets, PageNotes, Plate, Print,
         Region, Render, Repeat, ShownInk, ShownInks, Tile, TileCache, TileKey, TileStore, finer,
@@ -719,7 +719,10 @@ mod tests {
             assert_eq!(inks, [Some(of > 0); 3], "the reduction at {x}");
         }
 
-        // The disk.
+        // The disk: a plate of noise beside one of a single value.
+        let mut own = own;
+        own.plates[0].samples = noise(1, own.plates[0].samples.len());
+        own.plates[1].samples.fill(9);
         let name = format!("ifpdf-view-tiles-lines-{}", std::process::id());
         let folder = std::env::temp_dir().join(name);
         let store = TileStore::open(&folder, u64::MAX).expect("a store");

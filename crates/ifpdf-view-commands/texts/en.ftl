@@ -1434,7 +1434,7 @@ log-row-pdf-network = PDF of report { $number } not sent, the service not reache
 log-row-pdf-failed = PDF of report { $number } not sent: { $code }
 log-row-pdf-canceled = PDF upload of report { $number } canceled
 log-row-prepared-done = tiles built
-log-row-prepared-capped = tiles built up to half of Disk Cache
+log-row-prepared-capped = tiles built up to half of Disk Cache, counted before compression
 log-row-prepared-user = opened before the tiles were built
 log-row-prepared-closed = window closed before the tiles were built
 log-row-document = opened: pages { $pages } · inks { $inks } · layers { $layers }
@@ -1627,8 +1627,17 @@ settings-note-piece = The side, in screen pixels, of the square one drawing call
 settings-note-unlimited = Up to half of this computer's memory: { $n } GB
 settings-note-disk = The disk keeps drawn pieces of heavy files: more makes reopening faster, less takes less space.
 settings-note-free-on-close = On: returns the memory of a closed document's cached tiles to the system.
-settings-in-use = In use: { $memory } GB in memory, { $disk } GB on disk.
-settings-in-use-memory = In use: { $memory } GB in memory, no disk cache.
+settings-in-use = In use: { $memory } { $memory-unit ->
+        [mb] MB
+       *[gb] GB
+    } in memory, { $disk } { $disk-unit ->
+        [mb] MB
+       *[gb] GB
+    } on disk.
+settings-in-use-memory = In use: { $memory } { $memory-unit ->
+        [mb] MB
+       *[gb] GB
+    } in memory, no disk cache.
 command-app-settings = Settings…
     .description = Show the application's settings.
 command-app-extensions = Extensions…

@@ -6055,9 +6055,11 @@ fn controls(content: &crate::Content) -> Vec<crate::Content> {
 /// registry, makes the content built again choose it; (b) a window switched Off leaves Edge
 /// Smoothing at the stored 4 × 4; (c) a change made elsewhere is followed: `log.keep` the Log
 /// tab's toggle, `meter.ppi` its field, the tab's one field;
-/// (d) the in-use line in Russian has a decimal comma.
+/// (d) the in-use line in Russian: under 1 GB whole MB, above
+/// it GB with a decimal comma.
 #[test]
 fn the_settings_tabs_follow_the_session() {
+    use crate::session::settings::in_use;
     use crate::{Content, SettingsTab, Text};
 
     let mut bench = Bench::new(Stub::new(A4, false), 1);
@@ -6104,22 +6106,35 @@ fn the_settings_tabs_follow_the_session() {
     let Content::List(rows) = bench.session.settings_content(SettingsTab::Memory, None) else {
         panic!("a list");
     };
-    let in_use = rows.iter().find_map(|row| match row {
-        Content::Setting {
-            note: Some(Text::Message { key, args }),
-            ..
-        } if args[0].0 == "memory" => Some((key, args)),
-        _ => None,
+    let shown = rows.iter().any(|row| {
+        let line = match row {
+            Content::Setting { note, .. } => note.as_ref(),
+            _ => None,
+        };
+        line == Some(&in_use(0, None))
     });
-    let (key, args) = in_use.expect("the in-use line");
+    assert!(shown, "the in-use line");
     let texts = bench.registrar.text_tables();
-    let line = (texts.get(&crate::Language::RUSSIAN, key, args)).expect("a Russian text");
-    // The line has a comma and a period of its own: the sign is the one between two digits.
-    let sign = |sign: char| {
-        let digits: Vec<char> = line.chars().collect();
-        (digits.windows(3)).any(|w| w[0].is_ascii_digit() && w[1] == sign && w[2].is_ascii_digit())
-    };
-    assert!(sign(',') && !sign('.'), "{line}");
+    let (small, large) = (812 << 20, 3 << 29);
+    for (memory, disk, expected) in [
+        (
+            large,
+            Some(small),
+            "Занято: 1,5 ГБ в памяти, 812 МБ на диске.",
+        ),
+        (
+            small,
+            Some(large),
+            "Занято: 812 МБ в памяти, 1,5 ГБ на диске.",
+        ),
+        (small, None, "Занято: 812 МБ в памяти, кэша на диске нет."),
+    ] {
+        let Text::Message { key, args } = in_use(memory, disk) else {
+            panic!("a message");
+        };
+        let line = texts.get(&crate::Language::RUSSIAN, &key, &args);
+        assert_eq!(line.as_deref(), Some(expected));
+    }
 }
 
 /// the setting Show Debug Panel. At the defaults the visible drawers hold neither

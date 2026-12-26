@@ -14,6 +14,7 @@ use crate::field::{Field, Repeat};
 use crate::lines::Lines;
 use crate::notes::PageNotes;
 use crate::store::{StoredLevel, TileStore};
+use crate::work::{Budget, last_grant};
 use crate::{DrawError, Kept, Region, Render, TILE_SIDE, refused};
 
 /// The bound of the memory cache in bytes.
@@ -857,7 +858,8 @@ pub type Found = (Vec<Arc<Tile>>, Vec<(u32, u32)>);
 /// `fresh` set takes from memory only the tiles whose key it
 /// holds, at the k memory knows, and reads nothing on disk; `None` takes every tile. A rough
 /// request takes a cell's rough tile, in memory only, where its exact one is found nowhere.
-/// The returned `Arc`s are the caller's pins.
+/// The disk's tiles are read and decoded at once on a job's threads. The
+/// returned `Arc`s are the caller's pins.
 pub fn lookup(
     cache: &TileCache,
     render: &dyn Render,
@@ -881,38 +883,78 @@ pub fn lookup(
     let Some(k) = k else {
         return Ok((found, cells.to_vec()));
     };
-    for &(column, row) in cells {
-        let key = TileKey {
-            hash,
-            options: request.drawn.options(),
-            page: request.page,
-            ppi: request.ppi,
-            k,
-            column,
-            row,
-        };
-        let kept = |key: &TileKey| match fresh {
-            Some(fresh) => fresh.contains(key).then(|| cache.get(key)).flatten(),
-            None => cache.get(key),
-        };
+    let kept = |key: &TileKey| match fresh {
+        Some(fresh) => fresh.contains(key).then(|| cache.get(key)).flatten(),
+        None => cache.get(key),
+    };
+    let held: Vec<(TileKey, Option<Arc<Tile>>)> = (cells.iter())
+        .map(|&(column, row)| {
+            let key = TileKey {
+                hash,
+                options: request.drawn.options(),
+                page: request.page,
+                ppi: request.ppi,
+                k,
+                column,
+                row,
+            };
+            (key, kept(&key))
+        })
+        .collect();
+    let mut read = match cache.store().filter(|_| fresh.is_none()) {
+        Some(store) => {
+            let absent = held.iter().filter(|(_, tile)| tile.is_none());
+            let keys: Vec<TileKey> = absent.map(|(key, _)| *key).collect();
+            read_all(store, &keys, raster)
+        }
+        None => Vec::new(),
+    }
+    .into_iter();
+    for (key, tile) in held {
         let rough = TileKey { k: ROUGH_K, ..key };
-        if let Some(tile) = kept(&key) {
+        if let Some(tile) = tile {
             found.push(tile);
-        } else if let Some((tile, notes)) = fresh
-            .is_none()
-            .then(|| cache.store().and_then(|store| store.read(&key, raster)))
-            .flatten()
-        {
+        } else if let Some((tile, notes)) = read.next().flatten() {
             // No picture without its notes: a tile from disk brings its page's.
             cache.merge_notes((hash, key.options, key.page), &notes);
             found.push(cache.put(tile));
         } else if let Some(tile) = request.rough.then(|| kept(&rough)).flatten() {
             found.push(tile);
         } else {
-            missing.push((column, row));
+            missing.push((key.column, key.row));
         }
     }
     Ok((found, missing))
+}
+
+/// What the store reads for each of `keys`, in their order, split over a job's grant as the
+/// composites are, of half the budget at most: at an opening the engine's own work goes on beside
+/// it, and on all the threads the reading slowed that down.
+fn read_all(
+    store: &TileStore,
+    keys: &[TileKey],
+    raster: (u32, u32),
+) -> Vec<Option<(Tile, PageNotes)>> {
+    if let [] | [_] = keys {
+        return keys.iter().map(|key| store.read(key, raster)).collect();
+    }
+    let budget = Budget::process();
+    let grant = budget.job(keys.len().min(budget.threads().div_ceil(2)));
+    // The caller reads its engine call's grant, not this one.
+    let _ = last_grant();
+    let per = keys.len().div_ceil(grant.threads().max(1)).max(1);
+    std::thread::scope(|scope| {
+        let read = |keys: &'_ [TileKey]| -> Vec<_> {
+            keys.iter().map(|key| store.read(key, raster)).collect()
+        };
+        let parts: Vec<_> = (keys.chunks(per))
+            .map(|keys| scope.spawn(move || read(keys)))
+            .collect();
+        let ended = parts.into_iter().map(|part| part.join());
+        ended
+            .flat_map(|part| part.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    })
 }
 
 /// The tiles in memory of `cells` at a page's ppi and its k under `ceiling` as memory knows it,
@@ -1469,6 +1511,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// `count` samples no compressor shortens, the same for the same `seed`, not 0 (xorshift).
+    pub(crate) fn noise(seed: u32, count: usize) -> Vec<u8> {
+        let mut state = seed;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        };
+        (0..count).map(|_| next()).collect()
+    }
+
     /// A tiny document of its own bytes: `seed` changes the bytes and so the hash.
     pub(crate) fn document(seed: u8) -> Document {
         let mut bytes = ifpdf_view_document::testing::names_pdf();
@@ -1597,6 +1651,30 @@ pub(crate) mod tests {
                 assert_eq!(render.calls(), 2);
             }
         }
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// a lookup that reads the disk on several threads gives each cell its own file: the
+    /// one on disk is found, the other is missing.
+    #[test]
+    fn a_split_lookup_keeps_the_order() {
+        let one = document(1);
+        let folder = std::env::temp_dir().join(format!("ifpdf-view-order-{}", std::process::id()));
+        std::fs::remove_dir_all(&folder).ok();
+        let store = TileStore::open(&folder, u64::MAX).unwrap();
+        let render = Counting::new(1);
+        let first = TileCache::new(u64::MAX, Some(store.clone()));
+        fetch(&first, &render, &one, &need(0, 0, 1, 1)).unwrap();
+        store.settle();
+
+        let fresh = TileCache::new(u64::MAX, Some(store.clone()));
+        let cells = [(0, 0), (1, 0)];
+        let request = need(0, 0, 2, 1);
+        let (found, missing) = lookup(&fresh, &render, &one, &request, &cells, None).unwrap();
+        let found: Vec<(u32, u32)> = (found.iter())
+            .map(|tile| (tile.key.column, tile.key.row))
+            .collect();
+        assert_eq!((found, missing), (vec![(0, 0)], vec![(1, 0)]));
         std::fs::remove_dir_all(&folder).ok();
     }
 

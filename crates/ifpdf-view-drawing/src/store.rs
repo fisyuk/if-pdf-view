@@ -18,16 +18,26 @@ use crate::Region;
 use crate::lines::Lines;
 use crate::notes::{Kind, PageNote, PageNotes, Record, Told};
 use crate::tiles::{Plate, Tile, TileKey, tile_region};
+use crate::work::{Budget, beside_last_grant};
 
 /// The bound of the disk store in bytes.
 pub const TILE_DISK_BYTES: u64 = 4 << 30;
+
+/// The disk's block a file is counted by, whole ([`whole_blocks`]): the default of NTFS and APFS, what
+/// ext4 typically has.
+const BLOCK: u64 = 4096;
+/// The store holds a file for each so many bytes of its bound, and [`MOST_FILES`] at most
+/// ([`most_files`]): a compressed file is often a block long, and the sweep at the opening and the
+/// index grow with the number of files.
+const BOUND_PER_FILE: u64 = 64 << 10;
+const MOST_FILES: u64 = 262_144;
 
 /// The layout of a tile file; it rises with the layout,
 ///
 ///
 /// and with what the plates are drawn by where neither the key nor the rev tells it.
 ///
-pub const TILE_FORMAT: u32 = 7;
+pub const TILE_FORMAT: u32 = 8;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");
@@ -36,15 +46,18 @@ const MAGIC: &[u8; 8] = b"IFPDFVT1";
 /// Writes queued at most; a full queue drops the write. 256 tiles of 256 hold the bytes 64 of
 /// 512 held.
 const QUEUE: usize = 256;
+/// The tiles whose files the work at rest makes at once before it queues them.
+const BATCH: usize = 64;
 /// How often the ring's waiting write reads its stop flag.
 const WAIT_STEP: Duration = Duration::from_millis(2);
 /// Four process plates plus the most inks of a format's file, all of them spot inks;
 /// the engine's spot limit is under it
 /// (`ifpdf_color::MAX_SPOTS`, 60 at the rev). A bound of reading alone, no part of [`TILE_FORMAT`].
 const MAX_PLANES: usize = 4 + 64;
-/// An eviction of the files goes on past the bound by this part of it, in whole files: 256 files
-/// of four plates at 64 GiB. Each goes over the whole index and reads the folders it
-/// touches, about 0.1 s there, so that a full store pays it once in 256 writes, not at each.
+/// An eviction of the files goes on past a bound by this part of it, in whole files: past the
+/// bound on their number by 256 at 64 GiB. Each goes over the whole index and reads the folders it
+/// touches, about 0.1 s there, so that a full store pays it once in 256 writes, not at
+/// each.
 const AHEAD: u64 = 1024;
 /// A `.tmp` file older than this is a crashed writer's.
 const STALE: Duration = Duration::from_secs(600);
@@ -54,10 +67,20 @@ enum Message {
     /// the request that rendered it (its record's name) and the clear generation it was sent
     /// under: a write of an older one is skipped.
     Write(Arc<Tile>, Arc<PageNotes>, u8, u64),
+    /// A tile of the work at rest, its file made by the caller ([`TileStore::write_waiting`]); the
+    /// ceiling and the generation as above.
+    Packed(TileKey, Vec<u8>, u8, u64),
     Used(PathBuf, SystemTime),
     /// Wakes the thread to read the bound and the clear generation: its loss to a full queue
     /// does not matter, the queued messages wake it.
     Wake,
+}
+
+impl Message {
+    /// Whether it brings a tile's file: the test gate holds it, a full queue counts it dropped.
+    fn writes(&self) -> bool {
+        matches!(self, Message::Write(..) | Message::Packed(..))
+    }
 }
 
 /// Counts the messages not yet handled, for [`TileStore::settle`].
@@ -189,7 +212,7 @@ struct Shared {
     bound: AtomicU64,
     /// Raised by each Clear, read by the thread before each message.
     generation: AtomicU64,
-    /// The bytes of the files, as the thread's running total publishes them.
+    /// The bytes of the files on the disk, as the thread's running total publishes them.
     used: AtomicU64,
     /// The `Write` messages a full queue refused (no other message counts).
     dropped: AtomicU64,
@@ -204,8 +227,8 @@ struct Shared {
 /// The index of the cells held at k 1, by level.
 type Cells = HashMap<StoredLevel, LevelCells>;
 
-/// A level's cells held at k 1, each with its file's bytes.
-pub type LevelCells = HashMap<(u32, u32), u64>;
+/// A level's cells held at k 1.
+pub type LevelCells = HashSet<(u32, u32)>;
 
 /// A level of the disk store's index of k 1 cells: a
 /// document's hash, its drawing options, a page and a ppi.
@@ -271,8 +294,9 @@ impl std::fmt::Debug for TileStore {
 }
 
 impl TileStore {
-    /// The store in `folder`, holding at most `bound` bytes of files: `None`, with one log line,
-    /// when the folder cannot be made or the thread not started.
+    /// The store in `folder`, holding at most `bound` bytes of files, counted by whole blocks, and
+    /// a file for each 64 KiB of it: `None`, with one log line, when the folder cannot be made or
+    /// the thread not started.
     pub fn open(folder: &Path, bound: u64) -> Option<TileStore> {
         TileStore::open_as(folder, bound, ENGINE_REV)
     }
@@ -359,13 +383,13 @@ impl TileStore {
 
     /// The cells of `level` held at k 1, from the index in memory: no file is read or
     /// checked; a file removed behind the index is a miss at its read.
-    pub fn cells_k1(&self, level: &StoredLevel) -> HashSet<(u32, u32)> {
+    pub fn cells_k1(&self, level: &StoredLevel) -> LevelCells {
         self.0
             .cells
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(level)
-            .map(|cells| cells.keys().copied().collect())
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -379,7 +403,7 @@ impl TileStore {
     }
 
     /// The levels of a page held at k 1 at a ppi above `ppi` and at most `last`, each with
-    /// its cells and their files' bytes, from the index in memory: no file is read or checked.
+    /// its cells, from the index in memory: no file is read or checked.
     pub fn levels_k1(
         &self,
         (hash, options, page): ([u8; 32], u64, usize),
@@ -448,7 +472,7 @@ impl TileStore {
         self.send(Message::Wake);
     }
 
-    /// The bytes of the store's files, as its thread last counted them.
+    /// The bytes the store's files take on the disk, as its thread last counted them.
     pub fn used(&self) -> u64 {
         self.0.used.load(Ordering::SeqCst)
     }
@@ -478,7 +502,7 @@ impl TileStore {
         match self.0.sender.try_send(message) {
             Ok(()) => true,
             Err(TrySendError::Full(message)) => {
-                if matches!(message, Message::Write(..)) {
+                if message.writes() {
                     tracing::debug!("the tile store's queue is full: a write dropped");
                     self.0.dropped.fetch_add(1, Ordering::Relaxed);
                 }
@@ -512,8 +536,10 @@ impl TileStore {
     /// queues each tile under `ceiling`, waiting before each send, reading `stop` every
     /// 2 ms, while more than half the queue is unhandled, so that the screen's writes keep the
     /// other half. The ring writes as smoothing Off does (ceiling 1, no k record); the map at the
-    /// window's ceiling, with the ppi's k record. A set `stop` or a writer gone ends the wait;
-    /// the tiles not queued are `unwritten`.
+    /// window's ceiling, with the ppi's k record. The files are made here, [`BATCH`] tiles at once
+    /// on a job's threads, not on the store's one thread, which would make the work ahead wait. A
+    /// set `stop` ends the work after the batch in hand at the latest, a writer gone the wait; the
+    /// tiles not queued are `unwritten`.
     pub fn write_waiting(
         &self,
         tiles: impl IntoIterator<Item = Arc<Tile>>,
@@ -522,18 +548,36 @@ impl TileStore {
         stop: &Cancel,
     ) -> Queued {
         let mut queued = Queued::default();
-        for tile in tiles {
-            let sent = self.wait_until(QUEUE / 2, stop) && {
-                let generation = self.0.generation.load(Ordering::SeqCst);
-                self.send(Message::Write(tile, Arc::clone(notes), ceiling, generation))
-            };
-            if sent {
-                queued.written += 1;
+        let tiles: Vec<Arc<Tile>> = tiles.into_iter().collect();
+        for (n, batch) in tiles.chunks(BATCH).enumerate() {
+            // A call that came back after its stop keeps its first batch, as far as there is room.
+            let over = n > 0 && crate::canceled(stop);
+            let sent = if !over && self.wait_until(QUEUE / 2, stop) {
+                self.write_batch(batch, ceiling, stop, || encode_all(batch, notes))
             } else {
-                queued.unwritten += 1;
-            }
+                0
+            };
+            queued.written += sent;
+            queued.unwritten += batch.len() - sent;
         }
         queued
+    }
+
+    /// Queues the files `make` gives of `batch`, waiting for room; the number queued. The clear
+    /// generation is read before they are made: a Clear meanwhile leaves none of them.
+    fn write_batch(
+        &self,
+        batch: &[Arc<Tile>],
+        ceiling: u8,
+        stop: &Cancel,
+        make: impl FnOnce() -> Vec<Vec<u8>>,
+    ) -> usize {
+        let generation = self.0.generation.load(Ordering::SeqCst);
+        (batch.iter().zip(make()))
+            .filter(|_| self.wait_until(QUEUE / 2, stop))
+            .map(|(tile, file)| self.send(Message::Packed(tile.key, file, ceiling, generation)))
+            .filter(|sent| *sent)
+            .count()
     }
 
     /// Waits, reading `stop` every 2 ms, until at most `level` messages are unhandled (the ring's
@@ -640,9 +684,9 @@ fn run(shared: &Shared, folder: &Path, name: &str, receiver: &Receiver<Message>)
     index.total = index.files.values().map(|(bytes, _)| *bytes).sum();
     // Made outside the lock: the interface thread reads the cells.
     let mut cells = Cells::new();
-    for (path, (bytes, _)) in &index.files {
+    for path in index.files.keys() {
         if let Some((level, cell)) = cell_of(path) {
-            cells.entry(level).or_default().insert(cell, *bytes);
+            cells.entry(level).or_default().insert(cell);
         }
     }
     *shared.cells.lock().unwrap_or_else(PoisonError::into_inner) = cells;
@@ -656,7 +700,7 @@ fn run(shared: &Shared, folder: &Path, name: &str, receiver: &Receiver<Message>)
     shared.used.store(index.total, Ordering::SeqCst);
     shared.pending.finish();
     for message in receiver {
-        if !shared.gate.pass(matches!(message, Message::Write(..))) {
+        if !shared.gate.pass(message.writes()) {
             return;
         }
         let now = shared.generation.load(Ordering::SeqCst);
@@ -671,33 +715,38 @@ fn run(shared: &Shared, folder: &Path, name: &str, receiver: &Receiver<Message>)
         }
         let bound = shared.bound.load(Ordering::SeqCst);
         let mut keep = None;
-        match message {
+        let write = match message {
             Message::Write(tile, notes, ceiling, sent) if sent >= generation => {
-                if let Some((path, bytes)) = store(&shared.root, &tile, &notes, ceiling) {
-                    if let Some((old, _)) =
-                        index.files.insert(path.clone(), (bytes, SystemTime::now()))
-                    {
-                        index.total = index.total.saturating_sub(old);
-                    }
-                    index.total = index.total.saturating_add(bytes);
-                    if tile.key.k == 1 {
-                        shared
-                            .cells
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .entry(StoredLevel::of(&tile.key))
-                            .or_default()
-                            .insert((tile.key.column, tile.key.row), bytes);
-                    }
-                    keep = Some(path);
-                }
+                Some((tile.key, encode(&tile, &notes), ceiling))
             }
-            Message::Write(..) | Message::Wake => {}
+            Message::Packed(key, file, ceiling, sent) if sent >= generation => {
+                Some((key, file, ceiling))
+            }
+            Message::Write(..) | Message::Packed(..) | Message::Wake => None,
             Message::Used(path, when) => {
                 if let Some(entry) = index.files.get_mut(&path) {
                     entry.1 = when;
                 }
+                None
             }
+        };
+        if let Some((key, file, ceiling)) = write
+            && let Some((path, bytes)) = store(&shared.root, &key, file, ceiling)
+        {
+            if let Some((old, _)) = index.files.insert(path.clone(), (bytes, SystemTime::now())) {
+                index.total = index.total.saturating_sub(old);
+            }
+            index.total = index.total.saturating_add(bytes);
+            if key.k == 1 {
+                shared
+                    .cells
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry(StoredLevel::of(&key))
+                    .or_default()
+                    .insert((key.column, key.row));
+            }
+            keep = Some(path);
         }
         evict(&mut index, bound, keep.as_deref(), &shared.cells);
         shared.used.store(index.total, Ordering::SeqCst);
@@ -705,7 +754,19 @@ fn run(shared: &Shared, folder: &Path, name: &str, receiver: &Receiver<Message>)
     }
 }
 
-/// The tile files the thread knows, with their bytes and last use, and their running total.
+/// The bytes a file of `length` takes on the disk, by whole blocks: the writer's count and the
+/// sweep's, so that the bound stands where it was after a restart.
+fn whole_blocks(length: u64) -> u64 {
+    length.div_ceil(BLOCK).saturating_mul(BLOCK)
+}
+
+/// The most files of a store of `bound` bytes.
+fn most_files(bound: u64) -> u64 {
+    (bound / BOUND_PER_FILE).min(MOST_FILES)
+}
+
+/// The tile files the thread knows, with their bytes on the disk and last use, and the running
+/// total of the bytes.
 struct Index {
     files: HashMap<PathBuf, (u64, SystemTime)>,
     total: u64,
@@ -812,7 +873,7 @@ fn sweep(
             let modified = meta.modified().unwrap_or(now);
             match path.extension().and_then(|e| e.to_str()) {
                 Some("tile") => {
-                    index.insert(path, (meta.len(), modified));
+                    index.insert(path, (whole_blocks(meta.len()), modified));
                 }
                 Some("tmp") if now.duration_since(modified).unwrap_or_default() > STALE => {
                     fs::remove_file(&path).ok();
@@ -853,7 +914,7 @@ fn tidy(document: &Path) {
     fs::remove_dir(document).ok();
 }
 
-/// Removes the least recently used files until the index is within `bound`, sparing `keep`
+/// Removes the least recently used files until the index is within the bounds, sparing `keep`
 /// ([`victims`]), then tidies each touched folder once.
 fn evict(index: &mut Index, bound: u64, keep: Option<&Path>, cells: &Mutex<Cells>) {
     let mut touched = HashSet::new();
@@ -872,64 +933,93 @@ fn evict(index: &mut Index, bound: u64, keep: Option<&Path>, cells: &Mutex<Cells
     }
 }
 
-/// The least recently used files whose removal brings the index within `bound`, sparing `keep`,
-/// and as many more as fit in [`AHEAD`] of the bound: the candidates of one pass
-/// become a heap in linear time and only the victims are taken from it, never a sort of every
-/// candidate or a rescan per victim.
+/// The least recently used files whose removal brings the index within `bound` bytes and within
+/// its [`most_files`], sparing `keep`, and as many more as fit in [`AHEAD`] of a bound
+/// that was passed: the candidates of one pass become a heap in linear time and only the victims
+/// are taken from it, never a sort of every candidate or a rescan per victim.
 fn victims(index: &Index, bound: u64, keep: Option<&Path>) -> Vec<PathBuf> {
-    let Some(over) = index.total.checked_sub(bound).filter(|over| *over > 0) else {
-        return Vec::new();
+    // Of the bytes and of the files: how many go, and with the part ahead.
+    let of = |held: u64, bound: u64| {
+        let over = held.saturating_sub(bound);
+        let ahead = if over > 0 { bound / AHEAD } else { 0 };
+        (over, over.saturating_add(ahead))
     };
-    let most = over.saturating_add(bound / AHEAD);
+    let held = u64::try_from(index.files.len()).unwrap_or(u64::MAX);
+    let (bytes_over, bytes_most) = of(index.total, bound);
+    let (files_over, files_most) = of(held, most_files(bound));
+    if bytes_over == 0 && files_over == 0 {
+        return Vec::new();
+    }
     let candidates: Vec<Reverse<(SystemTime, u64, &PathBuf)>> = (index.files.iter())
         .filter(|(path, _)| Some(path.as_path()) != keep)
         .map(|(path, (bytes, used))| Reverse((*used, *bytes, path)))
         .collect();
     let mut heap = BinaryHeap::from(candidates);
-    let mut freed = 0u64;
+    let (mut freed, mut gone) = (0u64, 0u64);
     let mut chosen = Vec::new();
     while let Some(Reverse((_, bytes, path))) = heap.pop() {
-        let after = freed.saturating_add(bytes);
-        if freed >= over && after > most {
+        let (freed_after, gone_after) = (freed.saturating_add(bytes), gone + 1);
+        let within = freed >= bytes_over && gone >= files_over;
+        if within && freed_after > bytes_most && gone_after > files_most {
             break;
         }
-        freed = after;
+        (freed, gone) = (freed_after, gone_after);
         chosen.push(path.clone());
     }
     chosen
 }
 
 /// Writes a tile to a `.tmp` file, then renames it, with the ppi's k record under `ceiling`
-/// when absent (none under ceiling 1).
-fn store(root: &Path, tile: &Tile, notes: &PageNotes, ceiling: u8) -> Option<(PathBuf, u64)> {
-    let folder = root.join(hex(&tile.key.hash));
+/// when absent (none under ceiling 1); its path and its bytes on the disk.
+fn store(root: &Path, key: &TileKey, file: Vec<u8>, ceiling: u8) -> Option<(PathBuf, u64)> {
+    let folder = root.join(hex(&key.hash));
     make_folder(&folder).ok()?;
     let pid = std::process::id();
-    if let Some(record) = k_name(tile.key.options, tile.key.page, tile.key.ppi, ceiling) {
+    if let Some(record) = k_name(key.options, key.page, key.ppi, ceiling) {
         let k_path = folder.join(&record);
         if !k_path.exists() {
             let tmp = folder.join(format!("{record}.{pid}.tmp"));
-            if fs::write(&tmp, [tile.key.k]).is_ok() {
+            if fs::write(&tmp, [key.k]).is_ok() {
                 fs::rename(&tmp, &k_path).ok();
             }
         }
     }
-    let path = folder.join(tile_name(&tile.key));
+    let path = folder.join(tile_name(key));
     let tmp = path.with_extension(format!("tile.{pid}.tmp"));
-    let bytes = encode(tile, notes);
-    let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if fs::write(&tmp, bytes).is_err() || fs::rename(&tmp, &path).is_err() {
+    let length = u64::try_from(file.len()).unwrap_or(u64::MAX);
+    if fs::write(&tmp, file).is_err() || fs::rename(&tmp, &path).is_err() {
         fs::remove_file(&tmp).ok();
         return None;
     }
-    Some((path, length))
+    Some((path, whole_blocks(length)))
+}
+
+/// The files of `tiles`, in their order, made over a job's grant.
+fn encode_all(tiles: &[Arc<Tile>], notes: &PageNotes) -> Vec<Vec<u8>> {
+    let budget = Budget::process();
+    let grant = beside_last_grant(|| budget.job(tiles.len().min(budget.threads())));
+    let per = tiles.len().div_ceil(grant.threads().max(1)).max(1);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = (tiles.chunks(per))
+            .map(|tiles| {
+                scope.spawn(move || -> Vec<_> {
+                    tiles.iter().map(|tile| encode(tile, notes)).collect()
+                })
+            })
+            .collect();
+        let ended = parts.into_iter().map(|part| part.join());
+        ended
+            .flat_map(|part| part.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    })
 }
 
 /// The file: the magic, the format, the key, the region, the planes' names and equivalents, the
 /// page's notes (a count, then per note its code and text, each a length and its UTF-8 bytes,
 /// and its object, a flag and two numbers), the page's omissions, then its repairs
-/// ([`encode_records`]), the samples, the lines (a flag, then the share and the ground's values), a
-/// CRC-32 of all before it; integers little-endian.
+/// ([`encode_records`]), the flag of the lines and with them the ground's values, the samples of each
+/// plate and with lines the share, each as an LZ4 block after its length ([`encode_samples`]), a
+/// CRC-32 of all before it, the blocks as they are stored; integers little-endian.
 fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
     let key = &tile.key;
     let mut out = MAGIC.to_vec();
@@ -982,17 +1072,37 @@ fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
     }
     encode_records(&mut out, notes.omissions(), notes.more());
     encode_records(&mut out, notes.repairs(), notes.more_repairs());
-    for plate in &tile.plates {
-        out.extend_from_slice(&plate.samples);
-    }
     out.push(u8::from(tile.lines.is_some()));
     if let Some(lines) = &tile.lines {
-        out.extend_from_slice(&lines.share);
         out.extend_from_slice(&lines.ground);
+    }
+    for plate in &tile.plates {
+        encode_samples(&mut out, &plate.samples);
+    }
+    if let Some(lines) = &tile.lines {
+        encode_samples(&mut out, &lines.share);
     }
     let crc = crc32fast::hash(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     out
+}
+
+/// One byte for each pixel as an LZ4 block of its own, its length before it: the reader decodes a
+/// plate straight into its samples.
+fn encode_samples(out: &mut Vec<u8>, samples: &[u8]) {
+    let block = lz4_flex::block::compress(samples);
+    out.extend_from_slice(&u32::try_from(block.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&block);
+}
+
+/// The `pixels` samples of the block at `at`; `None` for one that gives fewer or more. The file's
+/// length of the block only takes its slice, `pixels` alone sizes the output.
+fn decode_samples(at: &mut Cursor, pixels: usize) -> Option<Vec<u8>> {
+    let length = at.u32()? as usize;
+    let block = at.take(length)?;
+    let mut samples = vec![0; pixels];
+    let given = lz4_flex::block::decompress_into(block, &mut samples).ok()?;
+    (given == pixels).then_some(samples)
 }
 
 /// The bit of a record's flag: it has bounds.
@@ -1268,23 +1378,27 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
     let notes = PageNotes::new(notes)
         .with_omissions(omissions, more)
         .with_repairs(repairs, more_repairs);
+    let ground = match at.array::<1>()?[0] {
+        0 => None,
+        1 => Some(at.take(count)?.to_vec()),
+        _ => return None,
+    };
     let plates = heads
         .into_iter()
         .map(|(name, equivalent)| {
             Some(Plate {
                 name,
                 equivalent,
-                samples: at.take(pixels)?.to_vec(),
+                samples: decode_samples(&mut at, pixels)?,
             })
         })
         .collect::<Option<Vec<_>>>()?;
-    let lines = match at.array::<1>()?[0] {
-        0 => None,
-        1 => Some(Lines {
-            share: at.take(pixels)?.to_vec(),
-            ground: at.take(count)?.to_vec(),
+    let lines = match ground {
+        Some(ground) => Some(Lines {
+            share: decode_samples(&mut at, pixels)?,
+            ground,
         }),
-        _ => return None,
+        None => None,
     };
     if !at.0.is_empty() {
         return None;
@@ -1301,9 +1415,9 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TILE_SIDE;
-    use crate::tiles::tests::{Counting, document, need};
+    use crate::tiles::tests::{Counting, document, need, noise};
     use crate::tiles::{PlatesRequest, TileCache, fetch, quick_first};
+    use crate::{Render, TILE_SIDE};
     use ifpdf_view_document::Document;
     use std::time::Instant;
 
@@ -1333,6 +1447,7 @@ mod tests {
         out.sort();
         out
     }
+
 
 
 
@@ -1430,6 +1545,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(render.calls(), 2, "the files were rewritten");
+
+        // Files of a right CRC whose last block is not the plate's.
+        let mut tile = a[0].clone();
+        tile.plates[0].samples = noise(1, tile.plates[0].samples.len());
+        let path = store.path(&tile.key);
+        store.write(Arc::new(tile.clone()), Arc::default(), 4);
+        store.settle();
+        let read = || store.read(&tile.key, (2048, 2048)).map(|(tile, _)| tile);
+        assert_eq!(read(), Some(tile.clone()), "noise beside a single value");
+        let samples = &tile.plates[1].samples;
+        let block = |samples: &[u8]| lz4_flex::block::compress(samples);
+        let whole = block(samples);
+        let bytes = fs::read(&path).unwrap();
+        let head = &bytes[..bytes.len() - 4 - whole.len() - 4];
+        let craft = |length: usize, block: &[u8]| {
+            let mut file = head.to_vec();
+            file.extend_from_slice(&u32::try_from(length).unwrap().to_le_bytes());
+            file.extend_from_slice(block);
+            let crc = crc32fast::hash(&file);
+            file.extend_from_slice(&crc.to_le_bytes());
+            fs::write(&path, file).unwrap();
+        };
+        craft(whole.len(), &whole);
+        assert_eq!(fs::read(&path).unwrap(), bytes, "the crafted file's layout");
+        let (short, long) = (block(&samples[1..]), block(&[samples, &[7][..]].concat()));
+        let random = noise(2, 300);
+        for (what, length, block) in [
+            ("a length past the end", whole.len() + 1, whole.clone()),
+            ("fewer samples", short.len(), short),
+            ("more samples", long.len(), long),
+            ("an empty block", 0, Vec::new()),
+            ("a block of noise", random.len(), random),
+            ("a byte left over", whole.len(), [&whole[..], &[0]].concat()),
+        ] {
+            craft(length, &block);
+            assert_eq!(read(), None, "{what}: a miss");
+            assert!(!path.exists(), "{what}: the file is gone");
+        }
         fs::remove_dir_all(&folder).ok();
     }
 
@@ -1693,51 +1846,67 @@ mod tests {
     }
 
 
+
+
     #[test]
     fn the_store_is_bounded_and_per_engine() {
         let folder = folder("bound");
         let render = Counting::new(1);
         let one = document(1);
-        let store = TileStore::open(&folder, 3 * ONE_FILE).unwrap();
-        for column in 0..4 {
-            fetch(
-                &TileCache::new(0, Some(store.clone())),
-                &render,
-                &one,
-                &need(column, 0, 1, 1),
-            )
-            .unwrap();
+        let pixels = (TILE_SIDE * TILE_SIDE) as usize;
+        let request = need(0, 0, 1, 1);
+        let tile = |column: u32, row: u32, samples: &[u8]| Tile {
+            key: TileKey {
+                hash: one.hash(),
+                options: request.drawn.options(),
+                page: 1,
+                ppi: 72,
+                k: 4,
+                column,
+                row,
+            },
+            region: tile_region(column, row, (2048, 2048)),
+            plates: vec![Plate {
+                name: "P0".to_owned(),
+                equivalent: None,
+                samples: samples.to_vec(),
+            }],
+            lines: None,
+        };
+        // Three files by their number; four by it and three by their bytes, 17 blocks each.
+        for (what, samples, bound) in [
+            ("the number", vec![7; pixels], 3 << 16),
+            ("the bytes", noise(1, pixels), 4 << 16),
+        ] {
+            let write = |store: &TileStore, column: u32, row: u32| {
+                store.write(Arc::new(tile(column, row, &samples)), Arc::default(), 4);
+                store.settle();
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let store = TileStore::open(&folder, bound).unwrap();
+            for column in 0..4 {
+                write(&store, column, 0);
+            }
+            drop(store);
+            let store = TileStore::open(&folder, bound).unwrap();
+            store.settle();
+            let second = tile(1, 0, &samples);
+            let read = store.read(&second.key, (2048, 2048)).map(|(tile, _)| tile);
+            assert_eq!(read, Some(second), "{what}: the second is on disk");
             store.settle();
             std::thread::sleep(Duration::from_millis(20));
+            write(&store, 0, 1);
+            let left: Vec<String> = (files(&store).iter())
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            let ends = ["-0-1.tile", "-1-0.tile", "-3-0.tile"];
+            assert!(
+                left.len() == 3 && left.iter().zip(ends).all(|(name, end)| name.ends_with(end)),
+                "{what}: {left:?}"
+            );
+            drop(store);
+            fs::remove_dir_all(&folder).ok();
         }
-        let read = TileStore::open(&folder, 3 * ONE_FILE).unwrap();
-        read.settle();
-        let calls = render.calls();
-        fetch(
-            &TileCache::new(0, Some(read.clone())),
-            &render,
-            &one,
-            &need(1, 0, 1, 1),
-        )
-        .unwrap();
-        assert_eq!(render.calls(), calls, "the second is on disk");
-        read.settle();
-        std::thread::sleep(Duration::from_millis(20));
-        fetch(
-            &TileCache::new(0, Some(read.clone())),
-            &render,
-            &one,
-            &need(0, 1, 1, 1),
-        )
-        .unwrap();
-        read.settle();
-        let left = files(&read);
-        assert_eq!(left.len(), 3, "{left:?}");
-        assert!(
-            left.iter()
-                .any(|p| p.to_string_lossy().ends_with("-1-0.tile")),
-            "{left:?}"
-        );
 
         let a = "a".repeat(40);
         let b = "b".repeat(40);
@@ -1766,6 +1935,34 @@ mod tests {
             "another engine's tiles are not served"
         );
         assert!(!folder.join(format!("{TILE_FORMAT}-{}", &a[..12])).exists());
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// the files count by whole blocks at the write, and the same after the
+    /// store is opened anew.
+    #[test]
+    fn a_file_counts_by_blocks() {
+        let folder = folder("blocks");
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        let request = need(0, 0, 3, 2);
+        let mut tiles = Counting::new(1).plates(&document(1), &request).unwrap();
+        for (seed, tile) in (1..).zip(&mut tiles) {
+            // Of a length of its own each: the more noise, the longer.
+            let samples = &mut tile.plates[0].samples;
+            let count = samples.len() / 7 * seed as usize;
+            samples[..count].copy_from_slice(&noise(seed, count));
+        }
+        for tile in tiles {
+            store.write(Arc::new(tile), Arc::default(), 1);
+        }
+        store.settle();
+        let (bytes, _) = on_disk(&store);
+        assert!(bytes > 0);
+        assert_eq!(store.used(), bytes, "at the writes");
+        drop(store);
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        store.settle();
+        assert_eq!(store.used(), bytes, "after the sweep");
         fs::remove_dir_all(&folder).ok();
     }
 
@@ -1798,7 +1995,8 @@ mod tests {
         );
     }
 
-    /// The bytes of the store's tile files, and whether a tile or record file is left.
+    /// The bytes of the store's tile files in whole blocks of 4 KiB, and whether a tile or record
+    /// file is left.
     fn on_disk(store: &TileStore) -> (u64, bool) {
         let mut bytes = 0;
         let mut left = false;
@@ -1810,7 +2008,7 @@ mod tests {
             {
                 let name = file.file_name().to_string_lossy().into_owned();
                 if name.ends_with(".tile") {
-                    bytes += file.metadata().unwrap().len();
+                    bytes += file.metadata().unwrap().len().div_ceil(4096) * 4096;
                 }
                 left |= name.ends_with(".tile") || name.ends_with(".k") || name.ends_with(".k2");
             }
@@ -1853,6 +2051,7 @@ mod tests {
 
 
 
+
     #[test]
     fn the_bound_and_the_clear_bypass_the_queue() {
         let folder = folder("controls");
@@ -1860,7 +2059,7 @@ mod tests {
         let one = document(1);
         let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
         store.settle();
-        let tile = (*fetch(
+        let mut tile = (*fetch(
             &TileCache::new(1 << 30, None),
             &render,
             &one,
@@ -1868,6 +2067,8 @@ mod tests {
         )
         .unwrap()[0])
             .clone();
+        // Noise: the bytes stop the files, not their number.
+        tile.plates[0].samples = noise(1, tile.plates[0].samples.len());
 
         pin_full(&store, &tile);
         let bound = 10 * ONE_FILE;
@@ -1917,13 +2118,24 @@ mod tests {
         store.settle();
         assert_eq!(on_disk(&store), (0, false), "the held write too");
         assert_eq!(store.used(), 0);
+
+        let batch = [Arc::new(tile)];
+        let sent = store.write_batch(&batch, 4, &Cancel::new(), || {
+            store.clear();
+            encode_all(&batch, &PageNotes::default())
+        });
+        store.settle();
+        assert_eq!(sent, 1);
+        assert_eq!(on_disk(&store), (0, false), "a file made during the Clear");
+        assert_eq!(store.used(), 0);
         fs::remove_dir_all(&folder).ok();
     }
 
     /// the ring's waiting write with the writer's gate shut. A ring write of
     /// `QUEUE` + 64 tiles drops none: all are on disk once the gate opens and the job's final
     /// wait ends; a screen write sent while the ring waits is not dropped. A stopped wait and a
-    /// disconnected writer return their unwritten counts.
+    /// disconnected writer return their unwritten counts; with room in the queue a stop is obeyed
+    /// after the batch in hand.
     #[test]
     fn the_ring_waits_for_room() {
         let folder = folder("ring");
@@ -1961,6 +2173,18 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
+
+        let stop = Cancel::new();
+        stop.cancel();
+        assert_eq!(
+            store.write_waiting(ring(9, 2 * BATCH), &Arc::default(), 1, &stop),
+            Queued {
+                written: BATCH,
+                unwritten: BATCH
+            },
+            "a stop with room in the queue"
+        );
+        store.settle();
 
         store.0.gate.set(true);
         let level = store.pending();
@@ -2037,21 +2261,30 @@ mod tests {
     }
 
     /// an eviction goes past a large bound by at most 1/1024 of it, in whole files, the
-    /// oldest ones, and past a small one by none; a sweep whose store is closed ends at a file.
+    /// oldest ones, and past a small one by none, the bound on their number as the one on their
+    /// bytes; a sweep whose store is closed ends at a file.
     #[test]
     fn an_eviction_goes_a_little_ahead() {
+        // Twice what the bound on their number gives a file: the bytes alone are passed.
+        const FILE: u64 = 2 * BOUND_PER_FILE;
         let now = SystemTime::now();
-        let index = |count: u64| Index {
+        let index = |count: u64, file: u64| Index {
             files: (0..count)
                 .map(|i| {
                     let used = now + Duration::from_millis(i);
-                    (PathBuf::from(i.to_string()), (16, used))
+                    (PathBuf::from(i.to_string()), (file, used))
                 })
                 .collect(),
-            total: count * 16,
+            total: count * file,
         };
-        for (count, ahead) in [(4097, 4), (100, 0)] {
-            let mut chosen: Vec<u64> = victims(&index(count), (count - 1) * 16, None)
+        let rows = [
+            (4097, FILE, 4096 * FILE, 4),
+            (100, FILE, 99 * FILE, 0),
+            // Files of a block: their number alone is passed.
+            (2049, BLOCK, 2048 * BOUND_PER_FILE, 2),
+        ];
+        for (count, file, bound, ahead) in rows {
+            let mut chosen: Vec<u64> = victims(&index(count, file), bound, None)
                 .iter()
                 .map(|path| path.to_str().unwrap().parse().unwrap())
                 .collect();
@@ -2073,22 +2306,23 @@ mod tests {
     #[test]
     #[ignore = "a probe, run by hand with --release"]
     fn e1_the_disk_victims_of_a_cut() {
+        const FILE: u64 = 2 * BOUND_PER_FILE;
         let now = SystemTime::now();
         let files: HashMap<PathBuf, (u64, SystemTime)> = (0..65_536u64)
             .map(|i| {
                 let used = now - Duration::from_millis(i * 7 % 65_536);
-                (PathBuf::from(format!("/nowhere/{i}.tile")), (16, used))
+                (PathBuf::from(format!("/nowhere/{i}.tile")), (FILE, used))
             })
             .collect();
         let index = Index {
             files,
-            total: 65_536 * 16,
+            total: 65_536 * FILE,
         };
         let started = Instant::now();
         let chosen = victims(&index, index.total / 8, None);
         let took = started.elapsed();
         println!("the disk cache: the victims of 65536 entries cut to an eighth in {took:?}");
-        assert_eq!(chosen.len(), 65_536 - 8_192);
+        assert_eq!(chosen.len(), 65_536 - 8_192 + 8, "with the part ahead");
     }
 
 

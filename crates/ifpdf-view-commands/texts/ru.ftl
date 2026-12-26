@@ -1430,7 +1430,7 @@ log-row-pdf-network = PDF к отчёту { $number } не отправлен, �
 log-row-pdf-failed = PDF к отчёту { $number } не отправлен: { $code }
 log-row-pdf-canceled = отправка PDF к отчёту { $number } отменена
 log-row-prepared-done = фрагменты готовы
-log-row-prepared-capped = фрагменты готовы до половины объёма «Кэш на диске»
+log-row-prepared-capped = фрагменты готовы до половины объёма «Кэш на диске», считая до сжатия
 log-row-prepared-user = страница открыта до готовности фрагментов
 log-row-prepared-closed = окно закрыто до готовности фрагментов
 log-row-document = файл открыт: страниц { $pages } · красок { $inks } · слоёв { $layers }
@@ -1623,8 +1623,17 @@ settings-note-piece = Сторона квадратного фрагмента �
 settings-note-unlimited = Без ограничения кэш занимает не больше половины памяти этого компьютера: { NUMBER($n) } ГБ
 settings-note-disk = На диске хранятся отрисованные страницы тяжёлых файлов. Больше кэш — быстрее повторное открытие, меньше — свободнее диск.
 settings-note-free-on-close = Вкл: память, занятая кэшем документа, освобождается, как только он закрыт.
-settings-in-use = Занято: { NUMBER($memory) } ГБ в памяти, { NUMBER($disk) } ГБ на диске.
-settings-in-use-memory = Занято: { NUMBER($memory) } ГБ в памяти, кэша на диске нет.
+settings-in-use = Занято: { NUMBER($memory) } { $memory-unit ->
+        [mb] МБ
+       *[gb] ГБ
+    } в памяти, { NUMBER($disk) } { $disk-unit ->
+        [mb] МБ
+       *[gb] ГБ
+    } на диске.
+settings-in-use-memory = Занято: { NUMBER($memory) } { $memory-unit ->
+        [mb] МБ
+       *[gb] ГБ
+    } в памяти, кэша на диске нет.
 command-app-settings = Настройки…
     .description = Показать настройки программы.
 command-app-extensions = Расширения…

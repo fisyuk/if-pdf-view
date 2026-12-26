@@ -41,6 +41,9 @@ imaging_vello = "0.0.3"
 imaging_vello_cpu = "0.0.3"
 imaging_wgpu = "0.0.3"
 log = "0.4.35"
+# The samples of a tile's file in the disk store (`crates/ifpdf-view-drawing/src/store.rs`): the compressor and the
+# decoder without unsafe code. Not 1.0.0, both of them reworked there with no gain on tiles.
+lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-decode", "safe-encode", "std"] }
 masonry = "0.5.0"
 masonry_testing = "0.5.0"
 masonry_winit = "0.5.0"

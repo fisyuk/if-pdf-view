@@ -94,6 +94,14 @@ pub fn last_grant() -> Option<(usize, usize)> {
     LAST.take()
 }
 
+/// Runs `run`, whose own grants [`last_grant`] does not tell: its caller reads its engine call's.
+pub(crate) fn beside_last_grant<R>(run: impl FnOnce() -> R) -> R {
+    let last = LAST.get();
+    let out = run();
+    LAST.set(last);
+    out
+}
+
 thread_local! {
     /// The most threads an engine call of the calling thread asks ([`with_call_want`]).
     static WANT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
