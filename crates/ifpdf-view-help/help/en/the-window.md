@@ -24,15 +24,16 @@ A document window: the toolbar on top, the drawers on the left, the side panel o
 3. To go to another window, choose its name at the end of the **Window** menu.
 4. Close a window with {cmd:window.close}. Closing the last one ends View.
 
-- A file opened from outside View, as by a double click, goes to the View that is running: it takes an empty window or a new one, which comes to the front. To have it replace the document in the window in front instead, set **Open Files In** to **Front Window** in {page:settings}.
+- A file opened from outside View, as by a double click, goes to the View that is running: it takes an empty window or a new one, which comes to the front. To have it replace the document in the window in front instead, set **Files from Other Programs** to **Front Window** in {page:settings}.
 - On Windows and Linux, starting View again while it runs shows an empty window; with **Front Window**, it brings the window in front forward.
+- To have {menu:file.open}, Open Recent and a drop onto a window keep the document and open a new window, set **File › Open and Drop** to **New Window** in {page:settings}.
 - Each window has its own document, page, zoom, tool and panels, and the same file can be open in two of them. Menus, hot keys and the toolbar act on the window in front.
 - On Windows and Linux, the **Window** menu lists up to nine open windows in the order they were opened, with a check mark on the one whose menu it is; a minimized window comes back when you choose it. Windows with the same name are numbered, and a very long name is cut in the middle. On macOS the system keeps its own list there.
 - On GNOME with Wayland, choosing a window in this list shows a notification and does not bring the window forward: click the notification.
 - A new window is as large as the one you were in, a little lower and to the side where the screen has room. When that one is maximized or in full screen, the new one gets the usual size instead. On Linux with Wayland the system chooses its place.
 - A new window starts with the panels as you last arranged them, in whichever window that was.
 - When View restarts or closes to install an update, every window with a file opens again with its size, its file, page and zoom, maximized or in full screen if it was, and the window that was in front is in front again. It also gets its place back, except on Linux with Wayland, where the system chooses it. An empty window does not come back.
-- A message names the files that are no longer there. If a file from the file manager starts View then, it follows **Open Files In**: with **New Window** it takes the place of no file that comes back, and with **Front Window** it opens instead of the file in the window in front.
+- A message names the files that are no longer there. If a file from the file manager starts View then, it follows **Files from Other Programs**: with **New Window** it takes the place of no file that comes back, and with **Front Window** it opens instead of the file in the window in front.
 
 ## Good to know
 

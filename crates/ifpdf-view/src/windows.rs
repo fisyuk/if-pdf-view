@@ -241,7 +241,8 @@ impl<W: Copy + Eq> Windows<W> {
 
     /// The window a signal sent to `id` goes to. The files the system or another copy of the
     /// program gives go to the front document window, whichever they were sent to: the person
-    /// looks at that one, and the setting "Open Files In" is asked there (`Driver::open_files`).
+    /// looks at that one, and the setting "Files from Other Programs" is asked there
+    /// (`Driver::open_files`).
     /// A wake and the memory pressure are the whole application's, sent to the first window, a wake
     /// also to an event's own: they go to `id` while it is open, then to the front document window.
     /// `None` with none open. Any other signal is its window's alone.

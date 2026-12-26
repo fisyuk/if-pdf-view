@@ -16634,8 +16634,8 @@ pub(crate) mod tests {
         ran(&mut bench);
         let mut settings = bench.settings().expect("Settings is open");
         // The field stands below the window's edge.
-        let over = settings.find("app.overlay", &json!({ "mode": "simple" }))[0];
-        settings.wheel(over, [0.0, -720.0]);
+        let over = settings.find("app.changed", &json!({ "do": "reload" }))[0];
+        settings.wheel(over, [0.0, -820.0]);
         let field = settings.find("meter.ppi", &json!({}))[0];
         settings.click(field);
         settings.type_text("5");

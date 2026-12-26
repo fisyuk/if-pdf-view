@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use ifpdf_view_commands::{FilesIn, Invocation, WindowId};
+use ifpdf_view_commands::{FilesIn, FilesInside, Invocation, WindowId};
 
 use super::record::{CommandFile, Document, Together};
 use super::{OpenFrom, Shell};
@@ -50,6 +50,9 @@ pub(crate) struct Group {
     pub(crate) left: Vec<Item>,
     /// [`Came::lost`], left out too.
     pub(crate) lost: Vec<(usize, String)>,
+    /// One document from View itself goes to a window beside the one given to, by File › Open and
+    /// Drop = New Window: should it fail, the word of it comes back here (`record`).
+    pub(crate) beside: bool,
 }
 
 impl Item {
@@ -80,10 +83,12 @@ impl Group {
 
 impl Shell {
     /// Takes apart the files that came together to `window`. Two or more documents, or one from
-    /// outside View under Open Files In = New Window, get a window each; a file with both uses is a
-    /// document only where no other is and the group is not dropped on one.
+    /// outside View under Files from Other Programs = New Window, get a window each; a file with
+    /// both uses is a document only where no other is and the group is not dropped on one.
     /// No files from outside: a window to begin in, by
-    /// the same setting; macOS brings the program forward itself.
+    /// the same setting; macOS brings the program forward itself. A document by File › Open, Open
+    /// Recent or a drop onto a window that shows one gets a window of its own under File › Open and
+    /// Drop = New Window.
     pub(crate) fn group(&self, window: WindowId, came: Came) -> Group {
         let Came { paths, lost, from } = came;
         let session = &self.session;
@@ -92,6 +97,9 @@ impl Shell {
             && session.files_in() == FilesIn::NewWindow
             && !(macos && from == OpenFrom::CommandLine);
         let begins = apart && !macos && paths.is_empty() && lost.is_empty();
+        let inside = matches!(from, OpenFrom::Dialog | OpenFrom::Drop | OpenFrom::Recent)
+            && session.files_inside() == FilesInside::NewWindow
+            && !self.is_empty(window);
 
         let check = session.check(window).filter(|_| from == OpenFrom::Drop);
         let (mut tool, mut left, mut rest) = (None, Vec::new(), Vec::new());
@@ -115,7 +123,8 @@ impl Shell {
         left.extend(commands);
         left.sort_by_key(|item| item.at);
 
-        let own = documents.len() > 1 || (apart && !documents.is_empty());
+        let beside = inside && documents.len() == 1;
+        let own = documents.len() > 1 || ((apart || inside) && !documents.is_empty());
         let mut parts: Vec<_> = documents.into_iter().map(|item| vec![item]).collect();
         match parts.first_mut() {
             Some(first) => first.extend(given),
@@ -135,7 +144,25 @@ impl Shell {
             here,
             left,
             lost,
+            beside,
         }
+    }
+
+    /// A file of File › Open Recent, taken apart as the other files are ([`Shell::group`]): it opens
+    /// in `window`, or waits for the driver to make its window ([`Shell::take_beside`]).
+    pub(crate) fn open_recent(&mut self, window: WindowId, path: PathBuf) {
+        let group = self.group(window, Came::new(vec![path], OpenFrom::Recent));
+        if group.parts.is_empty() {
+            let together = self.open_here(window, &group);
+            self.keep(together);
+        } else {
+            self.beside.push((window, group));
+        }
+    }
+
+    /// The groups that need a window made, each with the one it was asked in.
+    pub(crate) fn take_beside(&mut self) -> Vec<(WindowId, Group)> {
+        std::mem::take(&mut self.beside)
     }
 
     /// Whether the file goes to a command when brought to a document.
@@ -162,6 +189,7 @@ impl Shell {
         }
         let mut together = Together {
             left,
+            opened_in: group.beside.then_some(window),
             ..Together::default()
         };
         self.open_part(window, false, &group.here, group.from, &mut together);

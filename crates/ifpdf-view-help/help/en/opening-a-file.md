@@ -1,7 +1,7 @@
 ---
 covers: cmd:file.open, cmd:file.reload, cmd:dxf.background
 related: the-window, messages, settings
-words: open, load, several files, multiple files, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command, file manager, default program, default app, double click, reload, refresh, auto reload, file changed, changed on disk, overwritten file, new version
+words: open, load, open in a new window, open files in, several files, multiple files, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command, file manager, default program, default app, double click, reload, refresh, auto reload, file changed, changed on disk, overwritten file, new version
 ---
 # Opening a File
 
@@ -10,7 +10,7 @@ Open a PDF to view and check it, or a DXF drawing to look at it and measure it.
 ## How to use
 
 1. Choose {menu:file.open} and pick a PDF or a DXF drawing, or several files at once. Or drag one file or several from the desktop onto the window. A PDF or a DXF drawing can also be opened from your system's file manager: View is in its Open With list, beside your other programs.
-2. One file opened from View or dropped onto a window replaces the document the window shows. To keep both, open {cmd:window.new} first. Several files opened together each get a window of their own, and no open document is replaced: the window you opened them from or dropped them on takes the first only if it is empty.
+2. One file opened from View, also from Open Recent, or dropped onto a window replaces the document the window shows. To keep both, open {cmd:window.new} first, or set **File › Open and Drop** to **New Window** in {page:settings}: then only an empty window takes the file, and otherwise a new window opens beside yours. Several files opened together each get a window of their own, and no open document is replaced: the window you opened them from or dropped them on takes the first only if it is empty.
 3. To open a file you opened before, choose File › Open Recent and pick it from the list. {cmd:file.recent.clear} at the end of the list empties it.
 4. A large file shows its first page at once and grows sharper as it draws. {cmd:view.draw.stop} stops the drawing; the next change of the view draws again.
 
@@ -91,7 +91,8 @@ Turn it on when you want that zoom ready from the start, as for a file you zoom 
 ## Good to know
 
 - Open Recent lists the last ten files you opened, the newest first, and keeps them between launches. A file that fails to open is not added. If a listed file was moved or deleted, it stays in the list, and choosing it gives a message. The menu shows only when the list is not empty.
-- A file opened from your system's file manager goes to the View that is running: it takes an empty window or a new one, and your document stays. To have it replace the document in the window in front, set Open Files In to Front Window in {page:settings}.
+- A file opened from your system's file manager goes to the View that is running: it takes an empty window or a new one, and your document stays. To have it replace the document in the window in front, set **Files from Other Programs** to **Front Window** in {page:settings}.
+- With **File › Open and Drop** set to **New Window**, a file that does not open leaves no new window behind: the message is in the window you opened it from. A file that the check or a command of the window takes when dropped on it, such as a curve file, still goes to that window.
 - Where View is the only program for DXF drawings, a double click on a drawing opens it in View; Windows may first ask which program to use.
 - On macOS, while you have chosen no default program for DXF drawings, opening one with View from the file manager can make View the default, even with another program for them installed.
 - On Windows, after View is installed beside another program for DXF drawings, a double click on a drawing can make the system ask which program to use.

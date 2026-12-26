@@ -587,7 +587,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        404,
+        406,
         "nine built-in commands, among them three of the help, twenty-three of viewing, three of edge smoothing, twenty of \
          the application's settings, six of the debug panel, twelve of the \
          frame, three of the information, thirteen of the inks, five of the layers, one of the embedded profiles, four of the \
@@ -606,7 +606,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        404 + 12 + 12,
+        406 + 12 + 12,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
          description, and twelve panels, the navigator one, Ink Details and Fonts"
     );
@@ -1064,6 +1064,10 @@ fn every_text_is_in_english_and_russian() {
         "settings-files-new-window",
         "settings-files-front-window",
         "settings-note-files",
+        "settings-files-inside",
+        "settings-files-inside-this-window",
+        "settings-files-inside-new-window",
+        "settings-note-files-inside",
         "settings-close",
         "settings-note-free-on-close",
         "settings-note-free-disk-on-close",

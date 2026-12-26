@@ -53,6 +53,8 @@ pub const APP_CACHE_DISK: CommandId = CommandId::new("app.cache.disk");
 pub const APP_WHEEL: CommandId = CommandId::new("app.wheel");
 /// `app.files`: where a file opened from outside View opens.
 pub const APP_FILES: CommandId = CommandId::new("app.files");
+/// `app.files.inside`: where a file opened from View itself opens.
+pub const APP_FILES_INSIDE: CommandId = CommandId::new("app.files.inside");
 /// `app.changed`: what happens when another program changes the file of an open document.
 pub const APP_CHANGED: CommandId = CommandId::new("app.changed");
 /// The commands of the library of printing methods.
@@ -339,6 +341,37 @@ impl FilesIn {
     }
 }
 
+/// The window a file opened from View itself takes: File › Open, Open Recent, a drop onto a
+/// document window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum FilesInside {
+    /// The window it was opened in, in place of its document.
+    #[default]
+    #[serde(rename = "this-window")]
+    ThisWindow,
+    /// That window if it is empty, else a new one.
+    #[serde(rename = "new-window")]
+    NewWindow,
+}
+
+impl FilesInside {
+    /// The options' order in the row.
+    pub const ALL: [FilesInside; 2] = [FilesInside::ThisWindow, FilesInside::NewWindow];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FilesInside::ThisWindow => "this-window",
+            FilesInside::NewWindow => "new-window",
+        }
+    }
+
+    /// The value of a stored word; another word, the first value, as [`FilesIn::of`].
+    pub fn of(word: &str) -> FilesInside {
+        let named = |one: &FilesInside| one.name() == word;
+        FilesInside::ALL.into_iter().find(named).unwrap_or_default()
+    }
+}
+
 /// What happens when another program changes the file of an open document.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum FileChanged {
@@ -375,6 +408,14 @@ impl FileChanged {
 pub struct FilesSettings {
     #[serde(rename = "in")]
     pub files_in: FilesIn,
+}
+
+/// The settings of `app.files.inside`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FilesInsideSettings {
+    #[serde(rename = "in")]
+    pub files_inside: FilesInside,
 }
 
 /// The settings of `app.changed`.
@@ -622,6 +663,11 @@ impl Session {
         FilesIn::of(&self.start.files_in)
     }
 
+    /// Where a file opened from View itself opens, the stored setting's.
+    pub fn files_inside(&self) -> FilesInside {
+        FilesInside::of(&self.start.files_inside)
+    }
+
     /// What happens when another program changes the file of an open document, the stored setting's.
     pub fn file_changed(&self) -> FileChanged {
         FileChanged::of(&self.start.file_changed)
@@ -641,7 +687,26 @@ impl Session {
         )
     }
 
-    /// The View tab's row of [`Session::file_changed`], right under [`Session::files_row`].
+    /// The View tab's row of [`Session::files_inside`], right under [`Session::files_row`].
+    fn files_inside_row(&self) -> Content {
+        let options = FilesInside::ALL.map(|files_inside| {
+            let text = key(&format!("settings-files-inside-{}", files_inside.name()));
+            (
+                text,
+                invocation(APP_FILES_INSIDE, json!({ "in": files_inside })),
+            )
+        });
+        let chosen = FilesInside::ALL
+            .iter()
+            .position(|one| *one == self.files_inside());
+        setting(
+            "settings-files-inside",
+            choice("settings-files-inside", options.to_vec(), chosen),
+            Some(key("settings-note-files-inside")),
+        )
+    }
+
+    /// The View tab's row of [`Session::file_changed`], right under [`Session::files_inside_row`].
     fn changed_row(&self) -> Content {
         let options = FileChanged::ALL.map(|does| {
             let text = key(&format!("settings-changed-{}", does.name()));
@@ -1675,6 +1740,29 @@ impl Command for OpenFilesIn {
     }
 }
 
+/// `app.files.inside`.
+struct OpenFilesInside;
+
+impl Command for OpenFilesInside {
+    type Settings = FilesInsideSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_FILES_INSIDE)
+    }
+
+    fn run(
+        &self,
+        cx: &mut RunContext<'_>,
+        settings: FilesInsideSettings,
+    ) -> Result<NoOutput, Error> {
+        let word = settings.files_inside.name().to_string();
+        cx.session()
+            .set_application(|arrangement| arrangement.files_inside.clone_from(&word));
+        Ok(NoOutput {})
+    }
+}
+
 /// `app.changed`. A switch to reloading at once brings what a strip stands for.
 struct WhenFileChanges;
 
@@ -1859,6 +1947,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(CacheFreeDisk)?;
     r.command(Wheel)?;
     r.command(OpenFilesIn)?;
+    r.command(OpenFilesInside)?;
     r.command(WhenFileChanges)?;
     r.command(CacheClear)
 }
@@ -2307,6 +2396,7 @@ impl Session {
                         None,
                     ),
                     self.files_row(),
+                    self.files_inside_row(),
                     self.changed_row(),
                 ];
                 rows.extend(self.display_rows(display));

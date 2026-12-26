@@ -18,7 +18,7 @@ use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, Spec};
 use crate::session::curve::StoredCurve;
 use crate::session::deeper::{DEEPER_TIMES, Reticle};
 use crate::session::repeat::RepeatBox;
-use crate::session::settings::{FileChanged, FilesIn, WheelDoes, WheelHeld};
+use crate::session::settings::{FileChanged, FilesIn, FilesInside, WheelDoes, WheelHeld};
 use crate::session::{RunContext, Session, WindowId, curve, quality};
 use crate::units::Units;
 
@@ -596,6 +596,13 @@ pub struct Arrangement {
         skip_serializing_if = "is_files_in_default"
     )]
     pub files_in: String,
+    /// Where a file opened from View itself opens: `this-window` or `new-window`; absent or another
+    /// word, `this-window`. Stored only while not that.
+    #[serde(
+        default = "files_inside_default",
+        skip_serializing_if = "is_files_inside_default"
+    )]
+    pub files_inside: String,
     /// What happens when another program changes the file of an open document: `notify` or `reload`;
     /// absent or another word, `notify`. Stored only while not that.
     #[serde(
@@ -791,6 +798,14 @@ fn is_wheel_primary_default(word: &String) -> bool {
 
 fn files_in_default() -> String {
     FilesIn::default().name().to_string()
+}
+
+fn files_inside_default() -> String {
+    FilesInside::default().name().to_string()
+}
+
+fn is_files_inside_default(word: &String) -> bool {
+    *word == files_inside_default()
 }
 
 fn file_changed_default() -> String {
@@ -1215,6 +1230,7 @@ impl Arrangement {
             wheel_shift: wheel_shift_default(),
             wheel_primary: wheel_primary_default(),
             files_in: files_in_default(),
+            files_inside: files_inside_default(),
             file_changed: file_changed_default(),
             barcode_popups: barcode_popups_default(),
             extension_settings: BTreeMap::new(),
@@ -1362,6 +1378,7 @@ impl Arrangement {
             *word = WheelDoes::of(word, held).name().to_string();
         }
         self.files_in = FilesIn::of(&self.files_in).name().to_string();
+        self.files_inside = FilesInside::of(&self.files_inside).name().to_string();
         self.file_changed = FileChanged::of(&self.file_changed).name().to_string();
         if !LANGUAGES.contains(&self.language.as_str()) {
             self.language = language_default();
@@ -1879,6 +1896,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     wheel_shift: std::mem::take(&mut a.wheel_shift),
                     wheel_primary: std::mem::take(&mut a.wheel_primary),
                     files_in: std::mem::take(&mut a.files_in),
+                    files_inside: std::mem::take(&mut a.files_inside),
                     file_changed: std::mem::take(&mut a.file_changed),
                     barcode_popups: a.barcode_popups,
                     extension_settings: std::mem::take(&mut a.extension_settings),
@@ -1957,6 +1975,7 @@ mod tests {
             "wheel_shift",
             "wheel_primary",
             "files_in",
+            "files_inside",
             "file_changed",
         ] {
             assert!(!object.contains_key(key), "{key}: only a choice is stored");
@@ -2035,6 +2054,7 @@ mod tests {
         assert_eq!(wheel(&zoomed), first_wheel);
         assert!(!zoomed.to_json().contains("\"wheel\""), "not written");
         assert_eq!(older.files_in, "new-window", "the word absent");
+        assert_eq!(older.files_inside, "this-window", "the word absent");
         assert_eq!(older.file_changed, "notify", "the word absent");
         assert_eq!(overlap(&older), ("red", 75, true, json!([])));
         // The color a user chose before the rows is that of "Any".
@@ -2100,6 +2120,7 @@ mod tests {
         object.insert("units".into(), json!("cm"));
         object.insert("wheel_shift".into(), json!("spin"));
         object.insert("files_in".into(), json!("tab"));
+        object.insert("files_inside".into(), json!("tab"));
         object.insert("file_changed".into(), json!("ask"));
         let without = json!([{ "name": "Cap", "mm": 1.5, "upright": false }]);
         object.insert("gauge_sizes".into(), without.clone());
@@ -2186,6 +2207,7 @@ mod tests {
         assert_eq!(odd.units, "mm", "an unknown word");
         assert_eq!(wheel(&odd), first_wheel, "a word of a later build");
         assert_eq!(odd.files_in, "new-window", "a word of a later build");
+        assert_eq!(odd.files_inside, "this-window", "a word of a later build");
         assert_eq!(odd.file_changed, "notify", "a word of a later build");
         assert_eq!(
             gauge(&odd),
@@ -2312,6 +2334,7 @@ mod tests {
             ("app.wheel", json!({ "held": "none", "does": "up-down" })),
             ("app.wheel", json!({ "held": "primary", "does": "pages" })),
             ("app.files", json!({ "in": "front-window" })),
+            ("app.files.inside", json!({ "in": "new-window" })),
             ("app.changed", json!({ "do": "reload" })),
             ("gauge.keep", json!({ "size": 2, "name": "Cap" })),
             ("gauge.note", json!({ "place": 1, "note": "page 12" })),
@@ -2421,6 +2444,7 @@ mod tests {
             "kept by the reset"
         );
         assert_eq!(frame.files_in, "front-window", "kept by the reset");
+        assert_eq!(frame.files_inside, "new-window", "kept by the reset");
         assert_eq!(frame.file_changed, "reload", "kept by the reset");
         let sizes = json!([{ "name": "Cap", "mm": 2.0, "upright": false, "note": "page 12" }]);
         assert_eq!(moved(frame), (sizes.clone(), "red", 20, true));

@@ -14,6 +14,9 @@ pub(crate) struct Together {
     pub(super) file: Option<CommandFile>,
     /// The names left out, each by its place.
     pub(super) left: Vec<(usize, String)>,
+    /// The window a single document given a window beside it was opened in
+    /// ([`super::groups::Group::beside`]).
+    pub(super) opened_in: Option<WindowId>,
 }
 
 pub(super) struct Document {
@@ -128,11 +131,13 @@ impl Together {
 
 impl Shell {
     /// Keeps the record of files opened together where they answer for each other: several
-    /// documents, a command file beside its document, or a file left out.
+    /// documents, a command file beside its document, or a file left out; and of a document given a
+    /// window beside the one it was opened in, which answers to that one.
     pub(crate) fn keep(&mut self, together: Together) {
         let documents = together.documents.len();
         let pair = documents > 0 && together.file.is_some();
-        if documents > 1 || pair || !together.left.is_empty() {
+        let beside = documents > 0 && together.opened_in.is_some();
+        if documents > 1 || pair || beside || !together.left.is_empty() {
             self.together.push(together);
             self.end_together();
         } else {
@@ -163,11 +168,13 @@ impl Shell {
         any
     }
 
-    /// Says what did not open in the front one of the document windows that stay. Of the windows
-    /// `made` for documents that failed those that nothing has been opened in since close; with no
-    /// other left the front one stays. Where Flatpak showed the program none of the files for want of
+    /// Says what did not open in the front one of the document windows that stay; where the window of
+    /// a single document beside another closes, in the one it was opened in. Of the windows `made`
+    /// for documents that failed those that nothing has been opened in since close; with no other
+    /// left the front one stays. Where Flatpak showed the program none of the files for want of
     /// one permission, the message says so and the window keeps that permission, as for one file.
     fn tell_together(&mut self, together: Together, (failed, made): Ended) {
+        let opened_in = together.opened_in.filter(|_| !made.is_empty());
         self.closings
             .extend(made.into_iter().map(|(window, number)| Closing {
                 window,
@@ -179,7 +186,10 @@ impl Shell {
         self.closings
             .retain(|closing| session.opening_number(closing.window) == Some(closing.number));
         let closes = |window: &WindowId| (self.closings.iter()).any(|it| it.window == *window);
-        let stays = windows.iter().rev().find(|window| !closes(window));
+        let stays = opened_in
+            .as_ref()
+            .filter(|window| windows.contains(window) && !closes(window))
+            .or_else(|| windows.iter().rev().find(|window| !closes(window)));
         let Some(&front) = stays.or(windows.last()) else {
             return;
         };
@@ -395,19 +405,55 @@ pub(crate) mod tests {
 
         fn drop_paths(&mut self, paths: Vec<PathBuf>, lost: &[(usize, &str)]) {
             let (given, group) = self.group_of(paths, lost);
+            self.open_group(given, &group);
+        }
+
+        /// As the driver opens a group: a part given to the window while it is empty, then each in a
+        /// window of its own.
+        fn open_group(&mut self, given: WindowId, group: &Group) {
             let shell = &mut self.shell;
             let mut empty = shell.is_empty(given);
-            let mut together = shell.open_here(given, &group);
+            let mut together = shell.open_here(given, group);
+            if !group.parts.is_empty() {
+                shell.set_front(given);
+            }
             for part in &group.parts {
                 let made = !std::mem::take(&mut empty);
                 if made {
                     self.windows.push(shell.open_window());
                 }
-                let window = *self.windows.last().expect("a window");
+                let window = if made {
+                    *self.windows.last().expect("a window")
+                } else {
+                    given
+                };
                 shell.set_front(window);
-                shell.open_part(window, made, part, OpenFrom::Drop, &mut together);
+                shell.open_part(window, made, part, group.from, &mut together);
             }
             shell.keep(together);
+        }
+
+        /// File › Open and Drop set to `value`.
+        fn inside(&mut self, value: &str) {
+            let id = "app.files.inside".to_string();
+            let settings = json!({ "in": value });
+            (self.shell).run(self.windows[0], Invocation { id, settings });
+        }
+
+        /// One document opened from View by `way` in the first window.
+        fn way(&mut self, way: OpenFrom, name: &str) {
+            let given = self.windows[0];
+            let path = self.path(name);
+            if way == OpenFrom::Recent {
+                let text = path.to_str().expect("a Unicode path");
+                self.shell.menu(given, Invocation::open_path(text));
+                for (window, group) in self.shell.take_beside() {
+                    self.open_group(window, &group);
+                }
+            } else {
+                let group = self.shell.group(given, Came::new(vec![path], way));
+                self.open_group(given, &group);
+            }
         }
 
         /// Every opening ended and every window closed that is to: which of [`Bench::windows`] are
@@ -631,6 +677,103 @@ pub(crate) mod tests {
                 None,
                 "gone with the message"
             );
+        }
+    }
+
+    /// where one document from View itself goes, by File › Open, Open Recent and a drop, by
+    /// what the window shows and by File › Open and Drop; one that does not open leaves no window
+    /// behind and is told in the window it was opened in, whatever is in front by then. Defects: a
+    /// setting not read on one way, a document replaced or a window left empty.
+    #[test]
+    fn a_document_from_view_by_way_window_and_value() {
+        let ways = [OpenFrom::Dialog, OpenFrom::Recent, OpenFrom::Drop];
+        for value in ["this-window", "new-window"] {
+            for way in ways {
+                for shows in [false, true] {
+                    let row = format!("{value}, {way:?}, on a document {shows}");
+                    let beside = value == "new-window" && shows;
+                    let mut bench = Bench::new(shows);
+                    bench.inside(value);
+                    bench.way(way, "a.pdf");
+                    let left: Vec<_> = (0..=usize::from(beside)).map(|at| (at, None)).collect();
+                    assert_eq!(bench.end(), left, "{row}");
+                    let kept = (bench.shows(0), bench.windows.get(1).map(|_| bench.shows(1)));
+                    let meant = match beside {
+                        true => (Some("c.pdf"), Some(Some("a.pdf"))),
+                        false => (Some("a.pdf"), None),
+                    };
+                    assert_eq!(kept, meant, "{row}");
+
+                    for wrong in ["b.pdf", "gone.pdf"] {
+                        let mut bench = Bench::new(shows);
+                        bench.inside(value);
+                        let told = bench.alone(wrong);
+                        bench.way(way, wrong);
+                        // The person turns to another window meanwhile.
+                        let other = bench.shell.open_window();
+                        bench.shell.set_front(other);
+                        assert_eq!(bench.end(), [(0, told)], "{row}, {wrong}");
+                        let shown = shows.then_some("c.pdf");
+                        assert_eq!(bench.shows(0), shown, "{row}, {wrong}");
+                        let view = bench.shell.session().view(other).expect("the other");
+                        assert_eq!(view.message(), None, "{row}, {wrong}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// what File › Open and Drop leaves as it was, on a window with a document: files from
+    /// outside View, a command file, several documents, a document with its command file (both to
+    /// the new window), Reload.
+    #[test]
+    fn what_file_open_and_drop_does_not_change() {
+        use OpenFrom::{CommandLine, Drop, DropOutside, OpenUrls};
+        let parted = |value: &str, from, files: &[&str]| {
+            let mut bench = Bench::new(true);
+            bench.inside(value);
+            let paths = files.iter().map(|name| bench.path(name)).collect();
+            let group = bench.shell.group(bench.windows[0], Came::new(paths, from));
+            let names = |items: &[crate::shell::groups::Item]| -> Vec<_> {
+                items.iter().map(|item| item.path.clone()).collect()
+            };
+            let parts: Vec<_> = group.parts.iter().map(|part| names(part)).collect();
+            (names(&group.here), parts)
+        };
+        for from in [CommandLine, DropOutside, OpenUrls] {
+            let [this, new] = ["this-window", "new-window"].map(|v| parted(v, from, &["a.pdf"]));
+            // The folders differ, the files do not.
+            let names = |(here, parts): &(Vec<PathBuf>, Vec<Vec<PathBuf>>)| {
+                let name = |path: &PathBuf| path.file_name().map(ToOwned::to_owned);
+                let here: Vec<_> = here.iter().map(name).collect();
+                let parts: Vec<Vec<_>> =
+                    parts.iter().map(|p| p.iter().map(name).collect()).collect();
+                (here, parts)
+            };
+            assert_eq!(names(&this), names(&new), "{from:?}");
+        }
+        for value in ["this-window", "new-window"] {
+            let (here, parts) = parted(value, Drop, &["p.plan"]);
+            assert_eq!((here.len(), parts.len()), (1, 0), "{value}: a command file");
+            let (here, parts) = parted(value, Drop, &["a.pdf", "c.pdf"]);
+            assert_eq!((here.len(), parts.len()), (0, 2), "{value}: several");
+
+            let mut bench = Bench::new(true);
+            bench.inside(value);
+            bench.drop(&["a.pdf", "p.plan"], &[]);
+            let new = value == "new-window";
+            let left: Vec<_> = (0..=usize::from(new)).map(|at| (at, None)).collect();
+            assert_eq!(bench.end(), left, "{value}");
+            assert_eq!(bench.given.load(Ordering::SeqCst), 1, "{value}");
+            assert_eq!(bench.shows(usize::from(new)), Some("a.pdf"), "{value}");
+
+            let first = bench.windows[0];
+            let id = "file.reload".to_string();
+            let settings = json!({});
+            bench.shell.run(first, Invocation { id, settings });
+            assert!(bench.shell.take_beside().is_empty(), "{value}: Reload");
+            bench.shell.settle();
+            assert_eq!(bench.shell.session().windows().len(), 1 + usize::from(new));
         }
     }
 

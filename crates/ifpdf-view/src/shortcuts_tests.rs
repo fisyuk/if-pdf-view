@@ -361,8 +361,8 @@ fn own_keys_from_the_other_windows() {
     assert_eq!(tool, MAGNIFIER, "in the front document window");
 
     let mut settings = bench.settings().expect("Settings is open");
-    let over = settings.find("app.overlay", &json!({ "mode": "simple" }))[0];
-    settings.wheel(over, [0.0, -720.0]);
+    let over = settings.find("app.changed", &json!({ "do": "reload" }))[0];
+    settings.wheel(over, [0.0, -820.0]);
     let field = settings.find("meter.ppi", &json!({}))[0];
     settings.click(field);
     let text = |bench: &mut Bench| {

@@ -543,6 +543,9 @@ pub(crate) struct Shell {
     /// failed, to be closed ([`record`]).
     together: Vec<record::Together>,
     closings: Vec<record::Closing>,
+    /// Files of Open Recent that need a window made, each with the one it was asked in
+    /// ([`Shell::take_beside`]).
+    beside: Vec<(WindowId, groups::Group)>,
     /// Jobs a command started by `RunContext::spawn`, polled for their failures.
     started: Vec<JobHandle>,
     /// The heading of Messages the last press of a sign at the page asked for, and the count of
@@ -695,6 +698,7 @@ impl Shell {
             requests: Vec::new(),
             together: Vec::new(),
             closings: Vec::new(),
+            beside: Vec::new(),
             started: Vec::new(),
             headings: HashMap::new(),
             pickers: HashMap::new(),
@@ -1157,8 +1161,8 @@ impl Shell {
     }
 
     /// An item of a menu chosen, native or the Linux bar's: a recent file (`file.open` whose
-    /// settings are a path alone) opens as a drop does, by [`Shell::open_path`], so its opening
-    /// and "page on screen" lines come as for any opening; anything else runs.
+    /// settings are a path alone) opens as the other files do ([`Shell::open_recent`]), so its
+    /// opening and "page on screen" lines come as for any opening; anything else runs.
     pub(crate) fn menu(&mut self, window: WindowId, invocation: Invocation) {
         let path = (invocation.id == ifpdf_view_commands::OPEN.as_str())
             .then(|| invocation.settings.as_object())
@@ -1167,7 +1171,7 @@ impl Shell {
             .and_then(|settings| settings.get("path")?.as_str())
             .map(std::path::PathBuf::from);
         match path {
-            Some(path) => self.open_path(window, &path, OpenFrom::Recent),
+            Some(path) => self.open_recent(window, path),
             None => self.run(window, invocation),
         }
     }
@@ -3370,6 +3374,23 @@ mod tests {
             (loaded(&lower), vec![upper.clone()]),
             "two curves"
         );
+
+
+        let inside = |shell: &mut Shell, value: &str| {
+            let id = "app.files.inside".to_string();
+            let settings = json!({ "in": value });
+            shell.run(window, Invocation { id, settings });
+        };
+        inside(&mut shell, "new-window");
+        pick(&mut shell, true);
+        let paths = vec![lower.clone(), pdf.path().to_path_buf()];
+        shell.ran.clear();
+        let group = shell.group(window, Came::new(paths, OpenFrom::Drop));
+        shell.open_here(window, &group);
+        assert_eq!(shell.ran, loaded(&lower), "to the window it was dropped on");
+        assert_eq!(group.parts.len(), 1, "the PDF alone beside");
+        shell.settle();
+        inside(&mut shell, "this-window");
         pick(&mut shell, false);
         let off = dropped(&mut shell, &lower, OpenFrom::Drop);
         assert_eq!(off, opened(&lower), "the tool off");
@@ -3468,7 +3489,7 @@ mod tests {
         let (both, plan) = ("b.both", "d.plan");
         let three = ["a.pdf", "c.pdf", "e.pdf"];
         // From where, on what, the files; what runs in the window, the files of each window of their
-        // own, those left out. By Open Files In = Front Window.
+        // own, those left out. By Files from Other Programs = Front Window.
         type Row<'a> = (
             super::OpenFrom,
             Shows,
@@ -3584,10 +3605,21 @@ mod tests {
             .expect("the shell starts");
         let held = pdf.path().with_extension("both");
         std::fs::write(&held, b"held").expect("written");
-        for (from, shows, files, runs, windows, left) in rows {
-            let row = format!("{from:?}, {shows:?}, {files:?}");
+        // under either value of File › Open and Drop the same, for none of these rows is one
+        // document brought to a window that shows one: a file with both uses goes to its command.
+        let inside = |shell: &mut Shell, window, value: &str| {
+            let id = "app.files.inside".to_string();
+            let settings = json!({ "in": value });
+            shell.run(window, Invocation { id, settings });
+        };
+        let both_values = ["this-window", "new-window"];
+        for (value, (from, shows, files, runs, windows, left)) in (both_values.into_iter())
+            .flat_map(|value| rows.iter().map(move |row| (value, row.clone())))
+        {
+            let row = format!("{value}, {from:?}, {shows:?}, {files:?}");
             let window = shell.open_window();
             files_in(&mut shell, window, "front-window");
+            inside(&mut shell, window, value);
             let holds = lock.write().expect("the lock");
             match shows {
                 Shows::Nothing => {}
@@ -3623,8 +3655,8 @@ mod tests {
         }
         std::fs::remove_file(&held).ok();
 
-        // From outside View, by "Open Files In": the files of each window, none for the front one;
-        // the setting speaks of one document.
+        // From outside View, by "Files from Other Programs": the files of each window, none for
+        // the front one; the setting speaks of one document.
         type Parted<'a> = (&'a [&'a str], &'a [&'a [&'a str]], bool);
         let rows: [Parted<'_>; 5] = [
             (&["a.pdf", "c.pdf"], &[&["a.pdf"], &["c.pdf"]], true),
@@ -3974,6 +4006,10 @@ mod tests {
             for window in &windows {
                 shell.input(*window, area());
             }
+            // the windows that come back take their files whatever File › Open and Drop says.
+            let id = "app.files.inside".to_string();
+            let settings = json!({ "in": "new-window" });
+            shell.run(windows[0], Invocation { id, settings });
             shell.reopen(&windows, &again);
             shell.settle();
             let view = |window| shell.session().view(window).expect("a view");

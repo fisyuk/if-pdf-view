@@ -2440,8 +2440,8 @@ mod tests {
             bench.ran();
             let mut settings = bench.settings().expect("it is open");
             // The field stands below the window's edge.
-            let over = settings.find("app.overlay", &json!({ "mode": "simple" }))[0];
-            settings.wheel(over, [0.0, -720.0]);
+            let over = settings.find("app.changed", &json!({ "do": "reload" }))[0];
+            settings.wheel(over, [0.0, -820.0]);
             let field = settings.find("meter.ppi", &json!({}))[0];
             settings.click(field);
             settings.type_text("5");
@@ -2592,7 +2592,7 @@ mod tests {
     }
 
     /// The place of Display Size among the View tab's rows.
-    const DISPLAY: usize = 4;
+    const DISPLAY: usize = 5;
 
     /// The labels of the form's row `at`.
     fn row_texts(bench: &Bench, at: usize) -> Vec<String> {

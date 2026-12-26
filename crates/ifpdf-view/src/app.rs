@@ -1439,6 +1439,12 @@ struct Driver {
 
 impl Driver {
     fn after(&mut self, ctx: &mut DriverCtx<'_>) {
+        // Open Recent's files that need a window of their own.
+        for (window, group) in self.shell.take_beside() {
+            if let Some(id) = self.masonry_window(window) {
+                self.open_group(id, &group, None, ctx);
+            }
+        }
         let (quit, requests) = take_requests(&mut self.shell);
         if quit {
             let open = self.settings.keys().chain(self.panels.keys());
