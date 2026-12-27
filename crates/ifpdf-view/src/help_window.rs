@@ -3,6 +3,8 @@
 //! `WindowRequest::Help` makes it or brings it forward, then opens its page. The page's blocks
 //! come from the help's model (`ifpdf_view_help::Help::page`); a picture is drawn from its scene
 //! by the window's own thread (`help_pictures`), a placeholder of its size standing in meanwhile.
+//! With a site of the program's own, a link beside `EN | RU` opens the page shown there, in the
+//! window's language.
 //! Its language is its own: the interface's when it opens, then its `EN | RU`'s, for
 //! its life, saved nowhere.
 
@@ -15,7 +17,7 @@ use ifpdf_view_commands::{
     Chord, HELP_COPY, HELP_SELECT_ALL, HELP_TEXT, HELP_TEXT_SIZE, HelpTextStep, Icon, Invocation,
     Language, Offer, Platform, Registrar, Session, Shortcuts, TextKey, Texts, chord_text,
 };
-use ifpdf_view_help::{Block, Context, Help, Page, Span as Run};
+use ifpdf_view_help::{Block, Context, Help, Page, START, Span as Run};
 use masonry::accesskit::{self, Node, NodeId, Role};
 use masonry::app::RenderRoot;
 use masonry::core::keyboard::{Key, KeyState, NamedKey};
@@ -41,6 +43,7 @@ use masonry::widgets::{Button, ButtonPress, Label, TextAction, TextArea, TextInp
 use masonry::{TextAlign, TextAlignOptions};
 use tracing::{Span, trace_span};
 
+use crate::about_window::Link;
 use crate::content::SECONDARY;
 use crate::help_pictures::{Asked, Cache, Runner};
 use crate::help_select::{self, Measure, Selection, Spot, Taken, Words};
@@ -126,6 +129,20 @@ const LARGER: WidgetTag<IconButton> = WidgetTag::named("help text larger");
 const ENGLISH: WidgetTag<Button> = WidgetTag::named("help english");
 const RUSSIAN: WidgetTag<Button> = WidgetTag::named("help russian");
 const SEARCH_FIELD: WidgetTag<TextInput> = WidgetTag::named("help search");
+const WEB: WidgetTag<Link> = WidgetTag::named("help web");
+
+/// The address on `site` of the help's page for `reference`, as `help.site` takes it: the page the
+/// Help window would open for it, the start page with none.
+pub(crate) fn site_address(
+    help: &Help,
+    offer: &Offer,
+    site: &str,
+    reference: Option<&str>,
+    language: &Language,
+) -> String {
+    let page = reference.map_or_else(|| START.to_string(), |of| help.target(of, offer));
+    ifpdf_view_help::site::web_address(site, &page, language.tag())
+}
 
 /// The width of the contents' column in a window `width` wide, its texts `size` times the usual:
 /// wider with them, at most a third of the window.
@@ -1323,6 +1340,8 @@ pub(crate) struct HelpRoot {
     search: WidgetPod<TextInput>,
     smaller: WidgetPod<IconButton>,
     larger: WidgetPod<IconButton>,
+    /// The link to the page on the site; none with no site.
+    web: Option<WidgetPod<Link>>,
     english: WidgetPod<Button>,
     russian: WidgetPod<Button>,
     contents: WidgetPod<Scroll<Sheet>>,
@@ -1344,7 +1363,8 @@ impl Widget for HelpRoot {
     ) {
         let buttons = [&self.back, &self.forward, &self.english, &self.russian];
         let target = ctx.target();
-        let opens = target == self.links || buttons.map(WidgetPod::id).contains(&target);
+        let web = self.web.as_ref().is_some_and(|web| web.id() == target);
+        let opens = target == self.links || web || buttons.map(WidgetPod::id).contains(&target);
         if matches!(event, PointerEvent::Up(_)) && opens && ctx.has_focus_target() {
             ctx.resign_focus();
         }
@@ -1356,6 +1376,9 @@ impl Widget for HelpRoot {
         ctx.register_child(&mut self.search);
         ctx.register_child(&mut self.smaller);
         ctx.register_child(&mut self.larger);
+        if let Some(web) = &mut self.web {
+            ctx.register_child(web);
+        }
         ctx.register_child(&mut self.english);
         ctx.register_child(&mut self.russian);
         ctx.register_child(&mut self.contents);
@@ -1396,6 +1419,16 @@ impl Widget for HelpRoot {
         button(ctx, &mut self.russian, right);
         let right = right - PAIR - english;
         button(ctx, &mut self.english, right);
+        let right = match &mut self.web {
+            Some(web) => {
+                let fit = ctx.compute_size(web, SizeDef::fit(room), room.into());
+                let x = right - GAP - fit.width;
+                ctx.run_layout(web, fit);
+                ctx.place_child(web, Point::new(x, (BAR - fit.height) / 2.0));
+                x
+            }
+            None => right,
+        };
         let larger = right - GAP - BUTTON;
         let right = larger - PAIR - BUTTON;
         for (pod, x) in [(&mut self.smaller, right), (&mut self.larger, larger)] {
@@ -1437,20 +1470,24 @@ impl Widget for HelpRoot {
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
 
     fn children_ids(&self) -> ChildrenIds {
-        // In the order Tab follows: back, forward, the search field, smaller, larger, EN, RU.
-        ChildrenIds::from_slice(
-            &[
-                self.back.id(),
-                self.forward.id(),
-                self.search.id(),
-                self.smaller.id(),
-                self.larger.id(),
-                self.english.id(),
-                self.russian.id(),
-                self.contents.id(),
-                self.page.id(),
-            ][..],
-        )
+        // In the order Tab follows: back, forward, the search field, smaller, larger, the link
+        // to the site, EN, RU.
+        let before = [
+            self.back.id(),
+            self.forward.id(),
+            self.search.id(),
+            self.smaller.id(),
+            self.larger.id(),
+        ];
+        let after = [
+            self.english.id(),
+            self.russian.id(),
+            self.contents.id(),
+            self.page.id(),
+        ];
+        let web = self.web.as_ref().map(WidgetPod::id);
+        let ids: Vec<WidgetId> = before.into_iter().chain(web).chain(after).collect();
+        ChildrenIds::from_slice(&ids)
     }
 
     fn make_trace_span(&self, id: WidgetId) -> Span {
@@ -1472,6 +1509,8 @@ pub(crate) struct State {
     platform: Platform,
     app: String,
     since: Option<u32>,
+    /// The program's site and the link to it in the bar.
+    site: Option<(&'static str, WidgetId)>,
     /// The page shown, the pages behind and ahead of it.
     page: String,
     behind: Vec<String>,
@@ -1497,6 +1536,8 @@ pub(crate) struct Made {
     pub help: &'static Help,
     pub app: String,
     pub since: Option<u32>,
+    /// The program's site ([`crate::Identity::site`]); none: no link to the help there.
+    pub site: Option<&'static str>,
     pub platform: Platform,
     pub runner: Runner,
     pub cache: Cache,
@@ -1567,6 +1608,11 @@ pub(crate) fn root(
     let page = Sheet::new(String::new(), Role::Document);
     let contents = Sheet::new(String::new(), Role::Navigation);
     let contents = NewWidget::new(contents).with_tag(CONTENTS_SHEET);
+    let web = made.site.map(|site| {
+        let start = ifpdf_view_help::site::web_address(site, START, language.tag());
+        let link = Link::new(&text(texts, &language, "help-web"), start);
+        NewWidget::new(link).with_tag(WEB).to_pod()
+    });
     let root = HelpRoot {
         size: 1.0,
         back: button(text(texts, &language, "help-back"), BACK),
@@ -1574,6 +1620,7 @@ pub(crate) fn root(
         search: search.with_tag(SEARCH_FIELD).to_pod(),
         smaller: icon(SMALLER_ICON, SMALLER),
         larger: icon(LARGER_ICON, LARGER),
+        web,
         english: button("EN".to_string(), ENGLISH),
         russian: button("RU".to_string(), RUSSIAN),
         links: contents.id(),
@@ -1589,7 +1636,9 @@ pub(crate) fn root(
         (root.smaller.id(), HelpTextStep::Smaller),
         (root.larger.id(), HelpTextStep::Larger),
     ];
+    let site = made.site.zip(root.web.as_ref().map(WidgetPod::id));
     let state = State {
+        site,
         buttons,
         sizes,
         help: made.help,
@@ -1804,6 +1853,12 @@ fn show(
         tree.edit(tag, |mut button| {
             IconButton::set(&mut button, title, enabled)
         });
+    }
+    if let Some((site, _)) = state.site {
+        let page = Some(state.page.as_str());
+        let address = site_address(state.help, &state.offer, site, page, &language);
+        let words = text(texts, &language, "help-web");
+        tree.edit(WEB, |mut link| Link::set(&mut link, words, address));
     }
     let russian = language.tag() == "ru";
     for (tag, current) in [(ENGLISH, !russian), (RUSSIAN, russian)] {
@@ -2067,6 +2122,17 @@ pub(crate) fn ask_size(state: &State, step: HelpTextStep) -> Option<Invocation> 
     })
 }
 
+/// The address the link to the site opens, if `action` of `widget` is its press: that of the page
+/// shown, in the window's language.
+pub(crate) fn web(state: &State, (widget, action): (WidgetId, &ErasedAction)) -> Option<String> {
+    let (site, link) = state.site?;
+    let pressed = widget == link && action.is::<ButtonPress>();
+    pressed.then(|| {
+        let page = Some(state.page.as_str());
+        site_address(state.help, &state.offer, site, page, &state.language)
+    })
+}
+
 /// What a key of the window's own ([`key`]) asks further.
 pub(crate) struct Own {
     /// The text to put on the clipboard.
@@ -2205,7 +2271,7 @@ mod tests {
     use std::time::Instant;
 
     use ifpdf_view_commands::{
-        Button, HELP_TEXT_SIZE, Invocation, Language, Platform, Registrar, ViewExtension,
+        Button, HELP_TEXT_SIZE, Invocation, Language, Offer, Platform, Registrar, ViewExtension,
     };
     use ifpdf_view_help::{Help, Span as Run};
     use masonry::accesskit::{Role, TreeId};
@@ -2224,7 +2290,8 @@ mod tests {
     use super::{
         BACK, BAR, CELL, CONTENTS_SCROLL, CONTENTS_SHEET, ENGLISH, FORWARD, HEADING_SIZE, HelpRoot,
         INDENT, Item, LARGER, MARGIN, Made, Of, Open, PAGE, PAGE_SCROLL, RUSSIAN, SEARCH_FIELD,
-        SMALLER, Sheet, Shown, State, TEXT_SIZE, act, baseline, go, key, refresh, root, show, text,
+        SMALLER, Sheet, Shown, State, TEXT_SIZE, WEB, act, baseline, go, key, refresh, root, show,
+        site_address, text, web,
     };
     use crate::help_pictures::{Asked, Cache, Runner};
     use crate::scene::Picture;
@@ -2244,6 +2311,9 @@ mod tests {
             self.edit_widget(tag, f)
         }
     }
+
+    /// The site the test windows have.
+    const SITE: &str = "https://ifpdf.app";
 
     /// The fixture tree of `tests/fixtures/help`: a page of every block kind and a page under it.
     fn fixture() -> &'static Help {
@@ -2290,6 +2360,11 @@ mod tests {
     /// The page of every block kind, English, Linux, 900 × 600; its picture kept, so its two
     /// callouts' badges stand at their points.
     fn pictured() -> TestHarness<HelpRoot> {
+        pictured_with().1
+    }
+
+    /// [`pictured`], with the program and the window's state.
+    fn pictured_with() -> (Shell, TestHarness<HelpRoot>, State) {
         let mut registrar = Registrar::new();
         registrar
             .add(&ViewExtension)
@@ -2307,6 +2382,7 @@ mod tests {
             help: fixture(),
             app: "ifPDF View".to_string(),
             since: None,
+            site: Some(SITE),
             platform: Platform::Linux,
             runner: Runner::new(Box::new(|_, _| Err("not drawn in the test".to_string()))),
             cache,
@@ -2330,7 +2406,7 @@ mod tests {
             1.0,
         );
         assert_eq!(state.page, "blocks", "the page covering the tool");
-        harness
+        (shell, harness, state)
     }
 
     /// the page as it opens.
@@ -2365,6 +2441,16 @@ mod tests {
         help: &'static Help,
         size: (u32, u32),
     ) -> (TestHarness<HelpRoot>, State) {
+        window_of(shell, help, size, Some(SITE))
+    }
+
+    /// [`window`] of a program with `site`.
+    fn window_of(
+        shell: &Shell,
+        help: &'static Help,
+        size: (u32, u32),
+        site: Option<&'static str>,
+    ) -> (TestHarness<HelpRoot>, State) {
         let mut cache = Cache::new(None, None);
         let asked = Asked {
             scene: "two-callouts".to_string(),
@@ -2376,6 +2462,7 @@ mod tests {
             help,
             app: "ifPDF View".to_string(),
             since: None,
+            site,
             platform: Platform::Linux,
             runner: Runner::new(Box::new(|_, _| Err("not drawn in the test".to_string()))),
             cache,
@@ -2734,9 +2821,9 @@ mod tests {
         assert_eq!(larger, Some(110));
 
         resize(&mut shell, (&mut harness, &mut state), 110);
-        let [smaller, english] = [
+        let [smaller, web] = [
             harness.get_widget(SMALLER).id(),
-            harness.get_widget(ENGLISH).id(),
+            harness.get_widget(WEB).id(),
         ];
         harness.mouse_move_to_unchecked(SEARCH_FIELD);
         harness.mouse_button_press(Some(PointerButton::Primary));
@@ -2749,7 +2836,7 @@ mod tests {
         assert_eq!(press(&shell, &mut harness, &mut state, LARGER), None);
         harness.focus_on(SMALLER);
         harness.press_tab_key(false);
-        assert_eq!(focused(&harness), Some(english), "Tab over the disabled");
+        assert_eq!(focused(&harness), Some(web), "Tab over the disabled");
 
         let names = |harness: &mut TestHarness<HelpRoot>| {
             harness.redraw();
@@ -2791,6 +2878,7 @@ mod tests {
             help: fixture(),
             app: "ifPDF View".to_string(),
             since: None,
+            site: Some(SITE),
             platform: Platform::Linux,
             runner: Runner::new(Box::new(|_, _| Err("not drawn in the test".to_string()))),
             cache: Cache::new(None, None),
@@ -2903,6 +2991,7 @@ mod tests {
                 help,
                 app: "ifPDF View".to_string(),
                 since: None,
+                site: Some(SITE),
                 platform: Platform::Linux,
                 runner: Runner::new(Box::new(|_, _| Err("not drawn in the test".to_string()))),
                 cache: Cache::new(None, None),
@@ -3508,5 +3597,64 @@ mod tests {
         harness.animate_ms(20);
         let offset = harness.edit_widget(PAGE_SCROLL, |scroll| scroll.widget.offset());
         assert!(offset < 60.0, "{offset}");
+    }
+
+    /// The action of a press on the widget of `tag`, and whose it is.
+    fn pressed<W: Widget>(
+        harness: &mut TestHarness<HelpRoot>,
+        tag: WidgetTag<W>,
+    ) -> (ErasedAction, masonry::core::WidgetId) {
+        let at = harness.get_widget(tag).ctx().bounding_box().center();
+        harness.mouse_move(at);
+        press_at(harness, at, Button::Primary, false, 1);
+        harness.pop_action_erased().expect("a press")
+    }
+
+    /// a press of the link to the site asks for the page shown in the window's language,
+    /// not the interface's, which stays English.
+    #[test]
+    fn the_link_to_the_site_asks_in_the_windows_language() {
+        let shell = shell();
+        let (mut harness, mut state) = blocks(&shell, (1000, 700));
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        let (action, id) = pressed(&mut harness, RUSSIAN);
+        act(&mut harness, &mut state, registrar, texts, (id, &action));
+        let (action, id) = pressed(&mut harness, WEB);
+        assert_eq!(
+            web(&state, (id, &action)).as_deref(),
+            Some("https://ifpdf.app/ru/view/help/blocks")
+        );
+        assert_eq!(shell.session().language().tag(), "en");
+    }
+
+    /// the bar with the link to the site, the window in Russian.
+    #[test]
+    fn help_3_russian() {
+        let (shell, mut harness, mut state) = pictured_with();
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        let (action, id) = pressed(&mut harness, RUSSIAN);
+        act(&mut harness, &mut state, registrar, texts, (id, &action));
+        harness.mouse_move((0.0, 599.0));
+        assert_render_snapshot!(harness, "help_3_russian");
+    }
+
+    /// a program without a site has no link in the bar, so nothing to press.
+    #[test]
+    fn no_site_no_link_to_it() {
+        let shell = shell();
+        let (mut harness, state) = window_of(&shell, fixture(), (1000, 700), None);
+        assert!(harness.render_root().get_widget_with_tag(WEB).is_none());
+        assert!(state.site.is_none());
+    }
+
+    /// `help.site` takes a page as `help.show` does: one the help has not opens the start
+    /// page, as the Help window does with it.
+    #[test]
+    fn a_page_the_help_has_not_is_the_start_page_on_the_site() {
+        let help = Help::builtin();
+        let (offer, english) = (Offer::default(), Language::new("en"));
+        let address = |of| site_address(help, &offer, SITE, of, &english);
+        assert_eq!(help.target("no-such-page", &offer), ifpdf_view_help::START);
+        assert_eq!(address(Some("no-such-page")), address(None));
     }
 }

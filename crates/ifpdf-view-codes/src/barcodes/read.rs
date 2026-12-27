@@ -3,8 +3,9 @@
 //! What a guest tells of a code besides, it keeps
 //! beside the record ([`super::Beside`]). Of the engine nothing is asked here.
 
+pub use ifpdf_view_barcodes::{AROUND, both};
 use ifpdf_view_barcodes::{
-    Answer, Bits, Code, Page, Place, Type, Verdict, read, read_turned, reversed, together,
+    Answer, Bits, Code, Page, Place, Type, Verdict, read, read_turned, reversed, within,
 };
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -15,9 +16,6 @@ pub const PPI: [u32; 3] = [300, 200, 150];
 
 /// The most second looks of a page.
 pub const LOOKS: usize = 40;
-
-/// What a second look draws around its place, in millimeters.
-pub const AROUND: f64 = 3.0;
 
 pub const MM: f64 = 25.4;
 
@@ -37,20 +35,6 @@ impl PlateRead {
         }
         std::borrow::Cow::Owned(both(self.answer.clone(), self.turned.clone()))
     }
-}
-
-/// A straight and a turned reading of one area as one answer:
-/// a turned code the same as a straight one is dropped, a straight reading at a slant
-/// taking its corners.
-///
-///
-pub fn both(mut answer: Answer, turned: Answer) -> Answer {
-    answer.places.extend(turned.places);
-    answer.cut.extend(turned.cut);
-    together(&mut answer.codes, turned.codes);
-    together(&mut answer.held, turned.held);
-    answer.turned.clear();
-    answer
 }
 
 /// A place due for its second look, on one plate or several, in pixels of the search.
@@ -104,7 +88,7 @@ impl Due {
             .map_or_else(|| upright(rect), |place| place.corners)
     }
 
-    /// What its look draws, in pixels at its resolution: the place and 3 mm around; a turned
+    /// What its look draws, in pixels at its resolution: the place and `AROUND`; a turned
     /// place's upright area (`Place::look`). `ppi`: the search's.
     pub fn area(&self, ppi: u32) -> [f64; 4] {
         match &self.turned {
@@ -274,9 +258,13 @@ impl AreaRead {
 
     /// The second look that gives the answer for a place of a plate.
     pub fn look_at(&self, plate: &str, rect: [f64; 4]) -> Option<&Look> {
-        self.looks
-            .iter()
-            .find(|look| look.plate == plate && one_place(look.place, rect))
+        self.look_on(plate, &Ground::upright(rect))
+    }
+
+    /// The second look that gives the answer for what stands at `ground` of a plate.
+    fn look_on(&self, plate: &str, ground: &Ground) -> Option<&Look> {
+        (self.looks.iter())
+            .find(|look| look.plate == plate && Ground::of(&look.corners).is_at(ground))
     }
 
     /// Whether a second look somewhere on the page has read the same: a sheet of equal labels
@@ -300,7 +288,9 @@ impl AreaRead {
                     .within
                     .is_none_or(|within| holds(within, middle(place.rect)));
                 if !counts
-                    || self.look_at(&plate.name, place.rect).is_some()
+                    || self
+                        .look_on(&plate.name, &Ground::of(&place.corners))
+                        .is_some()
                     || self.confirmed(place)
                 {
                     continue;
@@ -335,7 +325,7 @@ impl AreaRead {
         let counts = |rect: [f64; 4]| self.within.is_none_or(|within| holds(within, middle(rect)));
         for of in self.plates.iter().filter(|p| asked.contains(&p.name)) {
             let (name, answer) = (&of.name, of.both());
-            let looked = |rect: [f64; 4]| self.look_at(name, rect).is_some();
+            let looked = |ground: Ground| self.look_on(name, &ground).is_some();
             if self.within.is_some() {
                 let cut = answer.cut.iter().filter(|cut| cut.told);
                 unread.extend((cut.map(|cut| cut.rect).filter(|rect| counts(*rect))).map(upright));
@@ -348,31 +338,50 @@ impl AreaRead {
                     name: name.clone(),
                     gaps: code.light,
                 };
-                match codes.iter_mut().find(|(known, _)| known.same(code)) {
-                    Some((_, inks)) if inks.iter().any(|known| known.name == ink.name) => {}
-                    Some((_, inks)) => inks.push(ink),
-                    None => codes.push((code.clone(), vec![ink])),
+                // The first that it joins takes in the others, slivers of one code, and their inks.
+                let mut one: Vec<usize> = Vec::new();
+                for (index, (known, _)) in codes.iter_mut().enumerate() {
+                    if known.join(code) {
+                        one.push(index);
+                    }
+                }
+                let Some((first, others)) = one.split_first() else {
+                    codes.push((code.clone(), vec![ink]));
+                    return;
+                };
+                let mut inks = vec![ink];
+                for index in others.iter().rev() {
+                    inks.extend(codes.remove(*index).1);
+                }
+                if let Some((_, own)) = codes.get_mut(*first) {
+                    for ink in inks {
+                        if !own.iter().any(|known| known.name == ink.name) {
+                            own.push(ink);
+                        }
+                    }
                 }
             };
             for code in &answer.codes {
-                if !looked(code.rect()) {
+                if !looked(Ground::of_code(code)) {
                     add(code);
                 }
             }
             for place in &answer.places {
                 match &place.read {
-                    _ if looked(place.rect) => {}
+                    _ if looked(Ground::of(&place.corners)) => {}
                     Some(read) if self.confirmed(place) => add(read),
                     _ if told && place.told && counts(place.rect) => unread.push(place.corners),
                     _ => {}
                 }
             }
             for look in self.looks.iter().filter(|look| look.plate == *name) {
-                let here = |code: &&Code| one_place(look.place, code.rect());
+                let ground = Ground::of(&look.corners);
+                let here = |code: &&Code| ground.is_at(&Ground::of_code(code));
                 let mut read = look.answer.codes.iter().filter(here).peekable();
                 // Nothing read there: told if the look finds the place again, for a halftone
                 // rarely looks like a code at both resolutions.
-                let again = |place: &Place| meet(look.place, place.rect);
+                // By rectangles: a turned place's look reads its own candidate alone.
+                let again = |place: &Place| meet(ground.rect, around(&place.corners));
                 if read.peek().is_none()
                     && look.told
                     && counts(look.place)
@@ -384,30 +393,78 @@ impl AreaRead {
             }
         }
         // A stretch of a code that looks like a shorter one, read on another plate.
-        let rects: Vec<([f64; 4], usize)> = codes
+        let grounds: Vec<(Ground, usize)> = codes
             .iter()
-            .map(|(code, _)| (code.rect(), code.text.len()))
+            .map(|(code, _)| (Ground::of_code(code), code.text.len()))
             .collect();
         let mut index = 0;
         codes.retain(|(code, _)| {
             let own = index;
             index += 1;
             let at = middle(code.rect());
-            !rects.iter().enumerate().any(|(other, (rect, length))| {
-                other != own && *length > code.text.len() && holds(*rect, at)
+            !grounds.iter().enumerate().any(|(other, (ground, length))| {
+                other != own && *length > code.text.len() && ground.holds(at)
             })
         });
-        let mut places: Vec<Corners> = Vec::new();
-        for corners in unread {
-            let rect = around(&corners);
-            if !rects.iter().any(|(code, _)| one_place(*code, rect))
-                && !places.iter().any(|known| one_place(around(known), rect))
-            {
-                places.push(corners);
-            }
-        }
-        (codes, places)
+        let read: Vec<Ground> = grounds.into_iter().map(|(ground, _)| ground).collect();
+        (codes, not_read(&read, unread))
     }
+}
+
+/// What a code or a place covers, by which it is told whether two are one: its rectangle, or where
+/// it stands at an angle its own corners, for the rectangle around them holds its neighbors.
+pub(super) struct Ground {
+    rect: [f64; 4],
+    turned: Option<Corners>,
+}
+
+impl Ground {
+    fn upright(rect: [f64; 4]) -> Ground {
+        Ground { rect, turned: None }
+    }
+
+    /// Of a place's corners: a straight place's are its rectangle's.
+    fn of(corners: &Corners) -> Ground {
+        let rect = around(corners);
+        Ground {
+            rect,
+            turned: (*corners != upright(rect)).then_some(*corners),
+        }
+    }
+
+    /// Of a code: a straight reading's corners may slant, and its turn is a quarter turn.
+    pub(super) fn of_code(code: &Code) -> Ground {
+        Ground {
+            rect: code.rect(),
+            turned: (!code.turn().is_multiple_of(90)).then_some(code.corners),
+        }
+    }
+
+    fn holds(&self, point: [f64; 2]) -> bool {
+        match &self.turned {
+            Some(corners) => within(corners, 0.0, point),
+            None => holds(self.rect, point),
+        }
+    }
+
+    /// Whether both are one place: the middle of one lies in the other.
+    fn is_at(&self, other: &Ground) -> bool {
+        self.holds(middle(other.rect)) || other.holds(middle(self.rect))
+    }
+}
+
+/// The places of `unread`, each once, that are none of the codes `read`.
+pub(super) fn not_read(read: &[Ground], unread: Vec<Corners>) -> Vec<Corners> {
+    let mut places: Vec<Corners> = Vec::new();
+    for corners in unread {
+        let ground = Ground::of(&corners);
+        if !read.iter().any(|code| code.is_at(&ground))
+            && !places.iter().any(|known| Ground::of(known).is_at(&ground))
+        {
+            places.push(corners);
+        }
+    }
+    places
 }
 
 /// What a frame's job reads.

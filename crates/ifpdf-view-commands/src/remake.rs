@@ -1,7 +1,8 @@
 //! The documents of an extension that makes PDFs, made anew by its new settings:
 //! which
 //! windows open again, and what goes with a window from one opening to the next. What the person set
-//! goes to the new document as it is installed, by [`crate::View::made_anew`].
+//! goes to the new document as it is installed, by [`crate::View::made_anew`]; the number the ways of
+//! the inks are drawn from goes with the document itself.
 
 use super::{Open, Session, Source, WindowId};
 use crate::guest::Format;

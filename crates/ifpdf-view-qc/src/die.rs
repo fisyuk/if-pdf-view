@@ -11,15 +11,18 @@
 //!   component is no carton by itself.
 //! - A window's own face is dropped, for a plotter cuts every ring it is given: a face with no
 //!   hole whose outline is a hole of another. A ring that holds other faces is no window, and the
-//!   faces in it are kept. The sheet's face is dropped too, the sheet's edge being drawn in the
-//!   ink: it encloses every other face and holds more than windows. So the cut follows the cartons
-//!   on the sheet.
+//!   faces in it are kept.
+//! - A face that encloses every other one and holds more than windows is the sheet's, the sheet's
+//!   edge being drawn in the ink, or the die's own, a window of it holding a line of its own. The
+//!   area tells: with over half of its outline in its holes it is the sheet's and is dropped, so
+//!   that the cut follows the cartons on the sheet; else it is the cut, alone, and what stands in
+//!   its holes goes with them.
 
 use std::fmt;
 
 use ifpdf_geometry::{Options, PageGeometry, Ring};
 use ifpdf_host::Cancel;
-use ifpdf_view_shapes::geom::{Bbox, UnionFind, point_in_ring};
+use ifpdf_view_shapes::geom::{Bbox, UnionFind, point_in_ring, signed_area};
 use ifpdf_view_shapes::{Graph, Path, Point, Polygon, Segment, ShapeError, Side};
 
 /// The tolerance the die's curves are flattened to, in points: a third of a pixel at 4608 ppi.
@@ -204,7 +207,8 @@ fn faces_of(graph: Graph) -> Vec<DieFace> {
         .collect()
 }
 
-/// The faces less the sheet's face and each window's own face.
+/// The faces less the sheet's face and each window's own face; a die's face around all the others
+/// alone, where they stand in its windows.
 fn drop_windows(faces: Vec<DieFace>) -> Vec<DieFace> {
     let boxed: Vec<(&DieFace, Bbox)> = (faces.iter())
         .map(|face| (face, Bbox::of_points(&face.outline.0)))
@@ -233,6 +237,13 @@ fn drop_windows(faces: Vec<DieFace>) -> Vec<DieFace> {
     let sheet = (boxed.iter().enumerate()).position(|(index, (face, _))| {
         face.holes.iter().any(|hole| own(hole).is_none()) && encloses(index, face)
     });
+    if let Some((face, _)) = sheet.and_then(|index| boxed.get(index)) {
+        let area = |ring: &Polygon| signed_area(&ring.0).abs();
+        let holes: f64 = face.holes.iter().map(area).sum();
+        if 2.0 * holes <= area(&face.outline) {
+            return vec![(*face).clone()];
+        }
+    }
     let mut dropped: Vec<usize> = sheet.into_iter().collect();
     for (index, (face, _)) in boxed.iter().enumerate() {
         if Some(index) != sheet {
@@ -456,6 +467,37 @@ mod tests {
             (cut.faces.iter()).all(|face| face.outline.0.iter().all(|p| !corners.contains(&p.x))),
             "the sheet's ring is no outline: {cut:?}"
         );
+    }
+
+    /// a label whose window holds a ring is no sheet, with one window and with two.
+    #[test]
+    fn a_label_whose_window_holds_a_ring_is_cut_with_its_windows_out() {
+        let (label, ring) = ([0.0, 0.0, 170.0, 113.0], [58.0, 48.0, 62.0, 52.0]);
+        let windows = [[50.0, 40.0, 70.0, 60.0], [100.0, 40.0, 120.0, 60.0]];
+        for count in [1, 2] {
+            let windows = &windows[..count];
+            let lines: Vec<Path> = [label, ring]
+                .iter()
+                .chain(windows)
+                .map(|&[l, b, r, t]| rectangle(l, b, r, t))
+                .collect();
+            let graph = graph_of(&lines).expect("the lines bound faces");
+            let cut = DieCut {
+                faces: drop_windows(faces_of(graph)),
+                bounds: None,
+            };
+            assert_eq!(cut.faces.len(), 1, "{count}: {cut:?}");
+            let outline = area(&cut.faces[0].outline);
+            assert!((outline - 170.0 * 113.0).abs() < 1e-6, "{count}: {outline}");
+            let at = |x, y| holds(&cut, Point { x, y });
+            assert!(!at(60.0, 50.0), "{count}: the ring's middle");
+            assert!(!at(54.0, 50.0), "{count}: between the ring and the window");
+            assert!(at(45.0, 50.0), "{count}: beside the window");
+            for &[l, b, r, t] in windows {
+                let middle = [f64::midpoint(l, r), f64::midpoint(b, t)];
+                assert!(!at(middle[0], middle[1]), "{count}: a window's middle");
+            }
+        }
     }
 
     /// A line and a triangle that pass each other nearer than the snap: their rings overlap, and

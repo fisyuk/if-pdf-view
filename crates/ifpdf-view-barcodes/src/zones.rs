@@ -28,6 +28,15 @@ const COHERENT: f64 = 0.95;
 
 
 const TURNED: f64 = 0.85;
+/// The side of the sums of pixels on which a square that fails by Scharr's kernel on its pixels is
+/// asked again: at two pixels a module the steps of the pixels themselves, some two pixels long,
+/// spoil the agreement (0.5 to 0.8 in a code of 0.13 mm); on the sums it keeps 0.9 and more. Sums of
+/// 3 × 3 leave 0.68, of 7 × 7 they eat the bars.
+const SMOOTH: usize = 5;
+/// The part of a turned zone's squares at the full density from which it is a candidate at once:
+/// one of `1 / FULL`. A table's rules are thin everywhere, a thin code has dense squares among its
+/// closed ones; a coarse code has none, so a zone under it is asked upright (`find::read`).
+const FULL: usize = 4;
 /// Scharr's kernel sums 16 across and down; its square, twice at an edge, over the 4 of a window
 /// of 2 × 2: the tensor at the scale of the windows'.
 const SCHARR: f64 = 128.0;
@@ -46,7 +55,7 @@ const ALIKE: f64 = 20.0;
 
 
 pub(crate) const STRAIGHT: f64 = 2.0;
-/// The largest zone, grown, in square millimeters: twice the largest code it serves.
+/// The largest zone, grown by a square, in square millimeters: twice the largest code it serves.
 const LARGEST: f64 = 6000.0;
 /// The least module of a code the zones serve, in millimeters.
 /// A module gives an edge at most, so a line across a code has at most its length
@@ -87,6 +96,14 @@ impl Tensor {
         self.xy += other.xy;
     }
 
+    fn scaled(&self, by: f64) -> Tensor {
+        Tensor {
+            xx: self.xx * by,
+            yy: self.yy * by,
+            xy: self.xy * by,
+        }
+    }
+
     /// The larger eigenvalue and the coherence, `r / (Jxx + Jyy)`.
     fn eigen(&self) -> (f64, f64) {
         let trace = self.xx + self.yy;
@@ -117,6 +134,29 @@ struct Square {
     /// Coherent but under the density: a square at a code's end that the code covers in part.
     /// It counts only beside a square of a zone, across its bars.
     weak: bool,
+    /// Whether it has the full density.
+    full: bool,
+    /// Whether it counts for a turned zone alone, by its looser bounds: half the density, or the
+    /// agreement of sums of pixels.
+    loose: bool,
+}
+
+/// What the zones of an area give.
+#[derive(Default)]
+pub(crate) struct Zones {
+    /// The places of those that may hold a code read straight.
+    pub places: Vec<Place>,
+    /// Those at an angle.
+    pub turned: Vec<Turned>,
+    /// Those at an angle that are candidates only where their upright bits show a code.
+    pub asked: Vec<Asked>,
+}
+
+/// A zone at an angle with few squares at the full density: a coarse code, or a table's rules.
+pub(crate) struct Asked {
+    pub zone: Turned,
+    /// Whether its squares without the loose ones make a zone alone.
+    pub firm: bool,
 }
 
 /// Squares of one direction, joined.
@@ -133,24 +173,25 @@ pub(crate) fn side(mm: f64) -> u32 {
     cells * CELL
 }
 
-/// The places of the zones of the area that may hold a linear code read straight, and the zones
-/// at an angle, `found` its codes and matrix codes so far. `None`: stopped.
-pub(crate) fn zones(
-    field: &Field<'_>,
-    found: &Answer,
-    stop: &dyn Fn() -> bool,
-) -> Option<(Vec<Place>, Vec<Turned>)> {
+/// The zones of the area, `found` its codes and matrix codes so far. `None`: stopped.
+pub(crate) fn zones(field: &Field<'_>, found: &Answer, stop: &dyn Fn() -> bool) -> Option<Zones> {
     let side = side(field.mm);
     let (squares, aslant) = squares(field, found, side, stop)?;
     let mut zones = join(&squares);
     ends(&squares, &mut zones);
-    let (mut places, mut turned) = (Vec::new(), Vec::new());
+    let mut out = Zones::default();
     // The squares of the zones at an angle, joined again with those by Scharr's kernel: a code at
-    // an angle near 45° has squares of both.
+    // an angle near 45° has squares of both. With them the weak ones at an angle that no zone took.
     let mut aslant = aslant;
+    let mut free = vec![true; squares.len()];
     for zone in &zones {
+        for index in &zone.squares {
+            if let Some(free) = free.get_mut(*index) {
+                *free = false;
+            }
+        }
         if near_quarter(zone.tensor.direction()) {
-            places.extend(place(field, &squares, zone, side));
+            out.places.extend(place(field, &squares, zone, side));
             continue;
         }
         let taken = zone.squares.iter().filter_map(|index| squares.get(*index));
@@ -159,12 +200,40 @@ pub(crate) fn zones(
             ..*square
         }));
     }
+    let weak = (squares.iter().zip(&free))
+        .filter(|(square, free)| **free && square.weak && !near_quarter(square.tensor.direction()));
+    aslant.extend(weak.map(|(square, _)| Square {
+        weak: false,
+        loose: true,
+        ..*square
+    }));
     for zone in &join(&aslant) {
-        if !near_quarter(zone.tensor.direction()) {
-            turned.extend(self::turned(field, &aslant, zone, side));
+        if near_quarter(zone.tensor.direction()) {
+            continue;
         }
+        let Some(whole) = turned(field, &aslant, zone, side) else {
+            continue;
+        };
+        let of = |index: &usize| aslant.get(*index);
+        let full = zone.squares.iter().filter_map(of).filter(|one| one.full);
+        if full.count() * FULL >= zone.squares.len() {
+            out.turned.push(whole);
+            continue;
+        }
+        let mut firm: Option<Zone> = None;
+        for index in &zone.squares {
+            let Some(square) = of(index).filter(|square| !square.loose) else {
+                continue;
+            };
+            firm.get_or_insert_with(|| Zone::at(square.at))
+                .add(*index, square);
+        }
+        let firm = firm.is_some_and(|zone| {
+            !near_quarter(zone.tensor.direction()) && turned(field, &aslant, &zone, side).is_some()
+        });
+        out.asked.push(Asked { zone: whole, firm });
     }
-    Some((places, turned))
+    Some(out)
 }
 
 /// Whether a direction lies within `STRAIGHT` of upright or of a quarter turn.
@@ -174,8 +243,8 @@ fn near_quarter(direction: f64) -> bool {
 }
 
 /// The squares of the area that pass the cascade, on the page's grid of squares of `side` pixels;
-/// and those that fail the coherence of the windows of 2 × 2 and pass by Scharr's kernel, beyond
-/// `STRAIGHT` from a quarter turn.
+/// and those that fail the coherence of the windows of 2 × 2 and pass by Scharr's kernel, on the
+/// pixels or on their sums, beyond `STRAIGHT` from a quarter turn.
 fn squares(
     field: &Field<'_>,
     found: &Answer,
@@ -211,13 +280,15 @@ fn squares(
         words: vec![0; words as usize * (side as usize + 1)],
         stride: words as usize,
     };
+    let from = columns.start * side;
+    let mut smooth = Smooth::new((columns.end * side - from) as usize, side as usize);
     for row in rows {
         // A band at a time: the stop flag is asked at each.
         if stop() {
             return None;
         }
         let top = row * side;
-        let mut filled = false;
+        let (mut filled, mut smoothed) = (false, false);
         for column in columns.clone() {
             let left = column * side;
             let rect = [left, top, left + side, top + side];
@@ -252,12 +323,38 @@ fn squares(
                 // Stage 3, for a turned zone alone: the tensor by Scharr's kernel.
                 let tensor = scharr(field.bits, [left, top], side);
                 let (lambda, coherence) = tensor.eigen();
-                if coherence >= TURNED && lambda >= least && !near_quarter(tensor.direction()) {
+                let at_angle = |coherence: f64, tensor: &Tensor| {
+                    coherence >= TURNED && !near_quarter(tensor.direction())
+                };
+                let square = Square {
+                    at: [column, row],
+                    tensor,
+                    edges: lambda / (4.0 * windows),
+                    weak: false,
+                    full: lambda >= least,
+                    loose: false,
+                };
+                if lambda >= least && at_angle(coherence, &tensor) {
+                    aslant.push(square);
+                    continue;
+                }
+                // Stage 4: the direction and its agreement on the sums of pixels, the density on
+                // the pixels still.
+                if lambda < floor {
+                    continue;
+                }
+                if !smoothed {
+                    smooth.fill(field.bits, [from, top]);
+                    smoothed = true;
+                }
+                let tensor = smooth.tensor((left - from) as usize);
+                let (over, coherence) = tensor.eigen();
+                if at_angle(coherence, &tensor) {
                     aslant.push(Square {
-                        at: [column, row],
-                        tensor,
-                        edges: lambda / (4.0 * windows),
-                        weak: false,
+                        // In the measure of the pixels, for the sum over a zone.
+                        tensor: tensor.scaled(lambda / over),
+                        loose: true,
+                        ..square
                     });
                 }
                 continue;
@@ -270,6 +367,8 @@ fn squares(
                 tensor,
                 edges: lambda / (4.0 * windows),
                 weak: lambda < least,
+                full: lambda >= least,
+                loose: false,
             });
         }
     }
@@ -332,6 +431,135 @@ fn scharr(bits: &Bits, [x, y]: [u32; 2], side: u32) -> Tensor {
     }
 }
 
+/// The eight bits of a byte as bytes of 0 and 1, the lowest first.
+fn spread(byte: u8) -> [u8; 8] {
+    // Its copies, each with one bit of its own; a byte that is not 0 gives its highest bit.
+    let own = (u64::from(byte) * 0x0101_0101_0101_0101) & 0x8040_2010_0804_0201;
+    (((own + 0x7F7F_7F7F_7F7F_7F7F) >> 7) & 0x0101_0101_0101_0101).to_le_bytes()
+}
+
+/// The sums of `SMOOTH` × `SMOOTH` pixels about every pixel of one row of squares and about those
+/// around it, a pixel each way, for Scharr's kernel on them: run down the columns and along the
+/// rows, all squares of the row at once.
+struct Smooth {
+    /// The pixels across and down, a pixel more on either side.
+    wide: usize,
+    high: usize,
+    /// Row by row.
+    sums: Vec<u8>,
+    /// The pixels the sums reach, the last `SMOOTH` rows of them in turn, and their sums down each
+    /// column.
+    rows: Vec<u8>,
+    down: Vec<u8>,
+}
+
+impl Smooth {
+    /// Of a row of squares of `side` pixels, `wide` pixels long.
+    fn new(wide: usize, side: usize) -> Smooth {
+        let (wide, high) = (wide + 2, side + 2);
+        let reach = wide + SMOOTH - 1;
+        Smooth {
+            wide,
+            high,
+            sums: vec![0; wide * high],
+            rows: vec![0; reach * SMOOTH],
+            down: vec![0; reach],
+        }
+    }
+
+    /// The sums of the row of squares whose first pixel is `[x, y]`.
+    fn fill(&mut self, bits: &Bits, [x, y]: [u32; 2]) {
+        let half = (SMOOTH / 2) as i64;
+        let reach = self.down.len();
+        let (left, top) = (i64::from(x) - 1 - half, i64::from(y) - 1 - half);
+        self.rows.fill(0);
+        self.down.fill(0);
+        for row in 0..self.high + SMOOTH - 1 {
+            let from = (row % SMOOTH) * reach;
+            let Some(line) = self.rows.get_mut(from..from + reach) else {
+                continue;
+            };
+            for (down, old) in self.down.iter_mut().zip(line.iter()) {
+                *down -= old;
+            }
+            for (at, many) in line.chunks_mut(56).enumerate() {
+                let bits = pixels(bits, top + row as i64, left + 56 * at as i64, 56);
+                let (eights, rest) = many.as_chunks_mut();
+                let mut bytes = bits.to_le_bytes().into_iter().map(spread);
+                for (eight, of) in eights.iter_mut().zip(&mut bytes) {
+                    *eight = of;
+                }
+                for (pixel, one) in rest.iter_mut().zip(bytes.next().into_iter().flatten()) {
+                    *pixel = one;
+                }
+            }
+            for (down, new) in self.down.iter_mut().zip(line.iter()) {
+                *down += new;
+            }
+            let Some(done) = (row + 1).checked_sub(SMOOTH) else {
+                continue;
+            };
+            let out = self.sums.get_mut(done * self.wide..(done + 1) * self.wide);
+            let out = out.unwrap_or_default();
+            out.fill(0);
+            // A pass for each of the `SMOOTH` columns: the compiler takes 16 pixels at once.
+            for shift in 0..SMOOTH {
+                let down = self.down.get(shift..).unwrap_or_default();
+                for (out, down) in out.iter_mut().zip(down) {
+                    *out += down;
+                }
+            }
+        }
+    }
+
+    /// The structure tensor by Scharr's kernel on the sums of the square `x` pixels along.
+    fn tensor(&self, x: usize) -> Tensor {
+        let side = self.high - 2;
+        // The columns left, at and right of every pixel of a row.
+        let line = |row: usize| {
+            [0, 1, 2].map(|shift| {
+                let from = row * self.wide + x + shift;
+                self.sums.get(from..from + side).unwrap_or_default()
+            })
+        };
+        let (mut xx, mut yy, mut xy) = (0i64, 0i64, 0i64);
+        for row in 0..side {
+            let ([a0, a1, a2], [b0, _, b2], [c0, c1, c2]) =
+                (line(row), line(row + 1), line(row + 2));
+            // Of one row they fit 32 bits: a gradient is at most 16 times the sum of a window.
+            let (mut own_xx, mut own_yy, mut own_xy) = (0i32, 0i32, 0i32);
+            let top = a0.iter().zip(a1).zip(a2);
+            let foot = c0.iter().zip(c1).zip(c2);
+            for ((((a0, a1), a2), (b0, b2)), ((c0, c1), c2)) in top.zip(b0.iter().zip(b2)).zip(foot)
+            {
+                let less = |one: &u8, other: &u8| i32::from(*one) - i32::from(*other);
+                let gx = 3 * (less(a2, a0) + less(c2, c0)) + 10 * less(b2, b0);
+                let gy = 3 * (less(c0, a0) + less(c2, a2)) + 10 * less(c1, a1);
+                own_xx += gx * gx;
+                own_yy += gy * gy;
+                own_xy += gx * gy;
+            }
+            xx += i64::from(own_xx);
+            yy += i64::from(own_yy);
+            xy += i64::from(own_xy);
+        }
+        Tensor {
+            xx: xx as f64,
+            yy: yy as f64,
+            xy: xy as f64,
+        }
+    }
+}
+
+/// The sums of `SMOOTH` × `SMOOTH` pixels about the pixels of the square of `side` pixels at
+/// `[x, y]` and about those around it, row by row.
+#[cfg(test)]
+pub(crate) fn smooth(bits: &Bits, at: [u32; 2], side: u32) -> Vec<u8> {
+    let mut smooth = Smooth::new(side as usize, side as usize);
+    smooth.fill(bits, at);
+    smooth.sums
+}
+
 /// The squares joined: neighbors on the grid of one direction, then zones of one direction whose
 /// rectangles, each grown by a square, touch or overlap. In a code of 0.13 mm a square where many
 /// spaces closed fails, and the code would fall in two parts, neither read.
@@ -348,12 +576,7 @@ fn join(squares: &[Square]) -> Vec<Zone> {
         if square.weak || taken.get(start).copied().unwrap_or(true) {
             continue;
         }
-        let [column, row] = square.at;
-        let mut zone = Zone {
-            squares: Vec::new(),
-            tensor: Tensor::default(),
-            rect: [column, row, column, row],
-        };
+        let mut zone = Zone::at(square.at);
         let mut open = vec![start];
         if let Some(taken) = taken.get_mut(start) {
             *taken = true;
@@ -469,6 +692,15 @@ fn ends(squares: &[Square], zones: &mut [Zone]) {
 }
 
 impl Zone {
+    /// One of no square yet, to begin at `[column, row]`.
+    fn at([column, row]: [u32; 2]) -> Zone {
+        Zone {
+            squares: Vec::new(),
+            tensor: Tensor::default(),
+            rect: [column, row, column, row],
+        }
+    }
+
     fn add(&mut self, index: usize, square: &Square) {
         let [column, row] = square.at;
         self.squares.push(index);
@@ -584,15 +816,16 @@ fn turned(field: &Field<'_>, squares: &[Square], zone: &Zone, side: u32) -> Opti
     if edges < EDGES * along.len() as f64 {
         return None;
     }
+    let [wide, long] = [high[0] - low[0], high[1] - low[1]];
+    if (wide + 2.0 * side) * (long + 2.0 * side) > LARGEST * field.mm * field.mm {
+        return None;
+    }
     // Across its bars by a quarter of its length, two squares at least: at 45° a square met by the
     // code's end aslant fails the density, and one square left the end of an EAN-13 at 135° 0.7 mm
     // short of `EDGE`; a code of 0.4 mm has 1.6 edges a millimeter, near `DENSE`, and its zone
     // missed 15 pixels of its 449.
-    let more = (2.0 * side).max((high[0] - low[0]) / 4.0);
+    let more = (2.0 * side).max(wide / 4.0);
     let [u0, v0, u1, v1] = [low[0] - more, low[1] - side, high[0] + more, high[1] + side];
-    if (u1 - u0) * (v1 - v0) > LARGEST * field.mm * field.mm {
-        return None;
-    }
     let corners = crate::square([u0, v0, u1, v1])
         .map(|[u, v]| [u * across[0] + v * down[0], u * across[1] + v * down[1]]);
     Some(Turned {

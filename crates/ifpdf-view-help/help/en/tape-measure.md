@@ -35,6 +35,7 @@ words: ruler, measure distance, length, angle, dimension, tape, trap width, snap
 - Page boxes catch only while they are drawn: {cmd:view.boxes}. Hidden layers and inks do not catch.
 - Snapping finds lines from the vectors of the file: an image catches by its edges, not by what it shows. In a very dense place of the artwork an end may not snap.
 - Under **Staggered cut** of {cmd:repeat.on}, an end does not snap to the artwork.
+- If you choose {cmd:view.draw.stop} while the edges of a heavy page are still being found, an end does not snap to the artwork until you change the view, pick another tool, or turn **Snap to edges** off and on.
 - The line stays when you pick another tool and comes back with {tool:view.tape}.
 - Lengths follow the units of the window: {cmd:view.units}.
 - Hold Alt for {cmd:tool.deeper} to place an end exactly: see {page:deeper-zoom}.

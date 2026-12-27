@@ -831,7 +831,7 @@ impl Session {
 
     /// The reading at a point of the page from the window's held tiles, when they are
     /// full ones of the view's page and ppi and hold the pixel, synchronously; computed when
-    /// asked, never stored. A point in a copy reads as its home.
+    /// asked, never stored. A point of a repeat reads the pixel the picture draws there.
     pub fn meter_at(&self, window: WindowId, point: PagePoint) -> Live {
         let Some(view) = self.views.get(&window) else {
             return Live::None;
@@ -911,8 +911,18 @@ impl Session {
                 }
                 read_origins((view.page, ppi), &held.tiles, region, &origins, &cancel)
             }
-            None if there(region) => read(view.page, ppi, &held.tiles, region, &inks, &cancel),
-            None => return Live::Wait,
+            None => {
+                let drawn = (view.size).and_then(|size| {
+                    super::repeat::pixel_drawn((size, view.repetition()), sheet, at, ppi)
+                });
+                let Some(drawn) = drawn else {
+                    return Live::None;
+                };
+                if !there(drawn) {
+                    return Live::Wait;
+                }
+                read(view.page, ppi, &held.tiles, drawn, &inks, &cancel)
+            }
         };
         match read {
             Ok(reading) => Live::Ready(reading),

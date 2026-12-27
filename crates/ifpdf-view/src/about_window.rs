@@ -571,6 +571,13 @@ impl Link {
     fn set_text(this: &mut WidgetMut<'_, Link>, text: String) {
         Label::set_text(&mut this.ctx.get_mut(&mut this.widget.text), text);
     }
+
+    /// The link shows `text` and leads to `address` from now.
+    pub(crate) fn set(this: &mut WidgetMut<'_, Link>, text: String, address: String) {
+        this.widget.address = address;
+        Link::set_text(this, text);
+        this.ctx.request_accessibility_update();
+    }
 }
 
 impl Widget for Link {

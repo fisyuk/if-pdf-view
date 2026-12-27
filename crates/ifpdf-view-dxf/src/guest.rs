@@ -11,9 +11,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::line_types::{LISTS, Lists, lists};
 use crate::names::readable;
 use crate::page::{Background, Unpaged, page};
-use crate::{DxfDrawing, DxfError, DxfNote, DxfUnit, read_dxf};
+use crate::{By, DxfDrawing, DxfError, DxfNote, DxfUnit, read_dxf};
 
 /// The extension's id, and its format's.
 const DXF: &str = "view.dxf";
@@ -177,19 +178,21 @@ fn make(reach: &mut dyn Reach, length: u64) -> Result<Response, Failure> {
         ShapeError::TooLarge { .. } => Failure::new("dxf.large"),
     })?;
     going()?;
-    let pdf = page(&drawing, &paths, background, &stopped).map_err(|why| {
+    let unpaged = |why| {
         Failure::new(match why {
             Unpaged::Empty => "dxf.empty",
             Unpaged::Far => "dxf.far",
             Unpaged::Stopped => ENDED,
         })
-    })?;
+    };
+    let lists = lists(&drawing, unit, 1.0, background, LISTS, &stopped).map_err(unpaged)?;
+    let pdf = page(&drawing, &paths, background, &lists, &stopped).map_err(unpaged)?;
     for part in pdf.chunks(PART) {
         going()?;
         reach.give(part)?;
     }
     Ok(Response::Made {
-        remarks: remarks(&drawing),
+        remarks: remarks(&drawing, lists == Lists::TooLarge),
     })
 }
 
@@ -204,8 +207,9 @@ fn unread(error: DxfError) -> Failure {
 }
 
 /// What the person should know of the drawing. A line that is missing is an error, for what is
-/// measured may then be wrong; what never was a line is a warning; the rest is a note.
-fn remarks(drawing: &DxfDrawing) -> Vec<Remark> {
+/// measured may then be wrong; what never was a line is a warning; the rest is a note. `large`: its
+/// line types were too large to show.
+fn remarks(drawing: &DxfDrawing, large: bool) -> Vec<Remark> {
     let remark = |level, key: &str, args: &[(&str, String)]| Remark {
         level,
         text: Text::Message {
@@ -244,13 +248,31 @@ fn remarks(drawing: &DxfDrawing) -> Vec<Remark> {
     if splines > 0 {
         out.push(remark(Level::Error, "splines", &[count(&splines)]));
     }
-    // By block outside a block and by layer on a layer name no type; a group with no length has no
-    // line on the page.
-    let solid = |line_type: &str| {
-        (["CONTINUOUS", "BYBLOCK", "BYLAYER"].iter()).any(|t| line_type.eq_ignore_ascii_case(t))
-    };
-    if (drawing.groups.iter()).any(|group| group.length > 0.0 && !solid(&group.line_type)) {
-        out.push(remark(Level::Note, "types", &[]));
+    if drawing.by_byte {
+        out.push(remark(Level::Note, "names", &[]));
+    }
+    // Of the lines on the page alone.
+    let mut unread = vec![false; drawing.unread.len()];
+    let mut symbols = false;
+    for path in drawing.drawn() {
+        match path.dashed.by {
+            By::Solid => {}
+            By::Type(at) => symbols |= drawing.line_types.get(at).is_some_and(|t| t.symbols),
+            By::Unread(at) => {
+                if let Some(told) = unread.get_mut(at) {
+                    *told = true;
+                }
+            }
+        }
+    }
+    for (name, _) in drawing.unread.iter().zip(unread).filter(|(_, told)| *told) {
+        out.push(remark(Level::Note, "type-unread", &[named(name)]));
+    }
+    if symbols {
+        out.push(remark(Level::Note, "type-symbols", &[]));
+    }
+    if large {
+        out.push(remark(Level::Note, "types-large", &[]));
     }
     out
 }
@@ -259,41 +281,102 @@ fn remarks(drawing: &DxfDrawing) -> Vec<Remark> {
 mod tests {
     use super::*;
 
-    /// The drawing of `text`, its pairs written `code value` between commas.
-    fn drawn(text: &str) -> DxfDrawing {
+    /// The file of `text`, its pairs written `code value` between commas.
+    fn written(text: &str) -> String {
         let pairs = text.split(',').map(|pair| {
             let (code, value) = pair.split_once(' ').expect("a code and its value");
             format!("{code}\n{value}\n")
         });
-        read_dxf(pairs.collect::<String>().as_bytes()).expect("a drawing")
+        pairs.collect()
     }
 
-    /// The remark on line types stands where a line of such a type is on the page, and only there.
+    /// The drawing of [`written`].
+    fn drawn(text: &str) -> DxfDrawing {
+        read_dxf(written(text).as_bytes()).expect("a drawing")
+    }
+
+    /// A type that is not in the file or cannot be read is told once, however its name is written,
+    /// and letters or a shape in one are; each where a line of the type is on the page, and only
+    /// there.
     #[test]
     fn line_types_are_told_where_one_is_drawn() {
-        let told = |layer_type: &str, line: &str| {
+        let told = |layer_type: &str, lines: &str, large| -> Vec<String> {
             let text = format!(
-                "0 SECTION,2 TABLES,0 TABLE,2 LAYER,0 LAYER,2 A,70 0,62 7,6 {layer_type},0 ENDTAB,\
-                 0 ENDSEC,0 SECTION,2 ENTITIES,0 LINE,8 A,{line},0 ENDSEC,0 EOF"
+                "0 SECTION,2 TABLES,0 TABLE,2 LTYPE,0 LTYPE,2 PLAIN,49 5,49 -5,74 0,\
+                 0 LTYPE,2 LETTERS,49 5,74 0,49 -2,74 2,75 0,9 W,49 -2,74 0,0 LTYPE,2 BAD,49 x,\
+                 0 ENDTAB,0 TABLE,2 LAYER,0 LAYER,2 A,70 0,62 7,6 {layer_type},0 ENDTAB,\
+                 0 ENDSEC,0 SECTION,2 ENTITIES,{lines},0 ENDSEC,0 EOF"
             );
-            (remarks(&drawn(&text)).iter()).any(|remark| {
-                matches!(&remark.text, Text::Message { key, .. } if key == "remark-dxf-types")
-            })
+            (remarks(&drawn(&text), large).into_iter())
+                .filter_map(|remark| match remark.text {
+                    Text::Message { key, args } if key.contains("-type") => {
+                        let args = args.into_iter().map(|(_, value)| format!(" {value}"));
+                        Some(key.replace("remark-dxf-", "") + &args.collect::<String>())
+                    }
+                    _ => None,
+                })
+                .collect()
         };
         let long = "10 0,20 0,11 9,21 0";
-        assert!(told("DASHED", long));
-        assert!(told("Continuous", &format!("6 Dashed,{long}")));
-        assert!(!told("Continuous", long));
-        assert!(!told("DASHED", &format!("6 ByBlock,{long}")));
-        assert!(!told("ByLayer", long));
-        assert!(!told("DASHED", "10 1,20 1,11 1,21 1"));
+        let line = format!("0 LINE,8 A,{long}");
+        let own = |name: &str| format!("0 LINE,8 A,6 {name},{long}");
+        let none: [&str; 0] = [];
+        assert_eq!(told("Dashed", &line, false), ["type-unread Dashed"]);
+        let twice = [line.clone(), own("DASHED"), own("bad")].join(",");
+        let unread = ["type-unread Dashed", "type-unread bad"];
+        assert_eq!(told("Dashed", &twice, false), unread);
+        assert_eq!(told("Letters", &line, false), ["type-symbols"]);
+        assert_eq!(told("Plain", &line, false), none);
+        assert_eq!(told("Plain", &line, true), ["types-large"]);
+        for solid in ["Continuous", "ByLayer", "ByBlock"] {
+            assert_eq!(told(solid, &line, false), none, "{solid}");
+        }
+        assert_eq!(told("Dashed", &own("ByBlock"), false), none);
+        assert_eq!(
+            told("Dashed", "0 LINE,8 A,10 1,20 1,11 1,21 1", false),
+            none
+        );
+    }
+
+    /// The note on names stands where a name of a layer, a block or a line type was read byte by
+    /// byte, and only there.
+    #[test]
+    fn names_that_look_garbled_are_told() {
+        // AA has no character in the page 1253.
+        let (greek, not_greek) = (&b"\xC1"[..], &b"\xAA"[..]);
+        let layer = "0 LAYER,2 #,70 0,62 7,";
+        let block = "0 BLOCK,2 #,0 ENDBLK,";
+        let line = "0 LINE,8 0,6 #,10 0,20 0,11 9,21 0,";
+        for (page, bytes, told) in [
+            ("ANSI_1253", greek, false),
+            ("ANSI_1253", not_greek, true),
+            ("ANSI_1361", greek, true),
+            ("", greek, true),
+            ("ANSI_1361", b"Plain", false),
+            ("", "\u{0416}".as_bytes(), false),
+        ] {
+            for [tables, blocks, entities] in [[layer, "", ""], ["", block, ""], ["", "", line]] {
+                let text = format!(
+                    "0 SECTION,2 HEADER,9 $DWGCODEPAGE,3 {page},0 ENDSEC,\
+                     0 SECTION,2 TABLES,{tables}0 ENDSEC,0 SECTION,2 BLOCKS,{blocks}0 ENDSEC,\
+                     0 SECTION,2 ENTITIES,{entities}0 ENDSEC,0 EOF"
+                );
+                let file = written(&text);
+                let parts: Vec<&[u8]> = file.as_bytes().split(|&b| b == b'#').collect();
+                let drawing = read_dxf(&parts.join(bytes)).expect("a drawing");
+                let found = (remarks(&drawing, false).iter()).any(|remark| {
+                    matches!(&remark.text, Text::Message { key, .. } if key == "remark-dxf-names")
+                });
+                assert_eq!(found, told, "{page} {bytes:X?} {text}");
+            }
+        }
     }
 
     /// The escapes of a block's name are decoded in the remark on it.
     #[test]
     fn a_remark_has_the_name_as_it_is_read() {
         let drawing = drawn(r"0 SECTION,2 ENTITIES,0 INSERT,8 0,2 \U+0416,0 ENDSEC,0 EOF");
-        let names: Vec<_> = (remarks(&drawing).into_iter())
+        let names: Vec<_> = (remarks(&drawing, false).into_iter())
             .filter_map(|remark| match remark.text {
                 Text::Message { key, args } if key == "remark-dxf-missing" => Some(args),
                 _ => None,

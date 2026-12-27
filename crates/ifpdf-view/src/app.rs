@@ -424,6 +424,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         std::env::var_os(name)
     }));
     shell.set_reports(identity.reports, &identity.name);
+    shell.set_site(identity.site.is_some());
     let about = crate::about_window::About::of_the_run(identity, None);
     let (version, system) = crate::report_window::facts(&about);
     shell.set_report_facts(version, system);
@@ -1690,6 +1691,20 @@ impl Driver {
                     }
                 }
             }
+            WindowRequest::HelpSite { page } => {
+                if let Some(site) = self.identity.site {
+                    let session = self.shell.session();
+                    let (offer, language) = (session.offer(), session.language());
+                    let address = crate::help_window::site_address(
+                        self.help,
+                        &offer,
+                        site,
+                        page.as_deref(),
+                        &language,
+                    );
+                    self.browse(address);
+                }
+            }
             WindowRequest::PanelWindow { window, panel, on } => {
                 if on {
                     self.open_panel(window, panel, ctx);
@@ -2193,6 +2208,12 @@ impl Driver {
                 return;
             }
             Some(Kind::App(AppWindow::Help)) => {
+                let web = (self.helps.get(&id))
+                    .and_then(|state| crate::help_window::web(state, (widget, &action)));
+                if let Some(address) = web {
+                    self.browse(address);
+                    return;
+                }
                 let run = self.helps.get_mut(&id).and_then(|state| {
                     let (registrar, texts) = (self.shell.registrar(), self.shell.texts());
                     let root = ctx.render_root(id);
@@ -3122,6 +3143,7 @@ impl Driver {
                     help,
                     app: self.identity.name.clone(),
                     since: self.since,
+                    site: self.identity.site,
                     platform,
                     runner: crate::help_pictures::Runner::new(Box::new(draw)),
                     cache: crate::help_pictures::Cache::new(

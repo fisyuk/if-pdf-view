@@ -2,16 +2,34 @@
 //! table of nutrition facts, whose rules are as many as a code's bars and as even.
 
 use crate::bits::Stretch;
+use crate::find::SURE;
 
-/// The longest run inside a code, in millimeters.
-const RUN: f64 = 2.7;
+/// The longest run inside a code, in millimeters: four modules of a Code 128 of 1.016 mm, GS1's
+/// largest, and a little for what the press and the pixels add. What
+/// is read around a place is wider ([`crate::AROUND`]): else the light beside a code is a run
+/// inside it, and the edge of what is read cuts the code.
+pub(crate) const RUN: f64 = 4.2;
+/// The longest run inside a retail code, in millimeters, four modules of 0.660 mm: a line with a
+/// longer one is a code's only where it is [`even`], else it is cut there. Condensed letters 6 mm
+/// high and more have their strokes that far apart, each at a distance of its own.
+const LONG: f64 = 2.7;
+/// The widest space between two halves of one place, in millimeters ([`Places::finish`]): two codes
+/// stand farther apart.
+const BESIDE: f64 = 2.7;
 /// The least edges on a line.
 pub(crate) const EDGES: usize = 26;
 /// The least edges of a piece of a code that the edge of the area cuts.
 ///
 pub(crate) const PIECE: usize = 18;
-/// The least mean of the narrow bar and the narrow space, in millimeters.
+/// The least mean of the narrow bar and the narrow space, in millimeters; at a second look, whose
+/// pixels are finer, [`SURE`] pixels are enough where the line is [`even`].
 const THIN: f64 = 0.12;
+/// The least part of the runs of a line under [`THIN`], or with one over [`LONG`], that are one
+/// narrow run or two to four, and how far each may lie from them, in narrow runs: a code's are, but
+/// for its damage; the lines of a fine screen, whose dots grow along it, are of every width between.
+const EVEN: f64 = 0.85;
+const NARROW: std::ops::RangeInclusive<f64> = 0.7..=1.3;
+const WIDE: std::ops::RangeInclusive<f64> = 1.7..=4.3;
 
 /// How far apart the same edge may stand on two neighboring lines, in millimeters: a pixel of 300
 /// ppi. The same length at every ppi, so that a second look at 1200 finds a code a few degrees
@@ -52,8 +70,8 @@ pub fn lines(stretch: &Stretch, mm: f64, least: usize) -> Vec<Line> {
 }
 
 /// Puts in the runs `from..to` if they look like a line across a code. Where only the widest run
-/// speaks against it, the light margin or the gap before an add-on, the parts beside it are asked
-/// by themselves.
+/// speaks against it, the light margin or the gap before an add-on, or is [`LONG`], the parts beside
+/// it are asked by themselves.
 fn split(stretch: &Stretch, [from, to]: [usize; 2], mm: f64, least: usize, out: &mut Vec<Line>) {
     let Some(edges) = stretch.edges.get(from..=to) else {
         return;
@@ -61,19 +79,22 @@ fn split(stretch: &Stretch, [from, to]: [usize; 2], mm: f64, least: usize, out: 
     if edges.len() < least {
         return;
     }
+    let widest = (from..to).max_by_key(|run| width(&stretch.edges, *run) as u32);
+    let long = widest.is_some_and(|run| width(&stretch.edges, run) > LONG * mm);
     match alike(edges, mm) {
-        Alike::Yes => out.push(Line {
-            dark: stretch.dark ^ (from % 2 == 1),
-            edges: edges.to_vec(),
-        }),
-        Alike::TooWide => {
-            let widest = (from..to).max_by_key(|run| width(&stretch.edges, *run) as u32);
+        Alike::Yes if !long || even(edges, runs(edges).map(|(narrow, _)| narrow)) => {
+            out.push(Line {
+                dark: stretch.dark ^ (from % 2 == 1),
+                edges: edges.to_vec(),
+            });
+        }
+        Alike::No if !long => {}
+        _ => {
             if let Some(widest) = widest {
                 split(stretch, [from, widest], mm, least, out);
                 split(stretch, [widest + 1, to], mm, least, out);
             }
         }
-        Alike::No => {}
     }
 }
 
@@ -96,7 +117,9 @@ fn alike(edges: &[i32], mm: f64) -> Alike {
     let runs = runs(edges);
     let [(narrow, wide), (other, broad)] = runs;
     let mean = (narrow + other) / 2.0;
-    let code = mean >= THIN * mm
+    let thin = THIN * mm;
+    let code = mean >= thin.min(SURE)
+        && (mean >= thin || even(edges, [narrow, other]))
         && narrow <= 3.0 * other + 1.0
         && other <= 3.0 * narrow + 1.0
         && uneven(runs);
@@ -123,6 +146,23 @@ fn runs(edges: &[i32]) -> [(f64, f64); 2] {
         let narrow = near().sum::<f64>() / near().count() as f64;
         (narrow, widths.iter().copied().fold(0.0, f64::max))
     })
+}
+
+/// Whether the runs of a line, of its first color and of the second, are the narrow ones or whole
+/// parts of them ([`EVEN`]).
+fn even(edges: &[i32], narrow: [f64; 2]) -> bool {
+    let runs = edges.len().saturating_sub(1);
+    let of = |run: usize| {
+        width(edges, run)
+            / if run.is_multiple_of(2) {
+                narrow[0]
+            } else {
+                narrow[1]
+            }
+    };
+    let whole = (0..runs).map(of);
+    let whole = whole.filter(|run| NARROW.contains(run) || WIDE.contains(run));
+    whole.count() as f64 >= EVEN * runs as f64
 }
 
 /// Rule 3: the widest bar and the widest space together are at least three narrow runs.
@@ -203,7 +243,7 @@ impl Places {
     }
 
     /// The places at least `high` pixels high, from line to line: letters of that height are
-    /// none. Two side by side, no farther than the widest run inside a code, are one: where a
+    /// none. Two side by side, no farther than [`BESIDE`], are one: where a
     /// thin space is lost, the rules above see two halves, and neither can be read alone.
     pub fn finish(mut self, high: f64, mm: f64) -> Vec<Found> {
         let open = std::mem::take(&mut self.open);
@@ -218,7 +258,7 @@ impl Places {
                 let last = other.lines[1].min(found.lines[1]);
                 let [one, two] =
                     [other.lines, found.lines].map(|[first, last]| f64::from(last - first));
-                f64::from(found.along[0] - other.along[1]) <= RUN * mm
+                f64::from(found.along[0] - other.along[1]) <= BESIDE * mm
                     && f64::from(last.saturating_sub(first)) >= 0.8 * one.max(two)
             };
             match out.iter_mut().find(beside) {

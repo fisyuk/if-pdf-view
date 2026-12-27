@@ -215,7 +215,8 @@ pub struct DocumentId(pub u64);
 /// What a relayout keeps in place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Keep {
-    /// The kept place ([`Kept`]) as it is: the area changed, or the scale with its display.
+    /// The kept place ([`Kept`]) as it is: the area changed, the scale with its display, or the
+    /// repeat's frame.
     Place,
     /// The kept place, zoomed about this point of the area (logical pixels).
     Zoom([f64; 2]),
@@ -229,9 +230,10 @@ pub(crate) enum Keep {
     Corner,
 }
 
-/// The place chosen last, by a pan or a command that puts one ([`View::choose`]). A zoom and a
-/// change of the area derive the shown place from it ([`View::stand`]) and leave it whole, so that
-/// the way back gives it back. In the page's own axes: a turn and a mirror carry it.
+/// The place chosen last, by a pan or a command that puts one ([`View::choose`]). A zoom, a change
+/// of the area and a new frame of the repeat derive the shown place from it ([`View::stand`]) and
+/// leave it whole, so that the way back gives it back. In the page's own axes: a turn and a mirror
+/// carry it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Kept {
     /// The page point ([`View::page_point`]) at the area's middle, no limit applied.

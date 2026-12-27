@@ -100,6 +100,9 @@ pub struct Node {
     /// node's identity in commands.
     pub form: [u32; 2],
     pub placement: usize,
+    /// The optional content in effect at that placement, the enclosing forms' too
+    /// (`ifpdf_info::FormPlacement::oc`).
+    pub oc: Vec<ifpdf_info::FormOc>,
     /// The outer form's space to the page's default user space.
     pub matrix: [f64; 6],
     /// The outer form's `/BBox` corners through `matrix`: lower left, lower right, upper right,
@@ -363,21 +366,26 @@ pub fn read_layout(
 }
 
 /// A placement on the page, before the tree is built.
-struct Flat {
+struct Flat<'a> {
     form: [u32; 2],
     placement: usize,
+    oc: &'a [ifpdf_info::FormOc],
     matrix: [f64; 6],
     corners: [[f64; 2]; 4],
     children: Vec<usize>,
 }
 
-struct Flattened {
-    nodes: Vec<Flat>,
+struct Flattened<'a> {
+    nodes: Vec<Flat<'a>>,
     roots: Vec<usize>,
 }
 
 /// The placements on `page`, linked to their enclosing ones.
-fn flatten(forms: &[ifpdf_info::FormData], page: u32, notes: &mut Vec<LayoutNote>) -> Flattened {
+fn flatten<'a>(
+    forms: &'a [ifpdf_info::FormData],
+    page: u32,
+    notes: &mut Vec<LayoutNote>,
+) -> Flattened<'a> {
     let mut nodes = Vec::new();
     let mut parents = Vec::new();
     let mut index = HashMap::new();
@@ -398,6 +406,7 @@ fn flatten(forms: &[ifpdf_info::FormData], page: u32, notes: &mut Vec<LayoutNote
             nodes.push(Flat {
                 form: form.id,
                 placement: i,
+                oc: &placement.oc,
                 matrix: m,
                 corners: [at(x0, y0), at(x1, y0), at(x1, y1), at(x0, y1)],
                 children: Vec::new(),
@@ -711,7 +720,7 @@ struct Built {
 }
 
 struct Builder<'a> {
-    flat: &'a Flattened,
+    flat: &'a Flattened<'a>,
     reads: &'a HashMap<[u32; 2], FormRead>,
     notes: &'a mut Vec<LayoutNote>,
 }
@@ -727,6 +736,7 @@ impl Builder<'_> {
                     name: None,
                     form: [0, 0],
                     placement: 0,
+                    oc: Vec::new(),
                     matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                     corners: [[0.0; 2]; 4],
                     properties: None,
@@ -787,6 +797,7 @@ impl Builder<'_> {
                 name,
                 form: at.form,
                 placement: at.placement,
+                oc: at.oc.to_vec(),
                 matrix: at.matrix,
                 corners: at.corners,
                 properties,

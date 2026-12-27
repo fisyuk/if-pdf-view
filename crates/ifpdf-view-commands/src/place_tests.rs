@@ -424,3 +424,71 @@ fn a_repeat_comes_without_gray() {
         }
     });
 }
+
+/// Pans until the shown point `at` of the page stands in the area's middle.
+fn center_on(bench: &mut Bench, at: [f64; 2]) {
+    let [x, y] = bench.view().area_point(at).expect("a page");
+    let [middle, level] = bench.view().center();
+    bench.session.pan(bench.window, middle - x, level - y);
+}
+
+/// The settings of `repeat.own` for a frame of page 1, left, top, right and bottom from its top
+/// left.
+fn own([left, top, right, bottom]: [f64; 4]) -> serde_json::Value {
+    let [bottom, top] = [bottom, top].map(|y| A4[1] - y);
+    json!({ "rect": { "page": 1, "left": left, "bottom": bottom, "right": right, "top": top } })
+}
+
+/// a new frame at a fixed zoom shows no gray where nobody took it, and the frame of
+/// before gives the place back.
+#[test]
+fn a_new_frame_keeps_the_place() {
+    both_sides("258-frame", |bench, far, off| {
+        let middle = A4.map(|side| side / 2.0);
+        let [x, y] = if far {
+            A4.map(|side| side - 300.0)
+        } else {
+            [0.0; 2]
+        };
+        bench.run("repeat.on", json!({}));
+        for scale in [2.0, 1.2] {
+            bench.run("repeat.by", json!({ "frame": "media" }));
+            zoom(bench, scale, None);
+            center_on(bench, middle);
+            bench.run("repeat.own", own([x, y, x + 300.0, y + 300.0]));
+            if scale > 1.9 {
+                let sides = gray(bench);
+                off.check(sides.as_flattened().iter().all(|side| *side < 1e-6), || {
+                    format!("gray beside the new frame's copies: {sides:.1?}")
+                });
+            }
+            bench.run("repeat.by", json!({ "frame": "media" }));
+            let is = bench.view().page_point(bench.view().center());
+            off.place(is.expect("a page"), middle, &format!("scale {scale}, back"));
+        }
+    });
+}
+
+/// a side of the own frame dragged and let go shows no gray either.
+#[test]
+fn a_side_let_go_shows_no_gray() {
+    both_sides("258-side", |bench, far, off| {
+        let w = bench.window;
+        bench.run("repeat.on", json!({}));
+        bench.run("repeat.own", own([0.0, 0.0, A4[0], A4[1]]));
+        zoom(bench, 2.0, None);
+        let (side, by) = if far { (A4[0], -295.0) } else { (0.0, 295.0) };
+        center_on(bench, [side, A4[1] / 2.0]);
+        let [x, y] = bench.view().center();
+        assert!(bench.session.side_press(w, [x, y]), "the side taken");
+        bench.session.side_move(w, [x + by * 2.0, y]);
+        let run = bench.session.side_release(w).expect("the frame moved");
+        bench.run(&run.id, run.settings);
+        let frame = bench.view().frame().expect("a frame");
+        assert!((frame[2] - frame[0] - 300.0).abs() < 1e-6, "{frame:?}");
+        let sides = gray(bench)[0];
+        off.check(sides.iter().all(|side| *side < 1e-6), || {
+            format!("gray after the drag: {sides:.1?}")
+        });
+    });
+}

@@ -532,12 +532,15 @@ enum Doing {
 }
 
 /// The arrows' place: where they put the pointer, the step, and the ± a line put there
-/// has, across left-right and across up-down as seen, none until an arrow goes that way.
+/// has, across left-right and across up-down as seen, none until an arrow goes that way; `alone`
+/// where the arrows began beside a standing band with the aim alone, which the shell cannot tell
+/// from the band moved: they take nothing that stands until a button.
 #[derive(Clone, Copy, Debug)]
 struct Nudged {
     at: [f64; 2],
     step: f64,
     near: [Option<f64>; 2],
+    alone: bool,
 }
 
 /// Whether the surface point `at` is of the area and its shown point of the stage.
@@ -726,13 +729,24 @@ impl SizeGauge {
             }
         }
         let step = dx.abs().max(dy.abs());
-        self.nudged = Some(Nudged { at: to, step, near });
+        self.nudged = Some(Nudged {
+            at: to,
+            step,
+            near,
+            alone: self.alone(at),
+        });
         self.caught = None;
     }
 
+    /// Whether the arrows brought the pointer to `at` with the aim alone, beside a standing band.
+    fn alone(&self, at: [f64; 2]) -> bool {
+        self.nudged.is_some_and(|kept| kept.alone && kept.at == at)
+    }
+
     /// An arrow's step while the deeper zoom shows the point, by the first that holds:
-    /// what a press at the pointer takes of the standing band; what follows the pointer; else the
-    /// pointer goes alone.
+    /// what a press at the pointer takes of the standing band, unless the arrows began with the aim
+    /// alone; what follows the pointer; beside a standing band the caught place a press would begin
+    /// at ([`SizeGauge::begins`]); else the pointer goes alone.
     fn nudge(
         &mut self,
         view: Option<&Sight>,
@@ -745,12 +759,13 @@ impl SizeGauge {
             return Reply::Ignored;
         };
         let taken = held(view)
-            .filter(|_| takes && self.current(view).is_none())
+            .filter(|_| takes && !self.alone(at) && self.current(view).is_none())
             .and_then(|band| Some((band, hit(view, &band, at, false)?)));
         if let Some((band, hit)) = taken {
             return self.nudge_band(view, &band, hit, at, (dx, dy));
         }
-        let Some((asked, angle)) = self.asked(view, e.mods) else {
+        let moves = self.asked(view, e.mods);
+        let Some((asked, angle)) = moves.or_else(|| self.begins(view, at, e.mods)) else {
             self.keep(view, at, to, (dx, dy));
             return Reply::Ignored;
         };
@@ -758,6 +773,11 @@ impl SizeGauge {
         let Some((place, foot)) = self.placed(view, at, angle, asked) else {
             return Reply::Handled;
         };
+        let alone = moves.is_none();
+        if alone && foot.is_none() {
+            self.keep(view, at, to, (dx, dy));
+            return Reply::Ignored;
+        }
         let from = foot.map_or(Some(at), |_| view.area_point(place));
         let Some(to) = from.map(|[x, y]| [x + dx, y + dy]) else {
             return Reply::Handled;
@@ -766,6 +786,9 @@ impl SizeGauge {
             return Reply::Handled;
         }
         self.keep(view, at, to, (dx, dy));
+        if let Some(kept) = &mut self.nudged {
+            kept.alone = alone;
+        }
         Reply::Nudged { at: to, run: None }
     }
 
@@ -877,13 +900,36 @@ impl SizeGauge {
         }
     }
 
-    /// asks the catch for the thing moved now at the event's point and keeps the answer,
-    /// a catch or none; a press or a release at the kept answer's point for the same thing asks
-    /// nothing. With Primary held, or the switch off, nothing is asked and the answer
-    /// kept is none.
+    /// What a press at `at` would begin with the catch, and its angle on the page: the thing moved
+    /// now ([`SizeGauge::asked`]); else, beside the held band at rest and by the order of
+    /// [`SizeGauge::press`], a line of it taken by itself, or a new band off it, on the page. `None`
+    /// where the press takes the band whole or turns it: the aim is its line as it stands.
+    fn begins(&self, view: &Sight, at: [f64; 2], mods: Mods) -> Option<(Asked, f64)> {
+        let moved = self.asked(view, mods);
+        if moved.is_some() || self.current(view).is_some() {
+            return moved;
+        }
+        let band = held(view)?;
+        let set = view.gauge.size.is_some();
+        match hit(view, &band, at, true) {
+            Some(Hit::From | Hit::To) if !set => Some((Asked::Line, band.angle)),
+            Some(_) => None,
+            None => {
+                view.user_point(at)?;
+                view.gauge.angle?;
+                let thing = if set { Asked::Band } else { Asked::Line };
+                Some((thing, next_angle(view, mods)))
+            }
+        }
+    }
+
+    /// asks the catch for what a press at the event's point moves or begins
+    /// ([`SizeGauge::begins`]) and keeps the answer, a catch or none; a press or a release at the
+    /// kept answer's point and angle for the same thing asks nothing. With Primary held, or the
+    /// switch off, nothing is asked and the answer kept is none.
     fn ask(&mut self, edge: &mut Edge<'_>, snap: bool, view: &Sight, e: &PointerEvent) {
         let at = [e.surface[0], e.surface[1]];
-        let Some((asked, angle)) = self.asked(view, e.mods) else {
+        let Some((asked, angle)) = self.begins(view, at, e.mods) else {
             return;
         };
         let Some(key) = SizeGauge::catch_key(view, at, angle, asked) else {
@@ -895,8 +941,10 @@ impl SizeGauge {
             self.caught = Some(Caught { key, answer: None });
             return;
         }
-        let same =
-            (self.caught).is_some_and(|kept| kept.key.surface == at && kept.key.asked == asked);
+        // Shift pressed or let go at rest brings no move: the kept answer is of another angle.
+        let same = (self.caught).is_some_and(|kept| {
+            kept.key.surface == at && kept.key.asked == asked && kept.key.angle == angle
+        });
         if e.kind != PointerKind::Move && same {
             return;
         }
@@ -1288,6 +1336,11 @@ fn held_by(band: &Band, next: bool) -> Invocation {
     run(GAUGE_SET, settings)
 }
 
+/// The size in effect `set`, mm, where a held band of `points` shown points is of it.
+pub(crate) fn size_held(set: Option<f64>, points: f64) -> Option<f64> {
+    set.filter(|set| same(Some(*set), Some(points * MM_PER_POINT)))
+}
+
 /// The label's lines: the size, with its ± where that is not nought as shown; under it the name a size
 /// in effect has in the list: the rule's, where one is; last, under an inch and with the estimate on,
 /// the type size it stands for ([`type_size`]).
@@ -1305,7 +1358,7 @@ fn label_lines(kept: &Kept, view: &Sight, band: &Band) -> Vec<Text> {
         let a = angle_text(angle, false);
         message("tape-angle", vec![("a", a)])
     });
-    let in_effect = view.gauge.size.filter(|set| same(Some(*set), Some(mm)));
+    let in_effect = size_held(view.gauge.size, size);
     let typed = kept
         .estimate
         .then(|| type_size(size, in_effect.and(view.gauge.rule.as_deref())))
@@ -1630,6 +1683,12 @@ impl SizeGauge {
         // An event of the pointer elsewhere forgets the arrows' place.
         if (self.nudged).is_some_and(|kept| kept.at != [e.surface[0], e.surface[1]]) {
             self.nudged = None;
+        }
+        // A button ends the arrows' hold on the aim alone.
+        if let Some(kept) = &mut self.nudged
+            && matches!(e.kind, PointerKind::Down | PointerKind::Up)
+        {
+            kept.alone = false;
         }
         // a move and a release ask before they act, a press after it, for what it takes.
         if let Some(view) = view

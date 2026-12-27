@@ -25,7 +25,8 @@ use crate::info::{BOXES, InfoState, UNITS};
 use crate::inks::{Inks, ShownKind, ValueSource, percent};
 use crate::keys::chord_text;
 use crate::layers::{
-    LAYER_ALL, LAYER_ALONE, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE, ViewLayers, name, path_text,
+    LAYER_ALL, LAYER_ALONE, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE, ViewLayers, hidden, name,
+    path_text,
 };
 use crate::registry::Icon;
 use crate::shortcuts::{RowId, Shortcuts};
@@ -1065,7 +1066,7 @@ fn layer_row(
     }
     Content::Row {
         items: vec![eye, printer, fold, Content::Label(plain(title)), mark],
-        selected: state.alone() == Some(item),
+        selected: !state.all() && state.alone() == Some(item),
         dimmed: false,
         tooltip: Some(Text::Join(tip)),
         run: None,
@@ -1118,7 +1119,14 @@ fn objects(cx: &PanelView<'_>) -> Content {
     }
     let state = session.objects_state_ref(window);
     let unit = view.units();
-    object_rows(&layout.roots, None, 0, state, unit, &mut rows);
+    let report = match info_state(cx, view) {
+        Some(InfoState::Ready(info)) => info.report.as_ref().ok(),
+        _ => None,
+    };
+    let listed = report.map_or(&[][..], |report| report.data.layers.as_slice());
+    let hides =
+        |node: &ifpdf_view_qc::layout::Node| hidden(&node.oc, listed, view.layers().choice());
+    object_rows(&layout.roots, None, 0, state, unit, &hides, &mut rows);
     object_notes(&layout.notes, &mut rows);
     let selected = state.and_then(|state| state.selected);
     let node = selected.and_then(|key| crate::session::objects::find(&layout.roots, key));
@@ -1144,13 +1152,15 @@ fn objects_run(id: &str, settings: serde_json::Value) -> Invocation {
 
 /// The rows of `nodes`, the children of `parent` (none: the top list), `depth` in: the first
 /// `TREE_CAP` until the list is shown whole, then "… and N more"; a folded node's children left
-/// out.
+/// out; one whose form the layers shown hide, by `hides`, dimmed, its tooltip saying
+/// so.
 fn object_rows(
     nodes: &[ifpdf_view_qc::layout::Node],
     parent: Option<crate::session::objects::NodeKey>,
     depth: u32,
     state: Option<&crate::session::objects::TreeState>,
     unit: units::Units,
+    hides: &dyn Fn(&ifpdf_view_qc::layout::Node) -> bool,
     rows: &mut Vec<Content>,
 ) {
     use crate::session::objects::{OBJECTS_FOLD, OBJECTS_HIGHLIGHT, OBJECTS_SELECT, OBJECTS_WHOLE};
@@ -1186,19 +1196,24 @@ fn object_rows(
                 },
             ),
         };
+        let dimmed = hides(node);
+        // The name whole where the drawer cuts it.
+        let mut tooltip = vec![title.clone()];
+        if dimmed {
+            tooltip.extend([plain("\n"), key("objects-hidden")]);
+        }
         rows.push(Content::Row {
             items: vec![
                 fold,
-                Content::Label(title.clone()),
+                Content::Label(title),
                 Content::Cells {
                     texts: vec![object_summary(node, (index, nodes.len()), unit)],
                     original: false,
                 },
             ],
             selected: state.is_some_and(|state| state.selected == Some(id)),
-            dimmed: false,
-            // The name whole where the drawer cuts it.
-            tooltip: Some(title),
+            dimmed,
+            tooltip: Some(Text::Join(tooltip)),
             run: Some(objects_run(OBJECTS_SELECT, of.clone())),
             context: None,
             tree: Some(TreeItem {
@@ -1211,7 +1226,15 @@ fn object_rows(
             }),
         });
         if folded == Some(false) {
-            object_rows(&node.children, Some(id), depth + 1, state, unit, rows);
+            object_rows(
+                &node.children,
+                Some(id),
+                depth + 1,
+                state,
+                unit,
+                hides,
+                rows,
+            );
         }
     }
     if shown < nodes.len() {

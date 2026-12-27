@@ -2587,7 +2587,7 @@ fn layered_bench(name: &str) -> (Bench, Arc<wrapped::Switches>, Arc<AtomicBool>)
 
 /// Sets in `window` what a person may: page 2, a zoom about a corner, the back side, layer B off, an
 /// ink hidden, one with a color of its own, one of another kind and one of another method, the
-/// substrate, a point held on layer A.
+/// substrate, a point held on layer A, the inks shifted by the ways of a number.
 fn set_by_hand(bench: &mut Bench, window: WindowId) {
     bench.run(window, "view.page.next", json!({}));
     bench.settle();
@@ -2604,6 +2604,7 @@ fn set_by_hand(bench: &mut Bench, window: WindowId) {
         ("substrate.color.rgb", json!({ "r": 200, "g": 90, "b": 40 })),
         ("ink.method", json!({ "ink": "Cyan", "method": "flexo" })),
         ("meter.point", json!({ "page": 2, "x": 40, "y": 40 })),
+        ("misregistration.again", json!({ "seed": 5 })),
     ] {
         bench.run(window, command, settings);
     }
@@ -2621,6 +2622,7 @@ fn set_there(bench: &Bench, window: WindowId) -> Vec<String> {
         format!("{:?}, {:?}", view.inks(), view.substrate()),
         format!("{:?}, {:?}", view.meter().mark, view.meter().mode),
         format!("{:?}, {:?}", view.page_size(), view.page_boxes()),
+        format!("{:?}", bench.session.apart(window)),
     ]
 }
 
@@ -3290,6 +3292,42 @@ fn a_drawing_and_its_pdf_share_no_tile() {
     }
 }
 
+/// The document of a page of lines alone.
+fn lines_document(pdf: Vec<u8>) -> ifpdf_view_document::Document {
+    let made = ifpdf_view_document::MadeOf {
+        id: "view.dxf".to_string(),
+        format: "DXF".to_string(),
+        bytes: 0,
+        hash: [1; 32],
+        hash_time: Duration::ZERO,
+        time: Duration::ZERO,
+        lines: true,
+    };
+    ifpdf_view_document::Document::open_made(pdf, made).expect("the page opens")
+}
+
+/// The tiles of `region` of page 1, by a call of their own.
+fn lines_tiles(
+    document: &ifpdf_view_document::Document,
+    ppi: u32,
+    region: Region,
+) -> Vec<Arc<Tile>> {
+    let request = PlatesRequest {
+        page: 1,
+        ppi,
+        region,
+        max_k: 1,
+        kept: None,
+        drawn: Drawn::default(),
+        cancel: Cancel::new(),
+        spots: None,
+        ceiling: 1,
+        rough: false,
+    };
+    let tiles = EngineRender.plates(document, &request).expect("the tiles");
+    tiles.into_iter().map(Arc::new).collect()
+}
+
 
 
 
@@ -3308,33 +3346,10 @@ fn tiles_of_a_drawing_meet() {
         + &line(3, [160.0, edge, 250.0, edge])
         + &line(4, [262.0, 100.0, 480.0, 390.0]);
     let pdf = made_of(&dxf(Some(1), ["0 LAYER,2 Cuts,70 0,62 7,", "", &entities]));
-    let made = ifpdf_view_document::MadeOf {
-        id: "view.dxf".to_string(),
-        format: "DXF".to_string(),
-        bytes: 0,
-        hash: [1; 32],
-        hash_time: Duration::ZERO,
-        time: Duration::ZERO,
-        lines: true,
-    };
-    let document = ifpdf_view_document::Document::open_made(pdf, made).expect("the page opens");
+    let document = lines_document(pdf);
     let raster = EngineRender.raster(&document, 1, 72).expect("the raster");
     assert_eq!(raster, (528, 448));
-    let asked = |region: Region| {
-        let request = PlatesRequest {
-            page: 1,
-            ppi: 72,
-            region,
-            max_k: 1,
-            kept: None,
-            drawn: Drawn::default(),
-            cancel: Cancel::new(),
-            spots: None,
-            ceiling: 1,
-            rough: false,
-        };
-        EngineRender.plates(&document, &request).expect("the tiles")
-    };
+    let asked = |region: Region| lines_tiles(&document, 72, region);
     let whole = asked(Region {
         x: 0,
         y: 0,
@@ -3363,6 +3378,84 @@ fn tiles_of_a_drawing_meet() {
     assert_eq!(across, [0, 32, 255, 32, 0]);
     let beside = [-3_i32, -2, -1, 0, 1].map(|row| share(90, TILE_SIDE.saturating_add_signed(row)));
     assert_eq!(beside, [0, 32, 255, 32, 0]);
+}
+
+/// dashes of 6 mm with gaps of 4, from the drawing to the tiles. A gap has the inks of what
+/// lies under the line: the ground, or a line painted before; a dash those of its own line, as the
+/// same drawing has them with its types left out, whose inks are the picture's. A tile alone is
+/// the tile of the whole page.
+#[test]
+fn a_dashed_line_shows_what_its_gaps_leave() {
+    const PPI: u32 = 288;
+    const PIXEL: f64 = 25.4 / PPI as f64;
+    // Color 8 is a gray, of black ink alone; the others are red, green and blue.
+    let line = |color: u8, line_type: &str, [x0, y0, x1, y1]: [i32; 4]| {
+        format!("0 LINE,8 0,62 {color},{line_type}10 {x0},20 {y0},11 {x1},21 {y1},")
+    };
+    let dashed = "6 Cutting,";
+    let entities = line(5, "", [-10, 10, 110, 10])
+        + &line(8, "", [45, -5, 45, 5])
+        + &line(1, dashed, [0, 0, 100, 0])
+        + &line(1, dashed, [0, 10, 100, 10])
+        + &line(3, dashed, [0, 20, 80, 80]);
+    let types = "0 LTYPE,2 Cutting,49 6,49 -4,";
+    let [document, solid] =
+        [types, ""].map(|types| lines_document(made_of(&dxf(Some(4), [types, "", &entities]))));
+    let raster = EngineRender.raster(&document, 1, PPI).expect("the raster");
+    let page = Region {
+        x: 0,
+        y: 0,
+        width: raster.0,
+        height: raster.1,
+    };
+    let [whole, picture] = [&document, &solid].map(|of| lines_tiles(of, PPI, page));
+    // The page is the drawing, 120 by 85 mm, with a margin of 6 round it.
+    let at = |tiles: &[Arc<Tile>], [x, y]: [f64; 2]| -> Vec<(String, u8)> {
+        let [x, y] = [x + 16.0, 86.0 - y].map(|mm| (mm * f64::from(PPI) / 25.4) as u32);
+        let inks = inks_at(tiles, x, y).into_iter();
+        inks.map(|(name, ink)| (name.to_string(), ink)).collect()
+    };
+    let ground = at(&whole, [60.0, 40.0]);
+    assert_eq!(ground, [("Black".to_string(), 255)]);
+    let slanted = |along: f64| [along * 0.8, 20.0 + along * 0.6];
+    let [red, green, blue, gray] =
+        [[50.0, 0.0], slanted(50.0), [-5.0, 10.0], [45.0, 3.0]].map(|place| at(&picture, place));
+    let inks = [&ground, &red, &green, &blue, &gray];
+    for (i, one) in inks.iter().enumerate() {
+        assert!(!inks[..i].contains(one), "two of {inks:?}");
+    }
+    // Ten periods on each line, so ten gaps, in every tile the lines pass.
+    let mut places = vec![
+        ("the line below, past the dashed", [-5.0, 10.0], &blue),
+        ("the upright line", [45.0, 3.0], &gray),
+    ];
+    for ten in 0..10 {
+        let gap = f64::from(10 * ten + 5);
+        let under = if gap == 45.0 { &gray } else { &ground };
+        places.extend([
+            ("a gap", [gap, 0.0], under),
+            ("a gap, slanted", slanted(gap), &ground),
+            ("a gap over a line", [gap, 10.0], &blue),
+        ]);
+        // The first dash and the last are half as long.
+        for dash in [gap - 4.0, gap + 4.0] {
+            places.extend([
+                ("a dash", [dash, 0.0], &red),
+                ("a dash, slanted", slanted(dash), &green),
+                ("a dash over a line", [dash, 10.0], &red),
+                ("the edge of a dash over a line", [dash, 10.0 + PIXEL], &red),
+            ]);
+        }
+    }
+    for (what, place, expected) in places {
+        assert_eq!(&at(&whole, place), expected, "{what} at {place:?}");
+    }
+    assert!(whole.len() > 1);
+    for tile in &whole {
+        let alone = lines_tiles(&document, PPI, tile.region);
+        let at = (tile.key.column, tile.key.row);
+        assert!(alone == std::slice::from_ref(tile), "the tile {at:?} alone");
+    }
 }
 
 /// The picture of page 1 in the Pages drawer.
@@ -3543,7 +3636,7 @@ fn a_drawing_tells_what_is_not_shown() {
         (Warning, "remark-dxf-skipped HATCH 1"),
         (Note, "remark-dxf-zero 1"),
         (Note, "remark-dxf-paper 1"),
-        (Note, "remark-dxf-types"),
+        (Note, "remark-dxf-type-unread DASHED"),
     ];
     assert_eq!(
         told,

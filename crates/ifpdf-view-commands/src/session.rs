@@ -251,7 +251,8 @@ struct Open {
     /// A map call would have passed the map's disk share: past it the map pins only.
     map_capped: bool,
     /// The number the ways of Simulate Misregistration are drawn from, for every window of the
-    /// document: 0 at first, the next with Shift Again.
+    /// document: 0 at first, the next with Shift Again. A document
+    /// made anew has that of the one before it.
     seed: u32,
     /// The barcodes found on its pages.
     codes: barcodes::Codes,
@@ -610,6 +611,8 @@ pub struct Session {
     report: crate::problem::Report,
     /// The updates of the program.
     updates: crate::updates::Updates,
+    /// The program has no site, so no help on it is offered ([`Session::set_site`]).
+    pub(crate) without_site: bool,
     /// The places of the windows and of their documents over a restart.
     reopening: crate::reopen::Reopening,
     /// The windows whose open action is evaluated at the end of this poll.
@@ -766,6 +769,7 @@ impl Session {
             timing: Timing::new(),
             report: crate::problem::Report::default(),
             updates: crate::updates::Updates::default(),
+            without_site: false,
             reopening: crate::reopen::Reopening::default(),
             touched: Vec::new(),
             stages: PollStages::new(std::time::Instant::now()),
@@ -1757,8 +1761,8 @@ impl Session {
 
     /// The one predicate of the switch: the command, tool or quality control tool `id` is
     /// offered, its extension on and itself not left out by the program
-    /// ([`crate::Availability::withheld`]). Asked by everything a window offers and by the
-    /// registry's run.
+    /// ([`crate::Availability::withheld`], [`Session::set_site`]). Asked by everything a window
+    /// offers and by the registry's run.
     pub fn offers(&self, id: &str) -> bool {
         !self.withheld(id)
             && (self.owners.get(id)).is_none_or(|extension| self.extension_on(extension))
@@ -1959,6 +1963,11 @@ impl Session {
         }
         if was != tool {
             self.forget_brought(window);
+            // Another tool asks for the page's walk and letters anew, stopped or not.
+            if let Some(view) = self.views.get_mut(&window) {
+                view.geometry.stopped = false;
+                view.letters.stopped = false;
+            }
         }
         if let Some(frame) = self.frames.get_mut(&window) {
             frame.tool = tool.to_string();
@@ -2446,6 +2455,8 @@ impl Session {
         self.drop_waiting(window);
         self.leave_reload(window);
         self.stop_check_in(window);
+        self.hold_geometry(window);
+        self.hold_letters(window);
         self.stop_jobs(window, None);
         self.halt_meter(window);
         self.halt_passes(window);
@@ -3389,6 +3400,7 @@ impl Session {
             open.anew_of.iter().copied().chain(old).collect()
         });
         let again = before.is_some();
+        let seed = before.map_or(0, |open| open.seed);
         let page = match &crossing {
             Some(crossing) => crossing.page,
             None if again => at,
@@ -3416,7 +3428,7 @@ impl Session {
                 map_grown_most: 0,
                 map_bytes: 0,
                 map_capped: false,
-                seed: 0,
+                seed,
                 codes: barcodes::Codes::default(),
                 dies: Vec::new(),
                 layouts: HashMap::new(),
@@ -4798,6 +4810,12 @@ pub enum WindowRequest {
     /// with. A headless runner drops it.
     Help {
         window: Option<WindowId>,
+        page: Option<String>,
+    },
+    /// Open the help on the program's site at `page`, a page id or a reference as
+    /// [`WindowRequest::Help`] takes it; `None`: the start page. The Window makes the
+    /// address from the program's site; a headless runner drops it.
+    HelpSite {
         page: Option<String>,
     },
     /// Hand an address to the system's browser, never one from

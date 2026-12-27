@@ -6,9 +6,10 @@
 //! never stored; the box the frame is taken from and the seam lines are the application's.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use ifpdf_host::Cancel;
-use ifpdf_view_drawing::{Cut, CutFace, Field, InkKind, Repeat};
+use ifpdf_view_drawing::{Cut, CutFace, Field, InkKind, Region, Repeat};
 use ifpdf_view_qc::{DieCut, DieError, die_cut, pixel_region};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use serde_json::json;
 
 use super::meter::{MeterMark, shown_rect};
 use super::quality::{self, MarkColor, MarkColorSettings, key};
+use super::timing::{CallLog, JobLog};
 use super::{RunContext, Session, WindowId, stop_ground};
 use crate::arrangement::{InkStep, OwnFrame};
 use crate::history::Spot;
@@ -241,12 +243,41 @@ pub(crate) struct DieJob {
     window: WindowId,
     generation: u64,
     handle: JobHandle,
+    log: JobLog,
 }
 
-/// What a die line job gives: the key it was read for and what it gave.
+impl DieJob {
+    /// Stops it, the first stop noted for its log.
+    fn stop(&mut self, now: Instant) {
+        self.handle.stop();
+        self.log.stop.get_or_insert(now);
+    }
+
+    /// How it ended, for the timing log, as the session's other
+    /// jobs, and what it measured on its worker.
+    fn end<'a>(
+        &self,
+        result: &'a JobResult,
+    ) -> ((&'static str, Option<&'static str>), Option<&'a CallLog>) {
+        let done = (result.as_ref().ok()).and_then(|value| value.downcast_ref::<DieDone>());
+        let outcome = match result {
+            Ok(_) if self.log.stop.is_some() => ("stopped", None),
+            Ok(_) if done.is_some_and(|done| matches!(done.read, DieRead::Failed(_))) => {
+                ("failed", None)
+            }
+            Ok(_) => ("finished", None),
+            Err(JobError::Stopped) => ("stopped", None),
+            Err(error) => ("failed", Some(error.to_error().code)),
+        };
+        (outcome, done.map(|done| &done.call))
+    }
+}
+
+/// What a die line job gives: the key it was read for, what it gave and its times.
 pub(crate) struct DieDone {
     pub key: DieKey,
     pub read: DieRead,
+    pub call: CallLog,
 }
 
 /// Where Staggered cut stands on a window's page while it is on.
@@ -397,6 +428,25 @@ pub(crate) fn pixel_under(
     let [x, y] = [at[0] * per, f64::from(sheet.1) - (page[1] - at[1]) * per];
     let [left, top] = field.corner;
     Some((field, [x.floor() as i64 - left, y.floor() as i64 - top]))
+}
+
+/// The sheet's pixel a picture without a shift, an overhang or a cut draws at the place
+/// [`pixel_under`] gives: at a seam that cuts a pixel, not the pixel of the point's home.
+/// `None` off the sheet, where nothing repeats.
+pub(crate) fn pixel_drawn(
+    page: ([f64; 2], Option<Repeat>),
+    sheet: (u32, u32),
+    at: [f64; 2],
+    ppi: u32,
+) -> Option<Region> {
+    let (field, [x, y]) = pixel_under(page, sheet, at, ppi)?;
+    let on = |axis: usize, at: i64| field.runs(axis, at, at + 1).first().map(|run| run.from);
+    Some(Region {
+        x: on(0, x)?,
+        y: on(1, y)?,
+        width: 1,
+        height: 1,
+    })
 }
 
 /// The copies: a point off the own frame, on the page or past its edge, is a point of a copy, the
@@ -595,7 +645,8 @@ impl View {
 
     /// Takes a new frame, set or gone: what stands on the former stage goes, but the image shown,
     /// which stays in its place until the new one comes; what the meter held before the repeat
-    /// comes back as it goes; the page is laid out again, but while a side is in the hand.
+    /// comes back as it goes; the page is laid out again about the kept place, but while a side is
+    /// in the hand.
     pub(crate) fn restage(&mut self) {
         self.partial = None;
         self.overview = None;
@@ -617,7 +668,7 @@ impl View {
         }
         // A side in the hand moves the neighbors, not the page: no new fit till it is let go.
         if self.sides.is_none() {
-            self.relayout(Keep::At(self.center()));
+            self.relayout(Keep::Place);
         }
     }
 }
@@ -933,9 +984,10 @@ impl Session {
     /// or the shape asked of a read for the box. Where both wait on one ink, one read
     /// with its shape serves both.
     pub(super) fn schedule_dies(&mut self, jobs: &Jobs) -> bool {
-        for job in &self.die_jobs {
+        let now = Instant::now();
+        for job in &mut self.die_jobs {
             if !self.views.contains_key(&job.window) {
-                job.handle.stop();
+                job.stop(now);
             }
         }
         let windows: Vec<WindowId> = self.views.keys().copied().collect();
@@ -966,8 +1018,8 @@ impl Session {
             });
             let reading = view.die.as_ref().map(|(key, _)| key.clone());
             if reading.is_some() && reading != asked {
-                for job in self.die_jobs.iter().filter(|job| job.window == window) {
-                    job.handle.stop();
+                for job in (self.die_jobs.iter_mut()).filter(|job| job.window == window) {
+                    job.stop(now);
                 }
                 if let Some(view) = self.views.get_mut(&window) {
                     view.die = None;
@@ -996,10 +1048,12 @@ impl Session {
                 bounds: None,
                 cut: None,
             };
-            return self.keep_die(DieDone { key, read });
+            let call = CallLog::default();
+            return self.keep_die(DieDone { key, read, call });
         };
         let asked = key.clone();
         let handle = jobs.spawn(Job::new(move |stop| {
+            let start = Instant::now();
             let cancel = Cancel::new();
             let flag = cancel.clone();
             stop.on_stop(move || flag.cancel());
@@ -1011,7 +1065,16 @@ impl Session {
                 Err(DieError::Canceled) => return Err(JobError::Stopped),
                 Err(error) => DieRead::Failed(error.to_string()),
             };
-            Ok(Box::new(DieDone { key: asked, read }))
+            let call = CallLog {
+                start: Some(start),
+                end: Some(Instant::now()),
+                ..CallLog::default()
+            };
+            Ok(Box::new(DieDone {
+                key: asked,
+                read,
+                call,
+            }))
         }));
         let Some(view) = self.views.get_mut(&window) else {
             handle.stop();
@@ -1020,26 +1083,34 @@ impl Session {
         view.die_generation += 1;
         let generation = view.die_generation;
         view.die = Some((key, generation));
+        let log = self.job_spawned(Some(window), "die", Vec::new());
         self.die_jobs.push(DieJob {
             window,
             generation,
             handle,
+            log,
         });
         true
     }
 
-    /// Applies every die line job that ended.
+    /// Applies every die line job that ended, once the log has the end of each, of one no longer
+    /// asked too.
     pub(super) fn apply_dies(&mut self) -> bool {
         let mut ended = Vec::new();
         for job in std::mem::take(&mut self.die_jobs) {
             match job.handle.try_result() {
-                Some(result) => ended.push((job.window, job.generation, result)),
+                Some(result) => ended.push((job, result)),
                 None => self.die_jobs.push(job),
             }
         }
+        let at = Instant::now();
+        for (job, result) in &ended {
+            let (outcome, call) = job.end(result);
+            self.job_ended(Some(job.window), "die", &job.log, outcome, call, at);
+        }
         let mut changed = false;
-        for (window, generation, result) in ended {
-            changed |= self.apply_die(window, generation, result);
+        for (job, result) in ended {
+            changed |= self.apply_die(job.window, job.generation, result);
         }
         changed
     }
@@ -1075,6 +1146,7 @@ impl Session {
                 DieDone {
                     key,
                     read: DieRead::Failed(why),
+                    call: CallLog::default(),
                 }
             }
         };
@@ -1082,7 +1154,7 @@ impl Session {
     }
 
     /// Keeps what an ink was read as with its document and treats the document's windows again.
-    fn keep_die(&mut self, DieDone { key, read }: DieDone) -> bool {
+    fn keep_die(&mut self, DieDone { key, read, .. }: DieDone) -> bool {
         let Some(open) = self.documents.get_mut(&key.document) else {
             return false;
         };

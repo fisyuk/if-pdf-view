@@ -16,7 +16,8 @@ const TWO_INCHES: u64 = 50_800;
 pub struct Apart {
     /// D, the greatest distance between any two inks, in micrometers.
     pub microns: u32,
-    /// The document's hash: one file's first ways are not every file's.
+    /// The hash of the file the document is of: one file's first ways are not every file's, and a
+    /// document made anew from it keeps them.
     pub document: [u8; 32],
     pub seed: u32,
 }
@@ -33,7 +34,7 @@ impl Apart {
         u64::from(self.microns) * u64::from(ppi)
     }
 
-    /// The way of the ink `name`, radians: the first 8 bytes of SHA-256 over the document's hash,
+    /// The way of the ink `name`, radians: the first 8 bytes of SHA-256 over the file's hash,
     /// the seed and the name, as a part of the full turn.
     fn way(&self, name: &str) -> f64 {
         let mut bytes = self.document.to_vec();

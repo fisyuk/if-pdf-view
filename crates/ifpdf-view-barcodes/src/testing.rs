@@ -96,6 +96,39 @@ pub fn code(text: &str) -> Sample {
     found.unwrap()
 }
 
+/// A linear code damaged: a dark stripe `modules` wide over its whole height, from 40 % of its
+/// length on.
+pub fn smeared(sample: &Sample, modules: f64) -> Sample {
+    let Modules::Bars(widths) = &sample.modules else {
+        unreachable!("a linear code");
+    };
+    let from = 0.4 * widths.iter().sum::<f64>();
+    let mut bars = vec![[from, from + modules]];
+    let mut at = 0.0;
+    for (index, width) in widths.iter().enumerate() {
+        if index % 2 == 0 {
+            bars.push([at, at + width]);
+        }
+        at += width;
+    }
+    bars.sort_by(|one, other| one[0].total_cmp(&other[0]));
+    let mut joined: Vec<[f64; 2]> = Vec::new();
+    for [from, to] in bars {
+        match joined.last_mut() {
+            Some(last) if from <= last[1] => last[1] = last[1].max(to),
+            _ => joined.push([from, to]),
+        }
+    }
+    let gaps = joined.windows(2).map(|two| two[1][0] - two[0][1]);
+    let gaps = gaps.map(Some).chain([None]);
+    let widths = joined.iter().zip(gaps);
+    let widths = widths.flat_map(|([from, to], gap)| std::iter::once(to - from).chain(gap));
+    Sample {
+        modules: Modules::Bars(widths.collect()),
+        ..sample.clone()
+    }
+}
+
 /// An EAN-13, UPC-A or EAN-8 of these digits, its check digit with them, its characters 1,
 /// 2, 7 and 8 with their bars and spaces moved by 1/13 module as GS1 Table 5-10 asks.
 ///

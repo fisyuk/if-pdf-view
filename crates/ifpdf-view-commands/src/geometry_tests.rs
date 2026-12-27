@@ -295,6 +295,65 @@ fn a_refusal_held() {
     assert_eq!(level(&bench, shown(&bench, EDGES_X)), None);
 }
 
+/// a walk and letters the user stopped start again by a change of
+/// the view, by another tool and by the catch switched on, by no poll; a stop with none of them in
+/// flight holds nothing.
+#[test]
+fn a_stop_holds_the_walk() {
+    let folder = Folder::new("stop-holds-the-walk");
+    let stub = Stub::new(A4, false);
+    let mut bench = Bench::new(stub.clone(), 2);
+    points(&mut bench);
+    bench.open(&folder.file("edges.pdf", &edges_pdf()));
+    bench.drain(&stub);
+    // The walks and the letters in flight after a poll.
+    let polled = |bench: &mut Bench| {
+        bench.session.poll(&bench.jobs);
+        let of = |kind| {
+            let running = bench.session.running.iter();
+            running.filter(|job| job.kind == kind).count()
+        };
+        [of(Kind::Geometry), of(Kind::Letters)]
+    };
+    // The user's stop as the window sees it: what is in flight ends as stopped.
+    let stop = |bench: &mut Bench| {
+        bench.run("view.draw.stop", json!({}));
+        (bench.session.running).retain(|job| !matches!(job.kind, Kind::Geometry | Kind::Letters));
+        let (window, view) = (bench.window, bench.view());
+        let (walk, letters) = (view.geometry.generation, view.letters.generation);
+        let session = &mut bench.session;
+        session.apply_geometry(window, walk, Err(JobError::Stopped));
+        session.apply_letters(window, letters, Err(JobError::Stopped));
+    };
+
+    bench.run("tool.pick", json!({ "id": GAUGE }));
+    assert_eq!(polled(&mut bench), [1, 1]);
+    stop(&mut bench);
+    for _ in 0..3 {
+        assert_eq!(polled(&mut bench), [0, 0], "stopped");
+    }
+    bench.run("view.zoom.in", json!({}));
+    assert_eq!(polled(&mut bench), [1, 1], "the view changed");
+    stop(&mut bench);
+    assert_eq!(polled(&mut bench), [0, 0], "stopped again");
+    bench.run("tool.pick", json!({ "id": crate::TAPE }));
+    assert_eq!(polled(&mut bench), [1, 0], "another tool");
+    stop(&mut bench);
+    assert_eq!(polled(&mut bench), [0, 0], "stopped again");
+    bench.run("tape.snap", json!({ "on": false }));
+    assert_eq!(polled(&mut bench), [0, 0], "the catch off");
+    bench.run("tape.snap", json!({ "on": true }));
+    assert_eq!(polled(&mut bench), [1, 0], "the catch on");
+
+    // Nothing of them in flight.
+    stop(&mut bench);
+    bench.run("tool.pick", json!({ "id": crate::HAND }));
+    assert_eq!(polled(&mut bench), [0, 0]);
+    stop(&mut bench);
+    bench.run("tool.pick", json!({ "id": GAUGE }));
+    assert_eq!(polled(&mut bench), [1, 1], "nothing was stopped");
+}
+
 /// The place snapped to from `by` pixels beside `meant`, both shown points.
 fn snap(bench: &Bench, meant: [f64; 2], by: [f64; 2]) -> Option<[f64; 2]> {
     let px = pixel(bench);

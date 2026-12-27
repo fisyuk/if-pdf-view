@@ -420,7 +420,7 @@ struct FrameInput {
     page: usize,
     ppi: u32,
     raster: (u32, u32),
-    /// The frame and 3 mm, whole tiles.
+    /// The frame and `AROUND`, whole tiles.
     area: [u32; 4],
     within: [f64; 4],
     kept: Kept,

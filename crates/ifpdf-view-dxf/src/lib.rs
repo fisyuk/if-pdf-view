@@ -17,7 +17,9 @@
     )
 )]
 
+mod dos;
 mod guest;
+mod line_types;
 mod names;
 mod page;
 mod read;
@@ -28,6 +30,8 @@ use ifpdf_view_shapes::flatten::Budget;
 use ifpdf_view_shapes::model::{
     FLATNESS_MM, MAX_SEGMENTS, POINTS_PER_MM, Path, Point, Segment, ShapeError, coordinate_ok,
 };
+
+use line_types::LineType;
 
 pub use guest::guest;
 pub use names::{name_of, readable};
@@ -82,6 +86,13 @@ pub struct DxfDrawing {
     pub layers: Vec<DxfLayer>,
     /// What was not drawn, and why.
     pub notes: Vec<DxfNote>,
+    /// A name of a layer, a block or a line type was read byte by byte ([`DxfLayer::name`]).
+    by_byte: bool,
+    /// The LTYPE table, and the names of the types lines have that are not in it or cannot be read.
+    line_types: Vec<LineType>,
+    unread: Vec<String>,
+    /// `$LTSCALE`, 1 where it is absent or cannot be a scale.
+    type_scale: f64,
     paths: Vec<DxfPath>,
 }
 
@@ -246,6 +257,7 @@ pub enum DxfNote {
 pub(crate) struct DxfPath {
     pub(crate) group: usize,
     pub(crate) shown: Shown,
+    pub(crate) dashed: Dashed,
     pub(crate) start: Point,
     pub(crate) steps: Vec<Step>,
     pub(crate) closed: bool,
@@ -259,6 +271,27 @@ pub(crate) struct Shown {
     /// The layer's place in [`DxfDrawing::layers`]; within the reader, its name's.
     pub(crate) layer: usize,
     pub(crate) color: Option<Color>,
+}
+
+/// What the page dashes a path by: its type goes by the page's rules, as the color of [`Shown`], not
+/// by the group's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Dashed {
+    pub(crate) by: By,
+    /// Group code 48, 1 where it is absent or cannot be a scale.
+    pub(crate) scale: f64,
+    /// The pattern begins anew at each corner: a polyline without flag 128.
+    pub(crate) corners: bool,
+}
+
+/// The line type of a path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum By {
+    Solid,
+    /// The place in [`DxfDrawing::line_types`].
+    Type(usize),
+    /// Solid, for the type could not be read: the place in [`DxfDrawing::unread`].
+    Unread(usize),
 }
 
 /// A color as the drawing has it.
@@ -507,11 +540,12 @@ fn arc_pieces(arc: &Arc, f: f64, tol: f64) -> Result<usize, ShapeError> {
 impl DxfDrawing {
     /// The group of each path [`DxfDrawing::paths`] makes, in its order: one path per entity drawn.
     pub fn line_groups(&self) -> Vec<usize> {
-        self.paths
-            .iter()
-            .filter(|p| p.group < self.groups.len())
-            .map(|p| p.group)
-            .collect()
+        self.drawn().map(|p| p.group).collect()
+    }
+
+    /// The path each one of [`DxfDrawing::paths`] is made of, in its order.
+    pub(crate) fn drawn(&self) -> impl Iterator<Item = &DxfPath> + '_ {
+        (self.paths.iter()).filter(|path| path.group < self.groups.len())
     }
 
     /// The paths of the drawing's lines, points, y up: a point is the drawing's value × the unit's

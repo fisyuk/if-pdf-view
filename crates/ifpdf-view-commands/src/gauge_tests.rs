@@ -344,6 +344,31 @@ fn the_gauge_commands() {
     bench.run("gauge.keep", json!({ "size": 11 }));
     assert_eq!(gauge(&bench).size, Some(11.0));
 
+    // With no size given, inches shown still: the one in effect exactly, with no band and with one
+    // of it; a band of another size as shown.
+    let sizes = |bench: &Bench| -> Vec<f64> {
+        let list = bench.session.gauge_sizes();
+        list.iter().map(|one| one.mm).collect()
+    };
+    for band in [false, true] {
+        while !sizes(&bench).is_empty() {
+            bench.run("gauge.drop", json!({ "place": 1 }));
+        }
+        bench.run("gauge.show", json!({ "size": 1.5, "angle": 0 }));
+        if band {
+            bench.run("gauge.set", set(500.0, 500.0 + 1.5 * MM));
+        }
+        bench.run("gauge.keep", json!({}));
+        assert_eq!(sizes(&bench), [1.5], "a band {band}");
+        assert_eq!(gauge(&bench).size, Some(1.5), "a band {band}");
+        assert_eq!(gauge(&bench).held.is_some(), band);
+    }
+    bench.run("gauge.set", set(from, to));
+    bench.run("gauge.keep", json!({}));
+    let taken = gauge(&bench).size.expect("the band's");
+    assert!((taken - mm).abs() < 1e-9, "as shown: {taken}");
+    assert_eq!(sizes(&bench), [1.5, taken]);
+
     // With no document `gauge.set` and `gauge.clear` change nothing.
     let mut empty = Bench::new(stub, 1);
     (empty.registrar.give_points(&mut empty.session)).expect("the points");
@@ -1911,21 +1936,88 @@ fn a_nudge_leaves_the_catch() {
         "a quarter and one"
     );
 
-    // A band standing away, the pointer 4 off an edge outside it: the pointer alone goes, and
-    // the click after it catches nothing.
-    hand.run("gauge.clear", json!({}));
-    for y in [at[1] - 160.0, at[1] - 120.0] {
-        hand.moved([at[0], y]);
-        hand.click([at[0], y]);
-    }
-    let away = hand.held();
+    // The aim: the surface place of the line a press here puts.
+    let aim = |hand: &Hand| {
+        let cx = ToolView::new(&hand.bench.session, hand.bench.window);
+        let Aim::At { point, .. } = hand.tool.aim(&cx) else {
+            panic!("no aim");
+        };
+        let view = hand.bench.view();
+        let at = view.shown_point(point.x, point.y).unwrap();
+        view.area_point(at).unwrap()[1]
+    };
+    let put = |hand: &mut Hand, lines: [f64; 2]| {
+        hand.run("gauge.clear", json!({}));
+        for y in lines {
+            hand.moved([at[0], y]);
+            hand.click([at[0], y]);
+        }
+        hand.held()
+    };
+
+    // A band standing away, the pointer 4 off an edge outside it: the aim is where the click puts
+    // the first line, on the edge.
+    let away = put(&mut hand, [at[1] - 160.0, at[1] - 120.0]);
     hand.moved(at);
-    let (to, reply) = hand.nudge(at, [0.25, 0.0]);
-    assert_eq!(reply, Reply::Ignored);
+    close(aim(&hand), caught);
+    assert!(at[1] - caught > 3.0);
+    hand.click(at);
+    close(first_line(&hand), caught);
+    hand.escape();
+    // An arrow across goes from the edge, the band as it was; the click after it catches nothing.
+    hand.moved(at);
+    let (to, reply) = hand.nudge(at, [0.0, 0.25]);
+    assert!(matches!(reply, Reply::Nudged { run: None, .. }));
+    close(to[1], caught + 0.25);
     assert_eq!(hand.held(), away);
     hand.click(to);
-    assert!((first_line(&hand) - to[1]).abs() < 1e-9, "not on the edge");
+    close(first_line(&hand), to[1]);
     hand.escape();
+    // Shift let go at rest: the press asks at its own angle.
+    hand.send(PointerKind::Move, None, at, true);
+    hand.click(at);
+    close(first_line(&hand), caught);
+    hand.escape();
+
+    // The band's second line 4 pixels on the other side of the edge: arrows that began with the aim
+    // alone come within its reach and leave it.
+    hand.run("gauge.snap", json!({ "on": false }));
+    let beyond = put(&mut hand, [at[1] - 120.0, caught - 4.0]);
+    hand.run("gauge.snap", json!({ "on": true }));
+    hand.moved(at);
+    let (to, reply) = hand.nudge(at, [0.0, -0.25]);
+    assert!(matches!(reply, Reply::Nudged { run: None, .. }));
+    let (_, reply) = hand.nudge(to, [0.0, -0.25]);
+    assert_eq!(reply, Reply::Ignored);
+    assert_eq!(hand.held(), beyond, "nothing that stands");
+    // Within reach of that line and of the edge: the aim is where the line stands once pressed.
+    let both = [at[0], caught + 1.0];
+    hand.moved(both);
+    let aimed = aim(&hand);
+    hand.send(PointerKind::Down, PRIMARY, both, false);
+    let (lines, ..) = hand.drawn().expect("the band");
+    close(aimed, lines[1]);
+    close(aimed, caught);
+    hand.send(PointerKind::Up, PRIMARY, both, false);
+    assert_eq!(hand.held(), beyond, "a click puts it back");
+
+    // A size in effect, a band of it standing away: the aim is the second line the click puts.
+    hand.run("gauge.show", json!({ "size": 2.0 }));
+    hand.moved([at[0], at[1] - 160.0]);
+    hand.click([at[0], at[1] - 160.0]);
+    let away = hand.held();
+    // Half of the band, 1 mm, below the pointer 4 off the edge.
+    let hung = [at[0], at[1] + MM * 300.0 / 72.0];
+    hand.moved(hung);
+    let aimed = aim(&hand);
+    close(aimed, caught);
+    hand.click(hung);
+    assert_ne!(hand.held(), away);
+    let to = hand.held().to.at;
+    let view = hand.bench.view();
+    let line = view.area_point(view.shown_point(to.x, to.y).unwrap());
+    close(line.unwrap()[1], aimed);
+    hand.run("gauge.show", json!({ "size": 0.0 }));
 
     // A band whose second line a caught click put: along it nothing runs, across it that line
     // alone goes a quarter off the edge.

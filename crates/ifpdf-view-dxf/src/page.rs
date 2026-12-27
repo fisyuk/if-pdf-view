@@ -11,6 +11,7 @@ use ifpdf_view_shapes::{Path, Point, Segment};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::line_types::Lists;
 use crate::names::readable;
 use crate::{Color, DxfDrawing, Shown};
 
@@ -44,7 +45,7 @@ const SIDE_MAX: f64 = 200_000.0;
 /// The grays 250 to 254: the published tables differ, these stand until measured.
 const GRAYS: [u8; 5] = [51, 91, 132, 173, 214];
 /// The stop is looked at once in so many paths.
-const PATHS_A_LOOK: usize = 1024;
+pub(crate) const PATHS_A_LOOK: usize = 1024;
 
 /// Why there is no page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,11 +57,13 @@ pub(crate) enum Unpaged {
     Stopped,
 }
 
-/// The PDF of `paths`, made by [`DxfDrawing::paths`] of this `drawing`, on `background`.
+/// The PDF of `paths`, made by [`DxfDrawing::paths`] of this `drawing`, on `background`; `lists`, made
+/// for the same paths and background, tells how they are dashed.
 pub(crate) fn page(
     drawing: &DxfDrawing,
     paths: &[Path],
     background: Background,
+    lists: &Lists,
     stopped: &Stopped,
 ) -> Result<Vec<u8>, Unpaged> {
     let b = extent(paths, stopped)?;
@@ -74,7 +77,7 @@ pub(crate) fn page(
         x: m - b.x0,
         y: m - b.y0,
     };
-    let (content, used) = content(drawing, paths, background, size, shift, stopped)?;
+    let (content, used) = content(drawing, paths, background, lists, size, shift, stopped)?;
 
     // The catalog, the pages, the page and its content, then a group for each layer.
     const GROUPS: usize = 5;
@@ -89,9 +92,14 @@ pub(crate) fn page(
             .map(|(.., id)| format!("{id} 0 R "))
             .collect()
     };
-    let names: String = (layers.iter())
+    let mut names: String = (layers.iter())
         .map(|(place, _, id)| format!("/L{place} {id} 0 R "))
         .collect();
+    if let Lists::Of { lists, .. } = lists {
+        for (i, list) in lists.iter().enumerate() {
+            let _ = write!(names, "/D{i} {list} ");
+        }
+    }
     let [all, off] = [refs(false), refs(true)];
     let [all, off] = [all.trim_end(), off.trim_end()];
     let mut media = String::new();
@@ -142,6 +150,7 @@ fn content(
     drawing: &DxfDrawing,
     paths: &[Path],
     background: Background,
+    lists: &Lists,
     [width, height]: [f64; 2],
     shift: Point,
     stopped: &Stopped,
@@ -158,13 +167,23 @@ fn content(
     out.push_str("0 w 1 j 1 J\n");
     let short = SHORT.max(width.max(height) * SHORT_PART);
     let mut used = BTreeSet::new();
-    // What the last path was shown by.
+    // What the last path was shown by, and the list of its level.
     let mut last: Option<Shown> = None;
-    for (i, (path, shown)) in paths.iter().zip(shown(drawing)).enumerate() {
+    let mut level = None;
+    for (i, (path, drawn)) in paths.iter().zip(drawing.drawn()).enumerate() {
         if i % PATHS_A_LOOK == 0 && stopped.is_set() {
             return Err(Unpaged::Stopped);
         }
+        let shown = drawn.shown;
+        let list = match lists {
+            Lists::Of { of, .. } => of.get(i).copied(),
+            Lists::None | Lists::TooLarge => None,
+        };
         let same = last.is_some_and(|last| last.layer == shown.layer);
+        if level.is_some() && !(same && level == list) {
+            out.push_str("EMC\n");
+            level = None;
+        }
         if !same {
             if last.is_some() {
                 out.push_str("EMC\n");
@@ -173,32 +192,26 @@ fn content(
             used.insert(shown.layer);
         }
         if !same || last.is_some_and(|last| last.color != shown.color) {
-            match color_on(background, shown.color) {
-                // A gray is of black ink alone.
-                [r, g, b] if r == g && g == b => {
-                    numbers(&mut out, &[part(r)]);
-                    out.push_str("G\n");
-                }
-                rgb => {
-                    numbers(&mut out, &rgb.map(part));
-                    out.push_str("RG\n");
-                }
-            }
+            let color = stroke(color_on(background, shown.color));
+            numbers(&mut out, &color);
+            out.push_str(if color.len() == 1 { "G\n" } else { "RG\n" });
         }
         last = Some(shown);
+        // Marked content of View's own, which `ifpdf-view-drawing` finds by this tag (`dashes.rs`
+        // there): a PDF reader passes it over (ISO 32000-2, 14.6.1).
+        if let Some(list) = list.filter(|_| level.is_none()) {
+            let _ = writeln!(out, "/IFPDFLine /D{list} BDC");
+            level = Some(list);
+        }
         draw(&mut out, path, shift, short);
+    }
+    if level.is_some() {
+        out.push_str("EMC\n");
     }
     if last.is_some() {
         out.push_str("EMC");
     }
     Ok((out, used))
-}
-
-/// What each path of [`DxfDrawing::paths`] is shown by, in its order.
-fn shown(drawing: &DxfDrawing) -> impl Iterator<Item = Shown> + '_ {
-    (drawing.paths.iter())
-        .filter(|path| path.group < drawing.groups.len())
-        .map(|path| path.shown)
 }
 
 /// One path, stroked; one smaller than `short` on both sides with a point at its start, in a subpath
@@ -231,7 +244,7 @@ fn draw(out: &mut String, path: &Path, shift: Point, short: f64) {
 }
 
 /// Numbers with a space after each, at most 4 decimals (0.00004 mm).
-fn numbers(out: &mut String, values: &[f64]) {
+pub(crate) fn numbers(out: &mut String, values: &[f64]) {
     for value in values {
         let start = out.len();
         let _ = write!(out, "{value:.4}");
@@ -250,10 +263,19 @@ fn part(channel: u8) -> f64 {
     f64::from(channel) / 255.0
 }
 
+/// The operands of the stroking color: one for `G`, for a gray is of black ink alone, else the three
+/// of `RG`.
+pub(crate) fn stroke(rgb: [u8; 3]) -> Vec<f64> {
+    match rgb {
+        [r, g, b] if r == g && g == b => vec![part(r)],
+        rgb => rgb.map(part).to_vec(),
+    }
+}
+
 /// The color a line shown by this one has on `background`. Color 7 and a line with no color are the
 /// background's opposite; and a line of the very color of the ground would be no line, so it is the
 /// opposite too: 255 and a white true color are black on white, a black one is white on black.
-fn color_on(background: Background, shown: Option<Color>) -> [u8; 3] {
+pub(crate) fn color_on(background: Background, shown: Option<Color>) -> [u8; 3] {
     const BLACK: [u8; 3] = [0; 3];
     const WHITE: [u8; 3] = [u8::MAX; 3];
     let file = match shown {
@@ -397,6 +419,7 @@ fn cubic([p0, p1, p2, p3]: [f64; 4], t: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::line_types::{LISTS, lists};
     use crate::read_dxf;
 
     /// The pairs of `text`, written `code value` a line, as a DXF writes them.
@@ -414,10 +437,16 @@ mod tests {
     }
 
     /// The drawing of these sections.
-    fn drawn([tables, blocks, entities]: [&str; 3]) -> DxfDrawing {
+    fn drawn(sections: [&str; 3]) -> DxfDrawing {
+        scaled("1", sections)
+    }
+
+    /// The drawing of these sections with this `$LTSCALE`.
+    fn scaled(types: &str, [tables, blocks, entities]: [&str; 3]) -> DxfDrawing {
         let section = |name: &str, inside: &str| format!("0 SECTION\n2 {name}\n{inside}0 ENDSEC\n");
         let tables = format!("0 TABLE\n2 LAYER\n{tables}0 ENDTAB\n");
-        let text = section("TABLES", &tables)
+        let text = section("HEADER", &format!("9 $LTSCALE\n40 {types}\n"))
+            + &section("TABLES", &tables)
             + &section("BLOCKS", blocks)
             + &section("ENTITIES", entities)
             + "0 EOF\n";
@@ -426,9 +455,20 @@ mod tests {
 
     /// The PDF of a drawing of these sections on `on`, a unit of it `mm` millimeters.
     fn paged(on: Background, sections: [&str; 3], mm: f64) -> Result<Vec<u8>, Unpaged> {
-        let drawing = drawn(sections);
-        let paths = (drawing.paths(crate::DxfUnit::Millimeters, mm)).expect("its paths");
-        page(&drawing, &paths, on, &Stopped::never())
+        written(&drawn(sections), on, mm, LISTS)
+    }
+
+    /// The PDF of a drawing on `on`, a unit of it `mm` millimeters, its lists no more than `most`.
+    fn written(
+        drawing: &DxfDrawing,
+        on: Background,
+        mm: f64,
+        most: [usize; 2],
+    ) -> Result<Vec<u8>, Unpaged> {
+        let (unit, never) = (crate::DxfUnit::Millimeters, Stopped::never());
+        let paths = drawing.paths(unit, mm).expect("its paths");
+        let lists = lists(drawing, unit, mm, on, most, &never)?;
+        page(drawing, &paths, on, &lists, &never)
     }
 
     /// Millimeters in a point.
@@ -698,5 +738,169 @@ endstream";
         assert_eq!(with.line_groups(), without.line_groups());
         let paths = |drawing: &DxfDrawing| drawing.paths(crate::DxfUnit::Millimeters, 1.0);
         assert_eq!(paths(&with), paths(&without));
+    }
+
+    /// An entry of the LTYPE table of these elements.
+    fn line_type(name: &str, elements: &[&str]) -> String {
+        let elements = elements.iter().map(|element| format!("49 {element}\n"));
+        format!("0 LTYPE\n2 {name}\n") + &elements.collect::<String>()
+    }
+
+    /// The list each path of a page has, in its order; none where it stands in no level of View's.
+    fn told(pdf: &[u8]) -> Vec<Option<String>> {
+        let pdf = String::from_utf8_lossy(pdf);
+        let (before, written) = pdf.split_once("stream\n").expect("a stream");
+        let mut open = Vec::new();
+        let mut out = Vec::new();
+        for line in written.lines().take_while(|line| *line != "endstream") {
+            if line.ends_with(" BDC") {
+                open.push(line);
+            } else if line == "EMC" {
+                open.pop().expect("an open level");
+            } else if line.ends_with(" S") {
+                assert!(
+                    open.first()
+                        .is_some_and(|level| level.starts_with("/OC /L"))
+                );
+                out.push(open.get(1).map(|level| {
+                    let name = level.strip_prefix("/IFPDFLine ").expect("the tag");
+                    let name = name.replace(" BDC", " << ");
+                    let list = before.split_once(&name).expect("its list").1;
+                    list.split_once(" >>").expect("its end").0.to_string()
+                }));
+            }
+        }
+        assert_eq!(open.len(), 0);
+        out
+    }
+
+    /// The type of a line is its own, its layer's or its insert's, and on layer 0 in a block that of
+    /// the insert's layer; its size goes by `$LTSCALE` and group code 48; the elements side by side
+    /// of one kind are one, and a dash comes first. A page with a dashed line tells every line's
+    /// color, a solid one's too, in one level for lines alike.
+    #[test]
+    fn lines_tell_how_they_are_dashed() {
+        let layer =
+            |name: &str, line_type: &str| format!("0 LAYER\n2 {name}\n70 0\n62 1\n6 {line_type}\n");
+        let tables = layer("0", "DOT")
+            + &layer("S", "CONTINUOUS")
+            + &layer("A", "dashed")
+            + &line_type("Dashed", &["5", "-2.5"])
+            + &line_type("DASHED", &["7", "-7"])
+            + &line_type("DOT", &["-0.0", "-2"])
+            + &line_type("LETTERS", &["5", "-2", "-2"])
+            + &line_type("TURNED", &["-1", "3", "2", "-1"])
+            + &line_type("ENDS", &["4", "-1", "2"]);
+        let at = |y: f64| [0.0, y, 90.0, y];
+        let blocks = "0 BLOCK\n2 B\n".to_string()
+            + &line("S", "6 BYBLOCK", at(0.0))
+            + &line("0", "", at(1.0))
+            + "0 ENDBLK\n";
+        let poly = |flags: i32| {
+            format!("0 LWPOLYLINE\n8 A\n70 {flags}\n10 0\n20 9\n10 90\n20 9\n10 90\n20 99\n")
+        };
+        let entities = line("S", "6 dAShed", at(0.0))
+            + &line("S", "6 DASHED", at(0.5))
+            + &line("A", "", at(1.0))
+            + &line("A", "48 0.5", at(2.0))
+            + "0 INSERT\n8 A\n2 B\n6 ENDS\n"
+            + &line("S", "6 LETTERS", at(3.0))
+            + &line("S", "6 TURNED", at(4.0))
+            + &poly(0)
+            + &poly(128)
+            + &line("S", "62 8", at(5.0));
+        let drawing = scaled("2", [&tables, &blocks, &entities]);
+        let pdf = written(&drawing, Background::White, POINT, LISTS).expect("a page");
+        let dashed = "/Color [1 0 0] /Dash [10 5]";
+        let corners = format!("{dashed} /Corners true");
+        let expected = [
+            dashed,
+            dashed,
+            dashed,
+            "/Color [1 0 0] /Dash [5 2.5]",
+            "/Color [1 0 0] /Dash [8 2 4 0]",
+            dashed,
+            "/Color [1 0 0] /Dash [10 8]",
+            "/Color [1 0 0] /Dash [10 4]",
+            &corners,
+            dashed,
+            "/Color [0.502]",
+        ];
+        assert_eq!(told(&pdf), expected.map(|list| Some(list.to_string())));
+        let text = String::from_utf8(pdf).expect("text alone");
+        let first = "/OC /L1 BDC\n1 0 0 RG\n/IFPDFLine /D0 BDC\n";
+        let (_, run) = text.split_once(first).expect("the first level");
+        let run = run.split_once("EMC\nEMC\n").expect("its end").0;
+        assert_eq!(run.matches(" S\n").count(), 2, "{run}");
+
+        let dot = scaled("1", [&tables, "", &line("0", "", at(0.0))]);
+        let pdf = written(&dot, Background::White, POINT, LISTS).expect("a page");
+        let expected = Some("/Color [1 0 0] /Dash [0 2]".to_string());
+        assert_eq!(told(&pdf), [expected]);
+
+        // For whom the paths are read, line types change nothing.
+        let layers = tables.split("0 LTYPE").next().expect("the layers");
+        let plain = scaled("2", [layers, &blocks, &entities]);
+        assert_eq!(drawing.groups, plain.groups);
+        assert_eq!(drawing.layers, plain.layers);
+        assert_eq!(drawing.notes, plain.notes);
+        assert_eq!(drawing.line_groups(), plain.line_groups());
+        let paths = |drawing: &DxfDrawing| drawing.paths(crate::DxfUnit::Millimeters, 1.0);
+        assert_eq!(paths(&drawing), paths(&plain));
+        let pdf = written(&plain, Background::White, POINT, LISTS).expect("a page");
+        assert!(!String::from_utf8_lossy(&pdf).contains("/IFPDFLine"));
+    }
+
+    /// No value of a line type refuses a drawing: a scale that is none is 1; a type with an element
+    /// that is no number, or longer than any page, is solid, and the page is that of the drawing
+    /// without it; an entry with too long a name is passed over.
+    #[test]
+    fn a_line_type_refuses_no_drawing() {
+        let paged = |types: &str, own: &str, tables: &str| {
+            let lines = line("0", &format!("6 T\n{own}"), [0.0, 0.0, 90.0, 0.0]);
+            let drawing = scaled(types, [tables, "", &lines]);
+            written(&drawing, Background::White, POINT, LISTS).expect("a page")
+        };
+        let good = line_type("T", &["5", "-2.5"]);
+        let expected = Some("/Color [0] /Dash [5 2.5]".to_string());
+        for (types, own) in [
+            ("1", ""),
+            ("abc", ""),
+            ("1", "48 abc"),
+            ("0", "48 -3"),
+            ("1e999", ""),
+        ] {
+            let pdf = paged(types, own, &good);
+            assert_eq!(told(&pdf), std::slice::from_ref(&expected), "{types} {own}");
+        }
+        let long = line_type(&"N".repeat(300), &["1", "-1"]) + &good;
+        assert_eq!(told(&paged("1", "", &long)), [expected]);
+        let none = paged("2", "", "");
+        for elements in [
+            ["abc", "-2.5"],
+            ["1e308", "-2.5"],
+            ["0.0001", "-0.0002"],
+            ["5", "0"],
+        ] {
+            let pdf = paged("2", "", &line_type("T", &elements));
+            assert!(pdf == none, "{elements:?}");
+        }
+    }
+
+    /// Over either bound the page tells nothing of dashes and has all its lines.
+    #[test]
+    fn too_large_line_types_are_left_out() {
+        let tables = line_type("A", &["1", "-1", "2", "-2"]) + &line_type("B", &["3", "-3"]);
+        let at = |y: f64| [0.0, y, 90.0, y];
+        let lines = line("0", "6 A", at(0.0)) + &line("0", "6 B", at(1.0));
+        let drawing = drawn([&tables, "", &lines]);
+        let lists = |most| {
+            let pdf = written(&drawing, Background::White, POINT, most).expect("a page");
+            told(&pdf).iter().map(Option::is_some).collect::<Vec<_>>()
+        };
+        // Two lists of 8 more than their 4 and 2 numbers.
+        assert_eq!(lists([4, 22]), [true; 2]);
+        assert_eq!(lists([3, 22]), [false; 2]);
+        assert_eq!(lists([4, 21]), [false; 2]);
     }
 }

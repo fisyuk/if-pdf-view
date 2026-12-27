@@ -1645,7 +1645,20 @@ pub(crate) fn build(
                         let says = Label::new(says.as_deref().unwrap_or_default());
                         line.with(NewWidget::new(says).with_props(LineBreaking::WordWrap), 1.0)
                     }
-                    Content::Label(_) | Content::Middle(_) | Content::Count { .. } => {
+                    // The row's tooltip is its label's too, as with a swatch; where the label
+                    // ends with it, it only repeats the label and shows while that is cut.
+                    //
+                    Content::Label(label) => {
+                        let label = text(texts, label);
+                        let repeats = (tooltip.as_ref()).is_some_and(|tip| label.ends_with(tip));
+                        let label = if repeats {
+                            Elided::told(label)
+                        } else {
+                            Elided::new(label).tip(tooltip.clone())
+                        };
+                        line.with(NewWidget::new(label), 1.0)
+                    }
+                    Content::Middle(_) | Content::Count { .. } => {
                         line.with(build(texts, item, false, bound), 1.0)
                     }
                     // After a word of the same line, what says more of it takes the rest and is cut

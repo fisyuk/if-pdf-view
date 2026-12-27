@@ -768,17 +768,17 @@ fn a_frame_reads_its_region_and_grows_once() {
     assert!(!own(&bench), "the document's store");
 
     // A whole code and one half out: the cut one makes it grow, by the new strips alone.
-    bench.frame([17.0, 9.0, 127.0, 29.0]);
+    bench.frame([27.0, 9.0, 127.0, 29.0]);
     bench.settle();
     assert_eq!(bench.framed().1, ["20", "110"], "both read");
-    let first = |call: &Call| call.1 == 300 && call.2.x < 1536 && call.2.y < 512;
+    let first = |call: &Call| call.1 == 300 && (256..1792).contains(&call.2.x) && call.2.y < 512;
     let more: Vec<Call> = bench.stub.calls.lock().unwrap()[1..].to_vec();
     assert_eq!(
         more.iter().filter(|call| first(call)).count(),
         2,
         "two calls first"
     );
-    assert_eq!(more.len(), 5, "then the strips beside them");
+    assert_eq!(more.len(), 6, "then the strips beside them");
     assert!(!own(&bench), "no store held after the answer");
 
     // An empty place: grown once, none found; a code whose middle is outside is not told.

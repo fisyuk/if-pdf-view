@@ -33,6 +33,9 @@ pub const HELP_SHOW: CommandId = CommandId::new("help.show");
 /// `whats-new` and `keyboard-shortcuts`.
 pub const HELP_NEWS: CommandId = CommandId::new("help.news");
 pub const HELP_SHORTCUTS: CommandId = CommandId::new("help.shortcuts");
+/// The help on the site, at a page or at its start; not offered by a program without a
+/// site ([`crate::Session::set_site`]).
+pub const HELP_SITE: CommandId = CommandId::new("help.site");
 
 /// View's own extension; the application registers it first.
 pub struct ViewExtension;
@@ -119,6 +122,7 @@ impl Extension for ViewWithout {
                 })
             },
         })?;
+        r.command(ShowSite)?;
         crate::viewing::register(r)?;
         crate::session::smoothing::register(r)?;
         crate::session::modes::register(r)?;
@@ -341,8 +345,8 @@ pub const BUILT_IN: [BuiltIn; 15] = [
 ];
 
 /// A built-in command: one request to the Window, made from the window it runs in.
-/// The settings of `help.show`: the page, or a reference covered by one; left out, the page of
-/// what the window works with.
+/// The settings of `help.show` and `help.site`: the page, or a reference covered by one; left out,
+/// `help.show` takes the page of what the window works with and `help.site` the start page.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HelpSettings {
@@ -372,6 +376,26 @@ impl Command for ShowHelp {
         let window = cx.window();
         cx.request(WindowRequest::Help {
             window,
+            page: settings.page,
+        });
+        Ok(NoOutput {})
+    }
+}
+
+/// `help.site`: the system's browser at the help on the site. Not offered to MCP, since
+/// it opens the browser.
+struct ShowSite;
+
+impl Command for ShowSite {
+    type Settings = HelpSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(HELP_SITE).menu(MenuPlace::new(MenuId::Help, 0, 3))
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: HelpSettings) -> Result<NoOutput, Error> {
+        cx.request(WindowRequest::HelpSite {
             page: settings.page,
         });
         Ok(NoOutput {})

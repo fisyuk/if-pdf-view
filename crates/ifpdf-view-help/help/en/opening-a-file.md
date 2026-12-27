@@ -1,7 +1,7 @@
 ---
 covers: cmd:file.open, cmd:file.reload, cmd:dxf.background
 related: the-window, messages, settings
-words: open, load, open in a new window, open files in, several files, multiple files, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command, file manager, default program, default app, double click, reload, refresh, auto reload, file changed, changed on disk, overwritten file, new version
+words: open, load, open in a new window, open files in, several files, multiple files, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, DOS code page, ISO 8859, line types, linetype, dashed lines, dash-dot, dotted lines, LTSCALE, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command, file manager, default program, default app, double click, reload, refresh, auto reload, file changed, changed on disk, overwritten file, new version
 ---
 # Opening a File
 
@@ -64,17 +64,20 @@ View opens a DXF drawing in the text (ASCII) form as a document of one page. The
 4. Measure with {tool:view.tape} or {tool:view.gauge}.
 5. Read {panel:view.messages} to learn what the drawing does not show.
 
-A drawing is shown on a black background at first. To change it, choose {menu:app.extensions}, click Settings… in the row of DXF Drawings and pick the Background: Black; White; or White, Light Lines Darkened. One choice holds for every drawing and is kept for the next launch. An open drawing changes at once and keeps its zoom, layers and measurements.
+A drawing is shown on a black background at first. To change it, choose {menu:app.extensions}, click Settings… in the row of DXF Drawings and pick the Background: Black; White; or White, Light Lines Darkened. One choice holds for every drawing and is kept for the next launch. An open drawing changes at once and keeps its zoom, layers and measurements, and with {check:view.misregistration} on, the inks stay moved the same way.
 
 - Lines, arcs, circles, ellipses, polylines, splines and blocks are shown. Text, dimensions and hatches are not, nor are objects of the paper layout or outside the plane of the drawing, or blocks kept in another file.
 - At every zoom a line is 1.25 screen pixels wide and in its own color, and slanted lines and curves are smooth. {cmd:view.smoothing} is not available for a drawing: its lines are always smoothed. Parallel lines closer than about two screen pixels run together; zoom in to tell them apart.
-- A line with a true color, set on the line or taken from its layer or block, is shown in it; the others are in the colors of the drawing's color numbers. Color 7 is white on a black background and black on a white one, and a line with a black true color is white on a black background. Other very dark lines are hardly seen on black: choose White for them. Line weights are not read, and dashed lines are drawn solid.
+- A line with a true color, set on the line or taken from its layer or block, is shown in it; the others are in the colors of the drawing's color numbers. Color 7 is white on a black background and black on a white one, and a line with a black true color is white on a black background. Other very dark lines are hardly seen on black: choose White for them. Line weights are not read.
+- Dashed, dash-dot and dotted lines are drawn by the drawing's line types, at its line type scale and that of each object. A line begins and ends with a dash, and a circle has no seam. Each segment of a polyline has dashes of its own, unless the drawing runs them along the whole polyline. A line shorter than its pattern is solid. A gap shows what lies below.
+- A gap narrower than two screen pixels is not drawn, so zoomed out a dashed line can look solid. {cmd:view.wireframe} shows every line whole, and {tool:view.tape} and {tool:view.gauge} measure the whole line, not its dashes.
+- Letters and symbols inside line types are not shown, only the dashes. Lines of a type that is not in the file or cannot be read are drawn solid, and where the line types are too large to show, all lines are. {panel:view.messages} says so in each case.
 - A black background is part of the page: {tool:view.meter} reads Black 100 % on it, and the substrate color does not show.
 - On White, light lines, yellow first of all, are hardly seen; white lines, of color 255 or of a white true color, are drawn black.
 - On White, Light Lines Darkened, light lines are drawn darker than in the file, in the same hue.
 - A drawing that names no unit is taken as millimeters, and a warning says so.
 - A binary DXF does not open: save the drawing as an ASCII DXF. A drawing larger than 70 m, or too far from its origin, does not open either.
-- Layer and block names that are not in UTF-8, as older drawings can have, are read by the code page the drawing names. They may show garbled where it names none that View knows, or a name does not fit that code page, and now and then in a very short Chinese, Japanese or Korean name. Where a name writes a character as a code, the character itself is shown.
+- Layer and block names that are not in UTF-8, as older drawings can have, are read by the code page the drawing names, the Windows, DOS and ISO 8859 code pages among them. They may look garbled where it names none that View knows, or a name does not fit that code page, and {panel:view.messages} then says so. Now and then a very short Chinese, Japanese or Korean name looks garbled too. Where a name writes a character as a code, the character itself is shown.
 - With the extension switched off in {page:settings}, a drawing does not open and the Settings… button of DXF Drawings is dimmed; a drawing already open stays.
 
 ## Prepare on Open

@@ -280,11 +280,17 @@ pub(crate) fn read(
             (Hint::Unspecified(value) | Hint::Named(value), Applied::Absent) => {
                 Applied::Applied(from_solidity(value))
             }
+            // The number is the standard's own entry (Table 73) and wins over a word that can say
+            // only 0 or 100 %; Technical and Varnish are the word's alone.
+            //
             (Hint::Named(value), Applied::Applied(kind)) => {
-                if from_solidity(value).0.covers() == kind.0.covers() {
-                    Applied::Applied(kind)
-                } else {
+                let number = from_solidity(value);
+                if number.0.covers() != kind.0.covers() {
                     Applied::Differ
+                } else if matches!(kind.0, FileKind::Normal | FileKind::Opaque) {
+                    Applied::Applied(number)
+                } else {
+                    Applied::Applied(kind)
                 }
             }
         };
@@ -496,6 +502,39 @@ mod tests {
         );
         assert!(!values.order.named.contains("Lead"));
         assert!(values.order.named.contains("Tin"));
+    }
+
+    /// an ink with both a number and a word of the ink list: the number wins over
+    /// `opaque` and `normal`, the word `technical` stays, and the two that disagree give none.
+    #[test]
+    fn the_number_and_the_word() {
+        let info = Document::open(hints_pdf())
+            .expect("hints_pdf opens")
+            .info(&Cancel::new());
+        let data = &info.report.as_ref().expect("the report").data;
+        let words = [
+            ("Gold", "opaque"),
+            ("Silver", "normal"),
+            ("Bronze", "technical"),
+            ("White", "normal"),
+        ];
+        let entry = |(name, attribute): (&str, &str)| Entry {
+            name: name.to_string(),
+            attribute: attribute.to_string(),
+        };
+        let listed = crate::inks(&data.inks);
+        let values = read(data, &listed, Ok(words.map(entry).to_vec()));
+        let kinds = words.map(|(name, _)| values.inks[name].kind.clone());
+        // The opacity is the number of `hints_pdf` times 255, rounded.
+        assert_eq!(
+            kinds,
+            [
+                Applied::Applied((FileKind::Opaque, 179)),
+                Applied::Applied((FileKind::Normal, 77)),
+                Applied::Applied((FileKind::Technical, 255)),
+                Applied::Differ,
+            ]
+        );
     }
 
     /// the method per ink from the first output intent's private dictionary, through the

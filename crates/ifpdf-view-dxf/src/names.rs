@@ -5,17 +5,63 @@ use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
 use encoding_rs::{
-    BIG5, EUC_KR, Encoding, GBK, IBM866, MACINTOSH, SHIFT_JIS, WINDOWS_874, WINDOWS_1250,
+    BIG5, EUC_KR, Encoding, GBK, IBM866, ISO_8859_2, ISO_8859_3, ISO_8859_4, ISO_8859_5,
+    ISO_8859_6, ISO_8859_7, ISO_8859_8, MACINTOSH, SHIFT_JIS, WINDOWS_874, WINDOWS_1250,
     WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256,
     WINDOWS_1257, WINDOWS_1258,
 };
 
+use crate::dos;
+
 /// The code page of a drawing.
-pub(crate) type Page = &'static Encoding;
+#[derive(Clone, Copy)]
+pub(crate) enum Page {
+    Known(&'static Encoding),
+    /// The characters of the bytes from 80 on, 0 for a byte with none; those below are ASCII.
+    Dos(&'static [u16; 128]),
+}
+
+impl Page {
+    /// The text of `bytes`; none where a byte of them has no character.
+    fn decode(self, bytes: &[u8]) -> Option<Cow<'_, str>> {
+        match self {
+            Page::Known(page) => page.decode_without_bom_handling_and_without_replacement(bytes),
+            Page::Dos(high) => (bytes.iter())
+                .map(|&byte| match byte.checked_sub(128) {
+                    None => Some(char::from(byte)),
+                    Some(place) => match high.get(usize::from(place))? {
+                        0 => None,
+                        &unit => char::from_u32(u32::from(unit)),
+                    },
+                })
+                .collect(),
+        }
+    }
+}
 
 /// The page a `$DWGCODEPAGE` names, in any letter case; none for one with no table here, such as
-/// Johab.
+/// Johab. ISO 8859-1 and 8859-9 are read by the Windows pages that differ from them in the control
+/// characters 80 to 9F alone.
 pub(crate) fn code_page(name: &str) -> Option<Page> {
+    let dos = match name.to_ascii_uppercase().as_str() {
+        "DOS437" => &dos::DOS437,
+        "DOS850" => &dos::DOS850,
+        "DOS852" => &dos::DOS852,
+        "DOS855" => &dos::DOS855,
+        "DOS857" => &dos::DOS857,
+        "DOS860" => &dos::DOS860,
+        "DOS861" => &dos::DOS861,
+        "DOS863" => &dos::DOS863,
+        "DOS864" => &dos::DOS864,
+        "DOS865" => &dos::DOS865,
+        "DOS869" => &dos::DOS869,
+        _ => return known(name).map(Page::Known),
+    };
+    Some(Page::Dos(dos))
+}
+
+/// The page of `encoding_rs` that [`code_page`] names.
+fn known(name: &str) -> Option<&'static Encoding> {
     Some(match name.to_ascii_uppercase().as_str() {
         "ANSI_874" => WINDOWS_874,
         "ANSI_932" => SHIFT_JIS,
@@ -24,9 +70,9 @@ pub(crate) fn code_page(name: &str) -> Option<Page> {
         "ANSI_950" => BIG5,
         "ANSI_1250" => WINDOWS_1250,
         "ANSI_1251" => WINDOWS_1251,
-        "ANSI_1252" => WINDOWS_1252,
+        "ANSI_1252" | "ISO8859_1" => WINDOWS_1252,
         "ANSI_1253" => WINDOWS_1253,
-        "ANSI_1254" => WINDOWS_1254,
+        "ANSI_1254" | "ISO8859_9" => WINDOWS_1254,
         "ANSI_1255" => WINDOWS_1255,
         "ANSI_1256" => WINDOWS_1256,
         "ANSI_1257" => WINDOWS_1257,
@@ -37,22 +83,34 @@ pub(crate) fn code_page(name: &str) -> Option<Page> {
         "KSC5601" => EUC_KR,
         "BIG5" => BIG5,
         "MAC-ROMAN" => MACINTOSH,
+        "ISO8859_2" => ISO_8859_2,
+        "ISO8859_3" => ISO_8859_3,
+        "ISO8859_4" => ISO_8859_4,
+        "ISO8859_5" => ISO_8859_5,
+        "ISO8859_6" => ISO_8859_6,
+        "ISO8859_7" => ISO_8859_7,
+        "ISO8859_8" => ISO_8859_8,
         _ => return None,
     })
 }
 
 /// The bytes of a file as text: UTF-8 when they are valid, whatever the page; else by the page;
-/// with none, or where the page does not decode them whole, each byte is the character of the same
-/// number, so that two broken names stay two.
-pub(crate) fn read(bytes: &[u8], page: Option<Page>) -> String {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_string();
+/// none with no page, or where it does not decode them whole.
+pub(crate) fn decoded(bytes: &[u8], page: Option<Page>) -> Option<String> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_string()),
+        Err(_) => page?.decode(bytes).map(Cow::into_owned),
     }
-    page.and_then(|page| page.decode_without_bom_handling_and_without_replacement(bytes))
-        .map_or_else(
-            || bytes.iter().map(|&b| char::from(b)).collect(),
-            Cow::into_owned,
-        )
+}
+
+/// Each byte as the character of the same number, so that two broken names stay two.
+pub(crate) fn by_byte(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
+
+/// The bytes of a file as text: [`decoded`], else [`by_byte`].
+pub(crate) fn read(bytes: &[u8], page: Option<Page>) -> String {
+    decoded(bytes, page).unwrap_or_else(|| by_byte(bytes))
 }
 
 /// A name from its bytes in the file, as the reader gives it: UTF-8 when they are valid, else by
@@ -215,9 +273,9 @@ mod tests {
             (&["ANSI_950", "BIG5"], "\u{6A97}"),
             (&["ANSI_1250"], "\u{0154}\u{0110}"),
             (&["ANSI_1251"], "\u{0410}\u{0420}"),
-            (&["ANSI_1252"], "\u{00C0}\u{00D0}"),
+            (&["ANSI_1252", "iso8859_1"], "\u{00C0}\u{00D0}"),
             (&["ANSI_1253"], "\u{0390}\u{03A0}"),
-            (&["ANSI_1254"], "\u{00C0}\u{011E}"),
+            (&["ANSI_1254", "iso8859_9"], "\u{00C0}\u{011E}"),
             (&["ANSI_1255"], "\u{05B0}\u{05C0}"),
             (&["ANSI_1256"], "\u{06C1}\u{0630}"),
             (&["ANSI_1257"], "\u{0104}\u{0160}"),
@@ -230,6 +288,31 @@ mod tests {
                 assert!(page.is_some(), "{name}");
                 assert_eq!(read(b"\xC0\xD0", page), expected, "{name}");
             }
+        }
+        // Bytes that each of these pages alone reads so, by Unicode's tables: of the
+        // DOS pages all by the same three, of ISO 8859 each by one of its own.
+        const DOS: &[u8] = &[0x8B, 0x9D, 0x9E];
+        for (name, bytes, expected) in [
+            ("dos437", DOS, "\u{00EF}\u{00A5}\u{20A7}"),
+            ("dos850", DOS, "\u{00EF}\u{00D8}\u{00D7}"),
+            ("dos852", DOS, "\u{0151}\u{0141}\u{00D7}"),
+            ("dos855", DOS, "\u{0406}\u{042E}\u{044A}"),
+            ("dos857", DOS, "\u{00EF}\u{00D8}\u{015E}"),
+            ("dos860", DOS, "\u{00CD}\u{00D9}\u{20A7}"),
+            ("dos861", DOS, "\u{00D0}\u{00D8}\u{20A7}"),
+            ("dos863", DOS, "\u{00EF}\u{00D9}\u{00DB}"),
+            ("dos864", DOS, "\u{2534}\u{FEFB}\u{FEFC}"),
+            ("dos865", DOS, "\u{00EF}\u{00D8}\u{20A7}"),
+            ("dos869", DOS, "\u{2018}\u{03AD}\u{03AE}"),
+            ("iso8859_2", b"\xA5", "\u{013D}"),
+            ("iso8859_3", b"\xA1", "\u{0126}"),
+            ("iso8859_4", b"\xA2", "\u{0138}"),
+            ("iso8859_5", b"\xA1", "\u{0401}"),
+            ("iso8859_6", b"\xD7", "\u{0637}"),
+            ("iso8859_7", b"\xA1", "\u{2018}"),
+            ("iso8859_8", b"\xDF", "\u{2017}"),
+        ] {
+            assert_eq!(read(bytes, code_page(name)), expected, "{name}");
         }
         // Its first letters are the bytes of a byte order mark.
         assert_eq!(read(b"\xFF\xFE\xE6\xE7", code_page("ANSI_1251")), "яюжз");

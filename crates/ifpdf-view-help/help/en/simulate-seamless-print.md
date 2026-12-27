@@ -46,6 +46,8 @@ Shows the page among copies of itself, edge to edge, as it prints round a cylind
 
 - A gap narrower than one or two screen pixels shows only when you zoom in on the seam.
 - The die line's ink must be marked **Technical** in the {panel:view.inks} section. With **Staggered cut**, **Plate trim** gives way to it; **Overhang** acts under the cut too.
+- An outline round the whole sheet, drawn in the die line's ink, is left out of the cut only where a carton on the sheet has a window or a line from edge to edge, such as a crease, and the cartons take more than half of the sheet. Otherwise it is read as the die line itself, and the cartons as its windows.
+- A label whose window takes more than half of it, with a closed shape inside the window, such as a ring or the window drawn twice, is read as a sheet: the copies are cut along the window, not the label's edge.
 - **Overhang** does nothing on a side where the plate is trimmed or where the copies do not meet.
 - **Plate trim** is not there with a frame of your own or with **By ink…**. With **Shape** there is neither **Overhang** nor **Staggered cut**.
 - **Layout faults** shows only while **Overhang** or **Staggered cut** is on, or with **Shape** chosen. It is apart from the seam lines and takes their color from the same swatch.

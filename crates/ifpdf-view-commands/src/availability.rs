@@ -274,9 +274,17 @@ impl Session {
         self.listing.lacking.left_out.withheld_formats.contains(id)
     }
 
-    /// The program leaves the command `id` out now ([`Availability::withheld`]).
+    /// The program leaves the command `id` out: now ([`Availability::withheld`]), or, `help.site`,
+    /// for want of a site ([`Session::set_site`]).
     pub(crate) fn withheld(&self, id: &str) -> bool {
         self.listing.lacking.left_out.withheld.contains(id)
+            || (self.without_site && id == crate::HELP_SITE.as_str())
+    }
+
+    /// Whether the program has a site of its own, told at its start; without one, `help.site` is
+    /// a command the program leaves out. A session offers it until told otherwise.
+    pub fn set_site(&mut self, present: bool) {
+        self.without_site = !present;
     }
 
     /// What the help is to know of what the program offers now: what [`Availability`] leaves out,
@@ -289,6 +297,9 @@ impl Session {
                 .filter(|(_, owner)| self.unavailable(owner).is_some())
                 .map(|(id, _)| *id),
         );
+        if self.without_site {
+            away.insert(crate::HELP_SITE.as_str());
+        }
         let behind = (self.registered.iter().copied())
             .filter(|id| !self.extension_on(id) || left_out.pages_of_view.contains(id));
         Offer {

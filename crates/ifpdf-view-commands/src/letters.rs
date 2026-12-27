@@ -13,7 +13,7 @@ use ifpdf_view_drawing::{DrawError, LayerChoice, LetterFont, LetterRun, Letters}
 use super::{Kind, Running, Session, WindowId, draw_error, guarded};
 use crate::gauge::CLICK;
 use crate::jobs::{Job, JobError, JobResult, Jobs};
-use crate::view::{View, apply, invert};
+use crate::view::{DrawState, View, apply, invert};
 
 /// What a page's runs are of: the document's bytes, the page, the layers drawn.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +31,9 @@ pub(crate) struct HeldLetters {
     key: Option<LettersKey>,
     /// The list of `key`, or the code of its refusal; `None` in flight.
     held: Option<Result<Arc<Letters>, &'static str>>,
+    /// The user stopped the job: none starts while the view stands stopped
+    /// ([`Session::hold_letters`]).
+    pub(crate) stopped: bool,
 }
 
 impl Session {
@@ -42,6 +45,23 @@ impl Session {
             page: view.page,
             layers: view.drawn().layers,
         })
+    }
+
+    /// Whether the job of `view`'s generation is in flight in `window`.
+    fn reads(&self, window: WindowId, view: &View) -> bool {
+        self.running.iter().any(|job| {
+            job.window == window
+                && job.kind == Kind::Letters
+                && job.generation == view.letters.generation
+        })
+    }
+
+    /// The user's stop holds the job in flight; with none in flight it holds nothing.
+    pub(super) fn hold_letters(&mut self, window: WindowId) {
+        let reads = (self.views.get(&window)).is_some_and(|view| self.reads(window, view));
+        if reads && let Some(view) = self.views.get_mut(&window) {
+            view.letters.stopped = true;
+        }
     }
 
 
@@ -67,16 +87,15 @@ impl Session {
             let (Some(view), Some(key)) = (self.views.get(&window), now) else {
                 continue;
             };
-            let letters = &view.letters;
-            let reads = self.running.iter().any(|job| {
-                job.window == window
-                    && job.kind == Kind::Letters
-                    && job.generation == letters.generation
-            });
+            let reads = self.reads(window, view);
             let gauge = self.reads_in_hand(window, crate::extension::ToolRead::Letters);
             // A document that is not a PDF has none.
-            if gauge && !view.means && !view.opening && letters.held.is_none() && !reads {
+            let wanted = gauge && !view.means;
+            let waits = view.letters.stopped && matches!(view.state, DrawState::Stopped);
+            if wanted && !view.opening && view.letters.held.is_none() && !reads && !waits {
                 self.start_letters(window, key, jobs);
+            } else if !wanted && let Some(view) = self.views.get_mut(&window) {
+                view.letters.stopped = false;
             }
         }
     }
@@ -113,6 +132,7 @@ impl Session {
         });
         if let Some(view) = self.views.get_mut(&window) {
             view.letters.key = Some(key);
+            view.letters.stopped = false;
         }
     }
 

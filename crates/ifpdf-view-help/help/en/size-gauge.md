@@ -1,7 +1,7 @@
 ---
 covers: tool:view.gauge
 related: tape-measure, deeper-zoom
-words: caliper, gauge, type size, x-height, font size, minimum text size, legibility, height, width
+words: caliper, gauge, type size, x-height, font size, minimum text size, legibility, height, width, live text, font name, hidden text
 ---
 # Size Gauge
 
@@ -37,6 +37,8 @@ words: caliper, gauge, type size, x-height, font size, minimum text size, legibi
 
 - The ± beside the size tells how exactly the lines could be placed at that zoom. Zoom in and place them again for a smaller one.
 - The list of the Size field also opens from the keyboard: with the cursor in the field, hold Alt (Option on the Mac) and press {key:Down}.
+- While no band follows the pointer, point at live text: a box beside it gives the font and the type size in points, and says if the font is not embedded. Text wholly under a solid fill, for example a white box, or under an opaque image is not read. Under a gradient, a pattern or a transparent object, and on a very complex page, the box may still appear, so it does not prove that the text is visible.
 - Write where a saved size of your own is from in its note: **Where it is from**.
 - Snap to edges finds the edges from the vectors of the file; under **Staggered cut** of {cmd:repeat.on} it does not snap.
+- If you choose {cmd:view.draw.stop} while the edges and the text of a heavy page are still being read, the lines do not snap and the box with the font does not appear until you change the view or pick another tool. Turning {cmd:gauge.snap} off and on brings back the snapping alone.
 - Hold Alt for {cmd:tool.deeper}: see {page:deeper-zoom}.

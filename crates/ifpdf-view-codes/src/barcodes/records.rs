@@ -8,8 +8,8 @@ use ifpdf_view_barcodes::{Answer, Code, Verdict};
 use ifpdf_view_extension::apply;
 
 use super::read::{
-    AreaRead, CodeInk, CodeRow, Corners, Found, FoundCode, MM, PPI, RowKey, UnreadPlace, around,
-    middle, one_place,
+    AreaRead, CodeInk, CodeRow, Corners, Found, FoundCode, Ground, MM, PPI, RowKey, UnreadPlace,
+    middle, not_read,
 };
 
 /// What a guest keeps beside a record of codes, by code, and tells of a code by it: `()`,
@@ -235,15 +235,10 @@ pub fn gather<'a, B: Beside + 'a>(
         unread.extend(places.into_iter().map(scaled));
         to_page.get_or_insert(of.to_page);
     }
-    let mut places: Vec<Corners> = Vec::new();
-    for corners in unread {
-        let rect = around(&corners);
-        if !codes.iter().any(|(code, ..)| one_place(code.rect(), rect))
-            && !places.iter().any(|known| one_place(around(known), rect))
-        {
-            places.push(corners);
-        }
-    }
+    let read: Vec<Ground> = (codes.iter())
+        .map(|(code, ..)| Ground::of_code(code))
+        .collect();
+    let places = not_read(&read, unread);
     to_page.map_or_else(Told::default, |to_page| {
         tell::<B>((ppi, to_page), codes, places, by)
     })

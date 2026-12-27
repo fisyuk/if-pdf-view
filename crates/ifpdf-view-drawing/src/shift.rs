@@ -269,26 +269,6 @@ fn homes(field: &Field, axis: usize, from: i64, length: u32) -> [Vec<Option<u32>
     ]
 }
 
-/// The tile and the sample index of the sheet's pixel `(x, y)`; `None` where it is not held.
-fn sample_at<'a>(
-    tiles: &dyn Fn((u32, u32)) -> Option<&'a Tile>,
-    (x, y): (u32, u32),
-) -> Option<(&'a Tile, usize)> {
-    let tile = tiles((x / TILE_SIDE, y / TILE_SIDE))?;
-    let (left, top) = (x.checked_sub(tile.region.x)?, y.checked_sub(tile.region.y)?);
-    let inside = left < tile.region.width && top < tile.region.height;
-    inside.then(|| (tile, (top * tile.region.width + left) as usize))
-}
-
-/// The sample of `name` at a pixel [`sample_at`] gave, 0 where the tile has no such plate.
-fn value((tile, at): (&Tile, usize), name: &str) -> u8 {
-    let plate = tile.plate(name);
-    plate
-        .and_then(|plate| plate.samples.get(at))
-        .copied()
-        .unwrap_or(0)
-}
-
 /// The plates `names` over the rectangle of the unshifted field at `at` of `size` as the print has
 /// them: every copy whose frame holds a place, its own and the
 /// lenders, added ink by ink, at most 255, every ink alike. 0 where nothing is read. The composite
@@ -459,6 +439,52 @@ pub fn faults<'a>(
     out
 }
 
+/// A copy's places on an axis read from one tile: the first of them, the tile's column or row, the
+/// first pixel of the sheet and how many.
+struct Strip {
+    place: usize,
+    cell: u32,
+    from: u32,
+    len: u32,
+}
+
+/// The strips of each copy, by its index, over the places `from..from + length` on `axis`: read as
+/// the place's own copy, or as the one before that lends it ([`Field::lent`]).
+fn strips_by_copy(field: &Field, axis: usize, from: i64, length: u32) -> Vec<(i64, Vec<Strip>)> {
+    let to = from + i64::from(length);
+    let mut out: Vec<(i64, Vec<Strip>)> = Vec::new();
+    for (before, runs) in [
+        (0, field.runs(axis, from, to)),
+        (1, field.lent(axis, 0, from, to)),
+    ] {
+        for run in runs {
+            let copy = |done: u32| field.copy_index(axis, run.at + i64::from(done)) - before;
+            let mut done = 0;
+            while done < run.len {
+                let (index, first) = (copy(done), run.from + done);
+                let most = (TILE_SIDE - first % TILE_SIDE).min(run.len - done);
+                let len = (1..most)
+                    .find(|len| copy(done + len) != index)
+                    .unwrap_or(most);
+                if let Ok(place) = usize::try_from(run.at + i64::from(done) - from) {
+                    let strip = Strip {
+                        place,
+                        cell: first / TILE_SIDE,
+                        from: first,
+                        len,
+                    };
+                    match out.iter_mut().find(|(known, _)| *known == index) {
+                        Some((_, strips)) => strips.push(strip),
+                        None => out.push((index, vec![strip])),
+                    }
+                }
+                done += len;
+            }
+        }
+    }
+    out
+}
+
 /// [`faults`] without a cut over a rectangle: [`OVERLAP`] where two copies each draw at every
 /// place of the 5 × 5 around a place.
 fn overlaps<'a>(
@@ -468,76 +494,84 @@ fn overlaps<'a>(
     field: &Field,
     tiles: &dyn Fn((u32, u32)) -> Option<&'a Tile>,
 ) -> Vec<u8> {
-    let mut out = vec![0u8; width as usize * height as usize];
     let near = i64::from(NEAR);
-    let n = NEAR as usize;
-    let (wide, high) = (width as usize + 2 * n, height as usize + 2 * n);
-    // Each axis over the region and two round it: the own copy's index and home, the one before's.
-    let axis = |axis: usize, from: i64, length: u32| {
-        let low = from - near;
-        let [own, before, _] = homes(field, axis, low, length + 2 * NEAR);
-        let places = (low..).zip(own.into_iter().zip(before));
-        let copy = |(place, (own, before)): (i64, (Option<u32>, Option<u32>))| {
-            let index = field.copy_index(axis, place);
-            [
-                own.map(|home| (index, home)),
-                before.map(|home| (index - 1, home)),
-            ]
-        };
-        places.map(copy).collect::<Vec<_>>()
-    };
-    let (columns, rows) = (axis(0, at[0], width), axis(1, at[1], height));
-    let indices = |places: &[[Option<(i64, u32)>; 2]]| {
-        let mut all: Vec<i64> = places.iter().flatten().flatten().map(|(c, _)| *c).collect();
-        all.sort_unstable();
-        all.dedup();
-        all
-    };
-    let home = |places: &[[Option<(i64, u32)>; 2]], at: usize, copy: i64| {
-        let reads = places.get(at)?.iter().flatten();
-        reads
-            .into_iter()
-            .find(|(c, _)| *c == copy)
-            .map(|(_, home)| *home)
-    };
+    let across = 2 * NEAR as usize;
+    let (wide, high) = (width as usize + across, height as usize + across);
+    // Each axis over the region and two round it.
+    let columns = strips_by_copy(field, 0, at[0] - near, width + 2 * NEAR);
+    let rows = strips_by_copy(field, 1, at[1] - near, height + 2 * NEAR);
     let mut deep = vec![0u8; width as usize * height as usize];
-    for cx in indices(&columns) {
-        for cy in indices(&rows) {
-            let drawn: Vec<bool> = (0..wide * high)
-                .map(|place| {
-                    let (i, j) = (place % wide, place / wide);
-                    let (Some(x), Some(y)) = (home(&columns, i, cx), home(&rows, j, cy)) else {
-                        return false;
-                    };
-                    let read = sample_at(tiles, (x, y));
-                    read.is_some_and(|read| printing.iter().any(|name| value(read, name) > 0))
-                })
-                .collect();
-            // Along the rows, then the columns: every place of the 5 × 5 drawn.
-            let along: Vec<bool> = (0..width as usize * high)
-                .map(|place| {
-                    let (i, j) = (place % width as usize, place / width as usize);
-                    (i..=i + 2 * n).all(|x| drawn.get(j * wide + x).copied().unwrap_or(false))
-                })
-                .collect();
-            for (place, count) in deep.iter_mut().enumerate() {
-                let (i, j) = (place % width as usize, place / width as usize);
-                let all = (j..=j + 2 * n).all(|y| {
-                    let at = y * width as usize + i;
-                    along.get(at).copied().unwrap_or(false)
-                });
-                if all {
-                    *count = count.saturating_add(1);
+    let mut drawn = vec![false; wide * high];
+    for (_, columns) in &columns {
+        for (_, rows) in &rows {
+            drawn.fill(false);
+            for row in rows {
+                for column in columns {
+                    if let Some(tile) = tiles((column.cell, row.cell)) {
+                        draw(tile, (column, row), printing, (&mut drawn, wide));
+                    }
+                }
+            }
+            // How many places in a row are drawn up to this one along the row; then, down each
+            // column, how many rows in a row have five such.
+            let mut down = vec![0usize; width as usize];
+            for (j, line) in drawn.chunks(wide).enumerate() {
+                let marks = (j.checked_sub(across))
+                    .and_then(|row| deep.get_mut(row * width as usize..))
+                    .unwrap_or_default();
+                let mut marks = marks.iter_mut();
+                let mut along = 0;
+                let (before, line) = line.split_at(across.min(line.len()));
+                for drawn in before {
+                    along = if *drawn { along + 1 } else { 0 };
+                }
+                for (drawn, down) in line.iter().zip(&mut down) {
+                    along = if *drawn { along + 1 } else { 0 };
+                    *down = if along > across { *down + 1 } else { 0 };
+                    if let Some(count) = marks.next()
+                        && *down > across
+                    {
+                        *count = count.saturating_add(1);
+                    }
                 }
             }
         }
     }
-    for (slot, count) in out.iter_mut().zip(deep) {
-        if count >= 2 {
-            *slot = OVERLAP;
+    let mark = |count: u8| if count >= 2 { OVERLAP } else { 0 };
+    deep.into_iter().map(mark).collect()
+}
+
+/// Marks the places of a copy's strips where any of `printing` draws in their tile, on a mask of
+/// rows of `wide`.
+fn draw(
+    tile: &Tile,
+    (column, row): (&Strip, &Strip),
+    printing: &[String],
+    (drawn, wide): (&mut [bool], usize),
+) {
+    let region = tile.region;
+    let (Some(left), Some(top)) = (
+        column.from.checked_sub(region.x),
+        row.from.checked_sub(region.y),
+    ) else {
+        return;
+    };
+    let len = column.len.min(region.width.saturating_sub(left)) as usize;
+    let lines = row.len.min(region.height.saturating_sub(top)) as usize;
+    for plate in printing.iter().filter_map(|name| tile.plate(name)) {
+        for line in 0..lines {
+            let from = (top as usize + line) * region.width as usize + left as usize;
+            let to = (row.place + line) * wide + column.place;
+            if let (Some(samples), Some(slots)) = (
+                plate.samples.get(from..from + len),
+                drawn.get_mut(to..to + len),
+            ) {
+                for (slot, sample) in slots.iter_mut().zip(samples) {
+                    *slot |= *sample > 0;
+                }
+            }
         }
     }
-    out
 }
 
 /// [`faults`] with a cut: each place's copies, its own and the lenders, by the middles of their
@@ -1364,6 +1398,7 @@ mod tests {
 
 
 
+
     #[test]
     fn two_copies_drawing_deep_are_a_fault() {
         let strips = |x: u32| (50..70).contains(&x) || (230..250).contains(&x);
@@ -1387,6 +1422,17 @@ mod tests {
         let (width, height) = field.raster;
         let printing = ["A".to_string()];
         let marks = faults([0, 0], field.raster, &printing, (&field, None), &get);
+        let (even, odd) = (
+            |x: u32, y: u32| if x.is_multiple_of(2) { a(x, y) } else { 0 },
+            |x: u32, y: u32| if x % 2 == 1 { a(x, y) } else { 0 },
+        );
+        let split = sheet_tiles(&even, &odd);
+        let get = |cell: (u32, u32)| split.iter().find(|t| (t.key.column, t.key.row) == cell);
+        let both = ["A".to_string(), "T".to_string()];
+        let by_both = faults([0, 0], field.raster, &both, (&field, None), &get);
+        assert!(by_both == marks, "two inks draw what one does");
+        let by_one = faults([0, 0], field.raster, &printing, (&field, None), &get);
+        assert!(by_one.iter().all(|mark| *mark == 0), "every other column");
         let mut count = 0;
         for j in 0..height {
             for i in 0..width {

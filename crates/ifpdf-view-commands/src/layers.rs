@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use ifpdf_view_document::{FileInfo, Layers, Node};
+use ifpdf_view_document::{FileInfo, Layers, Node, info};
 use ifpdf_view_drawing::LayerChoice;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -170,13 +170,31 @@ impl ViewLayers {
         }
     }
 
-    /// `layer.visible`: leaves all and alone, then sets the state; on, with the radio
-    /// rule: every other member of each of its sets off. A locked item changed, itself or
-    /// as a set's member, is refused, as is an inert one.
+    /// Makes the picture on the screen the changes it stands for, for a click on an eye changes
+    /// that layer alone: the alone set's stay
+    /// as they are; of all layers shown, every one that counts, is not locked and shares no radio
+    /// set with another is on, the rest as before "all" and "alone".
+    fn settle(&mut self, layers: &Layers) {
+        if !self.all {
+            self.alone = None;
+            return;
+        }
+        self.leave_alone();
+        self.all = false;
+        for (item, layer) in layers.items.iter().enumerate() {
+            if layer.counts && !layer.locked && mates(layers, item).next().is_none() {
+                self.put(layers, item, true);
+            }
+        }
+    }
+
+    /// `layer.visible`: settles all and alone, then sets the state; on, with the radio
+    /// rule: every other member of each of its sets off; and with the layers above it in
+    /// the tree, but a locked or inert one and one whose set has another member on. A locked
+    /// item changed, itself or as a set's member, is refused, as is an inert one.
     fn visible(&mut self, layers: &Layers, item: usize, on: bool) -> Result<(), Error> {
         switchable(layers, item)?;
-        self.all = false;
-        self.leave_alone();
+        self.settle(layers);
         if self.state(layers, item) != on {
             unlocked(layers, item)?;
         }
@@ -189,16 +207,25 @@ impl ViewLayers {
             }
         }
         self.put(layers, item, on);
+        if on && let Some(path) = path_of(&layers.tree, item) {
+            for above in ancestors(&layers.tree, &path) {
+                let taken = mates(layers, above).any(|member| self.state(layers, member));
+                if !kept(layers, above) && !taken {
+                    self.put(layers, above, true);
+                }
+            }
+        }
         Ok(())
     }
 
     /// `layer.alone`: the layer, its ancestors and descendants in the tree on,
     /// every other switchable layer off, locked and inert ones as they are; no second member
-    /// of a set on. The same layer again: the changes before back.
+    /// of a set on. The same layer again: the changes before back; not while all are shown,
+    /// where it is not seen alone.
     fn show_alone(&mut self, layers: &Layers, item: usize) -> Result<(), Error> {
         switchable(layers, item)?;
+        let again = !self.all && self.alone() == Some(item);
         self.all = false;
-        let again = self.alone() == Some(item);
         self.leave_alone();
         if again {
             return Ok(());
@@ -211,9 +238,8 @@ impl ViewLayers {
                 unlocked(layers, member)?;
             }
         }
-        let kept = |j: usize| layers.items.get(j).is_some_and(|l| l.locked || !l.counts);
         let mut result: BTreeMap<usize, bool> = (0..layers.items.len())
-            .map(|j| (j, kept(j) && self.state(layers, j)))
+            .map(|j| (j, kept(layers, j) && self.state(layers, j)))
             .collect();
         let mut on = vec![item];
         if let Some(path) = path_of(&layers.tree, item) {
@@ -223,7 +249,7 @@ impl ViewLayers {
             }
         }
         for j in on {
-            if kept(j) {
+            if kept(layers, j) {
                 continue;
             }
             let taken = mates(layers, j).any(|m| result.get(&m).copied().unwrap_or(false));
@@ -249,6 +275,34 @@ pub(crate) fn name(layers: &Layers, item: usize) -> String {
         .unwrap_or_else(|| layers.id_text(item))
 }
 
+/// Whether the layers a window shows, `shown`, hide a form placed under the optional content `oc`,
+/// whose layers are indexes into `listed`: one hidden
+/// entry hides it. An entry with no layer switched from print is as it prints; a switched group is
+/// the other way round. Nothing is claimed where the answer is not known: an entry the engine
+/// could not read, and a membership dictionary with a layer switched, whose `printed` does not
+/// turn over with it.
+pub(crate) fn hidden(oc: &[info::FormOc], listed: &[info::LayerData], shown: &LayerChoice) -> bool {
+    let states = match shown {
+        LayerChoice::Absent => return false,
+        LayerChoice::Document => &[][..],
+        LayerChoice::States(states) => states.as_slice(),
+    };
+    let switched = |layer: &usize| {
+        let layer = listed.get(*layer);
+        layer.is_some_and(|layer| states.binary_search_by_key(&layer.id, |s| s.0).is_ok())
+    };
+    oc.iter().any(|entry| {
+        let Some(printed) = entry.printed else {
+            return false;
+        };
+        match (entry.layers.iter().any(switched), entry.membership) {
+            (false, _) => !printed,
+            (true, false) => printed,
+            (true, true) => false,
+        }
+    })
+}
+
 /// Refuses an inert item (`layer.inert`): its state changes nothing.
 fn switchable(layers: &Layers, item: usize) -> Result<(), Error> {
     match layers.items.get(item) {
@@ -265,6 +319,11 @@ fn unlocked(layers: &Layers, item: usize) -> Result<(), Error> {
         }
         _ => Ok(()),
     }
+}
+
+/// Whether no switch of another layer changes `item`: a locked or an inert one.
+fn kept(layers: &Layers, item: usize) -> bool {
+    (layers.items.get(item)).is_some_and(|layer| layer.locked || !layer.counts)
 }
 
 /// The other members of every set of `item`.

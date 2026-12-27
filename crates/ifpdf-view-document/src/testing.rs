@@ -3234,6 +3234,38 @@ pub const LETTERS_UNDER: [f64; 2] = [20.0, 120.0];
 /// The origin of "on top" in [`letters_pdf`], over the end of "under".
 pub const LETTERS_ON_TOP: [f64; 2] = [38.0, 121.0];
 
+/// Text under and over white boxes, MediaBox `[0 0 200 160]`, in
+/// Helvetica, not embedded, in drawing order: a 10 pt "old", a box over all of it, a 6 pt "new"
+/// over the box; "left mid right" at 8 pt in one show, a box over "mid" ([`HIDDEN_LETTERS_BOX`]);
+/// an 8 pt "half", a box over its lower half.
+pub fn hidden_letters_pdf() -> Vec<u8> {
+    let [from, to] = HIDDEN_LETTERS_BOX;
+    let content = format!(
+        "BT /F1 10 Tf 20 120 Td (old) Tj ET\n\
+         q 1 g 15 115 40 20 re f Q\n\
+         BT /F1 6 Tf 22 121 Td (new) Tj ET\n\
+         BT /F1 8 Tf 20 80 Td (left mid right) Tj ET\n\
+         q 1 g {from} 75 {} 15 re f Q\n\
+         BT /F1 8 Tf 20 40 Td (half) Tj ET\n\
+         q 1 g 15 35 40 7.5 re f Q\n",
+        to - from,
+    );
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 160] \
+          /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        stream("", content.as_bytes()),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+    assemble(&objects, "")
+}
+
+/// The left and the right side of the white box over "mid" in [`hidden_letters_pdf`], within the
+/// spaces around it (the widths of Helvetica).
+pub const HIDDEN_LETTERS_BOX: [f64; 2] = [31.8, 46.9];
+
 /// The keys of a layout program's data that [`layout_pdf`] writes, by our own names: the caller
 /// gives the format's literal keys, so this crate holds none of them.
 #[derive(Clone, Copy, Debug)]

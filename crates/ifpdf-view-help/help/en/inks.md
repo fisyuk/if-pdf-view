@@ -36,6 +36,7 @@ Some inks cover only in part: a white of low opacity lets what is under it show 
 In **Simulation** the picker of an ink has the row **Opacity**. For a **Semi-opaque** ink it shows the percent and where it comes from; for any other kind it shows a dash.
 
 - A spot ink takes its opacity from the solidity the file gives (the PDF's number for an ink's opacity), from the program that opened the document in View, or from its printing method (see below).
+- Where the file also calls such an ink opaque or normal, the solidity counts: an ink of 70 % called opaque is **Semi-opaque** at 70 % in **Simulation**. A technical ink or a varnish named so by the file keeps that kind. Where the word and the number disagree, as opaque at 30 % or varnish at 70 %, neither is applied.
 - The **Kind** list has **Semi-opaque** only for an ink that the file or that program gives 1 to 99 %, or when an extension lets you set the percentage.
 - **Opaque** picked for an ink that the file or that program gives 1 to 99 % covers fully, at 100 %. **Semi-opaque** picked again, or **Reset**, brings back the percent of the file or that program.
 - A **Semi-opaque** ink has a mark of its own in the list; point at the mark to read the percent.

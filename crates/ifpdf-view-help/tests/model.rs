@@ -81,7 +81,12 @@ fn files(tree: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 fn tree() -> Help {
-    let files = files("tree");
+    without_entries("tree")
+}
+
+/// The help of a tree's files (as [`files`]), with no What's New entries.
+fn without_entries(tree: &str) -> Help {
+    let files = files(tree);
     let refs: Vec<(&str, &[u8])> = files
         .iter()
         .map(|(n, b)| (n.as_str(), b.as_slice()))
@@ -1438,5 +1443,67 @@ fn site_refusals() {
         let problems = exported(&help, &pictures).expect_err(row);
         assert_eq!(problems.len(), 1, "{row}: {problems:#?}");
         assert!(problems[0].starts_with(problem), "{row}: {problems:#?}");
+    }
+}
+
+/// the addresses Help on the Web opens are those the export gives the pages, by the
+/// export's own names; the start page's is the folder of the help.
+#[test]
+fn site_addresses_are_the_exports() {
+    const SITE: &str = "https://ifpdf.app";
+    // View's own pages. Its entries are left out: git dates them, and the export refuses the
+    // entries of a copy of the sources that has no history.
+    let help = &without_entries("../..");
+    let pictures: Pictures = (site::scenes(help).into_iter())
+        .flat_map(|scene| {
+            site::LANGUAGES.map(|language| {
+                let picture = Drawn {
+                    width: 1,
+                    height: 1,
+                    webp: Vec::new(),
+                };
+                ((scene.clone(), language), picture)
+            })
+        })
+        .collect();
+    let files = exported(help, &pictures).expect("it exports");
+    let index: serde_json::Value = serde_json::from_str(&files["index.json"]).expect("JSON");
+    let exported_address = |id: &str| {
+        let pages = index["pages"].as_array().expect("pages");
+        let page = pages.iter().find(|page| page["id"] == id);
+        let page = page.unwrap_or_else(|| panic!("the export has no page {id}"));
+        page["address"].as_str().expect("an address").to_string()
+    };
+    for id in [
+        "total-ink-coverage",
+        "keyboard-shortcuts",
+        "all-commands",
+        "whats-new",
+    ] {
+        let address = exported_address(id);
+        assert_eq!(
+            site::web_address(SITE, id, "en"),
+            format!("{SITE}{address}")
+        );
+        assert_eq!(
+            site::web_address(SITE, id, "ru"),
+            format!("{SITE}/ru{address}")
+        );
+    }
+    assert_eq!(
+        site::web_address(SITE, "whats-new", "ru"),
+        "https://ifpdf.app/ru/view/whats-new"
+    );
+    exported_address(ifpdf_view_help::START);
+    for (language, address) in [
+        ("en", "https://ifpdf.app/view/help"),
+        ("ru", "https://ifpdf.app/ru/view/help"),
+    ] {
+        for site in [SITE, "https://ifpdf.app/"] {
+            assert_eq!(
+                site::web_address(site, ifpdf_view_help::START, language),
+                address
+            );
+        }
     }
 }

@@ -994,6 +994,12 @@ fn names_follow_the_code_page() {
         (None, false, walls, by_byte(walls)),
         (None, false, &high, by_byte(&high)),
         (Some("ANSI_1361"), false, walls, by_byte(walls)),
+        (
+            Some("dos852"),
+            true,
+            b"\x9D\xA2d",
+            "\u{0141}\u{00F3}d".to_string(),
+        ),
         (Some("ANSI_932"), true, b"A\x83", by_byte(b"A\x83")),
     ] {
         let header = mm_header() + &page.map(code_page).unwrap_or_default();

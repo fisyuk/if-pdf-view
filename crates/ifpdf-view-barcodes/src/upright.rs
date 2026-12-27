@@ -22,9 +22,12 @@ const FINEST: f64 = 0.06;
 const SOLID: f64 = 1.0;
 /// The part of a side at each end that is not asked, for the corners.
 const ENDS: f64 = 0.1;
-/// Millimeters along the bars over which a linear candidate's profile is summed, and the most rows.
-const PROFILE: f64 = 8.0;
-const BAND: u32 = 64;
+/// The part of a linear candidate's upright area, its margins included, over whose middle the
+/// profile is summed along the bars, and the most rows: the more of them, the finer the angle. Of
+/// the candidate's height without the margins it is too few in a low code; rows apart from each
+/// other over the same height lose single corners by 11 pixels.
+const MIDDLE: f64 = 0.6;
+const BAND: u32 = 256;
 
 /// The upright bits of a candidate, and the way back to the plate.
 pub struct Upright {
@@ -165,7 +168,7 @@ fn placed(turned: &Turned, grow: f64) -> (Upright, [u32; 2]) {
 
 /// A linear candidate at the sharpest of the angles within `SHARPEST` of its own, by `SHARP_STEP`
 /// (variant (b)): the one at which the profile of the bars across, summed along them over the
-/// middle `PROFILE`, has the most edges, by the squares of the steps between its quarters of a
+/// [`MIDDLE`], has the most edges, by the squares of the steps between its quarters of a
 /// pixel, as in the skew of a page by its projection profiles (Postl, "Detection of linear oblique
 /// structures and skew scan in digitized documents", 1986). An edge summed at a wrong angle smears
 /// over several quarters. An angle whose band cannot be drawn is skipped; on a tie the nearer one.
@@ -236,7 +239,7 @@ pub(crate) fn sharpest(field: &Field<'_>, turned: &Turned, grow: f64) -> Turned 
 /// angle, over its middle rows along the bars.
 fn sharpness(window: &Window<'_>, turned: &Turned, grow: f64) -> Option<f64> {
     let (upright, [wide, high]) = placed(turned, grow);
-    let band = ((PROFILE * window.mm).round() as u32).clamp(1, high.min(BAND));
+    let band = ((MIDDLE * f64::from(high)).round() as u32).clamp(1, high.min(BAND));
     let from = (high - band) / 2;
     let first = f64::from(SIDE);
     let step = 1.0 / f64::from(POINTS);
@@ -444,7 +447,6 @@ fn floor(at: f64) -> i64 {
 pub(crate) struct Window<'a> {
     bits: &'a Bits,
     area: [i64; 4],
-    pub mm: f64,
     /// Its first pixel and the one past its last, within the area read.
     from: [i64; 2],
     to: [i64; 2],
@@ -507,7 +509,6 @@ impl<'a> Window<'a> {
         Self {
             bits,
             area,
-            mm: field.mm,
             from,
             to,
             word,

@@ -40,6 +40,9 @@ const LEVEL: f64 = 1e-4;
 /// How near the paths come to their curves, pixels.
 const NEAR: f64 = 0.1;
 
+/// Squares of distances no further apart than this are of one distance, computed two ways.
+const AS_NEAR: f64 = 1e-6;
+
 /// The smooth lines of a tile. The plates hold a line's whole inks wherever its share
 /// is above 0; the picture mixes its color with the ground's by the share, last.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +60,10 @@ pub(crate) struct Raster<'a> {
     pub region: Region,
     pub planes: &'a [Plane],
     pub ground: &'a [u8],
+    /// On a page that tells its lines' colors: the samples of each, in the planes' order, and the
+    /// place among them of each line drawn. The picture is not read there, for a dashed line covers
+    /// in it what its gaps show.
+    pub colors: Option<(&'a [Vec<u8>], &'a [usize])>,
 }
 
 impl Raster<'_> {
@@ -119,12 +126,19 @@ pub(crate) fn smooth(
     let size = [cell.width as usize, cell.height as usize];
     let pixels = size[0] * size[1];
     let origin = [f64::from(cell.x), f64::from(cell.y)];
-    // Of each pixel the square of the nearest line's distance, and the nearest point, from the cell's
-    // corner, of the line whose inks it has.
+    // Of each pixel the square of the nearest line's distance, and of the line whose inks it has the
+    // nearest point, from the cell's corner, or on a page of told colors the line itself.
     let mut nearest = vec![f64::INFINITY; pixels];
-    let mut own = vec![[0.0f32; 2]; pixels];
+    // Of two lines as near, the picture shows the later at the nearest point of both; where it is not
+    // read, the later is taken, so that a dash over a line of its place has no edges of that one.
+    let (points, whole, as_near) = match raster.colors {
+        Some(_) => (0, pixels, AS_NEAR),
+        None => (pixels, 0, 0.0),
+    };
+    let mut own = vec![[0.0f32; 2]; points];
+    let mut of = vec![0u32; whole];
     let body = WIDTH / 2.0 * (WIDTH / 2.0);
-    for line in lines {
+    for (line, place) in lines.iter().zip(0u32..) {
         for ends in segments(line, matrix) {
             // Stood in the raster's pixels, not in the cell's: the same in every tile.
             let ends = stood(ends).map(|[x, y]| [x - origin[0], y - origin[1]]);
@@ -133,13 +147,17 @@ pub(crate) fn smooth(
                 if square > REACH * REACH {
                     return;
                 }
-                let (Some(nearest), Some(own)) = (nearest.get_mut(at), own.get_mut(at)) else {
+                let Some(nearest) = nearest.get_mut(at) else {
                     return;
                 };
                 // The last painted that covers the pixel's middle, else the nearest: once one covers
                 // it, a nearer one covers it too.
-                if square <= body || square < *nearest {
-                    *own = [center[0] - off[0], center[1] - off[1]].map(|v| v as f32);
+                if square <= body || square < *nearest + as_near {
+                    if let Some(own) = own.get_mut(at) {
+                        *own = [center[0] - off[0], center[1] - off[1]].map(|v| v as f32);
+                    } else if let Some(of) = of.get_mut(at) {
+                        *of = place;
+                    }
                 }
                 *nearest = nearest.min(square);
             });
@@ -148,15 +166,30 @@ pub(crate) fn smooth(
     let grounds = raster.ground.iter();
     let mut inks: Vec<Vec<u8>> = grounds.map(|ground| vec![*ground; pixels]).collect();
     let mut shares = vec![0; pixels];
-    for (at, ((square, point), share)) in (nearest.iter().zip(&own).zip(&mut shares)).enumerate() {
+    for (at, (square, share)) in nearest.iter().zip(&mut shares).enumerate() {
         let covered = ((REACH - square.sqrt()).clamp(0.0, 1.0) * 255.0).round() as u8;
         if covered == 0 {
             continue;
         }
-        let Some(from) = raster.inks([
-            f64::from(point[0]) + origin[0],
-            f64::from(point[1]) + origin[1],
-        ]) else {
+        if let Some((samples, places)) = raster.colors {
+            let color = of.get(at).and_then(|line| places.get(*line as usize));
+            let Some(color) = color.and_then(|color| samples.get(*color)) else {
+                continue;
+            };
+            *share = covered;
+            for (to, sample) in inks.iter_mut().zip(color) {
+                if let Some(to) = to.get_mut(at) {
+                    *to = *sample;
+                }
+            }
+            continue;
+        }
+        let Some(from) = own.get(at).and_then(|point| {
+            raster.inks([
+                f64::from(point[0]) + origin[0],
+                f64::from(point[1]) + origin[1],
+            ])
+        }) else {
             continue;
         };
         *share = covered;
@@ -187,11 +220,17 @@ pub(crate) fn smooth_tiles(
             found.map_or(0, |(_, sample)| *sample)
         })
         .collect();
-    let raster = Raster {
-        region,
-        planes,
-        ground: &ground,
-    };
+    // The samples of each color the page tells, in the planes' order.
+    let samples: Option<Vec<Vec<u8>>> = painted.samples().map(|colors| {
+        let of = |inks: &Vec<(String, u8)>| {
+            let sample = |(name, ..): &Plane| {
+                let found = inks.iter().find(|(ink, _)| ink == name);
+                found.map_or(0, |(_, sample)| *sample)
+            };
+            planes.iter().map(sample).collect()
+        };
+        colors.iter().map(of).collect()
+    });
     let [a, b, c, d, e, f] = matrix;
     let scale = (a * d - b * c).abs().sqrt();
     if !(scale.is_finite() && scale > 0.0) {
@@ -219,12 +258,18 @@ pub(crate) fn smooth_tiles(
             ],
             |[x0, y0, x1, y1], [x, y]| [x0.min(*x), y0.min(*y), x1.max(*x), y1.max(*y)],
         );
-        let lines = match painted.middles(area, NEAR / scale, cancel) {
+        let lines = match painted.middles(area, [NEAR / scale, 1.0 / scale], cancel) {
             Ok(lines) => lines,
             Err(DrawError::Canceled) => return Err(DrawError::Canceled),
             Err(_) => return Ok(()),
         };
-        let (inks, share) = smooth(&lines, matrix, cell, raster);
+        let raster = Raster {
+            region,
+            planes,
+            ground: &ground,
+            colors: (samples.as_deref()).map(|samples| (samples, lines.colors.as_slice())),
+        };
+        let (inks, share) = smooth(&lines.lines, matrix, cell, raster);
         for (plate, samples) in tile.plates.iter_mut().zip(inks) {
             plate.samples = samples;
         }
@@ -477,6 +522,7 @@ mod tests {
             region: CELL,
             planes: &planes,
             ground: &[0],
+            colors: None,
         };
         for (what, line, place) in rows {
             let (inks, shares) = smooth(std::slice::from_ref(&line), SAME, CELL, raster);
@@ -530,6 +576,7 @@ mod tests {
             region: CELL,
             planes: &planes,
             ground: &GROUND,
+            colors: None,
         };
         let paths = lines.map(|ends| ends.to_vec());
         let (inks, shares) = smooth(&paths, SAME, CELL, raster);

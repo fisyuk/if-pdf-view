@@ -2074,7 +2074,17 @@ fn the_notes_rows_say_where_they_lead() {
     bench.run("tool.pick", json!({ "id": crate::gauge::GAUGE }));
     bench.session.poll(&bench.jobs);
     assert_eq!(walks(&bench), (1, false), "the gauge's walk");
+    // Stopped, it waits, but not for the rows.
+    bench.run("view.draw.stop", json!({}));
+    (bench.session.running).retain(|job| job.kind != Job::Geometry);
+    let view = bench.session.view(bench.window).expect("the view");
+    let generation = view.geometry.generation;
+    let stopped = Err(JobError::Stopped);
+    (bench.session).apply_geometry(bench.window, generation, stopped);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(walks(&bench), (0, false), "stopped");
     fold(&mut bench, true);
+    bench.session.poll(&bench.jobs);
     assert!(lands(&mut bench), "the landing draws the rows anew");
     let view = bench.session.view(bench.window).expect("the view");
     let generation = view.geometry.generation;

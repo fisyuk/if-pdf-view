@@ -153,8 +153,10 @@ pub struct Identity {
     pub build: Option<Build>,
     /// Who made it, for the About window, its copied lines and `--version`; `None`: no such line.
     pub author: Option<Author>,
-    /// Its site, which the About window's link opens: from the code alone, never from a file or a
-    /// command; `None`: no link.
+    /// Its site, which the About window's link opens and under which the help on the web is opened,
+    /// at `<site>/view/help` and `<site>/view/whats-new`, in Russian under `<site>/ru`
+    /// (`ifpdf_view_help::site::web_address`): from the code alone, never from a file or a command.
+    /// `None`: no link in About, and no Help on the Web in the Help menu or the Help window.
     pub site: Option<&'static str>,
     /// Where a report of a problem goes (Help › Report a Problem…).
     pub reports: Reports,

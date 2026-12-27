@@ -21,7 +21,7 @@ use super::modes::Mode;
 use super::{Kind, Running, Session, WindowId, draw_error, guarded};
 use crate::gauge::along;
 use crate::jobs::{Job, JobError, JobResult, Jobs};
-use crate::view::{View, apply, invert};
+use crate::view::{DrawState, View, apply, invert};
 
 /// What a page's geometry is of: the document's bytes, the page, the layers drawn.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +39,9 @@ pub(crate) struct Geometry {
     key: Option<GeometryKey>,
     /// The walk of `key`: the page's geometry, or the code of its refusal; `None` in flight.
     held: Option<Result<Arc<Painted>, &'static str>>,
+    /// The user stopped the walk: none starts while the view stands stopped
+    /// ([`Session::hold_geometry`]).
+    pub(crate) stopped: bool,
 }
 
 impl Session {
@@ -74,6 +77,25 @@ impl Session {
                 .is_some_and(|notes| notes.notes().iter().any(PageNote::of_optional_content))
     }
 
+    /// Whether the walk of `view`'s generation is in flight in `window`.
+    fn walks(&self, window: WindowId, view: &View) -> bool {
+        self.running.iter().any(|job| {
+            job.window == window
+                && job.kind == Kind::Geometry
+                && job.generation == view.geometry.generation
+        })
+    }
+
+    /// The user's stop holds the walk in flight; with none in flight it holds nothing.
+    pub(super) fn hold_geometry(&mut self, window: WindowId) {
+        let walks = (self.views.get(&window)).is_some_and(|view| self.walks(window, view));
+        if walks && let Some(view) = self.views.get_mut(&window) {
+            view.geometry.stopped = true;
+        }
+    }
+
+
+
 
 
 
@@ -98,19 +120,17 @@ impl Session {
             let (Some(view), Some(key)) = (self.views.get(&window), now) else {
                 continue;
             };
-            let geometry = &view.geometry;
-            let walks = self.running.iter().any(|job| {
-                job.window == window
-                    && job.kind == Kind::Geometry
-                    && job.generation == geometry.generation
-            });
+            let walks = self.walks(window, view);
             let gauge = self.reads_in_hand(window, crate::extension::ToolRead::Geometry);
             // a window in a mode walks its page too.
             // A document that is not a PDF has none.
-            let wanted = !view.means
-                && (gauge || view.mode != Mode::Preview || self.notes_read_walk(window));
-            if wanted && !view.opening && geometry.held.is_none() && !walks {
+            let notes = self.notes_read_walk(window);
+            let wanted = !view.means && (gauge || view.mode != Mode::Preview || notes);
+            let waits = view.geometry.stopped && matches!(view.state, DrawState::Stopped) && !notes;
+            if wanted && !view.opening && view.geometry.held.is_none() && !walks && !waits {
                 self.start_geometry(window, key, jobs);
+            } else if !wanted && let Some(view) = self.views.get_mut(&window) {
+                view.geometry.stopped = false;
             }
         }
     }
@@ -147,6 +167,7 @@ impl Session {
         });
         if let Some(view) = self.views.get_mut(&window) {
             view.geometry.key = Some(key);
+            view.geometry.stopped = false;
         }
     }
 

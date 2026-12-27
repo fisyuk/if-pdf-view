@@ -175,34 +175,17 @@ impl Cut {
 
     /// The class of each pixel of `region` of the sheet, row by row, the cut standing at `place`.
     pub fn mask(&self, region: Region, place: CutPlace) -> Mask {
-        let mut mask = Mask {
-            region,
-            classes: Vec::with_capacity(region.width as usize * region.height as usize),
-        };
-        let left = i64::from(region.x);
-        for row in i64::from(region.y)..i64::from(region.y) + i64::from(region.height) {
-            let line = self.row(row, place, left, left + i64::from(region.width), true);
-            mask.classes.extend(line);
-        }
-        mask
+        self.classes(region, place, true)
     }
 
     /// [`Cut::mask`] on the outlines alone, the holes filled: a window is its copy's.
     pub fn outlines(&self, region: Region, place: CutPlace) -> Mask {
-        let mut mask = Mask {
-            region,
-            classes: Vec::with_capacity(region.width as usize * region.height as usize),
-        };
-        let left = i64::from(region.x);
-        for row in i64::from(region.y)..i64::from(region.y) + i64::from(region.height) {
-            let line = self.row(row, place, left, left + i64::from(region.width), false);
-            mask.classes.extend(line);
-        }
-        mask
+        self.classes(region, place, false)
     }
 
-    /// The classes of the pixels `from..to` of `row`, by the holes' edges too where `holes`.
-    fn row(&self, row: i64, place: CutPlace, from: i64, to: i64, holes: bool) -> Vec<Class> {
+    /// The classes of `region`, by the holes' edges too where `holes`: one pass over the edges, each
+    /// giving its crossing and the pixels it meets to the rows it spans, then the rows read off.
+    fn classes(&self, region: Region, place: CutPlace, holes: bool) -> Mask {
         let snap = |v: f64| {
             let near = (2.0 * v).round() / 2.0;
             if (v - near).abs() <= HALF_PIXEL {
@@ -212,16 +195,22 @@ impl Cut {
             }
         };
         let at = |p: [f64; 2]| [snap(p[0] * place.per), snap(p[1] * place.per + place.down)];
-        let (top, bottom) = (row as f64, row as f64 + 1.0);
-        let middle = top + 0.5;
-        // The edges whose y span may reach the row, by the index: least y in the view's points.
+        let (width, height) = (region.width as usize, region.height as usize);
+        let (from, first) = (i64::from(region.x), i64::from(region.y));
+        let (to, end) = (
+            from + i64::from(region.width),
+            first + i64::from(region.height),
+        );
+        let mut crossings: Vec<Vec<f64>> = vec![Vec::new(); height];
+        let mut met = vec![false; width * height];
+        // The edges whose y span may reach the region, by the index: least y in the view's points.
         let reach = |y: f64| (y - place.down) / place.per;
-        let (low, high) = (reach(top) - self.tallest - 1.0, reach(bottom) + 1.0);
-        let first = self.edges.partition_point(|e| e.a[1].min(e.b[1]) < low);
-        let count = (to - from).max(0) as usize;
-        let mut crossings: Vec<f64> = Vec::new();
-        let mut met = vec![false; count];
-        for edge in self.edges.iter().skip(first) {
+        let (low, high) = (
+            reach(first as f64) - self.tallest - 1.0,
+            reach(end as f64) + 1.0,
+        );
+        let begin = self.edges.partition_point(|e| e.a[1].min(e.b[1]) < low);
+        for edge in self.edges.iter().skip(begin) {
             if edge.a[1].min(edge.b[1]) > high {
                 break;
             }
@@ -229,45 +218,60 @@ impl Cut {
                 continue;
             }
             let (a, b) = (at(edge.a), at(edge.b));
-            if (a[1] > middle) != (b[1] > middle) {
-                crossings.push(a[0] + (middle - a[1]) / (b[1] - a[1]) * (b[0] - a[0]));
-            }
-            // The edge's part within the row's open band, as an x span.
             let (ymin, ymax) = (a[1].min(b[1]), a[1].max(b[1]));
-            let span = if a[1] == b[1] {
-                (a[1] > top && a[1] < bottom).then(|| (a[0].min(b[0]), a[0].max(b[0])))
-            } else {
-                let (y0, y1) = (ymin.max(top), ymax.min(bottom));
-                (y0 < y1).then(|| {
-                    let x = |y: f64| a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
-                    let (x0, x1) = (x(y0), x(y1));
-                    (x0.min(x1), x0.max(x1))
-                })
-            };
-            if let Some((xa, xb)) = span {
+            for row in (ymin.floor() as i64).max(first)..=(ymax.floor() as i64).min(end - 1) {
+                let index = (row - first) as usize;
+                let (top, bottom) = (row as f64, row as f64 + 1.0);
+                let middle = top + 0.5;
+                if (a[1] > middle) != (b[1] > middle)
+                    && let Some(line) = crossings.get_mut(index)
+                {
+                    line.push(a[0] + (middle - a[1]) / (b[1] - a[1]) * (b[0] - a[0]));
+                }
+                // The edge's part within the row's open band, as an x span.
+                let span = if a[1] == b[1] {
+                    (a[1] > top && a[1] < bottom).then(|| (a[0].min(b[0]), a[0].max(b[0])))
+                } else {
+                    let (y0, y1) = (ymin.max(top), ymax.min(bottom));
+                    (y0 < y1).then(|| {
+                        let x = |y: f64| a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+                        let (x0, x1) = (x(y0), x(y1));
+                        (x0.min(x1), x0.max(x1))
+                    })
+                };
+                let Some((xa, xb)) = span else {
+                    continue;
+                };
                 // A pixel c is met where xa < c + 1 and xb > c.
-                let (c0, c1) = (xa.floor() as i64, xb.ceil() as i64 - 1);
-                for c in c0.max(from)..=c1.min(to - 1) {
-                    if let Some(slot) = met.get_mut((c - from) as usize) {
-                        *slot = true;
+                let c0 = (xa.floor() as i64).max(from);
+                let c1 = (xb.ceil() as i64 - 1).min(to - 1);
+                if c0 <= c1 {
+                    let line = index * width;
+                    let pixels = line + (c0 - from) as usize..=line + (c1 - from) as usize;
+                    if let Some(slots) = met.get_mut(pixels) {
+                        slots.fill(true);
                     }
                 }
             }
         }
-        crossings.sort_by(f64::total_cmp);
-        (from..to)
-            .zip(met)
-            .map(|(column, met)| {
+        let mut classes = Vec::with_capacity(width * height);
+        for (line, met) in crossings.iter_mut().zip(met.chunks(width.max(1))) {
+            line.sort_by(f64::total_cmp);
+            let mut left = 0;
+            classes.extend((from..to).zip(met).map(|(column, met)| {
                 let x = column as f64 + 0.5;
                 // Half-open: an edge at the middle's x counts for the pixels left of it alone.
-                let right = crossings.len() - crossings.partition_point(|c| *c <= x);
-                match (right % 2 == 1, met) {
+                while line.get(left).is_some_and(|c| *c <= x) {
+                    left += 1;
+                }
+                match ((line.len() - left) % 2 == 1, *met) {
                     (false, _) => Class::Outside,
                     (true, false) => Class::Inside,
                     (true, true) => Class::Met,
                 }
-            })
-            .collect()
+            }));
+        }
+        Mask { region, classes }
     }
 }
 

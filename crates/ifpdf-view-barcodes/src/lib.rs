@@ -39,9 +39,13 @@ mod upright;
 mod zones;
 
 pub use bits::{Bits, DARK, SIDE};
-pub use find::{Page, read, read_turned, together};
+pub use find::{Page, both, read, read_turned, together};
 pub use gs1::{Part, parts};
 pub use pharmacode::reversed;
+
+/// Millimeters around a straight place that its second look reads.
+pub const AROUND: f64 = 4.7;
+const _: () = assert!(AROUND > look::RUN);
 
 /// The types read. A name of GS1 is the same symbol with FNC1 in its first place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -101,9 +105,35 @@ impl Code {
     /// both colors of one give it.
     pub fn same(&self, other: &Code) -> bool {
         let ([x, y], [u, v]) = (center(self), center(other));
+        self.reads(other) && (x - u).hypot(y - v) <= 5.0 * self.module.max(other.module)
+    }
+
+    /// Whether `other` is this code as [`together`] has it: the same, or one a straight reading at a
+    /// slant, a sliver of the code, whose middle the other holds. Then of the two corners those that
+    /// do not slant are its own from here on, a Pharmacode's `text` with them; its content, verdict
+    /// and rank stay.
+    pub fn join(&mut self, other: &Code) -> bool {
+        let slants = |code: &Code| slant(&code.corners) > zones::STRAIGHT;
+        let (own, others) = (slants(self), slants(other));
+        let sliver = match (own, others) {
+            (true, false) => other.holds(center(self)),
+            (false, true) => self.holds(center(other)),
+            _ => false,
+        };
+        let one = self.same(other) || sliver && self.reads(other);
+        if one && own && !others {
+            self.corners = other.corners;
+            if self.kind == Type::Pharmacode {
+                self.text.clone_from(&other.text);
+            }
+        }
+        one
+    }
+
+    /// Whether both have one type and content.
+    fn reads(&self, other: &Code) -> bool {
         self.kind == other.kind
             && (self.text == other.text || self.other_reading().as_deref() == Some(&other.text))
-            && (x - u).hypot(y - v) <= 5.0 * self.module.max(other.module)
     }
 
     /// A Pharmacode's reading from its other end (`text` being its first): its two readings may
@@ -176,7 +206,7 @@ pub(crate) fn square([x0, y0, x1, y1]: [f64; 4]) -> [[f64; 2]; 4] {
 }
 
 /// Whether the point lies within four corners in turn, each side moved `by` outward.
-pub(crate) fn within(corners: &[[f64; 2]; 4], by: f64, [x, y]: [f64; 2]) -> bool {
+pub fn within(corners: &[[f64; 2]; 4], by: f64, [x, y]: [f64; 2]) -> bool {
     // The signed area tells which way round they go.
     let next = |index: usize| corners.get((index + 1) % 4).copied().unwrap_or_default();
     let mut area = 0.0;
@@ -247,8 +277,8 @@ impl Place {
     }
 
     /// The rectangle its second look reads, `[x0, y0, x1, y1]` in pixels at `again` (its own
-    /// pixels times `again / ppi`, `ppi` its own resolution): a straight place's rectangle and 3 mm
-    /// around; a turned place's upright area, as [`read_turned`] draws it.
+    /// pixels times `again / ppi`, `ppi` its own resolution): a straight place's rectangle and
+    /// [`AROUND`]; a turned place's upright area, as [`read_turned`] draws it.
     pub fn look(&self, ppi: f64) -> [f64; 4] {
         let by = self.again / ppi;
         match self.turned() {
@@ -257,7 +287,7 @@ impl Place {
                 find::look_area(&turned, self.again)
             }
             None => {
-                let around = 3.0 * self.again / 25.4;
+                let around = AROUND * self.again / 25.4;
                 let [x0, y0, x1, y1] = self.rect.map(|side| side * by);
                 [x0 - around, y0 - around, x1 + around, y1 + around]
             }
@@ -310,7 +340,8 @@ pub struct Cut {
     /// `[x0, y0, x1, y1]` in pixels.
     pub rect: [f64; 4],
     /// A code by its looks, which may be told as one not read; not a side alone, which a fine
-    /// screen has too.
+    /// screen has too, nor a zone at an angle that cannot be drawn upright and may be a table's
+    /// rules: a frame grows by either, and nothing is told.
     pub told: bool,
 }
 

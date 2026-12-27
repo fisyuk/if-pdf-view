@@ -311,7 +311,7 @@ impl Row {
                     ],
                 )
             }
-            "opening" | "info" | "meter" | "apply" | "search" | "codes" | "coverage" => {
+            "opening" | "info" | "meter" | "apply" | "search" | "codes" | "coverage" | "die" => {
                 r.get(&format!("log-row-{kind}"), &[])
             }
             "composite" if event.name == "job" => {

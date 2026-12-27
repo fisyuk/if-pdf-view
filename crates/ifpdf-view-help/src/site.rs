@@ -51,8 +51,8 @@ use sha2::{Digest as _, Sha256};
 use crate::entry_name::without_task;
 use crate::generated;
 use crate::{
-    ALL_COMMANDS, Block, Context, Entry, Help, KEYBOARD_SHORTCUTS, Kind, RESERVED, Span, WHATS_NEW,
-    parse_scene, render,
+    ALL_COMMANDS, Block, Context, Entry, Help, KEYBOARD_SHORTCUTS, Kind, RESERVED, START, Span,
+    WHATS_NEW, parse_scene, render,
 };
 
 /// The languages of the site, English first.
@@ -173,9 +173,25 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// What stands before the addresses of a language.
+fn before(language: &str) -> &'static str {
+    if language == "ru" { "/ru" } else { "" }
+}
+
+/// The address on the site `site` of the page `page` in `language`: the one the export gives it,
+/// but for the start page, whose address is the folder of the help. The Help window's sections
+/// have no ids of their own, so no address has a `#section`.
+pub fn web_address(site: &str, page: &str, language: &str) -> String {
+    let site = site.trim_end_matches('/');
+    match page {
+        START => format!("{site}{}/view/help", before(language)),
+        _ => format!("{site}{}", address(page, language)),
+    }
+}
+
 /// The address of a page.
 fn address(page: &str, language: &str) -> String {
-    let before = if language == "ru" { "/ru" } else { "" };
+    let before = before(language);
     match page {
         WHATS_NEW => format!("{before}/view/{WHATS_NEW}"),
         _ => format!("{before}/view/help/{page}"),

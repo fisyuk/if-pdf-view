@@ -663,6 +663,29 @@ mod tests {
         items.iter().map(line).collect()
     }
 
+    /// Help on the Web stands after Keyboard Shortcuts; a program without a site has it
+    /// not, and the rest of Help stays.
+    #[test]
+    fn no_site_no_help_on_the_web() {
+        let (mut shell, window) = shell();
+        let help = |shell: &Shell| {
+            let menus = model(shell, window, Platform::Linux);
+            lines(&menu(&menus, MenuId::Help).items)
+        };
+        let with = help(&shell);
+        shell.set_site(false);
+        let without = help(&shell);
+        let at = with.iter().position(|title| title == "Help on the Web");
+        let at = at.expect("Help on the Web");
+        assert_eq!(with[at - 1], "Keyboard Shortcuts");
+        let mut rest = with;
+        rest.remove(at);
+        assert_eq!(without, rest);
+        // Run by its id, it is a command nobody registered, not a switched-off extension's.
+        let refused = shell.try_run(window, Invocation::bare("help.site"));
+        assert_eq!(refused.expect_err("no site").code, "command.unknown");
+    }
+
     fn menu(menus: &[Menu], id: MenuId) -> &Menu {
         menus
             .iter()
@@ -852,6 +875,7 @@ mod tests {
                 "ifPDF View Help",
                 "What's New",
                 "Keyboard Shortcuts",
+                "Help on the Web",
                 "-",
                 "Save Timing Log…",
                 "Save Report without the File…",

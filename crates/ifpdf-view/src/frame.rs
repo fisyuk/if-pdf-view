@@ -12963,6 +12963,26 @@ pub(crate) mod tests {
         assert_render_snapshot!(bench.harness, "layers_3_folded");
     }
 
+    /// the pointer resting on the name of a form the layers hide says so, for the row
+    /// itself is never asked for its tooltip; on a name that is whole and shown, nothing.
+    #[test]
+    fn the_form_hidden_by_layers_says_why() {
+        let (mut bench, _file) = layers_bench();
+        run(&mut bench, "window.drawer", json!({ "id": "view.objects" }));
+        pump(&mut bench);
+        let name = label_id(&bench, DRAWER, "Form");
+        rest_on(&mut bench, name);
+        let said = tooltip(&mut bench, name).map(|(text, _)| text);
+        assert_eq!(said.as_deref(), Some("Form\nHidden by layers"));
+        let dieline = layer_id(&bench, "Dieline");
+        let on = json!({ "layer": dieline, "on": true });
+        run(&mut bench, "layer.visible", on);
+        pump(&mut bench);
+        let name = label_id(&bench, DRAWER, "Form");
+        rest_on(&mut bench, name);
+        assert_eq!(tooltip(&mut bench, name), None);
+    }
+
     /// the layer rows' input.
     #[test]
     fn the_layers_input() {
@@ -21234,6 +21254,56 @@ pub(crate) mod tests {
                 seam.len(),
                 &far[..far.len().min(8)]
             );
+        }
+
+        /// the scene of the seam lines in the navigator: they lie on page 1's outline in
+        /// the middle copy, along each of its edges, by the stage's corner and not the page's.
+        #[test]
+        fn the_navigators_lines_follow_the_cut() {
+            use ifpdf_view_document::testing::{STAGGERED_DIE, staggered_pdf};
+            let mut bench = bench(Arc::new(EngineRender), 1200, 750);
+            let file = File::new("navigator-stagger-lines", &staggered_pdf());
+            open(&mut bench, &file);
+            run(&mut bench, "view.page.go", json!({ "page": 2 }));
+            run(&mut bench, "repeat.on", json!({}));
+            run(
+                &mut bench,
+                "repeat.stagger",
+                json!({ "on": true, "ink": "Die cut" }),
+            );
+            ran(&mut bench);
+            pump(&mut bench);
+            assert!((bench.shell.session().seam_cut(bench.window)).is_some());
+            let box_ = rect(&bench, navigator(&bench)[0]);
+            let per = per_point(&bench);
+            let [left, top, right, bottom] = view(&bench).stage().expect("a stage");
+            let sides = Vec2::new(right - left, bottom - top) * per;
+            assert!(sides.x <= box_.width() - 12.0, "as high as the box");
+            let corner = box_.center() - sides / 2.0;
+            let pt = |mm: f64| mm * 72.0 / 25.4;
+            let corners: Vec<Point> = (STAGGERED_DIE.iter())
+                .map(|&[x, y]| corner + Vec2::new(pt(x) - left, pt(y) - top) * per)
+                .collect();
+            let edges = || corners.iter().zip(corners.iter().cycle().skip(1));
+            let off = |p: Point, (a, b): (&Point, &Point)| {
+                let (ab, ap) = (*b - *a, p - *a);
+                let t = (ap.dot(ab) / ab.hypot2()).clamp(0.0, 1.0);
+                (p - (*a + ab * t)).hypot()
+            };
+            let image = bench.harness.render();
+            let [r, g, b] = bench.shell.session().seam_rgb();
+            let seam: Vec<Point> = pixels(box_)
+                .filter(|(x, y)| image.get_pixel(*x, *y).0[..3] == [r, g, b])
+                .map(|(x, y)| Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5))
+                .collect();
+            for p in &seam {
+                let near = edges().any(|edge| off(*p, edge) <= 1.0);
+                assert!(near, "{p:?} off the outline {corners:?}");
+            }
+            for edge in edges() {
+                let drawn = seam.iter().any(|p| off(*p, edge) <= 1.0);
+                assert!(drawn, "no line along {edge:?}, {} in all", seam.len());
+            }
         }
 
         /// The window with the repeat on: its icon, the list, the colors, the lines, the copies in

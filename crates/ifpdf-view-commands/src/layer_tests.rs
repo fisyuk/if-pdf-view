@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use ifpdf_host::Cancel;
+use ifpdf_view_document::info::FormOc;
 use ifpdf_view_document::testing::layers_pdf;
 use ifpdf_view_document::{Document, FileInfo, Refused};
 use ifpdf_view_drawing::{
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::{A4, Bench, Folder, Kind, Stub, a4_ground, bench_in_flight, release_until};
 use crate::info::InfoState;
-use crate::{DrawState, Language, TextKey};
+use crate::{Content, DrawState, Language, Text, TextKey};
 
 /// Renders by `Stub`, the file information edited by `edit`; `refuse`, a `plates` call of the
 /// print state is refused, as by a bad `/OCProperties`; `info` waits until `gate` is open.
@@ -189,8 +190,38 @@ const TREE: [&str; 8] = [
     "Varnish",
 ];
 
-/// the layer state through the five commands, their refusals and status texts, its life
-/// across pages and openings; the commands before the information; a page refused for a bad
+/// The layers of [`TREE`] on, and the status line's part.
+fn picture(bench: &Bench) -> (Vec<&'static str>, String) {
+    let on = TREE.into_iter().zip(shown(bench, &TREE));
+    let on = on.filter_map(|(name, on)| on.then_some(name)).collect();
+    (on, status(bench))
+}
+
+/// The rows of a panel: whether each is highlighted and dimmed, and its tooltip in English.
+fn rows(bench: &Bench, id: &str) -> Vec<(bool, bool, Option<String>)> {
+    let panel = bench.registrar.find_panel(id).expect("the panel");
+    let content = panel.content(&crate::PanelView::new(&bench.session, bench.window).of(id));
+    let Content::List(items) = content else {
+        panic!("no list: {content:?}");
+    };
+    let say = |tip: Text| {
+        crate::panels::lines(bench.registrar.text_tables(), &Content::Label(tip)).concat()
+    };
+    let rows = items.into_iter().filter_map(|item| match item {
+        Content::Row {
+            selected,
+            dimmed,
+            tooltip,
+            ..
+        } => Some((selected, dimmed, tooltip.map(say))),
+        _ => None,
+    });
+    rows.collect()
+}
+
+/// the layer state through the five commands, their refusals and status
+/// texts, a click on an eye while one layer is alone or all are shown, its life across pages and
+/// openings; the commands before the information; a page refused for a bad
 /// `/OCProperties` asked again with every layer when the information arrives; a failed
 /// gathering and a refused report drawn as printed.
 #[test]
@@ -238,11 +269,13 @@ fn the_layer_state() {
     alone(&mut bench, "Text");
     visible(&mut bench, "Images", false);
     assert_eq!(bench.view().layers().alone(), None);
-    assert_eq!(status(&bench), "Layers: 4 changed");
+    let alone_kept = vec!["Artwork", "Text", "Varnish"];
+    let said = |changed: usize| format!("Layers: {changed} changed");
+    assert_eq!(picture(&bench), (alone_kept.clone(), said(2)));
     alone(&mut bench, "Varnish");
     assert_eq!(status(&bench), "Varnish alone");
     alone(&mut bench, "Varnish");
-    assert_eq!(status(&bench), "Layers: 4 changed");
+    assert_eq!(status(&bench), "Layers: 2 changed");
     let changed = choice(&bench);
 
     bench.run("layer.all", json!({}));
@@ -250,13 +283,54 @@ fn the_layer_state() {
     assert_eq!(choice(&bench), LayerChoice::Absent);
     assert!(shown(&bench, &TREE).iter().all(|on| *on));
     bench.run("layer.all", json!({}));
-    assert_eq!(status(&bench), "Layers: 4 changed");
+    assert_eq!(status(&bench), "Layers: 2 changed");
     assert_eq!(choice(&bench), changed);
 
     bench.run("view.page.next", json!({}));
     assert_eq!(bench.view().page(), 2);
-    assert_eq!(status(&bench), "Layers: 4 changed");
+    assert_eq!(status(&bench), "Layers: 2 changed");
     assert_eq!(choice(&bench), changed);
+    visible(&mut bench, "Images", true);
+    let on = vec!["Artwork", "Text", "Images", "Varnish"];
+    assert_eq!(picture(&bench), (on, said(1)));
+
+    // A sublayer takes along the layer above it; a set keeps one member on.
+    bench.run("layer.printed", json!({}));
+    alone(&mut bench, "Dieline");
+    visible(&mut bench, "Text", true);
+    let on = vec!["Artwork", "Text", "Dieline", "Varnish"];
+    assert_eq!(picture(&bench), (on, said(3)));
+    visible(&mut bench, "English", true);
+    visible(&mut bench, "Deutsch", true);
+    let on = vec!["Artwork", "Text", "Deutsch", "Dieline", "Varnish"];
+    assert_eq!(picture(&bench), (on, said(4)));
+
+    // All shown over a layer alone: no row highlighted; a right click shows it alone, an eye
+    // leaves the rest on.
+    bench.run("layer.printed", json!({}));
+    visible(&mut bench, "Deutsch", true);
+    alone(&mut bench, "Text");
+    let highlighted = |bench: &Bench| {
+        let rows = rows(bench, crate::panels::LAYERS);
+        rows.iter().filter(|(selected, ..)| *selected).count()
+    };
+    assert_eq!(highlighted(&bench), 1);
+    bench.run("layer.all", json!({}));
+    assert_eq!(highlighted(&bench), 0);
+    alone(&mut bench, "Text");
+    assert_eq!(picture(&bench), (alone_kept, "Text alone".to_string()));
+    bench.run("layer.all", json!({}));
+    visible(&mut bench, "Images", false);
+    let on = vec![
+        "Artwork",
+        "Text",
+        "Deutsch",
+        "Dieline",
+        "Old version",
+        "Varnish",
+    ];
+    assert_eq!(picture(&bench), (on, said(5)));
+
     bench.run("layer.printed", json!({}));
     assert_eq!(status(&bench), "");
     assert_eq!(choice(&bench), LayerChoice::Document);
@@ -290,6 +364,33 @@ fn the_layer_state() {
         (error.code, error.args),
         ("layer.locked", vec![("layer", "English".to_string())])
     );
+
+    // Artwork off in print and locked, then in a set with Varnish, which is on: Text switched on
+    // is not refused and leaves it off.
+    let locked = |info: &mut FileInfo| {
+        let artwork = &mut info.layers.as_mut().unwrap().items[0];
+        (artwork.print, artwork.locked) = (false, true);
+    };
+    let in_a_set = |info: &mut FileInfo| {
+        let layers = info.layers.as_mut().unwrap();
+        layers.items[0].print = false;
+        let named = |name: &str| {
+            let mut items = layers.items.iter();
+            items.position(|layer| layer.name.as_deref() == Some(name))
+        };
+        let set = ["Artwork", "Varnish"].map(|name| named(name).unwrap());
+        layers.sets.push(set.to_vec());
+    };
+    let edits: [fn(&mut FileInfo); 2] = [locked, in_a_set];
+    for edit in edits {
+        let mut bench = opened(Edited::new(&stub, edit, false, true), &folder);
+        bench.drain(&stub);
+        visible(&mut bench, "Text", false);
+        visible(&mut bench, "Text", true);
+        assert_eq!(shown(&bench, &["Artwork", "Text"]), [false, true]);
+        assert_eq!(status(&bench), "");
+        bench.drain(&stub);
+    }
 
     // Before the information: every layer command refused, the page drawn as printed.
     let reading = Edited::new(&stub, |_| {}, false, false);
@@ -371,6 +472,86 @@ fn the_layer_state() {
         bench.panel(bench.window, crate::panels::LAYERS),
         ["The layers could not be read: a stub's refused report"]
     );
+    bench.drain(&stub);
+}
+
+/// whether the layers shown hide a form, by its optional content's entries: each line
+/// of the rule, a group and a membership dictionary over one switched layer apart.
+#[test]
+fn a_form_under_layers() {
+    let info = Document::open(layers_pdf()).unwrap().info(&Cancel::new());
+    let listed = &info.report.as_ref().unwrap().data.layers;
+    let at = |name: &str| {
+        let mut layers = listed.iter();
+        layers.position(|layer| layer.name.as_deref() == Some(name))
+    };
+    let (art, die) = (at("Artwork").unwrap(), at("Dieline").unwrap());
+    let entry = |membership: bool, layers: &[usize], printed: Option<bool>| FormOc {
+        object: None,
+        membership,
+        layers: layers.to_vec(),
+        printed,
+        expression: false,
+    };
+    let group = |printed: bool| entry(false, &[die], Some(printed));
+    let member = |printed: bool| entry(true, &[die], Some(printed));
+    let hidden = |shown: &LayerChoice, oc: &[FormOc]| crate::layers::hidden(oc, listed, shown);
+
+    let all = LayerChoice::Absent;
+    assert!(!hidden(&all, &[group(false), member(false)]));
+    let printed = LayerChoice::Document;
+    let switched = LayerChoice::States(vec![(listed[die].id, true)]);
+    let other = LayerChoice::States(vec![(listed[art].id, false)]);
+    for shown in [&printed, &switched] {
+        assert!(!hidden(shown, &[]));
+        assert!(!hidden(shown, &[entry(false, &[die], None)]), "not known");
+    }
+    for shown in [&printed, &other] {
+        for membership in [false, true] {
+            let of = |printed: bool| entry(membership, &[die], Some(printed));
+            assert!(hidden(shown, &[of(false)]), "as it prints");
+            assert!(!hidden(shown, &[of(true)]), "as it prints");
+        }
+    }
+    assert!(!hidden(&switched, &[group(false)]), "a group switched on");
+    assert!(hidden(&switched, &[group(true)]), "a group switched off");
+    for of in [
+        member(false),
+        member(true),
+        entry(true, &[art, die], Some(false)),
+        entry(true, &[art, die], Some(true)),
+    ] {
+        assert!(!hidden(&switched, &[of]), "nothing claimed");
+    }
+    let artwork = entry(false, &[art], Some(true));
+    assert!(hidden(&printed, &[artwork, group(false)]), "one hides it");
+}
+
+/// the row of a form in Objects is dimmed, and its tooltip says why, while the layers
+/// shown in the window hide it.
+#[test]
+fn the_objects_follow_the_layers() {
+    let folder = Folder::new("objects-layers");
+    let stub = Stub::inks();
+    let mut bench = opened(stub.clone(), &folder);
+    let points = bench.registrar.give_points(&mut bench.session);
+    points.expect("View's points hold");
+    let objects = json!({ "id": crate::panels::OBJECTS, "open": true });
+    bench.run("window.drawer", objects);
+    bench.session.settle(&bench.jobs);
+    let row = |bench: &Bench| match &rows(bench, crate::panels::OBJECTS)[..] {
+        [(_, dimmed, tooltip)] => (*dimmed, tooltip.clone().unwrap()),
+        rows => panic!("not one row: {rows:?}"),
+    };
+    let hidden = (true, "Form\nHidden by layers".to_string());
+    let seen = (false, "Form".to_string());
+    assert_eq!(row(&bench), hidden, "Dieline does not print");
+    visible(&mut bench, "Dieline", true);
+    assert_eq!(row(&bench), seen, "Dieline on");
+    bench.run("layer.printed", json!({}));
+    assert_eq!(row(&bench), hidden, "as printed again");
+    bench.run("layer.all", json!({}));
+    assert_eq!(row(&bench), seen, "all layers");
     bench.drain(&stub);
 }
 

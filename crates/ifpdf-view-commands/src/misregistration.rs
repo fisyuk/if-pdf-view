@@ -66,12 +66,13 @@ impl Session {
     }
 
     /// The try of a window's document at a distance of `microns`: the ways drawn from the
-    /// document; none without a document.
+    /// document's file, so that one made anew keeps them; none without a
+    /// document.
     pub(crate) fn apart_by(&self, window: WindowId, microns: u32) -> Option<Apart> {
         let open = self.documents.get(&self.views.get(&window)?.document?)?;
         Some(Apart {
             microns,
-            document: open.document.hash(),
+            document: open.document.file_hash(),
             seed: open.seed,
         })
     }

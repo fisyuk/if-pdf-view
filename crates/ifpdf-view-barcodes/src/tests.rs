@@ -5,11 +5,13 @@ use crate::find::{Field, settle};
 use crate::gs1::{Part, parts_in};
 use crate::matrix::bounds;
 use crate::testing::{
-    How, Modules, Plate, Sample, code, codes, corners, draw, light_edge, pharmacode, ten,
+    How, Modules, Plate, Sample, code, codes, corners, draw, light_edge, pharmacode, read_code,
+    smeared, ten,
 };
-use crate::zones::{STRAIGHT, Sums, sums};
+use crate::zones::{STRAIGHT, Sums, smooth, sums};
 use crate::{
-    Answer, Bits, Code, Page, Place, Turned, Type, Verdict, read, read_turned, reversed, together,
+    Answer, Bits, Code, Page, Place, Turned, Type, Verdict, both, read, read_turned, reversed,
+    together,
 };
 
 const MM: f64 = 25.4;
@@ -33,7 +35,7 @@ fn read_area(bits: &Bits, area: [u32; 4], ppi: f64) -> Answer {
 
 /// `read_area` of a plate on `page`.
 fn read_among(bits: &Bits, page: Page<'_>, area: [u32; 4], ppi: f64) -> Answer {
-    let mut answer = read(bits, page, area, ppi, &|| false).unwrap();
+    let answer = read(bits, page, area, ppi, &|| false).unwrap();
     let turned = read_turned(
         bits,
         page,
@@ -44,11 +46,7 @@ fn read_among(bits: &Bits, page: Page<'_>, area: [u32; 4], ppi: f64) -> Answer {
         &|| false,
     )
     .unwrap();
-    answer.places.extend(turned.places);
-    answer.cut.extend(turned.cut);
-    together(&mut answer.codes, turned.codes);
-    answer.turned.clear();
-    answer
+    both(answer, turned)
 }
 
 /// The size of a code on the plate, and a plate that leaves 5 mm and more around it.
@@ -631,6 +629,80 @@ fn a_damaged_code_aslant_is_a_place_at_both_looks() {
     }
 }
 
+/// The plate's ground `[x0, y0, x1, y1]`, in millimeters, as a screen of `lines` an inch turned by
+/// `angle` degrees, its dots from 10 to 90 % from the left to the right and stretched to lines.
+fn line_screen(plate: &mut Plate, [x0, y0, x1, y1]: [f64; 4], lines: f64, angle: f64) {
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let (wide, mm) = (plate.width as usize, MM / plate.ppi);
+    for (index, sample) in plate.samples.iter_mut().enumerate() {
+        let [x, y] = [index % wide, index / wide].map(|at| at as f64 * mm);
+        if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
+            let tone = 0.1 + 0.8 * (x - x0) / (x1 - x0);
+            let across = (x * cos + y * sin) * std::f64::consts::TAU * lines / MM;
+            *sample = if (across.cos() + 1.0) / 2.0 < tone {
+                255
+            } else {
+                0
+            };
+        }
+    }
+}
+
+#[test]
+fn a_damaged_thin_code_is_told_and_a_screen_is_not() {
+    let (sample, how) = (
+        smeared(&code("4006381333931"), 1.0),
+        How {
+            at: [10.0, 10.0],
+            module: 0.10,
+            ..How::default()
+        },
+    );
+    let [wide, high] = size_of(&sample, &how);
+    let (codes, told) = looks([wide + 20.0, high + 20.0], |plate| {
+        draw(plate, &sample, &how);
+    });
+    assert_eq!((codes.len(), told.len()), (0, 1), "0.10 mm: {codes:?}");
+    // As fine as such a code, which its lines alone would tell.
+    for (lines, angle) in [(85.0, 0.0), (133.0, 45.0)] {
+        let found = looks([44.0, 44.0], |plate| {
+            line_screen(plate, [9.0, 9.0, 35.0, 35.0], lines, angle);
+        });
+        assert_eq!(found, (Vec::new(), Vec::new()), "{lines} lines at {angle}°");
+    }
+}
+
+#[test]
+fn a_damaged_large_code_is_told() {
+    let sound = |sample: &Sample| sample.text == "LOT-12345" && sample.verdict == Verdict::Right;
+    let lot = codes().into_iter().find(sound).unwrap();
+    for (sample, module, wide) in [(code("4006381333931"), 0.66, 3.0), (lot, 0.94, 1.0)] {
+        let sample = smeared(&sample, wide);
+        let how = How {
+            at: [12.0, 12.0],
+            module,
+            height: 20.0,
+            ..How::default()
+        };
+        let [across, high] = size_of(&sample, &how);
+        let (codes, told) = looks([across + 24.0, high + 24.0], |plate| {
+            draw(plate, &sample, &how);
+        });
+        assert_eq!((codes.len(), told.len()), (0, 1), "{module} mm: {codes:?}");
+    }
+    // The strokes of condensed letters, as far apart as such a code's bars, by no module.
+    let (_, told) = looks([80.0, 26.0], |plate| {
+        let mut x = 10.0;
+        for space in [1.1, 1.6, 3.2, 1.55, 2.6].into_iter().cycle().take(20) {
+            plate.fill([x, 10.0, x + 0.7, 16.0], 255);
+            // Their feet, in one line: no Pharmacode.
+            plate.fill([x, 15.6, x + 0.7 + space, 16.0], 255);
+            x += 0.7 + space;
+        }
+    });
+    assert!(told.is_empty(), "letters: {told:?}");
+}
+
 // the matrix codes.
 
 fn cells(sample: &Sample) -> &Vec<Vec<bool>> {
@@ -866,11 +938,30 @@ fn a_gs1_string_is_split_by_its_identifiers() {
 /// Whether two rectangles are one place, and whether they meet: the session's own rules
 /// (`ifpdf-view-codes`, `barcodes/read.rs`), written again.
 fn one_place(a: [f64; 4], b: [f64; 4]) -> bool {
-    let holds = |[x0, y0, x1, y1]: [f64; 4], [u0, v0, u1, v1]: [f64; 4]| {
-        let [x, y] = [(u0 + u1) / 2.0, (v0 + v1) / 2.0];
-        (x0..=x1).contains(&x) && (y0..=y1).contains(&y)
-    };
-    holds(a, b) || holds(b, a)
+    at_one(&crate::square(a), &crate::square(b))
+}
+
+/// `one_place` of what stands at an angle too, each by its corners ([`ground`]).
+fn at_one(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> bool {
+    holds_middle(a, b) || holds_middle(b, a)
+}
+
+/// Whether the middle of `b` lies in `a`: in its rectangle where it stands straight.
+fn holds_middle(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> bool {
+    let ([x0, y0, x1, y1], [u0, v0, u1, v1]) = (crate::around(a), crate::around(b));
+    let [x, y] = [(u0 + u1) / 2.0, (v0 + v1) / 2.0];
+    let straight = *a == crate::square([x0, y0, x1, y1]);
+    let inside = (x0..=x1).contains(&x) && (y0..=y1).contains(&y);
+    inside && (straight || crate::within(a, 0.0, [x, y]))
+}
+
+/// What a code covers: its corners where it stands at an angle, else its rectangle.
+fn ground(code: &Code) -> [[f64; 2]; 4] {
+    if code.turn().is_multiple_of(90) {
+        crate::square(code.rect())
+    } else {
+        code.corners
+    }
 }
 
 fn meet(a: [f64; 4], b: [f64; 4]) -> bool {
@@ -878,10 +969,10 @@ fn meet(a: [f64; 4], b: [f64; 4]) -> bool {
 }
 
 /// What the session gives for a plate `size` millimeters painted by `paint`: read whole at 300
-/// ppi; every place drawn again at 1200 ppi, the whole plate, and read over the place and 3 mm
-/// around, not widened to whole tiles, a turned place at its own resolution by `read_turned`;
-/// then gathered as the session gathers (`barcodes/records.rs`, `gather`). The codes, and the
-/// places told as "Looks like a barcode, not read", in pixels of 300 ppi.
+/// ppi; every place drawn again at 1200 ppi, the whole plate, and read over the place and `AROUND`,
+/// not widened to whole tiles, a turned place at its own resolution by `read_turned`; then gathered
+/// as the session gathers (`barcodes/records.rs`, `gather`). The codes, and the places told as
+/// "Looks like a barcode, not read", in pixels of 300 ppi.
 fn looks(size: [f64; 2], paint: impl Fn(&mut Plate)) -> (Vec<Code>, Vec<[f64; 4]>) {
     looks_at(size, 300.0, paint)
 }
@@ -924,7 +1015,7 @@ fn looks_at(size: [f64; 2], ppi: f64, paint: impl Fn(&mut Plate)) -> (Vec<Code>,
             paint(&mut plate);
             plate.bits(|_, _| false)
         });
-        let around = 3.0 * 1200.0 / MM;
+        let around = crate::AROUND * 1200.0 / MM;
         let [x0, y0, x1, y1] = rect.map(|side| side * 1200.0 / ppi);
         let area = [x0 - around, y0 - around, x1 + around, y1 + around];
         let page = [f64::from(bits.width()), f64::from(bits.height())];
@@ -941,7 +1032,7 @@ fn looks_at(size: [f64; 2], ppi: f64, paint: impl Fn(&mut Plate)) -> (Vec<Code>,
         let answer = read(bits, FRAME, area, 1200.0, &|| false)
             .unwrap()
             .scaled(ppi / 1200.0);
-        looked.push((rect, told, answer));
+        looked.push((crate::square(rect), told, answer));
     }
     for place in turned {
         let again = place.again;
@@ -963,49 +1054,49 @@ fn looks_at(size: [f64; 2], ppi: f64, paint: impl Fn(&mut Plate)) -> (Vec<Code>,
         .scaled(by);
         let given: Vec<Turned> = given.places.iter().filter_map(Place::turned).collect();
         let answer = read_turned(&bits, FRAME, area, again, &given, &[], &|| false).unwrap();
-        looked.push((place.rect, place.told, answer.scaled(1.0 / by)));
+        looked.push((place.corners, place.told, answer.scaled(1.0 / by)));
     }
     let mut codes: Vec<Code> = Vec::new();
     let mut add = |code: &Code| {
-        if !codes.iter().any(|known| known.same(code)) {
+        let mut one = false;
+        codes.retain_mut(|known| !known.join(code) || !std::mem::replace(&mut one, true));
+        if !one {
             codes.push(code.clone());
         }
     };
     for code in &first.codes {
         if !looked
             .iter()
-            .any(|(rect, ..)| one_place(*rect, code.rect()))
+            .any(|(place, ..)| at_one(place, &ground(code)))
         {
             add(code);
         }
     }
     let mut told = Vec::new();
-    for (rect, may, answer) in &looked {
-        let here = |code: &&Code| one_place(*rect, code.rect());
+    for (place, may, answer) in &looked {
+        let here = |code: &&Code| at_one(place, &ground(code));
         let mut read = answer.codes.iter().filter(here).peekable();
-        let again = |place: &Place| meet(*rect, place.rect);
+        // By rectangles: a turned place's look reads its own candidate alone.
+        let again = |found: &Place| meet(crate::around(place), found.rect);
         if read.peek().is_none() && *may && answer.places.iter().any(again) {
-            told.push(*rect);
+            told.push(*place);
         }
         read.for_each(&mut add);
     }
     // A stretch of a code that looks like a shorter one.
-    let rects: Vec<([f64; 4], usize)> = codes
+    let grounds: Vec<([[f64; 2]; 4], usize)> = codes
         .iter()
-        .map(|code| (code.rect(), code.text.len()))
+        .map(|code| (ground(code), code.text.len()))
         .collect();
     codes.retain(|code| {
-        let [x0, y0, x1, y1] = code.rect();
-        let at = [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
-        !rects.iter().any(|([u0, v0, u1, v1], length)| {
-            *length > code.text.len()
-                && (*u0..=*u1).contains(&at[0])
-                && (*v0..=*v1).contains(&at[1])
+        !(grounds.iter()).any(|(longer, length)| {
+            *length > code.text.len() && holds_middle(longer, &ground(code))
         })
     });
     let told = told
         .into_iter()
-        .filter(|rect| !codes.iter().any(|code| one_place(code.rect(), *rect)))
+        .filter(|place| !codes.iter().any(|code| at_one(&ground(code), place)))
+        .map(|place| crate::around(&place))
         .collect();
     (codes, told)
 }
@@ -1261,6 +1352,33 @@ fn the_word_sums_are_the_pixel_sums() {
                 "{name}, {side} at {at:?}"
             );
         }
+    }
+}
+
+#[test]
+fn the_running_sums_are_the_plain_ones() {
+    let mut dice = Dice(9);
+    let mut noise = Plate::new([60.0, 60.0], 300.0);
+    for sample in &mut noise.samples {
+        *sample = if dice.roll().is_multiple_of(2) {
+            255
+        } else {
+            0
+        };
+    }
+    let bits = noise.bits(|_, _| false);
+    // At the page's own corner, beyond which it is light; across words and tiles; at its far end.
+    let far = (bits.width() - 24, bits.height() - 24);
+    for (x, y) in [(0, 0), (59, 10), (249, 247), far] {
+        let running = smooth(&bits, [x, y], 24);
+        let mut plain = Vec::new();
+        for (row, column) in (0..26 * 26).map(|index| (index / 26, index % 26)) {
+            let (u, v) = (i64::from(x) + column - 1, i64::from(y) + row - 1);
+            let around = (0..25).map(|index| (u - 2 + index % 5, v - 2 + index / 5));
+            let dark = around.filter(|(u, v)| bits.get(*u, *v) == Some(true));
+            plain.push(dark.count() as u8);
+        }
+        assert_eq!(running, plain, "at {x}, {y}");
     }
 }
 
@@ -1528,6 +1646,10 @@ fn a_linear_code_at_any_angle_is_read() {
             failed.extend(first_look(sample, &how(0.33, angle)));
         }
     }
+    // Its corners within a module: the turn over enough rows along the bars.
+    let sound = |sample: &Sample| sample.text == "LOT-12345" && sample.verdict == Verdict::Right;
+    let lot = codes().into_iter().find(sound).unwrap();
+    failed.extend(first_look(&lot, &how(0.3, 160.0)));
     // Read with doubt, then by one look; never wrong.
     for sample in &samples {
         for angle in [30.0, 45.0] {
@@ -1550,6 +1672,43 @@ fn a_linear_code_at_any_angle_is_read() {
         failed.push(format!("{}°: {codes:?}", straight.angle));
     }
     failed.extend(first_look(ean, &how(0.33, 6.0)));
+    assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+}
+
+#[test]
+fn a_thin_code_at_an_angle_is_read() {
+    let ean = code("4006381333931");
+    let (code128, itf) = (first_of(Type::Code128), first_of(Type::Itf14));
+    let mut failed = Vec::new();
+    // The agreement of sums of pixels, twice; half the density; half of it on squares that agree
+    // by the pixels; a reading in doubt in the whole of its zone; a zone of no square at the full
+    // density, longer than one widened across its bars may be.
+    for (sample, ppi, module, height, angle) in [
+        (&ean, 300.0, 0.13, 8.0, 30.0),
+        (&code128, 300.0, 0.13, 8.0, 20.0),
+        (&ean, 200.0, 0.17, 8.0, 30.0),
+        (&ean, 200.0, 0.15, 8.0, 45.0),
+        (&ean, 300.0, 0.2, 8.0, 30.0),
+        (&itf, 300.0, 1.016, 32.0, 30.0),
+    ] {
+        let how = How {
+            at: [10.0, 10.0],
+            module,
+            height,
+            angle,
+            ..How::default()
+        };
+        let [wide, high] = extent(sample, &how);
+        let found = looks_at([wide + 10.0, high + 10.0], ppi, |plate| {
+            draw(plate, sample, &how);
+        });
+        failed.extend(wrong(&[sample], &found).map(|what| {
+            format!(
+                "{}, {module} mm at {angle}°, {ppi} ppi: {what}",
+                name(sample)
+            )
+        }));
+    }
     assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
 }
 
@@ -1598,6 +1757,8 @@ fn a_matrix_code_at_any_angle_is_read() {
     for sample in [&qr2, &qr3, &qr7, &dm32] {
         failed.extend(first_look(sample, &how(0.5, 30.0)));
     }
+    // The finders alone are candidates; the code around one is over 100 mm a side.
+    failed.extend(first_look(&qr1, &how(3.0, 30.0)));
     // Read, or by a look at 600 ppi.
     for sample in [&qr2, &dm22] {
         let how = how(0.25, 30.0);
@@ -1611,6 +1772,83 @@ fn a_matrix_code_at_any_angle_is_read() {
     // Its row 0 light between two finders: the rest stops a module under the top.
     failed.extend(first_look(&light_edge(), &how(1.0, 30.0)));
     assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+}
+
+#[test]
+fn a_turned_code_is_listed_once_with_its_own_turn() {
+    // A code at 30°, 400 pixels long and 200 high, and two readings of it by straight lines: a few
+    // lines each, slivers that slant.
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let on = |along: f64, down: f64| {
+        [
+            500.0 + along * cos - down * sin,
+            100.0 + along * sin + down * cos,
+        ]
+    };
+    let whole = [
+        on(0.0, 200.0),
+        on(0.0, 0.0),
+        on(400.0, 0.0),
+        on(400.0, 200.0),
+    ];
+    let ean = |corners| read_code(Type::Ean13, "4006381333931", corners);
+    let sliver = |down: f64| {
+        let [[x0, y0], [x1, y1]] = [on(0.0, down), on(400.0, down)];
+        [
+            [x0, y0 + 6.0],
+            [x0, y0 - 6.0],
+            [x1, y1 - 6.0],
+            [x1, y1 + 6.0],
+        ]
+    };
+    let mut codes = vec![ean(sliver(100.0)), ean(sliver(150.0))];
+    together(&mut codes, vec![ean(whole)]);
+    let corners: Vec<_> = codes.iter().map(|code| code.corners).collect();
+    assert_eq!(corners, [whole], "two slivers and the turned code");
+
+    // The straight places in it: one goes where the turned code is read; where a turned place alone
+    // holds it, it keeps its look.
+    let small = |[x, y]: [f64; 2]| [x - 20.0, y - 10.0, x + 20.0, y + 10.0];
+    let rect = small(on(300.0, 170.0));
+    let straight = |read: Option<Code>| Answer {
+        places: vec![Place::straight(rect, read, 1200.0, true)],
+        ..Answer::default()
+    };
+    let read = Answer {
+        codes: vec![ean(whole)],
+        ..Answer::default()
+    };
+    assert_eq!(both(straight(None), read.clone()), read, "on a code read");
+    let place = Place {
+        rect: crate::around(&whole),
+        read: None,
+        again: 1200.0,
+        told: true,
+        corners: whole,
+        turn: 30.0,
+    };
+    let alone = Answer {
+        places: vec![place],
+        ..Answer::default()
+    };
+    let doubt = ean(crate::square(rect));
+    let places = both(straight(Some(doubt)), alone).places;
+    assert_eq!(places.len(), 2, "on a turned place: {places:?}");
+
+    // Through both looks.
+    let how = How {
+        at: [10.0, 10.0],
+        module: 0.2,
+        angle: 6.0,
+        ..How::default()
+    };
+    let sample = code("4006381333931");
+    let [wide, high] = extent(&sample, &how);
+    let found = looks([wide + 10.0, high + 10.0], |plate| {
+        draw(plate, &sample, &how);
+    });
+    assert_eq!(wrong(&[&sample], &found), None);
+    assert_eq!(found.0[0].turn(), 6);
 }
 
 /// The corners of a rectangle in millimeters turned by `angle` degrees clockwise about `about`.
@@ -1710,6 +1948,28 @@ fn what_an_edge_cuts_at_an_angle_is_named() {
         if !answer.codes.is_empty() || !named || read != 1 {
             lost.push(format!(
                 "inside, from {side}: {answer:?}, read whole {read}"
+            ));
+        }
+    }
+    // A zone with few squares at the full density, its upright area across the tiles not drawn: told
+    // where the squares that need no looser bound make a zone, else named, that the frame grows.
+    let lot = |sample: &Sample| sample.text == "LOT-12345" && sample.verdict == Verdict::Right;
+    let lot = codes().into_iter().find(lot).unwrap();
+    for (module, angle, side, told) in [(0.33, 135.0, 1, true), (0.66, 60.0, 0, false)] {
+        let how = How {
+            at: [0.0, 0.0],
+            module,
+            height: 20.0,
+            angle,
+            ..How::default()
+        };
+        let size = extent(&lot, &how);
+        let ((answer, frame), whole) = cut_at(&lot, how, size, side, size[side] / 2.0 + 1.5);
+        let mut cuts = answer.cut.iter().filter(|cut| meet(cut.rect, frame));
+        let read = all(&whole, 300.0).codes.len();
+        if !cuts.any(|cut| cut.told || !told) || read != 1 {
+            lost.push(format!(
+                "{module} mm at {angle}°: {answer:?}, read whole {read}"
             ));
         }
     }

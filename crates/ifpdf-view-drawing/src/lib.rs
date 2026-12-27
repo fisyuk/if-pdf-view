@@ -63,6 +63,7 @@ mod colors;
 mod compose;
 mod cover;
 mod cut;
+mod dashes;
 mod edge;
 mod field;
 mod finer;
@@ -246,8 +247,10 @@ impl Kept {
     /// The bytes the store holds, the page's walk among them.
     pub fn held(&self) -> u64 {
         let walks = self.walks.as_ref().filter(|_| !self.shares);
-        let objects = |painted: &Painted| painted.objects() as u64 * OBJECT_BYTES;
-        let walked = walks.map_or(0, |walks| walks.held(objects));
+        let bytes = |painted: &Painted| {
+            painted.objects() as u64 * OBJECT_BYTES + painted.dashed_bytes() as u64
+        };
+        let walked = walks.map_or(0, |walks| walks.held(bytes));
         self.store_held().saturating_add(walked)
     }
 
@@ -976,7 +979,7 @@ fn walk_of(document: &Document, request: &PlatesRequest) -> Option<Arc<Walk<Pain
     let (page, layers) = (request.page, request.drawn.layers.clone());
     let walked = {
         let (document, layers) = (document.clone(), layers.clone());
-        move |cancel: &Cancel| Painted::new(&document, page, &layers, cancel)
+        move |cancel: &Cancel| Painted::of_lines(&document, page, &layers, cancel)
     };
     match &request.kept {
         Some(kept) => Some(kept.walks.as_ref()?.take((page, layers), walked)),

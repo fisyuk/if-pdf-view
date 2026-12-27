@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::given::{given, mm};
-use crate::tool::{Edge, GAUGE_ICON, Sight, SizeGauge};
+use crate::tool::{Edge, GAUGE_ICON, Sight, SizeGauge, size_held};
 use crate::*;
 
 /// The settings of a command that takes none.
@@ -123,6 +123,8 @@ pub struct NoteSettings {
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KeepSettings {
+    /// Left out: the size in effect, exactly, where no band is held or the held one is of it; else
+    /// the held band's, as shown.
     #[serde(default)]
     pub size: Option<f64>,
     #[serde(default)]
@@ -598,9 +600,12 @@ impl Gauge {
         let mm = match s.size {
             Some(size) => asked(GAUGE_KEEP, size, s.unit.into())?,
             None => {
-                let current = gauge.size.map(|mm| mm / MM_PER_POINT);
-                let points = held.map(|(points, _)| points).or(current);
-                let mm = as_shown(points.unwrap_or_default(), unit);
+                let mm = match held {
+                    Some((points, _)) => {
+                        size_held(gauge.size, points).or_else(|| as_shown(points, unit))
+                    }
+                    None => gauge.size,
+                };
                 mm.filter(|mm| in_range(*mm))
             }
         };

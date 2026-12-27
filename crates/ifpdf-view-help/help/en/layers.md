@@ -19,6 +19,10 @@ The {panel:view.layers} section shows the document's layers as a tree, each with
 
 - A note under the tree names the layers that print otherwise than the file's default view.
 - A layer locked by the file does not change. Some layers always show and print, because the file gives them a purpose (Intent) other than viewing (View).
+- Point at a layer's name to read whether it prints, how the file's default view has it if that differs, whether the file locks it, and which layers of its set it hides.
 - Some layers are one of a set: showing one hides the others.
+- Showing a sublayer also shows the layers above it in the tree. A layer above stays as it is when it is locked, always shown, or one of a set in which another layer is shown. Hiding a layer leaves the layers above and under it as they are.
+- A click on an eye after a layer was shown alone changes only that layer; the rest stays as you see it, and a second right click no longer brings back the layers shown before.
+- A click on an eye with {cmd:layer.all} on turns it off and changes that layer. The others stay shown, but locked layers and layers that are one of a set go back to the state they had before. A right click with it on shows that layer alone, even one that was already alone before.
 - Nothing in the document changes; the status line tells how many layers differ.
 - Content that depends on several layers shows and hides by a rule written in the file.

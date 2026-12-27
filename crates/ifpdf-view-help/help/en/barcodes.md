@@ -31,6 +31,7 @@ Reads the barcodes you frame on the page, each printing ink by itself, and tells
 - Every printing ink is looked at by itself, hidden ones too, so a code in a spot ink is found. Not found: a code whose bars are a tint under 50 %.
 - A code whose check digit or character does not match is wrong: a red outline, its row first with a warning mark, the count in the heading. With several codes in a frame, a short pop-up shows only the wrong lines.
 - A place that looks like a code and could not be read says so.
+- Not every code is found: a damaged one, or a turned one with a module of about 0.8 mm or more or 0.2 mm or less, can be missed with no message. Small turned codes are missed most in a large frame: drag a smaller one around them. Check that each code you expect is in the list.
 - A click on a row keeps the zoom. A code already whole in the window and large enough to see stays where it is; otherwise it is brought to the middle. The zoom changes only for a code too small to make out or larger than the window.
 - Equal codes share a row: each click goes to the next of them, and a double click brings nearer the one its first click showed.
 - A code is read, not measured: its size, bar height, quiet zones and contrast are not checked. This is not a barcode verification, and no grade is given.

@@ -910,6 +910,11 @@ impl Shell {
             .set_reports(reports.service, reports.page, name);
     }
 
+    /// Whether the program has a site: without one, no help on the web is offered.
+    pub(crate) fn set_site(&mut self, present: bool) {
+        self.session.set_site(present);
+    }
+
     /// A failure found after its round, told in `window`.
     pub(crate) fn refuse(&mut self, window: WindowId, error: Error) {
         self.session.refuse(window, error);

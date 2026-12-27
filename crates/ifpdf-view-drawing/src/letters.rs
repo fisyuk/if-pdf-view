@@ -6,15 +6,25 @@
 //! [`DrawError::Canceled`].
 
 use ifpdf_host::Cancel;
-use ifpdf_text::{Options, PageText, Run, page_text};
+use ifpdf_text::{Glyph, Options, PageText, Run, page_text};
 use ifpdf_view_document::Document;
 
 use crate::{DrawError, LayerChoice, canceled, engine_of, page_of, refused};
 
 /// The glyphs a page's list may hold: the engine's note puts its default 2^22 at
-/// 1.3 GB when every show holds one glyph, so a quarter of it holds about 330 MB while the walk
-/// runs; a page over it is refused with `text.limit`.
+/// 1.3 GB when every show holds one glyph; a quarter of it held 420 MB while the walk ran on a page
+/// made for it; a page over it is refused with
+/// `text.limit`.
 pub const LETTER_GLYPHS: u64 = 1 << 20;
+
+/// The painted objects of a page that the engine's test of what shows may store
+/// (`Options::shown`). With [`SHOWN_POINTS`] it bounds the memory the test adds: at most 377 MB on
+/// pages made for it. Over either no glyph is
+/// judged, and the page reads whole.
+const SHOWN_OBJECTS: u32 = 1 << 18;
+
+/// The points of the page's paths, clips and glyph outlines that the same test may store.
+const SHOWN_POINTS: u64 = 1 << 22;
 
 /// A side of a glyph's box shorter than this gives no direction.
 const SIDE: f64 = 1e-9;
@@ -26,7 +36,8 @@ pub struct Letters {
     pub fonts: Vec<LetterFont>,
 }
 
-/// One text show that paints and has a place: its font (an index in [`Letters::fonts`]), its
+/// One text show that paints and has a place, or the stretch of it between two glyphs that are
+/// hidden whole: its font (an index in [`Letters::fonts`]), its
 /// effective size across the baseline in points, every matrix and `/UserUnit` in it (ISO 32000-2,
 /// 9.4.4), and its box along and across the baseline: left-bottom, right-bottom, right-top,
 /// left-top as the run reads, default user space.
@@ -48,7 +59,7 @@ pub struct LetterFont {
 impl Letters {
     /// The text of `page` (numbered as [`crate::EngineRender`] asks the engine) of `document`
     /// under `layers`, the annotations as the pictures draw them, at most [`LETTER_GLYPHS`]
-    /// glyphs.
+    /// glyphs, without what the engine finds hidden whole.
     pub fn new(
         document: &Document,
         page: usize,
@@ -60,6 +71,9 @@ impl Letters {
         options.annotations = true;
         options.layers = layers.engine();
         options.limits.glyphs = LETTER_GLYPHS;
+        options.shown = true;
+        options.limits.geometry.objects = SHOWN_OBJECTS;
+        options.limits.geometry.points = SHOWN_POINTS;
         options.cancel = cancel.clone();
         let text = page_text(engine_of(document)?, &found, &options).map_err(|error| {
             if canceled(cancel) {
@@ -73,7 +87,7 @@ impl Letters {
 
     /// the runs kept, in the engine's order, and every font with its index.
     fn of(text: &PageText) -> Letters {
-        let runs = text.runs.iter().filter_map(kept).collect();
+        let runs = text.runs.iter().flat_map(kept).collect();
         let fonts = (text.fonts.iter())
             .map(|font| LetterFont {
                 name: font.plain_name.clone(),
@@ -84,22 +98,31 @@ impl Letters {
     }
 }
 
-/// A run as View keeps it; none for one that paints nothing (mode 3), one of a tiling pattern
-/// (its place repeats over an area the list does not give), one whose size is not finite and one
-/// with no glyph box that gives directions (Type 3, `Tz 0`, `Tf 0`).
-fn kept(run: &Run) -> Option<LetterRun> {
-    if run.invisible() || run.pattern.is_some() || !run.size.height.is_finite() {
-        return None;
-    }
-    let quads: Vec<[[f64; 2]; 4]> = (run.glyphs.iter())
-        .filter_map(|glyph| glyph.quad)
-        .filter(|quad| quad.iter().flatten().all(|v| v.is_finite()))
-        .collect();
-    Some(LetterRun {
-        font: run.font,
-        size: run.size.height,
-        corners: boxed(&quads)?,
+/// A run as View keeps it, one for each stretch of its glyphs that show ([`hidden`]); none for one
+/// that paints nothing (mode 3), one of a tiling pattern (its place repeats over an area the list
+/// does not give), one whose size is not finite and a stretch with no glyph box that gives
+/// directions (Type 3, `Tz 0`, `Tf 0`, a space).
+fn kept(run: &Run) -> impl Iterator<Item = LetterRun> + '_ {
+    let keeps = !run.invisible() && run.pattern.is_none() && run.size.height.is_finite();
+    let stretches = run.glyphs.split(hidden);
+    stretches.filter(move |_| keeps).filter_map(|glyphs| {
+        let quads: Vec<[[f64; 2]; 4]> = (glyphs.iter())
+            .filter_map(|glyph| glyph.quad)
+            .filter(|quad| quad.iter().flatten().all(|v| v.is_finite()))
+            .collect();
+        Some(LetterRun {
+            font: run.font,
+            size: run.size.height,
+            corners: boxed(&quads)?,
+        })
     })
+}
+
+/// Whether nothing of a glyph shows: a share of exactly 0, the only one that is certain, for the
+/// area judged is a box never smaller than the ink. One not judged, as one with no box (a space),
+/// and an unsure one show.
+fn hidden(glyph: &Glyph) -> bool {
+    glyph.shown.is_some_and(|shown| shown.share == 0.0)
 }
 
 /// The directions of a glyph's box: along the baseline (left-bottom to right-bottom) and across
@@ -147,7 +170,9 @@ fn boxed(quads: &[[[f64; 2]; 4]]) -> Option<[[f64; 2]; 4]> {
 
 #[cfg(test)]
 mod tests {
-    use ifpdf_view_document::testing::{LETTERS_SLANT, letters_pdf};
+    use ifpdf_view_document::testing::{
+        HIDDEN_LETTERS_BOX, LETTERS_SLANT, hidden_letters_pdf, letters_pdf,
+    };
 
     use super::*;
 
@@ -210,5 +235,37 @@ mod tests {
             }
         }
         eprintln!("the letters of a page took {:?}", began.elapsed());
+    }
+
+    /// of `hidden_letters_pdf()` what shows is kept, a
+    /// run cut where hidden glyphs stand; with the engine's test off none is judged, and all is kept.
+    #[test]
+    fn letters_that_show() {
+        let document = Document::open(hidden_letters_pdf()).expect("hidden_letters_pdf opens");
+        let page = page_of(&document, 1).expect("the page");
+        let engine = document.engine().expect("a PDF");
+        let all = Letters::of(&page_text(engine, &page, &Options::default()).expect("a list"));
+        let sizes = |letters: &Letters| -> Vec<f64> {
+            letters.runs.iter().map(|run| run.size.round()).collect()
+        };
+        assert_eq!(sizes(&all), [10.0, 6.0, 8.0, 8.0], "every show");
+
+        let shown = Letters::new(&document, 1, &LayerChoice::Document, &Cancel::new());
+        let shown = shown.expect("a list");
+        assert_eq!(sizes(&shown), [6.0, 8.0, 8.0, 8.0], "{:?}", shown.runs);
+        assert_eq!(shown.runs[0], all.runs[1], "over the box");
+        // Along the line, from `[a, b, ..]`: "left" before the white box, "right" after it.
+        let ends = |run: &LetterRun| [run.corners[0][0], run.corners[1][0]];
+        let ([from, to], line) = (HIDDEN_LETTERS_BOX, ends(&all.runs[2]));
+        let (left, right) = (ends(&shown.runs[1]), ends(&shown.runs[2]));
+        assert!(
+            (left[0] - line[0]).abs() < 1e-9 && left[1] < from,
+            "{left:?}"
+        );
+        assert!(
+            right[0] > to && (right[1] - line[1]).abs() < 1e-9,
+            "{right:?}"
+        );
+        assert_eq!(shown.runs[3], all.runs[3], "half covered, whole");
     }
 }

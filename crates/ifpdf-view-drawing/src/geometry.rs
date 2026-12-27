@@ -7,6 +7,7 @@
 //! geometry: [`Painted::outlines`], with the crosses of the images' frames made after the walk.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ifpdf_geometry::{
     Answer, Edge, Flow, Hit, Kind, Object, OcEntry, Options, PageGeometry, Paint, Part, Query,
@@ -16,6 +17,7 @@ use ifpdf_host::Cancel;
 use ifpdf_model::BoxKind;
 use ifpdf_view_document::Document;
 
+use crate::dashes::{self, Pattern, Track};
 use crate::{DrawError, LayerChoice, canceled, engine_of, page_of, refused};
 
 /// The painted geometry of one page, walked once, with the crosses of its images'
@@ -30,6 +32,31 @@ pub struct Painted {
     crosses_refused: Option<&'static str>,
     /// Where the content of each layer and each rule over layers is, by its object.
     layers: HashMap<[u32; 2], LayerPlace>,
+    /// What the page tells of its lines, for the walk of [`Painted::of_lines`] alone.
+    told: Option<Lines>,
+}
+
+/// The colors and the dashes of the lines of a page that tells them.
+///
+#[derive(Debug)]
+struct Lines {
+    /// The samples of each color by the plates' names in View.
+    samples: Vec<Vec<(String, u8)>>,
+    /// The place of the color of each line, by its object.
+    colors: HashMap<u32, usize>,
+    /// The dashed lines, by their objects: the parts their patterns lie on, exact and whole, for a
+    /// tile's are cut at its edges and tell no more where on the line they lie.
+    dashed: HashMap<u32, (Arc<Pattern>, Vec<Track>)>,
+    /// The bytes of `dashed`, counted once: the window asks at every poll.
+    bytes: usize,
+}
+
+/// The paths of [`Painted::middles`], in paint order.
+#[derive(Debug, Default)]
+pub(crate) struct Middles {
+    pub(crate) lines: Vec<Vec<[f64; 2]>>,
+    /// The place of each one's color in [`Painted::samples`]; empty where the page tells none.
+    pub(crate) colors: Vec<usize>,
 }
 
 /// Where the content of a layer, or of a rule over layers, is on a page ([`Painted::layer`]).
@@ -77,11 +104,66 @@ impl Painted {
         layers: &LayerChoice,
         cancel: &Cancel,
     ) -> Result<Painted, DrawError> {
+        Painted::walked(document, page, layers, false, cancel)
+    }
+
+    /// The walk of a page of lines, for View's drawer ([`crate::lines`]): that of [`Painted::new`],
+    /// and what the page tells of its lines, their colors drawn.
+    pub(crate) fn of_lines(
+        document: &Document,
+        page: usize,
+        layers: &LayerChoice,
+        cancel: &Cancel,
+    ) -> Result<Painted, DrawError> {
+        let mut painted = Painted::walked(document, page, layers, true, cancel)?;
+        let Some(told) = dashes::told(&painted.geometry) else {
+            return Ok(painted);
+        };
+        let mut dashed: HashMap<u32, (Arc<Pattern>, Vec<Track>)> = HashMap::new();
+        let mut query = Query::default();
+        query.region = Region::Page;
+        query.strokes = StrokeAs::Path;
+        query.budget = None;
+        query.cancel = cancel.clone();
+        (painted.geometry)
+            .edges(&query, &mut |hit: Hit<'_>| {
+                if hit.part == Part::Stroke
+                    && let Some((_, Some(pattern))) = told.lines.get(&hit.object.index)
+                {
+                    let entry = dashed.entry(hit.object.index);
+                    let (_, parts) = entry.or_insert_with(|| (Arc::clone(pattern), Vec::new()));
+                    let tracks = hit.edges.iter().filter_map(Track::of);
+                    parts.extend(tracks.flat_map(|track| track.parts(pattern.corners)));
+                }
+                Flow::Continue
+            })
+            .map_err(|error| geometry_error(error, cancel))?;
+        let held = |part: &Track| size_of::<Track>() + size_of_val::<[_]>(part.pieces.as_slice());
+        let bytes = (dashed.values().flat_map(|(_, parts)| parts).map(held)).sum();
+        painted.told = Some(Lines {
+            samples: dashes::samples(document, &told.colors, cancel)?,
+            colors: (told.lines.into_iter())
+                .map(|(object, (color, _))| (object, color))
+                .collect(),
+            dashed,
+            bytes,
+        });
+        Ok(painted)
+    }
+
+    fn walked(
+        document: &Document,
+        page: usize,
+        layers: &LayerChoice,
+        marked: bool,
+        cancel: &Cancel,
+    ) -> Result<Painted, DrawError> {
         let found = page_of(document, page)?;
         let mut options = Options::default();
         options.annotations = true;
         options.layers = layers.engine();
         options.cancel = cancel.clone();
+        options.marked = marked;
         let geometry = PageGeometry::new(engine_of(document)?, &found, &options)
             .map_err(|error| geometry_error(error, cancel))?;
         let (crosses, crosses_refused) = match frames(&geometry, cancel) {
@@ -101,6 +183,7 @@ impl Painted {
             crosses,
             crosses_refused,
             layers,
+            told: None,
         })
     }
 
@@ -114,6 +197,17 @@ impl Painted {
     /// How many objects the page has.
     pub(crate) fn objects(&self) -> usize {
         self.geometry.objects().len()
+    }
+
+    /// The bytes of the paths kept for the dashes.
+    pub(crate) fn dashed_bytes(&self) -> usize {
+        self.told.as_ref().map_or(0, |told| told.bytes)
+    }
+
+    /// The samples of the colors [`Painted::middles`] names, by the plates' names in View; none
+    /// where the page does not tell its lines' colors.
+    pub(crate) fn samples(&self) -> Option<&[Vec<(String, u8)>]> {
+        self.told.as_ref().map(|told| told.samples.as_slice())
     }
 
     /// The inks of the page's ground, 0 to 255 by their names in View: those of the page's first
@@ -130,27 +224,44 @@ impl Painted {
     }
 
     /// The paths of the visible strokes within `area` (default user space, half-open as the
-    /// engine's), whole over the gaps of their dashes, as polylines within `tolerance` points, in
-    /// paint order (`PageGeometry::edges`). No work bound; a stop by `cancel` is
+    /// engine's), as polylines within `tolerance` points, in paint order (`PageGeometry::edges`),
+    /// whole over the gaps the file's own dashes leave. On a page that tells its lines the dashes of
+    /// a dashed one that meet the area stand in its place, by the length `pixel` of a device pixel
+    /// ([`dashes::lay`]), and each line has its color. No work bound; a stop by `cancel` is
     /// [`DrawError::Canceled`].
     pub(crate) fn middles(
         &self,
         area: [f64; 4],
-        tolerance: f64,
+        [tolerance, pixel]: [f64; 2],
         cancel: &Cancel,
-    ) -> Result<Vec<Vec<[f64; 2]>>, DrawError> {
+    ) -> Result<Middles, DrawError> {
         let mut query = Query::default();
         query.region = Region::Rect(area);
         query.tolerance = tolerance;
         query.strokes = StrokeAs::Path;
         query.budget = None;
         query.cancel = cancel.clone();
-        let mut found = Vec::new();
+        let mut found = Middles::default();
         self.geometry
             .edges(&query, &mut |hit: Hit<'_>| {
                 if hit.object.visible && hit.part == Part::Stroke {
-                    let lines = hit.edges.iter();
-                    found.extend(lines.filter_map(|edge| polyline(edge, hit.tolerance)));
+                    let told = self.told.as_ref();
+                    let object = &hit.object.index;
+                    if let Some((pattern, parts)) = told.and_then(|t| t.dashed.get(object)) {
+                        for part in parts {
+                            let near = [tolerance, pixel];
+                            dashes::lay(part, pattern, near, area, &mut found.lines);
+                        }
+                    } else {
+                        let lines = hit.edges.iter();
+                        let lines = lines.filter_map(|edge| polyline(edge, hit.tolerance));
+                        found.lines.extend(lines);
+                    }
+                    if let Some(told) = told {
+                        let color = told.colors.get(object).copied();
+                        let count = found.lines.len();
+                        found.colors.resize(count, color.unwrap_or(usize::MAX));
+                    }
                 }
                 Flow::Continue
             })
@@ -616,7 +727,7 @@ fn polyline(edge: &Edge, tolerance: f64) -> Option<Vec<[f64; 2]>> {
 /// A cubic by Wang's bound: `n = ⌈√(0.75 · L / tolerance)⌉` pieces of equal parameter, `L` the
 /// larger length of the control points' two second differences; one piece for a straight side.
 /// The points after the first go to `out`.
-fn flatten([p0, p1, p2, p3]: [[f64; 2]; 4], tolerance: f64, out: &mut Vec<[f64; 2]>) {
+pub(crate) fn flatten([p0, p1, p2, p3]: [[f64; 2]; 4], tolerance: f64, out: &mut Vec<[f64; 2]>) {
     let second = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
         (a[0] - 2.0 * b[0] + c[0]).hypot(a[1] - 2.0 * b[1] + c[1])
     };
@@ -864,5 +975,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The Tape and the Gauge measure to a dashed line's path, never to the end of a dash, which the
+    /// drawer alone lays.
+    #[test]
+    fn a_dashed_line_is_measured_whole() {
+        let list = "/Properties << /D0 << /Color [0] /Dash [10 10] >> >>";
+        let content = "0 w 0 G /IFPDFLine /D0 BDC 10 50 m 90 50 l S EMC";
+        let file = crate::dashes::pdf([100, 100], list, content);
+        let document = Document::open(file).expect("the file opens");
+        let cancel = Cancel::new();
+        let painted =
+            Painted::of_lines(&document, 1, &LayerChoice::Document, &cancel).expect("the walk");
+        let area = [0.0, 0.0, 100.0, 100.0];
+        let dashes = painted.middles(area, [0.1, 1.0], &cancel).expect("dashes");
+        // 80 long: 4 periods, the first and the last dash half.
+        assert_eq!(dashes.lines.len(), 5);
+        let edges = (painted.edges(area, 0.1, Strokes::Middle, &["Black"], &mut { 1 << 20 }))
+            .expect("the edges")
+            .expect("within the budget");
+        let points: Vec<_> = edges.into_iter().map(|edge| edge.points).collect();
+        assert_eq!(points, [[[10.0, 50.0], [90.0, 50.0]]]);
     }
 }

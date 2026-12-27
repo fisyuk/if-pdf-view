@@ -8,6 +8,7 @@ use crate::linear::{self, Reading, Runs};
 use crate::matrix::matrix_codes;
 use crate::pharmacode::{self, Paint};
 use crate::upright::{self, Upright};
+use crate::zones::{Asked, Zones};
 use crate::{
     Answer, Code, Cut, Place, Turned, Type, Verdict, around, components, look, slant, square,
     within, zones,
@@ -44,8 +45,8 @@ impl Page<'_> {
     }
 }
 /// What comes nearer than this to the edge of the area is left out, in millimeters. Half a
-/// millimeter under the 3 drawn around a place for its second look, which may come out that much
-/// larger than it was seen.
+/// millimeter under the 3 drawn around a candidate at an angle ([`AROUND`]), which may come out
+/// that much larger than it was seen; a straight place's second look has more ([`crate::AROUND`]).
 const EDGE: f64 = 2.5;
 /// The least height of what looks like a linear code, for a second look and to be told, in
 /// millimeters.
@@ -53,7 +54,7 @@ const PLACE: f64 = 2.0;
 pub(crate) const TOLD: f64 = 4.0;
 /// Pixels a module below which a linear code is read with doubt, and a check is not called wrong.
 ///
-const SURE: f64 = 3.0;
+pub(crate) const SURE: f64 = 3.0;
 const WRONG: f64 = 6.0;
 /// The resolution of a linear code's second look.
 pub(crate) const AGAIN: f64 = 1200.0;
@@ -133,21 +134,66 @@ pub fn read(
     if ppi <= MATRIX {
         matrix_codes(&field, stop, &mut found)?;
     }
-    let (zones, turned) = if ppi < FIRST {
+    let zones = if ppi < FIRST {
         zones::zones(&field, &found, stop)?
     } else {
-        (Vec::new(), Vec::new())
+        Zones::default()
     };
-    let mut answer = settle(&field, found, zones);
-    answer.turned = turned;
+    let mut answer = settle(&field, found, zones.places);
+    answer.turned = zones.turned;
+    ask(&field, page, ppi, zones.asked, stop, &mut answer)?;
     Some(answer)
+}
+
+/// The zones at an angle that may as well be a table's rules, each read upright at once: a candidate
+/// ([`Answer::turned`]) only where that shows a code, by a reading or by lines that look like one's.
+/// One that cannot be drawn has nothing to judge by: it is a candidate still, and so told as cut,
+/// where its squares make a zone without the loose ones; else it is named as cut and not told.
+fn ask(
+    field: &Field<'_>,
+    page: Page<'_>,
+    ppi: f64,
+    asked: Vec<Asked>,
+    stop: &dyn Fn() -> bool,
+    answer: &mut Answer,
+) -> Option<()> {
+    for Asked { zone, firm } in asked {
+        if stop() {
+            return None;
+        }
+        // As `read_turned` skips it.
+        let middle = middle(around(&zone.corners));
+        let held = |code: &Code| slant(&code.corners) <= zones::STRAIGHT && code.holds(middle);
+        if answer.codes.iter().any(held) {
+            continue;
+        }
+        match read_one(field, page, &zone, ppi, Way::Asked, stop)? {
+            Err(_) if firm => answer.turned.push(zone),
+            Err(rect) => answer.cut.push(Cut { rect, told: false }),
+            Ok(read) if read.codes.is_empty() && read.places.is_empty() => {}
+            Ok(_) => answer.turned.push(zone),
+        }
+    }
+    Some(())
+}
+
+/// How a candidate is read ([`read_one`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    /// A matrix candidate once more with its area grown, where its reading names a code cut.
+    Grown,
+    /// As it is.
+    Once,
+    /// Only what a reading or the lines show of a code: no zone and no place of its own.
+    Asked,
 }
 
 
 
+
 const AROUND: f64 = 3.0;
-/// The largest side of a matrix candidate grown to the code its reading names cut, in millimeters,
-/// the bound of the components.
+/// The largest side of a matrix candidate, in millimeters, the bound of the components; grown to
+/// the code its reading names cut it may be twice that, for the code lies on one side of a finder.
 const MOST_MATRIX: f64 = 100.0;
 
 /// Degrees about a Data Matrix candidate's solid side at which it is read once more where it reads
@@ -213,7 +259,7 @@ pub fn read_turned(
         if holders.iter().any(|code| held(code)) || codes.iter().any(held) {
             continue;
         }
-        match read_one(&field, page, candidate, ppi, true, stop)? {
+        match read_one(&field, page, candidate, ppi, Way::Grown, stop)? {
             // A row of bars is cut only where its bars are a Pharmacode's: a row of italic letters
             // by a frame's side does not grow the frame.
             Err(rect) => {
@@ -285,10 +331,11 @@ fn read_one(
     page: Page<'_>,
     candidate: &Turned,
     ppi: f64,
-    grow_once: bool,
+    way: Way,
     stop: &dyn Fn() -> bool,
 ) -> Option<Result<Answer, [f64; 4]>> {
     let matrix = candidate.matrix;
+    let zoned = ppi < FIRST && way != Way::Asked;
     let [c0, c1, ..] = candidate.corners;
     let grow = AROUND * field.mm;
     let band = if matrix {
@@ -329,7 +376,15 @@ fn read_one(
             (candidate, upright) = (refined, again);
         }
     }
-    let Some(mut answer) = read_upright(&upright, field.mm, matrix, ppi, grow, page.high(), stop)?
+    let Some(mut answer) = read_upright(
+        &upright,
+        field.mm,
+        [matrix, zoned],
+        ppi,
+        grow,
+        page.high(),
+        stop,
+    )?
     else {
         return Some(Ok(Answer::default()));
     };
@@ -350,7 +405,15 @@ fn read_one(
             let Ok(again) = upright::draw(field, &tried, grow, band) else {
                 continue;
             };
-            let Some(read) = read_upright(&again, field.mm, matrix, ppi, grow, page.high(), stop)?
+            let Some(read) = read_upright(
+                &again,
+                field.mm,
+                [matrix, zoned],
+                ppi,
+                grow,
+                page.high(),
+                stop,
+            )?
             else {
                 continue;
             };
@@ -361,7 +424,7 @@ fn read_one(
         }
     }
     let candidate = &candidate;
-    if matrix && grow_once && answer.codes.is_empty() {
+    if matrix && way == Way::Grown && answer.codes.is_empty() {
         let [a0, b0, a1, b1] = upright.area.map(f64::from);
         let own = [a0 + grow, b0 + grow, a1 - grow, b1 - grow];
         let wider =
@@ -371,12 +434,12 @@ fn read_one(
                     let [u0, v0, u1, v1] = one.rect;
                     [x0.min(u0), y0.min(v0), x1.max(u1), y1.max(v1)]
                 });
-        if wider != own && size(wider) <= (MOST_MATRIX * field.mm).powi(2) {
+        if wider != own && size(wider) <= (2.0 * MOST_MATRIX * field.mm).powi(2) {
             let wider = Turned {
                 corners: upright.rect(wider),
                 ..candidate.clone()
             };
-            return read_one(field, page, &wider, ppi, false, stop);
+            return read_one(field, page, &wider, ppi, Way::Once, stop);
         }
     }
     // A Pharmacode that does not stand clear on the plates is no code and no place (rule (C)).
@@ -408,13 +471,17 @@ fn read_one(
         .collect();
     if !matrix && codes.is_empty() {
         // A zone that reads no code is a place, at the first look; at the second where the lines
-        // see it again. A reading in doubt says more.
-        let doubt: Vec<Place> = places
-            .iter()
+        // see it again. A reading in doubt says more, but its look needs the zone's room: the rows
+        // that read alone cut the code across its bars.
+        let doubt: Vec<Place> = (places.iter())
             .filter(|place| place.read.is_some())
-            .cloned()
+            .map(|place| Place {
+                rect: around(&candidate.corners),
+                corners: candidate.corners,
+                ..place.clone()
+            })
             .collect();
-        let seen = ppi < FIRST || !places.is_empty();
+        let seen = zoned || !places.is_empty();
         places = if !doubt.is_empty() {
             doubt
         } else if seen {
@@ -456,7 +523,7 @@ fn read_one(
 fn read_upright(
     upright: &Upright,
     mm: f64,
-    matrix: bool,
+    [matrix, zoned]: [bool; 2],
     ppi: f64,
     grow: f64,
     high: f64,
@@ -493,8 +560,8 @@ fn read_upright(
         }
         linear_codes(&inner, None, high, false, stop, &mut found)?;
     }
-    let zones = if !matrix && ppi < FIRST {
-        zones::zones(&inner, &found, stop)?.0
+    let zones = if !matrix && zoned {
+        zones::zones(&inner, &found, stop)?.places
     } else {
         Vec::new()
     };
@@ -554,25 +621,38 @@ fn bar_ends(upright: &Upright, [x0, y0, x1, y1]: [f64; 4]) -> (f64, f64) {
     (f64::from(up), f64::from(down + 1))
 }
 
+/// A straight and a turned reading of one area as one answer:
+/// the codes by [`together`].
+///
+///
+///
+///
+pub fn both(mut answer: Answer, turned: Answer) -> Answer {
+    let frames: Vec<[[f64; 2]; 4]> = turned.codes.iter().map(add_on_corners).collect();
+    let held = |rect: [f64; 4]| (frames.iter()).any(|frame| within(frame, 0.0, middle(rect)));
+    answer.places.retain(|place| !held(place.rect));
+    answer.places.extend(turned.places);
+    answer.cut.extend(turned.cut);
+    together(&mut answer.codes, turned.codes);
+    together(&mut answer.held, turned.held);
+    answer.turned.clear();
+    answer
+}
+
 /// The codes of a straight and a turned reading of one area as one list: a turned code the same as
 /// a straight one is dropped, and a straight reading at a slant takes its corners; its content,
-/// verdict and rank stay its own. A Pharmacode's takes the
+/// verdict and rank stay its own. Of several such readings of
+/// one code, slivers that its lines read apart, one is left. A Pharmacode's takes the
 /// turned one's `text` too, and so its other reading: the straight one at 2° to 10° short of a
 /// quarter turn turns at that quarter turn, the turned one at its own angle, so where a half turn
 /// lies between them their first readings differ.
 ///
 pub fn together(codes: &mut Vec<Code>, turned: Vec<Code>) {
     for code in turned {
-        match codes.iter_mut().find(|known| known.same(&code)) {
-            Some(known) => {
-                if slant(&known.corners) > zones::STRAIGHT {
-                    known.corners = code.corners;
-                    if known.kind == Type::Pharmacode {
-                        known.text = code.text;
-                    }
-                }
-            }
-            None => codes.push(code),
+        let mut one = false;
+        codes.retain_mut(|known| !known.join(&code) || !std::mem::replace(&mut one, true));
+        if !one {
+            codes.push(code);
         }
     }
 }

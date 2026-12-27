@@ -1560,6 +1560,7 @@ fn a_die_read_is_kept_for_its_page() {
             bounds: None,
             cut: Some(Arc::clone(&cut)),
         },
+        call: crate::session::timing::CallLog::default(),
     };
     bench.session.apply_die(w, 0, Ok(Box::new(done)));
     settle(&mut bench);
@@ -1571,6 +1572,51 @@ fn a_die_read_is_kept_for_its_page() {
     let on_one = bench.view().repetition().expect("the repeat");
     assert_eq!(on_one.cut, Some(cut), "the kept cut");
     settle(&mut bench);
+}
+
+/// the reading of a die is in the timing log: one stopped by a page change before a
+/// worker took it, and the next page's with its time.
+#[test]
+fn the_reading_of_a_die_is_logged() {
+    use crate::jobs::Job;
+    let (mut bench, _folder) = staggered("258-log", [480.0, 320.0]);
+    // Both workers of the pool, so that page 1's reading is still waiting as the page changes.
+    let held: Vec<_> = (0..2)
+        .map(|_| {
+            let (hold, held_by) = std::sync::mpsc::channel::<()>();
+            let job = Job::new(move |_| {
+                let _ = held_by.recv();
+                Ok(Box::new(()))
+            });
+            (hold, bench.jobs.spawn(job))
+        })
+        .collect();
+    bench.run("repeat.stagger", json!({ "on": true }));
+    bench.session.poll(&bench.jobs);
+    bench.run("view.page.go", json!({ "page": 3 }));
+    bench.session.poll(&bench.jobs);
+    drop(held);
+    settle(&mut bench);
+    let events = bench.session.timing().events();
+    let of = |name: &str| -> Vec<_> {
+        let dies = events.iter().filter(|e| e.text("kind") == Some("die"));
+        dies.filter(|e| e.name == name).collect()
+    };
+    let (jobs, ends) = (of("job"), of("job.end"));
+    assert_eq!((jobs.len(), ends.len()), (2, 2), "{jobs:?}, {ends:?}");
+    let mut found = jobs.iter().map(|job| {
+        let mut end = ends.iter().filter(|end| end.int("id") == job.int("id"));
+        let (one, more) = (end.next().expect("its end"), end.next());
+        assert!(more.is_none(), "one end each: {ends:?}");
+        let time = |key| one.ms(key).is_some();
+        (one.text("outcome"), time("stop_ms"), time("job_ms"))
+    });
+    assert_eq!(found.next(), Some((Some("stopped"), true, false)), "page 1");
+    assert_eq!(
+        found.next(),
+        Some((Some("finished"), false, true)),
+        "page 3"
+    );
 }
 
 
@@ -1769,6 +1815,64 @@ fn a_point_reads_the_cut_copy() {
     settle(&mut bench);
     let off = read(&bench, at);
     assert_eq!(magenta(&off), Some(255), "{off:?}");
+}
+
+/// about a corner that cuts the pixels the point under the pointer reads the pixel of
+/// the sheet the picture draws there, not its home's.
+#[test]
+fn a_point_at_a_seam_reads_the_pixel_drawn() {
+    let (mut bench, _folder) = seamless("258-seam", [700.0, 480.0]);
+    let ppi = 127;
+    bench.run("repeat.on", json!({}));
+    let corner = [SEAMLESS_TRIM[2], SEAMLESS_TRIM[3]];
+    look(&mut bench, corner, ppi);
+    let view = bench.view();
+    let held = view.held.as_ref().expect("the tiles");
+    let (field, sheet) = (held.need.field, held.need.field.sheet);
+    let per = f64::from(ppi) / 72.0;
+    // The page stands on the sheet's bottom row.
+    let down = f64::from(sheet.1) - f64::from(SEAMLESS_PAGE[1]) / 25.4 * 72.0 * per;
+    let [column, row] = corner.map(|mm| f64::from(mm) / 25.4 * 72.0 * per);
+    let (column, row) = (column.floor() as i64, (row + down).floor() as i64);
+    let sample = |ink: &str, [x, y]: [u32; 2]| {
+        let cell = tile_cells(one_pixel(x, y), sheet).expect("on the sheet")[0];
+        let tile = (held.tiles.iter()).find(|tile| (tile.key.column, tile.key.row) == cell);
+        let tile = tile.expect("held");
+        let at = (y - tile.region.y) * tile.region.width + (x - tile.region.x);
+        tile.plate(ink)
+            .map(|plate| u64::from(plate.samples[at as usize]))
+    };
+    let mut apart = 0;
+    for y in row - 6..=row + 6 {
+        for x in column - 6..=column + 6 {
+            let [left, top] = field.corner;
+            let from = |axis: usize, at: i64| field.runs(axis, at, at + 1)[0].from;
+            let drawn = [from(0, x - left), from(1, y - top)];
+            let at = [(x as f64 + 0.5) / per, (y as f64 + 0.5 - down) / per];
+            let home = view.home(at);
+            let home = [home[0] * per, home[1] * per + down].map(|side| side.floor() as u32);
+            apart += u32::from(home != drawn);
+            let point = view.from_shown(at).expect("on the page");
+            let crate::Live::Ready(reading) = bench.session.meter_at(bench.window, point) else {
+                panic!("the tiles are held at {x}, {y}");
+            };
+            assert!(!reading.sums.is_empty(), "inks at {x}, {y}");
+            for (ink, value) in &reading.sums {
+                assert_eq!(Some(*value), sample(ink, drawn), "{ink} at {x}, {y}");
+            }
+        }
+    }
+    assert!(apart > 0, "no pixel read elsewhere than at home");
+}
+
+/// The pixel `x`, `y` as a region.
+fn one_pixel(x: u32, y: u32) -> Region {
+    Region {
+        x,
+        y,
+        width: 1,
+        height: 1,
+    }
 }
 
 /// The repeat in effect on the window's page.

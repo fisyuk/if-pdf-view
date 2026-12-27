@@ -1,14 +1,15 @@
 //! The reader of ASCII DXF, by the published DXF reference: group code and value on two lines each;
-//! HEADER, the LAYER table, BLOCKS and ENTITIES. Inserts are expanded after their totals are
+//! HEADER, the LAYER and LTYPE tables, BLOCKS and ENTITIES. Inserts are expanded after their totals are
 //! counted.
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use super::{
-    Arc, Color, DxfDrawing, DxfError, DxfLayer, DxfNote, DxfPath, DxfUnit, LineGroup, Shown,
-    Spline, Step,
+    Arc, By, Color, Dashed, DxfDrawing, DxfError, DxfLayer, DxfNote, DxfPath, DxfUnit, LineGroup,
+    Shown, Spline, Step,
 };
+use crate::line_types::{LineType, pattern};
 use crate::names::{self, Key, Page, Text, code_page, folded, key, readable};
 use ifpdf_view_shapes::flatten::Budget;
 use ifpdf_view_shapes::model::{MAX_SEGMENTS, Point, ShapeError};
@@ -48,16 +49,6 @@ impl Pair<'_> {
         names::read(self.value, None)
     }
 
-    /// The name of a layer, a line type or a block in the drawing's code page, or an entity's type,
-    /// which goes by no page; within [`MAX_NAME`], an escape counted as the character it stands for.
-    fn name(&self, page: Option<Page>) -> Result<String, DxfError> {
-        let name = names::read(self.value, page);
-        if name.len() > MAX_NAME && readable(&name).chars().count() > MAX_NAME {
-            return Err(DxfError::TooLarge);
-        }
-        Ok(name)
-    }
-
     fn num(&self) -> Result<f64, DxfError> {
         let broken = DxfError::Broken {
             line: self.line + 1,
@@ -78,6 +69,16 @@ impl Pair<'_> {
             })
     }
 
+    /// The length of an element of a line type, or none: no value of a type refuses the drawing.
+    fn length(&self) -> Option<f64> {
+        self.num().ok()
+    }
+
+    /// The scale of line types: 1 where the value cannot be one.
+    fn scale(&self) -> f64 {
+        self.num().ok().filter(|scale| *scale > 0.0).unwrap_or(1.0)
+    }
+
     /// The red, green and blue of a true color, blue its lowest byte; none when the value is no
     /// such number: the color number holds then.
     fn true_color(&self) -> Option<[u8; 3]> {
@@ -86,6 +87,14 @@ impl Pair<'_> {
             _ => None,
         }
     }
+}
+
+/// A name within [`MAX_NAME`], an escape counted as the character it stands for.
+fn bounded(name: String) -> Result<String, DxfError> {
+    if name.len() > MAX_NAME && readable(&name).chars().count() > MAX_NAME {
+        return Err(DxfError::TooLarge);
+    }
+    Ok(name)
 }
 
 /// The pairs of a file, comments (999) passed over.
@@ -149,13 +158,16 @@ impl Name {
     }
 }
 
-/// An entity's own layer, color and line type, as written.
+/// An entity's own layer, color and line type, as written, and what goes with the type
+/// ([`Dashed`]).
 #[derive(Clone, Copy)]
 struct Common {
     layer: Name,
     color: Option<i64>,
     true_color: Option<[u8; 3]>,
     line_type: Option<Name>,
+    type_scale: f64,
+    corners: bool,
 }
 
 /// An entity as read, drawing units, in its own coordinates.
@@ -289,11 +301,18 @@ struct Reader {
     /// The code page of the names that are not UTF-8, and its name as written.
     page: Option<Page>,
     code_page: Option<String>,
+    /// A name was read byte by byte.
+    by_byte: bool,
     unit: Option<DxfUnit>,
     table: Vec<TableLayer>,
     /// Each LAYER table name's entry, and each ASCII-uppercased name's first entry.
     table_exact: HashMap<Text<'static>, usize>,
     table_folded: HashMap<Text<'static>, usize>,
+    /// The LTYPE table; each ASCII-uppercased name's first entry, none where it cannot be read.
+    line_types: Vec<LineType>,
+    type_by_name: HashMap<Text<'static>, Option<usize>>,
+    /// `$LTSCALE`.
+    type_scale: f64,
     blocks: Vec<Block>,
     block_by_name: HashMap<Text<'static>, usize>,
     block_names: Vec<Text<'static>>,
@@ -303,6 +322,8 @@ struct Reader {
     read_segs: usize,
     /// LAYER table entries read, bounded as entities are.
     read_layers: usize,
+    /// LTYPE table entries and their elements read, bounded as entities are.
+    read_types: usize,
     /// BLOCK entries read, bounded as entities are.
     read_blocks: usize,
 }
@@ -329,10 +350,14 @@ pub(super) fn read(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
         version: None,
         page: None,
         code_page: None,
+        by_byte: false,
         unit: None,
         table: Vec::new(),
         table_exact: HashMap::new(),
         table_folded: HashMap::new(),
+        line_types: Vec::new(),
+        type_by_name: HashMap::new(),
+        type_scale: 1.0,
         blocks: Vec::new(),
         block_by_name: HashMap::new(),
         block_names: Vec::new(),
@@ -340,6 +365,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
         read_ents: 0,
         read_segs: 0,
         read_layers: 0,
+        read_types: 0,
         read_blocks: 0,
     };
     loop {
@@ -387,6 +413,14 @@ impl Reader {
         n
     }
 
+    /// The name of a layer, a line type or a block in the drawing's code page.
+    fn named(&mut self, pair: &Pair) -> Result<String, DxfError> {
+        bounded(names::decoded(pair.value, self.page).unwrap_or_else(|| {
+            self.by_byte = true;
+            names::by_byte(pair.value)
+        }))
+    }
+
     fn header(&mut self, pairs: &mut Pairs) -> Result<(), DxfError> {
         let mut var = String::new();
         loop {
@@ -400,6 +434,7 @@ impl Reader {
                     self.page = code_page(&name);
                     self.code_page = self.page.map(|_| name);
                 }
+                40 if var == "$LTSCALE" => self.type_scale = p.scale(),
                 70 if var == "$INSUNITS" => self.unit = DxfUnit::from_code(p.int()?),
                 _ => {}
             }
@@ -411,6 +446,9 @@ impl Reader {
             let p = pairs.must()?;
             if p.is(0, "ENDSEC") {
                 return Ok(());
+            }
+            if p.is(0, "LTYPE") {
+                self.line_type(pairs)?;
             }
             if !p.is(0, "LAYER") {
                 continue;
@@ -433,11 +471,11 @@ impl Reader {
                         pairs.push_back(q);
                         break;
                     }
-                    2 => l.name = key(&q.name(self.page)?).owned(),
+                    2 => l.name = key(&self.named(&q)?).owned(),
                     70 => l.frozen = q.int()? & 1 != 0,
                     62 => l.color = Some(q.int()?),
                     420 => l.true_color = q.true_color(),
-                    6 => l.line_type = Some(key(&q.name(self.page)?).owned()),
+                    6 => l.line_type = Some(key(&self.named(&q)?).owned()),
                     _ => {}
                 }
             }
@@ -450,6 +488,60 @@ impl Reader {
                 self.table.push(l);
             }
         }
+    }
+
+    /// One entry of the LTYPE table. No value of it refuses the drawing: an element that is no number
+    /// makes the type one that cannot be read, and an entry whose name is over the bound is passed
+    /// over.
+    fn line_type(&mut self, pairs: &mut Pairs) -> Result<(), DxfError> {
+        let mut name = None;
+        let mut elements = Some(Vec::new());
+        let mut symbols = false;
+        loop {
+            self.read_types += 1;
+            if self.read_types > MAX_ENTITIES {
+                return Err(DxfError::TooLarge);
+            }
+            let q = loop {
+                let q = pairs.must()?;
+                if matches!(q.code, 0 | 2 | 49 | 74) {
+                    break q;
+                }
+            };
+            match q.code {
+                0 => {
+                    pairs.push_back(q);
+                    break;
+                }
+                // Read as the names of the lines are, so that they are found by it.
+                2 => {
+                    let read = names::decoded(q.value, self.page);
+                    name = bounded(read.unwrap_or_else(|| names::by_byte(q.value))).ok();
+                }
+                49 => {
+                    elements = elements.zip(q.length()).map(|(mut elements, length)| {
+                        elements.push(length);
+                        elements
+                    });
+                }
+                _ => symbols |= q.int().is_ok_and(|kind| kind > 0),
+            }
+        }
+        let Some(name) = name else {
+            return Ok(());
+        };
+        let found = folded(&name);
+        if !self.type_by_name.contains_key(&found) {
+            let place = elements.map(|elements| {
+                self.line_types.push(LineType {
+                    pattern: pattern(&elements),
+                    symbols,
+                });
+                self.line_types.len() - 1
+            });
+            self.type_by_name.insert(found.owned(), place);
+        }
+        Ok(())
     }
 
     fn blocks(&mut self, pairs: &mut Pairs) -> Result<(), DxfError> {
@@ -475,7 +567,7 @@ impl Reader {
                         pairs.push_back(q);
                         break;
                     }
-                    2 => name = q.name(self.page)?,
+                    2 => name = self.named(&q)?,
                     10 => base.x = q.num()?,
                     20 => base.y = q.num()?,
                     70 => flags = q.int()?,
@@ -522,7 +614,7 @@ impl Reader {
             if p.code != 0 {
                 continue;
             }
-            let written = p.name(None)?;
+            let written = bounded(p.text())?;
             let ty = written.to_ascii_uppercase();
             if ty == "SEQEND" {
                 self.skip_entity(pairs)?;
@@ -564,6 +656,8 @@ impl Reader {
             color: None,
             true_color: None,
             line_type: None,
+            type_scale: 1.0,
+            corners: false,
         };
         let mut ext = DEFAULT_EXT;
         let mut v = [0.0f64; 8]; // 10, 20, 11, 21, 40, 41, 42, 50/51 by entity
@@ -596,10 +690,17 @@ impl Reader {
                 break;
             }
             match code {
-                8 => c.layer = self.name(&q.name(self.page)?),
+                8 => {
+                    let name = self.named(&q)?;
+                    c.layer = self.name(&name);
+                }
                 62 => c.color = Some(q.int()?),
                 420 => c.true_color = q.true_color(),
-                6 => c.line_type = Some(self.name(&q.name(self.page)?)),
+                6 => {
+                    let name = self.named(&q)?;
+                    c.line_type = Some(self.name(&name));
+                }
+                48 => c.type_scale = q.scale(),
                 210 => ext[0] = q.num()?,
                 220 => ext[1] = q.num()?,
                 230 => ext[2] = q.num()?,
@@ -661,7 +762,7 @@ impl Reader {
                     }
                 }
                 ("SPLINE", 11) => fit = true,
-                ("INSERT", 2) => ins.name = q.name(self.page)?,
+                ("INSERT", 2) => ins.name = self.named(&q)?,
                 ("INSERT", 10) => ins.at.x = q.num()?,
                 ("INSERT", 20) => ins.at.y = q.num()?,
                 ("INSERT", 41) => ins.scale.x = q.num()?,
@@ -685,6 +786,7 @@ impl Reader {
             }
             return Ok(Ent::Paper);
         }
+        c.corners = matches!(ty, "LWPOLYLINE" | "POLYLINE") && flags & 128 == 0;
         Ok(match ty {
             "LINE" => {
                 self.seg(1)?;
@@ -835,8 +937,13 @@ struct Walk<'r> {
     /// Those in `blocks`.
     noted: HashSet<(Undrawn, Text<'r>)>,
     paths: Vec<DxfPath>,
-    /// What the entity in hand is shown by.
+    /// What the entity in hand is shown by, and what it is dashed by.
     shown: Shown,
+    dashed: Dashed,
+    /// The line types met that the table does not have or that cannot be read, each once, and the
+    /// place of each by its ASCII-uppercased name.
+    unread: Vec<Text<'r>>,
+    unread_at: HashMap<Text<'r>, usize>,
     ents: usize,
     segs: usize,
     /// The pieces of all the splines' lengths of the reading, one bound for the whole walk.
@@ -862,6 +969,7 @@ struct Ctx<'r> {
     color: Option<u8>,
     line_type: Option<Text<'r>>,
     shown: Shown,
+    by: By,
     inside: bool,
     stack: Vec<usize>,
 }
@@ -988,6 +1096,13 @@ impl Reader {
             noted: HashSet::new(),
             paths: Vec::new(),
             shown: Shown::default(),
+            dashed: Dashed {
+                by: By::Solid,
+                scale: 1.0,
+                corners: false,
+            },
+            unread: Vec::new(),
+            unread_at: HashMap::new(),
             ents: 0,
             segs: 0,
             lengths: Budget::new(MAX_SEGMENTS),
@@ -997,6 +1112,7 @@ impl Reader {
             color: None,
             line_type: None,
             shown: Shown::default(),
+            by: By::Solid,
             inside: false,
             stack: Vec::new(),
         };
@@ -1074,11 +1190,15 @@ impl Reader {
         Ok(DxfDrawing {
             version: self.version.clone(),
             code_page: self.code_page.clone(),
+            by_byte: self.by_byte,
             unit: self.unit,
             groups,
             layers,
             notes,
+            unread: w.unread.iter().map(|name| name.0.to_string()).collect(),
+            type_scale: self.type_scale,
             paths: w.paths,
+            line_types: self.line_types,
         })
     }
 }
@@ -1191,6 +1311,41 @@ impl<'r> Walk<'r> {
         }
     }
 
+    /// What the page dashes the entity by, `shown` what it is shown by: its own type, by block the
+    /// insert's, by layer that of the layer it is shown on.
+    fn dashed(&mut self, c: &Common, ctx: &Ctx<'r>, shown: Shown) -> Dashed {
+        let r = self.r;
+        let own = (c.line_type.and_then(|n| r.names.get(n.at())))
+            .filter(|t| folded(&t.0) != key("BYLAYER"));
+        let found = own.or_else(|| {
+            let layer = Key(u32::try_from(shown.layer).ok()?);
+            self.table_layer(layer)?.line_type.as_ref()
+        });
+        let by = match found {
+            None => By::Solid,
+            Some(t) => {
+                let name = folded(&t.0);
+                if own.is_some() && name == key("BYBLOCK") {
+                    ctx.by
+                } else if (["CONTINUOUS", "BYLAYER", "BYBLOCK"].iter()).any(|n| name == key(n)) {
+                    By::Solid
+                } else if let Some(&Some(place)) = r.type_by_name.get(&name) {
+                    By::Type(place)
+                } else {
+                    By::Unread(*self.unread_at.entry(name).or_insert_with(|| {
+                        self.unread.push(t.borrowed());
+                        self.unread.len() - 1
+                    }))
+                }
+            }
+        };
+        Dashed {
+            by,
+            scale: c.type_scale,
+            corners: c.corners,
+        }
+    }
+
     fn group(&mut self, c: &Common, ctx: &Ctx<'r>) -> usize {
         let group = (c.layer, self.color(c, ctx), self.line_type(c, ctx));
         if let Some(&g) = self.group_of.get(&group) {
@@ -1227,6 +1382,7 @@ impl<'r> Walk<'r> {
             };
             self.use_layer(c.layer);
             self.shown = self.shown(&c, ctx);
+            self.dashed = self.dashed(&c, ctx, self.shown);
             match e {
                 Ent::Skip(_, ty) => {
                     self.count(0)?;
@@ -1254,6 +1410,7 @@ impl<'r> Walk<'r> {
                         self.paths.push(DxfPath {
                             group: g,
                             shown: self.shown,
+                            dashed: self.dashed,
                             start: a,
                             steps: vec![Step::Line(b)],
                             closed: false,
@@ -1369,6 +1526,7 @@ impl<'r> Walk<'r> {
                                 self.paths.push(DxfPath {
                                     group: g,
                                     shown: self.shown,
+                                    dashed: self.dashed,
                                     start,
                                     steps: vec![Step::Spline(Box::new(s))],
                                     closed: false,
@@ -1408,6 +1566,7 @@ impl<'r> Walk<'r> {
         self.paths.push(DxfPath {
             group: g,
             shown: self.shown,
+            dashed: self.dashed,
             start,
             steps: vec![Step::Arc(arc)],
             closed: whole,
@@ -1464,6 +1623,7 @@ impl<'r> Walk<'r> {
             self.paths.push(DxfPath {
                 group: g,
                 shown: self.shown,
+                dashed: self.dashed,
                 start,
                 steps,
                 closed,
@@ -1495,7 +1655,7 @@ impl<'r> Walk<'r> {
         };
         let color = self.color(c, ctx);
         let line_type = self.line_type(c, ctx);
-        let shown = self.shown;
+        let (shown, by) = (self.shown, self.dashed.by);
         let (s, co) = degrees(ins.turn).sin_cos();
         // Turned, scaled, the base point at the origin.
         let place = Map {
@@ -1533,6 +1693,7 @@ impl<'r> Walk<'r> {
                     color,
                     line_type: Some(line_type.clone()),
                     shown,
+                    by,
                     inside: true,
                     stack: stack.clone(),
                 };
