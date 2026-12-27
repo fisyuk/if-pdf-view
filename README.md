@@ -6,6 +6,10 @@ ifPDF View is a free, open-source viewer of production PDF for print, with quali
 
 The official build for macOS, Windows and Linux is at <https://ifpdf.app>. It is not a straight build of this repository: it also contains closed-source tools and comes under its own license. For open code only, build View from this source: see "Building" below.
 
+## What changed
+
+Every update of this repository, with its commit: [CHANGELOG.md](CHANGELOG.md), in Russian [CHANGELOG.ru.md](CHANGELOG.ru.md).
+
 ## Report a problem
 
 In View, choose Help › Report a Problem…: describe the problem, then choose what goes with it: a snapshot of the window, your own pictures, and the PDF only when you tick it. Then press Send, or Save Zip… and upload the zip at <https://report.ifpdf.app/>. Reports are private: only you and the people who sort reports see them, and you get a number and a link to follow yours. There is no public issue tracker here, and pull requests are not taken.
