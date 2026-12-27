@@ -109,4 +109,4 @@ Turn it on when you want that zoom ready from the start, as for a file you zoom 
 - View never writes to the file it shows.
 - A file that cannot be opened gives a message in {panel:view.messages}, never a crash.
 - While a page waits for its tiles, a command that changes the view or acts on the page through a tool is refused with a message, and clicks and drags on the page do nothing. The menus, {page:settings}, other windows and closing the window work.
-- The tiles are kept in the disk cache, compressed without loss. The tiles drawn ahead for one document take at most half of Disk Cache, counted before compression; when a large page fills that half, it opens with what is ready.
+- The tiles are kept in the disk cache, compressed without loss. The tiles drawn ahead for one document take at most half of Disk Cache, counted before compression; when a large page fills that half, it opens with what is ready. When the document's last window closes, its tiles are deleted from the disk, unless {cmd:app.cache.free.disk} is switched off in {page:settings}.

@@ -28,6 +28,8 @@ fn bench_in(folder: &Path, pages: usize, side: f64, bound: u64) -> (Bench, Arc<S
     let mut bench = Bench::new(stub.clone(), 2);
     let store = ifpdf_view_drawing::TileStore::open(&folder.join("tiles"), 1 << 30).unwrap();
     let cache = ifpdf_view_drawing::TileCache::new(bound, Some(store));
+    // A later launch over the same folder is to find the tiles.
+    bench.run("app.cache.free.disk", json!({ "on": false }));
     bench.session.set_tile_cache(cache);
     bench.session.set_ground(false);
     bench.session.set_area(bench.window, side, side, 1.0);

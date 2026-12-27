@@ -37,6 +37,8 @@ fn bench(folder: &Folder, mode: &str, rough: bool) -> (Bench, Arc<Stub>, TileSto
     points_with_shop(&mut bench);
     let store = TileStore::open(&folder.0.join("tiles"), 1 << 30).expect("the store opens");
     let cache = TileCache::new(TILE_CACHE_BYTES, Some(store.clone()));
+    // A second bench over the same folder is to find the tiles.
+    bench.run("app.cache.free.disk", json!({ "on": false }));
     bench.session.set_tile_cache(cache);
     bench.session.set_ground(false);
     bench.session.set_rough(rough);

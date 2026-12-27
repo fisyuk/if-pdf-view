@@ -5405,6 +5405,8 @@ fn a_depth_from_the_disk_store_meets_sharp() {
     let session = |stub: &Arc<Stub>| {
         let mut bench = Bench::new(stub.clone(), 2);
         let store = TileStore::open(&tiles, TILE_DISK_BYTES).expect("the store opens");
+        // The second session is to find the first one's tiles.
+        bench.run("app.cache.free.disk", json!({ "on": false }));
         bench
             .session
             .set_tile_cache(TileCache::new(TILE_CACHE_BYTES, Some(store)));

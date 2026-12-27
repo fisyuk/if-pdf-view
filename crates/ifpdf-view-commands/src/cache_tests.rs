@@ -179,6 +179,7 @@ fn a_closed_document_leaves_the_memory_cache() {
     let mut bench = Bench::new(stub.clone(), 1);
     let store = TileStore::open(&folder.0.join("tiles"), TILE_DISK_BYTES).expect("the store opens");
     let cache = TileCache::new(GIB, Some(store.clone()));
+    bench.run("app.cache.free.disk", json!({ "on": false }));
     bench.session.set_tile_cache(cache.clone());
     let tiles = |cache: &TileCache| cache.stats().tiles;
 
@@ -723,14 +724,16 @@ fn on_disk(store: &TileStore, tiles: &Path) -> Vec<String> {
     held
 }
 
-/// `app.cache.free.disk` (`free_disk_on_close`) is off at first, absent from the JSON
-/// then, stays over a reset of the panels and has its row under the memory's.
+/// `app.cache.free.disk` (`free_disk_on_close`) is on at first, absent from the
+/// JSON then; a stored form without the field (as one written while it was off at first) reads as
+/// on; off is written and read back; it stays over a reset of the panels and has its row under the
+/// memory's.
 #[test]
-fn the_disk_s_switch_is_off_and_kept() {
+fn the_disk_s_switch_is_on_and_kept() {
     let read = |json: &str| Arrangement::from_json(json).unwrap().merge(&[]);
     let default = Arrangement::defaults(&[]).to_json();
     assert!(!default.contains("free_disk_on_close"));
-    assert!(!read(&default).free_disk_on_close);
+    assert!(read(&default).free_disk_on_close);
 
     let mut bench = machine(None);
     let row = |bench: &Bench| {
@@ -746,12 +749,13 @@ fn the_disk_s_switch_is_off_and_kept() {
         }
     };
     let id = || "app.cache.free.disk".to_string();
-    assert_eq!(row(&bench), (false, id(), json!({ "on": true })));
-    bench.run(&id(), json!({ "on": true }));
-    bench.run("window.arrangement.reset", json!({}));
     assert_eq!(row(&bench), (true, id(), json!({ "on": false })));
+    bench.run(&id(), json!({ "on": false }));
+    bench.run("window.arrangement.reset", json!({}));
+    assert_eq!(row(&bench), (false, id(), json!({ "on": true })));
     let stored = bench.session.start_arrangement().to_json();
-    assert!(read(&stored).free_disk_on_close);
+    assert!(stored.contains("free_disk_on_close"));
+    assert!(!read(&stored).free_disk_on_close);
 }
 
 /// with `app.cache.free.disk` on, a document's tiles leave the disk with its last window:
@@ -778,6 +782,7 @@ fn a_closed_document_leaves_the_disk_when_asked() {
     };
 
     let window = bench.window;
+    bench.run("app.cache.free.disk", json!({ "on": false }));
     show(&mut bench, &stub, window, &earlier);
     let closed = hash(&bench, window);
     bench.session.close_window(window);

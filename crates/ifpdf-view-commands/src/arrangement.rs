@@ -216,8 +216,11 @@ pub struct Arrangement {
     )]
     pub free_on_close: bool,
     /// Whether closing a document's last window deletes its tiles from the disk; absent,
-    /// off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// on: a form stored while it was off at first held the field only when on.
+    #[serde(
+        default = "free_disk_on_close_default",
+        skip_serializing_if = "is_free_disk_on_close_default"
+    )]
     pub free_disk_on_close: bool,
     /// The setting "Show Debug Panel": the Timing
     /// Summary and Debug drawers in every document window; absent in the older stored forms, read as off.
@@ -744,6 +747,10 @@ fn is_free_on_close_default(on: &bool) -> bool {
     *on == free_on_close_default()
 }
 
+fn is_free_disk_on_close_default(on: &bool) -> bool {
+    *on == free_disk_on_close_default()
+}
+
 fn is_minimum_dot_default(tenths: &u32) -> bool {
     *tenths == minimum_dot_default()
 }
@@ -1088,6 +1095,10 @@ fn free_on_close_default() -> bool {
     true
 }
 
+fn free_disk_on_close_default() -> bool {
+    true
+}
+
 fn rest_order_default() -> String {
     crate::RestOrder::default().name().to_string()
 }
@@ -1164,7 +1175,7 @@ impl Arrangement {
             tile_memory_mib: tile_memory_default(),
             tile_disk_gib: tile_disk_default(),
             free_on_close: free_on_close_default(),
-            free_disk_on_close: false,
+            free_disk_on_close: free_disk_on_close_default(),
             debug_panel: false,
             around: around_default(),
             rest_order: rest_order_default(),
