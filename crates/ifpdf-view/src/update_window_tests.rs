@@ -646,7 +646,7 @@ fn the_window_at_the_end_of_a_download() {
     bench.download();
     let again = button("Try Again", run("app.update.download"));
     assert_eq!(bench.buttons(), [button("Close", Asked::Close), again]);
-    drop(lock);
+    release(lock);
 
     bench.download();
     assert_eq!(bench.head(), "Version 0.2.0 is downloaded");
@@ -701,6 +701,12 @@ fn the_window_of_the_question() {
     assert_eq!(bench.buttons(), answers);
 }
 
+/// Lets go of a lock the test held as another copy. The close alone does not: a process another
+/// test starts at that moment has the open file too, until its program begins, and the lock with it.
+fn release(lock: std::fs::File) {
+    lock.unlock().unwrap();
+}
+
 fn installs(settings: serde_json::Value) -> Asked {
     let id = "app.update.install".to_string();
     Asked::Run(Invocation { id, settings })
@@ -734,7 +740,7 @@ fn the_window_of_the_installation() {
     bench.show();
     let again = button("Try Again", installs(json!({})));
     assert_eq!(bench.buttons(), [later.clone(), again]);
-    drop(other);
+    release(other);
 
     *bench.answer.lock().unwrap() = Handed::Refused("no".to_string());
     bench.press("app.update.install");

@@ -12,7 +12,7 @@ use crate::{METER_POINTS, NEAR, on_surface, out_of_place, shown, shown_area, sho
 
 /// What the pop-up of an area keeps clear around its rectangle, logical pixels.
 const AREA_NEAR: f64 = 6.0;
-/// The most inks the pop-up lists.
+/// The most inks of a page whose zeros a point's pop-up lists too.
 const POPUP_INKS: usize = 12;
 /// The pop-up's width for points without their columns, a column's, and its width for an area:
 /// a name of the length of "PANTONE 485 C" is whole, beside a whole sheet's covered area
@@ -390,18 +390,19 @@ fn ink_label(inks: &[ListedInk], name: &str) -> Content {
     }
 }
 
-fn more(n: usize) -> Content {
-    Content::Label(Text::message("meter-more", vec![("n", n.to_string())]))
+/// The inks' rows as a list of their own, the one that gives way where the box is too high (`Popup`);
+/// none where no ink is listed.
+fn ink_list(rows: Vec<Content>) -> Option<Content> {
+    (!rows.is_empty()).then(|| Content::List(rows))
 }
 
 /// The pop-up's rows for points, a column for each of `readings`, "…" where one is not
 /// there: the points' numbers after the `passed` ones, the listed inks with a plate on the page,
 /// zeros too, the total. With `print` a point has two columns, in the file and on the print, and
 /// one alone no number.
-/// Of more than [`POPUP_INKS`] such inks only those above 0.0 at a point at least, the first of
-/// them, then "+ n more". By `outcomes`, those of the points in the same order, one point that an
-/// embedded profile converts has one more column, before its others: Original; and under the table
-/// lines tell which points are converted.
+/// Of more than [`POPUP_INKS`] such inks only those above 0.0 at a point at least. By `outcomes`,
+/// those of the points in the same order, one point that an embedded profile converts has one more
+/// column, before its others: Original; and under the table lines tell which points are converted.
 pub fn points_block(
     inks: &[ListedInk],
     passed: usize,
@@ -412,7 +413,6 @@ pub fn points_block(
     let original = original(readings, outcomes);
     let on_page = inks.iter().filter(|ink| ink.on_page);
     let mut names: Vec<&str> = on_page.map(|ink| ink.name.as_str()).collect();
-    let mut over = 0;
     if names.len() > POPUP_INKS {
         names.retain(|name| {
             readings.iter().flatten().chain(original).any(|reading| {
@@ -420,8 +420,6 @@ pub fn points_block(
                 sum.is_some_and(|sum| tenths(*sum, reading.pixels) > 0)
             })
         });
-        over = names.len().saturating_sub(POPUP_INKS);
-        names.truncate(POPUP_INKS);
     }
     // A cell for each reading by `file`, with `print` one more by `printed`.
     let cells = |file: &dyn Fn(&Values) -> Text, printed: &dyn Fn(&OnPrint, &Values) -> Text| {
@@ -454,7 +452,7 @@ pub fn points_block(
         let pair = ["meter-file", "meter-print"].map(key);
         rows.push(head(readings.iter().flat_map(|_| pair.clone()).collect()));
     }
-    rows.extend(names.into_iter().map(|name| {
+    let inks_rows = names.into_iter().map(|name| {
         let counted = kind(inks, name) != InkKind::Technical;
         let values = cells(
             &|reading| match reading.sums.get(name) {
@@ -467,10 +465,8 @@ pub fn points_block(
             },
         );
         popup_row(vec![ink_label(inks, name), values])
-    }));
-    if over > 0 {
-        rows.push(more(over));
-    }
+    });
+    rows.extend(ink_list(inks_rows.collect()));
     rows.push(Content::Rule);
     rows.push(popup_row(vec![
         Content::Label(key("meter-total-short")),
@@ -484,8 +480,7 @@ pub fn points_block(
 }
 
 /// The pop-up's rows for an area: its size, in `unit` as shown by `device`, then, once it is
-/// read, each listed ink above 0.0 with its percent and its covered area, at most
-/// [`POPUP_INKS`] then "+ n more", then the totals.
+/// read, each listed ink above 0.0 with its percent and its covered area, then the totals.
 pub fn area_block(
     inks: &[ListedInk],
     unit: Unit,
@@ -498,28 +493,23 @@ pub fn area_block(
         rows.push(Content::Label(plain("…")));
         return rows;
     };
-    let above: Vec<(&str, u64)> = inks
-        .iter()
-        .filter_map(|ink| {
-            let sum = *reading.sums.get(&ink.name)?;
-            (tenths(sum, reading.pixels) > 0).then_some((ink.name.as_str(), sum))
-        })
-        .collect();
-    for (name, sum) in above.iter().take(POPUP_INKS) {
+    let above = inks.iter().filter_map(|ink| {
+        let sum = *reading.sums.get(&ink.name)?;
+        (tenths(sum, reading.pixels) > 0).then_some((ink.name.as_str(), sum))
+    });
+    let inks_rows = above.map(|(name, sum)| {
         let counted = kind(inks, name) != InkKind::Technical;
-        let pct = percent_text(*sum, reading.pixels);
-        let covered = covered(*sum, reading.ppi, unit);
-        rows.push(popup_row(vec![
+        let pct = percent_text(sum, reading.pixels);
+        let covered = covered(sum, reading.ppi, unit);
+        popup_row(vec![
             ink_label(inks, name),
             Content::Meter {
                 text: in_parentheses(pct, counted),
                 area: Some(in_parentheses(covered, counted)),
             },
-        ]));
-    }
-    if above.len() > POPUP_INKS {
-        rows.push(more(above.len() - POPUP_INKS));
-    }
+        ])
+    });
+    rows.extend(ink_list(inks_rows.collect()));
     rows.extend(total_rows(unit, reading));
     rows
 }

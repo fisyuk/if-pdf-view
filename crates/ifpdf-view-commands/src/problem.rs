@@ -1,6 +1,7 @@
 //! Help › Report a Problem…: the report of a problem, its draft, its commands, its zip and its
 //! sending to the report service.
 
+pub mod listener;
 pub mod send;
 pub mod zip;
 
@@ -15,12 +16,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::extension::{Invocation, Registrar};
-use crate::jobs::{Job, JobError, JobHandle, Jobs};
+use crate::jobs::{Job, JobError, JobHandle, Jobs, Wake};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
 use crate::session::open_files::write_whole;
 use crate::session::{AppWindow, RunContext, Session, WindowId, WindowRequest};
 use crate::timing::{Event, Timing, Value, stamp};
 use crate::view::DocumentId;
+use listener::{Lines, Listener, Shown, Taken};
 use zip::{Method, Zip, ZipError};
 
 /// The report service's limits, its "MB" and "KB" read as 10^6 and 10^3
@@ -557,6 +559,17 @@ pub(crate) struct Report {
     /// take it.
     sending: Option<Sending>,
     upload: Option<PdfUpload>,
+    /// The program that hears of the reports taken, if any.
+    told: Option<Told>,
+    /// What the program gives back for the report shown; none for one it was not told of.
+    slot: Option<Shown>,
+}
+
+/// The program a report taken is told to, its site and the loop's waker.
+struct Told {
+    listener: Listener,
+    site: Option<&'static str>,
+    wake: Wake,
 }
 
 impl Report {
@@ -576,7 +589,40 @@ impl Report {
     pub(crate) fn poll(&mut self, jobs: &Jobs, log: &mut Timing) -> bool {
         let saved = self.poll_saves();
         let sent = self.poll_sending(jobs, log);
-        saved | sent | self.poll_upload(jobs, log)
+        let uploaded = self.poll_upload(jobs, log);
+        saved | sent | uploaded | self.poll_slot()
+    }
+
+    /// The program's address into the link of the report shown; once no report is shown, the slot
+    /// dropped, here alone.
+    fn poll_slot(&mut self) -> bool {
+        let Some(slot) = &self.slot else {
+            return false;
+        };
+        let link = match (&mut self.draft.state, &mut self.draft.late) {
+            (State::Sent { link, .. }, _) | (_, Some(Late { link, .. })) => link,
+            _ => {
+                self.slot = None;
+                return false;
+            }
+        };
+        match &slot.get().address {
+            Some(address) if address != link => {
+                link.clone_from(address);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Tells the program of a report just taken, and makes its slot; the last report's goes.
+    fn tell(&mut self, number: u64, link: &str, opens: bool) {
+        self.slot = (self.told.as_ref().filter(|_| opens)).map(|told| {
+            let report = (number, link.to_string());
+            let (taken, slot) = Taken::new(report, told.site, Arc::clone(&told.wake));
+            told.listener.tell(taken);
+            slot
+        });
     }
 
     /// The ended saves: the draft's `saved`. The report's state stays: a save may end while the
@@ -645,6 +691,7 @@ impl Report {
                 .page
                 .is_some_and(|page| send::same_origin(&answer.status_url, page));
         let link = answer.status_url;
+        self.tell(number, &link, opens);
         if stopped {
             // The words stay: the person may have stopped it to change them.
             self.draft.state = State::Idle;
@@ -967,6 +1014,35 @@ impl Session {
         report.service = service;
         report.page = page;
         report.name = name.to_string();
+    }
+
+    /// Who hears of the reports taken, given by the application at its start: its listener, its
+    /// site, of which an address in a link's place must be, and the loop's waker, called at each
+    /// change the program makes.
+    pub fn set_report_listener(
+        &mut self,
+        listener: Option<Listener>,
+        site: Option<&'static str>,
+        wake: Wake,
+    ) {
+        self.report_mut().told = listener.map(|listener| {
+            listener.wake_by(Arc::clone(&wake));
+            Told {
+                listener,
+                site,
+                wake,
+            }
+        });
+    }
+
+    /// The program's lines for the Report window, kept out of the draft and so out of the saved
+    /// zip.
+    pub fn report_lines(&self) -> Lines {
+        let report = self.report_ref();
+        Lines {
+            before: report.told.as_ref().and_then(|told| told.listener.line()),
+            after: (report.slot.as_ref()).and_then(|slot| slot.get().after.clone()),
+        }
     }
 
     /// The report service, if any.

@@ -54,7 +54,7 @@ use masonry::widgets::{Align, Button, Checkbox, CheckboxToggled, Flex, Label, Si
 use tracing::{Span, trace_span};
 
 use crate::widgets::amount::{Amount, Typed, number, signed};
-use crate::widgets::choice::Choice;
+use crate::widgets::choice::{Choice, Fill};
 use crate::widgets::detail::{Detail, Lines};
 use crate::widgets::elided::Elided;
 use crate::widgets::explain::{Explain, Explained};
@@ -69,6 +69,7 @@ use crate::widgets::navigator::{NavigatorView, ZoomSlider};
 use crate::widgets::pair::Pair;
 use crate::widgets::palette::{self, Palette};
 use crate::widgets::picture::PictureView;
+use crate::widgets::rows::{Made, Rows};
 use crate::widgets::ruler::Ruler;
 use crate::widgets::section::{FOLDED, UNFOLDED};
 use crate::widgets::sortable::Sortable;
@@ -143,6 +144,9 @@ pub(crate) enum Bound {
     Rail(Invocation, String, [f64; 2]),
     /// An extension's picture, by its panel and its own name.
     Picture { panel: String, id: String },
+    /// A long list, its number of rows and their height set in place: it tells the rows it
+    /// has places for; runs nothing.
+    Rows,
     /// A slider of [`Content::Slider`], set in place: the knob's place
     /// times the last runs `run` with it at `key`.
     Slide(Invocation, String, f64),
@@ -207,6 +211,7 @@ impl Bound {
                 | Bound::Thumbnails(_)
                 | Bound::Rail(..)
                 | Bound::Picture { .. }
+                | Bound::Rows
                 | Bound::Slide(..)
                 | Bound::Graph(_)
                 | Bound::Pick
@@ -259,6 +264,7 @@ impl Bound {
             | Bound::Tip
             | Bound::Explain
             | Bound::Navigate
+            | Bound::Rows
             | Bound::Picture { .. }
             | Bound::Stepped(..)
             | Bound::Pick
@@ -789,6 +795,33 @@ pub(crate) fn details(texts: &Texts, items: &[Content]) -> Arc<Lines> {
     Lines::new(lines.collect(), NAME)
 }
 
+/// The row `index` of a long list, made from `made`: a late one is empty and runs nothing.
+pub(crate) fn long_row(
+    texts: &Texts,
+    index: u32,
+    made: &Made,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let mut row = match &made.row {
+        Some(row) => build(texts, row, false, bound),
+        None => {
+            let row = NewWidget::new(InkRow::late().keys(made.stop));
+            let nothing = Bound::Row {
+                run: None,
+                context: None,
+                hover: None,
+            };
+            bound.push((row.id(), nothing));
+            row.erased()
+        }
+    };
+    let own: &mut dyn std::any::Any = &mut *row.widget;
+    if let Some(own) = own.downcast_mut::<InkRow>() {
+        own.stand(index);
+    }
+    row
+}
+
 /// The widget of an item of a list with these `details`.
 pub(crate) fn build_listed(
     texts: &Texts,
@@ -862,7 +895,7 @@ pub(crate) fn build(
             label,
             options,
             chosen,
-        } => choice(texts, label, (options, *chosen), None, bound),
+        } => choice(texts, label, (options, *chosen), (Fill::Text, None), bound),
         Content::Setting {
             label,
             control,
@@ -976,6 +1009,12 @@ pub(crate) fn build(
             let (panel, id) = (shown.panel.clone(), shown.id.clone());
             bound.push((picture.id(), Bound::Picture { panel, id }));
             picture.erased()
+        }
+        // Its rows come into their places later (`long_row`).
+        Content::Rows(shown) => {
+            let rows = NewWidget::new(Rows::new(shown));
+            bound.push((rows.id(), Bound::Rows));
+            rows.erased()
         }
         // The zoom row's form: the ends' text buttons in the places of
         // its minus and plus.
@@ -1981,17 +2020,17 @@ fn setting_pick(
     field.erased()
 }
 
-/// The segments of a choice, described by `said` to a screen reader.
+/// The segments of a choice as wide as `fill` says, described by `said` to a screen reader.
 fn choice(
     texts: &Texts,
     label: &Text,
     (options, chosen): (&[(Text, Invocation)], Option<usize>),
-    said: Option<String>,
+    (fill, said): (Fill, Option<String>),
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
     let shown: Vec<String> = options.iter().map(|(name, _)| text(texts, name)).collect();
     let (choice, ids) = Choice::new(&text(texts, label), &shown, chosen);
-    let choice = NewWidget::new(choice.described(said));
+    let choice = NewWidget::new(choice.described(said).filled(fill));
     bound.push((choice.id(), Bound::Choice));
     for (id, (_, run)) in ids.into_iter().zip(options) {
         bound.push((id, Bound::Run(run.clone())));
@@ -2019,7 +2058,7 @@ pub(crate) fn build_in_settings(
             note,
         } => {
             let about = match note {
-                Some(SettingNote::About(about) | SettingNote::Heading(about)) => Some(about),
+                Some(SettingNote::About(about) | SettingNote::Shared(about)) => Some(about),
                 Some(SettingNote::InSight(_)) | None => None,
             };
             let about = about.map(|about| text(texts, about));
@@ -2039,6 +2078,75 @@ pub(crate) fn build_in_settings(
         }
         _ => build(texts, row, false, bound),
     }
+}
+
+/// A setting's name, right-aligned in its column of `width`, `top` under the row's top.
+fn setting_label(texts: &Texts, label: &Text, top: f64, width: f64) -> NewWidget<SizedBox> {
+    let shown = text(texts, label);
+    let style = (ContentColor::new(SETTING_LABEL), Padding::top(top.px()));
+    let line = Flex::row()
+        .main_axis_alignment(MainAxisAlignment::End)
+        .cross_axis_alignment(CrossAxisAlignment::Start);
+    // A name longer than the column wraps in it, inside a word too.
+    let anywhere = StyleProperty::OverflowWrap(OverflowWrap::Anywhere);
+    let name = Label::new(shown)
+        .with_style(anywhere)
+        .with_text_alignment(TextAlign::End);
+    // As wide as the name itself where it fits, else as the column.
+    let fit = Dimensions::width(Dim::FitContent);
+    let props = (LineBreaking::WordWrap, fit, style.0, style.1);
+    let line = line.with_fixed(NewWidget::new(name).with_props(props));
+    NewWidget::new(SizedBox::new(NewWidget::new(line)).width(width.px()))
+}
+
+/// The name's column and the icon's of a row of the wheel.
+const WHEEL_LABEL: f64 = 150.0;
+const WHEEL_ICON: f64 = 48.0;
+
+/// A row of the mouse's wheel: its name, the icon of the note in the first row, then the
+/// segments over the rest of the width, the last of them over what the others leave, so that those
+/// the rows share stand in the same columns.
+pub(crate) fn build_wheel_row(
+    texts: &Texts,
+    row: &Content,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let Content::Setting {
+        label,
+        control,
+        note,
+    } = row
+    else {
+        return build_in_settings(texts, row, bound);
+    };
+    let Content::Choice {
+        label: named,
+        options,
+        chosen,
+    } = control.as_ref()
+    else {
+        return build_in_settings(texts, row, bound);
+    };
+    let said = note.as_ref().map(|note| text(texts, note.text()));
+    let segments = choice(texts, named, (options, *chosen), (Fill::Last, said), bound);
+    let icon = match note {
+        Some(SettingNote::About(about)) => {
+            let icon = explain(texts, about);
+            bound.push((icon.id(), Bound::Explain));
+            let line = Flex::row()
+                .main_axis_alignment(MainAxisAlignment::Center)
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_fixed(icon);
+            SizedBox::new(NewWidget::new(line))
+        }
+        _ => SizedBox::empty(),
+    };
+    let line = Flex::row()
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .with_fixed(setting_label(texts, label, 4.0, WHEEL_LABEL))
+        .with_fixed(NewWidget::new(icon.width(WHEEL_ICON.px())))
+        .with(segments, 1.0);
+    NewWidget::new(line).with_props(Gap::ZERO).erased()
 }
 
 /// the label right-aligned in its column, the control beside it, the note under the
@@ -2061,21 +2169,7 @@ fn setting_row(
         Content::List(items) if items.iter().any(button) => 7.0,
         _ => 4.0,
     };
-    let shown = text(texts, label);
-    let style = (ContentColor::new(SETTING_LABEL), Padding::top(top.px()));
-    let line = Flex::row()
-        .main_axis_alignment(MainAxisAlignment::End)
-        .cross_axis_alignment(CrossAxisAlignment::Start);
-    // A name longer than the column wraps in it, inside a word too.
-    let anywhere = StyleProperty::OverflowWrap(OverflowWrap::Anywhere);
-    let name = Label::new(shown)
-        .with_style(anywhere)
-        .with_text_alignment(TextAlign::End);
-    // As wide as the name itself where it fits, else as the column.
-    let fit = Dimensions::width(Dim::FitContent);
-    let props = (LineBreaking::WordWrap, fit, style.0, style.1);
-    let line = line.with_fixed(NewWidget::new(name).with_props(props));
-    let column = SizedBox::new(NewWidget::new(line)).width(SETTING_COLUMN.px());
+    let column = setting_label(texts, label, top, SETTING_COLUMN);
     let row = matches!(control, Content::List(_));
     let in_settings = described.is_some();
     let said = described.flatten();
@@ -2147,7 +2241,7 @@ fn setting_row(
             label,
             options,
             chosen,
-        } => choice(texts, label, (options, *chosen), said, bound),
+        } => choice(texts, label, (options, *chosen), (Fill::Text, said), bound),
         _ => build(texts, control, row, bound),
     };
     let control = match note {
@@ -2164,7 +2258,7 @@ fn setting_row(
     let under = note.filter(|note| match note {
         SettingNote::InSight(_) => true,
         SettingNote::About(_) => !in_settings,
-        SettingNote::Heading(_) => false,
+        SettingNote::Shared(_) => false,
     });
     if let Some(note) = under {
         let note = NewWidget::new(Label::new(text(texts, note.text())))
@@ -2180,7 +2274,7 @@ fn setting_row(
     NewWidget::new(
         Flex::row()
             .cross_axis_alignment(CrossAxisAlignment::Start)
-            .with_fixed(NewWidget::new(column))
+            .with_fixed(column)
             .with_fixed_spacer(SETTING_APART.px())
             .with(right, 1.0),
     )

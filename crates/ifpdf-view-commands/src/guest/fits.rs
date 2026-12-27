@@ -48,6 +48,17 @@ pub(super) fn ratio(ratio: f64) -> f64 {
     }
 }
 
+/// The height of a long list's rows, taken into [`wire::ROW_HEIGHTS`]; one not finite is that of
+/// View's own rows.
+pub(super) fn row_height(height: f64) -> f64 {
+    let [least, most] = wire::ROW_HEIGHTS;
+    if height.is_finite() {
+        height.clamp(least, most)
+    } else {
+        24.0
+    }
+}
+
 /// A slider's place, taken into 0 to 1: both numbers finite, its greatest value over 0.
 pub(super) fn slider(at: f64, max: f64) -> Result<f64, String> {
     if at.is_finite() && max.is_finite() && max > 0.0 {

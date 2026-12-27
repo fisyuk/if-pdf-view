@@ -110,8 +110,8 @@ impl Brought {
 }
 
 /// A row of the lists of Messages, by its index from 0: in the page's list, or in
-/// [`Session::remarks`]. Of the engine's notes one that has places of its own: one with a mark opens
-/// the row of an object of the lists above.
+/// [`Session::remarks`]. Of the engine's notes one that has places of its own, those of the objects it
+/// concerns among them: one with a mark opens the row of an object of the lists above.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Opened {
     Omission(usize),

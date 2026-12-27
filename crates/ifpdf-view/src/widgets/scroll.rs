@@ -54,6 +54,10 @@ pub(crate) struct Scroll<W: Widget + ?Sized> {
     child: WidgetPod<W>,
     /// The content's greatest width, in however wide a box.
     most: f64,
+    /// The bar lies over the content's own right padding, which gives up no room.
+    over: bool,
+    /// The pointer is in an overlaid bar's strip, where the content is what it hovers.
+    near: bool,
     /// How far the content's top is above the box's top.
     offset: f64,
     /// The box's size and the content's height at the last layout.
@@ -77,6 +81,8 @@ impl<W: Widget + ?Sized> Scroll<W> {
         Scroll {
             child: child.to_pod(),
             most: f64::INFINITY,
+            over: false,
+            near: false,
             offset: 0.0,
             view: Size::ZERO,
             content: 0.0,
@@ -96,6 +102,12 @@ impl<W: Widget + ?Sized> Scroll<W> {
     /// How far the content's top is above the box's top.
     pub(crate) fn offset(&self) -> f64 {
         self.offset
+    }
+
+    /// Whether the pointer is in an overlaid bar's strip.
+    #[cfg(test)]
+    pub(crate) fn near(&self) -> bool {
+        self.near
     }
 
     /// How far the content may be scrolled.
@@ -161,6 +173,15 @@ impl<W: Widget + ?Sized> Scroll<W> {
 }
 
 impl<W: Widget + FromDynWidget + ?Sized> Scroll<W> {
+    /// The content keeps its width under the bar, which its right padding holds, where `over`:
+    /// its right edge is then the same whether it scrolls or not.
+    pub(crate) fn overlay(this: &mut WidgetMut<'_, Self>, over: bool) {
+        if this.widget.over != over {
+            this.widget.over = over;
+            this.ctx.request_layout();
+        }
+    }
+
     /// Scrolls to the top.
     pub(crate) fn to_top(this: &mut WidgetMut<'_, Self>) {
         Scroll::to(this, 0.0);
@@ -209,6 +230,18 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
         _props: &mut PropertiesMut<'_>,
         event: &PointerEvent,
     ) {
+        if let PointerEvent::Move(update) = event
+            && self.over
+        {
+            let at = ctx.local_position(update.current.position);
+            let near = self.thumb().is_some_and(|thumb| {
+                Rect::new(thumb.x0, 0.0, thumb.x1, self.view.height).contains(at)
+            });
+            if self.near != near {
+                self.near = near;
+                ctx.request_render();
+            }
+        }
         match event {
             PointerEvent::Scroll(PointerScrollEvent { delta, .. }) => {
                 let scale = ctx.scale_factor();
@@ -227,10 +260,10 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
                 }
             }
             // A press in the bar's strip takes the thumb where it is held, or brings it under
-            // the pointer.
+            // the pointer. Over an overlaid bar the press is the content's and comes up from it.
             PointerEvent::Down(down)
                 if down.button == Some(PointerButton::Primary)
-                    && ctx.target() == ctx.widget_id() =>
+                    && (self.over || ctx.target() == ctx.widget_id()) =>
             {
                 let at = ctx.local_position(down.state.position);
                 if let Some(thumb) = self.thumb()
@@ -316,6 +349,11 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
         match event {
             Update::HoveredChanged(_) | Update::ActiveChanged(_) => ctx.request_render(),
+            // No move tells that the pointer has left the box.
+            Update::ChildHoveredChanged(false) if self.near => {
+                self.near = false;
+                ctx.request_render();
+            }
             // A widget inside took the focus: bring it into view (its rectangle is in the
             // content's coordinates).
             Update::RequestPanToChild(target) => {
@@ -369,7 +407,7 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
         let wide = size.width.min(self.most);
         let full = height(ctx, wide);
         let shown = full > size.height;
-        let (width, content) = if shown {
+        let (width, content) = if shown && !self.over {
             let width = (size.width - ROOM).max(0.0).min(self.most);
             // Narrower, a row may wrap and the content come out higher, or come out a little
             // lower (a picture keeps its proportions). `shown` was decided by `full`; the
@@ -398,14 +436,17 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
         }
     }
 
-    fn paint(
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    /// The thumb over the content, a row's ground under an overlaid bar.
+    fn post_paint(
         &mut self,
         ctx: &mut PaintCtx<'_>,
         _props: &PropertiesRef<'_>,
         painter: &mut Painter<'_>,
     ) {
         let Some(strip) = self.thumb() else { return };
-        let light = self.grab.is_some() || ctx.is_hovered();
+        let light = self.grab.is_some() || self.near || ctx.is_hovered();
         let width = if light { BAR } else { REST };
         let right = if light { strip.x1 } else { strip.x1 - 1.0 };
         let thumb = Rect::new(right - width, strip.y0, right, strip.y1);

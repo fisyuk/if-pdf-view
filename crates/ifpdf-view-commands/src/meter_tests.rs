@@ -71,6 +71,7 @@ fn of_guest(rows: Vec<wire::Content>) -> Vec<Content> {
             area: area.map(text),
         },
         wire::Content::Rule => Content::Rule,
+        wire::Content::List(rows) => Content::List(of_guest(rows)),
         other => panic!("not the pop-up's: {other:?}"),
     };
     rows.into_iter().map(row).collect()
@@ -1508,11 +1509,11 @@ fn expected_rows(bench: &Bench, readings: &[Reading]) -> Vec<String> {
 }
 
 /// the pop-up's rows: for points a column each and every ink of the page,
-/// zeros too; of more than twelve inks those above 0.0 somewhere, twelve at most, then "+ n
-/// more"; for an area its size, its inks above 0.0 and its totals. Of two points, the second is
+/// zeros too; of more than twelve inks every one above 0.0 somewhere; for an area its size,
+/// every ink above 0.0 and its totals. Of two points, the second is
 /// of the view's tiles until its reading comes.
 #[test]
-fn the_box_lists_twelve() {
+fn the_box_lists_every_ink() {
     let stub = Stub::inks();
     let folder = Folder::new("meter-box");
     let mut bench = open_bench(&stub, &folder);
@@ -1580,22 +1581,27 @@ fn the_box_lists_twelve() {
         total_max: 14 * v as u32,
     };
     let listed = |rows: &[wire::Content]| {
+        // The inks are the rows of the one nested list, the part that gives way in the window, and
+        // nothing else is in it; with no ink there is no list.
         let lines = row_lines(&of_guest(rows.to_vec()));
-        let inks = lines.iter().filter(|line| line.starts_with("# ")).count();
-        let more = lines.iter().find(|line| line.starts_with('+')).cloned();
-        (inks, more)
+        let ink = |line: &&String| line.starts_with("# ");
+        let lists = rows.iter().filter_map(|row| match row {
+            wire::Content::List(rows) => Some(rows.clone()),
+            _ => None,
+        });
+        let lists: Vec<Vec<wire::Content>> = lists.collect();
+        assert!(lists.len() < 2, "{} lists: {lines:?}", lists.len());
+        let list = lists.concat();
+        let own = row_lines(&of_guest(list.clone()));
+        assert!(!lines.iter().any(|line| line.starts_with('+')), "{lines:?}");
+        assert_eq!(own.iter().filter(ink).count(), list.len(), "{own:?}");
+        assert_eq!(lines.iter().filter(ink).count(), list.len(), "{lines:?}");
+        list.len()
     };
     let fewer = [Some(reading(1, &[2, 5, 9])), Some(reading(1, &[2, 5]))];
-    assert_eq!(
-        listed(&points_block(&inks, 0, &fewer, None, &[])),
-        (12, None)
-    );
+    assert_eq!(listed(&points_block(&inks, 0, &fewer, None, &[])), 12);
     let every = [Some(reading(1, &[])), Some(reading(1, &[]))];
-    let more = Some("+ 2 more".to_string());
-    assert_eq!(
-        listed(&points_block(&inks, 0, &every, None, &[])),
-        (12, more.clone())
-    );
+    assert_eq!(listed(&points_block(&inks, 0, &every, None, &[])), 14);
 
     let rect = ifpdf_view_meter::Rect {
         page: 1,
@@ -1605,7 +1611,7 @@ fn the_box_lists_twelve() {
         top: 9.0,
     };
     let rows = area_block(&inks, unit, None, rect, Some(&reading(1, &[])));
-    assert_eq!(listed(&rows), (12, more));
+    assert_eq!(listed(&rows), 14);
     let zeros = row_lines(&of_guest(area_block(
         &inks,
         unit,
@@ -1655,10 +1661,8 @@ fn the_box_lists_twelve() {
             "| 200.0 %",
         ]
     );
-    assert_eq!(
-        listed(&area_block(&inks, unit, None, rect, Some(&reading(0, &[])))),
-        (0, None)
-    );
+    let none = area_block(&inks, unit, None, rect, Some(&reading(0, &[])));
+    assert_eq!(listed(&none), 0);
 }
 
 /// the point and the area's corner the tool says are those it puts.

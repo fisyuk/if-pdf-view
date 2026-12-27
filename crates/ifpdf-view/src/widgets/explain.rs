@@ -73,13 +73,6 @@ impl Explain {
         }
     }
 
-    /// Its words in another language, its box closed.
-    pub(crate) fn set(this: &mut WidgetMut<'_, Self>, name: String, note: String) {
-        Self::shut(this);
-        (this.widget.name, this.widget.note) = (name, note);
-        this.ctx.request_accessibility_update();
-    }
-
     /// Closes the box, whatever keeps it.
     pub(crate) fn shut(this: &mut WidgetMut<'_, Self>) {
         this.widget.kept = Kept::No;

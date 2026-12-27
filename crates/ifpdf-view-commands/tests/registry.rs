@@ -1133,6 +1133,8 @@ fn every_text_is_in_english_and_russian() {
         "about-author",
         // Told by View when the system opens no browser.
         "error-browser-open",
+        // Told by View when it opens none for a report's link.
+        "error-browser-report",
         // Told by View on Linux when a copy or a paste fails.
         "error-clipboard-refused",
         "error-clipboard-unread",

@@ -911,12 +911,8 @@ mod tests {
             assert_eq!(shown(&mut bench, Fields::Settings), whole);
 
             let mut settings = bench.settings().expect("open");
-            let (harness, _) = settings.parts();
-            let area = harness.edit_widget(crate::shortcuts_page::FIND, |mut field| {
-                masonry::widgets::TextInput::text_mut(&mut field)
-                    .ctx
-                    .widget_id()
-            });
+            let (harness, state) = settings.parts();
+            let (area, _) = crate::shortcuts_tests::find_area(harness, state);
             harness.render_root().focus_on(Some(area));
             settings.type_text("z");
             assert!(bare(&shown(&mut bench, Fields::Settings)));

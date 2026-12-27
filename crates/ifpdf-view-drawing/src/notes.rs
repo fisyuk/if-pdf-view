@@ -5,8 +5,10 @@
 //! A note is a reason, not an object: the engine gives one note per code and text on a page, so
 //! three objects left out for one reason give one note. An [`Omission`] is an object: the engine
 //! gives one per occurrence it leaves out. A [`Repair`] is an object and one cause; the repairs
-//! of one reason, code and text are a [`Defect`]. The engine's texts are kept word for word;
-//! nothing here rewrites them.
+//! of one reason, code and text are a [`Defect`]. The objects a note concerns that the page draws
+//! as written are a third set, of records of the type [`Repair`] that are no repairs and enter none
+//! of their lists. The
+//! engine's texts are kept word for word; nothing here rewrites them.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -78,6 +80,21 @@ impl PageNote {
     pub fn of_optional_content(&self) -> bool {
         self.code == OPTIONAL_CONTENT && self.object.is_some()
     }
+}
+
+/// Whether the note's text `note` stands for a record's `record`: the same text, or that text
+/// whole and the engine's tail " (more such cases: N)" after it, on the one note of the seventeenth
+/// operator of a text and all after it.
+///
+fn stands_for(note: &str, record: &str) -> bool {
+    note.strip_prefix(record)
+        .is_some_and(|rest| rest.is_empty() || is_tail(rest))
+}
+
+fn is_tail(text: &str) -> bool {
+    (text.strip_prefix(" (more such cases: "))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .is_some_and(|count| !count.is_empty() && count.bytes().all(|digit| digit.is_ascii_digit()))
 }
 
 /// The name of the layer `id` of `document`: the text of the `/Name` of an optional content group;
@@ -575,9 +592,10 @@ macro_rules! told {
                 self.told.place
             }
 
-            /// Whether `note` was born with the record: the same code and text.
+            /// Whether `note` was born with the record, or stands for it among others: the same
+            /// code, and a text that stands for the record's ([`stands_for`]).
             fn carries(&self, note: &PageNote) -> bool {
-                *self.told.code == *note.code && *self.told.text == *note.text
+                *self.told.code == *note.code && stands_for(&note.text, &self.told.text)
             }
         }
     };
@@ -714,7 +732,7 @@ impl Told {
     }
 }
 
-/// A record as the store writes and reads it, one form for both sets: what the engine says of the
+/// A record as the store writes and reads it, one form for every set: what the engine says of the
 /// object, an omission's `whole` and a repair's cause.
 pub(crate) trait Record: Clone + Eq + Hash {
     /// Whether the record has a cause of its own, and no `whole`.
@@ -962,14 +980,16 @@ pub struct NoteRecords {
     pub objects: Vec<(usize, usize)>,
 }
 
-/// What the engine said of a page: its notes in the engine's order without repeats, and its two
-/// sets of records, what it left out and what it drew with a repair. The defects
-/// of the repairs are found when a set is built or gains, not at every picture.
+/// What the engine said of a page: its notes in the engine's order without repeats, and its three
+/// sets of records, what it left out, what it drew with a repair and what a note
+/// concerns that it drew as written ([`PageNotes::concerned`]). The defects of the repairs are found
+/// when a set is built or gains, not at every picture.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageNotes {
     notes: Vec<PageNote>,
     omitted: Records<Omission>,
     repaired: Records<Repair>,
+    noted: Records<Repair>,
     defects: Vec<Defect>,
     unlisted: Vec<RepairReason>,
     /// By digest, each once.
@@ -1041,6 +1061,19 @@ impl PageNotes {
         set
     }
 
+    /// The same with the objects `noted` its notes concern, in their order, repeats kept, and the
+    /// counts `more` by reason id, a repeated id's counts added.
+    pub fn with_noted(
+        self,
+        noted: impl IntoIterator<Item = Repair>,
+        more: impl IntoIterator<Item = (String, u64)>,
+    ) -> Self {
+        PageNotes {
+            noted: Records::new(noted, more),
+            ..self
+        }
+    }
+
     /// The same with the CMYK profiles `profiles`, joined by digest ([`PageNotes::union`]).
     pub fn with_profiles(mut self, profiles: impl IntoIterator<Item = CmykProfile>) -> Self {
         for profile in profiles {
@@ -1068,12 +1101,13 @@ impl PageNotes {
 
     /// The set of an engine call: its warnings without [`NO_AA`], which speaks of the call's
     /// smoothing, those on optional content with the layer's name as `layer` reads it, its record of
-    /// what it left out and its record of what it repaired.
+    /// what it left out, its record of what it repaired and that of what its warnings concern.
     pub(crate) fn of_engine(
         warnings: &[ifpdf_model::Warning],
         layer: impl Fn(ifpdf_model::ObjId) -> Option<String>,
         omitted: &ifpdf_model::Omissions,
         repaired: &RepairedSet,
+        noted: &RepairedSet,
     ) -> Self {
         let counts = |more: &std::collections::BTreeMap<&'static str, u64>| {
             (more.iter())
@@ -1103,6 +1137,10 @@ impl PageNotes {
         .with_repairs(
             repaired.list.iter().map(Repair::of_engine),
             counts(&repaired.more),
+        )
+        .with_noted(
+            noted.list.iter().map(Repair::of_engine),
+            counts(&noted.more),
         )
     }
 
@@ -1183,13 +1221,14 @@ impl PageNotes {
         }
         let omitted = self.omitted.union(&other.omitted);
         let repaired = self.repaired.union(&other.repaired);
+        let noted = self.noted.union(&other.noted);
         if omitted || repaired {
             self.find_defects();
         }
         for profile in &other.profiles {
             gained |= self.add_profile(profile);
         }
-        gained | omitted | repaired
+        gained | omitted | repaired | noted
     }
 
     /// The CMYK profiles of the page's objects other than the simulation profile, by digest.
@@ -1223,6 +1262,38 @@ impl PageNotes {
         &self.repaired.more
     }
 
+    /// The objects the notes concern, in the engine's order, repeats kept: for the store.
+    pub(crate) fn noted(&self) -> &[Repair] {
+        &self.noted.list
+    }
+
+    /// Those past the engine's list, counted by its reason id, in the order of the ids.
+    pub(crate) fn more_noted(&self) -> &[(String, u64)] {
+        &self.noted.more
+    }
+
+    /// The objects `note` concerns that the page draws as written and whose bounds the engine knows,
+    /// in the page's order, and whether there may be more than it lists, by the rule of
+    /// [`Defect::cut`]. A note belongs to the records caused in the stream it names, for the engine
+    /// gives both the operator's one; the one with the tail ([`stands_for`]) names the stream of the
+    /// first of its operators alone, so it leads to every record of its text.
+    pub fn concerned(&self, note: &PageNote) -> (Vec<&Repair>, bool) {
+        let told: Vec<&Repair> = (self.noted.list.iter())
+            .filter(|record| record.carries(note))
+            .collect();
+        let full = self.noted.list.len() >= RepairedSet::MAX
+            || told.len() >= RepairedSet::PER_DEFECT as usize;
+        let more = full
+            && (self.noted.more.iter()).any(|(reason, count)| {
+                *count > 0 && told.iter().any(|record| record.reason_id() == reason)
+            });
+        let objects = (told.into_iter())
+            .filter(|record| record.text() != note.text || record.cause.0 == note.object)
+            .filter(|record| record.bounds().is_some())
+            .collect();
+        (objects, more)
+    }
+
     /// The defects of the repairs, in the order of their first ones.
     pub fn defects(&self) -> &[Defect] {
         &self.defects
@@ -1238,13 +1309,13 @@ impl PageNotes {
         self.repaired.list.len() >= RepairedSet::MAX && !self.repaired.more.is_empty()
     }
 
-    /// Whether an omission was born with `note` (the same code and text): the note stands for
-    /// an object not drawn.
+    /// Whether an omission was born with `note` (the same code and text, but for the tail of a note
+    /// that stands for many): the note stands for an object not drawn.
     pub fn carried(&self, note: &PageNote) -> bool {
         (self.omitted.list.iter()).any(|omission| omission.carries(note))
     }
 
-    /// Whether a repair was born with `note` (the same code and text): the note stands for an
+    /// Whether a repair was born with `note` (as [`PageNotes::carried`]): the note stands for an
     /// object drawn with a repair.
     pub fn repaired(&self, note: &PageNote) -> bool {
         (self.repaired.list.iter()).any(|repair| repair.carries(note))
@@ -1255,7 +1326,8 @@ impl PageNotes {
     /// cell's note names the pattern), else to the one that names its stream, an omission's own, a
     /// repair's that of its cause. A note leads to its records; one without any, or without an
     /// object, to those that belong to none (a glyph's note names the glyph's stream, its record the
-    /// text's).
+    /// text's). A note with the tail ([`stands_for`]) stands for operators of any stream and names the
+    /// first one's alone, so it leads to every record of its text.
     pub fn records(&self, note: &PageNote) -> NoteRecords {
         let named: Vec<[u32; 2]> = (self.notes.iter())
             .filter(|other| other.code == note.code && other.text == note.text)
@@ -1265,15 +1337,20 @@ impl PageNotes {
             let known = |id: &[u32; 2]| named.contains(id);
             object.filter(known).or(stream.filter(known))
         };
+        // The owner of the note itself, where the record's text is the note's without its tail.
+        let own_of = |told: &Told, stream: Option<[u32; 2]>| match *told.text == *note.text {
+            true => owner(told.object, stream),
+            false => note.object,
+        };
         let omissions: Vec<_> = (self.omitted.list.iter().enumerate())
             .filter(|(_, omission)| omission.carries(note))
-            .map(|(at, omission)| (at, owner(omission.object(), omission.place().0)))
+            .map(|(at, omission)| (at, own_of(&omission.told, omission.place().0)))
             .collect();
         let objects: Vec<_> = (self.defects.iter().enumerate())
             .flat_map(|(defect, of)| of.objects.iter().map(move |&at| (defect, at)))
             .filter_map(|of| Some((of, self.repaired.list.get(of.1)?)))
             .filter(|(_, repair)| repair.carries(note))
-            .map(|(of, repair)| (of, owner(repair.object(), repair.cause.0)))
+            .map(|(of, repair)| (of, own_of(&repair.told, repair.cause.0)))
             .collect();
         let owners = (omissions.iter().map(|(_, of)| of)).chain(objects.iter().map(|(_, of)| of));
         let mut owners = owners.flatten();
@@ -1288,9 +1365,12 @@ impl PageNotes {
         }
     }
 
-    /// Whether there is no note, no omission and no repair.
+    /// Whether there is no note and no record of any set.
     pub fn is_empty(&self) -> bool {
-        self.notes.is_empty() && self.omitted.is_empty() && self.repaired.is_empty()
+        self.notes.is_empty()
+            && self.omitted.is_empty()
+            && self.repaired.is_empty()
+            && self.noted.is_empty()
     }
 }
 
@@ -1537,6 +1617,87 @@ mod tests {
             union.union(&set(&[lost.with_object([number, 0])], &[]));
             assert_eq!(objects(&union), [stands]);
         }
+    }
+
+    /// a note leads to the objects caused in the stream it names, the one with the tail
+    /// to all of its text; what has no bounds has no place; there may be more only where the engine's
+    /// list is full and it counted the reason. Defects: the note with the tail leading nowhere, though
+    /// it stands for the most objects; a note leading to another stream's object; a cut list told as
+    /// whole, or a whole one as cut.
+    #[test]
+    fn a_note_leads_to_the_objects_it_concerns() {
+        let text = "the color is set by the wrong operator";
+        let folded = format!("{text} (more such cases: 21)");
+        let note = |text: &str, stream| PageNote::new("test.color", text, Some([stream, 0]));
+        let notes = [note(text, 4), note(text, 9), note(&folded, 9)];
+        let object = |at: u32, stream: u32| {
+            Repair::new(Kind::Fill, "operator", "test.color", text)
+                .with_bounds([f64::from(at), 0.0, 10.0, 10.0])
+                .at([4, 0], u64::from(at))
+                .caused([stream, 0], u64::from(at))
+        };
+        let unplaced = Repair::new(Kind::Text, "operator", "test.color", text).caused([4, 0], 90);
+        let list = [object(0, 4), object(1, 4), object(2, 9), object(3, 10)];
+        let page =
+            PageNotes::new(notes.clone()).with_noted(list.iter().cloned().chain([unplaced]), []);
+        let told = |page: &PageNotes, note: &PageNote| {
+            let (objects, more) = page.concerned(note);
+            (objects.into_iter().cloned().collect::<Vec<_>>(), more)
+        };
+        assert_eq!(told(&page, &notes[0]), (list[..2].to_vec(), false));
+        assert_eq!(told(&page, &notes[1]), (list[2..3].to_vec(), false));
+        assert_eq!(told(&page, &notes[2]), (list.to_vec(), false));
+
+        let many = || (0..128).map(|at| object(at, 4));
+        for (more, cut) in [(None, false), (Some(("operator", 5)), true)] {
+            let more = more.map(|(id, count): (&str, u64)| (id.to_string(), count));
+            let page = PageNotes::new(notes.clone()).with_noted(many(), more);
+            let (objects, plus) = page.concerned(&notes[0]);
+            assert_eq!((objects.len(), plus), (128, cut));
+        }
+    }
+
+    /// the tail of a note hides its records of the two older sets no longer, and the
+    /// note asks for no owner, for the stream it names is one of many. Defects: a folded warning
+    /// without its mark and place; one that leads to the objects of the seventeenth operator's stream
+    /// alone; texts matched by their beginning.
+    #[test]
+    fn a_folded_note_leads_to_every_record_of_its_text() {
+        let (text, tail) = ("read as empty", " (more such cases: 3)");
+        let note = |text: String, stream| PageNote::new("test.fold", text, Some([stream, 0]));
+        let own = note(text.into(), 4);
+        let folded = note(format!("{text}{tail}"), 9);
+        let longer = note(format!("{text} by the reader{tail}"), 9);
+        let lost = |text: &str, stream: u32| {
+            Omission::new(Kind::Image, "image_data", "test.fold", text).at([stream, 0], 10)
+        };
+        let mended = |stream: u32| {
+            Repair::new(Kind::Fill, "operands", "test.fold", text)
+                .at([20, 0], u64::from(stream))
+                .caused([stream, 0], 1)
+        };
+        let page = PageNotes::new([
+            own.clone(),
+            note(text.into(), 8),
+            folded.clone(),
+            longer.clone(),
+        ])
+        .with_omissions([lost(text, 4), lost("another", 9), lost(text, 9)], [])
+        .with_repairs([mended(4), mended(8)], []);
+        let marks = |note: &PageNote| (page.carried(note), page.repaired(note));
+        assert_eq!(marks(&folded), (true, true));
+        let all = NoteRecords {
+            omissions: vec![0, 2],
+            objects: vec![(0, 0), (0, 1)],
+        };
+        assert_eq!(page.records(&folded), all);
+        let its = NoteRecords {
+            omissions: vec![0],
+            objects: vec![(0, 0)],
+        };
+        assert_eq!(page.records(&own), its);
+        assert_eq!(marks(&longer), (false, false));
+        assert_eq!(page.records(&longer), NoteRecords::default());
     }
 
 

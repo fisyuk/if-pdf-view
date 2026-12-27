@@ -46,7 +46,10 @@ const MOST_FILES: u64 = 262_144;
 
 
 
-pub const TILE_FORMAT: u32 = 14;
+
+
+
+pub const TILE_FORMAT: u32 = 15;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");
@@ -1270,10 +1273,10 @@ fn encode_all(tiles: &[Arc<Tile>], notes: &PageNotes) -> Vec<Vec<u8>> {
 /// The file: the magic, the format, the key, the region, the planes' names and equivalents, the
 /// page's notes (a count, then per note its code and text, each a length and its UTF-8 bytes,
 /// its object, a flag and two numbers, and the name of its layer, a length, 0 for none, and its
-/// bytes), the page's omissions, then its repairs
-/// ([`encode_records`]), its CMYK profiles (a count, then per profile the 32 bytes of its digest,
-/// the flag whether it was replaced, the flag of a description and that text, a length and its
-/// UTF-8 bytes), the flag of the lines and with them the ground's values, the flag of the
+/// bytes), the page's omissions, then its repairs, then, only where there is a note, the objects the
+/// notes concern ([`encode_records`]), its CMYK profiles (a count, then per profile the 32 bytes of
+/// its digest, the flag whether it was replaced, the flag of a description and that text, a length
+/// and its UTF-8 bytes), the flag of the lines and with them the ground's values, the flag of the
 /// ring, the samples of each plate, with lines the share and with a ring those of each plate there,
 /// each as an LZ4 block after its length ([`encode_samples`]), a CRC-32 of all before it, the blocks
 /// as they are stored; integers little-endian.
@@ -1332,6 +1335,10 @@ fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
     }
     encode_records(&mut out, notes.omissions(), notes.more());
     encode_records(&mut out, notes.repairs(), notes.more_repairs());
+    // Without a note nothing leads to them.
+    if !notes.notes().is_empty() {
+        encode_records(&mut out, notes.noted(), notes.more_noted());
+    }
     let count = u32::try_from(notes.profiles().len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&count.to_le_bytes());
     for profile in notes.profiles() {
@@ -1404,7 +1411,7 @@ const fn bits<T: Record>() -> u8 {
     BOUNDS | OBJECT | STREAM | OFFSET | own
 }
 
-/// One of the page's two sets, its records and `more`: their two counts, and
+/// One of the page's three sets, its records and `more`: their two counts, and
 /// where either is not zero a table of the distinct strings (a count, then a length and the UTF-8
 /// bytes of each), then per record the indices into the table of its kind's name, its reason id,
 /// its clause ([`NO_CLAUSE`] for none), its code and its text, a flag ([`bits`]), and what the flag
@@ -1651,6 +1658,10 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
     }
     let (omissions, more) = decode_records(&mut at)?;
     let (repairs, more_repairs) = decode_records(&mut at)?;
+    let (noted, more_noted) = match notes.is_empty() {
+        true => (Vec::new(), Vec::new()),
+        false => decode_records(&mut at)?,
+    };
     let mut profiles = Vec::new();
     for _ in 0..at.u32()? {
         let sha256 = at.array()?;
@@ -1669,6 +1680,7 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
     let notes = PageNotes::new(notes)
         .with_omissions(omissions, more)
         .with_repairs(repairs, more_repairs)
+        .with_noted(noted, more_noted)
         .with_profiles(profiles);
     let ground = match at.array::<1>()?[0] {
         0 => None,

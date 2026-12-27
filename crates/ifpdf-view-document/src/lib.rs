@@ -87,8 +87,8 @@ pub use values::{
 };
 
 /// Whether the bounds against a PDF bomb hold at an opening ([`limits`]): a file whose structure
-/// declares or unpacks to far more than its length accounts for is refused with `pdf.limit`. The
-/// person may turn them off for a test (the Debug drawer).
+/// declares or unpacks to far more than its length accounts for, by the engine's shares of the
+/// length, is refused with `pdf.limit`. The person may turn them off for a test (the Debug drawer).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Guard {
     #[default]
@@ -274,42 +274,41 @@ impl Document {
 /// View's parse limits for a file of `length` bytes. The engine's defaults are bounds for an
 /// unattended reader; View opens the files a person chose, and production files of packaging and
 /// large catalogs pass them. A very large file may be heavy, but it opens: none of the bounds
-/// raised here has a ceiling of its own below [`LONGEST_PDF`], for the ceilings there were, a
-/// million objects among them, refused a sound file of 1,000,000 pages. The fields not named here
-/// stay the engine's.
+/// raised here has a ceiling of its own below [`LONGEST_PDF`]. The fields not named here stay the
+/// engine's.
 ///
-/// All of them go by the length, so that a small hostile file gets no more room than the engine
-/// gives it.
+/// What stops a small file that declares or unpacks to far more than it carries is the engine's:
+/// its two shares by the file's length ([`ifpdf_model::Limits::by_length`]), one of the memory of
+/// the cross-reference index, charged before it is taken, one of what the cross-reference and
+/// object streams unpack to. View's numbers only keep the engine's counts from refusing a large
+/// file.
 ///
-/// With `guard` off the bounds on the structure are [`UNBOUNDED`]; the nesting's `depth` (the
-/// stack), `header_window` and `file_bytes` stay, as does `cache_items`, which protects nothing.
+/// With `guard` off the bounds on the structure are [`UNBOUNDED`] and the two shares are lifted;
+/// the nesting's `depth` (the stack), `header_window` and `file_bytes` stay, as does `cache_items`,
+/// which protects nothing.
 fn limits(length: usize, guard: Guard) -> ifpdf_model::Limits {
     let engine = ifpdf_model::Limits::default();
-    // Objects: about 1 to 2 KB of memory each at the opening. By the length because a
-    // compressed xref stream declares entries the file does not carry: with a flat million, 47 KB
-    // with four sections of 999,000 free rows took 2.38 GB.
-    //
-    let entries = (length / 4).max(engine.entries);
+
+
+    let objects = length / 4;
     let guarded = ifpdf_model::Limits {
         // The file itself, up to [`LONGEST_PDF`]; the engine refuses a longer one. The same bound
         // caps what a file can make the engine copy or hold (names and strings of annotations and
         // output intents, the labels of the layer tree, edits).
         file_bytes: length.clamp(engine.file_bytes, LONGEST_PDF),
-        // What a Flate bomb in an object stream unpacks at the opening. 64 times the file, the
-        // share the engine gives a file of 1 MiB: the object streams of a sound file of 1,000,000
-        // like pages unpack to over 16 times its length, and it stays below what `entries` lets
-        // the objects take.
-        structural: length.saturating_mul(64).max(engine.structural),
-        entries,
-        // Four full sections, the engine's ratio to `entries`, up to a million of them; past that
-        // three million more than one section: a chain of full sections, each of free rows, must
-        // not cost four times the length's share.
-        chain_entries: (4 * entries).min(entries + 3_000_000),
-        // A page tree of one node has all its pages in one `/Kids` array.
-        items: engine.items.max(entries),
-        value_items: engine.value_items.max(entries),
-        // The build of the document view reads the page tree, whose items grow with the entries.
-        open_items: engine.open_items.max(4 * entries),
+        entries: engine.entries.max(objects),
+        // Four full sections, the engine's ratio to `entries`.
+        chain_entries: engine.chain_entries.max(4 * objects),
+        // A page tree of one node has all its pages in one `/Kids` array. By the objects of the
+        // length, not by `entries`: a small file needs no more than the engine gives.
+        items: engine.items.max(objects),
+        value_items: engine.value_items.max(objects),
+        // The build of the document view reads the page tree, whose items grow with the objects.
+        open_items: engine.open_items.max(4 * objects),
+        // The engine takes the lesser of each and its share by the length: only its ceiling, which
+        // would refuse a long sound file, is lifted here.
+        structural: UNBOUNDED,
+        index_bytes: UNBOUNDED,
         ..engine
     };
     match guard {
@@ -320,8 +319,8 @@ fn limits(length: usize, guard: Guard) -> ifpdf_model::Limits {
             sections: UNBOUNDED,
             items: UNBOUNDED,
             value_items: UNBOUNDED,
-            structural: UNBOUNDED,
             open_items: UNBOUNDED,
+            by_length: false,
             ..guarded
         },
     }
@@ -353,67 +352,47 @@ mod tests {
     use std::sync::Arc;
 
     use super::{Document, Guard, LONGEST_PDF, UNBOUNDED, length_refused, limits};
-    use crate::testing::{deep_pdf, many_entries_pdf, many_objects_pdf};
+    use crate::testing::{deep_pdf, many_entries_pdf};
 
-    /// More objects than the engine's default limits take (100 000): the file opens and has its
-    /// page.
-    #[test]
-    fn a_document_of_many_objects_opens() {
-        let objects = ifpdf_model::Limits::default().entries + 1;
-        let document = Document::open(many_objects_pdf(objects)).expect("the file opens");
-        assert_eq!(document.page_count(), 1);
-    }
-
-    /// A small file keeps the engine's defaults; a larger one gets bounds by its length, with no
+    /// A small file keeps the engine's defaults but for the two ceilings its shares by the length
+    /// stand under; a larger one gets each count the engine's falls short of, by its length, with no
     /// ceiling up to the longest file View opens.
     #[test]
     fn limits_go_by_the_files_length() {
-        let engine = ifpdf_model::Limits::default();
+        let engine = ifpdf_model::Limits {
+            structural: UNBOUNDED,
+            index_bytes: UNBOUNDED,
+            ..ifpdf_model::Limits::default()
+        };
         let limits = |length| limits(length, Guard::On);
         assert_eq!(limits(4 << 10), engine);
-        // A quarter of 2 MiB in entries, four times that in the chain, 64 times the length unpacked;
-        // the rest is still below the engine's.
-        let entries = (2 << 20) / 4;
-        assert_eq!(
-            limits(2 << 20),
-            ifpdf_model::Limits {
-                structural: 64 * (2 << 20),
-                entries,
-                chain_entries: 4 * entries,
-                ..engine
-            }
-        );
-        // Past a million entries the chain has three million more than one section.
-        let entries = (16 << 20) / 4;
+        // The objects of the length pass the engine's items, not yet its entries.
+        let objects = (16 << 20) / 4;
         assert_eq!(
             limits(16 << 20),
             ifpdf_model::Limits {
-                structural: 64 * (16 << 20),
-                entries,
-                chain_entries: entries + 3_000_000,
-                items: entries,
-                value_items: entries,
-                open_items: 4 * entries,
+                items: objects,
+                value_items: objects,
+                open_items: 4 * objects,
                 ..engine
             }
         );
-        let entries = LONGEST_PDF / 4;
+        let objects = LONGEST_PDF / 4;
         assert_eq!(
             limits(LONGEST_PDF),
             ifpdf_model::Limits {
                 file_bytes: LONGEST_PDF,
-                structural: LONGEST_PDF.saturating_mul(64),
-                entries,
-                chain_entries: entries + 3_000_000,
-                items: entries,
-                value_items: entries,
-                open_items: 4 * entries,
+                entries: objects,
+                chain_entries: 4 * objects,
+                items: objects,
+                value_items: objects,
+                open_items: 4 * objects,
                 ..engine
             }
         );
     }
 
-    /// A small file whose xref stream declares more entries than its length gets is refused
+    /// A small file whose xref stream declares more entries than the engine takes is refused
     /// protected and opens unprotected; a nesting past the engine's depth, which bounds the
     /// stack, is refused in both.
     #[test]
@@ -436,6 +415,8 @@ mod tests {
                 items: UNBOUNDED,
                 value_items: UNBOUNDED,
                 structural: UNBOUNDED,
+                index_bytes: UNBOUNDED,
+                by_length: false,
                 open_items: UNBOUNDED,
                 ..limits(length, Guard::On)
             }

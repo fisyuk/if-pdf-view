@@ -369,6 +369,9 @@ pub trait Tool: Send {
 /// A box a tool keeps over the document: its rows, back to back, its outer width, the
 /// rectangle it stands by and those it must not cover (surface, logical pixels: left, top,
 /// right, bottom). The Window places it; a press on it is a press on the page under it.
+/// The first list of rows within its rows gives way: where the box is higher than the room the
+/// Window has for it, that list's rows are left out from its end and the Window says how many;
+/// any other list stays whole.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Popup {
     pub rows: Content,
@@ -507,7 +510,7 @@ impl Overlay {
 
 /// A text of a panel: a message of the texts, a message with its arguments, or a value as it is
 /// (a name from the document).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Text {
     Key(TextKey),
     Message {
@@ -663,6 +666,9 @@ pub enum Content {
         text: Text,
     },
     Tree(Vec<TreeNode>),
+    /// A long list of a drawer, its rows made as it scrolls, set in
+    /// place.
+    Rows(crate::PanelRows),
     /// A 16 × 16 square of `color` with a hairline border, then the label; `None`: an empty
     /// outlined square. With `run`, a click on the square runs it.
     ///
@@ -1026,8 +1032,9 @@ pub enum SettingNote {
     /// What the setting does, the same whatever its state: in the Settings window under an icon after
     /// the control. An extension's note is of this kind.
     About(Text),
-    /// The same of several rows, under the one icon by their heading.
-    Heading(Text),
+    /// The same as the note of the row before, which alone has its icon: the control is described by
+    /// it too.
+    Shared(Text),
     /// A state, or what the hands do meanwhile: a line under the control, always in sight.
     InSight(Text),
 }
@@ -1036,7 +1043,7 @@ impl SettingNote {
     /// Its words.
     pub fn text(&self) -> &Text {
         match self {
-            SettingNote::About(text) | SettingNote::Heading(text) | SettingNote::InSight(text) => {
+            SettingNote::About(text) | SettingNote::Shared(text) | SettingNote::InSight(text) => {
                 text
             }
         }

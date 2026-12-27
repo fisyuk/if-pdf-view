@@ -1795,13 +1795,13 @@ checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
 
 [[package]]
 name = "ifpdf-blend"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 
 [[package]]
 name = "ifpdf-color"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "ifpdf-content",
  "ifpdf-icc",
@@ -1812,8 +1812,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-conform"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "ifpdf-info",
  "ifpdf-model",
@@ -1824,8 +1824,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-content"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "brotli-decompressor",
  "ifpdf-cos",
@@ -1835,8 +1835,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-cos"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "flate2",
  "ifpdf-host",
@@ -1847,8 +1847,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-flatten"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "flate2",
  "ifpdf-blend",
@@ -1859,8 +1859,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-font"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "brotli-decompressor",
  "flate2",
@@ -1874,16 +1874,16 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-freetype"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "ifpdf-geometry"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "i_overlay",
  "ifpdf-content",
@@ -1896,8 +1896,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-host"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1905,16 +1905,16 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-icc"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "ifpdf-image"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "fax",
  "flate2",
@@ -1930,8 +1930,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-info"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "ifpdf-content",
  "ifpdf-host",
@@ -1944,8 +1944,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-inks"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "ifpdf-color",
  "ifpdf-content",
@@ -1959,8 +1959,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-jpeg"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "cc",
  "ifpdf-host",
@@ -1968,16 +1968,16 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-jpx"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "ifpdf-model"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "ifpdf-cos",
  "libm",
@@ -1986,8 +1986,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-pdfx"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "ifpdf-conform",
  "ifpdf-content",
@@ -2005,8 +2005,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-plates"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "fdeflate",
  "ifpdf-host",
@@ -2016,8 +2016,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-preview"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "ifpdf-host",
  "ifpdf-icc",
@@ -2032,13 +2032,13 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-raster"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 
 [[package]]
 name = "ifpdf-render"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "cc",
  "crc32fast",
@@ -2057,8 +2057,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-text"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "ifpdf-content",
  "ifpdf-font",
@@ -2070,12 +2070,16 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-version"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
+ "ifpdf-color",
  "ifpdf-content",
  "ifpdf-cos",
  "ifpdf-flatten",
+ "ifpdf-font",
+ "ifpdf-image",
+ "ifpdf-jpx",
  "ifpdf-model",
 ]
 
@@ -2388,8 +2392,8 @@ dependencies = [
 
 [[package]]
 name = "ifpdf-xmp"
-version = "0.5.0"
-source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=b528246846530597b371c0207d9a5844dbaf30d3#b528246846530597b371c0207d9a5844dbaf30d3"
+version = "0.6.0"
+source = "git+https://github.com/fisyuk/if-pdf-engine.git?rev=a351349ec8583ddbf70dca28e5c8cd212655a2a5#a351349ec8583ddbf70dca28e5c8cd212655a2a5"
 dependencies = [
  "ifpdf-cos",
  "roxmltree",

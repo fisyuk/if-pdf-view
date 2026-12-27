@@ -1456,6 +1456,7 @@ error-open-several = Did not open: { $files }
 error-open-several-flatpak = The files were not found, or Flatpak does not let View see them: { $files }. Open them with “{ view-open }” or from the file manager.
 error-drop-unread = The dropped files could not be read.
 error-browser-open = The browser did not open. The address: { $address }
+error-browser-report = The browser did not open. Press { report-copy-link } in { report-window-title } and open the link yourself.
 error-clipboard-refused = Nothing was copied: the system's clipboard did not take the text.
 error-clipboard-unread = Nothing was pasted: the text did not come from the clipboard.
 
@@ -1797,7 +1798,7 @@ keys-back-none = { $row }, back to no keys
 command-app-wheel = Mouse Wheel
     .description = Set what the mouse wheel does alone, with Shift and with ⌘ or Ctrl: move the page up and down, left and right, zoom, or turn pages; with a key held, it can also be Off.
 settings-mouse = Mouse
-settings-keys = Keyboard Shortcuts
+settings-keys = Keyboard
 settings-wheel = Wheel:
 settings-wheel-shift = Shift + Wheel:
 settings-wheel-primary = { $key } + Wheel:

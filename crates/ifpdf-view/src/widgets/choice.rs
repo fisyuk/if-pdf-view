@@ -213,10 +213,23 @@ impl Widget for Segment {
     }
 }
 
-/// The control: its segments side by side, each as wide as its text.
+/// How wide the segments are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Fill {
+    /// Each as wide as its text, the control as wide as them.
+    #[default]
+    Text,
+    /// Equal parts of the room.
+    Equal,
+    /// Each as wide as its text, the last one the rest of the room.
+    Last,
+}
+
+/// The control: its segments side by side.
 pub(crate) struct Choice {
     label: String,
     described: Option<String>,
+    fill: Fill,
     segments: Vec<WidgetPod<Segment>>,
 }
 
@@ -236,6 +249,7 @@ impl Choice {
         let choice = Choice {
             label: label.to_string(),
             described: None,
+            fill: Fill::Text,
             segments: segments.into_iter().map(NewWidget::to_pod).collect(),
         };
         (choice, ids)
@@ -245,6 +259,27 @@ impl Choice {
     pub(crate) fn described(mut self, said: Option<String>) -> Choice {
         self.described = said;
         self
+    }
+
+    /// Its segments as wide as `fill` says.
+    pub(crate) fn filled(mut self, fill: Fill) -> Choice {
+        self.fill = fill;
+        self
+    }
+
+    /// The name and the options' words in another language, set in place.
+    pub(crate) fn set_words(this: &mut WidgetMut<'_, Choice>, label: String, options: &[String]) {
+        this.widget.label = label;
+        for (pod, text) in this.widget.segments.iter_mut().zip(options) {
+            let mut segment = this.ctx.get_mut(pod);
+            Label::set_text(
+                &mut segment.ctx.get_mut(&mut segment.widget.label),
+                text.clone(),
+            );
+            segment.widget.text.clone_from(text);
+            segment.ctx.request_accessibility_update();
+        }
+        this.ctx.request_accessibility_update();
     }
 
     /// The chosen option set in place.
@@ -283,21 +318,32 @@ impl Widget for Choice {
                         .compute_length(segment, auto, context, axis, cross_length)
                         .get();
                 }
-                width.px()
+                match len_req {
+                    LenReq::FitContent(space) if self.fill != Fill::Text => space,
+                    _ => width.px(),
+                }
             }
             Axis::Vertical => HEIGHT.px(),
         }
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        let (fill, count) = (self.fill, self.segments.len());
         let mut x = 0.0;
-        for segment in &mut self.segments {
-            let fit = ctx.compute_size(segment, SizeDef::fit(size), size.into());
-            let each = Size::new(fit.width, size.height);
-            ctx.run_layout(segment, each);
+        for (at, segment) in self.segments.iter_mut().enumerate() {
+            // Adjoining borders take a pixel from each segment after the first.
+            let wide = match fill {
+                Fill::Equal => (size.width + count as f64 - 1.0) / count as f64,
+                Fill::Last if at + 1 == count => size.width - x,
+                Fill::Text | Fill::Last => {
+                    ctx.compute_size(segment, SizeDef::fit(size), size.into())
+                        .width
+                }
+            };
+            ctx.run_layout(segment, Size::new(wide.max(0.0), size.height));
             // Adjoining: each segment's left border over the last one's right.
             ctx.place_child(segment, Point::new(x, 0.0));
-            x += (fit.width - 1.0).max(0.0);
+            x += (wide - 1.0).max(0.0);
         }
     }
 

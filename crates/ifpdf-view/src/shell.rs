@@ -110,6 +110,8 @@ pub(crate) enum Input {
     /// What the grid of the Pages drawer has in view: no act of
     /// the person's, so no command.
     Near(ifpdf_view_commands::Near),
+    /// The rows a long list has places for.
+    RowsNear(ifpdf_view_commands::RowsNear),
     /// An act on an extension's picture `id` of `panel`.
     Picture {
         panel: String,
@@ -130,7 +132,11 @@ impl Input {
     /// with it. The second press of a double click belongs to its first.
     fn clicks(&self) -> bool {
         match self {
-            Input::Area { .. } | Input::Hover(_) | Input::Near(_) | Input::Again(_) => false,
+            Input::Area { .. }
+            | Input::Hover(_)
+            | Input::Near(_)
+            | Input::RowsNear(_)
+            | Input::Again(_) => false,
             Input::Pointer(event) => event.kind == PointerKind::Down,
             _ => true,
         }
@@ -912,10 +918,23 @@ impl Shell {
         self.session.write_closed();
     }
 
-    /// Where a report of a problem goes.
-    pub(crate) fn set_reports(&mut self, reports: crate::Reports, name: &str) {
-        self.session
-            .set_reports(reports.service, reports.page, name);
+    /// Where a report of a problem goes, and who hears of it, on the
+    /// program's `site`.
+    pub(crate) fn set_reports(
+        &mut self,
+        reports: crate::Reports,
+        name: &str,
+        site: Option<&'static str>,
+    ) {
+        // Every field by name: a new one that is not passed on does not compile clean.
+        let crate::Reports {
+            page,
+            service,
+            listener,
+        } = reports;
+        self.session.set_reports(service, page, name);
+        let wake = self.jobs.waker();
+        self.session.set_report_listener(listener, site, wake);
     }
 
     /// Whether the program has a site: without one, no help on the web is offered.
@@ -1094,6 +1113,12 @@ impl Shell {
         if !self.together.is_empty() {
             (self.jobs.waker())();
         }
+    }
+
+    /// The part of the tab Controls pressed in the Settings window, the mouse's where `mouse`: a
+    /// press on its switch runs no command.
+    pub(crate) fn choose_controls_part(&mut self, mouse: bool) {
+        self.session.set_controls_mouse(mouse);
     }
 
     /// The Settings window shows `tab` now, none once it is closed. A click on a tab runs no command,
@@ -1646,6 +1671,10 @@ impl Shell {
             }
             Input::Near(near) => {
                 self.session.set_near(window, near);
+                self.poll();
+            }
+            Input::RowsNear(near) => {
+                self.session.set_rows_near(window, near);
                 self.poll();
             }
             Input::Picture {

@@ -2431,6 +2431,84 @@ fn a_marked_note_leads_to_its_own_objects() {
     assert!(bench.messages().contains(&">! Stroke".to_string()));
 }
 
+/// the rows of the notes that concern objects drawn as written, and a click on them.
+/// Defects: a note told as a repair; the turn stuck; a row named after the content stream; an empty
+/// form dropped on the way to the frame; a cut list told as whole.
+#[test]
+fn a_note_leads_to_the_objects_it_is_about() {
+    let file = ifpdf_view_document::testing::noted_pdf();
+    let mut bench = engine_bench("noted_objects", &file);
+    drawer(&mut bench, true);
+    fold(&mut bench, true);
+    let row = |page: usize, note: usize, line: &str, stream: &str| {
+        let run = json!({ "page": page, "note": note });
+        (line.to_string(), Some(stream.to_string()), Some(run))
+    };
+    // Nothing of them is a repair: no heading, no part of the status line, no sign, no thin frame.
+    let clean = |bench: &Bench, page: usize| {
+        let messages = bench.messages();
+        let told = messages.iter().any(|line| line.contains("Repaired"));
+        assert!(!told, "page {page}: {messages:#?}");
+        assert_eq!(status(bench), None, "page {page}");
+        let marks = bench.overlay();
+        assert!(signs(&marks).is_empty(), "page {page}");
+        let thin = all_frames(&marks).into_iter().filter(|(.., bold)| !bold);
+        assert_eq!(thin.count(), 0, "page {page}");
+    };
+    // The note clicked, the box its frame then stands round, and its row.
+    let click = |bench: &mut Bench, note: usize, bounds: [f64; 4], line: &str| {
+        bench.run("notes.show", json!({ "note": note }));
+        bench.settle();
+        assert_eq!(strong(bench), [(true, CORNERS(bounds))], "{line}");
+        assert_eq!(selected_notes(bench), [line]);
+    };
+
+    let rows = [
+        row(1, 1, "Fill", "Object 7 0"),
+        row(1, 2, "Fill", "Object 11 0"),
+    ];
+    assert_eq!(note_rows(&bench), rows);
+    clean(&bench, 1);
+    for (left, turn) in [(20.0, "1 of 3"), (60.0, "2 of 3"), (100.0, "3 of 3")] {
+        let bounds = [left, 20.0, left + 30.0, 50.0];
+        click(&mut bench, 1, bounds, &format!(">Fill ({turn})"));
+    }
+    click(&mut bench, 1, [20.0, 20.0, 50.0, 50.0], ">Fill (1 of 3)");
+    click(&mut bench, 2, [140.0, 20.0, 170.0, 50.0], ">Fill");
+    clean(&bench, 1);
+
+    bench.go(2);
+    let rows = [row(2, 1, "Form XObject", "Object 8 0")];
+    assert_eq!(note_rows(&bench), rows);
+    let line = [60.0, 100.0, 140.0, 100.0];
+    click(&mut bench, 1, line, ">Form XObject (1 of 2)");
+    click(&mut bench, 1, [30.0; 4], ">Form XObject (2 of 2)");
+    clean(&bench, 2);
+
+    bench.go(3);
+    let rows = [row(3, 1, "Form XObject (Object 12 0)", "Object 9 0")];
+    assert_eq!(note_rows(&bench), rows);
+    clean(&bench, 3);
+
+    // As many as the engine lists of one text, and more it only counted.
+    let object = |at: u32| {
+        let left = f64::from(at % 16) * 5.0;
+        repair(Kind::Fill, "test_operator", A, u64::from(at))
+            .caused([4, 0], 0)
+            .with_bounds([left, 10.0, left + 4.0, 14.0])
+    };
+    let many = PageNotes::new([PageNote::new(FIXED, A, Some([4, 0]))])
+        .with_noted((0..128).map(object), [("test_operator".to_string(), 5)]);
+    let render = Noted {
+        pages: HashMap::from([(1, many)]),
+        ..Noted::default()
+    };
+    let mut bench = Bench::new("noted_many", render);
+    drawer(&mut bench, true);
+    bench.run("notes.show", json!({ "note": 1 }));
+    assert_eq!(selected_notes(&bench), [">Fill (1 of 128+)"]);
+}
+
 /// The heading of "Not Drawn" in Messages and the line under it.
 fn not_drawn(bench: &Bench) -> [String; 2] {
     let lines = bench.messages();

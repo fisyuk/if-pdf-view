@@ -1,5 +1,5 @@
-//! The tab Controls of the Settings window: the place of the mouse's
-//! rows, which the window fills as another tab's, and under them the page of the keyboard shortcuts:
+//! The keyboard's part of the tab Controls of the Settings window:
+//! the page of the keyboard shortcuts:
 //! the field that finds a row by its name or by its keys, over what
 //! scrolls, and the rows a key can run with their keys in effect. The page is not made of `Content`:
 //! no kind of it is a cell that waits for keys.
@@ -17,14 +17,13 @@ use masonry::core::{
     AccessCtx, AccessEvent, ChildrenIds, CollectionWidget, ErasedAction, EventCtx, KeyboardEvent,
     LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerButton, PointerEvent, PropertiesMut,
     PropertiesRef, RegisterCtx, StyleProperty, TextEvent, Update, UpdateCtx, Widget, WidgetId,
-    WidgetMut, WidgetPod, WidgetTag,
+    WidgetMut, WidgetPod,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{
     Arc as Turn, Axis, BezPath, Cap, Point, Rect, RoundedRect, Size, Stroke, Vec2,
 };
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
-use masonry::parley::FontWeight;
 use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{ContentColor, Gap, LineBreaking, Padding};
@@ -32,22 +31,13 @@ use masonry::widgets::{Flex, Label, TextAction, TextArea, TextInput};
 use serde_json::json;
 use tracing::{Span, trace_span};
 
-use crate::content;
 use crate::frame::Focus;
-use crate::settings_window::{BODY, HEAD, SCROLL, WHEEL};
+use crate::settings_window::{BODY, HEAD, SCROLL};
 use crate::view::Tree;
 use crate::widgets::elided::Elided;
-use crate::widgets::explain::{Explain, Explained};
-use crate::widgets::ink_row::Rule;
 use crate::widgets::menu_bar::Row;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::zoom_field::{ZoomAct, ZoomField};
-
-/// The field that finds.
-pub(crate) const FIND: WidgetTag<TextInput> = WidgetTag::named("shortcuts find");
-
-/// The bar of the sets, with the strip that asks before one is deleted.
-const BAR: WidgetTag<Flex> = WidgetTag::named("shortcuts sets");
 
 /// The layout's colors.
 const TEXT: Color = Color::from_rgb8(0xee, 0xee, 0xee);
@@ -64,8 +54,6 @@ const CHOSEN: Color = Color::from_rgb8(0x35, 0x35, 0x35);
 const ASK: Color = Color::from_rgb8(0xe9, 0xc4, 0x6a);
 const HOVER: Color = Color::from_rgb8(0x31, 0x31, 0x31);
 
-/// The field of a set's name.
-const NAME_WIDE: f64 = 220.0;
 const SIDE: f64 = 18.0;
 const ROW: f64 = 34.0;
 const CELL: f64 = 26.0;
@@ -78,9 +66,6 @@ const STRIP_OVER: f64 = 2.0;
 const STRIP_UNDER: f64 = 10.0;
 const CAPTION_OVER: f64 = 12.0;
 const CAPTION_UNDER: f64 = 4.0;
-/// The room over a heading of the tab and under it.
-const TITLE_OVER: f64 = 14.0;
-const TITLE_UNDER: f64 = 10.0;
 
 /// ↺ around `center`, drawn, for not every system's font has it: most of a circle, open at the top
 /// left, and the head of the arrow there.
@@ -669,7 +654,7 @@ impl Widget for Strip {
     }
 }
 
-/// A heading of the tab or a group's caption, each a heading for a screen reader.
+/// A group's caption, a heading for a screen reader.
 struct Caption {
     label: WidgetPod<Label>,
     text: String,
@@ -683,25 +668,6 @@ impl Caption {
             label: label.to_pod(),
             text: text.to_string(),
         }
-    }
-
-    /// A heading of the tab: Mouse, Keyboard Shortcuts.
-    fn title(text: &str) -> Caption {
-        let bold = StyleProperty::FontWeight(FontWeight::BOLD);
-        let label = Label::new(text.to_string())
-            .with_style(bold)
-            .accessibility_hidden(true);
-        let label = NewWidget::new(label).with_props(ContentColor::new(TEXT));
-        Caption {
-            label: label.to_pod(),
-            text: text.to_string(),
-        }
-    }
-
-    fn set_text(this: &mut WidgetMut<'_, Caption>, text: String) {
-        Label::set_text(&mut this.ctx.get_mut(&mut this.widget.label), text.clone());
-        this.widget.text = text;
-        this.ctx.request_accessibility_update();
     }
 }
 
@@ -849,10 +815,10 @@ impl Mode {
 /// The page while it shows.
 pub(crate) struct Page {
     language: Language,
-    /// The headings of the tab ([`TITLES`]).
-    titles: Option<[WidgetId; 2]>,
-    /// The icon by the heading Mouse: the note of the rows under it.
-    icon: Option<WidgetId>,
+    /// The field that finds.
+    find: WidgetId,
+    /// The bar of the sets, with the strip that asks before one is deleted.
+    sets: WidgetId,
     keys: Arc<Shortcuts>,
     /// What the find field holds, and what the list was made for.
     query: String,
@@ -898,11 +864,6 @@ struct Bar {
 }
 
 impl Page {
-    /// The icon by the heading Mouse.
-    pub(crate) fn icon(&self) -> Option<WidgetId> {
-        self.icon
-    }
-
     /// The name of a set is being typed.
     pub(crate) fn is_naming(&self) -> bool {
         self.naming
@@ -961,9 +922,6 @@ fn entries(
     }
     entries
 }
-
-/// The headings of the tab, from the top.
-const TITLES: [&str; 2] = ["settings-mouse", "settings-keys"];
 
 /// The page shown from the session: the bar of the sets, the field that finds and the list. Whether
 /// a change of the bar waits for its open list to close.
@@ -1034,10 +992,12 @@ fn refresh_bar(
     let choice = if shown.naming {
         let given = (shown.chosen.as_ref()).map_or_else(String::new, |set| set.name.clone());
         let name = words.say("keys-sets-name", &[]);
-        ZoomField::entry(&name, "", given, Vec::new()).wide(NAME_WIDE)
+        ZoomField::entry(&name, "", given, Vec::new()).filling()
     } else {
         let (given, rows) = set_rows(&words, &shown);
-        ZoomField::pick(&words.say("keys-sets", &[]), given, rows).setting()
+        ZoomField::pick(&words.say("keys-sets", &[]), given, rows)
+            .setting()
+            .filling()
     };
     let area = choice.text_area();
     let choice = NewWidget::new(choice);
@@ -1068,7 +1028,8 @@ fn refresh_bar(
         Strip::new(text, &buttons)
     });
     let mut asked = Vec::new();
-    tree.edit(BAR, |mut bar| {
+    tree.edit_id(page.sets, |mut bar| {
+        let mut bar = bar.downcast::<Flex>();
         Flex::clear(&mut bar);
         Flex::add_fixed(&mut bar, NewWidget::new(BarLine { parts }));
         if let Some((strip, ids)) = strip {
@@ -1184,7 +1145,7 @@ pub(crate) fn take_name(tree: &mut impl Tree, page: &Page) -> Option<Invocation>
 }
 
 /// The bar's line: its parts one after another, 8 apart, the drop-down as wide as the others leave
-/// it where its longest name asks for more.
+/// it, so that the buttons stand at the right.
 struct BarLine {
     parts: Vec<WidgetPod<dyn Widget>>,
 }
@@ -1192,7 +1153,7 @@ struct BarLine {
 impl BarLine {
     const APART: f64 = 8.0;
     /// The place of the drop-down.
-    const YIELDS: usize = 1;
+    const REST: usize = 1;
 }
 
 impl Widget for BarLine {
@@ -1223,10 +1184,12 @@ impl Widget for BarLine {
         let mut sizes: Vec<Size> = (self.parts.iter_mut())
             .map(|part| ctx.compute_size(part, SizeDef::fit(size), size.into()))
             .collect();
-        let whole: f64 = sizes.iter().map(|part| part.width + BarLine::APART).sum();
-        let over = (whole - BarLine::APART - size.width).max(0.0);
-        if let Some(yields) = sizes.get_mut(BarLine::YIELDS) {
-            yields.width = (yields.width - over).max(0.0);
+        let others: f64 = (sizes.iter().enumerate())
+            .filter(|(at, _)| *at != BarLine::REST)
+            .map(|(_, part)| part.width + BarLine::APART)
+            .sum();
+        if let Some(rest) = sizes.get_mut(BarLine::REST) {
+            rest.width = (size.width - others).max(0.0);
         }
         let mut x = 0.0;
         for (part, own) in self.parts.iter_mut().zip(sizes) {
@@ -1254,6 +1217,63 @@ impl Widget for BarLine {
     }
 }
 
+/// The page made: the bar of the sets and the field that finds, added to the head after its switch.
+/// Its widgets are kept by their ids, for the toolkit frees no tag as a widget goes, and they are
+/// made again each time the keyboard's part comes.
+fn made(tree: &mut impl Tree, words: &Words<'_>, keys: &Arc<Shortcuts>) -> Page {
+    let area = TextArea::new_editable("")
+        .with_word_wrap(false)
+        .with_style(StyleProperty::FontSize(15.0));
+    let field = TextInput::from_text_area(NewWidget::new(area))
+        .with_placeholder(words.say("keys-find", &[]))
+        .with_clip(true);
+    let field = NewWidget::new(field).with_props(Padding::from_vh(5.0.px(), 12.0.px()));
+    let find = field.id();
+    let field = NewWidget::new(FindField(field.to_pod()));
+    let bar = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
+    let bar = NewWidget::new(bar).with_props((
+        Gap::ZERO,
+        Padding {
+            top: 0.0.px(),
+            bottom: 6.0.px(),
+            left: SIDE.px(),
+            right: SIDE.px(),
+        },
+    ));
+    let sets = bar.id();
+    let row = NewWidget::new(Flex::row().with(field, 1.0)).with_props(Padding {
+        top: 8.0.px(),
+        bottom: 8.0.px(),
+        left: SIDE.px(),
+        right: SIDE.px(),
+    });
+    // One child of the head, whose own gap would part them.
+    let all = Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Stretch)
+        .with_fixed(bar)
+        .with_fixed(row);
+    tree.edit(HEAD, |mut head| {
+        Flex::add_fixed(&mut head, NewWidget::new(all).with_props(Gap::ZERO));
+    });
+    Page {
+        language: words.language.clone(),
+        find,
+        sets,
+        keys: Arc::clone(keys),
+        query: String::new(),
+        listed: String::new(),
+        finding: false,
+        entries: Vec::new(),
+        mode: Mode::Nobody,
+        drawn: Mode::Nobody,
+        asked: None,
+        down: Vec::new(),
+        held: None,
+        naming: false,
+        bar: None,
+    }
+}
+
 /// The list shown from the session: made where `page` is none, its list anew where the rows or what
 /// finds them changed, else the changed keys set in place.
 fn refresh_list(
@@ -1270,101 +1290,19 @@ fn refresh_list(
         language: &language,
     };
     let fresh = page.is_none();
-    let titles =
-        fresh.then(|| TITLES.map(|id| NewWidget::new(Caption::title(&words.say(id, &[])))));
-    let icon = fresh.then(|| content::explain(texts, &session.wheel_note()));
-    let page = page.get_or_insert_with(|| Page {
-        language: language.clone(),
-        icon: icon.as_ref().map(NewWidget::id),
-        titles: titles
-            .as_ref()
-            .map(|titles| titles.each_ref().map(NewWidget::id)),
-        keys: Arc::clone(keys),
-        query: String::new(),
-        listed: String::new(),
-        finding: false,
-        entries: Vec::new(),
-        mode: Mode::Nobody,
-        drawn: Mode::Nobody,
-        asked: None,
-        down: Vec::new(),
-        held: None,
-        naming: false,
-        bar: None,
-    });
-    if let Some((titles, icon)) = titles.zip(icon) {
-        let area = TextArea::new_editable("")
-            .with_word_wrap(false)
-            .with_style(StyleProperty::FontSize(15.0));
-        let field = TextInput::from_text_area(NewWidget::new(area))
-            .with_placeholder(words.say("keys-find", &[]))
-            .with_clip(true);
-        let field = NewWidget::new(field)
-            .with_props(Padding::from_vh(5.0.px(), 12.0.px()))
-            .with_tag(FIND);
-        let field = NewWidget::new(FindField(field.to_pod()));
-        tree.edit(HEAD, |mut head| {
-            let bar = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
-            let bar = NewWidget::new(bar).with_props((
-                Gap::ZERO,
-                Padding {
-                    top: 0.0.px(),
-                    bottom: 6.0.px(),
-                    left: SIDE.px(),
-                    right: SIDE.px(),
-                },
-            ));
-            let row = NewWidget::new(Flex::row().with(field, 1.0)).with_props(Padding {
-                top: 8.0.px(),
-                bottom: 8.0.px(),
-                left: SIDE.px(),
-                right: SIDE.px(),
+    let page = match page {
+        Some(page) => page,
+        None => page.insert(made(tree, &words, keys)),
+    };
+    if !fresh {
+        if page.language != language {
+            tree.edit_id(page.find, |mut field| {
+                let mut field = field.downcast::<TextInput>();
+                TextInput::set_placeholder(&mut field, words.say("keys-find", &[]));
             });
-            // The mouse's rows stand over what scrolls, as the field does: the list keeps its place
-            // and the field stays in reach.
-            let rows = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
-            let rows =
-                NewWidget::new(rows).with_props((Gap::ZERO, Padding::from_vh(0.0.px(), SIDE.px())));
-            let [mouse, keys] = titles.map(NewWidget::erased);
-            let mouse = NewWidget::new(Explained::new(mouse, icon, None)).erased();
-            let [mouse, keys] = [mouse, keys].map(|title| {
-                NewWidget::new(Flex::row().with_fixed(title)).with_props(Padding {
-                    top: TITLE_OVER.px(),
-                    bottom: TITLE_UNDER.px(),
-                    left: SIDE.px(),
-                    right: SIDE.px(),
-                })
-            });
-            // One child of the head, whose own gap would part them.
-            let all = Flex::column()
-                .cross_axis_alignment(CrossAxisAlignment::Stretch)
-                .with_fixed(mouse)
-                .with_fixed(rows.with_tag(WHEEL))
-                .with_fixed_spacer(TITLE_UNDER.px())
-                .with_fixed(NewWidget::new(Rule))
-                .with_fixed(keys)
-                .with_fixed(bar.with_tag(BAR))
-                .with_fixed(row);
-            Flex::add_fixed(&mut head, NewWidget::new(all).with_props(Gap::ZERO));
-        });
-    } else if page.language != language {
-        tree.edit(FIND, |mut field| {
-            TextInput::set_placeholder(&mut field, words.say("keys-find", &[]));
-        });
-        for (title, id) in page.titles.into_iter().flatten().zip(TITLES) {
-            tree.edit_id(title, |mut title| {
-                Caption::set_text(&mut title.downcast(), words.say(id, &[]));
-            });
+        } else if Arc::ptr_eq(&page.keys, keys) && page.query == page.listed {
+            return draw_mode(tree, page, &words, app);
         }
-        if let Some(icon) = page.icon {
-            let name = words.say("settings-about", &[]);
-            let note = content::text(texts, &session.wheel_note());
-            tree.edit_id(icon, |mut icon| {
-                Explain::set(&mut icon.downcast(), name, note);
-            });
-        }
-    } else if Arc::ptr_eq(&page.keys, keys) && page.query == page.listed {
-        return draw_mode(tree, page, &words, app);
     }
     // Another set, or keys changed from elsewhere, end the waiting; so does another list.
     page.mode = Mode::Nobody;
@@ -1798,7 +1736,8 @@ fn find(tree: &mut impl Tree, page: &mut Page, chord: Chord) {
         Key::Escape => String::new(),
         _ => chord_text(chord, page.keys.platform()),
     };
-    tree.edit(FIND, |mut field| {
+    tree.edit_id(page.find, |mut field| {
+        let mut field = field.downcast::<TextInput>();
         TextArea::reset_text(&mut TextInput::text_mut(&mut field), &text);
     });
     page.query = text;
@@ -1834,9 +1773,10 @@ impl Page {
             .collect()
     }
 
-    /// The headings of the tab.
-    pub(crate) fn titles(&self) -> [WidgetId; 2] {
-        self.titles.expect("made with the page")
+    /// The field that finds.
+    #[cfg(test)]
+    pub(crate) fn find(&self) -> WidgetId {
+        self.find
     }
 
     /// The widgets of its list.

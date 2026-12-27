@@ -2097,8 +2097,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// a page's notes, omissions, repairs and
-    /// CMYK profiles come back, and the name of a note's layer,
+    /// a page's notes, omissions, repairs, the
+    /// objects its notes concern and CMYK profiles come back, and the name of a note's
+    /// layer,
     /// with its tiles from the disk in a new process's cache, equal to the engine's, so the engine's
     /// next call of the same set leaves it as it is. Defect: the mark "Drawn with omissions"
     /// vanishing after a relaunch; the set not written with the tile, a field lost by the encoder or
@@ -2145,6 +2146,16 @@ pub(crate) mod tests {
                 Repair::new(Kind::Fill, "operands", "test.other", "no field"),
             ],
             [("operands".to_string(), 4)],
+        )
+        .with_noted(
+            [
+                Repair::new(Kind::Form, "form_empty", "test.other", "read as empty")
+                    .with_bounds([30.0, 30.0, 30.0, 30.0])
+                    .with_object([18, 0])
+                    .at([15, 1], 200)
+                    .caused([15, 1], 200),
+            ],
+            [("form_empty".to_string(), 1)],
         )
         .with_profiles([
             crate::CmykProfile {

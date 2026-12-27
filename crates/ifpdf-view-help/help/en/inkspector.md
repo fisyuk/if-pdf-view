@@ -28,6 +28,8 @@ words: densitometer, eyedropper, color picker, ink values, separation values, pe
 ## Good to know
 
 - A click reads the ink values from the file; dragging with the button held reads the picture on the screen.
+- The box lists every ink above zero. For points on a page of up to 12 inks, it lists the inks at zero too.
+- Where the box is too tall for the window, the inks at the end of the list are left out, and a line **+ n more** says how many. The totals and the notes stay. A taller window shows more inks.
 - The ink values of RGB, Lab and ICC-based colors depend on the Simulation profile: see {page:document-and-pages}.
 - Click a CMYK object converted by its embedded profile: the box has the columns Original and Converted, a total for each and a line with the profile. Original is the ink values as they are with {cmd:profiles.used} off. With {check:view.flexo} on there is a third column, Print.
 - Where transparency mixes the colors, there is no column Original, and a line says so. With several points there is none either: lines under the table tell which points are converted and by which profile.

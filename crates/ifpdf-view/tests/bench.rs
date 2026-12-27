@@ -1,15 +1,19 @@
 //! The test bench of the window, by public items alone, as a
 //! program's tests of its module use it.
 
+use std::collections::BTreeSet;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ifpdf_view::testing::{Bench, Found};
 use ifpdf_view::{App, Identity};
+use ifpdf_view_commands::jobs::{Job, JobResult, Wake};
 use ifpdf_view_commands::{
     AppWindow, Attendant, Attending, Button, Error, Extension, FilesIn, GuestMaker, Invocation,
-    Key, Language, News, PictureAct, PictureDo, Registrar, Turn, WindowRequest,
+    JobId, JobOf, JobWhen, Key, Language, News, PictureAct, PictureDo, Registrar, Turn,
+    WindowRequest,
 };
 use ifpdf_view_document::testing::{info_pdf, inks_pdf};
 use ifpdf_view_extension as wire;
@@ -1762,4 +1766,584 @@ fn the_window_of_a_file_from_outside_is_chosen() {
     settings.click(front);
     assert_eq!(one_ran(&mut bench).0, "app.files");
     assert_eq!(bench.session().files_in(), FilesIn::FrontWindow);
+}
+
+const PLAN: &str = "plan.sheets";
+const ROW: f64 = 24.0;
+
+/// A row of the long list by what it is of, which no fold changes: a sheet, and a part of it from 1;
+/// the sheet's own row is 0.
+type Of = (u32, u32);
+
+/// What a test and the module with the long list share.
+struct Plan {
+    sheets: u32,
+    /// The parts of each sheet.
+    parts: u32,
+    /// Whether the sheets are open, but for those of `turned`.
+    open: bool,
+    turned: BTreeSet<u32>,
+    picked: Option<Of>,
+    /// The list's own name.
+    list: &'static str,
+    show: Option<wire::ShowRow>,
+    /// The lines of text above the list; 0: the list is the drawer's whole content.
+    lines: usize,
+    /// The rows have no `tree`, nor what draws it.
+    flat: bool,
+    /// The rows from this index on are not at hand; none: all are.
+    late: Option<u32>,
+    /// The late rows asked and noted, for the job to bring.
+    noted: BTreeSet<u32>,
+    /// Lets the attendant's job begin: it brings the rows before this index.
+    brings: Option<u32>,
+    wake: Option<Wake>,
+    /// The job has brought its rows, and no turn has said so yet.
+    changed: bool,
+    /// The rows asked since the panel was asked last.
+    asked: Vec<Range<u32>>,
+}
+
+type Planned = Arc<Mutex<Plan>>;
+
+impl Plan {
+    /// A tree of `sheets`, all open, with 499 parts each, whole at hand.
+    fn new(sheets: u32) -> Plan {
+        Plan {
+            sheets,
+            parts: 499,
+            open: true,
+            turned: BTreeSet::new(),
+            picked: None,
+            list: "all",
+            show: None,
+            lines: 1,
+            flat: false,
+            late: None,
+            noted: BTreeSet::new(),
+            brings: None,
+            wake: None,
+            changed: false,
+            asked: Vec::new(),
+        }
+    }
+
+    fn is_open(&self, sheet: u32) -> bool {
+        self.open != self.turned.contains(&sheet)
+    }
+
+    /// The rows of one sheet.
+    fn of_sheet(&self, open: bool) -> u32 {
+        1 + if open { self.parts } else { 0 }
+    }
+
+    fn count(&self) -> u32 {
+        self.index((self.sheets, 0))
+    }
+
+    /// Where a row stands among the open ones.
+    fn index(&self, (sheet, part): Of) -> u32 {
+        let turned = self.turned.range(..sheet).count() as u32;
+        (sheet - turned) * self.of_sheet(self.open) + turned * self.of_sheet(!self.open) + part
+    }
+
+    /// The row at `index`: by arithmetic between the sheets turned.
+    fn at(&self, mut index: u32) -> Of {
+        let (all, mut first) = (self.of_sheet(self.open), 0);
+        for sheet in &self.turned {
+            let before = (sheet - first) * all;
+            if index < before {
+                break;
+            }
+            index -= before;
+            let own = self.of_sheet(!self.open);
+            if index < own {
+                return (*sheet, index);
+            }
+            index -= own;
+            first = sheet + 1;
+        }
+        (first + index / all, index % all)
+    }
+
+    fn row(&self, of: Of) -> wire::Content {
+        let (sheet, part) = of;
+        let name = match part {
+            0 => format!("Sheet {}", sheet + 1),
+            part => format!("Part {part} of sheet {}", sheet + 1),
+        };
+        let folded = (part == 0).then(|| !self.is_open(sheet));
+        let fold = wire::Content::Fold {
+            depth: part.min(1),
+            folded,
+            run: folded.map(|_| run("plan.fold", json!({ "sheet": sheet }))),
+            label: plain("Parts"),
+        };
+        let label = wire::Content::Label(plain(&name));
+        wire::Content::Row {
+            items: match self.flat {
+                true => vec![label],
+                false => vec![fold, label],
+            },
+            selected: self.picked == Some(of),
+            dimmed: false,
+            tooltip: None,
+            run: Some(run("plan.pick", is(of))),
+            context: None,
+            tree: (!self.flat).then(|| wire::TreeItem {
+                level: 1 + part.min(1),
+                expanded: folded.map(|folded| !folded),
+            }),
+            hover: Some(wire::Hover {
+                enter: run("plan.enter", is(of)),
+                leave: run("plan.leave", is(of)),
+            }),
+        }
+    }
+}
+
+/// A row as the settings of its commands say it.
+fn is((sheet, part): Of) -> Value {
+    json!({ "sheet": sheet, "part": part })
+}
+
+/// The module's guest: a drawer with the long list, under lines of text or alone.
+struct Drafts(Planned);
+
+impl wire::Guest for Drafts {
+    fn declare(&self) -> wire::Declaration {
+        let command = |id: &str| wire::CommandDecl {
+            id: id.to_string(),
+            settings: json!({
+                "type": "object",
+                "properties": { "sheet": {}, "part": {} },
+            }),
+            output: json!({ "type": "object" }),
+            ..Default::default()
+        };
+        wire::Declaration {
+            about: wire::About {
+                id: "plan.drafts".to_string(),
+                version: "1.0".to_string(),
+                name: "plan-name".to_string(),
+                about: "plan-name".to_string(),
+                ..Default::default()
+            },
+            texts: vec![wire::TextTable {
+                language: "en".to_string(),
+                ftl: "plan-name = Plan\npanel-plan-sheets = Sheets\n".to_string(),
+            }],
+            commands: ["plan.enter", "plan.fold", "plan.leave", "plan.pick"]
+                .map(command)
+                .into(),
+            panels: vec![wire::PanelDecl {
+                id: PLAN.to_string(),
+                place: wire::PanelPlace::Drawer(wire::Icon("M4 4H20V20H4Z".to_string())),
+                contexts: Vec::new(),
+                full_mode: false,
+                title: "panel-plan-sheets".to_string(),
+                window: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        _reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        use wire::{Content, Request, Response};
+        let mut plan = self.0.lock().unwrap();
+        Ok(match request {
+            Request::Run {
+                command, settings, ..
+            } => {
+                let number = |key: &str| settings[key].as_u64().expect("a number") as u32;
+                match command.as_str() {
+                    "plan.fold" => {
+                        let sheet = number("sheet");
+                        if !plan.turned.remove(&sheet) {
+                            plan.turned.insert(sheet);
+                        }
+                    }
+                    "plan.pick" => plan.picked = Some((number("sheet"), number("part"))),
+                    _ => {}
+                }
+                Response::Output(json!({}))
+            }
+            Request::Panel { .. } => {
+                plan.asked.clear();
+                let line = |at| Content::Label(plain(&format!("Line {}", at + 1)));
+                let list = Content::Rows {
+                    id: plan.list.to_string(),
+                    count: plan.count(),
+                    height: ROW,
+                    show: plan.show,
+                };
+                let lines = (0..plan.lines).map(line);
+                Response::Content(Some(match plan.lines {
+                    0 => list,
+                    _ => Content::List(lines.chain([list]).collect()),
+                }))
+            }
+            Request::Rows {
+                panel,
+                id,
+                from,
+                to,
+                ..
+            } => {
+                assert_eq!((panel.as_str(), id.as_str()), (PLAN, plan.list));
+                assert!(from < to && to <= plan.count(), "{from} to {to}");
+                plan.asked.push(from..to);
+                let there = plan.late.unwrap_or(u32::MAX);
+                let mut new = false;
+                for index in from.max(there)..to {
+                    new |= plan.noted.insert(index);
+                }
+                if let Some(wake) = plan.wake.as_ref().filter(|_| new) {
+                    wake();
+                }
+                let row = |index| (index < there).then(|| plan.row(plan.at(index)));
+                Response::Rows((from..to).map(row).collect())
+            }
+            _ => Response::Done,
+        })
+    }
+}
+
+/// The module's attendant: brings the late rows the guest noted, in a job of its own.
+struct Planner(Planned);
+
+impl Attendant for Planner {
+    fn news(&mut self, _: &mut Attending<'_>, _: News) {}
+
+    fn ended(&mut self, _: &mut Attending<'_>, _: JobId, result: JobResult) {
+        let before = result
+            .expect("the rows")
+            .downcast::<u32>()
+            .expect("an index");
+        let mut plan = self.0.lock().unwrap();
+        plan.late = Some(*before);
+        plan.noted.clear();
+        plan.changed = true;
+    }
+
+    fn turn(&mut self, cx: &mut Attending<'_>) -> Turn {
+        let window = cx.session().windows()[0];
+        let mut plan = self.0.lock().unwrap();
+        plan.wake.get_or_insert_with(|| cx.waker());
+        if !plan.noted.is_empty()
+            && let Some(before) = plan.brings.take()
+        {
+            let job = Job::new(move |_| Ok(Box::new(before)));
+            cx.start("rows", JobOf::Window(window), JobWhen::Beside, job);
+        }
+        Turn {
+            changed: std::mem::take(&mut plan.changed),
+            ..Turn::default()
+        }
+    }
+}
+
+struct Planning(Planned);
+
+impl Extension for Planning {
+    fn name(&self) -> &'static str {
+        "plan"
+    }
+
+    fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+        let (guest, own) = (Arc::clone(&self.0), Arc::clone(&self.0));
+        r.guest_module_with(
+            Arc::new(move || Box::new(Drafts(Arc::clone(&guest)))),
+            Box::new(move |r| r.attendant(Box::new(Planner(own)))),
+        )
+    }
+}
+
+fn drawer(bench: &mut Bench, open: bool) {
+    bench.run("window.drawer", json!({ "id": PLAN, "open": open }));
+    assert_eq!(bench.message(), None);
+    bench.ran();
+}
+
+/// The program's window with the drawer of the long list open.
+fn planned(plan: Plan) -> (Planned, Bench) {
+    let shared = Arc::new(Mutex::new(plan));
+    let app = App::new(Identity::new("works-view", "Works", "1.0"));
+    let app = app.extension(Planning(Arc::clone(&shared)));
+    let mut bench = Bench::new(app.expect("the module registers"), (800, 500), 1.0);
+    drawer(&mut bench, true);
+    (shared, bench)
+}
+
+/// Changes what the guest answers and refreshes the window, as an event with nothing to do with it.
+fn change(shared: &Planned, bench: &mut Bench, change: impl FnOnce(&mut Plan)) {
+    change(&mut shared.lock().unwrap());
+    bench.settle();
+}
+
+/// The row that runs `plan.pick` for `of`.
+#[track_caller]
+fn row_of(bench: &Bench, of: Of) -> Found {
+    one(&bench.find("plan.pick", &is(of)))
+}
+
+/// The rows whose middle is in view, none of them blank: the first and the last by the pointer over
+/// them, each between by its own command. What the pointer ran on its way is dropped.
+#[track_caller]
+fn in_view(shared: &Planned, bench: &mut Bench) -> Range<u32> {
+    bench.settle();
+    let asked: Vec<u32> = shared
+        .lock()
+        .unwrap()
+        .asked
+        .iter()
+        .cloned()
+        .flatten()
+        .collect();
+    let row = |index: u32| is(shared.lock().unwrap().at(index));
+    let mut seen = |index: &u32| {
+        let row = bench.find("plan.pick", &row(*index)).first().copied();
+        row.is_some_and(|row| catch_unwind(AssertUnwindSafe(|| bench.hover(row))).is_ok())
+    };
+    let first = asked
+        .iter()
+        .copied()
+        .find(&mut seen)
+        .expect("a row in view");
+    let last = asked
+        .iter()
+        .rev()
+        .copied()
+        .find(&mut seen)
+        .expect("a row in view");
+    for index in first..=last {
+        one(&bench.find("plan.pick", &row(index)));
+    }
+    bench.ran();
+    first..last + 1
+}
+
+/// [`in_view`], `full` rows or one less: the view ends where the panel does.
+#[track_caller]
+fn whole(shared: &Planned, bench: &mut Bench, full: usize) -> Range<u32> {
+    let seen = in_view(shared, bench);
+    assert!(seen.len() + 1 >= full, "{seen:?}, not {full}");
+    seen
+}
+
+/// The row `index` stands in the middle of `view`.
+#[track_caller]
+fn in_middle(index: u32, view: &Range<u32>) {
+    assert!(view.contains(&index), "{index} of {view:?}");
+    let (above, below) = (index - view.start, view.end - 1 - index);
+    assert!(above.abs_diff(below) <= 1, "{index} of {view:?}");
+}
+
+/// The commands of the pointer's way since the last question, each with its row.
+fn way(bench: &mut Bench) -> Vec<(String, Of)> {
+    let of = |run: Invocation| {
+        let number = |key: &str| run.settings[key].as_u64().unwrap_or_default() as u32;
+        (run.id.clone(), (number("sheet"), number("part")))
+    };
+    bench.ran().into_iter().map(of).collect()
+}
+
+/// a tree of 500,000 rows in the window: the pointer, the wheel, the folds, another list,
+/// the keys, and a row brought into view.
+#[test]
+fn a_long_list_by_the_bench() {
+    let (shared, mut bench) = planned(Plan::new(1_000));
+    let last = (999, 499);
+    assert_eq!(shared.lock().unwrap().count(), 500_000);
+    let full = in_view(&shared, &mut bench).len();
+    assert!(full > 10, "{full}");
+    assert_eq!(whole(&shared, &mut bench, full).start, 0);
+
+    // 1. A step of the wheel over a still pointer.
+    bench.hover(row_of(&bench, (0, 4)));
+    bench.ran();
+    bench.wheel(row_of(&bench, (0, 4)), [0.0, -5.0 * ROW]);
+    let moved = [("plan.leave", (0, 4)), ("plan.enter", (0, 9))];
+    let moved = moved.map(|(id, of)| (id.to_string(), of));
+    let mut ran = way(&mut bench);
+    ran.sort_by_key(|(id, _)| id == "plan.enter");
+    assert_eq!(ran, moved);
+    whole(&shared, &mut bench, full);
+
+    // 2. To the end by the wheel, and a click on the last row.
+    let row = row_of(&bench, (0, 9));
+    bench.wheel(row, [0.0, -20_000_000.0]);
+    assert_eq!(whole(&shared, &mut bench, full).end, 500_000);
+    bench.click(row_of(&bench, last));
+    assert_eq!(shared.lock().unwrap().picked, Some(last));
+
+    // 3. A sheet folded by its triangle keeps its place, and the next one comes under it.
+    let end = row_of(&bench, last);
+    bench.wheel(end, [0.0, f64::from(1_000 - full as u32 / 2) * ROW]);
+    let view = whole(&shared, &mut bench, full);
+    let sheet = |at: u32| shared.lock().unwrap().at(at);
+    let own = view.clone().find(|at| sheet(*at).1 == 0).expect("a sheet");
+    let (folded, _) = sheet(own);
+    let triangle =
+        |bench: &Bench, sheet: u32| one(&bench.find("plan.fold", &json!({ "sheet": sheet })));
+    bench.click(triangle(&bench, folded));
+    let after = whole(&shared, &mut bench, full);
+    assert_eq!((after.start, sheet(own)), (view.start, (folded, 0)));
+    assert_eq!(sheet(own + 1), (folded + 1, 0));
+    row_of(&bench, (folded + 1, 0));
+
+    // 4. At the end all are folded: the last sheets, and no row is asked past them.
+    let row = row_of(&bench, (folded, 0));
+    bench.wheel(row, [0.0, -20_000_000.0]);
+    let fold = |plan: &mut Plan, open: bool| {
+        plan.open = open;
+        plan.turned.clear();
+    };
+    change(&shared, &mut bench, |plan| fold(plan, false));
+    assert_eq!(whole(&shared, &mut bench, full).end, 1_000);
+    assert_eq!(bench.message(), None);
+
+    // 5. Another list begins at its top.
+    change(&shared, &mut bench, |plan| {
+        fold(plan, true);
+        plan.list = "other";
+    });
+    assert_eq!(whole(&shared, &mut bench, full).start, 0);
+
+    // 6. A triangle held, its row scrolled away and back, and let go.
+    change(&shared, &mut bench, |plan| {
+        plan.turned.extend(0..full as u32 - 3);
+    });
+    let low = full as u32 - 4;
+    let held = triangle(&bench, low);
+    bench.hold(held, Button::Primary, false);
+    let turned = shared.lock().unwrap().turned.clone();
+    for by in [-10.0, 10.0] {
+        bench.wheel(held, [0.0, by * ROW]);
+    }
+    bench.let_go(held, Button::Primary, false);
+    let mut now = turned;
+    now.remove(&low);
+    assert_eq!(shared.lock().unwrap().turned, now, "folded once");
+    assert_eq!(whole(&shared, &mut bench, full).start, 0);
+
+    // 7. A second line above the list.
+    change(&shared, &mut bench, |plan| plan.lines = 2);
+    assert_eq!(whole(&shared, &mut bench, full - 1).start, 0);
+
+    // 8. A list without `tree`: Tab goes on from the row in view last, and Enter runs its command.
+    let focus_next = |bench: &mut Bench| {
+        change(&shared, bench, |plan| {
+            fold(plan, true);
+            plan.flat = true;
+        });
+        let view = whole(&shared, bench, full - 1);
+        let (next, near) = {
+            let plan = shared.lock().unwrap();
+            (plan.at(view.end), plan.at(view.end - 1))
+        };
+        bench.click_by(row_of(bench, near), Button::Secondary, false);
+        assert_eq!(picks(bench), []);
+        bench.key(Key::Tab);
+        let view = whole(&shared, bench, full - 1);
+        assert_eq!(shared.lock().unwrap().at(view.end - 1), next);
+        bench.key(Key::Enter);
+        assert_eq!(picks(bench), [next]);
+        next
+    };
+    let (own, part) = focus_next(&mut bench);
+    assert!(part > 0, "its sheet's own row stands above it");
+    bench.run("plan.fold", json!({ "sheet": own }));
+    bench.key(Key::Enter);
+    assert_eq!(picks(&mut bench), [], "no other row's");
+
+    // 9. A row brought into view, the focus where it was.
+    let next = focus_next(&mut bench);
+    let show = |row: u32, request: u32| Some(wire::ShowRow { row, request });
+    change(&shared, &mut bench, |plan| plan.show = show(250_000, 1));
+    let view = whole(&shared, &mut bench, full - 1);
+    in_middle(250_000, &view);
+    bench.key(Key::Enter);
+    assert_eq!(picks(&mut bench), [next]);
+    assert_eq!(whole(&shared, &mut bench, full - 1), view);
+
+    let row = row_of(&bench, sheet(250_000));
+    bench.wheel(row, [0.0, 40.0 * ROW]);
+    let view = whole(&shared, &mut bench, full - 1);
+    assert!(view.end < 250_000, "{view:?}");
+    change(&shared, &mut bench, |_| {});
+    assert_eq!(whole(&shared, &mut bench, full - 1), view, "the same pair");
+    change(&shared, &mut bench, |plan| {
+        plan.show = show(view.start + 3, 2)
+    });
+    assert_eq!(whole(&shared, &mut bench, full - 1), view, "whole in view");
+    change(&shared, &mut bench, |plan| plan.show = show(9_000_000, 3));
+    assert_eq!(whole(&shared, &mut bench, full - 1).end, 500_000);
+
+    change(&shared, &mut bench, |plan| fold(plan, false));
+    change(&shared, &mut bench, |plan| {
+        fold(plan, true);
+        plan.show = show(300_000, 4);
+    });
+    in_middle(300_000, &whole(&shared, &mut bench, full - 1));
+
+    change(&shared, &mut bench, |plan| fold(plan, false));
+    drawer(&mut bench, false);
+    fold(&mut shared.lock().unwrap(), true);
+    drawer(&mut bench, true);
+    in_middle(300_000, &whole(&shared, &mut bench, full - 1));
+
+    change(&shared, &mut bench, |plan| {
+        plan.list = "third";
+        plan.show = show(200_000, 5);
+    });
+    in_middle(200_000, &whole(&shared, &mut bench, full - 1));
+}
+
+/// The rows picked since the last question.
+fn picks(bench: &mut Bench) -> Vec<Of> {
+    let ran = way(bench).into_iter().filter(|(id, _)| id == "plan.pick");
+    ran.map(|(_, of)| of).collect()
+}
+
+/// rows that are late come when the module's job has brought them, with no event of the
+/// person; a late one takes the focus and hands it to the row that comes in its place. The list is
+/// the drawer's whole content, which is not made anew when rows come.
+#[test]
+fn late_rows_come_by_themselves() {
+    let (shared, mut bench) = planned(Plan {
+        lines: 0,
+        flat: true,
+        late: Some(0),
+        ..Plan::new(1_000)
+    });
+    assert_eq!(bench.find("plan.pick", &is((0, 0))), []);
+    let brings = |bench: &mut Bench, before: u32| {
+        shared.lock().unwrap().brings = Some(before);
+        bench.settle();
+    };
+    brings(&mut bench, 6);
+    let upper = row_of(&bench, (0, 5));
+    assert_eq!(bench.find("plan.pick", &is((0, 6))), []);
+
+    // On from the last of them to a late one, which runs nothing.
+    bench.click_by(upper, Button::Secondary, false);
+    bench.key(Key::Tab);
+    bench.key(Key::Enter);
+    assert_eq!(picks(&mut bench), []);
+
+    // Its place out of view, the pointer over another late one, 12 rows on.
+    bench.wheel(upper, [0.0, -12.0 * ROW]);
+    bench.ran();
+    brings(&mut bench, u32::MAX);
+    let enter = "plan.enter".to_string();
+    assert_eq!(way(&mut bench), [(enter, (0, 17))]);
+    let view = in_view(&shared, &mut bench);
+    assert!(!view.contains(&6) && view.contains(&17), "{view:?}");
+    bench.key(Key::Enter);
+    assert_eq!(picks(&mut bench), [(0, 6)]);
 }

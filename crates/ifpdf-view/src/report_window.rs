@@ -10,37 +10,40 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ifpdf_view_commands::log_rows::EVERY;
+use ifpdf_view_commands::problem::listener::Lines;
 use ifpdf_view_commands::problem::{
     self, Pdf, REPORT_EDIT, REPORT_PICTURE, REPORT_RETAKE, REPORT_SAVE, REPORT_SEND, REPORT_STOP,
     ReportFile, ReportKind, limits,
 };
-use ifpdf_view_commands::{Error, Invocation, Language, Session, TextKey, Texts, units};
+use ifpdf_view_commands::{Error, Invocation, Language, Session, Text, TextKey, Texts, units};
 use masonry::accesskit::{Node, Role};
 use masonry::app::RenderRoot;
 use masonry::core::{
-    AccessCtx, ChildrenIds, CollectionWidget, ErasedAction, LayoutCtx, MeasureCtx, NewWidget,
-    PaintCtx, PropertiesMut, PropertiesRef, RegisterCtx, StyleProperty, Update, UpdateCtx, Widget,
-    WidgetId, WidgetPod, WidgetTag,
+    AccessCtx, BrushIndex, ChildrenIds, CollectionWidget, ErasedAction, LayoutCtx, MeasureCtx,
+    NewWidget, PaintCtx, PropertiesMut, PropertiesRef, RegisterCtx, StyleProperty, StyleSet,
+    Update, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod, WidgetTag, render_text,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, Point, Size};
-use masonry::layout::{AsUnit, LenReq, Length};
-use masonry::parley::OverflowWrap;
+use masonry::kurbo::{Affine, Axis, Point, Size};
+use masonry::layout::{AsUnit, LayoutSize, LenReq, Length, SizeDef};
+use masonry::parley::{FontContext, Layout, LayoutContext, OverflowWrap};
 use masonry::peniko::{Blob, Color, ImageAlphaType, ImageData, ImageFormat};
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{Background, ContentColor, Gap, LineBreaking, Padding};
-use masonry::theme::{TEXT_COLOR, ZYNC_800};
+use masonry::theme::{self, TEXT_COLOR, ZYNC_800};
 use masonry::widgets::{
     Button, ButtonPress, CheckboxToggled, Flex, Image, InsertNewline, Label, SizedBox, TextAction,
     TextArea, TextInput,
 };
 use serde_json::{Value, json};
 
-use crate::about_window::Link;
+use crate::about_window;
 use crate::content::{self, SECONDARY};
 use crate::frame::HAIRLINE;
 use crate::view::Tree;
 use crate::widgets::choice::Choice;
+use crate::widgets::elided::lay_text;
+use crate::widgets::link::Link;
 use crate::widgets::scroll::Scroll;
 
 /// The window's size in logical pixels, and its least.
@@ -62,6 +65,9 @@ const THUMBNAIL: f64 = 160.0;
 /// The gap between the two paragraphs of the terms.
 const PARAGRAPHS: f64 = 8.0;
 const TEXT_SIZE: f32 = 13.0;
+/// The rows of a program's line at most: the footer does not scroll, so what it takes it takes from
+/// the form.
+const LINE_ROWS: usize = 2;
 /// A file the report service takes at most.
 const PDF_MOST: u64 = 2_147_483_648;
 
@@ -133,6 +139,8 @@ pub(crate) struct Model {
     pub(crate) saved: Option<Result<String, Error>>,
     /// The service has the draft as it is: no Send until it changes.
     pub(crate) taken: bool,
+    /// The lines of the program built on View, whole as the session gives them.
+    pub(crate) lines: Lines,
     pub(crate) language: Language,
 }
 
@@ -145,8 +153,21 @@ enum Bound {
     Toggle(&'static str),
     /// An address for the browser.
     Browse(String),
+    /// The address of a report for the browser: it opens the report, so no error names it.
+    Report(String),
     /// Text for the clipboard.
     Copy(String),
+}
+
+/// The widgets a change of the program's values alone edits in place ([`in_place`]), by their ids:
+/// made again with the rows, they could keep no tag.
+#[derive(Clone, Copy, Default)]
+struct Kept {
+    /// The program's line over the buttons, and the one under the report's.
+    before: Option<WidgetId>,
+    after: Option<WidgetId>,
+    /// The report's link and its Copy Link.
+    link: Option<(WidgetId, WidgetId)>,
 }
 
 /// The window's own state: its last model, its controls' bindings, the thumbnail shown.
@@ -157,6 +178,7 @@ pub(crate) struct State {
     title: WidgetId,
     description: WidgetId,
     bound: Vec<(WidgetId, Bound)>,
+    kept: Kept,
     file: Option<(PathBuf, u64)>,
     thumbnail: Option<ImageData>,
     /// The field the caret was in last.
@@ -175,8 +197,8 @@ pub(crate) struct State {
 pub(crate) enum Asked {
     /// Run a command.
     Run(Invocation),
-    /// Hand an address to the browser.
-    Browse(String),
+    /// Hand an address to the browser; `error` is to tell where none opens.
+    Browse { address: String, error: Error },
     /// Put the text on the clipboard.
     Copy(String),
     /// Close the window.
@@ -242,6 +264,229 @@ impl Widget for Held {
     fn children_ids(&self) -> ChildrenIds {
         ChildrenIds::from_slice(&[self.child.id()])
     }
+}
+
+/// A line of the program's: two rows of it at most, a longer one ending in "…"; a screen
+/// reader has it whole. With no words it takes no room, nor does the gap over it.
+struct Line {
+    text: String,
+    gap: f64,
+    styles: StyleSet,
+    /// The rows as laid out at a width.
+    laid: Option<(f64, Layout<BrushIndex>)>,
+}
+
+impl Line {
+    fn new(text: String, gap: f64) -> Line {
+        let mut styles = StyleSet::new(TEXT_SIZE);
+        theme::default_text_styles(&mut styles);
+        styles.insert(StyleProperty::FontSize(TEXT_SIZE));
+        styles.insert(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+        Line {
+            text,
+            gap,
+            styles,
+            laid: None,
+        }
+    }
+
+    fn set(this: &mut WidgetMut<'_, Line>, text: String) {
+        if this.widget.text != text {
+            this.widget.text = text;
+            this.widget.laid = None;
+            this.ctx.request_layout();
+            this.ctx.request_accessibility_update();
+        }
+    }
+
+    /// Lays the rows out at `width`; the height with the gap.
+    fn lay(
+        &mut self,
+        (font, layout): (&mut FontContext, &mut LayoutContext<BrushIndex>),
+        width: f64,
+    ) -> f64 {
+        if self.text.is_empty() {
+            return 0.0;
+        }
+        if self.laid.as_ref().is_none_or(|(at, _)| *at != width) {
+            let broken = width.is_finite().then_some(width as f32);
+            let mut lay = |text: &str| lay_text(font, layout, &self.styles, text, broken);
+            let mut laid = lay(&self.text);
+            if laid.len() > LINE_ROWS {
+                // The longest start of the words, at a character boundary, that fits with "…".
+                let ends: Vec<usize> = self.text.char_indices().map(|(at, _)| at).collect();
+                let (mut low, mut high) = (0, ends.len().saturating_sub(1));
+                laid = lay("…");
+                while low < high {
+                    let mid = (low + high).div_ceil(2);
+                    let end = ends.get(mid).copied().unwrap_or_default();
+                    let start = self.text.get(..end).unwrap_or_default().trim_end();
+                    let tried = lay(&format!("{start}…"));
+                    if tried.len() <= LINE_ROWS {
+                        laid = tried;
+                        low = mid;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+            }
+            self.laid = Some((width, laid));
+        }
+        let rows = self.laid.as_ref();
+        self.gap + rows.map_or(0.0, |(_, laid)| f64::from(laid.height()))
+    }
+}
+
+impl Widget for Line {
+    type Action = masonry::core::NoAction;
+
+    fn register_children(&mut self, _: &mut RegisterCtx<'_>) {}
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        cross_length: Option<Length>,
+    ) -> Length {
+        if axis == Axis::Vertical {
+            let width = cross_length.map_or(f64::INFINITY, |width| width.get());
+            return self.lay(ctx.text_contexts(), width).px();
+        }
+        let (font, layout) = ctx.text_contexts();
+        let whole = lay_text(font, layout, &self.styles, &self.text, None);
+        let whole = f64::from(whole.width()).ceil();
+        match len_req {
+            LenReq::MinContent => 0.0,
+            LenReq::MaxContent => whole,
+            LenReq::FitContent(space) => whole.min(space.get()),
+        }
+        .px()
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _: &PropertiesRef<'_>, size: Size) {
+        self.lay(ctx.text_contexts(), size.width);
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, painter: &mut Painter<'_>) {
+        if let Some((_, laid)) = &self.laid {
+            let at = Affine::translate((0.0, self.gap));
+            render_text(painter, at, laid, &[TEXT_COLOR.into()], true);
+        }
+    }
+
+    fn accessibility_role(&self) -> Role {
+        match self.text.is_empty() {
+            true => Role::GenericContainer,
+            false => Role::Label,
+        }
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        if !self.text.is_empty() {
+            node.set_value(self.text.clone());
+        }
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::new()
+    }
+}
+
+/// The gaps of the row of a report's link: before it, and before Copy Link after it.
+const LINK_GAPS: (f64, f64) = (24.0, 10.0);
+
+/// The row of a report's private link the browser opens: its name and Copy Link at their own
+/// widths, between them the link at its own or, where it is less, at what they leave, the button
+/// right after it. The toolkit's row gives a child that narrows its whole share.
+struct Status {
+    name: WidgetPod<Label>,
+    link: WidgetPod<Link>,
+    copy: WidgetPod<Button>,
+}
+
+impl Widget for Status {
+    type Action = masonry::core::NoAction;
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.name);
+        ctx.register_child(&mut self.link);
+        ctx.register_child(&mut self.copy);
+    }
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        _: Option<Length>,
+    ) -> Length {
+        let (own, room) = (LenReq::MaxContent.into(), LayoutSize::default());
+        let lengths = [
+            ctx.compute_length(&mut self.name, own, room, axis, None),
+            ctx.compute_length(&mut self.link, own, room, axis, None),
+            ctx.compute_length(&mut self.copy, own, room, axis, None),
+        ]
+        .map(|length| length.get());
+        if axis == Axis::Vertical {
+            return lengths.into_iter().fold(0.0, f64::max).px();
+        }
+        let whole = lengths.iter().sum::<f64>() + LINK_GAPS.0 + LINK_GAPS.1;
+        match len_req {
+            LenReq::FitContent(space) => whole.min(space.get()),
+            LenReq::MinContent | LenReq::MaxContent => whole,
+        }
+        .px()
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _: &PropertiesRef<'_>, size: Size) {
+        let (fit, room) = (SizeDef::fit(size), size.into());
+        let name = ctx.compute_size(&mut self.name, fit, room);
+        let copy = ctx.compute_size(&mut self.copy, fit, room);
+        let left = size.width - name.width - copy.width - LINK_GAPS.0 - LINK_GAPS.1;
+        let left = SizeDef::fit(Size::new(left.max(0.0), size.height));
+        let link = ctx.compute_size(&mut self.link, left, room);
+        ctx.run_layout(&mut self.name, name);
+        ctx.run_layout(&mut self.link, link);
+        ctx.run_layout(&mut self.copy, copy);
+        let at = |x: f64, of: Size| Point::new(x, (size.height - of.height) / 2.0);
+        ctx.place_child(&mut self.name, at(0.0, name));
+        let x = name.width + LINK_GAPS.0;
+        ctx.place_child(&mut self.link, at(x, link));
+        ctx.place_child(&mut self.copy, at(x + link.width + LINK_GAPS.1, copy));
+        ctx.derive_baselines(&self.name);
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::GenericContainer
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.name.id(), self.link.id(), self.copy.id()])
+    }
+}
+
+/// The words of a program's `line` as the window shows them, on one line; a blank one is none.
+fn words_of(texts: &Texts, language: &Language, line: Option<&Text>) -> String {
+    let words = line.map(|line| one_line(&content::text_in(texts, language, line)));
+    (words.filter(|words| !words.trim().is_empty())).unwrap_or_default()
+}
+
+/// The program's `line` laid with `gap` over it, its id kept in `kept`; with no line, its place.
+fn program_line(
+    (texts, language): (&Texts, &Language),
+    (line, gap): (Option<&Text>, f64),
+    kept: &mut Option<WidgetId>,
+) -> NewWidget<dyn Widget> {
+    let line = NewWidget::new(Line::new(words_of(texts, language, line), gap));
+    *kept = Some(line.id());
+    line.erased()
 }
 
 /// `words` on one line, for the title: each run of line breaks and tabs is one space.
@@ -357,7 +602,7 @@ fn linked(
     address: String,
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
-    let link = NewWidget::new(Link::new(&address, address.clone()));
+    let link = NewWidget::new(about_window::Link::new(&address, address.clone()));
     bound.push((link.id(), Bound::Browse(address)));
     let line = Flex::row()
         .with_fixed(label(words, SECONDARY))
@@ -424,6 +669,7 @@ pub(crate) fn root(model: &Model, texts: &Texts, now: Instant) -> (NewWidget<Roo
         title: title_id,
         description: description_id,
         bound: Vec::new(),
+        kept: Kept::default(),
         file: None,
         thumbnail: None,
         last: Cell::new(None),
@@ -503,6 +749,7 @@ pub(crate) fn model(
         late: draft.late.clone(),
         saved: draft.saved.clone(),
         taken: draft.taken(),
+        lines: session.report_lines(),
         language: session.language(),
     }
 }
@@ -574,9 +821,14 @@ pub(crate) fn show(
         });
     }
     tree.edit(KIND, |mut kind| kind.ctx.set_disabled(model.busy));
-    if state.shown.as_ref() != Some(&model) {
+    let shown = state.shown.as_ref().filter(|shown| **shown != model);
+    if shown.is_some_and(|shown| programs_alone(shown, &model)) {
+        in_place(tree, state, &model, texts);
+    } else if state.shown.as_ref() != Some(&model) {
         let mut bound = Vec::new();
-        let (rows, footer) = lower(&model, state.thumbnail.as_ref(), texts, &mut bound);
+        let mut kept = Kept::default();
+        let thumbnail = state.thumbnail.as_ref();
+        let (rows, footer) = lower(&model, thumbnail, texts, (&mut bound, &mut kept));
         for (tag, rows) in [(LOWER, rows), (FOOTER, footer)] {
             tree.edit(tag, |mut column| {
                 Flex::clear(&mut column);
@@ -586,6 +838,7 @@ pub(crate) fn show(
             });
         }
         state.bound = bound;
+        state.kept = kept;
     }
     // The form came back after a report was sent: the caret is in Title again.
     if cleared(&model) && state.shown.as_ref().is_some_and(|shown| !cleared(shown)) {
@@ -600,6 +853,65 @@ pub(crate) fn show(
     state.retaken = (state.retaken || retake) && !model.shot;
     state.shown = Some(model);
     retake.then(|| bare(REPORT_RETAKE.as_str()))
+}
+
+/// The number and the link of the report `model` shows, where it is the browser's.
+fn report_link(model: &mut Model) -> Option<(u64, &mut String)> {
+    match (&mut model.state, &mut model.late) {
+        (
+            problem::State::Sent {
+                number,
+                link,
+                opens: true,
+            },
+            _,
+        ) => Some((*number, link)),
+        (_, Some(late)) if late.opens => Some((late.number, &mut late.link)),
+        _ => None,
+    }
+}
+
+/// Whether `new` differs from `old` by the program's values alone: its lines, and the address in
+/// the link's place of the same report. They come at any moment, so they make no control anew: a
+/// press or the focus on one would be lost.
+fn programs_alone(old: &Model, new: &Model) -> bool {
+    let mut old = old.clone();
+    let mut new = new.clone();
+    old.lines.clone_from(&new.lines);
+    if let (Some((was, link)), Some((is, address))) = (report_link(&mut old), report_link(&mut new))
+        && was == is
+    {
+        link.clone_from(address);
+    }
+    old == new
+}
+
+/// The program's values of `model` put into the widgets that show them ([`Kept`]).
+fn in_place(tree: &mut impl Tree, state: &mut State, model: &Model, texts: &Texts) {
+    let Kept {
+        before,
+        after,
+        link,
+    } = state.kept;
+    for (id, line) in [(before, &model.lines.before), (after, &model.lines.after)] {
+        if let Some(id) = id {
+            let words = words_of(texts, &model.language, line.as_ref());
+            tree.edit_id(id, |mut line| Line::set(&mut line.downcast(), words));
+        }
+    }
+    let mut model = model.clone();
+    if let (Some((link, copy)), Some((_, address))) = (link, report_link(&mut model)) {
+        tree.edit_id(link, |mut link| {
+            Link::set(&mut link.downcast(), address.clone(), address.clone());
+        });
+        for (id, bound) in &mut state.bound {
+            match bound {
+                Bound::Report(old) if *id == link => old.clone_from(address),
+                Bound::Copy(old) if *id == copy => old.clone_from(address),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Whether the draft was cleared for the next report: sent, with its PDF settled.
@@ -639,26 +951,31 @@ fn status(
     (link, opens): (&String, bool),
     texts: &Texts,
     language: &Language,
-    bound: &mut Vec<(WidgetId, Bound)>,
+    (bound, kept): (&mut Vec<(WidgetId, Bound)>, &mut Kept),
 ) -> NewWidget<dyn Widget> {
     let say = |id: &str| say(texts, language, id, &[]);
-    let mut status = Flex::row()
-        .with_fixed(label(say("report-status"), TEXT_COLOR))
-        .with_fixed_spacer(4.px());
-    status = if opens {
-        let shown = NewWidget::new(Link::new(link, link.clone()));
-        bound.push((shown.id(), Bound::Browse(link.clone())));
-        status.with_fixed(shown)
-    } else {
-        status.with(label(link.clone(), TEXT_COLOR), 1.0)
+    let name = label(say("report-status"), TEXT_COLOR);
+    let copy = button(say("report-copy-link"), true);
+    bound.push((copy.id(), Bound::Copy(link.clone())));
+    if !opens {
+        kept.link = None;
+        let status = Flex::row()
+            .with_fixed(name)
+            .with_fixed_spacer(4.px())
+            .with(label(link.clone(), TEXT_COLOR), 1.0)
+            .with_fixed(copy);
+        return NewWidget::new(status).erased();
+    }
+    let shown = Link::new(link.clone(), link.clone()).with_size(TEXT_SIZE);
+    // As the About window's link has it.
+    let shown = NewWidget::new(shown).with_props(Padding::from_vh(2.px(), 5.px()));
+    bound.push((shown.id(), Bound::Report(link.clone())));
+    kept.link = Some((shown.id(), copy.id()));
+    let status = Status {
+        name: name.to_pod(),
+        link: shown.to_pod(),
+        copy: copy.to_pod(),
     };
-    // No spacer before the button: the row in Russian has no room for it beside the bar.
-    let status = add_button(
-        status,
-        (say("report-copy-link"), true),
-        Bound::Copy(link.clone()),
-        bound,
-    );
     NewWidget::new(status).erased()
 }
 
@@ -666,12 +983,12 @@ fn status(
 type Rows = Vec<NewWidget<dyn Widget>>;
 
 /// The rows under the texts and those of the footer, made for `model`; each control's binding
-/// into `bound`.
+/// into `bound`, the ids of what the program's values change into `kept`.
 fn lower(
     model: &Model,
     thumbnail: Option<&ImageData>,
     texts: &Texts,
-    bound: &mut Vec<(WidgetId, Bound)>,
+    (bound, kept): (&mut Vec<(WidgetId, Bound)>, &mut Kept),
 ) -> (Rows, Rows) {
     let language = &model.language;
     let say = |id: &str, args: &[(&'static str, String)]| say(texts, language, id, args);
@@ -806,7 +1123,10 @@ fn lower(
             &[("number", late.number.to_string())],
         );
         lines.push(label(line, TEXT_COLOR).erased());
-        lines.push(status((&late.link, late.opens), texts, language, bound));
+        let after = (model.lines.after.as_ref(), 0.0);
+        lines.push(program_line((texts, language), after, &mut kept.after));
+        let link = (&late.link, late.opens);
+        lines.push(status(link, texts, language, (bound, kept)));
         if model.pdf == Pdf::Canceled {
             lines.push(label(say("report-pdf-canceled", &[]), TEXT_COLOR).erased());
         }
@@ -837,7 +1157,9 @@ fn lower(
         } => {
             let line = say("report-sent", &[("number", number.to_string())]);
             rows.push(label(line, TEXT_COLOR).erased());
-            rows.push(status((link, *opens), texts, language, bound));
+            let after = (model.lines.after.as_ref(), 0.0);
+            rows.push(program_line((texts, language), after, &mut kept.after));
+            rows.push(status((link, *opens), texts, language, (bound, kept)));
             let (line, buttons): (Option<String>, Vec<(&str, &str)>) = match &model.pdf {
                 Pdf::None => (None, Vec::new()),
                 Pdf::Uploading { part, parts } => {
@@ -912,6 +1234,12 @@ fn lower(
         footer.push(label(say("report-terms-rights", &[]), SECONDARY).erased());
         footer.push(NewWidget::new(SizedBox::empty().height(PARAGRAPHS.px())).erased());
         footer.push(label(say("report-terms-data", &[]), SECONDARY).erased());
+        // The program's word before a sending: only where there is one to come, by the service,
+        // of a draft it has not already.
+        if model.service && !model.taken {
+            let before = (model.lines.before.as_ref(), GAP);
+            footer.push(program_line((texts, language), before, &mut kept.before));
+        }
         footer.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
     }
 
@@ -1011,7 +1339,14 @@ pub(crate) fn act(state: &State, (widget, action): (WidgetId, &ErasedAction)) ->
                 state.asked.set(run.id == REPORT_SEND.as_str());
                 Some(Asked::Run(run.clone()))
             }
-            Bound::Browse(address) => Some(Asked::Browse(address.clone())),
+            Bound::Browse(address) => Some(Asked::Browse {
+                address: address.clone(),
+                error: crate::app::not_browsed(address),
+            }),
+            Bound::Report(address) => Some(Asked::Browse {
+                address: address.clone(),
+                error: Error::new("browser.report"),
+            }),
             Bound::Copy(text) => Some(Asked::Copy(text.clone())),
             Bound::Toggle(_) => None,
         },
@@ -1048,8 +1383,11 @@ pub(crate) fn facts(about: &crate::about_window::About) -> (String, String) {
 mod tests {
     use std::time::Instant;
 
+    use ifpdf_view_commands::problem::listener::{Lines, Listener};
     use ifpdf_view_commands::problem::{Late, Pdf, ReportKind, State as Sending};
-    use ifpdf_view_commands::{Error, Invocation, Language, Registrar, Texts, ViewExtension};
+    use ifpdf_view_commands::{
+        Error, Invocation, Language, Registrar, Session, Text, Texts, ViewExtension,
+    };
     use masonry::accesskit::{Action, ActionRequest, TreeId};
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
     use masonry::core::{
@@ -1064,13 +1402,25 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        Asked, Bound, DESCRIPTION_AREA, DESCRIPTION_FIELD, DESCRIPTION_SCROLL, File, MIN_SIZE,
-        Model, ROOT, Root, SIZE, State, TITLE_AREA, act, root, show, thumbnail,
+        Asked, Bound, DESCRIPTION_AREA, DESCRIPTION_FIELD, DESCRIPTION_SCROLL, File, Line,
+        MIN_SIZE, Model, ROOT, Root, SIZE, State, TITLE_AREA, act, root, show, thumbnail,
     };
     use crate::settings_window::WINDOW;
+    use crate::widgets::link::Link;
     use crate::widgets::scroll::clear_of_bar;
 
     const LINK: &str = "https://report.ifpdf.app/r/1003-k7x2";
+    /// A link as long as a real one, a key of 128 bits at its end.
+    const LONG: &str = "https://report.ifpdf.app/r/1003-k7x2k7x2k7x2k7x2k7x2k7";
+
+    /// A line of the program's of far over two rows.
+    fn long(what: &str) -> String {
+        format!("{what}: a line of the program that goes on and on. ").repeat(12)
+    }
+
+    fn plain(words: &str) -> Option<Text> {
+        Some(Text::Plain(words.to_string()))
+    }
 
     fn registrar() -> Registrar {
         let mut registrar = Registrar::new();
@@ -1127,6 +1477,7 @@ mod tests {
             late: None,
             saved: None,
             taken: false,
+            lines: Lines::default(),
             language,
         }
     }
@@ -1172,6 +1523,14 @@ mod tests {
             f: impl FnOnce(WidgetMut<'_, W>) -> R,
         ) -> R {
             self.edit_widget(tag, f)
+        }
+
+        fn edit_id<R>(
+            &mut self,
+            id: WidgetId,
+            f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
+        ) -> Option<R> {
+            (self.render_root().has_widget(id)).then(|| self.edit_widget_with_id(id, f))
         }
 
         fn focus_text(&mut self, id: WidgetId) -> bool {
@@ -1224,6 +1583,32 @@ mod tests {
         assert_render_snapshot!(second.harness, "report_window_2_sent");
         let mut third = bench(bare(Language::RUSSIAN), None);
         assert_render_snapshot!(third.harness, "report_window_3_bare");
+        // a program's line before a sending; its line after it, and its own address.
+        let model = Model {
+            lines: Lines {
+                before: plain(
+                    "Строка программы перед отправкой отчёта, над кнопками окна. Она может занять и две строки, как эта.",
+                ),
+                after: None,
+            },
+            ..full(Language::RUSSIAN, &shot)
+        };
+        let mut fifth = bench(model, Some(&shot));
+        assert_render_snapshot!(fifth.harness, "report_window_5_line_before");
+        let model = Model {
+            state: Sending::Sent {
+                number: 1003,
+                link: "https://ifpdf.app/r/1003".to_string(),
+                opens: true,
+            },
+            lines: Lines {
+                before: None,
+                after: plain("Строка программы об отправленном отчёте."),
+            },
+            ..sent(Language::RUSSIAN, &shot, true)
+        };
+        let mut sixth = bench(model, Some(&shot));
+        assert_render_snapshot!(sixth.harness, "report_window_6_line_after");
     }
 
     /// the window at its least size with three pictures after a sending that failed, in
@@ -1264,11 +1649,22 @@ mod tests {
         model
     }
 
-    /// Every label of the window in the order of its tree, with its box.
+    /// Every label of the window in the order of its tree, with its box; a line of the program's
+    /// whole, an empty one passed over.
     fn labels(bench: &Bench) -> Vec<(String, Rect)> {
         fn walk(widget: WidgetRef<'_, dyn Widget>, found: &mut Vec<(String, Rect)>) {
             if let Some(label) = widget.downcast::<Label>() {
                 let text = label.inner().text().to_string();
+                found.push((text, widget.ctx().bounding_box()));
+            }
+            if let Some(line) = widget.downcast::<Line>()
+                && !line.inner().text.is_empty()
+            {
+                let text = line.inner().text.clone();
+                found.push((text, widget.ctx().bounding_box()));
+            }
+            if let Some(link) = widget.downcast::<Link>() {
+                let text = link.inner().text().to_string();
                 found.push((text, widget.ctx().bounding_box()));
             }
             for child in widget.children() {
@@ -1283,7 +1679,9 @@ mod tests {
 
     /// the terms of sending stand whole under the scrolled rows and over the buttons, read
     /// before them, at the least size with the fullest contents and in every state up to Sent, with
-    /// a service and without; after it they are gone.
+    /// a service and without; after it they are gone. a program's line before stands
+    /// between them and the buttons where a sending may come, its line after in sight of a report
+    /// Stop came too late for; both take two rows at most, so the form keeps its room.
     #[test]
     fn the_terms_stand_beside_send() {
         let shot = picture();
@@ -1293,7 +1691,14 @@ mod tests {
             let terms = ["report-terms-rights", "report-terms-data"]
                 .map(|id| super::say(texts, &language, id, &[]));
             let save = super::say(texts, &language, "report-save", &[]);
-            let fullest = fullest(language.clone(), &shot);
+            let lines = Lines {
+                before: plain(&long("Before")),
+                after: plain(&long("After")),
+            };
+            let fullest = Model {
+                lines: lines.clone(),
+                ..fullest(language.clone(), &shot)
+            };
             let sending = Model {
                 busy: true,
                 state: Sending::Sending,
@@ -1312,8 +1717,25 @@ mod tests {
                 saved: Some(Ok("report.zip".to_string())),
                 ..fullest.clone()
             };
-            for model in [idle, fullest, sending, saved, by_hand] {
-                let state = model.state.clone();
+            // The fullest footer: the number of a stopped sending, its PDF canceled, the zip saved.
+            let late = Model {
+                attach: true,
+                pdf: Pdf::Canceled,
+                late: Some(Late {
+                    number: 1003,
+                    link: LONG.to_string(),
+                    opens: true,
+                }),
+                ..saved.clone()
+            };
+            let taken = Model {
+                taken: true,
+                ..late.clone()
+            };
+            for model in [idle, fullest, sending, saved, by_hand, late, taken] {
+                let state = (model.state.clone(), model.late.is_some(), model.taken);
+                let before = model.service && !model.taken;
+                let after = model.late.is_some();
                 let bench = high(model, Some(&shot), MIN_SIZE);
                 let found = labels(&bench);
                 let at = |text: &String| {
@@ -1333,13 +1755,37 @@ mod tests {
                     assert!(place.x1 <= MIN_SIZE.0, "{state:?}: {place} is cut");
                 }
                 assert!(boxes[0].y1 <= boxes[1].y0 && boxes[1].y1 <= boxes[2].y0);
+                for (what, shown) in [("Before", before), ("After", after)] {
+                    let line = found.iter().position(|(label, _)| *label == long(what));
+                    assert_eq!(line.is_some(), shown, "{state:?}: {what}");
+                    let Some(at) = line else { continue };
+                    let place = found[at].1;
+                    assert!(
+                        place.y0 >= scrolled.y1 && place.y1 <= boxes[2].y0,
+                        "{state:?}: {what} at {place}"
+                    );
+                    if what == "Before" {
+                        assert!(second < at && at < button, "{state:?}: the order read");
+                        assert!(place.y0 >= boxes[1].y1, "{state:?}: {place}");
+                    }
+                }
+                let title = bench.harness.get_widget(super::TITLE).ctx().bounding_box();
+                assert!(
+                    scrolled.height() >= title.height(),
+                    "{state:?}: {scrolled} is left for the rows"
+                );
             }
-            let sent = high(sent(language.clone(), &shot, true), Some(&shot), MIN_SIZE);
+            let sent = Model {
+                lines,
+                ..sent(language.clone(), &shot, true)
+            };
+            let sent = high(sent, Some(&shot), MIN_SIZE);
             let found = labels(&sent);
             assert!(
-                !found.iter().any(|(label, _)| terms.contains(label)),
+                !(found.iter()).any(|(label, _)| terms.contains(label) || *label == long("Before")),
                 "sent"
             );
+            assert!(found.iter().any(|(label, _)| *label == long("After")));
         }
     }
 
@@ -1376,6 +1822,81 @@ mod tests {
         }
     }
 
+    /// what the program gives comes at any moment, so it makes no control anew: the focus
+    /// stays, on Send and on Copy Link, which then give the address the program put in the link's
+    /// place, as the link does; the link is laid out anew. The session's lines are the model's.
+    #[test]
+    fn a_programs_line_makes_no_control_anew() {
+        let render = std::sync::Arc::new(ifpdf_view_drawing::EngineRender);
+        let mut session = Session::new(render);
+        let (listener, _receiver) = Listener::new();
+        listener.before(plain("Before"));
+        let wake = std::sync::Arc::new(|| {});
+        session.set_report_listener(Some(listener), None, wake);
+        let lines = super::model(&session, &mut None, None, None).lines;
+        assert_eq!((lines.before, lines.after), (plain("Before"), None));
+
+        let shot = picture();
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        let ids = |bench: &Bench| -> Vec<WidgetId> {
+            bench.state.bound.iter().map(|(id, _)| *id).collect()
+        };
+        let reads =
+            |bench: &Bench, words: &str| labels(bench).iter().any(|(label, _)| label == words);
+        let idle = full(Language::ENGLISH, &shot);
+        let sent = sent(Language::ENGLISH, &shot, true);
+        for (model, text) in [(idle, "Send"), (sent, "Copy Link")] {
+            let mut bench = bench(model.clone(), Some(&shot));
+            let control = named(&bench, text);
+            bench.harness.render_root().focus_on(Some(control));
+            let made = ids(&bench);
+            for line in [Some("One"), Some("Two"), None] {
+                let lines = Lines {
+                    before: line.and_then(plain),
+                    after: line.and_then(plain),
+                };
+                let model = Model {
+                    lines,
+                    ..model.clone()
+                };
+                let Bench { harness, state } = &mut bench;
+                let _ = show(harness, state, model, Some(&shot), texts);
+                assert_eq!(ids(&bench), made, "{text}: {line:?}");
+                assert_eq!(bench.harness.focused_widget_id(), Some(control), "{text}");
+                for words in ["One", "Two"] {
+                    assert_eq!(reads(&bench, words), line == Some(words), "{text}: {words}");
+                }
+            }
+            let Sending::Sent { number, opens, .. } = model.state else {
+                continue;
+            };
+            let (link, _) = bench.state.kept.link.expect("the link");
+            let wide = box_of(&bench, link).width();
+            let own = "https://ifpdf.app/r/9".to_string();
+            let model = Model {
+                state: Sending::Sent {
+                    number,
+                    link: own.clone(),
+                    opens,
+                },
+                ..model
+            };
+            let Bench { harness, state } = &mut bench;
+            let _ = show(harness, state, model, Some(&shot), texts);
+            assert_eq!(ids(&bench), made, "another address");
+            assert_eq!(bench.harness.focused_widget_id(), Some(control));
+            assert!(box_of(&bench, link).width() < wide, "the shorter address");
+            click(&mut bench, control);
+            assert_eq!(acted(&mut bench), Some(Asked::Copy(own.clone())));
+            click(&mut bench, link);
+            assert_eq!(
+                acted(&mut bench),
+                browses(&own, Error::new("browser.report"))
+            );
+        }
+    }
+
     /// in a window wider than the content a text that wraps has the room of its lines: no row
     /// lies on the next one.
     #[test]
@@ -1393,6 +1914,7 @@ mod tests {
             labels.push(widget);
             labels.iter().any(|label| {
                 (label.downcast::<Label>()).is_some_and(|label| &**label.inner().text() == text)
+                    || (label.downcast::<Link>()).is_some_and(|link| link.inner().text() == text)
             })
         });
         found.unwrap_or_else(|| panic!("no control reads {text}")).0
@@ -1422,6 +1944,11 @@ mod tests {
             id: id.to_string(),
             settings,
         }))
+    }
+
+    fn browses(address: &str, error: Error) -> Option<Asked> {
+        let address = address.to_string();
+        Some(Asked::Browse { address, error })
     }
 
     /// A press of `text`'s key with Primary, by the road of `app.rs`.
@@ -1782,7 +2309,12 @@ mod tests {
         assert_eq!(acted(&mut bench), Some(Asked::Copy(LINK.to_string())));
         let link = named(&bench, LINK);
         click(&mut bench, link);
-        assert_eq!(acted(&mut bench), Some(Asked::Browse(LINK.to_string())));
+        let report = Error::new("browser.report");
+        assert_eq!(acted(&mut bench), browses(LINK, report), "no address told");
+        let privacy = named(&bench, super::PRIVACY);
+        click(&mut bench, privacy);
+        let open = Error::new("browser.open").arg("address", super::PRIVACY);
+        assert_eq!(acted(&mut bench), browses(super::PRIVACY, open));
         // A link of another origin is plain text: no browser.
         let foreign = sent(Language::ENGLISH, &shot, false);
         show(
@@ -1793,7 +2325,7 @@ mod tests {
             texts,
         );
         let browsed = (bench.state.bound.iter())
-            .any(|(_, bound)| matches!(bound, Bound::Browse(address) if address == LINK));
+            .any(|(_, bound)| matches!(bound, Bound::Browse(at) | Bound::Report(at) if at == LINK));
         assert!(!browsed, "a link that does not open asks no browser");
     }
 
@@ -1933,12 +2465,22 @@ mod tests {
     }
 
     /// a sent report's link and Copy Link, the row wider in Russian, stay in the column beside
-    /// the window's bar.
+    /// the window's bar. a link with no room there ends in "…", its tooltip whole, one that
+    /// has it is whole; the focus on it is seen.
     #[test]
     fn a_sent_reports_row_stays_in_its_column() {
+        in_its_column(LONG, true);
+        in_its_column(LINK, false);
+    }
+
+    /// The row of a sent report with `link`, `cut` or whole.
+    fn in_its_column(link: &str, cut: bool) {
         let shot = picture();
-        let model = sent(Language::RUSSIAN, &shot, true);
-        let bench = high(model, Some(&shot), (SIZE.0, MIN_SIZE.1));
+        let mut model = sent(Language::RUSSIAN, &shot, true);
+        if let Sending::Sent { link: shown, .. } = &mut model.state {
+            *shown = link.to_string();
+        }
+        let mut bench = high(model, Some(&shot), (SIZE.0, MIN_SIZE.1));
         clear_of_bar(&bench.harness, ROOT);
         let title = bench.harness.get_widget(super::TITLE).id();
         let column = box_of(&bench, title).x1;
@@ -1951,6 +2493,35 @@ mod tests {
             assert!(
                 right <= column,
                 "{bound:?} ends at {right}, the column at {column}"
+            );
+        }
+        let (id, _) = bench.state.kept.link.expect("the link");
+        {
+            let widget = bench.harness.get_widget_with_id(id);
+            let shown = widget.downcast::<Link>().expect("a link").inner();
+            assert_eq!((shown.is_cut(), shown.tip()), (cut, link));
+        }
+        if !cut {
+            // In sight first, so that the focus alone changes the pixels of the link's box.
+            bench.harness.process_access_event(ActionRequest {
+                action: Action::ScrollIntoView,
+                target_tree: TreeId::ROOT,
+                target_node: id.to_raw().into(),
+                data: None,
+            });
+            let place = box_of(&bench, id);
+            let pixels = |bench: &mut Bench| -> Vec<[u8; 4]> {
+                let image = bench.harness.render();
+                let inside = image
+                    .enumerate_pixels()
+                    .filter(|(x, y, _)| place.contains((f64::from(*x) + 0.5, f64::from(*y) + 0.5)));
+                inside.map(|(_, _, pixel)| pixel.0).collect()
+            };
+            let before = pixels(&mut bench);
+            bench.harness.render_root().focus_on(Some(id));
+            assert!(
+                before != pixels(&mut bench),
+                "the focus on the link is seen"
             );
         }
     }

@@ -4250,6 +4250,162 @@ fn a_hostile_tree_is_refused() {
     assert!(stop.is_some_and(|reason| reason.contains("nodes")));
 }
 
+/// A guest with one panel and in it `content`, whose list's rows are answered by `rows`.
+struct Listing {
+    place: wire::PanelPlace,
+    content: wire::Content,
+    rows: Vec<Option<wire::Content>>,
+}
+
+impl wire::Guest for Listing {
+    fn declare(&self) -> wire::Declaration {
+        let mut declaration = Treeing(Vec::new()).declare();
+        declaration.panels[0].place = self.place.clone();
+        declaration
+    }
+
+    fn handle(
+        &mut self,
+        _reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        Ok(match request {
+            wire::Request::Panel { .. } => wire::Response::Content(Some(self.content.clone())),
+            wire::Request::Rows { .. } => wire::Response::Rows(self.rows.clone()),
+            _ => wire::Response::Done,
+        })
+    }
+}
+
+/// a long list stands once in a panel, a drawer's, as its content or an item of its
+/// top list; its rows are rows, no more than asked, with nothing in them that stands in a panel
+/// alone. Anything else stops the guest; a row not given is late, and that is no fault.
+#[test]
+fn rows_out_of_place_stop_the_guest() {
+    let label = || wire::Content::Label(wire::Text::Plain("n".to_string()));
+    let row_of = |item| wire::Content::Row {
+        items: vec![item],
+        selected: false,
+        dimmed: false,
+        tooltip: None,
+        run: None,
+        context: None,
+        tree: None,
+        hover: None,
+    };
+    let row = || Some(row_of(label()));
+    let list = |id: &str| wire::Content::Rows {
+        id: id.to_string(),
+        count: 9,
+        height: 24.0,
+        show: None,
+    };
+    // The list `l` has places for the rows 2 to 5.
+    let shown = |place, content, rows| {
+        let mut r = view();
+        let guest = Listing {
+            place,
+            content,
+            rows,
+        };
+        register(&mut r, Origin::BuiltIn, Box::new(guest)).expect("the guest registers");
+        let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+        r.give_points(&mut session).expect("the points hold");
+        let window = session.open_window();
+        let asked = 2..5;
+        let near = ifpdf_view_commands::RowsNear {
+            panel: "probe.tree".to_string(),
+            id: "l".to_string(),
+            ranges: vec![asked],
+        };
+        session.set_rows_near(window, near);
+        let panel = r.find_panel("probe.tree").expect("the panel");
+        let content = panel.content(&PanelView::new(&session, window));
+        (content, stopped(&r, "probe"))
+    };
+    let drawer = || wire::PanelPlace::Drawer(wire::Icon::default());
+    let top = |items| wire::Content::List(items);
+
+    let own = Content::Row {
+        items: vec![Content::Label(Text::Plain("n".to_string()))],
+        selected: false,
+        dimmed: false,
+        tooltip: None,
+        run: None,
+        context: None,
+        tree: None,
+        hover: None,
+    };
+    let good = ifpdf_view_commands::PanelRows {
+        panel: "probe.tree".to_string(),
+        id: "l".to_string(),
+        count: 9,
+        height: 24.0,
+        show: None,
+        rows: vec![(2, Some(own)), (3, None), (4, None)],
+    };
+    // The second is late by its `None`, the third by an answer one short.
+    assert_eq!(
+        shown(drawer(), top(vec![label(), list("l")]), vec![row(), None]),
+        (
+            Content::List(vec![
+                Content::Label(Text::Plain("n".to_string())),
+                Content::Rows(good),
+            ]),
+            None
+        )
+    );
+
+    let one = || top(vec![list("l")]);
+    let picture = wire::Content::Navigator;
+    for (what, place, content, rows, reason) in [
+        (
+            "a side section",
+            wire::PanelPlace::Side,
+            one(),
+            vec![],
+            "out of a drawer",
+        ),
+        ("too deep", drawer(), top(vec![one()]), vec![], "deeper"),
+        (
+            "a second",
+            drawer(),
+            top(vec![list("l"), list("m")]),
+            vec![],
+            "two long lists",
+        ),
+        ("too many rows", drawer(), one(), vec![row(); 4], "4 rows"),
+        (
+            "no row",
+            drawer(),
+            one(),
+            vec![Some(label())],
+            "that is none",
+        ),
+        (
+            "a list in a row",
+            drawer(),
+            one(),
+            vec![Some(row_of(list("m")))],
+            "in a row",
+        ),
+        (
+            "the Navigator in a row",
+            drawer(),
+            one(),
+            vec![Some(row_of(picture))],
+            "in a row",
+        ),
+    ] {
+        let (content, stop) = shown(place, content, rows);
+        assert_eq!(content, Content::List(Vec::new()), "{what}");
+        assert!(
+            stop.as_ref().is_some_and(|stop| stop.contains(reason)),
+            "{what}: {stop:?}"
+        );
+    }
+}
+
 /// `Whole` gives the lists View's command
 /// `view.info.whole` shows whole in the window, each list by its own name; none for a window that
 /// does not exist.

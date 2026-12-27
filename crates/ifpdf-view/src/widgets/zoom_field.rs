@@ -172,6 +172,8 @@ pub(crate) struct ZoomField {
     width: f64,
     /// A note's field: the width it wants, which it stands in where its room holds that.
     full: Option<f64>,
+    /// Takes the whole width of its place.
+    filling: bool,
     /// A choice's: the width its widest value asks for, measured once for a list.
     wants: Option<f64>,
     /// The page field's: the digits its width is measured by.
@@ -228,6 +230,12 @@ impl ZoomField {
     /// The field `width` wide, for a tool's bar: a note's and the field of degrees.
     pub(crate) fn wide(mut self, width: f64) -> Self {
         self.width = width;
+        self
+    }
+
+    /// The field as wide as the place it stands in.
+    pub(crate) fn filling(mut self) -> Self {
+        self.filling = true;
         self
     }
 
@@ -365,6 +373,7 @@ impl ZoomField {
             }),
             width: if of == Of::Tool { ENTRY } else { WIDTH },
             full: None,
+            filling: false,
             wants: None,
             digits: None,
             given,
@@ -1033,6 +1042,9 @@ impl Widget for ZoomField {
         }
         if let Some(full) = self.full {
             self.width = full.min(size.width);
+        }
+        if self.filling {
+            self.width = size.width;
         }
         if let Some(input) = &mut self.input {
             ctx.run_layout(input, Size::new(self.width, HEIGHT));

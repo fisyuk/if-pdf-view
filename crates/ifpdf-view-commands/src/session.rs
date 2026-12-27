@@ -138,6 +138,8 @@ pub(crate) mod quality;
 mod remake;
 #[path = "repeat.rs"]
 pub(crate) mod repeat;
+#[path = "rows.rs"]
+pub(crate) mod rows;
 #[path = "schedule.rs"]
 pub(crate) mod schedule;
 #[path = "search.rs"]
@@ -560,6 +562,8 @@ pub struct Session {
     /// How many times a command showed the Settings window, and the tab the last one asked for:
     /// the window's way to pick the tab.
     settings_asked: (u64, Option<crate::SettingsTab>),
+    /// The tab Controls shows the mouse's part, for as long as the program runs.
+    pub(crate) controls_mouse: bool,
     /// The last message an attendant told in a window, and its id: what it may take back while the
     /// window's message is still that one.
     told_by: HashMap<WindowId, (&'static str, Error)>,
@@ -718,6 +722,8 @@ pub struct Session {
     attendance: attend::Attendance,
     /// What the grids of the Pages drawers have in view.
     near: HashMap<WindowId, thumbnails::Near>,
+    /// What the long list of each window's drawer has places for.
+    rows_near: HashMap<WindowId, rows::RowsNear>,
     /// The drawing of the pages in small.
     thumbnailing: thumbnails::Thumbnailing,
     /// The pictures of the panels: their sizes, the workers they are drawn on.
@@ -765,6 +771,7 @@ impl Session {
             registered: Vec::new(),
             gates: HashMap::new(),
             settings_asked: (0, None),
+            controls_mouse: false,
             told_by: HashMap::new(),
             sandbox: None,
             unseen: HashMap::new(),
@@ -835,6 +842,7 @@ impl Session {
             closed_kept: HashSet::new(),
             attendance: attend::Attendance::default(),
             near: HashMap::new(),
+            rows_near: HashMap::new(),
             thumbnailing: thumbnails::Thumbnailing::default(),
             pictures: picture::Pictures::default(),
             panel_windows: Vec::new(),
@@ -2183,6 +2191,7 @@ impl Session {
         self.forget_objects(id);
         self.pictures.forget(id);
         self.near.remove(&id);
+        self.rows_near.remove(&id);
         self.panel_windows.retain(|(window, _)| *window != id);
         self.frames.remove(&id);
         (self.repaired.get_mut())

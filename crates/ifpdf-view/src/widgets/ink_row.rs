@@ -25,7 +25,7 @@ use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::peniko::Color;
 use masonry::properties::ContentColor;
 use masonry::theme::{self, FOCUS_COLOR};
-use masonry::widgets::Label;
+use masonry::widgets::{Label, SizedBox};
 use tracing::{Span, trace_span};
 
 use super::icon::CURRENT;
@@ -163,6 +163,9 @@ pub(crate) struct InkRow {
     grows: bool,
     /// Whether it takes the focus by Tab, and Enter or Space there is a click.
     keys: bool,
+    /// Its index in a long list, and whether it is late there: empty, its items to come.
+    index: Option<u32>,
+    late: bool,
 }
 
 /// Over and under a row's wrapped text: one line of it stands as in a row of [`ROW`].
@@ -187,7 +190,23 @@ impl InkRow {
             hovered: false,
             grows: false,
             keys: false,
+            index: None,
+            late: false,
         }
+    }
+
+    /// An empty row of a long list, its items late.
+    pub(crate) fn late() -> Self {
+        let empty = NewWidget::new(SizedBox::empty()).erased();
+        InkRow {
+            late: true,
+            ..InkRow::new(empty, false, false, false, None)
+        }
+    }
+
+    /// The row is the `index`th of a long list, from 0.
+    pub(crate) fn stand(&mut self, index: u32) {
+        self.index = Some(index);
     }
 
     /// The row is a stop of Tab: Enter, Space and a screen reader's press do there what a click
@@ -366,6 +385,8 @@ impl Widget for InkRow {
     fn accessibility_role(&self) -> Role {
         if self.tree.is_some() {
             Role::TreeItem
+        } else if self.index.is_some() {
+            Role::ListItem
         } else {
             Role::Row
         }
@@ -391,6 +412,12 @@ impl Widget for InkRow {
         }
         if let Some(tooltip) = &self.tooltip {
             node.set_description(tooltip.clone());
+        }
+        if let Some(index) = self.index {
+            node.set_position_in_set(index as usize);
+        }
+        if self.late {
+            node.set_busy();
         }
     }
 

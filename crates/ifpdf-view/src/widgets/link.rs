@@ -8,7 +8,7 @@ use masonry::core::keyboard::{Key, NamedKey};
 use masonry::core::{
     AccessCtx, AccessEvent, BrushIndex, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, PaintCtx,
     PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, StyleProperty,
-    StyleSet, TextEvent, Update, UpdateCtx, Widget, WidgetId, render_text,
+    StyleSet, TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut, render_text,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, BezPath, Point, Size, Stroke};
@@ -53,6 +53,30 @@ impl Link {
             arrow: Point::ORIGIN,
             top: 0.0,
         }
+    }
+
+    /// The link with its words of `size`.
+    pub(crate) fn with_size(mut self, size: f32) -> Link {
+        self.styles.insert(StyleProperty::FontSize(size));
+        self
+    }
+
+    /// The link shows `text` and leads to `tip` from now.
+    pub(crate) fn set(this: &mut WidgetMut<'_, Link>, text: String, tip: String) {
+        if this.widget.text != text {
+            this.widget.text = text;
+            this.widget.whole = None;
+            this.widget.shown = None;
+            this.ctx.request_layout();
+        }
+        this.widget.tip = tip;
+        this.ctx.request_accessibility_update();
+    }
+
+    /// Whether its words end in "…" for want of room.
+    #[cfg(test)]
+    pub(crate) fn is_cut(&self) -> bool {
+        self.shown.is_some()
     }
 
     #[cfg(test)]
@@ -208,7 +232,9 @@ impl Widget for Link {
         ctx.set_baselines(self.top + baseline, self.top + baseline);
         // As the About window's: from 8 above the baseline to 1 under it.
         self.arrow = Point::new(width + ARROW_GAP, self.top + baseline - 8.0);
-        ctx.set_clip_path(size.to_rect());
+        // With the padding, where the focus's edge is drawn.
+        let insets = ctx.border_box_insets();
+        ctx.set_clip_path(size.to_rect() + insets);
     }
 
     fn paint(

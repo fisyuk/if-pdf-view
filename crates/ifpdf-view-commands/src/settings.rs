@@ -644,8 +644,8 @@ impl Session {
     }
 
     /// The note of the Controls tab's rows of the wheel, one for the three: the Window shows
-    /// it by the heading over them.
-    pub fn wheel_note(&self) -> Text {
+    /// its icon in the first of them.
+    fn wheel_note(&self) -> Text {
         self.with_primary("settings-note-wheel")
     }
 
@@ -670,6 +670,7 @@ impl Session {
                     .collect();
                 let done = self.wheel_does(held);
                 let chosen = held.choices().iter().position(|does| *does == done);
+                let note = self.wheel_note();
                 Content::Setting {
                     label: label.clone(),
                     control: Box::new(Content::Choice {
@@ -677,7 +678,10 @@ impl Session {
                         options,
                         chosen,
                     }),
-                    note: Some(SettingNote::Heading(self.wheel_note())),
+                    note: Some(match held {
+                        WheelHeld::None => SettingNote::About(note),
+                        WheelHeld::Shift | WheelHeld::Primary => SettingNote::Shared(note),
+                    }),
                 }
             })
             .collect()
@@ -1033,6 +1037,10 @@ impl Command for ShowSettings {
         let tab = (settings.tab.as_deref())
             .map(|id| session.settings_tab(id))
             .transpose()?;
+        // The keys, once a tab of their own, are a part of Controls.
+        if settings.tab.as_deref() == Some(SHORTCUTS) {
+            session.set_controls_mouse(false);
+        }
         session.asked_settings(tab);
         cx.request(WindowRequest::Show(AppWindow::Settings));
         Ok(NoOutput {})
@@ -1213,6 +1221,17 @@ impl Session {
     /// the last asked for: a window that has not seen this count shows that tab.
     pub fn settings_asked(&self) -> (u64, Option<SettingsTab>) {
         self.settings_asked
+    }
+
+    /// Whether the tab Controls shows the mouse's part, not the keyboard's, which it opens with. It
+    /// is kept while the program runs and not stored.
+    pub fn controls_mouse(&self) -> bool {
+        self.controls_mouse
+    }
+
+    /// The part of the tab Controls chosen: the mouse's where `mouse`.
+    pub fn set_controls_mouse(&mut self, mouse: bool) {
+        self.controls_mouse = mouse;
     }
 
     /// The tab the Settings window shows, View's own too; none while it is closed.

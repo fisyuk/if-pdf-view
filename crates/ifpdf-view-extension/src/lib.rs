@@ -151,6 +151,111 @@
 //!
 //! An extension that computes on several threads takes `let stop = reach.stopped();` once, gives each
 //! thread a clone, and calls `read` and `give` from the thread it was called on.
+//!
+//! # A long list
+//!
+//! Every row given to View is a widget, and a move of the pointer costs more with each. A tree or a
+//! list in a drawer that may have thousands of rows is [`Content::Rows`]: the extension says how many
+//! rows there are and how high each is, and View asks for those in view as the person scrolls.
+//!
+//! ## Who asks what and when
+//!
+//! At every refresh of the window, a move of the pointer among them, View asks the open drawer's
+//! panel for its content ([`Request::Panel`]). Where the answer holds a list, View asks right after it
+//! for the rows the list has places for ([`Request::Rows`]): those in view with one more on each side
+//! and, where the row with the focus is out of view, that row with its two neighbors; at most two
+//! requests a refresh. The list tells its places once it is laid out, so the first answer with a new
+//! list is followed by no request, and the refresh right after it by the first. A list shown before in
+//! this window may first be asked for the places it had then. View keeps no row: what the extension
+//! answers is what is shown, and nothing has to be told to be out of date.
+//!
+//! - **Answer at once**, from what is at hand, as for [`Request::Offered`]: the call holds the window.
+//!   Compute elsewhere, and hold no lock that a job holds for long.
+//! - **A row that is not at hand is late**: `None` in its place, or an answer shorter than asked.
+//!   Its place stays empty, and every later refresh asks for it again. The extension notes what it
+//!   lacks, has it computed in a job of its own and says when that ends that something has changed.
+//! - **Wake View only for rows not noted yet**: a wake brings a refresh, and a refresh asks for the
+//!   late rows again, so an extension that wakes it at each asking never lets it rest.
+//! - **A row shown does not go back to `None`**: while new rows are computed after a command, go on
+//!   giving the ones there are, with their `count`. Else they are blank for a moment, and the row
+//!   with the focus loses it.
+//!
+//! ## What stops the extension
+//!
+//! | What | Where |
+//! |---|---|
+//! | a list out of a drawer | a side section, a panel's own window, a tab of the Settings window, a tool's options, a pop-up |
+//! | a list too deep | a drawer's content that is neither the list nor a [`Content::List`] with the list among its items |
+//! | a second list | one panel |
+//! | more rows than asked | [`Response::Rows`] |
+//! | a row that is no [`Content::Row`] | [`Response::Rows`] |
+//! | a list, a picture or the Navigator | in a row |
+//!
+//! A failure of [`Request::Rows`] stops nothing: its rows are late.
+//!
+//! ## A row brought into view
+//!
+//! View holds the scroll, and [`ShowRow`] asks it for a row: found by a filter that is now off, or in
+//! another order. View scrolls once for each `request`: one that differs from the last it obeyed for this
+//! list, whatever `row` says. So each wish has a new `request`, and the same pair may stay in the
+//! answers after it. A row whole in view moves nothing; any other comes to the middle, as near as the
+//! ends of the list let it. The focus stays where it is. A `show` left in the answer is obeyed again
+//! when the drawer opens again, and one given with `count` 0 is spent.
+//!
+//! ## A tree
+//!
+//! A tree is the same list with the rows of its open nodes in it. [`Content::Row`]'s `tree` says a row's
+//! level and whether it is open, and a [`Content::Fold`] first among its items draws the triangle and the
+//! indent and runs the extension's command; the state after it gives another `count`. A row put in or
+//! taken out above the view moves what is seen, for the scroll keeps its distance from the top.
+//!
+//! ## An example of a list
+//!
+//! A hundred thousand rows told by their index:
+//!
+//! ```
+//! use ifpdf_view_extension::{Content, Failure, Reach, Request, Response, Text};
+//!
+//! const COUNT: u32 = 100_000;
+//!
+//! fn row(index: u32) -> Content {
+//!     Content::Row {
+//!         items: vec![Content::Label(Text::Plain(format!("Row {}", index + 1)))],
+//!         selected: false,
+//!         dimmed: false,
+//!         tooltip: None,
+//!         run: None,
+//!         context: None,
+//!         tree: None,
+//!         hover: None,
+//!     }
+//! }
+//!
+//! fn handle(_: &mut dyn Reach, request: Request) -> Result<Response, Failure> {
+//!     match request {
+//!         Request::Panel { .. } => Ok(Response::Content(Some(Content::Rows {
+//!             id: "all".to_string(),
+//!             count: COUNT,
+//!             height: 24.0,
+//!             show: None,
+//!         }))),
+//!         Request::Rows { from, to, .. } => {
+//!             Ok(Response::Rows((from..to).map(|index| Some(row(index))).collect()))
+//!         }
+//!         _ => Ok(Response::Done),
+//!     }
+//! }
+//! # struct Nothing;
+//! # impl Reach for Nothing {
+//! #     fn ask(&mut self, _: ifpdf_view_extension::Query)
+//! #         -> Result<ifpdf_view_extension::Answer, Failure> { Err(Failure::new("none")) }
+//! # }
+//! # let request = Request::Rows {
+//! #     window: 1, panel: "a.list".to_string(), id: "all".to_string(), from: 99_998, to: COUNT,
+//! # };
+//! # let Ok(Response::Rows(rows)) = handle(&mut Nothing, request) else { panic!("rows") };
+//! # assert_eq!(rows, [Some(row(99_998)), Some(row(99_999))]);
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -164,7 +269,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 21);
+pub const INTERFACE: (u16, u16) = (0, 22);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1196,6 +1301,18 @@ pub enum Content {
     /// A tree of rows, each node's children under it (the Document section's lists): at most
     /// [`TREE_DEPTH_MAX`] deep and [`TREE_NODES_MAX`] nodes, else View stops the guest.
     Tree(Vec<TreeNode>),
+    /// A list, or a tree with its open nodes' rows in it, whose rows View asks for as it scrolls
+    /// ([`Request::Rows`]; the crate's document, "A long list"): `count` rows, each `height` logical
+    /// pixels high, taken into [`ROW_HEIGHTS`] (one not finite: 24, as View's own rows). In a panel's
+    /// drawer alone, as its whole content or an item of its top [`Content::List`], one a panel;
+    /// elsewhere it stops the guest. Another `id` is another list and begins at its top.
+    Rows {
+        id: String,
+        count: u32,
+        height: f64,
+        #[serde(default)]
+        show: Option<ShowRow>,
+    },
     /// A picture a native extension draws, in a panel's section, drawer or own window alone;
     /// elsewhere, or from an outside extension, it stops the guest. A new `image`, `ratio` or
     /// `name` is set in place, so a drag goes on; `id` is the picture's own, once a panel. What the
@@ -1239,6 +1356,18 @@ pub enum Content {
         control: Box<Content>,
         note: Option<Text>,
     },
+}
+
+/// The least and the most height of a row of [`Content::Rows`], logical pixels.
+pub const ROW_HEIGHTS: [f64; 2] = [16.0, 240.0];
+
+/// A row of [`Content::Rows`] to be brought into view, once for each `request`: View scrolls when it
+/// differs from the last one it obeyed for this list. A `row` at or past `count` is the last one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShowRow {
+    pub row: u32,
+    pub request: u32,
 }
 
 /// A node of a [`Content::Tree`]: its row and the nodes under it.
@@ -1423,6 +1552,9 @@ pub struct Tag {
 
 /// The box a tool keeps over the document: its rows, its width, the place it points at and the
 /// places it must leave clear (left, top, right, bottom, logical pixels).
+/// The first list of rows within its rows gives way: where the box is higher than the room the
+/// Window has for it, that list's rows are left out from its end and the Window says how many;
+/// any other list stays whole.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Popup {
@@ -1626,6 +1758,17 @@ pub enum Request {
     Marks { window: u64 },
     /// A panel's content; answered by [`Response::Content`].
     Panel { window: u64, panel: String },
+    /// The rows `from` to `to` of the list `id` its panel just showed ([`Content::Rows`]), `to` not
+    /// among them, `from` under `to` and both within the `count` just given; answered by
+    /// [`Response::Rows`]. Asked at every refresh, so the answer is what is at hand, and no lock is
+    /// waited for that a job holds for long.
+    Rows {
+        window: u64,
+        panel: String,
+        id: String,
+        from: u32,
+        to: u32,
+    },
     /// Whether `panel`, one it declared with [`PanelContext::Asked`], is offered in the window now;
     /// answered by [`Response::Offered`]. Asked often, so the answer is one it has at hand, and only
     /// where the panel would show: of a section the user keeps open, of a drawer for its button.
@@ -1769,6 +1912,9 @@ pub enum Response {
     Shape(PointerShape),
     Marks(Vec<Mark>),
     Content(Option<Content>),
+    /// The rows asked by [`Request::Rows`], in order, each a [`Content::Row`]. `None`, or an answer
+    /// shorter than asked: that row is late, its place empty, and it is asked again.
+    Rows(Vec<Option<Content>>),
     Aim(Aim),
     Done,
     /// Of [`Request::Found`]: taken, and the frame held has something to show already. Of a

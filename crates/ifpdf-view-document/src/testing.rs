@@ -469,20 +469,8 @@ fn assemble(objects: &[Vec<u8>], extra: &str) -> Vec<u8> {
     pdf
 }
 
-/// One empty page among `objects` objects in all, the rest empty dictionaries nothing refers to.
-#[cfg(test)]
-pub(crate) fn many_objects_pdf(objects: usize) -> Vec<u8> {
-    let mut all = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /Resources << >> /MediaBox [0 0 300 200] >>".to_vec(),
-    ];
-    all.resize(objects, b"<< >>".to_vec());
-    assemble(&all, "")
-}
-
 /// One empty page in a file of under 1 KB whose cross-reference stream (ISO 32000-2:2020,
-/// 7.5.8) declares 200 000 entries in `/Size`, more than View's protected bound for its length.
+/// 7.5.8) declares in `/Size` the least number of entries the engine refuses, and holds five rows.
 pub fn many_entries_pdf() -> Vec<u8> {
     let objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -505,9 +493,10 @@ pub fn many_entries_pdf() -> Vec<u8> {
     }
     let xref = pdf.len();
     row(&mut rows, xref);
-    let dict = "/Type /XRef /Size 200000 /Index [0 5] /W [1 4 1] /Root 1 0 R";
+    let size = ifpdf_model::Limits::default().entries + 2;
+    let dict = format!("/Type /XRef /Size {size} /Index [0 5] /W [1 4 1] /Root 1 0 R");
     pdf.extend_from_slice(b"4 0 obj\n");
-    pdf.extend_from_slice(&stream(dict, &rows));
+    pdf.extend_from_slice(&stream(&dict, &rows));
     pdf.extend_from_slice(format!("\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
     pdf
 }
@@ -662,6 +651,62 @@ pub fn devicen_sc_pdf() -> Vec<u8> {
         "/D cs 1 1 sc 10 10 80 80 re f /F Do",
         vec![two_to_cmyk(), form],
     )
+}
+
+///
+///
+///
+/// 1. a color set by `sc`, where the standard gives a Separation color `scn` (ISO 32000-2, 8.6.8), for
+///    the fills `[20 20 50 50]` and `[60 20 90 50]`, set so again for `[100 20 130 50]`; then the form
+///    11, which sets it so itself for `[140 20 170 50]`;
+/// 2. the empty forms 12, `/BBox [0 0 80 0]` at (60, 100), and 13, `/BBox [0 0 0 0]` at (30, 30);
+/// 3. the form 12 at (60, 100) alone;
+/// 4. eighteen squares of 8 points, each with an `sc` of its own.
+pub fn noted_pdf() -> Vec<u8> {
+    let space = format!(
+        "/ColorSpace << /S {} >>",
+        separation("Spot", [0.0, 1.0, 0.0, 0.0])
+    );
+    let page = |content: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << {space} \
+             /XObject << /F 11 0 R /L 12 0 R /P 13 0 R >> >> /Contents {content} 0 R >>"
+        )
+        .into_bytes()
+    };
+    let form = |bounds: &str, content: &[u8]| {
+        let dict =
+            format!("/Type /XObject /Subtype /Form /BBox [{bounds}] /Resources << {space} >>");
+        stream(&dict, content)
+    };
+    let squares: String = (0..18)
+        .map(|at| {
+            let [x, y] = [20 + 24 * (at % 6), 20 + 24 * (at / 6)];
+            format!("/S cs 1 sc {x} {y} 8 8 re f ")
+        })
+        .collect();
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>".to_vec(),
+        page(7),
+        page(8),
+        page(9),
+        page(10),
+        stream(
+            "",
+            b"/S cs 1 sc 20 20 30 30 re f 60 20 30 30 re f /S cs 1 sc 100 20 30 30 re f /F Do",
+        ),
+        stream(
+            "",
+            b"q 1 0 0 1 60 100 cm /L Do Q q 1 0 0 1 30 30 cm /P Do Q",
+        ),
+        stream("", b"q 1 0 0 1 60 100 cm /L Do Q"),
+        stream("", squares.as_bytes()),
+        form("0 0 200 200", b"/S cs 1 sc 140 20 30 30 re f"),
+        form("0 0 80 0", b"0 0 80 10 re f"),
+        form("0 0 0 0", b"0 0 10 10 re f"),
+    ];
+    assemble(&objects, "")
 }
 
 ///
@@ -2210,7 +2255,8 @@ pub const STRAY_NAME: &str = "Βερνίκι 1";
 /// layers and of a form. The layers, the "Dieline" 5, the
 /// "Empty" 6 and [`STRAY_NAME`] 10 missing from the catalog's `/OCGs`, the "Off" 7 with an intent of
 /// no meaning and the "Listed off" 9 off; the membership dictionary 8 over 5; 12 of no type; and the
-/// form 11 whose color is set by `sc` in a Separation. Page 1, black fills: under 5 the rectangles
+/// form 11 with an operand too many on its `re`, a warning on its stream that concerns no object the
+/// engine records. Page 1, black fills: under 5 the rectangles
 /// `[20 20 50 50]`, `[170 150 230 170]` past the crop box, `[400 400 420 420]` off the page, and a line
 /// of width 0 from (20, 180) to (100, 180); under 6 nothing; under 7 `[60 60 80 80]`; under 8
 /// `[100 20 120 40]`; under 9 and in it 10 `[140 20 160 40]`; under 12 `[20 100 30 110]` and the form
@@ -2261,7 +2307,7 @@ q 1 0 0 1 60 120 cm /F Do Q q 1 0 0 1 120 120 cm /F Do Q q 1 0 0 1 300 300 cm /F
         b"<< /Type /OCMD /OCGs 5 0 R /P /Bogus >>".to_vec(),
         b"<< /Type /OCG /Name (Listed off) >>".to_vec(),
         named,
-        stream(&spot, b"/S cs 1 sc 0 0 40 30 re f"),
+        stream(&spot, b"/S cs 1 scn 9 0 0 40 30 re f"),
         b"<< /Name (No type) >>".to_vec(),
         stream(
             "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << >>",

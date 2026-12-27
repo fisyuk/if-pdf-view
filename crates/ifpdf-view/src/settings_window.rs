@@ -3,8 +3,9 @@
 //! extensions that ask for one, `Session::settings_tabs`) and the shown tab's form, the session's
 //! `Content` built by `content::build`. A page of an extension's settings
 //! (`Session::settings_pages`) stands in place of the Extensions tab's list, under a head with the
-//! button back and the extension's name. The Controls tab has its content, the
-//! mouse's rows, over the page of the keyboard shortcuts (`shortcuts_page`). At every round the
+//! button back and the extension's name. The Controls tab has two parts, told
+//! apart by a switch in the head: the page of the keyboard shortcuts (`shortcuts_page`),
+//! which it opens with, and the tab's content, the mouse's rows. At every round the
 //! shown tab's content is built and compared with the last: a change of shape (another tab, another
 //! language, another list of options) builds the body again with its bindings; a change of values alone sets them in place (a
 //! choice's chosen option, a toggle's state, a field's value, a note's text), so the focus stays
@@ -39,7 +40,7 @@ use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{ContentColor, Gap, Padding};
-use masonry::widgets::{ButtonPress, Checkbox, Flex, Label};
+use masonry::widgets::{Checkbox, Flex, Label};
 use tracing::{Span, trace_span};
 
 use crate::content::{self, Bound, ROW_GAP};
@@ -47,7 +48,7 @@ use crate::frame::{Focus, areas, closing_run, field_chord, of_field, step_in, st
 use crate::shortcuts_page::{self, KeysFocus, Page};
 use crate::view::Tree;
 use crate::widgets::amount::{Amount, AmountAct, Typed};
-use crate::widgets::choice::Choice;
+use crate::widgets::choice::{Choice, Fill};
 use crate::widgets::elided::Elided;
 use crate::widgets::explain::{Explain, ExplainAct};
 use crate::widgets::menu_bar::Row;
@@ -61,7 +62,7 @@ use crate::widgets::zoom_field::{ZoomAct, ZoomField, opens_list};
 ///
 pub(crate) const SIZE: (f64, f64) = (760.0, 670.0);
 /// The width with an extension's tab in the row.
-const WIDER: f64 = 860.0;
+pub(crate) const WIDER: f64 = 860.0;
 
 /// The window's first inner size and its least, by the tabs in its row.
 pub(crate) fn size(session: &Session) -> (f64, f64) {
@@ -97,9 +98,8 @@ pub(crate) const TABS: WidgetTag<TabRow> = WidgetTag::named("settings tabs");
 /// The head of a page of an extension's settings, over what scrolls; empty over a tab.
 pub(crate) const HEAD: WidgetTag<Flex> = WidgetTag::named("settings head");
 pub(crate) const BODY: WidgetTag<Flex> = WidgetTag::named("settings body");
-/// The mouse's rows of the tab Controls, over the page of the keys: in the head, so that
-/// they stay as the list of the keys scrolls.
-pub(crate) const WHEEL: WidgetTag<Flex> = WidgetTag::named("settings wheel");
+/// The room over and under the switch.
+const PART_PAD_Y: f64 = 8.0;
 /// The box the body scrolls in.
 pub(crate) const SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("settings scroll");
 
@@ -509,12 +509,14 @@ pub(crate) struct State {
     /// The session's count of lengths taken this one has seen.
     taken: u64,
     shown: Option<(SettingsTab, Language, Content)>,
-    /// The page of the keys while the tab Controls shows, under the mouse's rows, which are the
-    /// tab's content.
+    /// The page of the keys while the keyboard's part of the tab Controls shows.
     pub(crate) page: Option<Page>,
-    /// What had the focus in that page at the last round, and what [`give_back`] gave it back to.
-    keys: Option<WidgetId>,
-    given_back: Option<WidgetId>,
+    /// The switch of the parts while that tab shows.
+    switch: Option<Switch>,
+    /// The body shows the mouse's part of it.
+    shown_mouse: bool,
+    /// A part pressed in the switch, the mouse's where true, taken by the next round.
+    picked: Option<bool>,
     /// The program's name, for its commands of that tab.
     app: String,
     bound: Vec<(WidgetId, Bound)>,
@@ -538,6 +540,14 @@ pub(crate) struct State {
     open: Option<WidgetId>,
 }
 
+/// The switch of the parts of the tab Controls: its segments, Keyboard's first, and the language of
+/// their words.
+struct Switch {
+    choice: WidgetId,
+    ids: [WidgetId; 2],
+    language: Language,
+}
+
 /// A page's head: its page, the words of its button back and the extension's name, and the button
 /// with what it runs.
 struct Head {
@@ -547,6 +557,12 @@ struct Head {
 }
 
 impl State {
+    /// The switch of the two parts of the tab Controls, Keyboard and Mouse, in the head.
+    #[cfg(test)]
+    pub(crate) fn switch(&self) -> Option<WidgetId> {
+        self.switch.as_ref().map(|switch| switch.choice)
+    }
+
     /// The widgets of the head and the body that act, each with its binding.
     pub(crate) fn bound(&self) -> impl Iterator<Item = (WidgetId, &Bound)> {
         let back = self.head.iter().map(|head| &head.back);
@@ -614,11 +630,10 @@ pub(crate) fn round(
     if state.app != shell.name() {
         state.app = shell.name().to_string();
     }
+    if let Some(mouse) = state.picked.take() {
+        shell.choose_controls_part(mouse);
+    }
     refresh(tree, state, shell.session(), shell.texts());
-    // The icon by the mouse's heading is not the keys' either.
-    let page = state.page.as_ref();
-    let focused = (tree.focused()).filter(|id| page.is_some_and(|page| page.icon() != Some(*id)));
-    state.keys = focused.filter(|id| state.bound.iter().all(|(own, _)| own != id));
     shell.settings_shown(Some(state.tab));
 }
 
@@ -672,12 +687,24 @@ pub(crate) fn refresh(
     state.measuring &= state.tab == SettingsTab::View;
     let measuring = state.measuring;
     let display = (state.display.as_ref()).map(|display| DisplayShown { display, measuring });
-    let content = session.settings_content(state.tab, display);
+    let on_controls = state.tab == SettingsTab::Controls;
+    let mouse = on_controls && session.controls_mouse();
+    // The keyboard's part is its page, not the tab's content.
+    let keys = on_controls && !mouse;
+    let content = match keys {
+        true => Content::List(Vec::new()),
+        false => session.settings_content(state.tab, display),
+    };
     let last = state.shown.take();
     let (same_tab, same_language) = match &last {
-        Some((tab, shown, _)) => (*tab == state.tab, *shown == language),
+        // Another part of a tab is as another tab.
+        Some((tab, shown, _)) => (
+            *tab == state.tab && state.shown_mouse == mouse,
+            *shown == language,
+        ),
         None => (false, false),
     };
+    state.shown_mouse = mouse;
     // What had the focus and goes with the tab gives it to what comes.
     let held = !same_tab && {
         let focused = tree.focused();
@@ -704,16 +731,24 @@ pub(crate) fn refresh(
     if !same_tab || from_top {
         tree.edit(SCROLL, |mut scroll| Scroll::to_top(&mut scroll));
     }
-    let with_keys = state.tab == SettingsTab::Controls;
-    let left = if with_keys {
-        if state.page.is_none() {
-            set_head(tree, state, texts, None);
+    // The list of the keys ends where the switch and the find field do, the bar in the padding.
+    tree.edit(SCROLL, |mut scroll| Scroll::overlay(&mut scroll, keys));
+    let left = if on_controls {
+        show_switch(tree, state, texts, &language, mouse);
+        if mouse {
+            if state.page.take().is_some() {
+                tree.edit(HEAD, |mut head| Flex::remove(&mut head, 1));
+            }
+            state.waits = false;
+        } else {
+            state.waits =
+                shortcuts_page::refresh(tree, &mut state.page, session, texts, &state.app);
         }
-        state.waits = shortcuts_page::refresh(tree, &mut state.page, session, texts, &state.app);
         None
     } else {
         state.waits = false;
         state.page = None;
+        state.switch = None;
         set_head(tree, state, texts, page)
     };
     // The place is of the list the shown page stands for.
@@ -744,29 +779,29 @@ pub(crate) fn refresh(
         }
         focused = focused_control(tree, &state.bound, &controls(texts, &old, &state.bound));
     }
-    // The box goes with its icon, that of the heading Mouse stays.
-    let of_heading = state.page.as_ref().and_then(Page::icon);
-    if state.open != of_heading {
-        shut(tree, state);
-    }
+    // The box goes with its icon.
+    shut(tree, state);
     let rows = match &content {
         Content::List(items) => items.as_slice(),
         other => std::slice::from_ref(other),
     };
     let mut bound = Vec::new();
-    let of = if with_keys { WHEEL } else { BODY };
-    tree.edit(of, |mut body| {
-        Flex::clear(&mut body);
-        for (at, row) in rows.iter().enumerate() {
-            if at > 0 {
-                Flex::add_fixed_spacer(&mut body, ROW_GAP.px());
+    // The body of the keyboard's part is its page's list.
+    if !keys {
+        let build = match mouse {
+            true => content::build_wheel_row,
+            false => content::build_in_settings,
+        };
+        tree.edit(BODY, |mut body| {
+            Flex::clear(&mut body);
+            for (at, row) in rows.iter().enumerate() {
+                if at > 0 {
+                    Flex::add_fixed_spacer(&mut body, ROW_GAP.px());
+                }
+                Flex::add_fixed(&mut body, build(texts, row, &mut bound));
             }
-            Flex::add_fixed(
-                &mut body,
-                content::build_in_settings(texts, row, &mut bound),
-            );
-        }
-    });
+        });
+    }
     // The fields the tab had; another tab had none of them.
     let had = if same_tab {
         fields(&state.bound)
@@ -802,6 +837,61 @@ pub(crate) fn refresh(
         .filter(|field| bound.iter().any(|(id, _)| id == field));
     state.bound = bound;
     state.shown = Some((state.tab, language, content));
+}
+
+/// The switch of the parts of the tab Controls in the head, the mouse's chosen where `mouse`: made as
+/// the tab comes, its words and the chosen one set in place from then on, so that it keeps the focus.
+fn show_switch(
+    tree: &mut (impl Tree + Focus),
+    state: &mut State,
+    texts: &Texts,
+    language: &Language,
+    mouse: bool,
+) {
+    let say =
+        |id: &str| content::text(texts, &ifpdf_view_commands::Text::Key(TextKey::message(id)));
+    let words = [say("settings-keys"), say("settings-mouse")];
+    let name = (state.tabs.iter()).find(|(tab, _)| *tab == SettingsTab::Controls);
+    let name = name.map(|(_, title)| title.clone()).unwrap_or_default();
+    match &mut state.switch {
+        Some(switch) => {
+            let changed = switch.language != *language;
+            switch.language.clone_from(language);
+            tree.edit_id(switch.choice, |mut choice| {
+                let mut choice = choice.downcast::<Choice>();
+                if changed {
+                    Choice::set_words(&mut choice, name, &words);
+                }
+                Choice::set_chosen(&mut choice, Some(usize::from(mouse)));
+            });
+        }
+        None => {
+            set_head(tree, state, texts, None);
+            let (choice, ids) = Choice::new(&name, &words, Some(usize::from(mouse)));
+            let Ok(ids) = <[WidgetId; 2]>::try_from(ids) else {
+                return;
+            };
+            let choice = NewWidget::new(choice.filled(Fill::Equal));
+            state.switch = Some(Switch {
+                choice: choice.id(),
+                ids,
+                language: language.clone(),
+            });
+            let line = Flex::column()
+                .cross_axis_alignment(CrossAxisAlignment::Stretch)
+                .with_fixed(choice);
+            let line = NewWidget::new(line).with_props((
+                Gap::ZERO,
+                Padding {
+                    top: PART_PAD_Y.px(),
+                    bottom: PART_PAD_Y.px(),
+                    left: BODY_PAD_X.px(),
+                    right: BODY_PAD_X.px(),
+                },
+            ));
+            tree.edit(HEAD, |mut head| Flex::add_fixed(&mut head, line));
+        }
+    }
 }
 
 /// Closes the open box: the toolkit keeps one whose icon is gone.
@@ -1093,9 +1183,14 @@ pub(crate) fn act(
         }
         return None;
     }
-    give_back(tree, state, &action);
+    let part =
+        (state.switch.as_ref()).and_then(|switch| switch.ids.iter().position(|id| *id == widget));
+    if let Some(part) = part {
+        state.picked = Some(part == 1);
+        return None;
+    }
     if let Some(focus) = shortcuts_page::focus_of(&action) {
-        if focus == KeysFocus::Came && state.given_back.take() != Some(widget) {
+        if focus == KeysFocus::Came {
             state.focused = Some(widget);
         }
         if let Some(page) = &mut state.page {
@@ -1160,25 +1255,6 @@ pub(crate) fn act(
             }
         }
         _ => None,
-    }
-}
-
-/// The focus given back to the page of the keys as a press on a row of the mouse over it takes it:
-/// the choice ends neither a search nor the wait of a cell, and the list stays where it is
-/// scrolled. A name half typed is left, as by a press elsewhere.
-fn give_back(tree: &mut (impl Tree + Focus), state: &mut State, action: &ErasedAction) {
-    let naming = state.page.as_ref().is_none_or(Page::is_naming);
-    let Some(keys) = state.keys.filter(|_| !naming) else {
-        return;
-    };
-    let focused = tree.focused();
-    let by_pointer = |press: &ButtonPress| press.button.is_some();
-    if state.bound.iter().any(|(own, _)| Some(*own) == focused)
-        && (action.downcast_ref().is_some_and(by_pointer)
-            || tree.edit(WHEEL, |rows| rows.ctx.has_active()))
-        && tree.focus(keys)
-    {
-        state.given_back = Some(keys);
     }
 }
 
@@ -1351,8 +1427,8 @@ fn slots(texts: &Texts, item: &Content, out: &mut Vec<Slot>) {
                     out.push(Slot::Note(content::text(texts, note)));
                 }
                 Some(SettingNote::About(_)) => out.push(Slot::Explain),
-                // By the heading, which is no part of the content.
-                Some(SettingNote::Heading(_)) | None => {}
+                // Under the icon of the row before.
+                Some(SettingNote::Shared(_)) | None => {}
             }
         }
         Content::Explained { text, .. } => {
@@ -4536,6 +4612,158 @@ mod tests {
         }
         assert_eq!(bench.ran(), []);
     }
+    /// The two parts of the tab Controls, Keyboard and Mouse, and the switch over them.
+    mod parts {
+        use masonry::accesskit::{NodeId, Role, Toggled, TreeId};
+
+        use super::*;
+        use crate::frame::Focus;
+
+        /// The switch's segments, Keyboard's first.
+        fn halves(bench: &Bench) -> [WidgetId; 2] {
+            let switch = bench
+                .harness
+                .get_widget_with_id(bench.state.switch().expect("shown"));
+            let ids: Vec<_> = switch.children().iter().map(|half| half.id()).collect();
+            ids.try_into().expect("two halves")
+        }
+
+        /// The tab Controls opened by `app.settings`, as a command asks for it.
+        fn open(bench: &mut Bench, settings: serde_json::Value) {
+            let asks = run("app.settings", settings);
+            bench.shell.run(bench.window, asks);
+            round(bench);
+        }
+
+        fn shows_mouse(bench: &Bench) -> bool {
+            let rows = (bench.state.bound.iter()).any(|(_, bound)| *bound == Bound::Choice);
+            assert_eq!(rows, bench.state.page.is_none(), "one part at a time");
+            rows
+        }
+
+        fn heard(bench: &mut Bench, widget: WidgetId) -> (Role, String, Option<Toggled>) {
+            bench.harness.redraw();
+            let tree = bench.harness.access_tree();
+            let node = (tree.state()).node_by_tree_local_id(NodeId::from(widget), TreeId::ROOT);
+            let node = node.expect("an accessibility node");
+            let label = node.data().label().unwrap_or_default().to_string();
+            (node.data().role(), label, node.data().toggled())
+        }
+
+        fn key(bench: &mut Bench, key: Key) {
+            let up = KeyboardEvent {
+                state: KeyState::Up,
+                key,
+                ..KeyboardEvent::default()
+            };
+            bench
+                .harness
+                .process_text_event(TextEvent::Keyboard(up.clone()));
+            round(bench);
+        }
+
+        /// The tab opens with Keyboard; each half takes the pointer and Space or Enter, keeps
+        /// the focus as the part changes, and a screen reader hears the switch's name, both
+        /// halves and the chosen one, in either language.
+        #[test]
+        fn the_switch_works_by_the_pointer_and_the_keys() {
+            let mut bench = bench();
+            open(&mut bench, json!({ "tab": "controls" }));
+            assert!(!shows_mouse(&bench));
+            let [keyboard, mouse] = halves(&bench);
+            for (language, names) in [
+                ("en", ["Controls", "Keyboard", "Mouse"]),
+                ("ru", ["Управление", "Клавиатура", "Мышь"]),
+            ] {
+                let speaks = run("app.language", json!({ "language": language }));
+                bench.shell.run(bench.window, speaks);
+                round(&mut bench);
+                let switch = bench.state.switch().expect("shown");
+                let (role, name, _) = heard(&mut bench, switch);
+                assert_eq!((role, name.as_str()), (Role::RadioGroup, names[0]));
+                for (half, at) in [(keyboard, 1), (mouse, 2)] {
+                    let chosen = if at == 1 {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    };
+                    let want = (Role::RadioButton, names[at].to_string(), Some(chosen));
+                    assert_eq!(heard(&mut bench, half), want);
+                }
+            }
+            assert_eq!(click(&mut bench, mouse), [], "no command runs");
+            assert!(shows_mouse(&bench));
+            assert_eq!(halves(&bench), [keyboard, mouse], "the switch stays");
+            assert_eq!(heard(&mut bench, mouse).2, Some(Toggled::True));
+            assert_eq!(bench.harness.focused_widget_id(), Some(mouse));
+            assert!(bench.harness.focus(keyboard));
+            key(&mut bench, Key::Character(" ".into()));
+            assert!(!shows_mouse(&bench), "Space");
+            assert_eq!(bench.harness.focused_widget_id(), Some(keyboard));
+            assert!(bench.harness.focus(mouse));
+            key(&mut bench, Key::Named(NamedKey::Enter));
+            assert!(shows_mouse(&bench), "Enter");
+        }
+
+        /// The part chosen stays over another tab and another language; `app.settings` by the
+        /// list of the shortcuts, its old tab's id, brings Keyboard, by the tab's none.
+        #[test]
+        fn the_part_is_kept() {
+            let mut bench = bench();
+            open(&mut bench, json!({ "tab": "controls" }));
+            let [_, mouse] = halves(&bench);
+            click(&mut bench, mouse);
+            for tab in ["view", "controls"] {
+                open(&mut bench, json!({ "tab": tab }));
+            }
+            assert!(shows_mouse(&bench), "over a tab");
+            open(&mut bench, json!({ "tab": "controls" }));
+            assert!(shows_mouse(&bench), "asked for the tab");
+            let speaks = run("app.language", json!({ "language": "ru" }));
+            bench.shell.run(bench.window, speaks);
+            round(&mut bench);
+            assert!(shows_mouse(&bench), "another language");
+            open(&mut bench, json!({ "tab": "shortcuts" }));
+            assert!(!shows_mouse(&bench), "asked for the shortcuts");
+            open(&mut bench, json!({ "tab": "view" }));
+            open(&mut bench, json!({ "tab": "controls" }));
+            assert!(!shows_mouse(&bench));
+        }
+
+        /// The switch ends an open box, though the change comes from elsewhere with the focus
+        /// left where it was.
+        #[test]
+        fn a_part_shuts_the_box() {
+            let mut bench = bench();
+            open(&mut bench, json!({ "tab": "controls" }));
+            let [_, mouse] = halves(&bench);
+            click(&mut bench, mouse);
+            let (icon, _) = (bench.state.bound.iter())
+                .find(|(_, bound)| *bound == Bound::Explain)
+                .cloned()
+                .expect("the note's icon");
+            click(&mut bench, icon);
+            assert_eq!(bench.state.open, Some(icon));
+            // The box, as the screen reader's tree has it.
+            fn boxed(bench: &mut Bench) -> bool {
+                bench.harness.redraw();
+                let mut nodes = vec![bench.harness.access_tree().state().root()];
+                while let Some(node) = nodes.pop() {
+                    if node.data().role() == Role::Tooltip {
+                        return true;
+                    }
+                    nodes.extend(node.children());
+                }
+                false
+            }
+            assert!(boxed(&mut bench));
+            open(&mut bench, json!({ "tab": "shortcuts" }));
+            assert!(!shows_mouse(&bench));
+            assert_eq!(bench.state.open, None);
+            assert!(!boxed(&mut bench));
+        }
+    }
+
     /// What a setting does, under its icon.
     mod explained {
         use ifpdf_view_commands::updates::{Commits, Desktop, Portal, Refusal};
@@ -4561,7 +4789,7 @@ mod tests {
                 Content::List(items) => items.iter().for_each(|item| collect(item, say, out)),
                 Content::Setting { note, .. } => match note {
                     Some(SettingNote::InSight(note)) => out.sight.push(say(note)),
-                    Some(SettingNote::About(note) | SettingNote::Heading(note)) => {
+                    Some(SettingNote::About(note) | SettingNote::Shared(note)) => {
                         out.under.push(say(note));
                     }
                     None => {}
@@ -4620,7 +4848,10 @@ mod tests {
                 .count()
         }
 
+        /// `tab` shown; Controls on its mouse's part, whose icon is its note's.
         fn at(bench: &mut Bench, tab: SettingsTab) {
+            let mouse = tab == SettingsTab::Controls;
+            bench.shell.session_mut().set_controls_mouse(mouse);
             let widget = super::tab(bench, tab);
             click(bench, widget);
         }

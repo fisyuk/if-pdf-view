@@ -1,7 +1,7 @@
 ---
 covers: panel:view.messages
 related: opening-a-file
-words: messages, not known, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, pure black in four inks
+words: messages, not known, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, pure black in four inks, wrong color operator, empty bounding box, BBox
 ---
 # Messages
 
@@ -26,9 +26,11 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - The frames are solid red for errors and "Not Drawn", dashed yellow on dark for warnings and "Repaired". They are on the page only while the drawer is open.
 - While {cmd:repeat.on} is on, an object is framed in every copy of the page that shows it in the window.
 - In **Engine notes**, a note about a layer, or about a rule over layers, frames one box round what is visible of its content on the page; the row of a layer gives its name, with the object number in the tooltip. A note about a form XObject goes to its places on the page, one a click.
-- A note marked with a warning triangle or a wrench leads to its objects under "Not Drawn" or "Repaired" and selects their row, with the frame of that list. The frame of a layer or a form XObject is dashed yellow, and no note is framed before a click.
-- A note's row with nothing to show says why: **Waiting…** while the page or the file information is being read, **Hidden** where the layers shown hide the layer's content or the form XObject, **Place unknown** in other cases, such as a note about an object that is neither a layer nor a form XObject. A note that names no object and has no mark is only read.
-- Closing **Engine notes** removes the frame of a layer or a form XObject.
+- A note about objects written against the rules but listed under neither "Not Drawn" nor "Repaired", such as a color set by the wrong operator or a form XObject with an empty box, frames those objects, one a click, in dashed yellow. Its row names their kinds, such as **Fill**, **Text** or **Form XObject**, with the number of the content stream in the tooltip.
+- A note that stands for many cases, ending in "(more such cases: …)", leads to every object the engine lists for this message, those of the earlier cases with notes of their own too, so the total in its row may be larger than the number in the note. A plus after the total, such as "1 of 128+", says that there may be more.
+- A note marked with a warning triangle or a wrench leads to its objects under "Not Drawn" or "Repaired" and selects their row, with the frame of that list. The other frames a note sets are dashed yellow, and no note is framed before a click.
+- A note's row with nothing to show says why: **Waiting…** while the page or the file information is being read, **Hidden** where the layers shown hide the layer's content or the form XObject, **Place unknown** in other cases, such as a note that has no objects to frame and is about neither a layer nor a form XObject. A note that names no object and has no mark is only read.
+- Closing **Engine notes** removes the frame of a note that has no warning triangle or wrench.
 - With reduced motion on in the system settings, the frame does not blink.
 - A row under "About This File" leads to an object only where the message has a place on a page. One with several objects says how many, such as "3 places".
 - In a file for CMYK print, "About This File" warns of RGB objects, of Lab objects and of output intents that differ, as soon as the file information is read. A file counts as one for CMYK print when it has an output intent with a CMYK profile, a color space of four components, or a painted spot or registration color.

@@ -571,7 +571,7 @@ fn pause_cancel_and_another_copy() {
     lock.lock().unwrap();
     bench.press(UPDATE_DOWNLOAD);
     assert_eq!(bench.ended(), UpdateState::Busy);
-    drop(lock);
+    release(lock);
     bench.press(UPDATE_DOWNLOAD);
     assert_eq!(bench.ended(), by_hand());
 }
@@ -756,6 +756,12 @@ impl Bench {
     }
 }
 
+/// Lets go of a lock the test held as another copy. The close alone does not: a process another
+/// test starts at that moment has the open file too, until its program begins, and the lock with it.
+fn release(lock: std::fs::File) {
+    lock.unlock().unwrap();
+}
+
 /// The press opens the package once and ends the program; what holds it back opens nothing,
 /// writes nothing and leaves a way on.
 #[test]
@@ -766,7 +772,7 @@ fn the_press_of_the_installation() {
     other.lock_shared().unwrap();
     assert_eq!(bench.install(), UpdateState::Copies);
     bench.stays();
-    drop(other);
+    release(other);
     assert_eq!(bench.install(), UpdateState::Opening);
     assert_eq!(*bench.opened.lock().unwrap(), [BYTES]);
     assert!(bench.quits() && bench.folder.join("state/reopen.json").exists());
@@ -1209,7 +1215,7 @@ fn the_press_of_a_program_that_replaces_itself() {
     late.lock_shared().unwrap();
     assert_eq!(bench.ended(), UpdateState::Copies);
     bench.stays();
-    drop(late);
+    release(late);
 
     staged(&mut bench);
     // The save waits for a free worker, so it still runs when the new version is ready.
@@ -1503,7 +1509,7 @@ fn the_press_where_the_system_installs() {
     lock.lock().unwrap();
     assert_eq!(press(&mut bench1), UpdateState::Busy);
     assert_eq!(asked(&system), 0);
-    drop(lock);
+    release(lock);
     // That copy has brought it.
     *system.installed.lock().unwrap() = SIGNED;
     assert_eq!(press(&mut bench1), UpdateState::Installed);

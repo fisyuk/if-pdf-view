@@ -19,7 +19,7 @@ words: hand, pan, scroll, grab, zoom tool, loupe, magnify, marquee zoom, mouse w
 
 ## Good to know
 
-- What the wheel does alone, with Shift and with Cmd or Ctrl is set by the three **Wheel** rows in the **Controls** tab of **Settings** ({menu:app.settings}): **Up and Down**, **Left and Right**, **Zoom** or **Pages**. With Shift and with Cmd or Ctrl the choice can also be **Off**: the wheel then does nothing while that key is held. At first it zooms, alone and with Cmd or Ctrl, and turns pages with Shift.
+- What the wheel does alone, with Shift and with Cmd or Ctrl is set by the three **Wheel** rows in the **Mouse** part of the **Controls** tab of **Settings** ({menu:app.settings}): **Up and Down**, **Left and Right**, **Zoom** or **Pages**. With Shift and with Cmd or Ctrl the choice can also be **Off**: the wheel then does nothing while that key is held. At first it zooms, alone and with Cmd or Ctrl, and turns pages with Shift.
 - On a page taller than the window, a wheel set to **Pages** only moves the page up and down: it does not go on to the next page.
 - A trackpad moves the page, and zooms with Cmd or Ctrl held. On Windows it follows the **Wheel** rows instead, so two fingers zoom at first: to move the page with them, choose **Up and Down** in the **Wheel** row. There, **Off** in the row with Ctrl may also switch off zooming by pinching.
 - In any tool, hold {key:Space} or the middle mouse button to move the page as with {tool:view.hand}.

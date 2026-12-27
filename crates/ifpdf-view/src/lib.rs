@@ -173,10 +173,15 @@ pub struct Identity {
 /// page (`None`: the application's site names it) and the report service (`None`: no Send, the
 /// window tells where to upload the saved zip). View's own names its live service and its web
 /// form, from the code alone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// A program built on View may give a `listener` too: it then hears of each report the service
+/// took, may put its own lines into the Report window, and may give an address of
+/// [`Identity::site`]'s origin in place of the report's link. View's own has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reports {
     pub page: Option<&'static str>,
     pub service: Option<ifpdf_view_commands::problem::send::Service>,
+    pub listener: Option<ifpdf_view_commands::problem::listener::Listener>,
 }
 
 impl Identity {
@@ -221,6 +226,7 @@ impl Identity {
                     origin: "https://report.ifpdf.app",
                     product: ifpdf_view_commands::problem::PRODUCT,
                 }),
+                listener: None,
             },
             ..Identity::new("ifpdf-view", "ifPDF View", env!("CARGO_PKG_VERSION"))
         }

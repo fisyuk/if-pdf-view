@@ -1455,6 +1455,7 @@ error-open-several = Не удалось открыть: { $files }
 error-open-several-flatpak = Файлы не найдены, или Flatpak не даёт View их увидеть: { $files }. Откройте их через «{ view-open }» или из файлового менеджера.
 error-drop-unread = Не удалось прочитать перетащенные файлы.
 error-browser-open = Не удалось открыть браузер. Адрес: { $address }
+error-browser-report = Не удалось открыть браузер. В окне «{ report-window-title }» нажмите «{ report-copy-link }» и откройте ссылку сами.
 error-clipboard-refused = Не удалось скопировать: системный буфер обмена не принял текст.
 error-clipboard-unread = Не удалось вставить: в буфере обмена нет текста.
 
@@ -1796,7 +1797,7 @@ keys-back-none = { $row }, вернуть как было, без клавиш
 command-app-wheel = Колесо мыши
     .description = Задать, что делает колесо мыши без клавиш, с Shift и с ⌘ или Ctrl: двигает страницу вверх и вниз, влево и вправо, меняет масштаб или листает страницы; с нажатой клавишей можно выбрать и «Выкл».
 settings-mouse = Мышь
-settings-keys = Горячие клавиши
+settings-keys = Клавиатура
 settings-wheel = Колесо:
 settings-wheel-shift = Shift + колесо:
 settings-wheel-primary = { $key } + колесо:

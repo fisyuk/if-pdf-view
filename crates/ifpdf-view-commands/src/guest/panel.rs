@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use ifpdf_view_extension as wire;
 
-use super::{Hosted, InPanel, Look, icon, keep};
+use super::{Hosted, InPanel, Look, fits, icon, keep};
 use crate::extension::{
     Content, Holding, Overlay, Panel, PanelContext, PanelPlace, PanelSpec, PanelView,
 };
 use crate::session::panel_window::WindowContent;
 use crate::session::quality::{ColorPick, MarkColor, MarkPick};
 use crate::session::{Session, WindowId};
-use crate::{Error, Invocation, Text, TextKey};
+use crate::{Error, Invocation, PanelRows, ShowRow, Text, TextKey};
 
 /// A guest's panel.
 pub(super) struct GuestPanel {
@@ -51,7 +51,8 @@ impl Panel for GuestPanel {
 
     /// Its content by [`wire::Request::Panel`].
     fn content(&self, cx: &PanelView<'_>) -> Content {
-        self.hosted.panel(cx.session(), cx.window(), self.spec.id)
+        let drawer = matches!(self.spec.place, PanelPlace::Drawer(_));
+        (self.hosted).panel(cx.session(), cx.window(), (self.spec.id, drawer))
     }
 }
 
@@ -83,9 +84,9 @@ impl Hosted {
         }
     }
 
-    /// What the guest shows in `window` at `panel`; an empty list
+    /// What the guest shows in `window` at `panel`, `drawer` where that is one; an empty list
     /// where the guest has none or fails, or its extension is off: the guest is not asked then.
-    fn panel(&self, session: &Session, window: WindowId, panel: &str) -> Content {
+    fn panel(&self, session: &Session, window: WindowId, (panel, drawer): (&str, bool)) -> Content {
         let empty = || Content::List(Vec::new());
         if self.stopped().is_some() || !session.extension_on(self.id) {
             return empty();
@@ -101,11 +102,14 @@ impl Hosted {
         let navigator = || crate::navigator::overview(session, window);
         let place = InPanel {
             id: panel,
+            drawer,
             navigator: &navigator,
             pictures: std::cell::RefCell::default(),
         };
         let content = match self.call(&mut reach, request) {
-            Ok(wire::Response::Content(content)) => content.map(|c| self.fill(c, Some(&place))),
+            Ok(wire::Response::Content(content)) => {
+                content.map(|content| self.shown(session, window, content, &place))
+            }
             Ok(_) => Some(Err("an answer out of place to `panel`".to_string())),
             Err(error) => {
                 tracing::warn!(panel, %error, "extension's panel failed");
@@ -113,6 +117,8 @@ impl Hosted {
             }
         };
         match content {
+            // Its rows are asked after its content, and that call may have stopped it.
+            Some(Ok(_)) if self.stopped().is_some() => empty(),
             Some(Ok(content)) => content,
             Some(Err(reason)) => {
                 self.stop(reason);
@@ -120,6 +126,99 @@ impl Hosted {
             }
             None => empty(),
         }
+    }
+
+    /// A panel's content as View draws it: a drawer's may be a long list or have one among its items.
+    fn shown(
+        &self,
+        session: &Session,
+        window: WindowId,
+        content: wire::Content,
+        place: &InPanel<'_>,
+    ) -> Result<Content, String> {
+        let mut before: Option<String> = None;
+        let mut item = |content| match content {
+            wire::Content::Rows {
+                id,
+                count,
+                height,
+                show,
+            } if place.drawer => {
+                if let Some(before) = before.replace(id.clone()) {
+                    return Err(format!(
+                        "two long lists, `{before}` and `{id}`, in one panel"
+                    ));
+                }
+                let list = PanelRows {
+                    panel: place.id.to_string(),
+                    id,
+                    count,
+                    height: fits::row_height(height),
+                    show: show.map(|wire::ShowRow { row, request }| ShowRow { row, request }),
+                    rows: Vec::new(),
+                };
+                self.rows(session, window, list).map(Content::Rows)
+            }
+            content => self.fill(content, Some(place)),
+        };
+        match content {
+            wire::Content::List(items) => {
+                let items: Result<_, _> = items.into_iter().map(item).collect();
+                items.map(Content::List)
+            }
+            content => item(content),
+        }
+    }
+
+    /// `list` with the rows it has places for, asked of the guest now ([`wire::Request::Rows`]). A
+    /// failure of its own leaves them late.
+    fn rows(
+        &self,
+        session: &Session,
+        window: WindowId,
+        mut list: PanelRows,
+    ) -> Result<PanelRows, String> {
+        for asked in session.rows_asked(window, list.list(), list.count) {
+            let mut reach = Look {
+                id: self.id,
+                session,
+            };
+            let request = wire::Request::Rows {
+                window: window.0,
+                panel: list.panel.clone(),
+                id: list.id.clone(),
+                from: asked.start,
+                to: asked.end,
+            };
+            let rows = match self.call(&mut reach, request) {
+                Ok(wire::Response::Rows(rows)) => rows,
+                Ok(_) => return Err("an answer out of place to `rows`".to_string()),
+                Err(error) => {
+                    tracing::warn!(panel = list.panel, %error, "extension's rows failed");
+                    Vec::new()
+                }
+            };
+            if rows.len() > asked.len() {
+                let (given, asked) = (rows.len(), asked.len());
+                return Err(format!(
+                    "{given} rows of a long list where {asked} were asked"
+                ));
+            }
+            let mut rows = rows.into_iter();
+            for index in asked {
+                let row = rows.next().flatten().map(|row| self.list_row(row));
+                list.rows.push((index, row.transpose()?));
+            }
+        }
+        Ok(list)
+    }
+
+    /// A row of a long list: what stands in a panel alone, a list too, is refused in it.
+    fn list_row(&self, row: wire::Content) -> Result<Content, String> {
+        if !matches!(row, wire::Content::Row { .. }) {
+            return Err("a row of a long list that is none".to_string());
+        }
+        (self.content(row)).map_err(|reason| format!("in a row of a long list: {reason}"))
     }
 }
 
@@ -147,6 +246,7 @@ impl Hosted {
         let navigator = || crate::navigator::overview(session, window);
         let place = InPanel {
             id: panel,
+            drawer: false,
             navigator: &navigator,
             pictures: std::cell::RefCell::default(),
         };

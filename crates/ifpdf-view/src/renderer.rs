@@ -631,6 +631,24 @@ pub(crate) fn thumbnail(width: u32, height: u32, rgba: &[u8], side: u32) -> (u32
     (w, h, pixels)
 }
 
+/// A test's own graphics device, one at a time in the program: the software driver of Linux (Mesa
+/// 26.2.4, lavapipe) crashes now and then when two threads make and drop their devices together (20
+/// of 2845 runs of the two tests below; none of 3073 one after the other). Bind both parts: the
+/// guard goes after the device and all that is made of it.
+#[cfg(test)]
+pub(crate) fn one_device() -> (
+    std::sync::MutexGuard<'static, ()>,
+    imaging_wgpu::HeadlessDevice,
+) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let one = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let headless = pollster::block_on(imaging_wgpu::request_headless_device())
+        .expect("an adapter and its device");
+    (one, headless)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -645,15 +663,15 @@ mod tests {
     use masonry::peniko::Color;
 
     use super::{
-        DrawnBy, WindowRenderer, drawn_by, no_picture, set_past_the_toolkit, take_refused, watch,
+        DrawnBy, WindowRenderer, drawn_by, no_picture, one_device, set_past_the_toolkit,
+        take_refused, watch,
     };
 
     /// a scene the library refuses is no error to the toolkit, its reason kept for the
     /// log and taken once; past the toolkit the error stays, to keep it from presenting.
     #[test]
     fn a_refused_frame_is_kept() {
-        let headless = pollster::block_on(imaging_wgpu::request_headless_device())
-            .expect("an adapter and its device");
+        let (_one, headless) = one_device();
         let texture = headless.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -699,8 +717,7 @@ mod tests {
     /// than 16 of them a run.
     #[test]
     fn an_error_of_the_graphics_asks_for_one_frame() {
-        let headless = pollster::block_on(imaging_wgpu::request_headless_device())
-            .expect("an adapter and its device");
+        let (_one, headless) = one_device();
         let most = headless.device.limits().max_texture_dimension_2d;
         let asked = |over: std::ops::RangeInclusive<u32>| {
             let frames = Arc::new(AtomicUsize::new(0));

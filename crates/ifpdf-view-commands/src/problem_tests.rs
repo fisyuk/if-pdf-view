@@ -1313,10 +1313,12 @@ fn t11_foreign_addresses() {
         }
     });
     let (mut bench, _files, _) = sending_bench(&stub, true);
+    let program = Program::new(&mut bench);
     bench
         .run("report.send", serde_json::json!({}))
         .expect("report.send");
     bench.until(|session| matches!(session.report_draft().pdf, Pdf::Failed(_)));
+    assert!(program.end(&mut bench).is_empty(), "the program: nothing");
     let draft = bench.session.report_draft();
     assert!(matches!(draft.state, State::Sent { opens: false, .. }));
     assert!(matches!(&draft.pdf, Pdf::Failed(error) if error.code == "report.upload"));
@@ -1650,10 +1652,13 @@ fn the_answers_after_a_stop() {
             Reply::Held(std::sync::Arc::clone(&held), Box::new(answer))
         });
         let (mut bench, _files, _) = sending_bench(&stub, true);
+        let program = Program::new(&mut bench);
         (bench.run("report.send", serde_json::json!({}))).expect("report.send");
         stop_a_whole_report(&mut bench, &stub, &gate);
         gate.open();
         bench.until(|session| session.report_draft().state != State::Stopping);
+        let told: &[u64] = if status == 201 { &[1234] } else { &[] };
+        assert_eq!(program.end(&mut bench), told, "{status}: the program");
         let draft = bench.session.report_draft();
         if status != 201 {
             assert_eq!(draft.state, State::Failed(error), "{status}");
@@ -2114,5 +2119,259 @@ fn the_key_stands_nowhere_else() {
     entries.push(std::fs::read(&zip.0).expect("the zip"));
     for bytes in entries {
         assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()));
+    }
+}
+
+/// The program's site in the tests, and an address of its own there.
+const PROGRAM: &str = "https://program.example";
+const OWN: &str = "https://program.example/r/9";
+
+fn plain(words: &str) -> Option<crate::extension::Text> {
+    Some(crate::extension::Text::Plain(words.to_string()))
+}
+
+/// A program that hears of the reports: a thread that reads the receiver and keeps what came, and
+/// the loop's waker, counted.
+struct Program {
+    listener: super::listener::Listener,
+    heard: std::sync::Arc<std::sync::Mutex<Vec<super::listener::Taken>>>,
+    reader: std::thread::JoinHandle<()>,
+    wakes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Program {
+    fn new(bench: &mut Bench) -> Program {
+        let (listener, receiver) = super::listener::Listener::new();
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let list = std::sync::Arc::clone(&heard);
+        let reader = std::thread::spawn(move || {
+            for taken in receiver {
+                list.lock().unwrap().push(taken);
+            }
+        });
+        let wakes = std::sync::Arc::default();
+        let session = &mut bench.session;
+        session.set_report_listener(Some(listener.clone()), Some(PROGRAM), counted(&wakes));
+        Program {
+            listener,
+            heard,
+            reader,
+            wakes,
+        }
+    }
+
+    fn numbers(&self) -> Vec<u64> {
+        let heard = self.heard.lock().unwrap();
+        heard.iter().map(|taken| taken.number()).collect()
+    }
+
+    /// The first report it hears of, waited for.
+    fn first(&self) -> super::listener::Taken {
+        let start = crate::hang_tests::start();
+        loop {
+            if let Some(taken) = self.heard.lock().unwrap().pop() {
+                return taken;
+            }
+            start.check("the program hears of the report");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn woken(&self) -> usize {
+        self.wakes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The channel closed and read to its end: the numbers it heard.
+    fn end(self, bench: &mut Bench) -> Vec<u64> {
+        let session = &mut bench.session;
+        session.set_report_listener(None, None, std::sync::Arc::new(|| {}));
+        let Program {
+            listener,
+            heard,
+            reader,
+            ..
+        } = self;
+        drop(listener);
+        reader.join().expect("the program's thread");
+        let heard = heard.lock().unwrap();
+        heard.iter().map(|taken| taken.number()).collect()
+    }
+}
+
+/// A waker that counts its calls in `wakes`.
+fn counted(wakes: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> crate::jobs::Wake {
+    let wakes = std::sync::Arc::clone(wakes);
+    std::sync::Arc::new(move || {
+        wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    })
+}
+
+/// The link of the report shown, sent or late.
+fn shown_link(session: &crate::Session) -> String {
+    let draft = session.report_draft();
+    match (&draft.state, &draft.late) {
+        (super::State::Sent { link, .. }, _) => link.clone(),
+        (_, Some(late)) => late.link.clone(),
+        (state, None) => panic!("no report shown: {state:?}"),
+    }
+}
+
+/// The answer to the report of a request to the stub, its link and its upload at the stub.
+fn taken_reply(request: &Request) -> Reply {
+    let origin = format!("http://{}", request.header("host").unwrap_or_default());
+    answer_201(
+        &format!("{origin}/r/1234/k"),
+        &format!("{origin}/v1/uploads/u"),
+    )
+}
+
+/// the program hears of a report as the service answers, before its PDF goes, and once.
+#[test]
+fn the_program_hears_of_a_sent_report_once() {
+    use super::Pdf;
+    let gate = std::sync::Arc::new(Gate::default());
+    let held = std::sync::Arc::clone(&gate);
+    let stub = Stub::new(move |request| match request.path.as_str() {
+        "/v1/reports" => taken_reply(request),
+        "/v1/uploads/u/parts/1" => Reply::Held(
+            std::sync::Arc::clone(&held),
+            Box::new(upload_reply(request)),
+        ),
+        _ => upload_reply(request),
+    });
+    let (mut bench, _files, _) = sending_bench(&stub, true);
+    let program = Program::new(&mut bench);
+    send_to_end(&mut bench);
+    let start = crate::hang_tests::start();
+    while program.numbers().is_empty() {
+        start.check("the program hears of the report");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(gate.holds(), "before the PDF's first part is in");
+    let link = program.heard.lock().unwrap()[0].link().to_string();
+    assert_eq!(link, format!("{}/r/1234/k", stub.origin));
+    gate.open();
+    bench.until(|session| session.report_draft().pdf == Pdf::Received);
+    assert_eq!(program.end(&mut bench), [1234]);
+}
+
+/// what the program gives back stands in the session for the window, of a sent report and
+/// of one Stop came too late for: its lines, and one address of its own site in the link's place;
+/// any other address is refused and spends nothing. Each change wakes the loop, the same value
+/// does not.
+#[test]
+fn what_the_program_gives_back_is_shown() {
+    let gate = std::sync::Arc::new(Gate::default());
+    let held = std::sync::Arc::clone(&gate);
+    let stub = Stub::new(move |request| {
+        let answer = Box::new(taken_reply(request));
+        Reply::Held(std::sync::Arc::clone(&held), answer)
+    });
+    for late in [true, false] {
+        let (mut bench, _files, _) = sending_bench(&stub, false);
+        let program = Program::new(&mut bench);
+        if late {
+            (bench.run("report.send", serde_json::json!({}))).expect("report.send");
+            stop_a_whole_report(&mut bench, &stub, &gate);
+            gate.open();
+            bench.until(|session| session.report_draft().late.is_some());
+        } else {
+            send_to_end(&mut bench);
+        }
+        let taken = program.first();
+        let link = shown_link(&bench.session);
+        assert_eq!(taken.link(), link);
+        assert_eq!(program.woken(), 0);
+        let lines = |bench: &Bench| bench.session.report_lines();
+        for (n, line) in [plain("One"), plain("Two"), None].into_iter().enumerate() {
+            for _ in 0..2 {
+                taken.say(line.clone());
+                program.listener.before(line.clone());
+                assert_eq!(program.woken(), 2 * (n + 1), "late {late}: {line:?}");
+            }
+            let shown = lines(&bench);
+            assert_eq!((&shown.before, &shown.after), (&line, &line), "late {late}");
+        }
+        let woken = program.woken();
+        let refused = [
+            "http://program.example/r/9",
+            "https://elsewhere.example/r/9",
+            "https://user@program.example/r/9",
+            "https://program.example:8443/r/9",
+            "https://program.example/r 9",
+            "https://program.example/r\n9",
+        ];
+        for address in refused {
+            assert!(!taken.address(address), "late {late}: {address}");
+            bench.session.poll(&bench.jobs);
+            assert_eq!(shown_link(&bench.session), link, "late {late}: {address}");
+        }
+        assert_eq!(program.woken(), woken, "nothing changed");
+        assert!(taken.address(OWN), "late {late}");
+        assert!(!taken.address("https://program.example/r/10"), "once");
+        assert_eq!(program.woken(), woken + 1);
+        bench.session.poll(&bench.jobs);
+        assert_eq!(shown_link(&bench.session), OWN, "late {late}");
+        assert_eq!(taken.link(), link, "the service's own stays");
+    }
+}
+
+/// an answer that comes for a report no longer shown is for nobody: the next report, of
+/// the same number, has its own link and no line. With the receiver dropped a report is sent as
+/// with no program.
+#[test]
+fn a_late_answer_changes_nothing() {
+    let count = std::sync::atomic::AtomicUsize::new(1);
+    let stub = Stub::new(move |request| {
+        let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let origin = format!("http://{}", request.header("host").unwrap_or_default());
+        answer_201(&format!("{origin}/r/1234/k{n}"), "")
+    });
+    let (mut bench, _files, _) = sending_bench(&stub, false);
+    let (listener, receiver) = super::listener::Listener::new();
+    let wake = std::sync::Arc::new(|| {});
+    bench
+        .session
+        .set_report_listener(Some(listener), Some(PROGRAM), wake);
+    send_to_end(&mut bench);
+    let first = receiver.try_recv().expect("the first report");
+    first.say(plain("Of the first"));
+    drop(receiver);
+    let words = serde_json::json!({ "title": "Another", "description": "Again." });
+    bench.run("report.edit", words).expect("report.edit");
+    bench.session.poll(&bench.jobs);
+    assert!(!first.address(OWN), "no report is shown");
+    send_to_end(&mut bench);
+    first.say(plain("Late"));
+    assert!(!first.address(OWN), "its report is not shown");
+    bench.session.poll(&bench.jobs);
+    let second = format!("{}/r/1234/k2", stub.origin);
+    assert_eq!(shown_link(&bench.session), second);
+    assert_eq!(bench.session.report_lines().after, None);
+}
+
+/// the private link, the program's address in its place and its lines stand in no line of
+/// the Timing Log and no `Debug` output of the point's.
+#[test]
+fn the_programs_words_stand_nowhere_else() {
+    let stub = Stub::new(taken_reply);
+    let (mut bench, _files, _) = sending_bench(&stub, false);
+    let program = Program::new(&mut bench);
+    program.listener.before(plain("Zanzibar before"));
+    send_to_end(&mut bench);
+    let taken = program.first();
+    taken.say(plain("Zanzibar after"));
+    assert!(taken.address(OWN));
+    bench.session.poll(&bench.jobs);
+    assert_eq!(shown_link(&bench.session), OWN);
+    let said = [
+        bench.session.timing().snapshot().text(),
+        format!("{taken:?}"),
+        format!("{:?}", program.listener),
+    ];
+    for text in said {
+        for private in ["Zanzibar", taken.link(), OWN] {
+            assert!(!text.contains(private), "{private}: {text}");
+        }
     }
 }

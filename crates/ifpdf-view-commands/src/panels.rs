@@ -2242,6 +2242,14 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                     );
                 }
             }
+            Content::Rows(list) => {
+                for (_, row) in &list.rows {
+                    match row {
+                        Some(row) => walk(texts, row, indent, out),
+                        None => out.push(format!("{pad}(late)")),
+                    }
+                }
+            }
             Content::Swatch { label, .. } => out.push(format!("{pad}# {}", text(texts, label))),
             Content::SubstrateRow { label, .. } => {
                 out.push(format!("{pad}#- {}", text(texts, label)));

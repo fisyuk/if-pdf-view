@@ -61,6 +61,7 @@ use crate::widgets::elided::lay_text;
 use crate::widgets::icon::path_of;
 use crate::widgets::ink_row::ROW;
 use crate::widgets::page_sign::{PageSign, Says};
+use crate::widgets::popup_box::PopupBox;
 
 /// Logical pixels a line of a wheel moves.
 pub(crate) const LINE: f64 = ifpdf_view_commands::WHEEL_NOTCH;
@@ -250,7 +251,7 @@ pub(crate) struct Surface {
     measured: Option<(f64, f64, f64)>,
     /// The tool's box: its rows, what they were made of, its widgets set in place in order, its
     /// place after layout.
-    rows: WidgetPod<Inert>,
+    rows: WidgetPod<PopupBox>,
     popup: Option<Popup>,
     popup_texts: Vec<WidgetId>,
     popup_rect: Option<Rect>,
@@ -320,11 +321,7 @@ impl Default for Surface {
             lens: None,
             reticle: None,
             measured: None,
-            rows: NewWidget::new(Inert::new(
-                NewWidget::new(Flex::column().cross_axis_alignment(CrossAxisAlignment::Stretch))
-                    .with_props(Gap::ZERO),
-            ))
-            .to_pod(),
+            rows: NewWidget::new(PopupBox::new()).to_pod(),
             popup: None,
             popup_texts: Vec::new(),
             popup_rect: None,
@@ -377,6 +374,7 @@ impl Surface {
     /// Makes the tool's box of `rows`.
     ///
     ///
+    ///
     fn set_rows(
         this: &mut WidgetMut<'_, Self>,
         before: Option<Content>,
@@ -397,20 +395,40 @@ impl Surface {
             }
         }
         let mut bound = Vec::new();
-        let mut inert = this.ctx.get_mut(&mut this.widget.rows);
-        let mut column = Inert::child(&mut inert);
-        Flex::clear(&mut column);
         let items = match rows.as_ref() {
             Some(Content::List(items)) => items.as_slice(),
             Some(other) => std::slice::from_ref(other),
             None => &[],
         };
-        for item in items {
-            let widget = crate::content::build(texts, item, false, &mut bound);
-            Flex::add_fixed(&mut column, widget);
+        let of_rows = |item: &Content| match item {
+            Content::List(rows) => rows.iter().any(|row| matches!(row, Content::Row { .. })),
+            _ => false,
+        };
+        let first = items.iter().position(of_rows);
+        let (mut lines, mut giving) = (Vec::new(), 0..0);
+        for (index, item) in items.iter().enumerate() {
+            let own = match item {
+                Content::List(rows) if first == Some(index) => {
+                    giving = lines.len()..lines.len() + rows.len();
+                    rows.as_slice()
+                }
+                _ => std::slice::from_ref(item),
+            };
+            let build = |item| crate::content::build(texts, item, false, &mut bound);
+            lines.extend(own.iter().map(build));
         }
-        drop(column);
-        drop(inert);
+        let words = (1..=giving.len()).map(|n| {
+            let more = Text::Message {
+                key: ifpdf_view_commands::TextKey::message("meter-more"),
+                args: vec![("n", n.to_string())],
+            };
+            crate::content::text(texts, &more)
+        });
+        let words = words.collect();
+        let mut rows = this.ctx.get_mut(&mut this.widget.rows);
+        PopupBox::set(&mut rows, lines, giving, words);
+        drop(rows);
+        // Of the rows left out too: a value set while a row is out is there when it comes back.
         let in_place = bound.into_iter().filter(|(_, bound)| bound.in_place());
         this.widget.popup_texts = in_place.map(|(id, _)| id).collect();
     }
@@ -3313,15 +3331,19 @@ impl Widget for Surface {
         self.layout_label(ctx, size);
         let width = self.popup.as_ref().map_or(0.0, |popup| popup.width);
         let width = (width.min(size.width) - 2.0 * BOX_ROOM).max(0.0);
-        let height = ctx
-            .compute_length(
-                &mut self.rows,
-                LenDef::MaxContent,
-                LayoutSize::NONE,
-                Axis::Vertical,
-                Some(width.px()),
-            )
-            .get();
+        // The part of the surface with nothing laid over it.
+        let free = self.free(size);
+        let mut high = |auto: LenDef| {
+            let (none, width) = (LayoutSize::NONE, Some(width.px()));
+            let height = ctx.compute_length(&mut self.rows, auto, none, Axis::Vertical, width);
+            height.get()
+        };
+        let mut height = high(LenDef::MaxContent);
+        // Too high for it with all its rows: as many as leave it a corner of the free part.
+        if height + 2.0 * BOX_ROOM > free.height() {
+            let space = (free.height() - CORNER - 2.0 * BOX_ROOM).max(0.0);
+            height = high(LenDef::FitContent(space.px()));
+        }
         ctx.run_layout(&mut self.rows, Size::new(width, height));
         let at = match &self.popup {
             Some(popup) if height > 0.0 => {
@@ -3330,7 +3352,7 @@ impl Widget for Surface {
                 let clear: Vec<Rect> = (popup.clear.iter().copied().map(rect))
                     .chain(self.label_rect)
                     .collect();
-                let at = popup_place(rect(popup.target), &clear, outer, self.free(size));
+                let at = popup_place(rect(popup.target), &clear, outer, free);
                 self.popup_rect = Some(Rect::from_origin_size(at, outer));
                 Point::new(at.x + BOX_ROOM, at.y + BOX_ROOM)
             }
@@ -4772,7 +4794,12 @@ mod tests {
     }
 
     fn show(harness: &mut TestHarness<Surface>, shown: &Shown) {
-        harness.edit_root_widget(|mut root| Surface::set(&mut root, shown, &Texts::new()));
+        show_in(harness, shown, &Texts::new());
+    }
+
+    /// The same with the words of `texts`.
+    fn show_in(harness: &mut TestHarness<Surface>, shown: &Shown, texts: &Texts) {
+        harness.edit_root_widget(|mut root| Surface::set(&mut root, shown, texts));
         let _ = harness.redraw();
     }
 
@@ -5155,6 +5182,185 @@ mod tests {
             assert!(last(&drawn), "{at}: the pan draws column 7");
             assert_eq!(after, cuts, "{at}: with no new cut");
         }
+    }
+
+    /// a box higher than the free part of the surface leaves out the rows of its list from the
+    /// end and says how many; the head, the total and the note stay whole. Values are set in place in
+    /// the rows left out too.
+    #[test]
+    fn the_box_leaves_out_the_rows_that_do_not_fit() {
+        use ifpdf_view_commands::{Content, Popup, Registrar, Text, TextKey, ViewExtension};
+        use masonry::core::{Widget, WidgetId, WidgetRef, WindowEvent};
+        use masonry::dpi::PhysicalSize;
+        use masonry::widgets::Label;
+
+        use super::{BOX_ROOM, CORNER};
+        use crate::widgets::elided::Elided;
+
+        const INKS: usize = 20;
+        const NOTE: &str = "The values are read in the file, not on the print, and at the measurement \
+                            resolution of the settings, so they are the same at every zoom.";
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View registers");
+        let texts = registrar.text_tables();
+
+        // Ink n is "<name> n" at "<n>.<tenth>".
+        let popup = |name: &str, tenth: usize| {
+            let plain = |text: String| Text::Plain(text);
+            let row = |first: Content, value: String| Content::Row {
+                items: vec![
+                    first,
+                    Content::Cells {
+                        texts: vec![plain(value)],
+                        original: false,
+                    },
+                ],
+                selected: false,
+                dimmed: false,
+                tooltip: None,
+                run: None,
+                context: None,
+                tree: None,
+                hover: None,
+            };
+            let label = |text: &str| Content::Label(plain(text.to_string()));
+            let ink = |n: usize| {
+                let swatch = Content::Swatch {
+                    color: None,
+                    label: plain(format!("{name} {n}")),
+                    run: None,
+                };
+                row(swatch, format!("{n}.{tenth}"))
+            };
+            Popup {
+                rows: Content::List(vec![
+                    row(label(""), "1".to_string()),
+                    Content::List((1..=INKS).map(ink).collect()),
+                    Content::Rule,
+                    row(label("Total"), "210.0".to_string()),
+                    Content::Note(plain(NOTE.to_string())),
+                ]),
+                width: 236.0,
+                target: [100.0, 100.0, 112.0, 112.0],
+                clear: vec![[100.0, 100.0, 112.0, 112.0]],
+            }
+        };
+        let shown = |name: &str, tenth: usize| Shown {
+            popup: Some(popup(name, tenth)),
+            ..framed([0.0, 0.0])
+        };
+
+        fn said(widget: WidgetRef<'_, dyn Widget>, out: &mut Vec<String>) {
+            let label = widget.downcast::<Label>();
+            out.extend(label.map(|label| label.inner().text().to_string()));
+            let elided = widget.downcast::<Elided>();
+            out.extend(elided.map(|label| label.inner().text().to_string()));
+            for child in widget.children() {
+                said(child, out);
+            }
+        }
+        // What each line on the screen says, with its place; none for a stashed one.
+        let line = |harness: &TestHarness<Surface>, id: WidgetId| {
+            let widget = harness.get_widget_with_id(id);
+            (!widget.ctx().is_stashed()).then(|| {
+                let mut out = Vec::new();
+                said(harness.get_widget_with_id(id), &mut out);
+                let ctx = widget.ctx();
+                let place = ctx.window_transform().transform_rect_bbox(ctx.border_box());
+                (out.join(" "), place)
+            })
+        };
+        // The number of inks left out and the ids of the box's texts, all else checked.
+        let check = |harness: &TestHarness<Surface>, name: &str, tenth: usize, free: Rect| {
+            let surface = harness.root_widget();
+            let frame = surface.inner().popup_rect().expect("a box");
+            assert_eq!(free.union(frame), free, "in the free part");
+            let ids = surface.inner().popup_texts.clone();
+            let rows = harness.get_widget_with_id(surface.inner().rows.id());
+            let rows = rows.downcast::<super::PopupBox>().expect("the box");
+            let (lines, giving, more) = rows.inner().parts();
+            assert_eq!(giving.len(), INKS);
+            let mut inks = Vec::new();
+            let (mut lowest, mut high) = (frame.y0 + BOX_ROOM, 0.0);
+            let mut whole = Vec::new();
+            for (index, id) in lines.iter().enumerate() {
+                let shown = line(harness, *id);
+                if giving.contains(&index) {
+                    high = shown.as_ref().map_or(high, |(_, place)| place.height());
+                    inks.extend(shown.clone().map(|(text, _)| text));
+                } else {
+                    whole.push(shown.clone().expect("a line that stays").0);
+                }
+                // Back to back within the box, the line of the inks left out after the last of them.
+                let more = (index + 1 == giving.end)
+                    .then(|| line(harness, more))
+                    .flatten();
+                for (text, place) in shown.into_iter().chain(more) {
+                    assert!((place.y0 - lowest).abs() < 0.1, "{text}: {place:?}");
+                    lowest = place.y1;
+                }
+            }
+            assert!((frame.y1 - BOX_ROOM - lowest).abs() < 0.1, "no empty strip");
+            assert_eq!(whole, [" 1", "", "Total 210.0", NOTE]);
+            let kept = inks.len();
+            let first = (1..=kept).map(|n| format!("{name} {n} {n}.{tenth}"));
+            assert_eq!(inks, first.collect::<Vec<_>>(), "the first of the list");
+            let out = INKS - kept;
+            let words = (out > 0).then(|| {
+                let key = TextKey::message("meter-more");
+                texts.get(&crate::content::language(), &key, &[("n", out.to_string())])
+            });
+            let now = line(harness, more).map(|(text, _)| text);
+            assert_eq!(now, words.flatten(), "{out} left out");
+            if out > 0 {
+                let taller = frame.height() + high;
+                assert!(taller > free.height() - CORNER, "one more fits: {taller}");
+            }
+            (out, ids)
+        };
+        let resize = |harness: &mut TestHarness<Surface>, height: u32| {
+            let size = PhysicalSize::new(400, height);
+            harness.process_window_event(WindowEvent::Resize(size));
+            let _ = harness.redraw();
+            Rect::new(0.0, 0.0, 400.0, f64::from(height))
+        };
+
+        let mut harness = surface_of(&framed([0.0, 0.0]), (400, 800));
+        show_in(&mut harness, &shown("Spot", 1), texts);
+        // 1: all fit.
+        let free = Rect::new(0.0, 0.0, 400.0, 800.0);
+        assert_eq!(check(&harness, "Spot", 1, free).0, 0);
+        let box_height = |harness: &TestHarness<Surface>| {
+            let frame = harness.root_widget().inner().popup_rect();
+            frame.expect("a box").height()
+        };
+        let h = box_height(&harness).ceil() as u32;
+        // 2: the lines alone would fit, the box with its room does not.
+        let free = resize(&mut harness, h - 4);
+        let (second, _) = check(&harness, "Spot", 1, free);
+        assert!(second > 0);
+        // 3: the number changes while its line stands.
+        let free = resize(&mut harness, 356);
+        let (third, _) = check(&harness, "Spot", 1, free);
+        assert!(third > second, "{third} after {second}");
+        // 4: a tool's bar and the strip on the file lie over the top of the surface.
+        const COVERED: f64 = 40.0;
+        harness.edit_root_widget(|mut surface| Surface::set_free_top(&mut surface, COVERED));
+        let _ = harness.redraw();
+        let below = |free: Rect| Rect::new(free.x0, COVERED, free.x1, free.y1);
+        let free = below(free);
+        let (fourth, _) = check(&harness, "Spot", 1, free);
+        assert!(fourth > third, "{fourth} after {third}");
+        // 5: other names, so the box is built again with as many left out.
+        show_in(&mut harness, &shown("Metallic", 1), texts);
+        let (fifth, ids) = check(&harness, "Metallic", 1, free);
+        assert_eq!(fifth, fourth);
+        // 6: other values are set in place, those of the rows left out too.
+        show_in(&mut harness, &shown("Metallic", 2), texts);
+        assert_eq!(check(&harness, "Metallic", 2, free), (fifth, ids.clone()));
+        // 7: every ink is back with its new value.
+        let free = below(resize(&mut harness, 800));
+        assert_eq!(check(&harness, "Metallic", 2, free), (0, ids));
     }
 
     /// the tool's box lies inside the surface and covers none of the points:

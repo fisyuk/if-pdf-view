@@ -833,6 +833,15 @@ impl Hosted {
                     name: text(name)?,
                 })
             }
+            // Where one may stand, [`Hosted::panel`] takes it before it comes here.
+            W::Rows { id, .. } => {
+                return Err(match overview {
+                    Some(panel) if panel.drawer => {
+                        format!("the long list `{id}` deeper than the top list of its drawer")
+                    }
+                    _ => format!("the long list `{id}` out of a drawer"),
+                });
+            }
             W::Slider {
                 label,
                 at,
@@ -1763,6 +1772,8 @@ type Overview<'a> = Option<&'a InPanel<'a>>;
 
 struct InPanel<'a> {
     id: &'a str,
+    /// Whether the content is a drawer's.
+    drawer: bool,
     /// What fills [`wire::Content::Navigator`]; none with no page.
     navigator: &'a dyn Fn() -> Option<crate::Navigator>,
     /// The guest's own pictures met so far: an id names one.

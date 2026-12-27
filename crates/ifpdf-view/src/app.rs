@@ -153,9 +153,9 @@ pub(crate) enum Signal {
     /// [`Signal::Close`]; not where a later command of the round before asked it open again.
     ///
     ClosePanel,
-    /// The system opened no browser for the address (`platform::browse`): told in the window,
-    /// if it is still open.
-    NotBrowsed(String),
+    /// The system opened no browser (`platform::browse`): the error is told in the window as it
+    /// came, if the window is still open.
+    NotBrowsed(ifpdf_view_commands::Error),
     /// The system's file manager did not show the file (`platform::reveal`): told in the window,
     /// if it is still open.
     NotRevealed(String),
@@ -244,6 +244,11 @@ fn look<M: PartialEq>(
         display: display.clone(),
     });
     changed.then_some(display)
+}
+
+/// The error of an address no browser opened for, which names it.
+pub(crate) fn not_browsed(address: &str) -> ifpdf_view_commands::Error {
+    ifpdf_view_commands::Error::new("browser.open").arg("address", address)
 }
 
 /// Sends a signal to a window through the event loop.
@@ -443,7 +448,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     shell.set_recent_file(crate::store::recent_file(&identity.id, platform, |name| {
         std::env::var_os(name)
     }));
-    shell.set_reports(identity.reports, &identity.name);
+    shell.set_reports(identity.reports.clone(), &identity.name, identity.site);
     shell.set_site(identity.site.is_some());
     shell.set_report_facts(version, system);
     shell.set_reduced_motion(crate::platform::motion::asked());
@@ -1758,8 +1763,8 @@ impl Driver {
             WindowRequest::Browse { window, address } => {
                 if let Some(id) = self.masonry_window(window) {
                     let proxy = self.proxy.clone();
-                    let told = address.clone();
-                    let failed = move || send(&proxy, id, Signal::NotBrowsed(told));
+                    let error = not_browsed(&address);
+                    let failed = move || send(&proxy, id, Signal::NotBrowsed(error));
                     crate::platform::browse::browse(address, failed);
                 }
             }
@@ -1807,7 +1812,8 @@ impl Driver {
                         page.as_deref(),
                         &language,
                     );
-                    self.browse(address);
+                    let error = not_browsed(&address);
+                    self.browse(address, error);
                 }
             }
             WindowRequest::PanelWindow { window, panel, on } => {
@@ -2198,15 +2204,14 @@ impl Driver {
         (self.windows.get(id) == Some(&reported)).then_some(thumbnail)
     }
 
-    /// An address handed to the browser from an application window; a failure told in the
-    /// front document window.
-    fn browse(&mut self, address: String) {
+    /// An address handed to the browser from an application window; where none opens, `error` told
+    /// in the front document window.
+    fn browse(&mut self, address: String, error: ifpdf_view_commands::Error) {
         if let Some(window) = self.kinds.front_session()
             && let Some(id) = self.masonry_window(window)
         {
             let proxy = self.proxy.clone();
-            let told = address.clone();
-            let failed = move || send(&proxy, id, Signal::NotBrowsed(told));
+            let failed = move || send(&proxy, id, Signal::NotBrowsed(error));
             crate::platform::browse::browse(address, failed);
         }
     }
@@ -2247,7 +2252,7 @@ impl Driver {
                         let command = run.id.clone();
                         self.run_from(id, &command, |shell, window| shell.run(window, run), ctx);
                     }
-                    Some(Asked::Browse(address)) => self.browse(address),
+                    Some(Asked::Browse { address, error }) => self.browse(address, error),
                     Some(Asked::Copy(text)) => self.copy(id, text, ctx),
                     None => {}
                 }
@@ -2317,7 +2322,8 @@ impl Driver {
                 let web = (self.helps.get(&id))
                     .and_then(|state| crate::help_window::web(state, (widget, &action)));
                 if let Some(address) = web {
-                    self.browse(address);
+                    let error = not_browsed(&address);
+                    self.browse(address, error);
                     return;
                 }
                 let run = self.helps.get_mut(&id).and_then(|state| {
@@ -4184,10 +4190,9 @@ impl AppDriver for Driver {
                         self.thumbnail = Some((id, thumbnail));
                     }
                 }
-                Signal::NotBrowsed(address) => {
+                Signal::NotBrowsed(error) => {
                     if let Some(&window) = self.windows.get(&id) {
-                        let error = ifpdf_view_commands::Error::new("browser.open");
-                        self.shell.refuse(window, error.arg("address", address));
+                        self.shell.refuse(window, error);
                     }
                 }
                 Signal::NotRevealed(path) => {

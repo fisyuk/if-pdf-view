@@ -910,9 +910,14 @@ impl EngineRender {
         })?;
         let engine = engine_of(document)?;
         let layer = |id| notes::layer_name(engine, id);
-        let (omitted, repaired) = (&preview.omitted, &preview.repaired);
-        let notes = PageNotes::of_engine(&preview.warnings, layer, omitted, repaired)
-            .with_profiles(CmykProfile::of_engine(&preview.output_dependence));
+        let notes = PageNotes::of_engine(
+            &preview.warnings,
+            layer,
+            &preview.omitted,
+            &preview.repaired,
+            &preview.noted,
+        )
+        .with_profiles(CmykProfile::of_engine(&preview.output_dependence));
         let plates = preview.plates;
         if plates.width != region.width || plates.height != region.height {
             return Err(refused(

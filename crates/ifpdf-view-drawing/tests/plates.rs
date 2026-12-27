@@ -924,6 +924,45 @@ fn a_note_on_a_layer_has_the_layers_name() {
     );
 }
 
+/// what each note of `noted_pdf` leads to, by its stream's object and its
+/// number in the page's list, through the window's own call; none of it is a repair. Defects:
+/// `plates_in` dropping `preview.noted` or putting it among the repairs; a raise that words the tail
+/// of the note that stands for the seventeenth operator and all after it otherwise.
+#[test]
+fn a_note_leads_to_the_objects_the_engine_records_for_it() {
+    let document = Document::open(ifpdf_view_document::testing::noted_pdf()).unwrap();
+    let square = |left: f64, bottom: f64, side: f64| [left, bottom, left + side, bottom + side];
+    let squares: Vec<[f64; 4]> = (0..18)
+        .map(|at| [f64::from(at % 6), f64::from(at / 6)])
+        .map(|[column, row]| square(20.0 + 24.0 * column, 20.0 + 24.0 * row, 8.0))
+        .collect();
+    let row = |lefts: &[f64]| lefts.iter().map(|left| square(*left, 20.0, 30.0)).collect();
+    let line = [60.0, 100.0, 140.0, 100.0];
+    let pages: [Vec<(u32, Vec<[f64; 4]>)>; 4] = [
+        vec![(7, row(&[20.0, 60.0, 100.0])), (11, row(&[140.0]))],
+        vec![(8, vec![line, [30.0; 4]])],
+        vec![(9, vec![line])],
+        vec![(10, squares.clone()), (10, squares)],
+    ];
+    for (page, want) in (1..).zip(pages) {
+        let raster = EngineRender.raster(&document, page, 72).unwrap();
+        let (_, notes) = (EngineRender)
+            .plates_noted(&document, &request(page, whole(raster), 1))
+            .expect("the plates");
+        let told: Vec<_> = (notes.notes().iter())
+            .map(|note| {
+                let (objects, more) = notes.concerned(note);
+                assert!(!more, "page {page}: {note:?}");
+                let bounds = objects.iter().filter_map(|object| object.bounds());
+                let [number, _] = note.object().expect("the stream");
+                (number, bounds.collect::<Vec<_>>())
+            })
+            .collect();
+        assert_eq!(told, want, "page {page}: {notes:?}");
+        assert!(notes.repairs().is_empty() && notes.defects().is_empty());
+    }
+}
+
 /// an image lost when it is opened, under a `gs` the engine skips. The
 /// call of a window it does not touch gives its repair, for the window never opened it; the call
 /// of the whole page its omission, with the same operator and box, and no such repair. In their
