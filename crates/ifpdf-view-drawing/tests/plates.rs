@@ -174,14 +174,16 @@ impl Render for Recording {
 
 
 
+
+
 fn t_d1_pdf() -> Vec<u8> {
     let height = 560.0;
     let mut content = String::from("/GS0 gs\n");
     content += &fill("0.6 0 0 0 k", [100.5, 300.3, 700.0, 240.0], height);
-    content += &fill("0 0.8 0 0 k", [900.25, 50.5, 180.0, 480.0], height);
+    content += &fill("0 0.7 0 0 k", [900.25, 50.5, 180.0, 480.0], height);
     content += &fill("0 0 1 0 k", [10.0, 10.0, 1080.0, 40.0], height);
     content += &fill("0 0 0 0.5 k", [480.5, 480.5, 64.0, 64.0], height);
-    content += &fill("/S1 cs 1 scn", [300.7, 200.2, 300.0, 300.0], height);
+    content += &fill("/S1 cs 0.7 scn", [300.7, 200.2, 300.0, 300.0], height);
     content += &fill("/S2 cs 0.7 scn", [950.3, 400.4, 140.0, 140.0], height);
     let resources = format!("<< {} {OVERPRINT} >>", spots());
     pages_pdf(1100.0, height, &[(resources, content.into_bytes())])

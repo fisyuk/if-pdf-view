@@ -118,8 +118,9 @@ pub(crate) fn read(bytes: &[u8], page: Option<Page>) -> String {
 /// where it does not, each byte is the character of the same number. With the drawing's own
 /// [`code_page`] it is the name in [`groups`], [`layers`] and [`notes`].
 ///
-/// `bytes` are the value as the reader has it: its line without the end and without the ASCII white
-/// space around it. The escapes stay as written; [`readable`] decodes them.
+/// `bytes` are the value as the reader has it, without the ASCII white space around it: its line
+/// without the end, or in a binary file its bytes before the NUL. The escapes stay as written;
+/// [`readable`] decodes them.
 ///
 /// [`code_page`]: crate::DxfDrawing::code_page
 /// [`groups`]: crate::DxfDrawing::groups

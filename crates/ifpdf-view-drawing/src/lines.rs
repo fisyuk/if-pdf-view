@@ -326,6 +326,7 @@ impl Tile {
                 })
                 .collect(),
             lines: None,
+            ring: None,
         };
         places.iter().map(ground).collect()
     }
@@ -427,6 +428,7 @@ mod tests {
                 share: row(&|share| share),
                 ground: PLATES.map(|(_, ground, _)| ground).to_vec(),
             }),
+            ring: None,
         }
     }
 

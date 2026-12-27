@@ -3,6 +3,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Display;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -812,10 +813,6 @@ fn within_the_guard<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -
 #[test]
 fn d6_broken() {
     assert_eq!(
-        read_dxf(b"AutoCAD Binary DXF\r\n\x1a\x00\x00\x00"),
-        Err(DxfError::Binary)
-    );
-    assert_eq!(
         read_dxf(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n1 0 obj\n"),
         Err(DxfError::NotDxf)
     );
@@ -919,6 +916,213 @@ fn d6_broken() {
     let array = pairs(&[(0, &"INSERT"), (2, &"Z"), (70, &600), (44, &2000.0)]);
     let text = file(&mm_header(), None, &blocks, &array);
     assert_eq!(read_dxf(&text), Err(DxfError::TooLarge));
+}
+
+/// The type of a value of a binary DXF.
+#[derive(Clone, Copy)]
+enum Type {
+    /// Its bytes and a NUL.
+    Text,
+    Double,
+    /// An integer of so many bytes.
+    Int(usize),
+    /// Its length in a byte, and its bytes, in hexadecimal in the text form.
+    Chunk,
+}
+
+/// The types by the group codes.
+///
+const TYPES: [(RangeInclusive<i32>, Type); 31] = [
+    (0..=9, Type::Text),
+    (100..=102, Type::Text),
+    (105..=105, Type::Text),
+    (300..=309, Type::Text),
+    (320..=369, Type::Text),
+    (390..=399, Type::Text),
+    (410..=419, Type::Text),
+    (430..=439, Type::Text),
+    (470..=481, Type::Text),
+    (999..=1003, Type::Text),
+    (1005..=1009, Type::Text),
+    (10..=59, Type::Double),
+    (110..=149, Type::Double),
+    (210..=239, Type::Double),
+    (460..=469, Type::Double),
+    (1010..=1059, Type::Double),
+    (60..=79, Type::Int(2)),
+    (170..=179, Type::Int(2)),
+    (270..=289, Type::Int(2)),
+    (370..=389, Type::Int(2)),
+    (400..=409, Type::Int(2)),
+    (1060..=1070, Type::Int(2)),
+    (1072..=1079, Type::Int(2)),
+    (90..=99, Type::Int(4)),
+    (420..=429, Type::Int(4)),
+    (440..=459, Type::Int(4)),
+    (1071..=1071, Type::Int(4)),
+    (160..=169, Type::Int(8)),
+    (290..=299, Type::Int(1)),
+    (310..=319, Type::Chunk),
+    (1004..=1004, Type::Chunk),
+];
+
+/// The binary form of the text of a DXF, a group code in two bytes where `wide`, else in the older
+/// layout; and the place of each of its pairs. A code of no type gets an integer of two bytes.
+fn binary(text: &[u8], wide: bool) -> (Vec<u8>, Vec<usize>) {
+    let mut out = b"AutoCAD Binary DXF\r\n\x1a\x00".to_vec();
+    let mut starts = Vec::new();
+    let lines: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
+    for &[code, value] in lines.as_chunks().0 {
+        let number = |bytes| std::str::from_utf8(bytes).unwrap();
+        let code: i32 = number(code).parse().unwrap();
+        starts.push(out.len());
+        match u8::try_from(code) {
+            Ok(code @ 0..=254) if !wide => out.push(code),
+            _ => {
+                if !wide {
+                    out.push(255);
+                }
+                out.extend(u16::try_from(code).unwrap().to_le_bytes());
+            }
+        }
+        let found = TYPES.iter().find(|(codes, _)| codes.contains(&code));
+        match found.map_or(Type::Int(2), |found| found.1) {
+            Type::Text => {
+                out.extend(value);
+                out.push(0);
+            }
+            Type::Double => out.extend(number(value).parse::<f64>().unwrap().to_le_bytes()),
+            Type::Int(bytes) => {
+                let number: i64 = number(value).parse().unwrap();
+                out.extend(&number.to_le_bytes()[..bytes]);
+            }
+            Type::Chunk => {
+                let hex = number(value);
+                out.push(u8::try_from(hex.len() / 2).unwrap());
+                let bytes = (0..hex.len()).step_by(2);
+                out.extend(bytes.map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()));
+            }
+        }
+    }
+    (out, starts)
+}
+
+/// A drawing with what [`d2_text`] lacks: the header's values, line types, colors, a block, a spline,
+/// names in a code page and between blanks, and a value of each type and range of group codes.
+fn rich_text() -> Vec<u8> {
+    let header = pairs(&[(9, &"$ACADVER"), (1, &"AC1015")])
+        + &code_page("ANSI_1251")
+        + &pairs(&[(9, &"$LTSCALE"), (40, &2.5), (9, &"$INSUNITS"), (70, &1)]);
+    let tables = pairs(&[(0, &"LTYPE"), (2, &"DASHED"), (49, &0.5), (49, &-0.25)])
+        + &pairs(&[(0, &"LTYPE"), (2, &"BAD"), (49, &"nan")])
+        + &layer_e("OFF", -7, 0)
+        + &layer_e("TRUE", 3, 0)
+        + &pairs(&[(420, &0x12_34_56)])
+        + &layer_e("#", 5, 1)
+        + &layer_e("  Blank ", 1, 0);
+    let ends = pairs(&[(10, &1.5), (20, &-2.25), (11, &9.0), (21, &1.0e-3)]);
+    let on = |layer: &str, more: &str| pairs(&[(0, &"LINE"), (8, &layer)]) + more + &ends;
+    let blocks = pairs(&[(0, &"BLOCK"), (2, &"B"), (70, &0), (10, &3.0), (20, &4.0)])
+        + &on("0", "")
+        + "0\nENDBLK\n";
+    // No value here changes the line but by a length that is wrong.
+    let ranges = pairs(&[
+        (5, &"1F"),
+        (100, &"AcDbEntity"),
+        (105, &"2F"),
+        (300, &"text"),
+        (330, &"1A"),
+        (390, &"F"),
+        (410, &"Model"),
+        (430, &"BOOK$RED"),
+        (470, &"text"),
+        (999, &"a comment"),
+        (1001, &"NAME"),
+        (1005, &"3F"),
+        (39, &0.5),
+        (110, &1.0),
+        (230, &1.0),
+        (460, &2.0),
+        (1010, &3.0),
+        (1040, &"inf"),
+        (48, &"nan"),
+        (60, &0),
+        (170, &1),
+        (270, &2),
+        (370, &-1),
+        (400, &3),
+        (1070, &-4),
+        (1072, &5),
+        (90, &-6),
+        (421, &7),
+        (440, &8),
+        (450, &9),
+        (1071, &999_999),
+        (160, &-10),
+        (290, &1),
+        (310, &"4100FF"),
+        (1004, &"00"),
+    ]);
+    let entities = on("OFF", &pairs(&[(6, &"DASHED")]))
+        + &on("TRUE", &pairs(&[(6, &"BAD")]))
+        + &on("#", "")
+        + &on("Blank", &ranges)
+        + &pairs(&[(0, &"INSERT"), (8, &"TRUE"), (2, &"B")])
+        + &pairs(&[(70, &3), (71, &2), (44, &20.0), (45, &30.0)])
+        + &spline_e(
+            "S",
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[(0.0, 0.0), (5.0, 9.0), (10.0, 0.0)],
+            &[1.0, 0.5, 1.0],
+        );
+    let text = file(&header, Some(&tables), &blocks, &entities);
+    with_bytes(text, b"\xD1\xF2\xE5\xED\xFB")
+}
+
+/// A drawing is the same in its three forms: ASCII, and binary in both layouts.
+#[test]
+fn a_binary_drawing_is_the_same() {
+    // The reference's own example of a value of extended data in the older layout.
+    assert_eq!(
+        binary(b"1071\n999999\n", false).0[22..],
+        [0xFF, 0x2F, 0x04, 0x3F, 0x42, 0x0F, 0x00]
+    );
+    for (name, text) in [("d2", d2_text()), ("rich", rich_text())] {
+        let drawing = read_dxf(&text).unwrap();
+        for wide in [true, false] {
+            let read = read_dxf(&binary(&text, wide).0);
+            assert_eq!(read.as_ref(), Ok(&drawing), "{name}, wide {wide}");
+        }
+    }
+}
+
+/// A binary drawing cut anywhere, or with a pair that cannot be read, is refused at the first byte of
+/// that pair; one with no first pair is no drawing.
+#[test]
+fn a_binary_drawing_cut_or_damaged_is_refused() {
+    for wide in [true, false] {
+        let (whole, starts) = binary(&rich_text(), wide);
+        for cut in 0..whole.len() {
+            let refused = match starts.iter().rev().find(|&&start| start <= cut) {
+                Some(&byte) if cut >= starts[1] => DxfError::BrokenAt { byte },
+                _ => DxfError::NotDxf,
+            };
+            let read = read_dxf(&whole[..cut]);
+            assert_eq!(read, Err(refused), "wide {wide}, cut at {cut}");
+        }
+        for (code, value) in [(80, "1"), (10, "nan"), (10, "inf")] {
+            let text = file("", None, "", &pairs(&[(0, &"LINE"), (code, &value)]));
+            let at = text.windows(5).position(|part| part == b"LINE\n").unwrap() + 5;
+            let before = text[..at].iter().filter(|&&b| b == b'\n').count() / 2;
+            let (damaged, starts) = binary(&text, wide);
+            let refused = DxfError::BrokenAt {
+                byte: starts[before],
+            };
+            let read = read_dxf(&damaged);
+            assert_eq!(read, Err(refused), "wide {wide}, {code} {value}");
+        }
+    }
 }
 
 /// A name has at most 255 characters, however many bytes they take, wherever a layer, a line type

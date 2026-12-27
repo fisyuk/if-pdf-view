@@ -169,14 +169,21 @@ pub fn shade(own: [u8; 3], substrate: [u8; 3]) -> Option<[u8; 3]> {
 /// plane never reaches the tile cache or the tile store.
 #[derive(Debug)]
 pub struct Covered {
-    tile: Tile,
+    tile: Box<Tile>,
     share: Option<Vec<u8>>,
+    cuts: bool,
 }
 
 impl Covered {
     /// The covered tile, for `Render::composite` and `apply_trial`.
     pub fn tile(&self) -> &Tile {
         &self.tile
+    }
+
+    /// Whether an ink that covers here, laid over a laid ink or on a substrate other than white
+    /// paper, has a sample in part: only there may its edge cut a pixel.
+    pub(crate) fn cuts(&self) -> bool {
+        self.cuts
     }
 
     /// The share u of the substrate left uncovered, per sample: ⌊(P + 127) / 255⌋ of the walk's
@@ -197,20 +204,23 @@ impl Covered {
             region,
             plates,
             lines,
-        } = self.tile;
+            ring: _,
+        } = *self.tile;
         let plates = plates.into_iter().filter(|plate| held(&plate)).collect();
         let lines = lines.map(|lines| Lines {
             share: lines.share,
             ground: grounds,
         });
         Covered {
-            tile: Tile {
+            tile: Box::new(Tile {
                 key,
                 region,
                 plates,
                 lines,
-            },
+                ring: None,
+            }),
             share: self.share,
+            cuts: self.cuts,
         }
     }
 }
@@ -226,6 +236,20 @@ struct Step<'a> {
 
 /// The 255² of the product's start: the whole of the substrate uncovered.
 const WHOLE: u32 = 65025;
+
+/// Whether a plane has a sample other than 0 and 255, by runs as [`laid`].
+fn parted(samples: &[u8]) -> bool {
+    // One more turns 255 into 0 and 0 into 1.
+    let any = |run: &[u8]| (run.iter()).fold(false, |any, v| any | (v.wrapping_add(1) > 1));
+    samples.chunks(256).any(any)
+}
+
+/// Whether a plane has a sample other than 0. By runs, for most planes of a page of many inks hold
+/// nothing in a tile.
+pub(crate) fn laid(samples: &[u8]) -> bool {
+    let any = |run: &[u8]| run.iter().fold(0, |any, v| any | v) != 0;
+    samples.chunks(256).any(any)
+}
 
 
 
@@ -254,7 +278,7 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
         .map(|ink| {
             let (name, kind) = (ink.name.as_str(), ink.kind);
             let plate = tile.plate(name);
-            let laid = plate.is_some_and(|plate| plate.samples.iter().any(|v| *v != 0));
+            let laid = plate.is_some_and(|plate| laid(&plate.samples));
             Step {
                 name,
                 kind,
@@ -267,9 +291,13 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
     // The topmost laid covering ink with a laid ink beneath it: the planes under it change.
     let mut top = None;
     let mut beneath = false;
+    let mut cuts = false;
     for (at, step) in steps.iter().enumerate() {
         if step.kind.covers() && step.laid && beneath {
             top = Some(at);
+        }
+        if step.kind.covers() && (beneath || substrate) {
+            cuts |= step.plate.is_some_and(|plate| parted(&plate.samples));
         }
         beneath |= step.laid;
     }
@@ -324,6 +352,11 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
         let Some(step) = steps.iter_mut().find(|step| step.name == plate.name) else {
             continue;
         };
+        // A plane without a sample changes no color; the ground of lines goes by the
+        // plates' order.
+        if !step.laid && tile.lines.is_none() {
+            continue;
+        }
         plates.push(Plate {
             name: plate.name.clone(),
             equivalent: plate.equivalent,
@@ -336,13 +369,15 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
         ground: plates.iter().map(|p| tile.ground(&p.name)).collect(),
     });
     Some(Covered {
-        tile: Tile {
+        tile: Box::new(Tile {
             key: tile.key,
             region: tile.region,
             plates,
             lines,
-        },
+            ring: None,
+        }),
         share,
+        cuts,
     })
 }
 
@@ -414,6 +449,7 @@ mod tests {
                 })
                 .collect(),
             lines: None,
+            ring: None,
         }
     }
 
@@ -445,6 +481,15 @@ mod tests {
     }
 
     use InkKind::{Normal, Opaque, Technical, Varnish};
+
+    /// Defect: a last run shorter than the others passed over, and the ink gone from the tile.
+    #[test]
+    fn a_sample_of_the_last_run_is_laid() {
+        let mut samples = vec![0; 300];
+        assert!(!laid(&samples));
+        samples[299] = 1;
+        assert!(laid(&samples));
+    }
 
 
     #[test]
@@ -591,14 +636,19 @@ mod tests {
         // (b) Cyan all 0 under White.
         let zero = tile(&[("Cyan", [0; 4]), ("White", [255, 128, 0, 255])]);
         assert!(cover(&zero, &list).is_none(), "(b) nothing changes");
-        let c = cover(&zero, &on(list, kraft)).expect("(b) covers on kraft");
-        assert_eq!(samples(&c, "Cyan"), [0; 4], "(b) Cyan unchanged");
+        let c = cover(&zero, &on(list.clone(), kraft)).expect("(b) covers on kraft");
+        assert!(c.tile().plate("Cyan").is_none(), "(b) nothing of Cyan");
         assert_eq!(
             samples(&c, "White"),
             [255, 128, 0, 255],
             "(b) White unchanged"
         );
         assert_eq!(share(&c), Some(vec![0, 127, 255, 0]), "(b) the share");
+        // An edge of White cuts a pixel only where a sample is in part.
+        assert!(c.cuts(), "(b) 128 cuts a pixel");
+        let whole = tile(&[("Cyan", [0; 4]), ("White", [255, 0, 0, 255])]);
+        let c = cover(&whole, &on(list, kraft)).expect("(b) covers whole pixels");
+        assert!(!c.cuts(), "(b) 0 and 255 alone cut none");
         // (c) T over O, each by its own laid value: 255 · (127 / 255)² = 63.25.
         let t = tile(&[("O", [128; 4]), ("T", [128; 4])]);
         let list = shown(&[("O", Opaque), ("T", Technical)], false);

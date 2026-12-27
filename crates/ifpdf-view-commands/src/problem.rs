@@ -218,6 +218,17 @@ impl Default for Facts {
     }
 }
 
+/// A sending's key and what it was sent for: the draft's `changes`, and the attached PDF's path
+/// and size. The same of both takes the same key, for the service does not compare the contents.
+/// The log grows between two sendings; that alone makes no new key, nor does closing the reported
+/// window, which is not sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Keyed {
+    key: send::Key,
+    changes: u64,
+    pdf: Option<(PathBuf, u64)>,
+}
+
 /// The draft of a report, one per application: it lives until it is Sent with the PDF
 /// settled, or the quit; closing the window keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,6 +253,9 @@ pub struct Draft {
     pub saved: Option<Result<String, Error>>,
     /// The draft's changes so far: a `report.edit`, a picture, a snapshot, another reported window.
     changes: u64,
+    /// The key of the last sending and what it was sent for; none before one, and none once the
+    /// draft is cleared for the next report.
+    keyed: Option<Keyed>,
     /// `changes` when `late` came, and at the command of the save `saved` is of.
     late_at: u64,
     saved_at: u64,
@@ -265,6 +279,7 @@ impl Default for Draft {
             late: None,
             saved: None,
             changes: 0,
+            keyed: None,
             late_at: 0,
             saved_at: 0,
             reported: None,
@@ -516,10 +531,11 @@ struct PdfUpload {
 }
 
 /// The report's sending: its job, how far its body is out, and the PDF given at Send, its file and
-/// size.
+/// size; `keyed` when it went with a key.
 struct Sending {
     job: JobHandle,
     out: send::Out,
+    keyed: bool,
     pdf: Option<(PathBuf, u64)>,
 }
 
@@ -587,7 +603,10 @@ impl Report {
         else {
             return false;
         };
-        let Some(Sending { out, pdf, .. }) = self.sending.take() else {
+        let Some(Sending {
+            out, pdf, keyed, ..
+        }) = self.sending.take()
+        else {
             return false;
         };
         let stopped = self.draft.state == State::Stopping;
@@ -608,7 +627,7 @@ impl Report {
                 // A whole report whose sending ended in any other way may be with the service.
                 let told = matches!(error.code, "report.refused" | "report.unanswered");
                 let error = match out.is_whole() && !told {
-                    true => send::unanswered(error.code),
+                    true => send::unanswered(error.code, keyed),
                     false => error,
                 };
                 log.push(failed(Event::new("report.end"), &error));
@@ -800,6 +819,7 @@ impl Report {
             draft.pictures.clear();
             draft.attach = false;
             draft.shot = None;
+            draft.keyed = None;
         }
     }
 
@@ -1026,6 +1046,18 @@ impl Session {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             (size.to_string(), cut(&name, send::limits::PDF_NAME))
         });
+        let changes = draft.changes;
+        let key = match &draft.keyed {
+            Some(last) if last.changes == changes && last.pdf == pdf => Some(last.key.clone()),
+            // Without random bits the report goes without a key.
+            _ => send::Key::new(),
+        };
+        let keyed = key.clone().map(|key| Keyed {
+            key,
+            changes,
+            pdf: pdf.clone(),
+        });
+        let went_keyed = key.is_some();
         let at = SystemTime::now();
         let out = send::Out::default();
         let of_job = out.clone();
@@ -1066,7 +1098,8 @@ impl Session {
                 parts.push(send::Part::field("pdf_name", name));
             }
             let client = send::agent(service.origin);
-            let answer = send::post_report(&client, &service, &user_agent, parts, &of_job)
+            let key = key.as_ref();
+            let answer = send::post_report(&client, &service, &user_agent, key, parts, &of_job)
                 .map_err(JobError::Failed)?;
             Ok(Box::new((client, answer)))
         }));
@@ -1074,8 +1107,10 @@ impl Session {
         report.sending = Some(Sending {
             job: handle,
             out,
+            keyed: went_keyed,
             pdf,
         });
+        report.draft.keyed = keyed;
         report.draft.state = State::Sending;
         report.draft.pdf = Pdf::None;
         report.draft.late = None;
@@ -1155,7 +1190,12 @@ impl Session {
             draft.attach = false;
         }
         if draft.reported != reported {
+            // The window is not sent: the report stays as the last key was taken for.
+            let changes = draft.changes;
             draft.changed();
+            if let Some(last) = draft.keyed.as_mut().filter(|last| last.changes == changes) {
+                last.changes = draft.changes;
+            }
         }
         draft.reported = reported;
         draft.document = document;
@@ -1240,6 +1280,17 @@ impl Command for Edit {
         }
         let draft = session.draft_mut();
         let shoot = settings.snapshot == Some(true) && !draft.snapshot && draft.shot.is_none();
+        let fields = |draft: &Draft| {
+            (
+                draft.kind,
+                draft.title.clone(),
+                draft.description.clone(),
+                draft.attach,
+                draft.snapshot,
+                draft.pictures.len(),
+            )
+        };
+        let before = fields(draft);
         if let Some(kind) = settings.kind {
             draft.kind = kind;
         }
@@ -1260,7 +1311,10 @@ impl Command for Edit {
         if let Some(n) = settings.drop {
             draft.pictures.remove(n - 1);
         }
-        draft.changed();
+        // The same value set again is no change: a new key would store the report twice.
+        if fields(draft) != before {
+            draft.changed();
+        }
         // A Sent state is shown until the next edit.
         if matches!(draft.state, State::Sent { .. }) {
             draft.state = State::Idle;

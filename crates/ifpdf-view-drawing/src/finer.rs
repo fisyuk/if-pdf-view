@@ -514,6 +514,7 @@ impl Finer {
             region,
             plates,
             lines,
+            ring: None,
         }
     }
 }
@@ -710,6 +711,7 @@ mod tests {
             region,
             plates,
             lines: None,
+            ring: None,
         }));
     }
 
@@ -817,6 +819,7 @@ mod tests {
                 region: tile_region(column, row, fine),
                 plates,
                 lines: None,
+                ring: None,
             };
             store.write(Arc::new(tile), Arc::default(), 1);
         }
@@ -959,6 +962,7 @@ mod tests {
                     region: tile_region(column, row, raster),
                     plates: (0..plates).map(plate).collect(),
                     lines: None,
+                    ring: None,
                 }));
             }
         }

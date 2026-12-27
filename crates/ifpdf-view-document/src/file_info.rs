@@ -202,6 +202,25 @@ impl FileInfo {
         &self.screens
     }
 
+    /// The engine's texts, without its error codes, wherever they stand in the text, of what it
+    /// could not read or left unread at a limit: more than an empty list says. A repair is
+    /// none, for the file was read, nor `info.value`, which harmless things have too, nor
+    /// `info.messages`, which a long file gets for harmless notes alone; so an error past the
+    /// engine's hundredth note is not here, while a page not read is in [`FileInfo::unread`] all
+    /// the same. None on a refusal.
+    pub fn gaps(&self) -> impl Iterator<Item = String> {
+        use ifpdf_model::ErrorKind::{Encrypted, Limit, Malformed, Unsupported};
+        let errors = [Malformed, Unsupported, Limit, Encrypted].map(ifpdf_model::ErrorKind::code);
+        (self.report.iter())
+            .flat_map(|report| &report.notes)
+            .filter(move |note| note.code == "info.limit" || errors.contains(&&*note.code))
+            .map(move |note| {
+                (errors.iter()).fold(note.text.clone(), |text, code| {
+                    text.replace(&format!("{code}: "), "")
+                })
+            })
+    }
+
     /// The pages the engine could not read (`data.unread`); empty on a refusal.
     pub fn unread(&self) -> &[[u32; 2]] {
         self.report
@@ -339,7 +358,7 @@ fn claims(engine: &ifpdf_model::Document) -> Result<Claims, Refused> {
 mod tests {
     use ifpdf_host::Cancel;
 
-    use crate::testing::{filtered_hidden_pdf, info_pdf, info_pdf_broken};
+    use crate::testing::{Embedded, filtered_hidden_pdf, info_pdf, info_pdf_broken, intents_pdf};
     use crate::{Carrier, Document, Refused, info};
 
     /// The one profile of drawing of both test files: page 1's `ICCBased` fill.
@@ -452,6 +471,38 @@ mod tests {
         assert_eq!(broken.bytes, length);
         assert_eq!(broken.version, info.version);
         assert!(!broken.version.is_empty());
+    }
+
+    /// the notes that say something was not read, and no others.
+    /// Defects: a mark on nearly every file or on every long one; none where something was not read;
+    /// the engine's code in the text.
+    #[test]
+    fn only_what_was_not_read_is_a_gap() {
+        let read =
+            |pdf: Vec<u8>| (Document::open(pdf).expect("the file opens")).info(&Cancel::new());
+        let gaps = |info: &crate::FileInfo| info.gaps().collect::<Vec<_>>();
+        let unread = read(intents_pdf(&[("GTS_PDFX", Embedded::Undecodable)]));
+        let said = gaps(&unread);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("profile"), "{said:?}");
+        assert!(!said[0].contains("pdf."), "a code: {said:?}");
+        assert_eq!(gaps(&read(info_pdf())), [""; 0]);
+        assert_eq!(gaps(&read(info_pdf_broken())), [""; 0]);
+
+        // A long file of harmless notes, and one the engine left unread at a limit.
+        let note = |code: &'static str| info::Note {
+            page: None,
+            code: code.into(),
+            text: format!("the text of {code}"),
+        };
+        let mut long = read(info_pdf());
+        let notes = &mut long.report.as_mut().expect("the report stands").notes;
+        *notes = vec![note("info.value"); 100];
+        notes.push(note("info.messages"));
+        assert_eq!(gaps(&long), [""; 0]);
+        let notes = &mut long.report.as_mut().expect("the report stands").notes;
+        notes.push(note("info.limit"));
+        assert_eq!(gaps(&long), ["the text of info.limit"]);
     }
 
     /// a page's spot planes. Defects: the document's spots counted for a page; `All`'s

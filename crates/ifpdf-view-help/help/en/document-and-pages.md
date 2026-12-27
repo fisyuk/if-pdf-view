@@ -1,7 +1,7 @@
 ---
 covers: panel:view.document, panel:view.pages, cmd:view.thumbnails.size, cmd:view.boxes, cmd:profiles.used
 related: ink-details, fonts
-words: PDF version, PDF/X, output intent, simulation profile, ICC profile, color space, page size, trim box, bleed box, media box, crop box, art box, bleed, boxes, box sizes, thumbnails, page pictures, thumbnail size, black point compensation, BPC, embedded profile, CMYK profile of an object, embedded CMYK profiles ignored
+words: pages not read, not everything was read, PDF version, PDF/X, output intent, simulation profile, ICC profile, color space, page size, trim box, bleed box, media box, crop box, art box, bleed, boxes, box sizes, thumbnails, page pictures, thumbnail size, black point compensation, BPC, embedded profile, CMYK profile of an object, embedded CMYK profiles ignored
 ---
 # Document and Pages
 
@@ -40,6 +40,7 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 - Sizes follow the units of the window: {cmd:view.units}.
 - The sizes at the boxes come only while the boxes are drawn and the pointer is at one of their lines. They show each drawn box's name and size, as {panel:view.pages} gives them, at the bottom left inside the outer box, and stay in view when that corner is scrolled out of it. Clicks and the wheel go through them to the page.
 - A part of the file that cannot be read says so in its line; the rest is shown.
+- Where something in the file could not be read, a line in {panel:view.document} says "The file was not read in full", or names the pages not read. Rest the pointer on that line to see why: the first ten messages of the engine, in its own words.
 - Under All pages the page in the window is highlighted; the list scrolls to it when the window goes to another page.
 - Only the pictures in view are drawn, after the page in the window. Until then, or where a page cannot be drawn or is too large for a small picture, its place stays white.
 - A picture shows its page as the file has it: hiding an ink or a layer, changing an ink's color or turning the view does not change it. It follows {cmd:app.overlay}, as the page in the window does.

@@ -1,16 +1,18 @@
-//! The reader of ASCII DXF, by the published DXF reference: group code and value on two lines each;
-//! HEADER, the LAYER and LTYPE tables, BLOCKS and ENTITIES. Inserts are expanded after their totals are
-//! counted.
+//! The reader of a DXF, by the published DXF reference: HEADER, the LAYER and LTYPE tables, BLOCKS and
+//! ENTITIES, from the pairs of an ASCII or a binary file alike (`pairs.rs`). Inserts are expanded after
+//! their totals are counted.
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use super::{
     Arc, By, Color, Dashed, DxfDrawing, DxfError, DxfLayer, DxfNote, DxfPath, DxfUnit, LineGroup,
-    Shown, Spline, Step,
+    Passes, Shown, Spline, Step,
 };
 use crate::line_types::{LineType, pattern};
 use crate::names::{self, Key, Page, Text, code_page, folded, key, readable};
+use crate::pairs::{Pair, Pairs};
+use ifpdf_view_extension::Stopped;
 use ifpdf_view_shapes::flatten::Budget;
 use ifpdf_view_shapes::model::{MAX_SEGMENTS, Point, ShapeError};
 
@@ -29,65 +31,6 @@ const MIN_BULGE: f64 = 1.0e-6;
 /// A reduced ellipse sweep below this, of a raw sweep over π, is a whole turn whose 2π was written
 /// rounded upward (ours).
 const ROUNDED_TURN: f64 = 1.0e-4;
-/// The start of a binary DXF (the reference, p. 259).
-const BINARY_SENTINEL: &[u8] = b"AutoCAD Binary DXF\r\n\x1a\x00";
-
-/// A group code and its value, with the line of the code.
-#[derive(Clone, Copy)]
-struct Pair<'a> {
-    code: i32,
-    value: &'a [u8],
-    line: usize,
-}
-
-impl Pair<'_> {
-    fn is(&self, code: i32, value: &str) -> bool {
-        self.code == code && self.value.eq_ignore_ascii_case(value.as_bytes())
-    }
-
-    fn text(&self) -> String {
-        names::read(self.value, None)
-    }
-
-    fn num(&self) -> Result<f64, DxfError> {
-        let broken = DxfError::Broken {
-            line: self.line + 1,
-        };
-        let v: f64 = std::str::from_utf8(self.value)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or(broken.clone())?;
-        if v.is_finite() { Ok(v) } else { Err(broken) }
-    }
-
-    fn int(&self) -> Result<i64, DxfError> {
-        std::str::from_utf8(self.value)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or(DxfError::Broken {
-                line: self.line + 1,
-            })
-    }
-
-    /// The length of an element of a line type, or none: no value of a type refuses the drawing.
-    fn length(&self) -> Option<f64> {
-        self.num().ok()
-    }
-
-    /// The scale of line types: 1 where the value cannot be one.
-    fn scale(&self) -> f64 {
-        self.num().ok().filter(|scale| *scale > 0.0).unwrap_or(1.0)
-    }
-
-    /// The red, green and blue of a true color, blue its lowest byte; none when the value is no
-    /// such number: the color number holds then.
-    fn true_color(&self) -> Option<[u8; 3]> {
-        match u32::try_from(self.int().ok()?).ok()?.to_be_bytes() {
-            [0, rgb @ ..] => Some(rgb),
-            _ => None,
-        }
-    }
-}
 
 /// A name within [`MAX_NAME`], an escape counted as the character it stands for.
 fn bounded(name: String) -> Result<String, DxfError> {
@@ -95,58 +38,6 @@ fn bounded(name: String) -> Result<String, DxfError> {
         return Err(DxfError::TooLarge);
     }
     Ok(name)
-}
-
-/// The pairs of a file, comments (999) passed over.
-struct Pairs<'a> {
-    rest: &'a [u8],
-    line: usize,
-    back: Option<Pair<'a>>,
-}
-
-impl<'a> Pairs<'a> {
-    fn next_line(&mut self) -> Option<&'a [u8]> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        let (line, rest) = match self.rest.iter().position(|&b| b == b'\n') {
-            Some(i) => (self.rest.get(..i)?, self.rest.get(i + 1..)?),
-            None => (self.rest, &[][..]),
-        };
-        self.rest = rest;
-        self.line += 1;
-        Some(line.trim_ascii())
-    }
-
-    fn next(&mut self) -> Result<Option<Pair<'a>>, DxfError> {
-        if let Some(p) = self.back.take() {
-            return Ok(Some(p));
-        }
-        loop {
-            let Some(code) = self.next_line() else {
-                return Ok(None);
-            };
-            let line = self.line;
-            let value = self.next_line().ok_or(DxfError::Broken { line })?;
-            let code = std::str::from_utf8(code)
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .ok_or(DxfError::Broken { line })?;
-            if code != 999 {
-                return Ok(Some(Pair { code, value, line }));
-            }
-        }
-    }
-
-    /// The next pair; the end of the file there is a file without its end.
-    fn must(&mut self) -> Result<Pair<'a>, DxfError> {
-        let line = self.line + 1;
-        self.next()?.ok_or(DxfError::Broken { line })
-    }
-
-    fn push_back(&mut self, p: Pair<'a>) {
-        self.back = Some(p);
-    }
 }
 
 /// The number of a layer's or a line type's name, kept once: its place in [`Reader::names`].
@@ -331,17 +222,16 @@ struct Reader {
 const DEFAULT_EXT: [f64; 3] = [0.0, 0.0, 1.0];
 
 pub(super) fn read(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
-    if bytes.starts_with(BINARY_SENTINEL) {
-        return Err(DxfError::Binary);
-    }
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let mut pairs = Pairs {
-        rest: bytes,
-        line: 0,
-        back: None,
-    };
+    read_until(bytes, &Stopped::never())
+}
+
+/// [`read`], or `Stopped` where `stopped` ended it.
+pub(super) fn read_until(bytes: &[u8], stopped: &Stopped) -> Result<DxfDrawing, DxfError> {
+    let passes = Passes::new(stopped);
+    let mut pairs = Pairs::new(bytes, &passes);
     match pairs.next() {
         Ok(Some(p)) if p.is(0, "SECTION") => pairs.push_back(p),
+        Err(DxfError::Stopped) => return Err(DxfError::Stopped),
         _ => return Err(DxfError::NotDxf),
     }
     let mut r = Reader {
@@ -399,7 +289,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
             }
         }
     }
-    r.expand()
+    r.expand(&passes)
 }
 
 impl Reader {
@@ -415,9 +305,9 @@ impl Reader {
 
     /// The name of a layer, a line type or a block in the drawing's code page.
     fn named(&mut self, pair: &Pair) -> Result<String, DxfError> {
-        bounded(names::decoded(pair.value, self.page).unwrap_or_else(|| {
+        bounded(names::decoded(pair.bytes(), self.page).unwrap_or_else(|| {
             self.by_byte = true;
-            names::by_byte(pair.value)
+            names::by_byte(pair.bytes())
         }))
     }
 
@@ -515,8 +405,8 @@ impl Reader {
                 }
                 // Read as the names of the lines are, so that they are found by it.
                 2 => {
-                    let read = names::decoded(q.value, self.page);
-                    name = bounded(read.unwrap_or_else(|| names::by_byte(q.value))).ok();
+                    let read = names::decoded(q.bytes(), self.page);
+                    name = bounded(read.unwrap_or_else(|| names::by_byte(q.bytes()))).ok();
                 }
                 49 => {
                     elements = elements.zip(q.length()).map(|(mut elements, length)| {
@@ -948,6 +838,7 @@ struct Walk<'r> {
     segs: usize,
     /// The pieces of all the splines' lengths of the reading, one bound for the whole walk.
     lengths: Budget,
+    passes: &'r Passes,
 }
 
 /// What one group is of: the layer, the color number and the line type.
@@ -1056,7 +947,7 @@ impl Reader {
         done.into_iter().map(Option::unwrap_or_default).collect()
     }
 
-    fn expand(self) -> Result<DxfDrawing, DxfError> {
+    fn expand(self, passes: &Passes) -> Result<DxfDrawing, DxfError> {
         let totals = self.totals();
         let (mut ents, mut segs) = (0usize, 0usize);
         for e in &self.model {
@@ -1106,6 +997,7 @@ impl Reader {
             ents: 0,
             segs: 0,
             lengths: Budget::new(MAX_SEGMENTS),
+            passes,
         };
         let ctx = Ctx {
             map: Map::ID,
@@ -1236,7 +1128,9 @@ fn sweep(from: f64, to: f64, full: f64) -> f64 {
 }
 
 impl<'r> Walk<'r> {
+    /// One entity more, with its segments: every one of the walk goes through here.
     fn count(&mut self, segs: usize) -> Result<(), DxfError> {
+        self.passes.going()?;
         self.ents = self.ents.saturating_add(1);
         self.segs = self.segs.saturating_add(segs);
         if self.ents > MAX_ENTITIES || self.segs > MAX_SEGMENTS {
@@ -1495,7 +1389,7 @@ impl<'r> Walk<'r> {
                     };
                     let g = self.group(&c, ctx);
                     let m = ctx.map.after(&o);
-                    self.poly_path(g, &m, verts, *closed);
+                    self.poly_path(g, &m, verts, *closed)?;
                 }
                 Ent::Spline(_, s) => {
                     self.count(match s {
@@ -1513,7 +1407,7 @@ impl<'r> Walk<'r> {
                                 p[0] = q.x;
                                 p[1] = q.y;
                             }
-                            let length = match s.length(&mut self.lengths) {
+                            let length = match s.length(&mut self.lengths, self.passes) {
                                 Ok(length) => length,
                                 // A point beyond any range: `paths` refuses the drawing.
                                 Err(ShapeError::Coordinate) => f64::INFINITY,
@@ -1521,6 +1415,9 @@ impl<'r> Walk<'r> {
                                     return Err(DxfError::TooLarge);
                                 }
                             };
+                            if self.passes.ended() {
+                                return Err(DxfError::Stopped);
+                            }
                             self.tally(g, length);
                             if let Some(start) = s.first() {
                                 self.paths.push(DxfPath {
@@ -1573,12 +1470,19 @@ impl<'r> Walk<'r> {
         });
     }
 
-    fn poly_path(&mut self, g: usize, m: &Map, verts: &[(Point, f64)], closed: bool) {
+    fn poly_path(
+        &mut self,
+        g: usize,
+        m: &Map,
+        verts: &[(Point, f64)],
+        closed: bool,
+    ) -> Result<(), DxfError> {
         let mut steps: Vec<Step> = Vec::new();
         let mut length = 0.0;
         let n = verts.len();
         let pieces = if closed { n } else { n.saturating_sub(1) };
         for i in 0..pieces {
+            self.passes.going()?;
             let (Some(&(a, bulge)), Some(&(b, _))) = (verts.get(i), verts.get((i + 1) % n)) else {
                 continue;
             };
@@ -1629,6 +1533,7 @@ impl<'r> Walk<'r> {
                 closed,
             });
         }
+        Ok(())
     }
 
     fn insert(&mut self, c: &Common, ins: &'r Insert, ctx: &Ctx<'r>) -> Result<(), DxfError> {

@@ -1,7 +1,7 @@
 ---
 covers: panel:view.messages
 related: opening-a-file
-words: messages, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, pure black in four inks
+words: messages, not known, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, pure black in four inks
 ---
 # Messages
 
@@ -40,6 +40,7 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - The message of a save that failed goes once a later save in the window succeeds; the status line then tells the name of the saved file.
 - A page with an object the engine does not draw yet is drawn without it. Its row says the object is in the file and only the screen lacks it; it is not a fault of the file.
 - "Not Drawn" lists only what the window shows, and always an object whose place is unknown. Zoom away from an object and its row goes; pan onto it and it returns.
+- **None** is said only of a part of the page that has been drawn. Where {cmd:view.draw.stop}, or a page that cannot be drawn, leaves some of what the window shows not drawn at this zoom, **Not known** stands in place of the number under "Not Drawn" and "Repaired": objects may be missing there, and a number that does stand counts only those known. After a stop, move the page or change the zoom to draw it.
 - A plus after the number beside "Not Drawn" says that there may be more objects, whose places are unknown: the engine lists only the first 1,024 it leaves out at a time and counts the rest. A row "There may be more" stands for them. Where the window shows none of the listed objects, "Place unknown" stands instead of the number.
 - "Repaired" holds objects the file gives against the standard: the engine skipped or replaced what is broken and drew them. The file itself is not changed. The list is there while the part of the page the window shows has a repair, and always for one whose place is unknown.
 - A plus after the number in a row under "Repaired" or "About This File" says that there may be more objects, whose places are unknown.

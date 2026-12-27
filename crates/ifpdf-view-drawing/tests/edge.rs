@@ -1,4 +1,5 @@
-//! The even edge where inks end together, on the engine: the
+//! The even edge where inks end, one alone or several together,
+//! on the engine: the
 //! composite of plates smoothed k × k against the same page made at k × the ppi with one sample a
 //! pixel and averaged after the color, and against the composite of before, the engine's own.
 
@@ -8,8 +9,8 @@ use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{
     Beneath, Covered, Drawn, EngineRender, InkKind, Overlay, Plate, PlatesRequest, ROUGH_K, Region,
-    Render, ShownInk, ShownInks, Substrate, SubstrateKind, Tile, cover, on_substrate, shaded,
-    simulate,
+    Render, ShownInk, ShownInks, Substrate, SubstrateKind, Tile, cover, even_covered, on_substrate,
+    shaded, simulate,
 };
 
 const PPI: u32 = 72;
@@ -101,6 +102,7 @@ fn joined(tiles: &[Tile]) -> Tile {
         },
         plates,
         lines: None,
+        ring: None,
     }
 }
 
@@ -150,6 +152,7 @@ fn simple(document: &Document, tile: &Tile, shown: &ShownInks) -> Vec<u8> {
         back: shown.back,
     };
     on_substrate(&mut rgba, tile.region, &beneath);
+    even_covered(&mut rgba, tile, covered.as_ref(), shown);
     rgba
 }
 
@@ -214,8 +217,8 @@ fn engines(document: &Document, k: u8) -> Vec<[u8; 3]> {
     preview.rgb.as_chunks::<3>().0.to_vec()
 }
 
-/// The wedge's worst pixel was this far off the average before the rule, or farther; with it at
-/// most a rounding of the mix and one of the average.
+/// How far off the average the worst pixel of the wedge of several inks was before the rule, or
+/// farther; with it at most a rounding of the mix and one of the average.
 const WAS: u8 = 24;
 const IS: u8 = 1;
 
@@ -224,8 +227,8 @@ const IS: u8 = 1;
 const CORNERS: [[usize; 2]; 3] = [[30, 340], [300, 305], [220, 20]];
 
 /// The page's edges by the rule, composed in one piece, lie [`IS`] off the average at most, where
-/// they lay [`WAS`] off or more before it; at the wedge's corners no pixel lies farther than then.
-fn evened(document: &Document, own: &[Tile], shown: &ShownInks) {
+/// they lay `floor` off or more before it; at the wedge's corners no pixel lies farther than then.
+fn evened(document: &Document, own: &[Tile], shown: &ShownInks, floor: u8) {
     let k = own[0].key.k;
     let goal = averaged(document, shown, k);
     let before = colors(document, &at_k(own, 1), shown, SIDE);
@@ -243,7 +246,7 @@ fn evened(document: &Document, own: &[Tile], shown: &ShownInks) {
     }
     eprintln!("k {k}: {was} off before the rule, {is} with it");
     assert!(
-        was >= WAS && is <= IS,
+        was >= floor && is <= IS,
         "k {k}: {was} off before the rule, {is} with it"
     );
 }
@@ -255,8 +258,52 @@ fn an_edge_of_two_solid_inks_is_the_average() {
     let document = page(&wedge(&["0 1 1 0 k"]), "");
     for k in [4, 2] {
         let own = tiles(&document, PPI, k, false);
-        evened(&document, &own, &shown(&PROCESS));
+        evened(&document, &own, &shown(&PROCESS), WAS);
     }
+}
+
+/// One ink alone: the wedge in Cyan by the rule at both k, and 96 strokes of Black 2 pixels wide, at
+/// every angle, whose cut pixels lie 2 levels off the average at most in the mean.
+/// Defects: an ink alone left out; a share rounded unlike the engine; a sign that asks a side to go
+/// on past the neighbor, which leaves text uneven.
+#[test]
+fn an_edge_of_one_ink_alone_is_the_average() {
+    let document = page(&wedge(&["1 0 0 0 k"]), "");
+    for k in [4, 2] {
+        let own = tiles(&document, PPI, k, false);
+        evened(&document, &own, &shown(&["Cyan"]), 60);
+    }
+
+    let stroke = |at: u32| {
+        let (x, y) = (
+            f64::from(at % 12) * 33.0 + 18.0,
+            f64::from(at / 12) * 49.0 + 28.0,
+        );
+        let (sin, cos) = (f64::from(at) * std::f64::consts::PI / 96.0).sin_cos();
+        let end = |side: f64| format!("{:.3} {:.3}", x + side * cos, y + side * sin);
+        format!("{} m {} l S\n", end(-14.0), end(14.0))
+    };
+    let content = String::from("0 0 0 1 K 2 w\n") + &(0..96).map(stroke).collect::<String>();
+    let document = page(&content, "");
+    let own = joined(&tiles(&document, PPI, 4, false));
+    let black = shown(&["Black"]);
+    let goal = averaged(&document, &black, 4);
+    let samples = &own.plate("Black").expect("Black").samples;
+    let cut: Vec<usize> = (0..goal.len())
+        .filter(|at| (1..255).contains(&samples[*at]))
+        .collect();
+    let mean = |own: Tile| {
+        let ours = colors(&document, &[own], &black, SIDE);
+        let off = cut.iter().map(|at| f64::from(apart(ours[*at], goal[*at])));
+        off.sum::<f64>() / cut.len() as f64
+    };
+    let was = mean(at_k(std::slice::from_ref(&own), 1).remove(0));
+    let is = mean(own.clone());
+    eprintln!("{} cut pixels: {was:.2} off before, {is:.2} now", cut.len());
+    assert!(
+        was > 8.0 && is <= 2.0,
+        "{was} off before the rule, {is} with it"
+    );
 }
 
 /// Test 2: three inks, one a spot ink; two of them with an ink switched off whose own edge runs
@@ -268,14 +315,14 @@ fn the_shown_inks_that_end_together_are_even() {
     let every = ["Cyan", "Magenta", "Yellow", "Black", "S1"];
     let document = page(&wedge(&["0 1 1 0 k", "/S1 cs 1 scn"]), "");
     let own = tiles(&document, PPI, 4, false);
-    evened(&document, &own, &shown(&every));
+    evened(&document, &own, &shown(&every), WAS);
 
     // Black ends half a pixel below the wedge's lower left edge.
     let content = wedge(&["0 1 1 0 k"]) + "0 0 0 1 k 30 60.5 m 220 380.5 l 0 380 l h f\n";
     let document = page(&content, "");
     let own = tiles(&document, PPI, 4, false);
     let two = shown(&["Magenta", "Yellow"]);
-    evened(&document, &own, &two);
+    evened(&document, &own, &two, WAS);
     let plate = |name: &str| joined(&own).plate(name).expect("a plate").samples.clone();
     let (red, black) = (plate("Magenta"), plate("Black"));
     let three = shown(&["Magenta", "Yellow", "Black"]);
@@ -297,7 +344,7 @@ fn the_shown_inks_that_end_together_are_even() {
     let inside = 250 * SIDE as usize + 190;
     let at = |name: &str| joined(&own).plate(name).expect("a plate").samples[inside];
     assert_eq!(every.map(at), [255, 255, 0, 0, 0], "the wedge knocks out");
-    evened(&document, &own, &shown(&every));
+    evened(&document, &own, &shown(&every), WAS);
 }
 
 /// An image of `width` × `height` samples of `space`, `components` each, a sample a pixel, its
@@ -313,9 +360,10 @@ fn image(at: [u32; 2], (width, height): (u32, u32), space: &str, samples: &[u8])
 
 /// Test 3: a flat tint of two inks, slanted edges and all, a shade of them from 0 to 100 % over
 /// 300 pixels and over 48, an image of four inks that rise and fall together and a gray one, both
-/// with a hard outline: the engine's own picture, byte for byte.
-/// Defects: sides a soft shape reaches, a shade beside its own straight end taken for cut, a plate
-/// alone taken for inks that end together.
+/// with a hard outline: the engine's own picture, byte for byte, but for at most 10 of the gray
+/// image's 9,600 pixels, which hold whole samples of two of its own.
+/// Defects: sides a soft shape reaches, a shade beside its own straight end taken for cut, an ink
+/// alone taken for one that ends wherever it is in proportion with itself.
 #[test]
 fn tints_shades_and_images_stay() {
     // Soft shapes, a hard outline and grain: the inks of a photograph, each its share of the
@@ -360,21 +408,20 @@ fn tints_shades_and_images_stay() {
     let own = tiles(&document, PPI, 4, false);
     let ours = colors(&document, &own, &shown(&PROCESS), SIDE);
     let engines = engines(&document, 4);
-    let differ = ours
-        .iter()
-        .zip(&engines)
-        .position(|(one, other)| one != other);
     let side = SIDE as usize;
-    assert_eq!(
-        differ.map(|at| (at % side, at / side)),
-        None,
-        "the first pixel that differs"
-    );
+    let differ = (0..ours.len()).filter(|at| ours[*at] != engines[*at]);
+    // The gray image's own pixels, from the top: 200 pt up, 80 high.
+    let (gray, rest): (Vec<_>, Vec<_>) = (differ.map(|at| (at % side, at / side)))
+        .partition(|(x, y)| (200..320).contains(x) && (120..200).contains(y));
+    eprintln!("{} pixels of the gray image differ", gray.len());
+    assert_eq!(rest.first(), None, "the first pixel that differs");
+    assert!(gray.len() <= 10, "{} of the gray image", gray.len());
 }
 
-/// Test 4: the wedge cut by the tiles' borders. A composite has its own tile alone, so a pixel at
-/// a border has only the pair along it: by the rule or as before, and never farther from the page
-/// made at k × and averaged than before; every other pixel is as in one piece.
+/// Test 4: the wedge cut by the borders of tiles without a ring, as those made of others are. Such
+/// a composite has its own tile alone, so a pixel at a border has only the pair along it: by the
+/// rule or as before, and never farther from the page made at k × and averaged than before; every
+/// other pixel is as in one piece.
 /// Defect: a pair read past the tile's border.
 #[test]
 fn a_tile_border_never_worsens_an_edge() {
@@ -429,7 +476,8 @@ fn one_sample_a_pixel_and_a_rough_picture_stay() {
 }
 
 /// Test 6: a dark build over an opaque White on a brown board. Where the White ends with it no
-/// pixel lies farther from the average than before; over a White that runs on, the edge is even.
+/// pixel lies farther from the average than before; over a White that runs on, the edge is even by
+/// the composite's own pass alone.
 /// Defects: the far side mixed in as white paper and the board laid by the pixel's mean share;
 /// every edge given up where a covering ink is shown.
 #[test]
@@ -454,7 +502,7 @@ fn an_edge_of_a_covering_ink_never_gets_worse_on_a_board() {
     let content = "/W cs 1 scn 0 0 400 400 re f\n".to_owned() + &wedge(&["0 1 1 0 k"]);
     let document = page(&content, "");
     let own = tiles(&document, PPI, 4, false);
-    evened(&document, &own, &over_white(&PROCESS));
+    evened(&document, &own, &over_white(&PROCESS), WAS);
 }
 
 /// Test 7: the wedge cut out of an image of two inks that differ softly and by a grain of their
@@ -492,6 +540,41 @@ fn an_edge_of_a_soft_image_is_not_dotted() {
         );
         assert!(edge.len() > 200, "{} uneven pixels", edge.len());
         assert!(kept * 10 <= edge.len(), "{kept} of {} kept", edge.len());
+    }
+}
+
+/// The covering inks outside the levels of Simulation, at 2 × 2. In Simple a White over a build that
+/// ends with it, on a brown board, and an Opaque Black over another on white paper; in Simulation,
+/// which has no level for it, a Technical ink over a flat build on the board.
+/// Defects: the two last passes left out of Simple; the substrate laid twice; the passes given by the
+/// substrate, or by the mode.
+#[test]
+fn an_edge_of_a_covering_ink_is_the_average() {
+    let covering = |names: &[&str], kind: InkKind, board: bool| {
+        let mut shown = shown(names);
+        let last = shown.inks.last_mut().expect("an ink");
+        (last.kind, last.opacity) = (kind, kind.opacity());
+        if board {
+            shown.substrate.color = [181, 137, 94];
+        }
+        shown
+    };
+    let white = covering(&["Magenta", "Black", "White"], InkKind::Opaque, true);
+    let black = covering(&["Magenta", "Yellow", "Black"], InkKind::Opaque, false);
+    let every = ["Cyan", "Magenta", "Yellow", "Black", "S1"];
+    let technical = ShownInks {
+        overlay: Overlay::Simulation,
+        ..covering(&every, InkKind::Technical, true)
+    };
+    let flat = "0.6 0.4 0.4 0.2 k 0 0 400 400 re f\n".to_owned();
+    for (content, shown) in [
+        (wedge(&["0 1 0 1 k", "/W cs 1 scn"]), &white),
+        (wedge(&["0 1 1 0 k", "0 0 0 1 k"]), &black),
+        (flat + &wedge(&["/S1 cs 1 scn"]), &technical),
+    ] {
+        let document = page(&content, "");
+        let own = tiles(&document, PPI, 2, false);
+        evened(&document, &own, shown, WAS);
     }
 }
 

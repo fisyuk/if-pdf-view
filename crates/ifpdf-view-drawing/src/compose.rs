@@ -5,7 +5,7 @@
 //!
 
 use crate::Region;
-use crate::cover::{InkKind, Substrate, SubstrateKind, checker, tinted};
+use crate::cover::{CHECKER_CELL, InkKind, Substrate, SubstrateKind, checker, tinted};
 use crate::field::Field;
 use crate::light::Overlay;
 use crate::tiles::{Tile, TileKey};
@@ -61,6 +61,20 @@ impl Composite {
             k: tile.key.k,
             rgba,
         }
+    }
+
+    /// The composite of `tile` out of this one, of the same tile with its ring
+    /// ([`Tile::with_ring`]).
+    pub fn crop(&self, tile: &Tile) -> Composite {
+        let Region {
+            x,
+            y,
+            width,
+            height,
+        } = tile.region;
+        let mut rgba = vec![u8::MAX; pixel_count(tile.region) * 4];
+        copy_into(&mut rgba, (x, y), width, height, self.region, &self.rgba);
+        Composite::of(tile, rgba)
     }
 }
 
@@ -347,16 +361,24 @@ impl Lay {
         })
     }
 
+    /// The substrate's color at raster (`x`, `y`), and how many pixels of the row from there on have
+    /// it.
+    fn run(&self, x: u32, y: u32) -> ([u8; 3], usize) {
+        if !self.clear {
+            return (self.tint, usize::MAX);
+        }
+        let rest = (CHECKER_CELL - x % CHECKER_CELL) as usize;
+        if checker(x, y) == crate::cover::CHECKER_DARK {
+            (self.dark, rest)
+        } else {
+            (self.light, rest)
+        }
+    }
+
     /// Lays the substrate under one pixel at raster (`x`, `y`) with share `u`: per channel
     /// blend(out, u, s); on the back side of clear film blend(blend(out, u, cell), 255, tint).
     pub(crate) fn pixel(&self, pixel: &mut [u8; 4], u: u8, x: u32, y: u32) {
-        let s = if !self.clear {
-            self.tint
-        } else if checker(x, y) == crate::cover::CHECKER_DARK {
-            self.dark
-        } else {
-            self.light
-        };
+        let (s, _) = self.run(x, y);
         for (channel, s) in pixel.iter_mut().zip(s) {
             *channel = blend(*channel, u, s);
         }
@@ -368,21 +390,43 @@ impl Lay {
     }
 }
 
-/// Lays the substrate under a composite of `region`, the composite's last color step:
-/// per pixel and channel blend(out, u, s), u the share at the pixel's sample and s the
-/// substrate at its raster pixel; skipped on white paper. Alpha stays.
+/// Lays the substrate under a composite of `region`, after its colors: per pixel and
+/// channel blend(out, u, s), u the share at the pixel's sample and s the substrate at its raster
+/// pixel, by runs of one color; skipped on white paper. Alpha stays.
 pub fn on_substrate(rgba: &mut [u8], region: Region, beneath: &Beneath<'_>) {
     let Some(lay) = Lay::of(beneath) else {
         return;
     };
     let width = region.width.max(1) as usize;
-    for (at, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let u = beneath
-            .share
-            .map_or(255, |share| share.get(at).copied().unwrap_or(255));
-        let x = region.x + (at % width) as u32;
-        let y = region.y + (at / width) as u32;
-        lay.pixel(pixel, u, x, y);
+    let rows = rgba.as_chunks_mut::<4>().0.chunks_mut(width);
+    for (y, mut row) in (region.y..).zip(rows) {
+        let mut at = (y - region.y) as usize * width;
+        let mut x = region.x;
+        while !row.is_empty() {
+            let (s, run) = lay.run(x, y);
+            let (pixels, rest) = row.split_at_mut(run.min(row.len()));
+            let share = (beneath.share).and_then(|share| share.get(at..at + pixels.len()));
+            under(pixels, share, s);
+            if lay.back {
+                under(pixels, None, lay.tint);
+            }
+            at += pixels.len();
+            x += pixels.len() as u32;
+            row = rest;
+        }
+    }
+}
+
+/// Lays one color `s` under `pixels`, each by its own `share`; without one, by the whole.
+fn under(pixels: &mut [[u8; 4]], share: Option<&[u8]>, s: [u8; 3]) {
+    let lay = |[r, g, b, _]: &mut [u8; 4], u: u8| {
+        *r = blend(*r, u, s[0]);
+        *g = blend(*g, u, s[1]);
+        *b = blend(*b, u, s[2]);
+    };
+    match share {
+        Some(share) => (pixels.iter_mut().zip(share)).for_each(|(pixel, u)| lay(pixel, *u)),
+        None => pixels.iter_mut().for_each(|pixel| lay(pixel, 255)),
     }
 }
 
@@ -673,9 +717,11 @@ mod tests {
             assert_eq!(at(x, 0), light, "(b) row 0, x {x}");
             assert_eq!(at(x, 16), dark, "(b) row 16, x {x}");
         }
-        for x in 16..32 {
-            assert_eq!(at(x, 0), dark, "(b) row 0, x {x}");
-            assert_eq!(at(x, 16), light, "(b) row 16, x {x}");
+        for x in 16..40 {
+            // The last cell is cut by the region's end.
+            let (first, next) = if x < 32 { (dark, light) } else { (light, dark) };
+            assert_eq!(at(x, 0), first, "(b) row 0, x {x}");
+            assert_eq!(at(x, 16), next, "(b) row 16, x {x}");
         }
         assert!(rgba.chunks(4).all(|pixel| pixel[3] == 255), "(b) alpha");
 
@@ -700,6 +746,7 @@ mod tests {
                 samples: vec![200; pixels],
             }],
             lines: None,
+            ring: None,
         };
         let base = Composite::of(&tile, white(pixels));
         let share: Vec<u8> = (0..pixels)

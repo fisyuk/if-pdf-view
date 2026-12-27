@@ -1,8 +1,10 @@
-//! The lines of a page of lines alone as a picture has them, on a tile made by hand.
+//! The lines of a page of lines alone as a picture has them, on a tile made by hand, and
+//! the edges at the tiles' borders.
 
-use ifpdf_view_document::testing::pages_pdf;
+use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{
-    EngineRender, InkKind, Lines, Overlay, PREVIEW_OPTIONS, ShownInk, SubstrateKind,
+    Drawn, EngineRender, InkKind, Lines, Overlay, PREVIEW_OPTIONS, PlatesRequest, ShownInk,
+    SubstrateKind,
 };
 
 use super::*;
@@ -53,6 +55,7 @@ fn tile(black: u8, lines: bool) -> Tile {
             share: SHARES.repeat(WIDTH as usize / 4),
             ground: vec![0, black],
         }),
+        ring: None,
     }
 }
 
@@ -185,4 +188,161 @@ fn the_mix_is_last() {
             }
         }
     }
+}
+
+/// The side of the page of strokes, points and pixels: 2 × 2 tiles.
+const SIDE: u32 = 400;
+
+/// A page of `count` strokes in Cyan and Magenta over the same ones in White, `long` and `wide`
+/// points, at places and angles of their own; and its four tiles at `k`.
+fn strokes(count: u32, long: f64, wide: f64, k: u8) -> (Document, Vec<Tile>) {
+    let mut seed = 1u32;
+    let mut part = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        f64::from(seed >> 16) / 65536.0
+    };
+    let mut path = String::new();
+    for _ in 0..count {
+        let [x, y] = [part(), part()].map(|v| v * f64::from(SIDE));
+        let (sin, cos) = (part() * std::f64::consts::PI).sin_cos();
+        let [dx, dy] = [cos, sin].map(|v| v * long / 2.0);
+        let [x0, y0, x1, y1] = [x - dx, y - dy, x + dx, y + dy];
+        path += &format!("{x0:.2} {y0:.2} m {x1:.2} {y1:.2} l\n");
+    }
+    let content = format!("/GS0 gs {wide} w /W CS 1 SCN\n{path}S\n1 1 0 0 K\n{path}S\n");
+    let resources = format!(
+        "<< /ColorSpace << /W {} >> /ExtGState << /GS0 << /OP true /op true /OPM 1 >> >> >>",
+        separation("White", [0.0; 4])
+    );
+    let side = SIDE as f32;
+    let pdf = pages_pdf(side, side, &[(resources, content.into_bytes())]);
+    let document = Document::open(pdf).expect("the page opens");
+    let request = PlatesRequest {
+        page: 1,
+        ppi: 72,
+        region: Region {
+            x: 0,
+            y: 0,
+            width: SIDE,
+            height: SIDE,
+        },
+        max_k: k,
+        kept: None,
+        cancel: Cancel::new(),
+        drawn: Drawn::default(),
+        spots: None,
+        ceiling: k,
+        rough: false,
+    };
+    let tiles = EngineRender
+        .plates(&document, &request)
+        .expect("the plates");
+    assert!(tiles.len() == 4 && tiles.iter().all(|tile| tile.key.k == k));
+    (document, tiles)
+}
+
+/// The rows of `tile` within the page: the place of each in a plane of the page and in the tile's
+/// own, and its length.
+fn rows(tile: &Tile) -> impl Iterator<Item = (usize, usize, usize)> {
+    let Region {
+        x,
+        y,
+        width,
+        height,
+    } = tile.region;
+    let width = width as usize;
+    (0..height as usize).map(move |row| {
+        let to = (y as usize + row) * SIDE as usize + x as usize;
+        (to, row * width, width)
+    })
+}
+
+/// The tests of the ring: each tile's picture is that of the page composed as one tile,
+/// byte for byte, without a covering ink, and in Simulation and Simple on a board with a White
+/// beneath the inks that end with it, laid in every tile.
+/// Defects: a ring cut from the wrong side, a crop off by a pixel, a page's own side taken for a
+/// border; the crop left out where Simulation returns early; a ring narrower than the passes.
+#[test]
+fn a_tile_is_its_place_of_the_page_in_one_piece() {
+    let ink = |name: &str, kind: InkKind| ShownInk {
+        name: name.to_string(),
+        color: None,
+        kind,
+        opacity: kind.opacity(),
+    };
+    let board = Substrate {
+        kind: SubstrateKind::Paper,
+        color: BOARD,
+    };
+    let build = [
+        ink("Cyan", InkKind::Normal),
+        ink("Magenta", InkKind::Normal),
+    ];
+    let over_white = |overlay| ShownInks {
+        inks: [&[ink("White", InkKind::Opaque)], &build[..]].concat(),
+        overlay,
+        substrate: board,
+        ..ShownInks::default()
+    };
+    let bare = ShownInks {
+        inks: build.to_vec(),
+        ..ShownInks::default()
+    };
+    let wide = strokes(120, 120.0, 6.0, 2);
+    let dense = strokes(6000, 8.0, 1.0, 4);
+    let mut found = Vec::new();
+    for (what, (document, tiles), shown) in [
+        ("no covering ink", &wide, &bare),
+        ("Simulation", &dense, &over_white(Overlay::Simulation)),
+        ("Simple", &dense, &over_white(Overlay::Simple)),
+    ] {
+        let plates = (tiles[0].plates.iter()).map(|plate| {
+            let mut samples = vec![0; (SIDE * SIDE) as usize];
+            for tile in tiles {
+                let of = tile.plate(&plate.name).expect("a plate of every tile");
+                for (to, from, width) in rows(tile) {
+                    samples[to..to + width].copy_from_slice(&of.samples[from..from + width]);
+                }
+            }
+            Plate {
+                samples,
+                ..plate.clone()
+            }
+        });
+        let page = Tile {
+            key: tiles[0].key,
+            region: Region {
+                x: 0,
+                y: 0,
+                width: SIDE,
+                height: SIDE,
+            },
+            plates: plates.collect(),
+            lines: None,
+            ring: None,
+        };
+        let picture = |tile: &Tile| {
+            let made = compose_tile(&EngineRender, document, tile, (shown, shown), false);
+            made.unwrap_or_else(|_| panic!("{what}: the picture")).0
+        };
+        let whole = picture(&page).rgba;
+        let mut differ = 0;
+        for tile in tiles {
+            let white = tile.plate("White").expect("White");
+            assert!(white.samples.contains(&255), "White in every tile");
+            let own = picture(tile);
+            assert_eq!((own.region, own.key), (tile.region, tile.key), "{what}");
+            for (to, from, width) in rows(tile) {
+                let [one, other] = [
+                    &own.rgba[from * 4..(from + width) * 4],
+                    &whole[to * 4..(to + width) * 4],
+                ];
+                let pairs = one.as_chunks::<4>().0.iter().zip(other.as_chunks::<4>().0);
+                differ += pairs.filter(|(one, other)| one != other).count();
+            }
+        }
+        found.push((what, differ));
+    }
+    eprintln!("pixels unlike the page in one piece: {found:?}");
+    assert!(found.iter().all(|(_, differ)| *differ == 0), "{found:?}");
 }

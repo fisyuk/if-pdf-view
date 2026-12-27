@@ -17,7 +17,7 @@ use ifpdf_view_extension::{
 use ifpdf_view_guests::units;
 use serde_json::json;
 
-use crate::ask::{ObjectProfiles, ProfilesAsk};
+use crate::ask::{GapsAsk, ObjectProfiles, ProfilesAsk};
 use crate::{about, out_of_place, shows};
 
 /// The Document drawer's id, its extension's too.
@@ -34,6 +34,9 @@ const PROFILES_USED: &str = "profiles.used";
 /// an open Document cost a move of the pointer more than 1 ms at p95; at 50 under it, Fonts too.
 ///
 pub const TREE_CAP: usize = 50;
+
+/// The most texts the tooltip of the line on what was not read holds.
+const GAPS_MAX: usize = 10;
 
 /// Document: a sheet with its corner folded, an "i" on it.
 const DOCUMENT_ICON: &str = "M5 3H14L19 8V21H5ZM14 3V8H19M12 12V17.5M12 9V10.2";
@@ -170,6 +173,16 @@ fn objects(reach: &mut dyn Reach, window: u64) -> Result<Option<ObjectProfiles>,
     }
 }
 
+/// The engine's texts of what the file's information lacks.
+fn gaps(reach: &mut dyn Reach, window: u64) -> Result<Vec<String>, Failure> {
+    match reach.ask(Query::Native(Native::new(GapsAsk(window))))? {
+        Answer::Native(answer) => {
+            (answer.of::<Vec<String>>().cloned()).ok_or_else(|| out_of_place(DOCUMENT, "gaps"))
+        }
+        _ => Err(out_of_place(DOCUMENT, "gaps")),
+    }
+}
+
 /// The lists the window shows whole.
 fn whole(reach: &mut dyn Reach, window: u64) -> Result<Whole, Failure> {
     match reach.ask(Query::Whole { window })? {
@@ -210,6 +223,39 @@ fn states(info: Info, rows: &mut Vec<Content>) -> Option<Arc<FileFacts>> {
         rows.push(label(Text::message("info-unread", vec![("list", list)])));
     }
     Some(facts)
+}
+
+/// Document's line that something of the file was not read, its tooltip the engine's texts
+/// of it, the first [`GAPS_MAX`], a line each: the line [`states`] put last where pages were not
+/// read (`unread`), else a line of its own. Fonts has no such line.
+fn gaps_row(unread: bool, gaps: &[String], rows: &mut Vec<Content>) {
+    if gaps.is_empty() {
+        return;
+    }
+    let mut lines = Vec::new();
+    for gap in gaps.iter().take(GAPS_MAX) {
+        if !lines.is_empty() {
+            lines.push(plain("\n"));
+        }
+        lines.push(plain(gap.clone()));
+    }
+    if gaps.len() > GAPS_MAX {
+        let more = (gaps.len() - GAPS_MAX).to_string();
+        lines.extend([plain("\n"), Text::message("info-more", vec![("n", more)])]);
+    }
+    let said = match rows.pop() {
+        Some(Content::Label(said)) if unread => said,
+        other => {
+            rows.extend(other);
+            key("info-partly")
+        }
+    };
+    // Not a row's tooltip: the toolkit asks a row for none.
+    rows.push(Content::Tipped {
+        label: said,
+        tip: Text::Join(lines),
+        remove: None,
+    });
 }
 
 /// The first [`TREE_CAP`] of `total` items, then "… and n more", a button that shows `list` whole
@@ -554,6 +600,7 @@ fn document(reach: &mut dyn Reach, window: u64) -> Result<Content, Failure> {
         rows.push(value("panel-document-page", plain(page)));
     }
     if let Some(facts) = states(info, &mut rows) {
+        gaps_row(!facts.unread.is_empty(), &gaps(reach, window)?, &mut rows);
         let pages = shown.map_or(0, |shown| shown.pages);
         let objects = objects(reach, window)?;
         let whole = whole(reach, window)?;

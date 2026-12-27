@@ -54,6 +54,7 @@ fn tile(plates: &[(&str, &dyn Fn(usize) -> u8)]) -> Tile {
             })
             .collect(),
         lines: None,
+        ring: None,
     }
 }
 

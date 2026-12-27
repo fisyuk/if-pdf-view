@@ -1,5 +1,10 @@
-//! The drawer Document's own question of View ([`ifpdf_view_extension::Query::Native`]): what the
-//! window makes of the embedded profiles of CMYK objects.
+//! The drawer Document's own questions of View ([`ifpdf_view_extension::Query::Native`]): what the
+//! window makes of the embedded profiles of CMYK objects, and
+//! what of the file its information lacks.
+
+/// The answer is a `Vec<String>`: the engine's texts of what it could not read of the window's file,
+/// or left unread at a limit; empty while the information is not there.
+pub struct GapsAsk(pub u64);
 
 /// The answer is an `Option<ObjectProfiles>`, of the window: none while no CMYK object of the
 /// document is known to have a profile other than the simulation profile.

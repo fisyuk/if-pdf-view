@@ -56,7 +56,7 @@ For a file elsewhere, such as on another disk, it has host:ro in place of home:r
 
 ## DXF Drawings
 
-View opens a DXF drawing in the text (ASCII) form as a document of one page. The DXF Drawings extension does it, on at first.
+View opens a DXF drawing, text (ASCII) or binary, as a document of one page. The DXF Drawings extension does it, on at first.
 
 1. Choose {menu:file.open} and pick the drawing, drag it onto the window, or open it with View from your system's file manager.
 2. Open {panel:view.pages}: the Art box has the real size of the drawing, and the page adds a margin round it.
@@ -76,7 +76,7 @@ A drawing is shown on a black background at first. To change it, choose {menu:ap
 - On White, light lines, yellow first of all, are hardly seen; white lines, of color 255 or of a white true color, are drawn black.
 - On White, Light Lines Darkened, light lines are drawn darker than in the file, in the same hue.
 - A drawing that names no unit is taken as millimeters, and a warning says so.
-- A binary DXF does not open: save the drawing as an ASCII DXF. A drawing larger than 70 m, or too far from its origin, does not open either.
+- A drawing larger than 70 m, or too far from its origin, does not open. Nor does a damaged drawing: the message names the line of the file where it is broken. For a binary DXF it names the byte and advises saving the drawing as an ASCII DXF.
 - Layer and block names that are not in UTF-8, as older drawings can have, are read by the code page the drawing names, the Windows, DOS and ISO 8859 code pages among them. They may look garbled where it names none that View knows, or a name does not fit that code page, and {panel:view.messages} then says so. Now and then a very short Chinese, Japanese or Korean name looks garbled too. Where a name writes a character as a code, the character itself is shown.
 - With the extension switched off in {page:settings}, a drawing does not open and the Settings… button of DXF Drawings is dimmed; a drawing already open stays.
 

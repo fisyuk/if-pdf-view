@@ -12,7 +12,7 @@ use std::sync::{Mutex, PoisonError};
 
 use ifpdf_view_document::{Document, FormatError, FormatFile, FormatInk, FormatPage};
 
-use crate::tiles::{Plate, PlatesRequest, Tile, TileKey, tile_cells, tile_region};
+use crate::tiles::{Plate, PlatesRequest, Ring, Tile, TileKey, tile_cells, tile_region};
 use crate::{DrawError, PageBoxes, Region, ShownBox, ShownRect, TILE_SIDE, refused, work};
 
 /// The most tiles a side of a block has: 1024 × 1024 pixels.
@@ -29,7 +29,8 @@ const PROCESS: [(&str, [u16; 4]); 4] = [
 /// A plane of a region: its name, its CMYK equivalent and its samples, row by row.
 pub(crate) type Plane = (String, Option<[u16; 4]>, Vec<u8>);
 
-/// The tiles `cells` of a raster cut out of the planes of `region`, each keyed by `key`.
+/// The tiles `cells` of a raster cut out of the planes of `region`, each keyed by `key`; at a k of
+/// 2 or more each with its ring, which `region` then holds.
 pub(crate) fn cut_tiles(
     cells: &[(u32, u32)],
     raster: (u32, u32),
@@ -59,11 +60,14 @@ pub(crate) fn cut_tiles(
                     }
                 })
                 .collect();
+            let key = key(column, row);
+            let ring = (key.k >= 2).then(|| Ring::cut(cell, raster, region, planes));
             Tile {
-                key: key(column, row),
+                key,
                 region: cell,
                 plates,
                 lines: None,
+                ring: ring.flatten(),
             }
         })
         .collect()

@@ -519,6 +519,25 @@ pub enum Text {
     Join(Vec<Text>),
 }
 
+impl Text {
+    /// The words of the text in `language` by `texts`; of a message they lack, or with no texts, its
+    /// key's id.
+    pub fn words(&self, texts: Option<&Texts>, language: &Language) -> String {
+        let of = |key: &TextKey, args: &[(&'static str, String)]| {
+            (texts.and_then(|texts| texts.get(language, key, args)))
+                .unwrap_or_else(|| key.id.clone())
+        };
+        match self {
+            Text::Key(key) => of(key, &[]),
+            Text::Message { key, args } => of(key, args),
+            Text::Plain(text) => text.clone(),
+            Text::Join(parts) => (parts.iter())
+                .map(|part| part.words(texts, language))
+                .collect(),
+        }
+    }
+}
+
 /// A row's place in a tree for a screen reader: its level from 1 (as ARIA's), and
 /// whether it is expanded, `None` for a row with no children.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

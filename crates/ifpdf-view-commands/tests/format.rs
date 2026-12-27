@@ -3648,12 +3648,12 @@ fn a_drawing_tells_what_is_not_shown() {
     let cases = [
         ("dxf.not", b"no drawing at all".to_vec()),
         (
-            "dxf.binary",
-            b"AutoCAD Binary DXF\r\n\x1a\x00\x00\x00".to_vec(),
-        ),
-        (
             "dxf.broken",
             b"0\nSECTION\n2\nENTITIES\nxx\nLINE\n".to_vec(),
+        ),
+        (
+            "dxf.broken-at",
+            b"AutoCAD Binary DXF\r\n\x1a\x00\x00\x00SECTION\x00\x50\x00\x01\x00".to_vec(),
         ),
         (
             "dxf.large",
@@ -3669,6 +3669,7 @@ fn a_drawing_tells_what_is_not_shown() {
         assert_eq!(error.code, code, "{error}");
         words(&bench, &TextKey::error(error.code), &error.args);
         let line = (code == "dxf.broken").then_some("5");
-        assert_eq!(error.get("line"), line);
+        let byte = (code == "dxf.broken-at").then_some("32");
+        assert_eq!((error.get("line"), error.get("byte")), (line, byte));
     }
 }

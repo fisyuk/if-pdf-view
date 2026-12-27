@@ -5,7 +5,8 @@
 //! while Messages is open; the marks "Drawn with omissions" and "Drawn with repairs" of the page
 //! shown, its triangle, which stands for the errors and warnings about the file too, and
 //! its wrench; and the commands `omitted.show`, `omitted.list`,
-//! `omitted.others`, `omitted.rows`, `repaired.show`, `repaired.list` and `notes.show`; and what a
+//! `omitted.others`, `omitted.rows`, `repaired.show`, `repaired.list` and `notes.show`, and
+//! `remarks.list` of the remarks about the file; and what a
 //! note of the engine's leads to. Where a click on a row
 //! leads and its bold frame are `places.rs`'s.
 //!
@@ -38,13 +39,13 @@ use super::places::{
 use super::{InfoState, Session, WindowId, meter};
 use crate::arrangement::PAGE_GO;
 use crate::panels::WRONG_ICON;
-use crate::registry::{Command, CommandId, NoOutput, Spec};
+use crate::registry::{Command, CommandId, NoOutput, NoSettings, Spec};
 use crate::remarks::{self, REMARKS_TITLE};
 use crate::session::thumbnails::Signs;
-use crate::view::{View, apply};
+use crate::view::{DrawState, View, apply};
 use crate::{
-    Content, Error, Icon, Invocation, Mark, Overlay, PageRect, Registrar, RunContext, Shape, Space,
-    Style, Text, TextKey,
+    Content, Error, Icon, Invocation, Language, Mark, Overlay, PageRect, Registrar, RunContext,
+    Shape, Space, Style, Text, TextKey,
 };
 
 /// `omitted.show`: an object of a page's list shown.
@@ -62,6 +63,8 @@ pub const REPAIRED_SHOW: CommandId = CommandId::new("repaired.show");
 pub const NOTES_SHOW: CommandId = CommandId::new("notes.show");
 /// `repaired.list`: the objects of a page the engine drew with a repair, by defect.
 pub const REPAIRED_LIST: CommandId = CommandId::new("repaired.list");
+/// `remarks.list`: the errors, warnings and notes about the file as data.
+pub const REMARKS_LIST: CommandId = CommandId::new("remarks.list");
 
 /// The rows each list shows until `omitted.rows` asks for all: two items each, 50 items, as
 /// `TREE_CAP`. The frames share the bound.
@@ -225,15 +228,70 @@ pub(crate) struct Omitted {
     met: Vec<usize>,
     /// The inks of the page the picture lacks ([`colorless`]).
     inks: Vec<String>,
-    /// Whether the window draws what it shows ([`View::drawing`]): a call in flight may still bring
-    /// a record of the part shown.
-    drawing: bool,
+    /// What the notes tell of the part shown.
+    told: Told,
     /// The row open in the window, when it is of what it shows, its turn's place among how many, and
     /// whether there are more.
     open: Option<(Opened, usize, Places)>,
     /// The rows kept from the click on the open row, while the window looks where it left it.
     kept: Option<Arc<Kept>>,
     shown: OmittedShown,
+}
+
+/// What the page's notes tell of the part of the page the window shows, where they name nothing in
+/// it: "None" is said of a part a call has looked at, and of no other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Told {
+    /// It is drawn, or will be: a call in flight may still bring a record of it.
+    Waiting,
+    /// The drawing was stopped before a call looked at it.
+    Stopped,
+    /// The drawing was refused before a call looked at it.
+    Refused,
+    /// The notes tell of all of it.
+    Whole,
+}
+
+impl Told {
+    /// Of what `view` shows; `noted`: the page has notes, without which nothing is ever whole.
+    fn of(view: &View, noted: bool) -> Told {
+        if view.drawing() {
+            return Told::Waiting;
+        }
+        let undrawn = match view.state() {
+            DrawState::Stopped => Told::Stopped,
+            DrawState::Refused(_) => Told::Refused,
+            // The window may be finished while its margin is drawn.
+            DrawState::Idle | DrawState::Drawing if noted => return Told::Whole,
+            DrawState::Idle | DrawState::Drawing => return Told::Waiting,
+        };
+        if noted && view.processed() {
+            Told::Whole
+        } else {
+            undrawn
+        }
+    }
+
+    /// The word in the place of a number.
+    fn word(self) -> &'static str {
+        match self {
+            Told::Waiting => "omitted-waiting-short",
+            Told::Stopped | Told::Refused => "omitted-undrawn-short",
+            Told::Whole => "omitted-none-short",
+        }
+    }
+
+    /// The line where the list has no row; `noted` as in [`Told::of`].
+    fn line(self, noted: bool) -> &'static str {
+        match self {
+            Told::Waiting if noted => "omitted-drawing",
+            Told::Waiting => "omitted-unknown",
+            // After a refusal no advice: a page the engine cannot draw is refused each time.
+            Told::Stopped => "omitted-undrawn-stopped",
+            Told::Refused => "omitted-undrawn",
+            Told::Whole => "omitted-none",
+        }
+    }
 }
 
 impl Omitted {
@@ -625,12 +683,13 @@ impl Session {
         let kept = opened
             .and_then(|open| open.kept.clone())
             .filter(|kept| kept.sight == sight);
+        let told = Told::of(view, notes.is_some());
         Some(Omitted {
             page: view.page,
             notes,
             met,
             inks,
-            drawing: view.drawing(),
+            told,
             open,
             kept,
             shown: view.omitted.clone(),
@@ -1510,8 +1569,9 @@ fn note_rows(omitted: &Omitted, notes: &PageNotes, leads: &[Leads], out: &mut Ve
 /// number of the window's notice and the object rows; where the window has a repair, the heading
 /// with the count of its defects and their rows, which stands as long as a row does; the fold of the page shown's engine notes, their
 /// number an item of its own after its words, so that a narrow drawer cuts the words alone.
-/// "None" only while the window does not draw: a call in flight may bring a record of the part
-/// shown, and what is not known is never shown as clean. With no row "Not Drawn" has a line at all
+/// "None" only of a part the notes tell of ([`Told`]): a call in flight may bring a record of it, a
+/// stop or a refusal may have come before any call looked at it, and what is not known is never
+/// shown as clean. With no row "Not Drawn" has a line at all
 /// times, so that no row under it moves as the window begins and ends drawing. `leads` is
 /// [`Session::notes_lead`].
 pub(crate) fn messages(
@@ -1521,12 +1581,9 @@ pub(crate) fn messages(
 ) -> Vec<Content> {
     let rows = omitted.rows();
     // Where nothing of a list is in the window.
-    let none = || match omitted.drawing {
-        true => key("omitted-waiting-short"),
-        false => key("omitted-none-short"),
-    };
+    let none = || key(omitted.told.word());
     let right = match (&omitted.notes, omitted.number()) {
-        (None, _) => key("omitted-waiting-short"),
+        (None, _) => none(),
         (Some(_), Some(number)) => message("omitted-count", &[("number", number)]),
         (Some(_), None) if omitted.more() => key("omitted-no-place"),
         (Some(_), None) => none(),
@@ -1538,14 +1595,11 @@ pub(crate) fn messages(
         button: None,
     }];
     let Some(notes) = omitted.notes.as_deref() else {
-        out.push(Content::Note(key("omitted-unknown")));
+        out.push(Content::Note(key(omitted.told.line(false))));
         return out;
     };
     if rows.is_empty() {
-        out.push(Content::Note(key(match omitted.drawing {
-            true => "omitted-drawing",
-            false => "omitted-none",
-        })));
+        out.push(Content::Note(key(omitted.told.line(true))));
     }
     object_rows(omitted, &rows, &mut out);
     let listed = repaired.map(|repaired| (repaired, omitted.defects_listed(repaired)));
@@ -1907,8 +1961,99 @@ where
     }
 }
 
-/// Registers the commands of the three lists.
+/// A place of [`ListedRemark`].
+#[derive(Serialize, JsonSchema)]
+pub struct ListedPlace {
+    /// From 1.
+    pub page: usize,
+    /// Left, bottom, right, top, in points of the page's default user space, as `omitted.list`
+    /// gives a box.
+    pub bounds: [f64; 4],
+}
+
+/// A remark of `remarks.list`.
+#[derive(Serialize, JsonSchema)]
+pub struct ListedRemark {
+    /// The number `remarks.show` takes, from 1.
+    pub remark: usize,
+    /// `error`, `warning` or `note`.
+    pub level: String,
+    /// In English, whatever the window's language.
+    pub text: String,
+    /// Where its objects stand.
+    pub places: Vec<ListedPlace>,
+    /// Whether more places were given than are listed.
+    pub more: bool,
+}
+
+/// The output of `remarks.list`.
+#[derive(Serialize, JsonSchema)]
+pub struct RemarksList {
+    /// Whether the file's information is read: before, View's own warnings are not known. Later
+    /// ones may still join: of a profile that only the drawing of its page finds, of an extension.
+    /// A page or a list that could not be read leaves it true.
+    pub known: bool,
+    /// Whether the information as a whole could not be read: `known` stays false, and no waiting
+    /// helps.
+    pub failed: bool,
+    pub remarks: Vec<ListedRemark>,
+}
+
+/// `remarks.list`: the remarks about the window's file in the order of Messages, in English.
+struct ListRemarks;
+
+impl Command for ListRemarks {
+    type Settings = NoSettings;
+    type Output = RemarksList;
+
+    fn spec(&self) -> Spec {
+        Spec::new(REMARKS_LIST).mcp()
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<RemarksList, Error> {
+        let window = cx
+            .window()
+            .ok_or_else(|| Error::new("command.window").arg("id", REMARKS_LIST.as_str()))?;
+        let texts = cx.texts();
+        let session = cx.session();
+        // A report the engine refused arrives as an information read.
+        let id = session.view(window).and_then(View::document);
+        let (known, failed) = match id.and_then(|id| session.file_info(id)) {
+            Some(InfoState::Ready(info)) => (info.report.is_ok(), info.report.is_err()),
+            Some(InfoState::Failed(_)) => (false, true),
+            Some(InfoState::Reading) | None => (false, false),
+        };
+        let profiles = session.profile_remarks(window);
+        let remarks = (session.remarks(window).iter().chain(&profiles).enumerate())
+            .map(|(at, remark)| ListedRemark {
+                remark: at + 1,
+                level: match remark.level {
+                    Level::Error => "error",
+                    Level::Warning => "warning",
+                    Level::Note => "note",
+                }
+                .to_string(),
+                text: remark.text.words(texts, &Language::ENGLISH),
+                places: (remark.places.iter())
+                    .map(|place| ListedPlace {
+                        page: place.page,
+                        bounds: [place.left, place.bottom, place.right, place.top],
+                    })
+                    .collect(),
+                more: remark.more,
+            })
+            .collect();
+        Ok(RemarksList {
+            known,
+            failed,
+            remarks,
+        })
+    }
+}
+
+/// Registers the commands of the lists of Messages.
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
+    r.command(ListRemarks)?;
     r.command(OnOmitted::<OmittedShowSettings, NoOutput> {
         spec: Spec::new(OMITTED_SHOW),
         act: |s, w, of| s.show_omitted(w, of.page, of.at).map(|()| NoOutput {}),

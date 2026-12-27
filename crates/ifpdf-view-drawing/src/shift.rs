@@ -943,6 +943,7 @@ pub fn moved<'a>(
             region: part,
             plates,
             lines,
+            ring: None,
         };
     }
     let lay = |plane: Plane<'_>, way: [i32; 2], to: &mut [u8]| {
@@ -983,6 +984,7 @@ pub fn moved<'a>(
         region: part,
         plates,
         lines,
+        ring: None,
     }
 }
 
@@ -1053,6 +1055,7 @@ mod tests {
                     region,
                     plates: INKS.into_iter().zip(plates).map(plate).collect(),
                     lines: None,
+                    ring: None,
                 }
             })
             .collect()
@@ -1257,6 +1260,7 @@ mod tests {
                 samples: vec![102; 200 * 200],
             }],
             lines: None,
+            ring: None,
         };
         let tiles = |cell: (u32, u32)| (cell == (0, 0)).then_some(&tile);
         let cyan = ["Cyan".to_string()];
@@ -1317,6 +1321,7 @@ mod tests {
                 region,
                 plates: vec![plate("A", a), plate("T", t)],
                 lines: None,
+                ring: None,
             });
         }
         out
@@ -1526,6 +1531,7 @@ mod tests {
                         samples,
                     }],
                     lines: None,
+                    ring: None,
                 }
             })
             .collect()

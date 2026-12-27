@@ -682,19 +682,7 @@ pub(crate) fn text(texts: &Texts, text: &Text) -> String {
 
 /// The text of a panel's text in `language`.
 pub(crate) fn text_in(texts: &Texts, language: &Language, text: &Text) -> String {
-    match text {
-        Text::Key(key) => texts
-            .get(language, key, &[])
-            .unwrap_or_else(|| key.id.clone()),
-        Text::Message { key, args } => texts
-            .get(language, key, args)
-            .unwrap_or_else(|| key.id.clone()),
-        Text::Plain(text) => text.clone(),
-        Text::Join(parts) => parts
-            .iter()
-            .map(|part| text_in(texts, language, part))
-            .collect(),
-    }
+    text.words(Some(texts), language)
 }
 
 /// The widgets of `content`; `row` lays a top-level list out as a row. Acting widgets are added

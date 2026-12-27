@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::line_types::{LISTS, Lists, lists};
 use crate::names::readable;
 use crate::page::{Background, Unpaged, page};
-use crate::{By, DxfDrawing, DxfError, DxfNote, DxfUnit, read_dxf};
+use crate::{By, DxfDrawing, DxfError, DxfNote, DxfUnit, read};
 
 /// The extension's id, and its format's.
 const DXF: &str = "view.dxf";
@@ -169,14 +169,16 @@ fn make(reach: &mut dyn Reach, length: u64) -> Result<Response, Failure> {
         let part = (length - at).min(PART as u64) as u32;
         bytes.extend(reach.read(0, at, part)?);
     }
-    let drawing = read_dxf(&bytes).map_err(unread)?;
+    let drawing = read::read_until(&bytes, &stopped).map_err(unread)?;
     drop(bytes);
     going()?;
     let unit = drawing.unit.unwrap_or(DxfUnit::Millimeters);
-    let paths = drawing.paths(unit, 1.0).map_err(|error| match error {
+    let paths = drawing.paths_until(unit, 1.0, &stopped);
+    let paths = paths.map_err(|error| match error {
         ShapeError::Coordinate => Failure::new("dxf.far"),
         ShapeError::TooLarge { .. } => Failure::new("dxf.large"),
     })?;
+    let paths = paths.ok_or_else(|| Failure::new(ENDED))?;
     going()?;
     let unpaged = |why| {
         Failure::new(match why {
@@ -200,9 +202,10 @@ fn make(reach: &mut dyn Reach, length: u64) -> Result<Response, Failure> {
 fn unread(error: DxfError) -> Failure {
     match error {
         DxfError::NotDxf => Failure::new("dxf.not"),
-        DxfError::Binary => Failure::new("dxf.binary"),
         DxfError::Broken { line } => Failure::new("dxf.broken").arg("line", line),
+        DxfError::BrokenAt { byte } => Failure::new("dxf.broken-at").arg("byte", byte),
         DxfError::TooLarge => Failure::new("dxf.large"),
+        DxfError::Stopped => Failure::new(ENDED),
     }
 }
 
@@ -279,7 +282,13 @@ fn remarks(drawing: &DxfDrawing, large: bool) -> Vec<Remark> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ifpdf_view_extension::Stopped;
+
     use super::*;
+    use crate::read_dxf;
 
     /// The file of `text`, its pairs written `code value` between commas.
     fn written(text: &str) -> String {
@@ -293,6 +302,114 @@ mod tests {
     /// The drawing of [`written`].
     fn drawn(text: &str) -> DxfDrawing {
         read_dxf(written(text).as_bytes()).expect("a drawing")
+    }
+
+    /// A stop set from its look `from` on, and the count of its looks.
+    fn stop(from: usize) -> (Stopped, Arc<AtomicUsize>) {
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&looks);
+        let look = move || counted.fetch_add(1, Ordering::Relaxed) + 1 >= from;
+        (Stopped::new(Arc::new(look)), looks)
+    }
+
+    /// View's side of a making: the file, no settings, and the stop.
+    struct Making<'a> {
+        file: &'a [u8],
+        stopped: Stopped,
+    }
+
+    impl Reach for Making<'_> {
+        fn ask(&mut self, _: Query) -> Result<Answer, Failure> {
+            Ok(Answer::Settings(Value::Null))
+        }
+
+        fn read(&mut self, _: u32, at: u64, length: u32) -> Result<Vec<u8>, Failure> {
+            let at = at as usize;
+            Ok(self.file[at..at + length as usize].to_vec())
+        }
+
+        fn give(&mut self, _: &[u8]) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn stopped(&self) -> Stopped {
+            self.stopped.clone()
+        }
+    }
+
+    /// Whichever look sees the stop, the reading, the paths and the making end by it, and nothing cut
+    /// short passes for a drawing. A file for each loop that may be long: comments, an array, the
+    /// steps of a polyline, the pieces of a spline.
+    #[test]
+    fn a_stop_ends_the_making() {
+        let entities = |blocks: &str, entities: &str| {
+            written(&format!(
+                "0 SECTION,2 BLOCKS,{blocks}0 ENDSEC,0 SECTION,2 ENTITIES,{entities}0 ENDSEC,0 EOF"
+            ))
+        };
+        let line = "0 LINE,8 0,10 0,20 0,11 9,21 0,";
+        let array = |entity: &str, counts: &str| {
+            entities(
+                &format!("0 BLOCK,2 B,70 0,{entity}0 ENDBLK,"),
+                &format!("0 INSERT,8 0,2 B,{counts},44 2,45 2,"),
+            )
+        };
+        let comments = "999\nx\n".repeat(20_480) + &entities("", line);
+        let steps: String = (0..=300).map(|x| format!("10 {x},20 0,42 0.5,")).collect();
+        let polyline = format!("0 LWPOLYLINE,8 0,70 0,{steps}");
+        // The spline of `d6_broken` on a straight line: 4 pieces to a span at any size.
+        let knots: String = (0..503)
+            .map(|i: i32| format!("40 {},", i.clamp(2, 500) - 2))
+            .collect();
+        let points: String = (0..500).map(|y| format!("10 0,20 {y},")).collect();
+        let spline = array(
+            &format!("0 SPLINE,8 0,70 8,71 2,{knots}{points}"),
+            "70 8,71 1",
+        );
+        for (name, file, reading, making) in [
+            ("comments", &comments, 20, 0),
+            ("array", &array(line, "70 100,71 50"), 9, 0),
+            ("polyline", &array(&polyline, "70 16,71 1"), 4, 4),
+            ("spline", &spline, 15, 15),
+        ] {
+            let read = |stopped: &Stopped| read::read_until(file.as_bytes(), stopped);
+            let (never, looks) = stop(usize::MAX);
+            let drawing = read(&never).expect("a drawing");
+            let looks = looks.load(Ordering::Relaxed);
+            assert!(looks >= reading, "{name}: {looks} looks of the reading");
+            for k in 1..=looks {
+                let ended = read(&stop(k).0);
+                assert!(
+                    ended == Err(DxfError::Stopped),
+                    "{name}: read past look {k}"
+                );
+            }
+
+            let paths = |stopped: &Stopped| {
+                let paths = drawing.paths_until(DxfUnit::Millimeters, 1.0, stopped);
+                paths.expect("in range")
+            };
+            let (never, looks) = stop(usize::MAX);
+            assert!(paths(&never).is_some(), "{name}");
+            let looks = looks.load(Ordering::Relaxed);
+            assert!(looks >= making, "{name}: {looks} looks of the paths");
+            for k in 1..=looks {
+                assert!(paths(&stop(k).0).is_none(), "{name}: made past look {k}");
+            }
+        }
+
+        let made = |stopped: Stopped| {
+            let file = spline.as_bytes();
+            make(&mut Making { file, stopped }, file.len() as u64)
+        };
+        let (never, looks) = stop(usize::MAX);
+        made(never).expect("a page");
+        let looks = looks.load(Ordering::Relaxed);
+        assert!(looks >= 30, "{looks} looks of the making");
+        for k in 1..=looks {
+            let failure = made(stop(k).0).expect_err("ended");
+            assert_eq!(failure, Failure::new(ENDED), "look {k}");
+        }
     }
 
     /// A type that is not in the file or cannot be read is told once, however its name is written,

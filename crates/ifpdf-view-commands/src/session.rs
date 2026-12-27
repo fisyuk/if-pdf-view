@@ -42,6 +42,7 @@ use crate::navigator::NAVIGATOR;
 use crate::prepare::{Ended, PREPARE_CALLS, PREPARE_MARK, PREPARE_SIDE, Prepare};
 use crate::remarks::Remark;
 use crate::split::{CallRule, Estimate, Marks};
+use crate::texts::Texts;
 use crate::units::Units;
 use crate::view::{
     DocumentId, DrawState, Ground, Held, Keep, Need, Orientation, Overview, View, Zoom, asked,
@@ -4937,6 +4938,8 @@ pub struct RunContext<'a> {
     started: Vec<JobHandle>,
     /// The file `file.open` was given whose command runs next ([`RunContext::give`]).
     given: Option<given::Given>,
+    /// What makes words of a [`Text`] ([`RunContext::with_texts`]).
+    texts: Option<&'a Texts>,
 }
 
 impl<'a> RunContext<'a> {
@@ -4949,7 +4952,21 @@ impl<'a> RunContext<'a> {
             requests: Vec::new(),
             started: Vec::new(),
             given: None,
+            texts: None,
         }
+    }
+
+    /// With the tables `texts`, for a command whose output has words; with none it gives the ids of
+    /// their keys.
+    pub fn with_texts(self, texts: &'a Texts) -> Self {
+        RunContext {
+            texts: Some(texts),
+            ..self
+        }
+    }
+
+    pub(crate) fn texts(&self) -> Option<&'a Texts> {
+        self.texts
     }
 
     pub fn session(&mut self) -> &mut Session {

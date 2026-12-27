@@ -1013,7 +1013,8 @@ impl Shell {
     /// the line of its opening. Whether any ran.
     fn after_poll(&mut self) -> bool {
         self.follow_tools();
-        let mut cx = RunContext::new(&mut self.session, None, &self.jobs);
+        let mut cx = RunContext::new(&mut self.session, None, &self.jobs)
+            .with_texts(self.registrar.text_tables());
         let ran = self.registrar.registry().run_asked(&mut cx);
         self.requests.extend(cx.take_requests());
         self.started.extend(cx.take_jobs());
@@ -1143,7 +1144,8 @@ impl Shell {
         }
         #[cfg(any(test, feature = "testing"))]
         self.ran.push(invocation.clone());
-        let mut cx = RunContext::new(&mut self.session, Some(window), &self.jobs);
+        let mut cx = RunContext::new(&mut self.session, Some(window), &self.jobs)
+            .with_texts(self.registrar.text_tables());
         let result =
             self.registrar
                 .registry()
@@ -2850,6 +2852,10 @@ impl Shell {
             .message()
             .map(|error| texts.error(&language, error))
             .unwrap_or_default();
+        // The word of a save that succeeded, where its failure would stand; with no
+        // document too, for the timing log is saved without one.
+        let mut saved =
+            (self.session.saved_word(window)).map(|name| saved_text(texts, &language, name));
         let document = view.document().is_some();
         let mut status = Vec::new();
         let mut warned = None;
@@ -2876,12 +2882,29 @@ impl Shell {
             if let Some(part) = self.session.remarks_status(window) {
                 status.push(crate::content::text_in(texts, &language, &part));
             }
+            // What was refused, before what may be long, a check's words above all: past the
+            // window's edge nobody reads it. It stands until another message comes, so what the
+            // file itself has to say keeps its place before it.
+            if !message.is_empty() {
+                status.push(message.clone());
+            }
+            status.extend(saved.take());
             // What the engine left out of the page, pointing to Messages.
             if let Some(part) = self.session.omitted_status(window) {
                 status.push(crate::content::text_in(texts, &language, &part));
             }
             if view.page_size().is_some() {
                 status.push(zoom_text(texts, &language, view.percent()));
+            }
+            // Beside the zoom, for it holds at this one alone: the engine drew what the window shows
+            // at a lower smoothing than is chosen.
+            match view.smoothing_lowered() {
+                Some(2) => {
+                    let now = text("menu-smoothing-2x2", &[]);
+                    status.push(text("status-smoothing-lower", &[("now", now)]));
+                }
+                Some(_) => status.push(text("status-smoothing-none", &[])),
+                None => {}
             }
             // A display reported without a usable size.
             if view.measure() == Some(ifpdf_view_commands::display::Measure::Unknown) {
@@ -2946,14 +2969,7 @@ impl Shell {
         if let Some((id, args)) = self.session.update_ready() {
             status.push(text(id, &args));
         }
-        if document && !message.is_empty() {
-            status.push(message.clone());
-        }
-        // The word of a save that succeeded, where its failure would stand; with no
-        // document too, for the timing log is saved without one.
-        if let Some(name) = self.session.saved_word(window) {
-            status.push(saved_text(texts, &language, name));
-        }
+        status.extend(saved);
         let tool = self.tools.get(&window);
         let tool_view = ToolView::new(&self.session, window);
         let mut overlay = ifpdf_view_commands::Overlay::default();
@@ -4117,6 +4133,8 @@ mod tests {
         Button, Chord, Invocation, Key, KeyEvent, Mods, NavigatorAct, PointerEvent, PointerKind,
         Registrar, Shape, SurfacePoint, ViewExtension, WindowId,
     };
+    use ifpdf_view_document::Document;
+    use ifpdf_view_drawing::{Composite, DrawError, PlatesRequest, Render, ShownInks, Tile};
     use serde_json::{Value, json};
 
     use super::{Input, OpenFrom, Shell, Turn};
@@ -4435,15 +4453,15 @@ mod tests {
             id: "view.zoom.set".to_string(),
             settings: json!({ "scale": 2.0 }),
         };
-        let last = |shell: &Shell| {
+        let part = |shell: &Shell, at: usize| {
             let status = shell.shown(window).status;
-            status.split("   ").last().unwrap_or_default().to_string()
+            status.split("   ").nth(at).unwrap_or_default().to_string()
         };
 
         let (path, word) = log("without");
         save(&mut shell, &path);
         let _ = std::fs::remove_file(&path);
-        assert_eq!(last(&shell), word, "without a document");
+        assert_eq!(part(&shell, 0), word, "without a document");
 
         shell.open_path(window, file.path(), OpenFrom::CommandLine);
         shell.settle();
@@ -4456,12 +4474,161 @@ mod tests {
         save(&mut shell, &path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(shell.shown(window).message, "", "the failure taken back");
-        assert_eq!(last(&shell), word, "with a document");
+        assert_eq!(part(&shell, 1), word, "with a document, after the page");
         shell.input(window, Input::Hover(zoom()));
-        assert_eq!(last(&shell), word, "under the pointer");
+        assert_eq!(part(&shell, 1), word, "under the pointer");
         shell.input(window, Input::Run(zoom()));
         let status = shell.shown(window).status;
         assert!(!status.contains("Saved"), "after a command: {status}");
+    }
+
+    /// The stub, drawing at the k of `.0` where it is asked a higher one, as the engine does past a
+    /// limit.
+    struct Lower(std::sync::atomic::AtomicU8);
+
+    impl Render for Lower {
+        fn plates(&self, d: &Document, r: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+            let max_k = r
+                .max_k
+                .min(self.0.load(std::sync::atomic::Ordering::SeqCst));
+            Stub.plates(d, &PlatesRequest { max_k, ..r.clone() })
+        }
+
+        fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+            Stub.composite(d, t, s)
+        }
+
+        fn swatch(&self, d: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
+            Stub.swatch(d, equivalent)
+        }
+
+        fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+            Stub.from_lab(d, lab)
+        }
+
+        fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+            Stub.to_lab(d, rgb)
+        }
+
+        fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+            Stub.size(d, page)
+        }
+
+        fn raster(&self, d: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+            Stub.raster(d, page, ppi)
+        }
+    }
+
+    /// A shell over `render` with the file `bytes` open in a window.
+    fn opened(
+        name: &str,
+        render: Arc<dyn Render>,
+        bytes: &[u8],
+    ) -> (Shell, ifpdf_view_commands::WindowId, File) {
+        let file = File::new(name, bytes);
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell =
+            Shell::new("ifPDF View", registrar, render, None, None).expect("the shell starts");
+        let window = shell.open_window();
+        let area = Input::Area {
+            width: 800.0,
+            height: 600.0,
+            scale: 1.0,
+        };
+        shell.input(window, area);
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        (shell, window, file)
+    }
+
+    fn run(
+        shell: &mut Shell,
+        window: ifpdf_view_commands::WindowId,
+        id: &str,
+        settings: serde_json::Value,
+    ) {
+        let id = id.to_string();
+        shell.run(window, Invocation { id, settings });
+        shell.settle();
+    }
+
+    /// the smoothing in effect, where the engine lowered it, is
+    /// said right after the zoom, each k in its own words. Defects: the part never said; the two
+    /// texts swapped.
+    #[test]
+    fn the_status_says_a_lowered_smoothing() {
+        let lower = Arc::new(Lower(std::sync::atomic::AtomicU8::new(4)));
+        let (mut shell, window, _file) = opened("264-smoothing", lower.clone(), &three_pages());
+        run(
+            &mut shell,
+            window,
+            "view.smoothing.set",
+            json!({ "mode": "4x4" }),
+        );
+        let mut after_zoom = |k: u8, scale: f64| {
+            lower.0.store(k, std::sync::atomic::Ordering::SeqCst);
+            run(
+                &mut shell,
+                window,
+                "view.zoom.set",
+                json!({ "scale": scale }),
+            );
+            let status = shell.shown(window).status;
+            let parts: Vec<&str> = status.split("   ").collect();
+            let zoom = (parts.iter().position(|part| part.ends_with(" %"))).expect("the zoom");
+            parts[zoom + 1].to_string()
+        };
+        assert_eq!(after_zoom(2, 2.0), "Edge smoothing 2 × 2 at this zoom");
+        assert_eq!(after_zoom(1, 3.0), "No edge smoothing at this zoom");
+        assert!(!after_zoom(4, 4.0).contains("smoothing"), "as chosen");
+    }
+
+    /// a refused command is said right after the remarks about the
+    /// file, before a check's long words, and the yellow range stays on the profiles' warning.
+    /// Defects: the refusal past the window's edge; the range moved by the new part.
+    #[test]
+    fn the_status_says_a_refusal_before_what_is_long() {
+        use ifpdf_view_document::testing::{cmyk_profile, fields_pdf};
+
+        let profile = cmyk_profile("Shop");
+        let fields: [&[&str]; 2] = [&["/P0 cs 0.2 0.4 0.6 0.1 sc"], &["0.2 0.5 0.8 rg"]];
+        let pdf = fields_pdf(&[(&profile, "")], &fields);
+        let (mut shell, window, _file) = opened("264-refusal", Arc::new(Stub), &pdf);
+        run(&mut shell, window, "profiles.used", json!({ "on": false }));
+        let coverage = ifpdf_view_commands::COVERAGE;
+        run(
+            &mut shell,
+            window,
+            "check.pick",
+            json!({ "id": coverage, "on": true }),
+        );
+        run(
+            &mut shell,
+            window,
+            "check.pick",
+            json!({ "id": "test.unknown" }),
+        );
+
+        let shown = shell.shown(window);
+        let texts = shell.registrar().text_tables();
+        let english = ifpdf_view_commands::Language::ENGLISH;
+        let say = |text: Option<ifpdf_view_commands::Text>| {
+            crate::content::text_in(texts, &english, &text.expect("a part"))
+        };
+        let remarks = say(shell.session().remarks_status(window));
+        let check = say(shell.session().check_status(window));
+        let parts: Vec<&str> = shown.status.split("   ").collect();
+        let at = |of: &str| parts.iter().position(|part| *part == of);
+        assert!(!shown.message.is_empty(), "the command is refused");
+        let refused = at(&shown.message).expect("the refusal");
+        assert_eq!(at(&remarks), Some(refused - 1), "{}", shown.status);
+        assert!(parts[refused + 1].ends_with(" %"), "{}", shown.status);
+        assert!(at(&check) > Some(refused), "{}", shown.status);
+        let warned = shown.status_warning.expect("the profiles' warning");
+        assert_eq!(&shown.status[warned], "Embedded CMYK profiles ignored");
     }
 
     /// the session's measuring flag follows the window's tool, whatever

@@ -120,6 +120,7 @@ struct Composed {
 
 
 
+
 struct Stub {
     size: [f64; 2],
     /// Page 1's boxes.
@@ -131,6 +132,7 @@ struct Stub {
     rasters: AtomicUsize,
     mode: AtomicU8,
     refused: AtomicU32,
+    lower: AtomicU8,
     calls: Mutex<Vec<Call>>,
     numbers: Mutex<std::collections::HashMap<TileKey, u8>>,
     composed: Mutex<Vec<Composed>>,
@@ -154,6 +156,7 @@ impl Stub {
             rasters: AtomicUsize::new(0),
             mode: AtomicU8::new(0),
             refused: AtomicU32::new(0),
+            lower: AtomicU8::new(0),
             calls: Mutex::new(Vec::new()),
             numbers: Mutex::new(std::collections::HashMap::new()),
             composed: Mutex::new(Vec::new()),
@@ -332,8 +335,13 @@ impl Render for Stub {
             });
         }
         let raster = self.raster(document, request.page, request.ppi)?;
+        let k = match self.lower.load(Ordering::SeqCst) {
+            0 => request.max_k,
+            lower => request.max_k.min(lower),
+        };
         // Mode 7: every call misses the fine details, as a rough one does.
         let missing = PlatesRequest {
+            max_k: k,
             rough: request.rough || self.mode.load(Ordering::SeqCst) == 7,
             ..request.clone()
         };
@@ -614,6 +622,11 @@ impl Bench {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+/// Whether a call was told to stop.
+pub(super) fn canceled(cancel: &Cancel) -> bool {
+    cancel.is_cancelled()
 }
 
 /// Pans until a corner of the stage as shown stands at the area's: along each axis the far edge
@@ -2584,6 +2597,44 @@ mod changed;
 mod curve;
 #[path = "flexo_tests.rs"]
 mod flexo;
+
+/// `remarks.list` says whether the information behind View's own
+/// warnings is read. Defects: "no remarks" said too early, or of a file that was not read.
+#[test]
+fn a_list_of_remarks_says_whether_the_file_was_read() {
+    let folder = Folder::new("remarks-unread");
+    let path = folder.file("unread.pdf", &ifpdf_view_document::testing::info_pdf());
+    let flags = |bench: &mut Bench| {
+        let list = bench.try_run("remarks.list", json!({})).expect("a list");
+        (list["known"].as_bool(), list["failed"].as_bool())
+    };
+    let opened = |edit: fn(&mut ifpdf_view_document::FileInfo)| {
+        let stub = Stub::inks();
+        let render = Arc::new(inks::Edited {
+            stub: stub.clone(),
+            edit: Box::new(edit),
+        });
+        let mut bench = Bench::new(render, 2);
+        bench.open(&path);
+        bench.drain(&stub);
+        bench
+    };
+    let mut bench = opened(|_| ());
+    assert_eq!(flags(&mut bench), (Some(true), Some(false)));
+    let id = bench.view().document().expect("the document");
+    bench.session.info.insert(id, InfoState::Reading);
+    assert_eq!(flags(&mut bench), (Some(false), Some(false)));
+
+    let failed = (Some(false), Some(true));
+    assert_eq!(flags(&mut opened(|_| panic!("a failed gathering"))), failed);
+    let mut refused = opened(|info| {
+        info.report = Err(ifpdf_view_document::Refused {
+            code: "pdf.malformed".to_string(),
+            message: "a refused report".to_string(),
+        });
+    });
+    assert_eq!(flags(&mut refused), failed);
+}
 
 #[path = "ink_tests.rs"]
 mod inks;
@@ -7374,6 +7425,53 @@ fn the_status_goes_by_what_the_window_shows() {
     bench.drain(&stub);
     assert_eq!(bench.view().draw_status(), None);
     assert_eq!(bench.view().shown_k(), 2);
+}
+
+/// the k the engine drew at, where it is lower than the
+/// window's smoothing asks, is told of the window's tiles, whatever comes of the margin's; never of
+/// a quick picture; the lowest where one pass has two. Defects: a lowered k kept and told nobody;
+/// the first tile's taken for the pass's.
+#[test]
+fn a_lowered_smoothing_is_told() {
+    for (mode, drawn, told) in [("4x4", 4, None), ("4x4", 2, Some(2)), ("2x2", 1, Some(1))] {
+        let name = format!("lowered-{mode}-{drawn}");
+        let (mut bench, stub, _folder) = tiles_bench_at(&name, &[[595, 842]], Some(mode));
+        assert_eq!(bench.view().smoothing_lowered(), None, "{name}: at fit");
+        stub.lower.store(drawn, Ordering::SeqCst);
+        bench.run("view.zoom.set", json!({ "scale": 8.0 }));
+        bench.drain(&stub);
+        assert_eq!(bench.view().smoothing_lowered(), told, "{name}");
+    }
+
+    // The second sharp call of the pass alone lower; then a stop in the margin.
+    let (mut bench, stub, _folder) = tiles_bench_at("lowered-later", &[[595, 842]], Some("4x4"));
+    let from = stub.calls();
+    bench.run("view.zoom.set", json!({ "scale": 8.0 }));
+    let ppi = bench.view().ppi();
+    let visible = (bench.view().visible(&Field::page(a4_raster(ppi)), ppi)).unwrap();
+    let (mut quick, mut sharp) = (false, 0);
+    for index in from.. {
+        call_comes(&mut bench, &stub, index);
+        if stub.max_k(index) > 1 && !overlap(stub.call(index).2, visible) {
+            break;
+        }
+        let told = (sharp > 1).then_some(2);
+        let lowered = bench.view().smoothing_lowered();
+        assert_eq!(lowered, told, "{sharp} sharp calls");
+        if stub.max_k(index) > 1 {
+            let k = if sharp == 1 { 2 } else { 0 };
+            stub.lower.store(k, Ordering::SeqCst);
+            sharp += 1;
+        }
+        let held = bench.view().held.as_ref().expect("a pass");
+        quick |= held.quick && !held.tiles.is_empty();
+        stub.open(index);
+    }
+    assert!(quick, "the tiles of a quick pass on the window");
+    assert!(sharp > 1, "two sharp calls of the window's cells");
+    bench.run("view.draw.stop", json!({}));
+    assert_eq!(*bench.view().state(), crate::DrawState::Stopped);
+    assert_eq!(bench.view().smoothing_lowered(), Some(2), "after the stop");
 }
 
 

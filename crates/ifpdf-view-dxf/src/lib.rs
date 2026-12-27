@@ -1,4 +1,4 @@
-//! Drawings in DXF: an ASCII DXF read by the published DXF reference alone
+//! Drawings in DXF: a DXF, ASCII or binary, read by the published DXF reference alone
 //! into the paths of its lines with their layers, colors and line types,
 //! and the built-in extension `view.dxf`, which opens such a drawing as a document.
 //!
@@ -22,10 +22,13 @@ mod guest;
 mod line_types;
 mod names;
 mod page;
+mod pairs;
 mod read;
 
+use std::cell::Cell;
 use std::fmt;
 
+use ifpdf_view_extension::Stopped;
 use ifpdf_view_shapes::flatten::Budget;
 use ifpdf_view_shapes::model::{
     FLATNESS_MM, MAX_SEGMENTS, POINTS_PER_MM, Path, Point, Segment, ShapeError, coordinate_ok,
@@ -36,7 +39,7 @@ use line_types::LineType;
 pub use guest::guest;
 pub use names::{name_of, readable};
 
-/// Reads an ASCII DXF.
+/// Reads a DXF, ASCII or binary: a drawing is the same in both forms.
 pub fn read_dxf(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
     read::read(bytes)
 }
@@ -46,29 +49,78 @@ pub fn read_dxf(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
 pub enum DxfError {
     /// Not a DXF: no section at its start.
     NotDxf,
-    /// A binary DXF, not read yet.
-    Binary,
     /// Broken at this line of the file (1-based): a code or a number that is not one, a value
     /// missing at the end, no end of file.
     Broken { line: usize },
+    /// A binary DXF, broken at this byte of the file (from 0), the first of a pair that cannot be read:
+    /// one cut by the file's end, a code of no type, a number that is not one; or the file's length,
+    /// where a pair is missing there.
+    BrokenAt { byte: usize },
     /// More entities or segments than the bounds take, inserts expanded; or the name of a layer, a
     /// line type or a block, or an entity's type, over the format's 255 characters, counted as
     /// [`readable`] gives it: an escape is the one character it stands for.
     TooLarge,
+    /// Ended by a stop of View's own extension; [`read_dxf`], which has none, never gives it.
+    Stopped,
 }
 
 impl fmt::Display for DxfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DxfError::NotDxf => write!(f, "not a DXF file"),
-            DxfError::Binary => write!(f, "a binary DXF file, which is not read"),
             DxfError::Broken { line } => write!(f, "the DXF file is broken at line {line}"),
+            DxfError::BrokenAt { byte } => write!(f, "the DXF file is broken at byte {byte}"),
             DxfError::TooLarge => write!(f, "the DXF drawing is too large"),
+            DxfError::Stopped => write!(f, "the reading of the DXF was stopped"),
         }
     }
 }
 
 impl std::error::Error for DxfError {}
+
+/// The stop is looked at once in so many passes.
+const PASSES_A_LOOK: u32 = 1024;
+
+/// The passes of the loops of one reading, or of one making of paths, and the stop that ends them. A
+/// stop once seen is remembered, so whoever was handed a part of a curve learns of it.
+pub(crate) struct Passes {
+    stopped: Stopped,
+    count: Cell<u32>,
+    ended: Cell<bool>,
+}
+
+impl Passes {
+    pub(crate) fn new(stopped: &Stopped) -> Passes {
+        Passes {
+            stopped: stopped.clone(),
+            count: Cell::new(0),
+            ended: Cell::new(false),
+        }
+    }
+
+    /// One pass more: whether to go on.
+    pub(crate) fn go_on(&self) -> bool {
+        let count = self.count.get().wrapping_add(1);
+        self.count.set(count);
+        if count.is_multiple_of(PASSES_A_LOOK) && self.stopped.is_set() {
+            self.ended.set(true);
+        }
+        !self.ended()
+    }
+
+    /// One pass more of a reading: [`Passes::go_on`], a stop as the reading's error.
+    pub(crate) fn going(&self) -> Result<(), DxfError> {
+        match self.go_on() {
+            true => Ok(()),
+            false => Err(DxfError::Stopped),
+        }
+    }
+
+    /// Whether a stop was seen, without a look.
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.get()
+    }
+}
 
 /// A DXF drawing as read: its lines in drawing units, by group.
 #[derive(Debug, Clone, PartialEq)]
@@ -435,13 +487,14 @@ impl Spline {
 
     /// The polyline of the curve within `tol` (the units of `map`'s output), its first point
     /// left out, each point counted against `budget` before it is made; a point that is not
-    /// finite stops it at once (`Coordinate`).
+    /// finite stops it at once (`Coordinate`). `out` says whether to go on: where it does not, the
+    /// polyline is a part of the curve.
     pub(crate) fn flatten(
         &self,
         tol: f64,
         map: &dyn Fn(Point) -> Point,
         budget: &mut Budget,
-        out: &mut dyn FnMut(Point),
+        out: &mut dyn FnMut(Point) -> bool,
     ) -> Result<(), ShapeError> {
         const DEPTH: u32 = 24;
         let first = self.degree == 1;
@@ -469,7 +522,9 @@ impl Spline {
                 }
                 if flat {
                     budget.take(1)?;
-                    out(pe);
+                    if !out(pe) {
+                        return Ok(());
+                    }
                 } else {
                     let m = (s + e) / 2.0;
                     stack.push((m, e, depth + 1));
@@ -481,8 +536,9 @@ impl Spline {
     }
 
     /// Its length within a ten-thousandth of its control points' extent, its pieces counted
-    /// against `budget`, one for all the lengths of a reading (`TooLarge` beyond it).
-    pub(crate) fn length(&self, budget: &mut Budget) -> Result<f64, ShapeError> {
+    /// against `budget`, one for all the lengths of a reading (`TooLarge` beyond it). Where `passes` has
+    /// ended, it is the length of a part.
+    pub(crate) fn length(&self, budget: &mut Budget, passes: &Passes) -> Result<f64, ShapeError> {
         let b = ifpdf_view_shapes::geom::Bbox::of_points(
             self.ctrl
                 .iter()
@@ -498,6 +554,7 @@ impl Spline {
                 total += ifpdf_view_shapes::geom::dist(p, q);
             }
             prev = Some(p);
+            passes.go_on()
         })?;
         Ok(total)
     }
@@ -553,6 +610,17 @@ impl DxfDrawing {
     /// 0.001 mm, splines as polylines within 0.01 mm, at this size. One path per entity drawn, in
     /// the drawing's order; its layer, color and line type are its group's.
     pub fn paths(&self, unit: DxfUnit, scale: f64) -> Result<Vec<Path>, ShapeError> {
+        let paths = self.paths_until(unit, scale, &Stopped::never())?;
+        Ok(paths.unwrap_or_default())
+    }
+
+    /// [`DxfDrawing::paths`], or none where `stopped` ended them.
+    pub(crate) fn paths_until(
+        &self,
+        unit: DxfUnit,
+        scale: f64,
+        stopped: &Stopped,
+    ) -> Result<Option<Vec<Path>>, ShapeError> {
         let s = scale;
         if !(s.is_finite() && (1.0e-6..=1.0e6).contains(&s)) {
             return Err(ShapeError::Coordinate);
@@ -572,6 +640,7 @@ impl DxfDrawing {
         };
         let arc_tol = ARC_MM * POINTS_PER_MM;
         let spline_tol = FLATNESS_MM * POINTS_PER_MM;
+        let passes = Passes::new(stopped);
         let mut budget = Budget::new(MAX_SEGMENTS);
         let mut out = Vec::with_capacity(self.paths.len().min(MAX_SEGMENTS));
         for path in &self.paths {
@@ -581,6 +650,9 @@ impl DxfDrawing {
             let mut segs = vec![Segment::MoveTo(pt(path.start)?)];
             budget.take(1)?;
             for step in &path.steps {
+                if !passes.go_on() {
+                    return Ok(None);
+                }
                 match step {
                     Step::Line(p) => {
                         budget.take(1)?;
@@ -627,7 +699,11 @@ impl DxfDrawing {
                             } else {
                                 err = Some(ShapeError::Coordinate);
                             }
+                            passes.go_on()
                         })?;
+                        if passes.ended() {
+                            return Ok(None);
+                        }
                         if let Some(e) = err {
                             return Err(e);
                         }
@@ -639,7 +715,7 @@ impl DxfDrawing {
             }
             out.push(Path(segs));
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 

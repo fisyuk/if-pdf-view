@@ -132,6 +132,31 @@ impl Part {
     }
 }
 
+/// The `Idempotency-Key` of a report's sending: the service makes no second report for a key it
+/// has seen, and answers as it did the first time, so the key opens the report as its private
+/// link does. Its `Debug` prints no digit of it, and it goes into the header alone.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Key(String);
+
+impl Key {
+    /// 128 random bits as 32 hex digits, from the secure random source of the client's TLS
+    /// provider; `None` when that fails.
+    pub fn new() -> Option<Key> {
+        // The provider of `agent`, deprecated for its key exchange alone.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let mut bytes = [0; 16];
+        provider.secure_random.fill(&mut bytes).ok()?;
+        Some(Key(bytes.iter().map(|b| format!("{b:02x}")).collect()))
+    }
+}
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Key(..)")
+    }
+}
+
 /// The boundary: `ifpdf-` and 32 hex digits of SHA-256 over the parts' bytes; when a part
 /// holds it, the hash again with a counter.
 pub fn boundary(parts: &[Part]) -> String {
@@ -542,10 +567,14 @@ fn answer(
 /// Once the body is whole the service may hold the report: only the contract's error JSON tells
 /// that it does not (`report.refused`). Every other end without a readable `201` is
 /// `report.unanswered`, its `reason` the connection's error or the status.
+///
+/// `key` goes in the header `Idempotency-Key`: a sending with a key the service has seen gets the
+/// first one's answer, so `report.unanswered` tells whether one went.
 pub fn post_report(
     agent: &Client,
     service: &Service,
     user_agent: &str,
+    key: Option<&Key>,
     parts: Vec<Part>,
     out: &Out,
 ) -> Result<Answer, Error> {
@@ -557,9 +586,11 @@ pub fn post_report(
             .arg("limit", limits::BODY));
     }
     let url = format!("{}/v1/reports", service.origin.trim_end_matches('/'));
-    let response = agent
-        .0
-        .post(&url)
+    let mut request = agent.0.post(&url);
+    if let Some(key) = key {
+        request = request.header("Idempotency-Key", key.0.as_str());
+    }
+    let response = request
         .header("User-Agent", user_agent)
         .header("Accept", "application/json")
         .header(
@@ -575,24 +606,27 @@ pub fn post_report(
     let answer = answer(response);
     let whole = out.is_whole();
     let (status, retry, body) = answer.map_err(|error| match error.get("reason") {
-        Some(reason) if whole => unanswered(reason),
+        Some(reason) if whole => unanswered(reason, key.is_some()),
         _ => error,
     })?;
     if status == 201 {
         return serde_json::from_slice(&body).map_err(|_| match whole {
-            true => unanswered(status),
+            true => unanswered(status, key.is_some()),
             false => refused(status, None, b""),
         });
     }
     if whole && serde_json::from_slice::<Refusal>(&body).is_err() {
-        return Err(unanswered(status));
+        return Err(unanswered(status, key.is_some()));
     }
     Err(refused(status, retry.as_deref(), &body))
 }
 
-/// `report.unanswered`: the report went out whole and no number came, for `reason`.
-pub fn unanswered(reason: impl ToString) -> Error {
-    Error::new("report.unanswered").arg("reason", reason.to_string())
+/// `report.unanswered`: the report went out whole and no number came, for `reason`; `keyed` when
+/// it went with a key, so that sending it again stores no second report.
+pub fn unanswered(reason: impl ToString, keyed: bool) -> Error {
+    Error::new("report.unanswered")
+        .arg("reason", reason.to_string())
+        .arg("keyed", if keyed { "yes" } else { "no" })
 }
 
 /// `PUT <url>/parts/<n>`: part `n` of the PDF at `path`, read from `(n − 1) · part_size`. Once

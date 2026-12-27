@@ -64,5 +64,6 @@ pub fn print(tile: &Tile, shown: &ShownInks, by: &Print) -> Option<Tile> {
             share: lines.share.clone(),
             ground: plates().map(|plate| ground(&plate.name)).collect(),
         }),
+        ring: None,
     })
 }

@@ -10,7 +10,7 @@ use ifpdf_view_document::Document;
 
 use crate::compose::{Beneath, Composite, Lay, ShownInk, ShownInks, blend, on_substrate, overlap};
 use crate::cover::{
-    Covered, InkKind, SUBSTRATE_WHITE, Substrate, SubstrateKind, cover, covered, walk,
+    Covered, InkKind, SUBSTRATE_WHITE, Substrate, SubstrateKind, cover, covered, laid, walk,
 };
 use crate::tiles::{Plate, Tile};
 use crate::{DrawError, Render, edge};
@@ -92,8 +92,7 @@ fn leveled(tile: &Tile, walk: &[&ShownInk], substrate: &Substrate) -> Vec<usize>
     let mut over = !substrate.white();
     let mut places = Vec::new();
     for (at, ink) in walk.iter().enumerate() {
-        let laid = (tile.plate(&ink.name))
-            .is_some_and(|plate| plate.samples.iter().any(|sample| *sample != 0));
+        let laid = (tile.plate(&ink.name)).is_some_and(|plate| laid(&plate.samples));
         if ink.kind == InkKind::Opaque && laid && over {
             places.push(at);
         }
@@ -210,6 +209,7 @@ fn left_by(laid: &Tile, tile: &Tile, walk: &[&ShownInk]) -> Tile {
         region: laid.region,
         plates,
         lines: None,
+        ring: None,
     }
 }
 
@@ -320,6 +320,29 @@ fn pictures<'a>(
     }))
 }
 
+/// The two last passes of the even edges over a picture with covering inks: by the planes of the
+/// inks `shown` as `laid`, then as `covered`. The substrate is in the picture already, so an edge on
+/// it is as good as one on paper, and both are told white paper.
+fn last_passes(rgba: &mut [u8], laid: &Tile, covered: &Tile, shown: ShownInks) {
+    let on_paper = ShownInks {
+        substrate: Substrate::default(),
+        ..shown
+    };
+    edge::even(rgba, laid, &on_paper);
+    edge::even(rgba, covered, &on_paper);
+}
+
+/// The even edges of the covering inks outside the levels of [`simulate`]:
+/// its two last passes over `rgba`, the composite of `tile` as
+/// `covered` has it, on its substrate. Nothing where no ink covers another or a substrate other than
+/// white paper, and where each that does hides all or nothing of every pixel: there the composite's
+/// own pass is right, and two more would move even edges.
+pub fn even_covered(rgba: &mut [u8], tile: &Tile, covered: Option<&Covered>, shown: &ShownInks) {
+    if let Some(covered) = covered.filter(|covered| tile.key.k >= 2 && covered.cuts()) {
+        last_passes(rgba, tile, covered.tile(), shown.clone());
+    }
+}
+
 /// The composite of `tile` by the Simulation mode, on the substrate. `None` where the tile
 /// goes the simple mode's way: in that mode, in black, where no Opaque ink is laid over a laid ink
 /// or over a substrate other than white paper, and where those that are hide all or nothing.
@@ -362,13 +385,7 @@ pub fn simulate(
         row.end(last, out);
     }
     if tile.key.k >= 2 {
-        // The substrate is in the mix already, so an edge on it is as good as one on paper.
-        let on_paper = ShownInks {
-            substrate: Substrate::default(),
-            ..whole
-        };
-        edge::even(&mut rgba, laid, &on_paper);
-        edge::even(&mut rgba, &left_by(laid, tile, &walk), &on_paper);
+        last_passes(&mut rgba, laid, &left_by(laid, tile, &walk), whole);
     }
     if let Some(tint) = tint {
         tint_over(&mut rgba, tint);

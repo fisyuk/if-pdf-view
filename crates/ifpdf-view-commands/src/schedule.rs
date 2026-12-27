@@ -23,10 +23,10 @@ use ifpdf_view_drawing::{
     Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP, Look, OVERLAP, Offsets, Part,
     Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInks, Substrate, TILE_SIDE, Tile,
     TileCache, TileKey, TrialLevels, ViewImage, apply_levels, apply_trial, cells_area, center_out,
-    cover, fade_over, faults, fetch, finer, ground_ppi, in_memory, lines_over, lookup, mark_over,
-    moved, on_substrate, outline_over, part, print, printed, printed_cells, quick_first,
-    render_around, render_level, render_map, render_missing, simulate, tile_cells, tile_region,
-    trial_levels, trial_split,
+    cover, even_covered, fade_over, faults, fetch, finer, ground_ppi, in_memory, lines_over,
+    lookup, mark_over, moved, on_substrate, outline_over, part, print, printed, printed_cells,
+    quick_first, render_around, render_level, render_map, render_missing, simulate, tile_cells,
+    tile_region, trial_levels, trial_split,
     work::{Budget, Strips, with_call_want, with_strips},
 };
 
@@ -3267,6 +3267,47 @@ impl View {
         self.state == DrawState::Drawing && !self.finished()
     }
 
+    /// The held pass of now and, of each cell the window shows, the k of its exact tile there and
+    /// of that in the quick pass under it ([`Held::under`]). A rough tile is none: the notes of its
+    /// call are dropped (`render_missing`). `None` with no held pass of now, no cell where the
+    /// window shows nothing of the page.
+    fn seen(&self) -> Option<(&Held, Vec<[Option<u8>; 2]>)> {
+        let held = Session::held_now(self)?;
+        let exact = |pass: Option<&Held>| -> HashMap<(u32, u32), u8> {
+            (pass.iter())
+                .flat_map(|pass| &pass.tiles)
+                .filter(|tile| tile.key.k != ROUGH_K)
+                .map(|tile| ((tile.key.column, tile.key.row), tile.key.k))
+                .collect()
+        };
+        let passes = [exact(Some(held)), exact(held.under.as_deref())];
+        let need = &held.need;
+        let cells = (self.visible(&need.field, need.ppi))
+            .map_or_else(Vec::new, |visible| need.cells_of(visible));
+        let ks = (cells.iter())
+            .map(|cell| passes.each_ref().map(|pass| pass.get(cell).copied()))
+            .collect();
+        Some((held, ks))
+    }
+
+    /// The lowest k of what the window shows, where the engine had to draw it lower than the
+    /// window's smoothing asks: its limits grow with the resolution, and past one it draws
+    /// at a smaller k. By the tiles there are, for one tells it already, whatever becomes of the
+    /// rest; none of a quick pass, which is at k 1 for a moment alone.
+    pub fn smoothing_lowered(&self) -> Option<u8> {
+        let (held, ks) = self.seen()?;
+        let lowest = ks.iter().filter_map(|[own, _]| *own).min()?;
+        (!held.quick && lowest < held.ceiling).then_some(lowest)
+    }
+
+    /// Whether an exact call at the present resolution looked at every place the window shows, so
+    /// that the page's notes tell of it: only then are no notes there a "None". Not
+    /// [`View::finished`], which wants the full pass and the present inks: a quick call has looked
+    /// at the place as well.
+    pub(crate) fn processed(&self) -> bool {
+        (self.seen()).is_some_and(|(_, ks)| ks.iter().all(|[own, under]| own.or(*under).is_some()))
+    }
+
     /// Whether every visible cell is drawn as the full pass draws it, in the present inks: by the
     /// shown image, or by the tile pictures of the newest need.
     fn finished(&self) -> bool {
@@ -3814,6 +3855,7 @@ impl Moves {
                                     region,
                                     plates,
                                     lines: None,
+                                    ring: None,
                                 },
                             ));
                         }
@@ -4125,7 +4167,9 @@ pub(super) fn refused_tile(error: DrawError) -> JobError {
 /// `covering` and composed of `composed`; and the covered tile, where anything covers. A trial's
 /// `base` and one ink in black do not lay: neither has levels here. Last the lines of a page of
 /// lines alone are mixed with the ground's color, but in a base, whose apply
-/// mixes them.
+/// mixes them. A smoothed tile but a base is composed with its ring and cropped, so that an edge at
+/// its border is as in one piece; the covered tile, of the larger region, is then not
+/// given.
 pub(super) fn compose_tile(
     render: &dyn Render,
     document: &Document,
@@ -4134,7 +4178,13 @@ pub(super) fn compose_tile(
     base: bool,
 ) -> Result<(Composite, Option<Covered>), JobError> {
     let inks = (covering, composed);
-    let (mut composite, covered) = compose_whole(render, document, printed, inks, base)?;
+    let larger = (!base && !covering.black).then(|| printed.with_ring(covering));
+    let larger = larger.flatten();
+    let whole = larger.as_ref().unwrap_or(printed);
+    let (mut composite, mut covered) = compose_whole(render, document, whole, inks, base)?;
+    if larger.is_some() {
+        (composite, covered) = (composite.crop(printed), None);
+    }
     if !base && let Some(lines) = &printed.lines {
         let mut grounds = Vec::with_capacity(2);
         for ground in printed.grounds(covering.substrate.kind) {
@@ -4173,6 +4223,7 @@ fn compose_whole(
             back: covering.back,
         };
         on_substrate(&mut composite.rgba, printed.region, &beneath);
+        even_covered(&mut composite.rgba, printed, covered.as_ref(), covering);
     }
     Ok((composite, covered))
 }

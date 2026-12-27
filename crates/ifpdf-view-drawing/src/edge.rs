@@ -1,8 +1,10 @@
-//! The even edge where inks end together. A plate's sample is the
-//! mean of k × k; a color made of such samples ink by ink shows a pixel three quarters covered by
-//! two solid inks as two tints of 75 % overprinted, nearly the solid, so a slanted edge looks
-//! stepped. What the pixel holds is a share of the one side and a share of the other: its color is
-//! the mix of the two sides' in those shares, as the page made at k × and averaged has it.
+//! The even edge where inks end, one alone or several together.
+//! A plate's sample is the mean of k × k; a color made of such
+//! samples ink by ink shows a pixel three quarters covered by two solid inks as two tints of 75 %
+//! overprinted, nearly the solid, and one ink alone as a tint, whose color is not that share of
+//! the solid's either, so a slanted edge looks stepped. What the pixel holds is a share of the one
+//! side and a share of the other: its color is the mix of the two sides' in those shares, as the
+//! page made at k × and averaged has it.
 
 use crate::compose::ShownInks;
 use crate::tiles::Tile;
@@ -14,9 +16,9 @@ use crate::tiles::Tile;
 /// pixel of thirty of a photograph took another color.
 const LEAST: u8 = 192;
 
-/// How far they stand apart on a second ink: inks end together only where two or more end. An ink
-/// alone is in proportion with itself anywhere, in a gray image too, so it keeps the color of its
-/// samples.
+/// How far they stand apart on an ink that ends at the edge. Where two or more end, their one
+/// proportion is the sign of an edge. An ink alone is in proportion with itself anywhere, in a gray
+/// image too: there the pixel has to hold a whole number of samples of the far side ([`whole`]).
 const SECOND: u8 = 32;
 
 /// How near its place between the two sides each sample lies, in levels. Rounding alone takes one;
@@ -27,27 +29,27 @@ const SECOND: u8 = 32;
 const NEAR: i32 = 4;
 
 /// Gives each pixel of `rgba`, the composite of `tile` by `shown`, that lies on an edge where inks
-/// end together the mix of its two sides: of its opposite neighbors, left and right, above and
-/// below and on the two diagonals, the pair that differs most on an ink; every shown ink's sample
-/// between the pair's in one proportion; the colors mixed as the screen's values are averaged,
-/// each channel by itself. The neighbors' colors are those before any mix. Every other pixel stays
-/// as it is, and a tile of one sample a pixel, or a rough one, whole. On the tile's border the
-/// pairs within it alone.
+/// end the mix of its two sides: of its opposite neighbors, left and right, above and below and on
+/// the two diagonals, the pair that differs most on an ink; every shown ink's sample between the
+/// pair's in one proportion, and where one ink alone ends, that of whole samples; the colors mixed
+/// as the screen's values are averaged, each channel by itself. The neighbors' colors are those
+/// before any mix. Every other pixel stays as it is, and a tile of one sample a pixel, or a rough
+/// one, whole. On the tile's border the pairs within it alone.
 ///
 /// A substrate other than white paper is laid after this, by the share the covering inks leave
 /// uncovered, a mean of the pixel too. Where a covering ink ends at the edge, the far side would be
 /// mixed in as white paper and the substrate laid over that mean: a dark build over White on a
-/// brown board came out lighter than both its sides. Such an edge keeps its color. In the
-/// Simulation mode the substrate is in the mixed picture already (`light.rs`), which this is told
-/// as white paper: such an edge is even there.
+/// brown board came out lighter than both its sides. Such an edge keeps its color here. It is even
+/// after the two passes that follow the substrate (`light.rs`), in both overlay modes: the substrate
+/// is in the picture then, and this is told white paper.
 pub(crate) fn even(rgba: &mut [u8], tile: &Tile, shown: &ShownInks) {
     if tile.key.k < 2 {
         return;
     }
     let (width, height) = (tile.region.width as usize, tile.region.height as usize);
     // The inks laid unevenly over the tile, for an even one is in any proportion; of them those
-    // that may lead an edge, those that cover a substrate laid later, and how many may end at one.
-    let (mut plates, mut leads, mut covers, mut ends) = (Vec::new(), Vec::new(), Vec::new(), 0);
+    // that may lead an edge and those that cover a substrate laid later.
+    let (mut plates, mut leads, mut covers) = (Vec::new(), Vec::new(), Vec::new());
     let laid = !shown.substrate.white();
     for ink in &shown.inks {
         let Some(plate) = tile.plate(&ink.name) else {
@@ -67,9 +69,8 @@ pub(crate) fn even(rgba: &mut [u8], tile: &Tile, shown: &ShownInks) {
         if span >= LEAST {
             leads.push(samples);
         }
-        ends += u32::from(span >= SECOND);
     }
-    if leads.is_empty() || ends < 2 {
+    if leads.is_empty() {
         return;
     }
     let taken = i32::from(tile.key.k) * i32::from(tile.key.k);
@@ -229,5 +230,15 @@ fn between(
         }
         inks += u32::from((other - one).abs() >= i32::from(SECOND));
     }
-    widest.filter(|_| inks >= 2)
+    let samples = |plate: &&[u8]| [a, at, b].map(|at| value(plate, at));
+    let several = inks >= 2;
+    widest.filter(|_| several || (plates.iter().map(samples)).all(|of| whole(of, (n, d), taken)))
+}
+
+/// Whether the sample `own` is what the engine makes of `taken` samples, a whole number of them of
+/// the side `other` and the rest of the side `one`: their mean rounded to nearest (`average` in the
+/// engine's composite). How many follows from `n` of `d`, the pixel's share of the second side.
+fn whole([one, own, other]: [i32; 3], (n, d): (i32, i32), taken: i32) -> bool {
+    let of_other = (n * taken + d / 2) / d;
+    (one * (taken - of_other) + other * of_other + taken / 2) / taken == own
 }

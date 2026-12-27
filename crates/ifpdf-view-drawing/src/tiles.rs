@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 
+use crate::compose::ShownInks;
+use crate::cover::laid;
 use crate::field::{Field, Repeat};
+use crate::format::Plane;
 use crate::lines::Lines;
 use crate::notes::PageNotes;
 use crate::store::{StoredLevel, TileStore};
 use crate::work::{Budget, last_grant};
-use crate::{DrawError, Kept, Region, Render, TILE_SIDE, refused};
+use crate::{DrawError, Kept, Region, Render, TILE_SIDE, grown, refused};
 
 /// The bound of the memory cache in bytes.
 pub const TILE_CACHE_BYTES: u64 = 1 << 30;
@@ -169,6 +172,84 @@ pub struct Plate {
     pub samples: Vec<u8>,
 }
 
+/// How many pixels about it a tile of smoothed plates has with it ([`Ring`]): one for each pass of
+/// `edge::even` a tile may take in a row, the composite's own and the two after the covering inks
+/// (`light.rs`). A pass is wrong on the outermost pixels of what it is given, whose opposite
+/// neighbors are cut off, and each next pass, which reads their colors, one pixel further in; so
+/// after three the tile itself is exact. The width is in the disk's layout: another one takes a new
+/// [`crate::TILE_FORMAT`].
+pub(crate) const RING: u32 = 3;
+
+/// The samples about a tile of k 2 or more, from the tile's own engine call: with them an edge at
+/// the tile's border has its opposite neighbors, and the tile's
+/// picture is of that tile alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ring {
+    /// The tile's region with [`RING`] pixels more on each side, within the raster.
+    pub region: Region,
+    /// For each plate, in the plates' order, the samples of that region outside the tile, row by
+    /// row.
+    pub samples: Vec<Vec<u8>>,
+}
+
+impl Ring {
+    /// The ring of the tile at `tile` of a raster: `samples` gives those of each of the `plates` in
+    /// turn, by their number. `None` where it gives none, and about a tile that is the whole page.
+    pub(crate) fn read(
+        tile: Region,
+        raster: (u32, u32),
+        plates: usize,
+        mut samples: impl FnMut(usize) -> Option<Vec<u8>>,
+    ) -> Option<Ring> {
+        let region = grown(tile, RING, raster);
+        let pixels = outside(region, tile).map(|(_, length)| length).sum();
+        let samples = (0..plates)
+            .map(|_| samples(pixels))
+            .collect::<Option<_>>()?;
+        (region != tile).then_some(Ring { region, samples })
+    }
+
+    /// The ring of the tile at `tile` of a raster out of the planes of `drawn`, which holds it.
+    pub(crate) fn cut(
+        tile: Region,
+        raster: (u32, u32),
+        drawn: Region,
+        planes: &[Plane],
+    ) -> Option<Ring> {
+        let region = grown(tile, RING, raster);
+        let (width, stride) = (region.width as usize, drawn.width as usize);
+        let first = (region.y - drawn.y) as usize * stride + (region.x - drawn.x) as usize;
+        let mut planes = planes.iter();
+        Ring::read(tile, raster, planes.len(), |pixels| {
+            let (_, _, samples) = planes.next()?;
+            let mut cut = Vec::with_capacity(pixels);
+            for (at, length) in outside(region, tile) {
+                let from = first + at / width * stride + at % width;
+                cut.extend_from_slice(samples.get(from..from + length)?);
+            }
+            Some(cut)
+        })
+    }
+}
+
+/// The runs of `whole` outside `tile`, which it holds, row by row: the place of each among the
+/// samples of `whole`, and its length.
+fn outside(whole: Region, tile: Region) -> impl Iterator<Item = (usize, usize)> {
+    let width = whole.width as usize;
+    let left = (tile.x - whole.x) as usize;
+    let right = left + tile.width as usize;
+    let rows = tile.y - whole.y..tile.y - whole.y + tile.height;
+    let runs = (0..whole.height).flat_map(move |y| {
+        let row = y as usize * width;
+        if rows.contains(&y) {
+            [(row, left), (row + right, width - right)]
+        } else {
+            [(row, width), (row, 0)]
+        }
+    });
+    runs.filter(|(_, length)| *length > 0)
+}
+
 /// The plates of one tile: every plate of the page in the region, from one engine call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tile {
@@ -178,15 +259,20 @@ pub struct Tile {
     pub plates: Vec<Plate>,
     /// How much of each pixel its line covers, on a page of lines alone.
     pub lines: Option<Lines>,
+    /// The samples about it, for the edges at its border; `None` at k 1, in a rough tile, in one
+    /// made of others and in one that is the whole page. A tile has a ring or lines, never both.
+    pub ring: Option<Ring>,
 }
 
 impl Tile {
-    /// The bytes of the samples, the lines' among them.
+    /// The bytes of the samples, the lines' and the ring's among them.
     pub fn bytes(&self) -> u64 {
         let plates = self.plates.iter().map(|plate| plate.samples.len());
+        let ring = (self.ring.iter()).flat_map(|ring| ring.samples.iter().map(Vec::len));
         let lines = (self.lines.iter()).flat_map(|of| [of.share.len(), of.ground.len()]);
         plates
             .chain(lines)
+            .chain(ring)
             .map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX))
             .fold(0, u64::saturating_add)
     }
@@ -202,6 +288,46 @@ impl Tile {
     /// How many bytes a pixel has: the plates, and the share of the lines.
     pub fn planes(&self) -> usize {
         self.plates.len() + usize::from(self.lines.is_some())
+    }
+
+    /// The tile with its ring as one tile of the ring's region: what it is composed as before the
+    /// crop ([`crate::Composite::crop`]). Of the plates those `shown` that have a sample there: the
+    /// others change no color, and a page may have 68. `None` without a ring.
+    pub fn with_ring(&self, shown: &ShownInks) -> Option<Tile> {
+        let ring = self.ring.as_ref()?;
+        let (stride, width) = (ring.region.width as usize, self.region.width as usize);
+        let first = (self.region.y - ring.region.y) as usize * stride
+            + (self.region.x - ring.region.x) as usize;
+        let mut plates = Vec::new();
+        for (plate, about) in self.plates.iter().zip(&ring.samples) {
+            let is_shown = shown.inks.iter().any(|ink| ink.name == plate.name);
+            if !is_shown || !(laid(&plate.samples) || laid(about)) {
+                continue;
+            }
+            let mut samples = vec![0; stride * ring.region.height as usize];
+            let mut rest = about.as_slice();
+            for (at, length) in outside(ring.region, self.region) {
+                let (run, after) = rest.split_at_checked(length)?;
+                samples.get_mut(at..at + length)?.copy_from_slice(run);
+                rest = after;
+            }
+            for (y, row) in plate.samples.chunks_exact(width.max(1)).enumerate() {
+                let at = first + y * stride;
+                samples.get_mut(at..at + width)?.copy_from_slice(row);
+            }
+            plates.push(Plate {
+                name: plate.name.clone(),
+                equivalent: plate.equivalent,
+                samples,
+            });
+        }
+        Some(Tile {
+            key: self.key,
+            region: ring.region,
+            plates,
+            lines: None,
+            ring: None,
+        })
     }
 
     /// The plate of the colorant `name`.
@@ -1497,6 +1623,7 @@ pub(crate) mod tests {
                             })
                             .collect(),
                         lines: None,
+                        ring: None,
                     }
                 })
                 .collect())
@@ -1764,6 +1891,7 @@ pub(crate) mod tests {
                 samples: vec![0; 16],
             }],
             lines: None,
+            ring: None,
         }
     }
 

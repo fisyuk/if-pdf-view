@@ -99,7 +99,9 @@ pub use field::{Field, Repeat, Run};
 pub use finer::{FINER_BYTES, FINER_RATIO, Finer, finer};
 pub use geometry::{LayerPlace, Painted, PaintedEdge, Strokes};
 pub use letters::{LETTER_GLYPHS, LetterFont, LetterRun, Letters};
-pub use light::{LeveledBase, Overlay, TrialLevels, apply_levels, shaded, simulate, trial_levels};
+pub use light::{
+    LeveledBase, Overlay, TrialLevels, apply_levels, even_covered, shaded, simulate, trial_levels,
+};
 pub use lines::{Lines, lines_over};
 pub use notes::{
     CmykProfile, Defect, Kind, NOT_DRAWN_YET_CODE, NoteRecords, Omission, PageNote, PageNotes,
@@ -113,7 +115,7 @@ pub use store::{
 };
 pub use tiles::{
     AroundCall, CacheStats, Drawn, Dropped, FREED_AT_ONCE, GROUND_PIXELS, GROUND_SIDE, ImageFilter,
-    LayerChoice, MapCall, ObjectProfiles, PREVIEW_OPTIONS, Plate, PlatesRequest, ROUGH_K,
+    LayerChoice, MapCall, ObjectProfiles, PREVIEW_OPTIONS, Plate, PlatesRequest, ROUGH_K, Ring,
     TILE_CACHE_BYTES, Tile, TileCache, TileKey, blocks, cells_area, center_out, fetch, ground_ppi,
     in_map_call, in_memory, lacking, lookup, quick_first, render_around, render_level, render_map,
     render_missing, tile_cells, tile_region,
@@ -585,7 +587,8 @@ impl Render for EngineRender {
         let planes: Vec<ifpdf_render::Plane> = tile
             .plates
             .iter()
-            .filter(|plate| summed.contains(&plate.name.as_str()))
+            // A plane without a sample changes no color, and a page may have 68.
+            .filter(|plate| summed.contains(&plate.name.as_str()) && cover::laid(&plate.samples))
             .map(|plate| ifpdf_render::Plane {
                 name: ifpdf_model::Name::new(plate.name.as_bytes()),
                 samples: ifpdf_render::Samples::U8(plate.samples.clone()),
@@ -852,9 +855,10 @@ impl EngineRender {
     }
 
     /// One engine call: the tiles and the notes of `region`, on the tile grid within the request's,
-    /// at `threads` threads. With the `walk` of a page of lines alone the region is asked with a
-    /// margin, and the lines are drawn over the engine's by its paths ([`lines`]); without paths,
-    /// for the walk was refused, the tiles are the engine's.
+    /// at `threads` threads. A call that may smooth asks for the tiles' rings too ([`Ring`]). With
+    /// the `walk` of a page of lines alone the region is asked with a margin, and the lines are
+    /// drawn over the engine's by its paths ([`lines`]); without paths, for the walk was refused,
+    /// the tiles are the engine's.
     fn plates_in(
         &self,
         document: &Document,
@@ -865,8 +869,10 @@ impl EngineRender {
         threads: usize,
     ) -> Result<(Vec<Tile>, PageNotes), Failure> {
         let cells = tile_cells(region, raster)?;
-        let region = match walk {
-            Some(_) => grown(region, lines::MARGIN, raster),
+        let lined = walk.map(|_| lines::MARGIN);
+        let ringed = (request.max_k >= 2).then_some(tiles::RING);
+        let region = match lined.max(ringed) {
+            Some(margin) => grown(region, margin, raster),
             None => region,
         };
         let colors = colors(document)?;
@@ -993,7 +999,7 @@ fn walk_of(document: &Document, request: &PlatesRequest) -> Option<Arc<Walk<Pain
 }
 
 /// `region` grown by `by` pixels on each side within the raster.
-fn grown(region: Region, by: u32, raster: (u32, u32)) -> Region {
+pub(crate) fn grown(region: Region, by: u32, raster: (u32, u32)) -> Region {
     let (x, y) = (region.x.saturating_sub(by), region.y.saturating_sub(by));
     let end = |from: u32, length: u32, most: u32| from.saturating_add(length + by).min(most);
     Region {

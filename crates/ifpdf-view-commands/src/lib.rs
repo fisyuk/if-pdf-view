@@ -171,8 +171,8 @@ pub use session::meter::{
 pub use session::misregistration::{MISREGISTRATION, MISREGISTRATION_AGAIN, MISREGISTRATION_APART};
 pub use session::modes::{Mode, PREVIEW, WIREFRAME};
 pub use session::omitted::{
-    NOTES_SHOW, OMITTED_LIST, OMITTED_OTHERS, OMITTED_ROWS, OMITTED_SHOW, REPAIRED_LIST,
-    REPAIRED_SHOW, Sign,
+    NOTES_SHOW, OMITTED_LIST, OMITTED_OTHERS, OMITTED_ROWS, OMITTED_SHOW, REMARKS_LIST,
+    REPAIRED_LIST, REPAIRED_SHOW, Sign,
 };
 pub use session::open_files::OpenFiles;
 pub use session::overlaps::OVERLAP;

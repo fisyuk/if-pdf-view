@@ -1022,6 +1022,10 @@ fn t11_the_report_and_its_pdf() {
         joined.extend_from_slice(&put.body);
     }
     assert!(joined == pdf, "the parts joined are the file");
+    // The key opens the report: it goes with the report alone, not to the upload.
+    assert!(report.header("idempotency-key").is_some());
+    let calls_keys = seen[1..].iter().map(|r| r.header("idempotency-key"));
+    assert!(calls_keys.into_iter().all(|key| key.is_none()));
     assert_eq!(seen[4].header("authorization"), Some("Bearer t0ken"));
     let draft = bench.session.report_draft();
     let link = format!("{}/r/1234/k", stub.origin);
@@ -1622,7 +1626,7 @@ fn the_answers_after_a_stop() {
     let unanswered = serde_json::json!({
         "event": "report.end", "outcome": "unanswered", "reason": "500"
     });
-    let error = crate::Error::new("report.unanswered").arg("reason", "500");
+    let error = super::send::unanswered(500, true);
     let cases = [
         (201, "", crate::Error::new("job.stopped"), stopped.clone()),
         (413, refusal, crate::Error::new("job.stopped"), stopped),
@@ -1895,4 +1899,220 @@ fn t12_stop_ends_the_pdfs_part() {
         .run("report.send", serde_json::json!({}))
         .expect("report.send");
     stop_ends_the_body(&mut bench, &drain, "the PDF's part");
+}
+
+/// The `Idempotency-Key` of the report `POST` the stub read last.
+fn last_key(stub: &Stub) -> String {
+    let seen = stub.seen();
+    let report = seen.iter().rev().find(|r| r.is("POST", "/v1/reports"));
+    let key = report.and_then(|r| r.header("idempotency-key"));
+    key.expect("a key").to_string()
+}
+
+/// Sends the draft and waits for the sending's end.
+fn send_to_end(bench: &mut Bench) {
+    use super::State;
+    bench
+        .run("report.send", serde_json::json!({}))
+        .expect("report.send");
+    bench.until(|session| {
+        matches!(
+            session.report_draft().state,
+            State::Failed(_) | State::Sent { .. }
+        )
+    });
+}
+
+/// After an unanswered sending, Send again with nothing changed goes with the same key; the
+/// service answers with the first one's number and no upload, so the draft is sent with that
+/// number and the PDF is not said to be received or going.
+#[test]
+fn send_again_after_no_answer_takes_the_same_key() {
+    use super::{Pdf, State};
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let stub = Stub::new(move |request| {
+        if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return Reply::Cut(usize::MAX);
+        }
+        let origin = format!("http://{}", request.header("host").unwrap_or_default());
+        let json = serde_json::json!({
+            "number": 1234, "status": "received", "status_url": format!("{origin}/r/1234/k")
+        });
+        Reply::Answer(201, "", json.to_string())
+    });
+    let (mut bench, _files, _) = sending_bench(&stub, true);
+    send_to_end(&mut bench);
+    let State::Failed(error) = &bench.session.report_draft().state else {
+        panic!("unanswered");
+    };
+    assert_eq!(
+        (error.code, error.get("keyed")),
+        ("report.unanswered", Some("yes"))
+    );
+    let first = last_key(&stub);
+    send_to_end(&mut bench);
+    assert_eq!(last_key(&stub), first);
+    let draft = bench.session.report_draft();
+    let sent = State::Sent {
+        number: 1234,
+        link: format!("{}/r/1234/k", stub.origin),
+        opens: true,
+    };
+    assert_eq!(draft.state, sent);
+    let Pdf::Failed(error) = &draft.pdf else {
+        panic!("the PDF does not go: {:?}", draft.pdf);
+    };
+    assert_eq!(error.code, "report.room");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(stub.seen().len(), 2, "nothing is uploaded");
+}
+
+/// What leaves the report as it was keeps its key: the value already there set again, and the
+/// reported window closed, which is not sent.
+#[test]
+fn an_unchanged_report_keeps_its_key() {
+    let stub = Stub::new(|_| Reply::Cut(usize::MAX));
+    let (mut bench, _files, _) = sending_bench(&stub, false);
+    send_to_end(&mut bench);
+    let first = last_key(&stub);
+    let same = serde_json::json!({ "kind": "feature" });
+    bench.run("report.edit", same).expect("report.edit");
+    send_to_end(&mut bench);
+    assert_eq!(last_key(&stub), first, "the same kind");
+    let window = bench.window;
+    bench.session.close_window(window);
+    send_to_end(&mut bench);
+    assert_eq!(last_key(&stub), first, "the window closed");
+}
+
+/// A change of anything a report is sent with makes a new key: the service compares no
+/// contents, so the old key would lose the change.
+#[test]
+fn a_changed_report_takes_another_key() {
+    let stub = Stub::new(|_| Reply::Cut(usize::MAX));
+    let (mut bench, files, _) = sending_bench(&stub, true);
+    send_to_end(&mut bench);
+    let mut last = last_key(&stub);
+    let picture = files[1].0.to_str().unwrap();
+    let rows = [
+        (
+            "title",
+            "report.edit",
+            serde_json::json!({ "title": "Other" }),
+        ),
+        (
+            "description",
+            "report.edit",
+            serde_json::json!({ "description": "Other." }),
+        ),
+        ("kind", "report.edit", serde_json::json!({ "kind": "bug" })),
+        (
+            "picture",
+            "report.picture",
+            serde_json::json!({ "path": picture }),
+        ),
+        (
+            "snapshot mark",
+            "report.edit",
+            serde_json::json!({ "snapshot": false }),
+        ),
+        ("PDF size", "", serde_json::Value::Null),
+        (
+            "PDF mark",
+            "report.edit",
+            serde_json::json!({ "attach": false }),
+        ),
+    ];
+    for (what, id, settings) in rows {
+        if id.is_empty() {
+            // Appended, so that the file View holds open is never cut.
+            let file = std::fs::OpenOptions::new().append(true).open(&files[0].0);
+            std::io::Write::write_all(&mut file.expect("the PDF"), b"\n% more\n")
+                .expect("appended");
+        } else {
+            bench.run(id, settings).expect(id);
+        }
+        send_to_end(&mut bench);
+        let key = last_key(&stub);
+        assert_ne!(key, last, "{what}");
+        last = key;
+        if what == "PDF size" {
+            let seen = stub.seen();
+            let parts = form(seen.last().expect("the report"));
+            let size = parts.iter().find(|part| part.0 == "pdf_size");
+            let size = size.map(|part| String::from_utf8_lossy(&part.3).into_owned());
+            assert_eq!(size.as_deref(), Some("250008"), "still attached, longer");
+        }
+    }
+}
+
+/// Two drafts, one after the other, go with two keys of the service's form: 22 to 128 of
+/// letters, digits, `-` and `_`.
+#[test]
+fn each_draft_takes_its_own_key() {
+    use super::State;
+    let stub = Stub::new(|request| {
+        let origin = format!("http://{}", request.header("host").unwrap_or_default());
+        let json = serde_json::json!({ "number": 1, "status_url": format!("{origin}/r/1/k") });
+        Reply::Answer(201, "", json.to_string())
+    });
+    let (mut bench, _files, _) = sending_bench(&stub, false);
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let words = serde_json::json!({ "title": "A title", "description": "Words." });
+        bench.run("report.edit", words).expect("report.edit");
+        send_to_end(&mut bench);
+        let state = &bench.session.report_draft().state;
+        assert!(matches!(state, State::Sent { .. }), "{state:?}");
+        keys.push(last_key(&stub));
+    }
+    assert_ne!(keys[0], keys[1]);
+    for key in keys {
+        assert!((22..=128).contains(&key.len()), "{key}");
+        let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        assert!(key.chars().all(allowed), "{key}");
+    }
+}
+
+/// The key opens the report as its private link does: its digits stand in no line of the Timing
+/// Log, no saved zip, no error and no `Debug` output of the draft.
+#[test]
+fn the_key_stands_nowhere_else() {
+    use super::State;
+    let stub = Stub::new(|_| Reply::Cut(usize::MAX));
+    let (mut bench, _files, _) = sending_bench(&stub, true);
+    send_to_end(&mut bench);
+    let key = last_key(&stub);
+    let State::Failed(error) = &bench.session.report_draft().state else {
+        panic!("unanswered");
+    };
+    let mut said = vec![error.to_string(), format!("{error:?}")];
+    let mut texts = crate::Texts::new();
+    for (tag, table) in [("en", crate::ENGLISH_TEXTS), ("ru", crate::RUSSIAN_TEXTS)] {
+        let language = crate::Language::new(tag);
+        texts.add("view", &language, table).expect("View's texts");
+        said.push(texts.error(&language, error));
+        // Without a key the old warning shows, not the promise of the text with one.
+        let [without, with] =
+            [false, true].map(|keyed| texts.error(&language, &super::send::unanswered(500, keyed)));
+        assert_ne!(without, with, "{tag}");
+    }
+    let draft = format!("{:?}", bench.session.report_draft());
+    assert!(draft.contains("Key(..)"), "the draft holds it: {draft}");
+    said.push(draft);
+    said.push(bench.session.timing().snapshot().text());
+    for text in said {
+        assert!(!text.contains(&key), "{text}");
+    }
+    let zip = Scratch::new("key.zip");
+    let path = zip.0.to_str().unwrap();
+    (bench.run("report.save", serde_json::json!({ "path": path }))).expect("report.save");
+    bench.until(|session| !session.saving());
+    let names = system_list(&zip.0);
+    assert!(!names.is_empty());
+    let mut entries: Vec<Vec<u8>> = names.iter().map(|n| system_unzip(&zip.0, n)).collect();
+    entries.push(std::fs::read(&zip.0).expect("the zip"));
+    for bytes in entries {
+        assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()));
+    }
 }

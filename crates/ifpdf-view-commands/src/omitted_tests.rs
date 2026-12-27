@@ -6,14 +6,15 @@
 
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{
     Composite, DrawError, EngineRender, Kind, NOT_DRAWN_YET_CODE, Omission, PageNote, PageNotes,
-    PlatesRequest, Render, Repair, ShownInks, Tile, testing as drawn,
+    PlatesRequest, ROUGH_K, Region, Render, Repair, ShownInks, Tile, testing as drawn,
 };
 use serde_json::{Value, json};
 
@@ -26,7 +27,7 @@ use crate::folder_tests::Folder;
 use crate::jobs::{JobError, Jobs};
 use crate::panels::WRONG_ICON;
 use crate::remarks::Remark;
-use crate::session::tests::to_corner;
+use crate::session::tests::{canceled, to_corner};
 use crate::view::DrawState;
 use crate::{
     Content, Error, Language, Mark, Mods, Overlay, PanelView, PointerEvent, PointerKind,
@@ -98,6 +99,109 @@ impl Render for Noted {
 
     fn raster(&self, _: &Document, _: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
         Ok(self.pixels(ppi))
+    }
+}
+
+/// What a [`Staged`] stub's calls do.
+#[derive(Clone, Copy, Default)]
+enum Stage {
+    #[default]
+    Draw,
+    /// Wait until they are stopped.
+    Wait,
+    /// The rough calls draw, the others wait.
+    RoughAlone,
+    /// The calls above k 1 that miss this region wait, the others draw.
+    Seen(Region),
+    /// Fail.
+    Fail,
+    /// The page's size is refused.
+    NoSize,
+}
+
+/// Pages with nothing left out, whose calls do as the test says.
+#[derive(Default)]
+struct Staged {
+    noted: Noted,
+    stage: Mutex<Stage>,
+    /// The calls that wait now.
+    waiting: AtomicUsize,
+}
+
+impl Staged {
+    fn stage(&self) -> Stage {
+        *self.stage.lock().unwrap()
+    }
+
+    fn set(&self, stage: Stage) {
+        *self.stage.lock().unwrap() = stage;
+    }
+
+    fn waits(&self, request: &PlatesRequest) -> bool {
+        match self.stage() {
+            Stage::Draw | Stage::Fail | Stage::NoSize => false,
+            Stage::Wait => true,
+            Stage::RoughAlone => !request.rough,
+            Stage::Seen(seen) => {
+                let of = request.region;
+                let apart = |a: u32, side: u32, b: u32, other: u32| a + side <= b || b + other <= a;
+                request.max_k > 1
+                    && (apart(of.x, of.width, seen.x, seen.width)
+                        || apart(of.y, of.height, seen.y, seen.height))
+            }
+        }
+    }
+}
+
+impl Render for Staged {
+    fn plates(&self, document: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+        if self.waits(request) {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            while self.waits(request) && !canceled(&request.cancel) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+        if canceled(&request.cancel) {
+            return Err(DrawError::Canceled);
+        }
+        if matches!(self.stage(), Stage::Fail) {
+            return Err(DrawError::Refused {
+                code: "draw.page",
+                message: "the stub fails".to_string(),
+            });
+        }
+        self.noted.plates(document, request)
+    }
+
+    fn composite(&self, d: &Document, tile: &Tile, i: &ShownInks) -> Result<Composite, DrawError> {
+        self.noted.composite(d, tile, i)
+    }
+
+    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
+        self.noted.swatch(document, equivalent)
+    }
+
+    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        self.noted.from_lab(document, lab)
+    }
+
+    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        self.noted.to_lab(document, rgb)
+    }
+
+    fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+        if matches!(self.stage(), Stage::NoSize) {
+            return Err(DrawError::Refused {
+                code: "draw.empty",
+                message: "a stub's empty page".to_string(),
+            });
+        }
+        self.noted.size(document, page)
+    }
+
+    fn raster(&self, document: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+        self.noted.raster(document, page, ppi)
     }
 }
 
@@ -2216,4 +2320,254 @@ fn a_marked_note_leads_to_its_own_objects() {
     bench.go(3);
     bench.run("notes.show", json!({ "page": 3, "note": 2 }));
     assert!(bench.messages().contains(&">! Stroke".to_string()));
+}
+
+/// The heading of "Not Drawn" in Messages and the line under it.
+fn not_drawn(bench: &Bench) -> [String; 2] {
+    let lines = bench.messages();
+    let at = (lines
+        .iter()
+        .position(|line| line.starts_with("# Not Drawn")))
+    .expect("the heading");
+    [lines[at].clone(), lines[at + 1].clone()]
+}
+
+/// A page's part where nothing is missing, and one no call looked at, after a stop and after a
+/// refusal.
+const NONE: [&str; 2] = [
+    "# Not Drawn | None",
+    "(Everything the window shows is drawn.)",
+];
+const STOPPED: [&str; 2] = [
+    "# Not Drawn | Not known",
+    "(This part of the page was not drawn at this zoom, so objects may be missing. Move the page \
+     or change the zoom to draw it.)",
+];
+const REFUSED: [&str; 2] = [
+    "# Not Drawn | Not known",
+    "(This part of the page was not drawn at this zoom, so objects may be missing.)",
+];
+
+/// A bench over a [`Staged`] stub, a corner of page 4, which has no notes, drawn at a high zoom.
+fn staged(name: &str) -> (Bench, Arc<Staged>) {
+    let stub = Arc::new(Staged::default());
+    let file = ifpdf_view_document::testing::omissions_pdf();
+    let mut bench = Bench::of(name, stub.clone(), &file);
+    bench.session.set_call_rule(crate::CallRule::Tiles);
+    bench.go(4);
+    bench.run("view.zoom.set", json!({ "scale": 32.0 }));
+    to_corner(&mut bench.session, bench.window, [false, false]);
+    bench.settle();
+    (bench, stub)
+}
+
+/// Polls until a call of the stub waits and `also` holds.
+fn until_waits(bench: &mut Bench, stub: &Staged, also: impl Fn(&crate::View) -> bool) {
+    let start = crate::hang_tests::start();
+    loop {
+        bench.session.poll(&bench.jobs);
+        let view = bench.session.view(bench.window).expect("a view");
+        if stub.waiting.load(Ordering::SeqCst) > 0 && also(view) {
+            return;
+        }
+        start.check("a call waits");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// after a stop or a refusal "None" is said only of a part of
+/// the page a call has looked at. Defects: `Stopped` stands for a finished drawing and for one
+/// never made; a page with no notes taken for a clean one, or for one that waits; the words made
+/// from the bare state, so that the margin's call silences what the window knows.
+#[test]
+fn none_is_said_of_a_place_a_call_looked_at() {
+    let (mut bench, stub) = staged("looked-at");
+    let window = bench.window;
+    assert_eq!(not_drawn(&bench), NONE, "drawn");
+    bench.run("view.draw.stop", json!({}));
+    assert_eq!(
+        bench.session.view(window).unwrap().state(),
+        &DrawState::Stopped
+    );
+    assert_eq!(not_drawn(&bench), NONE, "a stop of a finished drawing");
+
+    stub.set(Stage::Wait);
+    to_corner(&mut bench.session, window, [true, true]);
+    until_waits(&mut bench, &stub, |_| true);
+    bench.run("view.draw.stop", json!({}));
+    assert_eq!(not_drawn(&bench), STOPPED, "a new part, stopped");
+
+    stub.set(Stage::Fail);
+    to_corner(&mut bench.session, window, [true, false]);
+    bench.settle();
+    let state = bench.session.view(window).unwrap().state().clone();
+    assert!(matches!(state, DrawState::Refused(_)), "{state:?}");
+    assert_eq!(not_drawn(&bench), REFUSED, "a new part, refused");
+
+    stub.set(Stage::Wait);
+    bench.run("view.page.go", json!({ "page": 5 }));
+    until_waits(&mut bench, &stub, |_| true);
+    bench.run("view.draw.stop", json!({}));
+    assert_eq!(not_drawn(&bench), STOPPED, "a page never drawn");
+
+    let stub = Staged::default();
+    stub.set(Stage::NoSize);
+    let file = ifpdf_view_document::testing::omissions_pdf();
+    let bench = Bench::of("no-size", Arc::new(stub), &file);
+    assert_eq!(not_drawn(&bench), REFUSED, "a page refused at its size");
+
+    // The margin's call in flight, the window's cells drawn.
+    let (mut bench, stub) = staged("margin");
+    to_corner(&mut bench.session, window, [true, true]);
+    let view = bench.session.view(window).unwrap();
+    let side = (SIDE * f64::from(view.ppi()) / 72.0).ceil() as u32;
+    let field = ifpdf_view_drawing::Field::page((side, side));
+    let seen = view
+        .visible(&field, view.ppi())
+        .expect("a part of the page");
+    stub.set(Stage::Seen(seen));
+    until_waits(&mut bench, &stub, |view| !view.drawing());
+    let state = bench.session.view(window).unwrap().state();
+    assert_eq!(state, &DrawState::Drawing);
+    assert_eq!(not_drawn(&bench), NONE, "the margin's call in flight");
+    bench.run("view.draw.stop", json!({}));
+    assert_eq!(not_drawn(&bench), NONE, "the margin's call stopped");
+}
+
+/// a rough picture alone tells nothing of what is missing. Defect:
+/// its tiles counted, though the notes of its calls are dropped.
+#[test]
+fn a_rough_call_has_not_looked() {
+    let (mut bench, stub) = staged("rough-alone");
+    bench.session.set_rough(true);
+    stub.set(Stage::RoughAlone);
+    to_corner(&mut bench.session, bench.window, [true, true]);
+    until_waits(&mut bench, &stub, |view| view.shown_k() == ROUGH_K);
+    bench.run("view.draw.stop", json!({}));
+    assert_eq!(not_drawn(&bench), STOPPED);
+}
+
+/// Document says that not everything was read, the engine's words
+/// in the line's tooltip, and Fonts of the same file says nothing. Defect: the row made in what the
+/// two drawers share.
+#[test]
+fn document_says_what_was_not_read() {
+    let undecodable = ifpdf_view_document::testing::Embedded::Undecodable;
+    let file = ifpdf_view_document::testing::intents_pdf(&[("GTS_PDFX", undecodable)]);
+    let bench = Bench::of("partly", Arc::new(Noted::default()), &file);
+    let id = bench
+        .session
+        .view(bench.window)
+        .and_then(crate::View::document);
+    let Some(InfoState::Ready(info)) = id.and_then(|id| bench.session.file_info(id)) else {
+        panic!("the information is read");
+    };
+    let gaps: Vec<String> = info.gaps().collect();
+    let partly = "The file was not read in full";
+    let expected = [(partly.to_string(), gaps.join("\n"))];
+    assert_eq!(tipped(&bench, crate::DOCUMENT), expected);
+    assert_eq!(tipped(&bench, crate::FONTS), []);
+}
+
+/// The lines of `panel` with a tooltip, each with it.
+fn tipped(bench: &Bench, panel: &str) -> Vec<(String, String)> {
+    (bench.content(panel).iter())
+        .filter_map(|row| match row {
+            Content::Tipped { label, tip, .. } => Some((bench.say(label), bench.say(tip))),
+            _ => None,
+        })
+        .collect()
+}
+
+
+
+
+#[test]
+fn the_pages_not_read_say_why() {
+    let file = ifpdf_view_document::testing::info_pdf();
+    let mut bench = Bench::of("pages-unread", Arc::new(Noted::default()), &file);
+    let texts: Vec<String> = (1..=11).map(|n| format!("the text {n}")).collect();
+    let mut info = (Document::open(file).expect("the file opens")).info(&Cancel::new());
+    let report = info.report.as_mut().expect("the report stands");
+    report.data.unread = vec![[2, 2]];
+    report.notes = (texts.iter())
+        .map(|text| ifpdf_view_document::info::Note {
+            page: Some(2),
+            code: "pdf.malformed".into(),
+            text: text.clone(),
+        })
+        .collect();
+    let id = (bench.session.view(bench.window))
+        .and_then(crate::View::document)
+        .expect("the document");
+    bench
+        .session
+        .info
+        .insert(id, InfoState::Ready(Arc::new(info)));
+
+    let unread = "Pages not read: 2. The lists are incomplete.".to_string();
+    let why = format!("{}\n… and 1 more", texts[..10].join("\n"));
+    assert_eq!(tipped(&bench, crate::DOCUMENT), [(unread.clone(), why)]);
+    let bare = (bench.content(crate::DOCUMENT).iter())
+        .any(|row| matches!(row, Content::Label(label) if bench.say(label) == unread));
+    assert!(!bare, "the same line twice");
+}
+
+/// `remarks.list` of `bench`, with the texts of its registrar.
+fn listed(bench: &mut Bench) -> Value {
+    let mut cx = RunContext::new(&mut bench.session, Some(bench.window), &bench.jobs)
+        .with_texts(bench.registrar.text_tables());
+    let registry = bench.registrar.registry();
+    (registry.run_json(&mut cx, "remarks.list", json!({}))).expect("the list")
+}
+
+/// the remarks as data, in English and in the order of Messages
+/// whatever the window's language, a place `remarks.show` goes to. Defects: the window's language in
+/// a program's answer; numbers that do not match.
+#[test]
+fn the_remarks_are_listed_in_english() {
+    use ifpdf_view_document::testing::{Embedded, cmyk_profile, intents_page_pdf};
+
+    let of = |name: &str| Embedded::Profile(cmyk_profile(name));
+    let intents = [
+        ("GTS_PDFX", "Custom", of("Press")),
+        ("GTS_PDFA1", "Custom", of("Shop")),
+    ];
+    let file = intents_page_pdf(&intents, "<< >>", "0.2 0.5 0.8 rg 0 0 9 9 re f", Vec::new());
+    let mut bench = Bench::of("listed", Arc::new(Noted::default()), &file);
+    // The texts of Messages under the words of their levels, in English too.
+    let shown: Vec<String> = (bench.content(crate::MESSAGES).iter())
+        .map(Content::told)
+        .filter_map(|row| match row {
+            Content::Whole(text) => Some(bench.say(text)),
+            _ => None,
+        })
+        .collect();
+    bench.run("app.language", json!({ "language": "ru" }));
+    let list = listed(&mut bench);
+    assert_eq!(
+        (&list["known"], &list["failed"]),
+        (&json!(true), &json!(false))
+    );
+    let remarks = list["remarks"].as_array().expect("a list");
+    assert_eq!(remarks.len(), 2, "{list}");
+    for (at, remark) in remarks.iter().enumerate() {
+        assert_eq!(remark["remark"], at + 1);
+        assert_eq!(remark["level"], "warning");
+        assert_eq!(remark["text"], shown[at]);
+    }
+
+    let mut bench = Bench::new("listed-places", Noted::default());
+    let (one, two) = ([10.0, 10.0, 30.0, 30.0], [50.0, 10.0, 80.0, 40.0]);
+    let remarks = [
+        (Level::Error, &[(1, one)][..]),
+        (Level::Warning, &[(4, two)]),
+    ];
+    remark(&mut bench, &remarks);
+    let list = listed(&mut bench);
+    let warned = &list["remarks"][1];
+    assert_eq!(warned["places"], json!([{ "page": 4, "bounds": two }]));
+    bench.run("remarks.show", json!({ "remark": warned["remark"] }));
+    bench.settle();
+    assert_eq!(bench.session.view(bench.window).unwrap().page(), 4);
 }

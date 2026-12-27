@@ -17,7 +17,7 @@ use ifpdf_host::Cancel;
 use crate::Region;
 use crate::lines::Lines;
 use crate::notes::{CmykProfile, Kind, PageNote, PageNotes, Record, Told};
-use crate::tiles::{Plate, Tile, TileKey, tile_region};
+use crate::tiles::{Plate, Ring, Tile, TileKey, tile_region};
 use crate::work::{Budget, beside_last_grant};
 
 use deletion::{Asked, Deletion};
@@ -46,7 +46,7 @@ const MOST_FILES: u64 = 262_144;
 
 
 
-pub const TILE_FORMAT: u32 = 13;
+pub const TILE_FORMAT: u32 = 14;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");
@@ -1123,9 +1123,10 @@ fn encode_all(tiles: &[Arc<Tile>], notes: &PageNotes) -> Vec<Vec<u8>> {
 /// bytes), the page's omissions, then its repairs
 /// ([`encode_records`]), its CMYK profiles (a count, then per profile the 32 bytes of its digest,
 /// the flag whether it was replaced, the flag of a description and that text, a length and its
-/// UTF-8 bytes), the flag of the lines and with them the ground's values, the samples of each
-/// plate and with lines the share, each as an LZ4 block after its length ([`encode_samples`]), a
-/// CRC-32 of all before it, the blocks as they are stored; integers little-endian.
+/// UTF-8 bytes), the flag of the lines and with them the ground's values, the flag of the
+/// ring, the samples of each plate, with lines the share and with a ring those of each plate there,
+/// each as an LZ4 block after its length ([`encode_samples`]), a CRC-32 of all before it, the blocks
+/// as they are stored; integers little-endian.
 fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
     let key = &tile.key;
     let mut out = MAGIC.to_vec();
@@ -1195,11 +1196,15 @@ fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
     if let Some(lines) = &tile.lines {
         out.extend_from_slice(&lines.ground);
     }
+    out.push(u8::from(tile.ring.is_some()));
     for plate in &tile.plates {
         encode_samples(&mut out, &plate.samples);
     }
     if let Some(lines) = &tile.lines {
         encode_samples(&mut out, &lines.share);
+    }
+    for samples in tile.ring.iter().flat_map(|ring| &ring.samples) {
+        encode_samples(&mut out, samples);
     }
     let crc = crc32fast::hash(&out);
     out.extend_from_slice(&crc.to_le_bytes());
@@ -1520,6 +1525,11 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
         1 => Some(at.take(count)?.to_vec()),
         _ => return None,
     };
+    let ringed = match at.array::<1>()?[0] {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
     let plates = heads
         .into_iter()
         .map(|(name, equivalent)| {
@@ -1537,6 +1547,12 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
         }),
         None => None,
     };
+    let ring = if ringed {
+        let block = |pixels| decode_samples(&mut at, pixels);
+        Some(Ring::read(region, raster, count, block)?)
+    } else {
+        None
+    };
     if !at.0.is_empty() {
         return None;
     }
@@ -1545,6 +1561,7 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
         region,
         plates,
         lines,
+        ring,
     };
     Some((tile, notes))
 }
@@ -1991,23 +2008,29 @@ mod tests {
         let one = document(1);
         let pixels = (TILE_SIDE * TILE_SIDE) as usize;
         let request = need(0, 0, 1, 1);
-        let tile = |column: u32, row: u32, samples: &[u8]| Tile {
-            key: TileKey {
-                hash: one.hash(),
-                options: request.drawn.options(),
-                page: 1,
-                ppi: 72,
-                k: 4,
-                column,
-                row,
-            },
-            region: tile_region(column, row, (2048, 2048)),
-            plates: vec![Plate {
-                name: "P0".to_owned(),
-                equivalent: None,
-                samples: samples.to_vec(),
-            }],
-            lines: None,
+        // Smoothed, so with its ring.
+        let tile = |column: u32, row: u32, samples: &[u8]| {
+            let region = tile_region(column, row, (2048, 2048));
+            let about = |pixels: usize| samples.get(..pixels).map(<[u8]>::to_vec);
+            Tile {
+                key: TileKey {
+                    hash: one.hash(),
+                    options: request.drawn.options(),
+                    page: 1,
+                    ppi: 72,
+                    k: 4,
+                    column,
+                    row,
+                },
+                region,
+                plates: vec![Plate {
+                    name: "P0".to_owned(),
+                    equivalent: None,
+                    samples: samples.to_vec(),
+                }],
+                lines: None,
+                ring: Ring::read(region, (2048, 2048), 1, about),
+            }
         };
         // Three files by their number; four by it and three by their bytes, 17 blocks each.
         for (what, samples, bound) in [
@@ -2027,6 +2050,7 @@ mod tests {
             let store = TileStore::open(&folder, bound).unwrap();
             store.settle();
             let second = tile(1, 0, &samples);
+            assert!(second.ring.is_some(), "a ring to read back");
             let read = store.read(&second.key, (2048, 2048)).map(|(tile, _)| tile);
             assert_eq!(read, Some(second), "{what}: the second is on disk");
             store.settle();
@@ -2519,6 +2543,7 @@ mod tests {
                 samples: vec![7; (TILE_SIDE * TILE_SIDE) as usize],
             }],
             lines: None,
+            ring: None,
         })
     }
 

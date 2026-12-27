@@ -223,6 +223,8 @@ command-repaired-show = Show Repaired Object
     .description = Go to an object of a defect the engine repaired, and frame it; again, to the next one.
 command-repaired-list = List Repaired Objects
     .description = Give the objects of a page the engine drew with a repair, by defect, with their places and reasons.
+command-remarks-list = List Messages About the File
+    .description = Give the errors, warnings and notes about this file in the order of Messages, with their places, in English.
 command-remarks-show = Show Object of a Message
     .description = Go to the object an error or a warning about this file is about, and frame it; again, to the next one.
 command-notes-show = Show Object of an Engine Note
@@ -448,6 +450,7 @@ info-where-space = color space
 info-values-differ = values differ, none applied
 info-process-ignored = not applied to a process ink
 info-unread = Pages not read: { $list }. The lists are incomplete.
+info-partly = The file was not read in full
 fonts-refused = The fonts could not be read: { $reason }
 fonts-none = No fonts
 fonts-count-one = { $n } font, { $m } not embedded
@@ -527,6 +530,8 @@ view-open = Open…
 view-terminal = To open files from a terminal, run this command there once, then close View and start it again:
 status-page = Page { $page } of { $pages }
 status-zoom = { $percent } %
+status-smoothing-lower = Edge smoothing { $now } at this zoom
+status-smoothing-none = No edge smoothing at this zoom
 status-omitted = Drawn with omissions ({ $number ->
         [one] 1 object
        *[other] { $number } objects
@@ -582,12 +587,15 @@ omitted-count = { $number ->
     }
 omitted-none-short = None
 omitted-waiting-short = Waiting…
+omitted-undrawn-short = Not known
 omitted-note = What the engine left out of the part of the page the window shows: a row per object, and why; an object whose place is unknown always has its row. A plus after the number says that there may be more, whose places are unknown. A click on a row shows the object; while Messages is open, the objects of the rows shown are outlined on the page. After a click the rows stay until you move the page yourself; a dimmed row has nothing in the window. The engine's own words for the page are under Engine notes.
 omitted-object = Object { $number } { $generation }
 omitted-others = Engine notes
 omitted-unknown = The page is not drawn yet.
 omitted-none = Everything the window shows is drawn.
 omitted-drawing = What the window shows is being drawn.
+omitted-undrawn = This part of the page was not drawn at this zoom, so objects may be missing.
+omitted-undrawn-stopped = This part of the page was not drawn at this zoom, so objects may be missing. Move the page or change the zoom to draw it.
 omitted-all = All { $count }
 omitted-first = First { $count }
 omitted-mark = Drawn with omissions
@@ -1331,8 +1339,8 @@ error-meter-full = At most { $n } points are measured at once; a click without S
 error-tape-outside = An end of the line is outside the page.
 error-gauge-outside = The band is outside the page.
 error-dxf-not = The file is not a DXF drawing.
-error-dxf-binary = The drawing is a binary DXF, which View does not read. Save it as an ASCII DXF.
 error-dxf-broken = The drawing is broken at line { $line } of the file.
+error-dxf-broken-at = The drawing is broken at byte { $byte } of the file. Save it as an ASCII DXF.
 error-dxf-large = The drawing has too many objects, its file is too large for View, or a name in it is longer than 255 characters.
 error-dxf-far = The drawing is larger than 70 m, or lies too far from its origin.
 error-dxf-empty = The drawing has no lines that View can show.
@@ -1415,7 +1423,10 @@ error-report-upload = the report was received, but the service did not take the 
 error-view-preparing = Tiles are still being built; Esc opens the page now.
 error-report-pdf = the PDF cannot be read ({ $reason }). It may have been moved or changed since Send.
 error-report-network = The report service cannot be reached ({ $reason }): try again, or save the report as a zip and upload it at the page.
-error-report-unanswered = No number came from the service ({ $reason }). It may already have the report; sending again could store it twice.
+error-report-unanswered = { $keyed ->
+    [no] No number came from the service ({ $reason }). It may already have the report; sending again could store it twice.
+   *[yes] No number came from the service ({ $reason }). It may already have the report. Press Send again without changing anything: it will not be stored twice.
+}
 error-update-state = There is nothing for { $id } to do now.
 error-update-network = No connection to the network.
 error-update-answer = The update address gave no usable answer.

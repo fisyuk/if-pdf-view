@@ -1,7 +1,7 @@
 ---
 covers: panel:view.navigator, cmd:view.zoom.fit, cmd:view.page.next, cmd:view.page.go
 related: hand-and-magnifier, document-and-pages, settings
-words: zoom, magnification, fit page, actual size, real size, actual size on screen, 100 %, page navigation, thumbnail, overview, go to page, page number, render ahead, prerender, tiles, mouse wheel, turn pages, flip pages, mouse side buttons, back button, forward button
+words: lower smoothing, zoom, magnification, fit page, actual size, real size, actual size on screen, 100 %, page navigation, thumbnail, overview, go to page, page number, render ahead, prerender, tiles, mouse wheel, turn pages, flip pages, mouse side buttons, back button, forward button
 ---
 # Zoom and Pages
 
@@ -29,3 +29,4 @@ Set how large the page shows, go back to a place looked at before, and move from
 - A view draws in tiles (the squares the page is drawn in): first the screen, quickly and unsmoothed, then sharp; a DXF drawing has no such quick first picture. A place seen before comes back from memory at once.
 - When the window rests, View draws ahead, in its free time, the whole page at 100 %, then at twice that, then the other pages, the following ones first, and keeps these tiles in the disk cache. Once they are drawn, a zoom from the whole page to 100 % shows at once, and a zoom in between first shows a picture made from them. A change of the view in any window stops this drawing until the next rest. For a page that fits the window whole at more than 50 %, such as a small label, the first of 200 %, 400 %, 800 % and so on that is at least twice the whole-page zoom takes the place of 100 %. See {page:opening-a-file}.
 - {cmd:view.smoothing} switches the smoothing of edges off and on in this window, on at the grid chosen in {page:settings}; a choice there applies at once to every open window and to new ones. The lines of a DXF drawing are always smoothed, and the command is not available for it.
+- At some zooms a page with very complex graphics cannot be drawn with the smoothing you chose. View then draws it with less, and the status line says **Edge smoothing 2 × 2 at this zoom** or **No edge smoothing at this zoom**. The mark in the {cmd:view.smoothing.set} menu stays at your choice.
