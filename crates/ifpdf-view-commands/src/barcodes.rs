@@ -18,7 +18,7 @@ use ifpdf_view_codes::barcodes::{
 use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{
     DrawError, Drawn, InkKind, Kept, Overlay, Region, Render, ShownInk, ShownInks, TILE_SIDE, Tile,
-    tile_region, work::Budget,
+    most_spots, tile_region, work::Budget,
 };
 use ifpdf_view_extension as wire;
 
@@ -26,6 +26,7 @@ use super::held_frame::{Calls, Finder, FrameState, HeldFrame, InkLook, PieceRead
 use super::schedule::{census_spots, plates_request};
 use super::{Kind, Pressure, Running, Session, WindowId, draw_error, guarded};
 use crate::Error;
+use crate::info::InfoState;
 use crate::jobs::{Job, JobError, JobStop, Jobs};
 use crate::registry::CommandId;
 use crate::view::{View, invert};
@@ -232,11 +233,12 @@ pub(super) fn trim(render: &dyn Render, document: &Document, page: usize) -> Opt
 }
 
 impl Session {
-    /// Where the frame held stands on its page, at the ppi its region is read at.
+    /// Where the frame held stands on its page, at the ppi its region is read at; none for one that
+    /// waits or is refused.
     pub(crate) fn code_frame_at(&self, window: WindowId) -> Option<FrameAt> {
         let view = self.views.get(&window)?;
         let frame = self.held_frame(window, Finder::BARCODES)?;
-        let plan = self.frame_plan(view, frame).ok()?;
+        let plan = self.frame_plan(view, frame).ok()??;
         let open = self.documents.get(&frame.document)?;
         Some(FrameAt {
             ppi: plan.ppi,
@@ -245,18 +247,41 @@ impl Session {
         })
     }
 
+    /// The pixels a frame reads, by the planes its page may have. `None`: it waits for the census,
+    /// for the fewest planes and the most take it at different ppi, and one that began at one would
+    /// go on at another.
+    fn frame_plan(&self, view: &View, frame: &HeldFrame) -> Result<Option<FramePlan>, Error> {
+        let of = |spots| self.frame_plan_of(view.page, frame, spots);
+        match self.info.get(&frame.document) {
+            Some(InfoState::Ready(info)) => of(info.spot_planes(view.page)).map(Some),
+            Some(InfoState::Failed(_)) => of(None).map(Some),
+            Some(InfoState::Reading) | None => {
+                let least = of(Some(0))?;
+                let most = of(None).is_ok_and(|most| most.ppi == least.ppi);
+                Ok(most.then_some(least))
+            }
+        }
+    }
+
     /// The pixels a frame reads at the first ppi whose bits fit the bound with the tile it may
-    /// grow by: its region, the frame within, and whether the region is one call.
-    fn frame_plan(&self, view: &View, frame: &HeldFrame) -> Result<FramePlan, Error> {
+    /// grow by, of a page of `spots` spot planes, the engine's most by default: its region, the
+    /// frame within, and whether the region is one call.
+    fn frame_plan_of(
+        &self,
+        page: usize,
+        frame: &HeldFrame,
+        spots: Option<usize>,
+    ) -> Result<FramePlan, Error> {
         let open = self
             .documents
             .get(&frame.document)
             .ok_or_else(|| Error::new("barcodes.outside"))?;
-        let plates = self.code_plates(view, view.page) as u64;
         let limit = bound(BITS);
         for ppi in PPI {
-            let raster = guarded(|| self.render.raster(&open.document, view.page, ppi))
+            let raster = guarded(|| self.render.raster(&open.document, page, ppi))
                 .map_err(|error| draw_error(&error))?;
+            let engine = most_spots(ppi);
+            let plates = 4 + spots.map_or(engine, |spots| spots.min(engine)) as u64;
             let within = frame.home.map(|side| side * f64::from(ppi) / 72.0);
             let more = AROUND * f64::from(ppi) / MM;
             let [x0, y0, x1, y1] = within;
@@ -266,7 +291,7 @@ impl Session {
                 grown(region.width, raster.0),
                 grown(region.height, raster.1),
             );
-            if most.saturating_mul(plates.max(1)) <= limit {
+            if most.saturating_mul(plates) <= limit {
                 let side = BLOCK * TILE_SIDE;
                 return Ok(FramePlan {
                     ppi,
@@ -314,11 +339,12 @@ impl Session {
             return Ok(false);
         };
         let plan = self.frame_plan(view, &frame)?;
-        if !plan.one_call && self.pressure != Pressure::Normal {
+        let normal = self.pressure == Pressure::Normal;
+        let Some(plan) = plan.filter(|plan| plan.one_call || normal) else {
             let waits = matches!(frame.state, FrameState::Waiting);
             self.set_frame_state(window, FrameState::Waiting);
             return Ok(!waits);
-        }
+        };
         let page = view.page;
         let generation = view.held_frame.generation;
         let spots = census_spots(self.info.get(&frame.document), page);

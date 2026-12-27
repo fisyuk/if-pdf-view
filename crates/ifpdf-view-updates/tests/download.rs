@@ -213,6 +213,11 @@ fn a_redirect_away_from_https() {
     let answer = run(&download, &source);
     assert!(matches!(answer, Err(Error::Answer(_))), "{answer:?}");
     assert_eq!(asks.lock().unwrap().len(), 1);
+
+    // a fault of the server is told from an answer of no use.
+    let (source, _) = serve(|_, _, connection| send(connection, "503 Unavailable", 0, b""));
+    let answer = run(&download, &source);
+    assert!(matches!(answer, Err(Error::Unavailable(_))), "{answer:?}");
 }
 
 /// Runs a try on a thread; gives what it held after each piece, its stop and its end.

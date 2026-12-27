@@ -9,6 +9,8 @@ pub(crate) mod flatpak;
 pub(crate) mod macos;
 pub(crate) mod memory;
 pub(crate) mod motion;
+#[cfg(target_os = "linux")]
+pub(crate) mod notification;
 pub(crate) mod package;
 #[cfg(target_os = "windows")]
 pub(crate) mod pipe;

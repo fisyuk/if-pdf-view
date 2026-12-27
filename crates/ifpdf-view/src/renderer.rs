@@ -8,8 +8,9 @@
 //! own call, past the toolkit.
 
 use std::cell::{Cell, RefCell};
-use std::sync::OnceLock;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::timing::Graphics;
@@ -27,6 +28,9 @@ use masonry::imaging::render::{
 };
 use masonry::kurbo::{Affine, Rect};
 use masonry::peniko::Color;
+use masonry_winit::winit::event_loop::OwnedDisplayHandle;
+
+use crate::RunError;
 
 /// The variable that names the renderer for a test, or for an adapter that calls itself
 /// something else than it is: `card`, `processor` or, on Windows, `window`.
@@ -205,6 +209,77 @@ pub(crate) fn graphics(info: &wgpu::AdapterInfo) -> Graphics {
             DrawnBy::Processor => "processor",
             DrawnBy::Window => "window",
         },
+    }
+}
+
+/// How many texts of the graphics' errors a run takes: an error that comes with every frame and
+/// names another number each time asks for no frame after them.
+const TOLD: usize = 16;
+
+/// Takes the errors of `device`, which would end the program: each text is logged once and asks for
+/// one more frame by `again`, perhaps from another thread. A lost device is only logged: the windows
+/// stand still then.
+pub(crate) fn watch(device: &wgpu::Device, again: impl Fn() + Send + Sync + 'static) {
+    let told = Mutex::new(HashSet::new());
+    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        let error = error.to_string();
+        let new = (told.lock()).is_ok_and(|mut told: MutexGuard<'_, HashSet<String>>| {
+            told.len() < TOLD && told.insert(error.clone())
+        });
+        if new {
+            tracing::error!(error, "the graphics refused what was drawn");
+            again();
+        }
+    }));
+    device.set_device_lost_callback(|reason, words| {
+        // The program's own end of it is no loss.
+        if reason != wgpu::DeviceLostReason::Destroyed {
+            tracing::error!(?reason, words, "the graphics device is lost");
+        }
+    });
+}
+
+/// Why the toolkit got no graphics device, whose panic said `cause`: it tells a system without a
+/// driver and a refused device by one word. So every driver there is is asked again, on the `display`
+/// of the windows; what they are and what they refuse goes into the program's log.
+pub(crate) fn no_device(display: OwnedDisplayHandle, cause: &str) -> RunError {
+    let tell = |text: &str| {
+        if let Some(log) = crate::program_log::current() {
+            log.tell(tracing::Level::WARN, text);
+        }
+    };
+    let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let display = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+        let instance = wgpu::Instance::new(display);
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        for adapter in &adapters {
+            let of = graphics(&adapter.get_info());
+            tell(&format!(
+                "found: {}, {}, by {}",
+                of.adapter, of.kind, of.backend
+            ));
+        }
+        let mut refused = None;
+        for adapter in &adapters {
+            // The limits the toolkit asks for.
+            let asked = wgpu::DeviceDescriptor {
+                required_limits: wgpu::Limits::default(),
+                ..wgpu::DeviceDescriptor::default()
+            };
+            let Err(error) = pollster::block_on(adapter.request_device(&asked)) else {
+                break;
+            };
+            tell(&format!("{} refused: {error}", adapter.get_info().name));
+            refused.get_or_insert(error.to_string());
+        }
+        (!adapters.is_empty(), refused)
+    }));
+    // A driver that brings the question down is one.
+    let (driver, refused) = asked.unwrap_or((true, None));
+    let cause = (cause.split_once("on an `Err` value: ")).map_or(cause, |(_, error)| error);
+    RunError::Graphics {
+        driver,
+        detail: refused.unwrap_or_else(|| cause.to_string()),
     }
 }
 
@@ -558,6 +633,8 @@ pub(crate) fn thumbnail(width: u32, height: u32, rgba: &[u8], side: u32) -> (u32
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use imaging_wgpu::wgpu::{self, Backend, DeviceType};
@@ -568,7 +645,7 @@ mod tests {
     use masonry::peniko::Color;
 
     use super::{
-        DrawnBy, WindowRenderer, drawn_by, no_picture, set_past_the_toolkit, take_refused,
+        DrawnBy, WindowRenderer, drawn_by, no_picture, set_past_the_toolkit, take_refused, watch,
     };
 
     /// a scene the library refuses is no error to the toolkit, its reason kept for the
@@ -616,6 +693,43 @@ mod tests {
         set_past_the_toolkit(false);
         assert!(past.is_err(), "{past:?}");
         assert_eq!(take_refused(), None);
+    }
+
+    /// an error of the graphics ends nothing: each text asks for one frame, and no more
+    /// than 16 of them a run.
+    #[test]
+    fn an_error_of_the_graphics_asks_for_one_frame() {
+        let headless = pollster::block_on(imaging_wgpu::request_headless_device())
+            .expect("an adapter and its device");
+        let most = headless.device.limits().max_texture_dimension_2d;
+        let asked = |over: std::ops::RangeInclusive<u32>| {
+            let frames = Arc::new(AtomicUsize::new(0));
+            let count = frames.clone();
+            watch(&headless.device, move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            });
+            for by in over {
+                for _ in 0..2 {
+                    let _ = headless.device.create_texture(&wgpu::TextureDescriptor {
+                        label: None,
+                        size: wgpu::Extent3d {
+                            width: most + by,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                }
+            }
+            frames.load(Ordering::Relaxed)
+        };
+        assert_eq!(asked(1..=1), 1, "the same error twice");
+        assert_eq!(asked(1..=17), 16);
     }
 
     /// the surface is set up again after a long frame with no picture, never past the

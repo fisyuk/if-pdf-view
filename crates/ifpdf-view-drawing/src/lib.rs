@@ -701,6 +701,11 @@ impl From<DrawError> for Failure {
     }
 }
 
+/// The most spot planes the engine draws of a page at `ppi`, beside the four process ones.
+pub fn most_spots(ppi: u32) -> usize {
+    ColorLimits::for_ppi(ppi).spots
+}
+
 /// A plates call under the census's spot ceiling.
 /// `call` is one engine call at its request's ceiling; `refused` holds the (document
 /// `hash`, page) pairs whose census ceiling the engine refused.
@@ -724,7 +729,7 @@ fn spot_tries<T>(
 ) -> Result<T, DrawError> {
     let page = (hash, request.page);
     let refused = || refused.lock().unwrap_or_else(PoisonError::into_inner);
-    let engine = ColorLimits::for_ppi(request.ppi).spots;
+    let engine = most_spots(request.ppi);
     let tried = request
         .spots
         .filter(|&spots| spots < engine && !refused().contains(&page));

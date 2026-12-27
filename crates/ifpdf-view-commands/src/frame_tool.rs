@@ -22,7 +22,7 @@ use crate::session::{Session, WindowId};
 pub(crate) struct FrameDrag {
     finder: Finder,
     press: Option<AreaPress>,
-    /// The pop-ups last given, by what they depend on: the same `Arc` until it changes.
+    /// The pop-ups last given, by what they may depend on: the same `Arc` until they change.
     tags: Mutex<Option<(TagsKey, Arc<[Tag]>)>>,
 }
 
@@ -134,13 +134,10 @@ impl FrameDrag {
             return Some(Arc::clone(tags));
         }
         let (key, tags) = cx.session().frame_tags(cx.window(), self.finder)?;
-        // Tags of a series equal to those shown are those: a piece that found nothing rebuilds no
-        // box.
-        let shows = (cx.session())
-            .held_frame(cx.window(), self.finder)
-            .is_some_and(|frame| frame.showing);
+        // Tags equal to those shown are those: neither a piece that found nothing nor a command of
+        // the finder's guest in another window rebuilds a box.
         let tags: Arc<[Tag]> = match kept.as_ref() {
-            Some((_, was)) if shows && **was == *tags => Arc::clone(was),
+            Some((_, was)) if **was == *tags => Arc::clone(was),
             _ => tags.into(),
         };
         *kept = Some((key, Arc::clone(&tags)));

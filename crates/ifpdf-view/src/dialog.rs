@@ -3,9 +3,10 @@
 //! sheet of the window) and is awaited on a thread of its own, which sends the chosen path back
 //! through the event loop.
 //!
-//! On Linux a dialog is told the window it stands over, which the desktop then keeps under it and
-//! blocks: the one the person asks from, not always the document
-//! window that gets the answer.
+//! On Linux and Windows a dialog is told the window it stands over, which the desktop then keeps under
+//! it and blocks: the one the person asks from, not
+//! always the document window that gets the answer. On macOS it is not: `rfd` makes a sheet of the
+//! front window there by itself.
 
 use masonry_winit::app::{EventLoopProxy, WindowId};
 use masonry_winit::winit::window::Window;
@@ -15,10 +16,10 @@ use crate::shell::OpenFrom;
 use crate::shell::groups::Came;
 
 /// A dialog over the window `over`.
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+#[cfg_attr(target_os = "macos", allow(unused_variables))]
 fn over_window(over: &Window) -> rfd::AsyncFileDialog {
     let dialog = rfd::AsyncFileDialog::new();
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     let dialog = dialog.set_parent(over);
     dialog
 }

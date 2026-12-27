@@ -2258,6 +2258,23 @@ fn the_meter_is_read_as_the_core_holds_it() {
     assert_eq!(none.unwrap(), wire::Answer::Meter(None), "no such window");
 }
 
+/// the meter says that the layers were switched from the print's.
+#[test]
+fn the_meter_says_that_layers_are_switched() {
+    let page = Page::of("meter-layers", ifpdf_view_document::testing::layers_pdf());
+    let mut asked = Asked::of(Origin::Outside, page);
+    let window = asked.window.0;
+    let mut switched = || match asked.ask(wire::Query::Meter { window }).unwrap() {
+        wire::Answer::Meter(Some(meter)) => meter.switched,
+        other => panic!("the window's meter: {other:?}"),
+    };
+    assert!(!switched(), "as opened");
+    let dieline = json!({ "layer": "10 0", "on": true });
+    asked.run("layer.visible", dieline).expect("a layer");
+    let answer = asked.ask(wire::Query::Meter { window }).unwrap();
+    assert!(matches!(answer, wire::Answer::Meter(Some(meter)) if meter.switched));
+}
+
 
 
 #[test]

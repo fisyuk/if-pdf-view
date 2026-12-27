@@ -937,6 +937,10 @@ fn the_ways() {
                 .arg(&mount),
         );
         assert_eq!(refused, hand(Reason::Image));
+
+        // where macOS runs a copy that was not moved from where it was unpacked.
+        let aside = stand.root.join("AppTranslocation/d").join(PLACE);
+        assert_eq!(of(&program(&aside), &told), hand(Reason::Moved));
     }
 
     // a Flatpak, its files laid out as `/app`: its portal needs both the address in them and

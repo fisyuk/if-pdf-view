@@ -30,9 +30,10 @@ use ifpdf_view_extension as wire;
 use super::{BARCODES, FrameRead, Session, WindowId};
 use crate::extension::{Invocation, Reply};
 use crate::folder_tests::Folder;
+use crate::info::InfoState;
 use crate::jobs::{JobError, Jobs};
 use crate::session::Pressure;
-use crate::session::held_frame::{Finder, FrameState, READING};
+use crate::session::held_frame::{Finder, FrameState, HeldFrame, READING};
 use crate::session::tests::to_corner;
 use crate::view::Zoom;
 use crate::{
@@ -243,15 +244,23 @@ impl Render for Stub {
         if stopped {
             return Err(DrawError::Canceled);
         }
-        let (raster, painted) = (raster(PAGE, request.ppi), self.plate(request.ppi));
+        let page = *self.page.lock().unwrap();
+        let (raster, painted) = (raster(page, request.ppi), self.plate(request.ppi));
         let cells = tile_cells(request.region, raster)?;
         let tile = |(column, row): (u32, u32)| {
             let region = tile_region(column, row, raster);
+            // Blank past what it paints.
             let samples = |plate: &Painted| {
                 let rows = region.y as usize..(region.y + region.height) as usize;
-                let line = |y: usize| {
-                    let from = y * plate.width as usize + region.x as usize;
-                    plate.samples[from..from + region.width as usize].to_vec()
+                let mut lines = plate
+                    .samples
+                    .chunks_exact(plate.width as usize)
+                    .skip(rows.start);
+                let line = |_| {
+                    let line = lines.next().unwrap_or_default();
+                    let painted = line.iter().skip(region.x as usize).copied();
+                    let painted = painted.chain(std::iter::repeat(0));
+                    painted.take(region.width as usize).collect::<Vec<u8>>()
                 };
                 rows.flat_map(line).collect()
             };
@@ -671,13 +680,83 @@ fn a_row_goes_to_its_codes_and_gives_its_content() {
     for (id, settings, code) in [
         ("barcodes.copy", json!({ "row": 3 }), "barcodes.row"),
         ("barcodes.show", json!({ "row": 0 }), "barcodes.row"),
+        // The row is there, its code is not.
+        (
+            "barcodes.copy",
+            json!({ "row": 2, "code": 0 }),
+            "command.settings",
+        ),
+        (
+            "barcodes.copy",
+            json!({ "row": 2, "code": 4 }),
+            "command.settings",
+        ),
+        (
+            "barcodes.popup",
+            json!({ "code": 0, "open": true }),
+            "command.settings",
+        ),
         // The list's page out of range.
         ("barcodes.list", json!({ "page": 9 }), "barcodes.page"),
     ] {
         let mut cx = RunContext::new(&mut bench.session, Some(w), &bench.jobs);
         let error = bench.registrar.registry().run_json(&mut cx, id, settings);
-        assert_eq!(error.unwrap_err().code, code);
+        let error = error.unwrap_err();
+        assert_eq!(error.code, code);
+        if code == "command.settings" {
+            assert!(error.args.contains(&("id", id.to_string())), "{error:?}");
+            // The message prints the reason alone: it names the setting.
+            let reason = error.args.iter().find(|(key, _)| *key == "reason");
+            let named = reason.is_some_and(|(_, text)| text.starts_with("code "));
+            assert!(named, "{error:?}");
+        }
     }
+}
+
+/// A frame waits for the census only where the census decides its resolution: the page's planes,
+/// from 4 to the engine's most, take a page this large at 300 or at 200 ppi, a small frame of it at
+/// 300 whatever they are, and a much larger one at none.
+#[test]
+fn a_large_frame_waits_for_the_census() {
+    let stub = Stub {
+        page: Mutex::new([3401.6, 2834.6]),
+        ..Stub::default()
+    };
+    let mut bench = Bench::of_stub("frame-census", &inks_pdf(), stub);
+    let w = bench.window;
+    let id = bench.session.views[&w].document.expect("a document");
+    let known = bench.session.info.insert(id, InfoState::Reading);
+    let known = known.expect("the census gathered");
+
+    let calls = bench.stub.count();
+    bench.frame([0.0, 0.0, 1200.0, 1000.0]);
+    bench.settle();
+    assert_eq!(
+        (bench.framed().0.as_str(), bench.stub.count()),
+        ("Waiting", calls)
+    );
+    let frame = bench.session.held_frame(w, Finder::BARCODES).cloned();
+    let mut frame = frame.expect("a frame");
+    bench.frame([17.0, 9.0, 52.0, 29.0]);
+    bench.settle();
+    assert_eq!(bench.framed(), ("Read".to_string(), vec!["20".to_string()]));
+
+    // The ppi planned, none for one that waits.
+    let plan = |bench: &Bench, frame: &HeldFrame| {
+        let plan = bench.session.frame_plan(&bench.session.views[&w], frame);
+        plan.map(|plan| plan.map(|plan| plan.ppi))
+            .map_err(|error| error.code)
+    };
+    let error = InfoState::Failed(crate::Error::new("info.read"));
+    bench.session.info.insert(id, error);
+    assert_eq!(plan(&bench, &frame), Ok(Some(200)), "the engine's most");
+    bench.session.info.insert(id, known);
+    assert_eq!(plan(&bench, &frame), Ok(Some(300)), "the page's own");
+    bench.session.info.insert(id, InfoState::Reading);
+    let side = 8200.0 * 72.0 / 25.4;
+    *bench.stub.page.lock().unwrap() = [side; 2];
+    frame.home = [0.0, 0.0, side, side];
+    assert_eq!(plan(&bench, &frame), Err("barcodes.frame-large"));
 }
 
 /// a page on its side, its unit twice a point, through the engine.

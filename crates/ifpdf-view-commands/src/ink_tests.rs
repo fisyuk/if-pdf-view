@@ -764,7 +764,7 @@ fn a_stopped_trial_job_frees_its_own_slot() {
     bench.session.trial_color(w, DisplayColor::Rgb([0, 255, 0]));
     bench.session.poll(&bench.jobs);
     let (generation, trial) = bench.view().composing.expect("a base job");
-    bench.session.trial_opacity(w, Some(50));
+    bench.session.trial_value(w, semi_opaque(50));
     bench.session.poll(&bench.jobs);
     let next = bench.view().composing;
     assert!(next.is_some_and(|next| next != (generation, trial)), "anew");
@@ -772,6 +772,11 @@ fn a_stopped_trial_job_frees_its_own_slot() {
     bench.session.apply_composite(w, generation, trial, stopped);
     assert_eq!(bench.view().composing, next, "the new job's slot");
     bench.drain(&stub);
+}
+
+/// A Semi-opaque number as the picker tries it.
+fn semi_opaque(percent: u8) -> Option<(InkKind, u8)> {
+    Some((InkKind::Opaque, crate::opacity_at(percent)))
 }
 
 /// The stub's "PANTONE 485 C" square on page 1, raster pixels.
@@ -881,6 +886,79 @@ fn the_trial_over_covered_planes() {
     );
     bench.session.trial_end(w);
     bench.drain(&stub);
+}
+
+/// a kind tried is the picture of the same pick by `ink.kind`, with no color tried
+/// and with one, in both readings of the kinds; canceled, the first picture is back. Under a
+/// treatment a pick of Technical waits, and is taken up as the treatment goes.
+#[test]
+fn a_kind_is_tried_as_ok_sets_it() {
+    let folder = Folder::new("kind-tried");
+    let green = DisplayColor::Rgb([0, 128, 0]);
+    for overlay in ["simple", "simulation"] {
+        let stub = Stub::inks();
+        let mut bench = opened(&stub, &folder);
+        points(&mut bench);
+        let w = bench.window;
+        bench.run("app.overlay", json!({ "mode": overlay }));
+        bench.drain(&stub);
+        let first = image(&bench);
+        let kinds = [
+            ("opaque", InkKind::Opaque),
+            ("technical", InkKind::Technical),
+            ("varnish", InkKind::Varnish),
+            ("normal", InkKind::Normal),
+        ];
+        // The pictures OK gives.
+        let mut given = Vec::new();
+        for (word, _) in kinds {
+            bench.run("ink.kind", json!({ "ink": PANTONE, "kind": word }));
+            bench.drain(&stub);
+            given.push(image(&bench));
+        }
+        assert!(given[0] != first && given[2] != given[0], "{overlay}");
+        bench.run("ink.kind", json!({ "ink": PANTONE, "kind": "opaque" }));
+        let [r, g, b] = green.rgb();
+        let color = json!({ "ink": PANTONE, "r": r, "g": g, "b": b });
+        bench.run("ink.color.rgb", color);
+        bench.drain(&stub);
+        let colored = image(&bench);
+        bench.run("ink.color.reset", json!({ "ink": PANTONE }));
+        bench.run("ink.kind", json!({ "ink": PANTONE, "kind": "normal" }));
+        bench.drain(&stub);
+        assert!(image(&bench) == first);
+
+        bench.session.trial_start(w, PANTONE);
+        for ((word, kind), given) in kinds.into_iter().zip(&given) {
+            bench.session.trial_value(w, Some((kind, kind.opacity())));
+            bench.drain(&stub);
+            assert!(image(&bench) == *given, "{overlay}: {word}");
+        }
+        let opaque = Some((InkKind::Opaque, u8::MAX));
+        bench.session.trial_value(w, opaque);
+        bench.session.trial_color(w, green);
+        bench.drain(&stub);
+        assert!(image(&bench) == colored, "{overlay}: a color too");
+        bench.session.trial_end(w);
+        bench.drain(&stub);
+        assert!(image(&bench) == first, "{overlay}: canceled");
+
+        let technical = Some((InkKind::Technical, u8::MAX));
+        let tool = |on: bool| json!({ "id": crate::MISREGISTRATION, "on": on });
+        bench.run("check.pick", tool(true));
+        bench.drain(&stub);
+        let treated = image(&bench);
+        bench.session.trial_start(w, PANTONE);
+        bench.session.trial_value(w, technical);
+        bench.drain(&stub);
+        assert!(image(&bench) == treated, "{overlay}: it waits for OK");
+        bench.run("check.pick", tool(false));
+        assert!(bench.session.trial_value(w, technical), "taken up");
+        bench.drain(&stub);
+        assert!(image(&bench) == given[1], "{overlay}: the treatment gone");
+        bench.session.trial_end(w);
+        bench.drain(&stub);
+    }
 }
 
 /// the kinds, the print order, the shade, the back side, pages and openings.
@@ -2242,8 +2320,10 @@ fn the_mode_reaches_every_window() {
     assert_eq!(overlays(&bench), [Overlay::Simulation; 2], "nothing stored");
     let plates = stub.calls();
     bench.run("app.overlay", json!({ "mode": "simple" }));
+    // One poll starts both, and the next one may already find a job of them ended.
+    bench.session.poll(&bench.jobs);
     for window in [first, second] {
-        assert!(composes(&mut bench, window), "{window:?}");
+        assert!(composing(&bench, window), "{window:?}");
     }
     bench.drain(&stub);
     assert_eq!(overlays(&bench), [Overlay::Simple; 2]);
@@ -2465,7 +2545,9 @@ fn a_number_tried_is_what_ok_gives() {
         shown(bench)
     };
     let number = |bench: &mut Bench, percent: u8| {
-        bench.session.trial_opacity(bench.window, Some(percent));
+        bench
+            .session
+            .trial_value(bench.window, semi_opaque(percent));
         settle(bench);
         shown(bench)
     };
@@ -3014,6 +3096,11 @@ fn what_wins_for_an_inks_kind() {
 /// Whether the command starts a composite job and no plates job in `window`.
 fn composes(bench: &mut Bench, window: crate::WindowId) -> bool {
     bench.session.poll(&bench.jobs);
+    composing(bench, window)
+}
+
+/// Whether the last poll left a composite job and no plates job in `window`.
+fn composing(bench: &Bench, window: crate::WindowId) -> bool {
     assert!(bench.session.stops(window, Kind::Plates).is_empty());
     !bench.session.stops(window, Kind::Composite).is_empty()
 }

@@ -15,13 +15,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::mem::take;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::jobs::Wake;
 use ifpdf_view_commands::reopen::{Again, Reopen, WindowPlace};
-use ifpdf_view_commands::timing::Parts;
+use ifpdf_view_commands::timing::{Graphics, Parts};
 use ifpdf_view_commands::updates::UpdateState;
 use ifpdf_view_commands::{
     AppWindow, Chord, Hands, Invocation, Key, Mods, PointerKind, TextKey, WindowRequest,
@@ -43,13 +44,12 @@ use masonry_winit::winit::dpi::{LogicalSize, Position};
 use masonry_winit::winit::event::{
     DeviceEvent, DeviceId, KeyEvent, MouseButton, StartCause, WindowEvent,
 };
-#[cfg(target_os = "linux")]
-use masonry_winit::winit::event_loop::AsyncRequestSerial;
 use masonry_winit::winit::event_loop::{ActiveEventLoop, ControlFlow};
 use masonry_winit::winit::keyboard::ModifiersState;
 use masonry_winit::winit::window::{
     CustomCursor, Fullscreen, Window, WindowAttributes, WindowId as HandleId,
 };
+use tracing::Level;
 
 use crate::frame::{self, Focus};
 use crate::menu::Platform;
@@ -114,6 +114,8 @@ pub(crate) enum Signal {
     Pointer,
     /// Draw the window again as it stands: it was covered and shows again.
     Redraw,
+    /// Draw every window again: the graphics refused something of a frame (`renderer::watch`).
+    RedrawAll,
     /// Whether the window has a surface to set up again (`Application::new_surface`), and `ask`
     /// for a new frame.
     Surface { ask: bool },
@@ -202,19 +204,22 @@ pub(crate) enum Look {
 /// What the Window last read of a window's display; `M` is winit's display.
 struct Seen<M> {
     monitor: Option<M>,
+    /// Its size in pixels: another resolution leaves the display and may leave the scale.
+    pixels: Option<[u32; 2]>,
     /// The window's scale `display` was described at.
     scale: f64,
     display: Option<ifpdf_view_commands::Display>,
 }
 
-/// A look at a window's display: `monitor` and
-/// `scale` as they are now, `seen` what was last read. The display is described anew where either
-/// changed, or `again`; the description is given where it is not the one last passed on. A window
+/// A look at a window's display: `monitor`, its
+/// `pixels` and `scale` as they are now, `seen` what was last read. The display is described anew
+/// where any changed, or `again`; the description is given where it is not the one last passed on. A window
 /// on no display after a known one keeps the last description until it is seen on a display again:
 /// a window between two displays is not a window without one.
 fn look<M: PartialEq>(
     seen: &mut Option<Seen<M>>,
     monitor: Option<M>,
+    pixels: Option<[u32; 2]>,
     scale: f64,
     again: bool,
     describe: impl FnOnce(&M) -> ifpdf_view_commands::Display,
@@ -223,7 +228,9 @@ fn look<M: PartialEq>(
     if monitor.is_none() && last.is_some_and(|seen| seen.display.is_some()) {
         return None;
     }
-    let same = last.is_some_and(|seen| seen.monitor == monitor && seen.scale == scale);
+    let same = last.is_some_and(|seen| {
+        seen.monitor == monitor && seen.pixels == pixels && seen.scale == scale
+    });
     if same && !again {
         return None;
     }
@@ -231,6 +238,7 @@ fn look<M: PartialEq>(
     let changed = last.is_none_or(|seen| seen.display != display);
     *seen = Some(Seen {
         monitor,
+        pixels,
         scale,
         display: display.clone(),
     });
@@ -251,8 +259,9 @@ pub(crate) fn send(proxy: &EventLoopProxy, window: WindowId, signal: Signal) {
 /// A document window's inner size where no other window gives it ([`place::beside`]).
 const SIZE: LogicalSize<f64> = LogicalSize::new(1200.0, 750.0);
 
-/// The least size of a document window.
-const LEAST: LogicalSize<f64> = LogicalSize::new(720.0, 480.0);
+/// The least size of a document window: the toolbar in Russian lies whole in its width, the ink picker
+/// in its height.
+pub(crate) const LEAST: LogicalSize<f64> = LogicalSize::new(643.0, 440.0);
 
 /// What a document window shows before its first frame.
 const BASE: Color = Color::from_rgb8(0x29, 0x29, 0x29);
@@ -319,12 +328,12 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     let started = Instant::now();
     // The image atlas's reports, before anything else may set a `log` logger.
     atlas::install();
-    // As `run_with` does: our subscriber unless one is set.
-    let _ = masonry::app::try_init_tracing();
     let platform = Platform::current();
     // The timing logs of files beside the arrangement's folder;
     // none named: the log stays in memory.
     let logs = crate::store::log_folder(&identity.id, platform, |name| std::env::var_os(name));
+    // As `run_with` does: our subscriber unless one is set, the program's log over it.
+    crate::program_log::install(logs.as_deref());
     let state_folder = (logs.as_deref())
         .and_then(std::path::Path::parent)
         .map(PathBuf::from);
@@ -340,6 +349,15 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         crate::copies::Start::Given => return Ok(()),
         crate::copies::Start::Stay(claim) => claim,
     };
+    let about = crate::about_window::About::of_the_run(identity, None);
+    let (version, system) = crate::report_window::facts(&about);
+    // This copy stays: one that only gave its files away leaves no line of a start.
+    if let Some(log) = crate::program_log::current() {
+        log.tell(
+            Level::INFO,
+            &format!("{} {version} starts on {system}", identity.id),
+        );
+    }
     // On Windows the thread that runs the event loop is raised above the work.
     #[cfg(target_os = "windows")]
     crate::platform::priority::raise_interface_thread();
@@ -426,8 +444,6 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     }));
     shell.set_reports(identity.reports, &identity.name);
     shell.set_site(identity.site.is_some());
-    let about = crate::about_window::About::of_the_run(identity, None);
-    let (version, system) = crate::report_window::facts(&about);
     shell.set_report_facts(version, system);
     shell.set_reduced_motion(crate::platform::motion::asked());
     if let Some(updates) = updates {
@@ -459,14 +475,14 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     // The windows of a run that ended for an update, whatever this program is; after
     // the look of `set_updates`, which may put them back, and never taken by a copy that started
     // while another was ending for its update.
-    let reopen = state_folder
+    let claimed = state_folder
         .as_deref()
         .filter(|_| !shell.session().started_late())
         .and_then(|folder| {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             Reopen::claim(folder, now.map_or(0, |now| now.as_secs()))
-        })
-        .map(|reopen| reopen.again(std::path::Path::is_file));
+        });
+    let reopen = (claimed.clone()).map(|reopen| reopen.again(std::path::Path::is_file));
     crate::content::set_language(shell.session().language());
     let (root, frame_state) = frame::frame(shell.texts(), platform);
     // The window of the start is the back one of those to make again ([`Driver::reopen`]).
@@ -515,8 +531,6 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             updating,
             #[cfg(target_os = "windows")]
             raised: Vec::new(),
-            #[cfg(target_os = "linux")]
-            fronting: None,
             shell,
             kinds: {
                 let mut kinds = Windows::new();
@@ -530,6 +544,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             held: HashMap::new(),
             stood: HashMap::new(),
             front_held: None,
+            restored: Vec::new(),
             pending: HashMap::new(),
             abouts: HashMap::new(),
             reports: HashMap::new(),
@@ -581,15 +596,26 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         main,
         reopen,
         ready: false,
+        failed: None,
         early: Vec::new(),
         drops: Vec::new(),
         arguments,
         modifiers: HashMap::new(),
         presses: HashMap::new(),
+        #[cfg(target_os = "windows")]
+        flat: HashSet::new(),
     };
-    event_loop
+    let ran = event_loop
         .run_app(&mut application)
-        .map_err(|error| windowing(&error))
+        .map_err(|error| windowing(&error));
+    // The windows were not made: the next start is to make them.
+    if application.reopen.is_some()
+        && let (Some(claimed), Some(folder)) = (&claimed, &state_folder)
+        && let Err(error) = claimed.write(folder)
+    {
+        tracing::warn!(%error, "the files of the last run are not kept for the next start");
+    }
+    application.failed.take().map_or(ran, Err)
 }
 
 /// The size a window was made with (`Driver::asked`).
@@ -728,6 +754,9 @@ struct Application {
     main: WindowId,
     /// Whether the windows exist; signals before it wait in `early`.
     ready: bool,
+    /// Why the windows could not be made: the toolkit's state is half made, so nothing goes to it any
+    /// more and the loop ends.
+    failed: Option<RunError>,
     /// The windows to make for those of the run that ended for an update, until the first signals.
     reopen: Option<Again>,
     early: Vec<MasonryUserEvent>,
@@ -738,6 +767,9 @@ struct Application {
     modifiers: HashMap<HandleId, ModifiersState>,
     /// Enter and Space pressed, per window, since its last change of focus.
     presses: HashMap<HandleId, crate::keys::Presses>,
+    /// The minimized windows, which Windows gives no size.
+    #[cfg(target_os = "windows")]
+    flat: HashSet<HandleId>,
 }
 
 impl Application {
@@ -918,8 +950,24 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         never_tabs(event_loop);
-        self.state.handle_resumed(event_loop, &mut self.driver);
+        if self.failed.is_some() {
+            return;
+        }
         if self.ready {
+            self.state.handle_resumed(event_loop, &mut self.driver);
+            return;
+        }
+        // The toolkit unwraps the graphics device, so without one it panics here.
+        let made = catch_unwind(AssertUnwindSafe(|| {
+            self.state.handle_resumed(event_loop, &mut self.driver);
+        }));
+        if let Err(cause) = made {
+            let cause = (cause.downcast_ref::<String>().map(String::as_str))
+                .or_else(|| cause.downcast_ref::<&str>().copied())
+                .unwrap_or("no message");
+            let display = event_loop.owned_display_handle();
+            self.failed = Some(crate::renderer::no_device(display, cause));
+            event_loop.exit();
             return;
         }
         self.ready = true;
@@ -953,6 +1001,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        if self.failed.is_some() {
+            return;
+        }
         self.state.handle_suspended(event_loop);
     }
 
@@ -962,6 +1013,23 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         handle: HandleId,
         mut event: WindowEvent,
     ) {
+        if self.failed.is_some() {
+            return;
+        }
+        // The toolkit draws nothing into a window of no size and leaves its marks standing, so every
+        // later pass asks for a frame again, thousands in some seconds. The size that comes back with
+        // the window asks for its frame; a round left owed is made by `new_events`.
+        #[cfg(target_os = "windows")]
+        match &event {
+            WindowEvent::Resized(size) if size.width == 0 || size.height == 0 => {
+                self.flat.insert(handle);
+            }
+            WindowEvent::Resized(_) | WindowEvent::Destroyed => {
+                self.flat.remove(&handle);
+            }
+            WindowEvent::RedrawRequested if self.flat.contains(&handle) => return,
+            _ => {}
+        }
         // Before anything sees the key: the toolkit goes by the character, so under a layout of
         // another alphabet the chords of a field get their Latin letter (`keys::latin`).
         if let WindowEvent::KeyboardInput { event: key, .. } = &mut event {
@@ -1042,10 +1110,6 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             | WindowEvent::Focused(_) => true,
             _ => false,
         };
-        #[cfg(target_os = "linux")]
-        if let WindowEvent::ActivationTokenDone { serial, token } = &event {
-            self.driver.fronts_by(*serial, token.clone().into_raw());
-        }
         if let WindowEvent::DroppedFile(path) = &event {
             self.drops.push((handle, path.clone()));
         }
@@ -1220,11 +1284,17 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
     }
 
     fn device_event(&mut self, event_loop: &ActiveEventLoop, device: DeviceId, event: DeviceEvent) {
+        if self.failed.is_some() {
+            return;
+        }
         self.state
             .handle_device_event(event_loop, device, event, &mut self.driver);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: MasonryUserEvent) {
+        if self.failed.is_some() {
+            return;
+        }
         if !self.ready && matches!(event, MasonryUserEvent::AsyncAction(..)) {
             self.early.push(event);
             return;
@@ -1247,6 +1317,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                     Some(Signal::NotCopied | Signal::NotPasted | Signal::NotDropped) => {
                         kinds.front()
                     }
+                    Some(Signal::RedrawAll) => kinds.front(),
                     Some(signal) => kinds.live(id, signal),
                     None => Some(id),
                 };
@@ -1276,6 +1347,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.failed.is_some() {
+            return;
+        }
         let mut groups: Vec<(HandleId, Vec<PathBuf>)> = Vec::new();
         for (handle, path) in take(&mut self.drops) {
             match groups.iter_mut().find(|(other, _)| *other == handle) {
@@ -1326,6 +1400,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if self.failed.is_some() {
+            return;
+        }
         let now = Instant::now();
         self.driver.shell.woke(now);
         // The drawer's wake-up: a round as a job's result gives one.
@@ -1339,11 +1416,19 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         if due.is_some_and(|due| due <= now) {
             send(&self.driver.proxy, self.main, Signal::Wake);
         }
-        self.state
-            .handle_new_events(event_loop, cause, &mut self.driver);
+        // Before it has its windows the toolkit knows of no action, and warns of each.
+        if self.ready {
+            self.state
+                .handle_new_events(event_loop, cause, &mut self.driver);
+        }
     }
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        if self.failed.is_none()
+            && let Some(log) = crate::program_log::current()
+        {
+            log.tell(Level::INFO, "the program ends");
+        }
         self.driver.shell.save_arrangement();
         self.driver.shell.save_kept_recent();
         self.driver.shell.quit();
@@ -1365,6 +1450,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
     }
 
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
+        if self.failed.is_some() {
+            return;
+        }
         self.state.handle_memory_warning(event_loop);
     }
 }
@@ -1397,9 +1485,6 @@ struct Driver {
     /// The windows made for files from outside, to come to the front once they are shown.
     #[cfg(target_os = "windows")]
     raised: Vec<WindowId>,
-    /// The window to come to the front by the token asked for on Wayland ([`Driver::front`]).
-    #[cfg(target_os = "linux")]
-    fronting: Option<(AsyncRequestSerial, WindowId)>,
     shell: Shell,
     /// Every window by kind, the front document window and the routing.
     kinds: Windows<WindowId>,
@@ -1416,9 +1501,11 @@ struct Driver {
     /// Where each document window last stood while not minimized, on Windows: a minimized one tells
     /// neither place nor size there ([`Driver::place_now`]).
     stood: HashMap<WindowId, WindowPlace>,
-    /// The front one of the windows made again, since when, held in front of those in full screen
-    /// ([`Driver::hold_front`]).
+    /// The front one of the windows made again or arranged, since when, held in front of those in full
+    /// screen and of the restored ones ([`Driver::hold_front`]).
     front_held: Option<(WindowId, Instant)>,
+    /// The minimized windows Window › Arrange brought back, each until it has taken the focus.
+    restored: Vec<WindowId>,
     /// A document window's display read at an event an area follows: it goes with the area.
     pending: HashMap<WindowId, Option<ifpdf_view_commands::Display>>,
     /// What the About window keeps beside its widgets.
@@ -1648,6 +1735,11 @@ impl Driver {
             WindowRequest::Front(window) => {
                 if let Some(id) = self.masonry_window(window) {
                     self.front(id, ctx);
+                }
+            }
+            WindowRequest::Arrange { window, stacked } => {
+                if let Some(id) = self.masonry_window(window) {
+                    self.arrange(id, stacked, ctx);
                 }
             }
             WindowRequest::Show(app) => self.show(app, ctx),
@@ -1963,8 +2055,9 @@ impl Driver {
             let root = ctx.render_root(*id);
             if let Some(documents) = self.question.documents() {
                 let language = self.shell.session().language();
-                let texts = (self.shell.texts(), &language);
-                crate::question::refresh(root, state, texts, documents);
+                let platform = self.shell.session().shortcuts().platform();
+                let of = (self.shell.texts(), &language, platform);
+                crate::question::refresh(root, state, of, documents);
             }
             crate::update_window::repaint(root, state, Instant::now());
             if let Some(at) = crate::update_window::wake(state) {
@@ -2315,7 +2408,8 @@ impl Driver {
         let monitor = crate::platform::display::current(handle);
         let again = !cfg!(target_os = "linux") && after == Look::Focused;
         let mut seen = self.seen.remove(&id);
-        let read = look(&mut seen, monitor, scale, again, |monitor| {
+        let pixels = monitor.as_ref().map(|monitor| monitor.size().into());
+        let read = look(&mut seen, monitor, pixels, scale, again, |monitor| {
             crate::platform::display::describe(Some(handle), monitor, scale)
         });
         if let Some(seen) = seen {
@@ -2553,32 +2647,16 @@ impl Driver {
     }
 
     /// A document window a person picked by its row of the Window menu comes to the front. On
-    /// Wayland by a token asked of the toolkit for the window in front, which
-    /// [`Driver::fronts_by`] uses once it has come.
+    /// Wayland by a token View's own worker asks for the act in the window in front.
     fn front(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
         #[cfg(target_os = "linux")]
         if self.wayland(ctx) {
-            use masonry_winit::winit::platform::startup_notify::WindowExtStartupNotify as _;
-            let from = self.kinds.focused().unwrap_or(id);
-            match ctx.window(from).handle().request_activation_token() {
-                Ok(serial) => self.fronting = Some((serial, id)),
-                Err(error) => tracing::info!(%error, "no token to bring the window forward"),
+            if let Some(drops) = &self.drops {
+                drops.front(self.kinds.focused().unwrap_or(id), id);
             }
             return;
         }
         self.bring_forward(id, None, ctx);
-    }
-
-    /// The activation `token` the toolkit was asked for as `serial` has come: the window picked
-    /// last comes to the front by it, if it is still open.
-    #[cfg(target_os = "linux")]
-    fn fronts_by(&mut self, serial: AsyncRequestSerial, token: String) {
-        if let Some((_, id)) = self.fronting.take_if(|(asked, _)| *asked == serial)
-            && self.windows.contains_key(&id)
-            && let Some(drops) = &self.drops
-        {
-            drops.activate(id, token);
-        }
     }
 
     /// Whether the files of another copy are taken now: the start still waits, and this copy neither
@@ -2642,16 +2720,118 @@ impl Driver {
         stood.copied().unwrap_or_else(|| place::place_of(window))
     }
 
+    /// Window › Arrange: the document windows a person can see now share the work area of the
+    /// display of `from`, the window the command ran in, side by side or `stacked`. Everything is asked
+    /// before anything moves. The focus stays, and the others come right under its window.
+    fn arrange(&mut self, from: WindowId, stacked: bool, ctx: &mut DriverCtx<'_>) {
+        let open = self.shell.session().windows().to_vec();
+        let focused = self.kinds.focused().unwrap_or(from);
+        let mut states = Vec::new();
+        let mut windows = Vec::new();
+        for id in (open.into_iter()).filter_map(|window| self.masonry_window(window)) {
+            let handle = ctx.window(id).handle();
+            let state = if handle.fullscreen().is_some() {
+                place::State::Elsewhere
+            } else if handle.is_minimized() == Some(true) {
+                place::State::Minimized
+            } else if crate::platform::display::here(handle) {
+                place::State::Here
+            } else {
+                place::State::Elsewhere
+            };
+            states.push(state);
+            windows.push((id, state, self.place_now(id, handle)));
+        }
+        tracing::info!(?states, stacked, "windows to arrange");
+        let taking: Vec<_> = (place::taking(&states).into_iter())
+            .filter_map(|at| windows.get(at))
+            .collect();
+        let Some(&first) = taking.first() else {
+            return;
+        };
+        let full = ctx.window(from).handle().fullscreen().is_some();
+        let source = (windows.iter()).find(|(id, ..)| *id == from && !full);
+        let (source, _, stands) = source.unwrap_or(first);
+        let Some((work, unit)) = place::room(ctx.window(*source).handle(), stands) else {
+            return;
+        };
+        let corners: Vec<[f64; 2]> = (taking.iter())
+            .map(|(.., stands)| place::corner(stands).unwrap_or(work[0]))
+            .collect();
+        for (id, state, _) in &taking {
+            let handle = ctx.window(*id).handle();
+            if *state == place::State::Minimized {
+                handle.set_minimized(false);
+            }
+            // The borders of a maximized window are others. Asked after the restore: winit calls no
+            // minimized window maximized.
+            if cfg!(target_os = "windows") && handle.is_maximized() {
+                handle.set_maximized(false);
+            }
+        }
+        let Some(borders) = place::Borders::of(ctx.window(first.0).handle()) else {
+            return;
+        };
+        let least = [LEAST.width + borders.rim[0], LEAST.height + borders.rim[1]];
+        let cells = place::tiled(taking.len(), stacked, work, least.map(|side| side * unit));
+        let holds: Vec<usize> = cells.iter().map(Vec::len).collect();
+        let order = place::seated(&corners, &holds, stacked);
+        let seats = (order.into_iter()).filter_map(|at| taking.get(at));
+        for (cell, (id, ..)) in cells.into_iter().flatten().zip(seats) {
+            let at = place::fill(ctx.window(*id).handle(), cell, &borders, unit);
+            // The system may move it by itself a moment later.
+            match place::Held::of(Some(at), false, Instant::now()) {
+                Some(held) => self.held.insert(*id, held),
+                None => self.held.remove(id),
+            };
+        }
+        // On macOS a restored window takes the focus once its animation has ended.
+        if cfg!(target_os = "macos") {
+            self.restored = (taking.iter())
+                .filter(|(_, state, _)| *state == place::State::Minimized)
+                .map(|(id, ..)| *id)
+                .collect();
+            if !self.restored.is_empty() {
+                self.front_held = Some((focused, Instant::now()));
+            }
+        }
+        if full {
+            return;
+        }
+        if !ctx.window(focused).handle().has_focus() {
+            #[cfg(target_os = "windows")]
+            foreground(ctx.window(focused).handle());
+            #[cfg(not(target_os = "windows"))]
+            ctx.window(focused).handle().focus_window();
+        }
+        let Some(top) = crate::platform::display::number(ctx.window(focused).handle()) else {
+            return;
+        };
+        let mut below: Vec<WindowId> = (taking.iter().map(|(id, ..)| *id))
+            .filter(|id| *id != focused)
+            .collect();
+        // The last one comes right under.
+        below.sort_by_key(|id| *id == from);
+        for id in below {
+            crate::platform::display::under(ctx.window(id).handle(), top);
+        }
+    }
+
     /// The window `id` has the focus. On macOS a window made in full screen takes it a moment after
     /// the windows made later have shown, and the display goes to its space: the front one of those
-    /// made again takes it back.
+    /// made again takes it back. So does the window that had it from one Window › Arrange restored,
+    /// once: a person's own click on that one after counts.
     fn hold_front(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
         let over = |(_, since): &mut (WindowId, Instant)| since.elapsed() >= place::HOLD;
         self.front_held.take_if(over);
+        let restored = self.restored.iter().position(|of| *of == id);
         if let Some((front, _)) = self.front_held
             && front != id
-            && ctx.window(id).handle().fullscreen().is_some()
+            && (restored.is_some() || ctx.window(id).handle().fullscreen().is_some())
         {
+            if let Some(at) = restored {
+                self.restored.swap_remove(at);
+            }
             ctx.window(front).handle().focus_window();
         }
     }
@@ -2757,19 +2937,27 @@ impl Driver {
                 Some(place::moved(at, OFFSET, handle.scale_factor()))
             });
         let id = WindowId::next();
-        let mut attributes = Window::default_attributes()
+        let attributes = Window::default_attributes()
             .with_title(title.clone())
             .with_inner_size(LogicalSize::new(SIZE.0, SIZE.1))
             .with_min_inner_size(LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1));
-        if let Some(place) = place {
-            attributes = attributes.with_position(place);
-        }
+        // Off Linux after the making, as in `document_window`: macOS takes the attributes' place for
+        // the content's, and the one kept is the frame's.
+        #[cfg(target_os = "linux")]
+        let attributes = match place {
+            Some(place) => attributes.with_position(place),
+            None => attributes,
+        };
         let attributes = with_identity(attributes, &self.identity);
         #[cfg(target_os = "windows")]
         let attributes = self.hidden(id, attributes);
         ctx.create_window(
             NewWindow::new_with_id(id, attributes, root.erased()).with_base_color(WINDOW),
         );
+        #[cfg(not(target_os = "linux"))]
+        if let Some(place) = place {
+            ctx.window(id).handle().set_outer_position(place);
+        }
         #[cfg(target_os = "linux")]
         hold_least(
             ctx.window(id).handle(),
@@ -2889,6 +3077,7 @@ impl Driver {
         self.held.remove(&id);
         self.stood.remove(&id);
         self.front_held.take_if(|(front, _)| *front == id);
+        self.restored.retain(|of| *of != id);
         #[cfg(target_os = "linux")]
         self.asked.remove(&id);
         if let Some(window) = self.windows.remove(&id) {
@@ -3426,22 +3615,28 @@ impl Driver {
 /// with `, M eviction(s)` after it when any. A raise of vello rechecks the forms.
 pub(crate) mod atlas {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock};
 
     use ifpdf_view_commands::timing::Atlas;
 
+    use crate::program_log::ProgramLog;
+
     /// The reports summed until read: the last size (width in the high half, 0 for none), the
-    /// uploads and the evictions.
+    /// uploads and the evictions. The process has one logger, so every crate's warnings and errors
+    /// come here too and go on to the program's log.
     #[derive(Default)]
     pub(crate) struct Reader {
         size: AtomicU64,
         uploads: AtomicU64,
         evicted: AtomicU64,
+        pub(crate) log: OnceLock<Arc<ProgramLog>>,
     }
 
     static READER: Reader = Reader {
         size: AtomicU64::new(0),
         uploads: AtomicU64::new(0),
         evicted: AtomicU64::new(0),
+        log: OnceLock::new(),
     };
 
     /// Our logger is the process's: else the fields are left out.
@@ -3454,6 +3649,11 @@ pub(crate) mod atlas {
             log::set_max_level(log::LevelFilter::Debug);
             SET.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Warnings and errors go to `log` from now on.
+    pub(crate) fn hand_to(log: Arc<ProgramLog>) {
+        let _ = READER.log.set(log);
     }
 
     /// The frame's reports, reset; all `None` when our logger is not the process's.
@@ -3507,10 +3707,14 @@ pub(crate) mod atlas {
 
     impl log::Log for Reader {
         fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.level() <= log::Level::Debug && metadata.target().starts_with("vello")
+            metadata.level() <= log::Level::Warn
+                || metadata.level() <= log::Level::Debug && metadata.target().starts_with("vello")
         }
 
         fn log(&self, record: &log::Record<'_>) {
+            if let Some(log) = self.log.get() {
+                log.record(record);
+            }
             if record.target() != "vello::render" || record.level() != log::Level::Debug {
                 return;
             }
@@ -3803,6 +4007,12 @@ impl AppDriver for Driver {
                     ctx.window(id).handle().request_redraw();
                     return;
                 }
+                Signal::RedrawAll => {
+                    for &id in self.handles.values() {
+                        ctx.window(id).handle().request_redraw();
+                    }
+                    return;
+                }
                 // The toolkit drops the surface of a window of no size, and panics if asked to
                 // set up one that is not there.
                 Signal::Surface { ask } => {
@@ -4091,10 +4301,26 @@ impl AppDriver for Driver {
         // Before the renderer is made and before the command line's files are opened, so their
         // logs begin with it.
         let info = wgpu.adapter.get_info();
+        let (proxy, any) = (Mutex::new(self.proxy.clone()), WindowId::next());
+        crate::renderer::watch(wgpu.device, move || {
+            if let Ok(proxy) = proxy.lock() {
+                send(&proxy, any, Signal::RedrawAll);
+            }
+        });
         let past = crate::renderer::chosen(&info) == DrawnBy::Window;
         crate::renderer::set_past_the_toolkit(past);
         let graphics = crate::renderer::graphics(&info);
         tracing::info!(?graphics, "what draws the windows");
+        if let Some(log) = crate::program_log::current() {
+            let Graphics {
+                adapter,
+                kind,
+                backend,
+                renderer,
+            } = &graphics;
+            let text = format!("graphics: {adapter}, {kind}, by {backend}; drawn by {renderer}");
+            log.tell(Level::INFO, &text);
+        }
         self.shell.set_graphics(graphics);
     }
 }
@@ -4117,19 +4343,24 @@ mod tests {
 
     /// a window on no display after a known one keeps the description, and the display it
     /// comes to next is passed on once; the known one come back at another scale is described anew.
+    /// so is one of another resolution at the same scale.
     #[test]
     fn the_display_stays_until_another_is_seen() {
-        let describe = |scale: f64| {
+        let sized = |wide: u32, scale: f64| {
             move |monitor: &u32| ifpdf_view_commands::Display {
                 name: monitor.to_string(),
-                logical: [1920.0 / scale, 1080.0 / scale],
+                logical: [f64::from(wide) / scale, 1080.0 / scale],
                 reported: None,
+                model: None,
             }
         };
         let mut seen = None;
-        let mut at = |monitor: Option<u32>, scale: f64| {
-            look(&mut seen, monitor, scale, false, describe(scale))
+        let mut wide = |wide: u32, monitor: Option<u32>, scale: f64| {
+            let pixels = monitor.map(|_| [wide, 1080]);
+            look(&mut seen, monitor, pixels, scale, false, sized(wide, scale))
         };
+        let describe = |scale: f64| sized(1920, scale);
+        let mut at = |monitor: Option<u32>, scale: f64| wide(1920, monitor, scale);
         let on = |monitor: u32, scale: f64| Some(Some(describe(scale)(&monitor)));
         assert_eq!(at(None, 1.0), Some(None), "no display was known");
         assert_eq!(at(Some(1), 1.0), on(1, 1.0));
@@ -4141,6 +4372,8 @@ mod tests {
         assert_eq!(at(Some(2), 2.0), on(2, 2.0));
         assert_eq!(at(None, 2.0), None);
         assert_eq!(at(Some(2), 2.0), None, "the same display is no news");
+        assert_eq!(wide(1280, Some(2), 2.0), Some(Some(sized(1280, 2.0)(&2))));
+        assert_eq!(wide(1280, Some(2), 2.0), None, "passed on once");
     }
 
     /// The driver's round on the test harness: the jobs settle, the requests are taken (a

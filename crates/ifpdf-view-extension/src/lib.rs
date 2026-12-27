@@ -164,7 +164,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 20);
+pub const INTERFACE: (u16, u16) = (0, 21);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -3232,8 +3232,9 @@ pub struct Font {
 /// a held button carries; the mode; the epoch, raised wherever a press is cut from outside the
 /// tool (another tool, page or file); the measurement resolution set; whether the picture shown
 /// has its inks shifted there by a pixel at least, and whether its copies lend (Overhang) or a
-/// cut decides there (the staggered cut); and the print of Simulate Flexo while it is the
-/// window's check in use.
+/// cut decides there (the staggered cut); the print of Simulate Flexo while it is the window's
+/// check in use; and, `switched`, whether the layers are not as the print has them: the picture,
+/// and what is read of it, shows what they were switched to.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Meter {
@@ -3246,6 +3247,7 @@ pub struct Meter {
     pub shifted: bool,
     pub lent: bool,
     pub print: Option<MeterPrint>,
+    pub switched: bool,
 }
 
 /// What the Inkspector holds, in the page's default user space: points in the order of their

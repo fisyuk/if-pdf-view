@@ -1,4 +1,5 @@
-//! The live trial of a display color: the picker's color
+//! The live trial of a display color and of an ink's kind and
+//! percent: what the picker's OK would leave,
 //! shown on the whole visible document while the picker is open. Per window, in the session,
 //! beside the view's inks; never a command, never in the view's `colors`, the status line, the
 //! settings or a file. Its bases are composed once per opening (and again for the tiles a need
@@ -8,7 +9,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ifpdf_view_drawing::{Composite, Covered, Look, Tile, TileKey, TrialLevels, ViewImage};
+use ifpdf_view_drawing::{
+    Composite, Covered, InkKind, Look, Tile, TileKey, TrialLevels, ViewImage,
+};
 
 use super::schedule::Parts;
 use super::{Kind, Session, WindowId};
@@ -75,8 +78,8 @@ pub(crate) struct Trial {
     pub ink: String,
     /// The newest color tried; `None` until the first change.
     pub color: Option<DisplayColor>,
-    /// The percent tried: the ink is then Semi-opaque.
-    pub opacity: Option<u8>,
+    /// The kind and the opacity tried.
+    pub value: Option<(InkKind, u8)>,
     /// The bases by tile, at the view's composite and trial generations.
     pub bases: HashMap<TileKey, Arc<Composite>>,
     /// The fold's planes by tile, covered by the full shown list, and the tile's mask
@@ -121,23 +124,32 @@ impl Session {
         }
     }
 
-    /// The number in the picker's field: the percent OK would
-    /// give the ink now, none while the picker has no field. Whether that is another than before.
-    /// The bases of one number serve every other, and not the ink with none: a first number and
-    /// the end of them begin the trial's bases anew.
-    pub fn trial_opacity(&mut self, window: WindowId, percent: Option<u8>) -> bool {
-        let before = match self.views.get(&window).and_then(|view| view.trial.as_ref()) {
-            Some(trial) if trial.opacity != percent => trial.opacity,
-            _ => return false,
+    /// The kind and the opacity OK would leave the ink in the picker, none while they are the ones
+    /// in force. Whether what is tried is another than before: the window's treatment may keep the
+    /// kind from the page ([`View::may_try`]), so the picker says it again at every refresh. The
+    /// bases of one Semi-opaque number serve every other; any other change begins the trial's
+    /// bases anew, for a kind changes what covers what, and two kinds may look alike.
+    pub fn trial_value(&mut self, window: WindowId, asked: Option<(InkKind, u8)>) -> bool {
+        let Some(view) = self.views.get(&window) else {
+            return false;
         };
-        let anew = before.is_some() != percent.is_some();
+        let Some(trial) = &view.trial else {
+            return false;
+        };
+        let value = asked.filter(|(kind, _)| view.may_try(&trial.ink, *kind));
+        let before = trial.value;
+        if value == before {
+            return false;
+        }
+        let number = |value: Option<(InkKind, u8)>| matches!(value, Some((InkKind::Opaque, opacity)) if opacity < u8::MAX);
+        let anew = !(number(before) && number(value));
         if anew {
             self.end_trial_jobs(window);
         }
         if let Some(view) = self.views.get_mut(&window)
             && let Some(trial) = &mut view.trial
         {
-            trial.opacity = percent;
+            trial.value = value;
             if anew {
                 trial.bases.clear();
                 trial.folds.clear();
@@ -220,6 +232,11 @@ impl Session {
     pub fn trial(&self, window: WindowId) -> Option<(&str, Option<&DisplayColor>)> {
         let trial = self.views.get(&window)?.trial.as_ref()?;
         Some((trial.ink.as_str(), trial.color.as_ref()))
+    }
+
+    /// The kind and the opacity the window tries.
+    pub fn tried_value(&self, window: WindowId) -> Option<(InkKind, u8)> {
+        self.views.get(&window)?.trial.as_ref()?.value
     }
 
     /// Cancels the window's trial jobs in flight: a base job is stopped, an apply is dropped at

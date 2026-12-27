@@ -193,7 +193,7 @@ fn written(folder: &Path, files: &[File]) -> Result<(), ExportError> {
     };
     files.iter().try_for_each(write).inspect_err(|_| {
         if let Err(error) = std::fs::remove_dir_all(folder) {
-            tracing::error!("{}: not removed: {error}", folder.display());
+            tracing::error!(path = %folder.display(), %error, "the folder is not removed");
         }
     })
 }

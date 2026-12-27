@@ -587,8 +587,8 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        410,
-        "ten built-in commands, among them four of the help, twenty-three of viewing, three of edge smoothing, twenty of \
+        414,
+        "twelve built-in commands, among them four of the help, twenty-three of viewing, three of edge smoothing, twenty of \
          the application's settings, six of the debug panel, twelve of the \
          frame, three of the information, thirteen of the inks, five of the layers, one of the embedded profiles, four of the \
          substrate, seven of the meter and twenty-two of quality control, eight of the barcodes, thirteen of the repeat, \
@@ -606,7 +606,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        410 + 12 + 12,
+        414 + 12 + 12,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
          description, and twelve panels, the navigator one, Ink Details and Fonts"
     );
@@ -657,6 +657,7 @@ fn every_text_is_in_english_and_russian() {
         "meter-print",
         "meter-file-only",
         "meter-moved",
+        "meter-layers",
         "check-group-find",
         "check-group-simulate",
         "check-note",
@@ -839,6 +840,10 @@ fn every_text_is_in_english_and_russian() {
         "ink-details-ruling-value",
         "ink-details-angle-value",
         "ink-details-method",
+        "ink-details-step",
+        "ink-details-step-partly",
+        "layers-step",
+        "layers-hidden-with",
         "ink-details-alternate",
         "ink-details-definitions",
         "ink-details-definitions-value",

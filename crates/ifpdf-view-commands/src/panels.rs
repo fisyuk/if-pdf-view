@@ -416,8 +416,7 @@ fn ink_details(cx: &PanelView<'_>) -> Content {
                 ShownKind::Varnish => "kind-varnish",
             }),
         )];
-        // The ink's processing step goes here, after Kind, once the engine reads it.
-        //
+        lines.extend(info.and_then(|info| step_line(info, name)));
         let color = if inks.color(name).is_some() {
             Some("source-changed")
         } else if ink.swatch.is_none() {
@@ -472,6 +471,7 @@ fn ink_details(cx: &PanelView<'_>) -> Content {
                 rows.push(Content::Rule);
             }
             let mut lines = vec![line(key("picker-kind"), key("ink-details-all"))];
+            lines.extend(step_line(info, &data.name));
             let facts = InkFacts {
                 info,
                 data: Some(data),
@@ -492,6 +492,20 @@ fn ink_details(cx: &PanelView<'_>) -> Content {
         }
     }
     Content::List(rows)
+}
+
+/// The processing steps of `ink`, in the file's words, and whether it is painted outside them too;
+/// none for an ink without one.
+fn step_line(info: &FileInfo, ink: &str) -> Option<Fact> {
+    let of = info.layers().ok()?.ink_steps(ink)?;
+    let steps: Vec<String> = of.steps.iter().map(ToString::to_string).collect();
+    let steps = steps.join("; ");
+    let value = if of.outside {
+        message("ink-details-step-partly", vec![("steps", steps)])
+    } else {
+        plain(steps)
+    };
+    Some(line(key("ink-details-step"), value))
 }
 
 /// A line of a block: `name` and its value.
@@ -854,8 +868,16 @@ fn layers(cx: &PanelView<'_>) -> Content {
     let state = view.layers();
     let differs = layers.differs();
     let mut rows = vec![printed_row(layers, state, &differs), Content::Rule];
-    let mut path = Vec::new();
-    tree_rows(layers, state, &layers.tree, &mut path, &mut rows);
+    let mut tree = Tree {
+        layers,
+        state,
+        page: view.page(),
+        path: Vec::new(),
+        above: Vec::new(),
+        rows: Vec::new(),
+    };
+    tree.rows(&layers.tree);
+    rows.append(&mut tree.rows);
     rows.push(Content::Toggle {
         label: key("layers-all"),
         on: state.all(),
@@ -907,45 +929,112 @@ fn printed_row(layers: &Layers, state: &ViewLayers, differs: &[usize]) -> Conten
     }
 }
 
-/// The rows of `nodes` at `path`, their folded nodes' descendants left out.
-fn tree_rows(
-    layers: &Layers,
-    state: &ViewLayers,
-    nodes: &[Node],
-    path: &mut Vec<usize>,
-    rows: &mut Vec<Content>,
-) {
-    for (index, node) in nodes.iter().enumerate() {
-        path.push(index);
-        let depth = u32::try_from(path.len() - 1).unwrap_or(u32::MAX);
-        let folded = (!node.children().is_empty()).then(|| state.folded(path));
-        let fold = Content::Fold {
-            depth,
-            folded,
-            run: folded.map(|folded| {
-                run(
-                    LAYER_FOLD,
-                    json!({ "node": path_text(path), "folded": !folded }),
-                )
-            }),
-            label: folded.map_or_else(|| plain(""), |folded| fold_name(layers, node, folded)),
-        };
-        let tree = Some(TreeItem {
-            level: depth + 1,
-            expanded: folded.map(|folded| !folded),
-        });
-        rows.push(match node {
-            Node::Layer { item, .. } => layer_row(layers, state, *item, fold, tree),
-            Node::Label { text, .. } => label_row(plain(text.clone()), fold, tree),
-            Node::Outside { children } => {
-                let n = children.len().to_string();
-                label_row(message("layers-outside", vec![("n", n)]), fold, tree)
+/// The rows of the layer tree as it is walked once for each refresh.
+struct Tree<'a> {
+    layers: &'a Layers,
+    state: &'a ViewLayers,
+    /// The page shown, from 1.
+    page: usize,
+    /// The place of the nodes walked, and the layers above them, the nearest last.
+    path: Vec<usize>,
+    above: Vec<usize>,
+    rows: Vec<Content>,
+}
+
+impl Tree<'_> {
+    /// Adds the rows of `nodes`, their folded nodes' descendants left out. Whether a layer of
+    /// them, folded or not, is painted on the page.
+    fn rows(&mut self, nodes: &[Node]) -> bool {
+        let mut any = false;
+        for (index, node) in nodes.iter().enumerate() {
+            self.path.push(index);
+            let depth = u32::try_from(self.path.len() - 1).unwrap_or(u32::MAX);
+            let folded = (!node.children().is_empty()).then(|| self.state.folded(&self.path));
+            let fold = Content::Fold {
+                depth,
+                folded,
+                run: folded.map(|folded| {
+                    run(
+                        LAYER_FOLD,
+                        json!({ "node": path_text(&self.path), "folded": !folded }),
+                    )
+                }),
+                label: folded
+                    .map_or_else(|| plain(""), |folded| fold_name(self.layers, node, folded)),
+            };
+            let tree = Some(TreeItem {
+                level: depth + 1,
+                expanded: folded.map(|folded| !folded),
+            });
+            // A node's row stands before its sublayers' and is made after them.
+            let place = self.rows.len();
+            self.rows.push(empty());
+            if let Node::Layer { item, .. } = node {
+                self.above.push(*item);
             }
-        });
-        if folded != Some(true) {
-            tree_rows(layers, state, node.children(), path, rows);
+            let below = if folded == Some(true) {
+                self.on_page(node.children())
+            } else {
+                self.rows(node.children())
+            };
+            if let Node::Layer { .. } = node {
+                self.above.pop();
+            }
+            let here = below || matches!(node, Node::Layer { item, .. } if self.painted(*item));
+            any |= here;
+            let row = match node {
+                Node::Layer { item, .. } => {
+                    let absent = self.absent(*item, here);
+                    layer_row(self.layers, self.state, *item, fold, tree, absent)
+                }
+                Node::Label { text, .. } => label_row(plain(text.clone()), fold, tree),
+                Node::Outside { children } => {
+                    let n = children.len().to_string();
+                    label_row(message("layers-outside", vec![("n", n)]), fold, tree)
+                }
+            };
+            if let Some(empty) = self.rows.get_mut(place) {
+                *empty = row;
+            }
+            self.path.pop();
         }
-        path.pop();
+        any
+    }
+
+    fn painted(&self, item: usize) -> bool {
+        self.layers.painted(item, self.page)
+    }
+
+    /// Whether a layer of `nodes` or under them is painted on the page.
+    fn on_page(&self, nodes: &[Node]) -> bool {
+        nodes.iter().any(|node| {
+            matches!(node, Node::Layer { item, .. } if self.painted(*item))
+                || self.on_page(node.children())
+        })
+    }
+
+    /// Why nothing of `item` is on the page as shown:
+    /// neither it nor a layer under it is painted there (`here`), or all it paints there
+    /// stands under a layer above it, the nearest named, that is not shown. None where the page's
+    /// paintings are not known whole.
+    fn absent(&self, item: usize, here: bool) -> Option<Text> {
+        if !self.layers.known(self.page) {
+            return None;
+        }
+        if !here {
+            let page = vec![("page", self.page.to_string())];
+            return Some(message("inks-not-on-page", page));
+        }
+        let hides = |above: &usize| {
+            let counts = self.layers.items.get(*above).is_some_and(|l| l.counts);
+            counts
+                && *above != item
+                && !self.state.shown(self.layers, *above)
+                && self.layers.only_under(item, *above, self.page)
+        };
+        let above = self.above.iter().rev().copied().find(hides)?;
+        let layer = vec![("layer", name(self.layers, above))];
+        Some(message("layers-hidden-with", layer))
     }
 }
 
@@ -983,13 +1072,15 @@ fn label_row(text: Text, fold: Content, tree: Option<TreeItem>) -> Content {
 }
 
 /// A layer's row: the eye (none for an inert layer, dimmed for a locked one), the printer
-/// while it prints, the fold, the name, the lock or the ring; a right click shows it alone.
+/// while it prints, the fold, the name, the lock or the ring; a right click shows it alone; dimmed,
+/// `absent` saying why, while nothing of it is on the page shown.
 fn layer_row(
     layers: &Layers,
     state: &ViewLayers,
     item: usize,
     fold: Content,
     tree: Option<TreeItem>,
+    absent: Option<Text>,
 ) -> Content {
     let Some(layer) = layers.items.get(item) else {
         return empty();
@@ -1058,16 +1149,24 @@ fn layer_row(
             }),
         ]);
     }
+    if let Some(step) = &layer.step {
+        let step = message("layers-step", vec![("step", step.to_string())]);
+        tip.extend([line(), step]);
+    }
     if layer.locked {
         tip.extend([line(), key("layers-locked")]);
     }
     if let Some(set) = set {
         tip.extend([line(), set]);
     }
+    let dimmed = absent.is_some();
+    if let Some(absent) = absent {
+        tip.extend([line(), absent]);
+    }
     Content::Row {
         items: vec![eye, printer, fold, Content::Label(plain(title)), mark],
         selected: !state.all() && state.alone() == Some(item),
-        dimmed: false,
+        dimmed,
         tooltip: Some(Text::Join(tip)),
         run: None,
         context: layer

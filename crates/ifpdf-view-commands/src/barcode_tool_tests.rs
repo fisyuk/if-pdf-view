@@ -6,8 +6,9 @@ use ifpdf_view_document::testing::{SEAMLESS_PAGE, SEAMLESS_TRIM, seamless_pdf};
 use super::*;
 use crate::extension::{
     Button, KeyEvent, Mark, Overlay, PageRect, PointerEvent, PointerKind, Reply, Shape,
-    SurfacePoint, Tool, ToolContext, ToolView,
+    SurfacePoint, Tag, Tool, ToolContext, ToolView,
 };
+use crate::frame_tool::FrameDrag;
 use crate::keys::{Key, Mods};
 use crate::session::meter::shown_rect;
 use crate::view::{apply, invert};
@@ -529,4 +530,89 @@ fn a_section_holds_its_tool() {
     }
 
     assert_eq!(hand(&bench, other), s(HAND, None), "window 2 unchanged");
+}
+
+/// The pop-ups of the frame held in the bench's window, as its drag gives them.
+fn tags(bench: &Bench, drag: &FrameDrag) -> Arc<[Tag]> {
+    let view = ToolView::new(&bench.session, bench.window);
+    drag.tags(&view).expect("a frame held")
+}
+
+/// Barcodes at work in another window leaves the pop-ups of this one as they are, equal ones the
+/// same: new ones would lose the hover under a pointer at rest.
+#[test]
+fn another_window_leaves_the_pop_ups() {
+    let (mut bench, other) = sections("sections-tags");
+    bench.frame([17.0, 9.0, 52.0, 29.0]);
+    bench.settle();
+    assert_eq!(bench.framed().1.len(), 1, "a code read");
+    let drag = FrameDrag::new(Finder::BARCODES);
+    let before = tags(&bench, &drag);
+    let window = std::mem::replace(&mut bench.window, other);
+    bench.run("barcodes.rows", json!({ "all": true }));
+    bench.window = window;
+    let after = tags(&bench, &drag);
+    assert!(Arc::ptr_eq(&before, &after), "the same pop-ups");
+}
+
+/// The message of the layers off in a text, its number.
+fn layers_off(content: &Content) -> Option<&str> {
+    match content {
+        Content::Label(Text::Message { key, args })
+        | Content::Note(Text::Message { key, args }) => {
+            let of = *key == crate::TextKey::message("codes-layers-off");
+            of.then(|| args.first().map(|(_, n)| n.as_str())).flatten()
+        }
+        _ => None,
+    }
+}
+
+/// A frame that finds nothing names the layers off in its window, once they are known: in its
+/// pop-up, which the end of the census alone brings up to date, and under the list with the pop-ups
+/// off.
+#[test]
+fn a_frame_that_finds_nothing_names_the_layers_off() {
+    let mut bench = Bench::of("frame-layers-off", &layers_pdf());
+    let w = bench.window;
+    let id = bench.session.views[&w].document.expect("a document");
+    let known = bench.session.info.insert(id, InfoState::Reading);
+    bench.frame([2.0, 2.0, 8.0, 6.0]);
+    bench.settle();
+    assert_eq!(bench.framed(), ("Read".to_string(), Vec::new()));
+    let drag = FrameDrag::new(Finder::BARCODES);
+    // The number under "No barcode found", which stands first and with nothing else.
+    let said = |bench: &Bench| {
+        let tags = tags(bench, &drag);
+        let [Tag { rows, .. }] = &*tags else {
+            panic!("one pop-up: {tags:?}");
+        };
+        let Content::List(rows) = rows else {
+            panic!("its lines: {rows:?}");
+        };
+        let none = Content::Label(Text::Key(crate::TextKey::message("codes-none-frame")));
+        assert_eq!(rows.first(), Some(&none));
+        let off: Vec<_> = rows[1..].iter().map(layers_off).collect();
+        off.into_iter()
+            .map(|n| n.expect("no other line").to_string())
+            .collect::<Vec<_>>()
+    };
+    assert!(said(&bench).is_empty(), "before the census");
+    bench.session.info.insert(id, known.expect("the census"));
+    // Deutsch, Dieline and Old version; Notes does not count.
+    assert_eq!(said(&bench), ["3"]);
+    bench.layer_named("Artwork", false);
+    bench.settle();
+    assert_eq!(said(&bench), ["4"]);
+    bench.run("layer.all", json!({}));
+    bench.settle();
+    assert!(said(&bench).is_empty(), "all shown");
+    bench.run("layer.all", json!({}));
+    bench.run("barcodes.popups", json!({ "on": false }));
+    bench.settle();
+    let settings = (bench.barcodes).settings(&PanelView::new(&bench.session, w));
+    let list = settings.iter().find_map(|line| match line {
+        Content::List(rows) => rows.last(),
+        _ => None,
+    });
+    assert_eq!(list.and_then(layers_off), Some("4"));
 }

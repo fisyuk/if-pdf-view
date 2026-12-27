@@ -7,6 +7,10 @@ command-window-minimize = Minimize
     .description = Minimize the window the command runs in.
 command-window-new = New Window
     .description = Open another window beside the others.
+command-window-arrange-side = Arrange Windows Side by Side
+    .description = Put the document windows side by side on one display, sharing its whole area. Minimized windows stay minimized while two others are on the screen.
+command-window-arrange-stacked = Arrange Windows Stacked
+    .description = Put the document windows one above the other on one display, sharing its whole area. Minimized windows stay minimized while two others are on the screen.
 command-window-close = Close Window
     .description = Close the window the command runs in.
 command-window-front = Bring Window to Front
@@ -790,6 +794,8 @@ layers-locked = Locked by the file
 layers-inert = Always drawn and printed: its intent is not the document's
 layers-default-on = on in the file's default view
 layers-default-off = off in the file's default view
+layers-step = Processing step: { $step }
+layers-hidden-with = Hidden with { $layer }
 layers-set = One of a set: showing it hides { $others }
 layers-fold = Fold { $layer }
 layers-unfold = Unfold { $layer }
@@ -837,6 +843,7 @@ meter-file = File
 meter-print = Print
 meter-file-only = In the file, not on the print
 meter-moved = Inks shifted, as on the screen
+meter-layers = Layers not as printed
 meter-original = Original
 meter-converted-short = Converted
 meter-converted = Converted by the object's embedded profile:
@@ -877,6 +884,7 @@ codes-next = Next ({ $k } of { $n })
 codes-copy = Copy
 codes-reading = Reading…
 codes-none-frame = No barcode found
+codes-layers-off = Layers off in this window: { $n }
 codes-frame = Frame
 codes-popups = Pop-ups
 codes-page-pick = Whole page at once
@@ -1130,6 +1138,8 @@ inks-technical-tip = Technical: not printed, drawn over all inks
 inks-varnish-tip = Varnish: drawn over all inks at half strength
 inks-reset-order = Reset print order
 ink-details-method = Printing method
+ink-details-step = Processing step
+ink-details-step-partly = { $steps }; also outside any step
 ink-details-alternate = Alternate
 ink-details-definitions = Definitions
 ink-details-definitions-value = { $n } different
@@ -1603,6 +1613,10 @@ command-view-smoothing = Smooth Edges
     .description = Smooth the edges of the page in this window by the grid of samples per pixel chosen in Settings, or draw them unsmoothed; without a setting, switch it. The setting stays.
 command-view-smoothing-set = Edge Smoothing
     .description = Set the edge smoothing of this window: off, 2 × 2 or 4 × 4 samples per pixel.
+# Window › Arrange.
+menu-arrange = Arrange
+menu-arrange-side = Side by Side
+menu-arrange-stacked = Stacked
 menu-edge-smoothing = Edge Smoothing
 menu-smoothing-off = Off
 menu-smoothing-2x2 = 2 × 2
@@ -2081,6 +2095,10 @@ update-broken = The connection was lost. Trying again in { $number ->
     [one] { $number } second.
    *[other] { $number } seconds.
     }
+update-unavailable = The update server is temporarily unavailable. Trying again in { $number ->
+    [one] { $number } second.
+   *[other] { $number } seconds.
+    }
 update-busy = Another open { $app } is already busy with this update.
 update-downloaded = Version { update-new } is downloaded
 update-check-failed = Could not check for updates
@@ -2147,6 +2165,7 @@ update-in-front = Keep this window in front and press Update again.
 update-answer-first = Answer your system's question first, then press Update again.
 update-by-hand = Install by Hand
 # Why this copy cannot replace itself.
+update-hand-moved = macOS runs this copy from a place of its own, for it was not put into Applications first, so it cannot replace itself.
 update-hand-image = { $app } runs from the disk image, so it cannot replace itself.
 update-hand-download = This time, install it by hand: this copy came as a download. The next versions install by themselves.
 update-hand-network = { $app } lies on a network drive, and others may be using it.
@@ -2217,3 +2236,12 @@ command-app-update-checks = Set Checking for Updates
     .description = Choose whether the program looks for a new version once a day by itself.
 command-app-update-install = Install Update
     .description = Check the downloaded file, close the application and open the file.
+
+# A start that failed, told in a message box or a notification.
+start-failed = { $program } could not start
+start-no-driver = { $system ->
+    [linux] No graphics driver was found. Install the Vulkan driver of your graphics card, then start { $program } again.
+   *[other] No graphics driver was found that { $program } can use. Install or update the driver of your graphics card.
+}
+start-graphics = The graphics could not be started: { $detail }
+start-log = Details are in { $path }

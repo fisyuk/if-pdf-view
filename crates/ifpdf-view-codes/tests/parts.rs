@@ -10,10 +10,15 @@ use ifpdf_view_barcodes::{
     Answer, Bits, Code, Page, Place, Turned, Type, Verdict, read as read_straight, read_turned,
     shape,
 };
-use ifpdf_view_codes::barcodes::section::{Further, details, heading};
+use ifpdf_view_codes::barcodes::guest::CodeCopySettings;
+use ifpdf_view_codes::barcodes::list::frame_state;
+use ifpdf_view_codes::barcodes::section::{
+    Further, details, frame_layers_off, heading, list_marks,
+};
 use ifpdf_view_codes::barcodes::{
-    Again, AreaRead, Beside, Due, FrameAt, Frames, Look, Next, Record, Sight, Work, bits_dark_from,
-    look_dark_from, look_piece, own_piece, piece, work_of,
+    Again, AreaRead, Beside, CodeRow, Due, Found, FoundCode, FrameAt, Frames, Look, Next, Record,
+    Sight, UnreadPlace, Work, bits_dark_from, look_dark_from, look_piece, own_piece, piece,
+    work_of,
 };
 use ifpdf_view_extension as wire;
 use serde_json::json;
@@ -248,6 +253,20 @@ fn waits(piece: &wire::Piece) -> (usize, bool) {
     }
 }
 
+/// A frame held on the page.
+fn held(state: wire::HeldState) -> wire::Held {
+    wire::Held {
+        page: PAGE,
+        rect: [0.0; 4],
+        home: [0.0; 4],
+        state,
+        late: false,
+        percent: None,
+        failed: None,
+        showing: false,
+    }
+}
+
 /// a guest with measures of its own reads a frame over a page it has read: the record it gives
 /// takes the place of a call for the region, and what is left is the looks its places are due; its
 /// pieces, a look's and one of its own, wait for no memory; what it kept beside the record tells its
@@ -305,14 +324,8 @@ fn a_guest_of_its_own_measures_stands_on_the_frames() {
         record.beside.0.insert("4006381333931".to_string(), 0.2);
     });
     let held = wire::Held {
-        page: PAGE,
-        rect: [0.0; 4],
         home: within.map(|side| side * 72.0 / f64::from(PPI)),
-        state: wire::HeldState::Read,
-        late: false,
-        percent: None,
-        failed: None,
-        showing: false,
+        ..held(wire::HeldState::Read)
     };
     for (least, wrong) in [(0.1, false), (0.3, true)] {
         let told = frames.frame(&sight, &held, &least);
@@ -546,4 +559,92 @@ fn slivers_on_other_inks_are_one_code() {
     let mut inks: Vec<&str> = inks.iter().map(|ink| ink.name.as_str()).collect();
     inks.sort_unstable();
     assert_eq!(inks, ["Black", "Cyan", "Magenta"]);
+}
+
+/// A list of one row of `count` equal codes.
+fn equal(count: usize) -> Found {
+    let code = |at: usize| {
+        let code = read("4006381333931", 300.0 * at as f64);
+        FoundCode {
+            inks: Vec::new(),
+            page: code.corners,
+            mm: code.corners,
+            turn: 0,
+            wrong: false,
+            code,
+        }
+    };
+    Found {
+        codes: (0..count).map(code).collect(),
+        rows: vec![CodeRow {
+            codes: (0..count).collect(),
+        }],
+        unread: Vec::new(),
+    }
+}
+
+/// An open row that has fewer codes under another choice of layers shows its first one, the same in
+/// its mark and its Copy, and goes on from it; the former choice brings the code gone to back.
+#[test]
+fn an_open_row_with_fewer_codes_shows_its_first() {
+    let mut frames = Frames::<Widths>::default();
+    let (four, two) = (equal(4), equal(2));
+    for _ in 0..4 {
+        frames.show(WINDOW, (PAGE, 1), &four).expect("shown");
+    }
+    assert_eq!(frames.open(WINDOW, PAGE, &four), Some((0, 3)));
+
+    let open = frames.open(WINDOW, PAGE, &two);
+    assert_eq!(open, Some((0, 0)));
+    let of = CodeCopySettings {
+        row: 1,
+        ..CodeCopySettings::default()
+    };
+    assert!(frames.copy(WINDOW, PAGE, &of, &two).is_ok(), "its first");
+    let strong = |mark: &wire::Mark| matches!(mark.shape, wire::Shape::Frame { strong: true, .. });
+    let marks: Vec<bool> = list_marks(PAGE, &two, open).iter().map(strong).collect();
+    assert_eq!(marks, [true, false]);
+
+    assert_eq!(frames.open(WINDOW, PAGE, &four), Some((0, 3)));
+    frames.show(WINDOW, (PAGE, 1), &two).expect("shown");
+    assert_eq!(frames.open(WINDOW, PAGE, &two), Some((0, 1)));
+}
+
+/// A frame whose reading was stopped while it showed is not one that failed.
+#[test]
+fn the_list_tells_a_stopped_frame_from_a_failed_one() {
+    for (error, state) in [
+        ("frame.stopped", "stopped"),
+        ("barcodes.frame-large", "failed"),
+    ] {
+        let held = wire::Held {
+            failed: Some(Failure::new(error)),
+            ..held(wire::HeldState::Failed)
+        };
+        assert_eq!(frame_state(Some(&held), PAGE), Some(state), "{error}");
+    }
+}
+
+/// The layers off are told of a frame that found nothing at all, and of no other.
+#[test]
+fn a_frame_that_finds_nothing_tells_the_layers_off() {
+    use wire::HeldState::{Read, Reading};
+    let place = UnreadPlace {
+        page: corners(0.0),
+        mm: corners(0.0),
+    };
+    let unread = Found {
+        unread: vec![place],
+        ..Found::default()
+    };
+    let told = Text::message("codes-layers-off", vec![("n", "2".to_string())]);
+    for (what, state, found, off, said) in [
+        ("nothing found", Read, Found::default(), 2, Some(told)),
+        ("no layer off", Read, Found::default(), 0, None),
+        ("a code found", Read, equal(1), 2, None),
+        ("a place not read", Read, unread, 2, None),
+        ("not read yet", Reading, Found::default(), 2, None),
+    ] {
+        assert_eq!(frame_layers_off(&held(state), &found, off), said, "{what}");
+    }
 }

@@ -51,7 +51,7 @@ use crate::scene::Picture;
 use crate::settings_window::WINDOW;
 use crate::view::Tree;
 use crate::widgets::icon::{CURRENT, IconButton, Pressed};
-use crate::widgets::scroll::Scroll;
+use crate::widgets::scroll::{PULL, PULL_MORE, PULL_STEP, Scroll};
 use crate::widgets::sortable::THRESHOLD;
 use crate::widgets::tip::Side;
 
@@ -92,14 +92,9 @@ const BADGE: f64 = 10.0;
 const BADGE_LINE: f64 = 1.5;
 /// The height of a picture that will not draw.
 const UNAVAILABLE: f64 = 80.0;
-/// A drag past the box's upper or lower edge scrolls the page so fast, logical pixels a second, and
-/// so much faster for each pixel past it. The edge is this far inside the box, or in a window on the
+/// The edge past which a drag scrolls the page is this far inside the box, or in a window on the
 /// whole screen nothing would lie past it.
-const PULL: f64 = 200.0;
-const PULL_MORE: f64 = 10.0;
 const EDGE: f64 = 2.0;
-/// The longest time one step of that scroll makes up for, seconds.
-const PULL_STEP: f64 = 0.05;
 /// How far an arrow key scrolls the page, as the scroll's own.
 const LINE: f64 = 120.0;
 /// How often the window asks a round while a picture draws.

@@ -332,6 +332,8 @@ pub(crate) struct PickerTexts {
     pub kinds: Vec<String>,
     pub ready: Vec<String>,
     pub places: Vec<String>,
+    /// OK stands before Cancel, as on Windows.
+    pub ok_first: bool,
     /// "Printing method".
     pub method_label: String,
     /// "Opacity".
@@ -697,8 +699,10 @@ pub(crate) struct Picker {
     in_percent: Rc<Cell<bool>>,
     /// The mark with the note of that field's extension.
     tip: Option<WidgetPod<Tip>>,
-    /// Reset, Cancel, OK.
+    /// Reset, then Cancel and OK, on Windows OK and Cancel.
     buttons: Vec<WidgetPod<Button>>,
+    /// The place of OK among them.
+    ok: usize,
     drag: Option<Drag>,
     /// "Kind", "Print order", the pending kind's name, the place, "Printing method",
     /// "Opacity", its value.
@@ -803,8 +807,11 @@ impl Picker {
                 NewWidget::new(PickerField::new(area)).to_pod()
             })
             .collect();
-        let buttons = [reset, cancel, ok]
-            .into_iter()
+        let (pair, ok) = match texts.ok_first {
+            true => ([ok, cancel], 1),
+            false => ([cancel, ok], 2),
+        };
+        let buttons = ([reset].into_iter().chain(pair))
             .map(|text| NewWidget::new(Button::with_text(text)).to_pod())
             .collect();
         let [kind, place, method] = texts.live.sources;
@@ -827,6 +834,7 @@ impl Picker {
         let mut methods = MethodList::new(texts.live.methods, shown.marked, method_first.clone());
         methods.reveal();
         Picker {
+            ok,
             sources,
             method: NewWidget::new(Elided::new(texts.live.method)).to_pod(),
             methods: NewWidget::new(methods).to_pod(),
@@ -1035,6 +1043,14 @@ impl Picker {
         };
         let y = self.shown.top.min(most - size.height);
         Point::new(x, y.max(least))
+    }
+
+    /// The button of the row at `x` of the box.
+    #[cfg(test)]
+    pub(crate) fn button_at(&self, x: f64) -> WidgetId {
+        let mut row = self.buttons.iter().zip(BUTTONS);
+        let button = row.find(|(_, (x0, x1))| (*x0..*x1).contains(&x));
+        button.expect("a button").0.id()
     }
 
     /// What Tab goes round: the color's fields, the Kind button, the Opacity row's field
@@ -1311,8 +1327,8 @@ impl Widget for Picker {
             }
             match self.buttons.iter().position(|button| button.id() == source) {
                 Some(0) => Some(PickerInput::Reset),
-                Some(1) => Some(PickerInput::Cancel),
-                Some(_) => Some(PickerInput::Ok),
+                Some(at) if at == self.ok => Some(PickerInput::Ok),
+                Some(_) => Some(PickerInput::Cancel),
                 None => return,
             }
         } else {
@@ -1654,7 +1670,8 @@ impl Widget for Picker {
                 .fill(arrow(at(geometry.lowered(LATER)), false, 4.5), later)
                 .draw();
         }
-        let (x0, x1) = BUTTONS[2];
+        let [_, second, third] = BUTTONS;
+        let (x0, x1) = if self.ok == 1 { second } else { third };
         let (top, bottom) = geometry.buttons;
         let ok = at(Rect::new(x0, top, x1, bottom)).inflate(1.5, 1.5);
         painter

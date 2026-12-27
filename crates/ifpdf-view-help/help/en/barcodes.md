@@ -29,6 +29,7 @@ Reads the barcodes you frame on the page, each printing ink by itself, and tells
 
 - Read at any angle: EAN, UPC, ITF, Code 128 with GS1-128 and its parts named, Code 39, Pharmacode, Data Matrix and QR Code. A Pharmacode has no start or stop characters, so both its readings are shown, each with the arrow of its direction.
 - Every printing ink is looked at by itself, hidden ones too, so a code in a spot ink is found. Not found: a code whose bars are a tint under 50 %.
+- A frame reads the page with the layers the window shows, so a code on a layer that is off is not found. Where a frame finds nothing and layers are off, its pop-up, or with **Pop-ups** off the list, says **Layers off in this window** with their number, counted over the whole file. Show the layer in {panel:view.layers}, and the frame is read again.
 - A code whose check digit or character does not match is wrong: a red outline, its row first with a warning mark, the count in the heading. With several codes in a frame, a short pop-up shows only the wrong lines.
 - A place that looks like a code and could not be read says so.
 - Not every code is found: a damaged one, or a turned one with a module of about 0.8 mm or more or 0.2 mm or less, can be missed with no message. Small turned codes are missed most in a large frame: drag a smaller one around them. Check that each code you expect is in the list.

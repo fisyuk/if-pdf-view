@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use ifpdf_view_commands::{Language, TextKey, Texts, WindowId};
+use ifpdf_view_commands::{Language, Platform, TextKey, Texts, WindowId};
 use masonry::core::NewWidget;
 use masonry::widgets::Flex;
 
@@ -63,7 +63,7 @@ pub(crate) fn root(now: Instant) -> (NewWidget<Flex>, State) {
 pub(crate) fn refresh(
     tree: &mut impl Tree,
     state: &mut State,
-    (texts, language): (&Texts, &Language),
+    (texts, language, platform): (&Texts, &Language, Platform),
     documents: usize,
 ) {
     let say = |id: &str| {
@@ -78,14 +78,15 @@ pub(crate) fn refresh(
         (say("open-many-cancel"), Asked::Close),
         (say("open-many-open"), Asked::Yes),
     ];
-    frame::show(tree, state, frame::with(lines, buttons, None));
+    let row = frame::row(buttons, platform, |asked| *asked == Asked::Close);
+    frame::show(tree, state, frame::with(lines, row, None));
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
 
-    use ifpdf_view_commands::Language;
+    use ifpdf_view_commands::{Language, Platform};
     use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
@@ -185,11 +186,16 @@ mod tests {
             ),
         ];
         for (language, count, head, [cancel, open]) in rows {
-            refresh(&mut harness, &mut state, (texts, &language), count);
-            assert_eq!(state.head(), head);
             let buttons = [(cancel, Asked::Close), (open, Asked::Yes)];
-            let buttons = buttons.map(|(name, asked)| (name.to_string(), asked));
-            assert_eq!(pressed(&mut harness, &state), buttons, "{head}");
+            let mut buttons = buttons.map(|(name, asked)| (name.to_string(), asked));
+            // on Windows the act stands first.
+            for platform in [Platform::Linux, Platform::Windows] {
+                let of = (texts, &language, platform);
+                refresh(&mut harness, &mut state, of, count);
+                assert_eq!(state.head(), head);
+                assert_eq!(pressed(&mut harness, &state), buttons, "{head}");
+                buttons.reverse();
+            }
         }
     }
 }

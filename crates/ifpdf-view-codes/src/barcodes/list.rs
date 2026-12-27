@@ -49,7 +49,8 @@ pub struct FrameList {
     pub codes: Vec<ListedCode>,
     /// The corners of each place that looks like a code and is not read, in millimeters.
     pub unread: Vec<[[f64; 2]; 4]>,
-    /// The state of the frame held on the page, if any.
+    /// The state of the frame held on the page, if any: `waiting`, `reading`, `read`, `stopped`
+    /// or `failed`.
     pub frame: Option<&'static str>,
 }
 
@@ -149,6 +150,9 @@ pub fn listed_codes(found: &Found, framed: &Found) -> Vec<(usize, ListedCode)> {
     listed.collect()
 }
 
+/// The error of a frame that Stop Drawing ended while it showed.
+const STOPPED: &str = "frame.stopped";
+
 /// The state of the frame held on `page` in the list.
 pub fn frame_state(held: Option<&Held>, page: usize) -> Option<&'static str> {
     let held = held.filter(|held| held.page == page)?;
@@ -156,6 +160,9 @@ pub fn frame_state(held: Option<&Held>, page: usize) -> Option<&'static str> {
         HeldState::Waiting => "waiting",
         HeldState::Reading => "reading",
         HeldState::Read => "read",
-        HeldState::Failed => "failed",
+        HeldState::Failed => match &held.failed {
+            Some(failed) if failed.key == STOPPED => "stopped",
+            _ => "failed",
+        },
     })
 }

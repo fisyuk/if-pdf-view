@@ -2636,6 +2636,7 @@ mod tests {
             name: "Test".to_string(),
             logical: [1920.0, 1080.0],
             reported: Some([1920.0 * 25.4 / ppi, 1080.0 * 25.4 / ppi]),
+            model: None,
         }
     }
 

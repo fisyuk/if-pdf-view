@@ -451,6 +451,11 @@ impl Inks {
         };
     }
 
+    /// Sets `pair` as the user's own value, for a picture alone.
+    pub(crate) fn try_value(&mut self, ink: &str, pair: Pair) {
+        self.kinds.insert(ink.to_string(), pair);
+    }
+
     /// The kind and the opacity as the source gives them, and the source, with `method` as the
     /// ink's (`None`: Not Set), the user's own kind left out: a method that is not the file's
     /// counts as chosen. The first that speaks: a chosen method's kind, the host's, the file's,
@@ -490,7 +495,7 @@ impl Inks {
     }
 
     /// The kind and the opacity of `ink` that apply, read in `overlay`.
-    pub(crate) fn value(&self, ink: &str, overlay: Overlay) -> Pair {
+    pub fn value(&self, ink: &str, overlay: Overlay) -> (InkKind, u8) {
         read(
             self.user_value(ink).unwrap_or(self.given_value(ink)),
             overlay,
@@ -611,23 +616,23 @@ impl Inks {
     }
 
     /// What `ink` has in the mode in force with `method` as its own and `own` as the user's value,
-    /// `None` for the source's: its opacity in percent, its source, and the number the source's
-    /// words carry, as [`Inks::kind_source`] gives it. A value of the user's equal to its source's,
+    /// `None` for the source's: its kind and opacity, the opacity in percent, its source, and the
+    /// number the source's words carry, as [`Inks::kind_source`] gives it. A value of the user's equal to its source's,
     /// by the kind and the percent, reads as that.
     pub fn value_after(
         &self,
         ink: &str,
         method: Option<&MethodName>,
         own: Option<(InkKind, u8)>,
-    ) -> (u8, ValueSource, Option<u8>) {
+    ) -> ((InkKind, u8), u8, ValueSource, Option<u8>) {
         let (given, opacity, source) = self.value_under(ink, method);
         let under = read((given, opacity), self.overlay);
         let has = own.map_or(under, |own| read(own, self.overlay));
         if !same(has, under) {
-            return (percent(has.1), ValueSource::Changed, None);
+            return (has, percent(has.1), ValueSource::Changed, None);
         }
         let worded = (self.overlay == Overlay::Simple).then_some(opacity);
-        (percent(has.1), source, worded)
+        (has, percent(has.1), source, worded)
     }
 
     /// The source of `place` (from 1) as `ink`'s place in the print order, pending in a picker:

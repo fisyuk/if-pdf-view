@@ -106,6 +106,7 @@ pub(crate) fn popup(reach: &mut dyn Reach, window: u64) -> Result<Option<Popup>,
         let reading = meter.readings.first();
         let mut rows = area_block(&inks, unit, Some(device), area, reading);
         rows.extend(file_only(&meter));
+        rows.extend(layers_line(&meter));
         rows.extend(reading.and_then(|reading| capped(reading, meter.ppi)));
         return Ok(Some(Popup {
             rows: Content::List(rows),
@@ -141,6 +142,7 @@ pub(crate) fn popup(reach: &mut dyn Reach, window: u64) -> Result<Option<Popup>,
         POPUP_COLUMN
     };
     let mut rows: Vec<Content> = moved_line(&meter).into_iter().collect();
+    rows.extend(layers_line(&meter));
     rows.extend(points_block(
         &inks,
         passed,
@@ -334,6 +336,12 @@ fn capped(reading: &Values, setting: u32) -> Option<Content> {
 /// The line that a point's inks are read where the picture shown has them.
 fn moved_line(meter: &Meter) -> Option<Content> {
     meter.shifted.then(|| Content::Note(key("meter-moved")))
+}
+
+/// The line that the picture read is not the print's: its layers were switched.
+///
+fn layers_line(meter: &Meter) -> Option<Content> {
+    (meter.switched).then(|| Content::Note(key("meter-layers")))
 }
 
 /// The first line of an area's pop-up: its size, in `unit`, as shown by `device` (the page's own

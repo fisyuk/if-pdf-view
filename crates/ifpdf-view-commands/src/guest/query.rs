@@ -516,6 +516,7 @@ fn meter(session: &Session, window: WindowId) -> Option<wire::Meter> {
                 inks: Vec::new(),
             },
         }),
+        switched: view.layers().switched(),
     })
 }
 

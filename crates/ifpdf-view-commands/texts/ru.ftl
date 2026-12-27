@@ -7,6 +7,10 @@ command-window-minimize = Свернуть
     .description = Свернуть это окно.
 command-window-new = Новое окно
     .description = Открыть ещё одно окно программы.
+command-window-arrange-side = Расположить окна рядом
+    .description = Разместить окна документов рядом на одном экране, чтобы вместе они заняли его целиком. Свёрнутые окна остаются свёрнутыми, пока на экране есть хотя бы два других.
+command-window-arrange-stacked = Расположить окна друг над другом
+    .description = Разместить окна документов друг над другом на одном экране, чтобы вместе они заняли его целиком. Свёрнутые окна остаются свёрнутыми, пока на экране есть хотя бы два других.
 command-window-close = Закрыть окно
     .description = Закрыть это окно.
 command-window-front = Окно — на передний план
@@ -783,6 +787,8 @@ layers-locked = Заблокирован в файле
 layers-inert = Всегда виден и печатается: видимость этого слоя не переключается
 layers-default-on = по умолчанию в файле включён
 layers-default-off = по умолчанию в файле выключен
+layers-step = Технологическая операция: { $step }
+layers-hidden-with = Скрыт вместе со слоем «{ $layer }»
 layers-set = Один из группы: если его показать, скроются { $others }
 layers-fold = Свернуть «{ $layer }»
 layers-unfold = Развернуть «{ $layer }»
@@ -830,6 +836,7 @@ meter-file = Файл
 meter-print = Оттиск
 meter-file-only = Есть в файле, но не на оттиске
 meter-moved = Со сдвигом красок, как на экране
+meter-layers = Слои не как в печати
 meter-original = Исходные
 meter-converted-short = Пересчёт
 meter-converted = Пересчитано по встроенному профилю объекта:
@@ -871,6 +878,7 @@ codes-next = Следующий ({ $k } из { $n })
 codes-copy = Копировать
 codes-reading = Чтение…
 codes-none-frame = Штрихкод не найден
+codes-layers-off = Скрыто слоёв в этом окне: { $n }
 codes-frame = Рамка
 codes-popups = Подписи на странице
 codes-page-pick = Сразу вся страница
@@ -1126,6 +1134,8 @@ inks-technical-tip = Техническая: не печатается, пока
 inks-varnish-tip = Лак: показан поверх всех красок полупрозрачным
 inks-reset-order = Вернуть порядок наложения
 ink-details-method = Способ печати
+ink-details-step = Технологическая операция
+ink-details-step-partly = { $steps }; есть и вне операций
 ink-details-alternate = Альтернативный цвет
 ink-details-definitions = Описания в файле
 ink-details-definitions-value = разных: { $n }
@@ -1602,6 +1612,10 @@ command-view-smoothing = Сглаживать края
     .description = Сглаживать края объектов на странице в этом окне так, как выбрано в настройках, или показывать их без сглаживания. Сами настройки не меняются.
 command-view-smoothing-set = Сглаживание краёв
     .description = Задать сглаживание краёв в этом окне: выключено, 2 × 2 или 4 × 4 отсчёта на пиксель.
+# Window › Arrange.
+menu-arrange = Расположить окна
+menu-arrange-side = Рядом
+menu-arrange-stacked = Друг над другом
 menu-edge-smoothing = Сглаживание краёв
 menu-smoothing-off = Выкл
 menu-smoothing-2x2 = 2 × 2
@@ -2083,6 +2097,11 @@ update-broken = Соединение прервано. Повтор через {
     [few] { $number } секунды.
    *[other] { $number } секунд.
 }
+update-unavailable = Сервер обновлений временно недоступен. Повтор через { $number ->
+    [one] { $number } секунду.
+    [few] { $number } секунды.
+   *[other] { $number } секунд.
+}
 update-busy = Это обновление уже устанавливает другая запущенная копия { $app }.
 update-downloaded = Версия { update-new } скачана
 update-check-failed = Не удалось проверить обновления
@@ -2149,6 +2168,7 @@ update-in-front = Оставьте это окно поверх других и 
 update-answer-first = Сначала ответьте на вопрос системы, затем снова нажмите «{ update-system }».
 update-by-hand = Установить вручную
 # Почему эта копия не может заменить себя.
+update-hand-moved = macOS запускает эту копию из своей служебной папки: программу не перенесли в «Программы». Поэтому она не может обновить себя сама.
 update-hand-image = { $app } запущен с образа диска и не может обновить себя сам.
 update-hand-download = На этот раз установите обновление вручную: эта копия скачана из интернета. Следующие версии установятся сами.
 update-hand-network = { $app } лежит на сетевом диске, и им могут пользоваться другие.
@@ -2223,3 +2243,12 @@ command-app-update-checks = Автоматическая проверка обн
     .description = Выбрать, проверять ли обновления автоматически раз в день.
 command-app-update-install = Установить обновление
     .description = Проверить скачанный установщик, закрыть программу и запустить его.
+
+# Программа не запустилась: окно сообщения или уведомление.
+start-failed = Не удалось запустить { $program }
+start-no-driver = { $system ->
+    [linux] Не найден графический драйвер. Установите драйвер Vulkan для вашей видеокарты и запустите { $program } ещё раз.
+   *[other] Не найден графический драйвер, который подходит для { $program }. Установите или обновите драйвер видеокарты.
+}
+start-graphics = Не удалось запустить графику: { $detail }
+start-log = Подробности в файле { $path }

@@ -250,7 +250,8 @@ pub(crate) fn round(
     }
     let picker = shell.own_picker(window, panel);
     let open = state.picker.widget().is_some();
-    (state.picker).refresh(tree, ROOT, shell.texts(), picker, &Rc::default());
+    let of = (shell.texts(), shell.session().shortcuts().platform());
+    (state.picker).refresh(tree, ROOT, of, picker, &Rc::default());
     if open && state.picker.widget().is_none() {
         let before = state.before.take();
         let own = (state.bound()).find(|(id, _)| Some(*id) == before);
@@ -770,6 +771,7 @@ mod tests {
 
     use super::{MIN_SIZE, areas, gives_key, takes_key};
     use crate::content::Bound;
+    use crate::menu::Platform;
     use crate::open_picker::OpenPicker;
     use crate::picker::PickerInput;
     use crate::shell::Input;
@@ -1200,6 +1202,8 @@ mod tests {
         let (registrar, _) = acme::registrar_with(acme::Says::default(), Arc::clone(&beside));
         let render = Arc::new(crate::view::tests::Stub);
         let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+        // On Windows the picker has OK before Cancel.
+        bench.shell.session_mut().set_platform(Platform::Linux);
         bench.run(acme::WINDOW, json!({}));
         bench.ran();
         (bench, beside)

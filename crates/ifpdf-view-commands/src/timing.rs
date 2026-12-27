@@ -3687,7 +3687,7 @@ impl Command for ShowLog {
 
     fn spec(&self) -> Spec {
         Spec::new(LOG_WINDOW)
-            .menu(MenuPlace::new(MenuId::Window, 0, 2))
+            .menu(MenuPlace::new(MenuId::Window, 0, 4))
             .chord(Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::T))
     }
 
@@ -3796,7 +3796,7 @@ impl ReportJob {
 
 /// The home folder and the user name of the scrub: `HOME` and `USER`, on Windows
 /// `USERPROFILE` and `USERNAME`.
-fn who() -> (String, String) {
+pub fn who() -> (String, String) {
     let var = |name: &str| std::env::var(name).unwrap_or_default();
     if cfg!(windows) {
         (var("USERPROFILE"), var("USERNAME"))

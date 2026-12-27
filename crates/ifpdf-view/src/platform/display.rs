@@ -3,7 +3,9 @@
 //! gives the size by `CGDisplayScreenSize` and the name by `NSScreen`'s `localizedName`; Windows
 //! the size by the raw pixels per inch of `GetDpiForMonitor` and the name by the display
 //! configuration's target; Wayland both by the `wl_output` winit holds, read from the data of the
-//! window's surface (`platform/wayland.rs`). X11 and the rest give none.
+//! window's surface (`platform/wayland.rs`). X11 and the rest give none. Then what the system says of
+//! a window among others, for Window › Arrange: the frame a person sees ([`visible`]), whether
+//! it is on the desktop in front ([`here`]), and the place right under another one ([`under`]).
 
 #![allow(unsafe_code)]
 
@@ -84,20 +86,48 @@ pub(crate) fn living<M>(
 pub(crate) fn describe(window: Option<&Window>, monitor: &MonitorHandle, scale: f64) -> Display {
     let pixels = monitor.size();
     let pixels = [pixels.width, pixels.height];
-    description(
-        system(window, monitor, pixels),
-        monitor.name(),
-        pixels,
-        scale,
-    )
+    let named = (monitor.name(), model(monitor));
+    description(system(window, monitor, pixels), named, pixels, scale)
+}
+
+/// The maker's and the model's numbers of a display; none where the system knows them not
+/// (<https://developer.apple.com/documentation/coregraphics/cgdisplayvendornumber(_:)>).
+#[cfg(target_os = "macos")]
+fn model(monitor: &MonitorHandle) -> Option<[u32; 2]> {
+    use masonry_winit::winit::platform::macos::MonitorHandleExtMacOS;
+    // The declarations of `CGDirectDisplay.h` in the macOS SDK; linked as in `system`.
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayVendorNumber(display: u32) -> u32;
+        fn CGDisplayModelNumber(display: u32) -> u32;
+    }
+    let id = monitor.native_id();
+    // SAFETY: any display number is taken; one that is no display gives all bits set.
+    known(unsafe { [CGDisplayVendorNumber(id), CGDisplayModelNumber(id)] })
+}
+
+/// The numbers of a display where they name a model. A virtual display gives 0 and 0.
+#[cfg(target_os = "macos")]
+fn known([vendor, model]: [u32; 2]) -> Option<[u32; 2]> {
+    // `kDisplayVendorIDUnknown` and `kDisplayProductIDGeneric` of IOKit's `IOGraphicsTypes.h`.
+    const UNKNOWN: u32 = 0x756e_6b6e;
+    const GENERIC: u32 = 0x717;
+    let known = ![0, UNKNOWN, u32::MAX].contains(&vendor) && ![GENERIC, u32::MAX].contains(&model);
+    known.then_some([vendor, model])
+}
+
+/// Elsewhere the name is the display's own.
+#[cfg(not(target_os = "macos"))]
+fn model(_: &MonitorHandle) -> Option<[u32; 2]> {
+    None
 }
 
 /// The description of a display of `pixels` at the display scale `scale`. The name is the display's
-/// `own`, else `name`, winit's, empty where none; the logical size its pixel size over `scale`; the
-/// size in millimeters the `reported` one, none where the system gives none or 0.
+/// `own`, else winit's `name`, empty where none; the logical size its pixel size over `scale`; the size
+/// in millimeters the `reported` one, none where the system gives none or 0.
 fn description(
     (own, reported): (Option<String>, Option<[f64; 2]>),
-    name: Option<String>,
+    (name, model): (Option<String>, Option<[u32; 2]>),
     pixels: [u32; 2],
     scale: f64,
 ) -> Display {
@@ -113,6 +143,7 @@ fn description(
             .unwrap_or_default(),
         logical: pixels.map(|side| f64::from(side) / scale),
         reported: reported.filter(|[width, height]| *width > 0.0 && *height > 0.0),
+        model,
     }
 }
 
@@ -171,6 +202,143 @@ pub(crate) fn bars(monitor: &MonitorHandle) -> [f64; 4] {
 pub(crate) fn bars(_: &MonitorHandle) -> [f64; 4] {
     [0.0; 4]
 }
+
+/// The left, top, right and bottom of the frame of `window` a person sees, in the units of the
+/// system's space ([`bars`]). On Windows without the borders nobody sees, which a window has there
+/// (`DWMWA_EXTENDED_FRAME_BOUNDS`,
+/// <https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute>);
+/// elsewhere the outer rectangle. None where the system tells no place.
+#[cfg(target_os = "windows")]
+pub(crate) fn visible(window: &Window) -> Option<[f64; 4]> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    let mut seen = RECT::default();
+    let size = size_of::<RECT>() as u32;
+    // SAFETY: a window of this thread, and a local of the type and the size it states.
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            hwnd(window)?,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&raw mut seen).cast(),
+            size,
+        )
+    };
+    (read == 0).then(|| [seen.left, seen.top, seen.right, seen.bottom].map(f64::from))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn visible(window: &Window) -> Option<[f64; 4]> {
+    let by = if cfg!(target_os = "macos") {
+        window.scale_factor()
+    } else {
+        1.0
+    };
+    let (at, size) = (window.outer_position().ok()?, window.outer_size());
+    let [left, top] = [at.x, at.y].map(|v| f64::from(v) / by);
+    let [width, height] = [size.width, size.height].map(|v| f64::from(v) / by);
+    Some([left, top, left + width, top + height])
+}
+
+/// The system's handle of `window`.
+#[cfg(target_os = "windows")]
+fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use masonry_winit::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as _),
+        _ => None,
+    }
+}
+
+/// The system's own object of `window`.
+#[cfg(target_os = "macos")]
+fn ns_window(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use masonry_winit::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        // SAFETY: winit's view of a live window, asked on this, the main thread, for its window.
+        RawWindowHandle::AppKit(handle) => {
+            unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() }.window()
+        }
+        _ => None,
+    }
+}
+
+/// Whether `window`, one that is shown, is on the desktop in front: on macOS by `NSWindow`'s
+/// `isOnActiveSpace` (AppKit's `NSWindow.h`); on Windows by `DWMWA_CLOAKED`, the page of
+/// [`visible`]. Elsewhere, and where the system does not say, it is.
+#[cfg(target_os = "macos")]
+pub(crate) fn here(window: &Window) -> bool {
+    // SAFETY: a live window, asked on this, the main thread.
+    ns_window(window).is_none_or(|window| unsafe { window.isOnActiveSpace() })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn here(window: &Window) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let Some(hwnd) = hwnd(window) else {
+        return true;
+    };
+    let mut cloaked = 0_u32;
+    let size = size_of::<u32>() as u32;
+    // SAFETY: a window of this thread, and a local of the type and the size it states.
+    let read = unsafe {
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), size)
+    };
+    read != 0 || cloaked == 0
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn here(_: &Window) -> bool {
+    true
+}
+
+/// What the system tells `window` by in the stacking order ([`under`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn number(window: &Window) -> Option<isize> {
+    // SAFETY: a live window, asked on this, the main thread.
+    ns_window(window).map(|window| unsafe { window.windowNumber() })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn number(window: &Window) -> Option<isize> {
+    hwnd(window).map(|hwnd| hwnd as isize)
+}
+
+/// Linux has no Arrange: nothing to tell.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn number(_: &Window) -> Option<isize> {
+    None
+}
+
+/// Puts `window` right under the one of the number `top` ([`number`]) in the stacking order, above every
+/// other program's window under that one, without the focus: `orderWindow:relativeTo:` on macOS, on
+/// Windows `SetWindowPos`
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos>).
+#[cfg(target_os = "macos")]
+pub(crate) fn under(window: &Window, top: isize) {
+    use objc2_app_kit::NSWindowOrderingMode;
+    if let Some(window) = ns_window(window) {
+        // SAFETY: a live window, on this, the main thread; the system looks the number up.
+        unsafe { window.orderWindow_relativeTo(NSWindowOrderingMode::NSWindowBelow, top) };
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn under(window: &Window, top: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    let Some(window) = hwnd(window) else {
+        return;
+    };
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // SAFETY: a window of this thread; a wrong handle of the other the call only refuses.
+    if unsafe { SetWindowPos(window, top as _, 0, 0, 0, 0, flags) } == 0 {
+        tracing::info!("the system did not put the window under the one in front");
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn under(_: &Window, _: isize) {}
 
 /// The display's own name and its size in millimeters, where the system gives them.
 #[cfg(target_os = "macos")]
@@ -412,6 +580,14 @@ pub(crate) fn report(event_loop: &masonry_winit::winit::event_loop::ActiveEventL
 mod tests {
     use super::{Entered, Output, description, living, told};
 
+    /// a display without a maker's number has no model, so its name tells it apart.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_display_without_a_maker_has_no_model() {
+        assert_eq!(super::known([0, 0]), None);
+        assert_eq!(super::known([1552, 41_039]), Some([1552, 41_039]));
+    }
+
     /// the display of a window is its first output with data and alive, whatever stands
     /// before it; none where there is no such output, or where the list of displays lacks it.
     #[test]
@@ -458,7 +634,7 @@ mod tests {
             };
             description(
                 told(&output),
-                Some("winit's".to_string()),
+                (Some("winit's".to_string()), None),
                 [1920, 1080],
                 1.5,
             )

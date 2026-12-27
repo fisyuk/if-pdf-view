@@ -427,6 +427,15 @@ pub fn frame_said(held: &wire::Held, found: &Found) -> Option<Text> {
     }
 }
 
+/// What stands under the words that a frame found nothing: the layers off in its window, `off` of
+/// [`wire::Query::Layers`], for a code on one of them is not found. None with no layer off, and
+/// where those words do not stand.
+pub fn frame_layers_off(held: &wire::Held, found: &Found, off: usize) -> Option<Text> {
+    let read = held.state == wire::HeldState::Read;
+    let none = found.codes.is_empty() && found.unread.is_empty();
+    (read && none && off > 0).then(|| message("codes-layers-off", &[("n", off.to_string())]))
+}
+
 /// The frame's state in the status line, where the pop-ups are off.
 pub fn frame_status(held: &wire::Held, found: &Found) -> Option<Text> {
     match held.state {

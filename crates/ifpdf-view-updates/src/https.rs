@@ -220,8 +220,13 @@ fn read(
     }
 }
 
+/// A server's own fault (<https://www.rfc-editor.org/rfc/rfc9110#section-15.6>) may pass.
 fn status(status: u16) -> SourceError {
-    SourceError::Answer(format!("the status {status}"))
+    let text = format!("the status {status}");
+    match status {
+        500..=599 => SourceError::Unavailable(text),
+        _ => SourceError::Answer(text),
+    }
 }
 
 /// A request without an answer, by its kind alone: the text of the system or the library may name

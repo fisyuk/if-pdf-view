@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 use wire::{Answer, Failure, Query, Reach, Response};
 
 use super::ask::{Again, CodesAsk, FrameAt, Work};
-use super::guest::{BARCODE, BARCODES, CodeCopySettings, CodesHeld, FINDER, Kept, PopupSettings};
+use super::guest::{
+    BARCODE, BARCODES, BARCODES_COPY, BARCODES_POPUP, CodeCopySettings, CodesHeld, FINDER, Kept,
+    PopupSettings,
+};
 use super::read::{Due, Found, FoundCode, LOOKS, Look, PPI, PlateRead, RowKey};
 use super::records::{Beside, Record, Told};
 use super::section::readings;
@@ -438,15 +441,17 @@ impl<B: Beside> Frames<B> {
         }
     }
 
-    /// The open row by its number in `found` of `page`, and which of its codes was gone to.
+    /// The open row by its number in `found` of `page`, and which of its codes is shown: the one
+    /// gone to, the first where the row has fewer under these layers.
     pub fn open(&self, window: u64, page: usize, found: &Found) -> Option<(usize, usize)> {
         let window = self.windows.get(&window)?;
         let (_, open) = window.open.as_ref().filter(|(of, _)| *of == page)?;
-        let row = found.rows.iter().position(|row| {
+        let (row, of) = found.rows.iter().enumerate().find(|(_, row)| {
             let first = row.codes.first().and_then(|index| found.codes.get(*index));
             first.is_some_and(|code| code.key() == *open)
         })?;
-        Some((row, window.at))
+        let at = (window.at < of.codes.len()).then_some(window.at);
+        Some((row, at.unwrap_or(0)))
     }
 
     /// `barcodes.show` of the row `row`, from 1, of the list `found` of `page`: opens it and goes
@@ -459,13 +464,13 @@ impl<B: Beside> Frames<B> {
         found: &Found,
     ) -> Result<Response, Failure> {
         let codes = codes_of(found, row)?;
+        let shown = self.open(window, page, found);
         let window = self.window(window);
-        let open = codes.first().map(|first| (page, first.key()));
-        window.at = match window.open == open {
-            true => (window.at + 1) % codes.len(),
-            false => 0,
+        window.at = match shown {
+            Some((open, at)) if open + 1 == row => (at + 1) % codes.len(),
+            _ => 0,
         };
-        window.open = open;
+        window.open = codes.first().map(|first| (page, first.key()));
         let Some(code) = codes.get(window.at) else {
             return done();
         };
@@ -498,7 +503,7 @@ impl<B: Beside> Frames<B> {
         let shown = open.and_then(|(row, at)| (row + 1 == of.row).then_some(at));
         let at = (of.code).map_or(Some(shown.unwrap_or(0)), |code| code.checked_sub(1));
         let Some(FoundCode { code, .. }) = at.and_then(|at| codes.get(at)) else {
-            return Err(Failure::new("barcodes.row").arg("row", of.row));
+            return Err(code_past(BARCODES_COPY, codes.len()));
         };
         let text = readings(code).unwrap_or_else(|| code.text.clone());
         Ok(Response::Ran {
@@ -515,8 +520,7 @@ impl<B: Beside> Frames<B> {
         count: usize,
     ) -> Result<Response, Failure> {
         if of.code == 0 || of.code > count {
-            let error = Failure::new("command.settings").arg("key", "code");
-            return Err(error.arg("reason", format!("1–{count}")));
+            return Err(code_past(BARCODES_POPUP, count));
         }
         let popup = &mut self.window(window).popup;
         let index = of.code - 1;
@@ -548,6 +552,14 @@ impl<B: Beside> Frames<B> {
             popup: window.and_then(|of| of.popup),
         }
     }
+}
+
+/// A `code` of the command `id` that is not one of its `count`.
+fn code_past(id: &str, count: usize) -> Failure {
+    Failure::new("command.settings")
+        .arg("id", id)
+        .arg("key", "code")
+        .arg("reason", format!("code is 1–{count}"))
 }
 
 /// The codes of the row `row`, from 1, of a list.

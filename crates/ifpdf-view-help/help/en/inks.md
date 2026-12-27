@@ -14,7 +14,7 @@ The {panel:view.inks} section lists the document's inks in print order and sets 
 3. To show one ink alone, press the digit of its place in the list, {key:Digit1} to {key:Digit9} unless you changed those keys; {cmd:ink.all} brings all inks back, {cmd:ink.alone.next} and {cmd:ink.alone.previous} go one by one.
 4. Turn on **Show one ink in black** to see the one ink shown in grays, darker where there is more of it.
 5. Click an ink's swatch to open its picker: a display color in RGB or Lab, its kind, its opacity, its printing method and its place in the print order.
-6. Drag an ink up or down to change the print order; **Reset print order** brings back the document's order.
+6. Drag an ink up or down to change the print order; held near the upper or lower edge of the panel, it scrolls a long list. **Reset print order** brings back the document's order.
 
 ## Ink kinds
 
@@ -59,6 +59,8 @@ A method that is **Normal**, **Opaque** or **Semi-opaque** gives that kind to it
 ## Good to know
 
 - Nothing in the document changes: the colors, kinds, printing methods and order are those of the screen alone. The status line tells when the colors, kinds or order differ from the file; {panel:view.ink.details} marks a method you changed.
+- While the picker is open, the page shows the color, kind and opacity that **OK** would keep, also those a printing method or **Reset** brings. A new place in the print order shows only after **OK**.
+- While the page shows the marks or the simulation of a check, outlines or a seamless repeat, a change to or from **Technical** shows only after **OK**.
 - A method you choose for an ink lasts while the document is open; the list of methods is kept for the next launch.
 - An ink the current page does not use is marked **Not on page**.
 - Point at a long ink name to read it whole.

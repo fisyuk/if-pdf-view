@@ -2198,7 +2198,7 @@ impl Shell {
                 let opening = self.picker_openings;
                 if let Some(picker) = PickerState::open(&self.session, window, ink, *top, opening) {
                     self.session.trial_start(window, ink);
-                    self.session.trial_opacity(window, picker.trying());
+                    self.session.trial_value(window, picker.trying());
                     self.pickers.insert(window, picker);
                 }
             }
@@ -2299,9 +2299,9 @@ impl Shell {
         let mut tried = false;
         for (window, picker) in &mut self.pickers {
             changed |= picker.refresh(&self.session, *window);
-            tried |= self.session.trial_opacity(*window, picker.trying());
+            tried |= self.session.trial_value(*window, picker.trying());
         }
-        // Another number tried, or none where the extension of its field has stopped: the picture
+        // Another kind or number tried, or none where the extension of its field has stopped: the picture
         // is the next poll's, and no job is left to bring one.
         if tried {
             let asked = self.requests.len();
@@ -4266,6 +4266,7 @@ mod tests {
             name: name.to_string(),
             logical,
             reported: Some(reported),
+            model: None,
         }
     }
 

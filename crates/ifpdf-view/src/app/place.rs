@@ -3,7 +3,9 @@
 //! scale of its own display, a display's corner and size by that display's. So
 //! a place goes back to the system in points there, and in physical pixels elsewhere. There the
 //! system may also move a window just put by itself, so its place is [`Held`] for a moment. A new
-//! document window's size and place beside the front one: [`beside`].
+//! document window's size and place beside the front one: [`beside`]. The windows of Window ›
+//! Arrange: which take part, [`taking`], the cells they share the display by, [`tiled`], and
+//! which stands in which, [`seated`].
 
 use std::time::{Duration, Instant};
 
@@ -19,8 +21,8 @@ use crate::platform::display;
 /// (Windows, X11; Wayland tells no place).
 const POINTS: bool = cfg!(target_os = "macos");
 
-/// A display's corner and size.
-type Area = [[f64; 2]; 2];
+/// A display's corner and size, or a frame's.
+pub(super) type Area = [[f64; 2]; 2];
 
 /// A display as winit tells it.
 #[derive(Clone, Copy)]
@@ -152,24 +154,8 @@ fn stands_beside(
     let Some(kept) = front.position else {
         return (size, None);
     };
-    let own = front.scale.unwrap_or(1.0);
-    // The front's corner and center in the system's space, by the scale of its own.
-    let (corner, unit) = if points {
-        (kept.map(|v| f64::from(v) / own), 1.0)
-    } else {
-        (kept.map(f64::from), own)
-    };
-    let ([x, y], [across, down]) = (corner, rim);
-    let [width, height] = front.size;
-    let center_x = x + (width + across) * unit / 2.0;
-    let center_y = y + (height + down) * unit / 2.0;
-    let away = |screen: &&Screen| {
-        let [[left, top], [width, height]] = screen.area(points);
-        let off = |at: f64, start: f64, span: f64| (start - at).max(at - start - span).max(0.0);
-        off(center_x, left, width).hypot(off(center_y, top, height))
-    };
-    let nearest = (screens.iter()).min_by(|one, other| away(one).total_cmp(&away(other)));
-    let Some(screen) = nearest else {
+    let ([x, y], [across, down]) = (corner_of(kept, front, points), rim);
+    let Some(screen) = nearest(front, rim, screens, points) else {
         return (size, None);
     };
     let [[left, top], [room_x, room_y]] = screen.work(points);
@@ -199,6 +185,242 @@ fn stands_beside(
         &[OFFSET, 0.0],
     );
     ([width, height], (!fills).then_some([x, y]))
+}
+
+/// The corner `kept` of the window of `place` in the system's space, by the scale of its own.
+fn corner_of(kept: [i32; 2], place: &WindowPlace, points: bool) -> [f64; 2] {
+    let by = if points {
+        place.scale.unwrap_or(1.0)
+    } else {
+        1.0
+    };
+    kept.map(|v| f64::from(v) / by)
+}
+
+/// The display that holds the center of the window of `place`, whose frame is larger than its inside
+/// by `rim`, or is nearest to it; none where the window has no place.
+fn nearest<'a>(
+    place: &WindowPlace,
+    rim: [f64; 2],
+    screens: &'a [Screen],
+    points: bool,
+) -> Option<&'a Screen> {
+    let corner = corner_of(place.position?, place, points);
+    let unit = if points {
+        1.0
+    } else {
+        place.scale.unwrap_or(1.0)
+    };
+    let center = [
+        corner[0] + (place.size[0] + rim[0]) * unit / 2.0,
+        corner[1] + (place.size[1] + rim[1]) * unit / 2.0,
+    ];
+    let off = |at: f64, start: f64, span: f64| (start - at).max(at - start - span).max(0.0);
+    let away = |screen: &&Screen| {
+        let [start, span] = screen.area(points);
+        off(center[0], start[0], span[0]).hypot(off(center[1], start[1], span[1]))
+    };
+    (screens.iter()).min_by(|one, other| away(one).total_cmp(&away(other)))
+}
+
+/// The corner of the window of `place` in the system's space.
+pub(super) fn corner(place: &WindowPlace) -> Option<[f64; 2]> {
+    Some(corner_of(place.position?, place, POINTS))
+}
+
+/// The work area of the display that holds the center of `window`, which stands at `place`, or is
+/// nearest to it, and what a logical pixel is there in the units of the system's space.
+pub(super) fn room(window: &Window, place: &WindowPlace) -> Option<(Area, f64)> {
+    let outer = window.outer_size().to_logical::<f64>(window.scale_factor());
+    let inner = window.inner_size().to_logical::<f64>(window.scale_factor());
+    let rim = [outer.width - inner.width, outer.height - inner.height];
+    let screens = screens(window);
+    let screen = nearest(place, rim, &screens, POINTS)?;
+    Some((screen.work(POINTS), if POINTS { 1.0 } else { screen.scale }))
+}
+
+/// What the system puts around the inside of a window, in logical pixels.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Borders {
+    /// How much larger the frame a person sees is than the inside.
+    pub(super) rim: [f64; 2],
+    /// From the corner of that frame to the corner the system places the window by: on Windows it has
+    /// borders nobody sees.
+    from: [f64; 2],
+}
+
+impl Borders {
+    /// Those of `window` now.
+    pub(super) fn of(window: &Window) -> Option<Self> {
+        let scale = window.scale_factor();
+        let [left, top, right, bottom] = display::visible(window)?;
+        let unit = if POINTS { 1.0 } else { scale };
+        let inner = window.inner_size().to_logical::<f64>(scale);
+        let corner = corner(&place_of(window))?;
+        Some(Self {
+            rim: [
+                (right - left) / unit - inner.width,
+                (bottom - top) / unit - inner.height,
+            ],
+            from: [(corner[0] - left) / unit, (corner[1] - top) / unit],
+        })
+    }
+}
+
+/// Puts `window`, with these `borders`, so that a person sees it fill the cell `[at, size]`, on a
+/// display where a logical pixel is `unit`: the point it was put at. The point goes first, so that the
+/// size comes on that display, and once more after it: on macOS winit counts it by the height the
+/// frame has at that moment.
+fn put(window: &Window, [at, size]: Area, borders: &Borders, unit: f64) -> [f64; 2] {
+    let to = [
+        at[0] + borders.from[0] * unit,
+        at[1] + borders.from[1] * unit,
+    ];
+    window.set_outer_position(point(to));
+    let _ = window.request_inner_size(LogicalSize::new(
+        size[0] / unit - borders.rim[0],
+        size[1] / unit - borders.rim[1],
+    ));
+    window.set_outer_position(point(to));
+    to
+}
+
+/// Puts `window` into the `cell` ([`put`]), and again, twice at most, by its borders and its scale read
+/// anew where it is off by more than one unit: Windows gives a window another display's scale only once
+/// most of it is there, and other borders with it. The last point it was put at.
+pub(super) fn fill(window: &Window, cell: Area, borders: &Borders, unit: f64) -> [f64; 2] {
+    let mut at = put(window, cell, borders, unit);
+    for _ in 0..2 {
+        let Some([left, top, right, bottom]) = display::visible(window) else {
+            break;
+        };
+        let [corner, size] = cell;
+        let off = [
+            left - corner[0],
+            top - corner[1],
+            right - corner[0] - size[0],
+            bottom - corner[1] - size[1],
+        ];
+        if off.iter().all(|by| by.abs() <= 1.0) {
+            break;
+        }
+        tracing::info!(
+            ?cell,
+            ?off,
+            "an arranged window is off its place: put again"
+        );
+        let Some(borders) = Borders::of(window) else {
+            break;
+        };
+        let unit = if POINTS { 1.0 } else { window.scale_factor() };
+        at = put(window, cell, &borders, unit);
+    }
+    at
+}
+
+/// What a document window is to Window › Arrange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum State {
+    /// Seen now.
+    Here,
+    Minimized,
+    /// In full screen, or on another desktop of the system.
+    Elsewhere,
+}
+
+/// Which windows take part, by their `states`: those seen now; where these are fewer than two, the
+/// minimized ones too; none where there are still fewer than two.
+pub(super) fn taking(states: &[State]) -> Vec<usize> {
+    let of = |takes: &dyn Fn(State) -> bool| -> Vec<usize> {
+        (states.iter().enumerate())
+            .filter(|(_, state)| takes(**state))
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let here = of(&|state| state == State::Here);
+    if here.len() >= 2 {
+        return here;
+    }
+    let all = of(&|state| state != State::Elsewhere);
+    if all.len() >= 2 { all } else { Vec::new() }
+}
+
+/// An `[x, y]` with the shared axis first, or that back: `stacked`, rows are columns with the axes
+/// changed about.
+fn turned([x, y]: [f64; 2], stacked: bool) -> [f64; 2] {
+    if stacked { [y, x] } else { [x, y] }
+}
+
+/// `count` frames that share the area `work`: the columns, or if `stacked` the rows, each with its
+/// frames. As many columns as frames while each has the `least` width, else as many as fit, but not
+/// under two; the first ones take one frame more, and the frames of a column share its height. The
+/// `least` frame is taken in whole units, up: a part of one would end the last frame past the area.
+pub(super) fn tiled(count: usize, stacked: bool, work: Area, least: [f64; 2]) -> Vec<Vec<Area>> {
+    let [start, span] = work.map(|pair| turned(pair, stacked));
+    let least = turned(least, stacked).map(f64::ceil);
+    let columns = (2..=count).rev().find(|n| span[0] / *n as f64 >= least[0]);
+    let columns = columns.unwrap_or(2).min(count);
+    let shared = shares(columns, start[0], span[0], least[0]);
+    (shared.into_iter().enumerate())
+        .map(|(column, (left, width))| {
+            let holds = count / columns + usize::from(column < count % columns);
+            (shares(holds, start[1], span[1], least[1]).into_iter())
+                .map(|(top, height)| {
+                    [[left, top], [width, height]].map(|pair| turned(pair, stacked))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The start and the length of each of `count` parts of `span` from `start`: they meet, each edge
+/// one whole number for both neighbors, and fill it. Where a part would be under `least`, each is
+/// `least` long and they stand evenly, the last one's end at the end of `span`; all at `start` where
+/// even one is longer.
+fn shares(count: usize, start: f64, span: f64, least: f64) -> Vec<(f64, f64)> {
+    let end = start + span;
+    let apart = span / count.max(1) as f64;
+    if apart >= least {
+        let edge = |at: usize| match at {
+            0 => start,
+            at if at == count => end,
+            at => (start + apart * at as f64).round(),
+        };
+        return (0..count)
+            .map(|at| (edge(at), edge(at + 1) - edge(at)))
+            .collect();
+    }
+    let last = (end - least).max(start);
+    let step = (last - start) / count.saturating_sub(1).max(1) as f64;
+    let from = |at: usize| match at {
+        0 => start,
+        at if at + 1 == count => last,
+        at => (start + step * at as f64).round(),
+    };
+    (0..count).map(|at| (from(at), least)).collect()
+}
+
+/// The windows in the order of the cells of [`tiled`], column by column, by their `corners` in the
+/// order they were opened; `holds` is how many each column has. They go by their left edges and are
+/// dealt to the columns so, and inside a column by their tops; if `stacked`, the other way.
+pub(super) fn seated(corners: &[[f64; 2]], holds: &[usize], stacked: bool) -> Vec<usize> {
+    let mut order: Vec<(usize, [f64; 2])> = (corners.iter().enumerate())
+        .map(|(at, corner)| (at, turned(*corner, stacked)))
+        .collect();
+    // Stable sorts: the same corner twice stays in the order of opening.
+    order.sort_by(|(_, one), (_, other)| {
+        (one[0].total_cmp(&other[0])).then(one[1].total_cmp(&other[1]))
+    });
+    let mut rest = &mut order[..];
+    for &held in holds {
+        let held = held.min(rest.len());
+        let (column, others) = std::mem::take(&mut rest).split_at_mut(held);
+        column.sort_by(|(_, one), (_, other)| {
+            (one[1].total_cmp(&other[1])).then(one[0].total_cmp(&other[0]))
+        });
+        rest = others;
+    }
+    order.into_iter().map(|(at, _)| at).collect()
 }
 
 /// How long after the first put a place is held, and the front window of a restart in front.
@@ -348,7 +570,9 @@ mod tests {
 
     use ifpdf_view_commands::reopen::WindowPlace;
 
-    use super::{Held, Screen, Step, back_to, stands_beside};
+    use super::{
+        Area, Held, LEAST, Screen, State, Step, back_to, seated, stands_beside, taking, tiled,
+    };
 
     /// A display given in the system's points, told as winit tells it on macOS.
     fn screen(corner: [i32; 2], size: [u32; 2], scale: u32, main: bool) -> Screen {
@@ -528,7 +752,7 @@ mod tests {
                 "an area too low for the least size",
                 &one([0.0, 30.0, 0.0, 400.0]),
                 front([100, 60], small),
-                [800.0, 480.0],
+                [800.0, LEAST.height],
                 Some([140.0, 30.0]),
             ),
             (
@@ -587,6 +811,145 @@ mod tests {
         }];
         let new = stands_beside(&front([100, 60], [800.0, 750.0]), RIM, &pixels, false);
         assert_eq!(new, ([800.0, 671.0], Some([280.0, 60.0])));
+    }
+
+    /// the cells of `count` windows in a work area, by its shape and the least frame.
+    #[test]
+    fn windows_share_the_work_area() {
+        const LEAST: [f64; 2] = [636.0, 468.0];
+        let work: Area = [[0.0, 30.0], [1281.0, 699.0]];
+        let wide: Area = [[0.0, 0.0], [1920.0, 1160.0]];
+        let half = wide[1][1] / 2.0;
+        type Row<'a> = (&'a str, usize, bool, Area, Vec<Vec<Area>>);
+        let rows: [Row<'_>; 7] = [
+            (
+                "two, the width odd",
+                2,
+                false,
+                work,
+                vec![
+                    vec![[[0.0, 30.0], [641.0, 699.0]]],
+                    vec![[[641.0, 30.0], [640.0, 699.0]]],
+                ],
+            ),
+            (
+                "two stacked, the height odd",
+                2,
+                true,
+                [[0.0, 30.0], [1280.0, 1001.0]],
+                vec![
+                    vec![[[0.0, 30.0], [1280.0, 501.0]]],
+                    vec![[[0.0, 531.0], [1280.0, 500.0]]],
+                ],
+            ),
+            (
+                "three where three fit",
+                3,
+                false,
+                wide,
+                [0.0, 640.0, 1280.0]
+                    .map(|left| vec![[[left, 0.0], [640.0, 1160.0]]])
+                    .to_vec(),
+            ),
+            (
+                "five where three columns fit",
+                5,
+                false,
+                wide,
+                vec![
+                    vec![[[0.0, 0.0], [640.0, half]], [[0.0, half], [640.0, half]]],
+                    vec![
+                        [[640.0, 0.0], [640.0, half]],
+                        [[640.0, half], [640.0, half]],
+                    ],
+                    vec![[[1280.0, 0.0], [640.0, 1160.0]]],
+                ],
+            ),
+            (
+                "two where two do not fit",
+                2,
+                false,
+                [[0.0, 30.0], [1000.0, 699.0]],
+                vec![
+                    vec![[[0.0, 30.0], [636.0, 699.0]]],
+                    vec![[[364.0, 30.0], [636.0, 699.0]]],
+                ],
+            ),
+            (
+                "an area smaller than one",
+                2,
+                false,
+                [[0.0, 30.0], [600.0, 400.0]],
+                vec![vec![[[0.0, 30.0], LEAST]]; 2],
+            ),
+            (
+                "a display to the left",
+                2,
+                false,
+                [[-1920.0, -300.0], [1920.0, 1080.0]],
+                vec![
+                    vec![[[-1920.0, -300.0], [960.0, 1080.0]]],
+                    vec![[[-960.0, -300.0], [960.0, 1080.0]]],
+                ],
+            ),
+        ];
+        for (row, count, stacked, work, cells) in rows {
+            assert_eq!(tiled(count, stacked, work, LEAST), cells, "{row}");
+        }
+        // The least frame at 150 %, (643 + 1.33) × 1.5 wide: the corner goes to the system in whole
+        // pixels, and the last frame still ends at the area's edge.
+        let cells = tiled(2, false, wide, [966.5, 662.0]);
+        assert_eq!(
+            cells[1],
+            [[[953.0, 0.0], [967.0, 1160.0]]],
+            "a least of a part"
+        );
+    }
+
+    /// which windows take part, and which goes into which cell.
+    #[test]
+    fn windows_go_by_their_places() {
+        use State::{Elsewhere, Here, Minimized};
+        assert_eq!(taking(&[Here, Minimized, Here]), [0, 2]);
+        assert_eq!(taking(&[Minimized, Here]), [0, 1]);
+        assert!(taking(&[Here, Elsewhere]).is_empty());
+
+        // Opened in one order, standing in the other; the same corner twice.
+        assert_eq!(
+            seated(&[[700.0, 30.0], [0.0, 30.0]], &[1, 1], false),
+            [1, 0]
+        );
+        assert_eq!(seated(&[[0.0, 30.0], [0.0, 30.0]], &[1, 1], false), [0, 1]);
+
+        for stacked in [false, true] {
+            // Five in three columns, or three rows, of 2, 2 and 1.
+            let work = if stacked {
+                [[0.0, 0.0], [1160.0, 1920.0]]
+            } else {
+                [[0.0, 0.0], [1920.0, 1160.0]]
+            };
+            let least = if stacked {
+                [468.0, 636.0]
+            } else {
+                [636.0, 468.0]
+            };
+            let cells = tiled(5, stacked, work, least);
+            let holds: Vec<usize> = cells.iter().map(Vec::len).collect();
+            assert_eq!(holds, [2, 2, 1]);
+            let corners: Vec<[f64; 2]> = cells.iter().flatten().map(|cell| cell[0]).collect();
+            assert_eq!(seated(&corners, &holds, stacked), [0, 1, 2, 3, 4]);
+            // The first one dragged a little across the columns.
+            let along = usize::from(stacked);
+            let mut dragged = corners.clone();
+            dragged[0][along] += 5.0;
+            assert_eq!(seated(&dragged, &holds, stacked), [0, 1, 2, 3, 4]);
+            // The first ones of two columns changed about by hand.
+            let mut changed = corners.clone();
+            changed.swap(0, 2);
+            changed[0][along] += 5.0;
+            changed[2][along] += 5.0;
+            assert_eq!(seated(&changed, &holds, stacked), [2, 1, 0, 3, 4]);
+        }
     }
 
     const ASKED: [f64; 2] = [906.0, 102.0];

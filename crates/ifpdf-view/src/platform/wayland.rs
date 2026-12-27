@@ -44,8 +44,11 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use smithay_client_toolkit::activation::ActivationState;
 use smithay_client_toolkit::compositor::SurfaceData;
-use smithay_client_toolkit::globals::GlobalData;
+use smithay_client_toolkit::globals::{GlobalData, ProvidesBoundGlobal as _};
 use smithay_client_toolkit::output::OutputData;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
+    self, XdgActivationTokenV1,
+};
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::{
     self, XdgActivationV1,
 };
@@ -117,6 +120,8 @@ enum Ask {
     Paste(WindowId, WidgetId),
     /// Bring the window to the front by the right the desktop gave with this token.
     Activate(WindowId, String),
+    /// Bring the second window to the front, by the person's act in the first.
+    Front(WindowId, WindowId),
 }
 
 /// The worker of the drops and the clipboard, seen from the interface thread; dropping it ends the
@@ -189,6 +194,15 @@ impl Drops {
     /// what a token no longer good does is the compositor's.
     pub(crate) fn activate(&self, window: WindowId, token: String) {
         if !self.ask(Ask::Activate(window, token)) {
+            tracing::info!("no worker to bring the window to the front");
+        }
+    }
+
+    /// Brings `window` to the front with the focus by a token asked for the person's last act in the
+    /// window `from`: the toolkit asks for one without the act, and GNOME then only says that the
+    /// window is ready.
+    pub(crate) fn front(&self, from: WindowId, window: WindowId) {
+        if !self.ask(Ask::Front(from, window)) {
             tracing::info!("no worker to bring the window to the front");
         }
     }
@@ -440,6 +454,7 @@ impl Worker {
                     Ask::Copy(window, text) => self.copy(window, text, &handle),
                     Ask::Paste(window, widget) => self.paste(connection, window, widget),
                     Ask::Activate(window, token) => self.activate(connection, window, token),
+                    Ask::Front(from, window) => self.front(connection, (from, window), &handle),
                 }
             }
             self.judge();
@@ -571,6 +586,37 @@ impl Worker {
             seat,
             serial,
         });
+    }
+
+    /// Asks for the token that brings `window` to the front, for the act in the window `from`; it
+    /// comes to the dispatch of `XdgActivationTokenV1`.
+    fn front(
+        &self,
+        connection: &Connection,
+        (from, window): (WindowId, WindowId),
+        handle: &QueueHandle<Worker>,
+    ) {
+        let activation = (self.activation.as_ref()).and_then(|state| state.bound_global().ok());
+        let Some(activation) = activation else {
+            tracing::info!("the compositor activates no window");
+            return;
+        };
+        let token = activation.get_activation_token(handle, window);
+        let used = (self.seats.iter()).find(|seat| Some(seat.name) == self.used);
+        if let Some((seat, serial)) = used.and_then(|seat| Some((seat, seat.serial?))) {
+            token.set_serial(serial, &seat.seat);
+        }
+        // Held through the request, as in `activate`.
+        let surfaces = locked(&self.surfaces);
+        let bound = (surfaces.iter())
+            .flat_map(|surfaces| surfaces.values())
+            .find(|bound| bound.window == from);
+        let surface = bound.map(|bound| WlSurface::from_id(connection, bound.surface.clone()));
+        if let Some(Ok(surface)) = surface {
+            token.set_surface(&surface);
+        }
+        token.commit();
+        flush(connection);
     }
 
     /// Brings a window that is there to the front by `token`.
@@ -1112,6 +1158,23 @@ fn flush(connection: &Connection) {
         && !would_block(&error)
     {
         tracing::warn!(%error, "the drop worker's flush failed");
+    }
+}
+
+/// The token asked for the window has come (`Worker::front`).
+impl Dispatch<XdgActivationTokenV1, WindowId> for Worker {
+    fn event(
+        worker: &mut Worker,
+        asked: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        &window: &WindowId,
+        connection: &Connection,
+        _: &QueueHandle<Worker>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            asked.destroy();
+            worker.activate(connection, window, token);
+        }
     }
 }
 

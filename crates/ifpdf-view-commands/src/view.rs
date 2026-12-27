@@ -1270,19 +1270,27 @@ impl View {
 
     /// What the page would show after OK of the trial in the open picker,
     /// and whether the ink tried has a shade then: a copy of the window's inks
-    /// with the number tried set as its effect sets it, then the color as its command does. None
+    /// with the kind and percent tried set as the user's own, then the color as its command does. None
     /// without a trial.
     pub(crate) fn tried_inks(&self) -> Option<(ShownInks, bool)> {
         let trial = self.trial.as_ref()?;
         let mut inks = std::borrow::Cow::Borrowed(&self.inks);
-        if trial.opacity.is_some() {
-            inks.to_mut().set_opacity(&trial.ink, trial.opacity);
+        if let Some(value) = trial.value {
+            inks.to_mut().try_value(&trial.ink, value);
         }
         if let Some(color) = trial.color {
             crate::inks::set_color(inks.to_mut(), trial.ink.clone(), color);
         }
         let shaded = inks.shade_shown(&trial.ink, inks.overlay).is_some();
         Some((self.shown_of(&inks, inks.overlay), shaded))
+    }
+
+    /// Whether the page may show `ink` with the kind `kind` before OK: a
+    /// treatment and [`View::printing`] are made of the inks in force and leave the Technical ones
+    /// out, so there a pick that makes the ink Technical, or takes that from it, waits.
+    pub(crate) fn may_try(&self, ink: &str, kind: InkKind) -> bool {
+        let technical = |kind| kind == InkKind::Technical;
+        self.treatment.is_none() || technical(kind) == technical(self.inks.kind(ink))
     }
 
     /// The inks that judge a place empty under Overhang: the

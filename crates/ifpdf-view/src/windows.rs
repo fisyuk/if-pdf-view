@@ -184,7 +184,6 @@ impl<W: Copy + Eq> Windows<W> {
     }
 
     /// The window with the focus.
-    #[cfg(target_os = "linux")]
     pub(crate) fn focused(&self) -> Option<W> {
         self.focused
     }

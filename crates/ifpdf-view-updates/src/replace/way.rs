@@ -27,7 +27,10 @@ pub enum Way {
 /// Why a copy cannot replace itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// macOS: it runs from the disk image, or from where the system put it aside.
+    /// macOS: the system runs it from a folder of its own (App Translocation), for it came as a
+    /// download and was not moved since.
+    Moved,
+    /// macOS: it runs from the disk image.
     Image,
     /// macOS: it carries the label of a download.
     Download,
@@ -56,6 +59,9 @@ pub fn way(own: &Own<'_>, of: &Description, os: &dyn Os) -> Way {
     let Some(place) = place(system, own.file) else {
         return Way::ByHand(None);
     };
+    if system == System::MacosUniversal && place.iter().any(|part| part == "AppTranslocation") {
+        return Way::ByHand(Some(Reason::Moved));
+    }
     if system == System::MacosUniversal && on_an_image(&place) {
         return Way::ByHand(Some(Reason::Image));
     }
@@ -128,16 +134,17 @@ fn same_owner(_file: &File, _place: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Whether the bundle runs from a volume that cannot be written, or from the folder macOS runs a
-/// labeled copy from (App Translocation).
+/// Whether the bundle runs from a volume that cannot be written.
 fn on_an_image(place: &Path) -> bool {
-    let aside = place.iter().any(|part| part == "AppTranslocation");
     #[cfg(unix)]
     let fixed = rustix::fs::statvfs(place)
         .is_ok_and(|disk| disk.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY));
     #[cfg(not(unix))]
-    let fixed = false;
-    aside || fixed
+    let fixed = {
+        let _ = place;
+        false
+    };
+    fixed
 }
 
 /// Whether `place` carries the label of a download.

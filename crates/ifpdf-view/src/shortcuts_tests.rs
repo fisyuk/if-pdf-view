@@ -212,7 +212,8 @@ fn beyond(mut all: Vec<String>, known: &[String]) -> Vec<String> {
 fn every_place_asks_the_map() {
     let (mut bench, _file) = inks_bench(1200, 750);
     let window = bench.window;
-    // Every row that macOS has stands there too, Minimize among those that can be changed.
+    // Every row that macOS has, but Arrange's two, which have no key, stands there too, Minimize
+    // among those that can be changed.
     bench.shell.session_mut().set_platform(Platform::Linux);
     let rows = bench.session().shortcuts().rows().to_vec();
     for row in rows.iter().filter(|row| row.fixed.is_none()) {

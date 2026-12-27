@@ -387,8 +387,13 @@ impl Mark {
 /// one that ends after the update would have them, or the new version would end before its mark.
 pub fn under_way(state: &Path, build: Option<&Build>) -> bool {
     let listed = std::fs::metadata(state.join(REOPEN)).is_ok_and(|list| list.len() > 0);
-    let wanted = || Mark::for_build(state, build?.clone());
-    listed || wanted().is_some_and(|mark| !mark.is_answered(state))
+    listed || build.is_some_and(|build| helper_waits(state, build))
+}
+
+/// Whether a helper waits, by the state folder `state`, for a start of the build `build`, which has
+/// not answered yet.
+pub fn helper_waits(state: &Path, build: &Build) -> bool {
+    Mark::for_build(state, build.clone()).is_some_and(|mark| !mark.is_answered(state))
 }
 
 /// Whether the last installation failed and nobody has been told: only a program's own start tells

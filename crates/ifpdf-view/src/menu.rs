@@ -380,6 +380,25 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
             .collect(),
     };
     add(MenuId::View, SMOOTHING_GROUP, 2, smoothing);
+    // the submenu Arrange, after New Window. By `platform`, for one session makes the menus
+    // of three systems: on Linux there is none.
+    if platform != Platform::Linux {
+        let row = |title: &str, id: &str| Item::Run {
+            title: text(&TextKey::message(title)),
+            run: Invocation::bare(id),
+            chord: keys.of_command(id),
+            checked: None,
+            enabled: session.command_available(window, id),
+        };
+        let arrange = Item::Submenu {
+            title: text(&TextKey::message("menu-arrange")),
+            items: vec![
+                row("menu-arrange-side", "window.arrange.side"),
+                row("menu-arrange-stacked", "window.arrange.stacked"),
+            ],
+        };
+        add(MenuId::Window, 0, 2, arrange);
+    }
     // Open Recent after Open…, the newest first, then Clear Menu; none listed, no
     // submenu.
     let recent = session.recent();
@@ -980,11 +999,16 @@ mod tests {
             assert_eq!(first.as_deref(), Some("Minimize"));
         }
 
+
         let windows = model(&shell, w, Platform::Windows);
         let linux = model(&shell, w, Platform::Linux);
-        for id in [View, Window] {
-            assert_eq!(menu(&windows, id), menu(&linux, id), "{id:?}");
-        }
+        let mut window = menu(&windows, Window).items.clone();
+        let of = window.iter().position(|item| line(item) == "Arrange ›");
+        let of = of.expect("Arrange is in Windows' Window menu");
+        assert_eq!(line(&window[of - 1]), "New Window");
+        window.remove(of);
+        assert_eq!(window, menu(&linux, Window).items);
+        assert_eq!(menu(&windows, View), menu(&linux, View));
 
         let linux = model(&shell, w, Platform::Linux);
         assert_eq!(
@@ -1866,6 +1890,65 @@ mod tests {
         assert_eq!(of(&shell, first), left);
         shell.menu(second, row);
         assert_eq!(shell.take_requests(), [], "no such window any more");
+    }
+
+    /// Window › Arrange on macOS and Windows: dimmed with one document window, with two
+    /// each row asks for its own arrangement from the window it was run in. On Linux there is no such
+    /// submenu, whatever system the session is on; a session on Linux offers neither command, lists
+    /// neither in the help and refuses the run.
+    #[test]
+    fn arrange_is_in_the_window_menu_but_on_linux() {
+        let rows = |shell: &Shell, window, platform| {
+            let menus = model(shell, window, platform);
+            let items = menu(&menus, MenuId::Window).items.clone();
+            items.into_iter().find_map(|item| match item {
+                Item::Submenu { title, items } if title == "Arrange" => Some(items),
+                _ => None,
+            })
+        };
+        // The host's system must not matter to `model`; the refusals below set their own.
+        let (mut shell, first) = shell();
+        shell.session_mut().set_platform(Platform::MacOs);
+        let of = |shell: &Shell, window, platform| {
+            let rows = rows(shell, window, platform).expect("the submenu");
+            let rows = rows.into_iter().map(|row| match row {
+                Item::Run {
+                    title,
+                    run,
+                    enabled,
+                    ..
+                } => (title, run, enabled),
+                other => panic!("{other:?}"),
+            });
+            rows.collect::<Vec<_>>()
+        };
+        for platform in [Platform::MacOs, Platform::Windows] {
+            let dimmed = of(&shell, first, platform);
+            assert_eq!(dimmed.len(), 2);
+            assert!(dimmed.iter().all(|(_, _, enabled)| !enabled));
+        }
+        let second = shell.open_window();
+        for platform in [Platform::MacOs, Platform::Windows] {
+            for (row, title, stacked) in [(0, "Side by Side", false), (1, "Stacked", true)] {
+                let (shown, run, enabled) = of(&shell, second, platform).swap_remove(row);
+                assert_eq!((shown.as_str(), enabled), (title, true), "{platform:?}");
+                shell.take_requests();
+                shell.menu(second, run);
+                let window = second;
+                let asked = [WindowRequest::Arrange { window, stacked }];
+                assert_eq!(shell.take_requests(), asked, "{platform:?}, {title}");
+            }
+        }
+        let runs = of(&shell, second, Platform::Windows);
+        assert_eq!(rows(&shell, second, Platform::Linux), None);
+
+        shell.session_mut().set_platform(Platform::Linux);
+        for (_, run, _) in runs {
+            assert!(!shell.session().offers(&run.id), "{}", run.id);
+            assert!(!shell.session().offer().lists(&run.id), "{}", run.id);
+            shell.menu(second, run);
+            assert_eq!(shell.take_requests(), [], "refused");
+        }
     }
 
     /// At most nine windows are listed, in the order they were opened, the menu's own always one.

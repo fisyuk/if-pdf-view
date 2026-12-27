@@ -11,7 +11,9 @@ use ifpdf_view_commands::updates::{
     Checks, UPDATE_CANCEL, UPDATE_CHECK, UPDATE_CHECKS, UPDATE_DOWNLOAD, UPDATE_INSTALL,
     UPDATE_PAUSE, UpdateState, UpdateStep,
 };
-use ifpdf_view_commands::{Error, Invocation, Language, Registrar, Session, TextKey, Texts};
+use ifpdf_view_commands::{
+    Error, Invocation, Language, Platform, Registrar, Session, TextKey, Texts,
+};
 use ifpdf_view_help::parse_entry;
 use ifpdf_view_updates::replace::{Reason, Way};
 use masonry::accesskit::{Live, Node, Role};
@@ -255,6 +257,14 @@ fn model(
         })
     };
 
+    // The source's button, when the program has its command.
+    let of_source = |command: Option<&str>| {
+        let mut specs = registrar.registry().specs();
+        let spec = specs.find(|spec| Some(spec.id.as_str()) == command)?;
+        let title = say.key(&TextKey::command_title(spec.id), &[]);
+        Some((title, bare(spec.id)))
+    };
+
     let mut spoken = None;
     let (lines, buttons) = match session.update_state() {
         UpdateState::Question => {
@@ -335,13 +345,7 @@ fn model(
             };
             lines.push(Line::Note(words.clone()));
             let mut buttons = vec![later, button("update-again", again(*step))];
-            // The source's button, when the program has its command.
-            let mut specs = registrar.registry().specs();
-            let spec = specs.find(|spec| Some(spec.id.as_str()) == command.as_deref());
-            buttons.extend(spec.map(|spec| {
-                let title = say.key(&TextKey::command_title(spec.id), &[]);
-                (title, bare(spec.id))
-            }));
+            buttons.extend(of_source(command.as_deref()));
             (lines, buttons)
         }
         UpdateState::Downloading => {
@@ -371,9 +375,14 @@ fn model(
             let on = button("update-continue", bare(UPDATE_DOWNLOAD));
             (lines, vec![cancel, on])
         }
-        UpdateState::Broken { at } => {
+        UpdateState::Broken { at, refused } => {
             let mut lines = coming();
-            let wait = say.with("update-broken", "number", seconds(*at, now));
+            let key = if *refused {
+                "update-unavailable"
+            } else {
+                "update-broken"
+            };
+            let wait = say.with(key, "number", seconds(*at, now));
             // The words before the seconds alone.
             spoken = wait.split_once('.').map(|(broken, _)| format!("{broken}."));
             lines.push(Line::Text(wait));
@@ -411,9 +420,14 @@ fn model(
                     say.error(why)
                 ))
             }));
+            let asked = session.update_asked();
+            lines.extend(asked.map(|(text, _)| Line::Note(text.to_string())));
+            let of_source = asked.and_then(|(_, command)| of_source(command));
             let mut buttons = vec![later];
             match copy {
                 _ if itself => {}
+                // The row has no room for both, and the last button opens the package.
+                _ if of_source.is_some() => {}
                 Some(copy) => buttons.push(copy),
                 None => package(&mut buttons),
             }
@@ -421,6 +435,7 @@ fn model(
                 true => "update-restart",
                 false => "update-install",
             };
+            buttons.extend(of_source);
             buttons.push(install(press, json!({})));
             (lines, buttons)
         }
@@ -512,12 +527,31 @@ fn model(
             (vec![text("update-unknown")], vec![close, now])
         }
     };
-    with(lines, buttons, spoken)
+    let out = |asked: &Asked| [Asked::Close, bare(UPDATE_CANCEL)].contains(asked);
+    let row = row(buttons, session.shortcuts().platform(), out);
+    with(lines, row, spoken)
+}
+
+/// The row of `buttons` in the platform's order. Theirs is that of macOS and GNOME, the act last; on
+/// Windows it stands first, and the way `out` without an act last
+/// (<https://learn.microsoft.com/en-us/windows/win32/uxguide/win-dialog-box>, "Present the
+/// commit buttons in the following order").
+pub(crate) fn row(
+    mut buttons: Vec<(String, Asked)>,
+    platform: Platform,
+    out: impl Fn(&Asked) -> bool,
+) -> Vec<(String, Asked)> {
+    if platform == Platform::Windows {
+        buttons.reverse();
+        buttons.sort_by_key(|(_, asked)| out(asked));
+    }
+    buttons
 }
 
 /// Why a copy cannot replace itself, by its message.
 fn hand(reason: Reason) -> &'static str {
     match reason {
+        Reason::Moved => "update-hand-moved",
         Reason::Image => "update-hand-image",
         Reason::Download => "update-hand-download",
         Reason::Network => "update-hand-network",
@@ -621,7 +655,7 @@ pub(crate) fn refresh(
 ) {
     let model = model(of, running, &mut state.news, now);
     state.second = match of.0.update_state() {
-        UpdateState::Broken { at } if *at > now => {
+        UpdateState::Broken { at, .. } if *at > now => {
             let whole = Duration::from_secs(seconds(*at, now).saturating_sub(1));
             at.checked_sub(whole)
         }

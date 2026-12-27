@@ -26,6 +26,10 @@ pub const MINIMIZE: CommandId = CommandId::new("window.minimize");
 pub const CLOSE_WINDOW: CommandId = CommandId::new("window.close");
 /// A document window brought to the front: the rows of the Window menu's open windows.
 pub const WINDOW_FRONT: CommandId = CommandId::new("window.front");
+/// The document windows side by side, or one above the other: Window › Arrange. In no list
+/// and no menu on Linux ([`Session::offers`](crate::Session::offers)).
+pub(crate) const ARRANGE_SIDE: CommandId = CommandId::new("window.arrange.side");
+pub(crate) const ARRANGE_STACKED: CommandId = CommandId::new("window.arrange.stacked");
 pub const ABOUT: CommandId = CommandId::new("help.about");
 /// The Help window at a page, or at what the window works with.
 pub const HELP_SHOW: CommandId = CommandId::new("help.show");
@@ -87,6 +91,16 @@ impl Extension for ViewWithout {
                 .menu(MenuPlace::new(MenuId::Window, 0, 1))
                 .chord(Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::N)),
             request: |_| Ok(WindowRequest::NewWindow),
+        })?;
+        // Their rows are a submenu, which the Window makes. No MCP tool: a window means nothing
+        // to an MCP client.
+        r.command(Request {
+            spec: Spec::new(ARRANGE_SIDE),
+            request: |window| arrange(window, ARRANGE_SIDE, false),
+        })?;
+        r.command(Request {
+            spec: Spec::new(ARRANGE_STACKED),
+            request: |window| arrange(window, ARRANGE_STACKED, true),
         })?;
         r.command(Request {
             spec: Spec::new(CLOSE_WINDOW)
@@ -428,6 +442,14 @@ impl Command for BringToFront {
         }
         cx.request(WindowRequest::Front(window));
         Ok(NoOutput {})
+    }
+}
+
+/// What `id`, one of the two of Window › Arrange, asks of the Window.
+fn arrange(window: Option<WindowId>, id: CommandId, stacked: bool) -> Result<WindowRequest, Error> {
+    match window {
+        Some(window) => Ok(WindowRequest::Arrange { window, stacked }),
+        None => Err(Error::new("command.window").arg("id", id.as_str())),
     }
 }
 

@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ifpdf_view_document::testing::inks_pdf;
-use ifpdf_view_drawing::PageBoxes;
 use ifpdf_view_drawing::testing::{page_inks, value};
+use ifpdf_view_drawing::{LayerChoice, PageBoxes};
 use ifpdf_view_qc::{Reading, percent};
 use serde_json::{Value, json};
 
@@ -954,6 +954,16 @@ fn the_shifted_points(bench: &mut Bench, stub: &Stub) {
     assert!(first[3].1["Cyan"] == 0 || first[3].1["Magenta"] == 0);
     let says = "Inks shifted, as on the screen".to_string();
     assert!(boxed(bench).contains(&says), "{:?}", boxed(bench));
+    // the state alone, with no picture asked: the file has no layers to switch.
+    let switched = "Layers not as printed".to_string();
+    let switch = |bench: &mut Bench, choice: LayerChoice| {
+        let view = bench.session.views.get_mut(&w).expect("the window");
+        view.layers.choice = choice;
+    };
+    switch(bench, LayerChoice::States(Vec::new()));
+    assert_eq!(boxed(bench)[..2], [says, switched.clone()]);
+    switch(bench, LayerChoice::Document);
+    assert!(!boxed(bench).contains(&switched));
     carry(bench, points[1]);
     let Live::Ready(carried) = live(bench) else {
         panic!("the tiles are held");
@@ -986,6 +996,10 @@ fn the_shifted_points(bench: &mut Bench, stub: &Stub) {
     assert_eq!(of_file[0].0, 300, "at the measurement resolution");
     let says = "In the file, not on the print".to_string();
     assert!(boxed(bench).contains(&says), "{:?}", boxed(bench));
+    switch(bench, LayerChoice::States(Vec::new()));
+    let lines = boxed(bench);
+    assert_eq!(lines[lines.len() - 2..], [says, switched]);
+    switch(bench, LayerChoice::Document);
     let generation = bench.session.views[&w].meter_generation;
     bench.run("misregistration.again", json!({}));
     bench.drain(stub);

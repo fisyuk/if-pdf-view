@@ -8,6 +8,7 @@ use ifpdf_view_document::testing::pages_pdf;
 use masonry::kurbo::{Point, Rect, Vec2};
 use serde_json::json;
 
+use crate::app::LEAST;
 use crate::frame::tests::tooltip;
 use crate::frame::{CENTER, NOTICE, OPTIONS, OPTIONS_ROW, ZOOM};
 use crate::testing::{self, Bench, rect};
@@ -220,8 +221,9 @@ fn a_text_half_typed_holds_a_version_back() {
 #[test]
 fn pictures_of_the_strip() {
     let file = File::new("pictures", 1);
+    let least = (LEAST.width as u32, LEAST.height as u32);
     for language in ["en", "ru"] {
-        for (name, size) in [("wide", (1000, 600)), ("narrow", (720, 480))] {
+        for (name, size) in [("wide", (1000, 600)), ("narrow", least)] {
             file.save(1);
             let mut bench = shows(&file, size);
             bench.run("app.language", json!({ "language": language }));

@@ -1,11 +1,12 @@
 //! The color picker's state, the Window's, not the session's:
 //! the ink, its current color, the new color with its hue, saturation and value, the fields'
-//! model and texts, whether anything changed since it opened. Each change tries the color OK
-//! would set; OK gives its one command, Cancel none. No toolkit
+//! model and texts, whether anything changed since it opened. Each change tries what OK would leave:
+//! the color, the kind and the percent;
+//! OK gives its one command, Cancel none. No toolkit
 //! here: the widget (`widgets/picker.rs`) sends [`PickerInput`]s and draws [`PickerShown`].
 //! the pending kind with its list, open or closed, and
-//! the pending place in the print order; both apply at OK, the kind first, then the color, then
-//! the place. the substrate's picker, its pending
+//! the pending place in the print order, which is not tried; both apply at OK, the kind first, then
+//! the color, then the place. the substrate's picker, its pending
 //! kind of the three and its color, applied at OK only.
 //! the pending printing method with its list, which may bring
 //! the pending kind; OK applies the method, then the kind, the color and the place.
@@ -303,6 +304,8 @@ pub(crate) struct PickerState {
     /// The substrate's picker: the substrate when it opened.
     substrate: Option<ViewSubstrate>,
     number: Number,
+    /// What the page tries ([`PickerState::trying`]), of the last refresh.
+    tried: Option<(InkKind, u8)>,
 }
 
 /// The sRGB of a hue (degrees), saturation and value, each channel rounded.
@@ -407,6 +410,7 @@ impl PickerState {
             choices: Vec::new(),
             substrate: None,
             number: Number::default(),
+            tried: None,
         };
         match display {
             Some(DisplayColor::Lab { lab, .. }) => picker.shown.fields = lab.map(one_decimal),
@@ -465,7 +469,7 @@ impl PickerState {
             Some(Sent::Percent(percent)) => Some((InkKind::Opaque, opacity_at(percent))),
             None => inks.user_value(ink),
         };
-        let (percent, source, opacity) = inks.value_after(ink, pending.as_ref(), after);
+        let (value, percent, source, opacity) = inks.value_after(ink, pending.as_ref(), after);
         let of_kind = source_words(source, opacity);
         let number = semi.then_some(percent);
         self.shown.opacity = (inks.overlay() == Overlay::Simulation).then_some(number);
@@ -475,6 +479,8 @@ impl PickerState {
             invalid: wrong.is_some(),
             tip: field.tip.clone(),
         });
+        let other = value != inks.value(ink, inks.overlay());
+        self.tried = (self.shown.entry.is_some() || other).then_some(value);
         let file = inks.file_method(ink);
         let of_method = match (pending == file, &file) {
             (true, Some(_)) => ValueSource::File,
@@ -555,7 +561,7 @@ impl PickerState {
             .then(|| inks.user_value(ink))
             .flatten();
         let has = own.is_some() || under == semi;
-        let below = || has.then(|| inks.value_after(ink, method.as_ref(), own).0);
+        let below = || has.then(|| inks.value_after(ink, method.as_ref(), own).1);
         self.number.typed.or_else(below).unwrap_or(HALF)
     }
 
@@ -571,7 +577,7 @@ impl PickerState {
         let has = inks.user_kind(ink).unwrap_or(under);
         let kind = self.pending_kind(inks);
         let percent = (kind == ShownKind::SemiOpaque).then(|| self.pending_percent(inks));
-        let is = |own| percent.is_none_or(|it| it == inks.value_after(ink, method.as_ref(), own).0);
+        let is = |own| percent.is_none_or(|it| it == inks.value_after(ink, method.as_ref(), own).1);
         if kind == has && is(own) && !(self.reset && own.is_some()) {
             return None;
         }
@@ -581,9 +587,10 @@ impl PickerState {
         })
     }
 
-    /// The percent the page tries: the pending one while its field is in the row.
-    pub(crate) fn trying(&self) -> Option<u8> {
-        self.shown.entry.as_ref().and(self.shown.opacity.flatten())
+    /// The kind and the opacity the page tries: those OK would leave, while they are not the ones in
+    /// force or the percent's field is in the row.
+    pub(crate) fn trying(&self) -> Option<(InkKind, u8)> {
+        self.tried
     }
 
     /// The substrate's picker in `window`, its row's top at `top`; `None` with no
@@ -638,6 +645,7 @@ impl PickerState {
             choices: Vec::new(),
             substrate: Some(substrate),
             number: Number::default(),
+            tried: None,
         };
         match substrate.color {
             DisplayColor::Lab { lab, .. } => picker.shown.fields = lab.map(one_decimal),
@@ -697,6 +705,7 @@ impl PickerState {
             choices: Vec::new(),
             substrate: None,
             number: Number::default(),
+            tried: None,
         };
         picker.fields_of_new(session, window);
         Some(picker)
@@ -824,7 +833,7 @@ impl PickerState {
         let step = self.step(session, window, input);
         self.refresh(session, window);
         if self.shown.form == Form::Ink {
-            session.trial_opacity(window, self.trying());
+            session.trial_value(window, self.trying());
         }
         step
     }
@@ -1294,6 +1303,7 @@ mod tests {
             choices: Vec::new(),
             substrate: None,
             number: Number::default(),
+            tried: None,
         }
     }
 

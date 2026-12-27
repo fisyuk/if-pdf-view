@@ -59,6 +59,17 @@ impl ViewLayers {
         !self.all && self.alone.is_none() && self.changes.is_empty()
     }
 
+    /// Whether the pictures are drawn with other layers than the print's own:
+    /// [`ViewLayers::printed`] is false also for a layer alone that changes nothing, and every
+    /// layer is drawn too where the engine refused `/OCProperties`, with nothing switched.
+    pub fn switched(&self) -> bool {
+        match self.choice {
+            LayerChoice::States(_) => true,
+            LayerChoice::Absent => self.all,
+            LayerChoice::Document => false,
+        }
+    }
+
     /// This state in another version of the file, by its layers `new` and the `old` ones: what is
     /// switched, alone or shown whole only where both list the same names in the same order, for a
     /// change goes by a layer's place; the folded nodes; never the choice, whose object ids are the

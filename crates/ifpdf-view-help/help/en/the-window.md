@@ -1,7 +1,7 @@
 ---
-covers: cmd:window.toolbar, cmd:window.side, cmd:window.arrangement.reset, cmd:window.new, cmd:window.front
+covers: cmd:window.toolbar, cmd:window.side, cmd:window.arrangement.reset, cmd:window.new, cmd:window.front, cmd:window.arrange.side, cmd:window.arrange.stacked
 related: hand-and-magnifier, quality-control, settings
-words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows, restart, reopen windows, Window menu, window list, switch windows, single instance, one instance, held key, key repeat, Control-click, menu keys
+words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows, restart, reopen windows, Window menu, window list, switch windows, single instance, one instance, held key, key repeat, Control-click, menu keys, arrange windows, side by side, stacked windows, tile windows, compare two documents
 ---
 # The Window
 
@@ -29,11 +29,27 @@ A document window: the toolbar on top, the drawers on the left, the side panel o
 - To have {menu:file.open}, Open Recent and a drop onto a window keep the document and open a new window, set **File › Open and Drop** to **New Window** in {page:settings}.
 - Each window has its own document, page, zoom, tool and panels, and the same file can be open in two of them. Menus, hot keys and the toolbar act on the window in front.
 - On Windows and Linux, the **Window** menu lists up to nine open windows in the order they were opened, with a check mark on the one whose menu it is; a minimized window comes back when you choose it. Windows with the same name are numbered, and a very long name is cut in the middle. On macOS the system keeps its own list there.
-- On GNOME with Wayland, choosing a window in this list shows a notification and does not bring the window forward: click the notification.
 - A new window is as large as the one you were in, a little lower and to the side where the screen has room. When that one is maximized or in full screen, the new one gets the usual size instead. On Linux with Wayland the system chooses its place.
 - A new window starts with the panels as you last arranged them, in whichever window that was.
 - When View restarts or closes to install an update, every window with a file opens again with its size, its file, page and zoom, maximized or in full screen if it was, and the window that was in front is in front again. It also gets its place back, except on Linux with Wayland, where the system chooses it. An empty window does not come back.
 - A message names the files that are no longer there. If a file from the file manager starts View then, it follows **Files from Other Programs**: with **New Window** it takes the place of no file that comes back, and with **Front Window** it opens instead of the file in the window in front.
+
+## Arrange Windows
+
+On macOS and Windows, View can place the document windows on one display, side by side or one above the other.
+
+1. Open two documents or more, each in a window of its own.
+2. Go to a window on the display where you want them.
+3. Choose {cmd:window.arrange.side} or {cmd:window.arrange.stacked}. In the **Window** menu they are **Side by Side** and **Stacked**, under **Arrange**.
+
+- The windows share the display, leaving the system's bars free, such as the menu bar, the Dock or the taskbar. Document windows on other displays come there too.
+- **Side by Side** makes columns, **Stacked** makes rows. When not every window can have a column or a row of its own, several windows share one. Where the windows cannot be made small enough to fit, they overlap.
+- The windows keep the order in which they stand on the screen, so choosing the same command again moves nothing. To swap two windows, drag one past the other and choose the command again.
+- The window you were in keeps the focus and stays in front. The others come right under it, above the windows of other programs.
+- A minimized window stays minimized while two other document windows are on the screen. With fewer than two, the minimized ones come back and take part.
+- A window in full screen or on another desktop takes no part. If that leaves fewer than two windows to arrange, nothing moves. Only document windows move: the Help window, for one, stays where it is.
+- With only one document window open, both commands are dimmed.
+- On Linux there are no such commands.
 
 ## Good to know
 

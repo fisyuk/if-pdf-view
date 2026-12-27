@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use ifpdf_view_commands::{Text, TextKey, Texts};
+use ifpdf_view_commands::{Platform, Text, TextKey, Texts};
 use masonry::core::{FromDynWidget, NewWidget, SubwindowType, Widget, WidgetId, WidgetTag};
 use masonry::kurbo::{Point, Rect};
 
@@ -63,7 +63,7 @@ fn live(texts: &Texts, shown: &PickerShown) -> PickerLive {
 }
 
 /// All its texts as it opens.
-fn all(texts: &Texts, shown: &PickerShown) -> PickerTexts {
+fn all(texts: &Texts, shown: &PickerShown, platform: Platform) -> PickerTexts {
     let words = ["new", "current", "reset", "cancel", "ok", "rgb", "lab"]
         .map(|word| text(texts, &format!("picker-{word}")));
     // An ink's five kinds, or the substrate's three.
@@ -109,6 +109,7 @@ fn all(texts: &Texts, shown: &PickerShown) -> PickerTexts {
         order: text(texts, "picker-order"),
         kinds,
         places,
+        ok_first: platform == Platform::Windows,
         method_label: text(texts, "picker-method"),
         opacity_label: text(texts, "picker-opacity"),
         live: live(texts, shown),
@@ -134,12 +135,12 @@ impl OpenPicker {
 
     /// Opened as a subwindow attached to the window's root `root`, brought to `shown`, or closed; its
     /// first field focused, its text selected, once the subwindow is in. `side` is the side panel's
-    /// place, which an ink's picker stands beside.
+    /// place, which an ink's picker stands beside; `platform` orders its buttons.
     pub(crate) fn refresh<R: Widget + FromDynWidget>(
         &mut self,
         tree: &mut impl Tree,
         root: WidgetTag<R>,
-        texts: &Texts,
+        (texts, platform): (&Texts, Platform),
         shown: Option<&PickerShown>,
         side: &Rc<Cell<Rect>>,
     ) {
@@ -159,7 +160,7 @@ impl OpenPicker {
             }
             (_, Some(new)) => {
                 let (side, percent) = (side.clone(), self.percent.clone());
-                let picker = Picker::new(new.clone(), all(texts, new), side, percent);
+                let picker = Picker::new(new.clone(), all(texts, new, platform), side, percent);
                 let first = picker.first_field();
                 let widget = NewWidget::new(picker);
                 self.open = Some(Open {

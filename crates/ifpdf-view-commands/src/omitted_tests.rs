@@ -2045,7 +2045,8 @@ fn the_notes_rows_say_where_they_lead() {
     );
     bench.session.info.insert(id, known);
 
-    // Page 2: its form stands under a layer that is off; switched on, print still leaves it out.
+    // Page 2: its form stands under a layer that is off; switched on, the form is on the page as
+    // shown, though not in print.
     bench.go(2);
     assert_eq!(
         words(&bench),
@@ -2054,8 +2055,12 @@ fn the_notes_rows_say_where_they_lead() {
     bench.run("layer.visible", json!({ "layer": "9 0", "on": true }));
     bench.settle();
     assert_eq!(
-        words(&bench)[1],
-        "Form XObject (Object 11 0) (Place unknown)"
+        note_rows(&bench)[1],
+        (
+            "Form XObject (Object 11 0)".to_string(),
+            None,
+            Some(json!({ "page": 2, "note": 2 }))
+        )
     );
     // With every layer drawn it stands on the page, and the engine has no word of the layers.
     bench.run("layer.all", json!({}));

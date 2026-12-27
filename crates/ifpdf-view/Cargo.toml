@@ -32,15 +32,16 @@ rfd = { workspace = true }
 serde_json = { workspace = true }
 tiny-skia = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 ui-events-winit = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }
 dispatch2 = { workspace = true }
 objc2 = { workspace = true }
-objc2-app-kit = { workspace = true }
+objc2-app-kit = { workspace = true, features = ["NSGraphics", "NSView", "NSWindow"] }
 objc2-foundation = { workspace = true, features = ["NSGeometry"] }
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 muda = { workspace = true }
@@ -49,7 +50,7 @@ muda = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["time"] }
+rustix = { workspace = true, features = ["fs", "time"] }
 smithay-client-toolkit = { workspace = true }
 wayland-backend = { workspace = true }
 wayland-client = { workspace = true }

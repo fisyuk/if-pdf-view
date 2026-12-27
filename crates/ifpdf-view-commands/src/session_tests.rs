@@ -7965,11 +7965,13 @@ fn a_ruler_length_is_kept_per_display() {
         name: "Wide".to_string(),
         logical: [5120.0, 1440.0],
         reported: Some([1204.1, 338.7]),
+        model: None,
     };
     let built_in = Display {
         name: "Built-in".to_string(),
         logical: [1496.0, 967.0],
         reported: Some([345.4, 223.3]),
+        model: None,
     };
     bench.session.set_display(one, Some(wide.clone()));
     bench.session.set_display(two, Some(built_in.clone()));
@@ -8040,6 +8042,7 @@ fn the_display_stays_across_an_opening() {
         name: "Built-in".to_string(),
         logical: [1496.0, 967.0],
         reported: Some([345.4, 223.3]),
+        model: None,
     };
     bench.session.set_display(w, Some(built_in.clone()));
     let before = (bench.view().display_ppi(), bench.view().measure());
@@ -9239,6 +9242,24 @@ fn sandbox(filesystems: &str) -> super::Sandbox {
          app-path=/a\n\n[Context]\nshared=network;\n{given}\n[Session Bus Policy]\nname=talk\n"
     );
     super::Sandbox::new(info, Some("/home/a person".into()))
+}
+
+/// the installation a Flatpak is of, by where it lies.
+#[test]
+fn a_flatpak_knows_its_installation() {
+    for (path, option) in [
+        ("app-path=/var/lib/flatpak/app/a/files", Some("--system")),
+        (
+            "app-path=/home/anna/.local/share/flatpak/app/a/files",
+            Some("--user"),
+        ),
+        ("app-path=/srv/flatpak/app/a/files", None),
+        ("branch=stable", None),
+    ] {
+        let info = format!("[Application]\nname=a\n\n[Instance]\n{path}\n");
+        let sandbox = super::Sandbox::new(info, Some("/home/anna".into()));
+        assert_eq!(sandbox.installation(), option, "{path}");
+    }
 }
 
 /// Why a host gave no file, in words: each reason has its own in both languages, with the file's

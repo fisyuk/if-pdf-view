@@ -5,25 +5,32 @@
 //! below the last the last. The release says [`Dropped`], the place the row takes after its
 //! removal, and where it was let go; the section's [`DropArea`] lets it go on only when let go
 //! inside the section, and the frame only inside the side panel. The same place says nothing.
+//! While the pointer is within a row of an edge of the scroll around the list, or past it, and has
+//! moved toward that edge since the press, the list scrolls under it as far as its own end.
+//!
 //! Escape cancels a drag and goes no further; a drag's end gives the focus back. A press on a
 //! swatch leaves it the pointer it captured, so its click still opens the picker; its moves and
 //! a dragged release come here as they bubble.
+
+use std::time::Duration;
 
 use masonry::accesskit::{Node, Role};
 use masonry::core::keyboard::{Key, KeyState, NamedKey};
 use masonry::core::{
     AccessCtx, ActionCtx, ChildrenIds, ErasedAction, EventCtx, LayoutCtx, MeasureCtx, NewWidget,
     NoAction, PaintCtx, PointerButton, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx,
-    TextEvent, Widget, WidgetId, WidgetMut, WidgetPod,
+    TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Rect, Size};
 use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::peniko::Color;
+use masonry::widgets::Flex;
 use tracing::{Span, trace_span};
 
 use super::icon::CURRENT;
 use super::ink_row::ROW;
+use super::scroll::{PULL, PULL_MORE, PULL_STEP, Scroll};
 
 /// The vertical move that makes a press a drag, logical pixels.
 pub(crate) const THRESHOLD: f64 = 4.0;
@@ -39,13 +46,14 @@ pub(crate) struct Dropped {
     pub at: Point,
 }
 
-/// A press on a row: the row, the pointer's local y at the press and its distance from the row's
-/// top.
+/// A press on a row: the row, the pointer's local y at the press, its distance from the row's top
+/// and its y in the window.
 #[derive(Clone, Copy)]
 struct Press {
     row: usize,
     y: f64,
     grab: f64,
+    window: f64,
 }
 
 pub(crate) struct Sortable {
@@ -56,6 +64,12 @@ pub(crate) struct Sortable {
     press: Option<Press>,
     /// The pointer's local y while a drag goes on.
     drag: Option<f64>,
+    /// The pointer in the window, at its last move.
+    pointer: Point,
+    /// The scroll the list stands in; its box and the list's top in the window, as it told last
+    /// of a drag.
+    scroll: Option<WidgetId>,
+    seen: Option<(Rect, f64)>,
     /// An Escape canceled a drag: its release is taken too.
     escaped: bool,
 }
@@ -79,6 +93,9 @@ impl Sortable {
             capturing,
             press: None,
             drag: None,
+            pointer: Point::ZERO,
+            scroll: None,
+            seen: None,
             escaped: false,
         }
     }
@@ -86,9 +103,16 @@ impl Sortable {
     /// The press or the drag ended: every row back in its place; whether a drag ran.
     fn stop(&mut self, ctx: &mut EventCtx<'_>) -> bool {
         self.press = None;
+        self.seen = None;
         let ran = self.drag.take().is_some();
         if ran {
             ctx.request_layout();
+            let own = ctx.widget_id();
+            if let Some(scroll) = self.scroll {
+                ctx.mutate_later(scroll, move |mut scroll| {
+                    Scroll::leave(&mut scroll.downcast::<Scroll<Flex>>(), own);
+                });
+            }
         }
         ran
     }
@@ -97,6 +121,45 @@ impl Sortable {
     fn end(&mut self, ctx: &mut EventCtx<'_>) {
         if self.stop(ctx) && ctx.has_focus_target() {
             ctx.resign_focus();
+        }
+    }
+
+    /// How fast the drag scrolls the list down now, logical pixels a second, and how far at most:
+    /// until the list's first or last row is whole in the box. None away from the edges, toward
+    /// an edge the pointer has not moved to, and with no row left that way.
+    fn pull(&self) -> Option<(f64, f64)> {
+        let press = self.press.filter(|_| self.drag.is_some())?;
+        let (view, top) = self.seen?;
+        let bottom = top + ROW * self.rows.len() as f64;
+        let y = self.pointer.y;
+        let (above, below) = (view.y0 + ROW - y, y - (view.y1 - ROW));
+        let speed = |past: f64| PULL + PULL_MORE * past;
+        let left = |room: f64| room > 0.01;
+        if above > 0.0 && y < press.window && left(view.y0 - top) {
+            Some((-speed(above), view.y0 - top))
+        } else if below > 0.0 && y > press.window && left(bottom - view.y1) {
+            Some((speed(below), bottom - view.y1))
+        } else {
+            None
+        }
+    }
+
+    /// Told by the scroll around it of its box: the row dragged stays under the pointer, whoever
+    /// scrolled the list. Laid out again only when its place has changed, for a layout tells too.
+    fn told(mut list: WidgetMut<'_, dyn Widget>, view: Rect, _offset: f64) {
+        let mut list = list.downcast::<Sortable>();
+        let Some(drag) = list.widget.drag else {
+            return;
+        };
+        let pointer = list.widget.pointer;
+        let y = list.ctx.to_local(pointer).y;
+        list.widget.seen = Some((view, pointer.y - y));
+        if (y - drag).abs() > 1e-6 {
+            list.widget.drag = Some(y);
+            list.ctx.request_layout();
+        }
+        if list.widget.pull().is_some() {
+            list.ctx.request_anim_frame();
         }
     }
 }
@@ -122,6 +185,7 @@ impl Widget for Sortable {
                         row: row as usize,
                         y: at.y,
                         grab: at.y - row * ROW,
+                        window: ctx.to_window(at).y,
                     });
                     if !self.capturing.contains(&ctx.target()) {
                         ctx.capture_pointer();
@@ -137,12 +201,24 @@ impl Widget for Sortable {
                     self.end(ctx);
                     return;
                 }
-                let y = ctx.local_position(e.current.position).y;
+                let at = ctx.local_position(e.current.position);
+                let y = at.y;
                 if self.drag.is_none() && (y - press.y).abs() > THRESHOLD {
                     ctx.request_focus();
+                    let own = ctx.widget_id();
+                    if let Some(scroll) = self.scroll {
+                        ctx.mutate_later(scroll, move |mut scroll| {
+                            let mut scroll = scroll.downcast::<Scroll<Flex>>();
+                            Scroll::follow(&mut scroll, own, Sortable::told);
+                        });
+                    }
                 }
                 if self.drag.is_some() || (y - press.y).abs() > THRESHOLD {
                     self.drag = Some(y);
+                    self.pointer = ctx.to_window(at);
+                    if self.pull().is_some() {
+                        ctx.request_anim_frame();
+                    }
                     ctx.request_layout();
                     ctx.set_handled();
                 }
@@ -197,6 +273,30 @@ impl Widget for Sortable {
                 ctx.set_handled();
             }
             _ => {}
+        }
+    }
+
+    fn on_anim_frame(
+        &mut self,
+        ctx: &mut UpdateCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        interval: u64,
+    ) {
+        let (Some(scroll), Some((speed, most))) = (self.scroll, self.pull()) else {
+            return;
+        };
+        let by = speed * Duration::from_nanos(interval).as_secs_f64().min(PULL_STEP);
+        let by = if by.abs() < most.abs() { by } else { most };
+        ctx.mutate_later(scroll, move |mut scroll| {
+            Scroll::by(&mut scroll.downcast::<Scroll<Flex>>(), by);
+        });
+        ctx.request_anim_frame();
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        // The one time the toolkit tells what a widget stands in.
+        if let Update::WidgetAdded = event {
+            self.scroll = ctx.nearest_ancestor::<Scroll<Flex>>().map(|(_, id)| id);
         }
     }
 
@@ -342,5 +442,144 @@ impl Widget for DropArea {
 
     fn make_trace_span(&self, id: WidgetId) -> Span {
         trace_span!("DropArea", id = id.trace())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use masonry::core::keyboard::{Key, NamedKey};
+    use masonry::core::{ErasedAction, NewWidget, PointerButton, TextEvent, WidgetTag};
+    use masonry::kurbo::{Point, Vec2};
+    use masonry::layout::AsUnit;
+    use masonry::theme::default_property_set;
+    use masonry::widgets::{Flex, Label, SizedBox};
+    use masonry_testing::{TestHarness, TestHarnessParams};
+
+    use super::{Dropped, ROW, Sortable};
+    use crate::widgets::scroll::Scroll;
+
+    const BOX: WidgetTag<Scroll<Flex>> = WidgetTag::named("scroll");
+    const LIST: WidgetTag<Sortable> = WidgetTag::named("list");
+    const ROWS: usize = 40;
+    const TALL: f64 = 240.0;
+    const UNDER: f64 = 300.0;
+
+    type Harness = TestHarness<Scroll<Flex>>;
+
+    /// The rows in a scroll [`TALL`] high, with something under them.
+    fn harness() -> Harness {
+        let row = |_| NewWidget::new(Label::new("ink")).erased();
+        let keys = (0..ROWS).map(|n| n.to_string()).collect();
+        let list = Sortable::new((0..ROWS).map(row).collect(), keys, Vec::new());
+        let under = SizedBox::empty().height(UNDER.px());
+        let column = Flex::column()
+            .with_fixed(NewWidget::new(list).with_tag(LIST))
+            .with_fixed(NewWidget::new(under));
+        let mut params = TestHarnessParams::default();
+        params.window_size = (200, TALL as u32).into();
+        let scroll = NewWidget::new(Scroll::new(NewWidget::new(column))).with_tag(BOX);
+        TestHarness::create_with(default_property_set(), scroll, params)
+    }
+
+    fn offset(harness: &Harness) -> f64 {
+        harness.get_widget(BOX).inner().offset()
+    }
+
+    fn scroll_to(harness: &mut Harness, y: f64) {
+        harness.edit_widget(BOX, |mut scroll| Scroll::to(&mut scroll, y));
+    }
+
+    /// Takes the row under `from` and moves it to `to`, both in the window.
+    fn drag(harness: &mut Harness, from: f64, to: f64) {
+        harness.mouse_move(Point::new(50.0, from));
+        harness.mouse_button_press(Some(PointerButton::Primary));
+        harness.mouse_move(Point::new(50.0, to));
+    }
+
+    fn step(harness: &mut Harness, frames: usize) {
+        for _ in 0..frames {
+            harness.animate_ms(50);
+        }
+    }
+
+    /// The dragged row and the mark are laid out by the pointer's place in the list: it is
+    /// `y` in the window.
+    fn under(harness: &Harness, y: f64) {
+        let list = harness.get_widget(LIST);
+        let at = list.ctx().to_local(Point::new(50.0, y)).y;
+        let drag = list.inner().drag.expect("a drag");
+        assert!((drag - at).abs() < 1e-6, "{drag}, the pointer at {at}");
+        let press = list.inner().press.expect("a press");
+        let row = list.children()[press.row].ctx().bounding_box().y0;
+        assert!((row - (y - press.grab)).abs() < 1e-6, "the row at {row}");
+    }
+
+    fn dropped(harness: &mut Harness) -> Option<Dropped> {
+        harness.mouse_button_release(Some(PointerButton::Primary));
+        let (action, _): (ErasedAction, _) = harness.pop_action_erased()?;
+        action.downcast_ref::<Dropped>().cloned()
+    }
+
+    /// a row held near an edge scrolls the panel as far as the list goes, and stays
+    /// under the pointer whoever scrolls it.
+    #[test]
+    fn a_row_dragged_to_the_edge_scrolls() {
+        let mut harness = harness();
+        // The row 2 from its middle to 10 px inside the lower edge.
+        let near = TALL - 10.0;
+        drag(&mut harness, ROW * 2.5, near);
+        harness.animate_ms(0);
+        let mut before = offset(&harness);
+        for _ in 0..4 {
+            harness.animate_ms(50);
+            let now = offset(&harness);
+            assert!(now > before, "{now} after {before}");
+            under(&harness, near);
+            before = now;
+        }
+        let gap = ((near + before) / ROW).round() as usize;
+        let place = dropped(&mut harness).expect("a row let go");
+        assert_eq!((place.key.as_str(), place.to), ("2", gap));
+        step(&mut harness, 2);
+        assert_eq!(offset(&harness), before, "let go");
+
+        // Held on: to the last row, not to the panel's end.
+        drag(&mut harness, ROW * 2.5, near);
+        step(&mut harness, 200);
+        let end = ROW * ROWS as f64 - TALL;
+        assert!(
+            (offset(&harness) - end).abs() < 0.02,
+            "{}",
+            offset(&harness)
+        );
+        under(&harness, near);
+        dropped(&mut harness);
+
+        // Taken in the zone and moved away from the edge.
+        scroll_to(&mut harness, 0.0);
+        drag(&mut harness, TALL - 4.0, TALL - 10.0);
+        under(&harness, TALL - 10.0);
+        step(&mut harness, 3);
+        assert_eq!(offset(&harness), 0.0, "away from the edge");
+        dropped(&mut harness);
+
+        // Escape while it scrolls, upward here.
+        scroll_to(&mut harness, 400.0);
+        drag(&mut harness, 100.0, 10.0);
+        step(&mut harness, 2);
+        let stopped = offset(&harness);
+        assert!(stopped < 400.0, "{stopped}");
+        harness.process_text_event(TextEvent::key_down(Key::Named(NamedKey::Escape)));
+        step(&mut harness, 3);
+        assert_eq!(offset(&harness), stopped, "canceled");
+        assert_eq!(dropped(&mut harness), None);
+        harness.process_text_event(TextEvent::key_up(Key::Named(NamedKey::Escape)));
+
+        // The wheel under a pointer that holds still.
+        scroll_to(&mut harness, 0.0);
+        drag(&mut harness, 100.0, 120.0);
+        harness.mouse_wheel(Vec2::new(0.0, -60.0));
+        assert!(offset(&harness) > 0.0);
+        under(&harness, 120.0);
     }
 }

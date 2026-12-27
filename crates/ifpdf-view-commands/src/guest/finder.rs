@@ -443,10 +443,11 @@ impl Find for GuestFinder {
         }
     }
 
-    /// The calls that may have changed the guest's state: its tags are asked again after each.
-    fn answer(&self, _session: &Session, _window: WindowId) -> Option<(usize, usize)> {
+    /// The calls that may have changed the guest's state, and the layers off in the window, which
+    /// the end of the census alone brings: its tags are asked again after each.
+    fn answer(&self, session: &Session, window: WindowId) -> Option<(usize, usize)> {
         let changes = (self.hosted.changes).load(std::sync::atomic::Ordering::Relaxed);
-        Some((changes, 0))
+        Some((changes, session.layers_off(window)))
     }
 
     /// Its tool's tags ([`wire::Request::Tags`]).

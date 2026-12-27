@@ -18,8 +18,8 @@ use super::list::{FrameList, frame_state, listed_codes};
 use super::read::{AreaRead, Found, Look};
 use super::records::{Record, gather};
 use super::section::{
-    Further, Rows, counted, counted_status, frame_marks, frame_said, frame_status, frame_tags,
-    heading, just_read, list_marks, rows, toggle, tool_line,
+    Further, Rows, counted, counted_status, frame_layers_off, frame_marks, frame_said,
+    frame_status, frame_tags, heading, just_read, list_marks, rows, toggle, tool_line,
 };
 use crate::common::{NoOutput, command};
 use crate::{CodeRowsSettings, CodeShowSettings, CodesPageSettings, SwitchSettings};
@@ -130,6 +130,14 @@ struct FrameGuest {
 
 /// The pages with something to show, ascending, each with its list.
 type Pages = Vec<(usize, Arc<Found>)>;
+
+/// How many layers are off in a window.
+fn layers_off(reach: &mut dyn Reach, window: u64) -> Result<usize, Failure> {
+    match reach.ask(Query::Layers { window })? {
+        wire::Answer::Layers(layers) => Ok(layers.map_or(0, |layers| layers.off)),
+        _ => Err(out_of_place("layers")),
+    }
+}
 
 impl FrameGuest {
     /// What the frames read of a page.
@@ -243,7 +251,8 @@ impl FrameGuest {
         let Some(page) = sight.page() else {
             return Ok(None);
         };
-        // A frame too large, or of a page that cannot be drawn, is refused by View.
+        // View refuses a frame too large, or of a page that cannot be drawn, and keeps one that waits
+        // for the census: its region is given all the same.
         let Some(at) = native::<Option<FrameAt>>(reach, CodesAsk::Frame(window))? else {
             return Ok(Some(region_piece(page, home)));
         };
@@ -300,10 +309,11 @@ impl FrameGuest {
         let sight = self.frames.sight(reach, window)?;
         let held = ask_held(reach, window)?;
         let tool = reach.ask(Query::Tool { window })?;
+        let off = layers_off(reach, window)?;
         let told = self.told(&sight);
         let any = told.iter().any(|(_, found)| !found.codes.is_empty());
         let count = (sight.page().is_some() && any).then(|| counted(&told));
-        let list = (sight.page()).map(|page| self.rows(&sight, page, told, held.as_ref()));
+        let list = (sight.page()).map(|page| self.rows(&sight, page, told, (held.as_ref(), off)));
         Ok(vec![
             heading(count, None),
             tool_line(&tool),
@@ -312,12 +322,13 @@ impl FrameGuest {
         ])
     }
 
+    /// The list; `off`: how many layers are off in the window.
     fn rows(
         &self,
         sight: &Sight,
         page: usize,
         told: Pages,
-        held: Option<&wire::Held>,
+        (held, off): (Option<&wire::Held>, usize),
     ) -> Vec<Content> {
         let found = |held| Arc::clone(&self.frames.frame(sight, held, &()).found);
         // The row the frame held has just read.
@@ -339,8 +350,14 @@ impl FrameGuest {
         });
         // What the frame's pop-up would say, where the pop-ups are off.
         let frame = held.filter(|held| !sight.kept.popups && held.page == page);
-        let said = frame.and_then(|held| frame_said(held, &found(held)));
-        out.extend(said.map(Content::Note));
+        if let Some(held) = frame {
+            let found = found(held);
+            let said = [
+                frame_said(held, &found),
+                frame_layers_off(held, &found, off),
+            ];
+            out.extend(said.into_iter().flatten().map(Content::Note));
+        }
         out
     }
 
@@ -387,12 +404,21 @@ impl FrameGuest {
         if !sight.kept.popups {
             return Ok(Vec::new());
         }
+        let off = layers_off(reach, window)?;
         let told = self.frames.frame(&sight, &held, &());
         let listed = self.list(&sight, shows.page);
         let open = self.frames.windows.get(&window).and_then(|of| of.popup);
         let lists = (&*told.found, &*listed);
         let further = |_| Further::default();
-        Ok(frame_tags(shows, &held, lists, open, &further))
+        let mut tags = frame_tags(shows, &held, lists, open, &further);
+        // Under "No barcode found", the one line of the one pop-up.
+        let off = frame_layers_off(&held, &told.found, off);
+        if let (Some(off), Some(wire::Tag { rows, .. })) = (off, tags.first_mut())
+            && let Content::List(rows) = rows
+        {
+            rows.push(Content::Label(off));
+        }
+        Ok(tags)
     }
 }
 

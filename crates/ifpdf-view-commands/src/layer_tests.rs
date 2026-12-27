@@ -1,13 +1,14 @@
 //! The view's layers: `testing::layers_pdf()` through `run_json`,
 //! drawn by the stub of `session_tests.rs`, its layers the engine's information of the sample.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::info::FormOc;
 use ifpdf_view_document::testing::layers_pdf;
-use ifpdf_view_document::{Document, FileInfo, Refused};
+use ifpdf_view_document::{Document, FileInfo, Layers, Refused, info};
 use ifpdf_view_drawing::{
     Composite, DrawError, LayerChoice, PageBoxes, PlatesRequest, Render, ShownInks, Tile,
 };
@@ -232,9 +233,11 @@ fn the_layer_state() {
     bench.drain(&stub);
     assert_eq!(status(&bench), "");
     assert_eq!(choice(&bench), LayerChoice::Document);
+    assert!(!bench.view().layers().switched(), "as opened");
 
     visible(&mut bench, "Dieline", true);
     assert_eq!(status(&bench), "Layers: 1 changed");
+    assert!(bench.view().layers().switched(), "Dieline switched");
     let dieline = pair(&bench, "Dieline");
     assert_eq!(choice(&bench), LayerChoice::States(vec![(dieline, true)]));
     visible(&mut bench, "Deutsch", true);
@@ -281,6 +284,7 @@ fn the_layer_state() {
     bench.run("layer.all", json!({}));
     assert_eq!(status(&bench), "All layers shown");
     assert_eq!(choice(&bench), LayerChoice::Absent);
+    assert!(bench.view().layers().switched(), "all shown");
     assert!(shown(&bench, &TREE).iter().all(|on| *on));
     bench.run("layer.all", json!({}));
     assert_eq!(status(&bench), "Layers: 2 changed");
@@ -424,6 +428,7 @@ fn the_layer_state() {
     refusing.open();
     bench.poll_until(|s| s.on_screen(w));
     assert_eq!(choice(&bench), LayerChoice::Absent);
+    assert!(!bench.view().layers().switched(), "nobody switched them");
     assert_eq!(bench.message(), None);
     // The section says why and what is drawn.
     assert_eq!(
@@ -553,6 +558,125 @@ fn the_objects_follow_the_layers() {
     bench.run("layer.all", json!({}));
     assert_eq!(row(&bench), seen, "all layers");
     bench.drain(&stub);
+}
+
+/// The layers' rows in English, by name: whether dimmed, and the tooltip's lines under the name.
+fn layer_lines(bench: &Bench) -> BTreeMap<String, (bool, Vec<String>)> {
+    let rows = rows(bench, crate::panels::LAYERS).into_iter();
+    let rows = rows.filter_map(|(_, dimmed, tooltip)| {
+        let tooltip = tooltip?;
+        let (name, lines) = tooltip.split_once('\n')?;
+        let lines = lines.lines().map(str::to_string).collect();
+        Some((name.to_string(), (dimmed, lines)))
+    });
+    rows.collect()
+}
+
+/// The information's layers read anew with `sets` painted: each its layers, by their place in the
+/// file, all on page 1.
+fn painted(info: &mut FileInfo, sets: &[&[usize]], edit: fn(&mut info::Data)) {
+    let report = info.report.as_ref().unwrap();
+    let mut data = report.data.clone();
+    let sets = sets.iter().map(|layers| info::LayerInks {
+        layers: layers.to_vec(),
+        inks: vec![info::LayerInk {
+            name: "Black".to_string(),
+            pages: vec![[1, 1]],
+        }],
+    });
+    data.layer_inks = Some(sets.collect());
+    edit(&mut data);
+    info.layers = Layers::read(&data, &report.notes);
+}
+
+/// a layer's row is dimmed, and its tooltip says why, while nothing of it is on the
+/// page: nothing painted there, or all of it under a layer above that is off. Its processing step
+/// in the tooltip and in Ink Details.
+#[test]
+fn the_layers_of_the_page() {
+    let folder = Folder::new("layers-of-the-page");
+    let stub = Stub::inks();
+    let mut bench = opened(stub.clone(), &folder);
+    bench.drain(&stub);
+    // The rows dimmed, each with the last line of its tooltip.
+    let dimmed = |bench: &Bench| -> Vec<(String, String)> {
+        let lines = layer_lines(bench).into_iter();
+        let lines = lines.filter(|(_, (dimmed, _))| *dimmed);
+        lines
+            .map(|(name, (_, lines))| (name, lines.last().unwrap().clone()))
+            .collect()
+    };
+    let say = |names: &[&str], why: &str| -> Vec<(String, String)> {
+        let names = names.iter();
+        names.map(|n| (n.to_string(), why.to_string())).collect()
+    };
+    assert_eq!(layer_lines(&bench).len(), 9);
+    assert_eq!(dimmed(&bench), []);
+    let step = "Processing step: Structural, Cutting".to_string();
+    assert!(layer_lines(&bench)["Dieline"].1.contains(&step));
+    let details = bench.panel(bench.window, crate::panels::INK_DETAILS);
+    let of = |step: &str| details.iter().any(|line| line.contains(step));
+    assert!(of("Structural, Cutting"), "{details:?}");
+    bench.run("view.page.next", json!({}));
+    let elsewhere = [
+        "Deutsch",
+        "English",
+        "Images",
+        "Notes",
+        "Old version",
+        "Text",
+        "Varnish",
+    ];
+    assert_eq!(dimmed(&bench), say(&elsewhere, "Not on page 2"));
+
+    bench.run("view.page.previous", json!({}));
+    let die = layer_lines(&bench)["Dieline"].clone();
+    visible(&mut bench, "Artwork", false);
+    assert_eq!(
+        dimmed(&bench),
+        say(&["Images", "Text"], "Hidden with Artwork")
+    );
+    assert_eq!(shown(&bench, &["Images", "Text"]), [true, true]);
+    assert_eq!(layer_lines(&bench)["Dieline"], die);
+    bench.run("view.page.next", json!({}));
+    assert_eq!(dimmed(&bench), say(&elsewhere, "Not on page 2"));
+    bench.run("view.page.previous", json!({}));
+    bench.run("layer.all", json!({}));
+    assert_eq!(dimmed(&bench), [], "all layers shown");
+    bench.drain(&stub);
+
+    // Text painted outside Artwork, which paints nothing itself.
+    let apart = |info: &mut FileInfo| painted(info, &[&[1]], |_| ());
+    let mut bench = opened(Edited::new(&stub, apart, false, true), &folder);
+    bench.drain(&stub);
+    let seen = |bench: &Bench| {
+        let lines = layer_lines(bench);
+        ["Artwork", "Text"].map(|name| !lines[name].0)
+    };
+    assert_eq!(seen(&bench), [true, true]);
+    visible(&mut bench, "Artwork", false);
+    assert_eq!(seen(&bench), [true, true]);
+    bench.run("layer.fold", json!({ "node": "0", "folded": true }));
+    assert!(!layer_lines(&bench)["Artwork"].0, "folded over Text");
+    bench.drain(&stub);
+
+    // Notes, inert and off, over Old version: it hides nothing.
+    let inert = |info: &mut FileInfo| {
+        painted(info, &[&[7, 8]], |data| {
+            let order = &mut data.layer_config.as_mut().unwrap().order;
+            let notes = order.iter().position(|entry| entry.layer == Some(7));
+            let below = info::OrderEntry {
+                level: 1,
+                label: None,
+                layer: Some(8),
+            };
+            order.insert(notes.unwrap() + 1, below);
+        });
+    };
+    let mut bench = opened(Edited::new(&stub, inert, false, true), &folder);
+    bench.drain(&stub);
+    assert_eq!(shown(&bench, &["Notes"]), [false]);
+    assert!(!layer_lines(&bench)["Old version"].0);
 }
 
 /// a switch draws the view again by the engine, with the new choice; going back reads

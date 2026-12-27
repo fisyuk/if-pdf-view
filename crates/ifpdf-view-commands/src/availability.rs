@@ -288,7 +288,7 @@ impl Session {
     }
 
     /// What the help is to know of what the program offers now: what [`Availability`] leaves out,
-    /// and the extensions that are away.
+    /// the extensions that are away and the commands this system cannot carry out.
     pub fn offer(&self) -> Offer {
         let left_out = &self.listing.lacking.left_out;
         let mut away = left_out.withheld.clone();
@@ -300,6 +300,7 @@ impl Session {
         if self.without_site {
             away.insert(crate::HELP_SITE.as_str());
         }
+        away.extend(self.not_here().iter().map(|id| id.as_str()));
         let behind = (self.registered.iter().copied())
             .filter(|id| !self.extension_on(id) || left_out.pages_of_view.contains(id));
         Offer {

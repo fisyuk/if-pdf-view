@@ -175,6 +175,8 @@ pub enum SourceError {
     Network(String),
     /// An answer of no use; the text goes to the log.
     Answer(String),
+    /// The source is there and cannot answer now: a download is tried again, as after a break.
+    Unavailable(String),
     /// The source wants something of the person first: its own words in `asked.language`, shown
     /// as they stand, and the id of the command whose button stands beside them, if it has one.
     Person {
@@ -195,6 +197,8 @@ pub enum Error {
     Network(String),
     /// An answer of no use: not the form, or another product, channel or system.
     Answer(String),
+    /// The source is there and cannot answer now ([`SourceError::Unavailable`]).
+    Unavailable(String),
     /// No key of the program signed the text.
     Signature,
     /// An older build than one already seen under a valid signature.
@@ -239,7 +243,7 @@ impl Error {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             Error::Network(_) => Some("update.network"),
-            Error::Answer(_) => Some("update.answer"),
+            Error::Answer(_) | Error::Unavailable(_) => Some("update.answer"),
             Error::Signature => Some("update.signature"),
             Error::Older { .. } => Some("update.older"),
             Error::Format(_) => Some("update.format"),
@@ -264,6 +268,7 @@ impl From<SourceError> for Error {
         match error {
             SourceError::Network(text) => Error::Network(text),
             SourceError::Answer(text) => Error::Answer(text),
+            SourceError::Unavailable(text) => Error::Unavailable(text),
             SourceError::Person { text, command } => Error::Person { text, command },
             SourceError::FromStart => {
                 Error::Answer("the source gives the file from no byte".to_string())
@@ -278,6 +283,7 @@ impl fmt::Display for Error {
         match self {
             Error::Network(text) => write!(f, "no answer: {text}"),
             Error::Answer(text) => write!(f, "an answer of no use: {text}"),
+            Error::Unavailable(text) => write!(f, "no answer now: {text}"),
             Error::Signature => f.write_str("no trusted key signed the text"),
             Error::Older { seen, offered } => {
                 write!(f, "{offered} is offered, {seen} was seen before")

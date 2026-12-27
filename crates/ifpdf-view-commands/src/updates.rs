@@ -310,9 +310,11 @@ pub enum UpdateState {
     },
     Downloading,
     Paused,
-    /// The connection broke; the next try begins by itself at `at`.
+    /// The connection broke, or the source answered that it cannot serve now (`refused`); the next
+    /// try begins by itself at `at`.
     Broken {
         at: Instant,
+        refused: bool,
     },
     /// Another copy of the program is at this update (`update.busy`).
     Busy,
@@ -705,6 +707,8 @@ pub(crate) struct Updates {
     by_hand: Option<(Build, Option<Reason>)>,
     /// What the last press of Update came to, by the id of its text: it is to be pressed again.
     hint: Option<&'static str>,
+    /// What the source asked of the person at the last check: its words and the id of its command.
+    asked: Option<(String, Option<String>)>,
     /// The build the system has installed while this one runs.
     installed: Option<Build>,
     job: Option<JobHandle>,
@@ -767,7 +771,7 @@ impl Updates {
     /// When the next try begins by itself.
     pub(crate) fn wake(&self) -> Option<Instant> {
         match self.state {
-            UpdateState::Broken { at } => at.checked_sub(self.ahead),
+            UpdateState::Broken { at, .. } => at.checked_sub(self.ahead),
             UpdateState::Opening | UpdateState::Installing => {
                 (self.line_waited()?).checked_sub(self.ahead)
             }
@@ -1193,7 +1197,7 @@ impl Updates {
             return;
         };
         let (who, now) = (self.who(), self.time());
-        (self.begun, self.own) = (Some(now), false);
+        (self.begun, self.own, self.asked) = (Some(now), false, None);
         self.state = UpdateState::Checking;
         self.start(jobs, move |stop| {
             let checked = who.map_or(Checked::Unfit, |who| who.check(now, stop));
@@ -1229,7 +1233,7 @@ impl Updates {
         let (Some(who), Some(offer)) = (self.who(), self.offer.clone()) else {
             return;
         };
-        self.state = UpdateState::Checking;
+        (self.state, self.asked) = (UpdateState::Checking, None);
         self.start(jobs, move |stop| End::Line(who.line(&offer, stop)));
     }
 
@@ -1238,7 +1242,7 @@ impl Updates {
         let (Some(who), Some(offer)) = (self.who(), self.offer.clone()) else {
             return;
         };
-        self.ready = None;
+        (self.ready, self.asked) = (None, None);
         self.state = UpdateState::Downloading;
         let (slot, held, wake) = (self.slot.clone(), self.held.clone(), jobs.waker());
         let brought = Arc::new(AtomicBool::new(false));
@@ -1278,10 +1282,15 @@ impl Updates {
     /// so does the version that the system has installed.
     fn fail(&mut self, step: UpdateStep, fault: Fault) {
         if let Fault::Person { text, command } = fault {
-            self.state = UpdateState::Asks {
-                text,
-                command,
-                step,
+            self.asked = Some((text.clone(), command.clone()));
+            self.state = match self.is_installed() {
+                true => UpdateState::Installed,
+                false if self.back() => self.downloaded(None),
+                false => UpdateState::Asks {
+                    text,
+                    command,
+                    step,
+                },
             };
             return;
         }
@@ -1321,11 +1330,18 @@ impl Updates {
                     false => UpdateState::Available,
                 }
             }
-            Err(Fault::Person { text, command }) => UpdateState::Asks {
-                text,
-                command,
-                step: UpdateStep::Line,
-            },
+            Err(Fault::Person { text, command }) => {
+                self.asked = Some((text.clone(), command.clone()));
+                match same && self.back() {
+                    true => self.downloaded(None),
+                    false if self.is_installed() => UpdateState::Installed,
+                    false => UpdateState::Asks {
+                        text,
+                        command,
+                        step: UpdateStep::Line,
+                    },
+                }
+            }
             Err(fault) => {
                 tracing::warn!(%fault, "the source's line is not read");
                 UpdateState::Unread
@@ -1440,12 +1456,13 @@ impl Updates {
                 if brought {
                     self.waits = 0;
                 }
+                let refused = matches!(fault, Fault::Unavailable(_));
                 match (fault, WAITS.get(self.waits)) {
-                    (Fault::Network(why), Some(wait)) => {
+                    (Fault::Network(why) | Fault::Unavailable(why), Some(wait)) => {
                         tracing::info!(why, ?wait, "the download broke off");
                         self.waits += 1;
                         let at = self.now() + *wait;
-                        self.state = UpdateState::Broken { at };
+                        self.state = UpdateState::Broken { at, refused };
                     }
                     (fault, _) => {
                         self.slot().give_up();
@@ -1493,7 +1510,7 @@ impl Updates {
                 UpdateState::Downloading | UpdateState::Broken { .. }
             );
         }
-        if matches!(self.state, UpdateState::Broken { at } if at <= self.now()) {
+        if matches!(self.state, UpdateState::Broken { at, .. } if at <= self.now()) {
             self.try_file(jobs);
             changed = true;
         }
@@ -1701,6 +1718,13 @@ impl Session {
         self.updates_ref().is_installed()
     }
 
+    /// What the source asked of the person at the last check, whatever the state: its words and the id
+    /// of its command.
+    pub fn update_asked(&self) -> Option<(&str, Option<&str>)> {
+        let (text, command) = self.updates_ref().asked.as_ref()?;
+        Some((text, command.as_deref()))
+    }
+
     /// Why Update is to be pressed again, by the id of its text.
     pub fn update_hint(&self) -> Option<&'static str> {
         self.updates_ref().hint
@@ -1844,12 +1868,13 @@ impl Session {
     }
 
     /// The command that installs the package that lies ready by hand, where the system may have
-    /// no program for it: the Flatpak's.
+    /// no program for it: the Flatpak's, into the installation this copy is of, for in another it
+    /// would be a second one. None where that has a name of its own.
     pub fn update_command(&self) -> Option<String> {
         let system = self.updates_ref().setup.as_ref()?.system?;
         let package = self.update_package()?.to_str()?;
-        (system == System::LinuxX64Flatpak)
-            .then(|| format!("flatpak install --user {}", quoted(package)))
+        let into = (self.installation()).filter(|_| system == System::LinuxX64Flatpak)?;
+        Some(format!("flatpak install {into} {}", quoted(package)))
     }
 
     /// Whether the program has a source of updates.
@@ -1959,7 +1984,11 @@ impl Session {
                 message("update-last-current")
             }
             Outcome::Unfit => message("update-last-unfit"),
-            Outcome::Person => message("update-last-person"),
+            // The file of the last check keeps no words.
+            Outcome::Person => match self.update_asked() {
+                Some((text, _)) => Text::Plain(text.to_string()),
+                None => message("update-last-person"),
+            },
             Outcome::Failed(code) => Text::Join(vec![
                 message("update-last-failed"),
                 Text::Plain(" ".to_string()),

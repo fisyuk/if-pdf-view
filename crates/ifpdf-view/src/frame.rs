@@ -1890,7 +1890,8 @@ fn give_back(
 fn refresh_picker(tree: &mut impl Tree, texts: &Texts, shown: &FrameShown, state: &mut FrameState) {
     let before = state.picker.widget();
     let side = &state.side_rect;
-    (state.picker).refresh(tree, ROOT, texts, shown.picker.as_ref(), side);
+    let of = (texts, state.platform);
+    (state.picker).refresh(tree, ROOT, of, shown.picker.as_ref(), side);
     let now = state.picker.widget();
     if now == before {
         return;
@@ -3410,9 +3411,10 @@ pub(crate) mod tests {
 
     use super::{
         CENTER, DRAWER, DRAWER_SCROLL, FrameRoot, FrameState, Grid, MENUS, OPTIONS, OPTIONS_ROW,
-        PAGE, Part, SIDE, SIDE_SCROLL, STATUS_LINE, STRIP, TOOLBAR_ROW, ZOOM, bound_chord,
-        input_of, nearer, refresh, stand_alike, takes_key,
+        PAGE, Part, SIDE, SIDE_SCROLL, STATUS_LINE, STRIP, STRIP_COLUMN, TOOLBAR_ROW, ZOOM,
+        bound_chord, input_of, nearer, refresh, stand_alike, takes_key,
     };
+    use crate::app::LEAST;
     use crate::app::own::{Echo, Frame, Told};
     use crate::content::Bound;
     use crate::menu::{Item, Platform, chord_text, model, plain_title};
@@ -3701,10 +3703,20 @@ pub(crate) mod tests {
         assert_eq!(names(&bench), ["Zoom", "Zoom Levels"]);
     }
 
+    /// The least window, in pixels at scale 1.
+    fn least() -> (u32, u32) {
+        (LEAST.width as u32, LEAST.height as u32)
+    }
+
+    /// The center column's width in the least window with both panels open.
+    const LEAST_CENTER: f64 =
+        (LEAST.width - super::STRIP - super::DRAWER_MIN - super::SIDE_MIN).min(super::CENTER_MIN);
+
     /// in a window too narrow the toolbar's labels go first, then Rotate, Mirror and
     /// Back Side together, with them the modes' switch, then Smooth Edges; a
     /// wider one brings all back. What stays stands whole, clear of the window's edge and of the
     /// others.
+    ///
     ///
     ///
     ///
@@ -3718,16 +3730,17 @@ pub(crate) mod tests {
             "view.wireframe",
         ];
         let file = File::new("gives-way", &three_pages());
+        let least = least();
         // What has gone at each width: 1 the labels, 2 the page count, 3 the turns, 4 Smooth Edges,
         // 5 the page field.
-        let empty: &[(u32, u8)] = &[(1200, 0), (900, 1), (720, 3), (654, 4), (1200, 0)];
+        let empty: &[(u32, u8)] = &[(1200, 0), (900, 1), (720, 3), (least.0, 4), (1200, 0)];
         let paged: &[(u32, u8)] = &[
             (1200, 0),
             (964, 1),
             (904, 2),
             (764, 3),
             (684, 4),
-            (654, 5),
+            (least.0, 5),
             (1200, 0),
         ];
         let cases = [("en", empty), ("en", paged), ("ru", empty), ("ru", paged)];
@@ -3743,7 +3756,8 @@ pub(crate) mod tests {
 
 
             for &(width, gone) in widths {
-                let size = PhysicalSize::new(width, 480);
+                let narrowest = pages && width == least.0;
+                let size = PhysicalSize::new(width, if narrowest { least.1 } else { 480 });
                 (bench.harness).process_window_event(WindowEvent::Resize(size));
                 pump(&mut bench);
                 let entries = data(&bench).toolbar;
@@ -3783,10 +3797,20 @@ pub(crate) mod tests {
                     }
                 }
                 assert!(end + 4.0 <= f64::from(width), "{language}: ends at {end}");
+                if narrowest {
+                    let icons = bench.harness.get_widget(STRIP_COLUMN).children();
+                    let last = icons.into_iter().map(|icon| rect(&bench, icon.id()).y1);
+                    let last = last.fold(0.0, f64::max);
+                    let line = rect(&bench, bench.harness.get_widget(STATUS_LINE).id());
+                    assert!(
+                        last > 0.0 && last <= line.y0,
+                        "{language}: {last} over {line:?}"
+                    );
+                }
             }
         }
         // The picture of the least window: the bench draws at the size it was made with.
-        let mut bench = bench_with(Arc::new(EngineRender), 756, 480, &[]);
+        let mut bench = bench_with(Arc::new(EngineRender), least.0, least.1, &[]);
         run(&mut bench, "app.language", json!({ "language": "ru" }));
         assert_render_snapshot!(bench.harness, "toolbar_1_least");
     }
@@ -10830,12 +10854,13 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&folder).ok();
     }
 
-    /// the options of the Inkspector, a list, in a bar 640 and 240 wide, in English and in Russian: every item stands whole inside the bar, over no other,
+    /// the options of the Inkspector, a list, in a bar 640 wide and in the least window's, in English
+    /// and in Russian: every item stands whole inside the bar, over no other,
     /// on the next row where the one before leaves no room, or as wide as a row. Defect: the list
     /// one item, its last switches past the bar's edge.
     #[test]
     fn a_lists_options_go_to_the_next_row() {
-        for (window, width) in [(1200, 640.0), (720, 240.0)] {
+        for (window, width) in [(1200, 640.0), (least().0, LEAST_CENTER)] {
             let (mut bench, _file) = inks_bench(window, 750);
             let open = json!({ "id": "view.document", "open": true });
             run(&mut bench, WINDOW_DRAWER.as_str(), open);
@@ -11299,7 +11324,7 @@ pub(crate) mod tests {
         for (window, drawer, width) in [
             (1200, false, 880.0),
             (1200, true, 640.0),
-            (720, true, 240.0),
+            (least().0, true, LEAST_CENTER),
         ] {
             let (mut bench, _file) = sizes_bench(window, 750);
             run(
@@ -11491,7 +11516,7 @@ pub(crate) mod tests {
                 if width == 640.0 {
                     assert!(bare, "{path}: the estimate bare in some state");
                 }
-                if width == 240.0 {
+                if width == LEAST_CENTER {
                     assert!(
                         rows > 2 && wide,
                         "{path}: {rows} rows, an item as a row {wide}"
@@ -13260,6 +13285,23 @@ pub(crate) mod tests {
         assert_eq!(shown.fields, fields.map(one_decimal), "the stub's to_lab");
         in_picker(&mut bench, CANCEL.0, CANCEL.1);
         assert_eq!(ran(&mut bench), vec![], "Cancel");
+        // on Windows OK stands first, with its text and its act.
+        bench.state.platform = Platform::Windows;
+        for (at, name, runs) in [(CANCEL, "OK", 1), (OK, "Cancel", 0)] {
+            picker(&mut bench);
+            bench.harness.keyboard_type_chars("9");
+            bench.harness.render();
+            let id = bench.state.picker.widget().expect("the picker is open");
+            let picker = bench.harness.get_widget_with_id(id);
+            let picker = picker.downcast::<Picker>().expect("a picker");
+            let button = picker.inner().button_at(at.0).to_raw().into();
+            let state = bench.harness.access_tree().state();
+            let node = state.node_by_tree_local_id(button, TreeId::ROOT);
+            assert_eq!(node.and_then(|node| node.label()).as_deref(), Some(name));
+            in_picker(&mut bench, at.0, at.1);
+            assert_eq!(ran(&mut bench).len(), runs, "{name}");
+        }
+        bench.state.platform = Platform::Linux;
         assert_eq!(trial(&bench), None);
         // Lab: "50" in L, OK.
         picker(&mut bench);
@@ -13334,8 +13376,9 @@ pub(crate) mod tests {
         assert!(data(&bench).picker.is_some(), "the picker stays");
     }
 
-    /// the side panel at 200 keeps the names in their rows; at 720 × 480 the lowest row's
-    /// picker lies inside the window, 4 at least on each side and 8 above its bottom.
+    /// the side panel at 200 keeps the names in their rows; in the least window the lowest
+    /// row's picker lies inside it, with its buttons, 4 at least on each side and 8 above the bottom,
+    /// at the Simulation overlay too, which adds the Opacity row.
     #[test]
     fn inks_in_small_room() {
         let (mut bench, _file) = inks_bench(1200, 750);
@@ -13355,26 +13398,35 @@ pub(crate) mod tests {
             assert!(name.x1 <= row.x1, "{ink}'s name {name:?} in its row");
         }
         assert_render_snapshot!(bench.harness, "inks_5_narrow");
-        let (mut bench, _file) = inks_bench(720, 480);
-        fold_navigator(&mut bench);
-        // The lowest ink row shown: its swatch inside the side panel (it scrolls).
-        let side = bench.state.side_rect.get();
-        let names = bench.shell.session().view(bench.window).map(|view| {
-            let inks = view.inks().list();
-            inks.iter().map(|ink| ink.name.clone()).collect::<Vec<_>>()
-        });
-        let lowest = names.unwrap_or_default().into_iter().rev().find(|name| {
-            let swatch = rect(&bench, swatch_of(&bench, name));
-            swatch.y1 <= side.y1
-        });
-        let lowest = lowest.expect("an ink row shown");
-        let swatch = swatch_of(&bench, &lowest);
-        click(&mut bench, swatch);
-        let at = picker_box(&bench);
-        let side = bench.state.side_rect.get();
-        assert_eq!(at.x1, side.x0 - 8.0);
-        assert!(at.x0 >= 4.0 && at.y0 >= 4.0, "{at:?}");
-        assert_eq!(at.y1, 480.0 - 8.0, "{at:?} 8 above the window's bottom");
+        let least = least();
+        for (mode, row) in [("simple", false), ("simulation", true)] {
+            let (mut bench, _file) = inks_bench(least.0, least.1);
+            let side = json!({ "place": "side", "width": 200 });
+            run(&mut bench, WINDOW_WIDTH.as_str(), side);
+            run(&mut bench, "app.overlay", json!({ "mode": mode }));
+            fold_navigator(&mut bench);
+            // The lowest ink row shown: its swatch inside the side panel (it scrolls).
+            let side = bench.state.side_rect.get();
+            let names = bench.shell.session().view(bench.window).map(|view| {
+                let inks = view.inks().list();
+                inks.iter().map(|ink| ink.name.clone()).collect::<Vec<_>>()
+            });
+            let lowest = names.unwrap_or_default().into_iter().rev().find(|name| {
+                let swatch = rect(&bench, swatch_of(&bench, name));
+                swatch.y1 <= side.y1
+            });
+            let lowest = lowest.expect("an ink row shown");
+            let swatch = swatch_of(&bench, &lowest);
+            click(&mut bench, swatch);
+            let shown = data(&bench).picker.expect("the picker is open");
+            assert_eq!(shown.opacity.is_some(), row, "{mode}: the Opacity row");
+            let at = picker_box(&bench);
+            let side = bench.state.side_rect.get();
+            assert_eq!(at.x1, side.x0 - 8.0);
+            assert!(at.x0 >= 4.0 && at.y0 >= 4.0, "{at:?}");
+            let bottom = f64::from(least.1) - 8.0;
+            assert_eq!(at.y1, bottom, "{at:?} 8 above the window's bottom");
+        }
     }
 
     /// The picker's Kind button, ▲ and ▼, in its coordinates.
@@ -14416,6 +14468,28 @@ pub(crate) mod tests {
         in_picker(&mut bench, CANCEL.0, CANCEL.1);
         assert_eq!(ran(&mut bench), vec![], "Cancel");
         assert!(data(&bench).picker.is_none());
+        // the page tries the kind OK would leave, whatever set it: the list, a
+        // method, Reset.
+        let tried = |bench: &Bench| {
+            let session = bench.shell.session();
+            session.tried_value(bench.window).map(|(kind, _)| kind)
+        };
+        keep_methods(&mut bench, &[("screen", MethodKind::Opaque, None)]);
+        picker(&mut bench, p485);
+        assert_eq!(tried(&bench), None, "as in force");
+        pick_kind(&mut bench, "technical");
+        assert_eq!(tried(&bench), Some(InkKind::Technical));
+        in_picker(&mut bench, CANCEL.0, CANCEL.1);
+        picker(&mut bench, p485);
+        pick_method(&mut bench, "Screen Printing");
+        assert_eq!(tried(&bench), Some(InkKind::Opaque), "the method's");
+        in_picker(&mut bench, CANCEL.0, CANCEL.1);
+        let varnish = json!({ "ink": p485, "kind": "varnish" });
+        run(&mut bench, "ink.kind", varnish);
+        ran(&mut bench);
+        picker(&mut bench, p485);
+        in_picker(&mut bench, RESET.0, RESET.1);
+        assert_eq!(tried(&bench), Some(InkKind::Normal), "the source's");
     }
 
     /// The picker's Printing method button, in its coordinates.

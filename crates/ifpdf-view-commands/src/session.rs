@@ -1646,7 +1646,8 @@ impl Session {
     /// what no reader of a format gives, smoothing and outlines, over a document that is not a PDF,
     /// the modes' by any extension; nor
     /// smoothing over pages of lines alone, which are drawn with none ([`View::ceiling`]); nor the
-    /// embedded profiles of CMYK objects where the document has none that differs. The one
+    /// embedded profiles of CMYK objects where the document has none that differs; nor Arrange with
+    /// one document window. The one
     /// predicate of the menus' and the toolbar's graying and of the window's run of a command, by a
     /// key too.
     pub fn command_available(&self, window: WindowId, id: &str) -> bool {
@@ -1654,6 +1655,9 @@ impl Session {
         let smooths = || SMOOTHS.iter().any(|of| of.as_str() == id);
         if id == crate::viewing::RELOAD.as_str() {
             return self.can_reload(window);
+        }
+        if ARRANGES.iter().any(|of| of.as_str() == id) {
+            return self.windows.len() >= 2;
         }
         let Some(view) = self.views.get(&window) else {
             return true;
@@ -1761,11 +1765,21 @@ impl Session {
 
     /// The one predicate of the switch: the command, tool or quality control tool `id` is
     /// offered, its extension on and itself not left out by the program
-    /// ([`crate::Availability::withheld`], [`Session::set_site`]). Asked by everything a window
-    /// offers and by the registry's run.
+    /// ([`crate::Availability::withheld`], [`Session::set_site`]) nor by the system. Asked by
+    /// everything a window offers and by the registry's run.
     pub fn offers(&self, id: &str) -> bool {
         !self.withheld(id)
+            && !self.not_here().iter().any(|not| not.as_str() == id)
             && (self.owners.get(id)).is_none_or(|extension| self.extension_on(extension))
+    }
+
+    /// The commands this system cannot carry out: on Linux those of Window › Arrange, for on Wayland
+    /// a client cannot place a window and on X11 View knows no work area.
+    pub(crate) fn not_here(&self) -> &'static [crate::CommandId] {
+        match self.platform {
+            crate::Platform::Linux => &ARRANGES,
+            _ => &[],
+        }
     }
 
     /// The extension that registered the command, tool or quality control tool `id`.
@@ -2250,6 +2264,11 @@ impl Session {
     pub fn lacked(&self, window: WindowId, number: u64) -> Option<FilePermission> {
         let (of, permission) = self.unseen.get(&window)?.failed?;
         (of == number).then_some(permission)
+    }
+
+    /// [`Sandbox::installation`] of the one the program runs in.
+    pub(crate) fn installation(&self) -> Option<&'static str> {
+        self.sandbox.as_ref()?.installation()
     }
 
     /// The Flatpak sandbox the program runs in, which the Window reads at its start.
@@ -4332,6 +4351,21 @@ impl Sandbox {
         Sandbox { info, home }
     }
 
+    /// The option of `flatpak install` for the installation the running package is of, by the folder
+    /// it lies in: everybody's or the person's own; none of another, whose name the sandbox does not
+    /// tell (<https://docs.flatpak.org/en/latest/flatpak-command-reference.html#flatpak-install>).
+    pub(crate) fn installation(&self) -> Option<&'static str> {
+        let program = Path::new(self.value("[Instance]", "app-path")?);
+        let own = self
+            .home
+            .as_ref()
+            .is_some_and(|home| program.starts_with(home));
+        match program.starts_with("/var/lib/flatpak") {
+            true => Some("--system"),
+            false => own.then_some("--user"),
+        }
+    }
+
     /// The application id of the running package; none where the name is not of the form of one, a
     /// bus name of D-Bus (<https://docs.flatpak.org/en/latest/conventions.html>,
     /// <https://dbus.freedesktop.org/doc/dbus-specification.html#message-protocol-names>): a person
@@ -4776,6 +4810,12 @@ fn making_of(result: JobResult) -> Result<Making, JobResult> {
     }
 }
 
+/// The two commands of Window › Arrange.
+const ARRANGES: [crate::CommandId; 2] = [
+    crate::builtin::ARRANGE_SIDE,
+    crate::builtin::ARRANGE_STACKED,
+];
+
 /// What a command asks of the Window.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
@@ -4787,6 +4827,12 @@ pub enum WindowRequest {
     /// Bring the document window to the front, out of the minimized state too; a headless runner
     /// drops it.
     Front(WindowId),
+    /// Put the document windows side by side, or one above the other if `stacked`, on the display of
+    /// `window`, the one the command ran in; a headless runner drops it.
+    Arrange {
+        window: WindowId,
+        stacked: bool,
+    },
     Quit,
     /// Ask the person for the settings of a step whose settings are incomplete; a headless
     /// runner answers from an action's given settings or refuses.

@@ -2329,9 +2329,9 @@ impl Session {
                 let tiles = Asked::Held(tiles);
                 Some((Purpose::Own, own.clone(), own, tiles, Vec::new()))
             };
-            // Both kinds are made for a number of an ink without a shade alone: one with a shade
-            // has a color at every number.
-            let both = trial.opacity.is_some() && !shaded;
+            // Both kinds are made for a kind or a number of an ink without a shade alone: one with
+            // a shade has a color at every value.
+            let both = trial.value.is_some() && !shaded;
             match Self::want(view) {
                 What::Trial(_, _, Tried { color: None, .. }) if both => owns().or_else(bases),
                 What::Trial(_, _, Tried { color: None, .. }) => bases().or_else(owns),
@@ -2586,7 +2586,7 @@ impl Session {
         let Some(trial) = &view.trial else {
             return shown;
         };
-        if trial.color.is_none() && trial.opacity.is_none() {
+        if trial.color.is_none() && trial.value.is_none() {
             return shown;
         }
         let Some((tried, _)) = view.tried_inks() else {

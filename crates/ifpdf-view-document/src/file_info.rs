@@ -147,14 +147,12 @@ impl FileInfo {
                 .find(|data| holds(&data.numbers))
                 .and_then(|data| data.features.as_ref())
         };
-        // A page that hides nothing has no entry among those with every layer shown: its own
-        // list is the full one.
-        let features = match (own_layers, &report.data.features_shown) {
-            (true, _) => printed(),
-            (false, None) => None,
-            (false, Some(shown)) => (shown.iter())
-                .find(|entry| holds(&entry.pages))
-                .map_or_else(printed, |entry| entry.features.as_ref()),
+        let features = if own_layers {
+            printed()
+        } else {
+            features_shown(&report.data)
+                .and_then(|mut all| all.find(|(pages, _)| holds(pages)))
+                .and_then(|(_, features)| features)
         };
         let Some(features) = features else {
             return true;
@@ -212,14 +210,31 @@ impl FileInfo {
     }
 }
 
+/// The features of each page with every layer shown, `None` where they are not known: the first
+/// entry that holds a page is its own. A page that hides nothing has none among those the engine
+/// gives with every layer shown, and its own list is the full one. `None` without that reading.
+pub(crate) fn features_shown(
+    data: &info::Data,
+) -> Option<impl Iterator<Item = (&info::Pages, Option<&Vec<String>>)>> {
+    let shown = data.features_shown.as_ref()?;
+    let shown = shown
+        .iter()
+        .map(|entry| (&entry.pages, entry.features.as_ref()));
+    let own = data
+        .pages
+        .iter()
+        .map(|page| (&page.numbers, page.features.as_ref()));
+    Some(shown.chain(own))
+}
+
 fn version(version: ifpdf_model::Version) -> String {
     format!("{}.{}", version.major, version.minor)
 }
 
 impl Document {
     /// The file information: every page through the engine's census (`ifpdf_info::info_request`
-    /// with the raw trees, the screening per page and the Form XObjects painted, hidden ones too:
-    /// `data.forms`). Run it on a worker, never on the interface thread. A set `cancel` ends it
+    /// with the raw trees, the screening per page, the inks under each layer and the Form XObjects
+    /// painted, hidden ones too: `data.forms`). Run it on a worker, never on the interface thread. A set `cancel` ends it
     /// at the engine's next poll, with `report` refused by the engine's cancel code and `claims`
     /// by the same refusal. A file that is not a PDF is answered at once
     /// ([`Document::format_info`]).
@@ -243,6 +258,8 @@ impl Document {
         // the features with every layer shown, for `filters_images`; the second run of
         // `forms_hidden` gives them too.
         request.features_shown = true;
+        // what is painted under each layer, page by page; of the same run.
+        request.layer_inks = true;
         // The opening's own hash of the same bytes, so the engine does not take it again: of a made
         // PDF not the file's.
         request.file_sha256 = Some(self.hash);
@@ -275,8 +292,13 @@ impl Document {
             let intents_refused = engine.output_intents().err().map(|e| Refused::model(&e));
             (claims(engine), intents_refused)
         };
-        let layers = match &report {
-            Ok(report) => Layers::read(&report.data),
+        let layers = match &mut report {
+            Ok(report) => {
+                let layers = Layers::read(&report.data, &report.notes);
+                // Only the layers read the raw list.
+                report.data.layer_inks = None;
+                layers
+            }
             Err(refused) => Err(refused.clone()),
         };
         FileInfo {

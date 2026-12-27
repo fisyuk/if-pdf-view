@@ -14,7 +14,7 @@ use ifpdf_view_commands::updates::{
     UpdateState,
 };
 use ifpdf_view_commands::{
-    Invocation, Language, Registrar, RunContext, Session, ViewExtension, WindowId, reopen,
+    Invocation, Language, Registrar, RunContext, Sandbox, Session, ViewExtension, WindowId, reopen,
 };
 use ifpdf_view_drawing::EngineRender;
 use ifpdf_view_updates::replace::{Own, Reason, Uninstall, Way};
@@ -45,8 +45,8 @@ struct Fixed {
     line: Option<&'static str>,
     /// The file stops after ten bytes and waits for the stop.
     held: bool,
-    /// Set: the network is gone for the next check.
-    cut: Arc<AtomicBool>,
+    /// Set: what the next check gets in place of the newest build.
+    cut: Arc<Mutex<Option<SourceError>>>,
     /// The way of this copy; none: by hand without a reason.
     way: Option<Way>,
 }
@@ -71,8 +71,8 @@ fn entry(title: &str) -> String {
 
 impl Source for Fixed {
     fn newest(&self, asked: &Told<'_>, _: &Stop) -> Result<Option<Newest>, SourceError> {
-        if self.cut.load(Ordering::Relaxed) {
-            return Err(SourceError::Network("no route".to_string()));
+        if let Some(error) = self.cut.lock().unwrap().clone() {
+            return Err(error);
         }
         if let Some(error) = &self.refused[0] {
             return Err(error.clone());
@@ -265,6 +265,7 @@ impl Bench {
         let mut session = Session::new(Arc::new(EngineRender));
         session.set_updates(setup(source, system, &folder, &answer));
         registrar.give_points(&mut session).unwrap();
+        session.set_platform(Platform::Linux);
         let (root, state) = root(Instant::now());
         let mut params = TestHarnessParams::default();
         params.window_size = (SIZE.0 as u32, SIZE.1 as u32).into();
@@ -390,6 +391,10 @@ fn button(label: &str, asked: Asked) -> (String, Asked) {
     (label.to_string(), asked)
 }
 
+fn network() -> SourceError {
+    SourceError::Network("no route".to_string())
+}
+
 fn person() -> SourceError {
     SourceError::Person {
         text: "Choose the folder first.".to_string(),
@@ -425,7 +430,6 @@ fn the_window_after_a_check() {
         source.refused[at] = Some(error);
         source
     };
-    let network = || SourceError::Network("no route".to_string());
     for (source, head, buttons) in [
         (
             Fixed::default(),
@@ -472,6 +476,26 @@ fn the_window_after_a_check() {
         assert_eq!(bench.head(), head);
         assert_eq!(bench.buttons(), buttons, "{head}");
     }
+}
+
+/// the source asks something of the person while a package lies ready: its words and the
+/// button of its command stand in the window of that package.
+#[test]
+fn a_ready_package_with_words_of_the_source() {
+    let source = newer();
+    let cut = source.cut.clone();
+    let mut bench = Bench::new(source);
+    bench.check();
+    bench.download();
+    let before = bench.buttons();
+    *cut.lock().unwrap() = Some(person());
+    bench.check();
+    let words = Line::Note("Choose the folder first.".to_string());
+    assert_eq!(bench.lines().last(), Some(&words));
+    // In the place of the file's button: the three with it are wider than the window.
+    let mut row = before;
+    row[1] = button("Settings…", run("app.settings"));
+    assert_eq!(bench.buttons(), row);
 }
 
 /// Two builds of one version are told by their numbers.
@@ -591,15 +615,21 @@ fn the_window_of_a_download() {
     bench.show();
     assert_eq!(bench.buttons(), [cancel.clone(), go_on("Continue")]);
 
-    let mut source = newer();
-    source.refused[2] = Some(SourceError::Network("no route".to_string()));
-    let mut bench = Bench::new(source);
-    bench.check();
-    bench.download();
-    let lost = Line::Text("The connection was lost. Trying again in 2 seconds.".to_string());
-    assert_eq!(bench.lines().last(), Some(&lost));
-    assert_eq!(bench.buttons(), [cancel, go_on("Try Now")]);
-    assert!(bench.state.second.is_some(), "the seconds run");
+    let server = SourceError::Unavailable("the status 503".to_string());
+    for (fault, why) in [
+        (network(), "The connection was lost."),
+        (server, "The update server is temporarily unavailable."),
+    ] {
+        let mut source = newer();
+        source.refused[2] = Some(fault);
+        let mut bench = Bench::new(source);
+        bench.check();
+        bench.download();
+        let wait = Line::Text(format!("{why} Trying again in 2 seconds."));
+        assert_eq!(bench.lines().last(), Some(&wait));
+        assert_eq!(bench.buttons(), [cancel.clone(), go_on("Try Now")]);
+        assert!(bench.state.second.is_some(), "the seconds run");
+    }
 }
 
 /// Another copy downloads; the package is there; the next check fails.
@@ -628,7 +658,7 @@ fn the_window_at_the_end_of_a_download() {
     assert_eq!(bench.buttons(), [later, show, install]);
 
     // The next check without the network: the package stays, the reason stands above its buttons.
-    cut.store(true, Ordering::Relaxed);
+    *cut.lock().unwrap() = Some(network());
     let ready = bench.buttons();
     bench.check();
     let why = "Could not check for updates. No connection to the network.".to_string();
@@ -730,11 +760,27 @@ fn the_window_of_the_installation() {
         true => format!("'{package}'"),
         false => package,
     };
-    let command = format!("flatpak install --user {package}");
-    let copy = button("Copy the Command", Asked::Copy(command.clone()));
     let install = "Close Test View and Open the Package";
     let install = button(install, installs(json!({})));
-    assert_eq!(bench.buttons(), [later.clone(), copy.clone(), install]);
+    // The command is for the installation this copy is of: another would get a second one.
+    let file = bench.session.update_package().unwrap().to_path_buf();
+    let file = button("Show the File", Asked::Show(file));
+    assert_eq!(bench.buttons(), [later.clone(), file, install.clone()]);
+    let [_, (command, copy)] = [
+        ("/home/anna/.local/share", "--user"),
+        ("/var/lib", "--system"),
+    ]
+    .map(|(under, option)| {
+        let info = format!("[Instance]\napp-path={under}/flatpak/app/a/files\n");
+        let sandbox = Sandbox::new(info, Some("/home/anna".into()));
+        bench.session.set_sandbox(Some(sandbox));
+        bench.show();
+        let command = format!("flatpak install {option} {package}");
+        let copy = button("Copy the Command", Asked::Copy(command.clone()));
+        let row = [later.clone(), copy.clone(), install.clone()];
+        assert_eq!(bench.buttons(), row, "{option}");
+        (command, copy)
+    });
     *bench.answer.lock().unwrap() = Handed::NoProgram;
     bench.press("app.update.install");
     bench.until(|state| *state != UpdateState::Opening);
@@ -772,7 +818,13 @@ fn the_window_of_a_program_that_replaces_itself() {
     assert_eq!(bench.lines(), [head, saving]);
     let stop = json!({ "stop_work": true, "only_close": false });
     let stop = button("Stop and Update", installs(stop));
-    assert_eq!(bench.buttons()[0], stop);
+    // the way out stands last on Windows, wherever it stands elsewhere.
+    let wait = button("Wait", run("app.update.cancel"));
+    for platform in [Platform::Windows, Platform::Linux] {
+        bench.session.set_platform(platform);
+        bench.show();
+        assert_eq!(bench.buttons(), [stop.clone(), wait.clone()]);
+    }
     bench.press("app.update.cancel");
     bench.saved();
 
@@ -790,6 +842,12 @@ fn the_window_of_a_program_that_replaces_itself() {
     let close = button("Close", Asked::Close);
     let again = button("Try Again", installs(json!({})));
     let show = button("Show the File", Asked::Show(package));
+    bench.session.set_platform(Platform::Windows);
+    bench.show();
+    let row = [again.clone(), show.clone(), close.clone()];
+    assert_eq!(bench.buttons(), row);
+    bench.session.set_platform(Platform::Linux);
+    bench.show();
     assert_eq!(bench.buttons(), [show, close, again]);
     assert_render_snapshot!(bench.harness, "update_window_4_failed");
     // The menu leads to the steps by hand, with the reason of the failure over them.
@@ -800,6 +858,7 @@ fn the_window_of_a_program_that_replaces_itself() {
 
     let mut told = Vec::new();
     for reason in [
+        Reason::Moved,
         Reason::Image,
         Reason::Download,
         Reason::Network,

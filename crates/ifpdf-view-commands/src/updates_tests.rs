@@ -504,7 +504,7 @@ fn a_break_past_the_waits() {
     let waits = [0, 1].into_iter().chain(0..WAITS.len());
     for at in waits {
         let state = bench.ended();
-        let UpdateState::Broken { at: until } = state else {
+        let UpdateState::Broken { at: until, .. } = state else {
             panic!("{state:?}, not the wait {at}");
         };
         let left = until - bench.session.updates_ref().now();
@@ -528,6 +528,20 @@ fn a_break_past_the_waits() {
     assert_eq!(bench.ended(), by_hand());
     assert_eq!(bench.source.from.lock().unwrap().last(), Some(&5));
     assert_eq!(bench.asked()[0], 2);
+}
+
+/// a server that cannot answer now is tried again as after a break.
+#[test]
+fn a_server_out_of_order_is_tried_again() {
+    let source = of(vec![text("0.2.0", 1, None)]);
+    let fault = SourceError::Unavailable("the status 503".to_string());
+    source.file.lock().unwrap().push_back((0, fault));
+    let mut bench = Bench::new(source);
+    bench.check();
+    bench.press(UPDATE_DOWNLOAD);
+    assert!(matches!(bench.ended(), UpdateState::Broken { .. }));
+    bench.session.updates_ahead(WAITS[0]);
+    assert_eq!(bench.ended(), by_hand());
 }
 
 /// Pause keeps the part, Cancel deletes it; another copy that downloads is told, and once
@@ -584,6 +598,42 @@ fn a_ready_package_outlives_a_failed_check() {
     // Deleted meanwhile: the failure is told as one.
     std::fs::remove_file(&package).unwrap();
     assert_eq!(bench.check(), failed(UpdateStep::Check, "update.network"));
+}
+
+/// the source asks something of the person at a check: the package that lies ready can
+/// still be installed, and its words stand in the settings for this run. Of a newer version than the
+/// one ready it asks before that one's line.
+#[test]
+fn a_ready_package_outlives_words_to_the_person() {
+    let mut bench = Bench::ready(of(vec![text("0.2.0", 1, None), Err(person(Some("a")))]));
+    assert_eq!(bench.check(), by_hand());
+    let words = "Choose the folder first.";
+    assert_eq!(bench.session.update_asked(), Some((words, Some("a"))));
+    let last = |bench: &Bench| told(&texts(), &bench.session.last_check_text());
+    assert_eq!(last(&bench), format!("December 2, 2026, 10:42. {words}"));
+    assert_eq!(bench.install(), UpdateState::Opening);
+    let again = Bench::at(
+        Memory::default(),
+        Some(("0.1.0", 100)),
+        Some(System::MacosUniversal),
+        bench.folder.clone(),
+    );
+    let constant = told(
+        &texts(),
+        &crate::Text::Key(crate::TextKey::message("update-last-person")),
+    );
+    assert_eq!(last(&again), format!("December 2, 2026, 10:42. {constant}"));
+
+    let source = of(vec![text("0.2.0", 1, None), text("0.3.0", 1, None)]);
+    *source.before.lock().unwrap() = [Ok(None), Err(person(None))].into();
+    let mut bench = Bench::ready(source);
+    let asks = UpdateState::Asks {
+        text: words.to_string(),
+        command: None,
+        step: UpdateStep::Line,
+    };
+    assert_eq!(bench.check(), asks);
+    assert_eq!(bench.session.update_offer().unwrap().version, "0.3.0");
 }
 
 /// The early row's build 200 lies ready, then the check of another day ends without a failure: the

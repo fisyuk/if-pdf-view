@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ifpdf_view_drawing::{
-    Kind, LayerChoice, LayerPlace, Omission, PageNote, PageNotes, Reason, Repair, RepairReason,
+    Kind, LayerPlace, Omission, PageNote, PageNotes, Reason, Repair, RepairReason,
 };
 use ifpdf_view_extension::Level;
 use schemars::JsonSchema;
@@ -721,8 +721,7 @@ impl Session {
 
     /// Whether `object` is a form XObject, and its placements on `page` by the file information, in
     /// its order: the box of its `/BBox` where the content places it. Left out are those off the page
-    /// and those a layer keeps from print, the latter not while every layer is drawn; "Hidden" is
-    /// said only where the page is drawn as it prints, which is all the file information knows.
+    /// and those the layers shown hide, by the rule of Objects ([`crate::layers::hidden`]).
     fn form_places(&self, view: &View, page: usize, object: [u32; 2]) -> (bool, To) {
         let unknown = (false, To::Nowhere(Some(NO_PLACE)));
         let data = match view.document.and_then(|id| self.file_info(id)) {
@@ -752,8 +751,7 @@ impl Session {
             if crop.is_some_and(|crop| meter::cut(bounds, crop).is_none()) {
                 continue;
             }
-            let unprinted = placement.oc.iter().any(|oc| oc.printed == Some(false));
-            if unprinted && layers != LayerChoice::Absent {
+            if crate::layers::hidden(&placement.oc, &data.layers, &layers) {
                 hidden = true;
             } else {
                 list.push(page_rect(page, bounds));
@@ -761,7 +759,7 @@ impl Session {
         }
         let to = if !list.is_empty() {
             To::Places(Places { list, more: false })
-        } else if hidden && layers == LayerChoice::Document {
+        } else if hidden {
             To::Nowhere(Some(HIDDEN))
         } else {
             To::Nowhere(Some(NO_PLACE))

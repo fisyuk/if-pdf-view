@@ -102,6 +102,7 @@ mod panel_window;
 mod picker;
 mod platform;
 mod pointer;
+mod program_log;
 mod question;
 mod renderer;
 mod report_window;
@@ -115,6 +116,7 @@ mod shortcuts_tests;
 mod sizes;
 #[cfg(test)]
 mod source;
+mod start_error;
 mod store;
 mod surface;
 mod tags;
@@ -278,6 +280,13 @@ pub enum RunError {
     Start(Error),
     /// The windowing system refused, with its message.
     Windowing(String),
+    /// The graphics of the windows did not start.
+    Graphics {
+        /// Whether the system has a graphics driver at all.
+        driver: bool,
+        /// What was refused, in the words of the graphics library.
+        detail: String,
+    },
     /// `--draw-scene` stopped, with its line.
     Scene(String),
     /// The first argument is an option the program does not have.
@@ -295,7 +304,10 @@ impl RunError {
     pub fn exit_code(&self) -> u8 {
         match self {
             RunError::Option { .. } => 2,
-            RunError::Start(_) | RunError::Windowing(_) | RunError::Scene(_) => 1,
+            RunError::Start(_)
+            | RunError::Windowing(_)
+            | RunError::Graphics { .. }
+            | RunError::Scene(_) => 1,
         }
     }
 }
@@ -305,6 +317,8 @@ impl fmt::Display for RunError {
         match self {
             RunError::Start(error) => write!(f, "the application did not start: {error}"),
             RunError::Windowing(why) => write!(f, "the windowing system refused: {why}"),
+            RunError::Graphics { driver: false, .. } => write!(f, "no graphics driver was found"),
+            RunError::Graphics { detail, .. } => write!(f, "the graphics did not start: {detail}"),
             RunError::Scene(line) => write!(f, "{line}"),
             RunError::Option { given, options } => {
                 write!(f, "unknown option {given}\n\n{options}")
@@ -497,11 +511,20 @@ impl App {
     /// for updates, if it does) and returns; with `--help` or `-h` first, its options;
     /// with `--draw-scene` first it draws the help's scenes named after it (`scene.rs`) and
     /// returns. Another option first is an error ([`RunError::exit_code`]); a first `--` ends the
-    /// options. Of outside extensions it loads those [`App::with_loader`] brings, else none.
+    /// options. Of outside extensions it loads those [`App::with_loader`] brings, else none. A start
+    /// that failed is told on the screen too, where nobody reads the standard error (`start_error`).
     pub fn run(self) -> Result<(), RunError> {
+        let identity = self.identity.clone();
         // The lock of the output ends with this statement: the window runs without it.
-        let launch = self.launch(std::env::args_os().skip(1), &mut std::io::stdout().lock())?;
-        launch.map_or(Ok(()), app::run)
+        let launch = self.launch(std::env::args_os().skip(1), &mut std::io::stdout().lock());
+        let ran = launch.and_then(|launch| launch.map_or(Ok(()), app::run));
+        ran.inspect_err(|error| {
+            let log = program_log::current();
+            if let Some(log) = log {
+                log.tell(tracing::Level::ERROR, &format!("no start: {error}"));
+            }
+            start_error::show(&identity, error, log.map(|log| log.path()));
+        })
     }
 
     /// The helper of an update (`ifpdf_view_updates::replace`): a copy of the program's file that
@@ -591,13 +614,14 @@ impl App {
             return Ok(None);
         }
         if asked == Asked::Options {
-            let _ = writeln!(out, "{}", options(&self.identity.id)).and_then(|()| out.flush());
+            let _ = writeln!(out, "{}", options(program().as_deref(), &self.identity.id))
+                .and_then(|()| out.flush());
             return Ok(None);
         }
         if asked == Asked::Unknown {
             return Err(RunError::Option {
                 given: first.to_string_lossy().into_owned(),
-                options: options(&self.identity.id),
+                options: options(program().as_deref(), &self.identity.id),
             });
         }
         // The Help window and its pictures' thread have it as long as the process lives.
@@ -684,22 +708,26 @@ mod launch {
 /// sentence in the question about checking by itself, for `main.rs` alone. A program with a source
 /// of its own says its own.
 pub fn update_sends(language: &str) -> String {
+    let name = [("app", Identity::view().name)];
+    let key = TextKey::message("update-sends");
+    (own_texts().get(&Language::new(language), &key, &name)).unwrap_or_default()
+}
+
+/// View's own texts, for what is said where no session has them.
+fn own_texts() -> &'static Texts {
     static TEXTS: std::sync::OnceLock<Texts> = std::sync::OnceLock::new();
-    let texts = TEXTS.get_or_init(|| {
+    TEXTS.get_or_init(|| {
         let mut texts = Texts::new();
         for (language, table) in [
             (Language::ENGLISH, ENGLISH_TEXTS),
             (Language::RUSSIAN, RUSSIAN_TEXTS),
         ] {
             if let Err(error) = texts.add("view", &language, table) {
-                tracing::warn!(%error, "the sentence of the updates has no text");
+                tracing::warn!(%error, "View's own texts are not read");
             }
         }
         texts
-    });
-    let name = [("app", Identity::view().name)];
-    let key = TextKey::message("update-sends");
-    (texts.get(&Language::new(language), &key, &name)).unwrap_or_default()
+    })
 }
 
 /// What the command line asks for.
@@ -738,8 +766,16 @@ pub(crate) fn files(arguments: impl Iterator<Item = OsString>, macos: bool) -> V
     arguments.map(PathBuf::from).collect()
 }
 
-/// What `--help` writes of the program `id`.
-fn options(id: &str) -> String {
+/// The program's own path.
+fn program() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
+/// What `--help` writes of the program `id`, by the name of its file `program`: a person copies the
+/// line.
+fn options(program: Option<&Path>, id: &str) -> String {
+    let name = program.and_then(Path::file_name);
+    let id = name.map_or(id.into(), |name| name.to_string_lossy());
     format!(
         "\
 Usage: {id} [<option>] [--] [<file>...]
@@ -767,7 +803,7 @@ mod tests {
 
     use super::{
         APP_ID, App, Asked, Build, Identity, Launch, RunError, about_window, asked, files, options,
-        update_sends,
+        program, update_sends,
     };
 
     /// A guest that holds nothing but its name.
@@ -861,12 +897,22 @@ mod tests {
         assert!(matches!(launch, Err(RunError::Scene(_))) && out.is_empty());
         let (launch, out) = start(&["--help"]);
         assert!(matches!(launch, Ok(None)));
-        assert_eq!(out, format!("{}\n", options("ifpdf-view")));
+        assert_eq!(
+            out,
+            format!("{}\n", options(program().as_deref(), "ifpdf-view"))
+        );
         let (launch, out) = start(&["--foo"]);
         let error = launch.err().expect("no such option");
         assert_eq!((error.exit_code(), out.as_str()), (2, ""));
-        let words = format!("unknown option --foo\n\n{}", options("ifpdf-view"));
+        let words = format!(
+            "unknown option --foo\n\n{}",
+            options(program().as_deref(), "ifpdf-view")
+        );
         assert_eq!(error.to_string(), words);
+        for (file, name) in [(Some("bin/View Beta"), "View Beta"), (None, "ifpdf-view")] {
+            let options = options(file.map(Path::new), "ifpdf-view");
+            assert!(options.starts_with(&format!("Usage: {name} [<option>]")));
+        }
 
         let window = || match start(&["a.pdf"]) {
             (Ok(Some(launch)), out) if out.is_empty() => launch,

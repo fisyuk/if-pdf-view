@@ -2085,10 +2085,15 @@ pub const LAYER_SHAPES: [(&str, &str, &str); 9] = [
 ];
 
 /// The OCG dictionaries of [`LAYER_SHAPES`]: Dieline off in print by its usage, Notes of the
-/// intent Design.
+/// intent Design; processing steps (ISO 19593-1) on Dieline, with a type, and on Varnish, a group
+/// alone.
 fn ocg(name: &str) -> Vec<u8> {
     let extra = match name {
-        "Dieline" => " /Usage << /Print << /PrintState /OFF >> >>",
+        "Dieline" => {
+            " /Usage << /Print << /PrintState /OFF >> >> /GTS_Metadata << /GTS_ProcStepsGroup \
+             /Structural /GTS_ProcStepsType /Cutting >>"
+        }
+        "Varnish" => " /GTS_Metadata << /GTS_ProcStepsGroup /Varnish >>",
         "Notes" => " /Intent /Design",
         _ => "",
     };

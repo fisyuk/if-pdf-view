@@ -39,6 +39,13 @@ const INSET: f64 = 2.0;
 const LEAST: f64 = 24.0;
 /// A line of the wheel, an arrow key and a screen reader's step.
 const LINE: f64 = 120.0;
+/// A drag past the box's upper or lower edge, or a zone inside it, scrolls the column so fast,
+/// logical pixels a second, and so much faster for each pixel past it (`help_window.rs`,
+/// `sortable.rs`).
+pub(crate) const PULL: f64 = 200.0;
+pub(crate) const PULL_MORE: f64 = 10.0;
+/// The longest time one step of that scroll makes up for, seconds.
+pub(crate) const PULL_STEP: f64 = 0.05;
 /// The thumb under the pointer and while dragged; at rest it is the dividers' tone.
 const LIGHT: Color = Color::from_rgb8(0x6e, 0x6e, 0x6e);
 
@@ -58,6 +65,8 @@ pub(crate) struct Scroll<W: Widget + ?Sized> {
     grab: Option<f64>,
     /// The widget inside told of every scroll and layout.
     tell: Option<(WidgetId, Told)>,
+    /// The list inside whose row is dragged, told beside it.
+    dragged: Option<(WidgetId, Told)>,
 }
 
 /// What a scroll tells the widget inside: its own box in the window and its offset.
@@ -74,6 +83,7 @@ impl<W: Widget + ?Sized> Scroll<W> {
             shown: false,
             grab: None,
             tell: None,
+            dragged: None,
         }
     }
 
@@ -161,6 +171,18 @@ impl<W: Widget + FromDynWidget + ?Sized> Scroll<W> {
     pub(crate) fn tell(this: &mut WidgetMut<'_, Self>, tell: Option<(WidgetId, Told)>) {
         this.widget.tell = tell;
         this.ctx.request_compose();
+    }
+
+    /// Has the list `list` told too, now and after every scroll and layout, while a row of it is
+    /// dragged.
+    pub(crate) fn follow(this: &mut WidgetMut<'_, Self>, list: WidgetId, told: Told) {
+        this.widget.dragged = Some((list, told));
+        this.ctx.request_compose();
+    }
+
+    /// The drag in `list` has ended.
+    pub(crate) fn leave(this: &mut WidgetMut<'_, Self>, list: WidgetId) {
+        this.widget.dragged.take_if(|(of, _)| *of == list);
     }
 
     /// Scrolls down by `by`, as far as the content lets.
@@ -367,11 +389,11 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
 
     fn compose(&mut self, ctx: &mut ComposeCtx<'_>) {
         ctx.set_child_scroll_translation(&mut self.child, Vec2::new(0.0, -self.offset));
-        if let Some((widget, told)) = self.tell {
-            let view = ctx
-                .window_transform()
-                .transform_rect_bbox(self.view.to_rect());
-            let offset = self.offset;
+        let view = ctx
+            .window_transform()
+            .transform_rect_bbox(self.view.to_rect());
+        let offset = self.offset;
+        for (widget, told) in self.tell.into_iter().chain(self.dragged) {
             ctx.mutate_later(widget, move |widget| told(widget, view, offset));
         }
     }

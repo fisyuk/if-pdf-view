@@ -29,6 +29,10 @@ pub struct Display {
     /// Its width and height in millimeters as the system reports them; none where it gives none.
     #[serde(default)]
     pub reported: Option<[f64; 2]>,
+    /// The maker's and the model's numbers, on macOS alone, whose name for a display is in the
+    /// system's language; none where the system knows them not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<[u32; 2]>,
 }
 
 /// The display of the Settings window, for the View tab's Display Size, and whether the rows that
@@ -62,6 +66,9 @@ pub struct KeptDisplay {
     pub reported: [f64; 2],
     /// The display's width by the ruler, millimeters.
     pub width: f64,
+    /// [`Display::model`]; none too in what was kept before View knew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<[u32; 2]>,
 }
 
 /// The logical pixels per inch taken from a display, and how far its two axes may differ.
@@ -105,19 +112,22 @@ pub(crate) fn in_effect(display: Option<&Display>, kept: &[KeptDisplay]) -> (f64
     }
 }
 
-/// The width kept for `display`: of the same name, kept at a reported size within 1 % of its own
+/// The width kept for `display`: of the same model, or of the same name where either has none, kept at a reported size within 1 % of its own
 /// on each axis, none matched by none alone.
 pub(crate) fn kept_for<'a>(display: &Display, kept: &'a [KeptDisplay]) -> Option<&'a KeptDisplay> {
     let now = reported_or_none(display);
     kept.iter().find(|entry| {
-        entry.name == display.name
-            && entry.reported.iter().zip(now).all(|(&then, now)| {
-                if then == 0.0 || now == 0.0 {
-                    then == now
-                } else {
-                    (now - then).abs() <= SAME_SIZE * then
-                }
-            })
+        let same = match (entry.model, display.model) {
+            (Some(then), Some(now)) => then == now,
+            _ => entry.name == display.name,
+        };
+        same && entry.reported.iter().zip(now).all(|(&then, now)| {
+            if then == 0.0 || now == 0.0 {
+                then == now
+            } else {
+                (now - then).abs() <= SAME_SIZE * then
+            }
+        })
     })
 }
 
@@ -235,6 +245,7 @@ impl Session {
                 name: display.name.clone(),
                 reported: reported_or_none(display),
                 width,
+                model: display.model,
             });
             self.lengths_taken += 1;
         }
@@ -255,6 +266,7 @@ mod tests {
             name: name.to_string(),
             logical,
             reported,
+            model: None,
         }
     }
 
@@ -302,6 +314,7 @@ mod tests {
             name: name.to_string(),
             reported: [345.4 * off, 223.3 * off],
             width: 352.0,
+            model: None,
         };
         let ruler = 1496.0 * INCH / 352.0;
         assert_eq!(
@@ -317,6 +330,26 @@ mod tests {
         assert_eq!(ppi(&nonsense, &[then]), (ruler, Measure::Ruler));
         for other in [kept("Wide", 1.0), kept("Built-in", 1.011)] {
             assert_eq!(ppi(&built_in, &[other]).1, Measure::System);
+        }
+        // the system's language names the same display anew; its model stays. An entry
+        // of before, read without one, goes by the name.
+        let numbered = Display {
+            model: Some([1552, 41_039]),
+            ..built_in.clone()
+        };
+        let of = |name: &str, model: u32| KeptDisplay {
+            model: Some([1552, model]),
+            ..kept(name, 1.0)
+        };
+        let before = r#"{"name":"Built-in","reported":[345.4,223.3],"width":352.0}"#;
+        let before: KeptDisplay = serde_json::from_str(before).expect("the form of before");
+        for (entry, measure) in [
+            (of("Integriert", 41_039), Measure::Ruler),
+            (of("Built-in", 41_040), Measure::System),
+            (before, Measure::Ruler),
+        ] {
+            let kept = [entry];
+            assert_eq!(ppi(&numbered, &kept).1, measure, "{kept:?}");
         }
     }
 }
