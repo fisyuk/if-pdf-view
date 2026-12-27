@@ -75,7 +75,7 @@ impl Session {
         let compares = matches!(view.meter.mark, Some(MeterMark::Points(_)))
             && view.meter.originals.len() < view.meter.readings.len()
             && !view.meter_halted
-            && !view.opening;
+            && !view.stands_still();
         let runs = |job: &Running| {
             job.window == window && matches!(job.kind, Kind::Meter | Kind::Original)
         };

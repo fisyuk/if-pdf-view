@@ -78,6 +78,7 @@ A drawing is shown on a black background at first. To change it, choose {menu:ap
 - A drawing that names no unit is taken as millimeters, and a warning says so.
 - A drawing larger than 70 m, or too far from its origin, does not open. Nor does a damaged drawing: the message names the line of the file where it is broken. For a binary DXF it names the byte and advises saving the drawing as an ASCII DXF.
 - Layer and block names that are not in UTF-8, as older drawings can have, are read by the code page the drawing names, the Windows, DOS and ISO 8859 code pages among them. They may look garbled where it names none that View knows, or a name does not fit that code page, and {panel:view.messages} then says so. Now and then a very short Chinese, Japanese or Korean name looks garbled too. Where a name writes a character as a code, the character itself is shown.
+- While View builds the page of a drawing, you can go on working with the document still shown in the window: pan and zoom it, read it with {tool:view.meter} and check it with {check:view.barcodes} and {check:view.coverage}. A tool's menu and the color pickers of a mark and of the substrate do not stay open during this time. {cmd:view.draw.stop} stops both the opening and the drawing of that document.
 - With the extension switched off in {page:settings}, a drawing does not open and the Settings… button of DXF Drawings is dimmed; a drawing already open stays.
 
 ## Prepare on Open

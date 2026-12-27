@@ -1768,6 +1768,44 @@ fn the_host_values_win() {
     );
 }
 
+/// the host's answer is the document's: neither Esc nor an opening that fails, before
+/// it is there, loses it.
+#[test]
+fn the_hosts_answer_outlives_a_stop() {
+    for fails in [false, true] {
+        let folder = Folder::new("host-stop");
+        let stub = Stub::inks();
+        let mut bench = Bench::new(stub.clone(), 1);
+        bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+        let host = ifpdf_view_host::memory::MemoryHost::new();
+        let inks = vec![defined("White", InkClass::Varnish, None, None)];
+        host.set_inks(inks.clone());
+        bench.session.set_resources(Arc::new(host));
+        bench.open(&folder.file("inks.pdf", &inks_pdf()));
+        // The one worker is held once the file is read: the host's job waits.
+        let (_, held) = bench.hold(Kind::Geometry, 0);
+        let w = bench.window;
+        bench.poll_until(|session| {
+            session
+                .view(w)
+                .is_some_and(|view| view.document().is_some())
+        });
+        assert!(bench.view().inks().pending());
+        let shown = bench.view().document();
+        if fails {
+            bench.open(&folder.file("broken.pdf", b"no PDF"));
+        } else {
+            bench.run("view.draw.stop", json!({}));
+        }
+        drop(held);
+        bench.drain(&stub);
+        assert_eq!(bench.message().is_some(), fails);
+        assert_eq!(bench.view().document(), shown);
+        assert!(!bench.view().inks().pending(), "fails: {fails}");
+        assert_eq!(bench.view().inks().host, Some(inks));
+    }
+}
+
 
 
 #[test]

@@ -21593,8 +21593,12 @@ pub(crate) mod tests {
         #[derive(Default)]
         struct Paged {
             asked: Mutex<Vec<(usize, u32)>>,
+            /// The document drawn last.
+            document: Mutex<Option<Document>>,
             /// The page that comes with an object left out.
             left_out: Option<usize>,
+            /// Holds the reading of the shapes after those read at once.
+            rest: Mutex<()>,
         }
 
         impl Render for Paged {
@@ -21613,6 +21617,7 @@ pub(crate) mod tests {
                 let mut asked = self.asked.lock().expect("whole");
                 asked.push((r.page, r.ppi));
                 drop(asked);
+                *self.document.lock().expect("whole") = Some(d.clone());
                 let raster = self.raster(d, r.page, r.ppi)?;
                 ifpdf_view_drawing::testing::plates(d.hash(), raster, r)
             }
@@ -21639,6 +21644,7 @@ pub(crate) mod tests {
             }
 
             fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+                let _rest = (page > 4096).then(|| self.rest.lock().expect("whole"));
                 EngineRender.size(d, page)
             }
 
@@ -21855,6 +21861,245 @@ pub(crate) mod tests {
             run(&mut bench, "view.page.go", json!({ "page": 2 }));
             rested(&mut bench);
             assert_render_snapshot!(bench.harness, "drawer_pages_mixed");
+        }
+
+        /// A PDF of `count` empty pages of three sizes in turn, a thousand to a node of the tree.
+        fn long(count: usize) -> Vec<u8> {
+            use std::io::Write as _;
+            const NODE: usize = 1000;
+            let nodes = count.div_ceil(NODE);
+            let list = |objects: std::ops::Range<usize>| -> String {
+                objects.map(|n| format!("{n} 0 R ")).collect()
+            };
+            let mut out = b"%PDF-1.7\n".to_vec();
+            let mut places = Vec::with_capacity(count + nodes + 2);
+            let mut object = |body: std::fmt::Arguments<'_>| {
+                places.push(out.len());
+                write!(out, "{} 0 obj\n<< {body} >>\nendobj\n", places.len()).expect("in memory");
+            };
+            object(format_args!("/Type /Catalog /Pages 2 0 R"));
+            let kids = list(3..3 + nodes);
+            object(format_args!("/Type /Pages /Kids [{kids}] /Count {count}"));
+            let first = 3 + nodes;
+            for node in 0..nodes {
+                let pages = node * NODE..(node * NODE + NODE).min(count);
+                let (count, kids) = (pages.len(), list(first + pages.start..first + pages.end));
+                let node = "/Type /Pages /Parent 2 0 R";
+                object(format_args!("{node} /Kids [{kids}] /Count {count}"));
+            }
+            for page in 0..count {
+                let [width, height] = [[595, 842], [842, 595], [400, 600]][page % 3];
+                let (parent, sides) = (3 + page / NODE, format!("[0 0 {width} {height}]"));
+                let page = format!("/Type /Page /Parent {parent} 0 R");
+                object(format_args!("{page} /MediaBox {sides} /Resources << >>"));
+            }
+            let (size, xref) = (places.len() + 1, out.len());
+            write!(out, "xref\n0 {size}\n0000000000 65535 f \n").expect("in memory");
+            for place in places {
+                writeln!(out, "{place:010} 00000 n ").expect("in memory");
+            }
+            let end = format!("startxref\n{xref}\n%%EOF\n");
+            write!(out, "trailer\n<< /Size {size} /Root 1 0 R >>\n{end}").expect("in memory");
+            out
+        }
+
+        /// the shapes of a long document's later pages come while the end of the list is in
+        /// view: the list stays there, the same grid with the pages' own shapes.
+        #[test]
+        fn the_true_shapes_leave_the_list_where_it_is() {
+            const PAGES: usize = 5000;
+            let file = File::new("thumbnails-later", &long(PAGES));
+            let render = Arc::new(Paged::default());
+            let held = render.rest.lock().expect("whole");
+            let mut bench = bench(render.clone(), 1200, 750);
+            let path = file.path().to_str().expect("a Unicode path");
+            (bench.shell).run(bench.window, Invocation::open_path(path));
+            let turn = |bench: &mut Bench| {
+                bench.shell.poll();
+                round(bench);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            while (bench.shell.session().view(bench.window)).is_none_or(|v| v.shown().is_none()) {
+                turn(&mut bench);
+            }
+            let open = Invocation {
+                id: WINDOW_DRAWER.as_str().to_owned(),
+                settings: json!({ "id": "view.pages", "open": true }),
+            };
+            bench.shell.input(bench.window, Input::Run(open));
+            turn(&mut bench);
+            let before = grid(&bench);
+            let view = rect(&bench, bench.harness.get_widget(DRAWER_SCROLL).id());
+            bench.harness.mouse_move(view.center());
+            bench.harness.mouse_wheel(Vec2::new(0.0, -1e9));
+            turn(&mut bench);
+            // Taken to be as page 4,096, upright; it lies.
+            let lies = |bench: &Bench| {
+                let sheet = stands(bench, PAGES - 1);
+                assert!(
+                    sheet.1.y1 > sheet.0.y0 && sheet.1.y0 < sheet.0.y1,
+                    "{sheet:?}"
+                );
+                let widget = bench.harness.get_widget_with_id(grid(bench));
+                let [width, height] = widget
+                    .downcast::<Grid>()
+                    .expect("a grid")
+                    .inner()
+                    .shape(PAGES - 3);
+                width > height
+            };
+            assert!(!lies(&bench));
+
+            drop(held);
+            rested(&mut bench);
+            assert_eq!(grid(&bench), before, "the same grid");
+            assert!(lies(&bench));
+        }
+
+
+
+
+        #[test]
+        #[ignore = "a probe, run by hand with --release"]
+        fn the_drawer_of_a_million_pages() {
+            use std::time::{Duration, Instant};
+
+            use crate::widgets::thumbnails::Geometry;
+
+            let count = std::env::var("PAGES").map_or(1_000_000, |pages| pages.parse().unwrap());
+            let load = std::process::Command::new("uptime").output().expect("run");
+            let load = String::from_utf8_lossy(&load.stdout).trim().to_owned();
+            println!("{count} pages; the load: {load}");
+            let file = File::new("thumbnails-long", &long(count));
+            let render = Arc::new(Paged::default());
+            let mut bench = bench(render.clone(), 1200, 750);
+
+            /// The rounds, each poll and frame over 16 ms told, with the longest of each.
+            struct Rounds(Instant, [Duration; 2]);
+            impl Rounds {
+                fn round(&mut self, bench: &mut Bench) {
+                    let began = Instant::now();
+                    bench.shell.poll();
+                    let polled = Instant::now();
+                    round(bench);
+                    let took = [polled - began, polled.elapsed()];
+                    for (what, (took, most)) in ["poll", "frame"]
+                        .into_iter()
+                        .zip(took.into_iter().zip(&mut self.1))
+                    {
+                        *most = took.max(*most);
+                        if took > Duration::from_millis(16) {
+                            println!("  a {what} of {took:?} at {:?}", began - self.0);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+
+            let path = file.path().to_str().expect("a Unicode path");
+            (bench.shell).run(bench.window, Invocation::open_path(path));
+            let shown = |bench: &Bench| {
+                let view = bench.shell.session().view(bench.window)?;
+                view.document()
+            };
+            while shown(&bench).is_none() {
+                bench.shell.poll();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let came = Instant::now();
+            let id = shown(&bench).expect("a document");
+            println!("the document's coming:");
+            let mut rounds = Rounds(came, [Duration::ZERO; 2]);
+            while (bench.shell.session().view(bench.window)).is_none_or(|v| v.shown().is_none()) {
+                rounds.round(&mut bench);
+            }
+            println!("the page shown at {:?}; the drawer:", came.elapsed());
+            let clicked = Instant::now();
+            let drawer = json!({ "id": "view.pages", "open": true });
+            // Not `run`: it goes on until the facts have come.
+            let open = Invocation {
+                id: WINDOW_DRAWER.as_str().to_owned(),
+                settings: drawer,
+            };
+            bench.shell.input(bench.window, Input::Run(open));
+            let ran = clicked.elapsed();
+            round(&mut bench);
+            println!(
+                "the opening of the drawer: {:?}, the command {ran:?} of it",
+                clicked.elapsed()
+            );
+            let mut rounds = Rounds(clicked, [Duration::ZERO; 2]);
+            let (mut picture, mut facts) = (None, None);
+            while picture.is_none() || facts.is_none() || bench.shell.session().busy() {
+                rounds.round(&mut bench);
+                let widget = bench.harness.get_widget_with_id(grid(&bench));
+                let at_hand = widget
+                    .downcast::<Grid>()
+                    .expect("a grid")
+                    .inner()
+                    .pictures();
+                if picture.is_none() && at_hand > 0 {
+                    picture = Some(came.elapsed());
+                }
+                let info = bench.shell.session().file_info(id);
+                if facts.is_none() && matches!(info, Some(ifpdf_view_commands::InfoState::Ready(_)))
+                {
+                    facts = Some(clicked.elapsed());
+                }
+            }
+            let [poll, frame] = rounds.1;
+            println!("the longest poll {poll:?}, the longest frame {frame:?}");
+            println!(
+                "the first picture {picture:?} after the coming; the facts {facts:?} after the click"
+            );
+
+            for (what, width) in [("a layout at another width", 300), ("and back", 240)] {
+                let began = Instant::now();
+                let settings = json!({ "place": "drawer", "width": width });
+                run(&mut bench, WINDOW_WIDTH.as_str(), settings);
+                println!("{what}: {:?}", began.elapsed());
+            }
+            let view = rect(&bench, bench.harness.get_widget(DRAWER_SCROLL).id());
+            bench.harness.mouse_move(view.center());
+            let began = Instant::now();
+            bench.harness.mouse_wheel(Vec2::new(0.0, -1e12));
+            pump(&mut bench);
+            println!("the wheel to the end: {:?}", began.elapsed());
+            page_cell(&bench, count);
+
+            let document = render.document.lock().expect("whole").clone();
+            let document = document.expect("drawn");
+            let read = |threads: usize| {
+                let per = count.div_ceil(threads);
+                std::thread::scope(|scope| {
+                    let parts: Vec<_> = (1..=count)
+                        .step_by(per)
+                        .map(|first| {
+                            let document = &document;
+                            let pages = first..=(first + per - 1).min(count);
+                            let size = |page| EngineRender.size(document, page).expect("a size");
+                            scope.spawn(move || pages.map(size).collect::<Vec<[f64; 2]>>())
+                        })
+                        .collect();
+                    let parts = parts.into_iter();
+                    let read = parts.flat_map(|part| part.join().expect("read"));
+                    read.collect::<Vec<_>>()
+                })
+            };
+            // In turn, three times: the least counts.
+            let mut shapes = Vec::new();
+            for threads in [1, 4, 8].repeat(3) {
+                let began = Instant::now();
+                shapes = read(threads);
+                println!("all shapes on {threads} threads: {:?}", began.elapsed());
+            }
+            let began = Instant::now();
+            let geometry = Geometry::new(&shapes, 96.0, 231.0);
+            println!(
+                "a geometry: {:?}, {} high",
+                began.elapsed(),
+                geometry.height()
+            );
         }
     }
 

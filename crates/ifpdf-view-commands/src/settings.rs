@@ -981,7 +981,7 @@ impl Session {
     /// `app.cache.clear`: drops every tile no window holds from memory and every file of the
     /// disk store; what the windows show stays. The levels drawn ahead went with the
     /// files: each window's are stopped and drawn again at rest, each document's
-    /// disk share counted from nothing.
+    /// disk shares, the level's, the ring's and the map's, counted from nothing.
     pub(crate) fn clear_tile_caches(&mut self) {
         let dropped = self.cache.trim_later();
         let off = dropped.len() > FREED_AT_ONCE;
@@ -996,8 +996,9 @@ impl Session {
             }
         }
         for open in self.documents.values_mut() {
-            open.prepare_bytes = 0;
-            open.prepare_capped = false;
+            (open.prepare_bytes, open.prepare_capped) = (0, false);
+            (open.around_bytes, open.around_capped) = (0, false);
+            (open.map_bytes, open.map_capped) = (0, false);
         }
     }
 }

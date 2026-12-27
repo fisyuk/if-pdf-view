@@ -114,6 +114,14 @@ pub(crate) struct Deeper {
 }
 
 impl Deeper {
+    /// One with nothing in it, whose number goes on from `old`'s: a job of that one is dropped.
+    pub(crate) fn after(old: &Deeper) -> Deeper {
+        Deeper {
+            generation: old.generation + 1,
+            ..Deeper::default()
+        }
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -499,13 +507,13 @@ impl Session {
         self.deeper_may(window, view).then_some(work)
     }
 
-    /// Whether the view itself asks for nothing, now or later at this place: no opening
-    /// and nothing in flight, and the pass it holds complete and its full one. Between the quick
-    /// plates and the sharp pass a call begun here would be stopped and made twice. The pass is
-    /// looked at before the view's need: with a quick one the need asks the ring, and the ring asks
-    /// here again ([`Session::deeper_goes`]), without end.
+    /// Whether the view itself asks for nothing, now or later at this place: no file
+    /// being read in its place, nothing in flight, and the pass it holds complete and its full one.
+    /// Between the quick plates and the sharp pass a call begun here would be stopped and made
+    /// twice. The pass is looked at before the view's need: with a quick one the need asks the
+    /// ring, and the ring asks here again ([`Session::deeper_goes`]), without end.
     pub(super) fn deeper_may(&self, window: WindowId, view: &View) -> bool {
-        let quiet = !view.opening
+        let quiet = !view.stands_still()
             && !self.tool_reads()
             && view.in_flight.is_none()
             && view.composing.is_none()

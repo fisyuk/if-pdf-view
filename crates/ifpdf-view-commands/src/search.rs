@@ -51,9 +51,10 @@ fn busy(kind: Kind) -> bool {
         | Kind::Frame
         | Kind::Geometry
         | Kind::Letters
-        | Kind::Reload
         | Kind::Objects => true,
-        Kind::Host | Kind::Codes => false,
+        // The makings run apart from the workers that draw, up to a minute each; a reload's
+        // gathering holds nothing back, as an opening's does not.
+        Kind::Host | Kind::Codes | Kind::Making | Kind::Reload => false,
     }
 }
 
@@ -67,8 +68,9 @@ impl Session {
 
     /// Whether the last work at rest may start: the session at its rest, no window with
     /// anything to draw, a ring to fill or a deeper zoom to serve, no job of the picture, the ring,
-    /// the deeper zoom, an opening, the meter or a search running, a stopped one that still runs
-    /// counted, and memory enough. Of the kinds that are busy only those `counts` says so of.
+    /// the deeper zoom, the reading of a file to open, the meter or a search running, a stopped one
+    /// that still runs counted, and memory enough. Of the kinds that are busy only those `counts`
+    /// says so of.
     pub(super) fn at_last(&self, counts: impl Fn(Kind) -> bool) -> bool {
         self.pressure == Pressure::Normal
             && !self.tool_reads()

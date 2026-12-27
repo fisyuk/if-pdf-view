@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_commands::jobs::Jobs;
+use ifpdf_view_commands::timing::{Atlas, Event, Parts};
 use ifpdf_view_commands::{
     Around, Attendant, Attending, Content, DrawState, Error, FrameState, GuestMaker, Language,
-    Live, News, Opening, Origin, Overlay, PagePoint, PanelView, Pressure, Registrar, RunContext,
-    Session, Sign, Text, TextKey, ToolView, Turn, ViewExtension, WindowId, Zoom,
+    Live, News, Opening, Origin, Overlay, PagePoint, PanelView, PictureOf, Pressure, Registrar,
+    RunContext, Session, Sign, Text, TextKey, ToolView, Turn, ViewExtension, WindowId, Zoom,
 };
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{
@@ -1807,6 +1808,81 @@ fn makings_leave_the_drawing_free() {
     for window in makings {
         assert_eq!(bench.tiles(window), drawn);
     }
+}
+
+/// A making of `pdf` that waits until the flag returned is set.
+fn held_making(switches: &wrapped::Switches, pdf: &[u8]) -> Arc<AtomicBool> {
+    let returns: Arc<AtomicBool> = Arc::default();
+    let (may_return, given) = (Arc::clone(&returns), pdf.to_vec());
+    switches.makes(move |reach| {
+        while !may_return.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wrapped::give(reach, &given, Vec::new())
+    });
+    returns
+}
+
+/// while the PDF of another file is made in its window, the document shown is drawn,
+/// read and checked; then the new one is shown.
+#[test]
+fn the_document_shown_lives_while_a_pdf_is_made() {
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let pdf = pdf_file();
+    let returns = held_making(&switches, &pdf);
+    let mut bench = Bench::wrapped("lives", &switches);
+    let w = bench.window;
+    bench.run(w, "coverage.measured", json!({ "on": true }));
+    bench.open(w, "plain.pdf", &pdf);
+    bench.settle();
+    let old = bench.session.view(w).and_then(|view| view.document());
+    bench.open(w, "b.wrapped", &wrapped::wrap(&pdf));
+    bench.until("the making begins", |_| {
+        switches.made.load(Ordering::SeqCst) == 1
+    });
+
+    let image = |session: &Session| session.view(w).and_then(|view| view.shown().cloned());
+    let fit = image(&bench.session).expect("the page at fit");
+    bench.run(w, "view.zoom.set", json!({ "scale": 3.0 }));
+    let ppi = bench.session.view(w).expect("the window").ppi();
+    assert_ne!(fit.ppi, ppi);
+    bench.until("the picture of the zoom", |session| {
+        image(session).is_some_and(|image| image.ppi == ppi)
+    });
+    let page = image(&bench.session).expect("the picture");
+    bench.run(w, "view.wireframe", json!({ "on": true }));
+    bench.until("Wireframe", |session| {
+        image(session).is_some_and(|image| image.rgba != page.rgba)
+    });
+    bench.run(w, "view.wireframe", json!({ "on": false }));
+    bench.run(w, "meter.point", json!({ "page": 1, "x": 40, "y": 240 }));
+    bench.until("the point's reading", |session| {
+        (session.view(w)).is_some_and(|view| view.meter().readings.len() == 1)
+    });
+    bench.run(
+        w,
+        "check.pick",
+        json!({ "id": "view.coverage", "on": true }),
+    );
+    bench.until("the page's coverage", |session| {
+        let status = format!("{:?}", session.check_status(w));
+        status.contains("status-coverage-shown")
+    });
+    let view = bench.session.view(w).expect("the window");
+    let of = PictureOf {
+        area: [0.0, 0.0, 100.0, 100.0],
+        longest: 100,
+        inks: view.inks().filed(),
+    };
+    assert!(bench.session.page_picture(w, of).is_ok());
+    assert!(view.opening(), "the making is still held");
+    assert_eq!(view.document(), old);
+
+    returns.store(true, Ordering::SeqCst);
+    bench.settle();
+    let made = bench.shown(w).and_then(|document| document.made());
+    assert!(made.is_some(), "the new document");
+    bench.tiles(w);
 }
 
 /// no save replaces the file a PDF is made of, neither while it is made nor after.
@@ -3672,4 +3748,187 @@ fn a_drawing_tells_what_is_not_shown() {
         let byte = (code == "dxf.broken-at").then_some("32");
         assert_eq!((error.get("line"), error.get("byte")), (line, byte));
     }
+}
+
+/// while the PDF of another file is made in a window, the log keeps the action of its
+/// opening apart from those of the document shown.
+#[test]
+fn a_making_leaves_the_log_to_the_document_shown() {
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let pdf = pdf_file();
+    let returns = held_making(&switches, &pdf);
+    let mut bench = Bench::wrapped("log", &switches);
+    let logs = bench.folder.join("logs");
+    bench.session.set_log_folder(Some(logs.clone()));
+    let w = bench.window;
+    // Every job of the window has ended but for the making.
+    let drained = |session: &Session| {
+        let count = |name: &str| {
+            let events = session.timing().events();
+            events.iter().filter(|event| event.name == name).count()
+        };
+        *session.view(w).expect("the window").state() == DrawState::Idle
+            && count("job") == count("job.end") + 1
+    };
+    let begun = |bench: &mut Bench, name: &str, makings: usize| {
+        bench.open(w, name, &wrapped::wrap(&pdf_file()));
+        bench.until("the making begins", |_| {
+            switches.made.load(Ordering::SeqCst) == makings
+        });
+        last_action(&bench.session, "file.open")
+    };
+    let plain = pages_pdf(
+        300.0,
+        280.0,
+        &[("<< >>".to_string(), b"0 0 90 90 re f".to_vec())],
+    );
+    bench.open(w, "a.pdf", &plain);
+    bench.settle();
+    let plain = log_name(&bench, w);
+    bench.run(w, "view.zoom.set", json!({ "scale": 16.0 }));
+    bench.settle();
+    let now = Instant::now();
+    (bench.session).frame_drawn(w, (now, now), Parts::default(), None, Atlas::default());
+
+    // (a) What the area asks for is the shown document's, not the opening's.
+    let opening = begun(&mut bench, "b.wrapped", 1);
+    let pushed = bench.session.timing().pushed();
+    bench.session.set_area(w, 1500.0, 1300.0, 1.0);
+    bench.until("the greater area", drained);
+    let (since, _) = bench.session.timing().since(pushed);
+    assert!(since.iter().any(|event| event.name == "job"));
+    for event in of_action(&bench.session, opening) {
+        assert!(
+            event.name == "action" || event.text("kind") == Some("opening"),
+            "{event:?}"
+        );
+    }
+    let last = |bench: &Bench| {
+        let row = bench.session.timing().last(w).expect("a row");
+        (i64::try_from(row.a).unwrap(), row.outcome)
+    };
+    assert_eq!(last(&bench), (opening, None));
+
+    // (b) An action of the document shown settles beside the making.
+    bench.run(w, "view.zoom.set", json!({ "scale": 3.0 }));
+    let zoom = last_action(&bench.session, "view.zoom.set");
+    bench.until("the zoom is settled", |session| {
+        named(session, zoom, "milestone").any(|event| event.text("name") == Some("settled"))
+    });
+    assert_eq!(switches.made.load(Ordering::SeqCst), 1);
+    assert!(bench.session.view(w).expect("the window").opening());
+
+    // (c) The document made takes the window from it.
+    returns.store(true, Ordering::SeqCst);
+    bench.settle();
+    let end = named(&bench.session, zoom, "action.end")
+        .next()
+        .expect("its end");
+    assert_eq!(end.text("outcome"), Some("overtaken"));
+    assert_eq!(end.int("by"), Some(opening));
+    let of_opening = of_action(&bench.session, opening);
+    let after: Vec<String> = (of_opening.iter())
+        .skip_while(|event| event.name != "document")
+        .filter(|event| event.name == "document" || event.name == "milestone")
+        .map(|event| event.text("name").unwrap_or(event.name).to_string())
+        .collect();
+    for name in ["document", "first", "screen", "sharp"] {
+        assert!(after.iter().any(|of| of == name), "{name}: {after:?}");
+    }
+    assert_eq!(last(&bench).0, opening);
+
+    // (d) Each file's log is its own.
+    assert!(
+        bench
+            .session
+            .timing_mut()
+            .sync_disk(Duration::from_secs(60))
+    );
+    let (a, b) = (
+        json_lines(&logs.join(plain)),
+        json_lines(&logs.join(log_name(&bench, w))),
+    );
+    let has = |log: &[serde_json::Value], a: i64, event: &str| {
+        log.iter()
+            .any(|line| line["a"] == a && line["event"] == event)
+    };
+    for event in ["action", "job", "action.end"] {
+        assert!(has(&a, zoom, event), "{event}");
+    }
+    assert!(!a.iter().any(|line| line["a"] == opening));
+    let of_zoom = |line: &serde_json::Value| line["a"] == zoom;
+    let from = a.iter().position(of_zoom).expect("the zoom");
+    assert!(a[from..].iter().any(|line| line["event"] == "poll"));
+    let before: Vec<&serde_json::Value> = (b.iter())
+        .take_while(|line| line["event"] != "document")
+        .filter(|line| line["event"] != "log")
+        .collect();
+    assert!(!before.is_empty());
+    for line in before {
+        let event = line["event"].as_str().unwrap_or_default();
+        assert_eq!(line["a"], opening, "{line}");
+        assert!(["action", "job", "job.end"].contains(&event), "{line}");
+    }
+
+    // (e) An opening that comes to no document has its end, and no milestone.
+    returns.store(false, Ordering::SeqCst);
+    let stopped = begun(&mut bench, "c.wrapped", 2);
+    bench.session.stop_drawing(w);
+    returns.store(true, Ordering::SeqCst);
+    bench.settle();
+    switches.makes(|_| Err(wire::Failure::new("sample.torn").arg("n", 7)));
+    let refused = begun(&mut bench, "d.wrapped", 3);
+    bench.settle();
+    assert!(
+        bench
+            .session
+            .timing_mut()
+            .sync_disk(Duration::from_secs(60))
+    );
+    let application = json_lines(&logs.join("application.jsonl"));
+    for (a, outcome) in [(stopped, "stopped"), (refused, "refused")] {
+        let row = (bench.session.timing().summaries(w).into_iter())
+            .find(|row| i64::try_from(row.a) == Ok(a))
+            .expect("its row");
+        assert_eq!(row.outcome, Some(outcome));
+        assert_eq!(named(&bench.session, a, "milestone").count(), 0);
+        assert!(
+            application.iter().any(|line| line["a"] == a
+                && line["event"] == "action.end"
+                && line["outcome"] == outcome),
+            "{outcome}"
+        );
+    }
+}
+
+/// The events `name` of the action `a`.
+fn named<'a>(session: &Session, a: i64, name: &'a str) -> impl Iterator<Item = Arc<Event>> + 'a {
+    (of_action(session, a).into_iter()).filter(move |event| event.name == name)
+}
+
+fn of_action(session: &Session, a: i64) -> Vec<Arc<Event>> {
+    (session.timing().events().into_iter())
+        .filter(|event| event.int("a") == Some(a))
+        .collect()
+}
+
+/// The number of the last action of `command`.
+fn last_action(session: &Session, command: &str) -> i64 {
+    (session.timing().events().iter().rev())
+        .find(|event| event.name == "action" && event.text("command") == Some(command))
+        .and_then(|event| event.int("a"))
+        .expect("its action")
+}
+
+/// The name of the log of the document `window` shows.
+fn log_name(bench: &Bench, window: WindowId) -> String {
+    let hash = bench.shown(window).expect("a document").file_hash();
+    let digits: String = hash[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{digits}.jsonl")
+}
+
+fn json_lines(path: &std::path::Path) -> Vec<serde_json::Value> {
+    (std::fs::read_to_string(path).expect("a log").lines())
+        .map(|line| serde_json::from_str(line).expect("a line"))
+        .collect()
 }

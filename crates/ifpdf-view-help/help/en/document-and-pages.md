@@ -43,5 +43,7 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 - Where something in the file could not be read, a line in {panel:view.document} says "The file was not read in full", or names the pages not read. Rest the pointer on that line to see why: the first ten messages of the engine, in its own words.
 - Under All pages the page in the window is highlighted; the list scrolls to it when the window goes to another page.
 - Only the pictures in view are drawn, after the page in the window. Until then, or where a page cannot be drawn or is too large for a small picture, its place stays white.
+- In a document of more than 4,096 pages the drawer opens before the sizes of all pages are read. Until they are, each page after the 4,096th is taken to have the size of the 4,096th and has no picture; then the list stays where it was.
+- Where reading the file information, shown in {panel:view.document}, takes more than a second, the pictures do not wait and show every ink as **Normal**. If the file then gives an ink another kind, they are drawn again.
 - A picture shows its page as the file has it: hiding an ink or a layer, changing an ink's color or turning the view does not change it. It follows {cmd:app.overlay}, as the page in the window does.
 - {key:Tab} comes to the slider, where the arrow keys change the size, and then to the pictures, where {key:Enter} or {key:Space} goes to the page.

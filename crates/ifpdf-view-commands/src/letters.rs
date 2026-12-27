@@ -36,6 +36,16 @@ pub(crate) struct HeldLetters {
     pub(crate) stopped: bool,
 }
 
+impl HeldLetters {
+    /// One with nothing in it, whose number goes on from `old`'s: a job of that one is dropped.
+    pub(crate) fn after(old: &HeldLetters) -> HeldLetters {
+        HeldLetters {
+            generation: old.generation + 1,
+            ..HeldLetters::default()
+        }
+    }
+}
+
 impl Session {
     /// The key of the page `view` shows, with its document open.
     fn letters_key(&self, view: &View) -> Option<LettersKey> {
@@ -92,7 +102,7 @@ impl Session {
             // A document that is not a PDF has none.
             let wanted = gauge && !view.means;
             let waits = view.letters.stopped && matches!(view.state, DrawState::Stopped);
-            if wanted && !view.opening && view.letters.held.is_none() && !reads && !waits {
+            if wanted && !view.stands_still() && view.letters.held.is_none() && !reads && !waits {
                 self.start_letters(window, key, jobs);
             } else if !wanted && let Some(view) = self.views.get_mut(&window) {
                 view.letters.stopped = false;

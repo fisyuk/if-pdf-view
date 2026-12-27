@@ -878,7 +878,7 @@ impl Session {
             return false;
         };
         if view.fresh.is_some()
-            || view.opening
+            || view.comes()
             || view.in_flight.is_some()
             || view.ground.in_flight.is_some()
             || view.around.in_flight
@@ -1187,7 +1187,7 @@ impl Session {
     /// disk store, memory pressure `Normal`, a page shown and not stopped nor refused, no Piece
     /// Size redraw's filter, the document's disk share not reached, at rest its budget not
     /// spent.
-    fn prepare_may(&self, window: WindowId) -> bool {
+    pub(super) fn prepare_may(&self, window: WindowId) -> bool {
         if self.prepare == Prepare::Off
             || self.cache.store().is_none()
             || self.pressure != super::Pressure::Normal
@@ -1198,7 +1198,7 @@ impl Session {
             return false;
         };
         if view.fresh.is_some()
-            || view.opening
+            || view.comes()
             || view.size.is_none()
             || matches!(view.state, DrawState::Stopped | DrawState::Refused(_))
         {
@@ -1705,7 +1705,7 @@ impl Session {
     /// need and nothing for its lens; the document's kept growth and the largest growth of one
     /// map call so far within the map's bound; not done at the view's key; room on disk or for a
     /// pin. With `composites` false a composite in flight is not counted.
-    fn map_own(&self, window: WindowId, composites: bool) -> bool {
+    pub(super) fn map_own(&self, window: WindowId, composites: bool) -> bool {
         if !self.map || self.pressure != super::Pressure::Normal {
             return false;
         }
@@ -1713,7 +1713,7 @@ impl Session {
             return false;
         };
         if view.fresh.is_some()
-            || view.opening
+            || view.comes()
             || view.in_flight.is_some()
             || (composites && view.composing.is_some())
             || view.ground.in_flight.is_some()
@@ -2233,7 +2233,7 @@ impl Session {
             return false;
         };
         if view.composing.is_some()
-            || view.opening
+            || view.stands_still()
             || matches!(view.state, DrawState::Stopped | DrawState::Refused(_))
         {
             return false;
@@ -2631,7 +2631,7 @@ impl Session {
     /// job in flight: a zoomed view's picture takes several.
     pub(super) fn picture_comes(&self, window: WindowId) -> bool {
         self.views.get(&window).is_some_and(|view| {
-            !view.opening
+            !view.stands_still()
                 && !matches!(view.state, DrawState::Stopped | DrawState::Refused(_))
                 && Self::image_due(view).is_some()
         })

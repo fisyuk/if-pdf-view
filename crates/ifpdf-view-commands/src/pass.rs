@@ -546,7 +546,7 @@ impl Session {
         if self.search_may_start(window) {
             return true;
         }
-        let Some(view) = self.views.get(&window).filter(|view| !view.opening) else {
+        let Some(view) = self.views.get(&window).filter(|view| !view.stands_still()) else {
             return false;
         };
         let yields = view.document.is_some_and(|id| {

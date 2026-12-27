@@ -44,6 +44,16 @@ pub(crate) struct Geometry {
     pub(crate) stopped: bool,
 }
 
+impl Geometry {
+    /// One with nothing in it, whose number goes on from `old`'s: a job of that one is dropped.
+    pub(crate) fn after(old: &Geometry) -> Geometry {
+        Geometry {
+            generation: old.generation + 1,
+            ..Geometry::default()
+        }
+    }
+}
+
 impl Session {
     /// The key of the page `view` shows, with its document open.
     fn geometry_key(&self, view: &View) -> Option<GeometryKey> {
@@ -127,7 +137,7 @@ impl Session {
             let notes = self.notes_read_walk(window);
             let wanted = !view.means && (gauge || view.mode != Mode::Preview || notes);
             let waits = view.geometry.stopped && matches!(view.state, DrawState::Stopped) && !notes;
-            if wanted && !view.opening && view.geometry.held.is_none() && !walks && !waits {
+            if wanted && !view.stands_still() && view.geometry.held.is_none() && !walks && !waits {
                 self.start_geometry(window, key, jobs);
             } else if !wanted && let Some(view) = self.views.get_mut(&window) {
                 view.geometry.stopped = false;

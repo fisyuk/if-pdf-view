@@ -9,7 +9,7 @@
 //! A reload runs beside the document shown: the file's thread reads, the lane apart
 //! ([`Jobs::spawn_apart`]) parses and makes, and where the first picture depends on the new file's
 //! information ([`Session::asks_information`]) a job gathers that before the installation. No step of
-//! it is an opening's: under `View::opening` the old document would ask for no drawing.
+//! it is an opening's: `View::comes` holds back a reload, and the work ahead of the old document.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -294,7 +294,7 @@ impl Session {
         let known = self.files.known.get(&window);
         self.watched_path(window).is_some()
             && !known.is_some_and(Known::reloads)
-            && !self.views.get(&window).is_some_and(|view| view.opening)
+            && !self.views.get(&window).is_some_and(View::comes)
     }
 
     /// The strip over the document of `window`, if one stands there.
@@ -562,7 +562,7 @@ impl Session {
 
     /// Starts the reload of `window` that is due, or installs the one that is ready.
     fn move_reload(&mut self, window: WindowId, jobs: &Jobs) -> bool {
-        if self.views.get(&window).is_none_or(|view| view.opening) {
+        if self.views.get(&window).is_none_or(View::comes) {
             return false;
         }
         let at_once = self.reloads_at_once();
@@ -868,8 +868,8 @@ impl Session {
     }
 
     /// Shows the version that is ready in place of the old one. The number of the window's opening
-    /// is raised, for it names the document too: an answer asked for the old one is dropped, and what
-    /// waits by the old number goes on by the new.
+    /// is raised, and what waits by the old one goes on by the new: the files that wait for the
+    /// window's document, who watches the opening, and the spot a reopened window goes to.
     fn install_reload(&mut self, window: WindowId) {
         let known = self.files.known.get_mut(&window);
         let Some(reload) = known.and_then(|known| known.reload.take()) else {
@@ -878,10 +878,6 @@ impl Session {
         let Phase::Ready(opened, information) = reload.phase else {
             return;
         };
-        self.stop_search(window);
-        self.stop_searches();
-        self.clear_frame(window);
-        self.stop_jobs(window, None);
         let Some(view) = self.views.get_mut(&window) else {
             return;
         };

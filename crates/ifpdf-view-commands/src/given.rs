@@ -224,7 +224,7 @@ impl RunContext<'_> {
         let path = path.to_string();
         let given = Given { format, path };
         let opening = (self.session.views.get(&window))
-            .filter(|view| view.opening)
+            .filter(|view| view.comes())
             .map(|view| view.opening_generation);
         match opening {
             Some(generation) => {

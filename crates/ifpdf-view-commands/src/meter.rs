@@ -962,7 +962,7 @@ impl Session {
                 };
                 view.meter.lacks()
                     && !view.meter_halted
-                    && !view.opening
+                    && !view.stands_still()
                     && !self.running.iter().any(reads)
             });
             if asks {

@@ -116,15 +116,15 @@ fn ready(info: &InfoState) -> Option<Result<Arc<ifpdf_view_document::FileInfo>, 
 }
 
 impl Session {
-    /// The document and page a PDF window shows with Objects open; none for an empty window,
-    /// one opening, or another drawer.
+    /// The document and page a PDF window shows with Objects open; none for an empty window, one
+    /// where another file is being read, or another drawer.
     fn objects_key(&self, window: WindowId) -> Option<(DocumentId, usize)> {
         let drawer = self.arrangement(window)?.drawer.as_deref();
         if drawer != Some(crate::panels::OBJECTS) {
             return None;
         }
         let view = self.views.get(&window)?;
-        if view.opening {
+        if view.stands_still() {
             return None;
         }
         Some((view.document?, view.page))

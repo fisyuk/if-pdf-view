@@ -403,10 +403,19 @@ impl Action {
     }
 }
 
+/// The action of an opening from its command to its `document` line: the window's current one
+/// is meanwhile the document's still shown. `rows` has its row, `row` a copy, for many actions made
+/// meanwhile drop that one.
+struct Opening {
+    action: Action,
+    row: Summary,
+}
+
 /// What the log keeps of a window.
 #[derive(Default)]
 struct WindowLog {
     open: Option<Action>,
+    opening: Option<Opening>,
     rows: VecDeque<Summary>,
     /// The first poll whose ask was skipped, and why.
     skip: Option<(Instant, &'static str)>,
@@ -594,6 +603,9 @@ pub struct Timing {
     commanded: bool,
     /// `view.draw.stop` ran in the command now running.
     stopped: bool,
+    /// The window whose command runs and that command's action: an opening's first job starts
+    /// before its action is anywhere else.
+    running: Option<(WindowId, u64)>,
     resident: Option<(Instant, u64)>,
     resident_reader: Option<fn() -> Option<u64>>,
     /// The saves running, by window, each with its file's name.
@@ -649,6 +661,7 @@ impl Timing {
             idle: 0,
             commanded: false,
             stopped: false,
+            running: None,
             resident: None,
             resident_reader: None,
             saves: Vec::new(),
@@ -957,11 +970,20 @@ impl Timing {
         Some(value)
     }
 
-    fn next_job_log(&mut self, window: Option<WindowId>) -> JobLog {
+    /// The log of a job of `kind` that starts now. An opening's is of its opening's action, never of
+    /// the window's current one, the document's still shown.
+    fn next_job_log(&mut self, window: Option<WindowId>, kind: &str) -> JobLog {
         self.next_job += 1;
+        let a = window.and_then(|window| match kind {
+            OPENING => (self.running)
+                .filter(|(of, _)| *of == window)
+                .map(|(_, a)| a)
+                .or_else(|| self.opening(window)),
+            _ => self.current(window),
+        });
         JobLog {
             id: self.next_job,
-            a: window.and_then(|w| self.current(w)),
+            a,
             spawned: Instant::now(),
             stop: None,
         }
@@ -970,6 +992,12 @@ impl Timing {
     /// The window's open action's ordinal.
     fn current(&self, window: WindowId) -> Option<u64> {
         self.windows.get(&window)?.open.as_ref().map(|a| a.a)
+    }
+
+    /// The ordinal of the action whose opening is on its way into the window.
+    fn opening(&self, window: WindowId) -> Option<u64> {
+        let opening = self.windows.get(&window)?.opening.as_ref();
+        opening.map(|opening| opening.action.a)
     }
 
     fn row(&mut self, window: WindowId, a: u64) -> Option<&mut Summary> {
@@ -988,8 +1016,30 @@ impl Timing {
         else {
             return;
         };
+        self.action_end(window, &action, (at, Via::Route), outcome, by);
+    }
+
+    /// Ends the action of an opening that came to no document: its held lines, then its end, go
+    /// to `application.jsonl`.
+    fn end_opening(&mut self, window: WindowId, outcome: &'static str, by: Option<u64>) {
+        let log = self.windows.get_mut(&window);
+        let Some(opening) = log.and_then(|log| log.opening.take()) else {
+            return;
+        };
+        let to = (Instant::now(), Via::Application);
+        self.action_end(window, &opening.action, to, outcome, by);
+    }
+
+    fn action_end(
+        &mut self,
+        window: WindowId,
+        action: &Action,
+        (at, via): (Instant, Via<'_>),
+        outcome: &'static str,
+        by: Option<u64>,
+    ) {
         let log_max = action.log_max.max(action.share);
-        self.push_at(
+        self.push_via(
             at,
             Event::new("action.end")
                 .with("w", window.0)
@@ -1005,6 +1055,7 @@ impl Timing {
                 .with("frames", action.frames)
                 .with("log_ms", action.log)
                 .with("log_max_ms", log_max),
+            via,
         );
         let (calls, engine_ms) = (action.calls, action.engine_ms);
         if let Some(row) = self.row(window, action.a) {
@@ -1128,6 +1179,9 @@ fn rule(kind: &str) -> Rule {
     }
 }
 
+/// The kind code of an opening's jobs.
+const OPENING: &str = "opening";
+
 const NAMES: [&str; 4] = ["first", "screen", "sharp", "settled"];
 
 impl Session {
@@ -1214,6 +1268,7 @@ impl Session {
         self.timing.push_at(start, event);
         self.timing.commanded = true;
         self.timing.stopped = false;
+        self.timing.running = Some((window, a));
         let begun = Begun {
             window,
             a,
@@ -1230,6 +1285,10 @@ impl Session {
     /// The command of `begun` ran: its kind, its `view` line, and the window's open
     /// action overtaken unless the kind is `none`; a refusal ends it `refused`.
     pub(crate) fn action_ran(&mut self, begun: Option<Begun>, outcome: Result<(), &Error>) {
+        if let Some(begun) = &begun {
+            let own = (begun.window, begun.a);
+            self.timing.running.take_if(|running| *running == own);
+        }
         self.action_closed(begun, outcome);
         self.timing.command_ran();
     }
@@ -1284,8 +1343,20 @@ impl Session {
             }
         });
         let summary = self.summary(window, begun.a, begun.command, kind);
+        if kind == "open" {
+            // One whose file was still on its way gives way to this one.
+            (self.timing).end_opening(window, "overtaken", Some(begun.a));
+        }
         let log = self.timing.windows.entry(window).or_default();
-        log.open = Some(Action::new(begun.a, begun.start, tracker));
+        let action = Action::new(begun.a, begun.start, tracker);
+        if kind == "open" {
+            log.opening = Some(Opening {
+                action,
+                row: summary.clone(),
+            });
+        } else {
+            log.open = Some(action);
+        }
         log.rows.push_back(summary);
         while log.rows.len() > SUMMARIES {
             log.rows.pop_front();
@@ -1538,11 +1609,11 @@ impl Session {
         }
     }
 
-    /// Whether a job of the window runs: its own `running` entries and its document's file
-    /// information, not the session-wide `busy()`.
+    /// Whether a job of the window runs: its own `running` entries, but for the making of another
+    /// document's PDF, and its document's file information, not the session-wide `busy()`.
     fn window_busy(&self, window: WindowId) -> bool {
         let document = self.views.get(&window).and_then(|view| view.document);
-        self.running.iter().any(|job| job.window == window)
+        (self.running.iter()).any(|job| job.window == window && job.kind != Kind::Making)
             || self
                 .info_job
                 .as_ref()
@@ -1560,7 +1631,7 @@ impl Session {
             return JobLog::none();
         }
         let hook = Instant::now();
-        let log = self.timing.next_job_log(window);
+        let log = self.timing.next_job_log(window, kind);
         let mut event = Event::new("job")
             .maybe("w", window.map(|w| w.0))
             .maybe("a", log.a)
@@ -1913,13 +1984,19 @@ impl Session {
         );
     }
 
-    /// `view.draw.stop`: the window's open action ends `stopped`; the command's own action
-    /// is of kind `none`.
+    /// `view.draw.stop`: the window's open action and its opening's end `stopped`; the
+    /// command's own action is of kind `none`.
     pub(crate) fn timing_stopped(&mut self, window: WindowId) {
         self.timing.stopped = true;
         self.timing.end(window, Instant::now(), "stopped", None);
-        // A stopped opening's events go to `application.jsonl`.
+        self.opening_stopped(window);
+    }
+
+    /// The opening of `window` ended with no document and no failure: its events go to
+    /// `application.jsonl`.
+    pub(crate) fn opening_stopped(&mut self, window: WindowId) {
         self.timing.opening_dropped(window);
+        self.timing.end_opening(window, "stopped", None);
     }
 
     /// An opening starts in `window`: its events wait for its `document` line.
@@ -1944,6 +2021,8 @@ impl Session {
     pub(crate) fn timing_window(&mut self, window: WindowId, open: bool) {
         if !open {
             self.timing.end(window, Instant::now(), "closed", None);
+            self.timing.opening_dropped(window);
+            self.timing.end_opening(window, "closed", None);
             self.timing.windows.remove(&window);
             self.timing.saved.remove(&window);
             self.timing.told.remove(&window);
@@ -1993,28 +2072,35 @@ impl Session {
     }
 
     /// The line of a failure an attendant tells in `window`. An opening that goes on there keeps
-    /// its own: its held lines wait for its document, and its action's number is not on this one.
+    /// its own: its held lines wait for its document.
     pub(crate) fn refusal_line(&mut self, window: WindowId, error: &Error) {
-        let opening = self.views.get(&window).is_some_and(|view| view.opening);
-        let a = self.timing.current(window).filter(|_| !opening);
+        let a = self.timing.current(window);
         self.failure_line(window, a, error);
     }
 
-    /// An opening ended, then the `open` action's `view` line.
+    /// An opening ended, then the `open` action's `view` line. Where a command
+    /// of the window began it, its action becomes the window's current one here, the newest row, and
+    /// ends the one of the document shown until now, in that one's log.
     pub(crate) fn document_line(&mut self, window: WindowId, error: Option<&Error>) {
         if !self.timing.on {
             return;
         }
-        let a = self.timing.current(window);
+        let opening = self.timing.opening(window);
         // The opening's held events go to the new document's log, or a refused one's to
         // `application.jsonl`, with its `document` line.
         if let Some(error) = error {
             self.timing.opening_dropped(window);
-            self.failure_line(window, a, error);
+            self.failure_line(window, opening, error);
+            self.timing.end_opening(window, "refused", None);
             return;
+        }
+        if opening.is_some() {
+            (self.timing).end(window, Instant::now(), "overtaken", opening);
         }
         let opened = self.document_route(window);
         self.timing.set_route(window, Some(opened));
+        self.timing.opening_shown(window);
+        let a = self.timing.current(window);
         let mut event = Event::new("document").with("w", window.0).maybe("a", a);
         if let Some(view) = self.views.get(&window)
             && let Some(open) = view.document.and_then(|id| self.documents.get(&id))
@@ -2054,7 +2140,7 @@ impl Session {
             Kind::Plates => "plates",
             Kind::Composite => "composite",
             Kind::Apply => "apply",
-            Kind::Opening => "opening",
+            Kind::Opening | Kind::Making => OPENING,
             Kind::Reload => "reload",
             Kind::Meter => "meter",
             Kind::Original => "original",
@@ -2083,7 +2169,8 @@ impl Session {
                 Kind::Plates => Kind::Composite,
                 Kind::Composite => Kind::Apply,
                 Kind::Apply => Kind::Opening,
-                Kind::Opening => Kind::Reload,
+                Kind::Opening => Kind::Making,
+                Kind::Making => Kind::Reload,
                 Kind::Reload => Kind::Meter,
                 Kind::Meter => Kind::Original,
                 Kind::Original => Kind::Ground,
@@ -2740,7 +2827,8 @@ enum Route {
     Application,
     Document(u64),
     /// An opening runs: its events wait until its `document` line names the log, at most the
-    /// channel's size of them; the document the window still shows keeps its log.
+    /// channel's size of them; the document the window still shows keeps its log and its own
+    /// events. With none shown every event of the window waits.
     Opening {
         held: Vec<Arc<Event>>,
         shown: Option<u64>,
@@ -3455,16 +3543,17 @@ impl Timing {
         }
     }
 
+    /// Sends a `poll` line to the logs of the documents the windows `touched` show.
     fn route_poll(&mut self, event: &Arc<Event>, touched: &[WindowId]) {
         if !self.keep() || self.disk.is_none() {
             return;
         }
         let mut sent = Vec::new();
         for window in touched {
-            if let Some(Route::Document(hash)) = self.routes.get(window)
-                && !sent.contains(hash)
+            if let Some(hash) = self.routes.get(window).and_then(Route::document)
+                && !sent.contains(&hash)
             {
-                sent.push(*hash);
+                sent.push(hash);
             }
         }
         if sent.is_empty() {
@@ -3475,8 +3564,21 @@ impl Timing {
         }
     }
 
+    /// Sends an event of `window` by its route. While an opening runs over a document, the lines of
+    /// its action and of its jobs wait; the others are of the document shown.
     fn route_window(&mut self, window: WindowId, event: &Arc<Event>) {
+        let opening = self.opening(window);
+        let of_opening = || {
+            let a = event.int("a").and_then(|a| u64::try_from(a).ok());
+            opening.is_some() && a == opening || event.text("kind") == Some(OPENING)
+        };
         match self.routes.get_mut(&window) {
+            Some(Route::Opening {
+                shown: Some(hash), ..
+            }) if !of_opening() => {
+                let hash = *hash;
+                self.send(Target::Document(hash), event);
+            }
             Some(Route::Opening { held, .. }) => hold(held, &mut self.disk, event),
             Some(Route::Document(hash)) => {
                 let hash = *hash;
@@ -3547,6 +3649,25 @@ impl Timing {
         for event in held {
             self.send(Target::Application, &event);
         }
+    }
+
+    /// The document of an opening is shown: its action is the window's current one, its row the
+    /// newest.
+    fn opening_shown(&mut self, window: WindowId) {
+        let Some(log) = self.windows.get_mut(&window) else {
+            return;
+        };
+        let Some(Opening { action, row }) = log.opening.take() else {
+            return;
+        };
+        log.rows.retain(|held| held.a != action.a);
+        log.rows.push_back(row);
+        while log.rows.len() > SUMMARIES {
+            log.rows.pop_front();
+        }
+        log.open = Some(action);
+        log.changed = true;
+        log.generation += 1;
     }
 
     /// A command starts in `window`: its events wait until it ran, when its route is known.

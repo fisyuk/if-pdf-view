@@ -7,7 +7,12 @@ use crate::{Near, Pressure};
 
 /// A document of `count` pages of the stub, Pages open, the window on `page`.
 fn paged(stub: &Arc<Stub>, folder: &Folder, count: usize, page: usize) -> Bench {
-    let mut bench = Bench::new(stub.clone(), 3);
+    paged_by(stub.clone(), folder, count, page)
+}
+
+/// The same, drawn by `render`.
+fn paged_by(render: Arc<dyn Render>, folder: &Folder, count: usize, page: usize) -> Bench {
+    let mut bench = Bench::new(render, 3);
     crate::session::tests::inks::points(&mut bench);
     bench.session.set_rest(Duration::ZERO);
     bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
@@ -78,9 +83,13 @@ fn until(bench: &mut Bench, stub: &Stub, count: usize) {
 /// Some more polls: what is not to come would.
 fn polls(bench: &mut Bench) {
     for _ in 0..30 {
-        bench.session.poll(&bench.jobs);
-        std::thread::sleep(Duration::from_millis(1));
+        polls_once(bench);
     }
+}
+
+fn polls_once(bench: &mut Bench) {
+    bench.session.poll(&bench.jobs);
+    std::thread::sleep(Duration::from_millis(1));
 }
 
 /// the page's own picture first; then those in view from the middle out, two at once.
@@ -536,5 +545,216 @@ fn pressure_stops_those_in_flight() {
     for (index, page) in small(&stub, 1).into_iter().skip(2) {
         let kept = stub.calls.lock().unwrap()[index].kept.is_some();
         assert!(!kept, "page {page}");
+    }
+}
+
+/// The stub of a very long document: it counts the pages after the first [`AT_ONCE`] whose size is
+/// asked, on the thread that made it while the gate is shut, and on a job's, which waits there.
+struct Long {
+    stub: Arc<Stub>,
+    maker: std::thread::ThreadId,
+    open: (Mutex<bool>, std::sync::Condvar),
+    /// Asked on the maker's thread before the gate opened, and by a job.
+    asked: AtomicUsize,
+    read: AtomicUsize,
+}
+
+impl Long {
+    fn new() -> Arc<Long> {
+        Arc::new(Long {
+            stub: Stub::new(A4, false),
+            maker: std::thread::current().id(),
+            open: Default::default(),
+            asked: AtomicUsize::new(0),
+            read: AtomicUsize::new(0),
+        })
+    }
+
+    fn open(&self) {
+        *self.open.0.lock().unwrap() = true;
+        self.open.1.notify_all();
+    }
+}
+
+impl Render for Long {
+    fn plates(&self, d: &Document, r: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+        self.stub.plates(d, r)
+    }
+
+    fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+        self.stub.composite(d, t, s)
+    }
+
+    fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
+        self.stub.swatch(d, e)
+    }
+
+    fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        self.stub.from_lab(d, lab)
+    }
+
+    fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        self.stub.to_lab(d, rgb)
+    }
+
+    fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+        if page > crate::session::thumbnails::AT_ONCE {
+            let mut open = self.open.0.lock().unwrap();
+            if std::thread::current().id() == self.maker {
+                self.asked.fetch_add(usize::from(!*open), Ordering::SeqCst);
+            } else {
+                while !*open {
+                    open = self.open.1.wait(open).unwrap();
+                }
+                self.read.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        self.stub.size(d, page)
+    }
+
+    fn raster(&self, d: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+        self.stub.raster(d, page, ppi)
+    }
+
+    fn boxes(&self, d: &Document, page: usize) -> Result<PageBoxes, DrawError> {
+        self.stub.boxes(d, page)
+    }
+}
+
+/// The pages at hand of the document in the window.
+fn at_hand(bench: &Bench) -> Vec<(usize, Arc<ViewImage>)> {
+    let id = bench.view().document().expect("a document");
+    let small = &bench.session.documents[&id].small;
+    let pictures = small.at_hand.iter();
+    pictures
+        .map(|(page, one)| (*page, Arc::clone(&one.image)))
+        .collect()
+}
+
+/// Polls until the pages at hand are these.
+fn come(bench: &mut Bench, stub: &Stub, pages: &[usize]) {
+    let start = crate::hang_tests::start();
+    while !at_hand(bench).iter().map(|(page, _)| page).eq(pages) {
+        stub.open_all();
+        bench.session.poll(&bench.jobs);
+        start.check("the pictures come");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// the grid of a very long document stands, with a shape for every page, before a job has
+/// read the shapes after the first ones; their pictures wait for it, those of the first pages do
+/// not; the true shapes come once.
+#[test]
+fn a_long_document_s_drawer_stands_before_its_shapes() {
+    let folder = Folder::new("thumbnails-long");
+    let long = Long::new();
+    let mut bench = paged_by(long.clone(), &folder, 5000, 1);
+    let shapes = |bench: &Bench| {
+        let shown = bench.session.thumbnails(bench.window);
+        shown.expect("the content").shapes
+    };
+    let taken = shapes(&bench);
+    assert_eq!(taken.0.len(), 5000);
+    near(&mut bench, 2..=3, 1.0);
+    come(&mut bench, &long.stub, &[2, 3]);
+    near(&mut bench, 4500..=4500, 1.0);
+    polls(&mut bench);
+    assert_eq!(at_hand(&bench).len(), 2, "by a shape taken for granted");
+    assert!(Arc::ptr_eq(&shapes(&bench), &taken));
+    let asked = long.asked.load(Ordering::SeqCst);
+    assert_eq!(asked, 0, "read on the interface thread");
+
+    long.open();
+    come(&mut bench, &long.stub, &[2, 3, 4500]);
+    let true_ones = shapes(&bench);
+    let sizes = (1..=5000).map(|page| long.stub.page_size(page));
+    assert!(sizes.eq(true_ones.0.iter().copied()));
+    polls(&mut bench);
+    assert!(Arc::ptr_eq(&shapes(&bench), &true_ones), "once");
+    assert_eq!(long.read.load(Ordering::SeqCst), 5000 - 4096);
+}
+
+/// the reading of the shapes of a document closed since ends at its next look at the stop.
+#[test]
+fn a_closed_document_reads_no_more_shapes() {
+    let folder = Folder::new("thumbnails-long-closed");
+    let long = Long::new();
+    let mut bench = paged_by(long.clone(), &folder, 1, 1);
+    bench.session.thumbnailing.chunk = 100;
+    let first = bench.view().document();
+    bench.open(&folder.file("long.pdf", &pdf(&vec![[595, 842]; 5000])));
+    let w = bench.window;
+    bench.poll_until(|s| s.view(w).is_some_and(|v| v.document() != first));
+    polls(&mut bench);
+    assert!(bench.session.busy(), "the reading");
+
+    bench.open(&folder.file("short.pdf", &pdf(&[[595, 842]])));
+    let long_one = bench.view().document();
+    bench.poll_until(|s| s.view(w).is_some_and(|v| v.document() != long_one));
+    long.open();
+    bench.drain(&long.stub);
+    let read = long.read.load(Ordering::SeqCst);
+    assert!(read <= 100, "{read} pages read after the closing");
+}
+
+/// the pictures wait for the file information as long as the patience, no longer, and the
+/// session wakes for its end; what the information says of the inks draws them again once where one
+/// is not Normal, and only there.
+#[test]
+fn pictures_come_before_the_facts() {
+    use crate::session::tests::inks::{Latch, Sourced, sourced_bench};
+    use ifpdf_view_document::{FileValues, testing::sourced_values};
+    let mut technical = sourced_values();
+    technical.inks.retain(|name, _| name == "Die cut");
+    assert_eq!(technical.inks.len(), 1);
+    for (values, again) in [(FileValues::default(), 0), (technical, 2)] {
+        let folder = Folder::new("thumbnails-early");
+        let (stub, gate) = (Stub::inks(), Arc::new(Latch::default()));
+        let render = Arc::new(Sourced {
+            stub: stub.clone(),
+            gate: Some(gate.clone()),
+            order: None,
+            values: Some(values),
+        });
+        let mut bench = sourced_bench(render, None, &folder);
+        bench.session.set_rest(Duration::ZERO);
+        let hour = Duration::from_secs(3600);
+        bench.session.thumbnailing.patience = hour;
+        drawer(&mut bench, true);
+        near(&mut bench, 1..=2, 2.0);
+        let rounds = |bench: &mut Bench| {
+            for _ in 0..30 {
+                stub.open_all();
+                polls_once(bench);
+            }
+        };
+        rounds(&mut bench);
+        assert_eq!(at_hand(&bench).len(), 0, "before the end of the patience");
+        let id = bench.view().document().expect("a document");
+        let ends = bench.session.documents[&id].came + hour;
+        let wake = bench.session.thumbnails_wake(std::time::Instant::now());
+        assert_eq!(wake, Some(ends));
+
+        bench.session.thumbnailing.patience = Duration::ZERO;
+        come(&mut bench, &stub, &[1, 2]);
+        rounds(&mut bench);
+        let early = at_hand(&bench);
+        let small = |(page, ppi, ..): (usize, u32, _)| {
+            (early.iter()).any(|(of, image)| (*of, image.ppi) == (page, ppi))
+        };
+        let asked = || (0..stub.calls()).filter(|i| small(stub.call(*i))).count();
+        assert_eq!(asked(), 2, "each once");
+        gate.open();
+        bench.drain(&stub);
+        rounds(&mut bench);
+        assert_eq!(asked(), 2 + again, "after the facts");
+        let same = |((_, a), (_, b)): (&(usize, _), &(usize, _))| Arc::ptr_eq(a, b);
+        let kept = early
+            .iter()
+            .zip(&at_hand(&bench))
+            .filter(|two| same(*two))
+            .count();
+        assert_eq!(kept, 2 - again);
     }
 }

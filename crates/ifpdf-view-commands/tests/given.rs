@@ -15,6 +15,8 @@ use ifpdf_view_document::testing::info_pdf;
 use ifpdf_view_extension as wire;
 use serde_json::{Value, json};
 
+mod wrapped;
+
 const PLANS: &str = "works.plans";
 /// The extensions of [`two_uses`]: the format of the command, and the two that open.
 const LOADS: &str = "loads";
@@ -692,6 +694,47 @@ fn a_file_is_refused_when_its_command_is_to_run() {
     it.give("a.plan").expect("a file View does not know opens");
     it.settle();
     assert_eq!(it.message().map(|error| error.code), Some("open.pdf"));
+}
+
+/// a file given while a PDF is made waits for that document; the one still shown is
+/// not what its command runs on.
+#[test]
+fn a_file_waits_for_a_pdf_being_made() {
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let returns: Arc<AtomicBool> = Arc::default();
+    let (may_return, pdf) = (Arc::clone(&returns), info_pdf());
+    let source = wrapped::wrap(&pdf);
+    switches.makes(move |reach| {
+        while !may_return.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        wrapped::give(reach, &pdf, Vec::new())
+    });
+    let mut it = bench_of("waits-making", |r, ran| {
+        let of = Arc::clone(ran);
+        let make: GuestMaker = Arc::new(move || {
+            let (ran, declares) = (Arc::clone(&of), true);
+            Box::new(Plans { ran, declares })
+        });
+        r.guest_module(make).expect("the module registers");
+        (r.guest_made(Origin::Module, wrapped::maker(&switches))).expect("the toy registers");
+    });
+    std::fs::write(it.path("b.wrapped"), source).expect("the file is written");
+    it.give("one.pdf").expect("the PDF opens");
+    it.settle();
+    it.give("b.wrapped").expect("an opening begins");
+    let start = std::time::Instant::now();
+    while switches.made.load(Ordering::SeqCst) == 0 {
+        it.session.poll(&it.jobs);
+        assert!(start.elapsed().as_secs() < 60, "the making begins");
+    }
+    it.give("a.plan").expect("the file waits");
+    it.asked();
+    assert_eq!((it.shown(), it.ran()), (Some("one.pdf"), vec![]));
+    returns.store(true, Ordering::SeqCst);
+    it.settle();
+    let ran = ("a.plan".to_string(), Some("b.wrapped".to_string()));
+    assert_eq!(it.ran(), [ran]);
 }
 
 /// a file whose command the program leaves out is one View does not know, so it opens

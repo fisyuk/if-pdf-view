@@ -595,7 +595,7 @@ impl Session {
                 || view.in_flight.is_some()
                 || view.composing.is_some()
                 || view.ground.in_flight.is_some();
-            if view.held_frame.in_flight || view.opening || (drawing && !stopped) {
+            if view.held_frame.in_flight || view.stands_still() || (drawing && !stopped) {
                 continue;
             }
             if let Some(find) = self.find(finder) {
@@ -1187,11 +1187,11 @@ impl Session {
     }
 
     /// Whether a piece of a window's search may start now, by the gates of the core's finders: a
-    /// search may start ([`Session::search_ready`]), none is in flight in the window, and its
-    /// document is not opening.
+    /// search may start ([`Session::search_ready`]), none is in flight in the window, and no
+    /// file is being read in its document's place.
     pub(crate) fn search_may_start(&self, window: WindowId) -> bool {
         self.views.get(&window).is_some_and(|view| {
-            view.search.in_flight.is_none() && !view.opening && self.search_ready()
+            view.search.in_flight.is_none() && !view.stands_still() && self.search_ready()
         })
     }
 }

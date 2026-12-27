@@ -8,9 +8,11 @@
 //! thread, drops a stopped or superseded one, and starts the pictures the views need: one picture
 //! and one opening in flight per window. A change of page or of ppi stops the picture in flight
 //! only; a new opening, `view.draw.stop` and closing stop both, and a window asks no picture
-//! while its opening is in flight; applying an opening raises the picture generation; a change
-//! that keeps page and ppi stops nothing. The renderer's `size` and `raster`, called on the
-//! calling thread, run under a panic border: a panic is a refusal of the page.
+//! while the file of its opening is read; while the PDF of that file is made, apart from the
+//! workers that draw, the document shown is drawn, read and searched as before. Applying an
+//! opening raises the picture generation; a change that keeps page and ppi stops nothing. The
+//! renderer's `size` and `raster`, called on the calling thread, run under a panic border: a panic
+//! is a refusal of the page.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -45,8 +47,8 @@ use crate::split::{CallRule, Estimate, Marks};
 use crate::texts::Texts;
 use crate::units::Units;
 use crate::view::{
-    DocumentId, DrawState, Ground, Held, Keep, Need, Orientation, Overview, View, Zoom, asked,
-    contains,
+    Coming, DocumentId, DrawState, Ground, Held, Keep, Need, Orientation, Overview, View, Zoom,
+    asked, contains,
 };
 
 /// The commands the registry refuses while their window waits for its level, beside the
@@ -265,7 +267,10 @@ struct Open {
     /// The files each extension holds with it, by its id ([`Session::hold_files`]).
     held: HashMap<&'static str, Vec<PathBuf>>,
     /// Each page's sides, read when Pages first shows them.
-    shapes: std::sync::OnceLock<Arc<thumbnails::Shapes>>,
+    sides: thumbnails::Sides,
+    /// When it came into its window: its pictures in small wait for its information from then.
+    ///
+    came: std::time::Instant,
     /// Its pages in small.
     small: thumbnails::Small,
     /// What is known of the embedded profiles of its CMYK objects.
@@ -364,7 +369,11 @@ enum Kind {
     Composite,
     /// A trial's apply job.
     Apply,
+    /// The reading of an opening's file, under the opening generation.
     Opening,
+    /// The making of the PDF of the file an opening read, on the lane apart, under the same
+    /// generation.
+    Making,
     /// The second half of a reload of the document shown, or the gathering of its information,
     /// under the reload's own number ([`changed`]).
     Reload,
@@ -375,7 +384,7 @@ enum Kind {
     Original,
     /// A ground's plates job, under the ground's own generation.
     Ground,
-    /// The host's ink definitions of an opening's document, under the opening generation.
+    /// The host's ink definitions of a document shown, under the document's own number.
     ///
     Host,
     /// A ring call at rest, under the view's ring generation.
@@ -490,9 +499,8 @@ pub struct Session {
     methods: Arc<Methods>,
     /// The host the ink definitions are asked from: the disk host by default.
     resources: Arc<dyn Resources>,
-    /// The openings whose host job is still to start: the window, its opening generation, the
-    /// document's handle.
-    host_queue: Vec<(WindowId, u64, Handle)>,
+    /// The documents whose host job is still to start, each with its window and its handle.
+    host_queue: Vec<(WindowId, DocumentId, Handle)>,
     documents: HashMap<DocumentId, Open>,
     next_document: u64,
     /// Each window's last opening: its generation and what it opens.
@@ -2366,7 +2374,9 @@ impl Session {
         self.drop_waiting(window);
     }
 
-    /// [`Session::open`] but for the files that wait for the window's document.
+    /// [`Session::open`] but for the files that wait for the window's document. The document shown
+    /// stands still while the file is read, and lives again once its PDF is being made
+    /// ([`Session::start_making`]) or the opening failed.
     fn begin_opening(&mut self, window: WindowId, source: Source, jobs: &Jobs) {
         if !self.views.contains_key(&window) {
             return;
@@ -2386,15 +2396,15 @@ impl Session {
         view.in_flight = None;
         view.composing = None;
         stop_ground(view);
-        view.opening = true;
-        // The old document's picture is stopped and asked again only if the opening fails.
+        view.coming = Coming::Reads;
+        // The old document's picture is stopped; it is asked again once the file is read.
         if view.state == DrawState::Drawing {
             view.state = DrawState::Idle;
         }
         let generation = view.opening_generation;
         (self.opening_sources).insert(window, (generation, source.clone()));
         self.end_reload(window);
-        self.stop_jobs(window, None);
+        self.stop_but_host(window);
         let disk = Arc::clone(&self.disk);
         let limit = self.kept_limit;
         let readers = Arc::clone(&self.readers);
@@ -2461,7 +2471,7 @@ impl Session {
         if let Some(trial) = &mut view.trial {
             trial.applying = false;
         }
-        view.opening = false;
+        view.coming = Coming::Nothing;
         view.around.stop();
         view.prepare.stop();
         view.map.stop();
@@ -2477,7 +2487,7 @@ impl Session {
         self.stop_check_in(window);
         self.hold_geometry(window);
         self.hold_letters(window);
-        self.stop_jobs(window, None);
+        self.stop_but_host(window);
         self.halt_meter(window);
         self.halt_passes(window);
         self.halt_frame(window);
@@ -2834,6 +2844,7 @@ impl Session {
                     Ok(making) => self.start_making(job.window, job.generation, making, jobs),
                     Err(result) => self.apply_opening(job.window, job.generation, result),
                 },
+                Kind::Making => self.apply_opening(job.window, job.generation, result),
                 Kind::Reload => self.apply_reload(job.window, job.generation, result),
                 Kind::Meter => {
                     let changed = self.apply_meter(job.window, job.generation, result);
@@ -2927,7 +2938,8 @@ impl Session {
         let current = self.views.get(&job.window).map(|view| match job.kind {
             Kind::Plates => view.picture_generation,
             Kind::Composite => view.composite_generation,
-            Kind::Opening | Kind::Host => view.opening_generation,
+            Kind::Opening | Kind::Making => view.opening_generation,
+            Kind::Host => view.document.map_or(0, |id| id.0),
             Kind::Meter | Kind::Original => view.meter_generation,
             Kind::Ground => view.ground.generation,
             Kind::Around => view.around.generation,
@@ -2969,10 +2981,10 @@ impl Session {
         );
     }
 
-    /// Spawns the host's job of each applied opening: its ink definitions for the document's
+    /// Spawns the host's job of each document installed: its ink definitions for the document's
     /// handle. A host error gives none, with a debug trace.
     fn start_host(&mut self, jobs: &Jobs) {
-        for (window, generation, handle) in std::mem::take(&mut self.host_queue) {
+        for (window, document, handle) in std::mem::take(&mut self.host_queue) {
             let resources = Arc::clone(&self.resources);
             let job = jobs.spawn(Job::new(move |_| {
                 let definitions = resources.inks(&handle).unwrap_or_else(|error| {
@@ -2985,7 +2997,7 @@ impl Session {
             self.running.push(Running {
                 window,
                 kind: Kind::Host,
-                generation,
+                generation: document.0,
                 trial: 0,
                 handle: job,
                 log,
@@ -2993,12 +3005,13 @@ impl Session {
         }
     }
 
-    /// Applies the host's ink definitions of the window's current opening.
-    fn apply_host(&mut self, window: WindowId, generation: u64, result: JobResult) -> bool {
+    /// Applies the host's ink definitions of the document of number `document`, while the window
+    /// shows it: an opening begun or stopped since changes nothing of them.
+    fn apply_host(&mut self, window: WindowId, document: u64, result: JobResult) -> bool {
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
-        if generation != view.opening_generation || view.document.is_none() {
+        if view.document != Some(DocumentId(document)) {
             return false;
         }
         let definitions = match result {
@@ -3260,9 +3273,10 @@ impl Session {
     }
 
     /// Starts the second job of an opening, which makes the PDF of the file read by the first, apart
-    /// from the workers that draw: of the same window, kind and generation, so what ends an opening
-    /// ends it, and the opening's file stays the window's until it is over. Of an opening stopped or
-    /// replaced since, or of a window gone, what was read is dropped.
+    /// from the workers that draw: of the same window and generation, so what ends an opening ends
+    /// it, and the opening's file stays the window's until it is over. The document shown lives from
+    /// here on: the same poll asks for its picture. Of an opening stopped or replaced since, or of a
+    /// window gone, what was read is dropped.
     fn start_making(
         &mut self,
         window: WindowId,
@@ -3270,10 +3284,11 @@ impl Session {
         making: Making,
         jobs: &Jobs,
     ) -> bool {
-        let current = self.views.get(&window).map(|view| view.opening_generation);
-        if current != Some(generation) {
+        let view = self.views.get_mut(&window);
+        let Some(view) = view.filter(|view| view.opening_generation == generation) else {
             return false;
-        }
+        };
+        view.coming = Coming::Makes;
         let limit = self.kept_limit;
         let render = Arc::clone(&self.render);
         let handle = jobs.spawn_apart(Job::new(move |stop| {
@@ -3282,7 +3297,7 @@ impl Session {
         let log = self.job_spawned(Some(window), "opening", Vec::new());
         self.running.push(Running {
             window,
-            kind: Kind::Opening,
+            kind: Kind::Making,
             generation,
             trial: 0,
             handle,
@@ -3308,7 +3323,7 @@ impl Session {
         if generation != view.opening_generation {
             return false;
         }
-        view.opening = false;
+        view.coming = Coming::Nothing;
         let anew = self.remaking.remove(&window) == Some(generation);
         // What it says of itself is no attendant's to take back, though one told the same.
         if !matches!(result, Err(JobError::Stopped)) {
@@ -3326,6 +3341,7 @@ impl Session {
                 }
             },
             Err(JobError::Stopped) => {
+                self.opening_stopped(window);
                 self.opening_ended(window, generation, Opening::Left);
                 return false;
             }
@@ -3380,6 +3396,11 @@ impl Session {
 
     /// Shows an opened document in the window in place of the old one, by its `way`.
     fn install(&mut self, window: WindowId, opened: Opened, source: Source, way: Way) -> bool {
+        // The old document may be at work: drawn, read, searched.
+        self.stop_search(window);
+        self.stop_searches();
+        self.clear_frame(window);
+        self.stop_jobs(window, None);
         let made_anew = match way {
             Way::Opening => false,
             _ => self.made_anew_alike(window, &opened.document),
@@ -3414,10 +3435,6 @@ impl Session {
         view.in_flight = None;
         view.composing = None;
         let (at, old) = (view.page, view.document.filter(|_| made_anew));
-        self.stop_jobs(window, Some(Kind::Plates));
-        self.stop_jobs(window, Some(Kind::Composite));
-        self.stop_meter(window);
-        self.stop_jobs(window, Some(Kind::Ground));
         self.next_document += 1;
         let id = DocumentId(self.next_document);
         let pages = opened.document.page_count();
@@ -3461,7 +3478,8 @@ impl Session {
                 dies: Vec::new(),
                 layouts: HashMap::new(),
                 held: HashMap::new(),
-                shapes: std::sync::OnceLock::new(),
+                sides: thumbnails::Sides::default(),
+                came: std::time::Instant::now(),
                 small: thumbnails::Small::default(),
                 profiles: object_profiles::Known::default(),
                 source,
@@ -3488,10 +3506,7 @@ impl Session {
                 }
             }
         }
-        if let Some(view) = self.views.get(&window) {
-            self.host_queue
-                .push((window, view.opening_generation, opened.handle.clone()));
-        }
+        self.host_queue.push((window, id, opened.handle.clone()));
         // "Prepare on Open" waits from the install, with a disk store only; a document made
         // anew, or another version of the file shown, is no file the person opens, and its level is
         // made at rest.
@@ -3532,7 +3547,20 @@ impl Session {
                     ..meter::MeterState::default()
                 },
                 meter_generation: view.meter_generation + 1,
-                // The old document's ring job, stopped at the opening, stays stale.
+                // A job of the old document, stopped above, may still deliver: its number stays
+                // stale. `start_die` raises its own before use.
+                geometry: geometry::Geometry::after(&view.geometry),
+                letters: letters::HeldLetters::after(&view.letters),
+                held_frame: held_frame::FrameHeld {
+                    generation: view.held_frame.generation + 1,
+                    ..held_frame::FrameHeld::default()
+                },
+                deeper: deeper::Deeper::after(&view.deeper),
+                map: crate::map::MapState {
+                    generation: view.map.generation + 1,
+                    ..crate::map::MapState::default()
+                },
+                die_generation: view.die_generation,
                 around: crate::around::AroundState {
                     generation: view.around.generation + 1,
                     ..crate::around::AroundState::default()
@@ -3815,9 +3843,10 @@ impl Session {
         let Some(view) = self.views.get(&window) else {
             return Ok(None);
         };
-        // While an opening is in flight the old document asks nothing: its picture was stopped
-        // by the opening and must not compete with it; a failed opening resumes it.
-        if view.opening
+        // While a file is read in its place the old document asks nothing: its picture was stopped
+        // by the opening and must not compete with it; the making of its PDF or its failure
+        // resumes it.
+        if view.stands_still()
             || matches!(view.state, DrawState::Stopped | DrawState::Refused(_))
             || view.size.is_none()
         {
@@ -3955,9 +3984,18 @@ impl Session {
 
     /// Stops the jobs of a window, of one kind or of all.
     fn stop_jobs(&mut self, window: WindowId, kind: Option<Kind>) {
+        self.stop_kinds(window, |of| kind.is_none_or(|kind| kind == of));
+    }
+
+    /// Stops every job of a window but the host's: its answer is the document's, which stays.
+    fn stop_but_host(&mut self, window: WindowId) {
+        self.stop_kinds(window, |kind| kind != Kind::Host);
+    }
+
+    fn stop_kinds(&mut self, window: WindowId, stops: impl Fn(Kind) -> bool) {
         let now = std::time::Instant::now();
         for job in &mut self.running {
-            if job.window == window && kind.is_none_or(|kind| kind == job.kind) {
+            if job.window == window && stops(job.kind) {
                 job.handle.stop();
                 job.log.stop.get_or_insert(now);
             }
@@ -3999,6 +4037,7 @@ impl Session {
         {
             handle.stop();
         }
+        self.thumbnailing.stop_readings(&shown);
         let had_work = !removed_docs.is_empty()
             || forgotten.iter().any(|d| !d.is_empty())
             || dropped_view.as_ref().is_some_and(|v| v.document.is_some());

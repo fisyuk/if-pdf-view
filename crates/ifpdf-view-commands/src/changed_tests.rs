@@ -18,6 +18,7 @@ use super::inks::{Latch, TestHost, defined, points};
 use super::{A4, Bench, Folder, Stub};
 use crate::jobs::Job;
 use crate::session::settings::FileChanged;
+use crate::view::Coming;
 use crate::{DocumentId, View, WindowId, Zoom};
 
 /// A PDF of `pages` A4 pages, each with a square in each of the `inks` and one in each of the
@@ -734,7 +735,6 @@ fn what_was_asked_of_the_old_version_is_dropped() {
         .set_resources(Arc::new(host(true, Some(Vec::new()))));
     file.save(&Version::new(8).bytes());
     let old = shown(&bench, bench.window);
-    let asked = bench.view().opening_generation;
     bench.run("file.reload", json!({}));
     wait(&mut bench, "another document", |bench| {
         shown(bench, bench.window) != old
@@ -744,7 +744,7 @@ fn what_was_asked_of_the_old_version_is_dropped() {
     // One that no stop reached.
     let late = defined("Red", ifpdf_view_host::InkClass::Technical, None, None);
     let w = bench.window;
-    assert!(!(bench.session).apply_host(w, asked, Ok(Box::new(vec![late]))));
+    assert!(!(bench.session).apply_host(w, old.0, Ok(Box::new(vec![late]))));
     assert_eq!(bench.view().inks().host, Some(Vec::new()));
 }
 
@@ -872,6 +872,29 @@ fn no_version_comes_under_the_hands() {
     bench.session.settle(&bench.jobs);
     assert_eq!(bench.session.file_strip(w), CHANGED);
     assert_eq!(wakes(&bench), None, "nothing waits for the hands");
+}
+
+/// a changed file waits while another's PDF is made in its window, for a reload
+/// would end that opening.
+#[test]
+fn no_reload_kills_a_making() {
+    let mut file = File::new("changed-making", &Version::new(0).bytes());
+    let (mut bench, _) = bench_of(&file);
+    reload_at_once(&mut bench);
+    let (w, old) = (bench.window, shown(&bench, bench.window));
+    let comes = |bench: &mut Bench, coming| {
+        bench.session.views.get_mut(&w).unwrap().coming = coming;
+    };
+    comes(&mut bench, Coming::Makes);
+    file.save(&Version::new(8).bytes());
+    assert!(notice(&mut bench, &file).is_some());
+    for _ in 0..5 {
+        bench.session.poll(&bench.jobs);
+        assert!(!bench.session.busy(), "nothing is read");
+        assert!(!bench.session.can_reload(w));
+    }
+    comes(&mut bench, Coming::Nothing);
+    wait(&mut bench, "the reload", |bench| shown(bench, w) != old);
 }
 
 /// Test 11: the switch to Reload at Once brings what a strip stands for, but no PDF without its end

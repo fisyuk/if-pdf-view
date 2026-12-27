@@ -195,16 +195,16 @@ impl Session {
     }
 
     /// Whether the check of a window's page is left to do: its tool Total Ink Coverage, on,
-    /// with its setting on and no repeat; a page shown, not stopped nor refused, in a window that
-    /// does not open; the file information read or failed, for before it the kinds are not known;
-    /// blocks left and none failed.
+    /// with its setting on and no repeat; a page shown, not stopped nor refused, in a window
+    /// where no other file is being read; the file information read or failed, for before it the
+    /// kinds are not known; blocks left and none failed.
     pub(crate) fn check_due(&self, window: WindowId) -> bool {
         let Some(view) = self.views.get(&window) else {
             return false;
         };
         if view.check != Some(COVERAGE)
             || view.repeats()
-            || view.opening
+            || view.stands_still()
             || view.size.is_none()
             || matches!(view.state, DrawState::Stopped | DrawState::Refused(_))
             || !self.measured()

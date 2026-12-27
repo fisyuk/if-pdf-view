@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
@@ -35,12 +35,68 @@ const CALLS: usize = 8;
 /// The smoothing of a picture.
 const K: u8 = 4;
 
+/// The pages whose sides the interface thread reads itself, about 5 ms; a job reads those after them.
+///
+pub(super) const AT_ONCE: usize = 4096;
+/// How long the pictures wait for the file information, from the document's coming.
+const PATIENCE: Duration = Duration::from_secs(1);
+
 /// The sides of a page whose size is refused with no page before it: an A4 page, points.
 const PLAIN: [f64; 2] = [595.0, 842.0];
 
 /// Each page's sides as shown, points, page 1 first.
 #[derive(Debug, PartialEq)]
 pub struct Shapes(pub Vec<[f64; 2]>);
+
+/// What is known of the shapes of a document's pages.
+#[derive(Default)]
+pub(super) struct Sides {
+    /// Made when Pages first shows the document; made anew once, whole, where a job read the rest.
+    shapes: OnceLock<Arc<Shapes>>,
+    /// The job is over: every page has its own shape. Till then the pages after [`AT_ONCE`] are taken
+    /// to have the shape of the last one read.
+    rest_read: bool,
+}
+
+impl Sides {
+    /// Whether the shape of `page` is its own.
+    fn knows(&self, page: usize) -> bool {
+        page <= AT_ONCE || self.rest_read
+    }
+}
+
+/// The sides of `pages`; one refused has those of the page before it, the first those of `last`.
+fn sides(
+    render: &dyn Render,
+    document: &Document,
+    pages: RangeInclusive<usize>,
+    last: &mut [f64; 2],
+) -> Vec<[f64; 2]> {
+    let sides = |page| {
+        *last = guarded(|| render.size(document, page)).unwrap_or(*last);
+        *last
+    };
+    pages.map(sides).collect()
+}
+
+/// The job that reads the sides of the pages after those of `first`, `chunk` between two looks at its
+/// stop: the shapes of all.
+fn reading(render: Arc<dyn Render>, document: Document, first: Arc<Shapes>, chunk: usize) -> Job {
+    Job::new(move |stop| {
+        let count = document.page_count();
+        let mut all = first.0.get(..AT_ONCE).unwrap_or(&first.0).to_vec();
+        let mut last = all.last().copied().unwrap_or(PLAIN);
+        all.reserve_exact(count - all.len());
+        while all.len() < count {
+            if stop.is_stopped() {
+                return Err(JobError::Stopped);
+            }
+            let pages = all.len() + 1..=(all.len() + chunk).min(count);
+            all.extend(sides(render.as_ref(), &document, pages, &mut last));
+        }
+        Ok(Box::new(Arc::new(Shapes(all))))
+    })
+}
 
 /// The signs at a page: the icons with their names and how bad what they
 /// stand for is, their color, and the tooltip that says which stand there.
@@ -51,11 +107,12 @@ pub struct Signs {
 }
 
 /// The content of the grid ([`crate::Content::Thumbnails`]), compared by the frame at every refresh
-/// and set in place.
+/// and set in place. The frame tells by a blank one, without a page (0), whether the widget stays:
+/// another document's is another grid, the same one's with other shapes is not.
 #[derive(Clone, Debug)]
 pub struct Thumbnails {
     pub document: DocumentId,
-    /// Read once a document, compared by pointer.
+    /// Read once a document, those of a very long one once more by a job; compared by pointer.
     pub shapes: Arc<Shapes>,
     /// The width of a picture, logical pixels: the setting.
     pub size: f64,
@@ -70,9 +127,9 @@ pub struct Thumbnails {
 impl PartialEq for Thumbnails {
     fn eq(&self, other: &Self) -> bool {
         self.document == other.document
-            && Arc::ptr_eq(&self.shapes, &other.shapes)
-            && self.size == other.size
             && self.page == other.page
+            && (self.page == 0 || Arc::ptr_eq(&self.shapes, &other.shapes))
+            && self.size == other.size
             && self.signs == other.signs
             && self.pictures.len() == other.pictures.len()
             && (self.pictures.iter().zip(&other.pictures))
@@ -92,18 +149,16 @@ pub struct Near {
 }
 
 impl Session {
-    /// The sides of every page of a document, read once.
+    /// The sides of every page of a document: the first [`AT_ONCE`] read here, once, the others
+    /// taken to be as the last of them until the job has read them.
     fn shapes(&self, document: DocumentId) -> Option<Arc<Shapes>> {
         let open = self.documents.get(&document)?;
-        let shapes = open.shapes.get_or_init(|| {
-            let mut last = PLAIN;
-            let shape = |page| {
-                let size = guarded(|| self.render.size(&open.document, page));
-                last = size.unwrap_or(last);
-                last
-            };
-            let pages = 1..=open.document.page_count();
-            Arc::new(Shapes(pages.map(shape).collect()))
+        let shapes = open.sides.shapes.get_or_init(|| {
+            let count = open.document.page_count();
+            let (render, mut last) = (self.render.as_ref(), PLAIN);
+            let mut shapes = sides(render, &open.document, 1..=count.min(AT_ONCE), &mut last);
+            shapes.resize(count, last);
+            Arc::new(Shapes(shapes))
         });
         Some(Arc::clone(shapes))
     }
@@ -139,6 +194,8 @@ pub(super) struct Picture {
     pub(super) image: Arc<ViewImage>,
     /// The mode of Ink Opacity its inks were read by.
     overlay: Overlay,
+    /// Begun before the file information: every ink as a Normal one.
+    early: bool,
 }
 
 /// A document's pages in small.
@@ -170,9 +227,20 @@ struct Flying {
     /// What its picture will take.
     bytes: usize,
     overlay: Overlay,
+    early: bool,
     handle: JobHandle,
     log: JobLog,
     stopped: bool,
+}
+
+/// The reading of the shapes of a very long document.
+struct Reading {
+    document: DocumentId,
+    handle: JobHandle,
+    log: JobLog,
+    /// A worker of its own, or it would hold back every picture where theirs is one thread. It goes
+    /// with the job; the drop stops it.
+    _worker: Jobs,
 }
 
 /// The drawing of the pages in small, the session's one.
@@ -183,6 +251,11 @@ pub(super) struct Thumbnailing {
     pub(super) bytes: usize,
     workers: Option<(usize, Jobs)>,
     flying: Vec<Flying>,
+    readings: Vec<Reading>,
+    /// How many pages a reading goes over before it looks at its stop.
+    pub(super) chunk: usize,
+    /// How long the pictures wait for the file information.
+    pub(super) patience: Duration,
     /// Each window's size and scale, and when they were last other.
     sized: HashMap<WindowId, ([f64; 2], Instant)>,
 }
@@ -194,6 +267,9 @@ impl Default for Thumbnailing {
             bytes: PICTURES_BYTES,
             workers: None,
             flying: Vec::new(),
+            readings: Vec::new(),
+            chunk: AT_ONCE,
+            patience: PATIENCE,
             sized: HashMap::new(),
         }
     }
@@ -206,7 +282,16 @@ impl Thumbnailing {
     }
 
     pub(super) fn runs(&self) -> bool {
-        !self.flying.is_empty()
+        !self.flying.is_empty() || !self.readings.is_empty()
+    }
+
+    /// Stops the reading of the shapes of a document that is not `shown` any more.
+    pub(super) fn stop_readings(&self, shown: &[DocumentId]) {
+        for one in &self.readings {
+            if !shown.contains(&one.document) {
+                one.handle.stop();
+            }
+        }
     }
 }
 
@@ -342,14 +427,24 @@ impl Session {
         windows.into_iter().filter_map(near).collect()
     }
 
+    /// Whether the file information of a document has come, or cannot.
+    fn facts_came(&self, document: DocumentId) -> bool {
+        matches!(
+            self.info.get(&document),
+            Some(InfoState::Ready(_) | InfoState::Failed(_))
+        )
+    }
+
+    /// When the pictures of a document wait for its facts no longer; `None` once these came.
+    fn patience_ends(&self, document: DocumentId) -> Option<Instant> {
+        let came = self.documents.get(&document)?.came;
+        (!self.facts_came(document)).then(|| came + self.thumbnailing.patience)
+    }
+
     /// The pictures lacking, in the order they are to be drawn; not those in flight.
-    fn thumbnails_wanted(&self) -> Vec<Wanted> {
+    fn thumbnails_wanted(&self, now: Instant) -> Vec<Wanted> {
         let mut wanted: Vec<Wanted> = Vec::new();
         for (window, id, near) in self.nears() {
-            let read = matches!(
-                self.info.get(&id),
-                Some(InfoState::Ready(_) | InfoState::Failed(_))
-            );
             let (Some(open), Some(shapes), Some(arrangement), Some(view)) = (
                 self.documents.get(&id),
                 self.shapes(id),
@@ -358,14 +453,24 @@ impl Session {
             ) else {
                 continue;
             };
-            if !read {
+            if self.patience_ends(id).is_some_and(|at| at > now) {
                 continue;
             }
+            // Drawn before the facts, a picture is another with an ink that is not Normal.
+            let facts = self.facts_came(id);
+            let mut special: Option<bool> = None;
+            let mut stale = |one: &Picture| {
+                let normal = |ink: &ShownInk| ink.kind == InkKind::Normal;
+                facts
+                    && one.early
+                    && *special.get_or_insert_with(|| !view.inks.filed().inks.iter().all(normal))
+            };
             let middle = near.pages.start() + near.pages.end();
             let mut pages: Vec<usize> = near.pages.clone().collect();
             pages.sort_by_key(|page| ((2 * page).abs_diff(middle), *page));
             for page in pages {
                 let taken = open.small.refused.contains(&page)
+                    || !open.sides.knows(page)
                     || (self.thumbnailing.flying.iter())
                         .any(|one| !one.stopped && (one.document, one.page) == (id, page))
                     || wanted
@@ -380,8 +485,10 @@ impl Session {
                 let across = size.min(2.0 * size * width / height.max(1e-3));
                 let place = (across * near.scale).round().max(1.0);
                 let shown = open.small.at_hand.get(&page);
-                // Read by the other mode of Ink Opacity, it is due whatever its width.
+                // Read by the other mode of Ink Opacity, or by none of the kinds the file gives its
+                // inks, it is due whatever its width.
                 let good = shown.filter(|one| one.overlay == view.inks().overlay());
+                let good = good.filter(|one| !stale(one));
                 let good = good.map(|one| &one.image);
                 let wide = good.map(|image| f64::from(image.raster.0));
                 if wide.is_some_and(|wide| (place..=2.0 * place).contains(&wide)) {
@@ -411,17 +518,82 @@ impl Session {
         Some(*at + self.rest)
     }
 
-    /// When the next picture that waits for a rest alone may be drawn.
+    /// When the next picture that waits for a rest alone, or for the file information, may be drawn.
     pub(super) fn thumbnails_wake(&self, now: Instant) -> Option<Instant> {
-        if self.nears().is_empty() {
+        let nears = self.nears();
+        if nears.is_empty() {
             return None;
         }
+        let patience = (nears.iter())
+            .filter_map(|(_, document, _)| self.patience_ends(*document))
+            .filter(|at| *at > now);
         let session = self.session_rest();
         let due = |one: Wanted| {
             let size = one.again.then(|| self.size_rest(one.window)).flatten();
             session.max(size).filter(|at| *at > now)
         };
-        self.thumbnails_wanted().into_iter().filter_map(due).min()
+        let wanted = self.thumbnails_wanted(now).into_iter().filter_map(due);
+        wanted.chain(patience).min()
+    }
+
+    /// Starts the reading of the shapes of the documents that Pages shows and whose first pages alone
+    /// were read, and takes those that have come; whether any has.
+    fn read_shapes(&mut self) -> bool {
+        let mut came = false;
+        for one in std::mem::take(&mut self.thumbnailing.readings) {
+            let Some(result) = one.handle.try_result() else {
+                self.thumbnailing.readings.push(one);
+                continue;
+            };
+            let outcome = match &result {
+                Ok(_) => "finished",
+                Err(JobError::Stopped) => "stopped",
+                Err(_) => "failed",
+            };
+            let now = Instant::now();
+            self.job_ended(None, "shapes", &one.log, (outcome, None), None, now);
+            let Some(open) = self.documents.get_mut(&one.document) else {
+                continue;
+            };
+            match result.map(|value| value.downcast::<Arc<Shapes>>()) {
+                Ok(Ok(shapes)) => {
+                    open.sides.shapes = OnceLock::from(*shapes);
+                    open.sides.rest_read = true;
+                    came = true;
+                }
+                Err(JobError::Stopped) => {}
+                // The shapes taken stay.
+                Ok(Err(_)) | Err(_) => open.sides.rest_read = true,
+            }
+        }
+        for window in self.windows.clone() {
+            let document = self.view(window).and_then(|view| view.document());
+            let Some(id) = document.filter(|_| self.pages_open(window)) else {
+                continue;
+            };
+            let readings = &self.thumbnailing.readings;
+            let Some(open) = self.documents.get(&id).filter(|open| {
+                !open.sides.knows(open.document.page_count())
+                    && readings.iter().all(|one| one.document != id)
+            }) else {
+                continue;
+            };
+            let document = open.document.clone();
+            let Some(first) = self.shapes(id) else {
+                continue;
+            };
+            let worker = self.pictures.workers(1);
+            let chunk = self.thumbnailing.chunk;
+            let handle = worker.spawn(reading(Arc::clone(&self.render), document, first, chunk));
+            let log = self.job_spawned(None, "shapes", Vec::new());
+            self.thumbnailing.readings.push(Reading {
+                document: id,
+                handle,
+                log,
+                _worker: worker,
+            });
+        }
+        came
     }
 
     /// Stops the pictures in flight `of` a document and a page; they are asked again by the same
@@ -465,11 +637,12 @@ impl Session {
             };
             match result.map(|value| value.downcast::<Arc<ViewImage>>()) {
                 Ok(Ok(image)) => {
-                    let overlay = one.overlay;
-                    let image = *image;
-                    open.small
-                        .at_hand
-                        .insert(one.page, Picture { image, overlay });
+                    let picture = Picture {
+                        image: *image,
+                        overlay: one.overlay,
+                        early: one.early,
+                    };
+                    open.small.at_hand.insert(one.page, picture);
                     came = true;
                 }
                 Err(JobError::Stopped) => {}
@@ -555,9 +728,9 @@ impl Session {
 
     /// Draws the pages in view in small: takes those that have
     /// come, stops those gone from view, starts the next while every view has its page and the
-    /// session is at rest.
+    /// session is at rest. Reads the shapes of a very long document beside them.
     pub(super) fn schedule_thumbnails(&mut self) -> bool {
-        let came = self.take_thumbnails();
+        let came = self.read_shapes() | self.take_thumbnails();
         let now = Instant::now();
         let nears: Vec<(DocumentId, RangeInclusive<usize>)> = (self.nears().into_iter())
             .map(|(_, document, near)| (document, near.pages.clone()))
@@ -600,7 +773,7 @@ impl Session {
         {
             return came;
         }
-        let mut wanted = self.thumbnails_wanted();
+        let mut wanted = self.thumbnails_wanted(now);
         wanted.retain(|one| !one.again || self.size_rest(one.window).is_none_or(|at| at <= now));
         for one in wanted {
             if free == 0 {
@@ -620,6 +793,7 @@ impl Session {
             return;
         };
         let render = Arc::clone(&self.render);
+        let early = !self.facts_came(one.document);
         let Some(open) = self.documents.get_mut(&one.document) else {
             return;
         };
@@ -666,6 +840,7 @@ impl Session {
             page: one.page,
             bytes: raster_bytes(one.raster),
             overlay,
+            early,
             handle,
             log,
             stopped: false,

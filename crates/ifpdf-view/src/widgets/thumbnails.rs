@@ -72,16 +72,18 @@ pub(crate) struct Geometry {
     pub count: usize,
     pub cell: f64,
     pages: usize,
+    /// The width a picture may take.
+    across: f64,
     /// The top of each row, then the grid's end.
-    tops: Vec<f64>,
+    tops: Rc<Vec<f64>>,
 }
 
 impl Geometry {
     pub(crate) fn new(shapes: &[[f64; 2]], size: f64, width: f64) -> Geometry {
-        let across = slot(size, width);
-        let count = ((width / (across + 2.0 * RING)).floor() as usize).max(1);
+        let (across, count) = Self::row(size, width);
         let mut top = 0.0;
-        let mut tops = vec![top];
+        let mut tops = Vec::with_capacity(shapes.len().div_ceil(count) + 1);
+        tops.push(top);
         for row in shapes.chunks(count) {
             let highest = |high: f64, shape: &[f64; 2]| high.max(fitted(*shape, across).height);
             top += row.iter().fold(0.0, highest) + REST;
@@ -91,8 +93,29 @@ impl Geometry {
             count,
             cell: width / count as f64,
             pages: shapes.len(),
-            tops,
+            across,
+            tops: Rc::new(tops),
         }
+    }
+
+    /// The width a picture may take, and the cells in a row.
+    fn row(size: f64, width: f64) -> (f64, usize) {
+        let across = slot(size, width);
+        let count = (width / (across + 2.0 * RING)).floor() as usize;
+        (across, count.max(1))
+    }
+
+    /// The geometry of the same shapes at another width, where the rows stand alike: known without
+    /// going over the pages.
+    fn again(&self, size: f64, width: f64) -> Option<Geometry> {
+        let (across, count) = Self::row(size, width);
+        (across == self.across && count == self.count).then(|| Geometry {
+            count,
+            cell: width / count as f64,
+            pages: self.pages,
+            across,
+            tops: Rc::clone(&self.tops),
+        })
     }
 
     fn rows(&self) -> usize {
@@ -158,8 +181,11 @@ pub(crate) struct Grid {
     tip: Option<String>,
     /// "Page {n}" around its number, a cell's name.
     name: [String; 2],
-    /// The width, and the geometry at it for the size shown.
-    geometry: Option<(f64, Rc<Geometry>)>,
+    /// The geometry of the last layout.
+    geometry: Option<Rc<Geometry>>,
+    /// The geometries of the last two widths asked for, for the size and the shapes shown: a layout
+    /// measures with the scroll bar's room and without it, and one made anew goes over all pages.
+    made: Vec<(f64, Rc<Geometry>)>,
     cells: BTreeMap<usize, WidgetPod<Cell>>,
     /// What the frame was told last.
     told: Option<Near>,
@@ -176,6 +202,7 @@ impl Grid {
             tip,
             name,
             geometry: None,
+            made: Vec::new(),
             cells: BTreeMap::new(),
             told: None,
             stood: None,
@@ -183,8 +210,17 @@ impl Grid {
         }
     }
 
-    fn at(&self, width: f64) -> Geometry {
-        Geometry::new(&self.shown.shapes.0, self.shown.size, width)
+    fn at(&mut self, width: f64) -> Rc<Geometry> {
+        if let Some((_, made)) = self.made.iter().find(|(at, _)| *at == width) {
+            return Rc::clone(made);
+        }
+        let size = self.shown.size;
+        let made = (self.made.iter()).find_map(|(_, made)| made.again(size, width));
+        let made = made.unwrap_or_else(|| Geometry::new(&self.shown.shapes.0, size, width));
+        let made = Rc::new(made);
+        self.made.truncate(1);
+        self.made.insert(0, (width, Rc::clone(&made)));
+        made
     }
 
     /// Brings the grid to what the session shows; the same document's.
@@ -195,6 +231,7 @@ impl Grid {
         }
         if old.size != shown.size || !Arc::ptr_eq(&old.shapes, &shown.shapes) {
             this.widget.geometry = None;
+            this.widget.made.clear();
             this.ctx.request_layout();
         }
         this.widget.shown = shown;
@@ -213,7 +250,7 @@ impl Grid {
     pub(crate) fn told(this: &mut WidgetMut<'_, Self>, view: Rect, offset: f64) {
         let origin = this.ctx.window_transform() * Point::ZERO;
         let scale = this.ctx.scale_factor();
-        let Some((_, geometry)) = &this.widget.geometry else {
+        let Some(geometry) = &this.widget.geometry else {
             return;
         };
         let geometry = Rc::clone(geometry);
@@ -285,6 +322,18 @@ impl Grid {
         self.cells.get(&page).map(WidgetPod::id)
     }
 
+    /// How many pictures are at hand of the pages it has cells for.
+    #[cfg(test)]
+    pub(crate) fn pictures(&self) -> usize {
+        self.shown.pictures.len()
+    }
+
+    /// The sides it has for a page.
+    #[cfg(test)]
+    pub(crate) fn shape(&self, page: usize) -> [f64; 2] {
+        self.shown.shapes.0[page - 1]
+    }
+
     /// How far the drawer is to be scrolled so that one page keeps its height in the view, asked
     /// once after the grid's geometry or the rows above it changed: the page shown if it was in
     /// view, else the first page in view.
@@ -340,7 +389,7 @@ impl Widget for Grid {
         match act {
             CellAct::Pressed => ctx.submit_action::<Act>(Act::Go { page, cell: source }),
             CellAct::Focused => {
-                if let Some((_, geometry)) = &self.geometry {
+                if let Some(geometry) = &self.geometry {
                     ctx.request_scroll_to(geometry.place(page));
                 }
             }
@@ -364,29 +413,23 @@ impl Widget for Grid {
         match (axis, len_req) {
             (Axis::Horizontal, LenReq::FitContent(space)) => space,
             (Axis::Horizontal, _) => (2.0 * RING).px(),
-            (Axis::Vertical, _) => {
-                let width = cross_length.map_or(0.0, Length::get);
-                let height = match &self.geometry {
-                    Some((at, geometry)) if *at == width => geometry.height(),
-                    _ => self.at(width).height(),
-                };
-                height.px()
-            }
+            // Without a width there is no telling the height, and going over all pages for it is not
+            // worth it: a column asks so for its own width alone, which no height changes.
+            (Axis::Vertical, _) => cross_length.map_or(0.0.px(), |width| {
+                let geometry = self.at(width.get());
+                geometry.height().px()
+            }),
         }
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
-        if (self.geometry.as_ref()).is_none_or(|(width, _)| *width != size.width) {
-            self.geometry = Some((size.width, Rc::new(self.at(size.width))));
-        }
-        let Some((_, geometry)) = &self.geometry else {
-            return;
-        };
+        let geometry = self.at(size.width);
         for (page, cell) in &mut self.cells {
             let place = geometry.place(*page);
             ctx.run_layout(cell, place.size());
             ctx.place_child(cell, place.origin());
         }
+        self.geometry = Some(geometry);
     }
 
     fn paint(
@@ -452,7 +495,7 @@ impl Cell {
         let mut cell = Cell {
             page,
             name: format!("{before}{page}{after}"),
-            shape: (shown.shapes.0.get(page - 1)).copied().unwrap_or([1.0; 2]),
+            shape: [1.0; 2],
             size: 0.0,
             current: false,
             tip: None,
@@ -475,8 +518,12 @@ impl Cell {
             (None, None) => true,
             _ => false,
         };
-        let changed =
-            !same || (self.size, self.current) != (shown.size, current) || self.tip.as_ref() != tip;
+        // The true shape may come after the cell.
+        let shape = (shown.shapes.0.get(self.page - 1)).copied();
+        let shape = shape.unwrap_or([1.0; 2]);
+        let changed = !same
+            || (self.shape, self.size, self.current) != (shape, shown.size, current)
+            || self.tip.as_ref() != tip;
         if !same {
             self.picture = picture.map(|picture| (Arc::clone(picture), pieces(picture)));
         }
@@ -488,7 +535,7 @@ impl Cell {
                 .collect();
             self.tip = tip.cloned();
         }
-        (self.size, self.current) = (shown.size, current);
+        (self.shape, self.size, self.current) = (shape, shown.size, current);
         changed
     }
 
@@ -761,10 +808,13 @@ mod tests {
         shapes[1] = [100.0, 500.0];
         for (size, counts) in counts {
             let widths = [130.0, 140.0, 210.0, 220.0, 450.0, 460.0];
+            let mut before: Option<Geometry> = None;
             for (width, count) in widths.into_iter().zip(counts) {
                 let what = format!("{size} in {width}");
                 let geometry = Geometry::new(&shapes, size, width);
                 assert_eq!(geometry.count, count, "{what}");
+                let again = before.and_then(|before| before.again(size, width));
+                assert!(again.is_none_or(|again| again == geometry), "{what}");
                 let across = slot(size, width);
                 assert!(across + 2.0 * RING <= geometry.cell, "{what}");
                 assert!(geometry.place(count).x1 <= width + 1e-9, "{what}");
@@ -782,6 +832,7 @@ mod tests {
                     assert!(last.contains(&page), "{what}, page {page}");
                     assert!(last.count() <= count, "{what}, page {page}");
                 }
+                before = Some(geometry);
             }
         }
     }
@@ -909,8 +960,8 @@ mod tests {
         assert_eq!(act(&mut harness), Some(first + 2));
     }
 
-    /// the size from one end to the other: a page stays at its height, the one shown where it
-    /// is in view, else the first in view.
+    /// the size from one end to the other, then other shapes of the first 500 pages: a
+    /// page stays at its height, the one shown where it is in view, else the first in view.
     #[test]
     fn the_size_keeps_the_place() {
         for shown in [500, 1] {
@@ -921,13 +972,26 @@ mod tests {
                 .inner()
                 .geometry
                 .as_ref()
-                .map(|(_, g)| g.place(500));
+                .map(|g| g.place(500));
             let row = place.expect("laid out");
             // Page 500 in the second row of the view, the first one cut.
             harness.edit_widget(BOX, |mut scroll| {
                 Scroll::to(&mut scroll, row.y0 - row.height() - 20.0 + 50.0);
             });
-            for size in [48.0, 202.0] {
+            let across = [595.0, 400.0];
+            let mut others = start.shapes.0.clone();
+            others[..500].fill(across);
+            // So little that the cell of the page stays.
+            let mut near = others.clone();
+            near[496..501].fill([595.0, 420.0]);
+            let [others, near] = [others, near].map(|shapes| Arc::new(Shapes(shapes)));
+            let steps = [
+                (48.0, &start.shapes),
+                (202.0, &start.shapes),
+                (202.0, &others),
+                (202.0, &near),
+            ];
+            for (size, shapes) in steps {
                 let told = harness.get_widget(GRID).inner().told.clone().expect("told");
                 let first = *told.pages.start();
                 let page = if shown == 500 { 500 } else { first };
@@ -935,6 +999,7 @@ mod tests {
                 let before = top(&harness, page);
                 let next = Thumbnails {
                     size,
+                    shapes: Arc::clone(shapes),
                     ..start.clone()
                 };
                 harness.edit_widget(GRID, |mut grid| Grid::set(&mut grid, next, None));
@@ -947,6 +1012,18 @@ mod tests {
                     (after - before).abs() <= 1.0,
                     "{size}: page {page}, {before} to {after}"
                 );
+                let cell = harness.get_widget(GRID).inner().cell(page).expect("a cell");
+                let cell = harness.get_widget_with_id(cell);
+                let cell = cell.downcast::<Cell>().expect("a cell");
+                let sheet = cell.inner().sheet(cell.ctx().border_box().size());
+                let [width, height] = shapes.0[page - 1];
+                let ratio = sheet.height() / sheet.width() - height / width;
+                assert!(
+                    ratio.abs() < 1e-9,
+                    "{size}: the sheet of page {page}, {sheet:?}"
+                );
+                let above = sheet.y0 - RING;
+                assert!(above.abs() <= 1.0, "{size}: page {page}, {above} above it");
             }
         }
     }

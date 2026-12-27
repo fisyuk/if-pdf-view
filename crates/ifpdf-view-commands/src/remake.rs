@@ -42,7 +42,7 @@ impl Session {
                 let made = open.document.made();
                 made.is_some_and(|made| own.iter().any(|format| format.decl().id == made.id))
             });
-        if !view.opening {
+        if !view.comes() {
             return shown.map(|open| (open.source.clone(), true));
         }
         let (_, source) = self.opening_sources.get(&window)?;
@@ -81,7 +81,7 @@ impl Session {
     /// Whether the opening in flight in `window` makes the document it shows anew.
     pub(crate) fn makes_anew(&self, window: WindowId) -> bool {
         (self.views.get(&window)).is_some_and(|view| {
-            view.opening && self.remaking.get(&window) == Some(&view.opening_generation)
+            view.comes() && self.remaking.get(&window) == Some(&view.opening_generation)
         })
     }
 }

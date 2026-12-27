@@ -237,7 +237,7 @@ impl Session {
         let view = (self.view(window)).ok_or_else(|| refused("no window"))?;
         let open = (view.document()).and_then(|id| self.documents.get(&id));
         let open = open.ok_or_else(|| refused("no document"))?;
-        if view.opening {
+        if view.stands_still() {
             return Err(refused("the document still opens"));
         }
         let (Some(device), Some(size)) = (view.device(), view.size) else {

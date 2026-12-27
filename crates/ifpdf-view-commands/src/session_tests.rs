@@ -23,9 +23,9 @@ use super::FilePermission;
 use super::{Kind, Opened, Session, WindowId};
 use crate::folder_tests::Folder;
 use crate::info::InfoState;
-use crate::jobs::{JobStop, Jobs};
+use crate::jobs::{JobError, JobStop, Jobs};
 use crate::navigator::NAVIGATOR;
-use crate::view::{DrawState, MAX_LEVEL, Orientation, View, Zoom};
+use crate::view::{Coming, DrawState, MAX_LEVEL, Orientation, View, Zoom};
 use crate::{Registrar, RunContext, SettingNote, ViewExtension};
 
 /// A PDF of pages with the media boxes `pages`: header, body, cross-reference table and trailer
@@ -583,6 +583,27 @@ impl Bench {
 
     fn open(&mut self, path: &Path) {
         self.run("file.open", json!({ "path": path.to_str().unwrap() }));
+    }
+
+    /// Puts a job of `kind` and `generation` among the running of the bench's window: its stop,
+    /// and what holds it until dropped.
+    fn hold(&mut self, kind: Kind, generation: u64) -> (JobStop, std::sync::mpsc::Sender<()>) {
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let handle = self.jobs.spawn(crate::jobs::Job::new(move |_| {
+            let _ = held.recv();
+            Ok(Box::new(()))
+        }));
+        let stop = handle.stopper();
+        let log = (self.session).job_spawned(Some(self.window), "held", Vec::new());
+        self.session.running.push(super::Running {
+            window: self.window,
+            kind,
+            generation,
+            trial: 0,
+            handle,
+            log,
+        });
+        (stop, hold)
     }
 
     fn view(&self) -> &crate::View {
@@ -1335,6 +1356,64 @@ fn openings_are_scheduled() {
     bench.poll_until(|_| stub.calls() == 2);
     assert_eq!(bench.view().document_name(), Some("b.pdf"));
     bench.drain(&stub);
+}
+
+/// a document installed over one at work stops its jobs, and no answer of theirs
+/// that was ready is taken for the new one's.
+#[test]
+fn no_answer_of_the_old_document_comes_to_the_new_one() {
+    let folder = Folder::new("install-over");
+    let a = folder.file("a.pdf", &pdf(&[[595, 842]]));
+    let b = folder.file("b.pdf", &pdf(&[[595, 842]]));
+    let stub = Stub::new(A4, false);
+    let mut bench = Bench::new(stub.clone(), 2);
+    let w = bench.window;
+    bench.session.set_area(w, 800.0, 600.0, 1.0);
+    bench.open(&a);
+    bench.drain(&stub);
+
+    let numbers = |bench: &Bench| {
+        let view = bench.view();
+        [
+            view.geometry.generation,
+            view.letters.generation,
+            view.held_frame.generation,
+            view.deeper.generation(),
+            view.map.generation,
+        ]
+    };
+    let before = numbers(&bench);
+    bench.session.views.get_mut(&w).unwrap().die_generation = 3;
+    let (walk, _hold) = bench.hold(Kind::Geometry, before[0]);
+    let current = bench.view().opening_generation;
+    assert!(bench.session.apply_opening(w, current, Ok(opened(&b, "b"))));
+    assert!(walk.is_stopped(), "the walk of the old page");
+    let after = numbers(&bench);
+    assert!(
+        before.iter().zip(&after).all(|(old, new)| new > old),
+        "{before:?}, then {after:?}"
+    );
+    assert_eq!(bench.view().die_generation, 3);
+    // In a mode a refused walk is told: the old page's is not.
+    bench.session.views.get_mut(&w).unwrap().mode = crate::Mode::Of("view.wireframe");
+    let refused = JobError::Failed(crate::Error::new("draw.page"));
+    (bench.session).apply_geometry(w, before[0], Err(refused));
+    assert_eq!(bench.message(), None);
+}
+
+/// a document made again holds back no search.
+#[test]
+fn a_reload_leaves_the_search_free() {
+    let folder = Folder::new("reload-search");
+    let stub = Stub::new(A4, false);
+    let mut bench = Bench::new(stub.clone(), 2);
+    let w = bench.window;
+    bench.session.set_area(w, 800.0, 600.0, 1.0);
+    bench.open(&folder.file("a.pdf", &pdf(&[[595, 842]])));
+    bench.drain(&stub);
+    assert!(bench.session.search_ready(), "at rest");
+    let _held = bench.hold(Kind::Reload, 1);
+    assert!(bench.session.search_ready(), "beside a reload");
 }
 
 /// the frame's commands on a window, at their edges.
@@ -6387,7 +6466,15 @@ fn the_clear_keeps_what_the_windows_show() {
         "{before:?}"
     );
     let shown = Arc::clone(bench.view().shown.as_ref().expect("shown"));
+    let id = bench.view().document().expect("a document");
+    let open = bench.session.documents.get_mut(&id).expect("open");
+    (open.around_bytes, open.around_capped) = (1, true);
+    (open.map_bytes, open.map_capped) = (1, true);
     bench.run("app.cache.clear", json!({}));
+    let open = &bench.session.documents[&id];
+    // the shares of the ring and of the map begin anew, as the level's.
+    assert_eq!((open.around_bytes, open.around_capped), (0, false));
+    assert_eq!((open.map_bytes, open.map_capped), (0, false));
     store.settle();
     let after = cache.stats();
     assert!(after.pinned > 0 && after.bytes == after.pinned, "{after:?}");
@@ -7217,6 +7304,33 @@ fn ring_bench(
     bench.session.set_around(crate::Around::One);
     bench.session.set_rest_order(order);
     (bench, stub, folder, store)
+}
+
+/// no work ahead of the document shown runs beside the making of another's PDF.
+#[test]
+fn nothing_is_made_ahead_beside_a_making() {
+    let order = crate::RestOrder::Auto;
+    let (mut bench, stub, _folder, _store) = ring_bench("ahead-making", order, 1 << 30);
+    let w = bench.window;
+    bench.session.set_around(crate::Around::Off);
+    bench.session.set_prepare(crate::Prepare::Off);
+    bench.session.set_map(false);
+    bench.run("view.zoom.set", json!({ "scale": 4.0 }));
+    bench.drain(&stub);
+    bench.session.set_around(crate::Around::One);
+    bench.session.set_prepare(crate::Prepare::Rest);
+    bench.session.set_map(true);
+    let may = |bench: &Bench| {
+        let session = &bench.session;
+        [
+            session.around_ready(w),
+            session.prepare_may(w),
+            session.map_own(w, true),
+        ]
+    };
+    assert_eq!(may(&bench), [true; 3]);
+    bench.session.views.get_mut(&w).unwrap().coming = Coming::Makes;
+    assert_eq!(may(&bench), [false; 3]);
 }
 
 /// after a short pan, with every cell but the new column at the full k,

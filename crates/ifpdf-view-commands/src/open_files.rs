@@ -130,7 +130,7 @@ impl Session {
             files.extend(open.held.values().flatten().cloned());
         }
         for (window, (_, source)) in &self.opening_sources {
-            if self.views.get(window).is_some_and(|view| view.opening) {
+            if self.views.get(window).is_some_and(|view| view.comes()) {
                 files.extend(match source {
                     Source::Path(path) => Some(path.clone()),
                     Source::Handle(handle) => self.disk.path(handle),

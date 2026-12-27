@@ -208,6 +208,17 @@ pub enum DrawState {
     Refused(Error),
 }
 
+/// What is on its way into a window ([`View::opening`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Coming {
+    #[default]
+    Nothing,
+    /// A file is being read, on the workers that draw: the document shown stands still.
+    Reads,
+    /// The PDF of a file read is being made, apart from those workers: the document shown lives.
+    Makes,
+}
+
 /// A document of the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DocumentId(pub u64);
@@ -794,7 +805,8 @@ pub struct View {
     pub(crate) composite_time: Option<std::time::Duration>,
     /// The run times of every composite job applied, summed (`tile_time`'s `compose_ms`).
     pub(crate) composed_time: std::time::Duration,
-    pub(crate) opening: bool,
+    /// What is on its way into the window in place of the document shown.
+    pub(crate) coming: Coming,
     pub(crate) state: DrawState,
     pub(crate) message: Option<Error>,
     /// The current page's boxes (`Render::boxes`), read with its size; `None` before a document.
@@ -1018,7 +1030,7 @@ impl View {
             plates_time: _,
             composite_time: _,
             composed_time: _,
-            opening: _,
+            coming: _,
             state: _,
             message: _,
             boxes: _,
@@ -1115,7 +1127,7 @@ impl Default for View {
             plates_time: None,
             composite_time: None,
             composed_time: std::time::Duration::ZERO,
-            opening: false,
+            coming: Coming::Nothing,
             state: DrawState::Idle,
             message: None,
             boxes: None,
@@ -1502,15 +1514,27 @@ impl View {
     }
 
     /// Whether an opening of the window is in flight, or the window waits for its level ahead:
-    /// it reads as not yet open.
+    /// it reads as not yet open. The
+    /// document it still shows is drawn, read and searched while the PDF of the other is made.
     pub fn opening(&self) -> bool {
-        self.opening || self.prepare.waits.is_some()
+        self.comes() || self.prepare.waits.is_some()
+    }
+
+    /// Whether another file is on its way into the window: its reading or the making of its PDF.
+    pub(crate) fn comes(&self) -> bool {
+        self.coming != Coming::Nothing
+    }
+
+    /// Whether the document shown asks for nothing: a file is being read in its place, by the
+    /// workers that draw.
+    pub(crate) fn stands_still(&self) -> bool {
+        self.coming == Coming::Reads
     }
 
     /// Whether an opening of the window is in flight, the wait for the level ahead left out: the
     /// document is there from its end on, whatever [`View::opening`] says.
     pub fn being_opened(&self) -> bool {
-        self.opening
+        self.comes()
     }
 
     pub fn state(&self) -> &DrawState {
