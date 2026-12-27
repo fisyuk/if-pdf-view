@@ -2,7 +2,7 @@
 //! size with a margin round it, its lines in their colors on the background, each layer an optional
 //! content group. Equal input gives equal bytes: no date, no `/ID`, no compression.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
 use ifpdf_view_extension::Stopped;
@@ -11,9 +11,12 @@ use ifpdf_view_shapes::{Path, Point, Segment};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::line_types::Lists;
+use crate::aside::{Drawn, Item};
+use crate::line_types::{Lists, lists};
 use crate::names::readable;
-use crate::{Color, DxfDrawing, Shown};
+use crate::read::Map;
+use crate::texts::{Letters, Words};
+use crate::{Color, DxfDrawing, DxfUnit, Shown};
 
 /// What a drawing is shown on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -57,39 +60,249 @@ pub(crate) enum Unpaged {
     Stopped,
 }
 
-/// The PDF of `paths`, made by [`DxfDrawing::paths`] of this `drawing`, on `background`; `lists`, made
-/// for the same paths and background, tells how they are dashed. With it the box of the lines, which
-/// is the page's `/ArtBox`, where the paths have it.
+/// The page of a drawing.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Paged {
+    pub(crate) pdf: Vec<u8>,
+    /// The box of the lines, the page's `/ArtBox`, where the paths have it; of a drawing without lines
+    /// that of everything.
+    pub(crate) lines: Bbox,
+    /// The line types were too large to show: the lines are solid.
+    pub(crate) undashed: bool,
+    /// The numbers of the dimensions and solids with something that is not on the page: what
+    /// [`DxfDrawing::beside`] left out, what lies too far away, and all where the lists of their colors
+    /// would be too large.
+    pub(crate) left_out: BTreeSet<usize>,
+    /// There are letters on it.
+    pub(crate) letters: bool,
+}
+
+/// What a thing on the page is written as, points.
+enum What<'a> {
+    Stroke(&'a Path),
+    Fill(&'a Path),
+    Words(&'a Words, Map),
+}
+
+/// The fonts of the page and the codes of their characters: codes from [`FIRST`] on in the order the
+/// characters come, [`CODES`] to an object, then a further object of the same name.
+#[derive(Default)]
+struct Codes {
+    /// The font of each object, and its characters.
+    objects: Vec<(usize, Vec<char>)>,
+    /// The object of a character of a font, and its code there.
+    of: HashMap<(usize, char), (usize, usize)>,
+    /// The last object of each font.
+    last: HashMap<usize, usize>,
+}
+
+const FIRST: usize = 32;
+const CODES: usize = 224;
+
+/// The letters of one text object at the most: the engine compares each ring of a run with each
+/// letter's outline, and the drawer each ring with the others.
+const WORDS: usize = 250;
+
+impl Codes {
+    fn code(&mut self, font: usize, character: char) -> (usize, usize) {
+        if let Some(found) = self.of.get(&(font, character)) {
+            return *found;
+        }
+        let last = self.last.get(&font).copied();
+        let free =
+            last.filter(|at| (self.objects.get(*at)).is_some_and(|(_, all)| all.len() < CODES));
+        let at = free.unwrap_or_else(|| {
+            self.objects.push((font, Vec::new()));
+            self.last.insert(font, self.objects.len() - 1);
+            self.objects.len() - 1
+        });
+        let mut code = FIRST;
+        if let Some((_, characters)) = self.objects.get_mut(at) {
+            code += characters.len();
+            characters.push(character);
+        }
+        self.of.insert((font, character), (at, code));
+        (at, code)
+    }
+
+    /// The objects of the fonts, the first of number `first`: of each its own and its descriptor.
+    fn written(&self, names: &[String], first: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for (id, (font, characters)) in (first..).step_by(2).zip(&self.objects) {
+            let font = names.get(*font).map_or("", |font| font);
+            let letters = Letters::of(font);
+            let mut name = String::new();
+            for byte in font.bytes() {
+                match byte {
+                    b'0'..=b'9' | b'a'..=b'z' | b'-' | b'_' | b'.' => name.push(byte.into()),
+                    _ => {
+                        let _ = write!(name, "#{byte:02X}");
+                    }
+                }
+            }
+            let (mut widths, mut codes) = (String::new(), String::new());
+            for character in characters {
+                let width = letters.advance(*character).unwrap_or(0.0) * 1000.0;
+                let _ = write!(widths, "{} ", (width * 100.0).round() / 100.0);
+                let _ = write!(codes, "/uni{:04X} ", u32::from(*character));
+            }
+            let [ascent, descent, capitals] =
+                letters.heights().map(|height| (height * 1000.0).round());
+            out.push(format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /{name} /FirstChar {FIRST} /LastChar {} \
+                 /Widths [{}] /FontDescriptor {} 0 R \
+                 /Encoding << /Type /Encoding /Differences [{FIRST} {}] >> >>",
+                FIRST + characters.len().saturating_sub(1),
+                widths.trim_end(),
+                id + 1,
+                codes.trim_end()
+            ));
+            out.push(format!(
+                "<< /Type /FontDescriptor /FontName /{name} /Flags {} /FontBBox [0 -{descent} 1000 {ascent}] \
+                 /ItalicAngle 0 /Ascent {ascent} /Descent -{descent} /CapHeight {capitals} /StemV 80 >>",
+                letters.flags()
+            ));
+        }
+        out
+    }
+}
+
+/// Letters as text objects, each of no more than [`WORDS`] of one object of a font.
+fn write(out: &mut String, codes: &mut Codes, letters: Letters, words: &Words, map: Map) {
+    let coded: Vec<_> = (words.string.chars())
+        .map(|character| (character, codes.code(words.font, character)))
+        .collect();
+    let mut x = 0.0;
+    for run in coded
+        .chunk_by(|(_, (a, _)), (_, (b, _))| a == b)
+        .flat_map(|run| run.chunks(WORDS))
+    {
+        let Some((_, (object, _))) = run.first() else {
+            continue;
+        };
+        let at = map.apply(Point { x, y: 0.0 });
+        let _ = write!(out, "BT /F{object} 1 Tf ");
+        if words.spacing != 0.0 {
+            fine(out, words.spacing);
+            out.push_str("Tc ");
+        }
+        for part in [map.a, map.b, map.c, map.d] {
+            fine(out, part);
+        }
+        numbers(out, &[at.x, at.y]);
+        out.push_str("Tm <");
+        for (character, (_, code)) in run {
+            let _ = write!(out, "{code:02X}");
+            x += letters.advance(*character).unwrap_or(0.0) + words.spacing;
+        }
+        out.push_str("> Tj ET\n");
+    }
+    if words.spacing != 0.0 {
+        out.push_str("0 Tc\n");
+    }
+}
+
+/// A number the letters of a line are multiplied by, finer than [`numbers`] has it.
+fn fine(out: &mut String, value: f64) {
+    let text = format!("{value:.7}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    out.push_str(if text == "-0" { "0" } else { text });
+    out.push(' ');
+}
+
+/// The PDF of `paths`, made by [`DxfDrawing::paths`] of this `drawing` in `size`, its unit and scale, on
+/// `background`, and over them of what [`DxfDrawing::beside`] made in the same; `most` bounds
+/// the lists that tell how the lines are dashed.
 pub(crate) fn page(
     drawing: &DxfDrawing,
     paths: &[Path],
+    (mut items, mut left_out): (Vec<Item<'_>>, BTreeSet<usize>),
+    size: (DxfUnit, f64),
     background: Background,
-    lists: &Lists,
+    most: [usize; 2],
     stopped: &Stopped,
-) -> Result<(Vec<u8>, Bbox), Unpaged> {
-    let b = extent(paths, stopped)?;
-    let (w, h) = (b.x1 - b.x0, b.y1 - b.y0);
-    if !(w <= SIDE_MAX && h <= SIDE_MAX) {
+) -> Result<Paged, Unpaged> {
+    let own = extent(paths, stopped)?;
+    if own.as_ref().is_some_and(|b| !fits(b)) {
         return Err(Unpaged::Far);
     }
+    let lists_of = |items: &[Item], dashes: bool| {
+        lists(drawing, items, size, background, (most, dashes), stopped)
+    };
+    let mut lists = lists_of(&items, true)?;
+    let mut undashed = lists == Lists::TooLarge;
+    if undashed && !items.is_empty() {
+        // With no list the drawer would show no fill: the colors alone, else the lines alone.
+        lists = lists_of(&items, false)?;
+        if lists == Lists::TooLarge {
+            left_out.extend(items.drain(..).map(|item| item.of));
+            lists = lists_of(&[], true)?;
+            undashed = lists == Lists::TooLarge;
+        }
+    }
+    let lists = &lists;
+    // One at a time from the box of the lines: what would make the page too large is not on it.
+    let mut whole = own.unwrap_or(Bbox::of_points([]));
+    let on: Vec<bool> = (items.iter())
+        .map(|item| {
+            let mut wider = whole;
+            widen(&mut wider, item.drawn.path());
+            let fit = fits(&wider);
+            if fit {
+                whole = wider;
+            }
+            fit
+        })
+        .collect();
+    let off = items.iter().zip(&on).filter(|(_, on)| !**on);
+    left_out.extend(off.map(|(item, _)| item.of));
+    if whole.x0 > whole.x1 {
+        return Err(Unpaged::Empty);
+    }
+    let own = own.unwrap_or(whole);
+    let b = &whole;
+    let (w, h) = (b.x1 - b.x0, b.y1 - b.y0);
     let m = (w.max(h) * MARGIN).max(MARGIN_LEAST);
     let size = [w + 2.0 * m, h + 2.0 * m];
     let shift = Point {
         x: m - b.x0,
         y: m - b.y0,
     };
-    let (content, used) = content(drawing, paths, background, lists, size, shift, stopped)?;
+    let things = (drawing.drawn().zip(paths))
+        .map(|(drawn, path)| (drawn.shown, What::Stroke(path), true))
+        .chain((items.iter().zip(on)).map(|(item, on)| {
+            let what = match &item.drawn {
+                Drawn::Line(_, path) => What::Stroke(path),
+                Drawn::Fill(path) => What::Fill(path),
+                Drawn::Words(words, map, _) => What::Words(words, *map),
+            };
+            (item.shown, what, on)
+        }));
+    let mut codes = Codes::default();
+    let fonts = &drawing.aside.fonts;
+    let (content, used) = content(
+        things,
+        background,
+        lists,
+        size,
+        shift,
+        (&mut codes, fonts),
+        stopped,
+    )?;
 
     // The catalog, the pages, the page and its content, then a group for each layer.
     const GROUPS: usize = 5;
-    let layers: Vec<_> = (drawing.layers.iter().enumerate())
+    let own_layers = drawing.layers.iter().map(|layer| (&layer.name, layer.off));
+    let layers: Vec<_> = own_layers
+        .chain(drawing.aside.layers.iter().map(|name| (name, false)))
+        .enumerate()
         .filter(|(place, _)| used.contains(place))
         .zip(GROUPS..)
         .map(|((place, layer), id)| (place, layer, id))
         .collect();
     let refs = |off_alone: bool| -> String {
         (layers.iter())
-            .filter(|(_, layer, _)| layer.off || !off_alone)
+            .filter(|(_, (_, off), _)| *off || !off_alone)
             .map(|(.., id)| format!("{id} 0 R "))
             .collect()
     };
@@ -101,12 +314,21 @@ pub(crate) fn page(
             let _ = write!(names, "/D{i} {list} ");
         }
     }
+    let after = GROUPS + layers.len();
+    let mut fonts: String = (0..codes.objects.len())
+        .map(|at| format!("/F{at} {} 0 R ", after + 2 * at))
+        .collect();
+    if !fonts.is_empty() {
+        fonts = format!(" /Font << {fonts}>>");
+    }
     let [all, off] = [refs(false), refs(true)];
     let [all, off] = [all.trim_end(), off.trim_end()];
     let mut media = String::new();
     numbers(&mut media, &[0.0, 0.0, size[0], size[1]]);
     let mut art = String::new();
-    numbers(&mut art, &[m, m, m + w, m + h]);
+    let [left, bottom] = [m + own.x0 - b.x0, m + own.y0 - b.y0];
+    let [right, top] = [m + own.x1 - b.x0, m + own.y1 - b.y0];
+    numbers(&mut art, &[left, bottom, right, top]);
     let mut objects = vec![
         format!(
             "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{all}] \
@@ -115,7 +337,7 @@ pub(crate) fn page(
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [{}] /ArtBox [{}] \
-             /Resources << /Properties << {names}>> >> /Contents 4 0 R >>",
+             /Resources << /Properties << {names}>>{fonts} >> /Contents 4 0 R >>",
             media.trim_end(),
             art.trim_end()
         ),
@@ -124,12 +346,13 @@ pub(crate) fn page(
             content.len()
         ),
     ];
-    objects.extend(layers.iter().map(|(_, layer, _)| {
-        let name: String = (readable(&layer.name).encode_utf16())
+    objects.extend(layers.iter().map(|(_, (name, _), _)| {
+        let name: String = (readable(name).encode_utf16())
             .map(|unit| format!("{unit:04X}"))
             .collect();
         format!("<< /Type /OCG /Name <FEFF{name}> >>")
     }));
+    objects.extend(codes.written(&drawing.aside.fonts, after));
 
     let mut pdf = "%PDF-1.7\n".to_string();
     let mut xref = String::new();
@@ -143,17 +366,28 @@ pub(crate) fn page(
         "xref\n0 {count}\n0000000000 65535 f \n{xref}\
          trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
     );
-    Ok((pdf.into_bytes(), b))
+    Ok(Paged {
+        pdf: pdf.into_bytes(),
+        lines: own,
+        undashed,
+        left_out,
+        letters: !codes.objects.is_empty(),
+    })
 }
 
-/// The page's content, and the places of the layers it shows.
-fn content(
-    drawing: &DxfDrawing,
-    paths: &[Path],
+fn fits(b: &Bbox) -> bool {
+    b.x1 - b.x0 <= SIDE_MAX && b.y1 - b.y0 <= SIDE_MAX
+}
+
+/// The page's content, and the places of the layers it shows: of `things`, in the order of the lists,
+/// what each is shown by, what it is and whether it is on the page.
+fn content<'a>(
+    things: impl Iterator<Item = (Shown, What<'a>, bool)>,
     background: Background,
     lists: &Lists,
     [width, height]: [f64; 2],
     shift: Point,
+    (codes, fonts): (&mut Codes, &[String]),
     stopped: &Stopped,
 ) -> Result<(String, BTreeSet<usize>), Unpaged> {
     let mut out = String::new();
@@ -169,18 +403,21 @@ fn content(
     let short = SHORT.max(width.max(height) * SHORT_PART);
     let mut used = BTreeSet::new();
     // What the last path was shown by, and the list of its level.
-    let mut last: Option<Shown> = None;
+    let mut last: Option<(Shown, bool)> = None;
     let mut level = None;
-    for (i, (path, drawn)) in paths.iter().zip(drawing.drawn()).enumerate() {
+    for (i, (shown, what, on)) in things.enumerate() {
         if i % PATHS_A_LOOK == 0 && stopped.is_set() {
             return Err(Unpaged::Stopped);
         }
-        let shown = drawn.shown;
+        if !on {
+            continue;
+        }
+        let filled = !matches!(what, What::Stroke(_));
         let list = match lists {
             Lists::Of { of, .. } => of.get(i).copied(),
             Lists::None | Lists::TooLarge => None,
         };
-        let same = last.is_some_and(|last| last.layer == shown.layer);
+        let same = last.is_some_and(|(last, _)| last.layer == shown.layer);
         if level.is_some() && !(same && level == list) {
             out.push_str("EMC\n");
             level = None;
@@ -192,19 +429,36 @@ fn content(
             let _ = writeln!(out, "/OC /L{} BDC", shown.layer);
             used.insert(shown.layer);
         }
-        if !same || last.is_some_and(|last| last.color != shown.color) {
+        if !same || last.is_some_and(|(last, was)| last.color != shown.color || was != filled) {
             let color = stroke(color_on(background, shown.color));
             numbers(&mut out, &color);
-            out.push_str(if color.len() == 1 { "G\n" } else { "RG\n" });
+            out.push_str(match (color.len(), filled) {
+                (1, false) => "G\n",
+                (_, false) => "RG\n",
+                (1, true) => "g\n",
+                (_, true) => "rg\n",
+            });
         }
-        last = Some(shown);
+        last = Some((shown, filled));
         // Marked content of View's own, which `ifpdf-view-drawing` finds by this tag (`dashes.rs`
         // there): a PDF reader passes it over (ISO 32000-2, 14.6.1).
         if let Some(list) = list.filter(|_| level.is_none()) {
             let _ = writeln!(out, "/IFPDFLine /D{list} BDC");
             level = Some(list);
         }
-        draw(&mut out, path, shift, short);
+        match what {
+            What::Stroke(path) => draw(&mut out, path, shift, short, false),
+            What::Fill(path) => draw(&mut out, path, shift, short, true),
+            What::Words(words, map) => {
+                let letters = Letters::of(fonts.get(words.font).map_or("", |font| font));
+                let map = Map {
+                    e: map.e + shift.x,
+                    f: map.f + shift.y,
+                    ..map
+                };
+                write(&mut out, codes, letters, words, map);
+            }
+        }
     }
     if level.is_some() {
         out.push_str("EMC\n");
@@ -216,11 +470,12 @@ fn content(
 }
 
 /// One path, stroked; one smaller than `short` on both sides with a point at its start, in a subpath
-/// of its own before it: the round cap marks the pixel it is in.
-fn draw(out: &mut String, path: &Path, shift: Point, short: f64) {
+/// of its own before it: the round cap marks the pixel it is in. Or filled.
+fn draw(out: &mut String, path: &Path, shift: Point, short: f64, filled: bool) {
     let mut b = Bbox::of_points([]);
     widen(&mut b, path);
-    if let Some(&Segment::MoveTo(p)) = path.0.first()
+    if !filled
+        && let Some(&Segment::MoveTo(p)) = path.0.first()
         && b.x1 - b.x0 < short
         && b.y1 - b.y0 < short
     {
@@ -241,7 +496,7 @@ fn draw(out: &mut String, path: &Path, shift: Point, short: f64) {
         }
         out.push_str(operator);
     }
-    out.push_str("S\n");
+    out.push_str(if filled { "f\n" } else { "S\n" });
 }
 
 /// Numbers with a space after each, at most 4 decimals (0.00004 mm).
@@ -352,8 +607,8 @@ fn color(number: Option<u8>) -> [u8; 3] {
     }
 }
 
-/// The least rectangle over the paths.
-fn extent(paths: &[Path], stopped: &Stopped) -> Result<Bbox, Unpaged> {
+/// The least rectangle over the paths, none without one.
+fn extent(paths: &[Path], stopped: &Stopped) -> Result<Option<Bbox>, Unpaged> {
     let mut b = Bbox::of_points([]);
     for (i, path) in paths.iter().enumerate() {
         if i % PATHS_A_LOOK == 0 && stopped.is_set() {
@@ -361,10 +616,7 @@ fn extent(paths: &[Path], stopped: &Stopped) -> Result<Bbox, Unpaged> {
         }
         widen(&mut b, path);
     }
-    if b.x0 > b.x1 {
-        return Err(Unpaged::Empty);
-    }
-    Ok(b)
+    Ok((b.x0 <= b.x1).then_some(b))
 }
 
 /// `b` made wide enough for `path`, a curve by its extremes: its control points lie outside it.
@@ -420,7 +672,8 @@ fn cubic([p0, p1, p2, p3]: [f64; 4], t: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::line_types::{LISTS, lists};
+    use crate::aside::BOUNDS;
+    use crate::line_types::LISTS;
     use crate::read_dxf;
 
     /// The pairs of `text`, written `code value` a line, as a DXF writes them.
@@ -466,10 +719,20 @@ mod tests {
         mm: f64,
         most: [usize; 2],
     ) -> Result<Vec<u8>, Unpaged> {
+        Ok(made(drawing, on, mm, most)?.pdf)
+    }
+
+    /// The same, and what of the drawing is not on it.
+    fn made(
+        drawing: &DxfDrawing,
+        on: Background,
+        mm: f64,
+        most: [usize; 2],
+    ) -> Result<Paged, Unpaged> {
         let (unit, never) = (crate::DxfUnit::Millimeters, Stopped::never());
         let paths = drawing.paths(unit, mm).expect("its paths");
-        let lists = lists(drawing, unit, mm, on, most, &never)?;
-        Ok(page(drawing, &paths, on, &lists, &never)?.0)
+        let beside = (drawing.beside(unit, mm, BOUNDS.steps, &never)).expect("no stop");
+        page(drawing, &paths, beside, (unit, mm), on, most, &never)
     }
 
     /// Millimeters in a point.
@@ -903,5 +1166,179 @@ endstream";
         assert_eq!(lists([4, 22]), [true; 2]);
         assert_eq!(lists([3, 22]), [false; 2]);
         assert_eq!(lists([4, 21]), [false; 2]);
+    }
+
+    /// The picture of a dimension is its block, in the place, the layer and the colors an insert of it
+    /// would have, and moved by its point 12 only where the block is not its own. It stands over the
+    /// lines in a level of the page with its color, and the box of the drawing stays that of its lines.
+    /// Where the lists are too large the dashes go first, then the dimensions.
+    #[test]
+    fn a_dimension_is_its_block() {
+        let tables = "0 LAYER\n2 0\n70 0\n62 5\n0 LAYER\n2 Cut\n70 0\n62 1\n6 DASHED\n".to_string()
+            + &line_type("DASHED", &["5", "-2.5"]);
+        let blocks = "0 BLOCK\n2 ARROW\n0 SOLID\n8 0\n62 0\n".to_string()
+            + "10 0\n20 0\n11 -3\n21 1\n12 -3\n22 -1\n0 ENDBLK\n0 BLOCK\n2 *D1\n"
+            + &line("0", "", [0.0, 30.0, 100.0, 30.0])
+            + &line("Deep", "", [0.0, 0.0, 0.0, 40.0])
+            + "0 SOLID\n8 0\n62 0\n10 20\n20 10\n11 30\n21 10\n12 20\n22 20\n13 30\n23 20\n"
+            + "0 INSERT\n8 0\n62 0\n2 ARROW\n10 50\n20 30\n41 2\n42 2\n50 90\n"
+            + "0 POINT\n8 0\n10 500\n20 500\n0 ENDBLK\n0 BLOCK\n2 *D2\n"
+            + &line("0", "", [60.0, 10.0, 70.0, 10.0])
+            + "0 ENDBLK\n";
+        let cut = line("Cut", "", [0.0, 0.0, 100.0, 0.0]);
+        let dimension =
+            |block: &str, more: &str| format!("0 DIMENSION\n8 Dims\n62 3\n2 {block}\n{more}");
+        let entities = dimension("*D1", "70 32\n10 7\n20 7\n")
+            + &dimension("*D2", "12 10\n22 15\n70 32\n")
+            + &cut
+            + &dimension("*D2", "12 10\n22 15\n70 0\n")
+            + &dimension("*D3", "70 32\n");
+        let drawing = drawn([&tables, &blocks, &entities]);
+        assert_eq!(drawing.aside.without_picture, 1);
+        assert_eq!(
+            (drawing.aside.left_out, drawing.aside.notes.as_slice()),
+            (0, [].as_slice())
+        );
+
+        let content = "\
+0 w 1 j 1 J
+/OC /L1 BDC
+1 0 0 RG
+/IFPDFLine /D0 BDC
+5 5 m 105 5 l S
+EMC
+EMC
+/OC /L2 BDC
+0 G
+/IFPDFLine /D1 BDC
+5 35 m 105 35 l S
+EMC
+EMC
+/OC /L3 BDC
+0 G
+/IFPDFLine /D1 BDC
+5 5 m 5 45 l S
+EMC
+EMC
+/OC /L2 BDC
+0 1 0 rg
+/IFPDFLine /D2 BDC
+25 15 m 35 15 l 35 25 l 25 25 l h f
+55 35 m 53 29 l 57 29 l 57 29 l h f
+EMC
+0 G
+/IFPDFLine /D1 BDC
+65 15 m 75 15 l S
+75 30 m 85 30 l S
+EMC
+EMC
+endstream";
+        let sheet = made(&drawing, Background::White, POINT, LISTS).expect("a page");
+        assert_eq!(sheet.left_out.len(), 0);
+        let pdf = String::from_utf8(sheet.pdf).expect("text alone");
+        let written = pdf.split_once("stream\n").expect("a stream").1;
+        assert_eq!(written.split_once("\nendobj").expect("its end").0, content);
+        assert!(
+            pdf.contains("/MediaBox [0 0 110 50] /ArtBox [5 5 105 5] "),
+            "{pdf}"
+        );
+        // The layer Deep, by its code units.
+        assert!(
+            pdf.contains("7 0 obj\n<< /Type /OCG /Name <FEFF0044006500650070>"),
+            "{pdf}"
+        );
+
+        // The dashes have two numbers.
+        let dashless = made(&drawing, Background::White, POINT, [1, LISTS[1]]).expect("a page");
+        assert!(dashless.undashed && dashless.left_out.is_empty());
+        let dashless = String::from_utf8(dashless.pdf).expect("text alone");
+        let shown = |pdf: &str| pdf.split_once("xref\n").expect("its table").0.to_string();
+        assert_eq!(shown(&dashless), shown(&pdf.replace(" /Dash [5 2.5]", "")));
+        let small = made(&drawing, Background::White, POINT, [1, 1]).expect("a page");
+        assert_eq!(small.left_out.len(), 3);
+        let alone = drawn([&tables, "", &cut]);
+        let alone = made(&alone, Background::White, POINT, [1, 1]).expect("a page");
+        assert!(small.pdf == alone.pdf);
+    }
+
+    /// A solid beside a line of its color is filled in that color; with `$FILLMODE` 0, or with its
+    /// corners in one line, it is its outline. A text goes on in a further text object after 250
+    /// letters, from where they end, and in a further font after 224 different characters; the space
+    /// between its letters is its own alone.
+    #[test]
+    fn texts_and_solids_are_written() {
+        let content = |header: &str, entities: &str| -> String {
+            let drawing = scaled(&format!("1\n{header}"), ["", "", entities]);
+            let sheet = made(&drawing, Background::White, POINT, LISTS).expect("a page");
+            assert_eq!(sheet.left_out.len(), 0);
+            let pdf = String::from_utf8(sheet.pdf).expect("text alone");
+            let content = pdf.split_once("stream\n").expect("a stream").1;
+            content.split_once("\nendstream").expect("its end").0.into()
+        };
+
+        let red = line("0", "62 1", [0.0, 0.0, 100.0, 0.0]);
+        let solid = "0 SOLID\n8 0\n62 1\n10 20\n20 10\n11 30\n21 10\n";
+        let square = format!("{red}{solid}12 20\n22 20\n13 30\n23 20\n");
+        let flat = format!("{red}{solid}12 40\n22 10\n13 50\n23 10\n");
+        // Each path with the color it is painted in.
+        let painted = |header: &str, entities: &str| -> Vec<String> {
+            let (mut stroke, mut fill) = (String::new(), String::new());
+            let mut out = Vec::new();
+            for row in content(header, entities).lines() {
+                let (rest, operator) = row.rsplit_once(' ').unwrap_or(("", row));
+                match operator {
+                    "G" | "RG" => stroke = rest.into(),
+                    "g" | "rg" => fill = rest.into(),
+                    "S" => out.push(format!("{stroke}: {row}")),
+                    "f" => out.push(format!("{fill}: {row}")),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let under = "1 0 0: 5 5 m 105 5 l S";
+        let around = "1 0 0: 25 15 m 35 15 l 35 25 l 25 25 l h";
+        assert_eq!(painted("", &square), [under, &format!("{around} f")]);
+        let hollow = painted("9 $FILLMODE\n70 0\n", &square);
+        assert_eq!(hollow, [under, &format!("{around} S")]);
+        let along = "1 0 0: 25 15 m 35 15 l 55 15 l 45 15 l h S";
+        assert_eq!(painted("", &flat), [under, along]);
+
+        // The advances of an `H` and an `n` of Sans, of 1/2048 of the size;
+        // the size is 2.048 points.
+        const H: f64 = 1479.0;
+        const N: f64 = 1139.0;
+        let different: String = ('\u{100}'..'\u{1E0}').collect();
+        let texts = format!(
+            "0 MTEXT\n8 0\n10 0\n20 0\n40 1.409\n1 \\T2;{}\n",
+            "H".repeat(251)
+        ) + &format!("0 TEXT\n8 0\n10 0\n20 9\n40 1.409\n1 H{different}\n");
+        // Of each text object the font, the space between letters, the start and the letters.
+        let mut objects: Vec<(String, f64, f64, usize)> = Vec::new();
+        let mut apart = 0.0;
+        for row in content("", &texts).lines() {
+            let words: Vec<&str> = row.split(' ').collect();
+            let before = |operator: &str, by: usize| -> Option<&str> {
+                let at = words.iter().position(|word| *word == operator)?;
+                words.get(at.checked_sub(by)?).copied()
+            };
+            let number = |text: &str| -> f64 { text.parse().expect("a number") };
+            apart = before("Tc", 1).map_or(apart, number);
+            if let (Some(font), Some(x), Some(codes)) =
+                (before("Tf", 2), before("Tm", 2), before("Tj", 1))
+            {
+                let letters = (codes.len() - "<>".len()) / 2;
+                objects.push((font.into(), apart, number(x), letters));
+            }
+        }
+        let found: Vec<_> = (objects.iter())
+            .map(|(font, .., letters)| (font.as_str(), *letters))
+            .collect();
+        assert_eq!(found, [("/F0", 250), ("/F0", 1), ("/F0", 224), ("/F1", 1)]);
+        for ((_, apart, ..), expected) in objects.iter().zip([N, N, 0.0, 0.0]) {
+            assert!((apart * 2048.0 - expected).abs() < 1.0e-3, "{apart}");
+        }
+        let gone = objects[1].2 - objects[0].2;
+        assert!((gone - 250.0 * (H + N) / 1000.0).abs() < 1.0e-3, "{gone}");
     }
 }

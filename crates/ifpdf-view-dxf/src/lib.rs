@@ -17,13 +17,16 @@
     )
 )]
 
+mod aside;
 mod dos;
 mod guest;
+mod letters;
 mod line_types;
 mod names;
 mod page;
 mod pairs;
 mod read;
+mod texts;
 mod unit;
 
 use std::cell::Cell;
@@ -147,6 +150,8 @@ pub struct DxfDrawing {
     /// `$LTSCALE`, 1 where it is absent or cannot be a scale.
     type_scale: f64,
     paths: Vec<DxfPath>,
+    /// What is shown beside the lines, for the page alone.
+    aside: aside::Aside,
 }
 
 /// A layer of the drawing.
@@ -627,6 +632,29 @@ impl DxfDrawing {
             return Err(ShapeError::Coordinate);
         }
         let f = unit.millimeters() * s * POINTS_PER_MM;
+        let passes = Passes::new(stopped);
+        let mut budget = Budget::new(MAX_SEGMENTS);
+        let mut out = Vec::with_capacity(self.paths.len().min(MAX_SEGMENTS));
+        for path in &self.paths {
+            if path.group >= self.groups.len() {
+                continue;
+            }
+            match self.path(path, f, &mut budget, &passes)? {
+                Some(path) => out.push(path),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// One path, a drawing unit `f` points long; none where `passes` ended it.
+    fn path(
+        &self,
+        path: &DxfPath,
+        f: f64,
+        budget: &mut Budget,
+        passes: &Passes,
+    ) -> Result<Option<Path>, ShapeError> {
         let map = |p: Point| Point {
             x: p.x * f,
             y: p.y * f,
@@ -641,82 +669,73 @@ impl DxfDrawing {
         };
         let arc_tol = ARC_MM * POINTS_PER_MM;
         let spline_tol = FLATNESS_MM * POINTS_PER_MM;
-        let passes = Passes::new(stopped);
-        let mut budget = Budget::new(MAX_SEGMENTS);
-        let mut out = Vec::with_capacity(self.paths.len().min(MAX_SEGMENTS));
-        for path in &self.paths {
-            if path.group >= self.groups.len() {
-                continue;
+        let mut segs = vec![Segment::MoveTo(pt(path.start)?)];
+        budget.take(1)?;
+        for step in &path.steps {
+            if !passes.go_on() {
+                return Ok(None);
             }
-            let mut segs = vec![Segment::MoveTo(pt(path.start)?)];
-            budget.take(1)?;
-            for step in &path.steps {
-                if !passes.go_on() {
-                    return Ok(None);
+            match step {
+                Step::Line(p) => {
+                    budget.take(1)?;
+                    segs.push(Segment::LineTo(pt(*p)?));
                 }
-                match step {
-                    Step::Line(p) => {
-                        budget.take(1)?;
-                        segs.push(Segment::LineTo(pt(*p)?));
+                Step::Arc(arc) => {
+                    // The arc's own points are checked, not its circle's: a nearly straight
+                    // arc's center lies far out of range.
+                    let mut p0 = pt(arc.at(arc.t0))?;
+                    pt(arc.end)?;
+                    let n = arc_pieces(arc, f, arc_tol)?;
+                    budget.take(n)?;
+                    let h = arc.sweep / n as f64;
+                    let k = 4.0 / 3.0 * (h / 4.0).tan();
+                    for i in 0..n {
+                        let ta = arc.t0 + h * i as f64;
+                        let tb = ta + h;
+                        let p3 = if i + 1 == n {
+                            pt(arc.end)?
+                        } else {
+                            pt(arc.at(tb))?
+                        };
+                        let (da, db) = (map(arc.tangent(ta)), map(arc.tangent(tb)));
+                        let p1 = Point {
+                            x: p0.x + k * da.x,
+                            y: p0.y + k * da.y,
+                        };
+                        let p2 = Point {
+                            x: p3.x - k * db.x,
+                            y: p3.y - k * db.y,
+                        };
+                        segs.push(Segment::CurveTo(pt_ok(p1)?, pt_ok(p2)?, p3));
+                        p0 = p3;
                     }
-                    Step::Arc(arc) => {
-                        // The arc's own points are checked, not its circle's: a nearly straight
-                        // arc's center lies far out of range.
-                        let mut p0 = pt(arc.at(arc.t0))?;
-                        pt(arc.end)?;
-                        let n = arc_pieces(arc, f, arc_tol)?;
-                        budget.take(n)?;
-                        let h = arc.sweep / n as f64;
-                        let k = 4.0 / 3.0 * (h / 4.0).tan();
-                        for i in 0..n {
-                            let ta = arc.t0 + h * i as f64;
-                            let tb = ta + h;
-                            let p3 = if i + 1 == n {
-                                pt(arc.end)?
-                            } else {
-                                pt(arc.at(tb))?
-                            };
-                            let (da, db) = (map(arc.tangent(ta)), map(arc.tangent(tb)));
-                            let p1 = Point {
-                                x: p0.x + k * da.x,
-                                y: p0.y + k * da.y,
-                            };
-                            let p2 = Point {
-                                x: p3.x - k * db.x,
-                                y: p3.y - k * db.y,
-                            };
-                            segs.push(Segment::CurveTo(pt_ok(p1)?, pt_ok(p2)?, p3));
-                            p0 = p3;
-                        }
+                }
+                Step::Spline(sp) => {
+                    for c in &sp.ctrl {
+                        pt(Point { x: c[0], y: c[1] })?;
                     }
-                    Step::Spline(sp) => {
-                        for c in &sp.ctrl {
-                            pt(Point { x: c[0], y: c[1] })?;
+                    let mut err = None;
+                    sp.flatten(spline_tol, &map, budget, &mut |p| {
+                        if coordinate_ok(p) {
+                            segs.push(Segment::LineTo(p));
+                        } else {
+                            err = Some(ShapeError::Coordinate);
                         }
-                        let mut err = None;
-                        sp.flatten(spline_tol, &map, &mut budget, &mut |p| {
-                            if coordinate_ok(p) {
-                                segs.push(Segment::LineTo(p));
-                            } else {
-                                err = Some(ShapeError::Coordinate);
-                            }
-                            passes.go_on()
-                        })?;
-                        if passes.ended() {
-                            return Ok(None);
-                        }
-                        if let Some(e) = err {
-                            return Err(e);
-                        }
+                        passes.go_on()
+                    })?;
+                    if passes.ended() {
+                        return Ok(None);
+                    }
+                    if let Some(e) = err {
+                        return Err(e);
                     }
                 }
             }
-            if path.closed {
-                segs.push(Segment::Close);
-            }
-            out.push(Path(segs));
         }
-        Ok(Some(out))
+        if path.closed {
+            segs.push(Segment::Close);
+        }
+        Ok(Some(Path(segs)))
     }
 }
 

@@ -202,17 +202,21 @@ pub fn readable(name: &str) -> String {
     let mut rest = name;
     while let Some((before, after)) = rest.split_once('\\') {
         out.push_str(before);
-        let decoded = match after.split_at_checked(2) {
-            Some(("U+", escape)) => unicode(escape),
-            Some(("M+", escape)) => of_page(escape),
-            _ => None,
-        };
-        let (character, after) = decoded.unwrap_or(('\\', after));
+        let (character, after) = escape(after).unwrap_or(('\\', after));
         out.push(character);
         rest = after;
     }
     out.push_str(rest);
     out
+}
+
+/// The character an escape gives, `text` what stands after its `\`, and the rest.
+pub(crate) fn escape(text: &str) -> Option<(char, &str)> {
+    match text.split_at_checked(2)? {
+        ("U+", escape) => unicode(escape),
+        ("M+", escape) => of_page(escape),
+        _ => None,
+    }
 }
 
 /// The character at the start of `text`, which stood after `\U+`, and the rest: of two escapes that

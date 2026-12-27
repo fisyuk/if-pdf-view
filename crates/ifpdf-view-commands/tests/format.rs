@@ -15,7 +15,8 @@ use ifpdf_view_commands::{
 };
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{
-    Drawn, EngineRender, PlatesRequest, ROUGH_K, Region, Render, TILE_SIDE, Tile,
+    Drawn, EngineRender, LayerChoice, Painted, PlatesRequest, ROUGH_K, Region, Render, Strokes,
+    TILE_SIDE, Tile,
 };
 use ifpdf_view_extension as wire;
 use ifpdf_view_extension::Draft;
@@ -3418,6 +3419,87 @@ fn lines_tiles(
     tiles.into_iter().map(Arc::new).collect()
 }
 
+/// a text set to end on a point ends there on the page, so the widths View writes are
+/// those of the letters the engine draws; and each name of a font is drawn by the stand-in that View
+/// laid the text out for, one that is a name of the engine's own table too.
+#[test]
+fn the_letters_are_as_wide_as_measured() {
+    // The font; the letters drawn; the capitals of their font and the space right of its `±`, in
+    // units of 1/2048.
+    let fonts = [
+        ("COURIER.SHX", "LiberationMono-Regular.ttf", 1349.0, 118.0),
+        ("Symbol", "LiberationSans-Regular.ttf", 1409.0, 64.0),
+        (
+            "Times New Roman.shx",
+            "LiberationSerif-Regular.ttf",
+            1341.0,
+            86.0,
+        ),
+    ];
+    let height = 10.0;
+    let (mut styles, mut entities) = (
+        String::new(),
+        "0 LINE,8 0,62 8,10 0,20 0,11 100,21 0,".to_string(),
+    );
+    for (i, (font, ..)) in fonts.iter().enumerate() {
+        styles += &format!("0 STYLE,2 S{i},3 {font},");
+        let y = 20 * (i + 1);
+        entities += &format!(
+            "0 TEXT,8 0,62 8,1 HÄжΩ±,7 S{i},10 0,20 0,11 100,21 {y},40 {height},72 2,73 0,"
+        );
+    }
+    let document = lines_document(made_of(&dxf(Some(4), [&styles, "", &entities])));
+    let painted = Painted::new(&document, 1, &LayerChoice::default(), &Cancel::new());
+    let painted = painted.expect("the walk");
+    let area = [-1.0, -1.0, 1000.0, 1000.0];
+    let edges = painted.edges(
+        area,
+        0.01,
+        Strokes::Middle,
+        &["Black"],
+        &mut u64::MAX.clone(),
+    );
+    let edges = edges.expect("the edges").expect("no bound");
+    let right = |object: Option<u32>| {
+        (edges
+            .iter()
+            .filter(|edge| object.map_or(edge.stroke, |of| edge.object == of)))
+        .flat_map(|edge| edge.points.iter().map(|point| point[0]))
+        .fold(f64::MIN, f64::max)
+    };
+    let point = right(None);
+    let mut texts: Vec<u32> = (edges.iter().filter(|edge| !edge.stroke && edge.object > 0))
+        .map(|edge| edge.object)
+        .collect();
+    texts.dedup();
+    assert_eq!(texts.len(), fonts.len());
+    let height = height * 72.0 / 25.4;
+    for (text, (font, _, capitals, bearing)) in texts.into_iter().zip(fonts) {
+        let end = right(Some(text)) + bearing * height / capitals;
+        assert!(
+            (end - point).abs() < 0.05 * height,
+            "{font}: {end} for {point}"
+        );
+    }
+
+    let info = document.info(&Cancel::new());
+    let found: Vec<_> = (info.fonts().expect("the fonts").iter())
+        .map(|font| {
+            (
+                font.name.as_deref(),
+                font.embedded,
+                font.substitute.as_deref(),
+            )
+        })
+        .collect();
+    let names = ["courier", "symbol", "times new roman"];
+    let expected = names
+        .iter()
+        .zip(fonts)
+        .map(|(name, (_, drawn, ..))| (Some(*name), false, Some(drawn)));
+    assert_eq!(found, expected.collect::<Vec<_>>());
+}
+
 
 
 
@@ -3671,13 +3753,18 @@ fn a_drawing_tells_what_is_not_shown() {
 
     let line = "0 LINE,8 0,10 0,20 0,11 9,21 0,";
     let blocks = format!(
-        "0 BLOCK,2 AWAY,70 4,0 ENDBLK,0 BLOCK,2 ROUND,70 0,{line}0 INSERT,8 0,2 ROUND,0 ENDBLK,"
+        "0 BLOCK,2 AWAY,70 4,0 ENDBLK,0 BLOCK,2 ROUND,70 0,{line}0 INSERT,8 0,2 ROUND,0 ENDBLK,\
+         0 BLOCK,2 INNER,70 1,{line}0 HATCH,8 0,0 POINT,8 0,10 0,20 0,0 ENDBLK,"
     );
     let entities = [
         line,
         "0 LINE,8 0,6 DASHED,10 0,20 5,11 9,21 5,",
         "0 LINE,8 0,10 1,20 1,11 1,21 1,",
-        "0 TEXT,8 0,1 A,0 HATCH,8 0,0 TEXT,8 0,1 B,",
+        // A letter the stand-ins lack, one in a private place; a text of no point; no block. A type may
+        // be in small letters.
+        "0 text,8 0,10 0,20 0,40 1,1 A\u{e000},0 HATCH,8 0,0 TEXT,8 0,1 B,",
+        "0 DIMENSION,8 0,2 NOWHERE,0 ATTDEF,8 0,10 0,20 0,40 1,1 C,",
+        "0 DIMENSION,8 0,2 INNER,",
         "0 CIRCLE,8 0,10 0,20 0,40 5,210 1,220 0,230 0,",
         "0 LINE,8 0,67 1,10 0,20 0,11 9,21 9,",
         "0 SPLINE,8 0,71 3,11 0,21 0,11 5,21 5,",
@@ -3721,12 +3808,16 @@ fn a_drawing_tells_what_is_not_shown() {
         (Error, "remark-dxf-missing NOWHERE"),
         (Error, "remark-dxf-cycle ROUND"),
         (Error, "remark-dxf-splines 2"),
+        (Error, "remark-dxf-dimensions 1"),
         (Warning, "remark-dxf-unit"),
-        (Warning, "remark-dxf-skipped TEXT 2"),
-        (Warning, "remark-dxf-skipped HATCH 1"),
+        (Warning, "remark-dxf-skipped HATCH 2"),
+        (Warning, "remark-dxf-skipped ATTDEF 1"),
+        (Warning, "remark-dxf-aside 1"),
+        (Warning, "remark-dxf-letters-missing 1"),
         (Note, "remark-dxf-zero 1"),
         (Note, "remark-dxf-paper 1"),
         (Note, "remark-dxf-type-unread DASHED"),
+        (Note, "remark-dxf-letters"),
     ];
     assert_eq!(
         told,

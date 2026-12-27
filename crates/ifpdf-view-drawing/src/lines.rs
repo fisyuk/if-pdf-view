@@ -1,7 +1,9 @@
 //! The smooth lines of a page of lines alone: View draws them itself
 //! from their exact paths, [`WIDTH`] device pixels wide, the engine's one-sample raster giving each
 //! its inks. The plates hold whole inks; the color of a pixel a line covers in
-//! part is mixed with the ground's on the screen, last.
+//! part is mixed with the ground's on the screen, last. The solids and the
+//! letters of View's own drawings are fills beside them: a pixel
+//! has the inks of one line or one fill.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -9,6 +11,7 @@ use ifpdf_host::Cancel;
 
 use crate::compose::overlap;
 use crate::cover::{CHECKER_CELL, CHECKER_DARK, SubstrateKind, checker};
+use crate::fills::{Covered, covered};
 use crate::format::Plane;
 use crate::geometry::Painted;
 use crate::tiles::{Plate, Tile};
@@ -26,6 +29,9 @@ const DARK: u32 = 384;
 
 /// How far from a line's path a pixel's middle may lie to have a share of it.
 const REACH: f64 = WIDTH / 2.0 + 0.5;
+
+/// The square of the distance within which a line covers a pixel's middle.
+const BODY: f64 = WIDTH / 2.0 * (WIDTH / 2.0);
 
 /// How far a tile's lines read the raster about it and the paths, pixels.
 pub(crate) const MARGIN: u32 = 2;
@@ -60,10 +66,56 @@ pub(crate) struct Raster<'a> {
     pub region: Region,
     pub planes: &'a [Plane],
     pub ground: &'a [u8],
-    /// On a page that tells its lines' colors: the samples of each, in the planes' order, and the
-    /// place among them of each line drawn. The picture is not read there, for a dashed line covers
+    /// On a page that tells its lines' colors: the picture is not read there, for a dashed line covers
     /// in it what its gaps show.
-    pub colors: Option<(&'a [Vec<u8>], &'a [usize])>,
+    pub colors: Option<Told<'a>>,
+}
+
+/// The colors of a page that tells them, and the fills on the tile.
+#[derive(Clone, Copy)]
+pub(crate) struct Told<'a> {
+    /// The samples of each color, in the planes' order.
+    pub samples: &'a [Vec<u8>],
+    /// The place among them of each line drawn, and its object.
+    pub lines: &'a [usize],
+    pub objects: &'a [u32],
+    pub fills: Option<&'a Covered>,
+}
+
+impl Told<'_> {
+    /// The share of the pixel at `at` and the place of its color, by the square of the distance of the
+    /// nearest line and the line that has the pixel among the lines. Of it and the fill that has the
+    /// pixel among the fills: the later painted where both cover the pixel's middle or neither with a
+    /// greater share, else the one that covers it, else the greater share.
+    fn pixel(&self, at: usize, square: f64, line: u32) -> (f64, Option<usize>) {
+        let line = line as usize;
+        let share = share_of(square);
+        let color = self.lines.get(line).copied();
+        let Some((covered, own)) = self.fills.and_then(|fills| {
+            let own = fills.own.get(at).copied().flatten()?;
+            Some((f64::from(fills.shares.get(at)?.min(1.0)), own))
+        }) else {
+            return (share, color);
+        };
+        let later = (self.objects.get(line)).is_some_and(|object| *object >= own.object);
+        let line_has = share > 0.0
+            && match (square <= BODY, own.middle) {
+                (true, true) => later,
+                (true, false) => true,
+                (false, true) => false,
+                (false, false) => {
+                    let less = share - f64::from(own.share);
+                    less > AS_NEAR || later && less >= -AS_NEAR
+                }
+            };
+        let color = if line_has { color } else { Some(own.color) };
+        (share.max(covered), color)
+    }
+}
+
+/// The share of a pixel whose middle lies this far from a line, by the square of the distance.
+fn share_of(square: f64) -> f64 {
+    (REACH - square.sqrt()).clamp(0.0, 1.0)
 }
 
 impl Raster<'_> {
@@ -137,7 +189,6 @@ pub(crate) fn smooth(
     };
     let mut own = vec![[0.0f32; 2]; points];
     let mut of = vec![0u32; whole];
-    let body = WIDTH / 2.0 * (WIDTH / 2.0);
     for (line, place) in lines.iter().zip(0u32..) {
         for ends in segments(line, matrix) {
             // Stood in the raster's pixels, not in the cell's: the same in every tile.
@@ -152,7 +203,7 @@ pub(crate) fn smooth(
                 };
                 // The last painted that covers the pixel's middle, else the nearest: once one covers
                 // it, a nearer one covers it too.
-                if square <= body || square < *nearest + as_near {
+                if square <= BODY || square < *nearest + as_near {
                     if let Some(own) = own.get_mut(at) {
                         *own = [center[0] - off[0], center[1] - off[1]].map(|v| v as f32);
                     } else if let Some(of) = of.get_mut(at) {
@@ -167,13 +218,16 @@ pub(crate) fn smooth(
     let mut inks: Vec<Vec<u8>> = grounds.map(|ground| vec![*ground; pixels]).collect();
     let mut shares = vec![0; pixels];
     for (at, (square, share)) in nearest.iter().zip(&mut shares).enumerate() {
-        let covered = ((REACH - square.sqrt()).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let (covered, color) = match raster.colors {
+            Some(told) => told.pixel(at, *square, of.get(at).copied().unwrap_or(0)),
+            None => (share_of(*square), None),
+        };
+        let covered = (covered * 255.0).round() as u8;
         if covered == 0 {
             continue;
         }
-        if let Some((samples, places)) = raster.colors {
-            let color = of.get(at).and_then(|line| places.get(*line as usize));
-            let Some(color) = color.and_then(|color| samples.get(*color)) else {
+        if let Some(told) = raster.colors {
+            let Some(color) = color.and_then(|color| told.samples.get(color)) else {
                 continue;
             };
             *share = covered;
@@ -263,11 +317,17 @@ pub(crate) fn smooth_tiles(
             Err(DrawError::Canceled) => return Err(DrawError::Canceled),
             Err(_) => return Ok(()),
         };
+        let fills = covered(painted.fills(), matrix, cell, cancel)?;
         let raster = Raster {
             region,
             planes,
             ground: &ground,
-            colors: (samples.as_deref()).map(|samples| (samples, lines.colors.as_slice())),
+            colors: samples.as_deref().map(|samples| Told {
+                samples,
+                lines: &lines.colors,
+                objects: &lines.objects,
+                fills: fills.as_ref(),
+            }),
         };
         let (inks, share) = smooth(&lines.lines, matrix, cell, raster);
         for (plate, samples) in tile.plates.iter_mut().zip(inks) {

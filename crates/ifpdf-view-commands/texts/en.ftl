@@ -1940,6 +1940,10 @@ remark-dxf-type-symbols = Letters and symbols inside line types are not shown.
 remark-dxf-types-large = The line types of this drawing are too large to show: all its lines are drawn solid.
 remark-dxf-paper = Objects of the paper layout, such as a border or a title block, are not shown: { $count }.
 remark-dxf-zero = Lines of zero length are left out: { $count }.
+remark-dxf-letters = The texts of the drawing are shown in similar letters: a DXF names its fonts but does not hold them.
+remark-dxf-letters-missing = Characters with no letter to show them are left blank: { $count }.
+remark-dxf-dimensions = Dimensions with no picture in the file are not shown: { $count }.
+remark-dxf-aside = Texts, dimensions and solids that are damaged, too far away or too many are not shown: { $count }.
 
 ## The debug panel
 

@@ -797,6 +797,63 @@ fn d5_groups_and_layers() {
     assert_eq!(d.layers, vec![layer("X", false)]);
 }
 
+/// what the page alone shows, a dimension with its block and the
+/// layers in it, and one whose block is not there, reaches no one who reads a drawing: the groups, the
+/// layers, the notes and the paths are those of the lines, and a dimension is told of as skipped.
+#[test]
+fn a_dimension_is_its_block() {
+    let blocks = pairs(&[(0, &"BLOCK"), (2, &"*D1")])
+        + &line_e("0", (0.0, 30.0), (100.0, 30.0))
+        + &line_e("Deep", (0.0, 0.0), (0.0, 40.0))
+        + &pairs(&[
+            (0, &"SOLID"),
+            (8, &"0"),
+            (10, &0),
+            (20, &0),
+            (11, &1),
+            (21, &0),
+        ])
+        + &pairs(&[(12, &0), (22, &1), (0, &"POINT"), (8, &"0"), (0, &"ENDBLK")]);
+    let dimension = |block: &str| {
+        pairs(&[
+            (0, &"DIMENSION"),
+            (8, &"Dims"),
+            (62, &3),
+            (2, &block),
+            (70, &32),
+        ])
+    };
+    let entities = dimension("*D1")
+        + &line_e("Cut", (0.0, 0.0), (10.0, 0.0))
+        + &dimension("*D3")
+        + &pairs(&[(0, &"SOLID"), (8, &"Cut"), (10, &"abc")]);
+    let table = layer_e("Cut", 1, 0);
+    let d = read_dxf(&file(&mm_header(), Some(&table), &blocks, &entities)).unwrap();
+    let skipped = |entity: &str, count: usize| DxfNote::Skipped {
+        entity: entity.into(),
+        count,
+    };
+    assert_eq!(d.notes, [skipped("DIMENSION", 2), skipped("SOLID", 1)]);
+    let layer = |name: &str| DxfLayer {
+        name: name.into(),
+        off: false,
+    };
+    assert_eq!(d.layers, [layer("Cut"), layer("Dims")]);
+    let group = LineGroup {
+        layer: "Cut".into(),
+        color: Some(1),
+        line_type: "CONTINUOUS".into(),
+        count: 1,
+        length: 10.0,
+    };
+    assert_eq!(d.groups, [group]);
+    let path = Path(vec![
+        Segment::MoveTo(mm(0.0, 0.0)),
+        Segment::LineTo(mm(10.0, 0.0)),
+    ]);
+    assert_eq!(d.paths(DxfUnit::Millimeters, 1.0).unwrap(), [path]);
+}
+
 /// Runs `f` on a thread, failing at the hang guard of 15 min: its time is the speed run's, not this
 /// test's; the guard ends unbounded work. One helper and one test use it, so the binary needs no
 /// hang flag.

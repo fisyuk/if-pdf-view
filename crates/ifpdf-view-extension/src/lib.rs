@@ -3690,7 +3690,9 @@ pub enum Gives {
         #[serde(default)]
         from_pdf: bool,
         /// Every page the extension makes is of lines alone; View draws the lines itself, thin and
-        /// smooth on the pixels of the display.
+        /// smooth on the pixels of the display. Of anything else on such a page nothing is shown, but
+        /// for the texts and fills of View's own drawings, which tell the drawer of themselves in a way
+        /// that is no part of the interface.
         #[serde(default)]
         lines: bool,
     },

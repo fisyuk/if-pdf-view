@@ -18,6 +18,7 @@ use ifpdf_model::BoxKind;
 use ifpdf_view_document::Document;
 
 use crate::dashes::{self, Pattern, Track};
+use crate::fills::Fill;
 use crate::{DrawError, LayerChoice, canceled, engine_of, page_of, refused};
 
 /// The painted geometry of one page, walked once, with the crosses of its images'
@@ -36,18 +37,21 @@ pub struct Painted {
     told: Option<Lines>,
 }
 
-/// The colors and the dashes of the lines of a page that tells them.
-///
+/// The colors and the dashes of the lines of a page that tells them,
+/// and its fills.
 #[derive(Debug)]
 struct Lines {
     /// The samples of each color by the plates' names in View.
     samples: Vec<Vec<(String, u8)>>,
-    /// The place of the color of each line, by its object.
+    /// The place of the color of each line and each fill, by its object.
     colors: HashMap<u32, usize>,
     /// The dashed lines, by their objects: the parts their patterns lie on, exact and whole, for a
     /// tile's are cut at its edges and tell no more where on the line they lie.
     dashed: HashMap<u32, (Arc<Pattern>, Vec<Track>)>,
-    /// The bytes of `dashed`, counted once: the window asks at every poll.
+    /// The visible fills in paint order, without the ground, exact and whole: a query for a tile leaves
+    /// out the sides its own cut makes.
+    fills: Vec<Fill>,
+    /// The bytes of `dashed` and `fills`, counted once: the window asks at every poll.
     bytes: usize,
 }
 
@@ -57,7 +61,13 @@ pub(crate) struct Middles {
     pub(crate) lines: Vec<Vec<[f64; 2]>>,
     /// The place of each one's color in [`Painted::samples`]; empty where the page tells none.
     pub(crate) colors: Vec<usize>,
+    /// The object of each, and so its place among the fills; empty where the page tells none.
+    pub(crate) objects: Vec<u32>,
 }
+
+/// How near rings the engine has to join come to their curves on a page with fills, points: letters
+/// that run into each other.
+const JOINED: f64 = 0.01;
 
 /// Where the content of a layer, or of a rule over layers, is on a page ([`Painted::layer`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -120,32 +130,43 @@ impl Painted {
             return Ok(painted);
         };
         let mut dashed: HashMap<u32, (Arc<Pattern>, Vec<Track>)> = HashMap::new();
+        let mut fills = Vec::new();
         let mut query = Query::default();
         query.region = Region::Page;
+        if told.fills {
+            query.tolerance = JOINED;
+        }
         query.strokes = StrokeAs::Path;
         query.budget = None;
         query.cancel = cancel.clone();
         (painted.geometry)
             .edges(&query, &mut |hit: Hit<'_>| {
-                if hit.part == Part::Stroke
-                    && let Some((_, Some(pattern))) = told.lines.get(&hit.object.index)
-                {
-                    let entry = dashed.entry(hit.object.index);
-                    let (_, parts) = entry.or_insert_with(|| (Arc::clone(pattern), Vec::new()));
-                    let tracks = hit.edges.iter().filter_map(Track::of);
-                    parts.extend(tracks.flat_map(|track| track.parts(pattern.corners)));
+                let object = hit.object.index;
+                match (hit.part, told.objects.get(&object)) {
+                    (Part::Stroke, Some((_, Some(pattern)))) => {
+                        let entry = dashed.entry(object);
+                        let (_, parts) = entry.or_insert_with(|| (Arc::clone(pattern), Vec::new()));
+                        let tracks = hit.edges.iter().filter_map(Track::of);
+                        parts.extend(tracks.flat_map(|track| track.parts(pattern.corners)));
+                    }
+                    (Part::Fill, Some((color, _))) if hit.object.visible => {
+                        fills.extend(Fill::of(object, *color, &hit.edges));
+                    }
+                    _ => {}
                 }
                 Flow::Continue
             })
             .map_err(|error| geometry_error(error, cancel))?;
         let held = |part: &Track| size_of::<Track>() + size_of_val::<[_]>(part.pieces.as_slice());
-        let bytes = (dashed.values().flat_map(|(_, parts)| parts).map(held)).sum();
+        let bytes = (dashed.values().flat_map(|(_, parts)| parts).map(held)).sum::<usize>()
+            + fills.iter().map(Fill::held).sum::<usize>();
         painted.told = Some(Lines {
             samples: dashes::samples(document, &told.colors, cancel)?,
-            colors: (told.lines.into_iter())
+            colors: (told.objects.into_iter())
                 .map(|(object, (color, _))| (object, color))
                 .collect(),
             dashed,
+            fills,
             bytes,
         });
         Ok(painted)
@@ -199,7 +220,7 @@ impl Painted {
         self.geometry.objects().len()
     }
 
-    /// The bytes of the paths kept for the dashes.
+    /// The bytes of the paths kept for the dashes and the fills.
     pub(crate) fn dashed_bytes(&self) -> usize {
         self.told.as_ref().map_or(0, |told| told.bytes)
     }
@@ -210,11 +231,15 @@ impl Painted {
         self.told.as_ref().map(|told| told.samples.as_slice())
     }
 
-    /// The inks of the page's ground, 0 to 255 by their names in View: those of the page's first
-    /// object if it is a fill; none, and so no ink of the ground, else.
+    /// The visible fills of a page that tells them, in paint order, without the ground.
+    pub(crate) fn fills(&self) -> &[Fill] {
+        self.told.as_ref().map_or(&[], |told| told.fills.as_slice())
+    }
+
+    /// The inks of the page's ground, 0 to 255 by their names in View: those of [`dashes::ground`];
+    /// none, and so no ink of the ground, else.
     pub(crate) fn ground(&self) -> Vec<(String, u8)> {
-        let first = self.geometry.objects().first();
-        let fill = first.and_then(|object| object.fill.as_ref());
+        let fill = dashes::ground(&self.geometry).and_then(|object| object.fill.as_ref());
         (fill.iter().flat_map(|paint| paint.inks.iter()))
             .filter_map(|ink| {
                 let sample = (ink.tint?.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -261,6 +286,7 @@ impl Painted {
                         let color = told.colors.get(object).copied();
                         let count = found.lines.len();
                         found.colors.resize(count, color.unwrap_or(usize::MAX));
+                        found.objects.resize(count, *object);
                     }
                 }
                 Flow::Continue
@@ -635,7 +661,7 @@ fn crossing(a: [f64; 2], b: [f64; 2], p: [f64; 2], q: [f64; 2]) -> Option<f64> {
 }
 
 /// Inside the rings by the even-odd rule.
-fn inside(rings: &[&[[f64; 2]]], [x, y]: [f64; 2]) -> bool {
+pub(crate) fn inside(rings: &[&[[f64; 2]]], [x, y]: [f64; 2]) -> bool {
     let mut odd = false;
     for ring in rings {
         for (p, q) in sides(ring) {

@@ -9,9 +9,11 @@ use super::{
     Arc, By, Color, Dashed, DxfDrawing, DxfError, DxfLayer, DxfNote, DxfPath, DxfUnit, LineGroup,
     Passes, Shown, Spline, Step,
 };
+use crate::aside::{Aside, BOUNDS, Bounds, Thing};
 use crate::line_types::{LineType, pattern};
 use crate::names::{self, Key, Page, Text, code_page, folded, key, readable};
 use crate::pairs::{Pair, Pairs};
+use crate::texts::{Fonts, Groups, Kind, Style, Text as Told};
 use ifpdf_view_extension::Stopped;
 use ifpdf_view_shapes::flatten::Budget;
 use ifpdf_view_shapes::model::{MAX_SEGMENTS, Point, ShapeError};
@@ -33,7 +35,7 @@ const MIN_BULGE: f64 = 1.0e-6;
 const ROUNDED_TURN: f64 = 1.0e-4;
 
 /// A name within [`MAX_NAME`], an escape counted as the character it stands for.
-fn bounded(name: String) -> Result<String, DxfError> {
+pub(crate) fn bounded(name: String) -> Result<String, DxfError> {
     if name.len() > MAX_NAME && readable(&name).chars().count() > MAX_NAME {
         return Err(DxfError::TooLarge);
     }
@@ -73,6 +75,12 @@ enum Ent {
     Spline(Common, Result<Spline, DxfNote>),
     Insert(Common, Insert),
     Skip(Common, String),
+    /// A dimension and a solid with their types as written, by which they are told of as skipped, for
+    /// they are shown beside the drawing's lines ([`Aside`]); none: damaged.
+    Dimension(Common, String, Option<Dimension>),
+    Solid(Common, String, Option<Solid>),
+    /// A text likewise.
+    Text(Common, String, Box<Told>),
     /// An entity of paper space (group code 67 = 1: a border, a title block), not of the drawing.
     Paper,
 }
@@ -85,6 +93,19 @@ struct Insert {
     cols: usize,
     rows: usize,
     step: Point,
+    ext: [f64; 3],
+}
+
+struct Dimension {
+    /// The block with its picture.
+    block: Option<String>,
+    /// How far the picture is moved, world.
+    by: Point,
+}
+
+struct Solid {
+    /// In their order round it, in object coordinates.
+    corners: [Point; 4],
     ext: [f64; 3],
 }
 
@@ -103,18 +124,18 @@ struct TableLayer {
 }
 
 /// An affine map: x' = a x + c y + e, y' = b x + d y + f.
-#[derive(Clone, Copy)]
-struct Map {
-    a: f64,
-    b: f64,
-    c: f64,
-    d: f64,
-    e: f64,
-    f: f64,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Map {
+    pub(crate) a: f64,
+    pub(crate) b: f64,
+    pub(crate) c: f64,
+    pub(crate) d: f64,
+    pub(crate) e: f64,
+    pub(crate) f: f64,
 }
 
 impl Map {
-    const ID: Map = Map {
+    pub(crate) const ID: Map = Map {
         a: 1.0,
         b: 0.0,
         c: 0.0,
@@ -123,7 +144,7 @@ impl Map {
         f: 0.0,
     };
 
-    fn apply(&self, p: Point) -> Point {
+    pub(crate) fn apply(&self, p: Point) -> Point {
         Point {
             x: self.a * p.x + self.c * p.y + self.e,
             y: self.b * p.x + self.d * p.y + self.f,
@@ -138,7 +159,7 @@ impl Map {
     }
 
     /// This map after `inner`.
-    fn after(&self, inner: &Map) -> Map {
+    pub(crate) fn after(&self, inner: &Map) -> Map {
         let o = self.apply(Point {
             x: inner.e,
             y: inner.f,
@@ -204,6 +225,12 @@ struct Reader {
     type_by_name: HashMap<Text<'static>, Option<usize>>,
     /// `$LTSCALE`.
     type_scale: f64,
+    /// `$FILLMODE` is 0: solids are shown by their outlines.
+    hollow: bool,
+    /// `$ATTMODE`: 0 no attribute is shown, 1 those that are not invisible, 2 all.
+    attributes: i64,
+    /// The STYLE table by the folded names, the first of a name.
+    styles: HashMap<Text<'static>, Style>,
     blocks: Vec<Block>,
     block_by_name: HashMap<Text<'static>, usize>,
     block_names: Vec<Text<'static>>,
@@ -227,6 +254,15 @@ pub(super) fn read(bytes: &[u8]) -> Result<DxfDrawing, DxfError> {
 
 /// [`read`], or `Stopped` where `stopped` ended it.
 pub(super) fn read_until(bytes: &[u8], stopped: &Stopped) -> Result<DxfDrawing, DxfError> {
+    read_within(bytes, stopped, BOUNDS)
+}
+
+/// [`read_until`], `bounds` those of what is shown beside the lines.
+pub(super) fn read_within(
+    bytes: &[u8],
+    stopped: &Stopped,
+    bounds: Bounds,
+) -> Result<DxfDrawing, DxfError> {
     let passes = Passes::new(stopped);
     let mut pairs = Pairs::new(bytes, &passes);
     match pairs.next() {
@@ -248,6 +284,9 @@ pub(super) fn read_until(bytes: &[u8], stopped: &Stopped) -> Result<DxfDrawing, 
         line_types: Vec::new(),
         type_by_name: HashMap::new(),
         type_scale: 1.0,
+        hollow: false,
+        attributes: 1,
+        styles: HashMap::new(),
         blocks: Vec::new(),
         block_by_name: HashMap::new(),
         block_names: Vec::new(),
@@ -289,7 +328,7 @@ pub(super) fn read_until(bytes: &[u8], stopped: &Stopped) -> Result<DxfDrawing, 
             }
         }
     }
-    r.expand(&passes)
+    r.expand(&passes, bounds)
 }
 
 impl Reader {
@@ -325,6 +364,8 @@ impl Reader {
                     self.code_page = self.page.map(|_| name);
                 }
                 40 if var == "$LTSCALE" => self.type_scale = p.scale(),
+                70 if var == "$ATTMODE" => self.attributes = p.int().unwrap_or(1),
+                70 if var == "$FILLMODE" => self.hollow = p.int().is_ok_and(|mode| mode == 0),
                 70 if var == "$INSUNITS" => self.unit = DxfUnit::from_code(p.int()?),
                 _ => {}
             }
@@ -339,6 +380,9 @@ impl Reader {
             }
             if p.is(0, "LTYPE") {
                 self.line_type(pairs)?;
+            }
+            if p.is(0, "STYLE") {
+                self.style(pairs)?;
             }
             if !p.is(0, "LAYER") {
                 continue;
@@ -378,6 +422,46 @@ impl Reader {
                 self.table.push(l);
             }
         }
+    }
+
+    /// One entry of the STYLE table. No value of it refuses the drawing: one that is no number is as one
+    /// that is not there, and an entry whose name is over the bound is passed over.
+    fn style(&mut self, pairs: &mut Pairs) -> Result<(), DxfError> {
+        self.read_types += 1;
+        if self.read_types > MAX_ENTITIES {
+            return Err(DxfError::TooLarge);
+        }
+        let mut name = None;
+        let mut style = Style {
+            font: String::new(),
+            height: 0.0,
+            width: 1.0,
+            slant: 0.0,
+        };
+        loop {
+            let q = pairs.must()?;
+            let text = || bounded(names::read(q.bytes(), self.page)).ok();
+            match q.code {
+                0 => {
+                    pairs.push_back(q);
+                    break;
+                }
+                2 => name = text(),
+                3 => style.font = text().unwrap_or_default(),
+                40 => style.height = q.num().unwrap_or(0.0),
+                41 => style.width = q.num().unwrap_or(1.0),
+                50 => style.slant = q.num().unwrap_or(0.0),
+                _ => {}
+            }
+        }
+        let Some(name) = name else {
+            return Ok(());
+        };
+        if style.font.is_empty() {
+            style.font.clone_from(&name);
+        }
+        self.styles.entry(folded(&name).owned()).or_insert(style);
+        Ok(())
     }
 
     /// One entry of the LTYPE table. No value of it refuses the drawing: an element that is no number
@@ -572,6 +656,13 @@ impl Reader {
             step: Point { x: 0.0, y: 0.0 },
             ext: DEFAULT_EXT,
         };
+        // Of a dimension and a solid, 10 to 13 and 20 to 23. A value of theirs that is no number refuses
+        // no drawing: it leaves out the entity.
+        let mut corners = [[None::<f64>; 2]; 4];
+        let mut damaged = false;
+        let mut picture = None;
+        let kind = Kind::of(ty);
+        let mut groups = Groups::default();
         loop {
             let q = pairs.must()?;
             let code = q.code;
@@ -597,6 +688,9 @@ impl Reader {
                 // Absent or 0: model space; 1: paper space (the reference, common codes).
                 67 => paper = q.int()? == 1,
                 _ => {}
+            }
+            if let Some(kind) = kind {
+                groups.take(kind, &q, self.page);
             }
             match (ty, code) {
                 ("LINE" | "CIRCLE" | "ARC" | "ELLIPSE", 10) => v[0] = q.num()?,
@@ -652,6 +746,28 @@ impl Reader {
                     }
                 }
                 ("SPLINE", 11) => fit = true,
+                ("DIMENSION" | "SOLID" | "TRACE", 10..=13 | 20..=23) => {
+                    // Only the point 12 of a dimension is read.
+                    let value = q.num().ok().filter(|value| value.is_finite());
+                    damaged |= value.is_none() && (ty != "DIMENSION" || code % 10 == 2);
+                    let corner = corners.get_mut((code % 10) as usize);
+                    let axis = usize::from(code >= 20);
+                    if let Some(to) = corner.and_then(|corner| corner.get_mut(axis)) {
+                        *to = value;
+                    }
+                }
+                ("DIMENSION", 2) => {
+                    let name = names::decoded(q.bytes(), self.page);
+                    let name = name.unwrap_or_else(|| names::by_byte(q.bytes()));
+                    match bounded(name) {
+                        Ok(name) => picture = Some(name),
+                        Err(_) => damaged = true,
+                    }
+                }
+                ("DIMENSION", 70) => match q.int() {
+                    Ok(value) => flags = value,
+                    Err(_) => damaged = true,
+                },
                 ("INSERT", 2) => ins.name = self.named(&q)?,
                 ("INSERT", 10) => ins.at.x = q.num()?,
                 ("INSERT", 20) => ins.at.y = q.num()?,
@@ -707,7 +823,23 @@ impl Reader {
                 ins.ext = ext;
                 Ent::Insert(c, ins)
             }
-            _ => Ent::Skip(c, written.to_string()),
+            "DIMENSION" => {
+                let by = moved(flags, corners[2], ext).filter(|_| !damaged);
+                let found = by.map(|by| Dimension { block: picture, by });
+                Ent::Dimension(c, written.to_string(), found)
+            }
+            "SOLID" | "TRACE" => {
+                let found = outline(corners).filter(|_| !damaged);
+                let found = found.map(|corners| Solid { corners, ext });
+                Ent::Solid(c, written.to_string(), found)
+            }
+            _ => match kind {
+                Some(kind) => {
+                    let text = Box::new(groups.text(kind, ext, self.page));
+                    Ent::Text(c, written.to_string(), text)
+                }
+                None => Ent::Skip(c, written.to_string()),
+            },
         })
     }
 
@@ -757,6 +889,39 @@ impl Reader {
             verts.push((pt, if poly_flags & 8 != 0 { 0.0 } else { bulge }));
         }
     }
+}
+
+/// How far the picture of a dimension with these flags is moved: by its point 12, in object
+/// coordinates, only where bit 32 does not say that the block is of this dimension alone, for then the
+/// picture stands in its place. None where that cannot be told.
+fn moved(flags: i64, point: [Option<f64>; 2], ext: [f64; 3]) -> Option<Point> {
+    let none = Point { x: 0.0, y: 0.0 };
+    match point {
+        _ if flags & 32 != 0 => Some(none),
+        [None, None] => Some(none),
+        [Some(x), Some(y)] => Some(ocs(ext)?.apply(Point { x, y })),
+        _ => None,
+    }
+}
+
+/// The corners of a solid in their order round it: the third stands opposite the second and the
+/// fourth opposite the first. With no fourth it is the third.
+fn outline([a, b, c, d]: [[Option<f64>; 2]; 4]) -> Option<[Point; 4]> {
+    let point = |[x, y]: [Option<f64>; 2]| Some(Point { x: x?, y: y? });
+    let d = if d == [None, None] { c } else { d };
+    Some([point(a)?, point(b)?, point(d)?, point(c)?])
+}
+
+/// Whether the points lie on one line, within a millionth of its length.
+fn on_a_line(points: &[Point; 4]) -> bool {
+    let from = points[0];
+    let ways = points.map(|p| sub(p, from));
+    let length = |way: &Point| way.x.hypot(way.y);
+    let long = ways.iter().max_by(|a, b| length(a).total_cmp(&length(b)));
+    let long = long.copied().unwrap_or(from);
+    let off = |way: &Point| (long.x * way.y - long.y * way.x).abs();
+    let most = length(&long) * length(&long) * 1.0e-6;
+    ways.iter().all(|way| off(way) <= most)
 }
 
 /// An array's count: below 1 is 1.
@@ -839,6 +1004,43 @@ struct Walk<'r> {
     /// The pieces of all the splines' lengths of the reading, one bound for the whole walk.
     lengths: Budget,
     passes: &'r Passes,
+    /// The most entities and segments, and characters and letters of texts.
+    most: [usize; 4],
+    beside: Beside<'r>,
+}
+
+/// A line with no dashes.
+const SOLID: Dashed = Dashed {
+    by: By::Solid,
+    scale: 1.0,
+    corners: false,
+};
+
+/// Which walk this is.
+enum Beside<'r> {
+    /// That of the lines: the walk of what stands beside them.
+    Lines(Box<Walk<'r>>),
+    /// That of what stands beside them.
+    Things(Taken),
+}
+
+/// What the walk beside the lines took.
+#[derive(Default)]
+struct Taken {
+    /// The dimensions and solids met.
+    met: usize,
+    things: Vec<(usize, Thing)>,
+    left_out: usize,
+    without_picture: usize,
+    fonts: Fonts,
+    /// The characters laid out and the letters they gave, and the characters with no letter.
+    characters: usize,
+    letters: usize,
+    missing: usize,
+    /// The forms of attributes outside of a block.
+    forms: usize,
+    /// A bound was reached: nothing more is taken.
+    over: bool,
 }
 
 /// What one group is of: the layer, the color number and the line type.
@@ -947,7 +1149,7 @@ impl Reader {
         done.into_iter().map(Option::unwrap_or_default).collect()
     }
 
-    fn expand(self, passes: &Passes) -> Result<DxfDrawing, DxfError> {
+    fn expand(self, passes: &Passes, bounds: Bounds) -> Result<DxfDrawing, DxfError> {
         let totals = self.totals();
         let (mut ents, mut segs) = (0usize, 0usize);
         for e in &self.model {
@@ -966,13 +1168,13 @@ impl Reader {
         if ents > MAX_ENTITIES || segs > MAX_SEGMENTS {
             return Err(DxfError::TooLarge);
         }
-        let table_of = (self.names.iter())
+        let table_of: Vec<Option<usize>> = (self.names.iter())
             .map(|name| self.table_index(name))
             .collect();
-        let mut w = Walk {
+        let walk = |most: [usize; 4], beside| Walk {
             r: &self,
             used_mask: vec![false; self.names.len()],
-            table_of,
+            table_of: table_of.clone(),
             groups: Vec::new(),
             group_of: HashMap::new(),
             used: Vec::new(),
@@ -987,18 +1189,19 @@ impl Reader {
             noted: HashSet::new(),
             paths: Vec::new(),
             shown: Shown::default(),
-            dashed: Dashed {
-                by: By::Solid,
-                scale: 1.0,
-                corners: false,
-            },
+            dashed: SOLID,
             unread: Vec::new(),
             unread_at: HashMap::new(),
             ents: 0,
             segs: 0,
-            lengths: Budget::new(MAX_SEGMENTS),
+            lengths: Budget::new(most[1]),
             passes,
+            most,
+            beside,
         };
+        let things = Beside::Things(Taken::default());
+        let beside = Box::new(walk(bounds.of_walk(), things));
+        let mut w = walk([MAX_ENTITIES, MAX_SEGMENTS, 0, 0], Beside::Lines(beside));
         let ctx = Ctx {
             map: Map::ID,
             color: None,
@@ -1048,37 +1251,8 @@ impl Reader {
             let place = w.table_of.get(path.shown.layer).copied().flatten();
             path.shown.layer = place.unwrap_or_default();
         }
-        let mut notes: Vec<DxfNote> = w
-            .skipped
-            .iter()
-            .map(|(entity, count)| DxfNote::Skipped {
-                entity: entity.0.to_string(),
-                count: *count,
-            })
-            .collect();
-        if w.zero > 0 {
-            notes.push(DxfNote::ZeroLength(w.zero));
-        }
-        if w.off_plane > 0 {
-            notes.push(DxfNote::OffPlane(w.off_plane));
-        }
-        if w.paper > 0 {
-            notes.push(DxfNote::PaperSpace(w.paper));
-        }
-        if w.fit_only > 0 {
-            notes.push(DxfNote::FitPointsOnly(w.fit_only));
-        }
-        if w.bad_spline > 0 {
-            notes.push(DxfNote::BadSpline(w.bad_spline));
-        }
-        notes.extend(w.blocks.into_iter().map(|(why, name)| {
-            let name = name.0.into_owned();
-            match why {
-                Undrawn::External => DxfNote::ExternalBlock(name),
-                Undrawn::Missing => DxfNote::MissingBlock(name),
-                Undrawn::Cycle => DxfNote::BlockCycle(name),
-            }
-        }));
+        let aside = w.aside(layers.len());
+        let notes = w.notes();
         Ok(DxfDrawing {
             version: self.version.clone(),
             code_page: self.code_page.clone(),
@@ -1090,6 +1264,7 @@ impl Reader {
             unread: w.unread.iter().map(|name| name.0.to_string()).collect(),
             type_scale: self.type_scale,
             paths: w.paths,
+            aside,
             line_types: self.line_types,
         })
     }
@@ -1133,7 +1308,8 @@ impl<'r> Walk<'r> {
         self.passes.going()?;
         self.ents = self.ents.saturating_add(1);
         self.segs = self.segs.saturating_add(segs);
-        if self.ents > MAX_ENTITIES || self.segs > MAX_SEGMENTS {
+        let [ents, segs, ..] = self.most;
+        if self.ents > ents || self.segs > segs {
             Err(DxfError::TooLarge)
         } else {
             Ok(())
@@ -1267,7 +1443,10 @@ impl<'r> Walk<'r> {
                 | Ent::Poly(c, ..)
                 | Ent::Spline(c, _)
                 | Ent::Insert(c, _)
-                | Ent::Skip(c, _) => *c,
+                | Ent::Skip(c, _)
+                | Ent::Dimension(c, ..)
+                | Ent::Solid(c, ..)
+                | Ent::Text(c, ..) => *c,
                 Ent::Paper => {
                     self.count(0)?;
                     self.paper += 1;
@@ -1280,18 +1459,38 @@ impl<'r> Walk<'r> {
             match e {
                 Ent::Skip(_, ty) => {
                     self.count(0)?;
-                    match self.skipped_at.get(&key(ty)) {
-                        Some(&i) => {
-                            if let Some(s) = self.skipped.get_mut(i) {
-                                s.1 += 1;
-                            }
-                        }
-                        None => {
-                            self.skipped_at.insert(key(ty), self.skipped.len());
-                            self.skipped.push((key(ty), 1));
-                        }
+                    // In a dimension a point is one it is defined by.
+                    let lines = matches!(self.beside, Beside::Lines(_));
+                    if lines || !ty.eq_ignore_ascii_case("POINT") {
+                        self.skip(ty);
                     }
                 }
+                Ent::Dimension(_, ty, dimension) => {
+                    self.count(0)?;
+                    match self.beside {
+                        Beside::Lines(_) => {
+                            self.skip(ty);
+                            self.aside_of(|walk| walk.dimension(&c, dimension.as_ref(), ctx))?;
+                        }
+                        Beside::Things(_) => self.dimension(&c, dimension.as_ref(), ctx)?,
+                    }
+                }
+                Ent::Solid(_, ty, solid) => match self.beside {
+                    Beside::Lines(_) => {
+                        self.count(0)?;
+                        self.skip(ty);
+                        self.aside_of(|walk| walk.solid(&c, solid.as_ref(), ctx))?;
+                    }
+                    Beside::Things(_) => self.solid(&c, solid.as_ref(), ctx)?,
+                },
+                Ent::Text(_, ty, text) => match self.beside {
+                    Beside::Lines(_) => {
+                        self.count(0)?;
+                        self.skip(ty);
+                        self.aside_of(|walk| walk.text(&c, text, ctx))?;
+                    }
+                    Beside::Things(_) => self.text(&c, text, ctx)?,
+                },
                 Ent::Line(_, a, b) => {
                     self.count(1)?;
                     let g = self.group(&c, ctx);
@@ -1301,7 +1500,7 @@ impl<'r> Walk<'r> {
                     if a == b {
                         self.zero += 1;
                     } else {
-                        self.paths.push(DxfPath {
+                        self.keep(DxfPath {
                             group: g,
                             shown: self.shown,
                             dashed: self.dashed,
@@ -1420,7 +1619,7 @@ impl<'r> Walk<'r> {
                             }
                             self.tally(g, length);
                             if let Some(start) = s.first() {
-                                self.paths.push(DxfPath {
+                                self.keep(DxfPath {
                                     group: g,
                                     shown: self.shown,
                                     dashed: self.dashed,
@@ -1438,6 +1637,341 @@ impl<'r> Walk<'r> {
             }
         }
         Ok(())
+    }
+
+    fn skip(&mut self, ty: &'r str) {
+        match self.skipped_at.get(&key(ty)) {
+            Some(&i) => {
+                if let Some(s) = self.skipped.get_mut(i) {
+                    s.1 += 1;
+                }
+            }
+            None => {
+                self.skipped_at.insert(key(ty), self.skipped.len());
+                self.skipped.push((key(ty), 1));
+            }
+        }
+    }
+
+    fn keep(&mut self, path: DxfPath) {
+        match &mut self.beside {
+            Beside::Lines(_) => self.paths.push(path),
+            Beside::Things(taken) => taken.things.push((taken.met, Thing::Line(path))),
+        }
+    }
+
+    /// Of the walk of the lines: a dimension or a solid taken by `take` in the walk beside it, whose
+    /// bounds refuse no drawing. The one in which a bound is reached is left out whole.
+    fn aside_of(
+        &mut self,
+        take: impl FnOnce(&mut Walk<'r>) -> Result<(), DxfError>,
+    ) -> Result<(), DxfError> {
+        let Beside::Lines(walk) = &mut self.beside else {
+            return Ok(());
+        };
+        let met = match &mut walk.beside {
+            Beside::Things(taken) if taken.over => {
+                taken.left_out += 1;
+                return Ok(());
+            }
+            Beside::Things(taken) => {
+                taken.met += 1;
+                taken.met
+            }
+            Beside::Lines(_) => return Ok(()),
+        };
+        // The types that are not read have one list, by whose places the insert round this tells its own.
+        std::mem::swap(&mut walk.unread, &mut self.unread);
+        std::mem::swap(&mut walk.unread_at, &mut self.unread_at);
+        let result = take(walk);
+        std::mem::swap(&mut walk.unread, &mut self.unread);
+        std::mem::swap(&mut walk.unread_at, &mut self.unread_at);
+        match (result, &mut walk.beside) {
+            (Err(DxfError::TooLarge), Beside::Things(taken)) => {
+                taken.over = true;
+                taken.left_out += 1;
+                let kept = taken.things.partition_point(|(of, _)| *of < met);
+                taken.things.truncate(kept);
+                Ok(())
+            }
+            (result, _) => result,
+        }
+    }
+
+    fn taken(&mut self) -> Option<&mut Taken> {
+        match &mut self.beside {
+            Beside::Things(taken) => Some(taken),
+            Beside::Lines(_) => None,
+        }
+    }
+
+    /// Of the walk beside the lines: the block with a dimension's picture, as an insert of it at scale
+    /// 1 with no turn, but that the picture stands in the drawing's own coordinates.
+    fn dimension(
+        &mut self,
+        c: &Common,
+        dimension: Option<&'r Dimension>,
+        ctx: &Ctx<'r>,
+    ) -> Result<(), DxfError> {
+        self.use_layer(c.layer);
+        self.shown = self.shown(c, ctx);
+        self.dashed = self.dashed(c, ctx, self.shown);
+        let r = self.r;
+        let found = dimension.map(|own| {
+            let k = own.block.as_deref().and_then(|name| r.block(name));
+            let block = k.and_then(|k| Some((k, r.blocks.get(k)?)));
+            (own.by, block.filter(|(_, block)| !block.external))
+        });
+        let (by, k, block) = match found {
+            Some((by, Some((k, block)))) if !ctx.stack.contains(&k) => (by, k, block),
+            Some((_, None)) => {
+                if let Some(taken) = self.taken() {
+                    taken.without_picture += 1;
+                }
+                return Ok(());
+            }
+            _ => {
+                self.leave_out();
+                return Ok(());
+            }
+        };
+        if ctx.stack.len() >= MAX_DEPTH {
+            self.leave_out();
+            return Ok(());
+        }
+        let shift = Map {
+            e: by.x,
+            f: by.y,
+            ..Map::ID
+        };
+        let mut stack = ctx.stack.clone();
+        stack.push(k);
+        let inner = Ctx {
+            map: ctx.map.after(&shift),
+            color: self.color(c, ctx),
+            line_type: Some(self.line_type(c, ctx)),
+            shown: self.shown,
+            by: self.dashed.by,
+            inside: true,
+            stack,
+        };
+        self.walk(&block.ents, &inner)
+    }
+
+    /// Of the walk beside the lines: a text, but for an attribute the drawing hides.
+    fn text(&mut self, c: &Common, text: &'r Told, ctx: &Ctx<'r>) -> Result<(), DxfError> {
+        // Before what shows nothing is passed over: a file may hold any number of it.
+        self.count(0)?;
+        let mode = self.r.attributes;
+        let hidden = mode == 0 || mode != 2 && text.flags & 1 != 0;
+        let Some(taken) = self.taken() else {
+            return Ok(());
+        };
+        match text.kind {
+            Kind::Form if !ctx.inside => {
+                taken.forms += 1;
+                return Ok(());
+            }
+            Kind::Form if hidden || text.flags & 2 == 0 => return Ok(()),
+            Kind::Attribute if hidden => return Ok(()),
+            _ => {}
+        }
+        let Some(held) = &text.held else {
+            self.leave_out();
+            return Ok(());
+        };
+        let Some(own) = ocs(held.ext) else {
+            self.off_plane += 1;
+            return Ok(());
+        };
+        let map = match text.kind {
+            // Its point and its direction are the world's.
+            Kind::Many => ctx.map,
+            _ => ctx.map.after(&own),
+        };
+        let styles = &self.r.styles;
+        let style = styles.get(&folded(held.style.as_deref().unwrap_or("STANDARD")));
+        let [.., most_characters, most_letters] = self.most;
+        let passes = self.passes;
+        let Some(taken) = self.taken() else {
+            return Ok(());
+        };
+        taken.characters += held.string.chars().count();
+        if taken.characters > most_characters {
+            return Err(DxfError::TooLarge);
+        }
+        let most = most_letters.saturating_sub(taken.letters);
+        let laid = held.laid(text.kind, style, &mut taken.fonts, most, passes)?;
+        let Some(laid) = laid else {
+            self.leave_out();
+            return Ok(());
+        };
+        self.use_layer(c.layer);
+        self.segs = self.segs.saturating_add(laid.lines.len());
+        let shown = |walk: &Walk, color: Option<i64>| match color {
+            None => walk.shown(c, ctx),
+            Some(_) => {
+                let colored = Common {
+                    color,
+                    true_color: None,
+                    ..*c
+                };
+                walk.shown(&colored, ctx)
+            }
+        };
+        let mut things = Vec::with_capacity(laid.runs.len() + laid.lines.len());
+        for run in laid.runs {
+            let (shown, mut words) = (shown(self, run.color), run.words);
+            words.map = map.after(&words.map);
+            things.push(Thing::Words(shown, words));
+        }
+        for line in laid.lines {
+            let [start, end] = line.ends.map(|end| map.apply(end));
+            things.push(Thing::Line(DxfPath {
+                group: 0,
+                shown: shown(self, line.color),
+                dashed: SOLID,
+                start,
+                steps: vec![Step::Line(end)],
+                closed: false,
+            }));
+        }
+        if let Some(taken) = self.taken() {
+            let letters = |thing: &Thing| match thing {
+                Thing::Words(_, words) => words.string.chars().count(),
+                Thing::Line(_) | Thing::Solid(..) => 0,
+            };
+            taken.letters += things.iter().map(letters).sum::<usize>();
+            taken.missing += laid.missing;
+            let met = taken.met;
+            taken
+                .things
+                .extend(things.into_iter().map(|thing| (met, thing)));
+        }
+        Ok(())
+    }
+
+    fn leave_out(&mut self) {
+        if let Some(taken) = self.taken() {
+            taken.left_out += 1;
+        }
+    }
+
+    /// Of the walk beside the lines: a solid, by its outline where the drawing asks for it or it has no
+    /// area, for it would vanish.
+    fn solid(&mut self, c: &Common, solid: Option<&Solid>, ctx: &Ctx<'r>) -> Result<(), DxfError> {
+        self.count(4)?;
+        let Some(solid) = solid else {
+            self.leave_out();
+            return Ok(());
+        };
+        let Some(o) = ocs(solid.ext) else {
+            self.off_plane += 1;
+            return Ok(());
+        };
+        self.use_layer(c.layer);
+        let shown = self.shown(c, ctx);
+        let map = ctx.map.after(&o);
+        let corners = solid.corners.map(|corner| map.apply(corner));
+        if !(corners.iter()).all(|p| p.x.is_finite() && p.y.is_finite()) {
+            self.leave_out();
+            return Ok(());
+        }
+        let hollow = self.r.hollow || on_a_line(&corners);
+        let Some(taken) = self.taken() else {
+            return Ok(());
+        };
+        let [a, b, c, d] = corners;
+        let thing = match hollow {
+            false => Thing::Solid(shown, corners),
+            true => Thing::Line(DxfPath {
+                group: 0,
+                shown,
+                dashed: SOLID,
+                start: a,
+                steps: vec![Step::Line(b), Step::Line(c), Step::Line(d)],
+                closed: true,
+            }),
+        };
+        taken.things.push((taken.met, thing));
+        Ok(())
+    }
+
+    /// What was not drawn, and why.
+    fn notes(&mut self) -> Vec<DxfNote> {
+        let mut notes: Vec<DxfNote> = self
+            .skipped
+            .iter()
+            .map(|(entity, count)| DxfNote::Skipped {
+                entity: entity.0.to_string(),
+                count: *count,
+            })
+            .collect();
+        if self.zero > 0 {
+            notes.push(DxfNote::ZeroLength(self.zero));
+        }
+        if self.off_plane > 0 {
+            notes.push(DxfNote::OffPlane(self.off_plane));
+        }
+        if self.paper > 0 {
+            notes.push(DxfNote::PaperSpace(self.paper));
+        }
+        if self.fit_only > 0 {
+            notes.push(DxfNote::FitPointsOnly(self.fit_only));
+        }
+        if self.bad_spline > 0 {
+            notes.push(DxfNote::BadSpline(self.bad_spline));
+        }
+        notes.extend(
+            std::mem::take(&mut self.blocks)
+                .into_iter()
+                .map(|(why, name)| {
+                    let name = name.0.into_owned();
+                    match why {
+                        Undrawn::External => DxfNote::ExternalBlock(name),
+                        Undrawn::Missing => DxfNote::MissingBlock(name),
+                        Undrawn::Cycle => DxfNote::BlockCycle(name),
+                    }
+                }),
+        );
+        notes
+    }
+
+    /// Of the walk of the lines, once it has given the names their layers' places, `count` of them:
+    /// what stands beside the lines, its layers with none numbered after those.
+    fn aside(&mut self, count: usize) -> Aside {
+        let Beside::Lines(walk) = &mut self.beside else {
+            return Aside::default();
+        };
+        let mut layers = Vec::new();
+        for &n in &walk.used {
+            if let (Some(place @ None), Some(name)) =
+                (self.table_of.get_mut(n.at()), self.r.names.get(n.at()))
+            {
+                *place = Some(count + layers.len());
+                layers.push(name.0.to_string());
+            }
+        }
+        let notes = walk.notes();
+        let Beside::Things(taken) = &mut walk.beside else {
+            return Aside::default();
+        };
+        let mut things = std::mem::take(&mut taken.things);
+        for (_, thing) in &mut things {
+            let shown = thing.shown_mut();
+            let place = self.table_of.get(shown.layer).copied().flatten();
+            shown.layer = place.unwrap_or_default();
+        }
+        Aside {
+            things,
+            left_out: taken.left_out,
+            without_picture: taken.without_picture,
+            missing: taken.missing,
+            forms: taken.forms,
+            fonts: std::mem::take(&mut taken.fonts.names),
+            notes,
+            layers,
+        }
     }
 
     fn tally(&mut self, g: usize, length: f64) {
@@ -1460,7 +1994,7 @@ impl<'r> Walk<'r> {
             arc.end = start;
         }
         self.tally(g, arc.length());
-        self.paths.push(DxfPath {
+        self.keep(DxfPath {
             group: g,
             shown: self.shown,
             dashed: self.dashed,
@@ -1524,7 +2058,7 @@ impl<'r> Walk<'r> {
         self.tally(g, length);
         // A step dropped has equal ends: the path stays whole from the first vertex.
         if let (Some(start), false) = (first, steps.is_empty()) {
-            self.paths.push(DxfPath {
+            self.keep(DxfPath {
                 group: g,
                 shown: self.shown,
                 dashed: self.dashed,

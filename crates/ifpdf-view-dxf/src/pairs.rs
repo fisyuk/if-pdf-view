@@ -40,6 +40,14 @@ impl<'a> Pair<'a> {
     /// The value's text as the file has it; empty where it is a number of a binary file.
     pub(crate) fn bytes(&self) -> &'a [u8] {
         match self.value {
+            Value::Text(bytes) => bytes.trim_ascii(),
+            Value::Int(_) | Value::Double(_) => &[],
+        }
+    }
+
+    /// The same with the blanks at its ends.
+    pub(crate) fn whole(&self) -> &'a [u8] {
+        match self.value {
             Value::Text(bytes) => bytes,
             Value::Int(_) | Value::Double(_) => &[],
         }
@@ -97,7 +105,7 @@ impl<'a> Pair<'a> {
 
 /// The number a text is.
 fn parsed<T: std::str::FromStr>(bytes: &[u8]) -> Option<T> {
-    std::str::from_utf8(bytes).ok()?.parse().ok()
+    std::str::from_utf8(bytes.trim_ascii()).ok()?.parse().ok()
 }
 
 /// The pairs of a file, comments (999) passed over.
@@ -181,7 +189,7 @@ impl<'a> Lines<'a> {
         };
         self.rest = rest;
         self.line += 1;
-        Some(line.trim_ascii())
+        Some(line.strip_suffix(b"\r").unwrap_or(line))
     }
 
     fn pair(&mut self) -> Result<Option<Pair<'a>>, DxfError> {
@@ -266,8 +274,7 @@ impl<'a> Binary<'a> {
                 let rest = self.file.get(self.at..)?;
                 let text = self.part(rest.iter().position(|&b| b == 0)?)?;
                 self.at += 1;
-                // As a line loses it, so that the names of both forms are the same.
-                Value::Text(text.trim_ascii())
+                Value::Text(text)
             }
             10..=59 | 110..=149 | 210..=239 | 460..=469 | 1010..=1059 => {
                 Value::Double(f64::from_le_bytes(self.take()?))

@@ -7,6 +7,7 @@ use std::fmt::Write;
 use ifpdf_view_extension::Stopped;
 use ifpdf_view_shapes::model::POINTS_PER_MM;
 
+use crate::aside::Item;
 use crate::page::{Background, PATHS_A_LOOK, Unpaged, color_on, numbers, stroke};
 use crate::{By, DxfDrawing, DxfUnit};
 
@@ -70,13 +71,15 @@ pub(crate) enum Lists {
 }
 
 /// The lists of `drawing` on `background`, its paths made in `unit` at `scale`: one for lines alike,
-/// in the order of first use, no more than `most` ([`LISTS`]).
+/// in the order of first use, no more than `most` ([`LISTS`]). `items` stand after the paths: with any
+/// of them everything on the page has a list, by which alone the drawer shows a fill.
+/// Without `dashes` the lists have the colors alone.
 pub(crate) fn lists(
     drawing: &DxfDrawing,
-    unit: DxfUnit,
-    scale: f64,
+    items: &[Item],
+    (unit, scale): (DxfUnit, f64),
     background: Background,
-    most: [usize; 2],
+    (most, dashes): ([usize; 2], bool),
     stopped: &Stopped,
 ) -> Result<Lists, Unpaged> {
     let [longest, all] = most;
@@ -90,34 +93,39 @@ pub(crate) fn lists(
     let mut list: HashMap<Alike, usize> = HashMap::new();
     let (mut lists, mut of) = (Vec::new(), Vec::new());
     let mut count = 0usize;
-    for (i, path) in drawing.drawn().enumerate() {
+    let drawn = drawing.drawn().map(|path| (path.shown, Some(path.dashed)));
+    let beside = items.iter().map(|item| (item.shown, item.drawn.dashed()));
+    for (i, (shown, dashed)) in drawn.chain(beside).enumerate() {
         if i % PATHS_A_LOOK == 0 && stopped.is_set() {
             return Err(Unpaged::Stopped);
         }
-        let dashed = path.dashed;
-        let pattern = match dashed.by {
+        let (by, scale, corners) = match dashed.filter(|_| dashes) {
+            Some(dashed) => (dashed.by, dashed.scale, dashed.corners),
+            None => (By::Solid, 1.0, false),
+        };
+        let pattern = match by {
             By::Solid | By::Unread(_) => None,
-            By::Type(of) => match sizes.get(&(of, dashed.scale.to_bits())) {
+            By::Type(of) => match sizes.get(&(of, scale.to_bits())) {
                 Some(&known) => known,
                 None => {
                     let pattern = (drawing.line_types.get(of)).map_or(&[][..], |t| &t.pattern);
                     if pattern.len() > longest {
                         return Ok(Lists::TooLarge);
                     }
-                    let found = written(pattern, points * dashed.scale).map(|pattern| {
+                    let found = written(pattern, points * scale).map(|pattern| {
                         let key = pattern.iter().map(|length| length.to_bits()).collect();
                         *place.entry(key).or_insert_with(|| {
                             patterns.push(pattern);
                             patterns.len() - 1
                         })
                     });
-                    sizes.insert((of, dashed.scale.to_bits()), found);
+                    sizes.insert((of, scale.to_bits()), found);
                     found
                 }
             },
         };
-        let color = color_on(background, path.shown.color);
-        let key = (color, pattern.map(|pattern| (pattern, dashed.corners)));
+        let color = color_on(background, shown.color);
+        let key = (color, pattern.map(|pattern| (pattern, corners)));
         let at = match list.get(&key) {
             Some(&at) => at,
             None => {
@@ -126,17 +134,17 @@ pub(crate) fn lists(
                     .map_or(&[][..], |p| p);
                 count = count.saturating_add(8 + pattern.len());
                 // With no dashed line yet there may be nothing to tell.
-                if count > all && !patterns.is_empty() {
+                if count > all && !(patterns.is_empty() && items.is_empty()) {
                     return Ok(Lists::TooLarge);
                 }
-                lists.push(entry(color, pattern, dashed.corners));
+                lists.push(entry(color, pattern, corners));
                 list.insert(key, lists.len() - 1);
                 lists.len() - 1
             }
         };
         of.push(at);
     }
-    Ok(match patterns.is_empty() {
+    Ok(match patterns.is_empty() && items.is_empty() {
         true => Lists::None,
         false => Lists::Of { lists, of },
     })

@@ -69,6 +69,7 @@ mod cut;
 mod dashes;
 mod edge;
 mod field;
+mod fills;
 mod finer;
 mod format;
 mod geometry;

@@ -1,14 +1,14 @@
 //! The dashed lines of a page of lines. The page has every
-//! line whole, in a marked-content level of View's own that tells its color and its dashes; here
-//! the levels are read, the dashes laid on the lines, and the inks of the colors drawn: a pixel of
-//! such a page has the inks of its line's color, for in the picture a dashed line covers what its
-//! gaps show.
+//! line whole, and every fill, in a marked-content level of View's own that tells its color and its
+//! dashes; here the levels are read, the dashes laid on the lines, and the inks of the colors drawn: a
+//! pixel of such a page has the inks of its line's or its fill's color, for in the picture a dashed
+//! line covers what its gaps show.
 
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use ifpdf_geometry::{Edge, Node, PageGeometry, Properties};
+use ifpdf_geometry::{Edge, Kind, Marked, Node, Object, PageGeometry, Properties};
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 
@@ -38,7 +38,7 @@ pub(crate) struct Pattern {
     pub(crate) corners: bool,
 }
 
-/// What the level of a line tells.
+/// What the level of a line or a fill tells.
 struct Level {
     /// The operands of `g` or of `rg`.
     color: Vec<f64>,
@@ -49,36 +49,66 @@ struct Level {
 pub(crate) struct Told {
     /// The colors, each once.
     pub(crate) colors: Vec<Vec<f64>>,
-    /// By the object of each line the place of its color, and its pattern where it is dashed.
-    pub(crate) lines: HashMap<u32, (usize, Option<Arc<Pattern>>)>,
+    /// By the object of each line and each fill the place of its color, and its pattern where it is
+    /// dashed.
+    pub(crate) objects: HashMap<u32, (usize, Option<Arc<Pattern>>)>,
+    /// The page has fills beside its ground.
+    pub(crate) fills: bool,
 }
 
-/// What the levels of a page tell; none where one of its strokes stands in no level of ours.
+/// The level of View's own that this one is.
+fn ours(level: &Marked) -> Option<Level> {
+    match &level.properties {
+        Properties::Named {
+            entry: Some(entry), ..
+        } if level.tag.as_deref() == Some(TAG) => read(entry),
+        _ => None,
+    }
+}
+
+/// The ground of the page: its first object where that is a filled path in no level of ours. A page
+/// with no ground may begin with a solid of the drawing.
+pub(crate) fn ground(geometry: &PageGeometry) -> Option<&Object> {
+    let first = geometry.objects().first()?;
+    let level = first
+        .marked
+        .and_then(|at| geometry.marked().get(at as usize));
+    let ground = first.kind == Kind::Path && first.fill.is_some() && level.and_then(ours).is_none();
+    ground.then_some(first)
+}
+
+/// What the levels of a page tell; none where one of its strokes, or of its fills but the ground,
+/// stands in no level of ours.
 pub(crate) fn told(geometry: &PageGeometry) -> Option<Told> {
-    let levels: Vec<Option<Level>> = (geometry.marked().iter())
-        .map(|level| match &level.properties {
-            Properties::Named {
-                entry: Some(entry), ..
-            } if level.tag.as_deref() == Some(TAG) => read(entry),
-            _ => None,
-        })
-        .collect();
+    let levels: Vec<Option<Level>> = geometry.marked().iter().map(ours).collect();
     if levels.iter().all(Option::is_none) {
         return None;
     }
     let mut places: HashMap<Vec<u64>, usize> = HashMap::new();
     let mut colors = Vec::new();
-    let mut lines = HashMap::new();
-    for object in geometry.objects().iter().filter(|o| o.stroke.is_some()) {
+    let mut objects = HashMap::new();
+    let mut fills = false;
+    let ground = ground(geometry).filter(|ground| ground.stroke.is_none());
+    for object in geometry.objects() {
+        let filled = object.fill.is_some();
+        let is_ground = ground.is_some_and(|ground| ground.index == object.index);
+        if is_ground || !(filled || object.stroke.is_some()) {
+            continue;
+        }
+        fills |= filled;
         let level = levels.get(object.marked? as usize)?.as_ref()?;
         let key = level.color.iter().map(|part| part.to_bits()).collect();
         let place = *places.entry(key).or_insert_with(|| {
             colors.push(level.color.clone());
             colors.len() - 1
         });
-        lines.insert(object.index, (place, level.pattern.clone()));
+        objects.insert(object.index, (place, level.pattern.clone()));
     }
-    Some(Told { colors, lines })
+    Some(Told {
+        colors,
+        objects,
+        fills,
+    })
 }
 
 /// A list as the page writes it: `/Color` with one number or three, `/Dash` for a dashed line,
@@ -289,7 +319,7 @@ impl Track {
     }
 }
 
-fn straight(a: [f64; 2], b: [f64; 2]) -> [[f64; 2]; 3] {
+pub(crate) fn straight(a: [f64; 2], b: [f64; 2]) -> [[f64; 2]; 3] {
     let third = |t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
     [third(1.0 / 3.0), third(2.0 / 3.0), b]
 }

@@ -2,21 +2,25 @@
 //! file it gives as a PDF of its real size, what it says of a drawing, and the background drawings are
 //! shown on: its command and its tab of the Settings window.
 
+use std::collections::HashMap;
+use std::mem::discriminant;
+
 use ifpdf_view_extension::{
     About, Answer, CommandDecl, Content, Declaration, Draft, ENDED, Effect, Failure, FormatDecl,
     Gives, Guest, Invocation, Level, Query, Reach, Remark, Request, Response, SettingsTabDecl,
-    Text,
+    Stopped, Text,
 };
 use ifpdf_view_shapes::ShapeError;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::line_types::{LISTS, Lists, lists};
+use crate::aside::{BOUNDS, Thing};
+use crate::line_types::LISTS;
 use crate::names::readable;
-use crate::page::{Background, Unpaged, page};
+use crate::page::{Background, Paged, Unpaged, page};
 use crate::unit::{self, Answer as Answered, UNIT};
-use crate::{By, DxfDrawing, DxfError, DxfNote, DxfUnit, read};
+use crate::{By, DxfDrawing, DxfError, DxfNote, DxfUnit, Passes, read};
 
 /// The extension's id, and its format's.
 const DXF: &str = "view.dxf";
@@ -26,6 +30,10 @@ const BACKGROUND: &str = "dxf.background";
 const LONGEST: u64 = 512 << 20;
 /// What one call of [`Reach::read`] and of [`Reach::give`] takes.
 const PART: usize = 16 << 20;
+/// The most notes of one kind that name a type or a block: the file chooses how many there are, up to
+/// one for each entity, and View shows [`ifpdf_view_extension::REMARKS_MAX`] remarks in all. Each kind
+/// has its own, so types passed over leave the blocks that are missing their place.
+const NAMED_MAX: usize = 1_000;
 
 /// The built-in extension `view.dxf`.
 pub fn guest() -> Box<dyn Guest> {
@@ -262,15 +270,21 @@ fn make(reach: &mut dyn Reach, length: u64, answer: Option<Answered>) -> Result<
             Unpaged::Stopped => ENDED,
         })
     };
-    let lists = lists(&drawing, unit, scale, background, LISTS, &stopped).map_err(unpaged)?;
-    let (pdf, lines) = page(&drawing, &paths, background, &lists, &stopped).map_err(unpaged)?;
-    for part in pdf.chunks(PART) {
+    let beside = drawing.beside(unit, scale, BOUNDS.steps, &stopped);
+    let beside = beside.ok_or_else(|| Failure::new(ENDED))?;
+    let size = (unit, scale);
+    let paged =
+        page(&drawing, &paths, beside, size, background, LISTS, &stopped).map_err(unpaged)?;
+    for part in paged.pdf.chunks(PART) {
         going()?;
         reach.give(part)?;
     }
+    let remarks = remarks(&drawing, answer, paged.undashed, &stopped);
+    let mut remarks = remarks.ok_or_else(|| Failure::new(ENDED))?;
+    remarks.extend(remarks_beside(&drawing, &paged));
     Ok(Response::Made {
-        remarks: remarks(&drawing, answer, lists == Lists::TooLarge),
-        about: (drawing.unit.is_none()).then(|| json!(unit::About::new(&lines, answer))),
+        remarks,
+        about: (drawing.unit.is_none()).then(|| json!(unit::About::new(&paged.lines, answer))),
     })
 }
 
@@ -285,12 +299,74 @@ fn unread(error: DxfError) -> Failure {
     }
 }
 
-/// What the person should know of the drawing. A line that is missing is an error, for what is
-/// measured may then be wrong; what never was a line is a warning; the rest is a note. `large`: its
-/// line types were too large to show. `answer`: by it the drawing, which names no unit, was made:
-/// nothing is left to check there.
-fn remarks(drawing: &DxfDrawing, answer: Option<Answered>, large: bool) -> Vec<Remark> {
-    let remark = |level, key: &str, args: &[(&str, String)]| Remark {
+/// What is not shown of the drawing and why, a row for each, of a kind with names the first
+/// [`NAMED_MAX`]: the notes another product reads count what stands beside the lines as skipped, but
+/// the page has it. They have a type as the file writes it. None: stopped.
+fn not_shown(drawing: &DxfDrawing, stopped: &Stopped) -> Option<Vec<DxfNote>> {
+    let forms = DxfNote::Skipped {
+        entity: "ATTDEF".to_string(),
+        count: drawing.aside.forms,
+    };
+    let kept = |note: &DxfNote| match note {
+        DxfNote::Skipped { entity, .. } => !matches!(
+            entity.to_ascii_uppercase().as_str(),
+            "DIMENSION" | "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF" | "SOLID" | "TRACE"
+        ),
+        _ => true,
+    };
+    let passes = Passes::new(stopped);
+    let mut out: Vec<DxfNote> = Vec::new();
+    // The place in `out` of a kind and the name it has, and how many names of a kind are there.
+    let mut places = HashMap::new();
+    let mut named = HashMap::new();
+    let notes = drawing.notes.iter().chain(&drawing.aside.notes);
+    let notes = notes.map(|note| (note, kept(note)));
+    for (note, kept) in notes.chain([(&forms, drawing.aside.forms > 0)]) {
+        if !passes.go_on() {
+            return None;
+        }
+        if !kept {
+            continue;
+        }
+        let kind = discriminant(note);
+        let name = match note {
+            DxfNote::Skipped { entity: name, .. }
+            | DxfNote::ExternalBlock(name)
+            | DxfNote::MissingBlock(name)
+            | DxfNote::BlockCycle(name) => Some(name.as_str()),
+            DxfNote::OffPlane(_)
+            | DxfNote::FitPointsOnly(_)
+            | DxfNote::BadSpline(_)
+            | DxfNote::PaperSpace(_)
+            | DxfNote::ZeroLength(_) => None,
+        };
+        if let Some(told) = places.get(&(kind, name)).and_then(|&at| out.get_mut(at)) {
+            match (told, note) {
+                (DxfNote::Skipped { count: n, .. }, DxfNote::Skipped { count: more, .. })
+                | (DxfNote::OffPlane(n), DxfNote::OffPlane(more))
+                | (DxfNote::FitPointsOnly(n), DxfNote::FitPointsOnly(more))
+                | (DxfNote::BadSpline(n), DxfNote::BadSpline(more))
+                | (DxfNote::PaperSpace(n), DxfNote::PaperSpace(more))
+                | (DxfNote::ZeroLength(n), DxfNote::ZeroLength(more)) => *n += more,
+                _ => {}
+            }
+            continue;
+        }
+        if name.is_some() {
+            let names = named.entry(kind).or_insert(0);
+            if *names >= NAMED_MAX {
+                continue;
+            }
+            *names += 1;
+        }
+        places.insert((kind, name), out.len());
+        out.push(note.clone());
+    }
+    Some(out)
+}
+
+fn remark(level: Level, key: &str, args: &[(&str, String)]) -> Remark {
+    Remark {
         level,
         text: Text::Message {
             key: format!("remark-dxf-{key}"),
@@ -300,7 +376,39 @@ fn remarks(drawing: &DxfDrawing, answer: Option<Answered>, large: bool) -> Vec<R
         },
         places: Vec::new(),
         asks: false,
-    };
+    }
+}
+
+/// What the person should know of the texts, dimensions and solids of the drawing and of its page,
+/// by the levels of [`remarks`].
+fn remarks_beside(drawing: &DxfDrawing, paged: &Paged) -> Vec<Remark> {
+    let aside = &drawing.aside;
+    let left_out = aside.left_out + paged.left_out.len();
+    let counted = [
+        (Level::Error, "dimensions", aside.without_picture),
+        (Level::Warning, "aside", left_out),
+        (Level::Warning, "letters-missing", aside.missing),
+    ];
+    let mut out: Vec<Remark> = (counted.iter())
+        .filter(|(.., n)| *n > 0)
+        .map(|(level, key, n)| remark(*level, key, &[("count", n.to_string())]))
+        .collect();
+    if paged.letters {
+        out.push(remark(Level::Note, "letters", &[]));
+    }
+    out
+}
+
+/// What the person should know of the drawing. A line that is missing is an error, for what is
+/// measured may then be wrong; what never was a line is a warning; the rest is a note. `large`: its
+/// line types were too large to show. `answer`: by it the drawing, which names no unit, was made:
+/// nothing is left to check there. None: stopped.
+fn remarks(
+    drawing: &DxfDrawing,
+    answer: Option<Answered>,
+    large: bool,
+    stopped: &Stopped,
+) -> Option<Vec<Remark>> {
     let count = |count: &usize| ("count", count.to_string());
     let named = |name: &String| ("name", readable(name));
     let mut out = Vec::new();
@@ -318,7 +426,7 @@ fn remarks(drawing: &DxfDrawing, answer: Option<Answered>, large: bool) -> Vec<R
         out.push(Remark { asks: true, ..told });
     }
     let mut splines = 0;
-    for note in &drawing.notes {
+    for note in &not_shown(drawing, stopped)? {
         out.push(match note {
             DxfNote::Skipped { entity, count: n } => {
                 let args = [("entity", entity.clone()), count(n)];
@@ -342,10 +450,14 @@ fn remarks(drawing: &DxfDrawing, answer: Option<Answered>, large: bool) -> Vec<R
     if drawing.by_byte {
         out.push(remark(Level::Note, "names", &[]));
     }
-    // Of the lines on the page alone.
+    // Of the lines on the page alone, those of a dimension among them.
     let mut unread = vec![false; drawing.unread.len()];
     let mut symbols = false;
-    for path in drawing.drawn() {
+    let beside = (drawing.aside.things.iter()).filter_map(|(_, thing)| match thing {
+        Thing::Line(path) => Some(path),
+        _ => None,
+    });
+    for path in drawing.drawn().chain(beside) {
         match path.dashed.by {
             By::Solid => {}
             By::Type(at) => symbols |= drawing.line_types.get(at).is_some_and(|t| t.symbols),
@@ -365,7 +477,7 @@ fn remarks(drawing: &DxfDrawing, answer: Option<Answered>, large: bool) -> Vec<R
     if large {
         out.push(remark(Level::Note, "types-large", &[]));
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -373,9 +485,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use ifpdf_view_extension::Stopped;
-
     use super::*;
+    use crate::aside::Bounds;
     use crate::read_dxf;
 
     /// The file of `text`, its pairs written `code value` between commas.
@@ -390,6 +501,11 @@ mod tests {
     /// The drawing of [`written`].
     fn drawn(text: &str) -> DxfDrawing {
         read_dxf(written(text).as_bytes()).expect("a drawing")
+    }
+
+    /// The remarks of [`remarks`] with no answer and no stop.
+    fn told(drawing: &DxfDrawing, large: bool) -> Vec<Remark> {
+        remarks(drawing, None, large, &Stopped::never()).expect("not stopped")
     }
 
     /// A stop set from its look `from` on, and the count of its looks.
@@ -429,7 +545,7 @@ mod tests {
 
     /// Whichever look sees the stop, the reading, the paths and the making end by it, and nothing cut
     /// short passes for a drawing. A file for each loop that may be long: comments, an array, the
-    /// steps of a polyline, the pieces of a spline.
+    /// steps of a polyline, the pieces of a spline, what a dimension holds and does not show.
     #[test]
     fn a_stop_ends_the_making() {
         let entities = |blocks: &str, entities: &str| {
@@ -456,11 +572,20 @@ mod tests {
             &format!("0 SPLINE,8 0,70 8,71 2,{knots}{points}"),
             "70 8,71 1",
         );
+        let hidden = "0 ATTRIB,8 0,10 0,20 0,40 1,1 A,70 1,".repeat(100);
+        let hidden = entities(
+            &format!(
+                "0 BLOCK,2 B,70 0,{hidden}0 ENDBLK,\
+                 0 BLOCK,2 D,70 1,0 INSERT,8 0,2 B,70 100,71 1,44 2,45 2,0 ENDBLK,"
+            ),
+            "0 DIMENSION,8 0,2 D,",
+        );
         for (name, file, reading, making) in [
             ("comments", &comments, 20, 0),
             ("array", &array(line, "70 100,71 50"), 9, 0),
             ("polyline", &array(&polyline, "70 16,71 1"), 4, 4),
             ("spline", &spline, 15, 15),
+            ("hidden", &hidden, 9, 0),
         ] {
             let read = |stopped: &Stopped| read::read_until(file.as_bytes(), stopped);
             let (never, looks) = stop(usize::MAX);
@@ -511,6 +636,236 @@ mod tests {
         }
     }
 
+    /// Whatever a text or a dimension holds, the drawing opens with its line, and what is not shown is
+    /// counted. With small bounds, the dimension after the one that reaches them is counted too, though
+    /// it is sound; a walk without end would meet the stop.
+    #[test]
+    fn a_text_refuses_no_drawing() {
+        let line = "0 LINE,8 0,10 0,20 0,11 9,21 0,";
+        let file = |blocks: &str, entities: &str| {
+            written(&format!(
+                "0 SECTION,2 BLOCKS,0 BLOCK,2 D,70 1,{line}0 ENDBLK,{blocks}0 ENDSEC,\
+                 0 SECTION,2 ENTITIES,{line}{entities}0 ENDSEC,0 EOF"
+            ))
+        };
+        // How many things the rows tell as not shown, and whether there are letters on the page.
+        let shown = |file: &str, bounds: Bounds, stopped: &Stopped| {
+            let drawing = read::read_within(file.as_bytes(), stopped, bounds)?;
+            let (unit, scale) = (DxfUnit::Millimeters, 1.0);
+            let paths = drawing.paths_until(unit, scale, stopped);
+            let paths = paths.expect("in range").ok_or(DxfError::Stopped)?;
+            let beside = drawing.beside(unit, scale, bounds.steps, stopped);
+            let beside = beside.ok_or(DxfError::Stopped)?;
+            let size = (unit, scale);
+            let paged = page(
+                &drawing,
+                &paths,
+                beside,
+                size,
+                Background::Black,
+                LISTS,
+                stopped,
+            );
+            let paged = paged.ok().ok_or(DxfError::Stopped)?;
+            let counts = |wanted: &str| {
+                (remarks_beside(&drawing, &paged).into_iter())
+                    .find_map(|row| match row.text {
+                        Text::Message { key, args } if key == wanted => args.into_iter().next(),
+                        _ => None,
+                    })
+                    .map_or(0, |(_, n)| n.parse::<usize>().expect("a count"))
+            };
+            let b = &paged.lines;
+            let (w, h) = (b.x1 - b.x0, b.y1 - b.y0);
+            assert!(
+                (w * 25.4 / 72.0 - 9.0).abs() < 0.001 && h < 0.001,
+                "the line"
+            );
+            Ok::<_, DxfError>((counts("remark-dxf-aside"), paged.letters))
+        };
+        let text = |point: &str, more: &str| format!("0 TEXT,8 0,{point},20 0,{more},1 A,");
+        let long = "x".repeat(300);
+        let inserted = format!(
+            "0 BLOCK,2 B,70 0,{}0 INSERT,8 0,2 B,0 ENDBLK,",
+            text("10 0", "40 1")
+        );
+        let never = stop(usize::MAX).0;
+        for (blocks, entities, expected) in [
+            ("", text("10 0", "40 x"), (1, false)),
+            ("", text("10 inf", "40 1"), (1, false)),
+            ("", text("10 0", &format!("40 1,7 {long}")), (1, false)),
+            ("", text("10 1e12", "40 1"), (1, false)),
+            (&*inserted, "0 INSERT,8 0,2 B,".to_string(), (0, true)),
+        ] {
+            let file = file(blocks, &entities);
+            assert_eq!(shown(&file, BOUNDS, &never), Ok(expected), "{entities:.60}");
+        }
+
+        // The layout looks at the stop too: letters enough for a look of its own.
+        let letters = "A".repeat(4096);
+        let of = |letters: &str| file("", &format!("0 MTEXT,8 0,10 0,20 0,40 1,1 {letters},"));
+        let looks_of = |file: &str| {
+            let (never, looks) = stop(usize::MAX);
+            assert_eq!(shown(file, BOUNDS, &never), Ok((0, true)));
+            looks.load(Ordering::Relaxed)
+        };
+        let (few, many) = (looks_of(&of("A")), looks_of(&of(&letters)));
+        assert!(many >= few + 4, "{many} looks, {few} of a letter");
+        for k in 1..=many {
+            assert_eq!(
+                shown(&of(&letters), BOUNDS, &stop(k).0),
+                Err(DxfError::Stopped),
+                "look {k}"
+            );
+        }
+
+        let small = Bounds {
+            looked: 5_000,
+            steps: 1_000,
+            characters: 1_000,
+            letters: 100,
+        };
+        let mut chain = String::new();
+        for k in 0..16 {
+            chain += &format!("0 BLOCK,2 K{k},70 0,");
+            match k {
+                15 => chain += "0 POINT,8 0,10 0,20 0,",
+                _ => chain += &format!("0 INSERT,8 0,2 K{},", k + 1).repeat(100),
+            }
+            chain += "0 ENDBLK,";
+        }
+        let cells = "0 BLOCK,2 E,70 0,0 ENDBLK,\
+                     0 BLOCK,2 A,70 0,0 INSERT,8 0,2 E,70 32767,71 32767,44 1,45 1,0 ENDBLK,";
+        // What shows nothing in a dimension, by itself under the bound and in 40 cells over it.
+        let repeated = |entity: &str| {
+            format!(
+                "0 BLOCK,2 B,70 0,{}0 ENDBLK,\
+                 0 BLOCK,2 A,70 0,0 INSERT,8 0,2 B,70 40,71 1,44 1,45 1,0 ENDBLK,",
+                entity.repeat(200)
+            )
+        };
+        let hidden = repeated("0 ATTRIB,8 0,10 0,20 0,40 1,1 A,70 1,");
+        let forms = repeated("0 ATTDEF,8 0,10 0,20 0,40 1,1 A,2 T,70 0,");
+        let codes = "\\L\\l".repeat(300);
+        let many = "A".repeat(200);
+        for (name, blocks, entities) in [
+            (
+                "letters",
+                "",
+                format!("0 MTEXT,8 0,10 0,20 0,40 1,1 {many},"),
+            ),
+            (
+                "codes",
+                "",
+                format!("0 MTEXT,8 0,10 0,20 0,40 1,1 {codes},"),
+            ),
+            ("blocks", &*chain, "0 DIMENSION,8 0,2 K0,".to_string()),
+            ("cells", cells, "0 DIMENSION,8 0,2 A,".to_string()),
+            ("hidden", &*hidden, "0 DIMENSION,8 0,2 A,".to_string()),
+            ("forms", &*forms, "0 DIMENSION,8 0,2 A,".to_string()),
+        ] {
+            let file = file(blocks, &(entities + "0 DIMENSION,8 0,2 D,"));
+            let found = shown(&file, small, &stop(1_000).0);
+            assert_eq!(found, Ok((2, false)), "{name}");
+        }
+        // Within the bounds a dimension alone is there.
+        let sound = file("", "0 DIMENSION,8 0,2 D,");
+        assert_eq!(shown(&sound, small, &never), Ok((0, false)));
+    }
+
+    /// What a drawing and the pictures of its dimensions do not show has one row, in the order met.
+    #[test]
+    fn what_is_not_shown_is_told_once() {
+        let circle = "0 CIRCLE,8 0,10 0,20 0,40 5,210 1,220 0,230 0,";
+        let drawing = drawn(&format!(
+            "0 SECTION,2 BLOCKS,0 BLOCK,2 D,70 1,0 WIPEOUT,8 0,0 LEADER,8 0,0 HATCH,8 0,{circle}\
+             0 INSERT,8 0,2 M,0 INSERT,8 0,2 N,0 ENDBLK,0 ENDSEC,\
+             0 SECTION,2 ENTITIES,0 HATCH,8 0,0 LEADER,8 0,0 HATCH,8 0,{circle}0 INSERT,8 0,2 M,\
+             0 ATTDEF,8 0,10 0,20 0,40 1,1 A,2 T,70 0,0 TEXT,8 0,10 0,20 0,40 1,1 A,\
+             0 DIMENSION,8 0,2 D,0 ENDSEC,0 EOF"
+        ));
+        let skipped = |entity: &str, count| DxfNote::Skipped {
+            entity: entity.to_string(),
+            count,
+        };
+        let expected = [
+            skipped("HATCH", 3),
+            skipped("LEADER", 2),
+            DxfNote::OffPlane(2),
+            DxfNote::MissingBlock("M".to_string()),
+            skipped("WIPEOUT", 1),
+            DxfNote::MissingBlock("N".to_string()),
+            skipped("ATTDEF", 1),
+        ];
+        let found = not_shown(&drawing, &Stopped::never());
+        assert_eq!(found.as_deref(), Some(&expected[..]));
+    }
+
+    /// Of names without number, of types and of blocks, each kind has the first of its own, a type
+    /// among them is counted to the end, and the stop is looked at among them.
+    #[test]
+    fn names_without_number_are_bounded() {
+        let all =
+            |one: &dyn Fn(usize) -> String| -> String { (0..NAMED_MAX + 500).map(one).collect() };
+        let blocks = all(&|i| {
+            format!(
+                "0 BLOCK,2 E{i},70 4,0 ENDBLK,0 BLOCK,2 C{i},70 0,0 INSERT,8 0,2 C{i},0 ENDBLK,"
+            )
+        });
+        let entities = all(&|i| {
+            format!("0 X{i},8 0,0 INSERT,8 0,2 E{i},0 INSERT,8 0,2 M{i},0 INSERT,8 0,2 C{i},")
+        });
+        let file = written(&format!(
+            "0 SECTION,2 BLOCKS,{blocks}0 BLOCK,2 D,70 1,0 X0,8 0,0 Y,8 0,0 ENDBLK,0 ENDSEC,\
+             0 SECTION,2 ENTITIES,0 LINE,8 0,10 0,20 0,11 9,21 0,{entities}\
+             0 CIRCLE,8 0,10 0,20 0,40 5,210 1,220 0,230 0,0 DIMENSION,8 0,2 D,0 ENDSEC,0 EOF"
+        ));
+        let first = |one: &dyn Fn(String) -> DxfNote, letter: &str| -> Vec<DxfNote> {
+            (0..NAMED_MAX)
+                .map(|i| one(format!("{letter}{i}")))
+                .collect()
+        };
+        let skipped = |entity: String| DxfNote::Skipped {
+            count: if entity == "X0" { 2 } else { 1 },
+            entity,
+        };
+        let drawing = read_dxf(file.as_bytes()).expect("a drawing");
+        let found = not_shown(&drawing, &Stopped::never()).expect("not stopped");
+        for (kind, expected) in [
+            ("types", first(&skipped, "X")),
+            ("external", first(&DxfNote::ExternalBlock, "E")),
+            ("missing", first(&DxfNote::MissingBlock, "M")),
+            ("cycle", first(&DxfNote::BlockCycle, "C")),
+            ("off the plane", vec![DxfNote::OffPlane(1)]),
+        ] {
+            let of = |note: &&DxfNote| {
+                (expected.first()).is_some_and(|e| discriminant(e) == discriminant(*note))
+            };
+            let found: Vec<&DxfNote> = found.iter().filter(of).collect();
+            assert!(
+                found.iter().copied().eq(&expected),
+                "{kind}: {}",
+                found.len()
+            );
+        }
+
+        // The last look is among the notes, once the page is given.
+        let made = |stopped: Stopped| {
+            let mut making = Making {
+                file: file.as_bytes(),
+                stopped,
+                given: Vec::new(),
+            };
+            let result = make(&mut making, file.len() as u64, None);
+            (result, making.given.len())
+        };
+        let (never, looks) = stop(usize::MAX);
+        made(never).0.expect("a page");
+        let (result, given) = made(stop(looks.load(Ordering::Relaxed)).0);
+        assert_eq!(result.expect_err("ended"), Failure::new(ENDED));
+        assert!(given > 0, "ended before the notes");
+    }
+
     /// the scale of a drawing with no unit reaches its dashes, not its lines alone.
     #[test]
     fn dashes_follow_the_scale() {
@@ -554,7 +909,7 @@ mod tests {
                  0 ENDTAB,0 TABLE,2 LAYER,0 LAYER,2 A,70 0,62 7,6 {layer_type},0 ENDTAB,\
                  0 ENDSEC,0 SECTION,2 ENTITIES,{lines},0 ENDSEC,0 EOF"
             );
-            (remarks(&drawn(&text), None, large).into_iter())
+            (self::told(&drawn(&text), large).into_iter())
                 .filter_map(|remark| match remark.text {
                     Text::Message { key, args } if key.contains("-type") => {
                         let args = args.into_iter().map(|(_, value)| format!(" {value}"));
@@ -611,7 +966,7 @@ mod tests {
                 let file = written(&text);
                 let parts: Vec<&[u8]> = file.as_bytes().split(|&b| b == b'#').collect();
                 let drawing = read_dxf(&parts.join(bytes)).expect("a drawing");
-                let found = (remarks(&drawing, None, false).iter()).any(|remark| {
+                let found = (self::told(&drawing, false).iter()).any(|remark| {
                     matches!(&remark.text, Text::Message { key, .. } if key == "remark-dxf-names")
                 });
                 assert_eq!(found, told, "{page} {bytes:X?} {text}");
@@ -623,7 +978,7 @@ mod tests {
     #[test]
     fn a_remark_has_the_name_as_it_is_read() {
         let drawing = drawn(r"0 SECTION,2 ENTITIES,0 INSERT,8 0,2 \U+0416,0 ENDSEC,0 EOF");
-        let names: Vec<_> = (remarks(&drawing, None, false).into_iter())
+        let names: Vec<_> = (told(&drawing, false).into_iter())
             .filter_map(|remark| match remark.text {
                 Text::Message { key, args } if key == "remark-dxf-missing" => Some(args),
                 _ => None,
