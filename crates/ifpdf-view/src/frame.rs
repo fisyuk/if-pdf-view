@@ -29,7 +29,7 @@ use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
     Chord, Content, DRAWER_WIDTH, Graph, HELP_SHOW, Hands, INK_PICKER, Invocation, Key, KeyEvent,
     MARK_PICKER, Mods, Navigator, NavigatorAct, PAGE_GO, PanelPicture, PanelRows, SECTION_FOLD,
-    SECTION_FULL, SIDE_WIDTH, SUBSTRATE_PICKER, SettingNote, Takes, Texts, Thumbnails,
+    SECTION_FULL, SIDE_WIDTH, SUBSTRATE_PICKER, SettingNote, Shortcuts, Takes, Texts, Thumbnails,
     ToolbarPlace, WINDOW_SECTION, WINDOW_WIDTH, ZOOM_SET,
 };
 use masonry::accesskit::{Action, ActionRequest, Node, Role, TreeId};
@@ -818,6 +818,7 @@ fn key(id: &str) -> ifpdf_view_commands::TextKey {
 /// What the toolbar is made of.
 fn toolbar_items(
     entries: &[(ToolbarPlace, ToolbarEntry)],
+    keys: &Shortcuts,
     platform: Platform,
     bound: &mut Vec<(Part, WidgetId, Bound)>,
 ) -> Vec<toolbar::Item> {
@@ -829,7 +830,7 @@ fn toolbar_items(
             ToolbarEntry::Page => toolbar::Item::page(*place),
             ToolbarEntry::Count(count) => toolbar::Item::count(*place, count),
             ToolbarEntry::Units(units) => {
-                let field = units_field(units, platform);
+                let field = units_field(units, keys, platform);
                 bound.push((Part::Toolbar, field.id(), Bound::Split(units.run.clone())));
                 toolbar::Item::units(*place, field.erased())
             }
@@ -862,12 +863,12 @@ fn toolbar_items(
 }
 
 /// The toolbar's units, on the zoom field's line; the tooltip stands where the buttons' do.
-fn units_field(units: &UnitsShown, platform: Platform) -> NewWidget<ZoomField> {
+fn units_field(units: &UnitsShown, keys: &Shortcuts, platform: Platform) -> NewWidget<ZoomField> {
     use crate::widgets::zoom_field::HEIGHT;
     let top = (TOOLBAR - HEIGHT) / 2.0;
     let buttons = Rect::new(0.0, 4.0 - top, 0.0, TOOLBAR - 4.0 - top);
     let names = [&units.name, &units.list_name, &units.tooltip].map(String::as_str);
-    let rows = bar_rows(&units.list, platform);
+    let rows = bar_rows(&units.list, keys, platform);
     let field = ZoomField::split(names, &units.faces, units.shown, rows, buttons);
     NewWidget::new(field).with_props(Padding::top(top.px()))
 }
@@ -1345,25 +1346,29 @@ pub(crate) fn refresh(
     if held == Some(Part::Sections) && state.typed.get() {
         rebind(texts, last.as_ref(), shown, state);
     }
-    if state.platform == Platform::Linux && changed(&|last| last.menus != shown.menus) {
-        let menus = bar_menus(&shown.menus, state.platform);
+    // A chord stays the same key under another layout, and its name does not.
+    let renamed = changed(&|last| last.keys != shown.keys);
+    let keys = &shown.keys.0;
+    if state.platform == Platform::Linux && (renamed || changed(&|last| last.menus != shown.menus))
+    {
+        let menus = bar_menus(&shown.menus, keys, state.platform);
         state.letters = menus.iter().map(|menu| menu.letter).collect();
         tree.edit(MENUS, |mut bar| MenuBar::set_menus(&mut bar, menus));
         if last.is_none() {
             tree.focus_fallback(MENUS);
         }
     }
-    if held != Some(Part::Toolbar) && changed(&|last| last.toolbar != shown.toolbar) {
+    if held != Some(Part::Toolbar) && (renamed || changed(&|last| last.toolbar != shown.toolbar)) {
         state.bound.retain(|(part, _, _)| *part != Part::Toolbar);
-        let items = toolbar_items(&shown.toolbar, state.platform, &mut state.bound);
+        let items = toolbar_items(&shown.toolbar, keys, state.platform, &mut state.bound);
         tree.edit(TOOLBAR_ROW, |mut toolbar| Toolbar::set(&mut toolbar, items));
     }
-    if changed(&|last| last.zoom != shown.zoom) {
+    if renamed || changed(&|last| last.zoom != shown.zoom) {
         let text = last
             .as_ref()
             .is_none_or(|last| last.zoom.text != shown.zoom.text)
             .then(|| shown.zoom.text.clone());
-        let rows = bar_rows(&shown.zoom.list, state.platform);
+        let rows = bar_rows(&shown.zoom.list, keys, state.platform);
         tree.edit(ZOOM, |mut field| {
             if let Some(text) = text {
                 ZoomField::set_text(&mut field, &text);
@@ -3133,10 +3138,10 @@ fn drag_key(state: &FrameState, event: &KeyboardEvent) -> Option<(Chord, KeyEven
 
 /// The chord a field in use gives away in every window: a key down with Primary or Control held (on
 /// macOS a person's own chord may have Control alone, and no menu item carries it), a character key, a chord the registry or a tool binds (`bound`), its character not a, c, v, x or z (the text
-/// area's select all, copy, cut, the window's paste; on AZERTY the physical Q and W type a and z).
-/// With Shift, a is given away too. The chord is by physical key ([`crate::keys::of`]), and so is
-/// the undo's, under a layout of another alphabet: it never runs a command of the page from a
-/// field. What stays and types nothing is dropped after ([`crate::keys::types_nothing`]).
+/// area's select all, copy, cut, the window's paste).
+/// With Shift, a is given away too. The chord is by the key's sign ([`crate::keys::Presses::own`]),
+/// under a layout of another alphabet by its place, and so is the undo's: it never runs a command of
+/// the page from a field. What stays and types nothing is dropped after ([`crate::keys::types_nothing`]).
 pub(crate) fn field_chord(
     event: &KeyboardEvent,
     bound: impl Fn(Chord) -> bool,
@@ -3683,11 +3688,12 @@ pub(crate) mod tests {
     use crate::app::LEAST;
     use crate::app::own::{Echo, Frame, Told};
     use crate::content::Bound;
-    use crate::menu::{Item, Platform, chord_text, model, plain_title};
+    use crate::menu::{Item, Platform, model, plain_title};
     use crate::picker::{Form, Model, PickerInput};
     use crate::platform::system::{private_bytes, resident_bytes};
     use crate::renderer::{DrawnBy, Processor, WindowRenderer, composed};
     use crate::shell::{Input, PanelShown, Shell, ToolbarEntry};
+    use crate::testing::chord_text;
     use crate::testing::{self, Bench, apply, data, press, pump, rect, round};
     use crate::view::tests::{File, Stub, three_pages};
     use crate::view::{self, Tree};
@@ -4651,6 +4657,16 @@ pub(crate) mod tests {
         run(&mut bench, "app.language", json!({ "language": "en" }));
         chord(&mut bench, Code::KeyW, "z", alt);
         assert_eq!(open_menu(&bench), None);
+
+        // Another layout renames the keys of a bar already made: its chords are the same.
+        bench
+            .shell
+            .set_layout(testing::layout_of(testing::GERMAN, testing::GERMAN));
+        pump(&mut bench);
+        chord(&mut bench, Code::KeyV, "v", alt);
+        let list = bench.harness.render_root().get_subwindow_root(1).id();
+        let rows = labels_under(&bench, list);
+        assert!(rows.contains(&"Ctrl++".to_string()), "{rows:?}");
     }
 
     /// The Window menu with three open windows, one of a long name, in both languages.

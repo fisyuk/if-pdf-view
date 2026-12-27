@@ -12,7 +12,8 @@ use serde_json::{Map, Value, json};
 
 use crate::arrangement::{TOOL_PICK, WINDOW_SIDE, WINDOW_TOOLBAR};
 use crate::extension::{Invocation, Registrar};
-use crate::keys::{Chord, Key, Mods, Platform};
+use crate::keys::{Chord, Key, Mods, Platform, chord_text};
+use crate::layout::Layout;
 use crate::registry::{MenuId, Registry, Spec};
 use crate::session::quality::CHECK_PICK;
 use crate::session::settings::APP_SETTINGS;
@@ -318,13 +319,16 @@ fn types(key: Key) -> bool {
                 | Key::Comma
                 | Key::Period
                 | Key::Slash
+                | Key::Semicolon
+                | Key::Quote
+                | Key::Backslash
                 | Key::Space
         )
 }
 
 /// Why nobody's own keys may be `chord` on `platform`, whatever the row; the chords the rows
 /// declare are not asked.
-fn never(chord: Chord, platform: Platform) -> Option<Refusal> {
+fn never(chord: Chord, platform: Platform, layout: &Layout) -> Option<Refusal> {
     let Chord { mods, key } = chord;
     let mac = platform == Platform::MacOs;
     match key {
@@ -356,7 +360,9 @@ fn never(chord: Chord, platform: Platform) -> Option<Refusal> {
         return Some(Refusal::Editing);
     }
     if mac {
-        return OF_MACOS.contains(&chord).then_some(Refusal::System);
+        // Where another key stands for the chord's own, the system's chord is not on it.
+        let system = OF_MACOS.contains(&chord) && layout.is_own(chord);
+        return system.then_some(Refusal::System);
     }
     if mods.control {
         return Some(Refusal::System);
@@ -544,10 +550,12 @@ impl ShortcutRow {
 }
 
 /// The map in effect: what each chord runs and each row's keys. Made anew when the set, the rows,
-/// the system or what is offered changes, never on a key press.
+/// the system, the keyboard layout or what is offered changes, never on a key press. Its chords are
+/// keys by their signs; a set stores the places ([`Layout`]).
 #[derive(Clone, Debug)]
 pub struct Shortcuts {
     platform: Platform,
+    layout: Layout,
     declared: Arc<Declared>,
     rows: Vec<ShortcutRow>,
     by_chord: HashMap<Chord, (usize, Invocation)>,
@@ -556,32 +564,42 @@ pub struct Shortcuts {
 impl Default for Shortcuts {
     /// No rows: a session given none.
     fn default() -> Shortcuts {
-        Shortcuts::made(&Arc::default(), |_| true, Platform::current(), &[])
+        Shortcuts::made(
+            &Arc::default(),
+            |_| true,
+            Platform::current(),
+            &Layout::default(),
+            &[],
+        )
     }
 }
 
 impl PartialEq for Shortcuts {
-    /// The same rows with the same keys: the rest follows from them.
+    /// The same rows with the same keys, of the same names: the rest follows from them.
     fn eq(&self, other: &Shortcuts) -> bool {
         self.platform == other.platform
+            && self.layout == other.layout
             && self.rows == other.rows
             && self.declared == other.declared
     }
 }
 
 impl Shortcuts {
-    /// Standard's keys of what `offer` lists, with no session: the help's pages for a site.
+    /// Standard's keys of what `offer` lists on the US layout, with no session: the help's pages for
+    /// a site.
     pub fn standard(registrar: &Registrar, offer: &Offer, platform: Platform) -> Shortcuts {
         let declared = Arc::new(Declared::of(registrar));
-        Shortcuts::made(&declared, |id| offer.lists(id), platform, &[])
+        let layout = Layout::default();
+        Shortcuts::made(&declared, |id| offer.lists(id), platform, &layout, &[])
     }
 
-    /// The map of the rows `offered`, `own` over Standard's: of two own alike the later wins, and
+    /// The map of the rows `offered`, `own`, as a set stores them, over Standard's: of two own alike the later wins, and
     /// a row whose Standard's keys an own one holds is left without.
     pub(crate) fn made(
         declared: &Arc<Declared>,
         offered: impl Fn(&str) -> bool,
         platform: Platform,
+        layout: &Layout,
         own: &[OwnKeys],
     ) -> Shortcuts {
         let all = declared.rows(platform);
@@ -598,7 +616,8 @@ impl Shortcuts {
             .collect();
         let mut by_chord = HashMap::new();
         for entry in own.iter().rev() {
-            let refused = (entry.keys).and_then(|chord| refused(all, &entry.row, chord, platform));
+            let refused = (entry.keys)
+                .and_then(|place| refused_stored(all, &entry.row, place, platform, layout));
             let at = (rows.iter())
                 .position(|row| row.id == entry.row && row.fixed.is_none() && row.own.is_none());
             let (Some(at), None) = (at, refused) else {
@@ -607,8 +626,9 @@ impl Shortcuts {
             let Some(row) = rows.get_mut(at) else {
                 continue;
             };
-            row.own = Some(entry.keys);
-            if let Some(chord) = entry.keys
+            let keys = entry.keys.map(|place| layout.key(place));
+            row.own = Some(keys);
+            if let Some(chord) = keys
                 && !by_chord.contains_key(&chord)
             {
                 row.keys = Some(chord);
@@ -626,6 +646,7 @@ impl Shortcuts {
         }
         Shortcuts {
             platform,
+            layout: layout.clone(),
             declared: Arc::clone(declared),
             rows,
             by_chord,
@@ -635,6 +656,21 @@ impl Shortcuts {
     /// The system whose map it is.
     pub fn platform(&self) -> Platform {
         self.platform
+    }
+
+    /// The keyboard layout its keys are read by.
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// The text of a chord as the menus of `platform` show it, the key by the sign it types.
+    pub fn chord_text(&self, chord: Chord, platform: Platform) -> String {
+        chord_text(chord, platform, &self.layout)
+    }
+
+    /// The text of a key alone, as [`Shortcuts::chord_text`].
+    pub fn key_text(&self, key: Key, platform: Platform) -> String {
+        self.chord_text(Chord::new(Mods::NONE, key), platform)
     }
 
     /// The rows, in the list's order.
@@ -651,7 +687,10 @@ impl Shortcuts {
     pub(crate) fn may_hold(&self, own: &OwnKeys) -> bool {
         (self.declared.rows(self.platform).iter())
             .any(|row| row.id == own.row && row.fixed.is_none())
-            && (own.keys).is_none_or(|chord| self.refusal(&own.row, chord).is_none())
+            && (own.keys).is_none_or(|place| {
+                let all = self.declared.rows(self.platform);
+                refused_stored(all, &own.row, place, self.platform, &self.layout).is_none()
+            })
     }
 
     /// What a chord runs: a command with its settings, `tool.pick`, `check.pick`.
@@ -690,7 +729,8 @@ impl Shortcuts {
 
     /// Why `row` cannot be given `chord`; none: it can.
     pub fn refusal(&self, row: &RowId, chord: Chord) -> Option<Refusal> {
-        refused(self.declared.rows(self.platform), row, chord, self.platform)
+        let all = self.declared.rows(self.platform);
+        refused(all, row, chord, self.platform, &self.layout)
     }
 
     /// The other row that holds `chord`.
@@ -767,6 +807,7 @@ fn refused(
     row: &RowId,
     chord: Chord,
     platform: Platform,
+    layout: &Layout,
 ) -> Option<Refusal> {
     let of_row = declared.iter().find(|one| one.id == *row);
     let fixed = of_row.and_then(|one| one.fixed).or_else(|| {
@@ -777,8 +818,23 @@ fn refused(
     }
     match declared.iter().any(|one| one.standard == Some(chord)) {
         true => None,
-        false => never(chord, platform),
+        false => never(chord, platform, layout),
     }
+}
+
+/// Why keys stored at `place` do not act: as [`refused`] by the key that lies there now. One that
+/// edits text there is left out only where its place is refused on the US layout too: what worked
+/// goes on, and what [`Shortcuts::give`] took is read again.
+fn refused_stored(
+    declared: &[DeclaredRow],
+    row: &RowId,
+    place: Chord,
+    platform: Platform,
+    layout: &Layout,
+) -> Option<Refusal> {
+    let why = refused(declared, row, layout.key(place), platform, layout)?;
+    let by_place = || refused(declared, row, place, platform, &Layout::default());
+    (why != Refusal::Editing || by_place().is_some()).then_some(why)
 }
 
 #[cfg(test)]

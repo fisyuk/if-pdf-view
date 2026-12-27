@@ -1,14 +1,15 @@
-//! Keys of the toolkit to View's chords: by physical key, named by its place
-//! on the US layout, so a chord is the same under any layout. Primary is Command on macOS and
-//! Control elsewhere.
+//! Keys of the toolkit to View's chords:
+//! a key by the letter or the sign it types, under a layout of another alphabet by its place on the
+//! US one. Primary is Command on macOS and Control elsewhere.
 
-use ifpdf_view_commands::{Chord, Key, KeyEvent, Mods};
+use ifpdf_view_commands::{Chord, Key, KeyEvent, Layout, Mods};
 use masonry::app::RenderRoot;
 #[cfg(any(target_os = "macos", test))]
 use masonry::core::TextEvent;
 use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
 use masonry::core::{KeyboardEvent, Modifiers};
 use masonry::widgets::TextArea;
+use masonry_winit::winit::keyboard::KeyCode;
 
 /// The chord and the tool's key event of a key press; `None` for a release or a key View does
 /// not name.
@@ -25,6 +26,56 @@ pub(crate) fn of(event: &KeyboardEvent) -> Option<(Chord, KeyEvent)> {
     Some((Chord::new(mods, key), KeyEvent { key, mods, text }))
 }
 
+/// The keys a layout moves ([`Layout::keys`]), each with the names winit and the toolkit give its
+/// place: one table for the presses, for the three readings of the layout and for the bench.
+pub(crate) const PLACES: [(Key, KeyCode, Code); 36] = [
+    (Key::Q, KeyCode::KeyQ, Code::KeyQ),
+    (Key::W, KeyCode::KeyW, Code::KeyW),
+    (Key::E, KeyCode::KeyE, Code::KeyE),
+    (Key::R, KeyCode::KeyR, Code::KeyR),
+    (Key::T, KeyCode::KeyT, Code::KeyT),
+    (Key::Y, KeyCode::KeyY, Code::KeyY),
+    (Key::U, KeyCode::KeyU, Code::KeyU),
+    (Key::I, KeyCode::KeyI, Code::KeyI),
+    (Key::O, KeyCode::KeyO, Code::KeyO),
+    (Key::P, KeyCode::KeyP, Code::KeyP),
+    (Key::A, KeyCode::KeyA, Code::KeyA),
+    (Key::S, KeyCode::KeyS, Code::KeyS),
+    (Key::D, KeyCode::KeyD, Code::KeyD),
+    (Key::F, KeyCode::KeyF, Code::KeyF),
+    (Key::G, KeyCode::KeyG, Code::KeyG),
+    (Key::H, KeyCode::KeyH, Code::KeyH),
+    (Key::J, KeyCode::KeyJ, Code::KeyJ),
+    (Key::K, KeyCode::KeyK, Code::KeyK),
+    (Key::L, KeyCode::KeyL, Code::KeyL),
+    (Key::Z, KeyCode::KeyZ, Code::KeyZ),
+    (Key::X, KeyCode::KeyX, Code::KeyX),
+    (Key::C, KeyCode::KeyC, Code::KeyC),
+    (Key::V, KeyCode::KeyV, Code::KeyV),
+    (Key::B, KeyCode::KeyB, Code::KeyB),
+    (Key::N, KeyCode::KeyN, Code::KeyN),
+    (Key::M, KeyCode::KeyM, Code::KeyM),
+    (Key::Minus, KeyCode::Minus, Code::Minus),
+    (Key::Equal, KeyCode::Equal, Code::Equal),
+    (Key::BracketLeft, KeyCode::BracketLeft, Code::BracketLeft),
+    (Key::BracketRight, KeyCode::BracketRight, Code::BracketRight),
+    (Key::Comma, KeyCode::Comma, Code::Comma),
+    (Key::Period, KeyCode::Period, Code::Period),
+    (Key::Slash, KeyCode::Slash, Code::Slash),
+    (Key::Semicolon, KeyCode::Semicolon, Code::Semicolon),
+    (Key::Quote, KeyCode::Quote, Code::Quote),
+    (Key::Backslash, KeyCode::Backslash, Code::Backslash),
+];
+
+/// What a key of the window becomes before anything sees it ([`Presses::own`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnKey {
+    /// The key by the sign it types, named by that sign's place on the US layout.
+    pub(crate) code: Code,
+    /// The character of a dead key pressed as a chord: it composes nothing then.
+    pub(crate) sign: Option<char>,
+}
+
 /// The keys Enter and Space pressed in a window since it got the focus. The toolkit's button acts on
 /// their release alone, and a file dialog that closes on the press leaves the release to the window
 /// under it.
@@ -33,9 +84,40 @@ pub(crate) struct Presses {
     seen: Vec<Code>,
     /// Those down as the focus came ([`Presses::held`]).
     before: Vec<Logical>,
+    /// The keys a layout moves that are down, by their places, and what each became at its press.
+    turned: Vec<(Code, Code)>,
 }
 
 impl Presses {
+    /// The key of `event` by `layout`. What a press became its repeats and its
+    /// release are too, whatever is held or in effect by then.
+    pub(crate) fn own(&mut self, event: &KeyboardEvent, layout: &Layout) -> OwnKey {
+        let held = mods(event.modifiers);
+        let down = event.state == KeyState::Down;
+        let place = PLACES.iter().find(|(_, _, code)| *code == event.code);
+        let Some((place, _, code)) = place else {
+            let code = event.code;
+            return OwnKey { code, sign: None };
+        };
+        let at = self.turned.iter().position(|(from, _)| from == code);
+        let before = at.map(|at| self.turned.swap_remove(at).1);
+        let now = || {
+            let chord = layout.key(Chord::new(held, *place));
+            let own = PLACES.iter().find(|(key, _, _)| *key == chord.key);
+            own.map_or(*code, |(_, _, own)| *own)
+        };
+        let own = (before.filter(|_| event.repeat || !down)).unwrap_or_else(now);
+        if down {
+            self.turned.push((*code, own));
+        }
+        let chord = down && (held.primary || held.control) && !alt_gr(event.modifiers);
+        let dead = chord && !matches!(event.key, Logical::Character(_));
+        let key = PLACES.iter().find(|(_, _, code)| *code == own);
+        let sign =
+            (key.filter(|_| dead)).and_then(|(key, _, _)| layout.sign(Chord::new(held, *key)));
+        OwnKey { code: own, sign }
+    }
+
     /// A key the system names as down while the window gets the focus. On X11 its next repeat comes
     /// as a press like any other, so until its release it counts as no press. Kept by what the key
     /// is, not by its place: winit names it on Windows by the virtual key, which both Enters share.
@@ -201,34 +283,11 @@ pub(crate) fn mods(modifiers: Modifiers) -> Mods {
 /// The numpad's digits are the top row's where they type: with NumLock off they are Home, an arrow
 /// and so on, by the logical key, and name nothing.
 fn key(event: &KeyboardEvent) -> Option<Key> {
+    if let Some((key, _, _)) = PLACES.iter().find(|(_, _, code)| *code == event.code) {
+        return Some(*key);
+    }
     let types = matches!(event.key, Logical::Character(_));
     Some(match event.code {
-        Code::KeyA => Key::A,
-        Code::KeyB => Key::B,
-        Code::KeyC => Key::C,
-        Code::KeyD => Key::D,
-        Code::KeyE => Key::E,
-        Code::KeyF => Key::F,
-        Code::KeyG => Key::G,
-        Code::KeyH => Key::H,
-        Code::KeyI => Key::I,
-        Code::KeyJ => Key::J,
-        Code::KeyK => Key::K,
-        Code::KeyL => Key::L,
-        Code::KeyM => Key::M,
-        Code::KeyN => Key::N,
-        Code::KeyO => Key::O,
-        Code::KeyP => Key::P,
-        Code::KeyQ => Key::Q,
-        Code::KeyR => Key::R,
-        Code::KeyS => Key::S,
-        Code::KeyT => Key::T,
-        Code::KeyU => Key::U,
-        Code::KeyV => Key::V,
-        Code::KeyW => Key::W,
-        Code::KeyX => Key::X,
-        Code::KeyY => Key::Y,
-        Code::KeyZ => Key::Z,
         Code::Digit0 => Key::Digit0,
         Code::Digit1 => Key::Digit1,
         Code::Digit2 => Key::Digit2,
@@ -275,26 +334,24 @@ fn key(event: &KeyboardEvent) -> Option<Key> {
         Code::Tab => Key::Tab,
         Code::Backspace => Key::Backspace,
         Code::Delete => Key::Delete,
-        Code::Minus | Code::NumpadSubtract => Key::Minus,
-        Code::Equal | Code::NumpadAdd => Key::Equal,
-        Code::BracketLeft => Key::BracketLeft,
-        Code::BracketRight => Key::BracketRight,
-        Code::Comma => Key::Comma,
-        Code::Period => Key::Period,
-        Code::Slash => Key::Slash,
+        Code::NumpadSubtract => Key::Minus,
+        Code::NumpadAdd => Key::Equal,
         _ => return None,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use ifpdf_view_commands::{Chord, Key, Mods, Platform, chord_text};
+    use std::sync::Arc;
+
+    use ifpdf_view_commands::{Chord, Key, Layout, Mods, Platform, Session};
     use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
     use masonry::core::{KeyboardEvent, Modifiers, StyleSet};
     use masonry::parley::fontique::{Collection, CollectionOptions, SourceCache};
     use masonry::parley::{FontContext, LayoutContext, PositionedLayoutItem};
     use masonry::theme;
 
+    use crate::testing::{DVORAK, FRENCH, GERMAN, TURKISH, layout_of};
     use crate::widgets::elided::lay_text;
 
     /// a click in the Edit menu does in the field with the focus what the item's key does,
@@ -442,6 +499,39 @@ mod tests {
         assert_eq!(home, None);
     }
 
+    /// under Dvorak with QWERTY under Cmd a letter pressed with Cmd and let go without it
+    /// is let go as the key that was pressed. Defect: a page that waits for that key's release waits
+    /// for ever, and the menus stay without keys.
+    #[test]
+    fn a_key_is_let_go_as_it_was_pressed() {
+        let qwerty = "q w e r t y u i o p a s d f g h j k l z x c v b n m - = [ ] , . / ; ' \\";
+        let layout = layout_of(DVORAK, qwerty);
+        let mac = cfg!(target_os = "macos");
+        let held = if mac {
+            Modifiers::META
+        } else {
+            Modifiers::CONTROL
+        };
+        let event = |state, repeat, modifiers| KeyboardEvent {
+            state,
+            repeat,
+            modifiers,
+            code: Code::KeyK,
+            key: Logical::Character("k".into()),
+            ..KeyboardEvent::default()
+        };
+        let mut presses = super::Presses::default();
+        let mut code = |event| presses.own(&event, &layout).code;
+        assert_eq!(code(event(KeyState::Down, false, held)), Code::KeyK);
+        assert_eq!(code(event(KeyState::Down, true, held)), Code::KeyK);
+        assert_eq!(
+            code(event(KeyState::Up, false, Modifiers::empty())),
+            Code::KeyK
+        );
+        let alone = event(KeyState::Down, false, Modifiers::empty());
+        assert_eq!(code(alone), Code::KeyT, "Dvorak's");
+    }
+
     /// every sign a key's or a chord's text can hold has a glyph in the font the windows
     /// draw their texts in. The program ships no font, its texts are in the system's: so the signs
     /// are those of the system the test runs on, and a letter is no sign.
@@ -464,8 +554,20 @@ mod tests {
             control: true,
         };
         let mut boxes = Vec::new();
-        for key in Key::ALL {
-            let text = chord_text(Chord::new(mods, key), Platform::current());
+        // And those a layout gives them.
+        let layouts = [GERMAN, FRENCH, TURKISH, DVORAK].map(|table| layout_of(table, table));
+        let mut names = Vec::new();
+        for layout in layouts.into_iter().chain([Layout::default()]) {
+            let mut session = Session::new(Arc::new(crate::view::tests::Stub));
+            session.set_layout(layout);
+            let named = |key| {
+                session
+                    .shortcuts()
+                    .chord_text(Chord::new(mods, key), Platform::current())
+            };
+            names.extend(Key::ALL.map(named));
+        }
+        for text in names {
             for sign in text.chars().filter(|sign| !sign.is_ascii()) {
                 let cx = &mut LayoutContext::new();
                 let laid = lay_text(&mut font, cx, &styles, &sign.to_string(), None);
@@ -478,7 +580,7 @@ mod tests {
                 let glyphs: Vec<u32> = glyphs.collect();
                 // Glyph 0 is the font's box for what it lacks.
                 if glyphs.is_empty() || glyphs.contains(&0) {
-                    boxes.push((key, sign));
+                    boxes.push((text.clone(), sign));
                 }
             }
         }

@@ -11,16 +11,17 @@
 
 use std::collections::HashSet;
 
-use ifpdf_view_commands::{Chord, Invocation, WindowId};
+use ifpdf_view_commands::{Chord, Invocation, Key, Layout, Shortcuts, WindowId};
 
-use super::{Item, Menu, Platform, System, SystemItem, chord_text};
+use super::{Item, Menu, Platform, System, SystemItem};
 
 /// What an item shows of its chord.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Shortcut {
     None,
-    /// macOS: the menu's key equivalent, only for a chord with Primary.
-    Equivalent(Chord),
+    /// macOS: the menu's key equivalent, only for a chord with Primary, and the
+    /// character its key types; none for a key that types nothing. Another layout is another shape.
+    Equivalent(Chord, Option<char>),
     /// Windows: the chord's text after a tab; the menu takes no key.
     Text(String),
 }
@@ -81,7 +82,13 @@ pub(crate) struct NativeMenu {
 
 /// The native tree of a window's menus: ids unique across the tree, made from the item's path
 /// (its menu, the places of its submenus, its invocation) and on Windows the window's number.
-pub(crate) fn tree(window: WindowId, menus: &[Menu], platform: Platform) -> Vec<NativeMenu> {
+/// The keys are named by the map `keys`.
+pub(crate) fn tree(
+    window: WindowId,
+    menus: &[Menu],
+    keys: &Shortcuts,
+    platform: Platform,
+) -> Vec<NativeMenu> {
     let prefix = match platform {
         Platform::Windows => format!("{}:", window.0),
         _ => String::new(),
@@ -92,7 +99,7 @@ pub(crate) fn tree(window: WindowId, menus: &[Menu], platform: Platform) -> Vec<
         .map(|menu| {
             let id = unique(&mut ids, format!("{prefix}{:?}", menu.id));
             NativeMenu {
-                items: nodes(&menu.items, &id, platform, &mut ids),
+                items: nodes(&menu.items, &id, (keys, platform), &mut ids),
                 id,
                 title: menu.title.clone(),
                 windows: platform == Platform::MacOs
@@ -126,7 +133,13 @@ fn escaped(title: &str) -> String {
     title.replace('&', "&&")
 }
 
-fn nodes(items: &[Item], parent: &str, platform: Platform, ids: &mut HashSet<String>) -> Vec<Node> {
+fn nodes(
+    items: &[Item],
+    parent: &str,
+    made: (&Shortcuts, Platform),
+    ids: &mut HashSet<String>,
+) -> Vec<Node> {
+    let (keys, platform) = made;
     items
         .iter()
         .enumerate()
@@ -140,10 +153,10 @@ fn nodes(items: &[Item], parent: &str, platform: Platform, ids: &mut HashSet<Str
             } => {
                 let shortcut = match (platform, chord) {
                     (Platform::Windows, Some(chord)) => {
-                        Shortcut::Text(chord_text(*chord, Platform::Windows))
+                        Shortcut::Text(keys.chord_text(*chord, Platform::Windows))
                     }
                     (Platform::MacOs, Some(chord)) if chord.mods.primary => {
-                        Shortcut::Equivalent(*chord)
+                        Shortcut::Equivalent(*chord, typed(*chord, keys.layout()))
                     }
                     _ => Shortcut::None,
                 };
@@ -159,7 +172,7 @@ fn nodes(items: &[Item], parent: &str, platform: Platform, ids: &mut HashSet<Str
             Item::Submenu { title, items } => {
                 let id = unique(ids, format!("{parent}/{index}"));
                 Node::Submenu {
-                    items: nodes(items, &id, platform, ids),
+                    items: nodes(items, &id, made, ids),
                     id,
                     title: escaped(title),
                 }
@@ -169,6 +182,33 @@ fn nodes(items: &[Item], parent: &str, platform: Platform, ids: &mut HashSet<Str
         })
         .collect()
 }
+
+/// The character of a chord's key equivalent, in lower case: the sign its key types under `layout`,
+/// that of the US layout where it types none, or the key's digit.
+fn typed(chord: Chord, layout: &Layout) -> Option<char> {
+    let digit = || {
+        let at = DIGITS.iter().position(|key| *key == chord.key)?;
+        char::from_digit(u32::try_from(at).ok()?, 10)
+    };
+    let sign = (layout.sign(chord))
+        .or_else(|| Layout::default().sign(chord))
+        .or_else(digit)?;
+    let mut lower = sign.to_lowercase();
+    Some(lower.next().filter(|_| lower.len() == 0).unwrap_or(sign))
+}
+
+const DIGITS: [Key; 10] = [
+    Key::Digit0,
+    Key::Digit1,
+    Key::Digit2,
+    Key::Digit3,
+    Key::Digit4,
+    Key::Digit5,
+    Key::Digit6,
+    Key::Digit7,
+    Key::Digit8,
+    Key::Digit9,
+];
 
 /// What the native menus are told: the muda layer does it, the tests record it.
 pub(crate) trait Backend {
@@ -217,8 +257,14 @@ impl Native {
     }
 
     /// Brings the window's native menus to its model (macOS: `window` is the focused one).
-    pub(crate) fn update(&mut self, window: WindowId, model: &[Menu], backend: &mut dyn Backend) {
-        let next = tree(window, model, self.platform);
+    pub(crate) fn update(
+        &mut self,
+        window: WindowId,
+        model: &[Menu],
+        keys: &Shortcuts,
+        backend: &mut dyn Backend,
+    ) {
+        let next = tree(window, model, keys, self.platform);
         let mac = self.platform == Platform::MacOs;
         let found = self
             .trees
@@ -400,8 +446,9 @@ mod tests {
     use ifpdf_view_commands::{
         BOXES, Chord, Content, DRAW_STOP, Error, Extension, HAND, Icon, Invocation, Key, Language,
         MenuId, Mods, NEW_WINDOW, OPEN, PAGE_NEXT, Panel, PanelContext, PanelSpec, PanelView,
-        PointerEvent, Registrar, Reply, RowId, SECTION_FULL, TOOL_PICK, TURN_CLOCKWISE, TextKey,
-        Tool, ToolContext, ToolSpec, ViewExtension, WINDOW_TOOLBAR, WindowId,
+        PointerEvent, QUIT, Registrar, Reply, RowId, SECTION_FULL, Shortcuts, TOOL_PICK,
+        TURN_CLOCKWISE, TextKey, Tool, ToolContext, ToolSpec, ViewExtension, WINDOW_TOOLBAR,
+        WindowId, ZOOM_IN, ZOOM_NATURAL, ZOOM_OUT,
     };
     use serde_json::json;
 
@@ -504,16 +551,33 @@ mod tests {
                 _ => &[w1],
             };
             for &w in installed {
-                native.update(w, &model(&shell, w, platform), &mut fake);
+                native.update(
+                    w,
+                    &model(&shell, w, platform),
+                    shell.session().shortcuts(),
+                    &mut fake,
+                );
             }
             fake.take();
             fake.take_menus();
             shell.run(w1, run.clone());
-            let russian = |shell: &Shell, w| tree(w, &model(shell, w, platform), platform);
+            let russian = |shell: &Shell, w| {
+                tree(
+                    w,
+                    &model(shell, w, platform),
+                    shell.session().shortcuts(),
+                    platform,
+                )
+            };
             if platform == Platform::Windows {
                 for w in [w1, w2] {
                     let menus = russian(&shell, w);
-                    native.update(w, &model(&shell, w, platform), &mut fake);
+                    native.update(
+                        w,
+                        &model(&shell, w, platform),
+                        shell.session().shortcuts(),
+                        &mut fake,
+                    );
                     let replaced: Vec<Call> =
                         (0..menus.len()).map(|at| Call::Replace(w, at)).collect();
                     assert_eq!(fake.take(), replaced, "{w:?}");
@@ -523,10 +587,20 @@ mod tests {
                 }
                 continue;
             }
-            native.update(w1, &model(&shell, w1, platform), &mut fake);
+            native.update(
+                w1,
+                &model(&shell, w1, platform),
+                shell.session().shortcuts(),
+                &mut fake,
+            );
             assert_eq!(fake.take(), [Call::Install(w1)]);
             assert_eq!(fake.take_menus(), [russian(&shell, w1)]);
-            native.update(w2, &model(&shell, w2, platform), &mut fake);
+            native.update(
+                w2,
+                &model(&shell, w2, platform),
+                shell.session().shortcuts(),
+                &mut fake,
+            );
             let texts = texts_of(&russian(&shell, w2));
             let calls = fake.take();
             let hide = (shell.registrar().text_tables())
@@ -551,6 +625,49 @@ mod tests {
         }
     }
 
+    /// a key equivalent is the character its key types, and another layout alone makes the
+    /// menu again. Defect: a menu that keeps the old keys.
+    #[test]
+    fn the_menu_follows_the_layout() {
+        use crate::testing::{FRENCH, GERMAN, layout_of};
+        for platform in [Platform::MacOs, Platform::Windows] {
+            let (mut shell, w) = bare_shell();
+            let mut native = Native::new(platform);
+            let mut fake = Fake::default();
+            let mut update = |shell: &Shell| {
+                let menus = model(shell, w, platform);
+                native.update(w, &menus, shell.session().shortcuts(), &mut fake);
+                fake.take()
+            };
+            update(&shell);
+            let typed = |shell: &Shell, id: &str| {
+                let menus = model(shell, w, platform);
+                let native = tree(w, &menus, shell.session().shortcuts(), platform);
+                match node(&all_pairs(&menus, &native), id) {
+                    Node::Item {
+                        shortcut: Shortcut::Equivalent(_, sign),
+                        ..
+                    } => *sign,
+                    _ => None,
+                }
+            };
+            let german = [(ZOOM_IN, '+'), (ZOOM_OUT, '-'), (QUIT, 'q')];
+            for (table, signs) in [(GERMAN, &german[..]), (FRENCH, &[(ZOOM_NATURAL, '1')])] {
+                shell.set_layout(layout_of(table, table));
+                let calls = update(&shell);
+                if platform == Platform::MacOs {
+                    assert_eq!(calls, [Call::Install(w)]);
+                    for (id, sign) in signs {
+                        assert_eq!(typed(&shell, id.as_str()), Some(*sign), "{}", id.as_str());
+                    }
+                } else {
+                    let replaced = |call: &Call| matches!(call, Call::Replace(..));
+                    assert!(!calls.is_empty() && calls.iter().all(replaced), "{calls:?}");
+                }
+            }
+        }
+    }
+
     /// on macOS alone a menu is lit and dimmed by the system, Edit, and every item of it is
     /// the system's, so that its file windows find their keys there; elsewhere Edit is View's.
     #[test]
@@ -558,7 +675,12 @@ mod tests {
         let file = File::new("edit-menu", &three_pages());
         let (shell, w) = shell(&file);
         for platform in [Platform::MacOs, Platform::Windows] {
-            let menus = tree(w, &model(&shell, w, platform), platform);
+            let menus = tree(
+                w,
+                &model(&shell, w, platform),
+                shell.session().shortcuts(),
+                platform,
+            );
             let lit: Vec<&NativeMenu> = menus.iter().filter(|menu| menu.edit).collect();
             if platform == Platform::Windows {
                 assert!(lit.is_empty(), "{platform:?}");
@@ -724,7 +846,7 @@ mod tests {
         assert!(!sections.is_empty());
         for platform in [Platform::MacOs, Platform::Windows] {
             let menus = model(&shell, w, platform);
-            let native = tree(w, &menus, platform);
+            let native = tree(w, &menus, shell.session().shortcuts(), platform);
             let pairs = all_pairs(&menus, &native);
             let mut ids: Vec<String> = native.iter().map(|menu| menu.id.clone()).collect();
             for (item, node) in &pairs {
@@ -760,13 +882,13 @@ mod tests {
                     let open = node(&pairs, OPEN.as_str());
                     assert!(matches!(
                         open,
-                        Node::Item { shortcut: Shortcut::Equivalent(chord), .. }
+                        Node::Item { shortcut: Shortcut::Equivalent(chord, _), .. }
                             if *chord == Chord::new(Mods::PRIMARY, Key::O)
                     ));
                     let new = node(&pairs, NEW_WINDOW.as_str());
                     assert!(matches!(
                         new,
-                        Node::Item { shortcut: Shortcut::Equivalent(chord), .. }
+                        Node::Item { shortcut: Shortcut::Equivalent(chord, _), .. }
                             if *chord == Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::N)
                     ));
                     let mut without = 0;
@@ -778,7 +900,7 @@ mod tests {
                                 without += 1;
                             }
                             assert_eq!(
-                                matches!(shortcut, Shortcut::Equivalent(_)),
+                                matches!(shortcut, Shortcut::Equivalent(..)),
                                 primary,
                                 "{node:?}"
                             );
@@ -798,7 +920,7 @@ mod tests {
                 Platform::Windows => {
                     for (_, node) in &pairs {
                         if let Node::Item { shortcut, .. } = node {
-                            assert!(!matches!(shortcut, Shortcut::Equivalent(_)), "{node:?}");
+                            assert!(!matches!(shortcut, Shortcut::Equivalent(..)), "{node:?}");
                         }
                     }
                     assert_eq!(node(&pairs, OPEN.as_str()).text(), "Open…\tCtrl+O");
@@ -821,7 +943,7 @@ mod tests {
                 enabled: true,
             }],
         }];
-        let native = tree(w, &made, Platform::Windows);
+        let native = tree(w, &made, &Shortcuts::default(), Platform::Windows);
         assert_eq!(native[0].title, "&Tools");
         assert_eq!(native[0].items[0].text(), "Bleed && Trim");
     }
@@ -829,7 +951,7 @@ mod tests {
     /// The id of the model's item running `run` in the window's tree.
     fn id_in(shell: &Shell, w: WindowId, platform: Platform, run: &Invocation) -> String {
         let menus = model(shell, w, platform);
-        let native = tree(w, &menus, platform);
+        let native = tree(w, &menus, shell.session().shortcuts(), platform);
         let pairs = all_pairs(&menus, &native);
         pairs
             .iter()
@@ -880,10 +1002,20 @@ mod tests {
             let window = bench.window;
             let mut native = Native::new(platform);
             let mut fake = Fake::default();
-            native.update(window, &model(&bench.shell, window, platform), &mut fake);
+            native.update(
+                window,
+                &model(&bench.shell, window, platform),
+                bench.shell.session().shortcuts(),
+                &mut fake,
+            );
             fake.take();
             give(&mut bench, &clockwise, "Primary+Shift+K");
-            native.update(window, &model(&bench.shell, window, platform), &mut fake);
+            native.update(
+                window,
+                &model(&bench.shell, window, platform),
+                bench.shell.session().shortcuts(),
+                &mut fake,
+            );
             let changes = fake.take();
             match platform {
                 Platform::MacOs => assert_eq!(changes, [Call::Install(window)]),
@@ -941,10 +1073,20 @@ mod tests {
             let mut native = Native::new(platform);
             let mut fake = Fake::default();
             assert!(!native.is_installed(w));
-            native.update(w, &model(&shell, w, platform), &mut fake);
+            native.update(
+                w,
+                &model(&shell, w, platform),
+                shell.session().shortcuts(),
+                &mut fake,
+            );
             assert_eq!(fake.take(), [Call::Install(w)]);
             assert!(native.is_installed(w));
-            native.update(w, &model(&shell, w, platform), &mut fake);
+            native.update(
+                w,
+                &model(&shell, w, platform),
+                shell.session().shortcuts(),
+                &mut fake,
+            );
             assert_eq!(
                 fake.take(),
                 [],
@@ -952,7 +1094,12 @@ mod tests {
             );
             let id = id_in(&shell, w, platform, &toolbar);
             shell.run(w, toolbar.clone());
-            native.update(w, &model(&shell, w, platform), &mut fake);
+            native.update(
+                w,
+                &model(&shell, w, platform),
+                shell.session().shortcuts(),
+                &mut fake,
+            );
             let expected = match platform {
                 Platform::Windows => Call::Checked(w, id, false),
                 _ => Call::Text(w, id, "Show Toolbar".to_string()),
@@ -968,13 +1115,23 @@ mod tests {
             let checks = [&boxes, &full].map(|run| id_in(&shell, w, platform, run));
             shell.run(w, boxes);
             shell.run(w, full);
-            native.update(w, &model(&shell, w, platform), &mut fake);
+            native.update(
+                w,
+                &model(&shell, w, platform),
+                shell.session().shortcuts(),
+                &mut fake,
+            );
             let expected = checks.map(|id| Call::Checked(w, id, true));
             assert_eq!(fake.take(), expected, "{platform:?}");
 
             // A tool that brings a drawer: Window's menu made again (Windows), the tree (macOS).
             shell.run(w, pick("test.marker"));
-            native.update(w, &model(&shell, w, platform), &mut fake);
+            native.update(
+                w,
+                &model(&shell, w, platform),
+                shell.session().shortcuts(),
+                &mut fake,
+            );
             let calls = fake.take();
             match platform {
                 Platform::Windows => {
@@ -992,13 +1149,23 @@ mod tests {
 
             // Hand's event while Hand is current: the system flipped its check; it is set again.
             shell.run(w, pick(HAND));
-            native.update(w, &model(&shell, w, platform), &mut fake);
+            native.update(
+                w,
+                &model(&shell, w, platform),
+                shell.session().shortcuts(),
+                &mut fake,
+            );
             fake.take();
             let hand = id_in(&shell, w, platform, &pick(HAND));
             let (window, run) = native.resolve(&hand).expect("Hand's item");
             assert_eq!((window, &run), (w, &pick(HAND)));
             shell.run(window, run);
-            native.update(w, &model(&shell, w, platform), &mut fake);
+            native.update(
+                w,
+                &model(&shell, w, platform),
+                shell.session().shortcuts(),
+                &mut fake,
+            );
             assert!(
                 fake.take().contains(&Call::Checked(w, hand, true)),
                 "{platform:?}: Hand checked again"
@@ -1014,7 +1181,12 @@ mod tests {
         let mut native = Native::new(Platform::Windows);
         let mut fake = Fake::default();
         for w in [w1, w2] {
-            native.update(w, &model(&shell, w, Platform::Windows), &mut fake);
+            native.update(
+                w,
+                &model(&shell, w, Platform::Windows),
+                shell.session().shortcuts(),
+                &mut fake,
+            );
         }
         assert_eq!(fake.take(), [Call::Install(w1), Call::Install(w2)]);
         let id = id_in(&shell, w2, Platform::Windows, &toolbar);
@@ -1027,12 +1199,22 @@ mod tests {
         // and an event runs there.
         shell.run(w2, toolbar.clone());
         let mut native = Native::new(Platform::MacOs);
-        native.update(w1, &model(&shell, w1, Platform::MacOs), &mut fake);
+        native.update(
+            w1,
+            &model(&shell, w1, Platform::MacOs),
+            shell.session().shortcuts(),
+            &mut fake,
+        );
         assert_eq!(fake.take(), [Call::Install(w1)]);
-        native.update(w2, &model(&shell, w2, Platform::MacOs), &mut fake);
+        native.update(
+            w2,
+            &model(&shell, w2, Platform::MacOs),
+            shell.session().shortcuts(),
+            &mut fake,
+        );
         let calls = fake.take();
         let menus = model(&shell, w2, Platform::MacOs);
-        let native_tree = tree(w2, &menus, Platform::MacOs);
+        let native_tree = tree(w2, &menus, shell.session().shortcuts(), Platform::MacOs);
         let mut expected_checks = 0;
         let mut expected_texts = 0;
         for (_, node) in all_pairs(&menus, &native_tree) {
@@ -1057,7 +1239,12 @@ mod tests {
         assert_eq!(fake.take(), [], "no menu removed");
         assert_eq!(native.resolve(&toolbar_id), None);
         assert!(native.is_installed(w1));
-        native.update(w1, &model(&shell, w1, Platform::MacOs), &mut fake);
+        native.update(
+            w1,
+            &model(&shell, w1, Platform::MacOs),
+            shell.session().shortcuts(),
+            &mut fake,
+        );
         let calls = fake.take();
         assert!(
             calls

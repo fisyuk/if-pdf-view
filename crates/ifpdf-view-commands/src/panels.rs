@@ -23,7 +23,6 @@ use crate::extension::{
 };
 use crate::info::{BOXES, InfoState, UNITS};
 use crate::inks::{Inks, ShownKind, ValueSource, percent};
-use crate::keys::chord_text;
 use crate::layers::{
     LAYER_ALL, LAYER_ALONE, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE, ViewLayers, hidden, name,
     path_text,
@@ -149,14 +148,15 @@ fn alone_key(keys: &Shortcuts, place: usize) -> Option<String> {
         slot: 1,
         settings: Map::from_iter([("place".to_string(), json!(place))]),
     };
-    Some(chord_text(keys.row(&row)?.keys?, keys.platform()))
+    Some(keys.chord_text(keys.row(&row)?.keys?, keys.platform()))
 }
 
 /// The hint of the row All inks: its keys and those that show the inks one by one, each part left
 /// out where its row has none.
 fn all_keys(keys: &Shortcuts) -> Text {
     let of = |id: crate::CommandId| {
-        let keys = (keys.of_command(id.as_str())).map(|chord| chord_text(chord, keys.platform()));
+        let keys =
+            (keys.of_command(id.as_str())).map(|chord| keys.chord_text(chord, keys.platform()));
         keys.unwrap_or_else(|| "none".to_string())
     };
     let steps = [crate::INK_ALONE_NEXT, crate::INK_ALONE_PREVIOUS].map(of);

@@ -1,8 +1,11 @@
-//! Hot keys: physical keys named by their place on the US layout, so under any
-//! layout a chord means the same key. And their text as each system's menus write it,
+//! Hot keys: keys by the letter or the sign
+//! they type, under a layout of another alphabet by their place on the US one, so there a chord means
+//! the key it means under a Latin layout. And their text as each system's menus write it,
 //! shared by the menus and the help.
 
 use std::fmt;
+
+use crate::layout::Layout;
 
 /// Modifiers of a chord. `primary` is Command on macOS and Control elsewhere; `control` is the
 /// Control key apart from it (macOS only).
@@ -49,7 +52,9 @@ impl Mods {
     }
 }
 
-/// A physical key, named by its place on the US layout.
+/// A key by the letter or the sign it types ([`crate::Layout`] says where it lies); the rest, the
+/// digits among them, by their place. In a stored chord of a person's own set, the place on the US
+/// layout.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
@@ -122,11 +127,14 @@ pub enum Key {
     Comma,
     Period,
     Slash,
+    Semicolon,
+    Quote,
+    Backslash,
 }
 
 impl Key {
     /// Every key, in the order of the enumeration.
-    pub const ALL: [Key; 69] = [
+    pub const ALL: [Key; 72] = [
         Key::A,
         Key::B,
         Key::C,
@@ -196,6 +204,9 @@ impl Key {
         Key::Comma,
         Key::Period,
         Key::Slash,
+        Key::Semicolon,
+        Key::Quote,
+        Key::Backslash,
     ];
 
     /// The key whose variant is named `name` (`Enter`, `F1`, `Digit0`).
@@ -204,7 +215,7 @@ impl Key {
     }
 }
 
-/// A hot key: modifiers and a physical key.
+/// A hot key: modifiers and a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Chord {
     pub mods: Mods,
@@ -287,8 +298,8 @@ impl Platform {
 }
 
 /// The text of a chord as the platform's menus show it: "⌘O", "⇧⌘N" on macOS; "Ctrl+O",
-/// "Ctrl+Shift+N" elsewhere.
-pub fn chord_text(chord: Chord, platform: Platform) -> String {
+/// "Ctrl+Shift+N" elsewhere; the key by its sign in `layout`.
+pub(crate) fn chord_text(chord: Chord, platform: Platform, layout: &Layout) -> String {
     let primary_mark = primary_name(platform);
     let Mods {
         primary,
@@ -296,7 +307,7 @@ pub fn chord_text(chord: Chord, platform: Platform) -> String {
         alt,
         control,
     } = chord.mods;
-    let key = key_text(chord.key, platform);
+    let key = (layout.name(chord)).unwrap_or_else(|| fixed_text(chord.key, platform));
     if platform == Platform::MacOs {
         let mut text = String::new();
         for (on, mark) in [
@@ -341,10 +352,10 @@ pub fn primary_name(platform: Platform) -> &'static str {
     }
 }
 
-/// The text of a key alone as the platform's menus show it. On macOS its sign, where the system's
+/// The text of a key that no layout moves, as the platform's menus show it. On macOS its sign, where the system's
 /// font has a glyph for it; the menus' signs of Return, Tab, Page Up and Page Down it has not, and
 /// the toolkit draws a box there: the key's name stands.
-pub fn key_text(key: Key, platform: Platform) -> String {
+fn fixed_text(key: Key, platform: Platform) -> String {
     let mac = platform == Platform::MacOs;
     let named = match key {
         Key::Left => Some(if mac { "←" } else { "Left" }),
@@ -361,18 +372,11 @@ pub fn key_text(key: Key, platform: Platform) -> String {
         Key::Tab => Some("Tab"),
         Key::Backspace => Some(if mac { "⌫" } else { "Backspace" }),
         Key::Delete => Some(if mac { "⌦" } else { "Del" }),
-        Key::Minus => Some("-"),
-        Key::Equal => Some("="),
-        Key::BracketLeft => Some("["),
-        Key::BracketRight => Some("]"),
-        Key::Comma => Some(","),
-        Key::Period => Some("."),
-        Key::Slash => Some("/"),
         _ => None,
     };
     match named {
         Some(name) => name.to_string(),
-        // Letters, digits and function keys: the name of the variant ("O", "Digit0", "F10").
+        // Digits and function keys: the name of the variant ("Digit0", "F10").
         None => format!("{key:?}").replace("Digit", ""),
     }
 }

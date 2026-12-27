@@ -5,6 +5,7 @@ pub(crate) mod browse;
 pub(crate) mod display;
 #[cfg(target_os = "linux")]
 pub(crate) mod flatpak;
+pub(crate) mod layout;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 pub(crate) mod memory;

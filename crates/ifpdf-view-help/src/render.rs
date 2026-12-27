@@ -2,7 +2,7 @@
 //! a reference shows the current name, so a renamed command or a
 //! changed key never leaves the help behind.
 
-use ifpdf_view_commands::{MenuId, Spec, TextKey, chord_text, key_text, menu_place};
+use ifpdf_view_commands::{MenuId, Spec, TextKey, menu_place};
 
 use crate::page::{Block, Inline, Reference};
 use crate::{Context, Help, Span};
@@ -81,7 +81,7 @@ fn reference(
             if let Some(chord) = cx.keys.of_command(id) {
                 return vec![
                     Span::plain(format!("{title} (")),
-                    Span::key(chord_text(chord, cx.platform)),
+                    Span::key(cx.keys.chord_text(chord, cx.platform)),
                     Span::plain(")"),
                 ];
             }
@@ -117,7 +117,7 @@ fn reference(
             }
             Span::plain(named(cx, TextKey::check_title(id), "a check", problems))
         }
-        Reference::Key(key) => Span::key(key_text(*key, cx.platform)),
+        Reference::Key(key) => Span::key(cx.keys.key_text(*key, cx.platform)),
         Reference::Page(id) => {
             if !help.has_page(id) {
                 return unknown("page", problems, "page", id);

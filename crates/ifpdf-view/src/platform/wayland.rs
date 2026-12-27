@@ -58,7 +58,7 @@ use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
 use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
+use wayland_client::protocol::wl_keyboard::{self, KeymapFormat, WlKeyboard};
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -68,9 +68,12 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child,
 };
 
+use ifpdf_view_commands::Layout;
+
 use crate::app::{Signal, send};
 use crate::clipboard::{Became, Seen, became};
 use crate::platform::display::{Entered, Output};
+use crate::platform::layout::Keymap;
 use crate::platform::{uri_list_paths, uri_name};
 use crate::shell::OpenFrom;
 use crate::shell::groups::Came;
@@ -310,6 +313,10 @@ struct Seat {
     serial: Option<u32>,
     /// The keyboard is with a window of View.
     focused: bool,
+    /// The keymap of the keyboard, none before the first or after one that is not read, and the
+    /// layout of it in effect.
+    keymap: Option<Keymap>,
+    group: u32,
 }
 
 /// A drop being read.
@@ -833,6 +840,8 @@ impl Worker {
             pointer: None,
             serial: None,
             focused: false,
+            keymap: None,
+            group: 0,
         });
     }
 
@@ -883,6 +892,22 @@ impl Worker {
         }
         if focused == Some(false) {
             self.saw(Seen::Left, |judged| judged.seat == name);
+        }
+    }
+
+    /// The keyboard of the seat has another keymap or another layout of it: told if the seat is the
+    /// one in use. Without a keymap that is read it is the US layout.
+    fn layout(&self, name: u32) {
+        let Some(seat) = self.seats.iter().find(|seat| seat.name == name) else {
+            return;
+        };
+        let in_use = seat.focused || self.used.is_none_or(|used| used == name);
+        if in_use {
+            let keymap = seat.keymap.as_ref();
+            let layout = keymap.map_or_else(Layout::default, |keymap| keymap.layout(seat.group));
+            // The driver finds a window for it: this one is nobody's.
+            let window = WindowId::next();
+            send(&self.proxy, window, Signal::Layout(Some(Box::new(layout))));
         }
     }
 
@@ -1249,6 +1274,26 @@ impl Dispatch<WlKeyboard, u32> for Worker {
             }
             wl_keyboard::Event::Leave { .. } => worker.acted(*name, None, Some(false)),
             wl_keyboard::Event::Key { serial, .. } => worker.acted(*name, Some(serial), None),
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                let read = match format {
+                    WEnum::Value(KeymapFormat::XkbV1) => Keymap::of_file(fd, size),
+                    other => Err(format!("a keymap of the format {other:?}")),
+                };
+                if let Err(why) = &read {
+                    tracing::warn!(why, "the keyboard layout is the US one");
+                }
+                if let Some(seat) = worker.seats.iter_mut().find(|seat| seat.name == *name) {
+                    (seat.keymap, seat.group) = (read.ok(), 0);
+                }
+                worker.layout(*name);
+            }
+            // After every `enter` too.
+            wl_keyboard::Event::Modifiers { group, .. } => {
+                if let Some(seat) = worker.seats.iter_mut().find(|seat| seat.name == *name) {
+                    seat.group = group;
+                }
+                worker.layout(*name);
+            }
             _ => {}
         }
     }

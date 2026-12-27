@@ -7,9 +7,11 @@ use serde_json::{Value, json};
 
 use crate::jobs::Jobs;
 use crate::keys::{Chord, Platform};
+use crate::layout::Layout;
+use crate::layout::tests::{FRENCH, GERMAN, layout};
 use crate::{
-    Arrangement, HAND, METER, Registrar, RowId, RunContext, Session, TURN_CLOCKWISE, ViewExtension,
-    WindowId,
+    Arrangement, HAND, METER, MINIMIZE, MIRROR, Registrar, RowId, RunContext, Session,
+    TURN_CLOCKWISE, ViewExtension, WindowId,
 };
 
 struct Bench {
@@ -22,10 +24,16 @@ struct Bench {
 impl Bench {
     /// View on Linux with `stored` over the settings of a first start.
     fn new(stored: Value) -> Bench {
+        Bench::with(stored, Platform::Linux, Layout::default())
+    }
+
+    /// The same on `platform` under `layout`.
+    fn with(stored: Value, platform: Platform, layout: Layout) -> Bench {
         let mut registrar = Registrar::new();
         registrar.add(&ViewExtension).expect("View registers");
         let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
-        session.set_platform(Platform::Linux);
+        session.set_platform(platform);
+        session.set_layout(layout);
         registrar.give_points(&mut session).expect("the points");
         let mut form = json!(Arrangement::defaults(&[]));
         for (name, value) in stored.as_object().expect("the fields") {
@@ -236,4 +244,69 @@ fn an_extensions_keys_go_and_come() {
     assert_eq!(bench.runs("F7"), Some(HAND));
     let row = bench.session.shortcuts().row(&meter).expect("its row");
     assert_eq!(row.keys, None);
+}
+
+/// own keys stay on their places under every layout, and their names follow it; what is
+/// refused by the letter is refused to new keys, and to stored ones only where it does not take away
+/// what worked, but for the system's own chords.
+#[test]
+fn own_keys_stay_on_their_places() {
+    let set = |entries: Value| {
+        let set = json!({ "id": "1", "name": "Mine", "keys": entries });
+        json!({ "key_set": "1", "key_sets": [set] })
+    };
+    let entry = |row: &RowId, keys: &str| {
+        let mut entry = json!(row);
+        entry["keys"] = json!(keys);
+        entry
+    };
+    let entries = |bench: &Bench| bench.stored()["key_sets"][0]["keys"].clone();
+    let (meter, hand) = (RowId::tool(METER), RowId::tool(HAND));
+    let mirror = RowId::command(MIRROR.as_str());
+
+    let mut bench = Bench::new(set(json!([entry(&meter, "Primary+Y")])));
+    assert_eq!(bench.runs("Primary+Y"), Some(METER));
+    bench.session.set_layout(layout(GERMAN));
+    assert_eq!(bench.runs("Primary+Z"), Some(METER), "the key at Y");
+    let map = bench.session.shortcuts();
+    let keys = map.of_tool(METER).expect("its keys");
+    assert_eq!(map.chord_text(keys, Platform::Linux), "Ctrl+Z");
+    assert_eq!(bench.give(&hand, "Equal", false), Ok(()));
+    let both = json!([entry(&meter, "Primary+Y"), entry(&hand, "BracketRight")]);
+    assert_eq!(entries(&bench), both);
+    bench.session.set_layout(Layout::default());
+    assert_eq!(bench.runs("Primary+Y"), Some(METER));
+    assert_eq!(bench.runs("BracketRight"), Some(HAND));
+
+    let french = |entries, platform| Bench::with(set(entries), platform, layout(FRENCH));
+    let mut bench = french(json!([entry(&meter, "Primary+Q")]), Platform::Linux);
+    assert_eq!(bench.runs("Primary+A"), Some(METER), "stored, it acts");
+    assert_eq!(bench.give(&hand, "Primary+A", true), Err("keys.refused"));
+    assert_eq!(bench.give(&mirror, "Primary+Q", true), Ok(()));
+    let both = json!([entry(&meter, "Primary+Q"), entry(&mirror, "Primary+A")]);
+    assert_eq!(entries(&bench), both);
+    let bench = french(both, Platform::Linux);
+    assert_eq!(bench.runs("Primary+Q"), Some(MIRROR.as_str()), "read again");
+
+    let own = json!([
+        entry(&meter, "Primary+Semicolon"),
+        entry(&hand, "Primary+Shift+Minus")
+    ]);
+    let bench = french(own, Platform::MacOs);
+    assert_eq!(bench.runs("Primary+M"), Some(MINIMIZE.as_str()));
+    assert_eq!(bench.runs("Primary+Shift+Slash"), Some(HAND));
+}
+
+/// another layout is another map, by which every window's texts follow; the same one is
+/// not.
+#[test]
+fn another_layout_is_another_map() {
+    let mut bench = Bench::new(json!({}));
+    let of = |bench: &Bench| Arc::clone(bench.session.shortcuts());
+    let us = of(&bench);
+    bench.session.set_layout(layout(GERMAN));
+    let german = of(&bench);
+    assert!(!Arc::ptr_eq(&us, &german));
+    bench.session.set_layout(layout(GERMAN));
+    assert!(Arc::ptr_eq(&german, &of(&bench)));
 }

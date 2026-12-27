@@ -3,7 +3,7 @@
 
 use ifpdf_view_commands::{
     ByMenu, HELP_COPY, HELP_SELECT_ALL, HelpTextStep, Key, MenuId, Platform, RowId, Spec, TextKey,
-    by_menu, chord_text, key_text,
+    by_menu,
 };
 
 use crate::page::Block;
@@ -24,7 +24,7 @@ fn keyed(cx: &Context<'_>, of: impl Fn(&RowId) -> bool) -> Vec<Vec<Vec<Span>>> {
         .filter(|row| of(&row.id))
         .filter_map(|row| {
             let name = row.id.name(texts, &cx.language, cx.platform, cx.app);
-            let keys = chord_text(row.keys?, cx.platform);
+            let keys = cx.keys.chord_text(row.keys?, cx.platform);
             Some(vec![cell(name), key_cell(keys)])
         })
         .collect()
@@ -51,7 +51,7 @@ fn point_keys(cx: &Context<'_>) -> Block<Span> {
         if !arrows.is_empty() {
             arrows.push(Span::plain(" "));
         }
-        arrows.push(Span::key(key_text(key, cx.platform)));
+        arrows.push(Span::key(cx.keys.key_text(key, cx.platform)));
     }
     Block::Table {
         heads: vec![
@@ -108,7 +108,7 @@ pub(crate) fn keyboard_shortcuts(cx: &Context<'_>, by: Option<Platform>) -> Vec<
 /// The keys of the help's text, its size and its selection, which work in the Help window alone.
 fn help_keys(cx: &Context<'_>) -> Block<Span> {
     let row = |name: &str, chord| {
-        let key = chord_text(chord, cx.platform);
+        let key = cx.keys.chord_text(chord, cx.platform);
         vec![cell(cx.message(name)), key_cell(key)]
     };
     let steps = HelpTextStep::ALL.into_iter().filter_map(|step| {
@@ -166,7 +166,7 @@ pub(crate) fn all_commands(
                 if !keys.is_empty() {
                     keys.push(Span::plain(" "));
                 }
-                keys.push(Span::key(chord_text(chord, cx.platform)));
+                keys.push(Span::key(cx.keys.chord_text(chord, cx.platform)));
             }
         }
         if keys.is_empty() {

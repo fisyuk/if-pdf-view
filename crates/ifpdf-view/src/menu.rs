@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 use ifpdf_view_commands::HelpTextStep;
+pub(crate) use ifpdf_view_commands::Platform;
 use ifpdf_view_commands::updates::UPDATE_CHECK;
 use ifpdf_view_commands::{
     ABOUT, APP_EXTENSIONS, APP_SETTINGS, CHECK_PICK, Chord, Invocation, MenuId, QUIT, RECENT_CLEAR,
@@ -29,7 +30,6 @@ use ifpdf_view_commands::{
     TOOL_PICK, TextKey, WINDOW_DRAWER, WINDOW_FRONT, WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR,
     WindowId, visible_drawers,
 };
-pub(crate) use ifpdf_view_commands::{Platform, chord_text};
 use serde_json::json;
 
 use crate::shell::Shell;
@@ -646,9 +646,10 @@ mod tests {
     use ifpdf_view_extension as wire;
     use serde_json::json;
 
-    use super::{Item, Menu, NAME_MOST, Platform, System, SystemItem, chord_text, model, of_front};
+    use super::{Item, Menu, NAME_MOST, Platform, System, SystemItem, model, of_front};
     use crate::frame::bound_chord;
     use crate::shell::{Shell, ToolbarEntry};
+    use crate::testing::chord_text;
     use crate::view::tests::{File as PdfFile, three_pages};
     use crate::windows::Fields;
 
@@ -1380,7 +1381,12 @@ mod tests {
         );
         assert_eq!(stored().files(), [text(&y), text(&x)]);
 
-        let tree = native::tree(wa, &model(&a, wa, Platform::MacOs), Platform::MacOs);
+        let tree = native::tree(
+            wa,
+            &model(&a, wa, Platform::MacOs),
+            a.session().shortcuts(),
+            Platform::MacOs,
+        );
         let x_run = Invocation::open_path(&text(&x));
         fn find<'a>(nodes: &'a [native::Node], run: &Invocation) -> Option<&'a str> {
             nodes.iter().find_map(|node| match node {
@@ -1406,7 +1412,11 @@ mod tests {
             [text(&tom), text(&y), text(&x)],
             "B's file first, A's two kept"
         );
-        let rows = bar_rows(&file_menu(&b, wb, Platform::Linux).items, Platform::Linux);
+        let rows = bar_rows(
+            &file_menu(&b, wb, Platform::Linux).items,
+            b.session().shortcuts(),
+            Platform::Linux,
+        );
         let Row::Submenu { rows, .. } = &rows[1] else {
             panic!("not a submenu: {:?}", rows[1]);
         };

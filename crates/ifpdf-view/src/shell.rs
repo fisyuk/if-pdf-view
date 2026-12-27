@@ -17,18 +17,18 @@ use ifpdf_view_commands::timing::Graphics;
 use ifpdf_view_commands::{
     Aim, Arrangement, BACK, Button, Chord, CommandId, Content, DEEPER_ICON, DeeperShown, Display,
     DocumentId, Error, FilePermission, FileStatus, HAND, Hands, Icon, Invocation, Key, KeyEvent,
-    Language, MAX_LEVEL, MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD,
-    PLACE_NEXT, PLACE_PREVIOUS, PagePoint, PageSheet, PanelPlace, PanelView, Periods, PointerEvent,
-    PointerKind, PointerShape, Popup, Registrar, Reply, RunContext, SMOOTHING, Session, Sign,
-    SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey, Texts, Tool, ToolContext, ToolView,
-    ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER, WindowId, WindowRequest, ZOOM_FIELD,
-    ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom, path_refused, visible_drawers,
-    visible_sections,
+    Language, Layout, MAX_LEVEL, MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation,
+    PAGE_FIELD, PLACE_NEXT, PLACE_PREVIOUS, PagePoint, PageSheet, PanelPlace, PanelView, Periods,
+    PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply, RunContext, SMOOTHING,
+    Session, Shortcuts, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey, Texts, Tool,
+    ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER, WindowId,
+    WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom, path_refused,
+    visible_drawers, visible_sections,
 };
 use ifpdf_view_drawing::{Render, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage};
 use serde_json::json;
 
-use crate::menu::{Item, Menu, Platform, chord_text, plain_title};
+use crate::menu::{Item, Menu, Platform, plain_title};
 use crate::picker::{Form, OwnSwatch, PickerInput, PickerShown, PickerState, Step};
 use crate::platform::alt_hold::AltHold;
 use crate::pointer::Look;
@@ -384,6 +384,23 @@ pub(crate) struct PanelShown {
     pub window: Option<&'static str>,
 }
 
+/// The map of the keys that a frame names its chords by: another `Arc` is another map.
+#[derive(Clone)]
+pub(crate) struct KeysShown(pub(crate) Arc<Shortcuts>);
+
+impl std::fmt::Debug for KeysShown {
+    /// Without the map's rows: it knows those not offered too, and the frame does not show them.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("KeysShown").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for KeysShown {
+    fn eq(&self, other: &KeysShown) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// What the frame of a window shows: the plain data its widgets are brought to.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FrameShown {
@@ -395,6 +412,8 @@ pub(crate) struct FrameShown {
     /// The command that showed the place the window was brought to last.
     pub brought: Option<Invocation>,
     pub toolbar: Vec<(ToolbarPlace, ToolbarEntry)>,
+    /// What the chords of the menus and of the fields' lists are written by.
+    pub keys: KeysShown,
     pub zoom: ZoomShown,
     pub page: PageShown,
     /// The options bar: the current tool's title and its options.
@@ -856,6 +875,11 @@ impl Shell {
     #[cfg(test)]
     pub(crate) fn session_mut(&mut self) -> &mut Session {
         &mut self.session
+    }
+
+    /// The keyboard's layout, by which the keys act and are named.
+    pub(crate) fn set_layout(&mut self, layout: Layout) {
+        self.session.set_layout(layout);
     }
 
     pub(crate) fn session(&self) -> &Session {
@@ -2483,12 +2507,13 @@ impl Shell {
                 .get(&language, key, args)
                 .unwrap_or_else(|| key.id.clone())
         };
+        let keys = self.session.shortcuts();
         let tooltip = |title: &str, chord: Option<Chord>| match chord {
             Some(chord) => text(
                 &TextKey::message("frame-tooltip"),
                 &[
                     ("title", title.to_string()),
-                    ("chord", chord_text(chord, platform)),
+                    ("chord", keys.chord_text(chord, platform)),
                 ],
             ),
             None => title.to_string(),
@@ -2510,7 +2535,6 @@ impl Shell {
             (ToolbarPlace::new(group, 0), ToolbarEntry::Name(name))
         })
         .into();
-        let keys = self.session.shortcuts();
         // The buttons of an extension switched off are not offered.
         let specs = self.registrar.registry().specs();
         for spec in specs.filter(|spec| self.session.offers(spec.id.as_str())) {
@@ -2736,6 +2760,7 @@ impl Shell {
         });
         let shown = self.shown(window);
         FrameShown {
+            keys: KeysShown(Arc::clone(keys)),
             title,
             status: shown.status,
             status_warning: shown.status_warning,

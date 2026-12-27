@@ -727,8 +727,9 @@ pub struct Mods {
     pub control: bool,
 }
 
-/// A hot key: modifiers and a physical key named by its place on the US layout (`A`, `Digit1`,
-/// `F5`, `Escape`, `Delete`).
+/// A hot key: modifiers and a key named by the letter or the sign it types (`A`, `Slash`), whatever
+/// the keyboard layout; under a layout of another alphabet, and for the rest (`Digit1`, `F5`,
+/// `Escape`, `Delete`), by its place on the US layout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Chord {

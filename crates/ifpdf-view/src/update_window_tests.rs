@@ -957,8 +957,17 @@ fn the_window_where_the_system_installs() {
         assert_eq!(bench.buttons(), [later.clone(), update.clone()]);
         let first = bench.lines().len();
         let press = |bench: &mut Bench, with: Result<(), Refusal>| {
+            let start = Instant::now();
             bench.press("app.update.download");
             while bench.session.update_held() < 10 {
+                bench.session.poll(&bench.jobs);
+                let state = bench.session.update_state();
+                assert!(start.elapsed() < Duration::from_secs(60), "{state:?}");
+                // A process that a test beside this one starts holds the folder's lock, let go a
+                // moment ago, until it has its own program: then as a person does, once more.
+                if *state == UpdateState::Busy {
+                    bench.press("app.update.download");
+                }
                 std::thread::sleep(Duration::from_millis(1));
             }
             bench.show();

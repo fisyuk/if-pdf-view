@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::{Change, Declared, OwnKeys, Refusal, RowId, Shortcuts};
 use crate::keys::{Chord, Key, Mods, Platform};
+use crate::layout::Layout;
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
 use crate::session::RunContext;
 use crate::{Error, Extension, Registrar, ViewExtension};
@@ -122,7 +123,15 @@ fn own_keys_over_standards() {
     }
     use Do::{Back, Give};
     let declared = declared(&Three { third: None });
-    let map = |own: &[OwnKeys]| Shortcuts::made(&declared, |_| true, Platform::MacOs, own);
+    let map = |own: &[OwnKeys]| {
+        Shortcuts::made(
+            &declared,
+            |_| true,
+            Platform::MacOs,
+            &Layout::default(),
+            own,
+        )
+    };
     let keys = |map: &Shortcuts| -> String {
         let row = |id| map.row(&row(id)).expect("the row").keys;
         let text = |id| row(id).map_or("-".to_string(), |chord: Chord| chord.to_string());
@@ -223,6 +232,7 @@ fn own_keys_over_standards() {
         &super::tests::declared(&ViewExtension),
         |_| true,
         Platform::Linux,
+        &Layout::default(),
         &[],
     );
     let alone: Vec<Value> = (map.rows().iter())
@@ -248,7 +258,13 @@ fn a_later_versions_keys_meet_own_ones() {
     let later = declared(&Three {
         third: Some(chord("F3")),
     });
-    let map = Shortcuts::made(&later, |_| true, Platform::Windows, &own);
+    let map = Shortcuts::made(
+        &later,
+        |_| true,
+        Platform::Windows,
+        &Layout::default(),
+        &own,
+    );
     assert_eq!(map.run_of(chord("F3")).expect("bound").id, "test.two");
     let new = map.row(&row("test.three")).expect("its row");
     assert_eq!((new.keys, new.changed()), (None, true));
@@ -260,7 +276,7 @@ fn a_later_versions_keys_meet_own_ones() {
 fn what_cannot_be_given() {
     let declared = declared(&ViewExtension);
     let hand = RowId::tool(crate::HAND);
-    let map = |platform| Shortcuts::made(&declared, |_| true, platform, &[]);
+    let map = |platform| Shortcuts::made(&declared, |_| true, platform, &Layout::default(), &[]);
     use Refusal::{Alt, Editing, Minimize, Stop, System, Typing, Windows};
     // The reason on macOS, then on Windows and Linux.
     let cases = [

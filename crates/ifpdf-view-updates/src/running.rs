@@ -112,6 +112,13 @@ impl Running {
     }
 }
 
+/// By name, not by the closing alone: a process that is being started has a copy of the open files.
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.unlock();
+    }
+}
+
 /// Takes `lock` alone; true too where there are no locks.
 fn alone(lock: Option<&File>) -> bool {
     match lock.map(File::try_lock) {

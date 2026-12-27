@@ -41,7 +41,19 @@ pub struct Download {
     /// Held while the files are touched.
     files: Mutex<Files>,
     /// None in a folder without locks. Shared with the download [`Download::next`] makes of it.
-    lock: Option<Arc<File>>,
+    lock: Option<Arc<Held>>,
+}
+
+/// The folder's lock, given up by name at the drop. Closing the file alone would leave it to a
+/// process that is being started at that moment, which has a copy of the open file until it runs
+/// its own program.
+#[derive(Debug)]
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// What the tries of one download share.
@@ -69,7 +81,7 @@ impl Download {
             .open(folder.join(LOCK))
             .map_err(disk(of))?;
         let lock = match lock.try_lock() {
-            Ok(()) => Some(Arc::new(lock)),
+            Ok(()) => Some(Arc::new(Held(lock))),
             Err(TryLockError::WouldBlock) => return Err(Error::Busy),
             Err(TryLockError::Error(error)) => {
                 tracing::warn!(%error, "the updates folder has no locks: gone on as if alone");
@@ -359,6 +371,7 @@ pub fn empty(cache: &Path) {
     if matches!(lock.try_lock(), Err(TryLockError::WouldBlock)) {
         return;
     }
+    let _held = Held(lock);
     delete_but(&folder, "");
 }
 
@@ -388,5 +401,30 @@ fn disk_or_stop(of: &Signed) -> impl Fn(io::Error) -> Error {
     move |error| match error.kind() {
         io::ErrorKind::Interrupted => Error::Stopped,
         _ => disk(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lock_is_given_up_while_a_copy_of_the_file_is_open() {
+        let name = format!("ifpdf-view-updates-held-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let open = || {
+            let mut options = OpenOptions::new();
+            options.create(true).truncate(false).write(true);
+            options.open(&path).unwrap()
+        };
+        let lock = open();
+        lock.try_lock().unwrap();
+        let copy = lock.try_clone().unwrap();
+        let held = Held(lock);
+        assert!(open().try_lock().is_err());
+        drop(held);
+        assert!(open().try_lock().is_ok());
+        drop(copy);
+        std::fs::remove_file(&path).unwrap();
     }
 }

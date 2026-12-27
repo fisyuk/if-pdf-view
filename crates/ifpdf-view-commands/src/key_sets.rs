@@ -12,6 +12,7 @@ use super::{RunContext, Session};
 use crate::Error;
 use crate::extension::Registrar;
 use crate::keys::{Chord, Platform};
+use crate::layout::Layout;
 use crate::registry::{Command, CommandId, NoOutput, NoSettings, Spec};
 use crate::shortcuts::{Change, Declared, OwnKeys, RowId, Shortcuts};
 
@@ -90,7 +91,7 @@ fn read(entry: &Value) -> Option<OwnKeys> {
     })
 }
 
-/// The stored entry of a row's own keys.
+/// The stored entry of a row's own keys, given by their place.
 fn entry(row: &RowId, keys: Option<Chord>) -> Value {
     let mut entry = json!(row);
     if let Some(entry) = entry.as_object_mut() {
@@ -135,6 +136,15 @@ impl Session {
     pub fn set_platform(&mut self, platform: Platform) {
         self.platform = platform;
         self.remake_shortcuts();
+    }
+
+    /// Sets the keyboard layout in effect, as the system tells it: the names of the keys and the
+    /// keys themselves follow. The first one, whatever it is, ends the wait of
+    /// [`Session::tell_unread_keys`].
+    pub fn set_layout(&mut self, layout: Layout) {
+        self.layout = Some(layout);
+        self.remake_shortcuts();
+        self.tell_unread_keys();
     }
 
     /// Takes the rows a key can run, as registered: commands cannot see the registrar.
@@ -183,14 +193,19 @@ impl Session {
             .filter_map(read)
             .collect();
         let offered = |id: &str| self.offers(id);
-        let made = Shortcuts::made(&self.declared_keys, offered, self.platform, &own);
+        let layout = self.layout.clone().unwrap_or_default();
+        let made = Shortcuts::made(&self.declared_keys, offered, self.platform, &layout, &own);
         if made != *self.shortcuts {
             self.shortcuts = Arc::new(made);
         }
     }
 
-    /// One line in the log for each stored piece without effect, at the start: it is kept.
-    pub(super) fn tell_unread_keys(&self) {
+    /// One line in the log for each stored piece without effect, at the start: it is kept. Once both
+    /// the store is read and a layout is known, for the layout may give a chord its effect.
+    pub(super) fn tell_unread_keys(&mut self) {
+        if self.layout.is_none() || !std::mem::take(&mut self.keys_untold) {
+            return;
+        }
         let stored = &self.start.key_sets;
         let read_sets = sets(stored);
         if !stored.is_null() && !stored.is_array() {
@@ -288,6 +303,7 @@ impl Session {
         if changes.is_empty() {
             return;
         }
+        let layout = self.shortcuts.layout().clone();
         let mut stored = self.stored_keys();
         if stored.at().is_none() {
             stored.add(&self.first_name(), Vec::new());
@@ -297,7 +313,8 @@ impl Session {
         if let Some(list) = keys.and_then(Value::as_array_mut) {
             for (row, own) in changes {
                 list.retain(|entry| row_of(entry).as_ref() != Some(&row));
-                list.extend(own.map(|keys| entry(&row, keys)));
+                let own = own.map(|keys| keys.map(|chord| layout.place(chord)));
+                list.extend(own.map(|places| entry(&row, places)));
             }
         }
         self.store_keys(&stored);
@@ -324,7 +341,7 @@ pub struct KeysRenameSettings {
 #[serde(deny_unknown_fields)]
 pub struct KeysGiveSettings {
     pub row: RowId,
-    /// The text of a chord (`Primary+Shift+K`); empty, no keys.
+    /// The text of a chord (`Primary+Shift+K`), the key by its letter or sign; empty, no keys.
     pub keys: String,
     /// Takes them from the row that holds them; else that is an error.
     #[serde(default)]

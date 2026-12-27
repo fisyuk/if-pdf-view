@@ -607,11 +607,14 @@ pub struct Session {
     /// The arrangement a new window starts with: the store's at start, then the one last
     /// changed in any window.
     start: Arrangement,
-    /// The system whose keys are in effect, the rows a key can run, and the map of the two with the
-    /// chosen set, made anew only as one of them changes.
+    /// The system whose keys are in effect, its keyboard layout once told, the rows a key can run, and
+    /// the map of them with the chosen set, made anew only as one of them changes.
     platform: crate::Platform,
+    layout: Option<crate::Layout>,
     declared_keys: Arc<crate::shortcuts::Declared>,
     shortcuts: Arc<crate::Shortcuts>,
+    /// The stored keys without effect are still to be told in the log.
+    keys_untold: bool,
     /// An arrangement changed since the last [`Session::take_arrangement_change`].
     changed: bool,
     /// The file information of each open document.
@@ -792,8 +795,10 @@ impl Session {
             frames: HashMap::new(),
             start: Arrangement::defaults(&[]),
             platform: crate::Platform::current(),
+            layout: None,
             declared_keys: Arc::default(),
             shortcuts: Arc::default(),
+            keys_untold: false,
             changed: false,
             info: HashMap::new(),
             shared: Default::default(),
@@ -1903,6 +1908,7 @@ impl Session {
         // the keys it kept before, once and here alone.
         self.settings_from_before();
         self.remake_shortcuts();
+        self.keys_untold = true;
         self.tell_unread_keys();
     }
 

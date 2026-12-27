@@ -2439,6 +2439,28 @@ mod tests {
         }
     }
 
+    /// a tab left and opened again by the pointer shows what it showed the first time.
+    /// Defect: a widget made anew under a tag of the toolkit, which keeps the tag of the one that is
+    /// gone and takes no second one: the program ended.
+    #[test]
+    fn every_tab_opens_again() {
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View's extension registers");
+        let mut bench = bench_of(registrar, None);
+        let mut walk = || {
+            SettingsTab::ALL.map(|shown| {
+                let at = tab(&bench, shown);
+                click(&mut bench, at);
+                assert_eq!(bench.state.tab, shown);
+                let mut texts = Vec::new();
+                labels(bench.harness.get_widget(super::ROOT).as_dyn(), &mut texts);
+                texts
+            })
+        };
+        let first = walk();
+        assert_eq!(walk(), first);
+    }
+
     /// The text area of the View tab's Ink Meter Resolution field.
     fn resolution(bench: &Bench) -> WidgetId {
         let field = (bench.state.bound.iter())

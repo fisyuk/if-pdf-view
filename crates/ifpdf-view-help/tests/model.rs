@@ -9,7 +9,7 @@ use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
     AbsentRow, Availability, Chord, HELP_COPY, HELP_SELECT_ALL, HelpTextStep, INKS, Key, Language,
     MAGNIFIER, Mods, Offer, Platform, Registrar, RunContext, Session, Shortcuts, TAPE, Text,
-    TextKey, Unavailable, ViewExtension, ZOOM_IN, chord_text, key_text,
+    TextKey, Unavailable, ViewExtension, ZOOM_IN,
 };
 use ifpdf_view_extension as wire;
 use ifpdf_view_help::site::{self, Drawn, Pictures, Stamp};
@@ -220,12 +220,12 @@ fn refs() {
         let menu = menu_path(&cx, ZOOM_IN.as_str()).unwrap();
         let name = |key: TextKey| texts.get(&Language::ENGLISH, &key, &[]).unwrap();
         let expected = [
-            format!("{title} ({})", chord_text(chord, platform)),
+            format!("{title} ({})", cx.keys.chord_text(chord, platform)),
             menu.join(" › "),
             name(TextKey::tool_title(MAGNIFIER)),
             name(TextKey::panel_title(INKS)),
             name(TextKey::check_title("view.coverage")),
-            key_text(Key::Enter, platform),
+            cx.keys.key_text(Key::Enter, platform),
         ]
         .join("|");
         assert_eq!(spans_text(spans), expected);
@@ -234,7 +234,10 @@ fn refs() {
             .collect();
         assert_eq!(
             keys,
-            [chord_text(chord, platform), key_text(Key::Enter, platform)],
+            [
+                cx.keys.chord_text(chord, platform),
+                cx.keys.key_text(Key::Enter, platform)
+            ],
             "the hot keys are marked, and nothing else"
         );
         assert_eq!(menu.last().unwrap(), &title);
@@ -405,7 +408,7 @@ fn generated() {
             .chain(registrar.tools().filter_map(|(_, t)| t.chord))
             // The system's Help menu has it on macOS.
             .filter(|c| platform != Platform::MacOs || *c != help_menu)
-            .map(|c| chord_text(c, platform))
+            .map(|c| cx.keys.chord_text(c, platform))
             .collect();
         let blocks = help.page(KEYBOARD_SHORTCUTS, &cx).blocks;
         let marked: usize = (blocks.iter())
@@ -423,12 +426,15 @@ fn generated() {
             .collect();
         let steps = HelpTextStep::ALL.map(|step| step.chords()[0]);
         let chords = steps.into_iter().chain([HELP_SELECT_ALL, HELP_COPY]);
-        let chords: Vec<String> = chords.map(|chord| chord_text(chord, platform)).collect();
+        let chords: Vec<String> = chords
+            .map(|chord| cx.keys.chord_text(chord, platform))
+            .collect();
         assert_eq!(own, chords, "{platform:?}: the Help window's keys");
         let (arrows, chords): (Vec<_>, Vec<_>) = rows
             .into_iter()
             .partition(|row| row[0] == cx.message("help-keys-point"));
-        let named = [Key::Left, Key::Right, Key::Up, Key::Down].map(|key| key_text(key, platform));
+        let named =
+            [Key::Left, Key::Right, Key::Up, Key::Down].map(|key| cx.keys.key_text(key, platform));
         assert_eq!(arrows.len(), 1, "{platform:?}");
         assert_eq!(arrows[0][1], named.join(" "), "{platform:?}");
         let mut keys: Vec<String> = chords

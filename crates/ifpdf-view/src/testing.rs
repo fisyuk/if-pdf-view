@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ifpdf_view_commands::{
-    AppWindow, Button, Chord, Error, Invocation, Key, KeyEvent, Registrar, Session, Texts,
-    WindowId, WindowRequest, key_text,
+    AppWindow, Button, Chord, Error, Invocation, Key, KeyEvent, Layout, Registrar, Session,
+    Shortcuts, Texts, WindowId, WindowRequest,
 };
 use ifpdf_view_drawing::{EngineRender, Render};
 use masonry::accesskit::Action;
@@ -37,6 +37,7 @@ use serde_json::Value;
 use crate::App;
 use crate::content::Bound;
 use crate::frame::{self, FrameRoot, FrameState, SIDE_SCROLL, Spot, frame, input_of, refresh};
+use crate::keys::Presses;
 use crate::menu::Platform;
 use crate::panel_window::{self, PanelRoot};
 use crate::settings_window::{self, SettingsRoot};
@@ -643,7 +644,7 @@ impl Bench {
     /// A key's press or release by the application's road (`app.rs`, `takes_key` and `Signal::Key`):
     /// what the field in use gives away runs as a chord, the rest goes to the widgets.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
-        let event = seen(event);
+        let event = seen(event, self.shell.session().shortcuts().layout());
         let repeat = event.repeat;
         let bound = |chord| frame::bound_chord(&self.shell, chord);
         let taken = frame::takes_key(&self.state, &event, bound);
@@ -789,7 +790,7 @@ impl PanelBench<'_> {
     /// As [`Bench::key_event`]: the key of a list opens that of the field in use. The release after
     /// a press that closed the window comes to nobody.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
-        let event = seen(event);
+        let event = seen(event, self.bench.shell.session().shortcuts().layout());
         let repeat = event.repeat;
         let mut panels = self.bench.panels.iter();
         if event.state == KeyState::Up && !panels.any(|own| own.state.panel == self.panel) {
@@ -941,7 +942,7 @@ impl SettingsBench<'_> {
 
     /// As [`PanelBench::key_event`]; a press that closes the window has no release here.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
-        let event = seen(event);
+        let event = seen(event, self.bench.shell.session().shortcuts().layout());
         let repeat = event.repeat;
         let own = self.bench.settings.as_mut();
         let own = own.expect("the settings window is closed");
@@ -1040,9 +1041,14 @@ fn document_window(
     (harness, state)
 }
 
-/// A key as the windows see it: `app.rs` (`window_event`) gives a field's chord of another alphabet
-/// its Latin letter before anything else.
-pub(crate) fn seen(mut event: KeyboardEvent) -> KeyboardEvent {
+/// A key as the windows see it: `app.rs` (`window_event`) makes it the key of its sign by `layout`,
+/// and gives a field's chord of another alphabet its Latin letter, before anything else.
+pub(crate) fn seen(mut event: KeyboardEvent, layout: &Layout) -> KeyboardEvent {
+    let own = Presses::default().own(&event, layout);
+    event.code = own.code;
+    if let Some(sign) = own.sign {
+        event.key = Logical::Character(sign.to_string());
+    }
     if let Some(letter) = crate::keys::latin(&event) {
         event.key = Logical::Character(letter.into());
     }
@@ -1312,7 +1318,7 @@ fn pressed(key: Key, shift: bool) -> (Code, Logical) {
     };
     let typed = match key {
         Key::Space => " ".to_string(),
-        _ => key_text(key, Platform::Linux).to_lowercase(),
+        _ => (Shortcuts::default().key_text(key, Platform::Linux)).to_lowercase(),
     };
     let logical = if typed.chars().count() == 1 {
         Logical::Character(if shift { shifted(&typed) } else { typed })
@@ -1320,6 +1326,36 @@ fn pressed(key: Key, shift: bool) -> (Code, Logical) {
         Logical::Named(name.parse().expect("a key's name"))
     };
     (name.parse().expect("a key's code"), logical)
+}
+
+/// The text of a chord on the US layout, as the menus of `platform` show it.
+#[cfg(test)]
+pub(crate) fn chord_text(chord: Chord, platform: Platform) -> String {
+    Shortcuts::default().chord_text(chord, platform)
+}
+
+// What the keys of [`Layout::keys`] type alone.
+#[cfg(test)]
+pub(crate) const GERMAN: &str =
+    "q w e r t z u i o p a s d f g h j k l y x c v b n m ß ´ ü + , . - ö ä #";
+#[cfg(test)]
+pub(crate) const FRENCH: &str =
+    "a z e r t y u i o p q s d f g h j k l w x c v b n , ) - ^ $ ; : = m ù `";
+#[cfg(test)]
+pub(crate) const DVORAK: &str =
+    "' , . p y f g c r l a o e u i d h t n ; q j k x b m [ ] / = w v z s - \\";
+#[cfg(test)]
+pub(crate) const TURKISH: &str =
+    "q w e r t y u ı o p a s d f g h j k l z x c v b n m * - ğ ü ö ç . ş i ,";
+
+/// The layout whose keys type the signs of a table: `alone`, and those of `primary` with Primary.
+#[cfg(test)]
+pub(crate) fn layout_of(alone: &str, primary: &str) -> Layout {
+    Layout::read(|key, held| {
+        let at = Layout::keys().position(|one| one == key)?;
+        let table = if held { primary } else { alone };
+        table.split(' ').nth(at)?.chars().next()
+    })
 }
 
 /// A press of a chord and its release, as the window system gives them.
@@ -1345,7 +1381,9 @@ pub(crate) fn chord_strokes(chord: Chord) -> [KeyboardEvent; 2] {
 
 /// What a key that types `typed` types with Shift on the US layout.
 fn shifted(typed: &str) -> String {
-    let mut signs = "0123456789-=[],./".chars().zip(")!@#$%^&*(_+{}<>?".chars());
+    let mut signs = "0123456789-=[],./;'\\"
+        .chars()
+        .zip(")!@#$%^&*(_+{}<>?:\"|".chars());
     let sign = signs.find(|(plain, _)| typed.starts_with(*plain));
     sign.map_or_else(|| typed.to_uppercase(), |(_, sign)| sign.to_string())
 }

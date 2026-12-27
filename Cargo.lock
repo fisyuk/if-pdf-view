@@ -2128,6 +2128,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "windows-sys 0.61.2",
+ "xkbcommon-dl",
  "zbus",
 ]
 

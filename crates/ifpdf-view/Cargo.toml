@@ -39,21 +39,22 @@ ui-events-winit = { workspace = true }
 block2 = { workspace = true }
 dispatch2 = { workspace = true }
 objc2 = { workspace = true }
-objc2-app-kit = { workspace = true, features = ["NSGraphics", "NSView", "NSWindow"] }
-objc2-foundation = { workspace = true, features = ["NSGeometry"] }
+objc2-app-kit = { workspace = true, features = ["NSGraphics", "NSTextInputContext", "NSView", "NSWindow"] }
+objc2-foundation = { workspace = true, features = ["NSGeometry", "NSNotification", "NSOperation", "block2"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 muda = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["fs", "time"] }
+rustix = { workspace = true, features = ["fs", "mm", "time"] }
 smithay-client-toolkit = { workspace = true }
 wayland-backend = { workspace = true }
 wayland-client = { workspace = true }
+xkbcommon-dl = { workspace = true }
 zbus = { workspace = true }
 
 # The program's icon and version resources (`build.rs`); the table follows the build host.

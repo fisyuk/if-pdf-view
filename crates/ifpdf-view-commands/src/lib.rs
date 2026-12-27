@@ -51,6 +51,7 @@ mod inks;
 pub mod jobs;
 mod keys;
 mod layers;
+mod layout;
 pub mod log_rows;
 mod map;
 mod methods;
@@ -123,12 +124,11 @@ pub use inks::{
     INK_COLOR_RESET, INK_COLOR_RGB, INK_KIND, INK_METHOD, INK_ORDER_MOVE, INK_ORDER_RESET,
     INK_VISIBLE, Inks, ListedInk, ShownKind, ValueSource, host_places, opacity_at,
 };
-pub use keys::{
-    Chord, HELP_COPY, HELP_SELECT_ALL, Key, Mods, Platform, chord_text, key_text, primary_name,
-};
+pub use keys::{Chord, HELP_COPY, HELP_SELECT_ALL, Key, Mods, Platform, primary_name};
 pub use layers::{
     LAYER_ALL, LAYER_ALONE, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE, ViewLayers, path_text,
 };
+pub use layout::Layout;
 pub use methods::{KeptMethod, MethodKind, MethodName, built_in_methods};
 pub use navigator::{NAVIGATOR, Navigator, NavigatorAct};
 pub use panels::{

@@ -1386,7 +1386,7 @@ mod tests {
     use ifpdf_view_commands::problem::listener::{Lines, Listener};
     use ifpdf_view_commands::problem::{Late, Pdf, ReportKind, State as Sending};
     use ifpdf_view_commands::{
-        Error, Invocation, Language, Registrar, Session, Text, Texts, ViewExtension,
+        Error, Invocation, Language, Layout, Registrar, Session, Text, Texts, ViewExtension,
     };
     use masonry::accesskit::{Action, ActionRequest, TreeId};
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
@@ -1965,7 +1965,7 @@ mod tests {
             modifiers,
             ..KeyboardEvent::default()
         };
-        let event = TextEvent::Keyboard(crate::testing::seen(press));
+        let event = TextEvent::Keyboard(crate::testing::seen(press, &Layout::default()));
         bench.harness.process_text_event(event);
     }
 

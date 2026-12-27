@@ -6,7 +6,7 @@
 //! While a menu is open the bar takes every key, so none reaches the registry.
 //! A picked item is the bar's action, [`Picked`].
 
-use ifpdf_view_commands::{Icon, Invocation, Key, Mods};
+use ifpdf_view_commands::{Icon, Invocation, Key, Mods, Shortcuts};
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, MutateCtx, NewWidget, PaintCtx,
@@ -23,7 +23,7 @@ use tracing::{Span, trace_span};
 
 use crate::content::SECONDARY;
 use crate::frame::{HAIRLINE, MENU_BAR};
-use crate::menu::{Item, Menu, Platform, chord_text, plain_title};
+use crate::menu::{Item, Menu, Platform, plain_title};
 use crate::widgets::choice;
 use crate::widgets::icon::{CURRENT, INK, path_of};
 
@@ -106,22 +106,22 @@ pub(crate) fn menu_of(letters: &[Option<char>], typed: &str, place: Key) -> Opti
 }
 
 /// The model's menus as the bar draws them: the menus' titles without the access key's mark,
-/// the items' as they are, chords as `platform` writes them; the system's items are not the
-/// bar's.
-pub(crate) fn bar_menus(menus: &[Menu], platform: Platform) -> Vec<BarMenu> {
+/// the items' as they are, chords as `platform` writes them by the map `keys`; the system's items
+/// are not the bar's.
+pub(crate) fn bar_menus(menus: &[Menu], keys: &Shortcuts, platform: Platform) -> Vec<BarMenu> {
     menus
         .iter()
         .map(|menu| BarMenu {
             title: plain_title(&menu.title),
             letter: (menu.title.split_once('&'))
                 .and_then(|(_, after)| after.chars().flat_map(char::to_lowercase).next()),
-            rows: bar_rows(&menu.items, platform),
+            rows: bar_rows(&menu.items, keys, platform),
         })
         .collect()
 }
 
 /// The model's items as a dropdown draws them (the bar's menus and the zoom field's list).
-pub(crate) fn bar_rows(items: &[Item], platform: Platform) -> Vec<Row> {
+pub(crate) fn bar_rows(items: &[Item], keys: &Shortcuts, platform: Platform) -> Vec<Row> {
     items
         .iter()
         .filter_map(|item| match item {
@@ -132,7 +132,9 @@ pub(crate) fn bar_rows(items: &[Item], platform: Platform) -> Vec<Row> {
                 ..
             } => Some(Row::Gray {
                 title: title.clone(),
-                note: chord.map(|c| chord_text(c, platform)).unwrap_or_default(),
+                note: chord
+                    .map(|c| keys.chord_text(c, platform))
+                    .unwrap_or_default(),
             }),
             Item::Run {
                 title,
@@ -143,14 +145,16 @@ pub(crate) fn bar_rows(items: &[Item], platform: Platform) -> Vec<Row> {
             } => Some(Row::Run {
                 // As it is: no item title of the tables holds "&", and a file's may.
                 title: title.clone(),
-                chord: chord.map(|c| chord_text(c, platform)).unwrap_or_default(),
+                chord: chord
+                    .map(|c| keys.chord_text(c, platform))
+                    .unwrap_or_default(),
                 checked: *checked,
                 run: run.clone(),
                 swatch: None,
             }),
             Item::Submenu { title, items } => Some(Row::Submenu {
                 title: title.clone(),
-                rows: bar_rows(items, platform),
+                rows: bar_rows(items, keys, platform),
             }),
             Item::Separator => Some(Row::Separator),
             Item::System(_) => None,

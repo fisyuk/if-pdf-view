@@ -13,8 +13,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ifpdf_view_commands::{Chord, Invocation, Key, WindowId};
-use muda::accelerator::{Accelerator, Code, Modifiers};
+use ifpdf_view_commands::{Chord, Invocation, Key, Shortcuts, WindowId};
+use muda::accelerator::Key::Character;
+use muda::accelerator::{Accelerator, Code, KeyAccelerator, Modifiers};
 use muda::{CheckMenuItem, Menu as Bar, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 
 use super::native::{Backend, Native, NativeMenu, Node, Shortcut};
@@ -46,8 +47,8 @@ impl NativeMenus {
     }
 
     /// Brings the window's menus to its model (macOS: the focused window's).
-    pub(crate) fn update(&mut self, window: WindowId, model: &[Menu]) {
-        self.core.update(window, model, &mut self.layer);
+    pub(crate) fn update(&mut self, window: WindowId, model: &[Menu], keys: &Shortcuts) {
+        self.core.update(window, model, keys, &mut self.layer);
     }
 
     /// The window and invocation of a menu event's item.
@@ -152,6 +153,7 @@ impl Backend for Layer {
             if let Some(index) = menus.iter().position(|menu| menu.edit) {
                 crate::platform::macos::ask_items(index);
             }
+            crate::platform::macos::keep_equivalents();
             // The old menu dropped after the new one owns the windows menu.
             let old = std::mem::take(&mut self.bars);
             self.bars.insert(window, made);
@@ -267,21 +269,29 @@ fn fill(parent: &Submenu, nodes: &[Node], items: &mut HashMap<String, Settable>)
                 enabled,
                 ..
             } => {
-                let key = match shortcut {
-                    Shortcut::Equivalent(chord) => accelerator(*chord),
-                    Shortcut::None | Shortcut::Text(_) => None,
+                let (chord, typed) = match shortcut {
+                    Shortcut::Equivalent(chord, typed) => (Some(*chord), *typed),
+                    Shortcut::None | Shortcut::Text(_) => (None, None),
                 };
+                // By the character the key types, or by its place where it types nothing.
+                let sign = (chord.zip(typed)).map(|(chord, sign)| {
+                    KeyAccelerator::new(modifiers(chord), Character(sign.to_string()))
+                });
+                let key = (chord.filter(|_| sign.is_none()))
+                    .and_then(|chord| Some(Accelerator::new(modifiers(chord), code(chord.key)?)));
                 let text = node.text();
                 match checked {
                     Some(on) => {
                         let item = CheckMenuItem::with_id(id.as_str(), &text, *enabled, *on, key);
-                        let result = parent.append(&item);
+                        let set = sign.map_or(Ok(()), |sign| item.set_key_accelerator(Some(sign)));
+                        let result = set.and_then(|()| parent.append(&item));
                         items.insert(id.clone(), Settable::Check(item));
                         result
                     }
                     None => {
                         let item = MenuItem::with_id(id.as_str(), &text, *enabled, key);
-                        let result = parent.append(&item);
+                        let set = sign.map_or(Ok(()), |sign| item.set_key_accelerator(Some(sign)));
+                        let result = set.and_then(|()| parent.append(&item));
                         items.insert(id.clone(), Settable::Plain(item));
                         result
                     }
@@ -324,8 +334,8 @@ fn predefined(item: SystemItem, title: &str) -> PredefinedMenuItem {
     }
 }
 
-/// A key equivalent of a chord with Primary (macOS: Command).
-fn accelerator(chord: Chord) -> Option<Accelerator> {
+/// The modifiers of a key equivalent (macOS: Primary is Command).
+fn modifiers(chord: Chord) -> Modifiers {
     let mut mods = Modifiers::empty();
     for (on, modifier) in [
         (chord.mods.primary, Modifiers::META),
@@ -337,48 +347,12 @@ fn accelerator(chord: Chord) -> Option<Accelerator> {
             mods |= modifier;
         }
     }
-    let code = code(chord.key)?;
-    Some(Accelerator::new(mods, code))
+    mods
 }
 
+/// The place of a key that types nothing.
 fn code(key: Key) -> Option<Code> {
     Some(match key {
-        Key::A => Code::KeyA,
-        Key::B => Code::KeyB,
-        Key::C => Code::KeyC,
-        Key::D => Code::KeyD,
-        Key::E => Code::KeyE,
-        Key::F => Code::KeyF,
-        Key::G => Code::KeyG,
-        Key::H => Code::KeyH,
-        Key::I => Code::KeyI,
-        Key::J => Code::KeyJ,
-        Key::K => Code::KeyK,
-        Key::L => Code::KeyL,
-        Key::M => Code::KeyM,
-        Key::N => Code::KeyN,
-        Key::O => Code::KeyO,
-        Key::P => Code::KeyP,
-        Key::Q => Code::KeyQ,
-        Key::R => Code::KeyR,
-        Key::S => Code::KeyS,
-        Key::T => Code::KeyT,
-        Key::U => Code::KeyU,
-        Key::V => Code::KeyV,
-        Key::W => Code::KeyW,
-        Key::X => Code::KeyX,
-        Key::Y => Code::KeyY,
-        Key::Z => Code::KeyZ,
-        Key::Digit0 => Code::Digit0,
-        Key::Digit1 => Code::Digit1,
-        Key::Digit2 => Code::Digit2,
-        Key::Digit3 => Code::Digit3,
-        Key::Digit4 => Code::Digit4,
-        Key::Digit5 => Code::Digit5,
-        Key::Digit6 => Code::Digit6,
-        Key::Digit7 => Code::Digit7,
-        Key::Digit8 => Code::Digit8,
-        Key::Digit9 => Code::Digit9,
         Key::F1 => Code::F1,
         Key::F2 => Code::F2,
         Key::F3 => Code::F3,
@@ -405,13 +379,6 @@ fn code(key: Key) -> Option<Code> {
         Key::Tab => Code::Tab,
         Key::Backspace => Code::Backspace,
         Key::Delete => Code::Delete,
-        Key::Minus => Code::Minus,
-        Key::Equal => Code::Equal,
-        Key::BracketLeft => Code::BracketLeft,
-        Key::BracketRight => Code::BracketRight,
-        Key::Comma => Code::Comma,
-        Key::Period => Code::Period,
-        Key::Slash => Code::Slash,
         _ => return None,
     })
 }

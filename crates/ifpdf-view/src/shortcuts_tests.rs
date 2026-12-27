@@ -6,15 +6,18 @@ use std::sync::Arc;
 use ifpdf_view_commands::{
     CLOSE_WINDOW, Chord, DRAW_STOP, HAND, INK_ALL, INK_ALONE, INK_ALONE_NEXT, INK_ALONE_PREVIOUS,
     Invocation, KEYS_DELETE, KEYS_DUPLICATE, KEYS_GIVE, KEYS_RENAME, KEYS_SET, Language, MAGNIFIER,
-    Platform, RowId, STANDARD, Shortcuts, TAPE, TOOL_PICK, TURN_CLOCKWISE, UNITS, chord_text,
+    PLACE_NEXT, Platform, QUIT, RowId, STANDARD, Shortcuts, TAPE, TOOL_PICK, TURN_CLOCKWISE, UNITS,
+    ZOOM_NATURAL,
 };
 use ifpdf_view_help::{Block, Context, Help};
 use masonry::accesskit::{Live, NodeId, Role, Toggled, TreeId};
-use masonry::core::keyboard::{Code, Key as Logical, NamedKey};
-use masonry::core::{KeyboardEvent, TextEvent, Widget, WidgetId, WidgetRef, WindowEvent};
+use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
+use masonry::core::{
+    KeyboardEvent, Modifiers, TextEvent, Widget, WidgetId, WidgetRef, WindowEvent,
+};
 use masonry::dpi::PhysicalSize;
 use masonry::kurbo::Vec2;
-use masonry::widgets::{Label, TextInput};
+use masonry::widgets::{Label, TextArea, TextInput};
 use masonry_testing::{TestHarness, assert_render_snapshot};
 use serde_json::json;
 
@@ -25,7 +28,9 @@ use crate::menu::{Item, model};
 use crate::settings_window::{self, SettingsRoot};
 use crate::shell::ToolbarEntry;
 use crate::shortcuts_page::{self, ListedKeys};
-use crate::testing::{self, Bench, Own, acme, chord_strokes, data};
+use crate::testing::{
+    self, Bench, FRENCH, GERMAN, Own, acme, chord_strokes, chord_text, data, layout_of,
+};
 use crate::widgets::scroll::Scroll;
 use crate::widgets::zoom_field::ZoomField;
 
@@ -116,6 +121,88 @@ fn a_chosen_set_acts_in_every_window() {
         ["view.mirror"],
         "a field"
     );
+}
+
+/// a press runs what the sign on the key says, on the page and in a field. Defects: a
+/// table that names the keys and does not act (on a French keyboard Primary with the key marked A
+/// quits); a command a dead key takes away from the fields.
+#[test]
+fn a_press_is_the_key_of_its_sign() {
+    let mac = cfg!(target_os = "macos");
+    let primary = if mac {
+        Modifiers::META
+    } else {
+        Modifiers::CONTROL
+    };
+    let press = |bench: &mut Bench, modifiers, code, key: Logical| -> Vec<String> {
+        for state in [KeyState::Down, KeyState::Up] {
+            bench.key_event(KeyboardEvent {
+                state,
+                code,
+                key: key.clone(),
+                modifiers,
+                ..KeyboardEvent::default()
+            });
+        }
+        bench.ran().into_iter().map(|run| run.id).collect()
+    };
+    let typed = |sign: &str| Logical::Character(sign.into());
+    let (none, no_id) = (Modifiers::empty(), Vec::<String>::new());
+    let to_field = |bench: &mut Bench| {
+        let field = bench.harness.get_widget(crate::frame::ZOOM).inner().area();
+        assert!(bench.harness.render_root().focus_on(Some(field)));
+    };
+
+    let (mut bench, _file) = inks_bench(1200, 750);
+    bench.shell.set_layout(layout_of(FRENCH, FRENCH));
+    bench.ran();
+    assert_eq!(press(&mut bench, primary, Code::KeyQ, typed("a")), no_id);
+    assert_eq!(
+        press(&mut bench, primary, Code::KeyA, typed("q")),
+        [QUIT.as_str()]
+    );
+    press(&mut bench, none, Code::KeyW, typed("z"));
+    assert_eq!(bench.session().tool(bench.window), Some(MAGNIFIER));
+    let natural = press(&mut bench, primary, Code::Digit1, typed("&"));
+    assert_eq!(natural, [ZOOM_NATURAL.as_str()]);
+
+    to_field(&mut bench);
+    press(&mut bench, none, Code::End, Logical::Named(NamedKey::End));
+    assert_eq!(press(&mut bench, primary, Code::KeyQ, typed("a")), no_id);
+    press(&mut bench, none, Code::Digit7, typed("7"));
+    let field = bench.harness.get_widget(crate::frame::ZOOM).inner().area();
+    let text = bench.harness.get_widget_with_id(field);
+    let text = text.downcast::<TextArea<true>>().expect("the field's text");
+    assert_eq!(text.inner().text().to_string(), "7", "typed over all of it");
+    let closed = press(&mut bench, primary, Code::KeyZ, typed("w"));
+    // After what was typed, which leaving the field runs.
+    assert_eq!(
+        closed.last().map(String::as_str),
+        Some(CLOSE_WINDOW.as_str())
+    );
+
+    let (mut bench, _file) = inks_bench(1200, 750);
+    bench.shell.set_layout(layout_of(GERMAN, GERMAN));
+    to_field(&mut bench);
+    bench.ran();
+    let next = press(
+        &mut bench,
+        primary,
+        Code::Equal,
+        Logical::Named(NamedKey::Dead),
+    );
+    assert_eq!(next, [PLACE_NEXT.as_str()]);
+    let dead = |modifiers| {
+        let event = KeyboardEvent {
+            code: Code::Equal,
+            key: Logical::Named(NamedKey::Dead),
+            modifiers,
+            ..KeyboardEvent::default()
+        };
+        crate::testing::seen(event, bench.shell.session().shortcuts().layout()).key
+    };
+    assert_eq!(dead(primary), typed("´"), "a character, as the fields ask");
+    assert_eq!(dead(none), Logical::Named(NamedKey::Dead), "composes");
 }
 
 /// The chords of the menus of `platform`, with the title each stands by.

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ifpdf_view_commands::{
     Chord, Invocation, KEYS_BACK, KEYS_DELETE, KEYS_DUPLICATE, KEYS_GIVE, KEYS_RENAME, KEYS_SET,
     Key, KeySet, Language, MenuId, Mods, Refusal, RowId, STANDARD, Session, Shortcuts, TextKey,
-    Texts, chord_text, menu_title,
+    Texts, menu_title,
 };
 use masonry::accesskit::{Action, Live, Node, Role};
 use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
@@ -889,7 +889,7 @@ fn entries(
 ) -> Vec<Entry> {
     let keys = session.shortcuts();
     let platform = keys.platform();
-    let shown = |chord| chord_text(chord, platform);
+    let shown = |chord| keys.chord_text(chord, platform);
     let words = Words { texts, language };
     let part = query.trim().to_lowercase();
     let mut entries = Vec::new();
@@ -1412,7 +1412,7 @@ fn draw_mode(tree: &mut (impl Tree + Focus), page: &mut Page, words: &Words<'_>,
             (words.say("keys-waiting", &[]), strip)
         }
         Mode::Asks { keys, holder, .. } => {
-            let keys = chord_text(*keys, platform);
+            let keys = page.keys.chord_text(*keys, platform);
             let holder = holder.name(words.texts, words.language, platform, app);
             let text = words.say("keys-taken", &[("keys", keys.clone()), ("taken", holder)]);
             let buttons = ["keys-use", "keys-cancel"].map(|id| words.say(id, &[]));
@@ -1734,7 +1734,7 @@ pub(crate) fn heard(
 fn find(tree: &mut impl Tree, page: &mut Page, chord: Chord) {
     let text = match chord.key {
         Key::Escape => String::new(),
-        _ => chord_text(chord, page.keys.platform()),
+        _ => page.keys.chord_text(chord, page.keys.platform()),
     };
     tree.edit_id(page.find, |mut field| {
         let mut field = field.downcast::<TextInput>();

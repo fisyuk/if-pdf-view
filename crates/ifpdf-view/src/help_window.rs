@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::{
     Chord, HELP_COPY, HELP_SELECT_ALL, HELP_TEXT, HELP_TEXT_SIZE, HelpTextStep, Icon, Invocation,
-    Language, Offer, Platform, Registrar, Session, Shortcuts, TextKey, Texts, chord_text,
+    Language, Offer, Platform, Registrar, Session, Shortcuts, TextKey, Texts,
 };
 use ifpdf_view_help::{Block, Context, Help, Page, START, Span as Run};
 use masonry::accesskit::{self, Node, NodeId, Role};
@@ -1553,7 +1553,7 @@ fn button(words: String, tag: WidgetTag<Button>) -> WidgetPod<Button> {
 fn step_title(
     texts: &Texts,
     language: &Language,
-    platform: Platform,
+    (keys, platform): (&Shortcuts, Platform),
     step: HelpTextStep,
 ) -> String {
     let id = match step {
@@ -1567,7 +1567,7 @@ fn step_title(
     };
     let args = [
         ("title", title.clone()),
-        ("chord", chord_text(*chord, platform)),
+        ("chord", keys.chord_text(*chord, platform)),
     ];
     let key = TextKey::message("frame-tooltip");
     texts.get(language, &key, &args).unwrap_or(title)
@@ -1843,7 +1843,7 @@ fn show(
         (SMALLER, HelpTextStep::Smaller),
         (LARGER, HelpTextStep::Larger),
     ] {
-        let title = step_title(texts, &language, state.platform, step);
+        let title = step_title(texts, &language, (&state.keys, state.platform), step);
         let enabled = step.from(state.size) != state.size;
         tree.edit(tag, |mut button| {
             IconButton::set(&mut button, title, enabled)

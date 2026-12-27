@@ -25,7 +25,7 @@ use ifpdf_view_commands::reopen::{Again, Reopen, WindowPlace};
 use ifpdf_view_commands::timing::{Graphics, Parts};
 use ifpdf_view_commands::updates::UpdateState;
 use ifpdf_view_commands::{
-    AppWindow, Chord, Hands, Invocation, Key, Mods, PointerKind, PointerShape, TextKey,
+    AppWindow, Chord, Hands, Invocation, Key, Layout, Mods, PointerKind, PointerShape, TextKey,
     WindowRequest,
 };
 use ifpdf_view_drawing::EngineRender;
@@ -46,7 +46,7 @@ use masonry_winit::winit::event::{
     DeviceEvent, DeviceId, KeyEvent, MouseButton, StartCause, WindowEvent,
 };
 use masonry_winit::winit::event_loop::{ActiveEventLoop, ControlFlow};
-use masonry_winit::winit::keyboard::ModifiersState;
+use masonry_winit::winit::keyboard::{Key as WinitKey, ModifiersState, PhysicalKey};
 use masonry_winit::winit::window::{
     CustomCursor, Fullscreen, Window, WindowAttributes, WindowId as HandleId,
 };
@@ -104,6 +104,11 @@ pub(crate) enum Signal {
     Heard(crate::settings_window::Heard),
     /// Whether the keys of the window go to a text field (`Application::in_text`).
     InText,
+    /// The keyboard's layout may be another: this one, or the one the system answers with when
+    /// asked. It is the whole application's, told to any window.
+    Layout(Option<Box<Layout>>),
+    /// The system forgets the dead key pressed as a chord.
+    NoDeadKey,
     /// What the hands do in the window is told to the shell: after a press, a
     /// release, a key and a change of the focus. The version of a file that waited for them comes then.
     Hands,
@@ -576,6 +581,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             surface_asked: HashSet::new(),
             moving: false,
             in_text: false,
+            layout: None,
             #[cfg(target_os = "linux")]
             asked: HashMap::new(),
             #[cfg(target_os = "linux")]
@@ -612,6 +618,18 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         #[cfg(target_os = "windows")]
         flat: HashSet::new(),
     };
+    let layout = crate::platform::layout::read();
+    // On Wayland the first keymap tells it; nobody does under X11.
+    #[cfg(target_os = "linux")]
+    let layout = layout.or_else(|| (application.driver.drops.is_none()).then(Layout::default));
+    if let Some(layout) = layout {
+        application.driver.set_layout(layout);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let proxy = application.driver.proxy.clone();
+        crate::platform::layout::watch(move || send(&proxy, main, Signal::Layout(None)));
+    }
     let ran = event_loop
         .run_app(&mut application)
         .map_err(|error| windowing(&error));
@@ -1057,15 +1075,36 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             WindowEvent::RedrawRequested if self.flat.contains(&handle) => return,
             _ => {}
         }
-        // Before anything sees the key: the toolkit goes by the character, so under a layout of
-        // another alphabet the chords of a field get their Latin letter (`keys::latin`).
+        // Before anything sees the key: it becomes the key of the sign it types.
+        // And the toolkit goes by the character, so under a layout of another alphabet the chords
+        // of a field get their Latin letter (`keys::latin`).
+        let mut dead = false;
         if let WindowEvent::KeyboardInput { event: key, .. } = &mut event {
             let modifiers = self.modifiers.get(&handle).copied().unwrap_or_default();
-            let pressed =
-                ui_events_winit::keyboard::from_winit_keyboard_event(key.clone(), modifiers);
-            if let Some(letter) = crate::keys::latin(&pressed) {
-                key.logical_key = masonry_winit::winit::keyboard::Key::Character(letter.into());
+            let seen = |key: &KeyEvent| {
+                ui_events_winit::keyboard::from_winit_keyboard_event(key.clone(), modifiers)
+            };
+            let layout = self.driver.shell.session().shortcuts().layout();
+            let presses = self.presses.entry(handle).or_default();
+            let own = presses.own(&seen(key), layout);
+            let place = crate::keys::PLACES
+                .iter()
+                .find(|(_, _, code)| *code == own.code);
+            if let Some((_, code, _)) = place {
+                key.physical_key = PhysicalKey::Code(*code);
             }
+            if let Some(sign) = own.sign {
+                key.logical_key = WinitKey::Character(sign.to_string().into());
+                dead = true;
+            }
+            let pressed = seen(key);
+            if let Some(letter) = crate::keys::latin(&pressed) {
+                key.logical_key = WinitKey::Character(letter.into());
+            }
+        }
+        // The key ran a command: it is not to compose with the next character too.
+        if dead && let Some(&id) = self.driver.handles.get(&handle) {
+            self.signal(event_loop, id, Signal::NoDeadKey);
         }
         match event {
             // A Mac's pressure trackpad sends the pressure among the moves; nothing here reads it.
@@ -1279,6 +1318,11 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             self.driver.focus(handle);
+            // Another layout chosen while other programs were in front.
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if let Some(&id) = self.driver.handles.get(&handle) {
+                self.signal(event_loop, id, Signal::Layout(None));
+            }
             // A look after a curve's file, for a document window.
             if let Some((id, window)) = self.driver.session_window(handle)
                 && self.driver.shell.focused(window)
@@ -1333,6 +1377,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                         kinds.front()
                     }
                     Some(Signal::RedrawAll) => kinds.front(),
+                    Some(Signal::Layout(_)) => self.driver.handles.values().next().copied(),
                     Some(signal) => kinds.live(id, signal),
                     None => Some(id),
                 };
@@ -1564,6 +1609,8 @@ struct Driver {
     moving: bool,
     /// The answer to the last [`Signal::InText`].
     in_text: bool,
+    /// The keyboard's layout, as last told; none before the first.
+    layout: Option<Layout>,
     /// The answer to the last [`Signal::Surface`].
     has_surface: bool,
     /// The windows that got no picture and have asked for a new frame since their last good one.
@@ -1983,7 +2030,8 @@ impl Driver {
                             Some(front) => self.of_front(front, data.menus),
                             None => data.menus,
                         };
-                        self.menus.update(window, &menus);
+                        let keys = self.shell.session().shortcuts();
+                        self.menus.update(window, &menus, keys);
                     }
                 }
                 if self.titles.get(&id) != Some(&data.title) {
@@ -2902,11 +2950,41 @@ impl Driver {
         (id, window)
     }
 
+    /// The keyboard's layout told by the system, at the start and whenever it may be another: the
+    /// one place that gives it to the session. Whether it is another.
+    fn set_layout(&mut self, layout: Layout) -> bool {
+        if self.layout.as_ref() == Some(&layout) {
+            return false;
+        }
+        let [alone, primary] = layout.signs();
+        tracing::debug!(alone, primary, "keyboard layout");
+        self.shell.set_layout(layout.clone());
+        self.layout = Some(layout);
+        true
+    }
+
+    /// The handle of the system window of `id` known, so that its events find it; on Windows it
+    /// tells of another keyboard layout from now on.
+    fn learn(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
+        let window = ctx.window(id).handle();
+        self.handles.insert(window.id(), id);
+        #[cfg(target_os = "windows")]
+        {
+            use masonry_winit::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let raw = window.window_handle().map(|handle| handle.as_raw());
+            if let Ok(RawWindowHandle::Win32(handle)) = raw {
+                let proxy = self.proxy.clone();
+                crate::platform::layout::watch(handle.hwnd.get(), move || {
+                    send(&proxy, id, Signal::Layout(None));
+                });
+            }
+        }
+    }
+
     /// What a document window just made needs of its system window: its handle known, so that events
     /// and drops find it, its least size on Linux, its menus.
     fn bind(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
-        let handle = ctx.window(id).handle().id();
-        self.handles.insert(handle, id);
+        self.learn(id, ctx);
         #[cfg(target_os = "linux")]
         hold_least(ctx.window(id).handle(), LEAST);
         #[cfg(target_os = "linux")]
@@ -2981,8 +3059,7 @@ impl Driver {
             ctx.window(id).handle(),
             LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1),
         );
-        let handle = ctx.window(id).handle().id();
-        self.handles.insert(handle, id);
+        self.learn(id, ctx);
         self.kinds.add(id, Kind::Panel(window, panel));
         self.titles.insert(id, title);
         self.panels.insert(id, state);
@@ -3410,8 +3487,7 @@ impl Driver {
         if let Some(state) = self.reports.get(&id) {
             crate::report_window::caret(ctx.render_root(id), state);
         }
-        let handle = ctx.window(id).handle().id();
-        self.handles.insert(handle, id);
+        self.learn(id, ctx);
         self.kinds.add(id, Kind::App(app));
     }
 
@@ -3865,7 +3941,8 @@ impl Driver {
         {
             let model = crate::menu::model(&self.shell, window, self.platform);
             let model = self.of_front(id, model);
-            self.menus.update(window, &model);
+            let keys = self.shell.session().shortcuts();
+            self.menus.update(window, &model, keys);
         }
     }
 
@@ -3903,7 +3980,8 @@ impl Driver {
             }
         }
         let model = crate::menu::model(&self.shell, window, self.platform);
-        self.menus.update(window, &model);
+        let keys = self.shell.session().shortcuts();
+        self.menus.update(window, &model, keys);
         #[cfg(target_os = "windows")]
         if let Some(size) = size
             && self.menus.is_installed(window)
@@ -4129,6 +4207,17 @@ impl AppDriver for Driver {
                     self.in_text = crate::keys::in_text(ctx.render_root(id));
                     #[cfg(target_os = "macos")]
                     self.tell_text(ctx);
+                    return;
+                }
+                Signal::Layout(told) => {
+                    let layout = told.map(|told| *told);
+                    let layout = layout.or_else(crate::platform::layout::read);
+                    if !layout.is_some_and(|layout| self.set_layout(layout)) {
+                        return;
+                    }
+                }
+                Signal::NoDeadKey => {
+                    ctx.window(id).handle().reset_dead_keys();
                     return;
                 }
                 #[cfg(target_os = "linux")]

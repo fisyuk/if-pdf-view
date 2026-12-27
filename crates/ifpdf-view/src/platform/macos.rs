@@ -538,6 +538,45 @@ pub(crate) fn ask_items(index: usize) {
     }
 }
 
+/// Has the system leave the key equivalents of View's items as they are: it
+/// puts others in their place under some layouts (macOS 12 and later, `NSMenuItem.h`), and View
+/// gives each the character its key types. The system's own items stay the system's.
+pub(crate) fn keep_equivalents() {
+    /// Of View's items and their submenus: the menu library calls View by its own action.
+    fn walk(menu: &AnyObject) {
+        // SAFETY: called on the main thread (below) with a live menu; its items are read, each of
+        // them live while the menu is, and the setter is sent only to an item that has it.
+        unsafe {
+            let count: isize = msg_send![menu, numberOfItems];
+            for index in 0..count {
+                let item: Option<Retained<AnyObject>> = msg_send_id![menu, itemAtIndex: index];
+                let Some(item) = item else { continue };
+                let submenu: Option<Retained<AnyObject>> = msg_send_id![&item, submenu];
+                if let Some(submenu) = submenu {
+                    walk(&submenu);
+                    continue;
+                }
+                let action: Option<Sel> = msg_send![&item, action];
+                let setter = sel!(setAllowsAutomaticKeyEquivalentLocalization:);
+                let has: bool = msg_send![&item, respondsToSelector: setter];
+                if has && action == Some(sel!(customAction:)) {
+                    let _: () =
+                        msg_send![&item, setAllowsAutomaticKeyEquivalentLocalization: false];
+                }
+            }
+        }
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: on the main thread (`mtm`); a read of the application's own menu, which may be nil.
+    let bar: Option<Retained<AnyObject>> = unsafe { msg_send_id![&app, mainMenu] };
+    if let Some(bar) = bar {
+        walk(&bar);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{COMMAND, CONTROL, OPTION, SHIFT, edits};
