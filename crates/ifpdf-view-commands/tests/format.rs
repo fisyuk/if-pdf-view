@@ -18,6 +18,7 @@ use ifpdf_view_drawing::{
     Drawn, EngineRender, PlatesRequest, ROUGH_K, Region, Render, TILE_SIDE, Tile,
 };
 use ifpdf_view_extension as wire;
+use ifpdf_view_extension::Draft;
 use serde_json::json;
 
 mod counting;
@@ -1295,6 +1296,7 @@ fn a_file_is_told_by_its_own_hash() {
             level,
             text: wire::Text::Plain(A_NAME.to_string()),
             places: Vec::new(),
+            asks: false,
         };
         let levels = [
             wire::Level::Note,
@@ -1653,7 +1655,10 @@ fn what_is_given_is_checked() {
                 making(move |reach| {
                     give(reach, &whole, Vec::new())?;
                     let remarks = vec![remark("nobody_named", 1).into()];
-                    Ok(wire::Response::Made { remarks })
+                    Ok(wire::Response::Made {
+                        remarks,
+                        about: None,
+                    })
                 }),
                 "format.failed",
                 "nobody_named".to_string(),
@@ -3199,6 +3204,7 @@ fn made_of(file: &[u8]) -> Vec<u8> {
     let request = wire::Request::Make {
         format: "view.dxf".to_string(),
         length: file.len() as u64,
+        answer: None,
     };
     (ifpdf_view_dxf::guest().handle(&mut files, request)).expect("the drawing is made");
     files.1
@@ -3688,7 +3694,7 @@ fn a_drawing_tells_what_is_not_shown() {
     let mut level = Note;
     let mut told: Vec<(Level, String)> = Vec::new();
     for row in &rows {
-        match row {
+        match row.told() {
             Content::Row { items, .. } => {
                 let sign = items.iter().find_map(|item| match item {
                     Content::Mark { level, .. } => Some(*level),
@@ -3727,6 +3733,38 @@ fn a_drawing_tells_what_is_not_shown() {
         expected.map(|(level, text)| (level, text.to_string()))
     );
 
+    // The words of the question about a drawing's unit, and of what is told after an answer.
+    for key in [
+        "dxf-unit-title",
+        "dxf-unit-unsaid",
+        "dxf-unit-mm",
+        "dxf-unit-cm",
+        "dxf-unit-in",
+        "dxf-unit-ft",
+        "dxf-unit-m",
+        "dxf-unit-scale",
+        "dxf-unit-scale-about",
+        "error-dxf-unit",
+        "error-dxf-unit-large",
+        "remark-note",
+    ] {
+        words(&bench, &TextKey::message(key), &[]);
+    }
+    for unit in ["mm", "cm", "in", "ft", "m"] {
+        // `$unit` is a key and no word, and `$scale` has a comma in Russian: not looked for.
+        let texts = bench.registrar.text_tables();
+        let args = [("unit", unit.to_string()), ("scale", "0.5".to_string())];
+        for (key, args) in [
+            ("remark-dxf-unit-taken", &args[..1]),
+            ("remark-dxf-unit-scaled", &args[..]),
+        ] {
+            let [en, ru] = [Language::ENGLISH, Language::RUSSIAN]
+                .map(|language| texts.get(&language, &TextKey::message(key), args));
+            assert_ne!(en.expect("its words"), ru.expect("its words"), "{key}");
+        }
+    }
+
+    const LONG: &str = "0 LINE,8 0,10 0,20 0,11 70600,21 0,";
     let of = |blocks: &str, entities: &str| dxf(Some(4), ["", blocks, entities]);
     let many = "0 INSERT,8 0,2 ONE,70 32767,71 32767,44 1,45 1,";
     let cases = [
@@ -3743,7 +3781,8 @@ fn a_drawing_tells_what_is_not_shown() {
             "dxf.large",
             of(&format!("0 BLOCK,2 ONE,70 0,{line}0 ENDBLK,"), many),
         ),
-        ("dxf.far", of("", "0 LINE,8 0,10 0,20 0,11 70600,21 0,")),
+        ("dxf.far", of("", LONG)),
+        ("dxf.far-unit", dxf(None, ["", "", LONG])),
         ("dxf.empty", of("", "0 TEXT,8 0,1 A,")),
     ];
     for (code, bytes) in cases {
@@ -3939,4 +3978,236 @@ fn json_lines(path: &std::path::Path) -> Vec<serde_json::Value> {
     (std::fs::read_to_string(path).expect("a log").lines())
         .map(|line| serde_json::from_str(line).expect("a line"))
         .collect()
+}
+
+/// The width of the `/ArtBox` of the page `window` shows, mm.
+fn art_width(bench: &Bench, window: WindowId) -> f64 {
+    let view = bench.session.view(window).expect("the window");
+    assert_eq!(view.message(), None);
+    let boxes = view
+        .page_boxes()
+        .expect("a page")
+        .as_ref()
+        .expect("its boxes");
+    let art = boxes.art.rect;
+    (art.right - art.left) * 25.4 / 72.0
+}
+
+/// A run of `dxf.unit` in the bench's window, its error's code where it is refused.
+fn unit(bench: &mut Bench, unit: &str, scale: f64) -> Result<(), &'static str> {
+    let mut cx = RunContext::new(&mut bench.session, Some(bench.window), &bench.jobs);
+    let settings = json!({ "unit": unit, "scale": scale });
+    let ran = (bench.registrar.registry()).run_json(&mut cx, "dxf.unit", settings);
+    ran.map(|_| ()).map_err(|error| error.code)
+}
+
+/// the unit and the scale reach the page, once, and the size the question shows
+/// is that of the `/ArtBox`; a drawing that names its unit is asked nothing; a unit too large for a
+/// page is refused by the question and by the command, and the page stays.
+#[test]
+fn a_unit_answered_reaches_the_page() {
+    let line = |long: u32| format!("0 LINE,8 0,10 0,20 0,11 {long},21 0,");
+    let mut bench = Bench::wrapped("unit", &Arc::default());
+    let w = bench.window;
+    bench.open(w, "a.dxf", &dxf(None, ["", "", &line(100)]));
+    bench.settle();
+    for (name, scale, wide) in [("mm", 1.0, 100.0), ("in", 1.0, 2540.0), ("mm", 0.5, 50.0)] {
+        assert_eq!(unit(&mut bench, name, scale), Ok(()));
+        bench.settle();
+        let art = art_width(&bench, w);
+        assert!((art - wide).abs() < 0.001, "{name} {scale}: {art}");
+        bench.run(w, "remarks.show", json!({ "remark": 1 }));
+        let question = bench.session.file_question(w).expect("its question");
+        let (_, size) = &question.choices[question.chosen];
+        let Some(Text::Message { args, .. }) = size else {
+            panic!("a size: {size:?}");
+        };
+        assert_eq!(args[0], ("w", format!("{art:.2}")), "{name} {scale}");
+        bench.session.file_question_closed(w);
+    }
+
+    bench.open(w, "b.dxf", &dxf(Some(4), ["", "", &line(100)]));
+    bench.settle();
+    assert!((art_width(&bench, w) - 100.0).abs() < 0.001);
+    assert!(
+        bench.session.file_question(w).is_none(),
+        "it names its unit"
+    );
+    assert_eq!(unit(&mut bench, "in", 1.0), Err("dxf.unit"));
+
+    // 100 mm in millimeters, 100 m in meters.
+    bench.open(w, "c.dxf", &dxf(None, ["", "", &line(100)]));
+    bench.settle();
+    let meters = Draft {
+        chosen: 4,
+        number: Some(1.0),
+    };
+    bench.session.file_question_set(w, meters);
+    let question = bench.session.file_question(w).expect("asked");
+    assert!(question.refused.is_some() && question.run.is_none());
+    assert_eq!(unit(&mut bench, "m", 1.0), Err("dxf.unit-large"));
+    bench.settle();
+    assert!(
+        (art_width(&bench, w) - 100.0).abs() < 0.001,
+        "the page stays"
+    );
+}
+
+/// A line `long` drawing units long, in a file that names `unit`.
+fn line_of(unit: Option<u8>, long: u32) -> Vec<u8> {
+    let line = format!("0 LINE,8 0,10 0,20 0,11 {long},21 0,");
+    dxf(unit, ["", "", &line])
+}
+
+/// What stands chosen in the question of `window`, by its place, and the scale; none where it is not
+/// open.
+fn asked(bench: &mut Bench, window: WindowId) -> Option<(usize, f64)> {
+    let question = bench.session.file_question(window)?;
+    Some((question.chosen, question.number.expect("the scale").value))
+}
+
+/// The drawings on a white page, or on none.
+fn white(bench: &mut Bench, on: bool) {
+    let background = if on { "white" } else { "black" };
+    let window = bench.window;
+    bench.run(
+        window,
+        "dxf.background",
+        json!({ "background": background }),
+    );
+}
+
+/// every opening asks, each window for itself and from millimeters and 1; a document
+/// made anew asks nothing more; an answer goes to its window alone, stands there as a note, and is
+/// kept nowhere.
+#[test]
+fn a_drawing_with_no_unit_is_asked_about_at_every_opening() {
+    let mut bench = Bench::wrapped("asks", &Arc::default());
+    let (w, beside, next) = (bench.window, bench.window(), bench.window());
+    let drawing = line_of(None, 100);
+    bench.open(w, "a.dxf", &drawing);
+    // Not written again: the first window may still be reading it.
+    let path = bench.folder.join("a.dxf");
+    bench.run(beside, "file.open", json!({ "path": path }));
+    bench.open(next, "b.dxf", &drawing);
+    bench.settle();
+    let wide = |bench: &Bench, window, mm: f64| {
+        let art = art_width(bench, window);
+        assert!((art - mm).abs() < 0.001, "{art} for {mm}");
+    };
+    for window in [w, beside, next] {
+        assert_eq!(asked(&mut bench, window), Some((0, 1.0)));
+        wide(&bench, window, 100.0);
+    }
+
+    bench.session.file_question_closed(w);
+    white(&mut bench, true);
+    bench.settle();
+    assert_eq!(asked(&mut bench, w), None, "made anew");
+    let ask = json!({ "remark": 1 });
+    bench.run(w, "remarks.show", ask.clone());
+    assert_eq!(asked(&mut bench, w), Some((0, 1.0)), "by its row");
+
+    let documents = |bench: &Bench| {
+        [beside, next].map(|window| bench.session.view(window).and_then(|view| view.document()))
+    };
+    let before = documents(&bench);
+    let inches = Draft {
+        chosen: 2,
+        number: None,
+    };
+    bench.session.file_question_set(w, inches);
+    let run = bench.session.file_question_run(w).expect("what OK runs");
+    bench.run(w, &run.id, run.settings);
+    bench.settle();
+    wide(&bench, w, 2540.0);
+    assert_eq!(asked(&mut bench, w), None, "answered");
+    let told = rows_of(bench.section(w, "view.messages")).concat();
+    assert!(told.contains("remark-dxf-unit-taken") && told.contains("remark-note"));
+    assert!(!told.contains("remark-warning") && !told.contains("Mark"));
+    assert_eq!(documents(&bench), before, "the other windows");
+    for window in [beside, next] {
+        assert_eq!(asked(&mut bench, window), Some((0, 1.0)));
+    }
+    bench.run(w, "remarks.show", ask);
+    assert_eq!(asked(&mut bench, w), Some((2, 1.0)), "its own answer");
+
+    bench.open(w, "a.dxf", &drawing);
+    bench.settle();
+    assert_eq!(
+        asked(&mut bench, w),
+        Some((0, 1.0)),
+        "as if for the first time"
+    );
+    wide(&bench, w, 100.0);
+    let kept = &bench.session.start_arrangement().extension_settings;
+    assert_eq!(
+        kept.get("view.dxf"),
+        Some(&json!({ "background": "white" }))
+    );
+}
+
+/// the answer holds while the drawing is open, whatever makes its page again; a unit
+/// the file names goes before it. A new version asks only where nothing was asked before.
+#[test]
+fn a_unit_answered_holds_while_the_drawing_is_open() {
+    let mut bench = Bench::wrapped("holds", &Arc::default());
+    let w = bench.window;
+    let saved = |bench: &mut Bench, unit, long| {
+        std::fs::write(bench.folder.join("a.dxf"), line_of(unit, long)).expect("the file");
+        bench.run(w, "file.reload", json!({}));
+        bench.settle();
+    };
+    let state = |bench: &mut Bench| (art_width(bench, w).round(), asked(bench, w).is_some());
+
+    bench.open(w, "a.dxf", &line_of(None, 100));
+    bench.settle();
+    assert_eq!(unit(&mut bench, "in", 1.0), Ok(()));
+    bench.settle();
+    saved(&mut bench, None, 200);
+    assert_eq!(state(&mut bench), (5080.0, false), "a new version");
+    white(&mut bench, true);
+    bench.settle();
+    assert_eq!(state(&mut bench), (5080.0, false), "made anew");
+    // 10 m in millimeters, 254 m in inches.
+    saved(&mut bench, None, 10_000);
+    assert_eq!(
+        state(&mut bench),
+        (5080.0, false),
+        "too large for the answer"
+    );
+    let strip = bench.session.file_strip(w).expect("the strip");
+    assert_eq!(strip.failed.map(|error| error.code), Some("dxf.far"));
+    saved(&mut bench, Some(4), 100);
+    assert_eq!(state(&mut bench), (100.0, false), "it names its unit now");
+    let told = rows_of(bench.section(w, "view.messages")).concat();
+    assert!(!told.contains("remark-dxf-unit"), "{told}");
+
+    // The making that the answer began gives way to that of the new background.
+    bench.open(w, "a.dxf", &line_of(None, 100));
+    bench.settle();
+    assert_eq!(unit(&mut bench, "in", 1.0), Ok(()));
+    white(&mut bench, false);
+    bench.settle();
+    assert_eq!(state(&mut bench), (2540.0, false), "two makings");
+
+    bench.open(w, "a.dxf", &line_of(None, 100));
+    bench.settle();
+    bench.session.file_question_closed(w);
+    saved(&mut bench, None, 200);
+    assert_eq!(
+        state(&mut bench),
+        (200.0, false),
+        "closed without an answer"
+    );
+
+    bench.open(w, "a.dxf", &line_of(Some(4), 100));
+    bench.settle();
+    assert_eq!(state(&mut bench), (100.0, false));
+    saved(&mut bench, None, 100);
+    assert_eq!(
+        state(&mut bench),
+        (100.0, true),
+        "it names no unit any more"
+    );
 }

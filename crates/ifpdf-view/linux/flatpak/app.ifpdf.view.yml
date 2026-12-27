@@ -15,6 +15,10 @@ finish-args:
   # The accessibility bus's launcher on the session bus, which AccessKit asks for the bus of screen
   # readers.
   - --talk-name=org.a11y.Bus
+  # The color service and the person's own profiles, to tell by which profile a display's colors are seen.
+  # A profile of the system's folders stays closed: opening them would take `host-os`.
+  - --system-talk-name=org.freedesktop.ColorManager
+  - --filesystem=xdg-data/icc:ro
 modules:
   - name: ifpdf-view
     buildsystem: simple

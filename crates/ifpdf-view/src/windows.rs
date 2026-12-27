@@ -5,8 +5,11 @@
 //! of the last document window. No toolkit type: the ids are the driver's (Masonry's window ids
 //! in `app.rs`, numbers in the tests).
 
+use std::time::{Duration, Instant};
+
 use ifpdf_view_commands::{
-    AppWindow, CLOSE_WINDOW, Chord, HelpTextStep, Key, MINIMIZE, SettingsTab, WindowId as SessionId,
+    AppWindow, CLOSE_WINDOW, Chord, Hands, HelpTextStep, Key, MINIMIZE, SettingsTab,
+    WindowId as SessionId,
 };
 
 use crate::app::Signal;
@@ -22,6 +25,9 @@ pub(crate) enum Kind {
     /// The own window of a panel of a document window's session window:
     /// its commands run there; it closes with it.
     Panel(SessionId, &'static str),
+    /// The window of the question about the file of a document window's session window, over it:
+    /// in all the rest as a panel's own.
+    FileQuestion(SessionId),
 }
 
 /// Where a command from a window goes.
@@ -100,6 +106,23 @@ pub(crate) fn is_chord(chord: Chord) -> bool {
     chord.mods.primary || chord.mods.control || is_function(chord.key)
 }
 
+/// How long a question about a file could open before it does. The focus goes through each window of
+/// several opened together (211 ms in the first of three on GNOME), and on Wayland it comes before the
+/// press that brings it.
+const SETTLED: Duration = Duration::from_millis(300);
+
+/// The question that opens at `now`, of the one that could (`could`, [`Windows::asks_now`]): once it
+/// could for [`SETTLED`] on end. `waits` holds it until then, with that time.
+pub(crate) fn settled(
+    waits: &mut Option<(SessionId, Instant)>,
+    could: Option<SessionId>,
+    now: Instant,
+) -> Option<SessionId> {
+    let same = waits.filter(|(of, _)| Some(*of) == could);
+    *waits = could.map(|of| same.unwrap_or((of, now + SETTLED)));
+    waits.take_if(|(_, at)| *at <= now).map(|(of, _)| of)
+}
+
 impl<W: Copy + Eq> Windows<W> {
     pub(crate) fn new() -> Windows<W> {
         Windows {
@@ -141,7 +164,7 @@ impl<W: Copy + Eq> Windows<W> {
             .iter()
             .filter_map(|(id, kind)| match kind {
                 Kind::App(app) => Some((*id, *app)),
-                Kind::Document(_) | Kind::Panel(..) => None,
+                Kind::Document(_) | Kind::Panel(..) | Kind::FileQuestion(_) => None,
             })
             .collect()
     }
@@ -161,6 +184,28 @@ impl<W: Copy + Eq> Windows<W> {
             .collect()
     }
 
+    /// The window of the question about the file of a session window.
+    pub(crate) fn file_question(&self, session: SessionId) -> Option<W> {
+        (self.kinds.iter())
+            .find(|(_, kind)| *kind == Kind::FileQuestion(session))
+            .map(|(id, _)| *id)
+    }
+
+    /// The session window whose question about its file can open now: the one whose document window has
+    /// the system's focus (`in_focus`), where the question is open (`asks`) and has no window yet,
+    /// and the person's hands are off. One at a time, and never under the hands: the window takes the
+    /// keyboard.
+    pub(crate) fn asks_now(
+        &self,
+        in_focus: Option<SessionId>,
+        asks: impl Fn(SessionId) -> bool,
+        hands: impl FnOnce(W) -> Hands,
+    ) -> Option<SessionId> {
+        let session = in_focus.filter(|session| asks(*session))?;
+        let document = self.document(session)?;
+        (self.file_question(session).is_none() && hands(document) == Hands::Off).then_some(session)
+    }
+
     /// The document window of a session window.
     fn document(&self, session: SessionId) -> Option<W> {
         (self.kinds.iter())
@@ -174,7 +219,7 @@ impl<W: Copy + Eq> Windows<W> {
         self.focused = Some(id);
         let document = match self.kind(id) {
             Some(Kind::Document(_)) => Some(id),
-            Some(Kind::Panel(session, _)) => self.document(session),
+            Some(Kind::Panel(session, _) | Kind::FileQuestion(session)) => self.document(session),
             Some(Kind::App(_)) | None => None,
         };
         if let Some(document) = document {
@@ -199,7 +244,9 @@ impl<W: Copy + Eq> Windows<W> {
     pub(crate) fn given(&self, id: W, from: OpenFrom) -> Option<(W, OpenFrom)> {
         match self.kind(id)? {
             Kind::Document(_) => Some((id, from)),
-            Kind::Panel(session, _) => Some((self.document(session)?, from)),
+            Kind::Panel(session, _) | Kind::FileQuestion(session) => {
+                Some((self.document(session)?, from))
+            }
             Kind::App(_) => {
                 let from = match from {
                     OpenFrom::Drop => OpenFrom::DropOutside,
@@ -234,7 +281,7 @@ impl<W: Copy + Eq> Windows<W> {
     pub(crate) fn front_session(&self) -> Option<SessionId> {
         match self.kind(self.front()?)? {
             Kind::Document(session) => Some(session),
-            Kind::App(_) | Kind::Panel(..) => None,
+            Kind::App(_) | Kind::Panel(..) | Kind::FileQuestion(_) => None,
         }
     }
 
@@ -261,13 +308,17 @@ impl<W: Copy + Eq> Windows<W> {
     pub(crate) fn command(&self, from: W, command: &str) -> Route<W> {
         match self.kind(from) {
             Some(Kind::Document(session)) => Route::Run(session),
-            Some(Kind::App(_) | Kind::Panel(..)) if command == CLOSE_WINDOW.as_str() => {
+            Some(Kind::App(_) | Kind::Panel(..) | Kind::FileQuestion(_))
+                if command == CLOSE_WINDOW.as_str() =>
+            {
                 Route::Close(from)
             }
-            Some(Kind::App(_) | Kind::Panel(..)) if command == MINIMIZE.as_str() => {
+            Some(Kind::App(_) | Kind::Panel(..) | Kind::FileQuestion(_))
+                if command == MINIMIZE.as_str() =>
+            {
                 Route::Minimize(from)
             }
-            Some(Kind::Panel(session, _)) => Route::Run(session),
+            Some(Kind::Panel(session, _) | Kind::FileQuestion(session)) => Route::Run(session),
             Some(Kind::App(_)) | None => self.front_session().map_or(Route::Dropped, Route::Run),
         }
     }
@@ -286,7 +337,9 @@ impl<W: Copy + Eq> Windows<W> {
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn menu_window(&self, focused: W) -> Option<SessionId> {
         match self.kind(focused)? {
-            Kind::Document(session) | Kind::Panel(session, _) => Some(session),
+            Kind::Document(session) | Kind::Panel(session, _) | Kind::FileQuestion(session) => {
+                Some(session)
+            }
             Kind::App(_) => self.front_session(),
         }
     }
@@ -298,7 +351,7 @@ impl<W: Copy + Eq> Windows<W> {
         match self.kind(self.focused?)? {
             Kind::App(AppWindow::Settings) => tab.map(|tab| format!("tab:{}", tab.id())),
             Kind::Panel(_, panel) => Some(format!("panel:{panel}")),
-            Kind::App(_) | Kind::Document(_) => None,
+            Kind::App(_) | Kind::Document(_) | Kind::FileQuestion(_) => None,
         }
     }
 
@@ -308,10 +361,12 @@ impl<W: Copy + Eq> Windows<W> {
     /// window's widgets.
     pub(crate) fn key(&self, from: W, chord: Chord, bound: impl Fn(Chord) -> bool) -> KeyRoute {
         match self.kind(from) {
-            Some(Kind::App(_) | Kind::Panel(..)) if is_chord(chord) && bound(chord) => {
-                KeyRoute::Command
+            Some(Kind::App(_) | Kind::Panel(..) | Kind::FileQuestion(_)) => {
+                match is_chord(chord) && bound(chord) {
+                    true => KeyRoute::Command,
+                    false => KeyRoute::Widgets,
+                }
             }
-            Some(Kind::App(_) | Kind::Panel(..)) => KeyRoute::Widgets,
             _ => KeyRoute::Document,
         }
     }
@@ -325,7 +380,7 @@ impl<W: Copy + Eq> Windows<W> {
             Some(Kind::Panel(..)) => Fields::Panel,
             Some(Kind::App(AppWindow::Settings)) => Fields::Settings,
             Some(Kind::App(AppWindow::Help)) => Fields::Help,
-            Some(Kind::App(_)) | None => Fields::Nobody,
+            Some(Kind::App(_) | Kind::FileQuestion(_)) | None => Fields::Nobody,
         }
     }
 
@@ -374,13 +429,14 @@ impl<W: Copy + Eq> Windows<W> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use ifpdf_view_commands::{
-        AppWindow, Chord, HelpTextStep, Key, Mods, Offer, Platform, Pressure, Registrar, Session,
-        SettingsTab, Shortcuts, ViewExtension,
+        AppWindow, Chord, Hands, HelpTextStep, Key, Mods, Offer, Platform, Pressure, Registrar,
+        Session, SettingsTab, Shortcuts, ViewExtension,
     };
 
-    use super::{Closed, Fields, KeyRoute, Kind, Route, Show, Windows};
+    use super::{Closed, Fields, KeyRoute, Kind, Route, Show, Windows, settled};
     use crate::app::Signal;
     use crate::shell::OpenFrom;
     use crate::shell::groups::Came;
@@ -511,6 +567,7 @@ mod tests {
                 Kind::Panel(document, "acme.board"),
                 Some("panel:acme.board"),
             ),
+            (Kind::FileQuestion(document), None),
             (Kind::App(AppWindow::TimingLog), None),
             (Kind::App(AppWindow::Help), None),
             (Kind::App(AppWindow::About), None),
@@ -522,7 +579,9 @@ mod tests {
             assert_eq!(help.as_deref(), reference, "{kind:?}");
             let routes = match kind {
                 Kind::Document(_) => [KeyRoute::Document; 2],
-                Kind::App(_) | Kind::Panel(..) => [KeyRoute::Command, KeyRoute::Widgets],
+                Kind::App(_) | Kind::Panel(..) | Kind::FileQuestion(_) => {
+                    [KeyRoute::Command, KeyRoute::Widgets]
+                }
             };
             let keys = [f1, letter].map(|chord| windows.key(id, chord, bound));
             assert_eq!(keys, routes, "{kind:?}: F1 and Z");
@@ -531,7 +590,7 @@ mod tests {
                 Kind::Panel(..) => Fields::Panel,
                 Kind::App(AppWindow::Settings) => Fields::Settings,
                 Kind::App(AppWindow::Help) => Fields::Help,
-                Kind::App(_) => Fields::Nobody,
+                Kind::App(_) | Kind::FileQuestion(_) => Fields::Nobody,
             };
             assert_eq!(windows.fields(id), fields, "{kind:?}: the key of a list");
             let help = fields == Fields::Help;
@@ -589,12 +648,13 @@ mod tests {
     fn opened_files_go_to_the_document_window_in_front() {
         let mut session = Session::new(Arc::new(crate::view::tests::Stub));
         let (s1, s2) = (session.open_window(), session.open_window());
-        let (d1, d2, settings, panel) = (1_u32, 2_u32, 3_u32, 4_u32);
+        let (d1, d2, settings, panel, question) = (1_u32, 2_u32, 3_u32, 4_u32, 5_u32);
         let mut windows = Windows::new();
         windows.add(d1, Kind::Document(s1));
         windows.add(d2, Kind::Document(s2));
         windows.add(settings, Kind::App(AppWindow::Settings));
         windows.add(panel, Kind::Panel(s1, "acme.board"));
+        windows.add(question, Kind::FileQuestion(s2));
         // Each focus in turn, and where the files go after it.
         let steps = [
             (d2, d2, "D2 focused"),
@@ -602,6 +662,7 @@ mod tests {
             (d1, d1, "D1 focused again"),
             (d2, d2, "D2 once more"),
             (panel, d1, "a panel's own window of D1"),
+            (question, d2, "the question about D2's file"),
         ];
         for (focused, front, step) in steps {
             windows.focus(focused);
@@ -687,5 +748,57 @@ mod tests {
         assert_eq!(given(panel), Some((1, OpenFrom::Drop)), "a panel of D1");
         assert_eq!(given(settings), Some((3, OpenFrom::DropOutside)));
         assert_eq!(given(9), None, "a window gone");
+    }
+
+
+    #[test]
+    fn one_question_about_a_file_opens_and_never_under_the_hands() {
+        let mut session = Session::new(Arc::new(crate::view::tests::Stub));
+        let (s1, s2) = (session.open_window(), session.open_window());
+        let mut windows = Windows::new();
+        windows.add(1_u32, Kind::Document(s1));
+        windows.add(2_u32, Kind::Document(s2));
+        windows.add(3_u32, Kind::App(AppWindow::Settings));
+        let (off, press) = (Hands::Off, Hands::Pressing);
+        // The document window with the system's focus, the open questions, the hands, the one that
+        // opens.
+        let rows = [
+            (Some(s2), vec![s1, s2], off, Some(s2), "two wait"),
+            (None, vec![s1, s2], off, None, "Settings, another program"),
+            (Some(s1), vec![s1, s2], press, None, "a press held"),
+            (
+                Some(s1),
+                vec![s1, s2],
+                Hands::Busy,
+                None,
+                "a half typed text",
+            ),
+            (Some(s1), vec![s2], off, None, "its question closed"),
+        ];
+        for (in_focus, open, hands, opens, row) in rows {
+            let asks = |of| open.contains(&of);
+            assert_eq!(windows.asks_now(in_focus, asks, |_| hands), opens, "{row}");
+        }
+        windows.add(4, Kind::FileQuestion(s1));
+        assert_eq!(
+            windows.asks_now(Some(s1), |_| true, |_| off),
+            None,
+            "it stands"
+        );
+        assert_eq!(windows.asks_now(Some(s2), |_| true, |_| off), Some(s2));
+
+        // Opened together, the focus goes through the first; then a press comes behind the focus.
+        let (start, mut waits) = (Instant::now(), None);
+        let rounds = [
+            (0, Some(s1), None),
+            (200, Some(s2), None),
+            (400, None, None),
+            (600, Some(s2), None),
+            (900, Some(s2), Some(s2)),
+        ];
+        for (ms, could, opens) in rounds {
+            let now = start + Duration::from_millis(ms);
+            assert_eq!(settled(&mut waits, could, now), opens, "at {ms} ms");
+        }
     }
 }

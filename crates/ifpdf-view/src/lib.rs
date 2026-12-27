@@ -85,6 +85,7 @@ mod content;
 mod copies;
 mod dialog;
 mod export;
+mod file_question;
 mod frame;
 #[cfg(test)]
 mod hang_tests;

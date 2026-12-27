@@ -24,6 +24,7 @@ mod names;
 mod page;
 mod pairs;
 mod read;
+mod unit;
 
 use std::cell::Cell;
 use std::fmt;

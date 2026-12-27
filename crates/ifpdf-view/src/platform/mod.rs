@@ -12,6 +12,7 @@ pub(crate) mod memory;
 pub(crate) mod motion;
 #[cfg(target_os = "linux")]
 pub(crate) mod notification;
+pub(crate) mod over;
 pub(crate) mod package;
 #[cfg(target_os = "windows")]
 pub(crate) mod pipe;
@@ -20,6 +21,7 @@ pub(crate) mod pressure;
 pub(crate) mod priority;
 pub(crate) mod replace;
 pub(crate) mod reveal;
+pub(crate) mod screen_color;
 #[cfg(target_os = "linux")]
 pub(crate) mod session_bus;
 pub(crate) mod system;

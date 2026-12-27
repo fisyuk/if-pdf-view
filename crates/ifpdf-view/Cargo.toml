@@ -30,6 +30,8 @@ png = { workspace = true }
 pollster = { workspace = true }
 rfd = { workspace = true }
 serde_json = { workspace = true }
+# The hash of a display's profile (`src/platform/screen_color`), and of the package of the updates' tests.
+sha2 = { workspace = true }
 tiny-skia = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -40,22 +42,26 @@ block2 = { workspace = true }
 dispatch2 = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true, features = ["NSGraphics", "NSTextInputContext", "NSView", "NSWindow"] }
-objc2-foundation = { workspace = true, features = ["NSGeometry", "NSNotification", "NSOperation", "block2"] }
+objc2-foundation = { workspace = true, features = ["NSData", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "block2"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 muda = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The color space of a display's output (`src/platform/screen_color/windows.rs`): `windows-sys` has no COM.
+windows = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_ColorSystem", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["fs", "mm", "time"] }
+rustix = { workspace = true, features = ["fs", "mm", "process", "time"] }
 smithay-client-toolkit = { workspace = true }
 wayland-backend = { workspace = true }
 wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }
 xkbcommon-dl = { workspace = true }
 zbus = { workspace = true }
+x11rb = { workspace = true }
 
 # The program's icon and version resources (`build.rs`); the table follows the build host.
 [target.'cfg(windows)'.build-dependencies]
@@ -72,5 +78,3 @@ ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] 
 ifpdf-view-gauge = { path = "../ifpdf-view-gauge", features = ["testing"] }
 ifpdf-view-qc = { path = "../ifpdf-view-qc" }
 masonry_testing = { workspace = true }
-# The checksum of the package of the updates' tests.
-sha2 = { workspace = true }

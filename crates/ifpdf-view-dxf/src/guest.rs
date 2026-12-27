@@ -3,8 +3,9 @@
 //! shown on: its command and its tab of the Settings window.
 
 use ifpdf_view_extension::{
-    About, Answer, CommandDecl, Content, Declaration, ENDED, Effect, Failure, FormatDecl, Gives,
-    Guest, Invocation, Level, Query, Reach, Remark, Request, Response, SettingsTabDecl, Text,
+    About, Answer, CommandDecl, Content, Declaration, Draft, ENDED, Effect, Failure, FormatDecl,
+    Gives, Guest, Invocation, Level, Query, Reach, Remark, Request, Response, SettingsTabDecl,
+    Text,
 };
 use ifpdf_view_shapes::ShapeError;
 use schemars::JsonSchema;
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 use crate::line_types::{LISTS, Lists, lists};
 use crate::names::readable;
 use crate::page::{Background, Unpaged, page};
+use crate::unit::{self, Answer as Answered, UNIT};
 use crate::{By, DxfDrawing, DxfError, DxfNote, DxfUnit, read};
 
 /// The extension's id, and its format's.
@@ -61,12 +63,20 @@ impl Guest for Dxf {
                     lines: true,
                 },
             }],
-            commands: vec![CommandDecl {
-                id: BACKGROUND.to_string(),
-                settings: schemars::schema_for!(Settings).to_value(),
-                output: json!({ "type": "object" }),
-                ..Default::default()
-            }],
+            commands: vec![
+                CommandDecl {
+                    id: BACKGROUND.to_string(),
+                    settings: schemars::schema_for!(Settings).to_value(),
+                    output: json!({ "type": "object" }),
+                    ..Default::default()
+                },
+                CommandDecl {
+                    id: UNIT.to_string(),
+                    settings: schemars::schema_for!(Answered).to_value(),
+                    output: json!({ "type": "object" }),
+                    ..Default::default()
+                },
+            ],
             settings_tabs: vec![SettingsTabDecl {
                 id: BACKGROUND.to_string(),
                 title: "settings-tab-dxf".to_string(),
@@ -78,7 +88,16 @@ impl Guest for Dxf {
 
     fn handle(&mut self, reach: &mut dyn Reach, request: Request) -> Result<Response, Failure> {
         match request {
-            Request::Make { length, .. } => make(reach, length),
+            Request::Make { length, answer, .. } => {
+                let answer = answer.and_then(|answer| serde_json::from_value(answer).ok());
+                make(reach, length, answer)
+            }
+            Request::Question { about, draft } => ask(reach, about, draft),
+            Request::Run {
+                window,
+                command,
+                settings,
+            } if command == UNIT => answered(reach, window, settings),
             Request::Run { settings, .. } => choose(reach, settings),
             Request::SettingsTab { .. } => Ok(Response::Content(Some(tab(background(reach)?)))),
             _ => Ok(Response::Done),
@@ -123,6 +142,52 @@ fn choose(reach: &mut dyn Reach, settings: Value) -> Result<Response, Failure> {
     }
 }
 
+/// The question about a drawing that names no unit; none where `about` is of no such drawing.
+fn ask(reach: &mut dyn Reach, about: Value, draft: Option<Draft>) -> Result<Response, Failure> {
+    let Ok(about) = serde_json::from_value::<unit::About>(about) else {
+        return Ok(Response::Question(None));
+    };
+    match reach.ask(Query::Unit)? {
+        Answer::Unit(shown) => Ok(Response::Question(Some(about.question(draft, shown)))),
+        _ => Err(out_of_place("unit")),
+    }
+}
+
+/// Has the drawing of `window`, which names no unit, made anew by the unit and the scale of
+/// `settings`. Nothing is saved.
+fn answered(
+    reach: &mut dyn Reach,
+    window: Option<u64>,
+    settings: Value,
+) -> Result<Response, Failure> {
+    let window = window.ok_or_else(|| Failure::new("command.window").arg("id", UNIT))?;
+    let refused = |reason: String| {
+        Failure::new("command.settings")
+            .arg("id", UNIT)
+            .arg("reason", reason)
+    };
+    let answer: Answered =
+        serde_json::from_value(settings).map_err(|error| refused(error.to_string()))?;
+    let answer = answer
+        .taken()
+        .ok_or_else(|| refused("a scale is 0.001 to 1000".to_string()))?;
+    let about = match reach.ask(Query::About { window })? {
+        Answer::About(about) => about,
+        _ => return Err(out_of_place("about")),
+    };
+    let about: Option<unit::About> = about.and_then(|about| serde_json::from_value(about).ok());
+    let about = about.ok_or_else(|| Failure::new("dxf.unit"))?;
+    if about.too_large(answer) {
+        return Err(Failure::new("dxf.unit-large"));
+    }
+    Ok(Response::Ran {
+        output: json!({}),
+        effects: vec![Effect::RemakeFile {
+            answer: json!(answer),
+        }],
+    })
+}
+
 /// The tab of the Settings window: the background, `chosen` now.
 fn tab(chosen: Background) -> Content {
     let key = |key: &str| Text::Key(key.to_string());
@@ -151,8 +216,9 @@ fn tab(chosen: Background) -> Content {
     }])
 }
 
-/// Makes the PDF of the drawing.
-fn make(reach: &mut dyn Reach, length: u64) -> Result<Response, Failure> {
+/// Makes the PDF of the drawing, in the unit it names; where it names none, in that of the person's
+/// `answer`, else in millimeters.
+fn make(reach: &mut dyn Reach, length: u64, answer: Option<Answered>) -> Result<Response, Failure> {
     if length > LONGEST {
         return Err(Failure::new("dxf.large"));
     }
@@ -172,10 +238,19 @@ fn make(reach: &mut dyn Reach, length: u64) -> Result<Response, Failure> {
     let drawing = read::read_until(&bytes, &stopped).map_err(unread)?;
     drop(bytes);
     going()?;
-    let unit = drawing.unit.unwrap_or(DxfUnit::Millimeters);
-    let paths = drawing.paths_until(unit, 1.0, &stopped);
+    let answer = answer.filter(|_| drawing.unit.is_none());
+    let (unit, scale) = match (drawing.unit, answer) {
+        (Some(unit), _) => (unit, 1.0),
+        (None, Some(answer)) => (answer.unit.of_drawing(), answer.scale),
+        (None, None) => (DxfUnit::Millimeters, 1.0),
+    };
+    let far = match drawing.unit.is_none() && answer.is_none() {
+        true => "dxf.far-unit",
+        false => "dxf.far",
+    };
+    let paths = drawing.paths_until(unit, scale, &stopped);
     let paths = paths.map_err(|error| match error {
-        ShapeError::Coordinate => Failure::new("dxf.far"),
+        ShapeError::Coordinate => Failure::new(far),
         ShapeError::TooLarge { .. } => Failure::new("dxf.large"),
     })?;
     let paths = paths.ok_or_else(|| Failure::new(ENDED))?;
@@ -183,18 +258,19 @@ fn make(reach: &mut dyn Reach, length: u64) -> Result<Response, Failure> {
     let unpaged = |why| {
         Failure::new(match why {
             Unpaged::Empty => "dxf.empty",
-            Unpaged::Far => "dxf.far",
+            Unpaged::Far => far,
             Unpaged::Stopped => ENDED,
         })
     };
-    let lists = lists(&drawing, unit, 1.0, background, LISTS, &stopped).map_err(unpaged)?;
-    let pdf = page(&drawing, &paths, background, &lists, &stopped).map_err(unpaged)?;
+    let lists = lists(&drawing, unit, scale, background, LISTS, &stopped).map_err(unpaged)?;
+    let (pdf, lines) = page(&drawing, &paths, background, &lists, &stopped).map_err(unpaged)?;
     for part in pdf.chunks(PART) {
         going()?;
         reach.give(part)?;
     }
     Ok(Response::Made {
-        remarks: remarks(&drawing, lists == Lists::TooLarge),
+        remarks: remarks(&drawing, answer, lists == Lists::TooLarge),
+        about: (drawing.unit.is_none()).then(|| json!(unit::About::new(&lines, answer))),
     })
 }
 
@@ -211,8 +287,9 @@ fn unread(error: DxfError) -> Failure {
 
 /// What the person should know of the drawing. A line that is missing is an error, for what is
 /// measured may then be wrong; what never was a line is a warning; the rest is a note. `large`: its
-/// line types were too large to show.
-fn remarks(drawing: &DxfDrawing, large: bool) -> Vec<Remark> {
+/// line types were too large to show. `answer`: by it the drawing, which names no unit, was made:
+/// nothing is left to check there.
+fn remarks(drawing: &DxfDrawing, answer: Option<Answered>, large: bool) -> Vec<Remark> {
     let remark = |level, key: &str, args: &[(&str, String)]| Remark {
         level,
         text: Text::Message {
@@ -222,12 +299,23 @@ fn remarks(drawing: &DxfDrawing, large: bool) -> Vec<Remark> {
                 .collect(),
         },
         places: Vec::new(),
+        asks: false,
     };
     let count = |count: &usize| ("count", count.to_string());
     let named = |name: &String| ("name", readable(name));
     let mut out = Vec::new();
     if drawing.unit.is_none() {
-        out.push(remark(Level::Warning, "unit", &[]));
+        let told = match answer {
+            None => remark(Level::Warning, "unit", &[]),
+            Some(answer) => {
+                let unit = ("unit", answer.unit.short().to_string());
+                match answer.scale_told() {
+                    None => remark(Level::Note, "unit-taken", &[unit]),
+                    Some(scale) => remark(Level::Note, "unit-scaled", &[unit, ("scale", scale)]),
+                }
+            }
+        };
+        out.push(Remark { asks: true, ..told });
     }
     let mut splines = 0;
     for note in &drawing.notes {
@@ -316,6 +404,7 @@ mod tests {
     struct Making<'a> {
         file: &'a [u8],
         stopped: Stopped,
+        given: Vec<u8>,
     }
 
     impl Reach for Making<'_> {
@@ -328,7 +417,8 @@ mod tests {
             Ok(self.file[at..at + length as usize].to_vec())
         }
 
-        fn give(&mut self, _: &[u8]) -> Result<(), Failure> {
+        fn give(&mut self, part: &[u8]) -> Result<(), Failure> {
+            self.given.extend(part);
             Ok(())
         }
 
@@ -400,7 +490,16 @@ mod tests {
 
         let made = |stopped: Stopped| {
             let file = spline.as_bytes();
-            make(&mut Making { file, stopped }, file.len() as u64)
+            let given = Vec::new();
+            make(
+                &mut Making {
+                    file,
+                    stopped,
+                    given,
+                },
+                file.len() as u64,
+                None,
+            )
         };
         let (never, looks) = stop(usize::MAX);
         made(never).expect("a page");
@@ -409,6 +508,37 @@ mod tests {
         for k in 1..=looks {
             let failure = made(stop(k).0).expect_err("ended");
             assert_eq!(failure, Failure::new(ENDED), "look {k}");
+        }
+    }
+
+    /// the scale of a drawing with no unit reaches its dashes, not its lines alone.
+    #[test]
+    fn dashes_follow_the_scale() {
+        let file = written(
+            "0 SECTION,2 TABLES,0 TABLE,2 LTYPE,0 LTYPE,2 PLAIN,49 5,49 -3,74 0,0 ENDTAB,0 ENDSEC,\
+             0 SECTION,2 ENTITIES,0 LINE,8 0,6 PLAIN,10 0,20 0,11 90,21 0,0 ENDSEC,0 EOF",
+        );
+        let dash = |scale: f64| -> Vec<f64> {
+            let answer = Answered {
+                unit: unit::Unit::Millimeters,
+                scale,
+            };
+            let mut making = Making {
+                file: file.as_bytes(),
+                stopped: Stopped::never(),
+                given: Vec::new(),
+            };
+            make(&mut making, file.len() as u64, Some(answer)).expect("a page");
+            let pdf = String::from_utf8(making.given).expect("a text");
+            let (_, dash) = pdf.split_once("/Dash [").expect("a dashed line");
+            let (dash, _) = dash.split_once(']').expect("its end");
+            (dash.split(' ').map(|n| n.parse().expect("a number"))).collect()
+        };
+        let (one, two) = (dash(1.0), dash(2.0));
+        assert_eq!(one.len(), 2);
+        for (one, two) in one.iter().zip(two) {
+            // Each is written with 4 decimals.
+            assert!((two - 2.0 * one).abs() < 2.0e-4, "{one} {two}");
         }
     }
 
@@ -424,7 +554,7 @@ mod tests {
                  0 ENDTAB,0 TABLE,2 LAYER,0 LAYER,2 A,70 0,62 7,6 {layer_type},0 ENDTAB,\
                  0 ENDSEC,0 SECTION,2 ENTITIES,{lines},0 ENDSEC,0 EOF"
             );
-            (remarks(&drawn(&text), large).into_iter())
+            (remarks(&drawn(&text), None, large).into_iter())
                 .filter_map(|remark| match remark.text {
                     Text::Message { key, args } if key.contains("-type") => {
                         let args = args.into_iter().map(|(_, value)| format!(" {value}"));
@@ -481,7 +611,7 @@ mod tests {
                 let file = written(&text);
                 let parts: Vec<&[u8]> = file.as_bytes().split(|&b| b == b'#').collect();
                 let drawing = read_dxf(&parts.join(bytes)).expect("a drawing");
-                let found = (remarks(&drawing, false).iter()).any(|remark| {
+                let found = (remarks(&drawing, None, false).iter()).any(|remark| {
                     matches!(&remark.text, Text::Message { key, .. } if key == "remark-dxf-names")
                 });
                 assert_eq!(found, told, "{page} {bytes:X?} {text}");
@@ -493,7 +623,7 @@ mod tests {
     #[test]
     fn a_remark_has_the_name_as_it_is_read() {
         let drawing = drawn(r"0 SECTION,2 ENTITIES,0 INSERT,8 0,2 \U+0416,0 ENDSEC,0 EOF");
-        let names: Vec<_> = (remarks(&drawing, false).into_iter())
+        let names: Vec<_> = (remarks(&drawing, None, false).into_iter())
             .filter_map(|remark| match remark.text {
                 Text::Message { key, args } if key == "remark-dxf-missing" => Some(args),
                 _ => None,

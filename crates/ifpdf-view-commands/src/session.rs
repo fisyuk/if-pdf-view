@@ -94,6 +94,8 @@ pub(crate) mod debug;
 pub(crate) mod deeper;
 #[path = "ended.rs"]
 mod ended;
+#[path = "file_question.rs"]
+pub(crate) mod file_question;
 #[path = "flexo.rs"]
 pub(crate) mod flexo;
 #[path = "geometry.rs"]
@@ -257,6 +259,11 @@ struct Open {
     /// The remarks about it ([`crate::remarks`]): what the maker of a made PDF says of it, errors
     /// first; of any other View's own warnings, once its information has arrived.
     remarks: Vec<Remark>,
+    /// What the person answered about it ([`file_question`](file_question)): given to every
+    /// making of it from then on, kept nowhere else.
+    answer: Option<serde_json::Value>,
+    /// What the maker of a made PDF asks about its file, its own JSON.
+    about: Option<serde_json::Value>,
     /// The ring's calls' growth of the kept store, summed since the opening.
     around_grown: u64,
     /// The bytes of the ring's tiles queued to disk since the opening.
@@ -354,6 +361,9 @@ pub(crate) struct Opened {
     /// What the maker of a made PDF says of it, errors first ([`crate::remarks`]); empty for any
     /// other, whose warnings come with its information.
     pub remarks: Vec<Remark>,
+    /// The answer it was made by, and what its maker asks about its file.
+    pub answer: Option<serde_json::Value>,
+    pub about: Option<serde_json::Value>,
 }
 
 /// What an opening job gives in place of [`Opened`] where a PDF is to be made of the file: what the
@@ -366,6 +376,8 @@ struct Making {
     bytes: Arc<Vec<u8>>,
     /// The settings of the format's extension as the opening began.
     settings: serde_json::Value,
+    /// The person's answer about the document made anew.
+    answer: Option<serde_json::Value>,
     /// The protection against PDF bombs as the opening began.
     guard: Guard,
 }
@@ -383,8 +395,25 @@ enum Way {
     Version(Option<Arrived>),
 }
 
-/// The settings of the extensions that make PDFs, by the extension.
-type MakerSettings = HashMap<&'static str, serde_json::Value>;
+/// What the extensions that make PDFs are given beside the file, by the extension.
+type MakerSettings = HashMap<&'static str, Given>;
+
+/// What an extension that makes PDFs is given beside the file.
+#[derive(Clone, Default)]
+struct Given {
+    /// Its settings.
+    settings: serde_json::Value,
+    /// The person's answer about the document made anew, by one of its formats.
+    answer: Option<Answered>,
+}
+
+/// The person's answer about a document ([`ifpdf_view_extension::Effect::RemakeFile`]).
+#[derive(Clone)]
+struct Answered {
+    /// The format that made the document: no other is given the answer.
+    format: String,
+    answer: serde_json::Value,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -535,8 +564,10 @@ pub struct Session {
     /// The files of the documents shown, as other programs change them ([`changed`]).
     files: changed::Files,
     /// The openings that make the document their window shows anew, by their generation
-    /// ([`Session::makes_anew`]).
-    remaking: HashMap<WindowId, u64>,
+    /// ([`Session::makes_anew`]), each with the answer it is made by.
+    remaking: HashMap<WindowId, (u64, Option<Answered>)>,
+    /// The questions about files that are open ([`file_question`]).
+    asking: HashMap<WindowId, file_question::Asking>,
     /// The files that go to a command, given while their windows' documents opened.
     given: Vec<given::Waiting>,
     /// The openings watched, and the number of the last watch.
@@ -727,6 +758,8 @@ pub struct Session {
     near: HashMap<WindowId, thumbnails::Near>,
     /// What the long list of each window's drawer has places for.
     rows_near: HashMap<WindowId, rows::RowsNear>,
+    /// How the colors of each window's display are seen; none before the system's first answer.
+    colors: HashMap<WindowId, crate::display::DisplayColor>,
     /// The drawing of the pages in small.
     thumbnailing: thumbnails::Thumbnailing,
     /// The pictures of the panels: their sizes, the workers they are drawn on.
@@ -761,6 +794,7 @@ impl Session {
             opening_sources: HashMap::new(),
             files: changed::Files::default(),
             remaking: HashMap::new(),
+            asking: HashMap::new(),
             objects: objects::Objects::default(),
             given: Vec::new(),
             watched: Vec::new(),
@@ -848,6 +882,7 @@ impl Session {
             attendance: attend::Attendance::default(),
             near: HashMap::new(),
             rows_near: HashMap::new(),
+            colors: HashMap::new(),
             thumbnailing: thumbnails::Thumbnailing::default(),
             pictures: picture::Pictures::default(),
             panel_windows: Vec::new(),
@@ -2198,6 +2233,7 @@ impl Session {
         self.pictures.forget(id);
         self.near.remove(&id);
         self.rows_near.remove(&id);
+        self.colors.remove(&id);
         self.panel_windows.retain(|(window, _)| *window != id);
         self.frames.remove(&id);
         (self.repaired.get_mut())
@@ -2212,6 +2248,7 @@ impl Session {
         self.opening_sources.remove(&id);
         self.files.forget(id);
         self.remaking.remove(&id);
+        self.asking.remove(&id);
         self.told_by.remove(&id);
         self.unseen.remove(&id);
         self.drop_unused_with(removed_view);
@@ -2283,6 +2320,29 @@ impl Session {
             Some(PictureProfile::Own { .. }) => "status-preview-own",
             _ => "status-preview",
         }
+    }
+
+    /// The Window tells how the colors of the display `window` is on are seen, none before the
+    /// system's answer. Whether it is another one than before.
+    pub fn set_color(
+        &mut self,
+        window: WindowId,
+        color: Option<crate::display::DisplayColor>,
+    ) -> bool {
+        if self.colors.get(&window) == color.as_ref() {
+            return false;
+        }
+        match color {
+            Some(color) => self.colors.insert(window, color),
+            None => self.colors.remove(&window),
+        };
+        true
+    }
+
+    /// The status line's words on by which profile the colors of `window` are seen; none before the
+    /// system's answer, and where nobody asks the system.
+    pub fn color_status(&self, window: WindowId) -> Option<crate::display::ColorStatus> {
+        Some(self.colors.get(&window)?.status())
     }
 
     /// Changes the view of a window by `change`.
@@ -2414,14 +2474,21 @@ impl Session {
     /// Opens `source` in `window`: an opening job under a new opening generation; the opening
     /// and the picture in flight are stopped, and the view no longer counts as drawing.
     pub fn open(&mut self, window: WindowId, source: Source, jobs: &Jobs) {
-        self.begin_opening(window, source, jobs);
+        self.file_question_closed(window);
+        self.begin_opening(window, source, None, jobs);
         self.drop_waiting(window);
     }
 
-    /// [`Session::open`] but for the files that wait for the window's document. The document shown
-    /// stands still while the file is read, and lives again once its PDF is being made
-    /// ([`Session::start_making`]) or the opening failed.
-    fn begin_opening(&mut self, window: WindowId, source: Source, jobs: &Jobs) {
+    /// [`Session::open`] but for the files that wait for the window's document; `answer` is that of
+    /// the document made anew. The document shown stands still while the file is read, and lives again
+    /// once its PDF is being made ([`Session::start_making`]) or the opening failed.
+    fn begin_opening(
+        &mut self,
+        window: WindowId,
+        source: Source,
+        answer: Option<Answered>,
+        jobs: &Jobs,
+    ) {
         if !self.views.contains_key(&window) {
             return;
         }
@@ -2453,7 +2520,7 @@ impl Session {
         let limit = self.kept_limit;
         let readers = Arc::clone(&self.readers);
         let formats: Vec<_> = self.formats_known().cloned().collect();
-        let settings = self.maker_settings(&formats);
+        let settings = self.maker_settings(&formats, answer);
         let guard = self.opening_guard();
         let sandbox = self.sandbox.clone();
         let lacks = Arc::new(OnceLock::new());
@@ -2474,13 +2541,23 @@ impl Session {
         });
     }
 
-    /// The settings of the extensions of `formats` that make PDFs.
-    fn maker_settings(&self, formats: &[crate::guest::Format]) -> MakerSettings {
+    /// The settings of the extensions of `formats` that make PDFs, with the person's `answer`.
+    fn maker_settings(
+        &self,
+        formats: &[crate::guest::Format],
+        answer: Option<Answered>,
+    ) -> MakerSettings {
         let of_makers = &self.start_arrangement().extension_settings;
         (formats.iter())
             .filter(|format| format.gives_pdf())
-            .map(crate::guest::Format::extension)
-            .map(|id| (id, of_makers.get(id).cloned().unwrap_or_default()))
+            .map(|format| {
+                let id = format.extension();
+                let given = Given {
+                    settings: of_makers.get(id).cloned().unwrap_or_default(),
+                    answer: answer.clone(),
+                };
+                (id, given)
+            })
             .collect()
     }
 
@@ -3368,7 +3445,7 @@ impl Session {
             return false;
         }
         view.coming = Coming::Nothing;
-        let anew = self.remaking.remove(&window) == Some(generation);
+        let anew = (self.remaking.remove(&window)).is_some_and(|(of, _)| of == generation);
         // What it says of itself is no attendant's to take back, though one told the same.
         if !matches!(result, Err(JobError::Stopped)) {
             self.told_by.remove(&window);
@@ -3445,6 +3522,10 @@ impl Session {
         self.stop_searches();
         self.clear_frame(window);
         self.stop_jobs(window, None);
+        let asked = match way {
+            Way::Opening => None,
+            Way::Anew | Way::Version(_) => Some(self.asked_before(window)),
+        };
         let made_anew = match way {
             Way::Opening => false,
             _ => self.made_anew_alike(window, &opened.document),
@@ -3531,6 +3612,8 @@ impl Session {
                 file,
                 version: opened.version,
                 remarks: opened.remarks,
+                answer: opened.answer,
+                about: opened.about,
             },
         );
         match information {
@@ -3676,6 +3759,7 @@ impl Session {
                 again: false,
             },
         };
+        self.asks_anew(window, asked);
         self.tell_guests(window, news);
         true
     }
@@ -4780,26 +4864,33 @@ fn parse_file(
     let no_pdf = |reason: &dyn std::fmt::Display| JobError::Failed(no_pdf(name, reason));
     let opens: Vec<_> = formats.iter().filter(|format| format.opens()).collect();
     let of = |format: &crate::guest::Format| {
-        let settings = settings.get(format.extension()).cloned();
-        settings.unwrap_or_default()
+        let given = settings.get(format.extension());
+        given
+            .map(|given| given.settings.clone())
+            .unwrap_or_default()
+    };
+    let answer = |format: &crate::guest::Format| {
+        let answered = settings.get(format.extension())?.answer.as_ref()?;
+        (answered.format == format.decl().id).then(|| answered.answer.clone())
     };
     // A PDF of a name some format asks about: that format makes its document, or the engine opens it.
     if let Some(format) = crate::guest::asked(&opens, name, &bytes) {
-        let settings = of(format);
-        if format.takes_pdf(&bytes, &settings, crate::guest::QUESTION_MOST, stop)? {
+        let own = of(format);
+        if format.takes_pdf(&bytes, &own, crate::guest::QUESTION_MOST, stop)? {
             return Ok(Box::new(Making {
+                answer: answer(format),
                 name: info.display_name,
                 handle,
                 version,
                 format: format.clone(),
                 bytes,
-                settings,
+                settings: own,
                 guard,
             }));
         }
         let document = Document::open_shared(bytes, guard).map_err(|error| no_pdf(&error))?;
         let name = (info.display_name, handle, version);
-        return opened(name, document, Vec::new(), limit, stop);
+        return opened(name, document, MadeBeside::default(), limit, stop);
     }
     // The format is one that can be asked; only where none of those claims the file is it one that
     // is off or stopped, whose refusal says so.
@@ -4818,6 +4909,7 @@ fn parse_file(
                 handle,
                 version,
                 settings: of(&format),
+                answer: answer(&format),
                 format,
                 bytes,
                 guard,
@@ -4830,7 +4922,7 @@ fn parse_file(
     opened(
         (info.display_name, handle, version),
         document,
-        Vec::new(),
+        MadeBeside::default(),
         limit,
         stop,
     )
@@ -4864,11 +4956,21 @@ fn gathered(
     Ok((Arc::new(info), profiles))
 }
 
+/// What a making gives beside the PDF; nothing for any other document.
+#[derive(Default)]
+pub(crate) struct MadeBeside {
+    pub remarks: Vec<Remark>,
+    /// The answer it was made by.
+    pub answer: Option<serde_json::Value>,
+    /// What the maker asks about the file.
+    pub about: Option<serde_json::Value>,
+}
+
 /// The end of an opening: the document with its store.
 fn opened(
     (name, handle, version): (String, Handle, Look),
     document: Document,
-    remarks: Vec<Remark>,
+    beside: MadeBeside,
     limit: u64,
     stop: &JobStop,
 ) -> JobResult {
@@ -4885,7 +4987,9 @@ fn opened(
         document,
         picture,
         kept,
-        remarks,
+        remarks: beside.remarks,
+        answer: beside.answer,
+        about: beside.about,
     }))
 }
 
@@ -4898,10 +5002,12 @@ fn make_job(making: Making, limit: u64, render: &dyn Render, stop: &JobStop) -> 
         format,
         bytes,
         settings,
+        answer,
         guard,
     } = making;
-    let (document, remarks) = format.make(&name, bytes, (&settings, guard), render, stop)?;
-    opened((name, handle, version), document, remarks, limit, stop)
+    let given = (&settings, answer, guard);
+    let (document, beside) = format.make(&name, bytes, given, render, stop)?;
+    opened((name, handle, version), document, beside, limit, stop)
 }
 
 /// The making an opening job ended with, or its result.

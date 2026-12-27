@@ -1270,6 +1270,8 @@ fn opened(path: &Path, name: &str) -> Box<Opened> {
         picture: ifpdf_view_drawing::PictureProfile::BuiltIn(None),
         kept,
         remarks: Vec::new(),
+        answer: None,
+        about: None,
     })
 }
 
@@ -1989,6 +1991,64 @@ fn block(lines: &[String], name: &str) -> Vec<String> {
         .take_while(|line| *line != "----")
         .map(|line| line.trim().to_string())
         .collect()
+}
+
+/// what the status line says of the display's colors in each
+/// state, and in yellow where they are not the page's. Defects: a profile called applied where nothing
+/// was, and a warning at every start.
+#[test]
+fn the_words_on_the_display_s_colors() {
+    use crate::TextKey;
+    use crate::display::{ColorStatus, Converts, DisplayColor, DisplayProfile};
+    use crate::extension::Text;
+    let mut bench = Bench::new(Stub::new(A4, false), 1);
+    let one = bench.window;
+    assert_eq!(bench.session.color_status(one), None, "no answer yet");
+    let system = Converts::System { hdr: false };
+    let hdr = Converts::System { hdr: true };
+    let measured = Some(("DELL U2412M", false));
+    let made = Some(("Color LCD", true));
+    let named = || Some(Text::Plain("DELL U2412M".into()));
+    let own = || Some(Text::Key(TextKey::message("status-color-own")));
+    for (converts, profile, key, name, yellow) in [
+        (hdr, measured, "status-color-hdr", None, true),
+        (hdr, None, "status-color-hdr", None, true),
+        (Converts::Unknown, None, "status-color-unknown", None, true),
+        (
+            Converts::Unknown,
+            measured,
+            "status-color-unknown",
+            None,
+            true,
+        ),
+        (Converts::Nobody, None, "status-color-none", None, true),
+        (
+            Converts::Nobody,
+            measured,
+            "status-color-unused",
+            named(),
+            true,
+        ),
+        (Converts::Nobody, made, "status-color-unused", own(), true),
+        (system, None, "status-color-system", None, false),
+        (system, made, "status-color-made", None, false),
+        (system, measured, "status-color-profile", named(), false),
+    ] {
+        let color = DisplayColor {
+            converts,
+            profile: profile.map(|(name, made)| DisplayProfile {
+                name: name.to_string(),
+                made,
+            }),
+        };
+        assert!(bench.session.set_color(one, Some(color.clone())), "{key}");
+        assert!(!bench.session.set_color(one, Some(color)), "{key} again");
+        let args = name.map(|name| ("name", name)).into_iter().collect();
+        let status = ColorStatus { key, args, yellow };
+        assert_eq!(bench.session.color_status(one), Some(status));
+    }
+    bench.session.set_color(one, None);
+    assert_eq!(bench.session.color_status(one), None, "a display not told");
 }
 
 /// the words of the status line and the file's facts name the

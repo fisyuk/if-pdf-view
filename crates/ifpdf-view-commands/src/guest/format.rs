@@ -26,7 +26,7 @@ use super::{GuestMaker, Hosted, Origin};
 use crate::Error;
 use crate::jobs::{JobError, JobStop, STACK, panic_message};
 use crate::remarks::{self, Remark};
-use crate::session::guarded;
+use crate::session::{MadeBeside, guarded};
 
 /// The most bytes a call of `read` gives the reader of a document, and a call of `give` takes.
 const READ_MAX: u32 = 16 << 20;
@@ -440,16 +440,16 @@ impl Format {
     /// The PDF the extension makes of the file `name` of `bytes`, opened, with its remarks in the
     /// order every reader has them ([`remarks::kept`]):
     /// an instance of its own, told `Make`, `settings` its
-    /// extension's as the opening began. Refused with the extension off or stopped. The remarks' places
+    /// extension's as the opening began and `answer` the person's about the document. Refused with the extension off or stopped. The remarks' places
     /// that no page shows are dropped here, the pages' boxes read by `render`.
     pub(crate) fn make(
         &self,
         name: &str,
         bytes: Arc<Vec<u8>>,
-        (settings, guard): (&Value, Guard),
+        (settings, answer, guard): (&Value, Option<Value>, Guard),
         render: &dyn Render,
         stop: &JobStop,
-    ) -> Result<(Document, Vec<Remark>), JobError> {
+    ) -> Result<(Document, MadeBeside), JobError> {
         if let Some(error) = self.hosted.refusal() {
             return Err(JobError::Failed(error));
         }
@@ -463,6 +463,7 @@ impl Format {
         let request = wire::Request::Make {
             format: self.decl.id.clone(),
             length: bytes.len() as u64,
+            answer: answer.clone(),
         };
         let mut reach = FileReach::new(&self.hosted, &bytes, &cancel);
         reach.settings = Some(settings);
@@ -472,16 +473,20 @@ impl Format {
         // The stop is set before the instance goes: its threads may be waited for there.
         drop(reach);
         let gone = catch_unwind(AssertUnwindSafe(move || drop(guest)));
-        let remarks = match outcome {
+        let (remarks, about) = match outcome {
             Err(end) => return Err(self.unmade(name, end, given.over, stop)),
             Ok(Err(failure)) => {
                 let own = self.hosted.own_error(&failure).map(JobError::Failed);
                 return Err(own.unwrap_or_else(|| failed(&reason_of(&failure))));
             }
-            Ok(Ok(wire::Response::Made { remarks })) => {
+            Ok(Ok(wire::Response::Made { remarks, about })) => {
                 // After a failure the first reason stays.
                 gone.map_err(|payload| failed(&panic_message(payload.as_ref())))?;
-                remarks
+                let long = |about: &Value| about.to_string().len() > wire::ABOUT_MAX;
+                if about.as_ref().is_some_and(long) {
+                    return Err(failed("what it asks about the file is over 4 KiB"));
+                }
+                (remarks, about)
             }
             Ok(Ok(_)) => return Err(failed("an answer out of place to `make`")),
         };
@@ -500,6 +505,7 @@ impl Format {
                     text,
                     places,
                     more,
+                    asks: remark.asks && about.is_some(),
                 })
             })
             .collect::<Result<Vec<_>, String>>()
@@ -526,7 +532,12 @@ impl Format {
         if unshown > 0 {
             tracing::warn!(format = %self.decl.id, dropped = unshown, "places of remarks no page shows");
         }
-        Ok((document, remarks))
+        let beside = MadeBeside {
+            remarks,
+            answer,
+            about,
+        };
+        Ok((document, beside))
     }
 
     /// The error of a making of the file `name` that `end` ended, `over` where the guest would have
@@ -542,6 +553,17 @@ impl Format {
             }
             End::Broken(reason) => JobError::Failed(self.failed(&reason)),
         }
+    }
+
+    /// The question about a file it made a PDF of, `about` as the making gave it, for the `draft`;
+    /// none where nothing is asked, its extension off, stopped or failing.
+    pub(crate) fn question(
+        &self,
+        session: &crate::Session,
+        about: Value,
+        draft: Option<wire::Draft>,
+    ) -> Option<crate::FileQuestion> {
+        self.hosted.file_question(session, about, draft)
     }
 
     /// The error of the file `name` whose PDF cannot be opened.
@@ -1107,11 +1129,12 @@ mod tests {
             reach.give(&ifpdf_view_document::testing::many_entries_pdf())?;
             Ok(wire::Response::Made {
                 remarks: Vec::new(),
+                about: None,
             })
         });
         let [on, off] = [Guard::On, Guard::Off].map(|guard| {
             let bytes = Arc::new(b"one".to_vec());
-            let given = (&Value::Null, guard);
+            let given = (&Value::Null, None, guard);
             let stop = JobStop::new();
             (format.make("a.one", bytes, given, &EngineRender, &stop))
                 .map(|(document, _)| document.page_count())
@@ -1130,6 +1153,7 @@ mod tests {
             assert!(reach.read(0, 0, 1).is_err(), "the call is over");
             Ok(wire::Response::Made {
                 remarks: Vec::new(),
+                about: None,
             })
         });
         let mut reach = FileReach::new(&format.hosted, b"one", &Cancel::new());
@@ -1137,6 +1161,7 @@ mod tests {
         let request = wire::Request::Make {
             format: format.decl.id.clone(),
             length: 3,
+            answer: None,
         };
         let outcome = reach.answer((format.make)().as_mut(), request);
         let given = reach.given.take().expect("the PDF");

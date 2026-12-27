@@ -13,6 +13,7 @@ license.workspace = true
 [dependencies]
 encoding_rs = { workspace = true }
 ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+ifpdf-view-guests = { path = "../ifpdf-view-guests" }
 ifpdf-view-shapes = { path = "../ifpdf-view-shapes" }
 schemars = { workspace = true }
 serde = { workspace = true }

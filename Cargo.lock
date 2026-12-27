@@ -2127,7 +2127,10 @@ dependencies = [
  "ui-events-winit",
  "wayland-backend",
  "wayland-client",
+ "wayland-protocols",
+ "windows",
  "windows-sys 0.61.2",
+ "x11rb",
  "xkbcommon-dl",
  "zbus",
 ]
@@ -2238,6 +2241,7 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "ifpdf-view-extension",
+ "ifpdf-view-guests",
  "ifpdf-view-shapes",
  "schemars",
  "serde",

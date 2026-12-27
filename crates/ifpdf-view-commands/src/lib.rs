@@ -164,6 +164,7 @@ pub use session::key_sets::{
 };
 /// The least width of a value's column beside the Inkspector's Original.
 pub const CELL_ORIGINAL: f64 = ifpdf_view_meter::POPUP_ORIGINAL;
+pub use session::file_question::{FileNumber, FileQuestion};
 pub use session::meter::{
     Carried, Live, METER, METER_AREA, METER_CLEAR, METER_ICON, METER_LIVE, METER_MODE, METER_POINT,
     METER_POINTS, METER_PPI_SET, MeterMark, MeterMode, MeterState, Reading,

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::widgets::notice::NoticeShown;
+use ifpdf_view_commands::display::DisplayColor;
 use ifpdf_view_commands::jobs::{JobHandle, Jobs, Wake};
 use ifpdf_view_commands::timing::Graphics;
 use ifpdf_view_commands::{
@@ -192,7 +193,7 @@ pub(crate) fn orientation_check(
 pub(crate) struct Shown {
     /// Whether a document is open in the window.
     pub document: bool,
-    /// The status line: page, zoom, the not-color-managed mark, the drawing state, the message.
+    /// The status line: page, zoom, the profile the colors are seen by, the drawing state, the message.
     pub status: String,
     /// The bytes of the status line told in the color of a warning.
     pub status_warning: Option<Range<usize>>,
@@ -871,8 +872,8 @@ impl Shell {
         (self.pickers.get(&window)).is_some_and(|picker| picker.shown().own.is_none())
     }
 
-    /// The session, for what a test sets in it.
-    #[cfg(test)]
+    /// The session, for the question about a window's file, whose state is the window's own, and for
+    /// what a test sets in it.
     pub(crate) fn session_mut(&mut self) -> &mut Session {
         &mut self.session
     }
@@ -1532,6 +1533,12 @@ impl Shell {
     pub(crate) fn set_display(&mut self, window: WindowId, display: Option<Display>) {
         self.session.set_display(window, display);
         self.poll();
+    }
+
+    /// The Window reports how the colors of the display `window` is on are seen. Whether it is another
+    /// answer than before.
+    pub(crate) fn set_color(&mut self, window: WindowId, color: Option<DisplayColor>) -> bool {
+        self.session.set_color(window, color)
     }
 
     /// The Window reports the area of `window` and its display at once: one layout.
@@ -2296,6 +2303,11 @@ impl Shell {
         }
     }
 
+    /// The document window with the system's focus.
+    pub(crate) fn in_focus(&self) -> Option<WindowId> {
+        self.in_focus
+    }
+
     /// A document window gained the focus: a look after a curve's file is due, started here, for
     /// nothing else polls at a focus.
     pub(crate) fn focus_gained(&mut self) -> bool {
@@ -2305,12 +2317,13 @@ impl Shell {
 
     /// `window` gained the system's focus: the modules' attendants are told, then
     /// [`Shell::focus_gained`]. True also while the session waits for a time: the loop learns it
-    /// in a round alone ([`Shell::take_wake`]).
+    /// in a round alone ([`Shell::take_wake`]); and while the question about the file of `window` is
+    /// open, whose window a round alone opens.
     pub(crate) fn focused(&mut self, window: WindowId) -> bool {
         self.in_focus = Some(window);
         self.session.look_at_once(window);
         self.session.attendants_focus(window);
-        self.focus_gained() || self.session.wake_at().is_some()
+        self.focus_gained() || self.session.wake_at().is_some() || self.session.asks_file(window)
     }
 
     /// Applies finished jobs and starts the pictures the views need; whether anything shown
@@ -2915,7 +2928,8 @@ impl Shell {
             (self.session.saved_word(window)).map(|name| saved_text(texts, &language, name));
         let document = view.document().is_some();
         let mut status = Vec::new();
-        let mut warned = None;
+        // The yellow parts, which stand side by side: one range from the first to the last.
+        let mut warned: Option<Range<usize>> = None;
         if document {
             status.push(text(
                 "status-page",
@@ -2982,9 +2996,20 @@ impl Shell {
             }
             if view.shown().is_some() {
                 status.push(text(self.session.preview_status(window), &[]));
+                // By which profile its colors are seen, in yellow where they are not the page's.
+                if let Some(color) = self.session.color_status(window) {
+                    let args: Vec<_> = (color.args.iter())
+                        .map(|(name, arg)| (*name, crate::content::text_in(texts, &language, arg)))
+                        .collect();
+                    if color.yellow {
+                        warned = Some(status.len()..status.len() + 1);
+                    }
+                    status.push(text(color.key, &args));
+                }
                 // The embedded profiles of CMYK objects left out, in yellow.
                 if let Some(id) = self.session.profiles_status(window) {
-                    warned = Some(status.len());
+                    let at = status.len();
+                    warned = Some(warned.map_or(at, |parts| parts.start)..at + 1);
                     status.push(text(id, &[]));
                 }
                 // The inks' state, its parts said one after another.
@@ -3075,13 +3100,12 @@ impl Shell {
             look: crate::pointer::look(self.shape(window), self.platform),
             preparing: self.session.preparing(window),
             document,
-            status_warning: warned.map(|at| {
-                let start = status
-                    .iter()
-                    .take(at)
-                    .map(|part| part.len() + BETWEEN.len())
-                    .sum();
-                start..start + status.get(at).map_or(0, String::len)
+            status_warning: warned.map(|parts| {
+                let start = |at: usize| -> usize {
+                    let before = status.iter().take(at);
+                    before.map(|part| part.len() + BETWEEN.len()).sum()
+                };
+                start(parts.start)..start(parts.end) - BETWEEN.len()
             }),
             status: status.join(BETWEEN),
             message,
@@ -4480,6 +4504,71 @@ mod tests {
             view.measure(),
             Some(ifpdf_view_commands::display::Measure::Ruler)
         );
+    }
+
+    /// the display's profile stands right after the preview, and
+    /// beside the ignored profiles of the file both are yellow. Defect: a warning turns white beside
+    /// the other.
+    #[test]
+    fn two_yellow_parts_are_one_range() {
+        use ifpdf_view_commands::display::{Converts, DisplayColor, DisplayProfile};
+        use ifpdf_view_drawing::EngineRender;
+        let pdf = ifpdf_view_document::testing::two_profiles_pdf();
+        let file = File::new("two-yellow", &pdf);
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(EngineRender), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        let area = Input::Area {
+            width: 600.0,
+            height: 400.0,
+            scale: 1.0,
+        };
+        shell.input(window, area);
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        let run = |shell: &mut Shell, on: bool| {
+            let id = "profiles.used".to_string();
+            let settings = json!({ "on": on });
+            shell.run(window, Invocation { id, settings });
+            shell.settle();
+        };
+        let yellow = |shell: &Shell| {
+            let shown = shell.shown(window);
+            let part = shown
+                .status_warning
+                .map(|part| shown.status[part].to_string());
+            (part, shown.status)
+        };
+        let color = |converts| DisplayColor {
+            converts,
+            profile: Some(DisplayProfile {
+                name: "DELL U2412M".to_string(),
+                made: false,
+            }),
+        };
+        const UNUSED: &str = "Display profile not applied: DELL U2412M";
+        const IGNORED: &str = "Embedded CMYK profiles ignored";
+
+        run(&mut shell, false);
+        assert_eq!(yellow(&shell).0.as_deref(), Some(IGNORED), "no answer yet");
+        shell.set_color(window, Some(color(Converts::Nobody)));
+        let both = [UNUSED, IGNORED].join(super::BETWEEN);
+        assert_eq!(yellow(&shell).0, Some(both));
+        run(&mut shell, true);
+        assert_eq!(yellow(&shell).0.as_deref(), Some(UNUSED));
+        shell.set_color(window, Some(color(Converts::System { hdr: false })));
+        let (part, status) = yellow(&shell);
+        assert_eq!(part, None, "an applied profile is no warning");
+        let line = [
+            "sRGB preview by the output intent",
+            "Display profile: DELL U2412M",
+        ]
+        .join(super::BETWEEN);
+        assert!(status.contains(&line), "{status}");
     }
 
     /// the status bar tells a save that succeeded by the file's name, without a document

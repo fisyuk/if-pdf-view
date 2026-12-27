@@ -16,7 +16,7 @@ pub const SNAP_MM: f64 = 0.05;
 /// Curves are flattened to chords within this distance of the curve, mm.
 pub const FLATNESS_MM: f64 = 0.01;
 /// The largest coordinate taken, points (3.5 km): beyond it the input is broken.
-pub(crate) const MAX_COORDINATE: f64 = 1.0e7;
+pub const MAX_COORDINATE: f64 = 1.0e7;
 /// The most segments the lines taken together may have after flattening.
 pub const MAX_SEGMENTS: usize = 1_000_000;
 /// The most edges after splitting the lines at their crossings.

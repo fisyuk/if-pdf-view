@@ -187,6 +187,26 @@ fn stands_beside(
     ([width, height], (!fills).then_some([x, y]))
 }
 
+/// Where a window of an inner `size`, logical, is to stand over the document window `under`: by its
+/// right top corner, [`OFFSET`] in from both edges, never left of it, wholly in the work area of its
+/// display. None where the system chooses it.
+pub(super) fn over(under: &Window, (width, height): (f64, f64)) -> Option<Position> {
+    let scale = under.scale_factor();
+    let place = place_of(under);
+    let [x, y] = corner(&place)?;
+    let ([[left, top], [room_x, room_y]], unit) = room(under, &place)?;
+    let outer = under.outer_size().to_logical::<f64>(scale);
+    let right = x + (outer.width - OFFSET - width) * unit;
+    // Its frame is taken as the document window's: the sides and the title bar.
+    let rim = [outer.width - place.size[0], outer.height - place.size[1]];
+    let within =
+        |at: f64, start: f64, span: f64, size: f64| at.min(start + span - size * unit).max(start);
+    Some(point([
+        within(right.max(x), left, room_x, width + rim[0]),
+        within(y + OFFSET * unit, top, room_y, height + rim[1]),
+    ]))
+}
+
 /// The corner `kept` of the window of `place` in the system's space, by the scale of its own.
 fn corner_of(kept: [i32; 2], place: &WindowPlace, points: bool) -> [f64; 2] {
     let by = if points {

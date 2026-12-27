@@ -2060,6 +2060,8 @@ pub struct ListedRemark {
     pub places: Vec<ListedPlace>,
     /// Whether more places were given than are listed.
     pub more: bool,
+    /// Whether `remarks.show` with its number opens the question about the file.
+    pub asks: bool,
 }
 
 /// The output of `remarks.list`.
@@ -2117,6 +2119,7 @@ impl Command for ListRemarks {
                     })
                     .collect(),
                 more: remark.more,
+                asks: remark.asks,
             })
             .collect();
         Ok(RemarksList {

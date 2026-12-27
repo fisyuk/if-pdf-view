@@ -38,6 +38,9 @@ pub(crate) struct Remark {
     pub places: Vec<PageRect>,
     /// Whether more than [`PLACES_MAX`] places were given.
     pub more: bool,
+    /// Whether a press on its row opens the question about the file
+    /// ([`file_question`](crate::FileQuestion)).
+    pub asks: bool,
 }
 
 /// The remarks that are kept, errors, then warnings, then notes, each in the order given, and how
@@ -191,6 +194,7 @@ pub(crate) fn of_colors(
             text,
             places: Vec::new(),
             more: false,
+            asks: false,
         })
         .collect()
 }
@@ -253,6 +257,7 @@ pub(crate) fn of_profiles(
             text,
             places: Vec::new(),
             more: false,
+            asks: false,
         })
         .collect()
 }
@@ -404,7 +409,8 @@ fn plain(text: &str) -> Text {
 
 /// The rows of Messages: a heading, then each text whole, an error's and a warning's under the
 /// triangle in the color of its level and the word of it; nothing where there are no remarks. One with
-/// places runs `remarks.show`, a press on its text too, and has their number; the open one, `turn`, by
+/// places runs `remarks.show`, a press on its text too, and has their number, and so does one that
+/// asks about the file, a note under the word of it with no triangle; the open one, `turn`, by
 /// its index and its place in turn, says which of them is shown.
 pub(crate) fn messages<'a>(
     remarks: impl IntoIterator<Item = &'a Remark>,
@@ -421,7 +427,7 @@ pub(crate) fn messages<'a>(
         button: None,
     }];
     for (index, remark) in remarks {
-        let run = (!remark.places.is_empty()).then(|| Invocation {
+        let run = (remark.asks || !remark.places.is_empty()).then(|| Invocation {
             id: REMARKS_SHOW.as_str().to_string(),
             settings: json!({ "remark": index + 1 }),
         });
@@ -439,18 +445,18 @@ pub(crate) fn messages<'a>(
         let word = match remark.level {
             Level::Error => Some("remark-error"),
             Level::Warning => Some("remark-warning"),
-            Level::Note => None,
+            // Its text alone cannot be reached by keys.
+            Level::Note => remark.asks.then_some("remark-note"),
         };
         rows.extend(word.map(|word| {
             // The label says the word; the sign, a second time, would be read out twice.
-            let mut items = vec![
-                Content::Mark {
-                    icon: WRONG_ICON,
-                    label: Text::Plain(String::new()),
-                    level: remark.level,
-                },
-                Content::Label(key(word)),
-            ];
+            let sign = (remark.level != Level::Note).then(|| Content::Mark {
+                icon: WRONG_ICON,
+                label: Text::Plain(String::new()),
+                level: remark.level,
+            });
+            let mut items: Vec<_> = sign.into_iter().collect();
+            items.push(Content::Label(key(word)));
             items.extend(note);
             Content::Row {
                 items,

@@ -1518,6 +1518,7 @@ fn remark(bench: &mut Bench, remarks: &[Placed<'_>]) {
             text: Text::Plain("a remark".to_string()),
             places: (places.iter().map(|(page, rect)| page_rect(*page, *rect))).collect(),
             more: false,
+            asks: false,
         })
         .collect();
 }

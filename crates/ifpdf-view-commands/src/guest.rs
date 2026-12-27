@@ -330,6 +330,7 @@ impl Hosted {
         let mut opacities = Vec::new();
         let mut brought = Vec::new();
         let mut remakes = false;
+        let mut answers = Vec::new();
         for effect in effects {
             let refused = match (&effect, self.origin) {
                 (wire::Effect::Copy { .. }, Origin::Outside) => {
@@ -444,13 +445,18 @@ impl Hosted {
                     brought.push((method, percent));
                 }
                 wire::Effect::Remake => {
-                    let mut own =
-                        (cx.session().formats.iter()).filter(|f| f.extension() == self.id);
-                    if !own.any(format::Format::gives_pdf) {
-                        self.stop("documents made anew, of which it makes none".to_string());
+                    self.makes_pdfs(cx.session())?;
+                    remakes = true;
+                }
+                wire::Effect::RemakeFile { answer } => {
+                    self.makes_pdfs(cx.session())?;
+                    if answer.to_string().len() > wire::ABOUT_MAX {
+                        self.stop("an answer about a file over 4 KiB".to_string());
                         return Err(self.stopped_error());
                     }
-                    remakes = true;
+                    let window =
+                        window.ok_or_else(|| Error::new("command.window").arg("id", id))?;
+                    answers.push((window, answer));
                 }
                 wire::Effect::Browse { address } => {
                     let refused = match (self.origin, browsable(&address, Browses::Guest)) {
@@ -503,7 +509,74 @@ impl Hosted {
             let (session, jobs) = cx.session_and_jobs();
             session.remake(self.id, jobs);
         }
+        for (window, answer) in answers {
+            let (session, jobs) = cx.session_and_jobs();
+            session.remake_file(window, self.id, answer, jobs);
+        }
         Ok(())
+    }
+
+    /// What it asks about a file ([`wire::Request::Question`]); an answer out of place stops it.
+    fn file_question(
+        &self,
+        session: &Session,
+        about: Value,
+        draft: Option<wire::Draft>,
+    ) -> Option<crate::FileQuestion> {
+        if self.refuses() {
+            return None;
+        }
+        let mut reach = Look {
+            id: self.id,
+            session,
+        };
+        let request = wire::Request::Question { about, draft };
+        let ask = match self.call(&mut reach, request) {
+            Ok(wire::Response::Question(ask)) => ask?,
+            Ok(_) => {
+                self.wrong("question");
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(extension = self.id, %error, "extension's question failed");
+                return None;
+            }
+        };
+        let shown = fits::file_question(&ask, &self.commands).and_then(|()| {
+            let text = |text: Option<wire::Text>| text.map(|text| self.text(text)).transpose();
+            let run = ask.run.map(|run| self.invocation(run)).transpose();
+            Ok(crate::FileQuestion {
+                title: self.text(ask.title)?,
+                note: text(ask.note)?,
+                choices: (ask.choices.into_iter())
+                    .map(|choice| Ok((self.text(choice.label)?, text(choice.result)?)))
+                    .collect::<Result<_, String>>()?,
+                chosen: ask.chosen,
+                number: match ask.number {
+                    Some(number) => Some(crate::FileNumber {
+                        label: self.text(number.label)?,
+                        value: number.value,
+                        decimals: number.decimals,
+                        range: number.range,
+                        about: text(number.about)?,
+                    }),
+                    None => None,
+                },
+                refused: text(ask.refused)?,
+                run: run.map_err(|error| error.to_string())?,
+            })
+        });
+        (shown.map_err(|reason| self.stop(reason))).ok()
+    }
+
+    /// Stops the extension unless a format of its own gives PDFs: it asked for documents made anew.
+    fn makes_pdfs(&self, session: &Session) -> Result<(), Error> {
+        let mut own = (session.formats.iter()).filter(|format| format.extension() == self.id);
+        if own.any(format::Format::gives_pdf) {
+            return Ok(());
+        }
+        self.stop("documents made anew, of which it makes none".to_string());
+        Err(self.stopped_error())
     }
 
     /// The field it gives for the opacity `request` asks about ([`wire::Request::InkOpacity`],

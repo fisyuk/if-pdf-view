@@ -510,7 +510,8 @@ impl Session {
 
     /// `remarks.show`: the object `place` of the remark `at`, both from 1 in the order of Messages
     /// ([`Session::show_row`]). With no `at`, closes the open row; with no document, nothing; one the
-    /// list lacks, a note or a remark without places is `remarks.place`.
+    /// list lacks, a note or a remark without places is `remarks.place`; one that asks opens the
+    /// question about the file instead.
     pub(crate) fn show_remark(
         &mut self,
         window: WindowId,
@@ -524,7 +525,15 @@ impl Session {
         if !self.has_document(window) {
             return Ok(());
         }
-        let row = at.checked_sub(1).map(Opened::Remark);
+        let index = at.checked_sub(1);
+        if index
+            .and_then(|index| self.remarks(window).get(index))
+            .is_some_and(|remark| remark.asks)
+        {
+            self.ask_file(window);
+            return Ok(());
+        }
+        let row = index.map(Opened::Remark);
         let (row, places) = (row.and_then(|row| Some((row, self.places(window, 0, row)?))))
             .filter(|(_, places)| !places.list.is_empty())
             .ok_or_else(|| Error::new("remarks.place").arg("at", at))?;

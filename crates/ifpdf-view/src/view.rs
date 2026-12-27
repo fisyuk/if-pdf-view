@@ -1,5 +1,5 @@
 //! The main view: the document surface and the status line (page n
-//! of m, the zoom in percent of natural size at 72 ppi, the not-color-managed mark, "Drawing…"
+//! of m, the zoom in percent of natural size at 72 ppi, the profile the colors are seen by, "Drawing…"
 //! or "Drawing stopped", the last message); with no document, the empty view: a line of text,
 //! the last message after the red triangle of an error, with the command for a terminal that mends
 //! it, and an "Open…" button that runs `file.open`. Every type of Masonry stays in the Window crate
@@ -560,7 +560,7 @@ pub(crate) mod tests {
         pump(&mut bench);
         let line = status(&bench);
         assert!(line.starts_with("Page 1 of 3"), "status: {line}");
-        assert!(line.contains("not color-managed"), "status: {line}");
+        assert!(line.contains("sRGB preview"), "status: {line}");
         assert_render_snapshot!(bench.0, "document_1_fit");
         press(&mut bench, Code::Equal, true, false);
         assert_render_snapshot!(bench.0, "document_2_zoom_in");

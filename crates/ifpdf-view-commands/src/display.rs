@@ -8,9 +8,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Error;
+use crate::extension::Text;
 use crate::registry::{Command, CommandId, NoOutput, Spec};
 use crate::session::RunContext;
 use crate::session::Session;
+use crate::texts::TextKey;
 use crate::units::Units;
 
 /// `app.display.size`: a display's width by the length a ruler shows on a drawn line.
@@ -33,6 +35,70 @@ pub struct Display {
     /// system's language; none where the system knows them not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<[u32; 2]>,
+}
+
+/// Who turns the preview's sRGB into a display's own values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Converts {
+    /// The system; `hdr` where the display is in HDR mode.
+    System { hdr: bool },
+    /// Nobody: View is to.
+    Nobody,
+    /// The system does not say: shown as sRGB, for a conversion made twice is worse than none.
+    Unknown,
+}
+
+/// How the colors of a display are seen, as the status line tells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayColor {
+    pub converts: Converts,
+    /// The display's profile; none where there is none or the system does not name it.
+    pub profile: Option<DisplayProfile>,
+}
+
+/// A display's profile, as the status line tells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayProfile {
+    pub name: String,
+    /// Nobody chose or measured it: the system or the display made it.
+    pub made: bool,
+}
+
+/// The status line's words on by which profile the colors of a window are seen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorStatus {
+    pub key: &'static str,
+    pub args: Vec<(&'static str, Text)>,
+    /// In yellow: the colors are not those the page has.
+    pub yellow: bool,
+}
+
+impl DisplayColor {
+
+
+    pub(crate) fn status(&self) -> ColorStatus {
+        let name = |profile: &DisplayProfile| {
+            let name = match profile.made {
+                true => Text::Key(TextKey::message("status-color-own")),
+                false => Text::Plain(profile.name.clone()),
+            };
+            vec![("name", name)]
+        };
+        let (key, args, yellow) = match (self.converts, &self.profile) {
+            (Converts::System { hdr: true }, _) => ("status-color-hdr", vec![], true),
+            (Converts::Unknown, _) => ("status-color-unknown", vec![], true),
+            (Converts::Nobody, None) => ("status-color-none", vec![], true),
+            (Converts::Nobody, Some(profile)) => ("status-color-unused", name(profile), true),
+            (Converts::System { .. }, None) => ("status-color-system", vec![], false),
+            (Converts::System { .. }, Some(profile)) if profile.made => {
+                ("status-color-made", vec![], false)
+            }
+            (Converts::System { .. }, Some(profile)) => {
+                ("status-color-profile", name(profile), false)
+            }
+        };
+        ColorStatus { key, args, yellow }
+    }
 }
 
 /// The display of the Settings window, for the View tab's Display Size, and whether the rows that

@@ -60,6 +60,7 @@
 //! |---|---|---|
 //! | [`Reach::read`] of the file 0, at most 16 MiB a call | yes | yes |
 //! | [`Query::Settings`], as they stood when the opening began, `null` where none are saved | yes | yes |
+//! | what the person answered about this document ([`Request::Make`]'s `answer`) | no | yes |
 //! | [`Query::Canceled`], [`Reach::stopped`] | yes | yes |
 //! | [`Reach::give`] | no | yes |
 //! | any other query | no | no |
@@ -86,8 +87,8 @@
 //! - At most 2 GiB, View's bound for any PDF: the first byte over it ends the call.
 //! - It must be a PDF View opens: not encrypted, and with a correct cross-reference. View repairs
 //!   nothing.
-//! - Made twice from the same file and settings it should be the same bytes (no date, no random
-//!   `/ID`): View keeps drawn pages by the SHA-256 of the made PDF.
+//! - Made twice from the same file, settings and answer it should be the same bytes (no date, no
+//!   random `/ID`): View keeps drawn pages by the SHA-256 of the made PDF.
 //! - View makes it again at every opening and keeps no made PDF on disk.
 //!
 //! ## What goes wrong
@@ -98,6 +99,7 @@
 //! | Any other failure: a refusal of [`Reach`] passed on with `?`, a code of View's, an own code with an argument name the tables do not hold | the file cannot be read as the format, with the failure's argument `reason` |
 //! | A panic, an answer of another kind, a part over 16 MiB, a remark with an argument name the tables do not hold, the extension switched off and on again during the call | the same, with View's reason |
 //! | A number of a [`Remark`]'s place that is not finite, from an outside extension: JSON has none (RFC 8259, section 6) | the same, with View's reason |
+//! | An `about` of [`Response::Made`] over [`ABOUT_MAX`] | the same, with View's reason |
 //! | Over 2 GiB, nothing given, no PDF, cut off, encrypted | the PDF made of the file cannot be opened, with the reason |
 //! | A place on a page the made PDF has not, or wholly outside that page's crop box | the document, and the remark without that place |
 //!
@@ -115,7 +117,7 @@
 //! on it in Messages brings the first place into the window and frames it, in red or in yellow: the
 //! frame blinks three times and stays while Messages is open. The next click on the same row shows
 //! the next place, on whatever page it is, and after the last the first again; the row says "2 of 5".
-//! A row with no place runs nothing.
+//! A row with no place runs nothing, unless its remark asks ([`Remark::asks`]).
 //!
 //! The triangle stands on every page, at every zoom, with every panel closed, and nothing hides it;
 //! a press on it opens Messages. Where something of the page is not drawn it is red too: it has the
@@ -126,6 +128,24 @@
 //! is never dropped for a note. Put the main thing first in a text: Messages is a narrow column, where a
 //! text wraps and is never cut. Each run of characters in an argument or a [`Text::Plain`] that disturb a
 //! text ([`disturbs`]) becomes one space.
+//!
+//! ## A question about a file
+//!
+//! A file may leave out what its reader has to know. The making goes on by a guess, and gives an
+//! `about` with [`Response::Made`]: JSON of the extension's own, kept with the open document and
+//! given back as it is. View then opens a small window beside the document's, once for an opening,
+//! and asks [`Request::Question`] what it shows: rows to choose from and, where there is one, a
+//! number, each row with what comes of it. The person's choice so far is the [`Draft`], which View
+//! keeps: the extension holds nothing and gives the whole question for the draft.
+//!
+//! OK runs a command of the extension's own. The command learns by [`Query::About`] what the window's
+//! document asks and gives [`Effect::RemakeFile`] with the answer, so a program answers by the same
+//! command. The document of that window alone is made anew, the answer in [`Request::Make`].
+//!
+//! The answer lives with the open document, in memory alone: every later making of the document has
+//! it, by other settings and of a new version of the file too, and an opening has none, of the same
+//! file too. A remark that asks ([`Remark::asks`]) leads back to the question from Messages. `about`
+//! and the answer are at most [`ABOUT_MAX`] each.
 //!
 //! ## An example
 //!
@@ -145,7 +165,7 @@
 //!         reach.give(&bytes)?;
 //!         at += u64::from(part);
 //!     }
-//!     Ok(Response::Made { remarks: Vec::new() })
+//!     Ok(Response::Made { remarks: Vec::new(), about: None })
 //! }
 //! ```
 //!
@@ -269,7 +289,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 22);
+pub const INTERFACE: (u16, u16) = (0, 23);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1724,7 +1744,7 @@ pub enum Request {
     /// The tool's exact point now; answered by [`Response::Aim`].
     Aim { window: u64, tool: String },
     /// The window shows a new document; answered by [`Response::Done`]. `again`: it is the same file
-    /// made anew ([`Effect::Remake`]), with as many pages and the page shown of the same size, so what
+    /// made anew ([`Effect::Remake`], [`Effect::RemakeFile`]), with as many pages and the page shown of the same size, so what
     /// the extension holds in the page's space still holds.
     Opened { window: u64, again: bool },
     /// The window shows another page; answered by [`Response::Done`].
@@ -1900,7 +1920,20 @@ pub enum Request {
     TakesPdf { format: String, length: u64 },
     /// Make the PDF of the file, its bytes given by [`Reach::give`]: to a format with [`Gives::Pdf`].
     /// Answered by [`Response::Made`].
-    Make { format: String, length: u64 },
+    ///
+    /// `answer`: what the last [`Effect::RemakeFile`] of the window's document gave, as it was given;
+    /// none at an opening. View keeps it with the open document, and gives it to every later making
+    /// of that document by the same format, the new version of its file among them.
+    Make {
+        format: String,
+        length: u64,
+        answer: Option<Value>,
+    },
+    /// What the question about the window's document shows for `draft`, what the person has chosen in
+    /// it so far, none at first; `about` is what [`Response::Made`] gave. Answered by
+    /// [`Response::Question`], none: nothing is asked any more. It changes nothing: any number of
+    /// windows ask at once, and the draft is View's.
+    Question { about: Value, draft: Option<Draft> },
 }
 
 /// The guest's answer to a request.
@@ -1982,9 +2015,75 @@ pub enum Response {
     TakesPdf(bool),
     /// Of [`Request::Make`]: the PDF is given whole. What the person should know of it, shown by
     /// level, each level in the order given ([`Level`]).
+    ///
+    /// `about`: the extension asks about this file ([`Request::Question`]). Its own JSON, at most
+    /// [`ABOUT_MAX`], which View does not read; none where it asks nothing.
     Made {
         remarks: Vec<Remark>,
+        about: Option<Value>,
     },
+    /// Of [`Request::Question`].
+    Question(Option<FileQuestion>),
+}
+
+/// The most bytes of JSON an `about` of [`Response::Made`] and an answer of [`Effect::RemakeFile`]
+/// have.
+pub const ABOUT_MAX: usize = 4 << 10;
+
+/// The most choices of a [`FileQuestion`].
+pub const CHOICES_MAX: usize = 20;
+
+/// What the person has chosen in the question about a file and OK has not run yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    /// The place among [`FileQuestion::choices`].
+    pub chosen: usize,
+    /// The number, where the question has one ([`FileQuestion::number`]).
+    pub number: Option<f64>,
+}
+
+/// The question about a file ([`Request::Question`]): its window from top to bottom.
+///
+/// View checks it: at most [`CHOICES_MAX`] choices, `chosen` one of them, the numbers finite and in
+/// order, `run` a command of the extension's own. Anything else stops the extension.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileQuestion {
+    pub title: Text,
+    /// Under the title, in gray.
+    pub note: Option<Text>,
+    pub choices: Vec<FileChoice>,
+    /// The choice that stands selected, by the draft where there is one.
+    pub chosen: usize,
+    pub number: Option<FileNumber>,
+    /// Why what stands chosen cannot be: a line over OK, which then does nothing.
+    pub refused: Option<Text>,
+    /// What OK runs; none with `refused` set.
+    pub run: Option<Invocation>,
+}
+
+/// A row of a [`FileQuestion`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileChoice {
+    pub label: Text,
+    /// What comes of it, in gray at the row's end.
+    pub result: Option<Text>,
+}
+
+/// The number of a [`FileQuestion`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileNumber {
+    pub label: Text,
+    /// By the draft where there is one.
+    pub value: f64,
+    pub decimals: u8,
+    /// The least and the greatest taken.
+    pub range: [f64; 2],
+    /// What the "i" beside it says.
+    pub about: Option<Text>,
 }
 
 /// How much a remark matters to the person.
@@ -2017,6 +2116,10 @@ pub struct Remark {
     /// in the page's crop box, and the rest of the remark stays.
     #[serde(default)]
     pub places: Vec<PageRect>,
+    /// A press on its row opens the question about the file ([`Request::Question`]), in place of
+    /// showing a place; nothing where the making gave no `about`.
+    #[serde(default)]
+    pub asks: bool,
 }
 
 /// The most places of one remark View keeps.
@@ -2043,6 +2146,7 @@ impl From<Text> for Remark {
             level: Level::default(),
             text,
             places: Vec::new(),
+            asks: false,
         }
     }
 }
@@ -2106,6 +2210,12 @@ pub enum Effect {
     /// extension of the file. A file that only its leading bytes tell ([`FormatDecl::starts`]) is not
     /// known yet: it shows by the settings its opening began with.
     Remake,
+    /// Make the document of the window the command ran in anew from its file, by `answer`, and no
+    /// other, the same file in another window neither: [`Request::Make`] has it from then on, as long
+    /// as the document is open. At most [`ABOUT_MAX`]. Nothing where the window opens another file.
+    /// Of an extension that declares a format with [`Gives::Pdf`] alone; any other that asks is
+    /// stopped, and so is one that gives a longer answer.
+    RemakeFile { answer: Value },
 }
 
 /// The guest to View, during a call.
@@ -2121,6 +2231,10 @@ pub enum Query {
     /// The hint of the deeper zoom for `tool` (its switch, its key), `key` its message when it
     /// is off; answered by [`Answer::Text`].
     Hint { tool: String, key: String },
+    /// What the extension asks about the window's document, as [`Response::Made`] gave it, where the
+    /// document is one it made; answered by [`Answer::About`]. None for a document it asks nothing
+    /// about, and while the window opens another file: a command learns by it what it runs for.
+    About { window: u64 },
     /// The extension's own settings; answered by [`Answer::Settings`], `null` when none. In
     /// [`Request::TakesPdf`] and [`Request::Make`] as they stood when the opening began.
     Settings,
@@ -2234,6 +2348,7 @@ pub enum Answer {
     Tool(Option<String>),
     Text(Text),
     Settings(Value),
+    About(Option<Value>),
     Done,
     Inks(Option<Inks>),
     Reading(Reading),

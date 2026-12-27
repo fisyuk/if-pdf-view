@@ -543,6 +543,7 @@ status-remark-both = Errors ({ $errors }) and warnings ({ $warnings }) about thi
 remarks-title = About This File
 remark-error = Error
 remark-warning = Warning
+remark-note = Note
 place-at = { $at } of { $count }
 place-count = { $number ->
         [one] 1 place
@@ -710,8 +711,16 @@ icc-class-spac = color space
 icc-class-abst = abstract
 icc-class-nmcl = named color
 status-display-unknown = Display size unknown
-status-preview = sRGB preview, not color-managed
-status-preview-own = sRGB preview by the output intent, not color-managed
+status-preview = sRGB preview
+status-preview-own = sRGB preview by the output intent
+status-color-hdr = Display in HDR mode: not for checking color
+status-color-unknown = Display profile unknown: shown as sRGB
+status-color-none = No display profile: shown as sRGB
+status-color-unused = Display profile not applied: { $name }
+status-color-system = Colors adjusted to the display by the system
+status-color-made = Display profile from the display's own data
+status-color-profile = Display profile: { $name }
+status-color-own = the display's own data
 status-profiles-ignored = Embedded CMYK profiles ignored
 status-drawing = Drawing…
 status-stopped = Drawing stopped
@@ -1343,6 +1352,9 @@ error-dxf-broken = The drawing is broken at line { $line } of the file.
 error-dxf-broken-at = The drawing is broken at byte { $byte } of the file. Save it as an ASCII DXF.
 error-dxf-large = The drawing has too many objects, its file is too large for View, or a name in it is longer than 255 characters.
 error-dxf-far = The drawing is larger than 70 m, or lies too far from its origin.
+error-dxf-far-unit = The drawing names no unit. Taken as millimeters, it is larger than 70 m, or lies too far from its origin.
+error-dxf-unit = This window shows no DXF drawing without a unit.
+error-dxf-unit-large = With this unit and scale the drawing is larger than 70 m, or lies too far from its origin.
 error-dxf-empty = The drawing has no lines that View can show.
 
 ## The built-in printing methods.
@@ -1873,9 +1885,39 @@ dxf-background-white = White
 dxf-background-darkened = White, Light Lines Darkened
 dxf-background-note = The choice applies at once to open drawings and to new ones. On white, light lines such as yellow are hard to see; the third choice draws them darker than the file does. A black background is part of the page, so the Inkspector reads Black 100 % on it.
 
+## The unit of a DXF drawing that names none
+
+command-dxf-unit = DXF Drawing Unit
+    .description = Set the unit and the scale of the DXF drawing in the window, for a drawing that names no unit.
+dxf-unit-title = What unit is this drawing in?
+dxf-unit-unsaid = The file does not say.
+dxf-unit-mm = Millimeters
+dxf-unit-cm = Centimeters
+dxf-unit-in = Inches
+dxf-unit-ft = Feet
+dxf-unit-m = Meters
+dxf-unit-scale = Scale:
+dxf-unit-scale-about = Multiplies every size of the drawing: some programs write a drawing larger or smaller than it is, by a factor that is no unit. To find the factor, measure a line whose true length you know while the drawing is shown as millimeters at scale 1, divide the true length by the measured one, and enter the result with Millimeters chosen.
+
 ## What a DXF drawing does not show
 
 remark-dxf-unit = The drawing names no unit: its sizes are taken as millimeters.
+remark-dxf-unit-taken =
+    The drawing names no unit: its sizes are taken as { $unit ->
+         [mm] millimeters
+         [cm] centimeters
+         [in] inches
+         [ft] feet
+        *[m] meters
+    }, as you chose.
+remark-dxf-unit-scaled =
+    The drawing names no unit: its sizes are taken as { $unit ->
+         [mm] millimeters
+         [cm] centimeters
+         [in] inches
+         [ft] feet
+        *[m] meters
+    } at scale { $scale }, as you chose.
 remark-dxf-skipped = Not shown: { $entity } ({ $count }).
 remark-dxf-plane = Objects outside the plane of the drawing are not shown: { $count }.
 remark-dxf-splines = Splines that cannot be drawn are not shown: { $count }.

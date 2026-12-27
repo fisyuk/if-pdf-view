@@ -691,6 +691,7 @@ impl Session {
         };
         let (length, shown) = (open.version.length, Digest(open.document.file_hash()));
         let made = open.document.made().is_some();
+        let answer = open.answered();
         let version = Look {
             length: file.info.length,
             version: file.info.version.clone(),
@@ -703,7 +704,7 @@ impl Session {
         // The files a made document links to are not watched: asked for by hand, it is made anew.
         let (number, anew) = (reload.number, made && reload.by_hand);
         let formats: Vec<_> = self.formats_known().cloned().collect();
-        let settings = self.maker_settings(&formats);
+        let settings = self.maker_settings(&formats, answer);
         let guard = self.opening_guard();
         let (readers, render) = (Arc::clone(&self.readers), Arc::clone(&self.render));
         let limit = self.kept_limit;

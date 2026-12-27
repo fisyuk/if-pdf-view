@@ -1,7 +1,7 @@
 ---
 covers: cmd:window.toolbar, cmd:window.side, cmd:window.arrangement.reset, cmd:window.new, cmd:window.front, cmd:window.arrange.side, cmd:window.arrange.stacked
 related: hand-and-magnifier, quality-control, settings
-words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows, restart, reopen windows, Window menu, window list, switch windows, single instance, one instance, held key, key repeat, Control-click, menu keys, arrange windows, side by side, stacked windows, tile windows, compare two documents
+words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows, restart, reopen windows, Window menu, window list, switch windows, single instance, one instance, held key, key repeat, Control-click, menu keys, arrange windows, side by side, stacked windows, tile windows, compare two documents, display profile, monitor profile, ICC profile, color management, HDR, sRGB preview
 ---
 # The Window
 
@@ -15,7 +15,23 @@ A document window: the toolbar on top, the drawers on the left, the side panel o
 2. A drawer (2): the file information, the page's objects and messages; while {cmd:app.debug} is on, also {panel:view.timing} and {panel:view.debug}. Click an icon on the left edge to open one; opening one closes the other.
 3. The tool options bar (3), over the page: the current tool's settings and a hint on how to use it.
 4. The side panel (4): the sections {panel:view.navigator}, {panel:view.quality}, {panel:view.inks} and {panel:view.layers}. Fold a section by its header, close it with its ×, and move it up or down with {cmd:window.section.move}.
-5. The status line (5): the page, the zoom, what the screen shows and the state of the check that is on.
+5. The status line (5): the page, the zoom, what the screen shows, the display profile and the state of the check that is on.
+
+## Display profile
+
+After the preview, the status line tells by which profile you see the colors on the display the window is on. It follows when the window moves to another display or the profile changes. Yellow text means that the colors on the screen are not those of the page, that View cannot tell whether they are, or that the display's mode does not suit a color check.
+
+| Status line | What it means |
+|---|---|
+| Display profile: … | The system adjusts the colors to the display by the profile named. |
+| Display profile from the display's own data | The system adjusts the colors by a profile that nobody chose or measured: the system or the display made it. |
+| Colors adjusted to the display by the system | The system adjusts the colors and does not name a profile. |
+| Display profile not applied: … | Yellow. The system does not adjust the colors, and View does not apply the profile: on a display that differs from sRGB the colors are wrong. For a profile that nobody chose or measured, the line says **the display's own data** in place of a name. |
+| No display profile: shown as sRGB | Yellow. The system does not adjust the colors, and there is no display profile View could use. |
+| Display profile unknown: shown as sRGB | Yellow. The system does not say whether it adjusts the colors, as in a Remote Desktop session, on some Linux desktops, or on Windows 11 when it gives no profile for the display. |
+| Display in HDR mode: not for checking color | Yellow. Do not judge color on this display in this mode. |
+
+A window that lies across two displays tells of one of them.
 
 ## More Than One Window
 

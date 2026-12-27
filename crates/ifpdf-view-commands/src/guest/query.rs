@@ -70,6 +70,9 @@ pub(super) fn look(
                 .cloned()
                 .unwrap_or(Value::Null),
         ),
+        wire::Query::About { window } => {
+            wire::Answer::About(session.asked_about(of(window), id).cloned())
+        }
         wire::Query::Save { .. } => {
             return Err(failure(id, "settings are saved only by a command"));
         }

@@ -41,13 +41,13 @@ use crate::widgets::scroll::Scroll;
 pub(crate) const SIZE: (f64, f64) = (CONTENT + 2.0 * MARGIN, 340.0);
 pub(crate) const MIN_SIZE: (f64, f64) = (CONTENT + 2.0 * MARGIN, 240.0);
 
-const MARGIN: f64 = 24.0;
+pub(crate) const MARGIN: f64 = 24.0;
 /// The widest row of buttons fits, 523 in Russian with GNOME's font.
 ///
 const CONTENT: f64 = 540.0;
-const GAP: f64 = 8.0;
-const HEAD_SIZE: f32 = 16.0;
-const TEXT_SIZE: f32 = 13.0;
+pub(crate) const GAP: f64 = 8.0;
+pub(crate) const HEAD_SIZE: f32 = 16.0;
+pub(crate) const TEXT_SIZE: f32 = 13.0;
 
 const ROOT: WidgetTag<Flex> = WidgetTag::named("update root");
 const SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("update scroll");
@@ -584,7 +584,11 @@ pub(crate) fn with(
     }
 }
 
-fn label(text: &str, (size, weight): (f32, FontWeight), color: Color) -> NewWidget<Label> {
+pub(crate) fn label(
+    text: &str,
+    (size, weight): (f32, FontWeight),
+    color: Color,
+) -> NewWidget<Label> {
     let text = Label::new(text.to_string())
         .with_style(StyleProperty::FontSize(size))
         .with_style(StyleProperty::FontWeight(weight))
@@ -774,7 +778,7 @@ fn of_flatpak(info: &str, identity: &crate::Identity) -> bool {
 }
 
 /// Tells its words to a screen reader when they change, and shows nothing.
-struct Spoken(String);
+pub(crate) struct Spoken(pub(crate) String);
 
 impl Widget for Spoken {
     type Action = ();

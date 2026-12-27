@@ -111,6 +111,27 @@ pub(super) fn mark(mark: &wire::Mark) -> Result<(), String> {
     }
 }
 
+/// The question about a file: at most [`wire::CHOICES_MAX`] choices, one of them chosen, its number
+/// and the range finite and in order, and OK runs one of the `commands` of its own.
+pub(super) fn file_question(ask: &wire::FileQuestion, commands: &[String]) -> Result<(), String> {
+    if ask.choices.len() > wire::CHOICES_MAX || ask.chosen >= ask.choices.len() {
+        return Err("a question's choices too many, or none of them chosen".to_string());
+    }
+    if let Some(wire::FileNumber { value, range, .. }) = &ask.number {
+        let [least, most] = *range;
+        let finite = [*value, least, most].iter().all(|v| v.is_finite());
+        if !finite || least > most {
+            return Err("a question's number or its range not one it can have".to_string());
+        }
+    }
+    match &ask.run {
+        Some(run) if !commands.contains(&run.id) => {
+            Err("a question that runs a command not its own".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A tag: its corners.
 pub(super) fn tag(tag: &wire::Tag) -> Result<(), String> {
     points(&tag.corners, "a tag")

@@ -496,7 +496,7 @@ fn every_russian_number_has_the_comma() {
         "lpi",
     ];
     // Of each message, or of its three in the units ("*"), the numbers with no unit after them.
-    let unitless: [(&str, &[&str]); 20] = [
+    let unitless: [(&str, &[&str]); 21] = [
         ("margins-across-*", &["left"]),
         ("margins-down-*", &["top"]),
         ("objects-at-*", &["x"]),
@@ -509,6 +509,7 @@ fn every_russian_number_has_the_comma() {
         ("status-misregistration-small", &["d"]),
         ("error-misregistration-apart", &["most"]),
         ("error-flexo-prints", &["least", "most"]),
+        ("remark-dxf-unit-scaled", &["scale"]),
         ("error-flexo-range", &["least"]),
         ("error-flexo-first", &["least"]),
         ("error-repeat-amount", &["least", "most"]),
@@ -587,7 +588,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        416,
+        418,
         "twelve built-in commands, among them four of the help, twenty-three of viewing, three of edge smoothing, twenty of \
          the application's settings, six of the debug panel, twelve of the \
          frame, three of the information, thirteen of the inks, five of the layers, one of the embedded profiles, four of the \
@@ -595,7 +596,7 @@ fn every_text_is_in_english_and_russian() {
          four of the tape, twelve of the gauge, three of the deeper zoom, the size of the help's text and four of \
          the timing log, seven of \
          the report of a problem and nine of what the engine left out and repaired, of its notes, and of the remarks and their places, three of the modes, \
-         five of the Objects tree, the background of DXF drawings, each a title and a description"
+         five of the Objects tree, the background and the unit of DXF drawings, each a title and a description"
     );
     for (_, spec) in r.tools() {
         keys.push(TextKey::tool_title(spec.id));
@@ -606,7 +607,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        416 + 12 + 12,
+        418 + 12 + 12,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
          description, and twelve panels, the navigator one, Ink Details and Fonts"
     );
@@ -624,6 +625,14 @@ fn every_text_is_in_english_and_russian() {
         "status-smoothing-none",
         "status-preview",
         "status-preview-own",
+        "status-color-hdr",
+        "status-color-unknown",
+        "status-color-none",
+        "status-color-unused",
+        "status-color-system",
+        "status-color-made",
+        "status-color-profile",
+        "status-color-own",
         "status-display-unknown",
         "status-changed",
         "status-reloading",

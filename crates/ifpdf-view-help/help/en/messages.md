@@ -1,6 +1,6 @@
 ---
 covers: panel:view.messages
-related: opening-a-file
+related: opening-a-file, dxf-unit
 words: messages, not known, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, pure black in four inks, wrong color operator, empty bounding box, BBox
 ---
 # Messages
@@ -33,6 +33,7 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - Closing **Engine notes** removes the frame of a note that has no warning triangle or wrench.
 - With reduced motion on in the system settings, the frame does not blink.
 - A row under "About This File" leads to an object only where the message has a place on a page. One with several objects says how many, such as "3 places".
+- The row about the unit of a DXF drawing that names none leads to no object: a click opens the window that asks for the unit. See {page:dxf-unit}.
 - In a file for CMYK print, "About This File" warns of RGB objects, of Lab objects and of output intents that differ, as soon as the file information is read. A file counts as one for CMYK print when it has an output intent with a CMYK profile, a color space of four components, or a painted spot or registration color.
 - The warnings of RGB and Lab objects name the profile their ink values are converted to and, in a file of several pages, the pages; another program may give other values. Gray, spot inks with an RGB or Lab alternate and colors used only in a soft mask do not count, nor does a JPEG 2000 image that names no color space. No warning says that the file breaks a standard.
 - While {cmd:profiles.used} is on, "About This File" also warns of CMYK objects with an embedded profile other than the Simulation profile: the pages, the profile, the profile their ink values are converted to and, where it is known, what pure black becomes. Take Their Numbers as They Are, under these warnings, turns {cmd:profiles.used} off.

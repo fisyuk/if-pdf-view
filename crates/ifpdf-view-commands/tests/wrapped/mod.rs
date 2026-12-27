@@ -61,7 +61,10 @@ pub fn give(reach: &mut dyn wire::Reach, pdf: &[u8], remarks: Vec<wire::Remark>)
     for part in pdf.chunks(PART) {
         reach.give(part)?;
     }
-    Ok(wire::Response::Made { remarks })
+    Ok(wire::Response::Made {
+        remarks,
+        about: None,
+    })
 }
 
 /// A remark of `level`: the toy's own words with the number `n`.
@@ -70,6 +73,7 @@ pub fn told(level: wire::Level, n: usize) -> wire::Remark {
         level,
         text: remark("n", n),
         places: Vec::new(),
+        asks: false,
     }
 }
 
@@ -171,7 +175,7 @@ impl wire::Guest for Toy {
                     settings == json!({ "takes": true }),
                 ))
             }
-            wire::Request::Make { format, length } => {
+            wire::Request::Make { format, length, .. } => {
                 self.0.made.fetch_add(1, Ordering::SeqCst);
                 let making = self.0.making.lock().unwrap().clone();
                 if let Some(making) = making {

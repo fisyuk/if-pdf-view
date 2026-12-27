@@ -41,7 +41,7 @@ const SHORT_PART: f64 = 1.0 / 256.0;
 const MARGIN: f64 = 0.05;
 const MARGIN_LEAST: f64 = 1.0;
 /// The longest side of a drawing, points: 70 m.
-const SIDE_MAX: f64 = 200_000.0;
+pub(crate) const SIDE_MAX: f64 = 200_000.0;
 /// The grays 250 to 254: the published tables differ, these stand until measured.
 const GRAYS: [u8; 5] = [51, 91, 132, 173, 214];
 /// The stop is looked at once in so many paths.
@@ -58,14 +58,15 @@ pub(crate) enum Unpaged {
 }
 
 /// The PDF of `paths`, made by [`DxfDrawing::paths`] of this `drawing`, on `background`; `lists`, made
-/// for the same paths and background, tells how they are dashed.
+/// for the same paths and background, tells how they are dashed. With it the box of the lines, which
+/// is the page's `/ArtBox`, where the paths have it.
 pub(crate) fn page(
     drawing: &DxfDrawing,
     paths: &[Path],
     background: Background,
     lists: &Lists,
     stopped: &Stopped,
-) -> Result<Vec<u8>, Unpaged> {
+) -> Result<(Vec<u8>, Bbox), Unpaged> {
     let b = extent(paths, stopped)?;
     let (w, h) = (b.x1 - b.x0, b.y1 - b.y0);
     if !(w <= SIDE_MAX && h <= SIDE_MAX) {
@@ -142,7 +143,7 @@ pub(crate) fn page(
         "xref\n0 {count}\n0000000000 65535 f \n{xref}\
          trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
     );
-    Ok(pdf.into_bytes())
+    Ok((pdf.into_bytes(), b))
 }
 
 /// The page's content, and the places of the layers it shows.
@@ -468,7 +469,7 @@ mod tests {
         let (unit, never) = (crate::DxfUnit::Millimeters, Stopped::never());
         let paths = drawing.paths(unit, mm).expect("its paths");
         let lists = lists(drawing, unit, mm, on, most, &never)?;
-        page(drawing, &paths, on, &lists, &never)
+        Ok(page(drawing, &paths, on, &lists, &never)?.0)
     }
 
     /// Millimeters in a point.

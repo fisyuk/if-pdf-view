@@ -1,6 +1,6 @@
 ---
 covers: cmd:file.open, cmd:file.reload, cmd:dxf.background
-related: the-window, messages, settings
+related: dxf-unit, the-window, messages, settings
 words: open, load, open in a new window, open files in, several files, multiple files, drag and drop, open with, recent files, prepare on open, building tiles, tiles, render ahead, prerender, pre-render, open now, dxf, DXF drawing, CAD drawing, ASCII DXF, binary DXF, true color, code page, layer names, garbled names, DOS code page, ISO 8859, line types, linetype, dashed lines, dash-dot, dotted lines, LTSCALE, thin lines, pale lines, line width, smooth lines, jagged lines, stepped lines, anti-aliasing, background, black background, white background, light lines, Flatpak, Linux, terminal, command line, flatpak override, file not found, permission, Copy the Command, file manager, default program, default app, double click, reload, refresh, auto reload, file changed, changed on disk, overwritten file, new version
 ---
 # Opening a File
@@ -75,7 +75,7 @@ A drawing is shown on a black background at first. To change it, choose {menu:ap
 - A black background is part of the page: {tool:view.meter} reads Black 100 % on it, and the substrate color does not show.
 - On White, light lines, yellow first of all, are hardly seen; white lines, of color 255 or of a white true color, are drawn black.
 - On White, Light Lines Darkened, light lines are drawn darker than in the file, in the same hue.
-- A drawing that names no unit is taken as millimeters, and a warning says so.
+- A drawing that names no unit is asked about: a small window asks for its unit and scale, and until you answer it is shown as millimeters. See {page:dxf-unit}.
 - A drawing larger than 70 m, or too far from its origin, does not open. Nor does a damaged drawing: the message names the line of the file where it is broken. For a binary DXF it names the byte and advises saving the drawing as an ASCII DXF.
 - Layer and block names that are not in UTF-8, as older drawings can have, are read by the code page the drawing names, the Windows, DOS and ISO 8859 code pages among them. They may look garbled where it names none that View knows, or a name does not fit that code page, and {panel:view.messages} then says so. Now and then a very short Chinese, Japanese or Korean name looks garbled too. Where a name writes a character as a code, the character itself is shown.
 - While View builds the page of a drawing, you can go on working with the document still shown in the window: pan and zoom it, read it with {tool:view.meter} and check it with {check:view.barcodes} and {check:view.coverage}. A tool's menu and the color pickers of a mark and of the substrate do not stay open during this time. {cmd:view.draw.stop} stops both the opening and the drawing of that document.

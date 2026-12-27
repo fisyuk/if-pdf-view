@@ -56,6 +56,7 @@ use crate::frame::{self, Focus};
 use crate::menu::Platform;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::menu::layer::Called;
+use crate::platform::screen_color::{self, ScreenColor};
 use crate::question::{Held, Question};
 use crate::renderer::{DrawnBy, WindowRenderer, no_picture, past_the_toolkit};
 use crate::shell::groups::{Came, Group};
@@ -122,6 +123,9 @@ pub(crate) enum Signal {
     Redraw,
     /// Draw every window again: the graphics refused something of a frame (`renderer::watch`).
     RedrawAll,
+    /// What the reader of the displays' colors found, every display (`platform::screen_color`); given to
+    /// every document window, whichever it comes to.
+    Colors(Vec<ScreenColor>),
     /// Whether the window has a surface to set up again (`Application::new_surface`), and `ask`
     /// for a new frame.
     Surface { ask: bool },
@@ -158,6 +162,10 @@ pub(crate) enum Signal {
     /// [`Signal::Close`]; not where a later command of the round before asked it open again.
     ///
     ClosePanel,
+    /// The window of a question about a file had an event: once it shows, it is kept over its
+    /// document window.
+    #[cfg(target_os = "macos")]
+    Over,
     /// The system opened no browser (`platform::browse`): the error is told in the window as it
     /// came, if the window is still open.
     NotBrowsed(ifpdf_view_commands::Error),
@@ -552,6 +560,9 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             frames: HashMap::from([(main, frame_state)]),
             settings: HashMap::new(),
             seen: HashMap::new(),
+            on: HashMap::new(),
+            colors: Vec::new(),
+            reader: None,
             held: HashMap::new(),
             stood: HashMap::new(),
             front_held: None,
@@ -563,6 +574,10 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             questions: HashMap::new(),
             question: Question::default(),
             panels: HashMap::new(),
+            file_questions: HashMap::new(),
+            file_question_waits: None,
+            #[cfg(target_os = "macos")]
+            not_over: Vec::new(),
             panel_places: HashMap::new(),
             helps: HashMap::new(),
             help,
@@ -1309,6 +1324,10 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 self.signal(event_loop, id, Signal::Display(look));
             }
             self.point(event_loop, id);
+            #[cfg(target_os = "macos")]
+            if self.driver.not_over.contains(&id) {
+                self.signal(event_loop, id, Signal::Over);
+            }
         }
         if focused {
             // The front document window, on every system.
@@ -1376,7 +1395,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                     Some(Signal::NotCopied | Signal::NotPasted | Signal::NotDropped) => {
                         kinds.front()
                     }
-                    Some(Signal::RedrawAll) => kinds.front(),
+                    Some(Signal::RedrawAll | Signal::Colors(_)) => kinds.front(),
                     Some(Signal::Layout(_)) => self.driver.handles.values().next().copied(),
                     Some(signal) => kinds.live(id, signal),
                     None => Some(id),
@@ -1556,6 +1575,12 @@ struct Driver {
     settings: HashMap<WindowId, crate::settings_window::State>,
     /// What was last read of each window's display.
     seen: HashMap<WindowId, Seen<masonry_winit::winit::monitor::MonitorHandle>>,
+    /// The display each window was last seen on, as `platform::display::key` names it.
+    on: HashMap<WindowId, String>,
+    /// The displays' colors as the reader last told them; empty before its first answer.
+    colors: Vec<ScreenColor>,
+    /// The reader, from the first frame on.
+    reader: Option<screen_color::Reader>,
     /// The places of the windows made again, held while the system may move them by itself.
     held: HashMap<WindowId, place::Held>,
     /// Where each document window last stood while not minimized, on Windows: a minimized one tells
@@ -1581,6 +1606,13 @@ struct Driver {
     helps: HashMap<WindowId, crate::help_window::State>,
     /// What each panel's own window keeps beside its widgets.
     panels: HashMap<WindowId, crate::panel_window::State>,
+    /// What the window of each question about a file keeps beside its widgets.
+    file_questions: HashMap<WindowId, crate::file_question::State>,
+    /// The question that could open, and when it does ([`crate::windows::settled`]).
+    file_question_waits: Option<(ifpdf_view_commands::WindowId, Instant)>,
+    /// Those of them not yet kept over their document windows: once they show.
+    #[cfg(target_os = "macos")]
+    not_over: Vec<WindowId>,
     /// Where each panel's own window last was in this run.
     panel_places: HashMap<(ifpdf_view_commands::WindowId, &'static str), Position>,
     /// The tile cache's root, under which the help's pictures are kept.
@@ -1967,7 +1999,11 @@ impl Driver {
     fn refresh(&mut self, ctx: &mut DriverCtx<'_>) {
         self.shell.refreshing(Instant::now());
         // every text a widget shows this round resolves in the stored language.
-        crate::content::set_language(self.shell.session().language());
+        let language = self.shell.session().language();
+        if let Some(reader) = &self.reader {
+            reader.speak(language.tag());
+        }
+        crate::content::set_language(language);
         // A scroll or a zoom moves the page under a resting pointer: the aim is asked each round.
         for window in self.windows.values() {
             self.shell.aimed(*window);
@@ -2042,6 +2078,7 @@ impl Driver {
         }
         self.refresh_apps(ctx);
         self.refresh_panels(ctx);
+        self.refresh_file_questions(ctx);
         // A drawer that kept stale content asks one wake-up when it may be built again.
         if let Some(at) = self.shell.take_wake() {
             self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
@@ -2447,6 +2484,10 @@ impl Driver {
         {
             return Some((id, Signal::Heard(heard)));
         }
+        let asks = self.file_questions.get(&id);
+        if asks.is_some_and(|state| crate::file_question::hears(state, &event)) {
+            return Some((id, Signal::Heard(crate::settings_window::Heard::Shut)));
+        }
         let bound = |chord| frame::bound_chord(&self.shell, chord);
         let (chord, key) = match self.kinds.fields(id) {
             Fields::Document => frame::takes_key(self.frames.get(&id)?, &event, bound)?,
@@ -2472,6 +2513,9 @@ impl Driver {
         let handle = ctx.window(id).handle();
         let scale = handle.scale_factor();
         let monitor = crate::platform::display::current(handle);
+        if let Some(key) = monitor.as_ref().and_then(crate::platform::display::key) {
+            self.on.insert(id, key);
+        }
         let again = !cfg!(target_os = "linux") && after == Look::Focused;
         let mut seen = self.seen.remove(&id);
         let pixels = monitor.as_ref().map(|monitor| monitor.size().into());
@@ -2501,7 +2545,10 @@ impl Driver {
                 return passed;
             }
         }
-        let Some(display) = self.read_display(id, ctx, look) else {
+        let read = self.read_display(id, ctx, look);
+        // Two displays of one description have each their own profile.
+        passed |= self.give_color(id);
+        let Some(display) = read else {
             return passed;
         };
         match window {
@@ -2515,6 +2562,21 @@ impl Driver {
             }
             None => self.settings_display(id, display),
         }
+    }
+
+    /// Gives the document window `id` the color of the display it was last seen on. Whether it is
+    /// another one than before.
+    fn give_color(&mut self, id: WindowId) -> bool {
+        let Some(&window) = self.windows.get(&id) else {
+            return false;
+        };
+        let key = self.on.get(&id);
+        let color = key.and_then(|key| {
+            let color = screen_color::of(&self.colors, key)?;
+            let display = self.seen.get(&id).and_then(|seen| seen.display.as_ref());
+            Some(color.told(display.map_or(key, |display| &display.name)))
+        });
+        self.shell.set_color(window, color)
     }
 
     /// The Settings window's display changed: kept in its state, the View tab rebuilt.
@@ -3101,6 +3163,138 @@ impl Driver {
         ctx.close_window(id);
     }
 
+    /// The windows of the questions about files brought to what the session has of them; one whose
+    /// question ended closes, by a signal of its own ([`Driver::close`]); then the one that is to open
+    /// now is made ([`Windows::asks_now`]).
+    fn refresh_file_questions(&mut self, ctx: &mut DriverCtx<'_>) {
+        for (id, state) in &mut self.file_questions {
+            if state.ended {
+                continue;
+            }
+            let window = state.window;
+            let Some(question) = self.shell.session_mut().file_question(window) else {
+                state.ended = true;
+                send(&self.proxy, *id, Signal::Close);
+                continue;
+            };
+            let of = (self.shell.texts(), self.shell.session().language());
+            crate::file_question::round(ctx.render_root(*id), state, question, of);
+            if self.shell.session_mut().file_question_to_front(window) {
+                let handle = ctx.window(*id).handle();
+                handle.set_minimized(false);
+                handle.focus_window();
+            }
+            let title = self
+                .shell
+                .document_name(window)
+                .unwrap_or_default()
+                .to_string();
+            if self.titles.get(id) != Some(&title) {
+                ctx.window(*id).handle().set_title(&title);
+                self.titles.insert(*id, title);
+            }
+        }
+        let session = self.shell.session();
+        let hands = |id: WindowId| match self.frames.get(&id) {
+            Some(state) => frame::hands(ctx.render_root(id), state),
+            None => Hands::Busy,
+        };
+        let asks = |window| session.asks_file(window);
+        let could = self.kinds.asks_now(self.shell.in_focus(), asks, hands);
+        // Its row in Messages was pressed: at once.
+        let pressed = could.filter(|of| self.shell.session_mut().file_question_to_front(*of));
+        let settled = crate::windows::settled(&mut self.file_question_waits, could, Instant::now());
+        if let Some(window) = pressed.or(settled) {
+            self.file_question_waits = None;
+            self.open_file_question(window, ctx);
+        }
+        if let Some((_, at)) = self.file_question_waits {
+            self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
+        }
+    }
+
+    /// The window of the question about the file of `window`, over its document window.
+    fn open_file_question(
+        &mut self,
+        window: ifpdf_view_commands::WindowId,
+        ctx: &mut DriverCtx<'_>,
+    ) {
+        use crate::file_question::{MIN_SIZE, SIZE};
+        let Some(document) = self.masonry_window(window) else {
+            return;
+        };
+        let Some(question) = self.shell.session_mut().file_question(window) else {
+            return;
+        };
+        let title = self
+            .shell
+            .document_name(window)
+            .unwrap_or_default()
+            .to_string();
+        let place = place::over(ctx.window(document).handle(), SIZE);
+        let (root, state) = crate::file_question::root(window);
+        let id = WindowId::next();
+        let attributes = Window::default_attributes()
+            .with_title(title.clone())
+            .with_inner_size(LogicalSize::new(SIZE.0, SIZE.1))
+            .with_min_inner_size(LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1));
+        // Off Linux after the making, as in `open_panel`.
+        #[cfg(target_os = "linux")]
+        let attributes = match place {
+            Some(place) => attributes.with_position(place),
+            None => attributes,
+        };
+        let attributes = with_identity(attributes, &self.identity);
+        #[cfg(target_os = "windows")]
+        let attributes = {
+            let under = ctx.window(document).handle();
+            self.hidden(id, crate::platform::over::owned(attributes, under))
+        };
+        ctx.create_window(
+            NewWindow::new_with_id(id, attributes, root.erased())
+                .with_base_color(crate::panel_window::WINDOW),
+        );
+        #[cfg(not(target_os = "linux"))]
+        if let Some(place) = place {
+            ctx.window(id).handle().set_outer_position(place);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use crate::platform::over::{Own, stand};
+            let above = Own::of(ctx.window(id).handle());
+            let below = Own::of(ctx.window(document).handle());
+            if let (Some(above), Some(below)) = (above, below) {
+                stand(&above, &below);
+            }
+            let least = LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1);
+            hold_least(ctx.window(id).handle(), least);
+        }
+        #[cfg(target_os = "macos")]
+        self.not_over.push(id);
+        self.learn(id, ctx);
+        self.kinds.add(id, Kind::FileQuestion(window));
+        self.titles.insert(id, title);
+        let state = self.file_questions.entry(id).or_insert(state);
+        let of = (self.shell.texts(), self.shell.session().language());
+        crate::file_question::round(ctx.render_root(id), state, question, of);
+    }
+
+    /// Closes the window of a question about a file.
+    fn close_file_question(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
+        self.kinds.remove(id);
+        self.titles.remove(&id);
+        self.file_questions.remove(&id);
+        #[cfg(target_os = "macos")]
+        self.not_over.retain(|other| *other != id);
+        self.handles.retain(|_, other| *other != id);
+        #[cfg(target_os = "windows")]
+        self.own.closed(id);
+        self.move_cell(id);
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::show_pointer(ctx.window(id).handle(), None);
+        ctx.close_window(id);
+    }
+
     /// The panels' own windows brought to what their guests show, their titles too.
     fn refresh_panels(&mut self, ctx: &mut DriverCtx<'_>) {
         for (id, state) in &mut self.panels {
@@ -3152,11 +3346,24 @@ impl Driver {
             self.wake_after(ran);
             return;
         }
+        if let Some(state) = self.file_questions.get(&id) {
+            // Nothing chosen in it is kept; one that ended leaves a later question alone.
+            if !state.ended {
+                (self.shell.session_mut()).file_question_closed(state.window);
+            }
+            self.close_file_question(id, ctx);
+            self.wake_after(true);
+            return;
+        }
         let mut ran = false;
         if self.windows.len() == 1 && self.windows.contains_key(&id) {
             for settings in self.settings.keys().copied().collect::<Vec<_>>() {
                 ran |= self.take_typed(settings, ctx);
             }
+        }
+        let question = (self.windows.get(&id)).and_then(|window| self.kinds.file_question(*window));
+        if let Some(question) = question {
+            self.close_file_question(question, ctx);
         }
         let own = (self.windows.get(&id)).map(|window| self.kinds.panels(*window));
         for panel in own.unwrap_or_default() {
@@ -3166,6 +3373,7 @@ impl Driver {
         let closed = self.kinds.remove(id);
         self.frames.remove(&id);
         self.seen.remove(&id);
+        self.on.remove(&id);
         self.pending.remove(&id);
         self.cells.remove(&id);
         self.titles.remove(&id);
@@ -3289,6 +3497,7 @@ impl Driver {
             self.shell.settings_shown(None);
         }
         self.seen.remove(&id);
+        self.on.remove(&id);
         self.abouts.remove(&id);
         self.reports.remove(&id);
         self.updates.remove(&id);
@@ -3600,6 +3809,9 @@ impl Driver {
                 )) if chord == Chord::new(Mods::NONE, Key::Escape) => {
                     send(&self.proxy, id, Signal::Close);
                 }
+                Some(Kind::FileQuestion(_)) if chord == Chord::new(Mods::NONE, Key::Escape) => {
+                    send(&self.proxy, id, Signal::Close);
+                }
                 // The widgets of the Settings and the About window had the key first (Tab,
                 // Space, Enter): nothing left.
                 _ => {}
@@ -3646,11 +3858,16 @@ fn refresh_view(
 }
 
 impl Driver {
-    /// The log's line of the application's first frame, once.
+    /// The log's line of the application's first frame, once; then the reader of the displays' colors
+    /// starts, so that no start waits for it.
     fn first_frame_line(&mut self) {
         if !std::mem::replace(&mut self.first_frame, true) {
             tracing::info!(ms = self.started.elapsed().as_millis(), "first frame");
             self.shell.first_frame_drawn();
+            let (proxy, any) = (self.proxy.clone(), WindowId::next());
+            let language = self.shell.session().language();
+            let tell = move |colors| send(&proxy, any, Signal::Colors(colors));
+            self.reader = Some(screen_color::start(language.tag(), tell));
         }
     }
 
@@ -3977,6 +4194,7 @@ impl Driver {
                 self.menus.bind(window, handle.hwnd.get());
                 let hold = self.shell.alt_hold(window);
                 crate::platform::alt_hold::watch(handle.hwnd.get(), hold);
+                screen_color::follow(handle.hwnd.get());
             }
         }
         let model = crate::menu::model(&self.shell, window, self.platform);
@@ -4064,6 +4282,25 @@ impl AppDriver for Driver {
             self.after(ctx);
             return;
         }
+        if let Some(state) = self.file_questions.get(&id) {
+            use crate::file_question::Asked;
+            let asked = crate::file_question::act(state, widget, &action);
+            crate::file_question::into_view(ctx.render_root(id), state);
+            let window = state.window;
+            let session = self.shell.session_mut();
+            match asked {
+                Some(Asked::Draft(draft)) => session.file_question_set(window, draft),
+                Some(Asked::Run) => {
+                    if let Some(run) = session.file_question_run(window) {
+                        self.pay();
+                        self.shell.input(window, Input::Run(run));
+                    }
+                }
+                None => {}
+            }
+            self.after(ctx);
+            return;
+        }
         let input = self.frames.get(&id).and_then(|state| {
             let input = frame::input_of(state, widget, action);
             frame::into_view(ctx.render_root(id), state);
@@ -4096,6 +4333,7 @@ impl AppDriver for Driver {
                             ),
                         },
                     }
+                    self.give_color(id);
                 }
                 input => {
                     if self.give(id, ctx, window, input) {
@@ -4124,6 +4362,15 @@ impl AppDriver for Driver {
                         ctx.window(id).handle().request_redraw();
                     }
                     return;
+                }
+                Signal::Colors(colors) => {
+                    self.colors = colors;
+                    let windows: Vec<_> = self.windows.keys().copied().collect();
+                    let given = windows.into_iter().map(|id| self.give_color(id));
+                    // Each is given, and no round is made for none.
+                    if !given.fold(false, |any, given| any | given) {
+                        return;
+                    }
                 }
                 // The toolkit drops the surface of a window of no size, and panics if asked to
                 // set up one that is not there.
@@ -4191,6 +4438,23 @@ impl AppDriver for Driver {
                         self.close(id, ctx);
                     }
                 }
+                #[cfg(target_os = "macos")]
+                Signal::Over => {
+                    let window = ctx.window(id).handle();
+                    if window.is_visible() == Some(true)
+                        && let Some(Kind::FileQuestion(of)) = self.kinds.kind(id)
+                        && let Some(document) = self.masonry_window(of)
+                    {
+                        use crate::platform::over::{Own, stand};
+                        let above = Own::of(ctx.window(id).handle());
+                        let below = Own::of(ctx.window(document).handle());
+                        if let (Some(above), Some(below)) = (above, below) {
+                            stand(&above, &below);
+                        }
+                        self.not_over.retain(|other| *other != id);
+                    }
+                    return;
+                }
                 Signal::Shoot => {}
                 Signal::Hands => {
                     let (Some(&window), Some(state)) =
@@ -4199,7 +4463,9 @@ impl AppDriver for Driver {
                         return;
                     };
                     let hands = frame::hands(ctx.render_root(id), state);
-                    if !self.shell.hands(window, hands) {
+                    let asks = |of| self.shell.session().asks_file(of);
+                    let due = self.kinds.asks_now(self.shell.in_focus(), asks, |_| hands);
+                    if !self.shell.hands(window, hands) && due != Some(window) {
                         return;
                     }
                 }
@@ -4266,6 +4532,9 @@ impl AppDriver for Driver {
                         self.stood.insert(id, place::place_of(handle));
                     }
                     if look == Look::Focused {
+                        if let Some(reader) = &self.reader {
+                            reader.look();
+                        }
                         self.hold_front(id, ctx);
                     }
                     if !self.look_display(id, ctx, look) {
@@ -4370,6 +4639,9 @@ impl AppDriver for Driver {
                     }
                 }
                 Signal::Heard(heard) => {
+                    if let Some(state) = self.file_questions.get(&id) {
+                        crate::file_question::shut(ctx.render_root(id), state);
+                    }
                     let run = self.settings.get_mut(&id).and_then(|state| {
                         crate::settings_window::heard(ctx.render_root(id), state, heard)
                     });

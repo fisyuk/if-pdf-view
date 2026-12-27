@@ -81,6 +81,20 @@ pub(crate) fn living<M>(
     displays.into_iter().find(|display| id_of(display) == id)
 }
 
+/// The name by which the reader of the displays' colors tells `monitor`
+/// (`platform::screen_color::ScreenColor::display`): the number of the display on macOS, `\\.\DISPLAYn` on
+/// Windows, the connector on Wayland. Asked of a display a window is on now ([`current`]): winit
+/// panics on Windows for one that is gone.
+pub(crate) fn key(monitor: &MonitorHandle) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use masonry_winit::winit::platform::macos::MonitorHandleExtMacOS;
+        Some(monitor.native_id().to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    monitor.name()
+}
+
 /// `monitor` for a window at the display scale `scale`. On Wayland the name and the millimeters are
 /// read through `window`, on that display now; without it there are winit's name and no millimeters.
 pub(crate) fn describe(window: Option<&Window>, monitor: &MonitorHandle, scale: f64) -> Display {
@@ -457,7 +471,7 @@ fn told(output: &Output) -> (Option<String>, Option<[f64; 2]>) {
 }
 
 #[cfg(target_os = "windows")]
-mod windows {
+pub(crate) mod windows {
     use windows_sys::Win32::Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
         DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
@@ -467,7 +481,7 @@ mod windows {
     };
 
     /// The text of a wide string ending at its first 0.
-    fn text(wide: &[u16]) -> String {
+    pub(crate) fn text(wide: &[u16]) -> String {
         let end = wide
             .iter()
             .position(|&unit| unit == 0)
@@ -475,15 +489,15 @@ mod windows {
         String::from_utf16_lossy(wide.get(..end).unwrap_or(wide))
     }
 
-    /// The friendly name of the display whose source has the GDI name `gdi` (winit's
-    /// `\\.\DISPLAY<n>`), by the active paths of the display configuration.
-    pub(super) fn friendly_name(gdi: &str) -> Option<String> {
+    /// The active paths of the display configuration, each with the GDI name of its source (winit's
+    /// `\\.\DISPLAY<n>`): displays that show one picture have one source.
+    pub(crate) fn paths() -> Vec<(String, DISPLAYCONFIG_PATH_INFO)> {
         let (mut paths, mut modes) = (0u32, 0u32);
         // SAFETY: two locals of the type the call writes.
         if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }
             != 0
         {
-            return None;
+            return Vec::new();
         }
         let mut path = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
         let mut mode = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
@@ -500,10 +514,10 @@ mod windows {
             )
         };
         if queried != 0 {
-            return None;
+            return Vec::new();
         }
         path.truncate(paths as usize);
-        for each in &path {
+        let named = path.into_iter().filter_map(|each| {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                     r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -514,11 +528,15 @@ mod windows {
                 ..Default::default()
             };
             // SAFETY: the header heads a packet of the size it states.
-            if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0
-                || text(&source.viewGdiDeviceName) != gdi
-            {
-                continue;
-            }
+            let read = unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } == 0;
+            read.then(|| (text(&source.viewGdiDeviceName), each))
+        });
+        named.collect()
+    }
+
+    /// The friendly name of the display whose source has the GDI name `gdi`.
+    pub(super) fn friendly_name(gdi: &str) -> Option<String> {
+        for (_, each) in paths().iter().filter(|(name, _)| name == gdi) {
             let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                     r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,

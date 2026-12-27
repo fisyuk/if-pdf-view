@@ -34,7 +34,7 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 - {cmd:profiles.used} is there when the file has a CMYK object with an embedded profile other than the Simulation profile. It acts on the picture of the page, its separations, total ink coverage and {tool:view.meter} alike; the file does not change. Pictures of pages in {panel:view.pages} always use the profiles.
 - Under Profiles of objects each profile has its name and, under it, Converted or Ignored with its pages. A profile that is not CMYK, or is the Simulation profile itself, has neither word.
 - While the profiles are ignored, the status line says "Embedded CMYK profiles ignored" in yellow. An ignored profile leaves the object as DeviceCMYK, overprint mode 1 included, so more than the ink values may change.
-- With the file's profile the status line says "sRGB preview by the output intent, not color-managed": the screen is still no proof of color.
+- With the file's profile the status line says "sRGB preview by the output intent": the screen is still no proof of color.
 - There is no switch to another profile. Output intents that PDF 2.0 gives single pages are not read.
 - A box the file does not set is shown as the box it falls back to, such as "not set, as Media".
 - Sizes follow the units of the window: {cmd:view.units}.

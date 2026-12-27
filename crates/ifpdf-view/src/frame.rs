@@ -5958,6 +5958,7 @@ pub(crate) mod tests {
             level,
             text: ifpdf_view_extension::Text::Plain(text.to_string()),
             places: Vec::new(),
+            asks: false,
         }
     }
 
