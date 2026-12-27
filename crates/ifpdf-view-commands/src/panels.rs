@@ -316,6 +316,7 @@ fn inks(cx: &PanelView<'_>) -> Content {
                 settings: json!({}),
             },
             enabled: true,
+            tip: None,
         });
     }
     Content::List(rows)
@@ -1013,6 +1014,8 @@ impl Tree<'_> {
             let tree = Some(TreeItem {
                 level: depth + 1,
                 expanded: folded.map(|folded| !folded),
+                parent: None,
+                stop: false,
             });
             // A node's row stands before its sublayers' and is made after them.
             let place = self.rows.len();
@@ -1285,6 +1288,7 @@ fn objects(cx: &PanelView<'_>) -> Content {
             label: key("objects-show"),
             run: Invocation::bare(crate::session::objects::OBJECTS_SHOW),
             enabled: true,
+            tip: None,
         });
     }
     Content::List(rows)
@@ -1367,6 +1371,8 @@ fn object_rows(
             tree: Some(TreeItem {
                 level: depth + 1,
                 expanded: folded.map(|folded| !folded),
+                parent: None,
+                stop: false,
             }),
             hover: Some(Hover {
                 enter: objects_run(OBJECTS_HIGHLIGHT, of),
@@ -1788,6 +1794,7 @@ fn units_button(view: &View, rows: &mut Vec<Content>) {
             settings: json!({}),
         },
         enabled: true,
+        tip: None,
     });
 }
 

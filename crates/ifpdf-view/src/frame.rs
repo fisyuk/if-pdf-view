@@ -22,6 +22,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -51,7 +52,7 @@ use masonry::widgets::{ButtonPress, Flex, Label, SizedBox};
 use serde_json::json;
 use tracing::{Span, trace_span};
 
-use crate::content::{self, Bound};
+use crate::content::{self, Beside, Bound, RowKey, Stepped};
 use crate::menu::Platform;
 use crate::open_picker::OpenPicker;
 use crate::picker::PickerInput;
@@ -64,7 +65,9 @@ use crate::widgets::elided::Elided;
 use crate::widgets::graph::{GraphAct, GraphView};
 use crate::widgets::handle::{Dragged, Handle};
 use crate::widgets::icon::{IconButton, Pressed};
-use crate::widgets::ink_row::{Cells, Meter, PressedAgain, ROW, RowAct, SecondPress, hold_click};
+use crate::widgets::ink_row::{
+    Cells, Meter, PressedAgain, ROW, RowAct, SecondPress, Step, hold_click,
+};
 use crate::widgets::menu_bar::{MenuBar, Picked, Row, bar_menus, bar_rows, menu_of};
 use crate::widgets::navigator::{NavigatorView, ZoomSlider};
 use crate::widgets::notice::{Notice, NoticeShown};
@@ -647,6 +650,11 @@ pub(crate) struct FrameState {
     field: Cell<Option<WidgetId>>,
     /// A choice from a list that took the focus, to be scrolled into view ([`into_view`]).
     focused: Cell<Option<WidgetId>>,
+    /// The row of a tree an arrow leads to, to be given the focus ([`into_view`]).
+    going: Cell<Option<Going>>,
+    /// The row of a long list whose own key opened or closed it, for the one refresh right after the
+    /// key: what a fold brings or takes stands under it, so it is found by its index.
+    folded: Cell<Option<WidgetId>>,
     /// The choice [`refocus`] gave the focus back to, whose next `Focused` scrolls nothing: the
     /// person may have scrolled away while a job ran.
     given_back: Cell<Option<WidgetId>>,
@@ -684,6 +692,16 @@ struct Long {
     obeyed: Option<u32>,
     /// Whether a row given was a stop of Tab: its late ones are then too.
     stops: bool,
+    /// Whether a row given was a tree's: the arrows then go onto a late one and on from it.
+    tree: bool,
+}
+
+/// Where an arrow in a tree leads.
+#[derive(Clone, Copy)]
+enum Going {
+    To(WidgetId),
+    /// To the row of this index in the drawer's long list, which may be out of its places yet.
+    Row(u32),
 }
 
 impl FrameState {
@@ -736,7 +754,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
             .to_pod(),
         strip: NewWidget::new(Flex::column())
             .with_tag(STRIP_COLUMN)
-            .with_props(Padding::all(4.0.px()))
+            .with_props((Gap::ZERO, Padding::all(4.0.px())))
             .to_pod(),
         drawer: NewWidget::new(Scroll::new(
             NewWidget::new(Flex::column().cross_axis_alignment(CrossAxisAlignment::Start))
@@ -802,6 +820,8 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         language: content::language(),
         waits: false,
         focused: Cell::new(None),
+        going: Cell::new(None),
+        folded: Cell::new(None),
         given_back: Cell::new(None),
         pages: None,
         followed: None,
@@ -974,9 +994,32 @@ impl Focus for masonry::app::RenderRoot {
     }
 }
 
-/// The choice from a list that took the focus by a key or a screen reader scrolled into view:
-/// called after every action, as the Settings window does for its fields.
-pub(crate) fn into_view(tree: &mut impl Focus, state: &FrameState) {
+/// The row of a tree an arrow leads to given the focus, and the choice from a list that took
+/// the focus by a key or a screen reader scrolled into view: called after every
+/// action, as the Settings window does for its fields.
+pub(crate) fn into_view(tree: &mut (impl Tree + Focus), state: &FrameState) {
+    match state.going.take() {
+        Some(Going::To(row)) => {
+            tree.focus(row);
+        }
+        Some(Going::Row(index)) => match (state.drawer.long_row(index), state.drawer.list) {
+            (Some(row), _) => {
+                tree.focus(row);
+            }
+            // Far out of view: the list comes to it, and the focus once it has a place for the row.
+            (None, Some(list)) => {
+                let by = tree.edit_id(list, |mut rows| {
+                    rows.downcast::<Rows>().widget.brings(index)
+                });
+                if let Some(by) = by.flatten() {
+                    tree.edit(DRAWER_SCROLL, |mut scroll| Scroll::by(&mut scroll, by));
+                }
+                state.going.set(Some(Going::Row(index)));
+            }
+            (None, None) => {}
+        },
+        None => {}
+    }
     if let Some(widget) = state.focused.take() {
         tree.show_widget(widget);
     }
@@ -989,23 +1032,26 @@ pub(crate) fn hands(tree: &impl Tree, state: &FrameState) -> Hands {
     if tree.pressed().is_some() {
         return Hands::Pressing;
     }
-    let typing = |id: WidgetId| {
-        tree.look(id, |field| {
-            if let Some(field) = field.downcast::<ZoomField>() {
-                field.inner().typing()
-            } else if let Some(field) = field.downcast::<Amount>() {
-                field.inner().typing()
-            } else if let Some(field) = field.downcast::<Typed>() {
-                field.inner().typing()
-            } else {
-                false
-            }
-        })
-    };
     let busy = state.picker.widget().is_some()
         || lists(tree, state)
-        || hands_on(state).any(|id| typing(id) == Some(true));
+        || hands_on(state).any(|id| typed_into(tree, id));
     if busy { Hands::Busy } else { Hands::Off }
+}
+
+/// Whether a text is half typed in the field `id`, or its list is open: of a panel's own window too.
+pub(crate) fn typed_into(tree: &impl Tree, id: WidgetId) -> bool {
+    let busy = tree.look(id, |field| {
+        if let Some(field) = field.downcast::<ZoomField>() {
+            field.inner().typing() || field.inner().list().is_some()
+        } else if let Some(field) = field.downcast::<Amount>() {
+            field.inner().typing()
+        } else if let Some(field) = field.downcast::<Typed>() {
+            field.inner().typing()
+        } else {
+            false
+        }
+    });
+    busy == Some(true)
 }
 
 /// Whether the bar's menu, a tool's menu or a field's list is open in the window: it has all keys, and
@@ -1034,19 +1080,23 @@ fn list_open(tree: &impl Tree, state: &FrameState) -> bool {
 /// The widgets of the window that are typed into or open a list.
 fn hands_on(state: &FrameState) -> impl Iterator<Item = WidgetId> {
     let bound = (state.bound.iter())
-        .filter(|(_, _, bound)| {
-            matches!(
-                bound,
-                Bound::Amount { .. }
-                    | Bound::Field { .. }
-                    | Bound::Entry { .. }
-                    | Bound::Pick
-                    | Bound::Split(_)
-                    | Bound::Menu
-            )
-        })
+        .filter(|(_, _, bound)| takes_hands(bound))
         .map(|(_, id, _)| *id);
     [state.zoom, state.page].into_iter().chain(bound)
+}
+
+/// Whether what is bound so is typed into or opens a list.
+pub(crate) fn takes_hands(bound: &Bound) -> bool {
+    matches!(
+        bound,
+        Bound::Amount { .. }
+            | Bound::Count { .. }
+            | Bound::Field { .. }
+            | Bound::Entry { .. }
+            | Bound::Pick
+            | Bound::Split(_)
+            | Bound::Menu
+    )
 }
 
 /// When the frame is to be refreshed with no event: [`EVERY`] from `now` while what a press holds
@@ -1171,11 +1221,13 @@ fn show_row(
         id: list.id.clone(),
         obeyed: None,
         stops: false,
+        tree: false,
     });
     long.stops |= (list.rows.iter()).any(|(_, row)| {
         let stop = |row: &Content| matches!(row, Content::Row { run, tree, .. } if run.is_some() && tree.is_none());
         row.as_ref().is_some_and(stop)
     });
+    long.tree |= (list.rows.iter()).any(|(_, row)| row.as_ref().is_some_and(of_tree));
     let Some(show) = list.show.filter(|show| long.obeyed != Some(show.request)) else {
         return;
     };
@@ -1214,20 +1266,26 @@ fn bring_rows(
     for index in &gone {
         state.drawer.rows.remove(index);
     }
-    let stops = state.long.as_ref().is_some_and(|long| long.stops);
+    let long = (state.long.as_ref()).map_or((false, false), |long| (long.stops, long.tree));
     let shown = long_shown(drawer);
     let lacking: Vec<(u32, Made)> = (widget.zip(shown))
         .and_then(|(id, shown)| {
             tree.look(id, |list| {
                 let list = list.downcast::<Rows>()?;
+                let first = tree_stop(shown, list.inner().in_view());
+                // A tree has one stop of Tab, and no late row is it.
+                let stands = |index: u32, row: Option<&Content>| match row {
+                    Some(_) => (first == Some(index), false),
+                    None => (long.0, long.1),
+                };
                 let lacks = |(index, row): &&(u32, Option<Content>)| {
-                    let stop = row.is_none() && stops;
-                    list.inner().lacks(*index, (row.as_ref(), stop))
+                    let (stop, tree) = stands(*index, row.as_ref());
+                    list.inner().lacks(*index, (row.as_ref(), stop, tree))
                 };
                 let made = |(index, row): &(u32, Option<Content>)| {
-                    let stop = row.is_none() && stops;
+                    let (stop, tree) = stands(*index, row.as_ref());
                     let row = row.clone();
-                    (*index, Made { row, stop })
+                    (*index, Made { row, stop, tree })
                 };
                 Some(shown.rows.iter().filter(lacks).map(made).collect())
             })?
@@ -1259,6 +1317,24 @@ fn bring_rows(
         }
     }
     waits
+}
+
+/// Whether `row` is a tree's.
+fn of_tree(row: &Content) -> bool {
+    matches!(row, Content::Row { tree: Some(_), .. })
+}
+
+/// The row of the long tree `list` that Tab comes to: of the rows given for those `in_view` the first
+/// selected, else the first.
+fn tree_stop(list: &PanelRows, in_view: Option<Range<u32>>) -> Option<u32> {
+    let in_view = in_view?;
+    let given = (list.rows.iter())
+        .filter(|(index, _)| in_view.contains(index))
+        .filter_map(|(index, row)| Some((*index, row.as_ref()?)))
+        .filter(|(_, row)| of_tree(row));
+    let selected = |row: &Content| matches!(row, Content::Row { selected: true, .. });
+    let stop = (given.clone().find(|(_, row)| selected(row))).or_else(|| given.clone().next());
+    stop.map(|(index, _)| index)
 }
 
 /// The frame's bindings of the drawer brought to its own.
@@ -1601,7 +1677,15 @@ pub(crate) fn refresh(
                 }
             }
             let takes = !under.iter().all(|item| matches!(item, Content::Label(_)));
-            let plate = under.iter().map(|item| build(item, &mut bound)).collect();
+            // The words of a plate that takes no press let the pointer through to the page, so they are
+            // not told whole.
+            let on_plate = |item: &Content| match item {
+                Content::Label(label) if !takes => {
+                    NewWidget::new(Elided::new(content::text(texts, label))).erased()
+                }
+                _ => build(item, &mut bound),
+            };
+            let plate = under.iter().map(on_plate).collect();
             let tip = content::text(texts, &ifpdf_view_commands::Text::Key(key("frame-help")));
             let help = IconButton::new(section::HELP, &tip, false, 20.0, 14.0).tip(Side::Under);
             let help = NewWidget::new(help);
@@ -1746,6 +1830,24 @@ pub(crate) fn refresh(
     if let Some(place) = place {
         refocus(tree, state, &kept, &place);
     }
+    // A drawer a press holds is yet to be made anew.
+    if !holds {
+        state.folded.set(None);
+    }
+    // The row far out of view an arrow leads to, once the list has made its place.
+    if let Some(Going::Row(index)) = state.going.take()
+        && state.drawer.list.is_some()
+    {
+        match state.drawer.long_row(index) {
+            Some(row) => {
+                tree.focus(row);
+            }
+            None if long_shown(shown.drawer.as_ref()).is_some_and(|rows| index < rows.count) => {
+                state.going.set(Some(Going::Row(index)));
+            }
+            None => {}
+        }
+    }
     if let Some(list) = list {
         tree.edit_id(list, |mut list| Rows::settled(&mut list.downcast::<Rows>()));
     }
@@ -1813,8 +1915,17 @@ enum At {
     /// its rows run, and how many alike stand before it, so that the focus never goes to a
     /// neighbor.
     Choice(Option<String>, usize),
-    /// A row, by the command it runs, and how many that run the same stand before it.
-    Row(Invocation, usize),
+    /// A row, by what it is known by, and how many alike stand before it.
+    Row(RowKey, usize),
+    /// A row of a long tree with neither a command nor a right click's, by its index: after
+    /// its own key opened or closed it, or where it is the same row, only another stop of Tab. After any
+    /// other change the focus goes: alike rows out of view cannot be counted, and at its index a
+    /// neighbor may stand.
+    Index {
+        at: LateRow,
+        row: Option<Box<Content>>,
+        folded: bool,
+    },
     /// A late row of a long list, by its index: the row that comes into its place while the list is as
     /// long.
     Late(LateRow),
@@ -1964,19 +2075,26 @@ fn focused_row(
     let (part, panel, bound) = (panels(state, last).into_iter()).find(|(part, _, bound)| {
         Some(*part) != held && bound.iter().any(|(id, _)| *id == focused)
     })?;
-    let runs = rows(&bound);
-    let at = match runs.iter().find(|(id, _)| *id == focused) {
-        Some((_, run)) => {
-            let before = runs.iter().take_while(|(id, _)| *id != focused);
-            let before = before.filter(|(_, of)| of == run).count();
-            At::Row((*run).clone(), before)
+    let rows = rows(&bound);
+    let own = rows.iter().find(|(id, _)| *id == focused);
+    let list = long_shown(last.drawer.as_ref()).filter(|_| part == Part::Drawer);
+    let long = (state.drawer.rows.iter())
+        .find(|(_, row)| row.own.iter().any(|(id, _)| *id == focused))
+        .zip(list);
+    let bare = |key: &RowKey| key.run.is_none() && key.context.is_none();
+    let at = match (own, long) {
+        (Some((_, key)), Some(((index, _), list))) if bare(key) => At::Index {
+            at: LateRow::of(list, *index),
+            row: given(list, *index).cloned().map(Box::new),
+            folded: state.folded.get() == Some(focused),
+        },
+        (Some((_, key)), _) => {
+            let before = rows.iter().take_while(|(id, _)| *id != focused);
+            let before = before.filter(|(_, of)| of == key).count();
+            At::Row(key.clone(), before)
         }
-        None => {
-            let list = long_shown(last.drawer.as_ref()).filter(|_| part == Part::Drawer)?;
-            let late = (state.drawer.rows.iter())
-                .find(|(_, row)| row.late && row.own.iter().any(|(id, _)| *id == focused));
-            At::Late(LateRow::of(list, *late?.0))
-        }
+        (None, Some(((index, row), list))) if row.late => At::Late(LateRow::of(list, *index)),
+        (None, _) => return None,
     };
     Some(Place {
         part,
@@ -1986,19 +2104,16 @@ fn focused_row(
     })
 }
 
-/// The rows among `bound` that run a command, in its order, each with the command.
-fn rows(bound: &[(WidgetId, Bound)]) -> Vec<(WidgetId, &Invocation)> {
-    let row = |(id, bound)| match bound {
-        &Bound::Row {
-            run: Some(ref run), ..
-        } => Some((id, run)),
-        _ => None,
-    };
-    bound
-        .iter()
-        .map(|(id, bound)| (*id, bound))
-        .filter_map(row)
-        .collect()
+/// The rows among `bound` that take the keys, in its order, each with what it is known by.
+fn rows(bound: &[(WidgetId, Bound)]) -> Vec<(WidgetId, RowKey)> {
+    let row = |(id, bound): &(WidgetId, Bound)| Some((*id, RowKey::of(bound)?));
+    bound.iter().filter_map(row).collect()
+}
+
+/// The row `index` the long list `list` has at hand; none of a late one.
+fn given(list: &PanelRows, index: u32) -> Option<&Content> {
+    let mut rows = list.rows.iter();
+    rows.find(|(at, _)| *at == index)?.1.as_ref()
 }
 
 /// What F1 asks the help for, a reference the help resolves: the panel, a side
@@ -2060,8 +2175,8 @@ fn refocus(tree: &mut (impl Tree + Focus), state: &FrameState, shown: &FrameShow
                 state.given_back.set(Some(choice));
             }
         }
-        At::Row(run, before) => {
-            let mut alike = rows(&bound).into_iter().filter(|(_, of)| *of == run);
+        At::Row(key, before) => {
+            let mut alike = rows(&bound).into_iter().filter(|(_, of)| of == key);
             if let Some((row, _)) = alike.nth(*before)
                 && tree.focus(row)
             {
@@ -2071,16 +2186,25 @@ fn refocus(tree: &mut (impl Tree + Focus), state: &FrameState, shown: &FrameShow
         At::Late(late) => {
             let same = |list: &&PanelRows| LateRow::of(list, late.index) == *late;
             let row = (long_shown(shown.drawer.as_ref()).filter(same))
-                .and_then(|_| state.drawer.rows.get(&late.index))
-                .and_then(|row| {
-                    row.own
-                        .iter()
-                        .rfind(|(_, b)| matches!(b, Bound::Row { .. }))
-                });
-            if let Some((row, _)) = row
-                && tree.focus(*row)
+                .and_then(|_| state.drawer.long_row(late.index));
+            if let Some(row) = row
+                && tree.focus(row)
             {
-                state.given_back.set(Some(*row));
+                state.given_back.set(Some(row));
+            }
+        }
+        At::Index { at, row, folded } => {
+            let same = |list: &&PanelRows| {
+                let stays = || LateRow::of(list, at.index) == *at;
+                let stays = || stays() && row.is_some() && given(list, at.index) == row.as_deref();
+                list.list() == (&at.panel, &at.id) && (*folded || stays())
+            };
+            let row = (long_shown(shown.drawer.as_ref()).filter(same))
+                .and_then(|_| state.drawer.long_row(at.index));
+            if let Some(row) = row
+                && tree.focus(row)
+            {
+                state.given_back.set(Some(row));
             }
         }
     }
@@ -2240,6 +2364,12 @@ impl SectionBound {
         let items = self.items.iter().flatten();
         let rows = self.rows.values().flat_map(|row| &row.own);
         self.header.iter().chain(items).chain(rows).cloned()
+    }
+
+    /// The widget of the row `index` of the long list, late or not: the last its content binds.
+    fn long_row(&self, index: u32) -> Option<WidgetId> {
+        let row = self.rows.get(&index)?;
+        row.own.last().map(|(id, _)| *id)
     }
 }
 
@@ -2752,7 +2882,11 @@ fn section_item(
             label,
             run,
             enabled,
-        } if !rows => content::wrapped_button(&content::text(texts, label), *enabled, run, bound),
+            tip,
+        } if !rows => {
+            let press = content::Press::new(texts, label, run, *enabled, tip.as_ref());
+            content::wrapped_button(press, bound)
+        }
         _ => content::build(texts, item, false, bound),
     };
     if nearer > 0.0 {
@@ -2800,7 +2934,11 @@ pub(crate) fn input_of(
     action: ErasedAction,
 ) -> Option<Input> {
     if let Some(PressedAgain(run)) = action.downcast_ref() {
-        return Some(Input::Again(run.clone()));
+        return Some(Input::Again {
+            run: Some(run.clone()),
+            fold: None,
+            even: false,
+        });
     }
     if widget == state.zoom || widget == state.page {
         return field_input(state, widget, action);
@@ -2930,6 +3068,7 @@ pub(crate) fn input_of(
             run,
             context,
             hover,
+            tree,
         }) => {
             // A row's hover: `enter` as the pointer comes onto it,
             // `leave` as it goes off.
@@ -2953,16 +3092,24 @@ pub(crate) fn input_of(
                     }
                     return None;
                 }
+                RowAct::Step(step) => {
+                    state.folded.set(None);
+                    let run = stepped_to(state, widget, step)?;
+                    state.folded.set(Some(widget));
+                    return Some(Input::Run(run));
+                }
             };
             state.clicked.set(None);
+            state.going.set(None);
+            let folds = click.key && run.is_none() && tree.is_some();
+            state.folded.set(folds.then_some(widget));
             // a right click, or on macOS a Control-click, shows the ink alone.
             let secondary = click.secondary || (click.control && state.platform == Platform::MacOs);
             state.second.clicked(run.as_ref().filter(|_| !secondary));
-            match click.again {
-                _ if secondary => context.map(Input::Run),
-                true => run.map(Input::Again),
-                false => run.map(Input::Run),
+            if secondary {
+                return context.map(Input::Run);
             }
+            content::clicked(click, run, tree)
         }
         Some(Bound::Navigate) => Some(Input::Navigate(*action.downcast().ok()?)),
         Some(Bound::Thumbnails(run)) => match *action.downcast::<Act>().ok()? {
@@ -3001,6 +3148,50 @@ pub(crate) fn input_of(
             | Bound::Stepped(..),
         ) => None,
         None => view::input_of(action, widget == state.open),
+    }
+}
+
+/// An arrow at the row `widget` of a tree: what it runs, a triangle's; where it leads is kept for
+/// [`into_view`].
+fn stepped_to(state: &FrameState, widget: WidgetId, act: Step) -> Option<Invocation> {
+    state.going.set(None);
+    let rows = &state.drawer.rows;
+    let own = (rows.iter()).find(|(_, row)| row.own.iter().any(|(id, _)| *id == widget));
+    let count = (state.last.as_ref())
+        .and_then(|last| long_shown(last.drawer.as_ref()))
+        .map_or(0, |list| list.count);
+    if let Some((own, _)) = own {
+        // By the index: the rows beside it are there though it is out of view, those after them may
+        // be far away.
+        let beside = |index: u32| {
+            let row = rows.get(&index).filter(|row| !row.late);
+            let bound = row.map(|row| row.own.last().map(|(_, bound)| bound));
+            (index < count).then_some(match bound {
+                None => Beside::Late,
+                Some(Some(Bound::Row {
+                    tree: Some(tree), ..
+                })) => Beside::Branch(tree),
+                Some(_) => Beside::Other,
+            })
+        };
+        return match content::step(act, *own, true, beside)? {
+            Stepped::To(row) => {
+                state.going.set(Some(Going::Row(row)));
+                None
+            }
+            Stepped::Fold(run) => Some(run),
+        };
+    }
+    let part = (state.sections.iter().chain([&state.drawer]))
+        .find(|part| part.all().any(|(id, _)| id == widget))?;
+    let bound: Vec<_> = part.all().collect();
+    let bound: Vec<_> = bound.iter().map(|(id, bound)| (*id, bound)).collect();
+    match content::step_among(&bound, widget, act)? {
+        Ok(row) => {
+            state.going.set(Some(Going::To(row)));
+            None
+        }
+        Err(fold) => Some(fold),
     }
 }
 
@@ -3728,6 +3919,8 @@ pub(crate) mod tests {
         let level = TreeItem {
             level: 1,
             expanded: None,
+            parent: None,
+            stop: false,
         };
         assert!(nearer(&[row(None), note("its reason")], 1) > 0.0);
         let tree = [row(Some(level)), note("of the page"), note("another")];
@@ -4784,6 +4977,7 @@ pub(crate) mod tests {
                     label: plain("A button"),
                     run: count(),
                     enabled: true,
+                    tip: None,
                 },
                 Content::Field {
                     label: plain("A field"),
@@ -5574,8 +5768,11 @@ pub(crate) mod tests {
     }
 
     /// [`OwnPage`] whose page 1 comes with one Fill left out and the note it carries,
-    /// and by reason how many more the engine only counted.
-    struct Omits(&'static [(&'static str, u64)]);
+    /// by reason how many more the engine only counted, and more objects left out.
+    struct Omits(
+        &'static [(&'static str, u64)],
+        Vec<ifpdf_view_drawing::Omission>,
+    );
 
     impl Render for Omits {
         fn plates_noted(
@@ -5597,7 +5794,8 @@ pub(crate) mod tests {
             .with_bounds([0.0, 0.0, 300.0, 200.0]);
             let counted = self.0.iter().map(|&(id, more)| (id.to_string(), more));
             let notes = (r.page == 1).then(|| {
-                ifpdf_view_drawing::PageNotes::new([note]).with_omissions([fill], counted)
+                let left_out = [fill].into_iter().chain(self.1.iter().cloned());
+                ifpdf_view_drawing::PageNotes::new([note]).with_omissions(left_out, counted)
             });
             Ok((self.plates(d, r)?, notes.unwrap_or_default()))
         }
@@ -5671,7 +5869,7 @@ pub(crate) mod tests {
     #[test]
     fn a_page_drawn_with_omissions_says_so_at_the_page() {
         let file = File::new("omits", &ifpdf_view_document::testing::info_pdf());
-        let mut bench = bench(Arc::new(Omits(&[])), 1200, 750);
+        let mut bench = bench(Arc::new(Omits(&[], Vec::new())), 1200, 750);
         open(&mut bench, &file);
         let part = "Drawn with omissions (1 object): see Messages";
         let triangle = |shown: &crate::shell::Shown| {
@@ -5972,7 +6170,7 @@ pub(crate) mod tests {
 
         let pdf = ifpdf_view_document::testing::info_pdf();
         let remarks = vec![testing::wrapped::told(Level::Warning, 1)];
-        let render = Arc::new(Omits(&[]));
+        let render = Arc::new(Omits(&[], Vec::new()));
         let mut bench = told_of(render, ((1200, 750), 1.0), pdf, remarks);
         run(&mut bench, "view.zoom.set", json!({ "scale": 8.0 }));
         let mut says = |page: usize| {
@@ -6308,7 +6506,7 @@ pub(crate) mod tests {
     #[test]
     fn the_row_of_what_is_only_counted_fits_messages() {
         let file = File::new("counted", &ifpdf_view_document::testing::info_pdf());
-        let mut bench = bench(Arc::new(Omits(&[("operands", 3)])), 1200, 750);
+        let mut bench = bench(Arc::new(Omits(&[("operands", 3)], Vec::new())), 1200, 750);
         open(&mut bench, &file);
         let messages = json!({ "id": ifpdf_view_commands::MESSAGES, "open": true });
         run(&mut bench, "window.drawer", messages);
@@ -6616,6 +6814,7 @@ pub(crate) mod tests {
                     settings: json!({ "scale": 2.0 }),
                 },
                 enabled: true,
+                tip: None,
             });
             tag.rows = Content::List(rows);
             tag
@@ -7511,9 +7710,9 @@ pub(crate) mod tests {
             }
             widget.children().into_iter().find_map(boxed)
         }
-        use masonry::subwindows::Tooltip;
+        use crate::widgets::tip::TipBox;
         let shown =
-            |widget: WidgetMut<'_, dyn Widget>| widget.ctx.get_attached_subwindow::<Tooltip>();
+            |widget: WidgetMut<'_, dyn Widget>| widget.ctx.get_attached_subwindow::<TipBox>();
         let shown = bench.harness.edit_widget_with_id(widget, shown)?;
         // Over an open list it is not the first of the subwindows.
         let root = bench.harness.render_root();
@@ -7905,10 +8104,9 @@ pub(crate) mod tests {
         let face = rect(&bench, units).origin() + Vec2::new(12.0, 20.0);
         rest_at(&mut bench, units, face);
         let attached = |units: WidgetMut<'_, dyn Widget>| {
-            use crate::widgets::zoom_field::ZoomList;
-            use masonry::subwindows::Tooltip;
+            use crate::widgets::{tip::TipBox, zoom_field::ZoomList};
             let list = units.ctx.get_attached_subwindow::<ZoomList>();
-            let tip = units.ctx.get_attached_subwindow::<Tooltip>();
+            let tip = units.ctx.get_attached_subwindow::<TipBox>();
             (list.is_some(), tip.is_some())
         };
         let attached = bench.harness.edit_widget_with_id(units, attached);
@@ -9550,6 +9748,7 @@ pub(crate) mod tests {
                 label: plain(&run.id),
                 run,
                 enabled: true,
+                tip: None,
             };
             Content::List(lines.into_iter().map(button).collect())
         }
@@ -12227,40 +12426,44 @@ pub(crate) mod tests {
         assert_render_snapshot!(bench.harness, "gauge_3_regions");
     }
 
+
+    fn layout_sheet() -> ifpdf_view_document::testing::LayoutSheet {
+        use ifpdf_view_qc::layout::keys as k;
+        ifpdf_view_document::testing::layout_pdf(&ifpdf_view_document::testing::LayoutKeys {
+            layout: k::LAYOUT,
+            data: k::DATA,
+            class: k::CLASS,
+            content_flag: k::CONTENT_FLAG,
+            param: k::PARAM,
+            param_name: k::PARAM_NAME,
+            item: k::ITEM,
+            graphic: k::GRAPHIC,
+            trim_size: k::TRIM_SIZE,
+            margins: k::MARGINS,
+            editor: k::EDITOR,
+            properties: k::PROPERTIES,
+            name: k::NAME,
+            alias: k::ALIAS,
+            die_shape: k::DIE_SHAPE,
+            die_trim: k::DIE_TRIM,
+            bleed: k::BLEED,
+            page: k::PAGE,
+            time_stamp: k::TIME_STAMP,
+            object_name: k::OBJECT_NAME,
+            grid: k::GRID,
+            count: k::COUNT,
+            link: k::LINK,
+            address: k::ADDRESS,
+        })
+    }
+
     /// Objects open on the written sheet's page 1,
     /// the block and its column of copies unfolded, the turned copy selected (its
     /// properties with "not checked" rows), the pointer over the next copy's row: that copy's box
     /// lit, not the selected one's.
     #[test]
     fn the_objects_tree_picture() {
-        use ifpdf_view_qc::layout::keys as k;
-        let sheet =
-            ifpdf_view_document::testing::layout_pdf(&ifpdf_view_document::testing::LayoutKeys {
-                layout: k::LAYOUT,
-                data: k::DATA,
-                class: k::CLASS,
-                content_flag: k::CONTENT_FLAG,
-                param: k::PARAM,
-                param_name: k::PARAM_NAME,
-                item: k::ITEM,
-                graphic: k::GRAPHIC,
-                trim_size: k::TRIM_SIZE,
-                margins: k::MARGINS,
-                editor: k::EDITOR,
-                properties: k::PROPERTIES,
-                name: k::NAME,
-                alias: k::ALIAS,
-                die_shape: k::DIE_SHAPE,
-                die_trim: k::DIE_TRIM,
-                bleed: k::BLEED,
-                page: k::PAGE,
-                time_stamp: k::TIME_STAMP,
-                object_name: k::OBJECT_NAME,
-                grid: k::GRID,
-                count: k::COUNT,
-                link: k::LINK,
-                address: k::ADDRESS,
-            });
+        let sheet = layout_sheet();
         let mut bench = bench(Arc::new(EngineRender), 1200, 900);
         let file = File::named("objects", "sheet.pdf", &sheet.bytes);
         open(&mut bench, &file);
@@ -13632,6 +13835,13 @@ pub(crate) mod tests {
             node(&mut bench, text),
             (Role::TreeItem, Some(2), None, false)
         );
+        // no stop of Tab, it still takes the focus from a screen reader.
+        let text = NodeId::from(text);
+        let _ = bench.harness.render();
+        let tree = bench.harness.access_tree();
+        let node_of = tree.state().node_by_tree_local_id(text, TreeId::ROOT);
+        let data = node_of.expect("an accessibility node").data().clone();
+        assert!(data.supports_action(masonry::accesskit::Action::Focus));
         let varnish = layer_id(&bench, "Varnish");
         let settings = json!({ "layer": varnish, "on": false });
         let eye = bound(&bench, Part::Sections, "layer.visible", settings);
@@ -22892,6 +23102,628 @@ pub(crate) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The texts a panel cuts, the buttons with a reason and the keys of a tree.
+    mod told_and_keyed {
+        use ifpdf_view_commands::Key;
+        use ifpdf_view_drawing::{Kind, Omission};
+
+        use super::*;
+
+        /// A module with one drawer, `test.drawn`, and in it the same content always.
+        struct Drawn(fn() -> Content);
+
+        impl Panel for Drawn {
+            fn spec(&self) -> PanelSpec {
+                PanelSpec::drawer("test.drawn", Icon("M4 4H20V20H4Z"))
+            }
+
+            fn content(&self, _: &PanelView<'_>) -> Content {
+                (self.0)()
+            }
+        }
+
+        impl Extension for Drawn {
+            fn name(&self) -> &'static str {
+                "drawn"
+            }
+
+            fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+                r.panel(Box::new(Drawn(self.0)))?;
+                r.texts(Language::ENGLISH, "panel-test-drawn = Drawn\n")
+            }
+        }
+
+        fn wide(bench: &mut Bench, width: u32) {
+            let settings = json!({ "place": "drawer", "width": width });
+            super::run(bench, WINDOW_WIDTH.as_str(), settings);
+        }
+
+        /// A window with the drawer of `content` open, `width` wide.
+        fn drawn(content: fn() -> Content, width: u32) -> Bench {
+            let mut bench = bench_with(Arc::new(Stub), 1200, 750, &[&Drawn(content)]);
+            let open = json!({ "id": "test.drawn", "open": true });
+            super::run(&mut bench, WINDOW_DRAWER.as_str(), open);
+            wide(&mut bench, width);
+            super::ran(&mut bench);
+            bench
+        }
+
+        /// What the pointer resting on `widget` is told, the pointer then taken off it.
+        fn told(bench: &mut Bench, widget: WidgetId) -> Option<String> {
+            rest_on(bench, widget);
+            let said = tooltip(bench, widget).map(|(text, _)| text);
+            bench.harness.mouse_move((600.0, 300.0));
+            said
+        }
+
+        fn row(items: Vec<Content>) -> Content {
+            Content::Row {
+                items,
+                selected: false,
+                dimmed: false,
+                tooltip: None,
+                run: None,
+                context: None,
+                tree: None,
+                hover: None,
+            }
+        }
+
+        const STOCK: &str = "Offset on uncoated wood-free paper";
+        const PLATES: &str = "Positive plates of the second set";
+        const LINES: &str = "Sixty lines per centimeter, round";
+
+        /// a tooltip goes at the wheel, which scrolls what it stood over.
+        #[test]
+        fn a_tooltip_goes_at_the_wheel() {
+            let content = || {
+                let line = |n: usize| Content::Label(plain(&format!("Line {n}")));
+                let value = Content::Value {
+                    label: plain("Paper"),
+                    value: plain(STOCK),
+                };
+                Content::List([value].into_iter().chain((0..60).map(line)).collect())
+            };
+            let mut bench = drawn(content, 160);
+            let value = label_id(&bench, DRAWER, STOCK);
+            let before = rect(&bench, value).y0;
+            rest_on(&mut bench, value);
+            let said = tooltip(&mut bench, value).map(|(text, _)| text);
+            assert_eq!(said.as_deref(), Some(STOCK));
+            bench.harness.mouse_wheel(Vec2::new(0.0, -40.0));
+            assert_eq!(rect(&bench, value).y0, before - 40.0, "the drawer scrolls");
+            assert_eq!(tooltip(&mut bench, value), None);
+        }
+
+        /// a value, a line and a row's name cut in a narrow drawer tell their whole text, and none
+        /// of them where it is whole; the substrate's row tells what it is.
+        #[test]
+        fn what_a_panel_cuts_is_told_whole() {
+            let content = || {
+                Content::List(vec![
+                    Content::Value {
+                        label: plain("Paper"),
+                        value: plain(STOCK),
+                    },
+                    Content::Label(plain(PLATES)),
+                    row(vec![Content::Label(plain(LINES))]),
+                ])
+            };
+            let mut bench = drawn(content, 160);
+            for cut in [true, false] {
+                wide(&mut bench, if cut { 160 } else { 480 });
+                for text in [STOCK, PLATES, LINES] {
+                    let label = label_id(&bench, DRAWER, text);
+                    let said = told(&mut bench, label);
+                    assert_eq!(said.as_deref(), cut.then_some(text), "{text}");
+                }
+            }
+            let (mut bench, _file) = inks_bench(1200, 750);
+            let label = label_id(&bench, SIDE, "Substrate: Paper or board");
+            let said = told(&mut bench, label).expect("the row's own tooltip");
+            assert_ne!(said, "Substrate: Paper or board");
+        }
+
+        const WHY: &str = "Nothing to look at";
+
+        fn button(at: usize, enabled: bool, tip: bool) -> Content {
+            Content::Button {
+                label: plain(["Look", "Plate", "Test", "Clear"][at]),
+                run: Choices::run(3, at),
+                enabled,
+                tip: tip.then(|| plain(WHY)),
+            }
+        }
+
+        /// The two widgets of the button `at`: its own, and the one that has its tooltip.
+        fn of_button(bench: &Bench, at: usize) -> Vec<WidgetId> {
+            let bound = (bench.state.bound.iter()).filter_map(|(_, id, bound)| match bound {
+                Bound::Run(run) if *run == Choices::run(3, at) => Some(*id),
+                _ => None,
+            });
+            bound.collect()
+        }
+
+        /// The colors of a button's top border and of its ground by the left one.
+        fn look<W: Widget>(harness: &mut TestHarness<W>, button: Rect) -> [[u8; 4]; 2] {
+            let shown = harness.render();
+            let at = |x: f64, y: f64| shown.get_pixel(x as u32, y as u32).0;
+            [
+                at(button.center().x, button.y0.round()),
+                at(button.x0.round() + 4.0, button.center().y),
+            ]
+        }
+
+        /// a button with a tooltip on a line of its own, in a switch's row and in the pair under a
+        /// row: told, on or off; it runs once where it is on, looks as one without, takes the keys,
+        /// and a screen reader hears its reason.
+        #[test]
+        fn a_button_tells_its_tip() {
+            let content = || {
+                let mark = |icon, label: &str| Content::Mark {
+                    icon,
+                    label: plain(label),
+                    level: ifpdf_view_extension::Level::Warning,
+                };
+                let switch = Content::Toggle {
+                    label: plain("Counts"),
+                    on: true,
+                    run: Choices::run(4, 0),
+                    enabled: true,
+                    hint: None,
+                };
+                let none = Icon::NONE;
+                Content::List(vec![
+                    button(0, false, true),
+                    row(vec![mark(none, "Numbers"), switch, button(1, true, true)]),
+                    row(vec![
+                        mark(none, ""),
+                        button(2, true, true),
+                        button(3, true, false),
+                    ]),
+                ])
+            };
+            let mut bench = drawn(content, 320);
+            let buttons: Vec<_> = (0..4).map(|at| of_button(&bench, at)).collect();
+            assert_eq!(
+                buttons.iter().map(Vec::len).collect::<Vec<_>>(),
+                [2, 2, 2, 1]
+            );
+            for (at, of) in buttons.iter().enumerate() {
+                let said = told(&mut bench, *of.last().expect("a widget"));
+                assert_eq!(said.as_deref(), (at < 3).then_some(WHY), "{at}");
+                click(&mut bench, of[0]);
+                let once = (at > 0).then(|| Choices::run(3, at));
+                assert_eq!(super::ran(&mut bench), Vec::from_iter(once), "{at}");
+            }
+
+            // The look under the pointer, pressed, and with the focus come by Tab under it.
+            let looks = |bench: &mut Bench, at: usize| {
+                let own = of_button(bench, at)[0];
+                bench.harness.render_root().focus_on(None);
+                let place = rect(bench, own);
+                bench.harness.mouse_move((600.0, 300.0));
+                let rest = look(&mut bench.harness, place);
+                bench.harness.mouse_move(place.center());
+                let over = look(&mut bench.harness, place);
+                let primary = Some(PointerButton::Primary);
+                bench.harness.mouse_button_press(primary);
+                let pressed = look(&mut bench.harness, place);
+                bench.harness.mouse_button_release(primary);
+                pump(bench);
+                bench.harness.render_root().focus_on(None);
+                for _ in 0..60 {
+                    if bench.harness.focused_widget_id() != Some(own) {
+                        bench.key(Key::Tab);
+                    }
+                }
+                assert_eq!(bench.harness.focused_widget_id(), Some(own), "{at}");
+                let focused = look(&mut bench.harness, place);
+                super::ran(bench);
+                bench.key(Key::Enter);
+                assert_eq!(super::ran(bench), [Choices::run(3, at)], "Enter on {at}");
+                assert!(
+                    rest != over && over != pressed && over[0] != focused[0],
+                    "{at}"
+                );
+                [rest, over, pressed, focused]
+            };
+            let plain = looks(&mut bench, 3);
+            for at in [1, 2] {
+                let own = looks(&mut bench, at);
+                // The toolkit's own takes the focus at a press, so of that one the ground alone.
+                assert_eq!(own[2][1], plain[2][1], "{at} pressed");
+                assert_eq!(
+                    [&own[0], &own[1], &own[3]],
+                    [&plain[0], &plain[1], &plain[3]],
+                    "{at}"
+                );
+            }
+
+            let _ = bench.harness.render();
+            let tree = bench.harness.access_tree();
+            let off = NodeId::from(buttons[0][0]);
+            let off = tree.state().node_by_tree_local_id(off, TreeId::ROOT);
+            let off = off.expect("an accessibility node");
+            assert!(off.data().is_disabled());
+            assert_eq!(off.label(), Some(format!("Look, {WHY}")));
+        }
+
+
+
+        #[test]
+        fn a_bare_checkbox_looks_as_any() {
+            use masonry::core::NewWidget;
+            use masonry::widgets::Flex;
+
+            let toggle = Content::Toggle {
+                label: plain("Fading"),
+                on: false,
+                run: count(),
+                enabled: true,
+                hint: None,
+            };
+            let texts = ifpdf_view_commands::Texts::new();
+            let mut bound = Vec::new();
+            let bare = crate::content::short(&texts, &toggle, &mut bound).expect("a short form");
+            let plain = NewWidget::new(Checkbox::new(false, ""));
+            let ids = [bound[0].0, plain.id()];
+            let row = Flex::row().with_fixed(bare).with_fixed(plain);
+            let mut harness = TestHarness::create(default_property_set(), NewWidget::new(row));
+            let looks = ids.map(|id| {
+                let place = harness.get_widget_with_id(id).ctx().bounding_box();
+                let at = Point::new(place.x0 + 6.0, place.center().y);
+                // The square of the box, from the checkbox's left.
+                let pixels = |harness: &mut TestHarness<Flex>| {
+                    let shown = harness.render();
+                    let across =
+                        (0..8).map(|x| shown.get_pixel(place.x0 as u32 + x, at.y as u32).0);
+                    across.collect::<Vec<_>>()
+                };
+                harness.mouse_move((390.0, 390.0));
+                let rest = pixels(&mut harness);
+                harness.mouse_move(at);
+                let over = pixels(&mut harness);
+                harness.mouse_button_press(Some(PointerButton::Primary));
+                let pressed = pixels(&mut harness);
+                harness.mouse_move((390.0, 390.0));
+                harness.mouse_button_release(Some(PointerButton::Primary));
+                assert!(
+                    rest != over && over != pressed,
+                    "{rest:?} {over:?} {pressed:?}"
+                );
+                [rest, over, pressed]
+            });
+            assert_eq!(looks[0], looks[1]);
+        }
+
+        /// the words after a row's name in Messages: on its line, under it where they leave it too
+        /// little, the last cut there and told; a single word stays on the line.
+        #[test]
+        fn the_words_of_a_narrow_row() {
+            let left = |kind, number| {
+                Omission::new(kind, "operands", "test.lost", "an object is not drawn")
+                    .with_object([number, 0])
+            };
+            let placed = left(Kind::Shading, 7).with_bounds([0.0, 0.0, 300.0, 200.0]);
+            let fills = vec![left(Kind::Image, 12), placed];
+            let file = File::new("narrow-words", &three_pages());
+            let mut bench = bench(Arc::new(Omits(&[], fills)), 1200, 750);
+            open(&mut bench, &file);
+            let messages = json!({ "id": ifpdf_view_commands::MESSAGES, "open": true });
+            super::run(&mut bench, WINDOW_DRAWER.as_str(), messages);
+            super::run(&mut bench, "app.language", json!({ "language": "ru" }));
+            let place = "Место неизвестно";
+            for (width, under) in [(480, false), (240, true), (160, true)] {
+                wide(&mut bench, width);
+                let one = |bench: &Bench, is: &dyn Fn(&str) -> bool| {
+                    let labels = drawer_labels(bench, is);
+                    let [label] = &labels[..] else {
+                        panic!("{width}: one label, not {labels:?}")
+                    };
+                    label.clone()
+                };
+                let (_, kind) = one(&bench, &|text| text == "Изображение");
+                let (_, number) = one(&bench, &|text| text.contains("12"));
+                let (_, unknown) = one(&bench, &|text| text == place);
+                let own = drawer_row(&bench, "Изображение");
+                let edge = rect(&bench, bench.harness.get_widget(DRAWER_SCROLL).id()).x1;
+                for part in [kind, number, unknown, own] {
+                    assert!(part.x1 <= edge, "{width}: {part:?} to {edge}");
+                }
+                let whole = whole_width("Изображение");
+                assert!(kind.width() >= whole, "{width}: {kind:?} of {whole}");
+                assert_eq!(number.y0 >= kind.y1, under, "{width}: {number:?} {kind:?}");
+                assert_eq!(unknown.center().y, number.center().y, "{width}");
+                assert_eq!(
+                    own.height() == crate::widgets::ink_row::ROW,
+                    !under,
+                    "{width}"
+                );
+                // The next text of the drawer, the reason, begins under the row's last.
+                let next = (drawer_labels(&bench, &|_| true).into_iter())
+                    .map(|(_, at)| at)
+                    .filter(|at| at.y0 > number.y0)
+                    .fold(f64::MAX, |top, at| top.min(at.y0));
+                assert!(next >= number.y1, "{width}: {next} under {number:?}");
+                let single = drawer_row(&bench, "Градиент").height();
+                assert_eq!(single, crate::widgets::ink_row::ROW, "{width}");
+                let label = label_id(&bench, DRAWER, place);
+                let said = told(&mut bench, label);
+                let short = unknown.width() < whole_width(place);
+                assert_eq!(said.as_deref(), short.then_some(place), "{width}");
+                assert!(if width == 160 { short } else { under || !short });
+            }
+        }
+
+        /// a button on a line of its own is as wide as its place where its words take two lines, and
+        /// as they where they take one.
+        #[test]
+        fn a_wrapped_button_fills_its_place() {
+            const LONG: &str = "Show the numbers of every sheet in the list";
+            let content = || {
+                let button = |label: &str| Content::Button {
+                    label: plain(label),
+                    run: count(),
+                    enabled: true,
+                    tip: None,
+                };
+                Content::List(vec![
+                    button(LONG),
+                    button("Clear"),
+                    row(vec![Content::Label(plain("Row"))]),
+                ])
+            };
+            let bench = drawn(content, 240);
+            let places: Vec<Rect> = (bench.state.bound.iter())
+                .filter(|(_, _, bound)| matches!(bound, Bound::Run(run) if *run == count()))
+                .map(|(_, id, _)| rect(&bench, *id))
+                .collect();
+            let [long, short] = places[..] else {
+                panic!("two buttons: {places:?}")
+            };
+            let place = drawer_row(&bench, "Row");
+            assert_eq!((long.x0, long.x1), (place.x0, place.x1));
+            assert!(long.height() > short.height(), "{long:?}: two lines");
+            let word = rect(&bench, label_id(&bench, DRAWER, "Clear"));
+            let air = (word.x0 - short.x0, short.x1 - word.x1);
+            assert!(
+                air.0 < 20.0 && (air.0 - air.1).abs() <= 1.0,
+                "{short:?} for {word:?}"
+            );
+        }
+
+        /// The name of the row with the focus.
+        fn at(bench: &Bench) -> Option<String> {
+            let id = bench.harness.focused_widget_id()?;
+            let row = bench.harness.get_widget_with_id(id);
+            let label = under::<Elided>(bench, id).into_iter().next();
+            let label = label.filter(|_| row.short_type_name() == "InkRow")?;
+            label_text(&bench.harness.get_widget_with_id(label))
+        }
+
+        /// The rows of the trees of `part`, from the top down: the name and the widget.
+        fn trees(bench: &Bench, part: Part) -> Vec<(String, WidgetId)> {
+            let tree = |(p, id, bound): &(Part, WidgetId, Bound)| {
+                let own = *p == part && matches!(bound, Bound::Row { tree: Some(_), .. });
+                own.then_some(*id)
+            };
+            let named = |id: WidgetId| {
+                let label = *under::<Elided>(bench, id).first().expect("a name");
+                let name = label_text(&bench.harness.get_widget_with_id(label));
+                (name.expect("a text"), id)
+            };
+            bench
+                .state
+                .bound
+                .iter()
+                .filter_map(tree)
+                .map(named)
+                .collect()
+        }
+
+        /// Tab until a row of a tree of `part` has the focus: its name.
+        fn tab_in(bench: &mut Bench, part: Part) -> String {
+            for _ in 0..80 {
+                bench.key(Key::Tab);
+                let focused = bench.harness.focused_widget_id();
+                let rows = trees(bench, part);
+                if let Some((name, _)) = rows.iter().find(|(_, id)| Some(*id) == focused) {
+                    return name.clone();
+                }
+            }
+            panic!("no Tab comes to a tree")
+        }
+
+        fn goes(bench: &mut Bench, key: Key) -> String {
+            bench.key(key);
+            at(bench).expect("a row has the focus")
+        }
+
+        fn one(id: &str, settings: Value) -> Vec<Invocation> {
+            vec![invocation(id, settings)]
+        }
+
+        /// a tree has one stop of Tab; the arrows go over its rows, open and close them; Enter and
+        /// Space run the row's own command, else its eye's, else its triangle's.
+        #[test]
+        fn the_keys_of_a_tree() {
+            let (mut bench, _file) = layers_bench();
+            let names: Vec<String> = (trees(&bench, Part::Sections).into_iter())
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(names[..4], ["Artwork", "Text", "Images", "Languages"]);
+            assert_eq!(tab_in(&mut bench, Part::Sections), names[0]);
+            bench.key(Key::Tab);
+            let focused = bench.harness.focused_widget_id();
+            let rows = trees(&bench, Part::Sections);
+            assert!(!rows.iter().any(|(_, id)| Some(*id) == focused), "one stop");
+            assert_eq!(tab_in(&mut bench, Part::Sections), names[0]);
+
+            // The steps, and the panel's place.
+            let view = rect(&bench, bench.harness.get_widget(SIDE_SCROLL).id());
+            let place = |bench: &Bench, at: usize| rect(bench, trees(bench, Part::Sections)[at].1);
+            let within = |row: Rect| row.y0 >= view.y0 && row.y1 <= view.y1;
+            assert!(
+                !within(place(&bench, names.len() - 1)),
+                "longer than its view"
+            );
+            assert_eq!(goes(&mut bench, Key::Up), names[0], "at the start");
+            for (at, name) in names.iter().enumerate().skip(1) {
+                let before = place(&bench, at);
+                assert_eq!(goes(&mut bench, Key::Down), *name);
+                let after = place(&bench, at);
+                assert!(within(after), "{name}: {after:?} in {view:?}");
+                assert!(!within(before) || before == after, "{name} moved");
+            }
+            assert_eq!(
+                goes(&mut bench, Key::Down),
+                names[names.len() - 1],
+                "at the end"
+            );
+            for name in names.iter().rev().skip(1) {
+                assert_eq!(goes(&mut bench, Key::Up), *name);
+            }
+            assert_eq!(super::ran(&mut bench), []);
+
+            // Left and Right.
+            let fold = |on: bool| one("layer.fold", json!({ "node": "0", "folded": on }));
+            goes(&mut bench, Key::Down);
+            assert_eq!(goes(&mut bench, Key::Down), "Images");
+            assert_eq!(goes(&mut bench, Key::Left), "Artwork", "the parent");
+            assert_eq!(super::ran(&mut bench), []);
+            assert_eq!(goes(&mut bench, Key::Left), "Artwork");
+            assert_eq!(super::ran(&mut bench), fold(true));
+            assert_eq!(trees(&bench, Part::Sections)[1].0, "Languages", "closed");
+            assert_eq!(goes(&mut bench, Key::Right), "Artwork");
+            assert_eq!(super::ran(&mut bench), fold(false));
+            assert_eq!(goes(&mut bench, Key::Right), "Text", "the first child");
+            assert_eq!(super::ran(&mut bench), []);
+            bench.key_by(Key::Down, true);
+            assert_eq!(at(&bench).as_deref(), Some("Text"), "not with Shift");
+
+            // Enter held and let go: the eye once; on a row with no eye the triangle.
+            let text = layer_id(&bench, "Text");
+            for (state, repeat) in [
+                (KeyState::Down, false),
+                (KeyState::Down, true),
+                (KeyState::Up, false),
+            ] {
+                bench.key_event(KeyboardEvent {
+                    state,
+                    code: Code::Enter,
+                    key: Logical::Named(NamedKey::Enter),
+                    repeat,
+                    ..KeyboardEvent::default()
+                });
+                pump(&mut bench);
+            }
+            let eye = one("layer.visible", json!({ "layer": text, "on": false }));
+            assert_eq!(super::ran(&mut bench), eye);
+            assert_eq!(at(&bench).as_deref(), Some("Text"));
+            goes(&mut bench, Key::Down);
+            assert_eq!(goes(&mut bench, Key::Down), "Languages");
+            assert_eq!(goes(&mut bench, Key::Space), "Languages");
+            let ran = super::ran(&mut bench);
+            assert!(
+                matches!(&ran[..], [run] if run.id == "layer.fold"),
+                "{ran:?}"
+            );
+            let name = rect(&bench, label_id(&bench, SIDE, "Text")).center();
+            press_at(&mut bench, name, PointerButton::Primary, false);
+            assert_eq!(super::ran(&mut bench), [], "a click on a name");
+
+            // Rows above it go by another hand: the focus stays on its layer.
+            bench.harness.render_root().focus_on(None);
+            tab_in(&mut bench, Part::Sections);
+            let below = "Dieline";
+            for _ in 0..names.len() {
+                if at(&bench).as_deref() != Some(below) {
+                    goes(&mut bench, Key::Down);
+                }
+            }
+            for folded in [true, false] {
+                let settings = json!({ "node": "0", "folded": folded });
+                super::run(&mut bench, "layer.fold", settings);
+                pump(&mut bench);
+                assert_eq!(at(&bench).as_deref(), Some(below), "{folded}");
+            }
+        }
+
+        /// The written sheet's page 1, Objects open: its block has children.
+        fn objects_bench() -> (Bench, File) {
+            let mut bench = bench(Arc::new(Stub), 1200, 900);
+            let file = File::named("objects-tree", "sheet.pdf", &layout_sheet().bytes);
+            open(&mut bench, &file);
+            super::run(&mut bench, "window.drawer", json!({ "id": "view.objects" }));
+            pump(&mut bench);
+            super::ran(&mut bench);
+            (bench, file)
+        }
+
+
+
+        #[test]
+        fn the_keys_of_a_tree_of_objects() {
+            let (mut bench, _file) = objects_bench();
+            let names: Vec<String> = (trees(&bench, Part::Drawer).into_iter())
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(tab_in(&mut bench, Part::Drawer), names[0]);
+            assert_eq!(goes(&mut bench, Key::Down), names[1]);
+            assert_eq!(goes(&mut bench, Key::Enter), names[1]);
+            let ran = super::ran(&mut bench);
+            assert!(
+                matches!(&ran[..], [run] if run.id == "objects.select"),
+                "{ran:?}"
+            );
+            assert_eq!(goes(&mut bench, Key::Down), names[2]);
+            bench.harness.render_root().focus_on(None);
+            assert_eq!(tab_in(&mut bench, Part::Drawer), names[1], "the selected");
+        }
+
+        /// every second press of a double click opens or closes a row with children; a leaf and
+        /// an eye go on as at each press.
+        #[test]
+        fn a_double_click_folds_a_trees_row() {
+            let presses = |bench: &mut Bench, at: Point, counts: std::ops::RangeInclusive<u8>| {
+                let press = |count| {
+                    press_counted(bench, at, PointerButton::Primary, false, count);
+                    let ran = super::ran(bench).into_iter().map(|run| run.id);
+                    // The pointer's coming and going are none of it.
+                    ran.filter(|id| id != "objects.highlight").collect()
+                };
+                counts.map(press).collect::<Vec<Vec<String>>>()
+            };
+            let (mut bench, _file) = layers_bench();
+            let name = rect(&bench, label_id(&bench, SIDE, "Artwork")).center();
+            let ran = presses(&mut bench, name, 1..=4);
+            assert_eq!(ran, [&[][..], &["layer.fold"], &[], &["layer.fold"]]);
+            let settings = json!({ "layer": layer_id(&bench, "Artwork"), "on": false });
+            let eye = bound(&bench, Part::Sections, "layer.visible", settings);
+            let eye = rect(&bench, eye).center();
+            let ran = presses(&mut bench, eye, 1..=2);
+            assert_eq!(ran, [["layer.visible"], ["layer.visible"]]);
+
+            let (mut bench, _file) = objects_bench();
+            let rows = trees(&bench, Part::Drawer);
+            let leaf = |id: &WidgetId| {
+                let mut bound = bench.state.bound.iter();
+                let own = bound.find(|(_, of, _)| of == id).expect("bound");
+                !matches!(&own.2, Bound::Row { tree: Some(tree), .. } if tree.opens())
+            };
+            let of = |leaf_is: bool| rows.iter().find(|(_, id)| leaf(id) == leaf_is);
+            let [parent, leaf] = [false, true].map(|is| rect(&bench, of(is).expect("a row").1));
+            let name = |row: Rect| Point::new(row.center().x, row.center().y);
+            let ran = presses(&mut bench, name(parent), 1..=2);
+            assert_eq!(ran, [["objects.select"], ["objects.fold"]]);
+            let ran = presses(&mut bench, name(parent), 1..=2);
+            assert_eq!(ran, [["objects.select"], ["objects.fold"]], "back");
+            let ran = presses(&mut bench, name(leaf), 1..=2);
+            assert_eq!(ran, [["objects.select"], ["objects.select"]]);
         }
     }
 }

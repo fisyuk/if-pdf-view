@@ -487,6 +487,7 @@ pub(crate) fn numbers_button() -> Content {
             settings: json!({ "on": false }),
         },
         enabled: true,
+        tip: None,
     }
 }
 

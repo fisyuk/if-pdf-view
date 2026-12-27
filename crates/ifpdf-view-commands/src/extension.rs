@@ -547,6 +547,10 @@ impl Text {
 pub struct TreeItem {
     pub level: u32,
     pub expanded: Option<bool>,
+    /// In a long list the index of the row's parent, where the list's maker gives it.
+    pub parent: Option<u32>,
+    /// The row Tab comes to, one in a tree: set over a finished list by [`Content::mark_stops`].
+    pub stop: bool,
 }
 
 /// A cell of a [`Content::Braille`]: its raised dots, bits 0 to 5 for dots 1 to 6, and what stands
@@ -602,11 +606,14 @@ pub enum Content {
         /// Told by a mark beside it, as an amount's note is.
         hint: Option<Text>,
     },
-    /// A text button. Not `enabled`: no click and no key, accessible as disabled.
+    /// A text button. Not `enabled`: no click and no key, accessible as disabled. Its `tip`
+    /// is shown under a resting pointer, whether it is on or off, and a screen reader hears
+    /// it after the label.
     Button {
         label: Text,
         run: Invocation,
         enabled: bool,
+        tip: Option<Text>,
     },
     /// A field bound to the setting `key` of `run`: Enter, or the focus leaving with a typed text,
     /// runs it with the new value, a number where `run` holds one (left with no number, nothing);
@@ -1051,6 +1058,38 @@ impl SettingNote {
 }
 
 impl Content {
+    /// Gives each tree among the rows of this list its one stop of Tab: the
+    /// first selected row, else the tree's first. The rows of one tree are those with `tree` and no
+    /// other row between them. A long list's rows are at hand in part alone: its widget knows which
+    /// are in view.
+    pub fn mark_stops(&mut self) {
+        let mut rows = Vec::new();
+        self.rows(&mut rows);
+        let of_tree = |row: &&mut Content| matches!(row, Content::Row { tree: Some(_), .. });
+        for tree in rows.split_mut(|row| !of_tree(row)) {
+            let selected = |row: &&mut Content| matches!(row, Content::Row { selected: true, .. });
+            let stop = tree.iter().position(selected).unwrap_or(0);
+            for (at, row) in tree.iter_mut().enumerate() {
+                if let Content::Row {
+                    tree: Some(row), ..
+                } = row
+                {
+                    row.stop = at == stop;
+                }
+            }
+        }
+    }
+
+    /// The rows of this list, those of the lists and the groups in it among them.
+    fn rows<'a>(&'a mut self, out: &mut Vec<&'a mut Content>) {
+        match self {
+            Content::List(items) => items.iter_mut().for_each(|item| item.rows(out)),
+            Content::Group { content, .. } => content.rows(out),
+            Content::Row { .. } => out.push(self),
+            _ => {}
+        }
+    }
+
     /// This text as that of the row above it, which runs `run`.
     pub(crate) fn under(self, run: &Invocation) -> Content {
         Content::Under {

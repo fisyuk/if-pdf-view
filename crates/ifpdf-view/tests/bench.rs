@@ -162,6 +162,7 @@ impl wire::Guest for Boards {
                     label: text("works-cut"),
                     run: run("works.cut", json!({ "board": 1 })),
                     enabled: true,
+                    tip: None,
                 },
             ])))),
             _ => Ok(Response::Done),
@@ -532,6 +533,7 @@ impl wire::Guest for Sheet {
                     label: text("Draw"),
                     run: run("sketch.draw", json!({ "board": 1 })),
                     enabled: true,
+                    tip: None,
                 };
                 let mut beside = vec![Content::Count {
                     label: text("Boards"),
@@ -1262,6 +1264,7 @@ impl wire::Guest for Rolls {
                         label: plain("Ask…"),
                         run: run("stock.ask", json!({})),
                         enabled: true,
+                        tip: None,
                     },
                 ),
                 row(of, stepped.unwrap_or_else(|| size(40.0))),
@@ -1791,6 +1794,12 @@ struct Plan {
     lines: usize,
     /// The rows have no `tree`, nor what draws it.
     flat: bool,
+    /// The parts say which row their sheet is; one of the second sheet names a row under itself.
+    parents: bool,
+    /// The sheets run nothing and have no right click.
+    mute: bool,
+    /// `plan.fold` changes nothing.
+    stuck: bool,
     /// The rows from this index on are not at hand; none: all are.
     late: Option<u32>,
     /// The late rows asked and noted, for the job to bring.
@@ -1819,6 +1828,9 @@ impl Plan {
             show: None,
             lines: 1,
             flat: false,
+            parents: false,
+            mute: false,
+            stuck: false,
             late: None,
             noted: BTreeSet::new(),
             brings: None,
@@ -1888,11 +1900,15 @@ impl Plan {
             selected: self.picked == Some(of),
             dimmed: false,
             tooltip: None,
-            run: Some(run("plan.pick", is(of))),
+            run: (!self.mute || part > 0).then(|| run("plan.pick", is(of))),
             context: None,
             tree: (!self.flat).then(|| wire::TreeItem {
                 level: 1 + part.min(1),
                 expanded: folded.map(|folded| !folded),
+                parent: (self.parents && part > 0).then(|| match of {
+                    (1, 400) => self.index((1, 401)),
+                    _ => self.index((sheet, 0)),
+                }),
             }),
             hover: Some(wire::Hover {
                 enter: run("plan.enter", is(of)),
@@ -1963,7 +1979,7 @@ impl wire::Guest for Drafts {
                 match command.as_str() {
                     "plan.fold" => {
                         let sheet = number("sheet");
-                        if !plan.turned.remove(&sheet) {
+                        if !plan.stuck && !plan.turned.remove(&sheet) {
                             plan.turned.insert(sheet);
                         }
                     }
@@ -2346,4 +2362,140 @@ fn late_rows_come_by_themselves() {
     assert!(!view.contains(&6) && view.contains(&17), "{view:?}");
     bench.key(Key::Enter);
     assert_eq!(picks(&mut bench), [(0, 6)]);
+}
+
+/// Keys that run nothing and move no row under the pointer, then Enter: the row picked.
+#[track_caller]
+fn picked_by(bench: &mut Bench, keys: &[Key]) -> Vec<Of> {
+    for key in keys {
+        bench.key(*key);
+    }
+    assert_eq!(way(bench), Vec::new(), "{keys:?} run nothing");
+    bench.key(Key::Enter);
+    picks(bench)
+}
+
+/// The focus on the row of a part: a click selects it, so that it is the tree's stop, and Tab comes to it
+/// from the part above, whose right click runs nothing.
+#[track_caller]
+fn onto(bench: &mut Bench, above: Of, of: Of) {
+    bench.click(row_of(bench, of));
+    bench.click_by(row_of(bench, above), Button::Secondary, false);
+    bench.key(Key::Tab);
+    way(bench);
+    assert_eq!(picked_by(bench, &[]), [of], "the stop");
+}
+
+/// the arrows in a long tree step by the rows' own places: from a row out of view to the
+/// one under it, onto a late one and past it, with one stop of Tab in the list.
+#[test]
+fn the_keys_of_a_long_tree() {
+    let (shared, mut bench) = planned(Plan::new(1_000));
+    onto(&mut bench, (0, 2), (0, 3));
+    let row = row_of(&bench, (0, 3));
+    bench.wheel(row, [0.0, -100.0 * ROW]);
+    way(&mut bench);
+    assert!(!in_view(&shared, &mut bench).contains(&3));
+    bench.key(Key::Down);
+    way(&mut bench);
+    assert_eq!(picked_by(&mut bench, &[]), [(0, 4)]);
+    assert!(
+        in_view(&shared, &mut bench).contains(&4),
+        "it comes into view"
+    );
+
+    // Onto a late row and past it. The rows are asked again at the change.
+    let (_, mut bench) = planned(Plan {
+        late: Some(5),
+        ..Plan::new(1_000)
+    });
+    onto(&mut bench, (0, 3), (0, 4));
+    // The pointer on a row: were the drawer to scroll, it would come onto another.
+    bench.hover(row_of(&bench, (0, 2)));
+    way(&mut bench);
+    assert_eq!(picked_by(&mut bench, &[Key::Down]), [], "a late row");
+    assert_eq!(picked_by(&mut bench, &[Key::Left]), []);
+    assert_eq!(
+        picked_by(&mut bench, &[Key::Down, Key::Up, Key::Up]),
+        [(0, 4)]
+    );
+    bench.key(Key::Down);
+    assert_eq!(picked_by(&mut bench, &[Key::Tab]), [], "on no row");
+    bench.key(Key::Up);
+    let pans = [("view.pan".to_string(), (0, 0))];
+    assert_eq!(way(&mut bench), pans, "no row takes it");
+}
+
+
+
+#[test]
+fn the_parent_far_above_in_a_long_tree() {
+    for (parents, own, to) in [
+        (true, (0, 400), (0, 0)),
+        (false, (0, 400), (0, 400)),
+        (true, (1, 400), (1, 400)),
+    ] {
+        let (shared, mut bench) = planned(Plan {
+            parents,
+            ..Plan::new(1_000)
+        });
+        let index = shared.lock().unwrap().index(own);
+        change(&shared, &mut bench, |plan| {
+            plan.show = Some(wire::ShowRow {
+                row: index,
+                request: 1,
+            });
+        });
+        onto(&mut bench, (own.0, own.1 - 1), own);
+        bench.key(Key::Left);
+        way(&mut bench);
+        assert_eq!(picked_by(&mut bench, &[]), [to], "{own:?}");
+        let to = shared.lock().unwrap().index(to);
+        assert!(in_view(&shared, &mut bench).contains(&to), "{own:?}");
+    }
+}
+
+
+
+#[test]
+fn a_sheet_that_runs_nothing_keeps_the_focus_by_its_own_key() {
+    let (shared, mut bench) = planned(Plan {
+        mute: true,
+        parts: 3,
+        ..Plan::new(1_000)
+    });
+    onto(&mut bench, (0, 3), (1, 1));
+    bench.key(Key::Left);
+    let folds = |bench: &mut Bench| {
+        let folds = way(bench).into_iter().filter(|(id, _)| id == "plan.fold");
+        folds.map(|(_, (sheet, _))| sheet).collect::<Vec<_>>()
+    };
+    assert_eq!(folds(&mut bench), Vec::<u32>::new());
+    bench.key(Key::Left);
+    assert_eq!(folds(&mut bench), [1]);
+    assert!(!shared.lock().unwrap().is_open(1));
+    bench.key(Key::Right);
+    assert_eq!(folds(&mut bench), [1], "still on it");
+    bench.run("plan.fold", json!({ "sheet": 0 }));
+    folds(&mut bench);
+    bench.key(Key::Enter);
+    assert_eq!(way(&mut bench), [], "no row has the focus");
+
+    // Its own key changes nothing; then another hand closes the one above.
+    let (shared, mut bench) = planned(Plan {
+        mute: true,
+        parts: 3,
+        stuck: true,
+        ..Plan::new(1_000)
+    });
+    onto(&mut bench, (0, 3), (1, 1));
+    for _ in 0..2 {
+        bench.key(Key::Left);
+    }
+    assert_eq!(folds(&mut bench), [1]);
+    change(&shared, &mut bench, |plan| plan.stuck = false);
+    bench.run("plan.fold", json!({ "sheet": 0 }));
+    folds(&mut bench);
+    bench.key(Key::Enter);
+    assert_eq!(way(&mut bench), [], "nor a neighbor");
 }

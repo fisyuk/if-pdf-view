@@ -92,8 +92,13 @@ pub(crate) enum Input {
     /// A widget of the frame runs an invocation.
     Run(Invocation),
     /// The second press of a double click on a row that runs the invocation: brings the place
-    /// the first one led to nearer, or, with no such place, is `Run`.
-    Again(Invocation),
+    /// the first one led to nearer. With no such place it runs `fold`, a tree row's triangle, at an
+    /// `even` press alone, and in a row with no triangle is `Run`.
+    Again {
+        run: Option<Invocation>,
+        fold: Option<Invocation>,
+        even: bool,
+    },
     /// The cross of the strip that tells of the document's file.
     CloseNotice,
     /// What a row under the pointer runs as the pointer comes onto it and goes off: as `Run`, but no
@@ -137,7 +142,7 @@ impl Input {
             | Input::Hover(_)
             | Input::Near(_)
             | Input::RowsNear(_)
-            | Input::Again(_) => false,
+            | Input::Again { .. } => false,
             Input::Pointer(event) => event.kind == PointerKind::Down,
             _ => true,
         }
@@ -528,8 +533,9 @@ pub(crate) struct Shell {
     name: String,
     /// The text of [`Input::Copy`] until it is taken.
     copied: Option<String>,
-    /// The document window with the system's focus.
-    in_focus: Option<WindowId>,
+    /// The window with the system's focus: a document window, or a panel's own window and its
+    /// document's.
+    in_focus: Option<(WindowId, Option<&'static str>)>,
     /// The id of the Flatpak the program runs in.
     flatpak: Option<String>,
     registrar: Registrar,
@@ -846,11 +852,16 @@ impl Shell {
     }
 
     /// The own window of `panel` was closed by the person; no round follows
-    /// ([`Shell::close_window`]).
-    pub(crate) fn panel_window_closed(&mut self, window: WindowId, panel: &'static str) {
+    /// ([`Shell::close_window`]). The hands on it go with it: whether a version that waited for them
+    /// has come.
+    pub(crate) fn panel_window_closed(&mut self, window: WindowId, panel: &'static str) -> bool {
         self.session.panel_window_closed(window, panel);
         self.cancel_own_picker(window, panel);
+        let front = self.in_focus == Some((window, Some(panel)));
+        self.focus_off(window, Some(panel));
+        let came = front && self.hands(window, Some(panel), Hands::Off);
         self.wake_if_due();
+        came
     }
 
     /// The color picker open in the own window of `panel`.
@@ -1678,13 +1689,15 @@ impl Shell {
                 self.poll();
             }
             Input::Run(invocation) => self.run(window, invocation),
-            Input::Again(invocation) => {
-                if self.session.bring_nearer(window, &invocation) {
+            Input::Again { run, fold, even } => {
+                let nearer =
+                    (run.as_ref()).is_some_and(|run| self.session.bring_nearer(window, run));
+                if nearer {
                     self.session.drop_saved_word(window);
                     self.aimed(window);
                     self.poll_or_owe();
-                } else {
-                    self.input(window, Input::Run(invocation));
+                } else if let Some(run) = fold.map_or(run, |fold| even.then_some(fold)) {
+                    self.input(window, Input::Run(run));
                 }
             }
             Input::Hover(invocation) => {
@@ -1963,7 +1976,7 @@ impl Shell {
     /// ends, Alt's too, and a press in progress ends by a `Leave` to its owner at its last point.
     /// Whether the deeper zoom closed by it.
     pub(crate) fn focus_lost(&mut self, window: WindowId) -> bool {
-        self.in_focus = self.in_focus.filter(|front| *front != window);
+        self.focus_off(window, None);
         let Some(lent) = self.lent.get_mut(&window) else {
             return false;
         };
@@ -2303,9 +2316,9 @@ impl Shell {
         }
     }
 
-    /// The document window with the system's focus.
+    /// The document window with the system's focus; none while a panel's own window has it.
     pub(crate) fn in_focus(&self) -> Option<WindowId> {
-        self.in_focus
+        (self.in_focus).and_then(|(window, panel)| panel.is_none().then_some(window))
     }
 
     /// A document window gained the focus: a look after a curve's file is due, started here, for
@@ -2315,12 +2328,22 @@ impl Shell {
         self.poll()
     }
 
+    /// `window`, or the own window of its `panel`, gained the system's focus: told before the hands of
+    /// the same event are.
+    pub(crate) fn focus_on(&mut self, window: WindowId, panel: Option<&'static str>) {
+        self.in_focus = Some((window, panel));
+    }
+
+    /// It lost it. It clears itself alone: the system chooses whether the next one gains it first.
+    pub(crate) fn focus_off(&mut self, window: WindowId, panel: Option<&'static str>) {
+        self.in_focus.take_if(|front| *front == (window, panel));
+    }
+
     /// `window` gained the system's focus: the modules' attendants are told, then
     /// [`Shell::focus_gained`]. True also while the session waits for a time: the loop learns it
     /// in a round alone ([`Shell::take_wake`]); and while the question about the file of `window` is
     /// open, whose window a round alone opens.
     pub(crate) fn focused(&mut self, window: WindowId) -> bool {
-        self.in_focus = Some(window);
         self.session.look_at_once(window);
         self.session.attendants_focus(window);
         self.focus_gained() || self.session.wake_at().is_some() || self.session.asks_file(window)
@@ -2691,11 +2714,12 @@ impl Shell {
             .is_some_and(|view| view.document().is_some());
         let check = (self.session.view(window)).and_then(ifpdf_view_commands::View::check);
         let shown = |id: &'static str, folded: bool| {
-            let content = self
+            let mut content = self
                 .registrar
                 .find_panel(id)
                 .map(|panel| panel.content(&PanelView::new(&self.session, window).of(id)))
                 .unwrap_or(Content::List(Vec::new()));
+            content.mark_stops();
             let spec = panels.iter().find(|spec| spec.id == id);
             PanelShown {
                 id,
@@ -2834,11 +2858,18 @@ impl Shell {
         })
     }
 
-    /// What the hands do in `window`, told after each event of its widgets: none
-    /// in a window without the system's focus. Whether a version that waited for them has come.
-    pub(crate) fn hands(&mut self, window: WindowId, hands: Hands) -> bool {
+    /// What the hands do in `window`, or in the own window of its `panel`, told after each event of its
+    /// widgets: none in a window without the system's focus. Of two windows of
+    /// one document the one with the focus tells. Whether a version that waited for them has come.
+    pub(crate) fn hands(
+        &mut self,
+        window: WindowId,
+        panel: Option<&'static str>,
+        hands: Hands,
+    ) -> bool {
         let hands = match self.in_focus {
-            Some(front) if front == window => hands,
+            Some(front) if front == (window, panel) => hands,
+            Some((front, _)) if front == window => return false,
             _ => Hands::Off,
         };
         self.session.set_hands(window, hands) && self.poll()

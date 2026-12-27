@@ -817,11 +817,7 @@ impl Picker {
         let [kind, place, method] = texts.live.sources;
         let sources = [kind.clone(), place, method, kind]
             .into_iter()
-            .map(|text| {
-                NewWidget::new(Elided::new(text))
-                    .with_props(ContentColor::new(SECONDARY))
-                    .to_pod()
-            })
+            .map(|text| NewWidget::new(Elided::new(text).color(SECONDARY)).to_pod())
             .collect();
         let ready = match &shown.form {
             Form::Mark(pick) => (pick.ready().zip(texts.ready))

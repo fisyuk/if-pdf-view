@@ -9,19 +9,18 @@
 use ifpdf_view_commands::Icon;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
-    AccessCtx, BrushIndex, ChildrenIds, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx,
-    PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx, StyleSet, SubwindowType, Update,
-    UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod, WidgetRef,
+    AccessCtx, BrushIndex, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, NoAction,
+    PaintCtx, PointerEvent, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx, StyleSet,
+    Subwindow, SubwindowType, Update, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod, WidgetRef,
 };
 use masonry::dpi::LogicalPosition;
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, Point, Rect, Size, Stroke, Vec2};
-use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
+use masonry::layout::{AsUnit, LayoutSize, LenReq, Length, SizeDef};
 use masonry::parley::{FontContext, LayoutContext};
 use masonry::properties::{
     Background, BorderColor, BorderWidth, Dimensions, LineBreaking, Padding,
 };
-use masonry::subwindows::Tooltip;
 use masonry::theme;
 use masonry::widgets::{Label, SizedBox};
 use tracing::{Span, trace_span};
@@ -144,7 +143,7 @@ pub(crate) fn show(ctx: &mut UpdateCtx<'_>, text: &str, at: LogicalPosition<f64>
     let y = if above > 0.0 { above } else { at.y + SIDE };
     ctx.create_attached_subwindow(
         SubwindowType::Tooltip(text.to_string()),
-        Tooltip::new(note).prepare(),
+        TipBox::new(note).prepare(),
         Point::new((at.x - size.width).max(8.0), y),
     );
 }
@@ -160,12 +159,100 @@ pub(crate) fn show_beside(ctx: &mut UpdateCtx<'_>, text: &str, side: Side, group
         button: in_window.transform_rect_bbox(ctx.content_box()),
         group: in_window.transform_rect_bbox(group),
     };
-    let tooltip = Tooltip::new(NewWidget::new(beside)).prepare();
+    let tooltip = TipBox::new(NewWidget::new(beside)).prepare();
     ctx.create_attached_subwindow(
         SubwindowType::Tooltip(text.to_string()),
         tooltip.with_props(Dimensions::STRETCH),
         Point::ZERO,
     );
+}
+
+/// The subwindow of a tooltip, as the toolkit's own `Tooltip` (masonry 0.5.0,
+/// `src/subwindows/tooltip.rs`): nothing to the pointer, gone at its next event. It goes at the
+/// wheel too: what it told of is no longer under it. The event reaches what is under it.
+pub(crate) struct TipBox {
+    child: WidgetPod<dyn Widget>,
+}
+
+impl TipBox {
+    fn new(child: NewWidget<impl Widget + ?Sized>) -> TipBox {
+        TipBox {
+            child: child.with_class("#tooltip").erased().to_pod(),
+        }
+    }
+}
+
+impl Subwindow for TipBox {
+    fn capture_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        let goes = matches!(
+            event,
+            PointerEvent::Down(_)
+                | PointerEvent::Up(_)
+                | PointerEvent::Move(_)
+                | PointerEvent::Leave(_)
+                | PointerEvent::Scroll(_)
+        );
+        if goes && let Some(own) = ctx.subwindow_id() {
+            ctx.remove_subwindow(own);
+        }
+    }
+}
+
+impl Widget for TipBox {
+    type Action = NoAction;
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.child);
+    }
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        cross: Option<Length>,
+    ) -> Length {
+        let context = LayoutSize::maybe(axis.cross(), cross);
+        ctx.compute_length(&mut self.child, len_req.into(), context, axis, cross)
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        let own = ctx.compute_size(&mut self.child, SizeDef::fit(size), size.into());
+        ctx.run_layout(&mut self.child, own);
+        let at = ((size - own).to_vec2() * 0.5).to_point();
+        ctx.place_child(&mut self.child, at);
+        ctx.derive_baselines(&self.child);
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::Tooltip
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.child.id()])
+    }
+
+    fn as_subwindow(&mut self) -> Option<&mut dyn Subwindow> {
+        Some(self)
+    }
+
+    fn accepts_pointer_interaction(&self) -> bool {
+        false
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("TipBox", id = id.trace())
+    }
 }
 
 /// A button's tooltip over the whole window, which a widget learns only as it is laid out: it

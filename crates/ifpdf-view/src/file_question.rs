@@ -337,7 +337,8 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: &ErasedAction) -> Opt
                 state.focused.set(Some(widget));
                 None
             }
-            RowAct::Hover(_) => None,
+            // No row here tells its hover or is of a tree.
+            RowAct::Hover(_) | RowAct::Step(_) => None,
         };
     }
     if let Some(act) = action.downcast_ref::<AmountAct>() {

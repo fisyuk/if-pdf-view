@@ -137,6 +137,10 @@ impl Tree for TestHarness<PanelRoot> {
     fn focused(&self) -> Option<WidgetId> {
         self.focused_widget_id()
     }
+
+    fn look<R>(&self, id: WidgetId, f: impl FnOnce(WidgetRef<'_, dyn Widget>) -> R) -> Option<R> {
+        self.try_get_widget_with_id(id).map(f)
+    }
 }
 
 impl frame::Focus for TestHarness<PanelRoot> {
@@ -566,6 +570,7 @@ impl Bench {
             self.swap(at.expect("a document window of this bench"));
         }
         self.shell.set_front(window);
+        self.shell.focus_on(window, None);
         self.shell.focused(window);
         self.settle();
     }
@@ -1675,10 +1680,13 @@ fn own_windows(bench: &mut Bench) -> bool {
             bench.panels.push(Panel::new(window, spec.id, scale));
         }
     }
+    let mut came = false;
     for Panel { harness, state } in &mut bench.panels {
         panel_window::round(harness, state, &mut bench.shell);
+        let hands = panel_window::hands(harness, state);
+        came |= bench.shell.hands(window, Some(state.panel), hands);
     }
-    acted || panel_action(bench)
+    acted || came || panel_action(bench)
 }
 
 /// The next action of a widget of the panels' own windows given to the shell; whether there was one.
@@ -1719,7 +1727,7 @@ pub(crate) fn round(bench: &mut Bench) -> bool {
         &mut bench.state,
     );
     let hands = frame::hands(&bench.harness, &bench.state);
-    let mut acted = bench.shell.hands(bench.window, hands);
+    let mut acted = bench.shell.hands(bench.window, None, hands);
     // As the application: a row under the pointer that went away runs its `leave`.
     if let Some(leave) = left {
         acted = true;

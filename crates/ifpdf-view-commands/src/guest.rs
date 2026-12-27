@@ -873,10 +873,12 @@ impl Hosted {
                 label,
                 run: invocation,
                 enabled,
+                tip,
             } => Content::Button {
                 label: text(label)?,
                 run: run(invocation)?,
                 enabled,
+                tip: maybe(tip)?,
             },
             W::List(contents) => Content::List(self.contents(contents, overview)?),
             // The core's overview: its panel fills it.
@@ -968,6 +970,8 @@ impl Hosted {
                 tree: tree.map(|tree| crate::TreeItem {
                     level: tree.level,
                     expanded: tree.expanded,
+                    parent: tree.parent,
+                    stop: false,
                 }),
                 hover: match hover {
                     Some(hover) => Some(crate::Hover {

@@ -101,6 +101,7 @@ impl Panel for Objects {
                     settings: json!({}),
                 },
                 enabled: true,
+                tip: None,
             },
         ])
     }

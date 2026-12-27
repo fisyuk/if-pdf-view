@@ -1552,6 +1552,7 @@ fn changing(
                 label: key("gauge-remove"),
                 run: run(GAUGE_DROP, json!({ "place": place })),
                 enabled: true,
+                tip: None,
             };
             (Some(larger.unwrap_or(name)), vec![note, remove])
         }

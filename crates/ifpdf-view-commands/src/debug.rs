@@ -488,6 +488,7 @@ fn controls(cx: &PanelView<'_>) -> Vec<Content> {
         label: Text::Key(TextKey::command_title(id)),
         run: invocation(id, json!({})),
         enabled,
+        tip: None,
     };
     let keep = session.timing().keep();
     let guard = session.start.guard;

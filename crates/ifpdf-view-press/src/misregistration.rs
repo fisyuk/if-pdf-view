@@ -185,6 +185,7 @@ impl Misregistration {
                     label: key("misregistration-again"),
                     run: run(AGAIN, json!({})),
                     enabled: true,
+                    tip: None,
                 }),
                 Box::new(Content::Note(key("misregistration-several"))),
             ),

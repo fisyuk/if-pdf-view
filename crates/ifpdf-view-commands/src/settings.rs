@@ -1481,6 +1481,7 @@ impl Session {
                 },
                 run: invocation(APP_SETTINGS, json!({ "tab": page.id })),
                 enabled: self.extension_on(id),
+                tip: None,
             })
             .collect()
     }
@@ -1505,6 +1506,7 @@ impl Session {
                 label: action.label.clone(),
                 run: action.run.clone(),
                 enabled: refusal.is_none(),
+                tip: None,
             });
             if let Some(error) = refusal {
                 let key = TextKey::error(error.code);
@@ -2187,6 +2189,7 @@ fn method_read(method: &MethodName, brought: Brought) -> Vec<Content> {
         label: key("picker-reset"),
         run: method_kind(method, MethodKind::NotSet),
         enabled: true,
+        tip: None,
     });
     [Content::Label(key(kind.text_key()))]
         .into_iter()
@@ -2348,6 +2351,7 @@ impl Session {
                 settings: json!({ "on": !measuring }),
             },
             enabled: true,
+            tip: None,
         };
         let items = triangle.into_iter().chain([Content::Whole(line), button]);
         let row = setting("settings-display", Content::List(items.collect()), None);
@@ -2392,6 +2396,7 @@ impl Session {
             label: key("settings-display-reset"),
             run: size,
             enabled: crate::display::kept_for(display, kept).is_some(),
+            tip: None,
         };
         vec![
             row,
@@ -2566,6 +2571,7 @@ impl Session {
                         label: key("update-check-now"),
                         run: Invocation::bare(crate::updates::UPDATE_CHECK.as_str()),
                         enabled: true,
+                        tip: None,
                     }),
                     note: None,
                 },
@@ -2661,6 +2667,7 @@ impl Session {
                             label: key("settings-clear"),
                             run: invocation(APP_CACHE_CLEAR, json!({})),
                             enabled: true,
+                            tip: None,
                         }),
                         note: Some(SettingNote::InSight(in_use)),
                     },
@@ -2734,6 +2741,7 @@ impl Session {
                     label: key("settings-method-remove"),
                     run: invocation(APP_METHOD_REMOVE, json!({ "method": method.id() })),
                     enabled: true,
+                    tip: None,
                 });
             }
             let control = match line.len() {

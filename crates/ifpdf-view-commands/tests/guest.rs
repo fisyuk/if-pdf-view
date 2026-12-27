@@ -4333,9 +4333,32 @@ fn rows_out_of_place_stop_the_guest() {
         tooltip: None,
         run: None,
         context: None,
-        tree: None,
+        tree: Some(ifpdf_view_commands::TreeItem {
+            level: 2,
+            expanded: None,
+            parent: Some(1),
+            stop: false,
+        }),
         hover: None,
     };
+    // a button's reason and a row's parent come as given.
+    let button = wire::Content::Button {
+        label: wire::Text::Plain("n".to_string()),
+        run: wire::Invocation {
+            id: "probe.run".to_string(),
+            settings: json!({}),
+        },
+        enabled: false,
+        tip: Some(wire::Text::Plain("why".to_string())),
+    };
+    let mut child = row_of(label());
+    if let wire::Content::Row { tree, .. } = &mut child {
+        *tree = Some(wire::TreeItem {
+            level: 2,
+            expanded: None,
+            parent: Some(1),
+        });
+    }
     let good = ifpdf_view_commands::PanelRows {
         panel: "probe.tree".to_string(),
         id: "l".to_string(),
@@ -4346,10 +4369,20 @@ fn rows_out_of_place_stop_the_guest() {
     };
     // The second is late by its `None`, the third by an answer one short.
     assert_eq!(
-        shown(drawer(), top(vec![label(), list("l")]), vec![row(), None]),
+        shown(
+            drawer(),
+            top(vec![label(), button, list("l")]),
+            vec![Some(child), None]
+        ),
         (
             Content::List(vec![
                 Content::Label(Text::Plain("n".to_string())),
+                Content::Button {
+                    label: Text::Plain("n".to_string()),
+                    run: Invocation::bare("probe.run"),
+                    enabled: false,
+                    tip: Some(Text::Plain("why".to_string())),
+                },
                 Content::Rows(good),
             ]),
             None

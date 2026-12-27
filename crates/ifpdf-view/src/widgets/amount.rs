@@ -21,7 +21,7 @@ use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Size};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::properties::LineBreaking;
-use masonry::properties::{ContentColor, Padding};
+use masonry::properties::Padding;
 use masonry::widgets::{Label, TextAction, TextArea, TextInput};
 use tracing::{Span, trace_span};
 
@@ -245,12 +245,12 @@ impl Amount {
     ) -> Amount {
         let given = shown(value, decimals);
         let (input, area) = input(&given);
-        let label = NewWidget::new(Elided::new(name.clone()));
-        let label = if enabled {
+        let label = Elided::new(name.clone());
+        let label = NewWidget::new(if enabled {
             label
         } else {
-            label.with_props(ContentColor::new(SECONDARY))
-        };
+            label.color(SECONDARY)
+        });
         let unit = NewWidget::new(Label::new(unit)).disabled(!enabled);
         Amount {
             label: Some(label.erased().to_pod()),

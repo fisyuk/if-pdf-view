@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
-    Chord, Content, Invocation, KeyEvent, MARK_PICKER, NavigatorAct, PanelPicture, Session, Text,
-    Texts, WindowContent, WindowId as SessionId,
+    Chord, Content, Hands, Invocation, KeyEvent, MARK_PICKER, NavigatorAct, PanelPicture, Session,
+    Text, Texts, WindowContent, WindowId as SessionId,
 };
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
@@ -30,10 +30,10 @@ use masonry::properties::{Gap, Padding};
 use masonry::widgets::{Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
-use crate::content::{self, Bound};
+use crate::content::{self, Bound, RowKey};
 use crate::frame::{
     Focus, areas, blank, closing_run, field_chord, of_field, show, shows, step_in, stepped,
-    typed_run,
+    takes_hands, typed_into, typed_run,
 };
 use crate::open_picker::OpenPicker;
 use crate::picker::{PickerInput, mark_command};
@@ -82,6 +82,8 @@ pub(crate) struct State {
     field: Cell<Option<WidgetId>>,
     /// A choice from a list that took the focus, to be scrolled into view ([`into_view`]).
     focused: Cell<Option<WidgetId>>,
+    /// The row of a tree an arrow leads to, to be given the focus ([`into_view`]).
+    going: Cell<Option<WidgetId>>,
     /// The row [`round`] gave the focus back to, whose next `Focused` scrolls nothing.
     given_back: Cell<Option<WidgetId>>,
     /// The row whose click is held back, shared with [`PanelRoot`].
@@ -176,6 +178,7 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
         beside: Vec::new(),
         field: Cell::new(None),
         focused: Cell::new(None),
+        going: Cell::new(None),
         given_back: Cell::new(None),
         clicked,
         second,
@@ -212,11 +215,16 @@ pub(crate) fn round(
     let widgets = |state: &State| Vec::from_iter(state.bound().map(|(id, _)| id));
     let old = widgets(state);
     let field = (state.stepped.get()).then(|| place(state, state.field.get()?));
+    let rows = |state: &State| {
+        let row = |(id, bound): (WidgetId, &Bound)| Some((id, RowKey::of(bound)?));
+        state.bound().filter_map(row).collect::<Vec<_>>()
+    };
     let row = tree.focused().and_then(|focused| {
-        let (id, bound) = state.bound().find(|(id, _)| *id == focused)?;
-        let before = state.bound().take_while(|(id, _)| *id != focused);
-        let before = before.filter(|(_, other)| *other == bound).count();
-        matches!(bound, Bound::Row { .. }).then(|| (id, bound.clone(), before))
+        let rows = rows(state);
+        let (_, key) = rows.iter().find(|(id, _)| *id == focused)?;
+        let before = rows.iter().take_while(|(id, _)| *id != focused);
+        let before = before.filter(|(_, other)| other == key).count();
+        Some((focused, key.clone(), before))
     });
     refresh(tree, state, session, texts, content);
     // A part held as it was shown is made anew by a later refresh, which the mark waits for.
@@ -227,9 +235,9 @@ pub(crate) fn round(
         }
     }
     // A row keeps the keys when its list is made anew by its own command, or as a job ends.
-    if let Some((id, run, before)) = row
+    if let Some((id, key, before)) = row
         && tree.edit_id(id, |_| ()).is_none()
-        && let Some((row, _)) = (state.bound().filter(|(_, other)| **other == run)).nth(before)
+        && let Some((row, _)) = (rows(state).into_iter().filter(|(_, of)| *of == key)).nth(before)
         && tree.focus(row)
     {
         state.given_back.set(Some(row));
@@ -297,6 +305,9 @@ pub(crate) fn refresh(
     texts: &Texts,
     mut shown: WindowContent,
 ) {
+    for part in [&mut shown.above, &mut shown.beside] {
+        part.iter_mut().for_each(Content::mark_stops);
+    }
     let clicked = state.clicked.get();
     let pressed = tree.pressed();
     let held = |bound: &[(WidgetId, Bound)]| {
@@ -494,8 +505,25 @@ pub(crate) fn closing(
     session.panel_runs(state.panel).then_some(run)
 }
 
-/// The choice that took the focus scrolled into view, as [`crate::frame::into_view`].
+/// What the hands do in the window, by the rule of [`crate::frame::hands`].
+pub(crate) fn hands(tree: &impl Tree, state: &State) -> Hands {
+    if tree.pressed().is_some() {
+        return Hands::Pressing;
+    }
+    let mut fields = state.bound().filter(|(_, bound)| takes_hands(bound));
+    if state.picker.widget().is_some() || fields.any(|(id, _)| typed_into(tree, id)) {
+        Hands::Busy
+    } else {
+        Hands::Off
+    }
+}
+
+/// The row of a tree an arrow leads to given the focus, and what took the focus scrolled into view, as
+/// [`crate::frame::into_view`].
 pub(crate) fn into_view(tree: &mut impl Focus, state: &State) {
+    if let Some(row) = state.going.take() {
+        tree.focus(row);
+    }
     if let Some(widget) = state.focused.take() {
         tree.show_widget(widget);
     }
@@ -506,7 +534,11 @@ pub(crate) fn into_view(tree: &mut impl Focus, state: &State) {
 /// swatch opens the color picker in this window, under itself, and what the picker does.
 pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Input> {
     if let Some(PressedAgain(run)) = action.downcast_ref() {
-        return Some(Input::Again(run.clone()));
+        return Some(Input::Again {
+            run: Some(run.clone()),
+            fold: None,
+            even: false,
+        });
     }
     if state.picker.widget() == Some(widget) {
         return Some(Input::Picker(*action.downcast::<PickerInput>().ok()?));
@@ -576,7 +608,9 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
             ZoomAct::Pressed => Some(Input::Run(face)),
             _ => None,
         },
-        Bound::Row { run, context, .. } => {
+        Bound::Row {
+            run, context, tree, ..
+        } => {
             let click = match *action.downcast::<RowAct>().ok()? {
                 RowAct::Click(click) => click,
                 RowAct::Focused => {
@@ -586,6 +620,16 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
                     return None;
                 }
                 RowAct::Hover(_) => return None,
+                RowAct::Step(step) => {
+                    let bound: Vec<_> = state.bound().collect();
+                    return match content::step_among(&bound, widget, step)? {
+                        Ok(row) => {
+                            state.going.set(Some(row));
+                            None
+                        }
+                        Err(fold) => Some(Input::Run(fold)),
+                    };
+                }
             };
             state.clicked.set(None);
             let secondary = click.secondary || (click.control && cfg!(target_os = "macos"));
@@ -594,11 +638,7 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
             (state.second).clicked(run.as_ref().filter(|_| context.is_none()));
             match context {
                 Some(context) => Some(Input::Run(context)),
-                None => run.map(if click.again {
-                    Input::Again
-                } else {
-                    Input::Run
-                }),
+                None => content::clicked(click, run, tree),
             }
         }
         Bound::Swatch(run) if run.id == MARK_PICKER => {
@@ -769,7 +809,7 @@ mod tests {
     use masonry_testing::TestHarness;
     use serde_json::json;
 
-    use super::{MIN_SIZE, areas, gives_key, takes_key};
+    use super::{Hands, MIN_SIZE, areas, gives_key, hands, takes_key};
     use crate::content::Bound;
     use crate::menu::Platform;
     use crate::open_picker::OpenPicker;
@@ -997,9 +1037,166 @@ mod tests {
             let again = Vec::from_iter(again);
             let of = listed(!leads);
             assert!(
-                matches!(again.as_slice(), [Input::Again(run)] if *run == of),
+                matches!(again.as_slice(), [Input::Again { run: Some(run), .. }] if *run == of),
                 "{leads}: {again:?}"
             );
+        }
+    }
+
+
+
+    #[test]
+    fn the_keys_of_a_tree_in_a_panels_own_window() {
+        use crate::testing::acme::{Beside, LIST, PAINT, Says, registrar_with};
+        use ifpdf_view_extension as wire;
+
+        let run = |id: &str, settings| wire::Invocation {
+            id: id.to_string(),
+            settings,
+        };
+        let plain = |text: &str| wire::Text::Plain(text.to_string());
+        // `First` and `Second`, a leaf under each open one.
+        let tree = |second_open: bool| {
+            let row = |name: &str, open: Option<bool>| {
+                let fold = wire::Content::Fold {
+                    depth: u32::from(open.is_none()),
+                    folded: open.map(|open| !open),
+                    run: open.map(|open| run(LIST, listed(!open).settings)),
+                    label: plain(name),
+                };
+                wire::Content::Row {
+                    items: vec![fold, wire::Content::Label(plain(name))],
+                    selected: false,
+                    dimmed: false,
+                    tooltip: None,
+                    run: None,
+                    context: Some(run(PAINT, json!({ "n": name.len() }))),
+                    tree: Some(wire::TreeItem {
+                        level: 1 + u32::from(open.is_none()),
+                        expanded: open,
+                        parent: None,
+                    }),
+                    hover: None,
+                }
+            };
+            let mut rows = vec![row("First", Some(true)), row("Second", Some(second_open))];
+            rows.extend(second_open.then(|| row("Leaf", None)));
+            Some(rows)
+        };
+        let beside = Beside::default();
+        *beside.lock().expect("whole") = tree(true);
+        let (registrar, _) = registrar_with(Says::default(), Arc::clone(&beside));
+        let render = Arc::new(crate::view::tests::Stub);
+        let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+        bench.run(acme::WINDOW, json!({}));
+        bench.ran();
+        // The rows of the tree and the one with the focus, by its place.
+        let at = |bench: &mut Bench| {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (harness, shown) = own.parts();
+            let rows = shown
+                .beside
+                .iter()
+                .filter(|(_, bound)| matches!(bound, Bound::Row { .. }));
+            let rows: Vec<WidgetId> = rows.map(|(id, _)| *id).collect();
+            let focused = harness.focused_widget_id();
+            (rows.len(), rows.iter().position(|id| Some(*id) == focused))
+        };
+        let key = |bench: &mut Bench, key: Key| {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            own.key(key);
+        };
+        for _ in 0..9 {
+            if at(&mut bench).1.is_none() {
+                key(&mut bench, Key::Tab);
+            }
+        }
+        assert_eq!(at(&mut bench), (3, Some(0)));
+        key(&mut bench, Key::Down);
+        assert_eq!(at(&mut bench), (3, Some(1)));
+        assert_eq!(bench.ran(), []);
+        *beside.lock().expect("whole") = tree(false);
+        key(&mut bench, Key::Left);
+        assert_eq!(bench.ran(), [listed(false)]);
+        assert_eq!(at(&mut bench), (2, Some(1)));
+    }
+
+    /// a number half typed in a panel's own window holds back a new version of its
+    /// document's file, though the document's window loses the focus only after it; the version comes
+    /// as the field is left, and as the window is closed.
+    #[test]
+    fn hands_in_a_panels_own_window_hold_back_a_new_version() {
+        use std::time::{Duration, Instant};
+
+        use crate::view::Tree;
+        use crate::view::tests::{File, three_pages};
+        use ifpdf_view_commands::{FileStatus, Periods};
+
+        let pages = |count: usize| {
+            let page = ("<< >>".to_string(), b"0 0 10 10 re f".to_vec());
+            ifpdf_view_document::testing::pages_pdf(400.0, 500.0, &vec![page; count])
+        };
+        for closes in [false, true] {
+            let beside = acme::Beside::default();
+            *beside.lock().expect("whole") = Some(vec![acme::number()]);
+            let (registrar, _) = acme::registrar_with(acme::Says::default(), beside);
+            let render = Arc::new(crate::view::tests::Stub);
+            let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+            let file = File::new("hands-in-a-panels-window", &three_pages());
+            bench.open(file.path());
+            bench.run("app.changed", json!({ "do": "reload" }));
+            let quick = Duration::from_millis(5);
+            bench.shell.session_mut().watch_files(Periods {
+                idle: quick,
+                close: quick,
+                short: 4 * quick,
+                long: 4 * quick,
+            });
+            let window = bench.window();
+            bench.go_to(window);
+            bench.run(acme::WINDOW, json!({}));
+            // The system may tell of the one's focus before the other's is lost.
+            bench.shell.focus_on(window, Some(acme::PANEL));
+            bench.shell.focus_lost(window);
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (harness, shown) = own.parts();
+            let area = areas(harness, &shown.beside)
+                .first()
+                .copied()
+                .expect("a field");
+            assert!(harness.focus_text(area));
+            harness.keyboard_type_chars("5");
+            assert_eq!(hands(harness, shown), Hands::Busy);
+            bench.settle();
+
+            let shown = |bench: &Bench| {
+                let view = bench.session().view(window);
+                view.expect("a view").pages()
+            };
+            let until = |bench: &mut Bench, what: &str, done: &dyn Fn(&Bench) -> bool| {
+                let start = Instant::now();
+                while !done(bench) {
+                    bench.settle();
+                    let now = (shown(bench), bench.session().file_status(window));
+                    assert!(start.elapsed() < Duration::from_secs(60), "{what}: {now:?}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            std::fs::write(file.path(), pages(2)).expect("the file is written");
+            until(&mut bench, "the change is told", &|bench| {
+                bench.session().file_status(window) == Some(FileStatus::Changed)
+            });
+            for _ in 0..20 {
+                bench.settle();
+            }
+            assert_eq!(shown(&bench), 3, "it waits");
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            if closes {
+                own.close();
+            } else {
+                own.key(Key::Tab);
+            }
+            until(&mut bench, "the version comes", &|bench| shown(bench) == 2);
         }
     }
 
@@ -1072,6 +1269,7 @@ mod tests {
                 label: plain(shown),
                 run: run(go.settings.clone()),
                 enabled: true,
+                tip: None,
             };
             Some(vec![number, button])
         };

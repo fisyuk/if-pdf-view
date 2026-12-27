@@ -10,7 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use ifpdf_view_commands::Invocation;
+use ifpdf_view_commands::{Invocation, Mods};
 use masonry::accesskit::{Action, Node, Role};
 use masonry::core::keyboard::{Key, NamedKey};
 use masonry::core::{
@@ -29,6 +29,7 @@ use masonry::widgets::{Label, SizedBox};
 use tracing::{Span, trace_span};
 
 use super::icon::CURRENT;
+use crate::keys::mods;
 
 /// The row's height, logical pixels.
 pub(crate) const ROW: f64 = 24.0;
@@ -45,19 +46,42 @@ pub(crate) enum RowAct {
     Hover(bool),
     /// It took the focus.
     Focused,
+    /// An arrow at a row of a tree.
+    Step(Step),
+}
+
+/// What an arrow asks in a tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Down,
+    Up,
+    Right,
+    Left,
 }
 
 /// A click on a row: the button and whether Control was held; by the keyboard or a screen reader a
-/// plain one.
+/// plain one, told from the pointer's by `key`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowClick {
     pub secondary: bool,
     pub control: bool,
     /// The second press of a double click, or a later one.
     pub again: bool,
+    /// The second press of a pair: the second, the fourth.
+    pub even: bool,
+    /// By Enter, Space or a screen reader's press.
+    pub key: bool,
 }
 
 impl RowClick {
+    /// By a key or a screen reader.
+    fn by_key() -> RowClick {
+        RowClick {
+            key: true,
+            ..RowClick::default()
+        }
+    }
+
     /// The press `e` of the left or the right button; none by another.
     fn of(e: &PointerButtonEvent) -> Option<RowClick> {
         let secondary = match e.button {
@@ -69,6 +93,8 @@ impl RowClick {
             secondary,
             control: e.state.modifiers.ctrl(),
             again: !secondary && e.state.count > 1,
+            even: !secondary && e.state.count.is_multiple_of(2),
+            key: false,
         })
     }
 }
@@ -163,6 +189,10 @@ pub(crate) struct InkRow {
     grows: bool,
     /// Whether it takes the focus by Tab, and Enter or Space there is a click.
     keys: bool,
+    /// Whether Tab comes to it: of a tree's rows to one alone.
+    stop: bool,
+    /// Whether it takes the arrows: a tree's row, a late one of a long tree.
+    steps: bool,
     /// Its index in a long list, and whether it is late there: empty, its items to come.
     index: Option<u32>,
     late: bool,
@@ -190,16 +220,19 @@ impl InkRow {
             hovered: false,
             grows: false,
             keys: false,
+            stop: true,
+            steps: false,
             index: None,
             late: false,
         }
     }
 
-    /// An empty row of a long list, its items late.
-    pub(crate) fn late() -> Self {
+    /// An empty row of a long list, its items late; of a `tree`'s the arrows go on from it.
+    pub(crate) fn late(tree: bool) -> Self {
         let empty = NewWidget::new(SizedBox::empty()).erased();
         InkRow {
             late: true,
+            steps: tree,
             ..InkRow::new(empty, false, false, false, None)
         }
     }
@@ -209,10 +242,16 @@ impl InkRow {
         self.index = Some(index);
     }
 
-    /// The row is a stop of Tab: Enter, Space and a screen reader's press do there what a click
-    /// does.
+    /// The row takes the keys: a stop of Tab, Enter, Space and a screen reader's press do there what a
+    /// click does, or in a tree what its row's keys do.
     pub(crate) fn keys(mut self, keys: bool) -> Self {
         self.keys = keys;
+        self
+    }
+
+    /// Whether Tab comes to a row that takes the keys. The toolkit asks once, as the row is added.
+    pub(crate) fn stop(mut self, stop: bool) -> Self {
+        self.stop = stop;
         self
     }
 
@@ -230,6 +269,7 @@ impl InkRow {
 
     /// The row as a tree item of `level` (from 1), expanded or not, for a screen reader.
     pub(crate) fn tree(mut self, tree: Option<(u32, Option<bool>)>) -> Self {
+        self.steps = tree.is_some();
         self.tree = tree;
         self
     }
@@ -239,7 +279,7 @@ impl Widget for InkRow {
     type Action = RowAct;
 
     fn accepts_focus(&self) -> bool {
-        self.keys
+        self.keys && self.stop
     }
 
     fn on_pointer_event(
@@ -271,13 +311,32 @@ impl Widget for InkRow {
     ) {
         // Its own keys alone: a field's in the row bubble to it too. Pressed at the key's release, as
         // a button is.
-        if let TextEvent::Keyboard(key) = event
-            && ctx.is_focus_target()
-            && (matches!(&key.key, Key::Character(c) if c == " ")
-                || key.key == Key::Named(NamedKey::Enter))
+        let TextEvent::Keyboard(key) = event else {
+            return;
+        };
+        // A tree's keys are taken with no modifier alone.
+        let plain = !self.steps || mods(key.modifiers) == Mods::default();
+        if !ctx.is_focus_target() || !plain {
+            return;
+        }
+        let step = match key.key {
+            Key::Named(NamedKey::ArrowDown) => Some(Step::Down),
+            Key::Named(NamedKey::ArrowUp) => Some(Step::Up),
+            Key::Named(NamedKey::ArrowRight) => Some(Step::Right),
+            Key::Named(NamedKey::ArrowLeft) => Some(Step::Left),
+            _ => None,
+        };
+        if let Some(step) = step.filter(|_| self.steps) {
+            // At the press, a held one too; at the tree's end as well, so that nothing scrolls.
+            if key.state.is_down() {
+                ctx.submit_action::<RowAct>(RowAct::Step(step));
+            }
+            ctx.set_handled();
+        } else if matches!(&key.key, Key::Character(c) if c == " ")
+            || key.key == Key::Named(NamedKey::Enter)
         {
             if key.state.is_up() {
-                ctx.submit_action::<RowAct>(RowAct::Click(RowClick::default()));
+                ctx.submit_action::<RowAct>(RowAct::Click(RowClick::by_key()));
             }
             ctx.set_handled();
         }
@@ -290,7 +349,7 @@ impl Widget for InkRow {
         event: &AccessEvent,
     ) {
         if self.keys && event.action == Action::Click && ctx.target() == ctx.widget_id() {
-            ctx.submit_action::<RowAct>(RowAct::Click(RowClick::default()));
+            ctx.submit_action::<RowAct>(RowAct::Click(RowClick::by_key()));
             ctx.set_handled();
         }
     }
@@ -331,7 +390,11 @@ impl Widget for InkRow {
             (Axis::Vertical, _) if self.grows => {
                 let (auto, none) = (LenDef::MaxContent, LayoutSize::NONE);
                 let text = ctx.compute_length(&mut self.child, auto, none, axis, cross_length);
-                ROW.max(text.get() + 2.0 * TEXT_PAD).px()
+                match text.get() {
+                    // A mark or a control of a row's own height needs nothing over and under it.
+                    line if line <= ROW => ROW.px(),
+                    lines => (lines + 2.0 * TEXT_PAD).px(),
+                }
             }
             (Axis::Vertical, _) => ROW.px(),
             (Axis::Horizontal, LenReq::FitContent(space)) => space,
@@ -405,6 +468,8 @@ impl Widget for InkRow {
             node.add_action(Action::Click);
         }
         if let Some((level, expanded)) = self.tree {
+            // The toolkit offers it at the stop of Tab alone.
+            node.add_action(Action::Focus);
             node.set_level(level as usize);
             if let Some(expanded) = expanded {
                 node.set_expanded(expanded);

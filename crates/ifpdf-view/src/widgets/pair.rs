@@ -2,7 +2,8 @@
 //! left, the second to the right edge, or of a close pair [`CLOSE`] after the first and of two
 //! beside each other [`GAP`] after it, the lower of the two at the middle of the other; where the
 //! second would be cut or come nearer than [`GAP`], it stands [`GAP`] under the first, each as wide
-//! as the line.
+//! as the line. A first with a least width gives way down to that before the second goes under it.
+//!
 
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
@@ -24,6 +25,8 @@ pub(crate) struct Pair {
     second: WidgetPod<dyn Widget>,
     /// Where the second stands after the first on one line; `None`: at the right edge.
     after: Option<f64>,
+    /// The width down to which the first gives way on one line, if it does.
+    least: Option<f64>,
 }
 
 /// The widths the two take where nothing cuts them.
@@ -43,6 +46,15 @@ impl Pair {
             first: first.to_pod(),
             second: second.to_pod(),
             after: None,
+            least: None,
+        }
+    }
+
+    /// The first gives way to the second on one line down to `least`, cut there.
+    pub(crate) fn least(self, least: f64) -> Pair {
+        Pair {
+            least: Some(least),
+            ..self
         }
     }
 
@@ -65,6 +77,12 @@ impl Pair {
     /// The least between the two on one line.
     fn gap(&self) -> f64 {
         self.after.unwrap_or(GAP)
+    }
+
+    /// Whether the two, `first` and `second` wide where nothing cuts them, stand on one line of
+    /// `width`.
+    fn one(&self, first: f64, second: f64, width: f64) -> bool {
+        first.min(self.least.unwrap_or(first)) + self.gap() + second <= width
     }
 }
 
@@ -107,7 +125,7 @@ impl Widget for Pair {
             ctx.compute_length(pod, auto, none, axis, cross_length)
                 .get()
         });
-        if first + self.gap() + second <= width {
+        if self.one(first, second, width) {
             a.max(b).px()
         } else {
             (a + GAP + b).px()
@@ -117,7 +135,11 @@ impl Widget for Pair {
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
         let [first, second] = whole!(self, ctx);
         let (gap, after) = (self.gap(), self.after);
-        let one = first + gap + second <= size.width;
+        let one = self.one(first, second, size.width);
+        let first = match one {
+            true => first.min(size.width - gap - second),
+            false => first,
+        };
         let mut y = 0.0;
         for (pod, width, right) in [
             (&mut self.first, first, false),

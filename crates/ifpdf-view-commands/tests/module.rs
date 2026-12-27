@@ -1487,6 +1487,7 @@ fn an_extensions_pages_stand_behind_its_row() {
                     label,
                     run,
                     enabled,
+                    ..
                 } => {
                     assert_eq!(run.id, "app.settings");
                     let tab = run.settings["tab"].as_str().expect("a tab").to_string();

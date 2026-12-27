@@ -1463,6 +1463,8 @@ fn slots(texts: &Texts, item: &Content, out: &mut Vec<Slot>) {
                 run: run.clone(),
                 context: context.clone(),
                 hover: hover.clone(),
+                // Its keys run nothing in this window.
+                tree: None,
             }));
         }
         Content::Field {
@@ -1474,7 +1476,11 @@ fn slots(texts: &Texts, item: &Content, out: &mut Vec<Slot>) {
             };
             out.push(Slot::Field(shown, run.clone(), key.clone()));
         }
-        Content::Button { run, .. } => out.push(Slot::Run(run.clone())),
+        // One with a tooltip is bound twice: its button, and what tells the tooltip.
+        Content::Button { run, tip, .. } => {
+            out.extend(tip.iter().map(|_| Slot::Run(run.clone())));
+            out.push(Slot::Run(run.clone()));
+        }
         Content::Note(note) | Content::Warning(note) => {
             out.push(Slot::Note(content::text(texts, note)));
         }
@@ -3544,6 +3550,7 @@ mod tests {
                     label: words("find"),
                     run: run("find", json!({})),
                     enabled: true,
+                    tip: is("tip").then(|| words("hint")),
                 };
                 let line = C::List(vec![entry("name", "text"), find]);
                 rows.push(setting("named", line, None));
@@ -3583,6 +3590,7 @@ mod tests {
                         label: words("find"),
                         run: run("find", settings),
                         enabled: true,
+                        tip: None,
                     };
                     let open = kept["row"] == row;
                     rows.push(setting("other", if open { field } else { button }, None));
@@ -4344,6 +4352,23 @@ mod tests {
             assert!(beside_dimmed(&bench));
             let second = words(&mut bench, "second.settings");
             assert_eq!(said(&bench, &second), 1, "{second}");
+        }
+
+        /// a button with a tooltip, which is two widgets, keeps its tab in place: another
+        /// control's value changes it alone.
+        #[test]
+        fn a_button_with_a_tip_keeps_its_tab() {
+            let mut bench = shelves(json!({ "tip": true }));
+            let button = control(&bench, "first.find");
+            let on = |bench: &Bench| {
+                let off = run("first.show", json!({ "on": false }));
+                let mut bound = bench.state.bound.iter();
+                bound.any(|(_, bound)| matches!(bound, Bound::Run(run) if *run == off))
+            };
+            assert!(!on(&bench));
+            command(&mut bench, "first.set", json!({ "on": true }));
+            assert!(on(&bench), "the change shows");
+            assert_eq!(control(&bench, "first.find"), button);
         }
 
 

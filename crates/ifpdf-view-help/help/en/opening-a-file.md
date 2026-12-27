@@ -24,7 +24,7 @@ View notices within a few seconds that another program has saved the file of an 
 
 - After a reload you stay on the same page, at the same place and zoom, with the same rotation, mirroring, tool and panels, and each ink keeps its state by its name. If the new version has fewer pages, its last page is shown. Layers stay as you switched them when the file lists the same layers in the same order; otherwise they are as the file sets them.
 - What belongs to the old version is cleared: the measurements of {tool:view.tape} and {tool:view.gauge}, the points of {tool:view.meter} and the frame held on a barcode.
-- With Reload at Once the new version waits while you hold a mouse button, have a menu, a list or the color picker open, or have a value half typed in a field of the document window. After 10 seconds of waiting, a strip says that the file has changed; Reload there shows the new version.
+- With Reload at Once the new version waits while you hold a mouse button, have a menu, a list or the color picker open, or have a value half typed in a field of the document window or of an extension panel's own window. After 10 seconds of waiting, a strip says that the file has changed; Reload there shows the new version.
 - A PDF whose end is missing, such as one cut short, is not reloaded by itself: after a few seconds the strip appears, and Reload opens what is there.
 - If the new version does not open, the strip says "The new version cannot be opened:" and why, and the version you were looking at stays.
 - If you choose Reload while the file is still being written, the status line says "Waiting for the file…", and the new version comes once it is written. {cmd:view.draw.stop} stops a reload or this wait; a change you stopped is not reloaded by itself.

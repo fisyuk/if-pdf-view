@@ -206,6 +206,17 @@ impl<W: Copy + Eq> Windows<W> {
         (self.file_question(session).is_none() && hands(document) == Hands::Off).then_some(session)
     }
 
+    /// Whose hands are on the window `id`: its document's session window, and the
+    /// panel whose own window it is, if it is one's. None of an application window
+    /// and of a question's window.
+    pub(crate) fn hands_of(&self, id: W) -> Option<(SessionId, Option<&'static str>)> {
+        match self.kind(id)? {
+            Kind::Document(session) => Some((session, None)),
+            Kind::Panel(session, panel) => Some((session, Some(panel))),
+            Kind::FileQuestion(_) | Kind::App(_) => None,
+        }
+    }
+
     /// The document window of a session window.
     fn document(&self, session: SessionId) -> Option<W> {
         (self.kinds.iter())

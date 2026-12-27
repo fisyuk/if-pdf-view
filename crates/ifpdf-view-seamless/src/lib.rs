@@ -323,6 +323,7 @@ fn lines(effect: &RepeatEffect) -> Vec<Content> {
                 label: key("repeat-file-box"),
                 run: run(REPEAT_BY, json!({ "frame": box_name(by) })),
                 enabled: true,
+                tip: None,
             }),
         ));
     }

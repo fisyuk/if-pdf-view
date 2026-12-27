@@ -1423,6 +1423,7 @@ fn rows_button(all: bool, rows: usize, out: &mut Vec<Content>) {
             label,
             run: run(OMITTED_ROWS, json!({ "all": !all })),
             enabled: true,
+            tip: None,
         });
     }
 }

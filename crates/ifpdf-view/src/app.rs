@@ -1179,9 +1179,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         let handled = match &event {
             WindowEvent::MouseInput { state, .. } => {
                 if state.is_pressed()
-                    && let Some((_, window)) = self.driver.session_window(handle)
+                    && let Some((_, window, panel)) = self.driver.hands_window(handle)
                 {
-                    self.driver.shell.hands(window, Hands::Pressing);
+                    self.driver.shell.hands(window, panel, Hands::Pressing);
                 }
                 true
             }
@@ -1270,6 +1270,15 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 return;
             }
         }
+        // Whose hands count, before those of this very event are told.
+        if let WindowEvent::Focused(on) = &event
+            && let Some((_, window, panel)) = self.driver.hands_window(handle)
+        {
+            match on {
+                true => self.driver.shell.focus_on(window, panel),
+                false => self.driver.shell.focus_off(window, panel),
+            }
+        }
         // The focus lost ends the lent Hand's hold and a press in progress, before
         // Masonry sees the event: a focused widget may take its own focus change.
         if let WindowEvent::Focused(false) = &event
@@ -1301,7 +1310,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 }
             }
         }
-        if handled && let Some((id, _)) = self.driver.session_window(handle) {
+        if handled && let Some((id, ..)) = self.driver.hands_window(handle) {
             self.signal(event_loop, id, Signal::Hands);
         }
         #[cfg(target_os = "windows")]
@@ -2048,7 +2057,7 @@ impl Driver {
                     left.push((window, leave));
                 }
                 // What a command opened, a menu or the picker, is hands too.
-                if self.shell.hands(window, frame::hands(root, state)) {
+                if self.shell.hands(window, None, frame::hands(root, state)) {
                     send(&self.proxy, id, Signal::Wake);
                 }
                 if let Some(at) = frame::wake(state, Instant::now()) {
@@ -2604,6 +2613,21 @@ impl Driver {
         Some((id, *self.windows.get(&id)?))
     }
 
+    /// The window of a winit window whose hands are told: its document's session
+    /// window, and its panel where it is a panel's own.
+    fn hands_window(
+        &self,
+        handle: HandleId,
+    ) -> Option<(
+        WindowId,
+        ifpdf_view_commands::WindowId,
+        Option<&'static str>,
+    )> {
+        let id = *self.handles.get(&handle)?;
+        let (window, panel) = self.kinds.hands_of(id)?;
+        Some((id, window, panel))
+    }
+
     fn masonry_window(&self, window: ifpdf_view_commands::WindowId) -> Option<WindowId> {
         self.windows
             .iter()
@@ -3143,14 +3167,15 @@ impl Driver {
     }
 
     /// Closes a panel's own window, its place kept for the next; the panel shows in its place again.
-    fn close_panel(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
+    /// Whether a version of the file that waited for the hands on it has come.
+    fn close_panel(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) -> bool {
         let Some(Kind::Panel(window, panel)) = self.kinds.kind(id) else {
-            return;
+            return false;
         };
         if let Some(at) = place::stands(ctx.window(id).handle()) {
             self.panel_places.insert((window, panel), at);
         }
-        self.shell.panel_window_closed(window, panel);
+        let came = self.shell.panel_window_closed(window, panel);
         self.kinds.remove(id);
         self.titles.remove(&id);
         self.panels.remove(&id);
@@ -3161,6 +3186,7 @@ impl Driver {
         #[cfg(target_os = "macos")]
         crate::platform::macos::show_pointer(ctx.window(id).handle(), None);
         ctx.close_window(id);
+        came
     }
 
     /// The windows of the questions about files brought to what the session has of them; one whose
@@ -3298,7 +3324,15 @@ impl Driver {
     /// The panels' own windows brought to what their guests show, their titles too.
     fn refresh_panels(&mut self, ctx: &mut DriverCtx<'_>) {
         for (id, state) in &mut self.panels {
-            let title = crate::panel_window::round(ctx.render_root(*id), state, &mut self.shell);
+            let root = ctx.render_root(*id);
+            let title = crate::panel_window::round(root, state, &mut self.shell);
+            // The round may have closed the picker or made a field anew, with no event of the window.
+            let hands = crate::panel_window::hands(root, state);
+            if let Some((window, panel)) = self.kinds.hands_of(*id)
+                && self.shell.hands(window, panel, hands)
+            {
+                send(&self.proxy, *id, Signal::Wake);
+            }
             if let Some(at) = crate::panel_window::wake(state, Instant::now()) {
                 self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
             }
@@ -3342,8 +3376,8 @@ impl Driver {
         }
         if matches!(self.kinds.kind(id), Some(Kind::Panel(..))) {
             let ran = self.take_typed(id, ctx);
-            self.close_panel(id, ctx);
-            self.wake_after(ran);
+            let came = self.close_panel(id, ctx);
+            self.wake_after(ran || came);
             return;
         }
         if let Some(state) = self.file_questions.get(&id) {
@@ -3368,7 +3402,7 @@ impl Driver {
         let own = (self.windows.get(&id)).map(|window| self.kinds.panels(*window));
         for panel in own.unwrap_or_default() {
             ran |= self.take_typed(panel, ctx);
-            self.close_panel(panel, ctx);
+            ran |= self.close_panel(panel, ctx);
         }
         let closed = self.kinds.remove(id);
         self.frames.remove(&id);
@@ -4457,15 +4491,25 @@ impl AppDriver for Driver {
                 }
                 Signal::Shoot => {}
                 Signal::Hands => {
-                    let (Some(&window), Some(state)) =
-                        (self.windows.get(&id), self.frames.get(&id))
-                    else {
+                    let Some((window, panel)) = self.kinds.hands_of(id) else {
                         return;
                     };
-                    let hands = frame::hands(ctx.render_root(id), state);
+                    let root = ctx.render_root(id);
+                    let hands = match panel {
+                        None => (self.frames.get(&id)).map(|state| frame::hands(root, state)),
+                        Some(_) => (self.panels.get(&id))
+                            .map(|state| crate::panel_window::hands(root, state)),
+                    };
+                    let Some(hands) = hands else {
+                        return;
+                    };
+                    // The question about the file waits for the hands on the document's window alone.
                     let asks = |of| self.shell.session().asks_file(of);
-                    let due = self.kinds.asks_now(self.shell.in_focus(), asks, |_| hands);
-                    if !self.shell.hands(window, hands) && due != Some(window) {
+                    let due = match panel {
+                        None => self.kinds.asks_now(self.shell.in_focus(), asks, |_| hands),
+                        Some(_) => None,
+                    };
+                    if !self.shell.hands(window, panel, hands) && due != Some(window) {
                         return;
                     }
                 }

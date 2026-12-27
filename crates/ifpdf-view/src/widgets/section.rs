@@ -34,7 +34,7 @@ pub(crate) fn title(
     help: &str,
 ) -> (NewWidget<SizedBox>, Option<WidgetId>, WidgetId) {
     // Cut with "…", so a long title keeps the drawer's width.
-    let label = Elided::new(title.to_string());
+    let label = Elided::told(title.to_string());
     let label = NewWidget::new(label).with_props(Padding::left(8.0.px()));
     // In a box of the row's free room, as wide as its text where that fits.
     let label = NewWidget::new(Align::left(label));
@@ -59,9 +59,7 @@ pub(crate) fn title(
     };
     let help = NewWidget::new(IconButton::new(HELP, help, false, 24.0, 16.0).tip(side));
     let help_id = help.id();
-    // Clear of the drawer's scroll bar.
-    let row = row.with_fixed(help).with_fixed_spacer(12.0.px());
-    let row = NewWidget::new(row).with_props(Gap::ZERO);
+    let row = NewWidget::new(row.with_fixed(help)).with_props(Gap::ZERO);
     (
         NewWidget::new(SizedBox::new(row).height(28.0.px())),
         mode_id,
@@ -100,7 +98,7 @@ pub(crate) fn header(
         .cross_axis_alignment(CrossAxisAlignment::Center)
         .with_fixed(fold)
         // Cut with "…" where the panel is narrow, so the header keeps the panel's width.
-        .with(NewWidget::new(Elided::new(title.to_string())), 1.0);
+        .with(NewWidget::new(Elided::told(title.to_string())), 1.0);
     let mut mode_id = None;
     if let Some(mode) = mode {
         let button = NewWidget::new(Button::with_text(mode));

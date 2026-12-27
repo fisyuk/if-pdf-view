@@ -542,6 +542,7 @@ fn curve_notes(press: &Press, curve: &PressCurve) -> Vec<Content> {
                 label: key("flexo-again"),
                 run: run(CURVE, json!({ "path": curve.path })),
                 enabled: true,
+                tip: None,
             },
         ]),
     }
@@ -760,6 +761,7 @@ impl Flexo {
                 label: key("flexo-load"),
                 run: run(CURVE, json!({})),
                 enabled: true,
+                tip: None,
             },
             curve_line(&press, by),
             compensated,

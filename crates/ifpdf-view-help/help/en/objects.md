@@ -12,7 +12,7 @@ The {panel:view.objects} drawer lists the page's Form XObjects (parts kept in th
 1. Open {panel:view.objects} from the left edge. The first line tells the page; the tree appears once the objects are read.
 2. Move the pointer over a row: the box of its object is outlined on the page.
 3. Click a row to select it. Its box stays outlined while {panel:view.objects} is open and the pointer is on no other row, and its properties show under the tree.
-4. Fold or unfold an object's row by its arrow. A group opens at first, unless it is a grid of copies; every other object with objects inside starts folded.
+4. Fold or unfold an object's row by its arrow or by a double click on the row. A group opens at first, unless it is a grid of copies; every other object with objects inside starts folded.
 5. Under the properties, click {cmd:objects.show}: the box of the selected object fills the window.
 6. When a list is longer than 50 rows, click **… and N more** to show it whole.
 
@@ -26,5 +26,6 @@ The {panel:view.objects} drawer lists the page's Form XObjects (parts kept in th
 - Some objects show by a rule over layers. After you switch one of those layers, or while a layer configuration other than the default is picked, such a row is not dimmed.
 - Rows of one list go in reading order, from the top of their boxes to the left, not in painting order.
 - A note under the tree tells what was not read: an object whose data could not be read, a page with too many objects or levels, a text cut short.
+- The tree also works from the keyboard: see {page:the-window}.
 - Reading a big sheet takes a moment and can be stopped with {cmd:view.draw.stop}.
 - Nothing in the document changes. Clicking the page does not select an object: only rows do.

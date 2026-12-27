@@ -473,6 +473,7 @@ impl Surface {
                 label: key("prepare-now"),
                 run: ifpdf_view_commands::Invocation::bare(ifpdf_view_commands::DRAW_STOP.as_str()),
                 enabled: true,
+                tip: None,
             };
             let button = crate::content::build(texts, &now, false, bound);
             let column = Flex::column()

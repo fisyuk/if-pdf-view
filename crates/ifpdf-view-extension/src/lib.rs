@@ -289,7 +289,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 23);
+pub const INTERFACE: (u16, u16) = (0, 24);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1124,10 +1124,14 @@ pub enum Content {
         run: Invocation,
         enabled: bool,
     },
+    /// A button; `tip` (0.24) is shown under a resting pointer whether it is on or off, and a screen
+    /// reader hears it after the label.
     Button {
         label: Text,
         run: Invocation,
         enabled: bool,
+        #[serde(default)]
+        tip: Option<Text>,
     },
     List(Vec<Content>),
     /// View's overview of the window's page, with its frame: a reference, never pixels. View
@@ -1412,6 +1416,10 @@ pub const TREE_NODES_MAX: usize = 1 << 18;
 pub struct TreeItem {
     pub level: u32,
     pub expanded: Option<bool>,
+    /// In a long list ([`Content::Rows`]) the index of the row's parent, less than its own (0.24): the
+    /// Left key goes there, though the parent is far out of view.
+    #[serde(default)]
+    pub parent: Option<u32>,
 }
 
 /// What a row runs as the pointer comes over it and leaves it.

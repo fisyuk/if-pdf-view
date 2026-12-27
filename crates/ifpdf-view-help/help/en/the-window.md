@@ -1,7 +1,7 @@
 ---
 covers: cmd:window.toolbar, cmd:window.side, cmd:window.arrangement.reset, cmd:window.new, cmd:window.front, cmd:window.arrange.side, cmd:window.arrange.stacked
 related: hand-and-magnifier, quality-control, settings
-words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows, restart, reopen windows, Window menu, window list, switch windows, single instance, one instance, held key, key repeat, Control-click, menu keys, arrange windows, side by side, stacked windows, tile windows, compare two documents, display profile, monitor profile, ICC profile, color management, HDR, sRGB preview
+words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows, restart, reopen windows, Window menu, window list, switch windows, single instance, one instance, held key, key repeat, Control-click, menu keys, tooltip, cut text, tree, arrow keys, arrange windows, side by side, stacked windows, tile windows, compare two documents, display profile, monitor profile, ICC profile, color management, HDR, sRGB preview
 ---
 # The Window
 
@@ -74,9 +74,11 @@ On macOS and Windows, View can place the document windows on one display, side b
 - To change the width of a drawer or of the side panel, drag its edge next to the page: the edge follows the pointer and stops at the least and the greatest width. Press {key:Escape} while the mouse button is still held to get the former width back.
 - The arrangement of the panels and their widths is kept between launches.
 - A status line too long for the window ends in "…": rest the pointer on it to read the whole line.
+- In a panel, a line of text, a value, a name in a row or a title cut short with "…" shows whole when the pointer rests on it.
 - The "?" button on a section header, a drawer's title line and, where there is room, the options bar opens its help page.
 - A choice from a list in the side panel, a drawer or the options bar also works from the keyboard. {key:Tab} comes to it; {key:Space}, {key:Enter}, {key:Down} or {key:Up} opens the list; {key:Down} and {key:Up} mark a row, {key:Enter} picks it and {key:Escape} closes the list. {key:Escape} on the closed choice leaves it.
-- A row that a click acts on also works from the keyboard, such as a code in the list of {check:view.barcodes} or a row of {panel:view.messages} that leads to an object: {key:Tab} comes to it, and {key:Enter} or {key:Space} does what a click does. The rows of a tree, as in {panel:view.objects}, do not.
+- A row that a click acts on also works from the keyboard, such as a code in the list of {check:view.barcodes} or a row of {panel:view.messages} that leads to an object: {key:Tab} comes to it, and {key:Enter} or {key:Space} does what a click does.
+- {key:Tab} does not go through a tree, as in {panel:view.layers} and {panel:view.objects}, row by row: it comes to the selected row, else to the first. {key:Down} and {key:Up} move between rows, {key:Right} unfolds a row or goes to the first row inside it, {key:Left} folds it or goes to the row it is in. On an object, {key:Enter} or {key:Space} does what a click does; on a layer, it shows or hides the layer; on a heading in {panel:view.layers}, a layer locked by the file or one that always shows, it folds or unfolds the row.
 - An open list stays inside the window: near the right edge it moves left, and where it does not fit under its field it opens over it if there is more room there, and scrolls if it is still too long.
 - A tool's settings that do not fit into one row of the options bar go on in the next row.
 - While a menu or a field's list is open, the keys it does not use do nothing: nothing runs on the page behind it.

@@ -276,6 +276,7 @@ fn capped<T>(
             settings: json!({ "list": list.name(), "whole": true }),
         },
         enabled: true,
+        tip: None,
     };
     (items.take(TREE_CAP).collect(), Some(more))
 }

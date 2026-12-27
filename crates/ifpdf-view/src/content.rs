@@ -25,15 +25,15 @@
 //! `Graph` a line over two axes with marks to drag, each bound to what it runs, set in place.
 //! `Pick` a choice of one from a list that a click opens;
 //! `Colors` with a control before the squares. a
-//! `Toggle`'s short form in a bar, the checkbox alone, and a `Button`'s, the `short` attribute of
-//! its label's message ([`Bare`]).
+//! `Toggle`'s short form in a bar, the checkbox alone ([`Bare`]). a `Button` with a tooltip in
+//! the same wrapper.
 
 use std::sync::Arc;
 
 use ifpdf_view_commands::{
     BrailleCell, CellLook, CommandId, Content, EntryRow, EntryTabs, Fact, Icon, Invocation,
     Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NOTE_FIELD, PAGE_GO, PickOption,
-    SettingNote, Takes, Text, TextKey, Texts, TreeNode, Units, ZOOM_IN, ZOOM_OUT,
+    SettingNote, Takes, Text, TextKey, Texts, TreeItem, TreeNode, Units, ZOOM_IN, ZOOM_OUT,
 };
 use ifpdf_view_extension::Level;
 use masonry::TextAlign;
@@ -48,11 +48,16 @@ use masonry::kurbo::{Axis, Point, Rect, Size};
 use masonry::layout::{AsUnit, Dim, LayoutSize, LenDef, LenReq, Length};
 use masonry::parley::{OverflowWrap, StyleProperty};
 use masonry::properties::types::{CrossAxisAlignment, MainAxisAlignment};
-use masonry::properties::{Background, ContentColor, Dimensions, Gap, LineBreaking, Padding};
-use masonry::theme::{DISABLED_TEXT_COLOR, ZYNC_800};
-use masonry::widgets::{Align, Button, Checkbox, CheckboxToggled, Flex, Label, SizedBox};
+use masonry::properties::{
+    Background, BorderColor, ContentColor, Dimensions, Gap, LineBreaking, Padding,
+};
+use masonry::theme::{DISABLED_TEXT_COLOR, ZYNC_500, ZYNC_700, ZYNC_800};
+use masonry::widgets::{
+    Align, Button, ButtonPress, Checkbox, CheckboxToggled, Flex, Label, SizedBox,
+};
 use tracing::{Span, trace_span};
 
+use crate::shell::Input;
 use crate::widgets::amount::{Amount, Typed, number, signed};
 use crate::widgets::choice::{Choice, Fill};
 use crate::widgets::detail::{Detail, Lines};
@@ -61,7 +66,9 @@ use crate::widgets::explain::{Explain, Explained};
 use crate::widgets::graph::GraphView;
 use crate::widgets::icon::INK;
 use crate::widgets::icon::IconButton;
-use crate::widgets::ink_row::{Cells, FactRow, Facts, InkRow, Meter, Rule, UnderRow};
+use crate::widgets::ink_row::{
+    Cells, FactRow, Facts, InkRow, Meter, RowClick, Rule, Step, UnderRow,
+};
 use crate::widgets::link::Link;
 use crate::widgets::mark::KindMark;
 use crate::widgets::menu_bar::Row;
@@ -116,6 +123,8 @@ pub(crate) enum Bound {
         context: Option<Invocation>,
         /// What the row runs as the pointer comes onto it and goes off it.
         hover: Option<ifpdf_view_commands::Hover>,
+        /// Of a tree's row, what its keys go by.
+        tree: Option<Branch>,
     },
     /// A clickable swatch: its run, or for `ink.picker` the Window's color picker.
     Swatch(Invocation),
@@ -195,6 +204,175 @@ pub(crate) enum Bound {
     /// A choice, its chosen option set in place; its segments are bound to their
     /// options' invocations.
     Choice,
+}
+
+/// A row of a tree as its keys need it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Branch {
+    level: u32,
+    /// Whether it is open; none of a leaf.
+    open: Option<bool>,
+    /// The index of its parent in a long list, where it is given.
+    parent: Option<u32>,
+    /// What its triangle runs, and its eye where that is on.
+    fold: Option<Invocation>,
+    eye: Option<Invocation>,
+}
+
+impl Branch {
+    /// Whether the row opens and closes.
+    #[cfg(test)]
+    pub(crate) fn opens(&self) -> bool {
+        self.fold.is_some()
+    }
+
+    /// Of the row of `items` that is `tree`.
+    fn of(tree: TreeItem, items: &[Content]) -> Branch {
+        let fold = |item: &Content| match item {
+            Content::Fold { run, .. } => run.clone(),
+            _ => None,
+        };
+        let eye = |item: &Content| match item {
+            Content::Eye { run, enabled, .. } => enabled.then(|| run.clone()),
+            _ => None,
+        };
+        Branch {
+            level: tree.level,
+            open: tree.expanded,
+            parent: tree.parent,
+            fold: items.iter().find_map(fold),
+            eye: items.iter().find_map(eye),
+        }
+    }
+}
+
+/// What stands at an index of a tree's list.
+pub(crate) enum Beside<'a> {
+    Branch(&'a Branch),
+    /// A late row of a long list.
+    Late,
+    /// A row of no tree.
+    Other,
+}
+
+/// Where an arrow leads, or what it runs.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Stepped {
+    /// To the row at this index.
+    To(u32),
+    /// A triangle's: the row opens or closes.
+    Fold(Invocation),
+}
+
+/// What an arrow at the row `at` does, `rows` telling what stands at an index of
+/// its list, none past its ends. In a `long` list a row's own parent goes before one looked for.
+pub(crate) fn step<'a>(
+    step: Step,
+    at: u32,
+    long: bool,
+    rows: impl Fn(u32) -> Option<Beside<'a>>,
+) -> Option<Stepped> {
+    let goes = |to: u32| {
+        let there = matches!(rows(to)?, Beside::Branch(_) | Beside::Late);
+        there.then_some(Stepped::To(to))
+    };
+    let own = match (step, rows(at)?) {
+        (Step::Down, _) => return goes(at.checked_add(1)?),
+        (Step::Up, _) => return goes(at.checked_sub(1)?),
+        (_, Beside::Branch(own)) => own,
+        _ => return None,
+    };
+    let fold = |open: bool| own.fold.clone().filter(|_| own.open == Some(open));
+    if step == Step::Right {
+        if let Some(run) = fold(false) {
+            return Some(Stepped::Fold(run));
+        }
+        let child = at.checked_add(1).filter(|_| own.open == Some(true))?;
+        let below = match rows(child)? {
+            Beside::Branch(row) => row.level > own.level,
+            Beside::Late => true,
+            Beside::Other => false,
+        };
+        return below.then_some(Stepped::To(child));
+    }
+    if let Some(run) = fold(true) {
+        return Some(Stepped::Fold(run));
+    }
+    if let Some(parent) = own.parent.filter(|parent| long && *parent < at) {
+        return Some(Stepped::To(parent));
+    }
+    let above = (0..at).rev().map_while(|index| match rows(index) {
+        Some(Beside::Branch(row)) => Some((index, row)),
+        _ => None,
+    });
+    let mut parents = above.filter(|(_, row)| row.level < own.level);
+    parents.next().map(|(index, _)| Stepped::To(index))
+}
+
+/// The same in a list whose rows are all among `bound`, in its order: the row to go to by its widget.
+pub(crate) fn step_among(
+    bound: &[(WidgetId, &Bound)],
+    at: WidgetId,
+    act: Step,
+) -> Option<Result<WidgetId, Invocation>> {
+    let rows = bound.iter().filter_map(|(id, bound)| match bound {
+        Bound::Row { tree, .. } => Some((*id, tree.as_ref())),
+        _ => None,
+    });
+    let rows: Vec<(WidgetId, Option<&Branch>)> = rows.collect();
+    let own = rows.iter().position(|(id, _)| *id == at)?;
+    let beside = |index: u32| {
+        (rows.get(index as usize)).map(|(_, row)| row.map_or(Beside::Other, Beside::Branch))
+    };
+    match step(act, u32::try_from(own).ok()?, false, beside)? {
+        Stepped::To(index) => rows.get(index as usize).map(|(id, _)| Ok(*id)),
+        Stepped::Fold(run) => Some(Err(run)),
+    }
+}
+
+/// What a left click on a row, or Enter or Space there, asks. In a tree
+/// a key on a row with no command presses the first of its own controls that is on, and a double
+/// click opens or closes a row with a triangle.
+pub(crate) fn clicked(
+    click: RowClick,
+    run: Option<Invocation>,
+    tree: Option<Branch>,
+) -> Option<Input> {
+    let (eye, fold) = tree.map(|tree| (tree.eye, tree.fold)).unwrap_or_default();
+    if click.key {
+        return run.or(eye).or(fold).map(Input::Run);
+    }
+    if !click.again {
+        return run.map(Input::Run);
+    }
+    let even = click.even;
+    (run.is_some() || fold.is_some()).then_some(Input::Again { run, fold, even })
+}
+
+/// What a row that takes the keys is known by as its list is made anew: its command,
+/// its right click's, and whether it is of a tree. Not its triangle's, which changes with the fold.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RowKey {
+    pub run: Option<Invocation>,
+    pub context: Option<Invocation>,
+    tree: bool,
+}
+
+impl RowKey {
+    pub(crate) fn of(bound: &Bound) -> Option<RowKey> {
+        let Bound::Row {
+            run, context, tree, ..
+        } = bound
+        else {
+            return None;
+        };
+        let tree = tree.is_some();
+        (tree || run.is_some()).then(|| RowKey {
+            run: run.clone(),
+            context: context.clone(),
+            tree,
+        })
+    }
 }
 
 impl Bound {
@@ -466,11 +644,14 @@ pub(crate) fn short(
         bound.push((check.id(), Bound::Run(run.clone())));
         let bare = Bare {
             inner: check.erased().to_pod(),
-            name,
+            says: name,
+            side: Side::Under,
             on: *on,
             click: |on| CheckboxToggled(!on),
             square: true,
             enabled: *enabled,
+            look: Look::default(),
+            drawn: (false, false),
         };
         let bare = NewWidget::new(bare);
         bound.push((bare.id(), Bound::Run(run.clone())));
@@ -803,13 +984,23 @@ pub(crate) fn long_row(
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
     let mut row = match &made.row {
-        Some(row) => build(texts, row, false, bound),
+        Some(row) => {
+            let mut row = row.clone();
+            if let Content::Row {
+                tree: Some(tree), ..
+            } = &mut row
+            {
+                tree.stop = made.stop;
+            }
+            build(texts, &row, false, bound)
+        }
         None => {
-            let row = NewWidget::new(InkRow::late().keys(made.stop));
+            let row = NewWidget::new(InkRow::late(made.tree).keys(made.stop));
             let nothing = Bound::Row {
                 run: None,
                 context: None,
                 hover: None,
+                tree: None,
             };
             bound.push((row.id(), nothing));
             row.erased()
@@ -849,14 +1040,14 @@ pub(crate) fn build(
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
     match content {
-        Content::Label(label) => NewWidget::new(Elided::new(text(texts, label))).erased(),
+        Content::Label(label) => NewWidget::new(Elided::told(text(texts, label))).erased(),
         // The spacers are the gaps (the toolkit's default gap is not added), so the Pages
         // drawer's rows fit its 240 pixels.
         Content::Value { label, value } => NewWidget::new(
             Flex::row()
                 .with_fixed(NewWidget::new(Label::new(text(texts, label))))
                 .with_fixed_spacer(12.0.px())
-                .with(NewWidget::new(Elided::new(text(texts, value))), 1.0),
+                .with(NewWidget::new(Elided::told(text(texts, value))), 1.0),
         )
         .with_props(Gap::ZERO)
         .erased(),
@@ -864,9 +1055,16 @@ pub(crate) fn build(
             label,
             run,
             enabled,
+            tip,
         } => {
-            let label = NewWidget::new(Label::new(text(texts, label)));
-            button(label, *enabled, run, bound)
+            let side = if row { Side::Under } else { Side::Above };
+            let press = Press::new(texts, label, run, *enabled, tip.as_ref());
+            button(
+                press,
+                (TextAlign::Start, LineBreaking::Overflow),
+                side,
+                bound,
+            )
         }
         Content::Toggle {
             label,
@@ -1116,10 +1314,15 @@ pub(crate) fn build(
                 ) if said == label => Some((text(texts, label), picked(texts, options, *chosen))),
                 _ => None,
             };
-            let first = build(texts, first, false, bound);
+            let first = build(texts, first, row && button, bound);
             let second = match named {
                 Some((name, shown)) => pick_field(&name, shown, bound),
-                None => build(texts, second, false, bound),
+                None => build(
+                    texts,
+                    second,
+                    row && matches!(**second, Content::Button { .. }),
+                    bound,
+                ),
             };
             let pair = Pair::new(first, second);
             NewWidget::new(if button { pair.close() } else { pair }).erased()
@@ -1234,7 +1437,9 @@ pub(crate) fn build(
                 Flex::column().cross_axis_alignment(CrossAxisAlignment::Start)
             };
             for item in items {
-                list = list.with_fixed(build(texts, item, false, bound));
+                // Of an item only a button asks where it stands: for the side of its tooltip.
+                let bar = row && matches!(item, Content::Button { .. });
+                list = list.with_fixed(build(texts, item, bar, bound));
                 if row {
                     list = list.with_fixed_spacer(12.0.px());
                 }
@@ -1436,6 +1641,7 @@ pub(crate) fn build(
                     run: Some(run.clone()),
                     context: None,
                     hover: None,
+                    tree: None,
                 },
             ));
             under.erased()
@@ -1531,17 +1737,19 @@ pub(crate) fn build(
         } => {
             let square = NewWidget::new(Swatch::of(colors, true));
             bound.push((square.id(), Bound::Swatch(run.clone())));
+            // The row's tooltip is its name's: the toolkit never asks the row.
+            let tip = Some(text(texts, tooltip));
             // The eye's 24 empty and the 4 after it: the swatch stands where an ink row's does.
             let line = Flex::row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .with_fixed_spacer(28.0.px())
-                .with(swatch(square, text(texts, label), 8.0, None), 1.0);
+                .with(swatch(square, text(texts, label), 8.0, tip.clone()), 1.0);
             let row = NewWidget::new(InkRow::new(
                 NewWidget::new(line).with_props(Gap::ZERO).erased(),
                 false,
                 false,
                 true,
-                Some(text(texts, tooltip)),
+                tip,
             ));
             bound.push((
                 row.id(),
@@ -1549,6 +1757,7 @@ pub(crate) fn build(
                     run: None,
                     context: None,
                     hover: None,
+                    tree: None,
                 },
             ));
             row.erased()
@@ -1613,8 +1822,15 @@ pub(crate) fn build(
                 ] => Some(text(texts, label)),
                 _ => None,
             };
+            // The words after a row's name, which go under it where they leave it too little.
+            //
+            let name = (items.iter()).position(|item| matches!(item, Content::Label(_)));
+            let words = (name.filter(|_| tree.is_none()))
+                .and_then(|at| items.get(at + 1..))
+                .filter(|words| !words.is_empty())
+                .filter(|words| words.iter().all(|item| matches!(item, Content::Note(_))));
             let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
-            let apart = items.len() - usize::from(second.is_some());
+            let apart = items.len() - usize::from(second.is_some()) - words.map_or(0, <[_]>::len);
             for (index, item) in items.iter().take(apart).enumerate() {
                 if index > 0 {
                     line = line.with_fixed_spacer(4.0.px());
@@ -1637,13 +1853,14 @@ pub(crate) fn build(
                         label,
                         run,
                         enabled,
-                    } if owner.is_some() => {
-                        let shown = text(texts, label);
+                        tip,
+                    } if let Some(owner) = &owner => {
+                        let press = Press::new(texts, label, run, *enabled, tip.as_ref());
                         // Whose settings it opens, for a screen reader: many rows have one alike.
-                        let said = (owner.as_ref()).map(|owner| format!("{shown}, {owner}"));
-                        let (button, id) = low_button(shown, said.unwrap_or_default(), *enabled);
-                        bound.push((id, Bound::Run(run.clone())));
-                        line.with_fixed(button)
+                        let said = press.said(Some(owner));
+                        let button = low_face(press.shown.clone(), said, *enabled);
+                        let button = tipped(button, press, Side::Above, bound);
+                        line.with_fixed(NewWidget::new(SizedBox::new(button).height(24.0.px())))
                     }
                     // A first empty mark stands for a missing eye, before a switch for a
                     // missing icon, so that the switches of a list stand in one column.
@@ -1673,17 +1890,21 @@ pub(crate) fn build(
                         line.with(NewWidget::new(says).with_props(LineBreaking::WordWrap), 1.0)
                     }
                     // The row's tooltip is its label's too, as with a swatch; where the label
-                    // ends with it, it only repeats the label and shows while that is cut.
-                    //
+                    // ends with it, it only repeats the label and shows while that is cut,
+                    // as the label does where the row has none.
                     Content::Label(label) => {
                         let label = text(texts, label);
-                        let repeats = (tooltip.as_ref()).is_some_and(|tip| label.ends_with(tip));
-                        let label = if repeats {
-                            Elided::told(label)
-                        } else {
-                            Elided::new(label).tip(tooltip.clone())
+                        let more = tooltip.clone().filter(|tip| !label.ends_with(tip));
+                        let label = NewWidget::new(cut(label, more)).erased();
+                        let named = match words {
+                            Some(words) => {
+                                let words = notes_line(texts, words);
+                                let pair = Pair::new(label, words).least(NAME_LEAST);
+                                NewWidget::new(pair).erased()
+                            }
+                            None => label,
                         };
-                        line.with(NewWidget::new(label), 1.0)
+                        line.with(named, 1.0)
                     }
                     Content::Middle(_) | Content::Count { .. } => {
                         line.with(build(texts, item, false, bound), 1.0)
@@ -1718,9 +1939,9 @@ pub(crate) fn build(
                 )
                 .tree(tree.map(|tree| (tree.level, tree.expanded)))
                 .hover(hover.is_some())
-                .grows(says.is_some() || button)
-                // A tree waits for the keys that fold it too.
-                .keys(run.is_some() && tree.is_none()),
+                .grows(says.is_some() || button || words.is_some())
+                .keys(run.is_some() || tree.is_some())
+                .stop(tree.is_none_or(|tree| tree.stop)),
             );
             bound.push((
                 row.id(),
@@ -1728,6 +1949,7 @@ pub(crate) fn build(
                     run: run.clone(),
                     context: context.clone(),
                     hover: hover.clone(),
+                    tree: tree.map(|tree| Branch::of(tree, items)),
                 },
             ));
             row.erased()
@@ -1801,22 +2023,43 @@ pub(crate) fn low_button(
     said: String,
     enabled: bool,
 ) -> (NewWidget<SizedBox>, WidgetId) {
-    let label = Label::new(shown).accessibility_hidden(true);
-    let label = NewWidget::new(label).with_props(LineBreaking::Clip);
+    let button = low_face(shown, said, enabled);
+    let id = button.id();
+    let button = NewWidget::new(SizedBox::new(button).height(24.0.px()));
+    (button, id)
+}
+
+/// The button of [`low_button`] itself.
+fn low_face(shown: String, said: String, enabled: bool) -> NewWidget<Button> {
+    let label = said_as(Label::new(shown), LineBreaking::Clip, said, enabled);
+    let button = NewWidget::new(Button::new(label));
+    off(
+        button.with_props(Padding::from_vh(0.0.px(), 8.0.px())),
+        enabled,
+    )
+}
+
+/// `button` disabled where it is not `enabled`: its text dims; the toolkit's own black would stand
+/// out more than the enabled.
+fn off(button: NewWidget<Button>, enabled: bool) -> NewWidget<Button> {
+    match enabled {
+        true => button,
+        false => button
+            .disabled(true)
+            .with_props(Background::Color(ZYNC_800)),
+    }
+}
+
+/// The `label` of a button which a screen reader hears as `said`; dimmed here where the button is
+/// not `enabled`.
+fn said_as(label: Label, breaking: LineBreaking, said: String, enabled: bool) -> NewWidget<Said> {
+    let label = NewWidget::new(label.accessibility_hidden(true)).with_props(breaking);
     let label = match enabled {
         true => label,
         false => label.with_props(ContentColor::new(DISABLED_TEXT_COLOR)),
     };
     let label = label.to_pod();
-    let mut button = NewWidget::new(Button::new(NewWidget::new(Said { label, said })))
-        .with_props(Padding::from_vh(0.0.px(), 8.0.px()))
-        .disabled(!enabled);
-    if !enabled {
-        button = button.with_props(Background::Color(ZYNC_800));
-    }
-    let id = button.id();
-    let button = NewWidget::new(SizedBox::new(button).height(24.0.px()));
-    (button, id)
+    NewWidget::new(Said { label, said })
 }
 
 /// A text a screen reader hears as `said`: a button is named by what it holds.
@@ -1869,31 +2112,147 @@ impl Widget for Said {
     }
 }
 
-fn button(
-    label: NewWidget<Label>,
+/// What a [`Content::Button`] is, its texts in the interface's language.
+pub(crate) struct Press<'a> {
+    shown: String,
+    run: &'a Invocation,
     enabled: bool,
-    run: &Invocation,
+    tip: Option<String>,
+}
+
+impl<'a> Press<'a> {
+    pub(crate) fn new(
+        texts: &Texts,
+        label: &Text,
+        run: &'a Invocation,
+        enabled: bool,
+        tip: Option<&Text>,
+    ) -> Press<'a> {
+        Press {
+            shown: text(texts, label),
+            run,
+            enabled,
+            tip: tip.map(|tip| text(texts, tip)),
+        }
+    }
+
+    /// Its name for a screen reader: its words, whose it is where that is said, its tooltip.
+    fn said(&self, owner: Option<&String>) -> String {
+        let parts = [Some(&self.shown), owner, self.tip.as_ref()];
+        let parts: Vec<&str> = parts.into_iter().flatten().map(String::as_str).collect();
+        parts.join(", ")
+    }
+}
+
+/// A text button, its words laid as asked, its tooltip on its `side`.
+fn button(
+    press: Press<'_>,
+    (align, breaking): (TextAlign, LineBreaking),
+    side: Side,
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
-    let mut button = NewWidget::new(Button::new(label)).disabled(!enabled);
-    if !enabled {
-        // The text dims; the toolkit's own black would stand out more than the enabled.
-        button = button.with_props(Background::Color(ZYNC_800));
-    }
-    bound.push((button.id(), Bound::Run(run.clone())));
-    button.erased()
+    let label = Label::new(press.shown.clone()).with_text_alignment(align);
+    let button = match press.tip {
+        None => Button::new(NewWidget::new(label).with_props(breaking)),
+        Some(_) => Button::new(said_as(label, breaking, press.said(None), press.enabled)),
+    };
+    let button = off(NewWidget::new(button), press.enabled);
+    tipped(button, press, side, bound)
+}
+
+/// The `button` of `press`, bound to what it runs; one with a tooltip in a [`Bare`], for the toolkit
+/// gives a tooltip only to the widget under the pointer, and none to a disabled one.
+/// Both are bound then, the button first: a click comes from the `Bare`, the keys and a screen
+/// reader's press from the button, and a focus found again goes to it.
+fn tipped(
+    button: NewWidget<Button>,
+    press: Press<'_>,
+    side: Side,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    bound.push((button.id(), Bound::Run(press.run.clone())));
+    let Some(tip) = press.tip else {
+        return button.erased();
+    };
+    let bare = Bare {
+        inner: button.erased().to_pod(),
+        says: tip,
+        side,
+        on: false,
+        click: |_| ButtonPress {
+            button: Some(PointerButton::Primary),
+        },
+        square: false,
+        enabled: press.enabled,
+        look: Look::default(),
+        drawn: (false, false),
+    };
+    let bare = NewWidget::new(bare);
+    bound.push((bare.id(), Bound::Run(press.run.clone())));
+    bare.erased()
 }
 
 /// A button on a line of its own, its text on more lines where the place is narrower.
 pub(crate) fn wrapped_button(
-    label: &str,
-    enabled: bool,
-    run: &Invocation,
+    press: Press<'_>,
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
-    let label = Label::new(label).with_text_alignment(TextAlign::Center);
-    let label = NewWidget::new(label).with_props(LineBreaking::WordWrap);
-    button(label, enabled, run, bound)
+    let words = (TextAlign::Center, LineBreaking::WordWrap);
+    let button = button(press, words, Side::Above, bound).to_pod();
+    NewWidget::new(Filling { button }).erased()
+}
+
+/// A button whose words take more than one line is as wide as its place, not as the longest of the
+/// lines; one whose words fit on a line keeps its own width.
+struct Filling {
+    button: WidgetPod<dyn Widget>,
+}
+
+impl Widget for Filling {
+    type Action = NoAction;
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.button);
+    }
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        cross_length: Option<Length>,
+    ) -> Length {
+        let none = LayoutSize::NONE;
+        if let (Axis::Horizontal, LenReq::FitContent(space)) = (axis, len_req) {
+            let one = LenDef::MaxContent;
+            let one = ctx.compute_length(&mut self.button, one, none, axis, cross_length);
+            return Length::px(one.get().min(space.get()));
+        }
+        ctx.compute_length(&mut self.button, len_req.into(), none, axis, cross_length)
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        ctx.run_layout(&mut self.button, size);
+        ctx.place_child(&mut self.button, Point::ORIGIN);
+        ctx.derive_baselines(&self.button);
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::GenericContainer
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.button.id()])
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("Filling", id = id.trace())
+    }
 }
 
 /// A checkbox with its text, broken as `breaking` says, bound to `run`; `on`, and `enabled`: not,
@@ -1946,6 +2305,39 @@ fn wrapped(texts: &Texts, shown: &Text, color: masonry::peniko::Color) -> NewWid
         .with_props((LineBreaking::WordWrap, ContentColor::new(color)))
 }
 
+/// The least of a row's name the words after it leave it on its line, or its
+/// whole width if that is less.
+const NAME_LEAST: f64 = 32.0;
+
+/// The words after a row's name on a line of their own, the last cut where the line ends.
+fn notes_line(texts: &Texts, words: &[Content]) -> NewWidget<dyn Widget> {
+    let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+    for (index, item) in words.iter().enumerate() {
+        if index > 0 {
+            line = line.with_fixed_spacer(4.0.px());
+        }
+        let Content::Note(note) = item else {
+            continue;
+        };
+        let word = Elided::told(text(texts, note)).color(SECONDARY);
+        line = if index + 1 == words.len() {
+            line.with(NewWidget::new(word), 1.0)
+        } else {
+            line.with_fixed(NewWidget::new(word))
+        };
+    }
+    NewWidget::new(line).with_props(Gap::ZERO).erased()
+}
+
+/// A text of one line, cut with "…": under a resting pointer it shows `tip`, or with none its own
+/// whole text while it is cut.
+fn cut(label: String, tip: Option<String>) -> Elided {
+    match tip {
+        None => Elided::told(label),
+        tip => Elided::new(label).tip(tip),
+    }
+}
+
 /// A swatch's square, `gap` pixels, then its label, cut with "…", with the label's tooltip.
 fn swatch(
     square: NewWidget<Swatch>,
@@ -1958,7 +2350,7 @@ fn swatch(
             .cross_axis_alignment(CrossAxisAlignment::Center)
             .with_fixed(square)
             .with_fixed_spacer(gap.px())
-            .with(NewWidget::new(Elided::new(label).tip(tip)), 1.0),
+            .with(NewWidget::new(cut(label, tip)), 1.0),
     )
     .with_props(Gap::ZERO)
     .erased()
@@ -2307,20 +2699,63 @@ fn wrap(widget: NewWidget<dyn Widget>) -> Flex {
         .with_fixed(widget)
 }
 
-/// A bar's item in a short form with its whole name as the tooltip under it:
-/// a `Toggle`'s checkbox alone, or a `Button` with its short text; the name the
-/// inner control's for a screen reader (in a label laid in no width). The pointer is this
-/// widget's, for the toolkit gives a tooltip only to the widget under the pointer: a click submits
-/// `click` of `on` (a checkbox's state), bound as the control is; the focus, the keys and a screen
-/// reader's click are the control's own.
+/// A control with a tooltip on its side: a bar's `Toggle` in its short form, the checkbox alone, its
+/// whole name under it,
+/// and a `Button` with a tooltip ([`tipped`]). The pointer is this widget's,
+/// for the toolkit gives a tooltip only to the widget under the pointer: a click submits `click` of
+/// `on` (a checkbox's state), bound as the control is, and the control has the toolkit's look under
+/// it by [`Bare::look`]; the focus, the keys and a screen reader's click are the control's own.
 pub(crate) struct Bare<A> {
     inner: WidgetPod<dyn Widget>,
-    name: String,
+    says: String,
+    side: Side,
     on: bool,
     click: fn(bool) -> A,
     /// The checkbox's box, square, in the place of the inner control's own size.
     square: bool,
     enabled: bool,
+    look: Look,
+    /// Whether the border and the ground of a control under the pointer are set on it.
+    drawn: (bool, bool),
+}
+
+/// What the look of a [`Bare`]'s control goes by.
+#[derive(Clone, Copy, Default)]
+struct Look {
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+}
+
+impl<A> Bare<A> {
+    /// Gives the control the toolkit's look of one under the pointer and pressed (`masonry::theme`,
+    /// Button and Checkbox), and takes it back. A property set on a widget stands over the theme's:
+    /// over the border of the focus too, so one with the focus has none set.
+    fn look(&mut self, ctx: &mut UpdateCtx<'_>) {
+        let Look {
+            hovered,
+            pressed,
+            focused,
+        } = self.look;
+        let now = (hovered && !focused, pressed);
+        if !self.enabled || now == self.drawn {
+            return;
+        }
+        self.drawn = now;
+        let (border, ground) = now;
+        ctx.mutate_child_later(&mut self.inner, move |mut inner| {
+            if border {
+                inner.insert_prop(BorderColor { color: ZYNC_500 });
+            } else {
+                inner.remove_prop::<BorderColor>();
+            }
+            if ground {
+                inner.insert_prop(Background::Color(ZYNC_700));
+            } else {
+                inner.remove_prop::<Background>();
+            }
+        });
+    }
 }
 
 impl<A: Send + std::fmt::Debug + 'static> Widget for Bare<A> {
@@ -2356,9 +2791,16 @@ impl<A: Send + std::fmt::Debug + 'static> Widget for Bare<A> {
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
-        if let Update::TooltipRequested(_) = event {
-            tip::show_beside(ctx, &self.name, Side::Under, ctx.content_box());
+        match event {
+            Update::TooltipRequested(_) => {
+                return tip::show_beside(ctx, &self.says, self.side, ctx.content_box());
+            }
+            Update::HoveredChanged(on) => self.look.hovered = *on,
+            Update::ActiveChanged(on) => self.look.pressed = *on,
+            Update::ChildFocusChanged(on) => self.look.focused = *on,
+            _ => return,
         }
+        self.look(ctx);
     }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
@@ -2384,9 +2826,13 @@ impl<A: Send + std::fmt::Debug + 'static> Widget for Bare<A> {
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
         ctx.run_layout(&mut self.inner, size);
         ctx.place_child(&mut self.inner, Point::ORIGIN);
-        // The label past the box is not seen; the focus ring around the box is (3 = its 2 out and
-        // its width's half).
-        ctx.set_clip_path(size.to_rect().inflate(3.0, 3.0));
+        if self.square {
+            // The label past the box is not seen; the focus ring around the box is (3 = its 2 out
+            // and its width's half).
+            ctx.set_clip_path(size.to_rect().inflate(3.0, 3.0));
+        } else {
+            ctx.derive_baselines(&self.inner);
+        }
     }
 
     fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
