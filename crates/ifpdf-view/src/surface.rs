@@ -23,8 +23,8 @@ use ifpdf_view_commands::timing::Paint;
 use ifpdf_view_commands::units::in_unit;
 use ifpdf_view_commands::{
     BOX_COLORS, Button, Content, DEEPER_SIDE, DeeperShown, Icon, Mark, Mods, Orientation,
-    PointerKind, Popup, Reticle, Shape, Sign, Space, Style, SurfacePoint, Tag, Text, Texts, Units,
-    box_sizes,
+    PageSheet, PointerKind, Popup, Reticle, Shape, Sign, Space, Style, SurfacePoint, Tag, Text,
+    Texts, Units, box_sizes,
 };
 use ifpdf_view_drawing::{
     PageBoxes, Region, ShownRect, TILE_SIDE, ViewImage, tile_cells, tile_region,
@@ -154,14 +154,16 @@ const PIECE_BYTES: u64 = 4 * SLOT as u64 * SLOT as u64;
 /// differs, a field added here included. `paint` reads the view through it alone.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Painted {
-    /// The view's ppi.
+    /// The view's ppi, and the page's sheet at it.
     ppi: u32,
+    sheet: Option<PageSheet>,
     /// The page is of lines alone.
     lines: bool,
     scale: f64,
     origin: [f64; 2],
     orientation: Orientation,
     page: Option<[f64; 2]>,
+    paper: [u8; 3],
     /// The page's frame with its copies while it is repeated, points from the page's top left, and
     /// the color of the seam lines while shown.
     stage: Option<[f64; 4]>,
@@ -198,6 +200,28 @@ impl Painted {
             Rect::new(left, top, right, bottom)
         })
     }
+
+    /// The sides of the page's sheet in points: of `sheet` at `ppi`, else the page's own.
+    fn sides(&self, sheet: Option<PageSheet>, ppi: u32) -> Option<[f64; 2]> {
+        let per = 72.0 / f64::from(ppi);
+        let sheet = sheet.filter(|_| ppi > 0).map(|sheet| sheet.sides);
+        sheet
+            .map(|(width, height)| [f64::from(width) * per, f64::from(height) * per])
+            .or(self.page)
+    }
+
+    /// The map of the page's points to the surface: of the paper, the boxes, the marks and their
+    /// labels. All of them stand by the present sheet, whatever picture is on top, so nothing moves
+    /// when the tiles come.
+    fn map(&self, placement: &Placement) -> Option<Affine> {
+        self.sides(self.sheet, self.ppi)
+            .map(|sides| placement.page(sides))
+    }
+
+    /// The placement on a surface not yet painted, at `display` device pixels per logical pixel.
+    fn laid(&self, display: f64) -> Placement {
+        Placement::new(self.origin, self.scale, self.orientation, [0.0; 2], display)
+    }
 }
 
 /// The document surface widget; its children are the box the tool keeps and the box
@@ -230,6 +254,8 @@ pub(crate) struct Surface {
     popup: Option<Popup>,
     popup_texts: Vec<WidgetId>,
     popup_rect: Option<Rect>,
+    /// Where the surface's free part begins ([`Surface::free`]).
+    free_top: f64,
     /// The first label of the marks: its box, the lines it was built of, its place after layout.
     label: WidgetPod<Inert>,
     label_lines: Option<Vec<Text>>,
@@ -302,6 +328,7 @@ impl Default for Surface {
             popup: None,
             popup_texts: Vec::new(),
             popup_rect: None,
+            free_top: 0.0,
             label: NewWidget::new(Inert::new(NewWidget::new(
                 Flex::column().cross_axis_alignment(CrossAxisAlignment::Start),
             )))
@@ -767,11 +794,13 @@ impl Surface {
         }
         let painted = Painted {
             ppi: shown.ppi,
+            sheet: shown.sheet,
             lines: shown.lines,
             scale: shown.scale,
             origin: shown.origin,
             orientation: shown.orientation,
             page: shown.page,
+            paper: shown.paper,
             stage: shown.stage,
             seams: shown.seams,
             seam_places: shown.seam_places.clone(),
@@ -791,6 +820,7 @@ impl Surface {
         }
         let changed = !same
             || before.ppi != shown.ppi
+            || before.sheet != shown.sheet
             || before.page != shown.page
             || before.stage != shown.stage
             || before.scale != shown.scale
@@ -808,7 +838,8 @@ impl Surface {
         }
         // The label's box is placed in layout from its anchor through the view: lay it out again
         // when only the view moves, as the marks themselves stay the same.
-        let moved = before.scale != shown.scale
+        let moved = before.sheet != shown.sheet
+            || before.scale != shown.scale
             || before.origin != shown.origin
             || before.orientation != shown.orientation
             || before.device != shown.device;
@@ -927,15 +958,9 @@ impl Placement {
             * Affine::new(self.orientation.affine(size))
     }
 
-    /// The map of the pixels of a region of a page raster at `ppi` of sides `raster` to the
-    /// surface: for the picture and any later raster.
-    pub(crate) fn raster(&self, ppi: u32, raster: (u32, u32), region: Region) -> Affine {
-        self.raster_sides(ppi, [f64::from(raster.0), f64::from(raster.1)], region)
-    }
-
     /// The map of the pixels of a region of a page raster at `ppi` turned within `sides`: the
-    /// raster's own sides, or a coarser picture's exact page sides × ppi / 72.
-    pub(crate) fn raster_sides(&self, ppi: u32, sides: [f64; 2], region: Region) -> Affine {
+    /// raster's own sides, or for a picture at another ppi the present sheet's at its own.
+    pub(crate) fn raster(&self, ppi: u32, sides: [f64; 2], region: Region) -> Affine {
         Affine::translate((self.origin[0], self.origin[1]))
             * Affine::scale(self.scale * 72.0 / f64::from(ppi))
             * Affine::new(self.orientation.affine(sides))
@@ -947,7 +972,7 @@ impl Placement {
     fn picture(&self, picture: &ViewImage, sides: [f64; 2], region: Region) -> Affine {
         let [x, y] = picture.corner.map(|side| side as f64);
         let at = (x + f64::from(region.x), y + f64::from(region.y));
-        self.raster_sides(
+        self.raster(
             picture.ppi,
             sides,
             Region {
@@ -1860,12 +1885,6 @@ fn draw_ring(painter: &mut Painter<'_>, at: Point, color: Color) {
         .draw();
 }
 
-/// The ppi and the sheet of the picture on top, if it is one.
-fn top_picture(pictures: &[Cut]) -> Option<(u32, (u32, u32))> {
-    let (picture, _) = pictures.last()?;
-    (picture.ppi > 0).then_some((picture.ppi, picture.sheet))
-}
-
 /// The seam lines' places in the view's points, upright then level, as `map` shows them, upright
 /// then level on the surface: a place turned a quarter is a line of the other kind.
 pub(crate) fn places_on(map: Affine, [uprights, levels]: &[Vec<f64>; 2]) -> [Vec<f64>; 2] {
@@ -2204,38 +2223,40 @@ pub(crate) fn beside_place(anchor: [f64; 2], side: [f64; 2], size: Size, area: S
     )
 }
 
-/// The place of a tool's box of `size` by its `target` in an area, the target cut to
-/// it: below right of the target, below left, above right, above left, else [`CORNER`] from the
-/// area's top right, top left, bottom right or bottom left corner; the first that lies in the
-/// area and covers none of `clear`, else the one in the area that covers least. A box with no
-/// such place, as one larger than the area, stands at the area's top left.
-pub(crate) fn popup_place(target: Rect, clear: &[Rect], size: Size, area: Size) -> Point {
-    let cut = |v: f64, most: f64| v.max(0.0).min(most);
+/// The place of a tool's box of `size` by its `target` in the free `area`, the part of
+/// the surface with nothing laid over it, the target cut to it: below right of the
+/// target, below left, above right, above left, else [`CORNER`] from the area's top right, top left,
+/// bottom right or bottom left corner; the first that lies in the area and covers none of `clear`,
+/// else the one in the area that covers least. A box with no such place, as one larger than the
+/// area, stands at the area's top left.
+pub(crate) fn popup_place(target: Rect, clear: &[Rect], size: Size, area: Rect) -> Point {
+    let cut = |v: f64, least: f64, most: f64| v.max(least).min(most);
     let target = Rect::new(
-        cut(target.x0, area.width),
-        cut(target.y0, area.height),
-        cut(target.x1, area.width),
-        cut(target.y1, area.height),
+        cut(target.x0, area.x0, area.x1),
+        cut(target.y0, area.y0, area.y1),
+        cut(target.x1, area.x0, area.x1),
+        cut(target.y1, area.y0, area.y1),
     );
     let (left, above) = (target.x0 - size.width, target.y0 - size.height);
+    let (near, top) = (area.x0 + CORNER, area.y0 + CORNER);
     let (right, bottom) = (
-        area.width - size.width - CORNER,
-        area.height - size.height - CORNER,
+        area.x1 - size.width - CORNER,
+        area.y1 - size.height - CORNER,
     );
     let places = [
         (target.x1, target.y1),
         (left, target.y1),
         (target.x1, above),
         (left, above),
-        (right, CORNER),
-        (CORNER, CORNER),
+        (right, top),
+        (near, top),
         (right, bottom),
-        (CORNER, bottom),
+        (near, bottom),
     ];
     let mut best: Option<(f64, Point)> = None;
     for (x, y) in places {
         let place = Rect::from_origin_size((x, y), size);
-        if !(x >= 0.0 && y >= 0.0 && place.x1 <= area.width && place.y1 <= area.height) {
+        if !(x >= area.x0 && y >= area.y0 && place.x1 <= area.x1 && place.y1 <= area.y1) {
             continue;
         }
         let covers = clear.iter().filter(|clear| meets(place, **clear));
@@ -2244,7 +2265,7 @@ pub(crate) fn popup_place(target: Rect, clear: &[Rect], size: Size, area: Size) 
             best = Some((covers, place.origin()));
         }
     }
-    best.map_or(Point::ZERO, |(_, place)| place)
+    best.map_or(area.origin(), |(_, place)| place)
 }
 
 /// The place of the deeper zoom's round box in an area: its side and its center. Below
@@ -2479,8 +2500,10 @@ fn cut_pictures(old: &[Cut], new: &[Arc<ViewImage>], cut: &mut usize) -> Vec<Cut
 struct Stack<'a> {
     painted: &'a Painted,
     placement: Placement,
-    /// The ppi whose pictures lie by their raster; one at another by the page's exact sides.
+    /// The ppi whose pictures lie by their raster, and the page's sheet at it, which one at
+    /// another ppi lies by.
     ppi: u32,
+    sheet: Option<PageSheet>,
     /// What it is clipped to, and where a piece has to meet it to be drawn.
     area: Rect,
     shows: Rect,
@@ -2496,20 +2519,25 @@ struct Stack<'a> {
 
 impl Stack<'_> {
     /// A picture's sides, its map from its raster to the surface and its clip: at another ppi
-    /// than the stack's (the ground, an old ppi's image) by the page's exact sides, clipped to
-    /// the paper; else by its raster, clipped to the area.
-    fn map(&self, picture: &ViewImage) -> ([f64; 2], Affine, Rect) {
-        let (sides, clip) = match self.painted.page {
-            Some([width, height]) if picture.ppi != self.ppi => {
-                let per = f64::from(picture.ppi) / 72.0;
-                let paper = (self.placement.page([width, height]))
-                    .transform_rect_bbox(self.painted.stage([width, height]));
-                ([width * per, height * per], paper.intersect(self.area))
+    /// than the stack's (the ground, an old ppi's image) by the stack's sheet, clipped to the
+    /// paper; else by its raster, clipped to the area.
+    ///
+    /// The engine stands the page on the bottom row of a raster whose height is rounded: so the
+    /// rows of a picture at another ppi go down to the sheet's bottom row, before the view is
+    /// turned. The page of a format's file stands on the top row, and they stay.
+    fn map(&self, picture: &ViewImage) -> (Affine, Rect) {
+        let own = [f64::from(picture.sheet.0), f64::from(picture.sheet.1)];
+        let sheet = (picture.ppi != self.ppi).then(|| self.painted.sides(self.sheet, self.ppi));
+        let (sides, down, clip) = match sheet.flatten() {
+            Some(sheet) => {
+                let sides = sheet.map(|side| side * f64::from(picture.ppi) / 72.0);
+                let bottom = self.sheet.is_some_and(|sheet| sheet.bottom);
+                let down = if bottom { sides[1] - own[1] } else { 0.0 };
+                let paper =
+                    (self.placement.page(sheet)).transform_rect_bbox(self.painted.stage(sheet));
+                (sides, down, paper.intersect(self.area))
             }
-            _ => (
-                [f64::from(picture.sheet.0), f64::from(picture.sheet.1)],
-                self.area,
-            ),
+            None => (own, 0.0, self.area),
         };
         let origin = Region {
             x: 0,
@@ -2517,7 +2545,8 @@ impl Stack<'_> {
             width: 0,
             height: 0,
         };
-        (sides, self.placement.picture(picture, sides, origin), clip)
+        let map = self.placement.picture(picture, sides, origin);
+        (map * Affine::translate((0.0, down)), clip)
     }
 
     /// Draws the pictures, bottom first. Only what shows is drawn: a piece meeting
@@ -2535,7 +2564,7 @@ impl Stack<'_> {
             .map(|picture| self.map(&picture.0))
             .collect();
         let covers: Vec<Option<Rect>> = (pictures.iter().zip(&maps))
-            .map(|(picture, (_, map, clip))| {
+            .map(|(picture, (map, clip))| {
                 let region = picture.0.region;
                 (picture.0.ppi > 0).then(|| {
                     map.transform_rect_bbox(Rect::new(
@@ -2552,19 +2581,15 @@ impl Stack<'_> {
         {
             *drawn = vec![Vec::new(); pictures.len()];
         }
-        for (index, (cut, (sides, map, clip))) in pictures.iter_mut().zip(maps).enumerate() {
+        for (index, (cut, (map, clip))) in pictures.iter_mut().zip(maps).enumerate() {
             let (picture, pieces) = &mut **cut;
             if picture.ppi == 0 {
                 continue;
             }
             counted.pictures += 1;
             let above: Vec<Rect> = covers.iter().skip(index + 1).flatten().copied().collect();
-            let origin = Region {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            };
+            // The brush of a piece goes by the map of its rectangle, from the piece's corner.
+            let from = |x: u32, y: u32| map * Affine::translate((f64::from(x), f64::from(y)));
             // A picture of lines at the stack's own ppi is never over the window's pixels
             // (`View::ppi`): each shows the nearest of it, where a mix would leave a line between two
             // at half its strength. One of another ppi is stretched far and stays smooth.
@@ -2572,17 +2597,12 @@ impl Stack<'_> {
             painter.push_fill_clip(clip);
             #[cfg(test)]
             if self.whole {
-                let at = self.placement.picture(picture, sides, picture.region);
+                let at = from(picture.region.x, picture.region.y);
                 painter.draw_image(&whole_image(picture), at);
                 painter.pop_clip();
                 continue;
             }
             for piece in pieces {
-                let at = Region {
-                    x: piece.at.0,
-                    y: piece.at.1,
-                    ..origin
-                };
                 let rect = piece_rect(map, piece.own, picture.raster, self.place, self.display);
                 let hidden =
                     !meets(rect, self.shows) || covered(rect.inflate(device, device), &above);
@@ -2610,7 +2630,7 @@ impl Stack<'_> {
                 };
                 painter
                     .fill(rect, image)
-                    .brush_transform(Some(self.placement.picture(picture, sides, at)))
+                    .brush_transform(Some(from(piece.at.0, piece.at.1)))
                     .draw();
             }
             painter.pop_clip();
@@ -2741,20 +2761,32 @@ fn button(button: Option<PointerButton>) -> Option<Button> {
 }
 
 impl Surface {
+    /// Takes how far down the frame lays a tool's bar and the strip on the file over the surface.
+    ///
+    pub(crate) fn set_free_top(this: &mut WidgetMut<'_, Self>, top: f64) {
+        if this.widget.free_top != top {
+            this.widget.free_top = top;
+            this.ctx.request_layout();
+        }
+    }
+
+    /// The part of the surface of `size` with nothing laid over it: where a tool's box stands.
+    fn free(&self, size: Size) -> Rect {
+        Rect::new(0.0, self.free_top.min(size.height), size.width, size.height)
+    }
+
+    /// The map of the page's points to the surface as last measured.
+    fn points_map(&self) -> Option<Affine> {
+        let display = self.measured.map_or(1.0, |(_, _, display)| display);
+        self.painted.map(&self.painted.laid(display))
+    }
+
     /// The map of points of the page `page`, from 1, to the surface, while it is the one shown.
     fn page_map(&self, page: usize) -> Option<Affine> {
         if page != self.painted.page_number {
             return None;
         }
-        let map = Placement::new(
-            self.painted.origin,
-            self.painted.scale,
-            self.painted.orientation,
-            [0.0; 2],
-            self.measured.map_or(1.0, |(_, _, display)| display),
-        )
-        .page(self.painted.page?);
-        Some(map * Affine::new(self.painted.device?))
+        Some(self.points_map()? * Affine::new(self.painted.device?))
     }
 
     /// Whether the pointer's place changed what should stand of the sizes. While a button is held
@@ -2940,7 +2972,7 @@ impl Surface {
             });
         }
         // The short pop-up of the mark under the pointer beside it, the others stashed.
-        let area = size;
+        let area = self.free(size);
         for (index, pod) in self.tag_hovers.iter_mut().enumerate() {
             let hovered = self.hover.filter(|hover| *hover == index);
             let mark = hovered.and_then(|index| marks.iter().find(|mark| mark.index == index));
@@ -2978,16 +3010,7 @@ impl Surface {
             )
             .get();
         ctx.run_layout(&mut self.label, Size::new(width, height));
-        let map = self.painted.page.map(|page| {
-            Placement::new(
-                self.painted.origin,
-                self.painted.scale,
-                self.painted.orientation,
-                [0.0; 2],
-                self.measured.map_or(1.0, |(_, _, display)| display),
-            )
-            .page(page)
-        });
+        let map = self.points_map();
         let area = Rect::from_origin_size(Point::ZERO, size);
         let labels = mark_labels(
             &self.painted.marks,
@@ -3059,6 +3082,7 @@ impl Surface {
                 orientation: self.painted.orientation,
             },
             ppi: deeper.ppi,
+            sheet: deeper.sheet,
             area: bounds,
             shows: bounds,
             place,
@@ -3306,7 +3330,7 @@ impl Widget for Surface {
                 let clear: Vec<Rect> = (popup.clear.iter().copied().map(rect))
                     .chain(self.label_rect)
                     .collect();
-                let at = popup_place(rect(popup.target), &clear, outer, size);
+                let at = popup_place(rect(popup.target), &clear, outer, self.free(size));
                 self.popup_rect = Some(Rect::from_origin_size(at, outer));
                 Point::new(at.x + BOX_ROOM, at.y + BOX_ROOM)
             }
@@ -3373,17 +3397,22 @@ impl Widget for Surface {
             [place.x, place.y],
             ctx.scale_factor(),
         );
-        if let Some([width, height]) = self.painted.page {
-            let paper = placement
-                .page([width, height])
-                .transform_rect_bbox(self.painted.stage([width, height]));
-            painter.fill(paper.intersect(area), PAPER).draw();
+        let sides = self.painted.sides(self.painted.sheet, self.painted.ppi);
+        let overlay = self.painted.map(&placement);
+        // The sheet the pictures fill: the paper before them, and what the marks' bands fade.
+        let sheet = (overlay.zip(sides))
+            .map(|(map, sides)| map.transform_rect_bbox(self.painted.stage(sides)));
+        if let Some(paper) = sheet {
+            let [r, g, b] = self.painted.paper;
+            let color = Color::from_rgb8(r, g, b);
+            painter.fill(paper.intersect(area), color).draw();
         }
         let display = ctx.scale_factor();
         let stack = Stack {
             painted: &self.painted,
             placement,
             ppi: self.painted.ppi,
+            sheet: self.painted.sheet,
             area,
             shows: area.inflate(MARGIN, MARGIN),
             place,
@@ -3411,32 +3440,8 @@ impl Widget for Surface {
             sum.fresh_bytes += counted.fresh_bytes;
             sum.pictures = counted.pictures;
         }
-        // The boxes and the marks follow the top picture: at the view's ppi its raster; at
-        // another ppi (the ground, an old ppi's image during a load) the page's exact sides, as
-        // that picture is placed, so a turned view puts them on its pixels.
-        let top = top_picture(&self.pictures);
-        let overlay = match (top, self.painted.page) {
-            (Some((ppi, raster)), page) if ppi == self.painted.ppi || page.is_none() => {
-                let at = Region {
-                    x: 0,
-                    y: 0,
-                    width: raster.0,
-                    height: raster.1,
-                };
-                Some(placement.raster(ppi, raster, at) * Affine::scale(f64::from(ppi) / 72.0))
-            }
-            (_, page) => page.map(|size| placement.page(size)),
-        };
         // The bands of the marks: what is faded lies right over the pictures, on the sheet they fill,
         // and no picture is made again for it.
-        let sheet = match (top, self.painted.page) {
-            (Some((ppi, raster)), page) if ppi == self.painted.ppi || page.is_none() => {
-                let per = 72.0 / f64::from(ppi);
-                [f64::from(raster.0) * per, f64::from(raster.1) * per]
-            }
-            (_, page) => page.unwrap_or_default(),
-        };
-        let sheet = overlay.map(|map| map.transform_rect_bbox(self.painted.stage(sheet)));
         let window = place.to_vec2();
         let bands: Vec<(Band, f32, Color)> = (self.painted.marks.iter())
             .filter_map(|mark| {
@@ -3510,10 +3515,8 @@ impl Widget for Surface {
         {
             // The page stands on the bottom row of the sheet its picture is of, whose height is
             // rounded: the lines stand where the picture's rows do.
-            let by = match (top_picture(&self.pictures), self.painted.page) {
-                (Some((ppi, sheet)), Some([_, height])) if ppi == self.painted.ppi => {
-                    f64::from(sheet.1) * 72.0 / f64::from(ppi) - height
-                }
+            let by = match (self.painted.sheet.and(sides), self.painted.page) {
+                (Some([_, sheet]), Some([_, page])) => sheet - page,
                 _ => 0.0,
             };
             let map = map * Affine::translate((0.0, by));
@@ -3997,7 +4000,10 @@ impl Widget for TagBox {
 mod tests {
     use std::sync::Arc;
 
-    use ifpdf_view_commands::{Lines, Mark, Orientation, Shape, Space, Style, Texts};
+    use ifpdf_view_commands::{
+        DeeperShown, Lines, Mark, Orientation, PageSheet, Reticle, Shape, Space, Style, Texts,
+        Units,
+    };
     use ifpdf_view_drawing::{Region, ViewImage};
     use masonry::core::{NewWidget, PointerButton};
     use masonry::theme::default_property_set;
@@ -4057,6 +4063,7 @@ mod tests {
             scale: 1.0,
             origin: [50.0, 50.0],
             page: Some([400.0, 300.0]),
+            paper: [255; 3],
             area: (600.0, 400.0, 1.0),
             page_number: 1,
             overlay: vec![square],
@@ -4290,7 +4297,7 @@ mod tests {
     }
 
     /// the surface draws its pictures bottom first, each by its own ppi; a
-    /// picture at another ppi than the view's by the page's exact sides, clipped to the paper.
+    /// picture at another ppi than the view's by the page's sides, clipped to the paper.
     #[test]
     fn the_stack_on_the_surface() {
         assert!(
@@ -4340,6 +4347,7 @@ mod tests {
                 origin,
                 orientation,
                 page: Some(page),
+                paper: [255; 3],
                 area: (1200.0, 750.0, 1.0),
                 page_number: 1,
                 ..Shown::default()
@@ -4424,14 +4432,175 @@ mod tests {
         assert!(distance(c) < distance(a), "column 0 at {x}: {pixel:?}");
     }
 
-    /// during a load, the top picture at another ppi than the view's, the
-    /// boxes stand on its pixels on a turned view. A page of 595.3 × 841.9 pt turned a quarter
-    /// (`turned(-1)`: the page's x runs up the screen from its far side, `y' = w − x`), the view
-    /// at 150 ppi, the top picture at 101 ppi: a raster of ⌈835.07⌉ = 836 columns, placed by
-    /// the page's exact sides. The picture holds a red column at raster column 800, whose
-    /// center 800.5 is the page's x = 800.5 · 72 / 101; the trim's right edge is set there. By
-    /// the raster's 836 columns the edge would stand (836 − 835.07) · 150 / 101 ≈ 1.4 device
-    /// pixels off the column; by the page it falls within 0.5 device pixel of it.
+    /// a page with no picture yet has its substrate's color, not a white sheet that
+    /// flashes: in the document area and in the Navigator.
+    #[test]
+    fn the_paper_has_the_substrates_color() {
+        use crate::widgets::navigator::NavigatorView;
+        let kraft = [196, 154, 108];
+        let shown = Shown {
+            document: true,
+            ppi: 72,
+            scale: 1.0,
+            origin: [50.0; 2],
+            page: Some([400.0, 300.0]),
+            paper: kraft,
+            page_number: 1,
+            ..Shown::default()
+        };
+        let frame = surface_of(&shown, (600, 400)).render();
+        assert_eq!(frame.get_pixel(250, 200).0[..3], kraft);
+        let drawn = ifpdf_view_commands::Navigator {
+            paper: kraft,
+            sides: Some([400.0, 300.0]),
+            ..ifpdf_view_commands::Navigator::default()
+        };
+        let mut params = TestHarnessParams::default();
+        params.window_size = (260, 138).into();
+        let view = NewWidget::new(NavigatorView::new(drawn, "Navigator".to_string()));
+        let mut harness = TestHarness::create_with(default_property_set(), view, params);
+        let frame = harness.render();
+        assert_eq!(frame.get_pixel(130, 69).0[..3], kraft);
+    }
+
+    /// A page raster of `sides` at `ppi`, blue above the row `edge` and red from it down.
+    fn halves(ppi: u32, sides: (u32, u32), edge: u32) -> Arc<ViewImage> {
+        let whole = Region {
+            x: 0,
+            y: 0,
+            width: sides.0,
+            height: sides.1,
+        };
+        let mut picture = (*flat(ppi, sides, whole, [0, 0, 255])).clone();
+        let below = (edge * sides.0) as usize;
+        for pixel in &mut picture.rgba.as_chunks_mut::<4>().0[below..] {
+            pixel.copy_from_slice(&[255, 0, 0, 255]);
+        }
+        Arc::new(picture)
+    }
+
+    /// Where the colors of a run of pixels go from blue to red, or back: pixels from its start, to
+    /// the part a smooth scaling gives.
+    fn turning(run: &[[u8; 4]]) -> f64 {
+        let red = |pixel: &[u8; 4]| f64::from(pixel[0]) - f64::from(pixel[2]);
+        let turns = |pair: &&[[u8; 4]; 2]| (red(&pair[0]) < 0.0) != (red(&pair[1]) < 0.0);
+        let mut at = run
+            .array_windows::<2>()
+            .enumerate()
+            .filter(|(_, p)| turns(p));
+        let (Some((n, [a, b])), None) = (at.next(), at.next()) else {
+            panic!("one edge in the run");
+        };
+        n as f64 + 0.5 + red(a).abs() / (red(a).abs() + red(b).abs())
+    }
+
+    fn sheet(sides: (u32, u32), bottom: bool) -> Option<PageSheet> {
+        Some(PageSheet { sides, bottom })
+    }
+
+    /// the engine's page stands on the bottom row of a raster of a rounded height, so
+    /// a picture of the ppi before a zoom lies by that row: on a page of 100 × 150.4 pt an edge
+    /// 50 pt over its bottom is 402 rows from the top at 288 ppi, in the old picture as in the sharp
+    /// one, however the view is turned. A page of a format's file stands on the top row: its edge
+    /// 100 pt from the top is at 400 in both.
+    #[test]
+    fn an_old_picture_lies_as_the_sharp_one() {
+        let (old, sharp) = ((100, 150), (400, 602));
+        let origin = 20;
+        let side = 700;
+        let edge = |picture: Arc<ViewImage>, bottom: bool, turns: i8| {
+            let orientation = Orientation::default().turned(turns);
+            let shown = Shown {
+                document: true,
+                pictures: vec![picture],
+                ppi: 288,
+                sheet: sheet(sharp, bottom),
+                scale: 4.0,
+                origin: [f64::from(origin); 2],
+                orientation,
+                page: Some([100.0, 150.4]),
+                paper: [255; 3],
+                page_number: 1,
+                ..Shown::default()
+            };
+            let frame = surface_of(&shown, (side, side)).render();
+            // Along the page's height, clear of its ends.
+            let run: Vec<[u8; 4]> = (origin + 10..origin + 590)
+                .map(|along| match turns % 2 {
+                    0 => frame.get_pixel(origin + 200, along).0,
+                    _ => frame.get_pixel(along, origin + 200).0,
+                })
+                .collect();
+            10.0 + turning(&run)
+        };
+        for (turns, at) in [(0, 402.0), (2, 200.0), (1, 200.0)] {
+            let (before, after) = (
+                edge(halves(72, old, 100), true, turns),
+                edge(halves(288, sharp, 402), true, turns),
+            );
+            assert!((after - at).abs() < 0.01, "turned {turns}: {after}");
+            assert!((before - at).abs() < 0.1, "turned {turns}: {before}");
+        }
+        let format = edge(halves(72, old, 100), false, 0);
+        assert!((format - 400.0).abs() < 0.1, "a format's page: {format}");
+    }
+
+    /// the same page in the Deeper Zoom, from 72 to 576 ppi: the edge of the view's own
+    /// picture is on the row of the box's, 803 from the page's top.
+    #[test]
+    fn the_views_picture_lies_as_the_deeper_zooms() {
+        let deep = (800, 1203);
+        let middle = 90;
+        let edge = |own: Vec<Arc<ViewImage>>| {
+            let shown = Shown {
+                document: true,
+                pictures: vec![halves(72, (100, 150), 100)],
+                ppi: 72,
+                sheet: sheet((100, 150), true),
+                scale: 1.0,
+                origin: [20.0; 2],
+                page: Some([100.0, 150.4]),
+                paper: [255; 3],
+                page_number: 1,
+                deeper: Some(DeeperShown {
+                    ppi: 576,
+                    times: 8,
+                    sheet: sheet(deep, true),
+                    corner: [middle - 400, middle - 803],
+                    aim: [middle as f64 + 0.5; 2],
+                    at: [70.0, 120.0],
+                    pointer: None,
+                    line: None,
+                    units: Units::Millimeters,
+                    reticle: Reticle::Crosshair,
+                    pictures: own,
+                }),
+                ..Shown::default()
+            };
+            let mut harness = surface_of(&shown, (600, 600));
+            harness.edit_root_widget(|mut root| {
+                root.widget.bare = true;
+                root.ctx.request_render();
+            });
+            let frame = harness.render();
+            let (_, corner) = harness.root_widget().inner().lens.expect("the box stands");
+            let (x, y) = (corner.x as u32 + middle as u32, corner.y as u32);
+            let run: Vec<[u8; 4]> = (20..160).map(|row| frame.get_pixel(x, y + row).0).collect();
+            20.0 + turning(&run) - middle as f64
+        };
+        let own = edge(vec![halves(576, deep, 803)]);
+        assert!(own.abs() < 0.01, "the box's own picture: {own}");
+        let stretched = edge(Vec::new());
+        assert!(stretched.abs() < 0.1, "the view's picture: {stretched}");
+    }
+
+
+
+
+
+
+
+
     #[test]
     fn the_boxes_on_a_turned_load() {
         use ifpdf_view_drawing::{PageBoxes, ShownBox, ShownRect};
@@ -4442,17 +4611,19 @@ mod tests {
         let page = [595.3, 841.9];
         let (view_ppi, top_ppi) = (150_u32, 101_u32);
         let per = f64::from(top_ppi) / 72.0;
-        let raster = ((page[0] * per).ceil() as u32, (page[1] * per).ceil() as u32);
-        assert_eq!(raster.0, 836, "⌈595.3 · 101 / 72⌉");
+        let raster_at = |ppi: u32| page.map(|side| (side * f64::from(ppi) / 72.0).ceil() as u32);
+        let ([w, h], [sheet_w, sheet_h]) = (raster_at(top_ppi), raster_at(view_ppi));
+        let (raster, present) = ((w, h), (sheet_w, sheet_h));
         let column = 800_u32;
         let edge = (f64::from(column) + 0.5) / per;
-        let whole = Region {
+        let whole = |(width, height): (u32, u32)| Region {
             x: 0,
             y: 0,
-            width: raster.0,
-            height: raster.1,
+            width,
+            height,
         };
-        let plain = flat(top_ppi, raster, whole, [255, 255, 255]);
+        let plain = flat(top_ppi, raster, whole(raster), [255, 255, 255]);
+        let sharp = flat(view_ppi, present, whole(present), [255, 255, 255]);
         let mut marked = (*plain).clone();
         for (index, pixel) in marked.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             if index % raster.0 as usize == column as usize {
@@ -4493,10 +4664,12 @@ mod tests {
                 document: true,
                 pictures: vec![picture],
                 ppi: view_ppi,
+                sheet: sheet(present, true),
                 scale,
                 origin,
                 orientation: turned,
                 page: Some(page),
+                paper: [255; 3],
                 area: (f64::from(size.0), f64::from(size.1), 1.0),
                 page_number: 1,
                 boxes,
@@ -4507,6 +4680,7 @@ mod tests {
         };
         let mark = render(Arc::new(marked), None);
         let stroked = render(plain, Some(boxes));
+        let settled = render(sharp, Some(boxes));
         // The edge's line on the surface, and the darkness-weighted center across it near the
         // middle of the page (the trim's dashes run along it, so 120 pixels along hold both).
         let map = Placement::new(origin, scale, turned, [0.0, 0.0], 1.0).page(page);
@@ -4541,6 +4715,11 @@ mod tests {
             (marked_at - stroked_at).abs() <= 0.5,
             "the trim's edge at {stroked_at}, the picture's column at {marked_at}"
         );
+        let settled_at = center(&|x, y| settled.get_pixel(x, y).0);
+        assert!(
+            (settled_at - stroked_at).abs() < 1e-9,
+            "the trim's edge at {settled_at} on the sharp picture, at {stroked_at} before it"
+        );
     }
 
     /// A page of 400 × 600 points at 1 pixel a point from `origin`, its media and trim boxes
@@ -4563,6 +4742,7 @@ mod tests {
             scale: 1.0,
             origin,
             page: Some([400.0, 600.0]),
+            paper: [255; 3],
             page_number: 1,
             boxes: Some(PageBoxes {
                 media,
@@ -4838,6 +5018,7 @@ mod tests {
                 scale: 1.0,
                 origin,
                 page: Some([f64::from(raster.0), f64::from(raster.1)]),
+                paper: [255; 3],
                 area: (1600.0, 750.0, 1.0),
                 page_number: 1,
                 ..Shown::default()
@@ -4983,7 +5164,7 @@ mod tests {
     fn the_tools_box_finds_its_place() {
         use super::{meets, popup_place};
         use masonry::kurbo::{Point, Rect, Size};
-        let area = Size::new(880.0, 626.0);
+        let area = Rect::new(0.0, 0.0, 880.0, 626.0);
         let about = |x: f64, y: f64| Rect::new(x - 22.0, y - 22.0, x + 22.0, y + 22.0);
         let placed = |target: Rect, clear: &[Rect], size: Size| {
             let place = Rect::from_origin_size(popup_place(target, clear, size, area), size);
@@ -5021,6 +5202,24 @@ mod tests {
         placed(outside, &[outside], size);
         let large = popup_place(last, &clear, Size::new(900.0, 700.0), area);
         assert_eq!(large, Point::ZERO);
+
+        // under what lies over the page, 40 down, every place is; a box higher than
+        // what is left stands at that line.
+        let free = Rect::new(0.0, 40.0, 880.0, 626.0);
+        let size = Size::new(212.0, 300.0);
+        for (column, row) in (0..81).map(|i| (f64::from(i % 9), f64::from(i / 9))) {
+            let point = about(880.0 * column / 8.0, 626.0 * row / 8.0);
+            for clear in [&[point][..], &[]] {
+                let place = Rect::from_origin_size(popup_place(point, clear, size, free), size);
+                assert_eq!(
+                    free.union(place),
+                    free,
+                    "{point:?}: {place:?} in the free area"
+                );
+            }
+        }
+        let large = popup_place(last, &clear, Size::new(212.0, 600.0), free);
+        assert_eq!(large, Point::new(0.0, 40.0));
     }
 
     /// the deeper zoom's box lies inside the area, clear of the point, the pointer,
@@ -5241,6 +5440,7 @@ mod tests {
             origin: [50.0, -100.0],
             orientation: Orientation::default().turned(1),
             page: Some([400.0, 300.0]),
+            paper: [255; 3],
             area: (f64::from(window.0), f64::from(window.1), 1.0),
             page_number: 1,
             device: Some([1.0, 0.0, 0.0, -1.0, 0.0, 300.0]),

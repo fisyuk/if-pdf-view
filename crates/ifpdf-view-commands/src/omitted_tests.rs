@@ -1007,6 +1007,115 @@ fn the_notice_follows_the_window() {
     bench.settle();
     assert_eq!(signs(&bench).0, 1);
     assert_eq!(status(&bench), one);
+    let home = CORNERS([70.0, 70.0, 90.0, 90.0]);
+    let copies = framed_copies(&bench, home, home);
+    assert_eq!(copies.len(), 1);
+    assert_ne!(copies[0], [0.0, 0.0], "a copy alone is in sight");
+
+    // 6. Two copies in sight; then the row open, its frame bold.
+    bench.run("view.zoom.fit", json!({}));
+    bench.settle();
+    assert!(framed_copies(&bench, home, home).len() >= 2);
+    bench.run("omitted.show", json!({ "page": 1, "at": 1 }));
+    bench.run("view.zoom.fit", json!({}));
+    bench.settle();
+    assert!(framed_copies(&bench, home, home).len() >= 2);
+    let marks = bench.overlay();
+    assert!(frames(&marks).iter().all(|(_, _, strong)| *strong));
+}
+
+
+
+
+
+#[test]
+fn the_frames_of_a_turned_page_go_with_its_copies() {
+    let object = [280.0, 90.0, 320.0, 110.0];
+    let image = Omission::new(Kind::Image, "image_data", LOST, IMAGE).with_bounds(object);
+    let notes = PageNotes::new([PageNote::new(LOST, IMAGE, None)]).with_omissions([image], []);
+    let render = Noted {
+        pages: HashMap::from([(1, notes)]),
+        sheet: Some([200.0, 300.0]),
+        ..Noted::default()
+    };
+    let boxes = "/MediaBox [0 0 300 200] /TrimBox [40 50 240 150] /Rotate 90";
+    let page = (boxes.to_string(), "<< >>".to_string(), Vec::new());
+    let file = ifpdf_view_document::testing::boxed_pages_pdf(&[page]);
+    let mut bench = Bench::of("copies-turned", Arc::new(render), &file);
+    bench.run(
+        "window.drawer",
+        json!({ "id": crate::MESSAGES, "open": true }),
+    );
+    bench.run("repeat.on", json!({ "on": true }));
+    bench.settle();
+    let on_the_page = CORNERS([280.0, 90.0, 300.0, 110.0]);
+    let copies = framed_copies(&bench, CORNERS(object), on_the_page);
+    assert!(copies.len() >= 2, "{copies:?}");
+    for [x, y] in copies {
+        assert_eq!([x % 100.0, y % 200.0], [0.0; 2], "{x}, {y}");
+    }
+}
+
+/// The copies in which the object whose corners in user space are `bounds` is framed in the window,
+/// as offsets in shown points: all four corners of a frame go by one offset from `home`, the
+/// object's part on the page. They are the copies whose bounds meet what the area shows, each once.
+fn framed_copies(bench: &Bench, bounds: [[f64; 2]; 4], home: [[f64; 2]; 4]) -> Vec<[f64; 2]> {
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let view = bench.session.view(bench.window).expect("the window");
+    let shown = |corners: [[f64; 2]; 4]| {
+        corners.map(|[x, y]| view.shown_point(x, y).expect("the page's boxes are read"))
+    };
+    let of = |corners: [[f64; 2]; 4]| {
+        let by = |at: fn(f64, f64) -> f64, side: usize| {
+            corners
+                .iter()
+                .map(|corner| corner[side])
+                .reduce(at)
+                .unwrap()
+        };
+        [
+            by(f64::min, 0),
+            by(f64::min, 1),
+            by(f64::max, 0),
+            by(f64::max, 1),
+        ]
+    };
+    let area = view.area();
+    let ([left, top], [right, bottom]) = (
+        view.page_point([0.0, 0.0]).expect("a page"),
+        view.page_point([area.width, area.height]).expect("a page"),
+    );
+    let (bounds, home) = (of(shown(bounds)), shown(home));
+    let mut expected: Vec<[f64; 2]> = (view.repetition().expect("Seamless Print is on").offsets())
+        .into_iter()
+        .filter(|[x, y]| {
+            bounds[0] + x <= right
+                && bounds[2] + x >= left
+                && bounds[1] + y <= bottom
+                && bounds[3] + y >= top
+        })
+        .collect();
+    let mut copies: Vec<[f64; 2]> = (frames(&bench.overlay()).into_iter())
+        .map(|(space, corners, _)| {
+            assert_eq!(space, Space::Page(1));
+            let moved = shown(corners);
+            let by = [0, 1].map(|side| moved[0][side] - home[0][side]);
+            for (corner, home) in moved.iter().zip(home) {
+                for side in [0, 1] {
+                    assert!(close(corner[side] - home[side], by[side]), "{moved:?}");
+                }
+            }
+            by
+        })
+        .collect();
+    let order = |list: &mut Vec<[f64; 2]>| {
+        list.iter_mut().flatten().for_each(|v| *v = v.round() + 0.0);
+        list.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    };
+    order(&mut expected);
+    order(&mut copies);
+    assert_eq!(copies, expected);
+    copies
 }
 
 /// Whether each frame of the marks is dashed, as a repair's is, its corners and its strength, in

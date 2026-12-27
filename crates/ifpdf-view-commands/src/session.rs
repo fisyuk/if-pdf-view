@@ -211,6 +211,29 @@ fn kept_limit() -> u64 {
     ifpdf_host::physical_memory().map_or(KEPT_BYTES, |bytes| bytes / 4)
 }
 
+/// The sides of a page's raster at a ppi, the sheet that all of the page stands by in a window,
+/// and which row of it the page stands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageSheet {
+    pub sides: (u32, u32),
+    /// The page stands on the bottom row, as the engine draws it; a page of a format's file stands
+    /// on the top one.
+    pub bottom: bool,
+}
+
+impl PageSheet {
+    /// The sheet of a raster of `sides` of a page of `document`.
+    fn of(document: &Document, sides: (u32, u32)) -> PageSheet {
+        PageSheet {
+            sides,
+            bottom: document.format().is_none(),
+        }
+    }
+}
+
+/// A sheet asked for and what it is of; `None` where the engine gave none.
+type KeptSheet = ((DocumentId, usize, u32), Option<PageSheet>);
+
 /// An open document.
 struct Open {
     document: Document,
@@ -487,6 +510,8 @@ pub struct Session {
     /// The windows' repairs as last asked, each kept while its page's set and its sight hold.
     ///
     repaired: omitted::KeptRepaired,
+    /// The windows' page sheets as last asked, one a window ([`Session::sheet`]).
+    sheets: std::sync::Mutex<HashMap<WindowId, KeptSheet>>,
     /// The wheel's part of a notch not yet turned to a page.
     pub(crate) notches: std::sync::Mutex<Option<crate::viewing::Notches>>,
     /// When each window's overlay was last asked for.
@@ -715,6 +740,7 @@ impl Session {
             profiles_heard: 0,
             methods: Arc::default(),
             repaired: omitted::KeptRepaired::default(),
+            sheets: std::sync::Mutex::default(),
             notches: std::sync::Mutex::default(),
             looked: places::Looked::default(),
             reduced_motion: None,
@@ -2160,6 +2186,9 @@ impl Session {
         self.panel_windows.retain(|(window, _)| *window != id);
         self.frames.remove(&id);
         (self.repaired.get_mut())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        (self.sheets.get_mut())
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         (self.looked.get_mut())
@@ -3823,6 +3852,25 @@ impl Session {
             self.touched.push(window);
         }
         refreshed
+    }
+
+    /// The sheet of the window's page at the view's ppi now, that of the tiles to come: right in
+    /// the first frame after a zoom, before any poll. The engine is asked once a page
+    /// and ppi. `None` with no page, or where the engine gives no raster.
+    pub fn sheet(&self, window: WindowId) -> Option<PageSheet> {
+        let view = self.views.get(&window)?;
+        view.size?;
+        let id = view.document?;
+        let open = self.documents.get(&id)?;
+        let of = (id, view.page, view.ppi());
+        let mut kept = (self.sheets.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, sheet)) = kept.get(&window).filter(|(kept, _)| *kept == of) {
+            return *sheet;
+        }
+        let sides = guarded(|| self.render.raster(&open.document, view.page, of.2)).ok();
+        let sheet = sides.map(|sides| PageSheet::of(&open.document, sides));
+        kept.insert(window, (of, sheet));
+        sheet
     }
 
     /// What a window's view asks now, if anything: a new need when the visible

@@ -128,6 +128,15 @@ impl Substrate {
             SubstrateKind::Paper | SubstrateKind::Metallized => self.color,
         }
     }
+
+    /// The front's color before a picture comes: the color, or for clear film the
+    /// middle of its two cells times the tint, for the cells go by a raster's pixels.
+    pub fn paper(&self) -> [u8; 3] {
+        match self.kind {
+            SubstrateKind::Clear => tinted(CHECKER_LIGHT.midpoint(CHECKER_DARK), self.color),
+            SubstrateKind::Paper | SubstrateKind::Metallized => self.color,
+        }
+    }
 }
 
 /// The untinted checker cell at raster pixel (`x`, `y`), anchored at the raster's (0, 0): dark
@@ -416,6 +425,27 @@ mod tests {
     use crate::light::Overlay;
     use crate::tiles::TileKey;
     use crate::{PREVIEW_OPTIONS, Region};
+
+    /// the paper before a picture is flat in the substrate's color; for clear film it
+    /// is the middle of the two cells the picture will have, with the tint.
+    #[test]
+    fn the_paper_before_a_picture() {
+        for (kind, color) in [
+            (SubstrateKind::Paper, SUBSTRATE_WHITE),
+            (SubstrateKind::Paper, [196, 154, 108]),
+            (SubstrateKind::Metallized, METALLIZED),
+            (SubstrateKind::Clear, [255, 220, 90]),
+        ] {
+            let substrate = Substrate { kind, color };
+            let cells = [substrate.at(0, 0), substrate.at(CHECKER_CELL, 0)];
+            let paper = substrate.paper();
+            assert_eq!(cells[0] != cells[1], kind == SubstrateKind::Clear);
+            for (at, paper) in paper.into_iter().enumerate() {
+                let sum = cells.map(|cell| i32::from(cell[at])).iter().sum::<i32>();
+                assert!((2 * i32::from(paper) - sum).abs() <= 2, "{kind:?}, {at}");
+            }
+        }
+    }
 
     /// A tile of 4 samples of the plates `(name, samples)`, in this order; "White" of
     /// equivalent 0, the others of Black's.

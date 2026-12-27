@@ -327,6 +327,14 @@ fn a_sheet_and_a_pdf_of_the_same_page_show_the_same() {
             assert_eq!((a.page(), a.ppi(), a.pages()), (page, ppi, 2), "{what}");
             assert_eq!(a.page_size(), b.page_size(), "{what}");
             assert_eq!(a.page_boxes(), b.page_boxes(), "{what}");
+            // the engine stands a page on the bottom row of its sheet, a format's file
+            // on the top one.
+            let sheet = |window| bench.session.sheet(window).expect("a page's sheet");
+            assert_eq!(sheet(of_sheet).sides, sheet(of_pdf).sides, "{what}");
+            assert_eq!(
+                [of_sheet, of_pdf].map(|window| sheet(window).bottom),
+                [false, true]
+            );
             let inks = |view: &ifpdf_view_commands::View| format!("{:?}", view.inks().list());
             assert_eq!(inks(a), inks(b), "{what}");
             same_tiles(&bench.tiles(of_sheet), &bench.tiles(of_pdf), page, &what);

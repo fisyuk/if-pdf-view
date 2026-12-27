@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use ifpdf_view_commands::{Button, PanelPicture, PictureDo};
+use ifpdf_view_commands::{Button, PanelPicture, PictureDo, wheel_pixels};
 use ifpdf_view_extension::Image;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
@@ -20,7 +20,7 @@ use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::peniko::{Blob, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use tracing::{Span, trace_span};
 
-use crate::surface::{BACKGROUND, LINE};
+use crate::surface::BACKGROUND;
 
 /// The width where it is asked for the least.
 const WIDTH: f64 = 280.0;
@@ -198,7 +198,9 @@ impl Widget for PictureView {
             PointerEvent::Cancel(_) => self.press = None,
             PointerEvent::Scroll(e) => {
                 let dy = match e.delta {
-                    ScrollDelta::LineDelta(_, y) => f64::from(y) * LINE,
+                    ScrollDelta::LineDelta(_, y) => {
+                        wheel_pixels(f64::from(y), cfg!(target_os = "macos"))
+                    }
                     ScrollDelta::PixelDelta(p) => p.y / scale,
                     ScrollDelta::PageDelta(_, y) => f64::from(y) * size.height,
                 };

@@ -202,7 +202,7 @@ pub use session::smoothing::{
 pub use session::thumbnails::{Near, Shapes, Signs, Thumbnails};
 pub use session::timing;
 pub use session::{
-    AppWindow, FilePermission, Pressure, RunContext, Sandbox, Session, Source, WindowId,
+    AppWindow, FilePermission, PageSheet, Pressure, RunContext, Sandbox, Session, Source, WindowId,
     WindowRequest, path_refused,
 };
 pub use shortcuts::{
@@ -224,7 +224,7 @@ pub use viewing::{
     PAGE_FIELD, PAGE_FIRST, PAGE_LAST, PAGE_NEXT, PAGE_PREVIOUS, PAN, PLACE_NEXT, PLACE_PREVIOUS,
     PanSettings, PpiSettings, RECENT_CLEAR, RELOAD, RectSettings, TURN_CLOCKWISE,
     TURN_COUNTERCLOCKWISE, UNITS_FIELD, WHEEL_NOTCH, ZOOM_FIELD, ZOOM_FIT, ZOOM_IN, ZOOM_NATURAL,
-    ZOOM_OUT, ZOOM_PIXELS, ZOOM_RECT, ZOOM_SET, ZoomSetSettings,
+    ZOOM_OUT, ZOOM_PIXELS, ZOOM_RECT, ZOOM_SET, ZoomSetSettings, wheel_pixels,
 };
 
 #[cfg(test)]

@@ -24,6 +24,7 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - A broken file or a page View cannot draw gives a message, never a crash.
 - A click does not move the page when the object is already whole in the window and big enough to see; otherwise the object is brought to the middle. The zoom changes only for an object too small to make out or larger than the window.
 - The frames are solid red for errors and "Not Drawn", dashed yellow on dark for warnings and "Repaired". They are on the page only while the drawer is open.
+- While {cmd:repeat.on} is on, an object is framed in every copy of the page that shows it in the window.
 - In **Engine notes**, a note about a layer, or about a rule over layers, frames one box round what is visible of its content on the page; the row of a layer gives its name, with the object number in the tooltip. A note about a form XObject goes to its places on the page, one a click.
 - A note marked with a warning triangle or a wrench leads to its objects under "Not Drawn" or "Repaired" and selects their row, with the frame of that list. The frame of a layer or a form XObject is dashed yellow, and no note is framed before a click.
 - A note's row with nothing to show says why: **Waiting…** while the page or the file information is being read, **Hidden** where the layers shown hide the layer's content or the form XObject, **Place unknown** in other cases, such as a note about an object that is neither a layer nor a form XObject. A note that names no object and has no mark is only read.

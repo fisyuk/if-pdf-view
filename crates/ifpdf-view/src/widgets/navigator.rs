@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use ifpdf_view_commands::{Navigator, NavigatorAct};
+use ifpdf_view_commands::{Navigator, NavigatorAct, wheel_pixels};
 use ifpdf_view_drawing::{ViewImage, overview};
 use masonry::accesskit::{Action, Node, Role};
 use masonry::core::keyboard::{Key, NamedKey};
@@ -24,8 +24,8 @@ use masonry::theme::FOCUS_COLOR;
 use tracing::{Span, trace_span};
 
 use crate::surface::{
-    BACKGROUND, LINE, MEASURE, PAPER, Piece, SELECTION_TINT, crisp_rect, paint_cut_lines,
-    piece_rect, pieces, places_on, seam_lines,
+    BACKGROUND, MEASURE, Piece, SELECTION_TINT, crisp_rect, paint_cut_lines, piece_rect, pieces,
+    places_on, seam_lines,
 };
 use crate::widgets::icon::INK;
 
@@ -291,14 +291,16 @@ impl Widget for NavigatorView {
             }
             PointerEvent::Scroll(e) if self.moved_in => {
                 let size = ctx.content_box().size();
-                let (dx, dy) = match e.delta {
-                    ScrollDelta::LineDelta(x, y) => (f64::from(x) * LINE, f64::from(y) * LINE),
-                    ScrollDelta::PixelDelta(p) => (p.x / scale, p.y / scale),
+                let by = match e.delta {
+                    ScrollDelta::LineDelta(x, y) => {
+                        wheel_pixels(f64::from(y) - f64::from(x), cfg!(target_os = "macos"))
+                    }
+                    ScrollDelta::PixelDelta(p) => (p.y - p.x) / scale,
                     ScrollDelta::PageDelta(x, y) => {
-                        (f64::from(x) * size.width, f64::from(y) * size.height)
+                        f64::from(y) * size.height - f64::from(x) * size.width
                     }
                 };
-                ctx.submit_action::<NavigatorAct>(NavigatorAct::Wheel(dy - dx));
+                ctx.submit_action::<NavigatorAct>(NavigatorAct::Wheel(by));
                 ctx.set_handled();
             }
             _ => {}
@@ -364,7 +366,8 @@ impl Widget for NavigatorView {
         let Some(place) = place!(self, ctx) else {
             return;
         };
-        painter.fill(place.rect, PAPER).draw();
+        let [r, g, b] = self.drawn.paper;
+        painter.fill(place.rect, Color::from_rgb8(r, g, b)).draw();
         let orientation = self.drawn.orientation;
         if let Some(cut) = self.cut(&place, display) {
             let raster = [f64::from(cut.raster.0), f64::from(cut.raster.1)];

@@ -1267,6 +1267,17 @@ impl View {
         self.shown_inks_in(self.inks.overlay)
     }
 
+    /// The page's color before a picture comes: the substrate's; white for one ink
+    /// alone in black, a film with no substrate.
+    pub fn paper(&self) -> [u8; 3] {
+        let shown = self.shown_inks();
+        if shown.black {
+            ifpdf_view_drawing::SUBSTRATE_WHITE
+        } else {
+            shown.substrate.paper()
+        }
+    }
+
     /// [`View::shown_inks`] read in `overlay`.
     pub(crate) fn shown_inks_in(&self, overlay: Overlay) -> ShownInks {
         self.shown_of(&self.inks, overlay)

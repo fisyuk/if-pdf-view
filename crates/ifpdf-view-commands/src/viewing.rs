@@ -685,6 +685,13 @@ fn notches(turn: f64, mac: bool) -> f64 {
     }
 }
 
+/// The logical pixels a wheel's event of `lines` stands for in a panel, where the event is passed on
+/// in pixels: [`WHEEL_NOTCH`] a notch, a notch as over the page. `mac`,
+/// macOS.
+pub fn wheel_pixels(lines: f64, mac: bool) -> f64 {
+    notches(lines * WHEEL_NOTCH, mac) * WHEEL_NOTCH
+}
+
 /// The part of a notch the wheel's Pages has not yet turned a page by: gathered in one
 /// window on one document, dropped at a change of direction, of the page by another way, of the
 /// window or of the document.
@@ -806,3 +813,17 @@ impl Tool for Hand {
 /// The Magnifier's icon: the zoom buttons' lens and handle with nothing inside; View's pointer
 /// shows it for the shape `Lens`.
 pub const MAGNIFIER_ICON: Icon = Icon(ifpdf_view_browse::MAGNIFIER_ICON);
+
+#[cfg(test)]
+mod tests {
+    use super::wheel_pixels;
+
+    /// a slow notch on macOS, 0.1 of a line, is a whole one over the Navigator and a
+    /// picture too, by its sign; a part of a line elsewhere is a part of a notch.
+    #[test]
+    fn a_notch_is_a_notch_in_a_panel() {
+        assert_eq!(wheel_pixels(0.1, true), 40.0);
+        assert_eq!(wheel_pixels(-0.1, true), -40.0);
+        assert_eq!(wheel_pixels(0.5, false), 20.0);
+    }
+}

@@ -18,7 +18,7 @@ use ifpdf_view_commands::{
     Aim, Arrangement, BACK, Button, Chord, CommandId, Content, DEEPER_ICON, DeeperShown, Display,
     DocumentId, Error, FilePermission, FileStatus, HAND, Hands, Icon, Invocation, Key, KeyEvent,
     Language, MAX_LEVEL, MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD,
-    PLACE_NEXT, PLACE_PREVIOUS, PagePoint, PanelPlace, PanelView, Periods, PointerEvent,
+    PLACE_NEXT, PLACE_PREVIOUS, PagePoint, PageSheet, PanelPlace, PanelView, Periods, PointerEvent,
     PointerKind, PointerShape, Popup, Registrar, Reply, RunContext, SMOOTHING, Session, Sign,
     SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey, Texts, Tool, ToolContext, ToolView,
     ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER, WindowId, WindowRequest, ZOOM_FIELD,
@@ -197,8 +197,10 @@ pub(crate) struct Shown {
     /// The pictures, bottom first: the shown image alone
     /// once it is on screen; while tiles are missing, a coarser level under the tiles in.
     pub pictures: Vec<Arc<ViewImage>>,
-    /// The view's ppi: a picture at another is placed by the page's exact sides.
+    /// The view's ppi, and the page's sheet at it, which all of the page stands by, a picture at
+    /// another ppi too; `None`: the page's exact sides.
     pub ppi: u32,
+    pub sheet: Option<PageSheet>,
     /// The page is of lines alone: its picture shows pixel for pixel.
     pub lines: bool,
     /// Logical pixels per point.
@@ -207,8 +209,9 @@ pub(crate) struct Shown {
     pub origin: [f64; 2],
     /// How the page is shown.
     pub orientation: Orientation,
-    /// The page's sides in points.
+    /// The page's sides in points, and its color before a picture comes.
     pub page: Option<[f64; 2]>,
+    pub paper: [u8; 3],
     /// The page's frame with its copies while it is repeated, points from the page's top left; the
     /// color of the seam lines while they are shown.
     pub stage: Option<[f64; 4]>,
@@ -3031,11 +3034,13 @@ impl Shell {
             command: self.command(window),
             pictures: self.session.pictures(window),
             ppi: view.ppi(),
+            sheet: self.session.sheet(window),
             lines: view.lines(),
             scale: view.scale(),
             origin: view.origin(),
             orientation: view.orientation(),
             page: view.page_size(),
+            paper: view.paper(),
             stage: view.copies(),
             seams: self.session.seams(window),
             seam_places: self.session.seam_places(window).unwrap_or_default(),

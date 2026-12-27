@@ -22,7 +22,7 @@ use super::schedule::{
     plates_request,
 };
 use super::timing::{CallLog, Value};
-use super::{Ask, Kind, RunContext, Running, Session, WindowId, draw_error, guarded};
+use super::{Ask, Kind, PageSheet, RunContext, Running, Session, WindowId, draw_error, guarded};
 use crate::extension::{Content, PagePoint, Text};
 use crate::jobs::{Job, JobError, JobResult, Jobs};
 use crate::registry::{Command, CommandId, Icon, NoOutput, Spec};
@@ -171,6 +171,9 @@ pub struct DeeperShown {
     /// The ppi of its pictures, and how many times closer than the view it is.
     pub ppi: u32,
     pub times: u8,
+    /// The page's sheet at that ppi, as [`Session::sheet`] is the view's; `None` where the engine
+    /// gave no raster.
+    pub sheet: Option<PageSheet>,
     /// Where the top left corner of the page as shown stands, from the box's.
     pub corner: [i64; 2],
     /// The middle of the pixel the tool's exact point is in, from the box's corner.
@@ -802,6 +805,8 @@ impl Session {
         let (_, middle) = view.deeper_side();
         let at = (view.document?, view.page, ppi);
         let sheet = view.deeper.sheet.filter(|(of, _)| *of == at);
+        let open = self.documents.get(&at.0)?;
+        let given = sheet.map(|(_, sides)| PageSheet::of(&open.document, sides));
         // None where the engine gave no raster: the page's own sides, rounded.
         let sheet = sheet.map(|(_, sheet)| sheet).or_else(|| {
             let sides = view.size?.map(|side| side * f64::from(ppi) / 72.0);
@@ -814,6 +819,7 @@ impl Session {
         Some(DeeperShown {
             ppi,
             times,
+            sheet: given,
             corner: pixel.map(|pixel| (middle - pixel) as i64),
             aim: [middle + 0.5; 2],
             at: view.area_point(view.shown_point(point.x, point.y)?)?,

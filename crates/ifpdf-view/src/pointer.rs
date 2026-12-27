@@ -58,10 +58,31 @@ pub(crate) fn icon(look: Look) -> CursorIcon {
     }
 }
 
-/// Our pictures' side, pixels.
-pub(crate) const SIDE: u32 = 32;
-/// The icons' square of 24 units to the picture's 32 pixels.
-const SCALE: f32 = SIDE as f32 / 24.0;
+/// The picture of ours to set over the `icon` Masonry shows: the marker gives the shell's `look`,
+/// which a window of a panel has none of; on Windows the hands are ours, whoever asks for them, the
+/// Navigator too.
+pub(crate) fn over(
+    icon: CursorIcon,
+    look: Option<Look>,
+    platform: Platform,
+) -> Option<PointerShape> {
+    match (icon, look) {
+        (CursorIcon::Cell, Some(Look::Ours(shape))) => Some(shape),
+        (CursorIcon::Grab, _) if platform == Platform::Windows => Some(PointerShape::Hand),
+        (CursorIcon::Grabbing, _) if platform == Platform::Windows => {
+            Some(PointerShape::HandClosed)
+        }
+        _ => None,
+    }
+}
+
+/// Our pictures' side in logical pixels, on every display.
+const SIDE: u32 = 32;
+
+/// Our pictures' side in pixels on a display of `scale`.
+pub(crate) fn side(scale: f64) -> u16 {
+    (f64::from(SIDE) * scale).round() as u16
+}
 
 /// The closed hand: the open hand's fingers folded into the palm, their knuckles in a row.
 const CLOSED_HAND: Icon = Icon(
@@ -78,8 +99,9 @@ const AREA: Icon = Icon(
      C21.5 13.5 23 15 22 16L19.8 18.2",
 );
 
-/// One of our pictures: 32 × 32 RGBA, not premultiplied, rows from the top; its hot spot.
+/// One of our pictures: `side` × `side` RGBA, not premultiplied, rows from the top; its hot spot.
 pub(crate) struct Picture {
+    pub side: u16,
     pub rgba: Vec<u8>,
     pub hot: (u16, u16),
 }
@@ -93,11 +115,11 @@ pub(crate) const OURS: [PointerShape; 5] = [
     PointerShape::EyedropperArea,
 ];
 
-/// Our picture of `shape`: its icon's path scaled by 4/3, a 2 px black stroke over a 4 px white
-/// one, round caps and joins; the hot spot at the eyedropper's tip (3, 21), the area frame's
+/// Our picture of `shape` for a display of `scale`: its icon's path scaled by 4/3, a 2 px black
+/// stroke over a 4 px white one, round caps and joins, all times `scale`; the hot spot at the eyedropper's tip (3, 21), the area frame's
 /// corner (2, 2), the lens's center (10, 10), the hands' palm (12, 13). `None` for a shape we
 /// never draw.
-pub(crate) fn picture(shape: PointerShape) -> Option<Picture> {
+pub(crate) fn picture(shape: PointerShape, scale: f64) -> Option<Picture> {
     let (icon, hot) = match shape {
         PointerShape::Hand => (HAND_ICON, (12.0, 13.0)),
         PointerShape::HandClosed => (CLOSED_HAND, (12.0, 13.0)),
@@ -106,9 +128,12 @@ pub(crate) fn picture(shape: PointerShape) -> Option<Picture> {
         PointerShape::EyedropperArea => (AREA, (2.0, 2.0)),
         _ => return None,
     };
+    // The icon's square of 24 units to the picture's pixels.
+    let units = SIDE as f32 * scale as f32 / 24.0;
+    let side = side(scale);
     let path = BezPath::from_svg(icon.0).ok()?;
     let mut builder = PathBuilder::new();
-    let at = |p: masonry::kurbo::Point| (p.x as f32 * SCALE, p.y as f32 * SCALE);
+    let at = |p: masonry::kurbo::Point| (p.x as f32 * units, p.y as f32 * units);
     for element in path.elements() {
         match *element {
             PathEl::MoveTo(p) => {
@@ -131,13 +156,13 @@ pub(crate) fn picture(shape: PointerShape) -> Option<Picture> {
         }
     }
     let path = builder.finish()?;
-    let mut pixmap = Pixmap::new(SIDE, SIDE)?;
+    let mut pixmap = Pixmap::new(side.into(), side.into())?;
     for (width, gray) in [(4.0, 255), (2.0, 0)] {
         let mut paint = Paint::default();
         paint.set_color_rgba8(gray, gray, gray, 255);
         paint.anti_alias = true;
         let stroke = Stroke {
-            width,
+            width: width * scale as f32,
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
@@ -152,8 +177,9 @@ pub(crate) fn picture(shape: PointerShape) -> Option<Picture> {
             [color.red(), color.green(), color.blue(), color.alpha()]
         })
         .collect();
-    let spot = |v: f64| (v * f64::from(SCALE)).round() as u16;
+    let spot = |v: f64| (v * f64::from(units)).round() as u16;
     Some(Picture {
+        side,
         rgba,
         hot: (spot(hot.0), spot(hot.1)),
     })
@@ -163,33 +189,51 @@ pub(crate) fn picture(shape: PointerShape) -> Option<Picture> {
 mod tests {
     use ifpdf_view_commands::PointerShape;
 
-    use super::{OURS, SIDE, picture};
+    use masonry::core::CursorIcon;
 
-    /// our pictures are 32 × 32 with black and white pixels, so they show on any page;
-    /// the eyedropper's hot spot lies on its solid tip, so a reading is taken where it points.
+    use super::{Look, OURS, over, picture};
+    use crate::menu::Platform;
+
+    /// the hands of the Navigator are ours on Windows, where winit has none, and the
+    /// system's where it has them; the marker gives the shell's look on both.
+    #[test]
+    fn our_hands_on_windows_alone() {
+        let lens = Some(Look::Ours(PointerShape::Lens));
+        for platform in [Platform::Windows, Platform::Linux] {
+            let own = |shape| (platform == Platform::Windows).then_some(shape);
+            for look in [None, lens] {
+                let over = |icon| over(icon, look, platform);
+                assert_eq!(over(CursorIcon::Grab), own(PointerShape::Hand));
+                assert_eq!(over(CursorIcon::Grabbing), own(PointerShape::HandClosed));
+                assert_eq!(over(CursorIcon::Default), None);
+                let marker = look.map(|_| PointerShape::Lens);
+                assert_eq!(over(CursorIcon::Cell), marker);
+            }
+        }
+    }
+
+    /// our pictures are 32 logical pixels at every scale, with black and white
+    /// pixels, so they show on any page; the eyedropper's hot spot lies on its solid tip, so a
+    /// reading is taken where it points.
     #[test]
     fn our_pictures() {
-        for shape in OURS {
-            let picture = picture(shape).unwrap_or_else(|| panic!("a picture of {shape:?}"));
-            assert_eq!(picture.rgba.len(), (SIDE * SIDE * 4) as usize, "{shape:?}");
-            let pixels: Vec<&[u8]> = picture.rgba.chunks(4).collect();
-            let solid = |rgb: u8| {
-                pixels
-                    .iter()
-                    .any(|p| p[3] == 255 && p[0] == rgb && p[1] == rgb && p[2] == rgb)
-            };
-            assert!(solid(0), "{shape:?} has black pixels");
-            assert!(solid(255), "{shape:?} has white pixels");
-            let (x, y) = picture.hot;
-            assert!(u32::from(x) < SIDE && u32::from(y) < SIDE, "{shape:?}");
+        for (scale, side) in [(1.0, 32), (1.25, 40), (2.0, 64)] {
+            for shape in OURS {
+                let picture = picture(shape, scale).unwrap_or_else(|| panic!("no {shape:?}"));
+                let of = format!("{shape:?} at {scale}");
+                assert_eq!(picture.side, side, "{of}");
+                assert_eq!(picture.rgba.len(), usize::from(side).pow(2) * 4, "{of}");
+                let pixels: Vec<&[u8]> = picture.rgba.chunks(4).collect();
+                let solid = |rgb: u8| pixels.iter().any(|p| **p == [rgb, rgb, rgb, 255]);
+                assert!(solid(0), "{of} has black pixels");
+                assert!(solid(255), "{of} has white pixels");
+                let (x, y) = picture.hot;
+                assert!(x < side && y < side, "{of}");
+                if shape == PointerShape::Eyedropper {
+                    let alpha = pixels[usize::from(y) * usize::from(side) + usize::from(x)][3];
+                    assert!(alpha >= 128, "{of}: the tip at {x}, {y}: alpha {alpha}");
+                }
+            }
         }
-        let eyedropper = picture(PointerShape::Eyedropper).expect("the eyedropper");
-        let (x, y) = eyedropper.hot;
-        let alpha = eyedropper.rgba[(usize::from(y) * SIDE as usize + usize::from(x)) * 4 + 3];
-        assert!(
-            alpha >= 128,
-            "the tip at {:?}: alpha {alpha}",
-            eyedropper.hot
-        );
     }
 }

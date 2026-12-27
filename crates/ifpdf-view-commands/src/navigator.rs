@@ -22,6 +22,8 @@ pub const NAVIGATOR: &str = ifpdf_view_browse::NAVIGATOR;
 pub struct Navigator {
     /// The page in small (`View::overview`), paper while there is none.
     pub picture: Option<Arc<ViewImage>>,
+    /// The paper's color ([`View::paper`]).
+    pub paper: [u8; 3],
     /// The sides of the page as shown, points; `None` for a page whose size is not known.
     pub sides: Option<[f64; 2]>,
     pub orientation: Orientation,
@@ -153,6 +155,7 @@ pub(crate) fn overview(session: &crate::Session, window: crate::WindowId) -> Opt
     });
     Some(Navigator {
         picture: view.overview().cloned(),
+        paper: view.paper(),
         sides: stage.map(|(sides, _)| sides),
         orientation: view.orientation(),
         frame,

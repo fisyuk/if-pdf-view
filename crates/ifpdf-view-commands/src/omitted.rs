@@ -42,7 +42,7 @@ use crate::panels::WRONG_ICON;
 use crate::registry::{Command, CommandId, NoOutput, NoSettings, Spec};
 use crate::remarks::{self, REMARKS_TITLE};
 use crate::session::thumbnails::Signs;
-use crate::view::{DrawState, View, apply};
+use crate::view::{DrawState, View, apply, invert};
 use crate::{
     Content, Error, Icon, Invocation, Language, Mark, Overlay, PageRect, Registrar, RunContext,
     Shape, Space, Style, Text, TextKey,
@@ -474,25 +474,30 @@ impl Sight {
         Sight { part, offsets }
     }
 
-    /// Whether a record of the page shown, whichever set it is of, meets the part of it in sight.
-    /// A record without bounds always meets, and so does every record while the page's boxes are
-    /// not read or refused. Else the box that bounds the bounds' four corners as
-    /// [`View::shown_point`] gives them, moved by an offset of a copy, meets the visible part,
-    /// touching edges included.
+    /// Whether a record of the page shown, whichever set it is of, meets the part of it in sight,
+    /// in any of its copies ([`Sight::copies`]). A record without bounds always meets.
     pub(crate) fn meets(&self, bounds: Option<[f64; 4]>) -> bool {
-        let (Some([left, bottom, right, top]), Some((device, part))) = (bounds, self.part) else {
-            return true;
-        };
-        let Some(part) = part else {
-            return false;
-        };
+        bounds.is_none_or(|bounds| self.copies(bounds).next().is_some())
+    }
+
+    /// The offsets, in shown points, of the copies in which a record of these bounds meets the part
+    /// in sight: the box that bounds the bounds' four corners as [`View::shown_point`] gives them,
+    /// moved by the offset, meets the visible part, touching edges included. While the page's boxes
+    /// are not read or refused, the page itself.
+    pub(super) fn copies(
+        &self,
+        [left, bottom, right, top]: [f64; 4],
+    ) -> impl Iterator<Item = [f64; 2]> {
         let corners = [[left, bottom], [right, bottom], [right, top], [left, top]];
-        let Some([x0, y0, x1, y1]) = bounding(corners.map(|corner| Some(apply(device, corner))))
-        else {
-            return true;
-        };
-        (self.offsets.iter()).any(|[dx, dy]| {
-            x0 + dx <= part[2] && x1 + dx >= part[0] && y0 + dy <= part[3] && y1 + dy >= part[1]
+        let placed = self.part.and_then(|(device, part)| {
+            Some((bounding(corners.map(|at| Some(apply(device, at))))?, part))
+        });
+        (self.offsets.iter().copied()).filter(move |[dx, dy]| match placed {
+            None => [*dx, *dy] == [0.0, 0.0],
+            Some((_, None)) => false,
+            Some(([x0, y0, x1, y1], Some(part))) => {
+                x0 + dx <= part[2] && x1 + dx >= part[0] && y0 + dy <= part[3] && y1 + dy >= part[1]
+            }
         })
     }
 }
@@ -614,6 +619,29 @@ pub(super) fn frame(view: &View, place: PageRect, strong: bool, level: Level) ->
         },
         style: Style::Sign(level),
     }
+}
+
+/// [`frame`] in every copy of the page in which `sight` has the object, as the sign
+/// counts them. The part the page shows is cut at home, once; then the frame moves by the copy's
+/// offset, in shown points: a place moved before the cut would be cut by the page's own edge.
+fn frames(view: &View, sight: &Sight, place: PageRect, strong: bool, level: Level) -> Vec<Mark> {
+    let home = frame(view, place, strong, level);
+    let bounds = [place.left, place.bottom, place.right, place.top];
+    let moved = |[dx, dy]: [f64; 2]| {
+        let mut mark = home.clone();
+        if [dx, dy] != [0.0, 0.0]
+            && let Shape::Frame { corners, .. } = &mut mark.shape
+        {
+            let device = view.device()?;
+            let back = invert(device)?;
+            *corners = corners.map(|corner| {
+                let [x, y] = apply(device, corner);
+                apply(back, [x + dx, y + dy])
+            });
+        }
+        Some(mark)
+    };
+    sight.copies(bounds).filter_map(moved).collect()
 }
 
 /// The box `[left, top, right, bottom]` that bounds four points; `None` where one is missing.
@@ -1000,17 +1028,20 @@ impl Session {
                 .filter_map(|index| notes.omissions().get(index)?.bounds());
             thin.extend(framed.map(|bounds| (Level::Error, page_rect(page, bounds))));
         }
+        let sight = Sight::of(view);
         let mut drawn = HashSet::new();
         for level in [Level::Warning, Level::Error] {
             for (_, place) in thin.iter().filter(|(of, _)| *of == level) {
                 let sides = [place.left, place.bottom, place.right, place.top];
                 if drawn.insert((level == Level::Error, sides.map(f64::to_bits))) {
-                    overlay.push(frame(view, *place, false, level));
+                    let copies = frames(view, &sight, *place, false, level);
+                    copies.into_iter().for_each(|mark| overlay.push(mark));
                 }
             }
         }
         if let Some((_, level, place)) = bold.filter(|_| lit) {
-            overlay.push(frame(view, place, true, level));
+            let copies = frames(view, &sight, place, true, level);
+            copies.into_iter().for_each(|mark| overlay.push(mark));
         }
     }
 

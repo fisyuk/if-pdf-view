@@ -13,21 +13,32 @@
 //! dimmed item, so ⌘C in the help and a key Settings records
 //! would be lost. Winit's view gets such a key first, as a key equivalent, and takes it as any
 //! press, so in a window of ours the keys never reach the menu.
+//!
+//! Our pointers too. Winit makes a cursor of a picture with a point for each pixel, which a
+//! display of scale 2 doubles. Winit's view gives the system its cursor by a method of `NSView`'s;
+//! the view gets that method of its own, which gives ours in its place, with a picture for each scale.
 
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use ifpdf_view_commands::PointerShape;
 use masonry_winit::app::{EventLoopProxy, WindowId};
+use masonry_winit::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use masonry_winit::winit::window::Window;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject, Sel};
-use objc2::{class, ffi, msg_send, msg_send_id, sel};
-use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSEventModifierFlags, NSEventType};
-use objc2_foundation::{MainThreadMarker, NSArray, NSString, NSURL};
+use objc2::{ClassType, class, ffi, msg_send, msg_send_id, sel};
+use objc2_app_kit::{
+    NSApplication, NSApplicationDelegate, NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace,
+    NSEventModifierFlags, NSEventType, NSImage,
+};
+use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 
 use crate::app::{Signal, send};
 use crate::keys::Edit;
@@ -280,8 +291,9 @@ const VIEW: &str = "WinitView";
 /// Winit's window.
 const WINDOW: &str = "WinitWindow";
 
-/// Has winit's view take the keys of the Edit menu before the menu does, and winit's window answer
-/// for Undo and Redo; call once a window is there, for winit registers the classes with the first.
+/// Has winit's view take the keys of the Edit menu before the menu does and show our pointers, and
+/// winit's window answer for Undo and Redo; call once a window is there, for winit registers the
+/// classes with the first.
 pub(crate) fn keep_keys() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
@@ -304,7 +316,114 @@ pub(crate) fn keep_keys() {
                 tracing::warn!("{class} did not take a method of the Edit menu");
             }
         }
+        let gives: unsafe extern "C" fn(&AnyObject, Sel, NSRect, &AnyObject) = cursor_rect;
+        // SAFETY: as above, with the signature `RECT` encodes.
+        let added = AnyClass::get(VIEW).is_some_and(|class| unsafe {
+            let function = std::mem::transmute::<
+                unsafe extern "C" fn(&AnyObject, Sel, NSRect, &AnyObject),
+                Imp,
+            >(gives);
+            add(class, sel!(addCursorRect:cursor:), function, RECT)
+        });
+        if !added {
+            tracing::warn!("{VIEW} did not take the method of our pointers");
+        }
     });
+}
+
+/// The type encoding of `- (void)addCursorRect:(NSRect)rect cursor:(NSCursor *)object`.
+const RECT: &CStr = c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}@";
+
+thread_local! {
+    /// The shape of ours each of winit's views shows, by the view's address ([`show_pointer`]).
+    static SHOWN: RefCell<HashMap<usize, PointerShape>> = RefCell::default();
+    /// Our cursors, made once a shape.
+    static CURSORS: RefCell<HashMap<PointerShape, Option<Retained<NSCursor>>>> =
+        RefCell::default();
+}
+
+/// Tells which shape of ours `window` shows, or none, before winit is given its cursor: the system
+/// asks the view for its cursors later. None as the window closes too, for the next window's view
+/// may come to the same address.
+pub(crate) fn show_pointer(window: &Window, shape: Option<PointerShape>) {
+    let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|handle| handle.as_raw())
+    else {
+        return;
+    };
+    let view = handle.ns_view.as_ptr() as usize;
+    SHOWN.with_borrow_mut(|shown| match shape {
+        Some(shape) => shown.insert(view, shape),
+        None => shown.remove(&view),
+    });
+}
+
+/// `addCursorRect:cursor:`: the cursor winit's view shows, ours where it shows a shape of ours.
+unsafe extern "C" fn cursor_rect(this: &AnyObject, _cmd: Sel, rect: NSRect, cursor: &AnyObject) {
+    let view = std::ptr::from_ref(this) as usize;
+    let shape = SHOWN.with_borrow(|shown| shown.get(&view).copied());
+    let ours = shape.and_then(|shape| {
+        CURSORS.with_borrow_mut(|made| {
+            made.entry(shape)
+                .or_insert_with(|| cursor_of(shape))
+                .clone()
+        })
+    });
+    let cursor = ours.as_deref().map_or(cursor, |ours| ours);
+    // SAFETY: AppKit has the view add its cursors on the main thread, with a live view and cursor;
+    // the class above winit's view is `NSView`, whose method takes these two.
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSView)), addCursorRect: rect, cursor: cursor];
+    }
+}
+
+/// Our cursor of `shape`: 32 points, a picture for a display of scale 1 and one for scale 2.
+fn cursor_of(shape: PointerShape) -> Option<Retained<NSCursor>> {
+    let points = f64::from(crate::pointer::side(1.0));
+    let size = NSSize::new(points, points);
+    // SAFETY: on the main thread, where AppKit asks for cursors; a new image of this size.
+    let image = unsafe { NSImage::initWithSize(NSImage::alloc(), size) };
+    for scale in [2.0, 1.0] {
+        let picture = crate::pointer::picture(shape, scale)?;
+        let side = isize::try_from(picture.side).ok()?;
+        // SAFETY: with no planes given the representation has memory of its own, of the rows and
+        // the bits asked for: `side` rows of `side` pixels of four bytes, the picture's length.
+        unsafe {
+            let bitmap = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                side,
+                side,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                side * 4,
+                32,
+            )?;
+            let data = bitmap.bitmapData();
+            if data.is_null() {
+                return None;
+            }
+            let data = std::slice::from_raw_parts_mut(data, picture.rgba.len());
+            // The representation's colors are times their alpha, the picture's are not.
+            let (to, from) = (data.as_chunks_mut::<4>().0, picture.rgba.as_chunks::<4>().0);
+            for (to, from) in to.iter_mut().zip(from) {
+                let alpha = u16::from(from[3]);
+                *to = from.map(|v| ((u16::from(v) * alpha + 127) / 255) as u8);
+                to[3] = from[3];
+            }
+            bitmap.setSize(size);
+            image.addRepresentation(&bitmap);
+        }
+    }
+    let (x, y) = crate::pointer::picture(shape, 1.0)?.hot;
+    let hot = NSPoint::new(x.into(), y.into());
+    Some(NSCursor::initWithImage_hotSpot(
+        NSCursor::alloc(),
+        &image,
+        hot,
+    ))
 }
 
 /// `performKeyEquivalent:`: a key of the Edit menu is a press for the view itself; any other goes

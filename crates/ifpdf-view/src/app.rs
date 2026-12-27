@@ -25,7 +25,8 @@ use ifpdf_view_commands::reopen::{Again, Reopen, WindowPlace};
 use ifpdf_view_commands::timing::{Graphics, Parts};
 use ifpdf_view_commands::updates::UpdateState;
 use ifpdf_view_commands::{
-    AppWindow, Chord, Hands, Invocation, Key, Mods, PointerKind, TextKey, WindowRequest,
+    AppWindow, Chord, Hands, Invocation, Key, Mods, PointerKind, PointerShape, TextKey,
+    WindowRequest,
 };
 use ifpdf_view_drawing::EngineRender;
 use imaging_wgpu::wgpu;
@@ -575,6 +576,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             #[cfg(target_os = "linux")]
             grown: None,
             cursors: HashMap::new(),
+            no_cursors: None,
             cursor_shown: HashMap::new(),
             shots: Vec::new(),
             thumbnail: None,
@@ -789,6 +791,26 @@ impl Application {
             self.state
                 .set_present_mode(id, wgpu::PresentMode::AutoVsync);
         }
+    }
+
+    /// The window's pointer (`Driver::set_pointer`). Our pictures are made here, where the event
+    /// loop is, once for each scale a window comes to; the window is then told again.
+    fn point(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        self.signal(event_loop, id, Signal::Pointer);
+        let Some(scale) = self.driver.no_cursors.take() else {
+            return;
+        };
+        for shape in crate::pointer::OURS {
+            let Some(picture) = crate::pointer::picture(shape, scale) else {
+                continue;
+            };
+            let (side, (x, y)) = (picture.side, picture.hot);
+            if let Ok(source) = CustomCursor::from_rgba(picture.rgba, side, side, x, y) {
+                let cursor = event_loop.create_custom_cursor(source);
+                self.driver.cursors.insert((shape, side), cursor);
+            }
+        }
+        self.signal(event_loop, id, Signal::Pointer);
     }
 
     /// Whether the keys of the window go to a text field, in any window: asked of the window's
@@ -1232,18 +1254,6 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 self.signal(event_loop, id, Signal::Redraw);
             }
         }
-        if self.driver.cursors.is_empty() {
-            self.driver.cursors = crate::pointer::OURS
-                .into_iter()
-                .filter_map(|shape| {
-                    let picture = crate::pointer::picture(shape)?;
-                    let side = crate::pointer::SIDE as u16;
-                    let (x, y) = picture.hot;
-                    let source = CustomCursor::from_rgba(picture.rgba, side, side, x, y).ok()?;
-                    Some((shape, event_loop.create_custom_cursor(source)))
-                })
-                .collect();
-        }
         if let Some(&id) = self.driver.handles.get(&handle) {
             // A covered window has no texture on macOS: masonry_winit drops the frame after its
             // widgets have painted, and ignores this event. What was painted is asked for here,
@@ -1254,7 +1264,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             if let Some(look) = look {
                 self.signal(event_loop, id, Signal::Display(look));
             }
-            self.signal(event_loop, id, Signal::Pointer);
+            self.point(event_loop, id);
         }
         if focused {
             // The front document window, on every system.
@@ -1342,7 +1352,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         self.state
             .handle_user_event(event_loop, event, &mut self.driver);
         if let Some(id) = window {
-            self.signal(event_loop, id, Signal::Pointer);
+            self.point(event_loop, id);
         }
     }
 
@@ -1561,10 +1571,12 @@ struct Driver {
     /// The answer to the last [`Signal::Sized`]: the size the window has instead.
     #[cfg(target_os = "linux")]
     grown: Option<PhysicalSize<u32>>,
-    /// Our pointer pictures, made once; per window the icon Masonry last showed and
-    /// our picture set over it.
-    cursors: HashMap<ifpdf_view_commands::PointerShape, CustomCursor>,
-    cursor_shown: HashMap<WindowId, (CursorIcon, Option<ifpdf_view_commands::PointerShape>)>,
+    /// Our pointer pictures by shape and side, made once; the scale a window has no
+    /// pictures for (`Application::point`); per window the icon Masonry last showed and our picture
+    /// set over it.
+    cursors: HashMap<(PointerShape, u16), CustomCursor>,
+    no_cursors: Option<f64>,
+    cursor_shown: HashMap<WindowId, (CursorIcon, Option<(PointerShape, u16)>)>,
     /// The windows whose snapshot waits for their frame, each with the rounds it waited.
     ///
     shots: Vec<(WindowId, u32)>,
@@ -3001,6 +3013,8 @@ impl Driver {
         #[cfg(target_os = "windows")]
         self.own.closed(id);
         self.move_cell(id);
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::show_pointer(ctx.window(id).handle(), None);
         ctx.close_window(id);
     }
 
@@ -3095,6 +3109,8 @@ impl Driver {
             drops.unbind(id);
         }
         self.move_cell(id);
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::show_pointer(ctx.window(id).handle(), None);
         ctx.close_window(id);
         for app in closed.apps {
             self.close_app(app, ctx);
@@ -3793,25 +3809,37 @@ pub(crate) mod atlas {
 }
 
 impl Driver {
-    /// Our pointer picture over the marker: set when the marker has newly appeared
-    /// or the shell wants another picture. Masonry sets the pointer again only when its icon
-    /// changes, so the picture stays while the marker does.
+    /// Our pointer picture over the icon Masonry shows ([`crate::pointer::over`]), in every window:
+    /// set when the icon has newly appeared or another picture is wanted. Masonry sets the pointer again only when its icon
+    /// changes, so the picture stays while the icon does.
     fn set_pointer(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
-        let Some(&window) = self.windows.get(&id) else {
-            return;
-        };
+        let look = (self.windows.get(&id))
+            .map(|window| crate::pointer::look(self.shell.shape(*window), self.platform));
         let icon = ctx.render_root(id).cursor_icon();
-        let wanted = match crate::pointer::look(self.shell.shape(window), self.platform) {
-            crate::pointer::Look::Ours(shape) if icon == CursorIcon::Cell => Some(shape),
-            _ => None,
+        // On macOS winit takes a picture's pixels for points, whatever the display; the view gives
+        // the system a cursor with a picture for each scale (`platform::macos::show_pointer`).
+        let scale = match self.platform {
+            Platform::MacOs => 1.0,
+            _ => ctx.window(id).handle().scale_factor(),
         };
-        let last = self.cursor_shown.insert(id, (icon, wanted));
-        if let Some(shape) = wanted
-            && last != Some((icon, wanted))
-            && let Some(cursor) = self.cursors.get(&shape)
-        {
+        let wanted = crate::pointer::over(icon, look, self.platform)
+            .map(|shape| (shape, crate::pointer::side(scale)));
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::show_pointer(
+            ctx.window(id).handle(),
+            wanted.map(|(shape, _)| shape),
+        );
+        if self.cursor_shown.get(&id) == Some(&(icon, wanted)) {
+            return;
+        }
+        if let Some(picture) = wanted {
+            let Some(cursor) = self.cursors.get(&picture) else {
+                self.no_cursors = Some(scale);
+                return;
+            };
             ctx.window(id).handle().set_cursor(cursor.clone());
         }
+        self.cursor_shown.insert(id, (icon, wanted));
     }
 }
 

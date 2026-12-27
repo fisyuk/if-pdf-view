@@ -9659,3 +9659,31 @@ fn a_file_too_long_is_refused_unread() {
 
 #[path = "thumbnails_tests.rs"]
 mod thumbnails;
+
+/// the page's sheet right after a zoom, before any poll, is the raster of the new ppi:
+/// with the old one's the page would jump there and back; and the engine is asked for it once a page
+/// and ppi, not at every move of the pointer.
+#[test]
+fn the_sheet_is_the_new_ppis_before_a_poll() {
+    let (mut bench, stub, _folder) = tiles_bench("sheet", &[[595, 842]]);
+    bench.drain(&stub);
+    let sides = |bench: &Bench| {
+        let ppi = bench.session.view(bench.window).unwrap().ppi();
+        let sheet = bench.session.sheet(bench.window).expect("a page's sheet");
+        (ppi, sheet.sides)
+    };
+    let (before, _) = sides(&bench);
+    bench.run("view.zoom.set", json!({ "scale": 2.0 }));
+    let asked = stub.rasters.load(Ordering::SeqCst);
+    let (ppi, now) = sides(&bench);
+    assert_ne!(ppi, before);
+    for _ in 0..100 {
+        assert_eq!(sides(&bench), (ppi, now));
+    }
+    assert!(
+        stub.rasters.load(Ordering::SeqCst) <= asked + 1,
+        "asked once"
+    );
+    let side = |pt: f64| (pt * f64::from(ppi) / 72.0).ceil() as u32;
+    assert_eq!(now, (side(595.0), side(842.0)), "the stub's raster");
+}

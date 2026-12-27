@@ -193,6 +193,8 @@ pub(crate) struct FrameRoot {
     /// The document surface, and the center's place at the last layout.
     surface: WidgetId,
     center_at: Option<Point>,
+    /// Where the surface was last told its free part begins ([`Surface::set_free_top`]).
+    center_free: Option<f64>,
 }
 
 impl FrameRoot {
@@ -447,6 +449,15 @@ impl Widget for FrameRoot {
             .is_some_and(|before| before != at)
         {
             ctx.mutate_later(self.surface, |mut surface| surface.ctx.request_render());
+        }
+        // The surface was laid out before the bar, and places a tool's box under what lies over
+        // it: it is told where that ends, and lays itself out anew when it changes.
+        let strip = if self.notice_shown { OPTIONS } else { 0.0 };
+        let free = (self.options_bottom.get() + strip - OPTIONS).max(0.0);
+        if self.center_free.replace(free) != Some(free) {
+            ctx.mutate_later(self.surface, move |mut surface| {
+                crate::surface::Surface::set_free_top(&mut surface.downcast(), free);
+            });
         }
         x += center;
         self.side_rect.set(if self.side_width.is_some() {
@@ -747,6 +758,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         second: second.clone(),
         surface,
         center_at: None,
+        center_free: None,
     };
     let state = FrameState {
         last: None,
@@ -9638,6 +9650,7 @@ pub(crate) mod tests {
         let drawn = Navigator {
             picture: Some(Arc::new(overview(&page, OVERVIEW))),
             sides: Some([f64::from(width), f64::from(height)]),
+            paper: [255; 3],
             ..Navigator::default()
         };
         let mut params = TestHarnessParams::default();
@@ -12711,6 +12724,120 @@ pub(crate) mod tests {
             label.intersect(popup).area() < 1e-6,
             "the box {popup:?} meets the label {label:?}"
         );
+    }
+
+    /// `test.boxed`: a tool with nothing in its bar and a box that finds no room beside its target.
+    struct Boxed;
+
+    impl Tool for Boxed {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                id: "test.boxed",
+                chord: None,
+                icon: Icon("M5 5H19V19H5Z"),
+                toolbar: None,
+                shape: ifpdf_view_commands::PointerShape::default(),
+            }
+        }
+
+        fn pointer(&mut self, _: &mut ToolContext<'_>, _: &PointerEvent) -> Reply {
+            Reply::Ignored
+        }
+
+        fn popup(&self, _: &ToolView<'_>) -> Option<ifpdf_view_commands::Popup> {
+            let target = [580.0, 596.0, 600.0, 616.0];
+            Some(ifpdf_view_commands::Popup {
+                rows: Content::Label(plain("Boxed")),
+                width: 200.0,
+                target,
+                clear: vec![target, [500.0, 576.0, 520.0, 596.0]],
+            })
+        }
+    }
+
+    impl Extension for Boxed {
+        fn name(&self) -> &'static str {
+            "boxed"
+        }
+
+        fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+            r.tool(Box::new(|| Box::new(Boxed)))?;
+            r.texts(Language::ENGLISH, "tool-test-boxed = Boxed\n")
+        }
+    }
+
+
+
+
+
+    #[test]
+    fn a_tools_box_stands_under_what_lies_over_the_page() {
+        use crate::frame::NOTICE;
+        use crate::widgets::options::Ground;
+        let surface_rect =
+            |bench: &Bench| rect(bench, bench.harness.get_widget(crate::view::SURFACE).id());
+        let file = File::new("boxed", &ifpdf_view_document::testing::inks_pdf());
+        let mut bench = bench_with(Arc::new(Stub), 900, 750, &[&Boxed]);
+        open(&mut bench, &file);
+        run(
+            &mut bench,
+            TOOL_PICK.as_str(),
+            json!({ "id": "view.meter" }),
+        );
+        run(&mut bench, ZOOM_SET.as_str(), json!({ "scale": 5.0 }));
+        let surface = surface_rect(&bench);
+        // Two points in the place left of the last one and over it.
+        let (right, bottom) = (surface.width() - 40.0, surface.height() - 40.0);
+        for (n, (dx, dy)) in [(120.0, 40.0), (60.0, 40.0), (0.0, 0.0)].iter().enumerate() {
+            let at = [right - dx, bottom - dy];
+            mouse(&mut bench, PointerKind::Move, false, at, n > 0);
+            mouse(&mut bench, PointerKind::Down, true, at, n > 0);
+            mouse(&mut bench, PointerKind::Up, false, at, n > 0);
+        }
+        // The box in the window, and where the hint's last ground ends.
+        let popup = |bench: &mut Bench| {
+            bench.harness.render();
+            let widget = bench.harness.get_widget(crate::view::SURFACE);
+            let popup = widget.inner().popup_rect().expect("the box");
+            popup + surface_rect(bench).origin().to_vec2()
+        };
+        let hint = |bench: &Bench| {
+            let bar = bench.harness.get_widget(OPTIONS_ROW);
+            (bar.children().into_iter())
+                .filter(|child| child.downcast::<Ground>().is_some() && !child.ctx().is_stashed())
+                .map(|row| rect(bench, row.id()).y1)
+                .reduce(f64::max)
+        };
+        let clear = bench.shell.shown(bench.window).popup.expect("a box").clear;
+        assert_eq!(clear.len(), 3, "three columns");
+        let under_hint = popup(&mut bench);
+        let ground = hint(&bench).expect("the hint lies over the page");
+        let near = 0.0..20.0;
+        assert!(near.contains(&(under_hint.y0 - ground)), "{under_hint:?}");
+
+        std::fs::write(file.path(), b"%PDF-1.7\nno objects\n%%EOF\n").expect("the file");
+        run(&mut bench, "file.reload", json!({}));
+        let strip = bench.harness.get_widget(NOTICE);
+        assert!(!strip.ctx().is_stashed(), "the strip is shown");
+        let strip = rect(&bench, strip.id());
+        let under_strip = popup(&mut bench);
+        assert!(
+            near.contains(&(under_strip.y0 - strip.y1)),
+            "{under_strip:?}"
+        );
+
+        let [_, close] = bench.harness.get_widget(NOTICE).inner().buttons();
+        crate::testing::press(&mut bench, close);
+        pump(&mut bench);
+        assert_eq!(popup(&mut bench), under_hint, "the strip closed");
+        run(
+            &mut bench,
+            TOOL_PICK.as_str(),
+            json!({ "id": "test.boxed" }),
+        );
+        assert_eq!(hint(&bench), None);
+        let top = popup(&mut bench).y0 - surface.y0;
+        assert!(near.contains(&top) && top < ground - surface.y0, "{top}");
     }
 
 

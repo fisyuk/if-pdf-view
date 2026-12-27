@@ -1134,6 +1134,33 @@ fn near_pantone(x: u32, y: u32) -> bool {
     (15..41).contains(&x) && (47..73).contains(&y)
 }
 
+/// the page's color before its picture is the substrate's, and white for one ink alone
+/// in black, a film with no substrate: brown there would flash as white does on kraft.
+#[test]
+fn the_paper_is_the_substrate_but_of_a_black_film() {
+    let folder = Folder::new("paper");
+    let stub = Stub::inks();
+    let mut bench = opened(&stub, &folder);
+    let paper = |bench: &Bench| {
+        let view = bench.session.view(bench.window).expect("the window");
+        let navigator = crate::navigator::overview(&bench.session, bench.window);
+        assert_eq!(navigator.expect("a page").paper, view.paper());
+        view.paper()
+    };
+    assert_eq!(paper(&bench), [255; 3]);
+    let [r, g, b] = KRAFT;
+    bench.run("substrate.color.rgb", json!({ "r": r, "g": g, "b": b }));
+    assert_eq!(paper(&bench), KRAFT);
+    bench.run("ink.alone", json!({ "ink": PANTONE }));
+    assert_eq!(
+        paper(&bench),
+        KRAFT,
+        "one ink in its color is on the substrate"
+    );
+    bench.run("ink.black", json!({ "on": true }));
+    assert_eq!(paper(&bench), [255; 3]);
+}
+
 /// the composite job lays the substrate, by the covered share, over the
 /// trial's fold planes too, never on one ink in black.
 #[test]
