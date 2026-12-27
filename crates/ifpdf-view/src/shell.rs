@@ -783,6 +783,11 @@ impl Shell {
         self.recent_file = file;
     }
 
+    /// The system's name and the commit of a program none was given, for the timing log's head.
+    pub(crate) fn set_program(&mut self, system: String, source: Option<String>) {
+        self.session.timing_mut().set_program(system, source);
+    }
+
     /// What draws the windows, for the timing log's head and the Debug drawer.
     pub(crate) fn set_graphics(&mut self, graphics: Graphics) {
         self.session.timing_mut().set_graphics(graphics);
@@ -2374,13 +2379,13 @@ impl Shell {
     /// One line per finished opening (source, file, milliseconds, outcome), one per new picture
     /// (page, ppi, region, k, milliseconds) and, once per opening, "page on screen" when every
     /// visible tile is drawn.
-    ///
+    /// The wait of "Prepare on Open" is in neither time.
     fn log(&mut self) {
         for window in self.session.windows().to_vec() {
             let Some(view) = self.session.view(window) else {
                 continue;
             };
-            if !view.opening()
+            if !view.being_opened()
                 && let Some((from, name, at)) = self.openings.remove(&window)
             {
                 let ms = at.elapsed().as_millis();
@@ -2393,10 +2398,10 @@ impl Shell {
                     }
                 }
             }
-            if !view.opening() && view.message().is_some() && view.document().is_none() {
+            if !view.being_opened() && view.message().is_some() && view.document().is_none() {
                 self.to_screen.remove(&window);
             }
-            if !view.opening()
+            if !view.being_opened()
                 && self.session.on_screen(window)
                 && let Some(picture) = view.shown()
                 && let Some((file, at, reads)) = self.to_screen.remove(&window)
@@ -3359,6 +3364,118 @@ mod tests {
         assert!(!view.opening() && view.document().is_some(), "it is over");
         assert!(!shell.pickers.contains_key(&window), "it is closed");
         assert_eq!(shell.ran, [Invocation::open_path(path)]);
+    }
+
+    /// "Prepare on Open": the opening's line is told with the document there and the page's line with
+    /// its first picture, both while the window still waits for the level ahead.
+    #[test]
+    fn the_wait_is_in_no_opening_time() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+
+        use ifpdf_view_commands::jobs::Jobs;
+        use ifpdf_view_commands::{Prepare, Registrar, ViewExtension};
+        use ifpdf_view_document::Document;
+        use ifpdf_view_drawing::{
+            Composite, DrawError, PlatesRequest, Render, ShownInks, Tile, canceled,
+        };
+
+        use super::{OpenFrom, Shell};
+        use crate::view::tests::{File, Stub, three_pages};
+
+        /// The stub whose calls at another ppi than the first one's, the level's, are held.
+        #[derive(Default)]
+        struct Held {
+            first: AtomicU32,
+            free: AtomicBool,
+        }
+
+        impl Render for Held {
+            fn plates(&self, d: &Document, r: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+                let first = match self.first.compare_exchange(0, r.ppi, SeqCst, SeqCst) {
+                    Ok(_) => r.ppi,
+                    Err(first) => first,
+                };
+                let from = Instant::now();
+                while r.ppi != first && !self.free.load(SeqCst) && !canceled(&r.cancel) {
+                    assert!(from.elapsed() < Duration::from_secs(60), "never let go");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Stub.plates(d, r)
+            }
+
+            fn composite(
+                &self,
+                d: &Document,
+                t: &Tile,
+                s: &ShownInks,
+            ) -> Result<Composite, DrawError> {
+                Stub.composite(d, t, s)
+            }
+
+            fn swatch(&self, d: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
+                Stub.swatch(d, equivalent)
+            }
+
+            fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+                Stub.from_lab(d, lab)
+            }
+
+            fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+                Stub.to_lab(d, rgb)
+            }
+
+            fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+                Stub.size(d, page)
+            }
+
+            fn raster(&self, d: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+                Stub.raster(d, page, ppi)
+            }
+        }
+
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View's extension registers");
+        let render = Arc::new(Held::default());
+        let mut shell = Shell::new("ifPDF View", registrar, render.clone(), None, None)
+            .expect("the shell starts");
+        shell.jobs = Jobs::new(4, None);
+        let file = File::new("prepare-times", &three_pages());
+        let folder = std::env::temp_dir().join(format!(
+            "ifpdf-view-prepare-times-tiles-{}",
+            std::process::id()
+        ));
+        shell.set_tile_folder(Some(&folder));
+        shell.session.set_prepare(Prepare::Open);
+        let window = shell.open_window();
+        shell.session.set_area(window, 520.0, 520.0, 1.0);
+        shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        assert!(shell.openings.contains_key(&window), "an opening is on");
+        let until = |shell: &mut Shell, what: &str, done: &dyn Fn(&Shell) -> bool| {
+            let from = Instant::now();
+            while !done(shell) {
+                assert!(from.elapsed() < Duration::from_secs(60), "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+                shell.poll();
+            }
+        };
+        let view = |shell: &Shell| shell.session.view(window).expect("the window").opening();
+        until(&mut shell, "the document comes", &|shell| {
+            (shell.session.view(window)).is_some_and(|view| view.document().is_some())
+        });
+        assert!(view(&shell), "it waits");
+        assert!(!shell.openings.contains_key(&window), "the opening is told");
+        until(&mut shell, "the first picture comes", &|shell| {
+            shell.session.on_screen(window)
+                && (shell.session.view(window)).is_some_and(|view| view.shown().is_some())
+        });
+        assert!(view(&shell), "it waits still");
+        assert!(!shell.to_screen.contains_key(&window), "the page is told");
+        render.free.store(true, SeqCst);
+        until(&mut shell, "the wait ends", &|shell| !view(shell));
+        drop(shell);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// a curve file dropped while Simulate Flexo is the tool runs

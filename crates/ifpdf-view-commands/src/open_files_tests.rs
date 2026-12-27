@@ -5,8 +5,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::problem::State;
-
 const WRITERS: [&str; 3] = ["report.save", "log.save", "log.report"];
 
 /// A session with View's commands, a pool and one window.
@@ -130,8 +128,8 @@ fn save(bench: &mut Bench, id: &str, target: &Path) -> Option<crate::Error> {
         bench.session.poll(&bench.jobs);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    match (id, &bench.session.report_draft().state) {
-        ("report.save", State::Failed(error)) => Some(error.clone()),
+    match (id, &bench.session.report_draft().saved) {
+        ("report.save", Some(Err(error))) => Some(error.clone()),
         ("report.save", _) => None,
         _ => {
             let view = bench.session.view(bench.window).expect("a view");

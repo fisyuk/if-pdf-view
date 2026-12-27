@@ -113,6 +113,8 @@ mod shortcuts_page;
 #[cfg(test)]
 mod shortcuts_tests;
 mod sizes;
+#[cfg(test)]
+mod source;
 mod store;
 mod surface;
 mod tags;
@@ -151,6 +153,9 @@ pub struct Identity {
     pub version: String,
     /// The release build it is of; `None`: a development build.
     pub build: Option<Build>,
+    /// The commit git told a release build with no commit given: 12 digits, then `-dirty` where a
+    /// file was changed after it (`build.rs`); `None`: not known.
+    pub source: Option<String>,
     /// Who made it, for the About window, its copied lines and `--version`; `None`: no such line.
     pub author: Option<Author>,
     /// Its site, which the About window's link opens and under which the help on the web is opened,
@@ -184,6 +189,7 @@ impl Identity {
             name: name.into(),
             version: version.into(),
             build: None,
+            source: None,
             author: None,
             site: None,
             reports: Reports::default(),
@@ -199,6 +205,7 @@ impl Identity {
                 option_env!("IFPDF_VIEW_COMMIT"),
                 option_env!("IFPDF_VIEW_COMMIT_TIME"),
             ),
+            source: option_env!("IFPDF_VIEW_SOURCE").map(str::to_string),
             author: Some(Author {
                 name: "Ilya Fisyuk".to_string(),
                 written: vec![(Language::RUSSIAN, "Илья Фисюк".to_string())],

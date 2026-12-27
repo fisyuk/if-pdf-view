@@ -1385,8 +1385,19 @@ fn every_error_literal_is_listed() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut unlisted = Vec::new();
     let mut found = 0;
-    for entry in std::fs::read_dir(&dir).expect("the sources are readable") {
-        let path = entry.expect("an entry of the sources").path();
+    let mut folders = vec![dir];
+    let mut paths = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("the sources are readable") {
+            let path = entry.expect("an entry of the sources").path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                paths.push(path);
+            }
+        }
+    }
+    for path in paths {
         if path.extension().is_none_or(|ext| ext != "rs") {
             continue;
         }

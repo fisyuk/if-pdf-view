@@ -12,7 +12,8 @@ use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use crate::Error;
 
@@ -109,7 +110,11 @@ impl JobStop {
 pub struct JobHandle {
     stop: JobStop,
     result: Receiver<JobResult>,
+    ran: Ran,
 }
+
+/// When a job began and ended on its thread, written before its result is sent.
+type Ran = Arc<OnceLock<(Instant, Instant)>>;
 
 impl JobHandle {
     /// Stops the job.
@@ -120,6 +125,12 @@ impl JobHandle {
     /// The job's stop, to stop it from elsewhere.
     pub fn stopper(&self) -> JobStop {
         self.stop.clone()
+    }
+
+    /// When the job began and ended on its thread, once its result is there; `None` for one that
+    /// never ran.
+    pub fn ran(&self) -> Option<(Instant, Instant)> {
+        self.ran.get().copied()
     }
 
     /// The result, if the job is done; never waits.
@@ -143,9 +154,9 @@ impl JobHandle {
     }
 }
 
-/// What a worker is given: the job, its stop, where its result goes and its key among the live
-/// jobs of the pool.
-type Task = (Job, JobStop, Sender<JobResult>, u64);
+/// What a worker is given: the job, its stop, where its result and its time go and its key among
+/// the live jobs of the pool.
+type Task = (Job, JobStop, Sender<JobResult>, Ran, u64);
 
 /// Called after each result is sent: the Window's event loop wakes by it, with no timer.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -342,15 +353,17 @@ impl Jobs {
     pub fn spawn_apart(&self, job: Job) -> JobHandle {
         let (stop, key) = self.enter();
         let (sender, result) = mpsc::channel();
+        let ran = Ran::default();
         let handle = JobHandle {
             stop: stop.clone(),
             result,
+            ran: Arc::clone(&ran),
         };
         let mut lane = self.apart.lock().unwrap_or_else(PoisonError::into_inner);
         if lane.closed {
             return handle;
         }
-        lane.tasks.push_back((job, stop, sender, key));
+        lane.tasks.push_back((job, stop, sender, ran, key));
         if lane.threads >= APART {
             if lane.running.iter().filter(|stop| stop.is_stopped()).count() >= APART {
                 tracing::warn!("a making waits: those stopped before it have not returned");
@@ -379,7 +392,7 @@ impl Jobs {
 
     /// Drops jobs no thread will run. The loop is woken, for no worker is there to do it.
     fn unrun(&self, tasks: VecDeque<Task>) {
-        for (_, _, _, key) in &tasks {
+        for (.., key) in &tasks {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             live.stops.remove(key);
         }
@@ -391,16 +404,18 @@ impl Jobs {
     pub fn spawn(&self, job: Job) -> JobHandle {
         let (stop, key) = self.enter();
         let (sender, result) = mpsc::channel();
+        let ran = Ran::default();
         let mut q = self
             .shared
             .queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !q.closed {
-            q.tasks.push_back((job, stop.clone(), sender, key));
+            q.tasks
+                .push_back((job, stop.clone(), sender, Arc::clone(&ran), key));
             self.shared.wake_workers.notify_one();
         }
-        JobHandle { stop, result }
+        JobHandle { stop, result, ran }
     }
 }
 
@@ -429,7 +444,7 @@ impl Drop for Jobs {
         for stop in stops {
             stop.stop();
         }
-        for (job, _, result, _) in tasks {
+        for (job, _, result, ..) in tasks {
             drop(job);
             let _ = result.send(Err(JobError::Stopped));
             call(self.wake.as_deref());
@@ -500,14 +515,17 @@ fn work(
 }
 
 
-fn run((Job(run), stop, result, key): Task, live: &Mutex<Live>) -> bool {
+fn run((Job(run), stop, result, ran, key): Task, live: &Mutex<Live>) -> bool {
     let closed = live.lock().unwrap_or_else(PoisonError::into_inner).closed;
     let outcome = if closed || stop.is_stopped() {
         drop(run);
         Err(JobError::Stopped)
     } else {
-        catch_unwind(AssertUnwindSafe(|| run(&stop)))
-            .unwrap_or_else(|payload| Err(JobError::Panicked(panic_message(payload.as_ref()))))
+        let began = Instant::now();
+        let outcome = catch_unwind(AssertUnwindSafe(|| run(&stop)))
+            .unwrap_or_else(|payload| Err(JobError::Panicked(panic_message(payload.as_ref()))));
+        let _ = ran.set((began, Instant::now()));
+        outcome
     };
     drop(stop);
     live.lock()

@@ -223,7 +223,7 @@ fn picture_bytes(png: bool, len: usize) -> Vec<u8> {
 
 #[test]
 fn t7_the_saved_zip() {
-    use super::{State, limits};
+    use super::limits;
     let mut bench = Bench::new();
     let pdf = ifpdf_view_document::testing::info_pdf();
     let document = scratch_file("t7.pdf", &pdf);
@@ -314,7 +314,7 @@ fn t7_the_saved_zip() {
         "the JPEG"
     );
     let name = with.0.file_name().unwrap().to_string_lossy().into_owned();
-    assert_eq!(bench.session.report_draft().state, State::Saved(name));
+    assert_eq!(bench.session.report_draft().saved, Some(Ok(name)));
 
     let off = serde_json::json!({ "attach": false, "snapshot": false });
     bench.run("report.edit", off).expect("report.edit");
@@ -341,8 +341,8 @@ fn t7_the_saved_zip() {
     std::fs::create_dir(&folder.0).expect("a folder of its own");
     let refused = Scratch(folder.0.join("large.zip"));
     save(&mut bench, &refused);
-    let State::Failed(error) = &bench.session.report_draft().state else {
-        panic!("the save fails: {:?}", bench.session.report_draft().state);
+    let Some(Err(error)) = &bench.session.report_draft().saved else {
+        panic!("the save fails: {:?}", bench.session.report_draft().saved);
     };
     assert_eq!(error.code, "report.large");
     let size: usize = error.get("size").unwrap().parse().unwrap();
@@ -470,6 +470,38 @@ fn report_json_within_its_bound() {
             assert!(kept.len() < description.len() && description.starts_with(kept));
         }
     }
+}
+
+/// A title far over the bound of `report.json` takes nothing of the description: the draft
+/// keeps both as given, and the saved zip's `report.json`, within its bound, holds the title's
+/// first characters on one line and the whole description.
+#[test]
+fn a_long_title_leaves_the_description() {
+    use super::{limits, send};
+    let mut bench = Bench::new();
+    bench
+        .run("help.report", serde_json::json!({}))
+        .expect("help.report");
+    let title = "A\nb".repeat(100_000);
+    let words = serde_json::json!({ "title": title, "description": "At 400 %." });
+    bench.run("report.edit", words).expect("report.edit");
+    let draft = bench.session.report_draft();
+    assert!(draft.title == title, "the title as typed");
+    assert_eq!(draft.description, "At 400 %.");
+    let zip = Scratch::new("title.zip");
+    let path = zip.0.to_str().unwrap();
+    bench
+        .run("report.save", serde_json::json!({ "path": path }))
+        .expect("report.save");
+    bench.until(|session| !session.saving());
+    let bytes = system_unzip(&zip.0, "report.json");
+    assert!(bytes.len() <= limits::REPORT_JSON);
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+    let kept: String = (title.replace('\n', " ").chars())
+        .take(send::limits::TITLE)
+        .collect();
+    assert_eq!(json["title"], kept.as_str());
+    assert_eq!(json["description"], "At 400 %.");
 }
 
 /// a picture by its first bytes, whatever its name; a file of another kind refused, the
@@ -1075,6 +1107,84 @@ fn t11_the_pdf_resumes() {
     );
 }
 
+/// The PDF unread at a part, the file gone after part 1 or cut short within part 2, is the
+/// file's error, not the service's: `Interrupted` with `report.pdf`; the file back, Resume ends in
+/// `Received`. The reader of a part alone tells the early end: given to the client as an end, the
+/// call would not return.
+#[test]
+fn a_pdf_that_cannot_be_read() {
+    use super::{Pdf, send};
+    use std::io::{ErrorKind, Read};
+    use std::sync::{Arc, Mutex, OnceLock};
+    let failed = Arc::new(OnceLock::new());
+    let mut part = send::PartBody {
+        inner: &b"four"[..],
+        left: 5,
+        failed: Arc::clone(&failed),
+    };
+    let mut read = Vec::new();
+    let error = part.read_to_end(&mut read).expect_err("the file is short");
+    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(read, b"four");
+    assert_eq!(failed.get(), Some(&ErrorKind::UnexpectedEof));
+
+    for gone in [true, false] {
+        let file: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
+        let taken = Arc::clone(&file);
+        let stub = Stub::new(move |request| match request.path.as_str() {
+            "/v1/reports" => {
+                let origin = format!("http://{}", request.header("host").unwrap_or_default());
+                answer_201(
+                    &format!("{origin}/r/1234/k"),
+                    &format!("{origin}/v1/uploads/u"),
+                )
+            }
+            "/v1/uploads/u/parts/1" => {
+                if let Some(path) = taken.lock().unwrap().take() {
+                    if gone {
+                        std::fs::rename(&path, path.with_extension("away")).expect("renamed");
+                    } else {
+                        let file = std::fs::OpenOptions::new().write(true).open(&path);
+                        file.and_then(|file| file.set_len(150_000)).expect("cut");
+                    }
+                }
+                upload_reply(request)
+            }
+            _ => upload_reply(request),
+        });
+        let (mut bench, files, _) = sending_bench(&stub, true);
+        let path = files[0].0.clone();
+        let pdf = std::fs::read(&path).unwrap();
+        *file.lock().unwrap() = Some(path.clone());
+        bench
+            .run("report.send", serde_json::json!({}))
+            .expect("report.send");
+        bench.until(|session| matches!(session.report_draft().pdf, Pdf::Interrupted { .. }));
+        let Pdf::Interrupted {
+            received, error, ..
+        } = bench.session.report_draft().pdf.clone()
+        else {
+            unreachable!("waited for it");
+        };
+        assert_eq!((received, error.code), (1, "report.pdf"));
+        let reason = if gone { "NotFound" } else { "UnexpectedEof" };
+        assert_eq!(error.get("reason"), Some(reason));
+        let line = serde_json::json!({
+            "event": "report.pdf.end", "number": 1234, "outcome": "failed",
+            "code": "report.pdf", "given_up": false
+        });
+        assert_eq!(ends(&bench.session), [sent_line(1234), line]);
+        let _ = std::fs::remove_file(path.with_extension("away"));
+        std::fs::write(&path, &pdf).expect("the file back");
+        bench
+            .run("report.send", serde_json::json!({}))
+            .expect("resume");
+        bench.until(|session| session.report_draft().pdf == Pdf::Received);
+    }
+}
+
+
+
 
 
 #[test]
@@ -1092,12 +1202,20 @@ fn t11_refusals_keep_the_draft() {
                 Reply::Answer(429, "Retry-After: 120\r\n", json.to_string())
             }
             2 => Reply::Answer(201, "", "<html>no JSON</html>".to_string()),
-            _ => Reply::Cut(usize::MAX),
+            3 => Reply::Answer(500, "", "<html>no JSON</html>".to_string()),
+            4 => Reply::Cut(usize::MAX),
+            _ => Reply::Cut(1),
         },
     );
     let (mut bench, _files, _) = sending_bench(&stub, false);
     let mut errors = Vec::new();
-    for _ in 0..4 {
+    for n in 0..6 {
+        if n == 5 {
+            // The client takes a small body in one read: it would be whole before the cut.
+            let window = bench.window;
+            let snapshot = picture_bytes(true, BIG);
+            bench.session.set_report_snapshot(window, snapshot);
+        }
         bench
             .run("report.send", serde_json::json!({}))
             .expect("report.send");
@@ -1117,11 +1235,11 @@ fn t11_refusals_keep_the_draft() {
         ["status", "retry", "number"].map(|name| arg(1, name)),
         ["429", "minutes", "2"]
     );
-    assert_eq!(
-        (errors[2].code, arg(2, "status")),
-        ("report.refused", "201".into())
-    );
-    assert_eq!(errors[3].code, "report.network");
+    assert_eq!(errors[1].code, "report.refused");
+    let codes = [2, 3, 4].map(|n: usize| errors[n].code);
+    assert_eq!(codes, ["report.unanswered"; 3]);
+    assert_eq!([arg(2, "reason"), arg(3, "reason")], ["201", "500"]);
+    assert_eq!(errors[5].code, "report.network");
 
     // A failure that is neither: the body over the contract's limit, before anything connects.
     let window = bench.window;
@@ -1137,12 +1255,19 @@ fn t11_refusals_keep_the_draft() {
             "event": "report.end", "outcome": "refused", "status": status, "error": word
         })
     };
+    let unanswered = |n: usize| {
+        serde_json::json!({
+            "event": "report.end", "outcome": "unanswered", "reason": errors[n].get("reason")
+        })
+    };
     let expected = [
         refused(413, "too_large"),
         refused(429, "rate_limited"),
-        refused(201, "other"),
+        unanswered(2),
+        unanswered(3),
+        unanswered(4),
         serde_json::json!(
-            { "event": "report.end", "outcome": "network", "reason": errors[3].get("reason") }
+            { "event": "report.end", "outcome": "network", "reason": errors[5].get("reason") }
         ),
         serde_json::json!(
             { "event": "report.end", "outcome": "failed", "code": "report.large" }
@@ -1379,13 +1504,172 @@ fn t11_fields_before_any_connection() {
     assert_eq!(stub.connections(), 0, "nothing connects");
 }
 
-/// no service, `report.service` and no connection; Stop of a sending the stub holds,
-/// `Failed` "stopped" while the answer is still held, and kept when the answer comes; Stop
-/// while the stub holds part 2, `Canceled` while part 2 is still held, and `DELETE` with the
+/// A sending stopped once the stub holds the whole report: `Stopping` while the answer is still
+/// held, and a second Send or Stop does nothing.
+fn stop_a_whole_report(bench: &mut Bench, stub: &Stub, gate: &Gate) {
+    use super::State;
+    let start = crate::hang_tests::start();
+    while stub.seen().is_empty() {
+        start.check("the stub reads it");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for id in ["report.stop", "report.send", "report.stop"] {
+        bench.run(id, serde_json::json!({})).expect(id);
+        assert_eq!(bench.session.report_draft().state, State::Stopping, "{id}");
+    }
+    assert!(
+        gate.holds(),
+        "Stop waits for nothing: the answer still held"
+    );
+    assert_eq!(stub.connections(), 1, "one report");
+}
+
+/// Stop that comes once the whole report is out: its number is the draft's `late`, the words
+/// kept, and nothing is sent again until the draft changes. A save beside it is not the report's
+/// state, and a draft changed after its save is not saved.
+fn a_late_number_and_a_save() {
+    use super::{Late, State};
+    let gate = std::sync::Arc::new(Gate::default());
+    let held = std::sync::Arc::clone(&gate);
+    let stub = Stub::new(move |request| {
+        let origin = format!("http://{}", request.header("host").unwrap_or_default());
+        let json = serde_json::json!({ "number": 1234, "status_url": format!("{origin}/r/1/k") });
+        let answer = Reply::Answer(201, "", json.to_string());
+        Reply::Held(std::sync::Arc::clone(&held), Box::new(answer))
+    });
+    let (mut bench, files, _) = sending_bench(&stub, false);
+    let zip = Scratch::new("stopped.zip");
+    let name = zip.0.file_name().unwrap().to_string_lossy().into_owned();
+    let save = |bench: &mut Bench| {
+        let path = zip.0.to_str().unwrap();
+        (bench.run("report.save", serde_json::json!({ "path": path }))).expect("report.save");
+    };
+    let send = |bench: &mut Bench| {
+        (bench.run("report.send", serde_json::json!({}))).expect("report.send");
+    };
+    let lost = |bench: &Bench| {
+        let report = crate::extension::Text::Key(crate::TextKey::message("update-lost-report"));
+        bench.session.not_kept().contains(&report)
+    };
+    save(&mut bench);
+    send(&mut bench);
+    bench.until(|session| session.report_draft().saved.is_some());
+    let draft = bench.session.report_draft();
+    assert_eq!(draft.state, State::Sending, "the save's end is its own");
+    assert_eq!(draft.saved, Some(Ok(name.clone())));
+
+    stop_a_whole_report(&mut bench, &stub, &gate);
+    gate.open();
+    bench.until(|session| session.report_draft().state != State::Stopping);
+    let late = Some(Late {
+        number: 1234,
+        link: format!("{}/r/1/k", stub.origin),
+        opens: true,
+    });
+    let line = serde_json::json!({
+        "event": "report.end", "outcome": "sent", "number": 1234, "stopped": true
+    });
+    assert_eq!(ends(&bench.session), [line]);
+    let draft = bench.session.report_draft();
+    assert_eq!((&draft.state, &draft.late), (&State::Idle, &late));
+    assert_eq!(draft.title, "Hairlines\nvanish", "the words stay");
+    assert_eq!(draft.pictures.len(), 2, "the pictures stay");
+
+    save(&mut bench);
+    bench.until(|session| !session.saving());
+    assert!(!lost(&bench), "saved as it is");
+    send(&mut bench);
+    let draft = bench.session.report_draft();
+    assert_eq!((&draft.state, &draft.late), (&State::Idle, &late));
+    assert_eq!(stub.connections(), 1, "the same report goes once");
+
+    // A picture between the save's command and its end is in no file.
+    save(&mut bench);
+    let picture = files[1].0.to_str().unwrap();
+    (bench.run("report.picture", serde_json::json!({ "path": picture }))).expect("report.picture");
+    bench.until(|session| !session.saving());
+    let draft = bench.session.report_draft();
+    assert_eq!(draft.saved, Some(Ok(name)));
+    assert_eq!(draft.late, late, "the number stays");
+    assert!(lost(&bench), "the picture is not saved");
+    send(&mut bench);
+    let draft = bench.session.report_draft();
+    assert_eq!((&draft.state, &draft.late), (&State::Sending, &None));
+    bench.until(|session| matches!(session.report_draft().state, State::Sent { .. }));
+    assert_eq!(stub.connections(), 2, "a changed report goes");
+}
+
+/// the other answers after such a Stop. With a PDF, a number: the upload canceled by its
+/// `DELETE`, no part sent. The contract's refusal: stopped as asked. A 500 with a page of a
+/// proxy's: nobody knows whether the service has the report.
+fn the_answers_after_a_stop() {
+    use super::{Pdf, State};
+    let refusal = r#"{"error":"too_large","field":"snapshot","message":"Over 10 MB."}"#;
+    let stopped = serde_json::json!({ "event": "report.end", "outcome": "stopped" });
+    let unanswered = serde_json::json!({
+        "event": "report.end", "outcome": "unanswered", "reason": "500"
+    });
+    let error = crate::Error::new("report.unanswered").arg("reason", "500");
+    let cases = [
+        (201, "", crate::Error::new("job.stopped"), stopped.clone()),
+        (413, refusal, crate::Error::new("job.stopped"), stopped),
+        (500, "<html>no JSON</html>", error, unanswered),
+    ];
+    for (status, body, error, line) in cases {
+        let gate = std::sync::Arc::new(Gate::default());
+        let held = std::sync::Arc::clone(&gate);
+        let stub = Stub::new(move |request| {
+            if request.path != "/v1/reports" {
+                return upload_reply(request);
+            }
+            let origin = format!("http://{}", request.header("host").unwrap_or_default());
+            let answer = match status {
+                201 => answer_201(
+                    &format!("{origin}/r/1/k"),
+                    &format!("{origin}/v1/uploads/u"),
+                ),
+                _ => Reply::Answer(status, "", body.to_string()),
+            };
+            Reply::Held(std::sync::Arc::clone(&held), Box::new(answer))
+        });
+        let (mut bench, _files, _) = sending_bench(&stub, true);
+        (bench.run("report.send", serde_json::json!({}))).expect("report.send");
+        stop_a_whole_report(&mut bench, &stub, &gate);
+        gate.open();
+        bench.until(|session| session.report_draft().state != State::Stopping);
+        let draft = bench.session.report_draft();
+        if status != 201 {
+            assert_eq!(draft.state, State::Failed(error), "{status}");
+            assert_eq!((&draft.late, &draft.pdf), (&None, &Pdf::None), "{status}");
+            assert_eq!(ends(&bench.session), [line], "{status}");
+            continue;
+        }
+        assert_eq!(draft.late.as_ref().map(|late| late.number), Some(1234));
+        assert_eq!(draft.pdf, Pdf::Canceled);
+        let start = crate::hang_tests::start();
+        while stub.seen().len() < 2 {
+            start.check("DELETE comes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let seen = stub.seen();
+        assert!(seen[1].is("DELETE", "/v1/uploads/u"), "no part goes");
+        assert_eq!(seen[1].header("authorization"), Some("Bearer t0ken"));
+        let sent = serde_json::json!({
+            "event": "report.end", "outcome": "sent", "number": 1234, "stopped": true
+        });
+        let canceled = serde_json::json!(
+            { "event": "report.pdf.end", "number": 1234, "outcome": "canceled" }
+        );
+        assert_eq!(ends(&bench.session), [sent, canceled]);
+    }
+}
+
+/// no service, `report.service` and no connection; Stop of a sending whose whole report the
+/// stub holds, by its answers; Stop while the stub holds part 2, `Canceled` while part 2 is still held, and `DELETE` with the
 /// token. Stop waits for nothing: it returns before the gate opens.
 #[test]
 fn t12_no_service_and_stop() {
-    use super::{Pdf, State};
+    use super::Pdf;
     let stub = Stub::new(upload_reply);
     let (mut bench, _files, _) = sending_bench(&stub, false);
     bench.session.set_reports(None, None, "ifPDF View");
@@ -1393,44 +1677,8 @@ fn t12_no_service_and_stop() {
     assert_eq!(error.code, "report.service");
     assert_eq!(stub.connections(), 0, "nothing connects");
 
-    let gate = std::sync::Arc::new(Gate::default());
-    let held = std::sync::Arc::clone(&gate);
-    let stub = Stub::new(move |request| {
-        let origin = format!("http://{}", request.header("host").unwrap_or_default());
-        let answer = answer_201(
-            &format!("{origin}/r/1/k"),
-            &format!("{origin}/v1/uploads/u"),
-        );
-        Reply::Held(std::sync::Arc::clone(&held), Box::new(answer))
-    });
-    let (mut bench, _files, _) = sending_bench(&stub, false);
-    bench
-        .run("report.send", serde_json::json!({}))
-        .expect("report.send");
-    let start = crate::hang_tests::start();
-    while stub.seen().is_empty() {
-        start.check("the stub reads it");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    bench
-        .run("report.stop", serde_json::json!({}))
-        .expect("report.stop");
-    assert!(
-        gate.holds(),
-        "Stop waits for nothing: the answer still held"
-    );
-    let stopped = State::Failed(crate::Error::new("job.stopped"));
-    assert_eq!(bench.session.report_draft().state, stopped);
-    gate.open();
-    std::thread::sleep(Duration::from_millis(500));
-    bench.session.poll(&bench.jobs);
-    assert_eq!(
-        bench.session.report_draft().state,
-        stopped,
-        "the late answer is dropped"
-    );
-    let line = serde_json::json!({ "event": "report.end", "outcome": "stopped" });
-    assert_eq!(ends(&bench.session), [line]);
+    a_late_number_and_a_save();
+    the_answers_after_a_stop();
 
     let gate = std::sync::Arc::new(Gate::default());
     let held = std::sync::Arc::clone(&gate);

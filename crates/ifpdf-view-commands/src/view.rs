@@ -1499,6 +1499,12 @@ impl View {
         self.opening || self.prepare.waits.is_some()
     }
 
+    /// Whether an opening of the window is in flight, the wait for the level ahead left out: the
+    /// document is there from its end on, whatever [`View::opening`] says.
+    pub fn being_opened(&self) -> bool {
+        self.opening
+    }
+
     pub fn state(&self) -> &DrawState {
         &self.state
     }

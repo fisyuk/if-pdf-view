@@ -2,9 +2,10 @@
 //! one multipart `POST` streamed from what the session holds, then the PDF
 //! by parts from its own file. One of the two files of View that reach the network (rule `Net`).
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -40,11 +41,22 @@ pub mod limits {
     pub const ANSWER: u64 = 1_000_000;
 }
 
-/// The title as the contract takes it: line breaks become spaces, then trimmed; 1 to
+/// The title on one line, as a report holds it: line breaks become spaces, then trimmed.
+fn one_line(title: &str) -> String {
+    title.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// The title as the saved zip's `report.json` holds it: on one line, its first
+/// [`limits::TITLE`] characters.
+pub(super) fn saved_title(title: &str) -> String {
+    one_line(title).chars().take(limits::TITLE).collect()
+}
+
+/// The title as the contract takes it, on one line; 1 to
 /// [`limits::TITLE`] characters, and the description 1 to [`limits::DESCRIPTION`], else
 /// `report.field` naming the field and its limit.
 pub fn fields(title: &str, description: &str) -> Result<String, Error> {
-    let title = title.replace(['\r', '\n'], " ").trim().to_string();
+    let title = one_line(title);
     let field = |name: &str, limit: usize| {
         Error::new("report.field")
             .arg("field", name)
@@ -216,7 +228,59 @@ impl Read for Body {
     }
 }
 
-/// A body read until its job's stop: once stopped, every read fails, so the client
+/// How far the report's body is out, one value of the sending's job and the session. It changes by
+/// compare-and-exchange alone, so of a Stop and the body's last bytes exactly one wins: no report
+/// is whole after a Stop that won.
+#[derive(Clone, Debug, Default)]
+pub struct Out(Arc<AtomicU8>);
+
+impl Out {
+    const GOING: u8 = 0;
+    const WHOLE: u8 = 1;
+    const STOPPED: u8 = 2;
+
+    /// Leaves `GOING` for `to`; whether the state is `to` now.
+    fn turn(&self, to: u8) -> bool {
+        let turned = (self.0).compare_exchange(Self::GOING, to, Ordering::SeqCst, Ordering::SeqCst);
+        turned.is_ok() || turned == Err(to)
+    }
+
+    /// Stops the body; false when it was whole before: the service may have the report.
+    pub fn stop(&self) -> bool {
+        self.turn(Self::STOPPED)
+    }
+
+    /// Whether the whole body was handed to the client.
+    pub fn is_whole(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == Self::WHOLE
+    }
+}
+
+/// The report's body, `left` bytes of it to hand over. The read that reaches its end turns
+/// [`Out`] to whole before it gives its bytes; once stopped, every read fails, so the client drops
+/// the connection.
+struct Counted<R> {
+    inner: R,
+    left: u64,
+    out: Out,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let stopped = || std::io::Error::from(ErrorKind::ConnectionAborted);
+        if self.out.0.load(Ordering::SeqCst) == Out::STOPPED {
+            return Err(stopped());
+        }
+        let n = self.inner.read(buf)?;
+        self.left = self.left.saturating_sub(n as u64);
+        if self.left == 0 && !self.out.turn(Out::WHOLE) {
+            return Err(stopped());
+        }
+        Ok(n)
+    }
+}
+
+/// A part of the PDF read until its job's stop: once stopped, every read fails, so the client
 /// drops the connection and the rest of the body stays unsent; bytes already handed to the
 /// socket still go.
 struct Stoppable<R> {
@@ -231,6 +295,43 @@ impl<R: Read> Read for Stoppable<R> {
         }
         self.inner.read(buf)
     }
+}
+
+/// A part's bytes from the PDF's file: exactly `left` of them. The client reads on until the
+/// part's length is reached (ureq 3.6.0, `send_body`), so a file that ends before it is an error
+/// here, never `Ok(0)`: that call would not end. The reader keeps its own failure, which tells
+/// the person's file from the network.
+pub(super) struct PartBody<R> {
+    pub(super) inner: R,
+    pub(super) left: u64,
+    pub(super) failed: Arc<OnceLock<ErrorKind>>,
+}
+
+impl<R: Read> Read for PartBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let most = usize::try_from(self.left).unwrap_or(usize::MAX);
+        let most = most.min(buf.len());
+        let Some(buf) = buf.get_mut(..most).filter(|buf| !buf.is_empty()) else {
+            return Ok(0);
+        };
+        let read = loop {
+            match self.inner.read(buf) {
+                Ok(0) => break Err(ErrorKind::UnexpectedEof.into()),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                read => break read,
+            }
+        };
+        match &read {
+            Ok(n) => self.left = self.left.saturating_sub(*n as u64),
+            Err(error) => drop(self.failed.set(error.kind())),
+        }
+        read
+    }
+}
+
+/// `report.pdf`: the PDF cannot be read, by the failure's kind alone.
+fn unread(kind: ErrorKind) -> Error {
+    Error::new("report.pdf").arg("reason", format!("{kind:?}"))
 }
 
 /// An origin (RFC 6454): the scheme, the host, the port, lowercase, the port by the scheme's
@@ -435,14 +536,18 @@ fn answer(
 }
 
 /// `POST <origin>/v1/reports` with `parts`: `Content-Length`, never chunked; a body over
-/// [`limits::BODY`] is `report.large` before anything connects. Once `stop` stops, the body's
+/// [`limits::BODY`] is `report.large` before anything connects. Once `out` is stopped, the body's
 /// next read fails and the connection drops: `report.network`, the rest of the body unsent.
+///
+/// Once the body is whole the service may hold the report: only the contract's error JSON tells
+/// that it does not (`report.refused`). Every other end without a readable `201` is
+/// `report.unanswered`, its `reason` the connection's error or the status.
 pub fn post_report(
     agent: &Client,
     service: &Service,
     user_agent: &str,
     parts: Vec<Part>,
-    stop: &JobStop,
+    out: &Out,
 ) -> Result<Answer, Error> {
     let boundary = boundary(&parts);
     let (body, length) = Body::new(parts, &boundary);
@@ -462,19 +567,37 @@ pub fn post_report(
             format!("multipart/form-data; boundary={boundary}"),
         )
         .header("Content-Length", length.to_string())
-        .send(ureq::SendBody::from_owned_reader(Stoppable {
+        .send(ureq::SendBody::from_owned_reader(Counted {
             inner: body,
-            stop: stop.clone(),
+            left: length,
+            out: out.clone(),
         }));
-    let (status, retry, body) = answer(response)?;
-    if status != 201 {
-        return Err(refused(status, retry.as_deref(), &body));
+    let answer = answer(response);
+    let whole = out.is_whole();
+    let (status, retry, body) = answer.map_err(|error| match error.get("reason") {
+        Some(reason) if whole => unanswered(reason),
+        _ => error,
+    })?;
+    if status == 201 {
+        return serde_json::from_slice(&body).map_err(|_| match whole {
+            true => unanswered(status),
+            false => refused(status, None, b""),
+        });
     }
-    serde_json::from_slice(&body).map_err(|_| refused(status, None, b""))
+    if whole && serde_json::from_slice::<Refusal>(&body).is_err() {
+        return Err(unanswered(status));
+    }
+    Err(refused(status, retry.as_deref(), &body))
+}
+
+/// `report.unanswered`: the report went out whole and no number came, for `reason`.
+pub fn unanswered(reason: impl ToString) -> Error {
+    Error::new("report.unanswered").arg("reason", reason.to_string())
 }
 
 /// `PUT <url>/parts/<n>`: part `n` of the PDF at `path`, read from `(n − 1) · part_size`. Once
-/// `stop` stops, the part's next read fails and the connection drops, as in [`post_report`].
+/// `stop` stops, the part's next read fails and the connection drops, as in [`post_report`]. A
+/// file that cannot be read, or ends before the part does, is `report.pdf`.
 pub fn put_part(
     agent: &Client,
     upload: &Upload,
@@ -485,19 +608,26 @@ pub fn put_part(
 ) -> Result<(), Error> {
     let start = u64::from(n - 1) * upload.part_size;
     let length = upload.part_size.min(size.saturating_sub(start));
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| Error::new("report.network").arg("reason", format!("{:?}", e.kind())))?;
+    let mut file = std::fs::File::open(path).map_err(|e| unread(e.kind()))?;
     file.seek(SeekFrom::Start(start))
-        .map_err(|e| Error::new("report.network").arg("reason", format!("{:?}", e.kind())))?;
+        .map_err(|e| unread(e.kind()))?;
+    let failed = Arc::default();
     let response = agent
         .0
         .put(format!("{}/parts/{n}", upload.url))
         .header("Authorization", format!("Bearer {}", upload.token))
         .header("Content-Length", length.to_string())
         .send(ureq::SendBody::from_owned_reader(Stoppable {
-            inner: file.take(length),
+            inner: PartBody {
+                inner: file,
+                left: length,
+                failed: Arc::clone(&failed),
+            },
             stop: stop.clone(),
         }));
+    if let (Err(_), Some(kind)) = (&response, failed.get()) {
+        return Err(unread(*kind));
+    }
     let (status, retry, body) = answer(response)?;
     if status != 200 {
         return Err(upload_refused(status, retry.as_deref(), &body));
@@ -594,6 +724,46 @@ pub fn expired(expires: &str, now: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of a Stop and the read that ends the body exactly one wins: stopped before it, that read
+    /// fails and every later one, and the body is never whole; stopped after it, Stop learns that
+    /// it lost.
+    #[test]
+    fn a_stop_or_the_last_read_wins() {
+        /// Stops the body while its last bytes are read, past the reader's first look.
+        struct Late(Out, bool);
+        impl Read for Late {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.1 {
+                    assert!(self.0.stop());
+                }
+                (&b"last"[..]).read(buf)
+            }
+        }
+        let body = |stops: bool| {
+            let out = Out::default();
+            let inner = Late(out.clone(), stops);
+            let left = 4;
+            (
+                Counted {
+                    inner,
+                    left,
+                    out: out.clone(),
+                },
+                out,
+            )
+        };
+        let mut bytes = [0; 8];
+        let (mut read, out) = body(true);
+        for _ in 0..2 {
+            let error = read.read(&mut bytes).expect_err("stopped");
+            assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+        }
+        assert!(!out.is_whole() && out.stop(), "Stop won");
+        let (mut read, out) = body(false);
+        assert_eq!(read.read(&mut bytes).expect("the last bytes"), 4);
+        assert!(out.is_whole() && !out.stop(), "Stop lost");
+    }
 
     /// a `Retry-After` in each unit, rounded up, the date of
     /// RFC 9110, 10.2.3, and no wait; and the whole text in both languages.

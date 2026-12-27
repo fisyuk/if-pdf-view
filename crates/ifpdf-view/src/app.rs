@@ -419,6 +419,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         tracing::info!("no log folder: the timing log is kept in memory only");
     }
     shell.set_log_folder(logs);
+    shell.set_program(crate::platform::system::name(), identity.source.clone());
     // The recent files beside the logs' folder.
     shell.set_recent_file(crate::store::recent_file(&identity.id, platform, |name| {
         std::env::var_os(name)

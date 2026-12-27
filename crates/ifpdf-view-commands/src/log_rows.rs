@@ -124,8 +124,8 @@ impl Row {
         let event = &*self.event;
         match (event.name, self.shape) {
             (_, Shape::Memory) => None,
-            // An ended job whose end has no `job_ms` (the `opening`, `info` and `host` jobs')
-            // shows none, not "…": the part whose field is absent is left out.
+            // An ended job whose end has no `job_ms` (a stopped one's) shows none, not "…": the part
+            // whose field is absent is left out.
             ("job", _) => match &self.end {
                 Some(end) => end.ms("job_ms").map(Some),
                 None => Some(None),
@@ -254,14 +254,7 @@ impl Row {
             "document" if event.get("code").is_some() => {
                 r.get("log-part-failed", &[("code", text("code"))])
             }
-            "document" => r.get(
-                "log-row-document",
-                &[
-                    ("pages", int("pages")),
-                    ("inks", count(event, "inks")),
-                    ("layers", count(event, "layers")),
-                ],
-            ),
+            "document" => r.get("log-row-document", &[("pages", int("pages"))]),
             "job" | "job.end" => self.job_what(r),
             "need" => r.get("log-row-need", &[("why", text("why")), ("ppi", int("ppi"))]),
             "placed" => r.get(
@@ -311,12 +304,19 @@ impl Row {
                     ],
                 )
             }
-            "opening" | "info" | "meter" | "apply" | "search" | "codes" | "coverage" | "die" => {
-                r.get(&format!("log-row-{kind}"), &[])
-            }
             "composite" if event.name == "job" => {
                 r.get("log-row-composite", &[("tiles", count(event, "tiles"))])
             }
+            // An end whose `job` line is gone: what the job was asked is not known.
+            "plates" | "ground" | "composite" => r.get(&format!("log-row-ended-{kind}"), &[]),
+            "opening" | "reload" | "info" | "host" | "meter" | "original" | "apply" | "around"
+            | "prepare" | "deeper" | "map" | "search" | "coverage" | "codes" | "die"
+            | "geometry" | "letters" | "objects" | "thumbnail" => {
+                r.get(&format!("log-row-{kind}"), &[])
+            }
+            // `log-row-frame` is a drawn frame's.
+            "frame" => r.get("log-row-barcodes", &[]),
+
             other => other.to_string(),
         }
     }
@@ -342,7 +342,15 @@ impl Row {
         match event.name {
             "threads" => {
                 if let Some(Value::Codes(classes)) = event.get("workers") {
-                    parts.push(classes.join(", "));
+                    let mut counted: Vec<(&str, usize)> = Vec::new();
+                    for class in classes {
+                        match counted.iter_mut().find(|(known, _)| known == class) {
+                            Some((_, count)) => *count += 1,
+                            None => counted.push((class, 1)),
+                        }
+                    }
+                    let counted = counted.iter().map(|(class, n)| format!("{n} × {class}"));
+                    parts.push(counted.collect::<Vec<_>>().join(", "));
                 }
             }
             "action" | "area" => {
@@ -400,6 +408,10 @@ impl Row {
                         )
                     );
                     parts.extend(job_parts(r, end, engine));
+                    if let (Some(inks), Some(layers)) = (end.int("inks"), end.int("layers")) {
+                        let args = [("inks", inks.to_string()), ("layers", layers.to_string())];
+                        parts.push(r.get("log-part-counts", &args));
+                    }
                 }
             }
             "need" => {
@@ -1017,7 +1029,10 @@ mod tests {
                     2.0,
                     Event::new("threads")
                         .with("interface", "user-interactive")
-                        .with("workers", Value::Codes(vec!["utility", "utility"])),
+                        .with(
+                            "workers",
+                            Value::Codes(vec!["default", "utility", "default"]),
+                        ),
                 ),
                 Some(Kind::Engine),
             ),
@@ -1081,8 +1096,6 @@ mod tests {
                     9.0,
                     wa("document")
                         .with("pages", 3_u64)
-                        .with("inks", 5_u64)
-                        .with("layers", 0_u64)
                         .with("bytes", 3_u64 << 20)
                         .with("hash_ms", Value::Ms(12.0)),
                 ),
@@ -1151,6 +1164,18 @@ mod tests {
             (
                 at(12.3, wa("job").with("id", 5_u64).with("kind", "info")),
                 Some(Kind::Engine),
+            ),
+            (
+                at(
+                    12.35,
+                    wa("job.end")
+                        .with("id", 5_u64)
+                        .with("kind", "info")
+                        .with("outcome", "finished")
+                        .with("inks", 5_u64)
+                        .with("layers", 0_u64),
+                ),
+                None,
             ),
             (
                 at(12.4, wa("job").with("id", 6_u64).with("kind", "meter")),
@@ -1305,9 +1330,16 @@ mod tests {
             let end = wa("action.end").with("outcome", outcome);
             table.push((at(31.0 + i as f64, end), Some(Kind::Actions)));
         }
-        for (i, outcome) in ["sent", "refused", "network", "failed", "stopped"]
-            .into_iter()
-            .enumerate()
+        for (i, outcome) in [
+            "sent",
+            "refused",
+            "network",
+            "unanswered",
+            "failed",
+            "stopped",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let end = Event::new("report.end").with("outcome", outcome);
             table.push((at(41.0 + i as f64, end), Some(Kind::Actions)));
@@ -1330,6 +1362,33 @@ mod tests {
             table.push((at(51.0 + i as f64, end), Some(Kind::Actions)));
         }
         table
+    }
+
+    /// Every kind of job has its own words in both languages, asked and ended, and ended with its
+    /// `job` line gone; an extension's kind shows as it is.
+    #[test]
+    fn every_job_has_its_words() {
+        let kinds = (crate::Session::job_kinds().into_iter())
+            // The two jobs with no window, which the session keeps apart.
+            .chain(["info", "thumbnail"]);
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        let words = |events: Vec<Event>, language: &Language| {
+            let mut rows = all();
+            rows.take(0, events.into_iter().map(|event| at(1.0, event)).collect());
+            shown_texts(&rows, texts, language).remove(0).what
+        };
+        let line = |name, kind| Event::new(name).with("id", 9_u64).with("kind", kind);
+        for kind in kinds {
+            for language in [Language::ENGLISH, Language::RUSSIAN] {
+                for name in ["job", "job.end"] {
+                    let what = words(vec![line(name, kind)], &language);
+                    assert!(what != kind && !what.is_empty(), "{name} {kind}: {what}");
+                }
+            }
+        }
+        let own = words(vec![line("job", "misreg")], &Language::RUSSIAN);
+        assert_eq!(own, "misreg", "an extension's");
     }
 
     fn shown_texts(rows: &LogRows, texts: &Texts, language: &Language) -> Vec<super::RowText> {
@@ -1443,6 +1502,12 @@ mod tests {
                 .details
                 .starts_with("failed: engine.render · threads 4, busy 3")
         );
+        let details = |what: &str| {
+            let row = english.iter().find(|row| row.what.starts_with(what));
+            &row.expect("the row").details
+        };
+        assert_eq!(details("thread classes"), "2 × default, 1 × utility");
+        assert_eq!(details("file information"), "inks 5 · layers 0");
         let renderer = english
             .iter()
             .find(|row| row.what == "windows now drawn by the processor")

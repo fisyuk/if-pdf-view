@@ -25,6 +25,7 @@ use super::open_files::{OpenFiles, failed, write_streamed, write_whole};
 use super::{AppWindow, Kind, RunContext, Session, WindowId, WindowRequest};
 use crate::Error;
 use crate::extension::Invocation;
+use crate::info::InfoState;
 use crate::jobs::{Job, JobError, JobHandle, Jobs};
 use crate::keys::{Chord, Key, Mods};
 use crate::milestones::{Inputs, Rule, Tracker};
@@ -346,6 +347,8 @@ struct State {
     orientation: Orientation,
     /// The window's smoothing ceiling.
     smoothing: u8,
+    /// The smoothing setting's own ceiling, whatever the window's tool goes by.
+    set: u8,
     /// The filter of the window's images.
     images: ImageFilter,
     /// The window's Piece Size redraws.
@@ -497,9 +500,25 @@ pub(crate) struct CallLog {
     pub strips: Option<usize>,
     /// A composite job's composites.
     pub composites: Option<usize>,
+    /// The inks and the layers a gathering of the file's information counted.
+    pub inks: Option<usize>,
+    pub layers: Option<usize>,
     pub took: Option<Duration>,
     /// A composite job's threads' priority classes.
     pub classes: Option<Vec<&'static str>>,
+}
+
+impl CallLog {
+    /// The log of a job whose result brings none: when it ran, by the pool ([`JobHandle::ran`]).
+    /// A stopped one has none, so that a sum of `job_ms` holds only work that ended.
+    pub(crate) fn ran(handle: &JobHandle, outcome: &str) -> Option<CallLog> {
+        let (start, end) = handle.ran().filter(|_| outcome != "stopped")?;
+        Some(CallLog {
+            start: Some(start),
+            end: Some(end),
+            ..CallLog::default()
+        })
+    }
 }
 
 /// A save's view of the log: the header and the ring's events, shared, never copied.
@@ -558,6 +577,10 @@ pub struct Timing {
     workers: Option<usize>,
     /// What draws the windows, once the application knows its adapter.
     graphics: Option<Graphics>,
+    /// The system's name and version, as the application reads it.
+    system_name: Option<String>,
+    /// The commit of a program built with no `IFPDF_VIEW_COMMIT`.
+    source: Option<String>,
     /// The setting "Keep Timing Logs of Files", shared with the disk logs' writer, which
     /// reads it before each line.
     keep: Arc<AtomicBool>,
@@ -618,6 +641,8 @@ impl Timing {
             next_job: 0,
             workers: None,
             graphics: None,
+            system_name: None,
+            source: None,
             keep: Arc::new(AtomicBool::new(true)),
             windows: HashMap::new(),
             full_k: HashMap::new(),
@@ -751,11 +776,17 @@ impl Timing {
     pub fn header(&self) -> Event {
         let budget = ifpdf_view_drawing::work::Budget::process().threads();
         let graphics = self.graphics.as_ref();
+
+        let given = option_env!("IFPDF_VIEW_COMMIT").filter(|commit| !commit.is_empty());
+        let commit = match (given, &self.source) {
+            (Some(commit), _) => Some(Value::Code(commit)),
+            (None, source) => source.clone().map(Value::Text),
+        };
         Event::new("log")
             .with("wall", Value::Text(self.wall()))
             .with("app", "ifpdf-view")
             .with("version", env!("CARGO_PKG_VERSION"))
-            .maybe("commit", option_env!("IFPDF_VIEW_COMMIT"))
+            .maybe("commit", commit)
             .with("engine", &ifpdf_view_drawing::ENGINE_REV[..9])
             .with(
                 "profile",
@@ -766,6 +797,7 @@ impl Timing {
                 },
             )
             .with("system", std::env::consts::OS)
+            .maybe("system_name", self.system_name.clone().map(Value::Text))
             .with("arch", std::env::consts::ARCH)
             .maybe(
                 "cores",
@@ -844,6 +876,15 @@ impl Timing {
     pub(crate) fn set_workers(&mut self, workers: usize) {
         if self.workers != Some(workers) {
             self.workers = Some(workers);
+            self.send_header();
+        }
+    }
+
+    /// The system's name with its version, and the commit git told a build of no other, for the
+    /// header; given by the application.
+    pub fn set_program(&mut self, system: String, source: Option<String>) {
+        if self.system_name.as_ref() != Some(&system) || self.source != source {
+            (self.system_name, self.source) = (Some(system), source);
             self.send_header();
         }
     }
@@ -1059,7 +1100,12 @@ fn kind(before: &State, after: &State) -> &'static str {
     } else if before.smoothing != after.smoothing || before.images != after.images {
         // Before "layers": the switch raises the picture generation too, and so does
         // a new filter of images, a tool picked with Smooth Edges off.
-        "smoothing"
+        if before.smoothing != after.smoothing && before.set != after.set {
+            "smoothing"
+        } else {
+            // The person's setting is as it was: a tool goes by other samples, or no longer does.
+            "tool"
+        }
     } else if before.picture != after.picture {
         "layers"
     } else if before.composite != after.composite {
@@ -1114,6 +1160,7 @@ impl Session {
             composite: view.composite_generation,
             orientation: view.orientation,
             smoothing: view.ceiling(),
+            set: view.smoothing.ceiling(),
             images: view.images(),
             redraws: view.redraws,
             origin: view.origin,
@@ -1229,11 +1276,11 @@ impl Session {
             .end(window, Instant::now(), "overtaken", Some(begun.a));
         let tracker = begun.tracker.map(|tracker| {
             let tracker = tracker.with_rule(rule(kind));
-            // A Piece Size redraw drops every picture: each visible cell is new.
-            if kind == "piece" {
-                tracker.redrawn()
-            } else {
-                tracker
+            match kind {
+                // A Piece Size redraw drops every picture: each visible cell is new.
+                "piece" => tracker.redrawn(),
+                "smoothing" | "tool" => tracker.within_ceiling(),
+                _ => tracker,
             }
         });
         let summary = self.summary(window, begun.a, begun.command, kind);
@@ -1299,14 +1346,16 @@ impl Session {
             return;
         };
         let inputs = self.inputs(window);
-        let inks: Vec<i64> = view
-            .inks
-            .list()
-            .iter()
-            .enumerate()
-            .filter(|(_, ink)| view.inks.is_shown(&ink.name))
-            .map(|(index, _)| i64::try_from(index + 1).unwrap_or(0))
-            .collect();
+        // Until the file's information is gathered nobody knows its inks.
+        let inks = self.inks_known(view).then(|| {
+            let list = view.inks.list().iter().enumerate();
+            let shown = list.filter(|(_, ink)| view.inks.is_shown(&ink.name));
+            Value::Ints(
+                shown
+                    .map(|(index, _)| i64::try_from(index + 1).unwrap_or(0))
+                    .collect(),
+            )
+        });
         let layers: Vec<i64> = view
             .layers
             .changes
@@ -1332,9 +1381,16 @@ impl Session {
             .with("piece", piece)
             .maybe("visible", inputs.map(|inputs| inputs.visible))
             .maybe("raster", inputs.map(|inputs| inputs.raster))
-            .with("inks", Value::Ints(inks))
+            .maybe("inks", inks)
             .with("layers", Value::Ints(layers));
         self.timing.push(event);
+    }
+
+    /// Whether the information of the document `view` shows is gathered: its list of inks is
+    /// whole only then.
+    fn inks_known(&self, view: &crate::View) -> bool {
+        let info = view.document.and_then(|id| self.file_info(id));
+        matches!(info, Some(InfoState::Ready(_)))
     }
 
     /// `Session::set_area` is about to change the area: an area action.
@@ -1626,6 +1682,9 @@ impl Session {
         }
         if kind == "composite" {
             event = event.maybe("ms", call.took).maybe("tiles", call.composites);
+        }
+        if kind == "info" {
+            event = event.maybe("inks", call.inks).maybe("layers", call.layers);
         }
         self.timing.push_at(at, event);
         if kind == "composite"
@@ -1967,8 +2026,6 @@ impl Session {
                 .with("hash", Value::Text(hex))
                 .with("bytes", open.document.bytes())
                 .with("pages", open.document.page_count())
-                .with("inks", view.inks.list().len())
-                .with("layers", view.layers.changes.len())
                 .with("hash_ms", open.document.hash_time());
             if let (Some(made), Some(bytes)) = (open.document.made(), open.document.made_bytes()) {
                 event = event
@@ -2015,6 +2072,39 @@ impl Session {
             Kind::Letters => "letters",
             Kind::Objects => "objects",
         }
+    }
+
+    /// Every kind's code, for the test of their words (`log_rows.rs`).
+    #[cfg(test)]
+    pub(crate) fn job_kinds() -> Vec<&'static str> {
+        // The kinds one after another: a new one does not compile without its place here.
+        let next = |kind: Kind| {
+            Some(match kind {
+                Kind::Plates => Kind::Composite,
+                Kind::Composite => Kind::Apply,
+                Kind::Apply => Kind::Opening,
+                Kind::Opening => Kind::Reload,
+                Kind::Reload => Kind::Meter,
+                Kind::Meter => Kind::Original,
+                Kind::Original => Kind::Ground,
+                Kind::Ground => Kind::Host,
+                Kind::Host => Kind::Around,
+                Kind::Around => Kind::Prepare,
+                Kind::Prepare => Kind::Deeper,
+                Kind::Deeper => Kind::Map,
+                Kind::Map => Kind::Search,
+                Kind::Search => Kind::Coverage,
+                Kind::Coverage => Kind::Codes,
+                Kind::Codes => Kind::Frame,
+                Kind::Frame => Kind::Geometry,
+                Kind::Geometry => Kind::Letters,
+                Kind::Letters => Kind::Objects,
+                Kind::Objects => return None,
+            })
+        };
+        std::iter::successors(Some(Kind::Plates), |kind| next(*kind))
+            .map(Session::job_kind)
+            .collect()
     }
 }
 
@@ -2543,6 +2633,8 @@ const KEEP_FOR: Duration = Duration::from_secs(30 * 86_400);
 const CHANNEL: usize = 4096;
 /// The writer flushes at least this often.
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
+/// A refused log is tried again this long after its refusal.
+const AGAIN: Duration = Duration::from_secs(30);
 /// The writer's end is awaited at most this long: a hung disk does not hang quitting; past it,
 /// the writer's thread is left.
 const END_WAIT: Duration = Duration::from_secs(2);
@@ -2566,17 +2658,33 @@ impl Target {
 }
 
 
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Bounds {
     pub log: u64,
     pub folder: u64,
+    /// How long after a refusal a log is tried again.
+    pub again: Duration,
+    /// Opens a log's file, created when it is not there: to append, or (`true`) emptied.
+    pub open: fn(&Path, bool) -> std::io::Result<File>,
 }
 
 impl Bounds {
     pub(crate) const DEFAULT: Bounds = Bounds {
         log: LOG_BYTES,
         folder: FOLDER_BYTES,
+        again: AGAIN,
+        open: open_log,
     };
+}
+
+/// Opens a log's file to append, or a new or emptied one.
+fn open_log(path: &Path, empty: bool) -> std::io::Result<File> {
+    if empty {
+        File::create(path)
+    } else {
+        OpenOptions::new().create(true).append(true).open(path)
+    }
 }
 
 /// What the interface thread sends the writer.
@@ -2680,18 +2788,7 @@ impl Disk {
     ) -> Disk {
         let (sender, receiver) = mpsc::sync_channel(CHANNEL);
         let leftover = Arc::new(AtomicU64::new(0));
-        let writer = Writer {
-            folder,
-            bounds,
-            header,
-            origin,
-            keep,
-            logs: HashMap::new(),
-            refused: HashSet::new(),
-            last: None,
-            line: String::new(),
-            flushed: Instant::now(),
-        };
+        let writer = Writer::new(folder, header, origin, bounds, keep);
         let left = Arc::clone(&leftover);
         let (ended, done) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -2798,7 +2895,54 @@ struct Log {
     bytes: u64,
     /// The file holds its header alone, written into an empty file: no line rotates it.
     fresh: bool,
+    /// What each line written since the last good flush counts for ([`counts`]), one per line
+    /// end: those the buffer still holds are its last.
+    pending: Vec<u64>,
     _lock: File,
+}
+
+impl Log {
+    /// Writes the buffer out; whether it is written whole.
+    fn flush(&mut self) -> bool {
+        let written = self.file.flush().is_ok();
+        if written {
+            self.pending.clear();
+        }
+        written
+    }
+
+    /// Closes the log without writing: how many events are lost with its buffer, a line cut in
+    /// the middle among them.
+    fn abandon(self) -> u64 {
+        let (_, rest) = self.file.into_parts();
+        let ends = rest.map_or_else(
+            |_| self.pending.len(),
+            |rest| rest.iter().filter(|byte| **byte == b'\n').count(),
+        );
+        self.pending.iter().rev().take(ends).sum()
+    }
+}
+
+/// A log another process holds, or that cannot be written: its lines stay in the ring.
+#[derive(Default)]
+struct Refused {
+    /// When it was refused last: it is tried again [`Bounds::again`] later, at once with none.
+    at: Option<Instant>,
+    /// The events not on the disk since: the `dropped` line of its return tells them.
+    lost: u64,
+}
+
+/// How many events a line stands for: a head for none, a `dropped` line for those it counts,
+/// any other for itself.
+fn counts(event: &Event) -> u64 {
+    match event.name {
+        "log" => 0,
+        "dropped" => event
+            .int("lines")
+            .and_then(|lines| u64::try_from(lines).ok())
+            .unwrap_or(0),
+        _ => 1,
+    }
 }
 
 /// The writer's thread: formats the lines, writes them to their logs within the bounds,
@@ -2811,8 +2955,8 @@ struct Writer {
     /// The setting "Keep Timing Logs of Files", read before each line.
     keep: Arc<AtomicBool>,
     logs: HashMap<Target, Log>,
-    /// Logs another process holds, or that cannot be written: their lines stay in the ring.
-    refused: HashSet<Target>,
+    /// The logs that cannot be written now.
+    refused: HashMap<Target, Refused>,
     /// The last log written: the end's `dropped` line goes there.
     last: Option<Target>,
     line: String,
@@ -2848,14 +2992,15 @@ fn torn(path: &Path) -> bool {
     file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last != *b"\n"
 }
 
-/// A folder's entries: name, bytes, last modified.
+/// A folder's entries: name, bytes, last modified. Each file is asked by its path: on Windows a
+/// folder's listing keeps the size a file had when it was last closed.
 fn entries(folder: &Path) -> Vec<(String, u64, SystemTime)> {
     let Ok(read) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
     read.filter_map(|entry| {
         let entry = entry.ok()?;
-        let meta = entry.metadata().ok()?;
+        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
         if !meta.is_file() {
             return None;
         }
@@ -2866,6 +3011,27 @@ fn entries(folder: &Path) -> Vec<(String, u64, SystemTime)> {
 }
 
 impl Writer {
+    fn new(
+        folder: PathBuf,
+        header: Event,
+        origin: Instant,
+        bounds: Bounds,
+        keep: Arc<AtomicBool>,
+    ) -> Writer {
+        Writer {
+            folder,
+            bounds,
+            header,
+            origin,
+            keep,
+            logs: HashMap::new(),
+            refused: HashMap::new(),
+            last: None,
+            line: String::new(),
+            flushed: Instant::now(),
+        }
+    }
+
     fn run(
         mut self,
         receiver: &mpsc::Receiver<Message>,
@@ -2911,10 +3077,16 @@ impl Writer {
             }
             Message::Header(header) => self.header = *header,
             Message::Release(target) => {
-                if let Some(mut log) = self.logs.remove(&target) {
-                    let _ = log.file.flush();
+                if let Some(mut log) = self.logs.remove(&target)
+                    && !log.flush()
+                {
+                    let lost = log.abandon();
+                    self.refuse(target, lost);
                 }
-                self.refused.remove(&target);
+                // The document opened again tries its log at once; what was lost stays counted.
+                if let Some(refused) = self.refused.get_mut(&target) {
+                    refused.at = None;
+                }
             }
             Message::Flush(answer) => {
                 self.flush();
@@ -2960,9 +3132,11 @@ impl Writer {
         false
     }
 
+    /// Writes the buffers out. A failure is let be: the buffer keeps its lines, and the next
+    /// flush tries again.
     fn flush(&mut self) {
         for log in self.logs.values_mut() {
-            let _ = log.file.flush();
+            log.flush();
         }
         self.flushed = Instant::now();
     }
@@ -2975,44 +3149,89 @@ impl Writer {
         })
     }
 
-    /// Writes `event`'s line to its log, a new file past the log's bound; a log that cannot be
-    /// written is refused for the session. With the setting off, nothing.
+    /// Refuses a log for [`Bounds::again`], `lost` more events of it not on the disk.
+    fn refuse(&mut self, to: Target, lost: u64) {
+        let refused = self.refused.entry(to).or_default();
+        refused.at = Some(Instant::now());
+        refused.lost += lost;
+    }
+
+    /// Writes `event`'s line to its log, a new file past the log's bound. A log that cannot be
+    /// written is refused: its lines are counted, no lock and no file is tried until
+    /// [`Bounds::again`] has passed, then a line tries it once more ([`Writer::come_back`]).
+    /// With the setting off, nothing.
     fn write(&mut self, to: Target, event: &Event) {
         if !self.kept() {
             return;
         }
+        let counts = counts(event);
+        if let Some(refused) = self.refused.get_mut(&to) {
+            if refused
+                .at
+                .is_some_and(|at| at.elapsed() < self.bounds.again)
+            {
+                refused.lost += counts;
+                return;
+            }
+            if !self.come_back(to, event.t) {
+                self.refuse(to, counts);
+                return;
+            }
+        }
         self.line.clear();
         event.write(&mut self.line);
-        if self.refused.contains(&to) {
-            return;
-        }
         let length = self.line.len() as u64;
         let rotate = match self.logs.get(&to) {
             Some(log) => !log.fresh && log.bytes + length > self.bounds.log,
             None => {
-                if !self.open(to) {
-                    self.refused.insert(to);
+                if !self.open(to, "") {
+                    self.refuse(to, counts);
                     return;
                 }
                 false
             }
         };
-        if rotate && !self.rotate(to) {
-            self.logs.remove(&to);
-            self.refused.insert(to);
+        if rotate && let Err(lost) = self.rotate(to) {
+            self.refuse(to, lost + counts);
             return;
         }
         let Some(log) = self.logs.get_mut(&to) else {
             return;
         };
         if log.file.write_all(self.line.as_bytes()).is_err() {
-            self.logs.remove(&to);
-            self.refused.insert(to);
+            // A line the writer refused is not in its buffer.
+            let lost = self.logs.remove(&to).map_or(0, Log::abandon);
+            self.refuse(to, lost + counts);
             return;
         }
+        log.pending.push(counts);
         log.bytes += length;
         log.fresh = false;
         self.last = Some(to);
+    }
+
+    /// Tries a refused log again: its head and a `dropped` line with what was lost, on the disk
+    /// at once. A full disk opens a file and keeps its head in the buffer, so only a good flush
+    /// ends the refusal; else the count stays as it was.
+    fn come_back(&mut self, to: Target, t: f64) -> bool {
+        let lost = self.refused.get(&to).map_or(0, |refused| refused.lost);
+        let mut line = String::new();
+        if lost > 0 {
+            let mut event = Event::new("dropped").with("lines", lost);
+            event.t = t;
+            event.write(&mut line);
+        }
+        if !self.open(to, &line) {
+            return false;
+        }
+        if !self.logs.get_mut(&to).is_some_and(Log::flush) {
+            if let Some(log) = self.logs.remove(&to) {
+                log.abandon();
+            }
+            return false;
+        }
+        self.refused.remove(&to);
+        true
     }
 
     /// The header's line.
@@ -3023,16 +3242,16 @@ impl Writer {
     }
 
     /// Opens a log: takes its lock (another process's log is refused), sets the lock's modified
-    /// time, appends to its file a header (a file that the header would take past the bound is
-    /// rotated first), then keeps the folder within its bound.
-    fn open(&mut self, to: Target) -> bool {
+    /// time, appends to its file a header and `after`, a line or nothing (a file that they would
+    /// take past the bound is rotated first), then keeps the folder within its bound.
+    fn open(&mut self, to: Target, after: &str) -> bool {
         let stem = to.stem();
         let Some(lock) = take_lock(&self.folder, &stem) else {
             return false;
         };
         let _ = lock.set_modified(SystemTime::now());
         let path = self.path(&stem, false);
-        let header = self.header_line();
+        let header = self.header_line() + after;
         let had = std::fs::metadata(&path).map_or(0, |meta| meta.len());
         if had > 0
             && had + header.len() as u64 > self.bounds.log
@@ -3040,7 +3259,7 @@ impl Writer {
         {
             return false;
         }
-        let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) else {
+        let Ok(file) = (self.bounds.open)(&path, false) else {
             return false;
         };
         let bytes = file.metadata().map_or(0, |meta| meta.len());
@@ -3052,6 +3271,8 @@ impl Writer {
         };
         let mut file = std::io::BufWriter::new(file);
         if file.write_all(header.as_bytes()).is_err() {
+            // Nothing of a file that takes no bytes is written at its drop.
+            let _ = file.into_parts();
             return false;
         }
         self.logs.insert(
@@ -3059,7 +3280,8 @@ impl Writer {
             Log {
                 file,
                 bytes: bytes + header.len() as u64,
-                fresh: bytes == 0,
+                fresh: bytes == 0 && after.is_empty(),
+                pending: vec![0; header.matches('\n').count()],
                 _lock: lock,
             },
         );
@@ -3068,34 +3290,30 @@ impl Writer {
     }
 
     /// Rotates a log: its file renamed `<stem>.1.jsonl` (replacing an older one), a new file
-    /// begun with the header; then the folder kept within its bound.
-    fn rotate(&mut self, to: Target) -> bool {
+    /// begun with the header; then the folder kept within its bound. A failure gives the events
+    /// lost with the old file's buffer.
+    fn rotate(&mut self, to: Target) -> Result<(), u64> {
         let stem = to.stem();
         let header = self.header_line();
         let (path, rotated) = (self.path(&stem, false), self.path(&stem, true));
-        let Some(Log {
-            file: old, _lock, ..
-        }) = self.logs.remove(&to)
-        else {
-            return false;
+        let Some(mut old) = self.logs.remove(&to) else {
+            return Err(0);
         };
-        // Closed before the rename: a system may refuse to rename an open file.
-        if old.into_inner().is_err() {
-            return false;
+        if !old.flush() {
+            return Err(old.abandon());
         }
-        let created = std::fs::rename(&path, &rotated).and_then(|()| {
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&path)
-        });
+        // Closed before the rename: a system may refuse to rename an open file.
+        let Log { file, _lock, .. } = old;
+        drop(file);
+        let created =
+            std::fs::rename(&path, &rotated).and_then(|()| (self.bounds.open)(&path, true));
         let Ok(file) = created else {
-            return false;
+            return Err(0);
         };
         let mut file = std::io::BufWriter::new(file);
         if file.write_all(header.as_bytes()).is_err() {
-            return false;
+            let _ = file.into_parts();
+            return Err(0);
         }
         self.logs.insert(
             to,
@@ -3103,11 +3321,12 @@ impl Writer {
                 file,
                 bytes: header.len() as u64,
                 fresh: true,
+                pending: vec![0],
                 _lock,
             },
         );
         self.clean_folder();
-        true
+        Ok(())
     }
 
     /// Removes a log's files, `<stem>.jsonl` and `<stem>.1.jsonl`, by taking its lock first; the
@@ -3348,7 +3567,8 @@ impl Timing {
     }
 
     /// Sends the `log` line files begin with from now on: at a start, at the setting turned
-    /// on, once the workers are known, once the graphics adapter is, at another renderer.
+    /// on, once the workers are known, once the system's name is, once the graphics adapter is, at
+    /// another renderer.
     fn send_header(&mut self) {
         let header = self.header();
         if let Some(disk) = &mut self.disk {
@@ -3670,11 +3890,12 @@ impl Session {
 
 
     fn about(&self, window: Option<WindowId>) -> Vec<(&'static str, Value)> {
-        const FROM_HEADER: [&str; 8] = [
+        const FROM_HEADER: [&str; 9] = [
             "version",
             "commit",
             "engine",
             "system",
+            "system_name",
             "arch",
             "cores",
             "memory_mib",
@@ -3702,8 +3923,10 @@ impl Session {
                 ("hash", Value::Text(hex)),
                 ("bytes", Value::from(open.document.bytes())),
                 ("pages", Value::from(open.document.page_count())),
-                ("inks", Value::from(view.inks.list().len())),
             ]);
+            if self.inks_known(view) {
+                about.push(("inks", Value::from(view.inks.list().len())));
+            }
             // The file's layers, once its information is gathered.
             if let Some(Ok(layers)) = self.layers_of(window) {
                 about.push(("layers", Value::from(layers.items.len())));
@@ -3778,8 +4001,9 @@ enum Sink<'a> {
     Entries(&'a mut Vec<(&'static str, Vec<u8>)>),
 }
 
-/// Writes a report's entries into `sink`, each text scrubbed: `about.txt`, with a
-/// reported window `file-log.jsonl`, then `session-log.jsonl`; in `log.report`'s zip, with
+/// Writes a report's entries into `sink`, the logs scrubbed whole, `about.txt` by its
+/// values that are texts: its keys, its codes and our own words stay, whatever the user's name.
+/// `about.txt`, with a reported window `file-log.jsonl`, then `session-log.jsonl`; in `log.report`'s zip, with
 /// `attach`, first of all the opened file by [`attached_name`], streamed: `about.txt` tells
 /// whether it is still the file opened.
 fn fill_report(job: &ReportJob, sink: &mut Sink<'_>) -> Result<(), Error> {
@@ -3830,7 +4054,7 @@ fn fill_report(job: &ReportJob, sink: &mut Sink<'_>) -> Result<(), Error> {
     for (key, value) in &job.about {
         let _ = write!(about, "{key}: ");
         match value {
-            Value::Text(text) => about.push_str(text),
+            Value::Text(text) => about.push_str(&scrub(text, &job.home, &job.user)),
             Value::Code(code) => about.push_str(code),
             value => value.write(&mut about),
         }
@@ -3846,7 +4070,7 @@ fn fill_report(job: &ReportJob, sink: &mut Sink<'_>) -> Result<(), Error> {
     logs.push(("session-log.jsonl", scrubbed(&session_log)));
     let (open, target, limit) = match sink {
         Sink::Entries(entries) => {
-            entries.push(("about.txt", scrubbed(&about)));
+            entries.push(("about.txt", about.into_bytes()));
             entries.append(&mut logs);
             return Ok(());
         }
@@ -3889,7 +4113,7 @@ fn fill_report(job: &ReportJob, sink: &mut Sink<'_>) -> Result<(), Error> {
             None => ("document.pdf", "not attached"),
         };
         let _ = writeln!(about, "{name}: {told}");
-        logs.insert(0, ("about.txt", scrubbed(&about)));
+        logs.insert(0, ("about.txt", std::mem::take(&mut about).into_bytes()));
         for (name, text) in &logs {
             zip.add(name, text, Method::Deflate).map_err(zip_error)?;
         }
@@ -4053,6 +4277,7 @@ mod tests {
         let bounds = Bounds {
             log: 4096,
             folder: 16_384,
+            ..Bounds::DEFAULT
         };
         let header = Timing::new().header();
         let origin = Instant::now();
@@ -4145,6 +4370,7 @@ mod tests {
         let tight = Bounds {
             log: 4096,
             folder: 0,
+            ..Bounds::DEFAULT
         };
         let second = Disk::start(folder.clone(), header, origin, tight, None, keeping());
         let mut timing = Timing::new();
@@ -4409,6 +4635,218 @@ mod tests {
         gate.wait();
         dropping.join().unwrap();
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A writer without its thread, on `folder`.
+    fn writer(
+        folder: &Path,
+        again: Duration,
+        open: fn(&Path, bool) -> std::io::Result<File>,
+    ) -> Writer {
+        let bounds = Bounds {
+            again,
+            open,
+            ..Bounds::DEFAULT
+        };
+        let origin = Instant::now();
+        Writer::new(
+            folder.to_path_buf(),
+            Timing::new().header(),
+            origin,
+            bounds,
+            keeping(),
+        )
+    }
+
+    /// A log's lines from `from` on: each its event's name, and its `id` or its `lines`.
+    fn told(path: &Path, from: usize) -> Vec<(String, Option<u64>)> {
+        json_lines(path)[from..]
+            .iter()
+            .map(|line| {
+                let number = line["id"].as_u64().or(line["lines"].as_u64());
+                (line["event"].as_str().unwrap().to_string(), number)
+            })
+            .collect()
+    }
+
+    /// a log another handle holds takes no line until its time has passed since the
+    /// refusal; free by then, it begins with its head and the count of what was lost.
+    #[test]
+    fn a_refused_log_comes_back() {
+        let folder = scratch("comes-back");
+        let mut writer = writer(&folder, Duration::from_secs(3600), open_log);
+        let to = Target::Document(0xf1);
+        let path = folder.join(format!("{}.jsonl", to.stem()));
+        let held = take_lock(&folder, &to.stem()).unwrap();
+        for id in 0..5 {
+            writer.write(to, &job_line(1, id));
+        }
+        drop(held);
+        writer.write(to, &job_line(1, 5));
+        writer.flush();
+        assert!(!path.exists(), "nothing before its time");
+        writer.bounds.again = Duration::ZERO;
+        writer.write(to, &job_line(1, 6));
+        writer.flush();
+        let line = |name: &str, number| (name.to_string(), number);
+        assert_eq!(
+            told(&path, 0),
+            [
+                line("log", None),
+                line("dropped", Some(6)),
+                line("job", Some(6))
+            ]
+        );
+        // The document closed and opened again while its log is refused: tried at once, the
+        // count kept.
+        let other = Target::Document(0xf2);
+        let held = take_lock(&folder, &other.stem()).unwrap();
+        writer.bounds.again = Duration::from_secs(3600);
+        writer.write(other, &job_line(1, 7));
+        drop(held);
+        writer.take(Message::Release(other));
+        writer.write(other, &job_line(1, 8));
+        writer.flush();
+        assert_eq!(
+            told(&folder.join(format!("{}.jsonl", other.stem())), 0),
+            [
+                line("log", None),
+                line("dropped", Some(1)),
+                line("job", Some(8))
+            ]
+        );
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// files that open and take no bytes, as on a full disk: every line lost is counted
+    /// once, those in the buffer, those a lost `dropped` line stood for and those of a
+    /// document closed meanwhile too, over every return that fails.
+    #[test]
+    fn a_failed_write_is_counted() {
+        static FULL: AtomicBool = AtomicBool::new(true);
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        fn open(path: &Path, empty: bool) -> std::io::Result<File> {
+            let file = open_log(path, empty)?;
+            if !FULL.load(Ordering::Relaxed) {
+                return Ok(file);
+            }
+            OPENED.fetch_add(1, Ordering::Relaxed);
+            // A file open to read alone fails each write.
+            File::open(path)
+        }
+        let folder = scratch("failed-write");
+        let mut writer = writer(&folder, Duration::from_secs(3600), open);
+        let [to, closed] = [0xf3, 0xf4].map(Target::Document);
+        let path = |to: Target| folder.join(format!("{}.jsonl", to.stem()));
+
+        for id in 0..3 {
+            writer.write(closed, &job_line(2, id));
+        }
+        writer.take(Message::Release(closed));
+
+        // Past the buffer's 8 KB, so a write fails; the full channel told of 7 lines within.
+        for id in 0..60 {
+            let dropped = if id == 1 { 7 } else { 0 };
+            let event = job_line(1, id);
+            writer.take(Message::Line { to, event, dropped });
+        }
+        assert!(
+            writer.refused.contains_key(&to),
+            "the buffer passed its size"
+        );
+        let first = OPENED.load(Ordering::Relaxed);
+        writer.bounds.again = Duration::ZERO;
+        for id in 60..62 {
+            writer.write(to, &job_line(1, id));
+        }
+        assert_eq!(
+            OPENED.load(Ordering::Relaxed) - first,
+            2,
+            "two returns that fail"
+        );
+        FULL.store(false, Ordering::Relaxed);
+        for (to, id) in [(to, 62), (closed, 3)] {
+            writer.write(to, &job_line(1, id));
+        }
+        writer.flush();
+        let line = |name: &str, number| (name.to_string(), number);
+        assert_eq!(
+            told(&path(to), 0),
+            [
+                line("log", None),
+                line("dropped", Some(62 + 7)),
+                line("job", Some(62))
+            ]
+        );
+        assert_eq!(
+            told(&path(closed), 0),
+            [
+                line("log", None),
+                line("dropped", Some(3)),
+                line("job", Some(3))
+            ]
+        );
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The folder's sizes are the files' own while a writer holds them open. Only on Windows
+    /// can this fail, where a folder's listing keeps an open file's old size; on macOS and
+    /// Linux it holds by either way of asking.
+    #[test]
+    fn a_held_logs_size_is_its_own() {
+        let folder = scratch("held-size");
+        let mut file = open_log(&folder.join("aa.jsonl"), false).unwrap();
+        for lines in 1..=3 {
+            file.write_all(&[b'\n'; 1000]).unwrap();
+            assert_eq!(logs_bytes(&folder), lines * 1000);
+        }
+        drop(file);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// for a user named `file`, `about.txt` keeps our own words, and a value that is a text
+    /// is scrubbed.
+    #[test]
+    fn the_scrub_keeps_abouts_own_words() {
+        use crate::problem::tests::Scratch;
+        use crate::problem::zip_tests::system_unzip;
+        let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+        let window = session.open_window();
+        let mut job = session.report_job(Some(window), false).unwrap();
+        job.user = "file".to_string();
+        job.about.push(("file", Value::Code("the file")));
+        job.about
+            .push(("note", Value::Text("kept by file".to_string())));
+        let source = Scratch::new("scrub-source.pdf");
+        std::fs::write(&source.0, b"a file").unwrap();
+        job.attach = Some(Attached {
+            path: source.0.clone(),
+            name: "document.pdf".to_string(),
+            hash: [0; 32],
+        });
+        let zip = Scratch::new("scrub.zip");
+        write_report(&job, &session.open_files(), &zip.0, zip::MAX).unwrap();
+        let saved = String::from_utf8(system_unzip(&zip.0, "about.txt")).unwrap();
+        let entries = job.entries().unwrap();
+        let sent = std::str::from_utf8(&entries[0].1).unwrap();
+        for about in [saved.as_str(), sent] {
+            let line = |key: &str| about.lines().find_map(|line| line.strip_prefix(key));
+            assert_eq!(line("file: "), Some("the file"), "{about}");
+            assert_eq!(line("note: "), Some("kept by <user>"), "{about}");
+            assert!(
+                line("file-log.jsonl: the session's events of its windows").is_some(),
+                "{about}"
+            );
+        }
+        assert!(
+            saved.ends_with(
+                "\ndocument.pdf: attached, its SHA-256 differs from the opened file's: the file \
+                 changed\n"
+            ),
+            "{saved}"
+        );
     }
 
     #[test]

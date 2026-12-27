@@ -14,7 +14,7 @@ use ifpdf_view_commands::problem::{
     self, Pdf, REPORT_EDIT, REPORT_PICTURE, REPORT_RETAKE, REPORT_SAVE, REPORT_SEND, REPORT_STOP,
     ReportFile, ReportKind, limits,
 };
-use ifpdf_view_commands::{Invocation, Language, Session, TextKey, Texts, units};
+use ifpdf_view_commands::{Error, Invocation, Language, Session, TextKey, Texts, units};
 use masonry::accesskit::{Node, Role};
 use masonry::app::RenderRoot;
 use masonry::core::{
@@ -127,6 +127,12 @@ pub(crate) struct Model {
     pub(crate) page: &'static str,
     pub(crate) state: problem::State,
     pub(crate) pdf: Pdf,
+    /// The report Stop came too late for.
+    pub(crate) late: Option<problem::Late>,
+    /// The last save's outcome.
+    pub(crate) saved: Option<Result<String, Error>>,
+    /// The service has the draft as it is: no Send until it changes.
+    pub(crate) taken: bool,
     pub(crate) language: Language,
 }
 
@@ -494,6 +500,9 @@ pub(crate) fn model(
         page: session.report_page().or(site).unwrap_or_default(),
         state: draft.state.clone(),
         pdf: draft.pdf.clone(),
+        late: draft.late.clone(),
+        saved: draft.saved.clone(),
+        taken: draft.taken(),
         language: session.language(),
     }
 }
@@ -624,6 +633,35 @@ pub(crate) fn back(root: &mut RenderRoot, state: &mut State) {
     }
 }
 
+/// The row of a report's private link: the browser's when it `opens`, else plain text, and Copy
+/// Link.
+fn status(
+    (link, opens): (&String, bool),
+    texts: &Texts,
+    language: &Language,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let say = |id: &str| say(texts, language, id, &[]);
+    let mut status = Flex::row()
+        .with_fixed(label(say("report-status"), TEXT_COLOR))
+        .with_fixed_spacer(4.px());
+    status = if opens {
+        let shown = NewWidget::new(Link::new(link, link.clone()));
+        bound.push((shown.id(), Bound::Browse(link.clone())));
+        status.with_fixed(shown)
+    } else {
+        status.with(label(link.clone(), TEXT_COLOR), 1.0)
+    };
+    // No spacer before the button: the row in Russian has no room for it beside the bar.
+    let status = add_button(
+        status,
+        (say("report-copy-link"), true),
+        Bound::Copy(link.clone()),
+        bound,
+    );
+    NewWidget::new(status).erased()
+}
+
 /// The rows of a column of the window.
 type Rows = Vec<NewWidget<dyn Widget>>;
 
@@ -638,7 +676,8 @@ fn lower(
     let language = &model.language;
     let say = |id: &str, args: &[(&'static str, String)]| say(texts, language, id, args);
     let size = |bytes: u64| content::text_in(texts, language, &units::file_size(bytes));
-    let sending = model.state == problem::State::Sending;
+    let stopping = model.state == problem::State::Stopping;
+    let sending = stopping || model.state == problem::State::Sending;
     let open = !model.busy && !sending;
     let mut rows: Vec<NewWidget<dyn Widget>> = Vec::new();
 
@@ -744,10 +783,8 @@ fn lower(
         bound,
     ));
     // With a service, only once a Send failed or the zip is saved.
-    let by_hand = matches!(
-        model.state,
-        problem::State::Failed(_) | problem::State::Saved(_)
-    );
+    let by_hand =
+        matches!(model.state, problem::State::Failed(_)) || matches!(model.saved, Some(Ok(_)));
     let upload = ((!model.service || by_hand) && !model.page.is_empty())
         .then(|| linked(say("report-upload", &[]), model.page.to_string(), bound));
     // The lines of a saving and of a sending under way or failed are not scrolled: they stand
@@ -762,22 +799,35 @@ fn lower(
     }
     rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
 
+    // The report Stop came too late for stays in sight whatever comes after it.
+    if let Some(late) = &model.late {
+        let line = say(
+            "report-sent-stopped",
+            &[("number", late.number.to_string())],
+        );
+        lines.push(label(line, TEXT_COLOR).erased());
+        lines.push(status((&late.link, late.opens), texts, language, bound));
+        if model.pdf == Pdf::Canceled {
+            lines.push(label(say("report-pdf-canceled", &[]), TEXT_COLOR).erased());
+        }
+    }
+
     // The state's lines.
     let reason = |error| texts.error(language, error);
     match &model.state {
         problem::State::Idle => {}
-        problem::State::Saved(name) => {
-            lines.push(label(say("save-done", &[("name", name.clone())]), TEXT_COLOR).erased());
-            if let (true, File::Disk { name, .. }) = (model.attach, &model.file) {
-                let line = say("report-saved-pdf", &[("name", name.clone())]);
-                lines.push(label(line, TEXT_COLOR).erased());
-            }
-        }
         problem::State::Sending => {
             lines.push(label(say("report-sending", &[]), TEXT_COLOR).erased());
         }
+        problem::State::Stopping => {
+            lines.push(label(say("report-stopping", &[]), TEXT_COLOR).erased());
+        }
         problem::State::Failed(error) => {
-            let line = say("report-failed", &[("reason", reason(error))]);
+            // Whether an unanswered report was sent nobody knows.
+            let line = match error.code {
+                "report.unanswered" => reason(error),
+                _ => say("report-failed", &[("reason", reason(error))]),
+            };
             lines.push(label(line, TEXT_COLOR).erased());
         }
         problem::State::Sent {
@@ -787,24 +837,7 @@ fn lower(
         } => {
             let line = say("report-sent", &[("number", number.to_string())]);
             rows.push(label(line, TEXT_COLOR).erased());
-            let mut status = Flex::row()
-                .with_fixed(label(say("report-status", &[]), TEXT_COLOR))
-                .with_fixed_spacer(4.px());
-            status = if *opens {
-                let shown = NewWidget::new(Link::new(link, link.clone()));
-                bound.push((shown.id(), Bound::Browse(link.clone())));
-                status.with_fixed(shown)
-            } else {
-                status.with(label(link.clone(), TEXT_COLOR), 1.0)
-            };
-            // No spacer before the button: the row in Russian has no room for it beside the bar.
-            let status = add_button(
-                status,
-                (say("report-copy-link", &[]), true),
-                Bound::Copy(link.clone()),
-                bound,
-            );
-            rows.push(NewWidget::new(status).erased());
+            rows.push(status((link, *opens), texts, language, bound));
             let (line, buttons): (Option<String>, Vec<(&str, &str)>) = match &model.pdf {
                 Pdf::None => (None, Vec::new()),
                 Pdf::Uploading { part, parts } => {
@@ -852,6 +885,19 @@ fn lower(
         }
     }
 
+    // The last save, under the state's line: it says nothing of the sending.
+    match &model.saved {
+        Some(Ok(name)) => {
+            lines.push(label(say("save-done", &[("name", name.clone())]), TEXT_COLOR).erased());
+            if let (true, File::Disk { name, .. }) = (model.attach, &model.file) {
+                let line = say("report-saved-pdf", &[("name", name.clone())]);
+                lines.push(label(line, TEXT_COLOR).erased());
+            }
+        }
+        Some(Err(error)) => lines.push(label(reason(error), TEXT_COLOR).erased()),
+        None => {}
+    }
+
     // The footer: the state's lines, the terms of sending until the report is sent,
     // the buttons.
     let mut footer = lines;
@@ -869,7 +915,7 @@ fn lower(
         footer.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
     }
 
-    // Save Zip… and Send, or Stop while sending.
+    // Save Zip… and Send, or Stop while sending; a stop asked already cannot be asked again.
     let words = !model.title.trim().is_empty() && !model.description.trim().is_empty();
     let mut buttons = Flex::row();
     buttons = match (model.service && !words && !sending).then(|| say("report-needed", &[])) {
@@ -883,9 +929,11 @@ fn lower(
         bound,
     );
     if model.service {
-        let (text, command, enabled) = match sending {
-            true => ("report-stop", REPORT_STOP.as_str(), true),
-            false => ("report-send", REPORT_SEND.as_str(), words && !model.busy),
+        let (text, command, enabled) = if sending && !stopping {
+            ("report-stop", REPORT_STOP.as_str(), true)
+        } else {
+            let enabled = words && open && !model.taken;
+            ("report-send", REPORT_SEND.as_str(), enabled)
         };
         buttons = add_button(
             buttons.with_fixed_spacer(GAP.px()),
@@ -972,15 +1020,18 @@ pub(crate) fn act(state: &State, (widget, action): (WidgetId, &ErasedAction)) ->
 }
 
 /// What `report.json` says of the program as the About window knows it: the version
-/// with the build's number and the commit's 12 digits, the system and its version, then the
-/// architecture.
+/// with the build's number and the commit's 12 digits, or with the commit git told, the system
+/// and its version, then the architecture.
 pub(crate) fn facts(about: &crate::about_window::About) -> (String, String) {
     let version = match &about.build {
         Some(build) => {
             let commit: String = build.commit.chars().take(12).collect();
             format!("{} ({}, {commit})", about.version, build.number)
         }
-        None => about.version.clone(),
+        None => match &about.source {
+            Some(source) => format!("{} ({source})", about.version),
+            None => about.version.clone(),
+        },
     };
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
@@ -997,7 +1048,7 @@ pub(crate) fn facts(about: &crate::about_window::About) -> (String, String) {
 mod tests {
     use std::time::Instant;
 
-    use ifpdf_view_commands::problem::{Pdf, ReportKind, State as Sending};
+    use ifpdf_view_commands::problem::{Late, Pdf, ReportKind, State as Sending};
     use ifpdf_view_commands::{Error, Invocation, Language, Registrar, Texts, ViewExtension};
     use masonry::accesskit::{Action, ActionRequest, TreeId};
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
@@ -1073,6 +1124,9 @@ mod tests {
             page: "https://ifpdf.app",
             state: Sending::Idle,
             pdf: Pdf::None,
+            late: None,
+            saved: None,
+            taken: false,
             language,
         }
     }
@@ -1254,7 +1308,8 @@ mod tests {
                 ..fullest.clone()
             };
             let saved = Model {
-                state: Sending::Saved("report.zip".to_string()),
+                state: Sending::Idle,
+                saved: Some(Ok("report.zip".to_string())),
                 ..fullest.clone()
             };
             for model in [idle, fullest, sending, saved, by_hand] {
@@ -1696,7 +1751,7 @@ mod tests {
         assert_eq!(acted(&mut bench), run("report.stop", json!({})));
         // Saved with a service: the upload line names the page.
         let saved = Model {
-            state: Sending::Saved("report.zip".to_string()),
+            saved: Some(Ok("report.zip".to_string())),
             ..full(Language::ENGLISH, &shot)
         };
         let page = saved.page;
@@ -1740,6 +1795,107 @@ mod tests {
         let browsed = (bench.state.bound.iter())
             .any(|(_, bound)| matches!(bound, Bound::Browse(address) if address == LINK));
         assert!(!browsed, "a link that does not open asks no browser");
+    }
+
+    /// The window of a sending stopped: while its answer is awaited no Stop and nothing to send or
+    /// save; the number that came after it stays over whatever comes next, with its link, and Send
+    /// waits for a change; a save's lines stand by themselves, a failed one's without "Not sent",
+    /// which an unanswered report has not either.
+    #[test]
+    fn a_stopped_sending_keeps_its_number() {
+        let shot = picture();
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        let say = |id: &str, args: &[(&'static str, String)]| {
+            super::say(texts, &Language::ENGLISH, id, args)
+        };
+        let full = || full(Language::ENGLISH, &shot);
+        let page = full().page.to_string();
+        let number = say("report-sent-stopped", &[("number", "1003".to_string())]);
+        let canceled = say("report-pdf-canceled", &[]);
+        let done = say("save-done", &[("name", "report.zip".to_string())]);
+        let stopping = say("report-stopping", &[]);
+        let refused = Error::new("report.write").arg("reason", "StorageFull");
+        let unanswered = Error::new("report.unanswered").arg("reason", "500");
+        let failed = |error: &Error| texts.error(&Language::ENGLISH, error);
+        let late = |saved, taken| Model {
+            late: Some(Late {
+                number: 1003,
+                link: LINK.to_string(),
+                opens: true,
+            }),
+            pdf: Pdf::Canceled,
+            saved,
+            taken,
+            ..full()
+        };
+        let saved = Some(Ok("report.zip".to_string()));
+        // The model, the lines from the top down, whether Send and Save Zip… are enabled.
+        let cases = [
+            (
+                Model {
+                    busy: true,
+                    state: Sending::Stopping,
+                    ..full()
+                },
+                vec![stopping.clone()],
+                (false, false),
+            ),
+            (
+                late(None, true),
+                vec![number.clone(), LINK.to_string(), canceled.clone()],
+                (false, true),
+            ),
+            (late(None, false), vec![number.clone()], (true, true)),
+            (
+                Model {
+                    state: Sending::Failed(unanswered.clone()),
+                    ..late(saved.clone(), false)
+                },
+                vec![
+                    page.clone(),
+                    number.clone(),
+                    LINK.to_string(),
+                    canceled.clone(),
+                    failed(&unanswered),
+                    done.clone(),
+                ],
+                (true, true),
+            ),
+            (
+                late(saved, true),
+                vec![page.clone(), number.clone(), done.clone()],
+                (false, true),
+            ),
+            (
+                late(Some(Err(refused.clone())), true),
+                vec![number.clone(), failed(&refused)],
+                (false, true),
+            ),
+        ];
+        let own = [&number, &done, &stopping, &page].map(String::clone);
+        for (model, lines, (send, save)) in cases {
+            let what = format!("{:?}, {:?}, {}", model.state, model.saved, model.taken);
+            let bench = bench(model, Some(&shot));
+            let found: Vec<String> = labels(&bench).into_iter().map(|(text, _)| text).collect();
+            let places = (lines.iter()).map(|line| found.iter().position(|text| text == line));
+            let places: Vec<usize> = places
+                .collect::<Option<_>>()
+                .unwrap_or_else(|| panic!("{what}: {lines:?} in {found:?}"));
+            assert!(places.is_sorted(), "{what}: {places:?}");
+            for line in own.iter().filter(|line| !lines.contains(line)) {
+                assert!(!found.contains(line), "{what}: {line}");
+            }
+            assert!(
+                !found.iter().any(|text| text.starts_with("Not sent")),
+                "{what}"
+            );
+            assert!(!found.contains(&"Stop".to_string()), "{what}: no Stop");
+            for (text, on) in [("Send", send), ("Save Zip…", save)] {
+                let button = bench.harness.get_widget_with_id(named(&bench, text));
+                assert_eq!(!button.ctx().is_disabled(), on, "{what}: {text}");
+            }
+        }
     }
 
     /// A window of 480 points in height with `lines` lines of description: its rows go below its edge.

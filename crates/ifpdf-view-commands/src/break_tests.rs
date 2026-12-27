@@ -149,6 +149,64 @@ fn the_weak_places_of_a_page() {
     assert!(*after == *before && after.k() == 4, "off: as before");
 }
 
+/// A tool that goes by samples, picked on a smoothed page: an action of kind `tool`, whose
+/// `screen` and `sharp` wait for a picture of its own pass, though the smoothed one is colored anew
+/// after the command; Smooth Edges switched meanwhile draws nothing: no `view` line, ended at once.
+#[test]
+fn a_tool_by_samples_is_no_smoothing() {
+    let folder = Folder::new("log-tool-kind");
+    let stub = gated();
+    let mut bench = opened(&stub, &folder);
+    bench.session.set_rough(false);
+    bench.run("view.smoothing.set", json!({ "mode": "4x4" }));
+    bench.drain(&stub);
+    points(&mut bench);
+    bench.run("view.zoom.set", json!({ "scale": 2.0 }));
+    bench.drain(&stub);
+    bench.session.tile_cache().trim();
+    // The events of a command's last action.
+    let told = |bench: &Bench, command: &str| {
+        let events = bench.session.timing().events();
+        let last = (events.iter().rev())
+            .find(|e| e.name == "action" && e.text("command") == Some(command))
+            .and_then(|e| e.int("a"))
+            .expect("the action");
+        let of = events.into_iter().filter(|e| e.int("a") == Some(last));
+        of.collect::<Vec<_>>()
+    };
+    let reached = |events: &[Arc<crate::timing::Event>], name: &str| {
+        let mut milestones = events.iter().filter(|e| e.name == "milestone");
+        milestones
+            .find(|e| e.text("name") == Some(name))
+            .map(|e| e.int("k"))
+    };
+
+    bench.run("check.pick", pick(BREAK, true));
+    bench.poll_until(|_| bench_in_flight(&stub));
+    for _ in 0..50 {
+        bench.session.poll(&bench.jobs);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let picked = told(&bench, "check.pick");
+    let view = picked.iter().find(|e| e.name == "view").expect("its view");
+    assert_eq!(view.text("kind"), Some("tool"));
+    for name in ["screen", "sharp"] {
+        assert_eq!(reached(&picked, name), None, "{name} of the picture before");
+    }
+
+    bench.run("view.smoothing.set", json!({ "mode": "2x2" }));
+    let switched = told(&bench, "view.smoothing.set");
+    let names: Vec<_> = switched.iter().map(|e| e.name).collect();
+    assert_eq!(names, ["action", "action.end"]);
+    assert_eq!(switched[1].text("outcome"), Some("done"));
+
+    bench.drain(&stub);
+    let picked = told(&bench, "check.pick");
+    for name in ["screen", "sharp"] {
+        assert_eq!(reached(&picked, name), Some(Some(1)), "{name} by samples");
+    }
+}
+
 /// The state of the window with the tool on and its view checked at 2 %, or not checked yet.
 fn says(checked: bool) -> (Option<&'static str>, Option<String>) {
     let status = match checked {
@@ -417,7 +475,7 @@ fn an_image_is_marked_by_its_samples() {
     let view = (events.iter())
         .find(|e| e.name == "view" && e.int("a") == Some(picked))
         .expect("its view line");
-    assert_eq!(view.text("kind"), Some("smoothing"), "a new filter");
+    assert_eq!(view.text("kind"), Some("tool"), "a new filter");
 
     let marked = shown(&bench);
     for zoom in ["Fit", "4"] {

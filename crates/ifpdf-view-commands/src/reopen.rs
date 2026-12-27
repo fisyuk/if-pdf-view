@@ -355,7 +355,7 @@ impl Session {
         let draft = self.report_draft();
         let typed = [&draft.title, &draft.description];
         let typed = typed.iter().any(|text| !text.trim().is_empty()) || !draft.pictures.is_empty();
-        if typed && !matches!(draft.state, State::Sent { .. } | State::Saved(_)) {
+        if typed && !matches!(draft.state, State::Sent { .. }) && !draft.is_saved() {
             lines.push(Text::Key(TextKey::message("update-lost-report")));
         }
         lines
@@ -364,7 +364,7 @@ impl Session {
     /// The work a person started and the program's end would cut, by its text.
     pub(crate) fn running_work(&self) -> Option<&'static str> {
         let draft = self.report_draft();
-        if draft.state == State::Sending || matches!(draft.pdf, Pdf::Uploading { .. }) {
+        if draft.sending() || matches!(draft.pdf, Pdf::Uploading { .. }) {
             return Some("update-work-report");
         }
         (self.log_saving() || self.report_saving()).then_some("update-work-file")

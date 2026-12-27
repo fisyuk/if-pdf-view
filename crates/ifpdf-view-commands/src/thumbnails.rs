@@ -16,7 +16,7 @@ use ifpdf_view_drawing::{
 use ifpdf_view_extension::Level;
 
 use super::schedule::{compose_tile, plates_request, refused_tile};
-use super::timing::JobLog;
+use super::timing::{CallLog, JobLog};
 use super::{Kind, Pressure, Session, guarded, omitted};
 use crate::info::InfoState;
 use crate::jobs::{Job, JobError, JobHandle, Jobs};
@@ -451,7 +451,15 @@ impl Session {
                 Err(_) => "failed",
             };
             let now = Instant::now();
-            self.job_ended(None, "thumbnail", &one.log, (outcome, None), None, now);
+            let ran = CallLog::ran(&one.handle, outcome);
+            self.job_ended(
+                None,
+                "thumbnail",
+                &one.log,
+                (outcome, None),
+                ran.as_ref(),
+                now,
+            );
             let Some(open) = self.documents.get_mut(&one.document) else {
                 continue;
             };

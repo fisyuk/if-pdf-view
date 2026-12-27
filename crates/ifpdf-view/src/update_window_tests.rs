@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use ifpdf_view_commands::jobs::Jobs;
-use ifpdf_view_commands::problem::State as Report;
 use ifpdf_view_commands::updates::{
     Commits, Desktop, Handed, Portal, Prepared, Refusal, Replaces, Setup, UpdateCommands,
     UpdateState,
@@ -311,7 +310,7 @@ impl Bench {
     /// Polls until the report is saved.
     fn saved(&mut self) {
         let start = Instant::now();
-        while self.session.report_draft().state == Report::Idle {
+        while self.session.report_draft().saved.is_none() {
             assert!(start.elapsed() < Duration::from_secs(60));
             self.session.poll(&self.jobs);
         }

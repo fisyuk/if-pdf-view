@@ -154,7 +154,7 @@ pub(crate) mod trial;
 
 use given::Opening;
 use schedule::{raise_composite, raise_picture};
-use timing::{JobLog, PollStages, Timing};
+use timing::{CallLog, JobLog, PollStages, Timing};
 
 
 
@@ -2932,6 +2932,7 @@ impl Session {
             .as_ref()
             .ok()
             .and_then(|value| schedule::call_log(value.as_ref()));
+        let ran = CallLog::ran(&job.handle, outcome);
         if let (Some(call), "finished") = (&call, outcome)
             && let Some(full) = call.1.clone()
         {
@@ -2943,7 +2944,7 @@ impl Session {
             kind,
             &job.log,
             (outcome, code),
-            call.as_ref().map(|(log, _)| log),
+            call.as_ref().map(|(log, _)| log).or(ran.as_ref()),
             at,
         );
     }
@@ -3086,12 +3087,19 @@ impl Session {
             Err(JobError::Stopped) => "stopped",
             Err(_) => "failed",
         };
+        let gathered =
+            (result.as_ref().ok()).and_then(|value| value.downcast_ref::<GatheredInfo>());
+        let call = CallLog {
+            inks: gathered.and_then(|(info, _)| Some(info.inks().ok()?.len())),
+            layers: gathered.and_then(|(info, _)| Some(info.layers().ok()?.items.len())),
+            ..CallLog::ran(&handle, outcome).unwrap_or_default()
+        };
         self.job_ended(
             None,
             "info",
             &log,
             (outcome, None),
-            None,
+            Some(&call),
             std::time::Instant::now(),
         );
         let Some(state) = self.info.get_mut(&id) else {

@@ -159,17 +159,35 @@ fn head(
     [name.to_string(), version, time]
 }
 
-/// The rows of two columns that tell of the file: Source, with a build known, and Engine.
+/// The mark git's `--dirty` puts after a commit whose files were changed.
+const CHANGED: &str = "-dirty";
+
+/// The rows of two columns that tell of the file: Source, with the build or git's commit known, and
+/// Engine.
 fn file_rows(
     build: Option<&Build>,
+    source: Option<&str>,
     engine: &str,
     texts: &Texts,
     language: &Language,
 ) -> Vec<(String, String)> {
-    let source = build.map(|build| ("about-source", digits(&build.commit)));
-    (source.into_iter().chain([("about-engine", digits(engine))]))
-        .map(|(id, value)| (text(texts, language, id, &[]), value.to_string()))
-        .collect()
+    let source = match (build, source) {
+        (Some(build), _) => Some(digits(&build.commit).to_string()),
+        (None, Some(source)) => Some(match source.strip_suffix(CHANGED) {
+            Some(commit) => {
+                let args = [("commit", commit.to_string())];
+                text(texts, language, "about-source-changed", &args)
+            }
+            None => source.to_string(),
+        }),
+        (None, None) => None,
+    };
+    let source = source.map(|source| ("about-source", source));
+    (source
+        .into_iter()
+        .chain([("about-engine", digits(engine).to_string())]))
+    .map(|(id, value)| (text(texts, language, id, &[]), value))
+    .collect()
 }
 
 /// The author's line in `language`, with an author.
@@ -230,7 +248,13 @@ pub(crate) fn of_the_file(identity: &Identity, texts: &Texts) -> String {
     let names = (identity.name.as_str(), identity.version.as_str());
     written(
         head(names, build, texts, &language),
-        file_rows(build, ENGINE_REV, texts, &language),
+        file_rows(
+            build,
+            identity.source.as_deref(),
+            ENGINE_REV,
+            texts,
+            &language,
+        ),
         credits(identity.author.as_ref(), identity.site, texts),
     )
 }
@@ -240,6 +264,8 @@ pub(crate) struct About {
     pub(crate) name: String,
     pub(crate) version: String,
     pub(crate) build: Option<Build>,
+    /// [`Identity::source`], for a program of no build.
+    pub(crate) source: Option<String>,
     pub(crate) engine: String,
     pub(crate) system: String,
     pub(crate) graphics: String,
@@ -272,6 +298,7 @@ impl About {
             name: identity.name.clone(),
             version: identity.version.clone(),
             build: identity.build.clone(),
+            source: identity.source.clone(),
             engine: ENGINE_REV.to_string(),
             system: format!("{}, {processor}", crate::platform::system::name()),
             graphics: drawn.unwrap_or_else(|| "—".to_string()),
@@ -286,7 +313,7 @@ impl About {
             (self.name.as_str(), self.version.as_str()),
             self.build.as_ref(),
         );
-        let mut rows = file_rows(build, &self.engine, texts, language);
+        let mut rows = file_rows(build, self.source.as_deref(), &self.engine, texts, language);
         for (id, value) in [
             ("about-system", &self.system),
             ("about-graphics", &self.graphics),
@@ -968,6 +995,7 @@ mod tests {
             name: "ifPDF View".to_string(),
             version: "9.8.7".to_string(),
             build,
+            source: None,
             engine: "ba9876543210fedcba9876543210fedcba987654".to_string(),
             system: "Some System 12.3, Some Processor".to_string(),
             graphics: "Some Card 4000, Some Interface".to_string(),

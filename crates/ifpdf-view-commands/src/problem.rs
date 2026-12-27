@@ -133,9 +133,10 @@ pub struct Picture {
 pub enum State {
     #[default]
     Idle,
-    /// Saved as the file of this name.
-    Saved(String),
     Sending,
+    /// Stop came once the whole report was out: its answer is awaited, for the service may have it.
+    ///
+    Stopping,
     /// The service's number and the report's private link; `opens` when the link's origin is
     /// the service's or the page's.
     Sent {
@@ -144,6 +145,15 @@ pub enum State {
         opens: bool,
     },
     Failed(Error),
+}
+
+/// A report the service had taken when Stop came: its number and private link, as
+/// [`State::Sent`]'s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Late {
+    pub number: u64,
+    pub link: String,
+    pub opens: bool,
 }
 
 /// Where the PDF's own upload stands.
@@ -225,6 +235,16 @@ pub struct Draft {
     pub pictures: Vec<Picture>,
     pub state: State,
     pub pdf: Pdf,
+    /// The report Stop came too late for: shown until the next sending starts.
+    pub late: Option<Late>,
+    /// The last save's outcome, the file's name or the error, until the draft changes or a sending
+    /// starts; the report's state is another matter.
+    pub saved: Option<Result<String, Error>>,
+    /// The draft's changes so far: a `report.edit`, a picture, a snapshot, another reported window.
+    changes: u64,
+    /// `changes` when `late` came, and at the command of the save `saved` is of.
+    late_at: u64,
+    saved_at: u64,
     reported: Option<WindowId>,
     document: Option<DocumentId>,
     facts: Facts,
@@ -242,6 +262,11 @@ impl Default for Draft {
             pictures: Vec::new(),
             state: State::Idle,
             pdf: Pdf::None,
+            late: None,
+            saved: None,
+            changes: 0,
+            late_at: 0,
+            saved_at: 0,
             reported: None,
             document: None,
             facts: Facts::default(),
@@ -262,8 +287,30 @@ impl Draft {
 
     /// Whether the draft is closed to edits: a sending, or a PDF upload not ended.
     pub fn busy(&self) -> bool {
-        self.state == State::Sending
-            || matches!(self.pdf, Pdf::Uploading { .. } | Pdf::Interrupted { .. })
+        self.sending() || matches!(self.pdf, Pdf::Uploading { .. } | Pdf::Interrupted { .. })
+    }
+
+    /// Whether the report itself is under way: going out, or its answer awaited after a Stop.
+    pub fn sending(&self) -> bool {
+        matches!(self.state, State::Sending | State::Stopping)
+    }
+
+    /// Whether the service has the draft as it is now, by an answer that came after Stop: sent
+    /// again it would be a second report.
+    pub fn taken(&self) -> bool {
+        self.late.is_some() && self.late_at == self.changes
+    }
+
+    /// Whether the draft as it is now is in a file: the last save went well and nothing changed
+    /// since its command.
+    pub fn is_saved(&self) -> bool {
+        matches!(self.saved, Some(Ok(_))) && self.saved_at == self.changes
+    }
+
+    /// The draft changed: what was saved is not it any more.
+    fn changed(&mut self) {
+        self.changes += 1;
+        self.saved = None;
     }
 }
 
@@ -323,17 +370,17 @@ pub const CUT: &str = "\n[…]";
 
 /// The description as the saved zip's `report.json` holds it with `kind` and `title`: whole
 /// while `report.json` stays within [`limits::REPORT_JSON`]; else its longest beginning, cut at
-/// a character's end, that fits with [`CUT`] after it.
+/// a character's end, that fits with [`CUT`] after it. `title` as
+/// [`send::saved_title`] makes it, so that it alone never comes near the bound.
 pub fn fitted(facts: &Facts, kind: ReportKind, title: &str, description: &str) -> String {
     let size = |description: &str| report_json(facts, Some((kind, title, description))).len();
     if size(description) <= limits::REPORT_JSON {
         return description.to_string();
     }
     let ends: Vec<usize> = description.char_indices().map(|(at, _)| at).collect();
-    // An empty description over the bound: the title alone passes it, nothing to cut here.
-    let Some(most) = ends.len().checked_sub(1) else {
-        return String::new();
-    };
+    // An empty description is never over the bound: the other fields, each cut to its limit, take
+    // under 3 KB of its 256, so there is a character to cut here.
+    let most = ends.len().saturating_sub(1);
     let cut = |n: usize| {
         let end = ends.get(n).copied().unwrap_or_default();
         format!("{}{CUT}", description.get(..end).unwrap_or_default())
@@ -403,11 +450,12 @@ pub struct Saved {
 impl Saved {
     /// What `draft` gives the saved zip.
     pub fn of(draft: &Draft) -> Saved {
+        let title = send::saved_title(&draft.title);
         Saved {
             facts: draft.facts.clone(),
             kind: draft.kind,
-            title: draft.title.clone(),
-            description: fitted(&draft.facts, draft.kind, &draft.title, &draft.description),
+            description: fitted(&draft.facts, draft.kind, &title, &draft.description),
+            title,
             shot: draft.shot.clone().filter(|_| draft.snapshot),
             pictures: draft.pictures.clone(),
         }
@@ -467,6 +515,14 @@ struct PdfUpload {
     step: Option<(Step, JobHandle)>,
 }
 
+/// The report's sending: its job, how far its body is out, and the PDF given at Send, its file and
+/// size.
+struct Sending {
+    job: JobHandle,
+    out: send::Out,
+    pdf: Option<(PathBuf, u64)>,
+}
+
 /// The report in the session: its draft and the jobs of its saved zips, held as the log's
 /// saves are, so a quit waits for them; where a report goes, its sending and the PDF's upload,
 /// which a quit waits for not.
@@ -479,11 +535,11 @@ pub(crate) struct Report {
     page: Option<&'static str>,
     /// The application's name, of the `User-Agent`.
     name: String,
-    /// Each saved zip's job with its file's name.
-    saves: Vec<(String, JobHandle)>,
-    /// The report's sending: its job and the PDF given at Send, its file and size. Stop drops
-    /// it: a result that comes later has no one to take it.
-    sending: Option<(JobHandle, Option<(PathBuf, u64)>)>,
+    /// Each saved zip's job with its file's name and the draft's changes at the command.
+    saves: Vec<(String, u64, JobHandle)>,
+    /// The report's sending. A Stop that wins drops it: a result that comes later has no one to
+    /// take it.
+    sending: Option<Sending>,
     upload: Option<PdfUpload>,
 }
 
@@ -495,7 +551,7 @@ impl Report {
 
     /// The PDF being sent or uploaded: read again at each part.
     pub(crate) fn files(&self) -> impl Iterator<Item = PathBuf> {
-        let sending = (self.sending.as_ref()).and_then(|(_, pdf)| Some(pdf.as_ref()?.0.clone()));
+        let sending = (self.sending.as_ref()).and_then(|it| Some(it.pdf.as_ref()?.0.clone()));
         let upload = self.upload.as_ref().map(|pdf| pdf.path.clone());
         sending.into_iter().chain(upload)
     }
@@ -507,30 +563,34 @@ impl Report {
         saved | sent | self.poll_upload(jobs, log)
     }
 
-    /// The ended saves: the draft's state becomes `Saved` or `Failed`.
+    /// The ended saves: the draft's `saved`. The report's state stays: a save may end while the
+    /// report goes.
     fn poll_saves(&mut self) -> bool {
         let mut changed = false;
-        for (name, handle) in std::mem::take(&mut self.saves) {
+        for (name, at, handle) in std::mem::take(&mut self.saves) {
             let Some(result) = handle.try_result() else {
-                self.saves.push((name, handle));
+                self.saves.push((name, at, handle));
                 continue;
             };
-            self.draft.state = match result {
-                Ok(_) => State::Saved(name),
-                Err(error) => State::Failed(error.to_error()),
-            };
+            self.draft.saved = Some(result.map(|_| name).map_err(|error| error.to_error()));
+            self.draft.saved_at = at;
             changed = true;
         }
         changed
     }
 
     /// The sending's end: `Sent`, then the PDF's upload when the answer gives one of the
-    /// service's origin; or `Failed`, the draft kept.
+    /// service's origin; or `Failed`, the draft kept. After a Stop that came too late the
+    /// report the service has is the draft's `late`, and its PDF does not go.
     fn poll_sending(&mut self, jobs: &Jobs, log: &mut Timing) -> bool {
-        let Some(result) = self.sending.as_ref().and_then(|(job, _)| job.try_result()) else {
+        let Some(result) = (self.sending.as_ref()).and_then(|sending| sending.job.try_result())
+        else {
             return false;
         };
-        let pdf = self.sending.take().and_then(|(_, pdf)| pdf);
+        let Some(Sending { out, pdf, .. }) = self.sending.take() else {
+            return false;
+        };
+        let stopped = self.draft.state == State::Stopping;
         let answer = result.map_err(|error| error.to_error()).and_then(|answer| {
             answer
                 .downcast::<(send::Client, send::Answer)>()
@@ -539,7 +599,18 @@ impl Report {
         });
         let (client, answer) = match answer {
             Ok(answer) => answer,
+            // Refused, so stopped as asked.
+            Err(error) if stopped && error.code == "report.refused" => {
+                self.stopped(log);
+                return true;
+            }
             Err(error) => {
+                // A whole report whose sending ended in any other way may be with the service.
+                let told = matches!(error.code, "report.refused" | "report.unanswered");
+                let error = match out.is_whole() && !told {
+                    true => send::unanswered(error.code),
+                    false => error,
+                };
                 log.push(failed(Event::new("report.end"), &error));
                 self.draft.state = State::Failed(error);
                 return true;
@@ -547,15 +618,37 @@ impl Report {
         };
         let number = answer.number;
         let line = Event::new("report.end").with("outcome", "sent");
-        log.push(line.with("number", number));
+        let line = line.with("number", number);
+        log.push(line.maybe("stopped", stopped.then_some(true)));
         let origin = self.service.map(|service| service.origin).unwrap_or("");
         let opens = send::same_origin(&answer.status_url, origin)
             || self
                 .page
                 .is_some_and(|page| send::same_origin(&answer.status_url, page));
+        let link = answer.status_url;
+        if stopped {
+            // The words stay: the person may have stopped it to change them.
+            self.draft.state = State::Idle;
+            self.draft.late = Some(Late {
+                number,
+                link,
+                opens,
+            });
+            self.draft.late_at = self.draft.changes;
+            if let Some(upload) = answer.pdf_upload
+                && send::same_origin(&upload.url, origin)
+            {
+                cancel(jobs, client, upload);
+            }
+            if pdf.is_some() {
+                log.push(pdf_ended(number).with("outcome", "canceled"));
+                self.draft.pdf = Pdf::Canceled;
+            }
+            return true;
+        }
         self.draft.state = State::Sent {
-            number: answer.number,
-            link: answer.status_url,
+            number,
+            link,
             opens,
         };
         // The error of a PDF that was to go and whose upload cannot begin.
@@ -710,31 +803,46 @@ impl Report {
         }
     }
 
+    /// The sending stopped: `Failed` "stopped", its line in the log.
+    fn stopped(&mut self, log: &mut Timing) {
+        log.push(Event::new("report.end").with("outcome", "stopped"));
+        self.draft.state = State::Failed(Error::new("job.stopped"));
+    }
+
     /// `report.stop`: a sending's job stopped, its body ending at its next read (bytes
-    /// already handed to the socket still go), the state `Failed` "stopped" at once and the late
-    /// answer dropped; the PDF's upload, its running call stopped the same way, canceled by a
-    /// `DELETE` of a job of its own, `Canceled` at once. Nothing waits.
+    /// already handed to the socket still go), the state `Failed` "stopped" at once; once the whole
+    /// body is out, `Stopping` until its answer, for the service may have the report. The PDF's
+    /// upload, its running call stopped the same way, canceled by a `DELETE` of a job of its own,
+    /// `Canceled` at once. Nothing waits.
     fn stop(&mut self, jobs: &Jobs, log: &mut Timing) {
-        if let Some((job, _)) = self.sending.take() {
-            job.stop();
-            log.push(Event::new("report.end").with("outcome", "stopped"));
-            self.draft.state = State::Failed(Error::new("job.stopped"));
+        if let Some(sending) = self.sending.take() {
+            if sending.out.stop() {
+                sending.job.stop();
+                self.stopped(log);
+            } else {
+                self.draft.state = State::Stopping;
+                self.sending = Some(sending);
+            }
         }
         if let Some(up) = self.upload.take() {
             if let Some((_, job)) = &up.step {
                 job.stop();
             }
             log.push(pdf_ended(up.number).with("outcome", "canceled"));
-            let PdfUpload { client, upload, .. } = up;
-            // Its failure is ignored: the service drops an expired upload.
-            let _ = jobs.spawn(Job::new(move |_| {
-                let _ = send::cancel(&client, &upload);
-                Ok(Box::new(()))
-            }));
+            cancel(jobs, up.client, up.upload);
             self.draft.pdf = Pdf::Canceled;
             self.settle();
         }
     }
+}
+
+/// Cancels an upload on a job of its own. Its failure is ignored: the service drops an expired
+/// upload.
+fn cancel(jobs: &Jobs, client: send::Client, upload: send::Upload) {
+    let _ = jobs.spawn(Job::new(move |_| {
+        let _ = send::cancel(&client, &upload);
+        Ok(Box::new(()))
+    }));
 }
 
 /// The Timing Log's line of the end of the PDF's upload, a sending of its own, of the report
@@ -744,8 +852,8 @@ fn pdf_ended(number: u64) -> Event {
 }
 
 /// `line` of a sending that failed: `refused` with the HTTP status and the contract's `error`
-/// word, `network` with the error's kind, else `failed` with its code alone. Nothing else of the
-/// error goes in: its `field` and `message` are the service's words.
+/// word, `network` with the error's kind, `unanswered` with that kind or the status, else `failed`
+/// with its code alone. Nothing else of the error goes in: its `field` and `message` are the service's words.
 fn failed(line: Event, error: &Error) -> Event {
     let status = error.get("status").and_then(|s| s.parse::<u64>().ok());
     match (error.code, status) {
@@ -753,9 +861,13 @@ fn failed(line: Event, error: &Error) -> Event {
             .with("outcome", "refused")
             .with("status", status)
             .with("error", Value::Text(word(error.get("error")))),
-        ("report.network", _) => {
+        ("report.network" | "report.unanswered", _) => {
             let reason = error.get("reason").unwrap_or_default().to_string();
-            line.with("outcome", "network")
+            let outcome = match error.code {
+                "report.network" => "network",
+                _ => "unanswered",
+            };
+            line.with("outcome", outcome)
                 .with("reason", Value::Text(reason))
         }
         (code, _) => line.with("outcome", "failed").with("code", code),
@@ -856,6 +968,7 @@ impl Session {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let at = SystemTime::now();
+        let changes = self.draft().changes;
         let open = self.open_files();
         let handle = jobs.spawn(Job::new(move |_| {
             let zip = job
@@ -866,12 +979,12 @@ impl Session {
             write_whole(&open, &path, &zip, "report.write").map_err(JobError::Failed)?;
             Ok(Box::new(()))
         }));
-        self.report_mut().saves.push((name, handle));
+        self.report_mut().saves.push((name, changes, handle));
         Ok(())
     }
 
-    /// `report.send`: nothing while the report or the PDF is sending; the PDF's
-    /// interrupted upload resumed; else the checks before anything connects, then the sending
+    /// `report.send`: nothing while the report or the PDF is sending, nor for a draft the
+    /// service has already ([`Draft::taken`]); the PDF's interrupted upload resumed; else the checks before anything connects, then the sending
     /// on a job.
     fn send_report(&mut self, jobs: &Jobs) -> Result<(), Error> {
         self.report_settle();
@@ -882,7 +995,7 @@ impl Session {
                 return Ok(());
             }
             Pdf::Uploading { .. } => return Ok(()),
-            _ if report.draft.state == State::Sending => return Ok(()),
+            _ if report.draft.sending() || report.draft.taken() => return Ok(()),
             _ => {}
         }
         let service = report.service.ok_or_else(|| Error::new("report.service"))?;
@@ -914,7 +1027,9 @@ impl Session {
             (size.to_string(), cut(&name, send::limits::PDF_NAME))
         });
         let at = SystemTime::now();
-        let handle = jobs.spawn(Job::new(move |stop| {
+        let out = send::Out::default();
+        let of_job = out.clone();
+        let handle = jobs.spawn(Job::new(move |_| {
             let entries = job.entries().map_err(JobError::Failed)?;
             let (_, log) = log_zip(&facts, entries, at).map_err(JobError::Failed)?;
             let (kind, title, description) = words;
@@ -951,14 +1066,20 @@ impl Session {
                 parts.push(send::Part::field("pdf_name", name));
             }
             let client = send::agent(service.origin);
-            let answer = send::post_report(&client, &service, &user_agent, parts, stop)
+            let answer = send::post_report(&client, &service, &user_agent, parts, &of_job)
                 .map_err(JobError::Failed)?;
             Ok(Box::new((client, answer)))
         }));
         let report = self.report_mut();
-        report.sending = Some((handle, pdf));
+        report.sending = Some(Sending {
+            job: handle,
+            out,
+            pdf,
+        });
         report.draft.state = State::Sending;
         report.draft.pdf = Pdf::None;
+        report.draft.late = None;
+        report.draft.saved = None;
         Ok(())
     }
 
@@ -976,6 +1097,7 @@ impl Session {
         let draft = self.draft_mut();
         if draft.reported == Some(window) && !draft.busy() {
             draft.shot = Some(Arc::new(png));
+            draft.changed();
         }
     }
 
@@ -1004,6 +1126,9 @@ impl Session {
             return None;
         }
         let other = draft.reported != reported;
+        if other {
+            draft.changed();
+        }
         draft.reported = reported;
         draft.document = document;
         draft.attach = false;
@@ -1028,6 +1153,9 @@ impl Session {
         }
         if draft.reported != reported || draft.document != document {
             draft.attach = false;
+        }
+        if draft.reported != reported {
+            draft.changed();
         }
         draft.reported = reported;
         draft.document = document;
@@ -1121,7 +1249,8 @@ impl Command for Edit {
         if let Some(description) = settings.description {
             draft.description = description;
         }
-        draft.description = fitted(&draft.facts, draft.kind, &draft.title, &draft.description);
+        let title = send::saved_title(&draft.title);
+        draft.description = fitted(&draft.facts, draft.kind, &title, &draft.description);
         if let Some(attach) = settings.attach {
             draft.attach = attach;
         }
@@ -1131,6 +1260,7 @@ impl Command for Edit {
         if let Some(n) = settings.drop {
             draft.pictures.remove(n - 1);
         }
+        draft.changed();
         // A Sent state is shown until the next edit.
         if matches!(draft.state, State::Sent { .. }) {
             draft.state = State::Idle;
@@ -1215,6 +1345,7 @@ impl Command for AddPicture {
         }
         let picture = read_picture(&path)?;
         draft.pictures.push(picture);
+        draft.changed();
         Ok(NoOutput {})
     }
 }
@@ -1301,7 +1432,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
 
 #[cfg(test)]
 #[path = "problem/zip_tests.rs"]
-mod zip_tests;
+pub(crate) mod zip_tests;
 
 #[cfg(test)]
 #[path = "problem_tests.rs"]

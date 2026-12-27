@@ -90,6 +90,8 @@ pub struct Tracker {
     held: Vec<Held>,
     /// The shown image at the command (the ink rule).
     shown: Option<Weak<ViewImage>>,
+    /// Pictures over the window's smoothing ceiling do not count ([`Tracker::within_ceiling`]).
+    within_ceiling: bool,
     reached: Milestones,
 }
 
@@ -116,6 +118,7 @@ impl Tracker {
             rule,
             held,
             shown,
+            within_ceiling: false,
             reached: Milestones::default(),
         }
     }
@@ -131,6 +134,14 @@ impl Tracker {
     /// so `first` is its first piece over any visible cell.
     pub fn redrawn(mut self) -> Tracker {
         self.held.clear();
+        self
+    }
+
+    /// The tracker of a new smoothing or of a tool that goes by samples: a picture whose k is over
+    /// the window's ceiling now is of the smoothing before, though made after the command. A
+    /// rough one (k 0) counts as ever.
+    pub(crate) fn within_ceiling(mut self) -> Tracker {
+        self.within_ceiling = true;
         self
     }
 
@@ -220,7 +231,13 @@ impl Tracker {
         } = inputs;
         let cells = tile_cells(visible, raster).ok()?;
         let count_held = self.rule == Rule::Pan;
-        let at = |picture: &ViewImage| own(picture) && picture.page == page && picture.ppi == ppi;
+        let most = self.within_ceiling.then(|| view.ceiling());
+        let at = |picture: &ViewImage| {
+            own(picture)
+                && picture.page == page
+                && picture.ppi == ppi
+                && most.is_none_or(|most| picture.k() <= most)
+        };
         let was_held = |picture: &Arc<ViewImage>| {
             self.held
                 .iter()

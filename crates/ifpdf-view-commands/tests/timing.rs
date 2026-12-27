@@ -64,6 +64,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "engine",
             "profile",
             "system",
+            "system_name",
             "arch",
             "cores",
             "workers",
@@ -99,8 +100,6 @@ const FIELDS: &[(&str, &[&str])] = &[
             "hash",
             "bytes",
             "pages",
-            "inks",
-            "layers",
             "hash_ms",
             "code",
             "made",
@@ -180,6 +179,8 @@ const FIELDS: &[(&str, &[&str])] = &[
             "write_ms",
             "ms",
             "tiles",
+            "inks",
+            "layers",
         ],
     ),
     (
@@ -258,7 +259,9 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("renderer", &["renderer", "was", "why", "os_error"]),
     (
         "report.end",
-        &["outcome", "number", "status", "error", "reason", "code"],
+        &[
+            "outcome", "number", "stopped", "status", "error", "reason", "code",
+        ],
     ),
     (
         "report.pdf.end",
@@ -380,6 +383,8 @@ fn the_saved_log_is_well_formed() {
     let pdf = dir.join("t-e1.pdf");
     std::fs::write(&pdf, ifpdf_view_document::testing::marked_pdf("TE1")).unwrap();
     let mut bench = Bench::new();
+    let (system, source) = ("Some System 12.3", "0123456789ab-dirty");
+    (bench.session.timing_mut()).set_program(system.into(), Some(source.into()));
     // One render a call: the test counts the store's hits.
     bench.session.set_strips(1);
     // the ring on, over a disk store, so that its calls log as the ring's.
@@ -411,6 +416,9 @@ fn the_saved_log_is_well_formed() {
     let ordered = lines(&saved);
     let lines: Vec<_> = ordered.iter().map(|(line, _)| line.clone()).collect();
     assert_eq!(lines[0].get("event"), Some(&json!("log")), "the first line");
+    assert_eq!(lines[0]["system_name"], system);
+    let given = option_env!("IFPDF_VIEW_COMMIT").filter(|commit| !commit.is_empty());
+    assert_eq!(lines[0]["commit"], given.unwrap_or(source));
     let budget = lines[0]["budget"].as_u64().unwrap();
     assert!(budget >= 1);
     let mut last = 0.0;
@@ -525,6 +533,36 @@ fn the_saved_log_is_well_formed() {
                 lines.iter().any(|l| l["event"] == event && l["a"] == a),
                 "{command}: its {event}"
             );
+        }
+    }
+    // An opening's lines know no inks and no layers; the information's end tells them:
+    // `marked_pdf` has the four process inks and its Separation, and one optional content group.
+    let of = |event: &str| lines.iter().find(|l| l["event"] == event).unwrap();
+    let opened = of("document");
+    assert!(
+        !opened.contains_key("inks") && !opened.contains_key("layers"),
+        "{opened:?}"
+    );
+    assert_eq!(of("view")["kind"], "open");
+    assert!(!of("view").contains_key("inks"), "{:?}", of("view"));
+    let ended = |kind: &str| {
+        (lines.iter())
+            .find(|l| l["event"] == "job.end" && l["kind"] == kind)
+            .unwrap_or_else(|| panic!("the end of {kind}"))
+    };
+    let info = ended("info");
+    assert_eq!((&info["inks"], &info["layers"]), (&json!(5), &json!(1)));
+    let last = lines.iter().rfind(|l| l["event"] == "view").unwrap();
+    assert_eq!(
+        last["inks"],
+        json!([1, 2, 3, 4]),
+        "gathered, the spot hidden"
+    );
+    // The pool's own times, where the result brings none.
+    for kind in ["opening", "info", "host"] {
+        let end = ended(kind);
+        for key in ["start", "queue_ms", "job_ms", "poll_wait_ms"] {
+            assert!(end.contains_key(key), "{kind}: {key}: {end:?}");
         }
     }
     eprintln!("t-e1: {:.1} s", started.elapsed().as_secs_f64());
