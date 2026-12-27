@@ -1,8 +1,6 @@
 //! the layer choice and the inks reach the composite.
 
 use ifpdf_host::Cancel;
-use ifpdf_preview::PreviewOptions;
-use ifpdf_render::{Options, Profiles};
 use ifpdf_view_document::testing::{layers_pdf, layers_rewrite};
 use ifpdf_view_document::{Document, inks};
 use ifpdf_view_drawing::{
@@ -21,6 +19,7 @@ fn whole(raster: (u32, u32)) -> Region {
         height: raster.1,
     }
 }
+
 
 
 
@@ -93,27 +92,11 @@ fn composite(
     (rgb, names)
 }
 
-/// The engine's preview of page 1 of [`layers_rewrite`] of `shown`.
+/// [`composite`] of page 1 of [`layers_rewrite`] of `shown`, a file without layers: every ink of its
+/// own plates.
 fn rewrite(shown: &[&str]) -> Vec<u8> {
     let document = Document::open(layers_rewrite(shown)).expect("the rewrite opens");
-    let page = document
-        .engine()
-        .expect("a PDF")
-        .page(1)
-        .expect("page 1")
-        .expect("page 1");
-    let mut render = Options::new(PPI);
-    render.resolution = None;
-    render.page_box = ifpdf_model::BoxKind::Crop;
-    render.profiles = Profiles::default();
-    let options = PreviewOptions {
-        render,
-        ..PreviewOptions::default()
-    };
-    let preview =
-        ifpdf_preview::preview_max_k(document.engine().expect("a PDF"), &page, &options, 4)
-            .expect("the preview");
-    preview.rgb
+    composite(&document, &[], LayerChoice::Document).0
 }
 
 fn assert_same(ours: &[u8], oracle: &[u8], case: &str) {

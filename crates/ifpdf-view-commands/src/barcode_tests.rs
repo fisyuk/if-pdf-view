@@ -12,12 +12,12 @@ use ifpdf_view_barcodes::testing::{How, Plate as Painted, code, corners, draw, r
 use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{
     CODES, CodeDrawn, PHARMACODES, codes_page_pdf, codes_pdf, info_pdf, inks_pdf, layers_pdf, mm,
-    pharmacodes_pdf,
+    pages_pdf, pharmacodes_pdf, separation,
 };
 use ifpdf_view_drawing::{
-    Composite, DrawError, EngineRender, Kept, PageBoxes, Plate, PlatesRequest, Region, Render,
-    ShownInks, Tile, TileCache, TileKey, TileStore, canceled, testing as drawn, tile_cells,
-    tile_region,
+    Composite, DrawError, EngineRender, InkKind, Kept, Overlay, PageBoxes, Plate, PlatesRequest,
+    Region, Render, ShownInk, ShownInks, Substrate, Tile, TileCache, TileKey, TileStore, canceled,
+    testing as drawn, tile_cells, tile_region,
 };
 use serde_json::{Value, json};
 
@@ -1836,4 +1836,55 @@ fn codes_settings_from_before() {
     for key in ["barcode_page", "barcode_popups"] {
         assert!(kept.get(key).is_none(), "{key}: never written again");
     }
+}
+
+/// the red light is that of the inks summed as CMYK, not of the
+/// picture shown. A solid orange over Magenta at 50 % is 227 in sRGB's red by the sum, 196 in
+/// linear light, and 166 by the picture. Defect: a code's contrast
+/// moved with the picture, by up to 28 points of 100, and nothing says so.
+#[test]
+fn the_red_light_is_that_of_the_summed_inks() {
+    let orange = separation("Orange", [0.0, 0.6, 1.0, 0.0]);
+    let resources = format!(
+        "<< /ColorSpace << /Orange {orange} >> \
+         /ExtGState << /GS0 << /OP true /op true /OPM 1 >> >> >>"
+    );
+    let content = b"/GS0 gs 0 0.5 0 0 k 0 0 40 40 re f /Orange cs 1 scn 0 0 40 40 re f";
+    let pdf = pages_pdf(40.0, 40.0, &[(resources, content.to_vec())]);
+    let document = Document::open(pdf).expect("the page opens");
+    let region = Region {
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+    };
+    let request = PlatesRequest {
+        page: 1,
+        ppi: 72,
+        region,
+        max_k: 1,
+        kept: None,
+        cancel: ifpdf_host::Cancel::new(),
+        drawn: ifpdf_view_drawing::Drawn::default(),
+        spots: None,
+        ceiling: 1,
+        rough: false,
+    };
+    let tiles = EngineRender.plates(&document, &request).expect("the tile");
+    let ink = |plate: &Plate| ShownInk {
+        name: plate.name.clone(),
+        color: None,
+        kind: InkKind::Normal,
+        opacity: 0,
+    };
+    let shown = ShownInks {
+        inks: tiles[0].plates.iter().map(ink).collect(),
+        black: false,
+        back: false,
+        substrate: Substrate::default(),
+        overlay: Overlay::Simple,
+    };
+    let red = super::red_light(&tiles, region, &document, &shown, &EngineRender);
+    let middle = red.expect("the red light")[20 * 40 + 20];
+    assert!(middle.abs_diff(196) <= 1, "{middle}");
 }

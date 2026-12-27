@@ -1,18 +1,19 @@
 //! Pictures of pages for a screen: tiles of the
 //! engine's averaged plates at a view's exact ppi ([`Render::plates`], [`fetch`]), cached by the
 //! file's hash in memory ([`TileCache`]) and on disk ([`TileStore`]); the composite of the shown
-//! inks by the engine with the display colors multiplied over it ([`Render::composite`]), one
-//! image per view ([`ViewImage`]) and the live trial of a color ([`trial_split`],
-//! [`apply_trial`], [`apply_levels`]); the page's size, raster and boxes, with cancellation and
-//! the engine's store of decoded parts kept between renders ([`Kept`]).
+//! inks by the engine, each spot ink multiplied over the process ones, with the display colors
+//! multiplied over it ([`Render::composite`]), one image per view ([`ViewImage`]) and the live
+//! trial of a color ([`trial_split`], [`apply_trial`], [`apply_levels`]); the page's size, raster
+//! and boxes, with cancellation and the engine's store of decoded parts kept between renders
+//! ([`Kept`]).
 //!
 //! The picture's color goes through the profile the file names its printing condition by, or the
 //! built-in one; the objects in RGB, Lab and ICC-based
 //! colors come into its inks with black point compensation, as its inks come to the screen.
 //!
 //! It never touches the window or the graphics card: the Window composes the tiles, and a host
-//! builds the same tiles on a server. Every picture is the engine's sRGB preview until View's
-//! own color conversion, never called a proof.
+//! builds the same tiles on a server. Every picture is a preview in sRGB until View's own color
+//! conversion to the display, never called a proof.
 //!
 //!
 //!
@@ -55,8 +56,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ifpdf_host::Cancel;
 use ifpdf_model::BoxKind;
-use ifpdf_preview::PreviewOptions;
-use ifpdf_render::{ColorLimits, KeptDocument, KeptStats, Limits, Options, Profiles, Window};
+use ifpdf_preview::{PreviewOptions, Show};
+use ifpdf_render::{
+    ColorLimits, KeptDocument, KeptStats, Limits, Options, Plane, Plates, Profiles, Window,
+};
 use ifpdf_view_document::{Document, FileInfo};
 
 mod colors;
@@ -82,6 +85,7 @@ mod strips;
 pub mod testing;
 mod tiles;
 mod walk;
+mod wide;
 mod wire;
 pub mod work;
 
@@ -378,6 +382,18 @@ pub trait Render: Send + Sync {
         tile: &Tile,
         shown: &ShownInks,
     ) -> Result<Composite, DrawError>;
+    /// The same with the inks without a color of the person's summed as CMYK, a spot ink by its
+    /// equivalent: a barcode's contrast is taken from it, not from the picture.
+    /// A stand-in without its own gives its
+    /// [`Self::composite`].
+    fn summed(
+        &self,
+        document: &Document,
+        tile: &Tile,
+        shown: &ShownInks,
+    ) -> Result<Composite, DrawError> {
+        self.composite(document, tile, shown)
+    }
     /// The screen color of an ink alone at 100 %, from its CMYK equivalent.
     fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError>;
     /// A Lab D50 color in the display's sRGB.
@@ -537,8 +553,53 @@ pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawE
     })
 }
 
+/// The process planes as the engine names them.
+const PROCESS: [&[u8]; 4] = [b"Cyan", b"Magenta", b"Yellow", b"Black"];
+
+/// The first shown ink alone in black.
+fn alone_in_black(tile: &Tile, shown: &ShownInks) -> Composite {
+    let name = shown.inks.first().map_or("", |ink| ink.name.as_str());
+    black(tile, name)
+}
+
+/// The plates of `tile` whose inks are shown without a color of the person's, as the engine takes
+/// them.
+fn laid_plates(tile: &Tile, shown: &ShownInks) -> Plates {
+    let own: Vec<&str> = (shown.inks.iter())
+        .filter(|ink| ink.color.is_none())
+        .map(|ink| ink.name.as_str())
+        .collect();
+    let planes: Vec<Plane> = (tile.plates.iter())
+        // A plane without a sample changes no color, and a page may have 68.
+        .filter(|plate| own.contains(&plate.name.as_str()) && cover::laid(&plate.samples))
+        .map(|plate| Plane {
+            name: ifpdf_model::Name::new(plate.name.as_bytes()),
+            samples: ifpdf_render::Samples::U8(plate.samples.clone()),
+            equivalent: plate.equivalent,
+        })
+        .collect();
+    Plates {
+        width: tile.region.width,
+        height: tile.region.height,
+        bits: ifpdf_render::Bits::Eight,
+        capacity: planes.len().saturating_sub(4),
+        free: 0,
+        planes,
+        shared: None,
+    }
+}
+
+/// The composite of `tile` from the picture of its other inks: those of a person's colors over it,
+/// then the even edges.
+fn finished(mut rgba: Vec<u8>, tile: &Tile, shown: &ShownInks) -> Composite {
+    fold(&mut rgba, tile, shown);
+    edge::even(&mut rgba, tile, shown);
+    Composite::of(tile, rgba)
+}
+
 /// The engine's renderer. Every page is the crop box (ISO 32000-2:2020, 14.11.2; absent, the
 /// media box).
+///
 ///
 ///
 ///
@@ -575,37 +636,43 @@ impl Render for EngineRender {
         shown: &ShownInks,
     ) -> Result<Composite, DrawError> {
         if shown.black {
-            let name = shown.inks.first().map_or("", |ink| ink.name.as_str());
-            return Ok(black(tile, name));
+            return Ok(alone_in_black(tile, shown));
         }
-        let summed: Vec<&str> = shown
-            .inks
-            .iter()
-            .filter(|ink| ink.color.is_none())
-            .map(|ink| ink.name.as_str())
-            .collect();
-        let planes: Vec<ifpdf_render::Plane> = tile
-            .plates
-            .iter()
-            // A plane without a sample changes no color, and a page may have 68.
-            .filter(|plate| summed.contains(&plate.name.as_str()) && cover::laid(&plate.samples))
-            .map(|plate| ifpdf_render::Plane {
-                name: ifpdf_model::Name::new(plate.name.as_bytes()),
-                samples: ifpdf_render::Samples::U8(plate.samples.clone()),
-                equivalent: plate.equivalent,
+        let colors = colors(document)?;
+        let plates = laid_plates(tile, shown);
+        let process = |plane: &Plane| PROCESS.contains(&plane.name.as_bytes());
+        let tables = (plates.planes.iter())
+            .map(|plane| match plane.equivalent {
+                Some(equivalent) if !process(plane) => colors.table(equivalent).map(Some),
+                _ => Ok(None),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let show: Vec<Show<'_>> = (plates.planes.iter().zip(&tables))
+            .map(|(plane, table)| match table {
+                Some(table) => Show::Colour(table),
+                None if process(plane) => Show::Process,
+                // A spot ink without an equivalent has no color to show.
+                None => Show::Hidden,
             })
             .collect();
-        let (width, height) = (tile.region.width, tile.region.height);
-        let plates = ifpdf_render::Plates {
-            width,
-            height,
-            bits: ifpdf_render::Bits::Eight,
-            capacity: planes.len().saturating_sub(4),
-            free: 0,
-            planes,
-            shared: None,
-        };
-        let composed = ifpdf_preview::compose(&plates, 1, width, height, false);
+        let mut wide = vec![0; tile.region.width as usize * tile.region.height as usize * 4];
+        (colors.screen)
+            .compose(&plates, &show, &mut wide)
+            .map_err(preview_error)?;
+        Ok(finished(wide::srgb(&wide), tile, shown))
+    }
+
+    fn summed(
+        &self,
+        document: &Document,
+        tile: &Tile,
+        shown: &ShownInks,
+    ) -> Result<Composite, DrawError> {
+        if shown.black {
+            return Ok(alone_in_black(tile, shown));
+        }
+        let plates = laid_plates(tile, shown);
+        let composed = ifpdf_preview::compose(&plates, 1, plates.width, plates.height, false);
         let rgb = (colors(document)?.link)
             .convert(&composed.cmyk)
             .map_err(preview_error)?;
@@ -613,9 +680,7 @@ impl Render for EngineRender {
         for [r, g, b] in rgb.as_chunks::<3>().0 {
             rgba.extend_from_slice(&[*r, *g, *b, 255]);
         }
-        fold(&mut rgba, tile, shown);
-        edge::even(&mut rgba, tile, shown);
-        Ok(Composite::of(tile, rgba))
+        Ok(finished(rgba, tile, shown))
     }
 
     fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {

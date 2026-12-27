@@ -1,7 +1,7 @@
 //! The even edge where inks end, one alone or several together,
 //! on the engine: the
 //! composite of plates smoothed k × k against the same page made at k × the ppi with one sample a
-//! pixel and averaged after the color, and against the composite of before, the engine's own.
+//! pixel and averaged after the color, and against the same plates composed without the rule.
 
 use ifpdf_host::Cancel;
 use ifpdf_preview::PreviewOptions;
@@ -200,7 +200,9 @@ fn apart(one: [u8; 3], other: [u8; 3]) -> u8 {
     r.max(g).max(b)
 }
 
-/// The engine's own picture of the page at `k`, the composite of before the rule.
+/// The engine's own picture of the page at `k`: all inks summed as CMYK, no rule of the edges. View's
+/// composite is another one, but the colors of the test that takes this are the same by
+/// both.
 fn engines(document: &Document, k: u8) -> Vec<[u8; 3]> {
     let engine = document.engine().expect("a PDF");
     let page = engine.page(1).expect("page 1").expect("page 1");
@@ -360,8 +362,8 @@ fn image(at: [u32; 2], (width, height): (u32, u32), space: &str, samples: &[u8])
 
 /// Test 3: a flat tint of two inks, slanted edges and all, a shade of them from 0 to 100 % over
 /// 300 pixels and over 48, an image of four inks that rise and fall together and a gray one, both
-/// with a hard outline: the engine's own picture, byte for byte, but for at most 10 of the gray
-/// image's 9,600 pixels, which hold whole samples of two of its own.
+/// with a hard outline: the same tiles composed without the rule, byte for byte, but for at most 10
+/// of the gray image's 9,600 pixels, which hold whole samples of two of its own.
 /// Defects: sides a soft shape reaches, a shade beside its own straight end taken for cut, an ink
 /// alone taken for one that ends wherever it is in proportion with itself.
 #[test]
@@ -407,9 +409,9 @@ fn tints_shades_and_images_stay() {
     let document = page(&content, &shades);
     let own = tiles(&document, PPI, 4, false);
     let ours = colors(&document, &own, &shown(&PROCESS), SIDE);
-    let engines = engines(&document, 4);
+    let plain = colors(&document, &at_k(&own, 1), &shown(&PROCESS), SIDE);
     let side = SIDE as usize;
-    let differ = (0..ours.len()).filter(|at| ours[*at] != engines[*at]);
+    let differ = (0..ours.len()).filter(|at| ours[*at] != plain[*at]);
     // The gray image's own pixels, from the top: 200 pt up, 80 high.
     let (gray, rest): (Vec<_>, Vec<_>) = (differ.map(|at| (at % side, at / side)))
         .partition(|(x, y)| (200..320).contains(x) && (120..200).contains(y));

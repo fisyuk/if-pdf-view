@@ -3,11 +3,13 @@
 //! ([`ifpdf_view_document::Document::intent_profile`]) where it is fit, else the engine's built-in
 //! ISO Coated v2. One set serves every document of one profile, for as long as one of them lives.
 
+use std::collections::HashMap;
+use std::panic::resume_unwind;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 use std::thread;
 
 use ifpdf_icc::{ErrorKind, Intent, Limits, Model, Options, Precalc, Profile, Transform};
-use ifpdf_preview::SrgbLink;
+use ifpdf_preview::{ScreenLink, SpotColour, SrgbLink};
 use ifpdf_render::{Error, Profiles};
 use ifpdf_view_document::{Document, IntentProfile, NotUsed};
 
@@ -17,8 +19,60 @@ use crate::{DrawError, preview_error};
 pub(crate) struct Colors {
     /// Into the profile's inks: the objects of a page in RGB, Lab and ICC colors.
     pub(crate) profiles: Profiles,
-    /// From the profile's inks to the screen.
+    /// From the profile's inks to the screen: a swatch, its Lab, the inks summed as CMYK.
     pub(crate) link: SrgbLink,
+    /// From the profile's inks to the wide RGB of the page's picture, on the calling thread: the
+    /// tiles are split over threads by their job.
+    pub(crate) screen: ScreenLink,
+    /// The inks' colors by [`Colors::table`].
+    tables: Mutex<HashMap<[u16; 4], Arc<SpotColour>>>,
+}
+
+/// The most tables a profile keeps, 1.5 MB of them.
+const TABLES: usize = 1024;
+
+impl Colors {
+    /// The profiles with both links, built side by side.
+    fn new(profiles: Profiles) -> Result<Colors, Error> {
+        let screen = || ScreenLink::new(&profiles, 1);
+        let (link, screen) = thread::scope(|scope| {
+            let beside = thread::Builder::new()
+                .name("screen link".into())
+                .spawn_scoped(scope, screen);
+            let link = SrgbLink::new(&profiles);
+            let screen = match beside {
+                Ok(beside) => beside.join().unwrap_or_else(|panic| resume_unwind(panic)),
+                // The system gives no thread.
+                Err(_) => screen(),
+            };
+            (link, screen)
+        });
+        let (link, screen) = (link?, screen?);
+        Ok(Colors {
+            profiles,
+            link,
+            screen,
+            tables: Mutex::default(),
+        })
+    }
+
+    /// The colors of an ink at its 256 tones, by its CMYK `equivalent`. Kept, for one takes some
+    /// 10 us and every tile asks for each of its spot inks; at [`TABLES`] all go, so a file of more
+    /// inks pays only that time.
+    pub(crate) fn table(&self, equivalent: [u16; 4]) -> Result<Arc<SpotColour>, DrawError> {
+        let kept = || self.tables.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(table) = kept().get(&equivalent) {
+            return Ok(table.clone());
+        }
+        // Outside the lock: the other tiles go on.
+        let table = Arc::new(self.screen.recipe(equivalent).map_err(preview_error)?);
+        let mut tables = kept();
+        if tables.len() >= TABLES {
+            tables.clear();
+        }
+        tables.insert(equivalent, table.clone());
+        Ok(table)
+    }
 }
 
 /// The profile a document's picture is shown through.
@@ -30,9 +84,9 @@ pub enum PictureProfile {
     BuiltIn(Option<NotUsed>),
 }
 
-/// Builds the link of the document's picture, some 40 ms for a profile new to the process, and tells
+/// Builds the links of the document's picture, some 50 ms for a profile new to the process, and tells
 /// the profile: for the end of an opening, off the interface's thread. Whoever draws without it gets
-/// the same link at the first call.
+/// the same links at the first call.
 pub fn prepare(document: &Document) -> PictureProfile {
     let reason = match document.intent_profile() {
         None => None,
@@ -48,7 +102,7 @@ pub fn prepare(document: &Document) -> PictureProfile {
     };
     if let Err(error) = built_in() {
         // Every picture says so too.
-        tracing::warn!(%error, "no link for the built-in profiles");
+        tracing::warn!(%error, "no links for the built-in profiles");
     }
     PictureProfile::BuiltIn(reason)
 }
@@ -116,13 +170,12 @@ fn built_in_profiles() -> &'static Profiles {
     &PROFILES
 }
 
-/// The built-in profiles with their link, built at the first use.
+/// The built-in profiles with their links, built at the first use.
 fn built_in() -> Result<Arc<Colors>, DrawError> {
     static BUILT_IN: OnceLock<Result<Arc<Colors>, DrawError>> = OnceLock::new();
     let built = BUILT_IN.get_or_init(|| {
-        let profiles = built_in_profiles().clone();
-        let link = SrgbLink::new(&profiles).map_err(preview_error)?;
-        Ok(Arc::new(Colors { profiles, link }))
+        let colors = Colors::new(built_in_profiles().clone()).map_err(preview_error)?;
+        Ok(Arc::new(colors))
     });
     built.clone()
 }
@@ -177,11 +230,11 @@ fn build(own: &Arc<[u8]>) -> Outcome {
         own.clone(),
         own.clone(),
     );
-    let (checked, link) = thread::scope(|scope| {
+    let (checked, colors) = thread::scope(|scope| {
         let check = thread::Builder::new()
             .name("profile check".into())
             .spawn_scoped(scope, || check(own));
-        let link = SrgbLink::new(&profiles).map_err(|error| match error {
+        let colors = Colors::new(profiles).map_err(|error| match error {
             Error::Limit { .. } => NotUsed::TooLarge,
             _ => NotUsed::Damaged,
         });
@@ -190,17 +243,14 @@ fn build(own: &Arc<[u8]>) -> Outcome {
             // The system gives no thread.
             Err(_) => self::check(own),
         };
-        (checked, link)
+        (checked, colors)
     });
     checked?;
-    Ok(Arc::new(Colors {
-        profiles,
-        link: link?,
-    }))
+    Ok(Arc::new(colors?))
 }
 
 /// Whether the profile gives its links to sRGB and from it under each rendering intent. The
-/// picture's own link is of one intent and one way alone; without a table of the others the engine
+/// picture's own links are of one intent and one way alone; without a table of the others the engine
 /// leaves the converted objects out of the page and draws the rest.
 /// Nothing is sampled, so it costs a third of a link.
 fn check(own: &[u8]) -> Result<(), NotUsed> {

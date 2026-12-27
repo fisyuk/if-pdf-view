@@ -11,7 +11,7 @@ use ifpdf_view_document::testing::{names_pdf, pages_pdf, separation};
 use ifpdf_view_document::{Document, inks};
 use ifpdf_view_drawing::{
     Beneath, CUT_PAGE_BYTES, Composite, DrawError, EngineRender, Field, InkKind, KEPT_BYTES, Kept,
-    Overlay, PlatesRequest, ROUGH_K, Region, Render, ShownInk, ShownInks, Substrate, Tile,
+    Overlay, Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInk, ShownInks, Substrate, Tile,
     TileCache, ViewImage, apply_trial, blend, fetch, lookup, render_missing, trial_split,
 };
 use ifpdf_view_drawing::{TILE_SIDE, tile_cells, tile_region};
@@ -86,12 +86,21 @@ fn image(
     tiles: &[Tile],
     shown: &ShownInks,
 ) -> ViewImage {
+    image_by(page, raster, tiles, |tile| {
+        EngineRender.composite(document, tile, shown)
+    })
+}
+
+/// What `composite` makes of each of `tiles`, placed into one image of the whole raster.
+fn image_by(
+    page: usize,
+    raster: (u32, u32),
+    tiles: &[Tile],
+    composite: impl Fn(&Tile) -> Result<Composite, DrawError>,
+) -> ViewImage {
     let mut image = ViewImage::new(page, 72, Field::page(raster), whole(raster));
     for tile in tiles {
-        let composite = EngineRender
-            .composite(document, tile, shown)
-            .expect("the composite");
-        image.place(&composite);
+        image.place(&composite(tile).expect("the composite"));
     }
     image
 }
@@ -190,8 +199,8 @@ fn t_d1_pdf() -> Vec<u8> {
 }
 
 /// the left column fetched, then the whole page (a second `plates` call, of columns 1–4 of 256);
-/// every tile's composite with every ink shown, placed into one image, is the engine's preview
-/// of the whole page, byte for byte.
+/// every tile's inks summed as CMYK ([`Render::summed`]), every ink shown, placed into one image, are
+/// the engine's preview of the whole page, byte for byte.
 #[test]
 fn the_composite_of_all_inks_is_the_preview() {
     let document = Document::open(t_d1_pdf()).expect("the page opens");
@@ -245,7 +254,10 @@ fn the_composite_of_all_inks_is_the_preview() {
         .map(|plate| plate.name.as_str())
         .collect();
     assert_eq!(names, ["Cyan", "Magenta", "Yellow", "Black", "S1", "S2"]);
-    let shown = image(&document, 1, raster, &tiles, &all(&names));
+    let every = all(&names);
+    let shown = image_by(1, raster, &tiles, |tile| {
+        EngineRender.summed(&document, tile, &every)
+    });
 
     let page = document
         .engine()
@@ -452,6 +464,117 @@ fn the_shown_inks_of_a_composite() {
             assert!(one.abs_diff(other) <= 1, "{color:?} → {lab:?} → {back:?}");
         }
     }
+}
+
+
+
+fn mixes(fields: &[&[&str]]) -> (Document, Tile) {
+    let (width, height) = (20.0 + 30.0 * fields.len() as f32, 40.0);
+    let mut content = String::from("/GS0 gs\n");
+    for (field, fills) in fields.iter().enumerate() {
+        for paint in *fills {
+            let left = 10.0 + 30.0 * field as f32;
+            content += &fill(paint, [left, 10.0, 30.0, 20.0], height);
+        }
+    }
+    let resources = format!(
+        "<< /ColorSpace << /Orange {} /Teal {} >> {OVERPRINT} >>",
+        separation("Orange", [0.0, 0.6, 1.0, 0.0]),
+        separation("Teal", [0.9, 0.0, 0.2, 0.1]),
+    );
+    let pdf = pages_pdf(width, height, &[(resources, content.into_bytes())]);
+    let document = Document::open(pdf).expect("the page opens");
+    let raster = EngineRender.raster(&document, 1, 72).expect("the raster");
+    let mut tiles = EngineRender
+        .plates(&document, &request(1, whole(raster), 1))
+        .expect("the plates");
+    assert_eq!(tiles.len(), 1);
+    (document, tiles.remove(0))
+}
+
+/// The color in the middle of field `field` of [`mixes`].
+fn field(picture: &Composite, field: usize) -> [u8; 3] {
+    let at = (20 * picture.region.width as usize + 25 + 30 * field) * 4;
+    picture.rgba[at..at + 3].try_into().expect("a pixel")
+}
+
+/// a spot ink over a process ink is the product of the two in
+/// the engine's wide RGB, the process inks go through the profile together, and a spot ink alone
+/// has its own color. Defects: the spot ink still in the sum of CMYK, 37 levels off; process inks
+/// multiplied one by one, 30 off; one ink given another's table.
+#[test]
+fn a_spot_ink_is_multiplied_over_what_lies_under_it() {
+    let (document, tile) = mixes(&[
+        &["0 0.5 0 0 k", "/Orange cs 0.5 scn"],
+        &["0 0.5 0 0 k"],
+        &["/Orange cs 0.5 scn"],
+        &["1 1 0 0 k"],
+        &["/Orange cs 1 scn"],
+        &["/Teal cs 1 scn"],
+    ]);
+    let names: Vec<&str> = (tile.plates.iter())
+        .map(|plate| plate.name.as_str())
+        .collect();
+    let shown = all(&names);
+    let picture = EngineRender
+        .composite(&document, &tile, &shown)
+        .expect("the composite");
+    let near =
+        |one: [u8; 3], other: [u8; 3]| one.iter().zip(other).all(|(a, b)| a.abs_diff(b) <= 2);
+
+    let wide = |at: usize| {
+        let color = field(&picture, at).map(|value| f32::from(value) / 255.0);
+        ifpdf_preview::wide_from_srgb(color).map(|word| f64::from(word) / 257.0)
+    };
+    let (both, magenta, orange) = (wide(0), wide(1), wide(2));
+    for channel in 0..3 {
+        let product = magenta[channel] * orange[channel] / 255.0;
+        assert!(
+            (both[channel] - product).abs() <= 2.0,
+            "{both:?} of {magenta:?} and {orange:?}"
+        );
+    }
+
+    let sum = EngineRender
+        .summed(&document, &tile, &shown)
+        .expect("the sum");
+    let (ours, theirs) = (field(&picture, 3), field(&sum, 3));
+    assert!(
+        near(ours, theirs),
+        "Cyan with Magenta: {ours:?}, {theirs:?}"
+    );
+
+    for (at, name) in [(4, "Orange"), (5, "Teal")] {
+        let equivalent = tile.plate(name).and_then(|plate| plate.equivalent);
+        let swatch = EngineRender
+            .swatch(&document, equivalent.expect("its CMYK"))
+            .expect("the swatch");
+        let ours = field(&picture, at);
+        assert!(
+            near(ours, swatch),
+            "{name}: {ours:?}, its swatch {swatch:?}"
+        );
+    }
+}
+
+/// a solid plate without an equivalent changes nothing. Defect: shown as a process one, it is
+/// refused by the engine and the tile is lost.
+#[test]
+fn a_plate_without_an_equivalent_changes_nothing() {
+    let (document, mut tile) = mixes(&[&["0 0.5 0 0 k", "/Orange cs 0.5 scn"]]);
+    let shown = all(&["Magenta", "Orange", "Nameless"]);
+    let picture = |tile: &Tile| {
+        EngineRender
+            .composite(&document, tile, &shown)
+            .expect("the composite")
+    };
+    let before = picture(&tile);
+    tile.plates.push(Plate {
+        name: "Nameless".to_string(),
+        equivalent: None,
+        samples: vec![255; before.rgba.len() / 4],
+    });
+    assert!(picture(&tile) == before);
 }
 
 
