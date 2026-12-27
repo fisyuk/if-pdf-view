@@ -12,6 +12,11 @@
 //! Each system's published names: on macOS About, Hide and Quit carry the application's
 //! name; on Windows File ends with Exit; About carries the name everywhere. On macOS Toolbar and
 //! Side Panel stand in a group at the end of View, titled by their state with no check.
+//!
+//! On macOS Edit holds the system's own items: in the system's file windows ⌘V and the
+//! other editing keys come from them alone. In a window of ours the keys go to its text field, or
+//! whatever has them, before the menu sees them, and a click in the menu reaches the field by the
+//! event loop (`platform::macos`).
 
 use std::collections::BTreeMap;
 
@@ -43,6 +48,12 @@ pub(crate) enum SystemItem {
     Hide,
     HideOthers,
     ShowAll,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
     Minimize,
     Zoom,
     BringAllToFront,
@@ -56,6 +67,12 @@ impl SystemItem {
             SystemItem::Hide => "menu-hide",
             SystemItem::HideOthers => "menu-hide-others",
             SystemItem::ShowAll => "menu-show-all",
+            SystemItem::Undo => "menu-undo",
+            SystemItem::Redo => "menu-redo",
+            SystemItem::Cut => "menu-cut",
+            SystemItem::Copy => "menu-copy",
+            SystemItem::Paste => "menu-paste",
+            SystemItem::SelectAll => "menu-select-all",
             SystemItem::Minimize => "menu-minimize",
             SystemItem::Zoom => "menu-zoom",
             SystemItem::BringAllToFront => "menu-bring-all-to-front",
@@ -206,7 +223,8 @@ fn shortened(name: &str) -> String {
 
 /// `menus` as macOS has them with a window of `front` in front, which would lose to the menu bar the
 /// keys it takes itself: the Help window its own, the Settings window every key
-/// while its page of the keys `takes` them. The items run as before; the system's keep theirs.
+/// while its page of the keys `takes` them. The items run as before; the system's keep theirs,
+/// and Edit's never take one from a window of ours (`platform::macos`).
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) fn of_front(mut menus: Vec<Menu>, front: Fields, takes: bool) -> Vec<Menu> {
     fn strip(items: &mut [Item], keeps: &dyn Fn(Chord) -> bool) {
@@ -526,6 +544,19 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
         order.push((id, key.clone()));
         groups.insert(key, list.into_groups());
     }
+    if mac {
+        let edit = [
+            vec![SystemItem::Undo, SystemItem::Redo],
+            vec![
+                SystemItem::Cut,
+                SystemItem::Copy,
+                SystemItem::Paste,
+                SystemItem::SelectAll,
+            ],
+        ];
+        let edit = edit.map(|group| group.into_iter().map(system).collect());
+        groups.insert(format!("{:?}", MenuId::Edit), edit.to_vec());
+    }
     let mut take = |key: &str| groups.remove(key).unwrap_or_default();
     let mut application = take("Application");
     let mut file = take("File");
@@ -779,13 +810,14 @@ mod tests {
                 assert_eq!(count, expected, "{platform:?}: {}", spec.id.as_str());
             }
             // Settings… after About on macOS; elsewhere in Edit, between File
-            // and View, with Primary+Comma; Extensions… right after it.
-            let edit = menus.iter().find(|menu| menu.id == MenuId::Edit);
+            // and View, with Primary+Comma; Extensions… right after it. On macOS Edit is
+            // the system's own items alone.
+            let edit = menu(&menus, MenuId::Edit);
+            let items = lines(&edit.items);
             if platform == Platform::MacOs {
-                assert!(edit.is_none(), "no Edit on macOS");
+                let expected = ["Undo", "Redo", "-", "Cut", "Copy", "Paste", "Select All"];
+                assert_eq!(items, expected);
             } else {
-                let edit = edit.expect("an Edit menu");
-                let items = lines(&edit.items);
                 assert_eq!(items, ["Settings…", "Extensions…"], "{platform:?}");
                 let chord = match &edit.items[..] {
                     [Item::Run { chord, .. }, _] => chord.map(|chord| chord_text(chord, platform)),
@@ -812,7 +844,7 @@ mod tests {
         // the help's items come first.
         assert_eq!(
             ids,
-            [Application, File, View, Document, Tools, Window, Help]
+            [Application, File, Edit, View, Document, Tools, Window, Help]
         );
         assert_eq!(
             lines(&menu(&mac, Help).items),
@@ -896,6 +928,12 @@ mod tests {
             S::Hide,
             S::HideOthers,
             S::ShowAll,
+            S::Undo,
+            S::Redo,
+            S::Cut,
+            S::Copy,
+            S::Paste,
+            S::SelectAll,
             S::Minimize,
             S::Zoom,
             S::BringAllToFront,

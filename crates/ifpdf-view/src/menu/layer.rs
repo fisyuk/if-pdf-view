@@ -4,7 +4,8 @@
 //!
 //! macOS: one menu for the application, installed by `init_for_nsapp`, the new Window submenu
 //! then made the system's windows menu, the old menu dropped last, so the list of open windows
-//! survives a rebuild. Windows: one bar per window, set with the dark theme; a rebuild replaces
+//! survives a rebuild; the Edit menu's items are lit and dimmed by the system, which asks
+//! whatever has the keys (`platform::macos`). Windows: one bar per window, set with the dark theme; a rebuild replaces
 //! the changed top-level menus in place; the bar is removed only when its window closes; its
 //! pixels are kept opaque (`opaque`). No accelerator on Windows (the item shows its chord after a tab) and no key equivalent without
 //! Primary on macOS: the registry takes those keys, once.
@@ -129,6 +130,9 @@ impl Backend for Layer {
             let help = menus.iter().position(|menu| menu.help);
             if let Some(submenu) = help.and_then(|index| made.menus.get(index)) {
                 submenu.set_as_help_menu_for_nsapp();
+            }
+            if let Some(index) = menus.iter().position(|menu| menu.edit) {
+                crate::platform::macos::ask_items(index);
             }
             // The old menu dropped after the new one owns the windows menu.
             let old = std::mem::take(&mut self.bars);
@@ -290,6 +294,12 @@ fn predefined(item: SystemItem, title: &str) -> PredefinedMenuItem {
         SystemItem::Hide => PredefinedMenuItem::hide(title),
         SystemItem::HideOthers => PredefinedMenuItem::hide_others(title),
         SystemItem::ShowAll => PredefinedMenuItem::show_all(title),
+        SystemItem::Undo => PredefinedMenuItem::undo(title),
+        SystemItem::Redo => PredefinedMenuItem::redo(title),
+        SystemItem::Cut => PredefinedMenuItem::cut(title),
+        SystemItem::Copy => PredefinedMenuItem::copy(title),
+        SystemItem::Paste => PredefinedMenuItem::paste(title),
+        SystemItem::SelectAll => PredefinedMenuItem::select_all(title),
         SystemItem::Minimize => PredefinedMenuItem::minimize(title),
         SystemItem::Zoom => PredefinedMenuItem::zoom(title),
         SystemItem::BringAllToFront => PredefinedMenuItem::bring_all_to_front(title),

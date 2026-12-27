@@ -75,6 +75,8 @@ pub(crate) struct NativeMenu {
     /// The Help menu on macOS: the system puts its own search items into it.
     ///
     pub help: bool,
+    /// The Edit menu on macOS: the system lights and dims its items.
+    pub edit: bool,
 }
 
 /// The native tree of a window's menus: ids unique across the tree, made from the item's path
@@ -96,6 +98,7 @@ pub(crate) fn tree(window: WindowId, menus: &[Menu], platform: Platform) -> Vec<
                 windows: platform == Platform::MacOs
                     && menu.id == ifpdf_view_commands::MenuId::Window,
                 help: platform == Platform::MacOs && menu.id == ifpdf_view_commands::MenuId::Help,
+                edit: platform == Platform::MacOs && menu.id == ifpdf_view_commands::MenuId::Edit,
             }
         })
         .collect()
@@ -545,6 +548,28 @@ mod tests {
                 }
             }
             assert!(toolbar, "the toolbar item's Russian: {calls:?}");
+        }
+    }
+
+    /// on macOS alone a menu is lit and dimmed by the system, Edit, and every item of it is
+    /// the system's, so that its file windows find their keys there; elsewhere Edit is View's.
+    #[test]
+    fn the_edit_menu_is_the_systems_on_macos() {
+        let file = File::new("edit-menu", &three_pages());
+        let (shell, w) = shell(&file);
+        for platform in [Platform::MacOs, Platform::Windows] {
+            let menus = tree(w, &model(&shell, w, platform), platform);
+            let lit: Vec<&NativeMenu> = menus.iter().filter(|menu| menu.edit).collect();
+            if platform == Platform::Windows {
+                assert!(lit.is_empty(), "{platform:?}");
+                continue;
+            }
+            let [edit] = lit[..] else {
+                panic!("one Edit menu: {}", lit.len());
+            };
+            assert_eq!(edit.id, format!("{:?}", MenuId::Edit));
+            let systems = |node: &Node| matches!(node, Node::System(_) | Node::Separator);
+            assert!(edit.items.iter().all(systems), "{:?}", edit.items);
         }
     }
 

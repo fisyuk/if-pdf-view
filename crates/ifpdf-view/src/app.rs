@@ -80,6 +80,9 @@ pub(crate) enum Signal {
     /// A native menu's item was chosen: its id in the menus' core.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     Menu(String),
+    /// A click in the Edit menu, for the text field with the focus.
+    #[cfg(target_os = "macos")]
+    Edit(crate::keys::Edit),
     /// A chord taken from the field in use before Masonry saw its key (`Driver::takes_key`).
     Key(ifpdf_view_commands::Chord, ifpdf_view_commands::KeyEvent),
     /// A key the Settings window's page of the keys took the same way.
@@ -463,7 +466,15 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     let window = NewWindow::new_with_id(main, attributes, root.erased()).with_base_color(BASE);
     let session_window = shell.open_window();
     #[cfg(target_os = "macos")]
-    crate::platform::macos::install(proxy.clone(), main);
+    {
+        let edits = Mutex::new(proxy.clone());
+        let cell = cell.clone();
+        crate::platform::macos::install(proxy.clone(), main, move |edit| {
+            if let (Ok(proxy), Ok(window)) = (edits.lock(), cell.lock()) {
+                send(&proxy, *window, Signal::Edit(edit));
+            }
+        });
+    }
     {
         let proxy = Mutex::new(proxy.clone());
         crate::platform::pressure::start(Box::new(move |level| {
@@ -1151,6 +1162,11 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 send(&self.driver.proxy, id, Signal::Wake);
             }
         }
+        // A press or a click may have moved the focus within the window: the Edit menu is told.
+        #[cfg(target_os = "macos")]
+        if handled {
+            self.in_text(event_loop, handle);
+        }
         if redraw {
             self.driver.shell.drawn(handle.into());
             self.driver.first_frame_line();
@@ -1464,6 +1480,17 @@ impl Driver {
         }
         self.refresh(ctx);
         self.shoot(ctx);
+        #[cfg(target_os = "macos")]
+        self.tell_text(ctx);
+    }
+
+    /// Tells the Edit menu whether a text field has the keys in the focused window.
+    #[cfg(target_os = "macos")]
+    fn tell_text(&mut self, ctx: &mut DriverCtx<'_>) {
+        let focused = self.cell.lock().ok().map(|cell| *cell);
+        let focused = focused.filter(|id| self.handles.values().any(|other| other == id));
+        let on = focused.is_some_and(|id| crate::keys::in_text(ctx.render_root(id)));
+        crate::platform::macos::set_in_text(on);
     }
 
     /// The snapshots whose window has no pass pending: drawn now, their PNG and
@@ -2616,6 +2643,8 @@ impl Driver {
                 drops.bind(surface.surface, id);
             }
         }
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::keep_keys();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.install_menus(id, ctx);
     }
@@ -3771,6 +3800,8 @@ impl AppDriver for Driver {
                 }
                 Signal::InText => {
                     self.in_text = crate::keys::in_text(ctx.render_root(id));
+                    #[cfg(target_os = "macos")]
+                    self.tell_text(ctx);
                     return;
                 }
                 #[cfg(target_os = "linux")]
@@ -3918,6 +3949,13 @@ impl AppDriver for Driver {
                         crate::settings_window::heard(ctx.render_root(id), state, heard)
                     });
                     self.run_asked(id, run, ctx);
+                }
+                #[cfg(target_os = "macos")]
+                Signal::Edit(edit) => {
+                    let root = ctx.render_root(id);
+                    if !crate::keys::edit(root, edit, crate::platform::macos::clipboard) {
+                        return;
+                    }
                 }
 
                 #[cfg(any(target_os = "macos", target_os = "windows"))]

@@ -4,6 +4,8 @@
 
 use ifpdf_view_commands::{Chord, Key, KeyEvent, Mods};
 use masonry::app::RenderRoot;
+#[cfg(any(target_os = "macos", test))]
+use masonry::core::TextEvent;
 use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
 use masonry::core::{KeyboardEvent, Modifiers};
 use masonry::widgets::TextArea;
@@ -135,6 +137,52 @@ pub(crate) fn in_text(root: &RenderRoot) -> bool {
     focused.is_some_and(|widget| widget.downcast::<TextArea<true>>().is_some())
 }
 
+/// What a click in the Edit menu of macOS asks of the text field with the focus.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Edit {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// Does `edit` in the window's text field with the focus, by the event the toolkit makes of the
+/// item's key; `pasted` reads the clipboard. `false`: no such field.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn edit(
+    root: &mut RenderRoot,
+    edit: Edit,
+    pasted: impl FnOnce() -> Option<String>,
+) -> bool {
+    if !in_text(root) {
+        return false;
+    }
+    let (letter, code) = match edit {
+        Edit::Cut => ("x", Code::KeyX),
+        Edit::Copy => ("c", Code::KeyC),
+        Edit::SelectAll => ("a", Code::KeyA),
+        Edit::Paste => {
+            if let Some(text) = pasted() {
+                root.handle_text_event(TextEvent::ClipboardPaste(text));
+            }
+            return true;
+        }
+    };
+    root.handle_text_event(TextEvent::Keyboard(KeyboardEvent {
+        state: KeyState::Down,
+        key: Logical::Character(letter.into()),
+        code,
+        modifiers: if cfg!(target_os = "macos") {
+            Modifiers::META
+        } else {
+            Modifiers::CONTROL
+        },
+        ..KeyboardEvent::default()
+    }));
+    true
+}
+
 pub(crate) fn mods(modifiers: Modifiers) -> Mods {
     let (primary, control) = if cfg!(target_os = "macos") {
         (modifiers.meta(), modifiers.ctrl())
@@ -247,6 +295,44 @@ mod tests {
     use masonry::theme;
 
     use crate::widgets::elided::lay_text;
+
+    /// a click in the Edit menu does in the field with the focus what the item's key does,
+    /// and nothing where no field has it: the clipboard is not even read.
+    #[test]
+    fn an_item_of_the_edit_menu_in_a_field() {
+        use super::{Edit, edit};
+        use masonry::core::NewWidget;
+        use masonry::theme::default_property_set;
+        use masonry::widgets::TextArea;
+        use masonry_testing::{TestHarness, TestHarnessParams};
+
+        let field = NewWidget::new(TextArea::new_editable("abab"));
+        let params = TestHarnessParams::default();
+        let mut harness = TestHarness::create_with(default_property_set(), field, params);
+        for item in [Edit::Cut, Edit::Copy, Edit::Paste, Edit::SelectAll] {
+            let done = edit(harness.render_root(), item, || {
+                panic!("the clipboard is read")
+            });
+            assert!(!done, "{item:?} with no focus");
+        }
+        harness.press_tab_key(false);
+        let mut done = |item, pasted: &str| {
+            assert!(edit(harness.render_root(), item, || Some(
+                pasted.to_string()
+            )));
+            // Has the harness hear what the field put on the clipboard.
+            harness.edit_root_widget(|_| ());
+            let text = harness.root_widget().text().to_string();
+            (text, harness.clipboard_contents())
+        };
+        let nothing = done(Edit::Copy, "");
+        assert_eq!(nothing.0, "abab");
+        done(Edit::SelectAll, "");
+        assert_eq!(done(Edit::Copy, ""), ("abab".into(), "abab".into()));
+        assert_eq!(done(Edit::Paste, "cd").0, "cd", "over the selection");
+        done(Edit::SelectAll, "");
+        assert_eq!(done(Edit::Cut, ""), (String::new(), "cd".into()));
+    }
 
     /// which keys a text field does not get. Defects: a chord's letter typed, in
     /// another alphabet too; on Windows the letter of a menu opened with Alt typed; select
