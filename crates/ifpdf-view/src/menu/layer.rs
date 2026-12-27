@@ -63,12 +63,30 @@ impl NativeMenus {
     }
 }
 
-/// Sets muda's handler of menu events: `send` gets the item's id. muda calls it on the main
-/// thread, inside the system's menu handling; `send` only posts it to the event loop.
-pub(crate) fn install_events(send: impl Fn(String) + Send + Sync + 'static) {
+/// What called a native item: on Windows always a choice, its items have no key equivalents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum Called {
+    /// A row of the menu, by the pointer or by Enter.
+    Choice,
+    /// The item's key equivalent.
+    Chord,
+    /// The key equivalent held down, called again.
+    Held,
+}
+
+/// Sets muda's handler of menu events: `send` gets the item's id and what called it. muda calls it on
+/// the main thread, inside the system's menu handling, where alone the system's event says what it
+/// was; `send` only posts it to the event loop.
+pub(crate) fn install_events(send: impl Fn(String, Called) + Send + Sync + 'static) {
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-        tracing::info!(item = super::native::printed_id(&event.id.0), "menu event");
-        send(event.id.0);
+        #[cfg(target_os = "macos")]
+        let called = crate::platform::macos::called();
+        #[cfg(not(target_os = "macos"))]
+        let called = Called::Choice;
+        let item = super::native::printed_id(&event.id.0);
+        tracing::info!(item, ?called, "menu event");
+        send(event.id.0, called);
     })));
 }
 

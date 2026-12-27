@@ -3,6 +3,7 @@
 //! `report.send`, `report.stop`). The session's draft is the one truth: the type, the title and
 //! the description stay the widgets they are typed in, set from the draft when it differs (its
 //! clearing); the rows under them are made again whenever what they show ([`Model`]) changes.
+//! The rows scroll; the terms of sending and the buttons stand under them, always in sight.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -37,6 +38,7 @@ use serde_json::{Value, json};
 
 use crate::about_window::Link;
 use crate::content::{self, SECONDARY};
+use crate::frame::HAIRLINE;
 use crate::view::Tree;
 use crate::widgets::choice::Choice;
 use crate::widgets::scroll::Scroll;
@@ -57,6 +59,8 @@ const GAP: f64 = 12.0;
 /// The description's field height, the thumbnail's width in logical pixels.
 const DESCRIPTION: f64 = 112.0;
 const THUMBNAIL: f64 = 160.0;
+/// The gap between the two paragraphs of the terms.
+const PARAGRAPHS: f64 = 8.0;
 const TEXT_SIZE: f32 = 13.0;
 /// A file the report service takes at most.
 const PDF_MOST: u64 = 2_147_483_648;
@@ -70,6 +74,10 @@ const DESCRIPTION_FIELD: WidgetTag<TextInput> = WidgetTag::named("report descrip
 const DESCRIPTION_SCROLL: WidgetTag<Scroll<TextInput>> =
     WidgetTag::named("report description scroll");
 const LOWER: WidgetTag<Flex> = WidgetTag::named("report lower");
+const FOOTER: WidgetTag<Flex> = WidgetTag::named("report footer");
+/// The window's root: the scrolled rows over the footer (a box around them, so that the tests'
+/// harness has its own type).
+type Root = SizedBox;
 const NAME_TAGS: [WidgetTag<Label>; 3] = [
     WidgetTag::named("report type name"),
     WidgetTag::named("report title name"),
@@ -354,7 +362,7 @@ fn linked(
 
 /// The window's root at its first model, in the interface's language. Made at `now`, it asks
 /// its repaint (`fronted`).
-pub(crate) fn root(model: &Model, texts: &Texts, now: Instant) -> (NewWidget<Scroll<Flex>>, State) {
+pub(crate) fn root(model: &Model, texts: &Texts, now: Instant) -> (NewWidget<Root>, State) {
     let language = model.language.clone();
     let names = NAME_IDS.map(|id| say(texts, &language, id, &[]));
     let [type_name, title_name, description_name] = names.map(|name| label(name, SECONDARY));
@@ -393,8 +401,16 @@ pub(crate) fn root(model: &Model, texts: &Texts, now: Instant) -> (NewWidget<Scr
         ))
         .with_fixed_spacer(GAP.px())
         .with_fixed(lower);
-    let body = NewWidget::new(body).with_props((Padding::all(MARGIN.px()), Gap::ZERO));
-    let root = Scroll::new(body).at_most(SIZE.0);
+    let body = NewWidget::new(body).with_props((padding(MARGIN, GAP), Gap::ZERO));
+    let body = NewWidget::new(Scroll::new(body).at_most(SIZE.0)).with_tag(ROOT);
+    let footer = NewWidget::new(Flex::column().cross_axis_alignment(CrossAxisAlignment::Stretch))
+        .with_tag(FOOTER)
+        .with_props((padding(0.0, MARGIN), Gap::ZERO));
+    let footer = SizedBox::new(footer).width(SIZE.0.px());
+    let root = Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with(body, 1.0)
+        .with_fixed(NewWidget::new(footer));
     let mut state = State {
         language,
         shown: None,
@@ -411,7 +427,18 @@ pub(crate) fn root(model: &Model, texts: &Texts, now: Instant) -> (NewWidget<Scr
         repaint: None,
     };
     fronted(&mut state, now);
-    (NewWidget::new(root).with_tag(ROOT), state)
+    let root = NewWidget::new(root).with_props(Gap::ZERO);
+    (NewWidget::new(SizedBox::new(root)), state)
+}
+
+/// The window's margin at the sides, `top` above and `bottom` below.
+fn padding(top: f64, bottom: f64) -> Padding {
+    Padding {
+        top: top.px(),
+        bottom: bottom.px(),
+        left: MARGIN.px(),
+        right: MARGIN.px(),
+    }
 }
 
 /// The thumbnail of the report's snapshot as the window shows it: straight-alpha RGBA.
@@ -540,13 +567,15 @@ pub(crate) fn show(
     tree.edit(KIND, |mut kind| kind.ctx.set_disabled(model.busy));
     if state.shown.as_ref() != Some(&model) {
         let mut bound = Vec::new();
-        let rows = lower(&model, state.thumbnail.as_ref(), texts, &mut bound);
-        tree.edit(LOWER, |mut lower| {
-            Flex::clear(&mut lower);
-            for row in rows {
-                Flex::add_fixed(&mut lower, row);
-            }
-        });
+        let (rows, footer) = lower(&model, state.thumbnail.as_ref(), texts, &mut bound);
+        for (tag, rows) in [(LOWER, rows), (FOOTER, footer)] {
+            tree.edit(tag, |mut column| {
+                Flex::clear(&mut column);
+                for row in rows {
+                    Flex::add_fixed(&mut column, row);
+                }
+            });
+        }
         state.bound = bound;
     }
     // The form came back after a report was sent: the caret is in Title again.
@@ -595,13 +624,17 @@ pub(crate) fn back(root: &mut RenderRoot, state: &mut State) {
     }
 }
 
-/// The rows under the texts, made for `model`; each control's binding into `bound`.
+/// The rows of a column of the window.
+type Rows = Vec<NewWidget<dyn Widget>>;
+
+/// The rows under the texts and those of the footer, made for `model`; each control's binding
+/// into `bound`.
 fn lower(
     model: &Model,
     thumbnail: Option<&ImageData>,
     texts: &Texts,
     bound: &mut Vec<(WidgetId, Bound)>,
-) -> Vec<NewWidget<dyn Widget>> {
+) -> (Rows, Rows) {
     let language = &model.language;
     let say = |id: &str, args: &[(&'static str, String)]| say(texts, language, id, args);
     let size = |bytes: u64| content::text_in(texts, language, &units::file_size(bytes));
@@ -715,12 +748,17 @@ fn lower(
         model.state,
         problem::State::Failed(_) | problem::State::Saved(_)
     );
-    if (!model.service || by_hand) && !model.page.is_empty() {
-        rows.push(linked(
-            say("report-upload", &[]),
-            model.page.to_string(),
-            bound,
-        ));
+    let upload = ((!model.service || by_hand) && !model.page.is_empty())
+        .then(|| linked(say("report-upload", &[]), model.page.to_string(), bound));
+    // The lines of a saving and of a sending under way or failed are not scrolled: they stand
+    // in the footer, in sight wherever the rows stand. A sent report's stay in the rows.
+    let mut lines: Rows = Vec::new();
+    match upload {
+        Some(upload) if by_hand => {
+            lines.push(upload);
+            lines.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
+        }
+        upload => rows.extend(upload),
     }
     rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
 
@@ -729,18 +767,18 @@ fn lower(
     match &model.state {
         problem::State::Idle => {}
         problem::State::Saved(name) => {
-            rows.push(label(say("save-done", &[("name", name.clone())]), TEXT_COLOR).erased());
+            lines.push(label(say("save-done", &[("name", name.clone())]), TEXT_COLOR).erased());
             if let (true, File::Disk { name, .. }) = (model.attach, &model.file) {
                 let line = say("report-saved-pdf", &[("name", name.clone())]);
-                rows.push(label(line, TEXT_COLOR).erased());
+                lines.push(label(line, TEXT_COLOR).erased());
             }
         }
         problem::State::Sending => {
-            rows.push(label(say("report-sending", &[]), TEXT_COLOR).erased());
+            lines.push(label(say("report-sending", &[]), TEXT_COLOR).erased());
         }
         problem::State::Failed(error) => {
             let line = say("report-failed", &[("reason", reason(error))]);
-            rows.push(label(line, TEXT_COLOR).erased());
+            lines.push(label(line, TEXT_COLOR).erased());
         }
         problem::State::Sent {
             number,
@@ -814,6 +852,23 @@ fn lower(
         }
     }
 
+    // The footer: the state's lines, the terms of sending until the report is sent,
+    // the buttons.
+    let mut footer = lines;
+    if !footer.is_empty() {
+        footer.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
+    }
+    if !matches!(model.state, problem::State::Sent { .. }) {
+        let line = SizedBox::empty().height(1.px());
+        let line = NewWidget::new(line).with_props(Background::Color(HAIRLINE));
+        footer.push(line.erased());
+        footer.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
+        footer.push(label(say("report-terms-rights", &[]), SECONDARY).erased());
+        footer.push(NewWidget::new(SizedBox::empty().height(PARAGRAPHS.px())).erased());
+        footer.push(label(say("report-terms-data", &[]), SECONDARY).erased());
+        footer.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
+    }
+
     // Save Zip… and Send, or Stop while sending.
     let words = !model.title.trim().is_empty() && !model.description.trim().is_empty();
     let mut buttons = Flex::row();
@@ -839,9 +894,8 @@ fn lower(
             bound,
         );
     }
-    rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
-    rows.push(NewWidget::new(buttons).erased());
-    rows
+    footer.push(NewWidget::new(buttons).erased());
+    (rows, footer)
 }
 
 /// The window made, focused or fronted at `now`: one repaint asked `EVERY` later (as the About
@@ -944,42 +998,28 @@ mod tests {
     use std::time::Instant;
 
     use ifpdf_view_commands::problem::{Pdf, ReportKind, State as Sending};
-    use ifpdf_view_commands::{Error, Invocation, Language, Registrar, ViewExtension};
+    use ifpdf_view_commands::{Error, Invocation, Language, Registrar, Texts, ViewExtension};
     use masonry::accesskit::{Action, ActionRequest, TreeId};
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
     use masonry::core::{
         FromDynWidget, KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetId,
-        WidgetMut, WidgetTag,
+        WidgetMut, WidgetRef, WidgetTag,
     };
     use masonry::kurbo::{Rect, Vec2};
     use masonry::peniko::ImageData;
     use masonry::theme::default_property_set;
-    use masonry::widgets::{Button, Flex, Label, TextArea};
+    use masonry::widgets::{Button, Label, TextArea};
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::{Value, json};
 
     use super::{
         Asked, Bound, DESCRIPTION_AREA, DESCRIPTION_FIELD, DESCRIPTION_SCROLL, File, MIN_SIZE,
-        Model, ROOT, SIZE, State, TITLE_AREA, act, root, show, thumbnail,
+        Model, ROOT, Root, SIZE, State, TITLE_AREA, act, root, show, thumbnail,
     };
     use crate::settings_window::WINDOW;
-    use crate::widgets::scroll::{Scroll, clear_of_bar};
+    use crate::widgets::scroll::clear_of_bar;
 
     const LINK: &str = "https://report.ifpdf.app/r/1003-k7x2";
-
-    impl crate::view::Tree for TestHarness<Scroll<Flex>> {
-        fn edit<W: Widget + FromDynWidget + ?Sized, R>(
-            &mut self,
-            tag: WidgetTag<W>,
-            f: impl FnOnce(WidgetMut<'_, W>) -> R,
-        ) -> R {
-            self.edit_widget(tag, f)
-        }
-
-        fn focus_text(&mut self, id: WidgetId) -> bool {
-            crate::view::Tree::focus_text(self.render_root(), id)
-        }
-    }
 
     fn registrar() -> Registrar {
         let mut registrar = Registrar::new();
@@ -1071,8 +1111,22 @@ mod tests {
         }
     }
 
+    impl crate::view::Tree for TestHarness<Root> {
+        fn edit<W: Widget + FromDynWidget + ?Sized, R>(
+            &mut self,
+            tag: WidgetTag<W>,
+            f: impl FnOnce(WidgetMut<'_, W>) -> R,
+        ) -> R {
+            self.edit_widget(tag, f)
+        }
+
+        fn focus_text(&mut self, id: WidgetId) -> bool {
+            crate::view::Tree::focus_text(self.render_root(), id)
+        }
+    }
+
     struct Bench {
-        harness: TestHarness<Scroll<Flex>>,
+        harness: TestHarness<Root>,
         state: State,
     }
 
@@ -1116,6 +1170,155 @@ mod tests {
         assert_render_snapshot!(second.harness, "report_window_2_sent");
         let mut third = bench(bare(Language::RUSSIAN), None);
         assert_render_snapshot!(third.harness, "report_window_3_bare");
+    }
+
+    /// the window at its least size with three pictures after a sending that failed, in
+    /// the longer language.
+    #[test]
+    fn the_report_window_at_its_least() {
+        let shot = picture();
+        let registrar = registrar();
+        let mut bench = failed(Language::RUSSIAN, &shot, registrar.text_tables());
+        assert_render_snapshot!(bench.harness, "report_window_4_least");
+    }
+
+    /// The window at its least size with the fullest draft, its sending just failed.
+    fn failed(language: Language, shot: &ImageData, texts: &Texts) -> Bench {
+        let failed = fullest(language, shot);
+        let idle = Model {
+            state: Sending::Idle,
+            ..failed.clone()
+        };
+        let mut bench = high(idle, Some(shot), MIN_SIZE);
+        let _ = show(
+            &mut bench.harness,
+            &mut bench.state,
+            failed,
+            Some(shot),
+            texts,
+        );
+        bench
+    }
+
+    /// The full draft with three pictures and a sending that failed.
+    fn fullest(language: Language, shot: &ImageData) -> Model {
+        let mut model = Model {
+            state: Sending::Failed(Error::new("report.network").arg("reason", "timeout")),
+            ..full(language, shot)
+        };
+        model.pictures.push(("proof.png".to_string(), 310_000));
+        model
+    }
+
+    /// Every label of the window in the order of its tree, with its box.
+    fn labels(bench: &Bench) -> Vec<(String, Rect)> {
+        fn walk(widget: WidgetRef<'_, dyn Widget>, found: &mut Vec<(String, Rect)>) {
+            if let Some(label) = widget.downcast::<Label>() {
+                let text = label.inner().text().to_string();
+                found.push((text, widget.ctx().bounding_box()));
+            }
+            for child in widget.children() {
+                walk(child, found);
+            }
+        }
+        let mut found = Vec::new();
+        let root = bench.harness.root_widget().id();
+        walk(bench.harness.get_widget_with_id(root), &mut found);
+        found
+    }
+
+    /// the terms of sending stand whole under the scrolled rows and over the buttons, read
+    /// before them, at the least size with the fullest contents and in every state up to Sent, with
+    /// a service and without; after it they are gone.
+    #[test]
+    fn the_terms_stand_beside_send() {
+        let shot = picture();
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        for language in [Language::ENGLISH, Language::RUSSIAN] {
+            let terms = ["report-terms-rights", "report-terms-data"]
+                .map(|id| super::say(texts, &language, id, &[]));
+            let save = super::say(texts, &language, "report-save", &[]);
+            let fullest = fullest(language.clone(), &shot);
+            let sending = Model {
+                busy: true,
+                state: Sending::Sending,
+                ..fullest.clone()
+            };
+            let by_hand = Model {
+                service: false,
+                ..fullest.clone()
+            };
+            let idle = Model {
+                state: Sending::Idle,
+                ..fullest.clone()
+            };
+            let saved = Model {
+                state: Sending::Saved("report.zip".to_string()),
+                ..fullest.clone()
+            };
+            for model in [idle, fullest, sending, saved, by_hand] {
+                let state = model.state.clone();
+                let bench = high(model, Some(&shot), MIN_SIZE);
+                let found = labels(&bench);
+                let at = |text: &String| {
+                    let at = found.iter().position(|(label, _)| label == text);
+                    at.unwrap_or_else(|| panic!("{state:?}: no {text}"))
+                };
+                let (first, second, button) = (at(&terms[0]), at(&terms[1]), at(&save));
+                assert!(
+                    first < second && second < button,
+                    "{state:?}: the order read"
+                );
+                let scrolled = bench.harness.get_widget(ROOT).ctx().bounding_box();
+                let boxes = [first, second, button].map(|at| found[at].1);
+                for place in boxes {
+                    assert!(place.y0 >= scrolled.y1, "{state:?}: {place} is scrolled");
+                    assert!(place.y1 <= MIN_SIZE.1, "{state:?}: {place} is cut");
+                    assert!(place.x1 <= MIN_SIZE.0, "{state:?}: {place} is cut");
+                }
+                assert!(boxes[0].y1 <= boxes[1].y0 && boxes[1].y1 <= boxes[2].y0);
+            }
+            let sent = high(sent(language.clone(), &shot, true), Some(&shot), MIN_SIZE);
+            let found = labels(&sent);
+            assert!(
+                !found.iter().any(|(label, _)| terms.contains(label)),
+                "sent"
+            );
+        }
+    }
+
+    /// the line of a sending that failed and the upload line are in sight whole, in a window
+    /// that saw it fail and in one opened after it; the rows stay where they were.
+    #[test]
+    fn a_failures_line_is_in_sight() {
+        let shot = picture();
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        let error = Error::new("report.network").arg("reason", "timeout");
+        let reason = texts.error(&Language::ENGLISH, &error);
+        let failure = super::say(
+            texts,
+            &Language::ENGLISH,
+            "report-failed",
+            &[("reason", reason)],
+        );
+        let upload = super::say(texts, &Language::ENGLISH, "report-upload", &[]);
+        let seen = failed(Language::ENGLISH, &shot, texts);
+        let opened = high(fullest(Language::ENGLISH, &shot), Some(&shot), MIN_SIZE);
+        for bench in [seen, opened] {
+            let edge = bench.harness.get_widget(ROOT).ctx().bounding_box().y1;
+            let found = labels(&bench);
+            for line in [&failure, &upload] {
+                let found = found.iter().find(|(text, _)| text == line);
+                let place = found.expect("the line").1;
+                assert!(
+                    place.y0 >= edge && place.y1 <= MIN_SIZE.1,
+                    "{line}: {place}"
+                );
+            }
+            assert_eq!(bench.harness.get_widget(ROOT).inner().offset(), 0.0);
+        }
     }
 
     /// in a window wider than the content a text that wraps has the room of its lines: no row
@@ -1583,7 +1786,11 @@ mod tests {
         clear_of_bar(&bench.harness, ROOT);
         let title = bench.harness.get_widget(super::TITLE).id();
         let column = box_of(&bench, title).x1;
-        for (id, bound) in &bench.state.bound {
+        let buttons = bench.harness.get_widget(ROOT).ctx().bounding_box().y1;
+        // The footer's buttons stand under the bar's box, at the window's margin.
+        let scrolled =
+            (bench.state.bound.iter()).filter(|(id, _)| box_of(&bench, *id).y0 < buttons);
+        for (id, bound) in scrolled {
             let right = box_of(&bench, *id).x1;
             assert!(
                 right <= column,
@@ -1617,14 +1824,15 @@ mod tests {
         assert_eq!(at(&bench), (end, 10.0), "then the window");
 
         let mut bench = low(1);
-        let send = named(&bench, "Send");
-        assert!(box_of(&bench, send).y1 > MIN_SIZE.1, "below the edge");
+        let privacy = named(&bench, super::PRIVACY);
+        let edge = bench.harness.get_widget(ROOT).ctx().bounding_box().y1;
+        assert!(box_of(&bench, privacy).y1 > edge, "below the edge");
         bench.harness.process_access_event(ActionRequest {
             action: Action::ScrollIntoView,
             target_tree: TreeId::ROOT,
-            target_node: send.to_raw().into(),
+            target_node: privacy.to_raw().into(),
             data: None,
         });
-        assert!(box_of(&bench, send).y1 <= MIN_SIZE.1, "in sight");
+        assert!(box_of(&bench, privacy).y1 <= edge, "in sight");
     }
 }

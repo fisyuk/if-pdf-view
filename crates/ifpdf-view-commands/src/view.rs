@@ -5,7 +5,8 @@
 //!
 //! Units: the area is in logical pixels, with `Area::scale` device pixels per logical pixel; the
 //! view's scale is in logical pixels per point; its level, the scale times the display's scale,
-//! is in device pixels per point. A picture is drawn at `ppi = max(1, round(72 · level))`.
+//! is in device pixels per point. A picture is drawn at `ppi = max(1, round(72 · level))`; from
+//! 24 ppi up Fit's level is of a whole one ([`whole_ppi`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -40,6 +41,10 @@ use crate::units::Units;
 /// The least and the greatest level, device pixels per point.
 pub const MIN_LEVEL: f64 = 1.0 / 64.0;
 pub const MAX_LEVEL: f64 = 64.0;
+/// The least ppi Fit rounds down to a whole one ([`whole_ppi`]).
+const LEAST_WHOLE: f64 = 24.0;
+/// How far off a whole ppi a level's own rounding can leave it.
+const GRAIN: f64 = 1e-6;
 /// The margin around the visible region a picture covers, and the grid its sides round out to,
 /// in device pixels.
 pub const MARGIN: u32 = 256;
@@ -576,6 +581,8 @@ pub(crate) struct Ground {
     pub bridged: bool,
     /// The composite generation the image was made at.
     pub made: Option<u64>,
+    /// The inks the image is in, a bridged one too: [`View::ink_generation`].
+    pub inks: u64,
 }
 
 /// What a window's quality control tool makes of its pictures:
@@ -750,12 +757,16 @@ pub struct View {
     pub(crate) overview: Option<Overview>,
     /// Raised by every ink command and by all that raises the picture generation.
     pub(crate) composite_generation: u64,
+    /// Raised by new inks alone: the inks a picture is in.
+    pub(crate) ink_generation: u64,
     /// The held tiles' composites at the composite generation.
     pub(crate) composites: HashMap<TileKey, Arc<Composite>>,
     /// The composites kept across needs, cleared with the inks.
     pub(crate) composites_kept: KeptComposites,
-    /// The composite job in flight: its composite generation.
-    pub(crate) composing: Option<u64>,
+    /// The composite job in flight: its composite generation and its trial generation, 0 for a job
+    /// of no trial. By both, for a trial begun anew stops its job and starts the next at the same
+    /// composite generation: the stopped one, as it returns, frees no slot but its own.
+    pub(crate) composing: Option<(u64, u64)>,
     /// What that job stands in for, when it makes stand-ins.
     pub(crate) standing: Option<Standing>,
     /// The inks of the view.
@@ -964,6 +975,7 @@ impl View {
             picture_generation: _,
             opening_generation: _,
             composite_generation: _,
+            ink_generation: _,
             trial_generation: _,
             units: _,
             smoothing: _,
@@ -1085,6 +1097,7 @@ impl Default for View {
             ground: Ground::default(),
             overview: None,
             composite_generation: 0,
+            ink_generation: 0,
             composites: HashMap::new(),
             composites_kept: KeptComposites::default(),
             composing: None,
@@ -1548,11 +1561,12 @@ impl View {
             || under.is_some_and(Held::rough)
     }
 
-    /// The status line's word on the drawing, a text id: once it stopped or was refused over a
-    /// rough picture, that the picture is not finished.
+    /// The status line's word on the drawing, a text id: that it goes on while the window is owed
+    /// a part of what it shows ([`View::drawing`]); once it stopped or was refused over a rough
+    /// picture, that the picture is not finished.
     pub fn draw_status(&self) -> Option<&'static str> {
         match self.state {
-            DrawState::Drawing => Some("status-drawing"),
+            DrawState::Drawing => self.drawing().then_some("status-drawing"),
             DrawState::Stopped | DrawState::Refused(_) if self.rough_shown() => {
                 Some("status-unfinished")
             }
@@ -1727,7 +1741,7 @@ impl View {
         self.shown_stage()?;
         let display = self.area.scale;
         let scale = match zoom {
-            Zoom::Fit => self.fit_by([1.0, 1.0])?,
+            Zoom::Fit => return self.fit_by([1.0, 1.0]),
             Zoom::Natural(ppi) => ppi.unwrap_or(self.display_ppi) / 72.0,
             Zoom::Pixels(ppi) => ppi / 72.0 / display,
             Zoom::Scale(scale) => scale,
@@ -1744,10 +1758,11 @@ impl View {
         if self.orientation.turns() % 2 == 1 {
             stretch.swap(0, 1);
         }
-        self.within_levels(self.fit_by(stretch)?)
+        self.fit_by(stretch)
     }
 
-    /// `Zoom::Fit`'s scale before the levels' limits, the shown stage's sides times `stretch`.
+    /// `Zoom::Fit`'s scale, the shown stage's sides times `stretch`: within the levels, and of a
+    /// whole ppi, rounded down ([`whole_ppi`]), so that the window shows the picture unstretched.
     fn fit_by(&self, [wide, tall]: [f64; 2]) -> Option<f64> {
         let [left, top, right, bottom] = self.shown_stage()?;
         let (width, height) = ((right - left) * wide, (bottom - top) * tall);
@@ -1761,7 +1776,8 @@ impl View {
         if self.orientation.turns() % 2 == 1 {
             std::mem::swap(&mut across, &mut down);
         }
-        Some((self.area.width / (width * across)).min(self.area.height / (height * down)))
+        let room = (self.area.width / (width * across)).min(self.area.height / (height * down));
+        Some(whole_ppi(self.within_levels(room)?, self.area.scale))
     }
 
     /// A scale within the levels at the display's scale; `None` for no positive scale or display.
@@ -2043,11 +2059,22 @@ fn turned(map: [f64; 6], [left, top, right, bottom]: [f64; 4]) -> [f64; 4] {
     [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
 }
 
+/// The scale of Fit on a display of `display`: `scale` lowered so that 72 · scale · `display` is
+/// whole, and the picture drawn at that ppi is shown pixel for pixel; under
+/// [`LEAST_WHOLE`], where the loss would be seen, `scale` itself. So is a scale its own rounding
+/// left a little off a whole ppi, the greatest level's among them.
+fn whole_ppi(scale: f64, display: f64) -> f64 {
+    let ppi = 72.0 * (scale * display);
+    if ppi < LEAST_WHOLE || (ppi - ppi.round()).abs() <= GRAIN {
+        return scale;
+    }
+    ppi.floor() / 72.0 / display
+}
+
 /// The ppi of a level: `max(1, round(72 · level))`; of a page of `lines` alone rounded down, so that
 /// the window never shrinks its picture, and a row with a line in it never falls out. The grain keeps
 /// a whole ppi that the level's own rounding left a little under itself.
 pub(crate) fn ppi_of(level: f64, lines: bool) -> u32 {
-    const GRAIN: f64 = 1e-6;
     let ppi = 72.0 * level;
     let ppi = if lines {
         (ppi + GRAIN).floor()

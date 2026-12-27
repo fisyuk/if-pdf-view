@@ -15,7 +15,7 @@ words: hand, pan, scroll, grab, zoom tool, loupe, magnify, marquee zoom, mouse w
 2. Turn the mouse wheel to zoom about the point under the pointer.
 3. To turn pages, have the whole height of the page in view and turn the wheel with Shift held: scroll down for the next page, up for the previous one.
 4. Pick {tool:view.magnifier} (2) and drag around an area: the area fills the window.
-5. With {tool:view.magnifier}, click to zoom in and right-click to zoom out.
+5. With {tool:view.magnifier}, click to zoom in and right-click to zoom out; on macOS, a click with Control held is a right click.
 
 ## Good to know
 
@@ -28,3 +28,4 @@ words: hand, pan, scroll, grab, zoom tool, loupe, magnify, marquee zoom, mouse w
 - When you zoom with the wheel, the point under the pointer stays under it, even if the mouse shifts by a few pixels. While the page is smaller than the window and centered, the point may drift, and it comes back as the page grows.
 - A double click on the {tool:view.magnifier} button fits the page to the window.
 - Each tool has its own pointer, so you always see which one is picked.
+- With {tool:view.magnifier}, letting go within 10 pixels of where you pressed is a click, not a rectangle.

@@ -758,6 +758,28 @@ fn the_trial() {
     );
 }
 
+/// a trial's job stopped by the first number typed frees no slot but its own as it
+/// returns: the job begun anew at the same composite generation holds the next one.
+#[test]
+fn a_stopped_trial_job_frees_its_own_slot() {
+    let folder = Folder::new("trial-slot");
+    let stub = Stub::inks();
+    let mut bench = opened(&stub, &folder);
+    let w = bench.window;
+    bench.session.trial_start(w, PANTONE);
+    bench.session.trial_color(w, DisplayColor::Rgb([0, 255, 0]));
+    bench.session.poll(&bench.jobs);
+    let (generation, trial) = bench.view().composing.expect("a base job");
+    bench.session.trial_opacity(w, Some(50));
+    bench.session.poll(&bench.jobs);
+    let next = bench.view().composing;
+    assert!(next.is_some_and(|next| next != (generation, trial)), "anew");
+    let stopped = Err(crate::session::JobError::Stopped);
+    bench.session.apply_composite(w, generation, trial, stopped);
+    assert_eq!(bench.view().composing, next, "the new job's slot");
+    bench.drain(&stub);
+}
+
 /// The stub's "PANTONE 485 C" square on page 1, raster pixels.
 fn in_pantone(x: u32, y: u32) -> bool {
     (16..40).contains(&x) && (48..72).contains(&y)

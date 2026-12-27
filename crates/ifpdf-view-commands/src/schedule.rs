@@ -115,6 +115,8 @@ pub(crate) struct ShownKey {
     pub region: ifpdf_view_drawing::Region,
     pub k: u8,
     pub what: What,
+    /// The inks it is in: [`View::ink_generation`].
+    pub inks: u64,
 }
 
 /// What a plates job gives: one engine call's tiles, and for a need's first job the tiles
@@ -256,17 +258,24 @@ pub(super) fn call_log(value: &(dyn std::any::Any + Send)) -> Option<(CallLog, O
 }
 
 /// Raises the picture generation, and with it the composite generation; the composites kept
-/// across needs stay.
+/// across needs stay, and so do the tile pictures and the ground's
+/// image, a bridged one too: they are right till better ones come, and may be all that lies under
+/// a pan.
 pub(crate) fn raise_picture(view: &mut View) {
     view.picture_generation += 1;
     raise_generation(view);
 }
 
-/// Raises the composite generation for new inks: also the composites kept across needs go, and the
-/// stand-ins, to be made again.
+/// Raises the composite generation for new inks, and their own number: also the composites kept
+/// across needs go, the tile pictures, which are of the old inks, and the stand-ins, to be made
+/// again. The ground's image stays, in the old inks, until its new one is made: any picture goes
+/// before paper; a bridged one that nothing will replace goes in `refresh_ground`.
 pub(crate) fn raise_composite(view: &mut View) {
     raise_generation(view);
+    view.ink_generation += 1;
     if let Some(partial) = &mut view.partial {
+        partial.pictures.clear();
+        partial.own.clear();
         partial.stands.clear();
         partial.looked.clear();
     }
@@ -274,22 +283,13 @@ pub(crate) fn raise_composite(view: &mut View) {
     view.deeper.new_inks();
 }
 
-/// Raises the composite generation: the composites and a trial's bases are dropped; a job in
-/// flight is dropped when it returns.
+/// Raises the composite generation: the composites, the ground's too, and a trial's bases are
+/// dropped; a job in flight is dropped when it returns. No picture on the screen goes here, for
+/// the inks may be the same: what new inks take away, [`raise_composite`] does.
 fn raise_generation(view: &mut View) {
     view.composite_generation += 1;
     view.composites.clear();
-    // The tile pictures and the ground's composites are of the old inks; the ground's image
-    // stays until its new one is made, a bridged one (no tiles) goes.
-    if let Some(partial) = &mut view.partial {
-        partial.pictures.clear();
-        partial.own.clear();
-    }
     view.ground.composites.clear();
-    if view.ground.bridged {
-        view.ground.image = None;
-        view.ground.bridged = false;
-    }
     if let Some(trial) = &mut view.trial {
         trial.bases.clear();
         trial.folds.clear();
@@ -2414,7 +2414,7 @@ impl Session {
             self.timing.on(),
         ));
         if let Some(view) = self.views.get_mut(&window) {
-            view.composing = Some(generation);
+            view.composing = Some((generation, trial));
             view.standing = standing;
             view.state = DrawState::Drawing;
         }
@@ -2443,7 +2443,7 @@ impl Session {
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
-        if view.composing == Some(generation) {
+        if view.composing == Some((generation, trial_generation)) {
             view.composing = None;
         }
         if generation != view.composite_generation {
@@ -2616,6 +2616,7 @@ impl Session {
             region: view.imaged(held),
             k: held.k(),
             what: Self::want(view),
+            inks: view.ink_generation,
         };
         // No image, and no apply job, for a need the view left: their shared cells
         // come as the new need's tile pictures.
@@ -2713,23 +2714,32 @@ impl Session {
     }
 
     /// Makes the ground's image when every ground tile has its composite at the composite
-    /// generation; the old image stays until then.
+    /// generation; the old image stays until then, but for a bridge in other inks than the
+    /// view's with no ground to come in its place: it would stand in them for good. Asked at every
+    /// poll, for the ground may be refused before the inks change or after.
     fn refresh_ground(&mut self, window: WindowId) -> bool {
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
+        let goes = view.ground.bridged
+            && view.ground.inks != view.ink_generation
+            && !view.whole_page_comes();
+        if goes {
+            view.ground.image = None;
+            view.ground.bridged = false;
+        }
         let generation = view.composite_generation;
         let Some(ground) = &view.ground.held else {
-            return false;
+            return goes;
         };
         if view.ground.made == Some(generation) || ground.page != view.page {
-            return false;
+            return goes;
         }
         let whole = ground.field.whole();
         let cells = picture_cells(&ground.tiles, &ground.field, whole);
         let made = |cell: &PictureCell| view.ground.composites.get(&cell.key);
         if cells.iter().any(|cell| made(cell).is_none()) {
-            return false;
+            return goes;
         }
         let mut image = ViewImage::new(ground.page, ground.ppi, ground.field, whole);
         for composite in cells.iter().filter_map(made) {
@@ -2738,13 +2748,14 @@ impl Session {
         view.ground.image = Some(Arc::new(image));
         view.ground.bridged = false;
         view.ground.made = Some(generation);
+        view.ground.inks = view.ink_generation;
         true
     }
 
     /// The pictures of a window, bottom first: the shown image alone when it is on
     /// screen with no partial, or during a trial that changes inks; else, of the current page,
-    /// the ground, the shown image unless the partial lies wholly over it, the partial's tile
-    /// pictures and over them its stand-ins. A quick pass's partial kept for its full
+    /// the ground, the shown image unless the partial lies wholly over it or it gives way to the
+    /// ground ([`View::shown_gives_way`]), the partial's tile pictures and over them its stand-ins. A quick pass's partial kept for its full
     /// pass is drawn too, so its pictures stay the window's through the ground's call and
     /// are never cut again; so is a completed need's smaller than its raster, over its image.
     ///
@@ -2768,6 +2779,7 @@ impl Session {
             .filter(|partial| partial.need.page == view.page);
         if let Some(image) = view.shown.as_ref().filter(|i| i.page == view.page)
             && !partial.is_some_and(|partial| lies_under(partial, image))
+            && !view.shown_gives_way()
         {
             stack.push(Arc::clone(image));
         }
@@ -3229,6 +3241,80 @@ impl Session {
     }
 }
 
+impl View {
+    /// Whether the shown image gives way to the ground: it is in other inks than the
+    /// view's, or in a trial's color, and of another ppi, so nothing new of it comes, while the
+    /// ground's image is in the present inks. The right inks go before sharpness; without such a
+    /// ground the image stays, for the only other choice is white. One of the view's own ppi stays
+    /// too: its tiles are held and its new composites come at once.
+    pub(crate) fn shown_gives_way(&self) -> bool {
+        let Some(key) = &self.shown_key else {
+            return false;
+        };
+        let other = key.inks != self.ink_generation || matches!(key.what, What::Trial(..));
+        let ground = self.ground.image.as_ref();
+        other
+            && key.ppi != self.ppi()
+            && self.ground.inks == self.ink_generation
+            && ground.is_some_and(|image| image.page == self.page)
+    }
+
+    /// Whether the window still draws what it shows: a call or a job is in flight
+    /// ([`DrawState::Drawing`], the scheduler's word) and a visible cell is not yet drawn as the
+    /// full pass draws it, in the present inks. What is drawn past the window's edges, or under
+    /// a finished picture, is none of the window's.
+    pub(crate) fn drawing(&self) -> bool {
+        self.state == DrawState::Drawing && !self.finished()
+    }
+
+    /// Whether every visible cell is drawn as the full pass draws it, in the present inks: by the
+    /// shown image, or by the tile pictures of the newest need.
+    fn finished(&self) -> bool {
+        let Some(held) = Session::held_now(self) else {
+            return false;
+        };
+        let need = &held.need;
+        let Some(visible) = self.visible(&need.field, need.ppi) else {
+            return false;
+        };
+        let want = Session::want(self);
+        // By the held pass too, not by the image alone: a switch of smoothing keeps the image and
+        // the composite generation, so the former mode's differs in its k alone, and from Off its
+        // k is the new quick pass's as well.
+        let image = !held.quick
+            && !self.shown_quick
+            && self.shown_k == held.k()
+            && self.shown_key.as_ref().is_some_and(|key| {
+                key.what == want
+                    && (key.page, key.ppi, key.field) == (need.page, need.ppi, need.field)
+                    && contains(key.region, visible)
+            });
+        if image {
+            return true;
+        }
+        let Some(partial) = (self.partial.as_ref()).filter(|_| matches!(want, What::Shown(_)))
+        else {
+            return false;
+        };
+        let of = &partial.need;
+        if (of.page, of.ppi, &of.drawn, of.field) != (need.page, need.ppi, &need.drawn, need.field)
+        {
+            return false;
+        }
+        // The field's cells, as the partial's keys are: with a repeat the need's are the sheet's.
+        let raster = need.field.raster;
+        tile_cells(visible, raster).is_ok_and(|cells| {
+            cells.iter().all(|cell| {
+                // A shifted cell may have only a part of its own.
+                let seen = common(tile_region(cell.0, cell.1, raster), visible);
+                partial.own.contains(cell)
+                    && (partial.pictures.get(cell).zip(seen))
+                        .is_some_and(|(picture, seen)| contains(picture.region, seen))
+            })
+        })
+    }
+}
+
 /// Shows `image` with its key; the old image is given back.
 fn show(view: &mut View, image: ViewImage, key: ShownKey, quick: bool) -> Option<Arc<ViewImage>> {
     // The bridge: a replaced image of the whole page stands as the ground until the
@@ -3252,6 +3338,7 @@ fn show(view: &mut View, image: ViewImage, key: ShownKey, quick: bool) -> Option
         view.ground.image = Some(Arc::clone(old));
         view.ground.bridged = true;
         view.ground.made = None;
+        view.ground.inks = old_key.inks;
     }
     view.shown_quick = quick;
     view.shown_k = key.k;

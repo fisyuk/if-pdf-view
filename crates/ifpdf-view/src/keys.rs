@@ -74,14 +74,15 @@ fn acts(event: &KeyboardEvent) -> bool {
 /// Whether a text field must not get the key: a press of a character with Ctrl or Cmd held is a
 /// chord, and the toolkit's text area would type the character, in any alphabet. Not select all,
 /// copy, cut and paste with Primary ([`letter`]), on which the toolkit acts; not Ctrl with Alt
-/// outside macOS: that is AltGr, which types. On Windows Alt alone too: a character with it is a
-/// menu's access key, which the system acts on besides.
+/// outside macOS: that is AltGr, which types. Outside macOS Alt alone too: a character with it is a
+/// menu's access key, which on Windows the system acts on besides and on Linux the bar of
+/// the window, where winit does not name AltGr so.
 pub(crate) fn types_nothing(event: &KeyboardEvent) -> bool {
     if !matches!(event.key, Logical::Character(_)) {
         return false;
     }
     let held = event.modifiers;
-    let access = cfg!(windows) && held.alt();
+    let access = !cfg!(target_os = "macos") && held.alt();
     if event.state != KeyState::Down || !(held.ctrl() || held.meta() || access) {
         return false;
     }
@@ -335,8 +336,8 @@ mod tests {
     }
 
     /// which keys a text field does not get. Defects: a chord's letter typed, in
-    /// another alphabet too; on Windows the letter of a menu opened with Alt typed; select
-    /// all, copy, cut or paste, a capital, or a character of AltGr or of a Mac's Option lost.
+    /// another alphabet too; outside macOS the letter of a menu opened with Alt typed;
+    /// select all, copy, cut or paste, a capital, or a character of AltGr or of a Mac's Option lost.
     #[test]
     fn a_chord_types_nothing() {
         let mac = cfg!(target_os = "macos");
@@ -354,8 +355,8 @@ mod tests {
             ("x", primary, false),
             ("z", Modifiers::empty(), false),
             ("Z", shift, false),
-            ("ß", alt, cfg!(windows)),
-            ("ф", alt, cfg!(windows)),
+            ("ß", alt, !mac),
+            ("ф", alt, !mac),
             ("e", ctrl | alt, mac),
         ] {
             let press = KeyboardEvent {

@@ -21,7 +21,7 @@ use crate::shell::{Input, Shell, Shown};
 use crate::surface::{Surface, SurfaceInput};
 use crate::widgets::told::Told;
 use crate::widgets::tree::IconMark;
-use ifpdf_view_commands::{INK_ALONE, Icon, Mods, Text, TextKey, Texts, WRONG_ICON, WindowId};
+use ifpdf_view_commands::{Icon, Mods, Text, TextKey, Texts, WRONG_ICON, WindowId};
 use ifpdf_view_extension::Level;
 
 pub(crate) const STACK: WidgetTag<IndexedStack> = WidgetTag::named("main-stack");
@@ -234,13 +234,9 @@ pub(crate) fn text_event(shell: &mut Shell, window: WindowId, event: &TextEvent)
             return;
         }
     }
-    if let Some((chord, pressed)) = crate::keys::of(key) {
-        // A held key of Show Ink Alone shows its ink alone once: its repeats
-        // would flicker.
-        let run = shell.session().shortcuts().run_of(chord);
-        if key.repeat && run.is_some_and(|run| run.id == INK_ALONE.as_str()) {
-            return;
-        }
+    if let Some((chord, pressed)) = crate::keys::of(key)
+        && (!key.repeat || shell.repeats(chord))
+    {
         shell.key(window, chord, &pressed);
     }
 }

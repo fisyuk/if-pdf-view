@@ -179,6 +179,7 @@ impl Session {
             region: view.imaged(held),
             k,
             what: super::schedule::What::Shown(view.composite_generation),
+            inks: view.ink_generation,
         };
         if view.shown_key.as_ref() == Some(&key) {
             return;

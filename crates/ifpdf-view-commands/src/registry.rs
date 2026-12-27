@@ -169,6 +169,8 @@ pub struct Spec {
     pub(crate) refused_waiting: bool,
     /// The text key of the hint of the command's checkbox in a panel.
     pub(crate) hint: Option<&'static str>,
+    /// Its held chord runs it again: only what steps does.
+    pub(crate) repeats: bool,
 }
 
 impl Spec {
@@ -186,7 +188,14 @@ impl Spec {
             rank: 0,
             refused_waiting: false,
             hint: None,
+            repeats: false,
         }
+    }
+
+    /// The command steps: a held chord runs it at every repeat.
+    pub(crate) fn repeats(mut self) -> Spec {
+        self.repeats = true;
+        self
     }
 
     /// The hint of the command's checkbox in a panel, by its text key.
@@ -407,6 +416,11 @@ impl Registry {
     /// The commands, in the order they were added.
     pub fn specs(&self) -> impl Iterator<Item = &Spec> {
         self.entries.iter().map(|entry| &entry.spec)
+    }
+
+    /// Whether a held chord runs the command `id` again: [`Spec::repeats`].
+    pub fn repeats(&self, id: &str) -> bool {
+        self.entry(id).is_some_and(|entry| entry.spec.repeats)
     }
 
     /// Who added the command `id`: an extension's name or [`APPLICATION`].

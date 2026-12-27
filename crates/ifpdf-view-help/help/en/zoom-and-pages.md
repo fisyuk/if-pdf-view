@@ -1,7 +1,7 @@
 ---
 covers: panel:view.navigator, cmd:view.zoom.fit, cmd:view.page.next, cmd:view.page.go
 related: hand-and-magnifier, document-and-pages, settings
-words: zoom, magnification, fit page, actual size, real size, actual size on screen, 100 %, page navigation, thumbnail, overview, go to page, page number, render ahead, prerender, tiles, mouse wheel, turn pages, flip pages
+words: zoom, magnification, fit page, actual size, real size, actual size on screen, 100 %, page navigation, thumbnail, overview, go to page, page number, render ahead, prerender, tiles, mouse wheel, turn pages, flip pages, mouse side buttons, back button, forward button
 ---
 # Zoom and Pages
 
@@ -11,7 +11,7 @@ Set how large the page shows, go back to a place looked at before, and move from
 
 1. Type a percent into the zoom field of the toolbar and press {key:Enter}, or open its list: fit, natural size, pixel for pixel and a row of percents.
 2. {cmd:view.zoom.in} and {cmd:view.zoom.out} change the zoom around the window's center; {cmd:view.zoom.fit} shows the whole page. The mouse wheel zooms about the point under the pointer.
-3. {cmd:view.place.previous} goes back to the place you looked at before, its page, zoom and turn included; {cmd:view.place.next} goes forward again.
+3. {cmd:view.place.previous} goes back to the place you looked at before, its page, zoom and turn included; {cmd:view.place.next} goes forward again. The side buttons of a mouse do the same.
 4. {cmd:view.page.previous}, {cmd:view.page.next}, {cmd:view.page.first} and {cmd:view.page.last} change the page; the {panel:view.pages} drawer shows every page in small to click.
 5. To turn pages with the mouse wheel, show the whole height of the page and turn the wheel with Shift held: scroll down for the next page, up for the previous one.
 6. To go to a page by its number, type it into the field between the two page arrows of the toolbar and press {key:Enter}; the page count stands after the field.

@@ -18,11 +18,12 @@ use ifpdf_view_commands::{
     Aim, Arrangement, BACK, Button, Chord, CommandId, Content, DEEPER_ICON, DeeperShown, Display,
     DocumentId, Error, FilePermission, FileStatus, HAND, Hands, Icon, Invocation, Key, KeyEvent,
     Language, MAX_LEVEL, MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation, PAGE_FIELD,
-    PagePoint, PanelPlace, PanelView, Periods, PointerEvent, PointerKind, PointerShape, Popup,
-    Registrar, Reply, RunContext, SMOOTHING, Session, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK,
-    Tag, TextKey, Texts, Tool, ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units,
-    WINDOW_DRAWER, WindowId, WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS,
-    ZOOM_SET, Zoom, path_refused, visible_drawers, visible_sections,
+    PLACE_NEXT, PLACE_PREVIOUS, PagePoint, PanelPlace, PanelView, Periods, PointerEvent,
+    PointerKind, PointerShape, Popup, Registrar, Reply, RunContext, SMOOTHING, Session, Sign,
+    SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey, Texts, Tool, ToolContext, ToolView,
+    ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER, WindowId, WindowRequest, ZOOM_FIELD,
+    ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom, path_refused, visible_drawers,
+    visible_sections,
 };
 use ifpdf_view_drawing::{Render, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage};
 use serde_json::json;
@@ -37,25 +38,6 @@ use crate::store::Store;
 pub(crate) mod groups;
 #[path = "record.rs"]
 pub(crate) mod record;
-
-/// The keys that show inks by place and one by one.
-fn ink_key(key: Key) -> bool {
-    matches!(
-        key,
-        Key::Digit0
-            | Key::Digit1
-            | Key::Digit2
-            | Key::Digit3
-            | Key::Digit4
-            | Key::Digit5
-            | Key::Digit6
-            | Key::Digit7
-            | Key::Digit8
-            | Key::Digit9
-            | Key::Comma
-            | Key::Period
-    )
-}
 
 /// Where an opening came from, named in its log line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -470,6 +452,8 @@ struct Lent {
     hand: Option<Box<dyn Tool>>,
     press: Option<Press>,
     brought: Option<Brought>,
+    /// The primary press began with Control on macOS ([`Shell::control_click`]).
+    control_click: bool,
 }
 
 /// Where the arrow keys brought the pointer of the tool in hand.
@@ -492,6 +476,11 @@ const SHAKE: f64 = 3.0;
 /// second makes about two moves a frame at 60 Hz, so both are in the frame; a faster one costs no
 /// more.
 const ROUNDS_AHEAD: u32 = 2;
+
+/// The least time from the start of one refresh of the windows to one a hover asks for that no tool
+/// took: the moves of a mouse of 125 a second come 8 ms apart, so each is shown
+/// at once; one of 1000 costs a sixth.
+const HOVER: Duration = Duration::from_millis(6);
 
 /// What the event loop has come to while a round may be owed ([`Shell::due`]).
 #[derive(Clone, Copy)]
@@ -573,6 +562,10 @@ pub(crate) struct Shell {
     lazy: bool,
     /// Since when a round waits, owed by a move.
     owed: Option<Instant>,
+    /// When the last refresh of the windows began, and whether a hover after it waits to be shown
+    /// ([`Shell::hovered`]).
+    refreshed: Option<Instant>,
+    hover: bool,
     /// The window the owing moves come in, the toolkit's number of it: its frames alone count, for
     /// the windows are redrawn each in its own time.
     dragged: Option<u64>,
@@ -712,6 +705,8 @@ impl Shell {
             platform: Platform::current(),
             lazy: false,
             owed: None,
+            refreshed: None,
+            hover: false,
             dragged: None,
             ahead: 0,
             pressure: ifpdf_view_commands::Pressure::Normal,
@@ -1242,16 +1237,30 @@ impl Shell {
         !self.session.view(window).is_some_and(shows)
     }
 
+    /// Whether a held key gives `chord` again: of the commands only one that
+    /// steps runs at a repeat; a chord no command has is the tool's or the deeper zoom's. Asked at
+    /// the end of every road of a key.
+    pub(crate) fn repeats(&self, chord: Chord) -> bool {
+        let run = self.session.shortcuts().run_of(chord);
+        run.is_none_or(|run| self.steps(&run.id))
+    }
+
+    /// Whether the command `id` runs at every repeat of a held key.
+    pub(crate) fn steps(&self, id: &str) -> bool {
+        self.registrar.registry().repeats(id)
+    }
+
     /// A key the focused widget left: the command of its chord, else the tool it picks,
     /// else the active tool's. Escape goes to the active tool first and falls through to its chord
     /// when the tool ignores it.
-    /// While the color picker is open in the window the inks' keys without a modifier do nothing: a
-    /// number meant for its fields must not change the picture behind it.
+    /// While the color picker is open in the window only a chord with Primary or Control, or of a
+    /// function key, runs: a key meant for its fields must not change the picture behind it.
+    ///
     pub(crate) fn key(&mut self, window: WindowId, chord: Chord, event: &KeyEvent) -> bool {
-        if chord.mods == Mods::NONE && ink_key(chord.key) && self.picker_over(window) {
+        let escape = event.key == ifpdf_view_commands::Key::Escape;
+        if self.picker_over(window) && !escape && !crate::windows::is_chord(chord) {
             return false;
         }
-        let escape = event.key == ifpdf_view_commands::Key::Escape;
         // Escape with the sides in the hand gives the frame back as at the press.
         if escape && self.session.side_escape(window) {
             return true;
@@ -1494,6 +1503,25 @@ impl Shell {
         self.owed
     }
 
+    /// A refresh of the windows begins at `now`: it shows every move before it.
+    pub(crate) fn refreshing(&mut self, now: Instant) {
+        self.refreshed = Some(now);
+        self.hover = false;
+    }
+
+    /// A move at `now` that owes no round, as a hover no tool took: whether the windows are refreshed
+    /// now; else it waits until [`Shell::hover_due`].
+    pub(crate) fn hovered(&mut self, now: Instant) -> bool {
+        let since = |at: Instant| now.saturating_duration_since(at);
+        self.hover = self.refreshed.is_some_and(|at| since(at) < HOVER);
+        !self.hover
+    }
+
+    /// When the hover that waits is to be shown; none waits.
+    pub(crate) fn hover_due(&self) -> Option<Instant> {
+        self.refreshed.filter(|_| self.hover).map(|at| at + HOVER)
+    }
+
     /// Whether the owed round is made now, one for all the moves before it. Between the redraw's time
     /// and the frame's end nothing may stand that could stand before: on integrated graphics a frame
     /// takes most of the display's period, and a round there makes it miss the next one.
@@ -1537,10 +1565,34 @@ impl Shell {
         }
     }
 
+    /// Control-click on macOS is a right click for every tool, from the press to its release, Control
+    /// let go between or not.
+    fn control_click(&mut self, window: WindowId, event: &mut PointerEvent) {
+        if self.platform != Platform::MacOs {
+            return;
+        }
+        let lent = self.lent.entry(window).or_default();
+        let primary = event.button == Some(Button::Primary);
+        if event.kind == PointerKind::Down && lent.press.is_none() {
+            lent.control_click = primary && event.mods.control;
+        }
+        if !lent.control_click {
+            return;
+        }
+        if primary {
+            event.button = Some(Button::Secondary);
+            lent.control_click = event.kind != PointerKind::Up;
+        }
+        event.mods.control = false;
+    }
+
     /// An input of the main view's widgets.
-    pub(crate) fn input(&mut self, window: WindowId, input: Input) {
+    pub(crate) fn input(&mut self, window: WindowId, mut input: Input) {
         if input.clicks() {
             self.session.forget_brought(window);
+        }
+        if let Input::Pointer(event) = &mut input {
+            self.control_click(window, event);
         }
         match input {
             Input::Open => self.run(window, Invocation::bare(ifpdf_view_commands::OPEN.as_str())),
@@ -1670,14 +1722,51 @@ impl Shell {
     }
 
     /// The modifiers held in `window` changed, with no event of the pointer: whether the deeper
-    /// zoom opened or closed by it, so that the window is drawn again at once.
+    /// zoom opened or closed by it or the tool was told of Shift, so that the window is drawn again
+    /// at once.
     pub(crate) fn modifiers(&mut self, window: WindowId, mods: Mods) -> bool {
         // With Primary or Control Alt is a shortcut's, or AltGr, which Windows reports as both.
         let alt = mods.alt && !mods.primary && !mods.control;
         let lent = self.lent.entry(window).or_default();
         lent.alt = alt;
         lent.hold.modifiers(mods.alt);
-        self.aimed(window)
+        let aimed = self.aimed(window);
+        self.shift_at_rest(window, mods) || aimed
+    }
+
+    /// A side button of the mouse let go in the document `window`: Previous View,
+    /// `back`, or Next View; nothing during a press on the page or while the color picker is open.
+    pub(crate) fn side_button(&mut self, window: WindowId, back: bool) {
+        let pressed = (self.lent.get(&window)).is_some_and(|lent| lent.press.is_some());
+        if pressed || self.picker_over(window) {
+            return;
+        }
+        let id = if back { PLACE_PREVIOUS } else { PLACE_NEXT };
+        self.run(window, Invocation::bare(id.as_str()));
+    }
+
+    /// Shift pressed or let go with the pointer at rest over the document reaches the tool as a move
+    /// to the same point: the pointer's own place, not the one the arrows
+    /// brought. Whether it did.
+    fn shift_at_rest(&mut self, window: WindowId, mods: Mods) -> bool {
+        if self.session.waiting(window) || self.hand_lent(window) {
+            return false;
+        }
+        let told = (self.session.view(window)).and_then(|view| view.pointer_at());
+        let Some((at, _)) = told.filter(|(_, told)| told.shift != mods.shift) else {
+            return false;
+        };
+        let brought = self.lent.get(&window).and_then(|lent| lent.brought);
+        let [x, y] = brought.map_or(at, |brought| brought.stood);
+        let moved = PointerEvent {
+            kind: PointerKind::Move,
+            button: None,
+            mods,
+            surface: SurfacePoint { x, y },
+            page: None,
+        };
+        self.input(window, Input::Pointer(moved));
+        true
     }
 
     /// The window's holds of Alt, for its menu on Windows; `app.rs` tells it the keys pressed.
@@ -4841,13 +4930,19 @@ mod tests {
             let moves = (1..=20).map(|n| Given::Move(Input::Navigate(to(n))));
             moves.collect::<Vec<Given>>()
         };
+        // A touchpad's scroll pans, a wheel zooms: each reads the view of the turn before.
+        let turns = |lines: bool, dx: f64, dy: f64| {
+            let kind = PointerKind::Wheel { dx, dy, lines };
+            let turns = (0..20).map(|_| Given::Move(pointer_at(kind, None, start)));
+            turns.collect::<Vec<Given>>()
+        };
         type Case<'a> = (
             &'a str,
             &'a dyn Fn() -> Rig,
             &'a dyn Fn() -> Vec<Given>,
             &'a str,
         );
-        let cases: [Case<'_>; 4] = [
+        let cases: [Case<'_>; 6] = [
             ("the Hand", &hand, &over, "view.pan"),
             (
                 "the Tape Measure",
@@ -4862,6 +4957,13 @@ mod tests {
                 "meter.live",
             ),
             ("the Navigator", &hand, &centers, "view.pan"),
+            ("a touchpad", &hand, &|| turns(false, 3.0, -5.0), "view.pan"),
+            (
+                "the wheel",
+                &hand,
+                &|| turns(true, 0.0, 6.0),
+                "view.zoom.set",
+            ),
         ];
         for (name, rig, script, command) in cases {
             let [each, one] = [false, true].map(|wait| {
@@ -4881,6 +4983,27 @@ mod tests {
         let hover = pointer_at(PointerKind::Move, None, start);
         rig.shell.moved(DRAGGED, rig.window, hover);
         assert_eq!(rig.shell.owes(), None);
+    }
+
+    /// a hover no tool took refreshes the windows at most every 6 ms from the start
+    /// of a refresh, and the last one is always shown.
+    #[test]
+    fn a_hover_waits_its_time() {
+        let file = File::new("hover", &three_pages());
+        let mut shell = Rig::new(&file, "view.tape").shell;
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        shell.refreshing(at(0));
+        assert_eq!(shell.hover_due(), None, "nothing waits");
+        assert!(!shell.hovered(at(3)), "too soon after the refresh");
+        assert_eq!(shell.hover_due(), Some(at(6)));
+        assert!(shell.hovered(at(7)), "at once");
+        shell.refreshing(at(7));
+        assert_eq!(shell.hover_due(), None, "shown");
+        assert!(!shell.hovered(at(9)));
+        assert_eq!(shell.hover_due(), Some(at(13)));
+        shell.refreshing(at(10));
+        assert_eq!(shell.hover_due(), None, "another refresh showed it");
     }
 
     /// the rounds of a drag stand before the redraw's time, two a frame at most, and what
@@ -4932,6 +5055,89 @@ mod tests {
         rig.shell.moved(DRAGGED, rig.window, move_to);
         rig.turn(Turn::Redraw(DRAGGED));
         assert_eq!(rig.shell.owes(), None);
+    }
+
+    /// on macOS a press with Control is a right click for every tool, to a release
+    /// without Control too; elsewhere it is a left one.
+    #[test]
+    fn control_click_is_a_right_click_on_macos() {
+        use crate::menu::Platform;
+
+        let file = File::new("control-click", &three_pages());
+        for (platform, scale) in [(Platform::MacOs, 2.0), (Platform::Linux, 8.0)] {
+            let mut rig = Rig::new(&file, "view.tape");
+            rig.run("tool.pick", json!({ "id": "view.magnifier" }));
+            rig.shell.set_platform(platform);
+            let at = [400.0, 300.0];
+            let control = Mods {
+                control: true,
+                ..NONE
+            };
+            rig.send(PointerKind::Down, PRIMARY, control, at);
+            rig.send(PointerKind::Up, PRIMARY, NONE, at);
+            let view = rig.shell.session().view(rig.window).expect("a view");
+            assert!((view.scale() - scale).abs() < 1e-9, "{platform:?}");
+        }
+    }
+
+    /// Shift pressed or let go at rest reaches the tool as a move to the same point
+    /// does, and the point the arrows brought stays theirs.
+    #[test]
+    fn shift_counts_at_rest() {
+        let file = File::new("shift-at-rest", &three_pages());
+        let (start, aside) = ([400.0, 300.0], [460.0, 320.0]);
+        let line = || {
+            let mut rig = Rig::new(&file, "view.tape");
+            rig.go(start);
+            rig.click(NONE, start);
+            rig.go(aside);
+            rig
+        };
+        let marks = |rig: &Rig| rig.shell.shown(rig.window).overlay;
+        let (mut at_rest, mut moved) = (line(), line());
+        let before = marks(&at_rest);
+        let window = at_rest.window;
+        assert!(at_rest.shell.modifiers(window, SHIFT), "to be drawn");
+        moved.send(PointerKind::Move, None, SHIFT, aside);
+        let held = marks(&at_rest);
+        assert!(held == marks(&moved) && held != before, "with Shift");
+        assert!(at_rest.shell.modifiers(window, NONE));
+        assert!(marks(&at_rest) == before, "without it again");
+
+        let mut rig = Rig::new(&file, "view.tape");
+        rig.go(start);
+        rig.arrows(Key::Right, NONE, 20);
+        let aim = rig.aim();
+        near(aim, [405.0, 300.0]);
+        rig.shell.modifiers(rig.window, SHIFT);
+        assert_eq!(rig.aim(), aim);
+        rig.go([401.0, 301.0]);
+        assert_eq!(rig.aim(), aim, "a shake");
+    }
+
+    /// the side buttons of a mouse go back and forward over the views, and do nothing
+    /// during a press.
+    #[test]
+    fn the_side_buttons_step_the_views() {
+        let file = File::new("side-buttons", &three_pages());
+        let mut rig = Rig::new(&file, "view.tape");
+        let scale = |rig: &Rig| {
+            let view = rig.shell.session().view(rig.window).expect("a view");
+            view.scale()
+        };
+        let step = |rig: &mut Rig, back: bool| {
+            rig.shell.side_button(rig.window, back);
+            scale(rig)
+        };
+        // The first zoom is the rig's own. After a step the view counts as looked at, so the second
+        // zoom is a place of its own.
+        assert!((step(&mut rig, true) - 4.0).abs() > 0.1, "the fit");
+        assert!((step(&mut rig, false) - 4.0).abs() < 1e-9);
+        rig.run("view.zoom.set", json!({ "scale": 2.0 }));
+        assert!((step(&mut rig, true) - 4.0).abs() < 1e-9, "back");
+        assert!((step(&mut rig, false) - 2.0).abs() < 1e-9, "forward");
+        rig.send(PointerKind::Down, PRIMARY, NONE, [400.0, 300.0]);
+        assert!((step(&mut rig, true) - 2.0).abs() < 1e-9, "a press");
     }
 
     /// the arrows are the box's while it shows, and only then.

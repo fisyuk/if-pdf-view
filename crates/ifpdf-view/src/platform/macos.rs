@@ -26,11 +26,12 @@ use masonry_winit::app::{EventLoopProxy, WindowId};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{class, ffi, msg_send, msg_send_id, sel};
-use objc2_app_kit::{NSApplication, NSApplicationDelegate};
+use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{MainThreadMarker, NSArray, NSString, NSURL};
 
 use crate::app::{Signal, send};
 use crate::keys::Edit;
+use crate::menu::layer::Called;
 use crate::shell::OpenFrom;
 use crate::shell::groups::Came;
 
@@ -126,6 +127,29 @@ pub(crate) fn install(
         app.setDelegate(Some(&delegate));
     } else {
         tracing::warn!("\"open with\" is not installed: the delegate already has the method");
+    }
+}
+
+/// What calls the native menu's item whose action runs now, by the event the system handles: a key
+/// press with Command is the item's key equivalent, any other a choice, Enter on a row among them.
+pub(crate) fn called() -> Called {
+    let event = MainThreadMarker::new()
+        .and_then(|mtm| NSApplication::sharedApplication(mtm).currentEvent());
+    let Some(event) = event else {
+        return Called::Choice;
+    };
+    // SAFETY: on the main thread, where the application's event is; both only read its properties.
+    let (kind, held) = unsafe { (event.r#type(), event.modifierFlags()) };
+    if kind != NSEventType::KeyDown
+        || !held.contains(NSEventModifierFlags::NSEventModifierFlagCommand)
+    {
+        return Called::Choice;
+    }
+    // SAFETY: as above; `isARepeat` is a key event's, which this one is.
+    if unsafe { event.isARepeat() } {
+        Called::Held
+    } else {
+        Called::Chord
     }
 }
 

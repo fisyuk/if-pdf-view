@@ -1075,3 +1075,64 @@ fn the_tiles_of_a_turned_shading_are_the_whole_page() {
         );
     }
 }
+
+/// Straight lines with `/SA true`, along the page and across it, 0.3, 0.7 and 1.5 pt wide, at places
+/// off the pixels; at 96 ppi one of 1.5 pt each way lies on the border of two tiles, and the
+/// page's height is not a whole number of pixels.
+fn straight_lines_pdf() -> Vec<u8> {
+    let mut content = String::from("/GS0 gs 0 0 0 1 K\n");
+    for (n, width) in (0_u8..).zip([0.3, 0.7, 1.5]) {
+        let n = f64::from(n);
+        content += &format!("{width} w\n");
+        for at in [31.2 + 23.4 * n, 211.1 + 23.7 * n] {
+            content += &format!("10 {at} m 390 {at} l S\n");
+        }
+        for at in [40.3 + 37.9 * n, 230.6 + 41.3 * n] {
+            content += &format!("{at} 10 m {at} 290 l S\n");
+        }
+    }
+    // 256 pixels are 192 pt.
+    content += &format!("10 {0} m 390 {0} l S 192 10 m 192 290 l S\n", 300.3 - 192.0);
+    let resources = "<< /ExtGState << /GS0 << /Type /ExtGState /SA true >> >> >>";
+    pages_pdf(400.0, 300.3, &[(resources.into(), content.into())])
+}
+
+
+
+
+#[test]
+fn the_tiles_of_straight_lines_are_the_whole_page() {
+    let document = Document::open(straight_lines_pdf()).expect("the document opens");
+    let ppi = 96;
+    let raster = EngineRender
+        .raster(&document, 1, ppi)
+        .expect("the page's raster");
+    for k in [2, 4] {
+        let of = |region| PlatesRequest {
+            ppi,
+            ..request(1, region, k)
+        };
+        let page = EngineRender
+            .plates_threads(&document, &of(whole(raster)), 2)
+            .expect("the whole page");
+        assert!(page.len() > 4 && page.iter().all(|tile| tile.key.k == k));
+        // The lines are placed: across them, off the other lines, a pixel is full or empty.
+        for (x, y) in (0..raster.1)
+            .map(|y| (30, y))
+            .chain((0..raster.0).map(|x| (x, 30)))
+        {
+            let ink = plate(&page, "Black", x, y);
+            assert!(matches!(ink, 0 | 255), "{ink} at {x}, {y}, k {k}");
+        }
+        for tile in &page {
+            let own = EngineRender
+                .plates(&document, &of(tile.region))
+                .expect("the tile");
+            assert!(
+                own.as_slice() == std::slice::from_ref(tile),
+                "the tile at {:?} is not that place of the page, k {k}",
+                tile.region
+            );
+        }
+    }
+}

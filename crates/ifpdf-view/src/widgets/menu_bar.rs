@@ -3,7 +3,7 @@
 //! submenu beside its item. F10 opens the first menu; Left and Right move along the bar or into
 //! and out of a submenu, Up and Down along a menu, Enter runs or opens the item, Escape closes;
 //! a click on a title opens or closes its menu, one outside the bar and the dropdown closes it.
-//! While a menu is open the bar takes the keys it names, so none of them reaches the registry.
+//! While a menu is open the bar takes every key, so none reaches the registry.
 //! A picked item is the bar's action, [`Picked`].
 
 use ifpdf_view_commands::{Icon, Invocation, Key, Mods};
@@ -88,7 +88,21 @@ pub(crate) enum Row {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BarMenu {
     pub title: String,
+    /// The letter that opens it with Alt, in lower case: the one its title marks.
+    pub letter: Option<char>,
     pub rows: Vec<Row>,
+}
+
+/// The menu of `letters` that Alt and a key open: by the character `typed`;
+/// only where that is outside ASCII and no menu has it, by the Latin letter at the key's `place`,
+/// as [`crate::keys::letter`] tells one. A Latin letter counts as itself wherever its key is.
+pub(crate) fn menu_of(letters: &[Option<char>], typed: &str, place: Key) -> Option<usize> {
+    let of = |letter: &str| {
+        let letter = letter.to_lowercase();
+        let is = |own: &Option<char>| own.is_some_and(|own| own.to_string() == letter);
+        letters.iter().position(is)
+    };
+    of(typed).or_else(|| (!typed.is_ascii()).then(|| of(&format!("{place:?}")))?)
 }
 
 /// The model's menus as the bar draws them: the menus' titles without the access key's mark,
@@ -99,6 +113,8 @@ pub(crate) fn bar_menus(menus: &[Menu], platform: Platform) -> Vec<BarMenu> {
         .iter()
         .map(|menu| BarMenu {
             title: plain_title(&menu.title),
+            letter: (menu.title.split_once('&'))
+                .and_then(|(_, after)| after.chars().flat_map(char::to_lowercase).next()),
             rows: bar_rows(&menu.items, platform),
         })
         .collect()
@@ -388,10 +404,11 @@ impl MenuBar {
         Self::sync(this.widget, &mut this.ctx);
     }
 
-    /// Opens the first menu: F10 that a focused widget passed on to the frame.
-    pub(crate) fn open_first(this: &mut WidgetMut<'_, Self>) {
-        if !this.widget.menus.is_empty() {
-            this.widget.nav.open(0);
+    /// Opens the menu number `menu`: the first by F10 that a focused widget passed on to the frame,
+    /// any by Alt and its letter.
+    pub(crate) fn open(this: &mut WidgetMut<'_, Self>, menu: usize) {
+        if menu < this.widget.menus.len() {
+            this.widget.nav.open(menu);
         }
         Self::sync(this.widget, &mut this.ctx);
     }
@@ -527,6 +544,10 @@ impl Widget for MenuBar {
                 let Some((chord, _)) = crate::keys::of(key) else {
                     return;
                 };
+                // An open menu has all keys: what it does not use does nothing.
+                if self.nav.open.is_some() {
+                    ctx.set_handled();
+                }
                 if chord.mods != Mods::NONE {
                     return;
                 }

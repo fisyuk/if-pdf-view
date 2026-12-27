@@ -1136,6 +1136,8 @@ fn every_text_is_in_english_and_russian() {
         "open-many-text",
         "open-many-cancel",
         "open-many-open",
+        "report-terms-rights",
+        "report-terms-data",
         // What the engine left out.
         "status-omitted",
         "omitted-title",

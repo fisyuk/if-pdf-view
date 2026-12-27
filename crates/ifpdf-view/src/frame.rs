@@ -64,7 +64,7 @@ use crate::widgets::graph::{GraphAct, GraphView};
 use crate::widgets::handle::{Dragged, Handle};
 use crate::widgets::icon::{IconButton, Pressed};
 use crate::widgets::ink_row::{Cells, Meter, PressedAgain, ROW, RowAct, SecondPress, hold_click};
-use crate::widgets::menu_bar::{MenuBar, Picked, Row, bar_menus, bar_rows};
+use crate::widgets::menu_bar::{MenuBar, Picked, Row, bar_menus, bar_rows, menu_of};
 use crate::widgets::navigator::{NavigatorView, ZoomSlider};
 use crate::widgets::notice::{Notice, NoticeShown};
 use crate::widgets::options::{Item, Options, Parts};
@@ -351,7 +351,7 @@ impl Widget for FrameRoot {
         {
             ctx.set_focus(bar.id());
             ctx.mutate_later(bar.id(), |mut bar| {
-                MenuBar::open_first(&mut bar.downcast::<MenuBar>());
+                MenuBar::open(&mut bar.downcast::<MenuBar>(), 0);
             });
             ctx.set_handled();
         }
@@ -619,6 +619,8 @@ pub(crate) struct FrameState {
     taken: Option<Before>,
     /// While the color picker is open: where the focus was, which goes back there as it closes.
     before: Option<Before>,
+    /// The letters of the bar's menus, in their order ([`bar_menu`]).
+    letters: Vec<Option<char>>,
     /// The open tool menu, and whether it is yet to take the focus: as the picker's
     /// field, not in the pass that adds its subwindow.
     menu: Option<WidgetId>,
@@ -761,6 +763,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         pressed: Cell::new(None),
         taken: None,
         before: None,
+        letters: Vec::new(),
         menu: None,
         menu_focus: false,
         zoom: zoom_id,
@@ -957,22 +960,51 @@ pub(crate) fn hands(tree: &impl Tree, state: &FrameState) -> Hands {
     if tree.pressed().is_some() {
         return Hands::Pressing;
     }
-    let busy = |id: WidgetId| {
+    let typing = |id: WidgetId| {
         tree.look(id, |field| {
             if let Some(field) = field.downcast::<ZoomField>() {
-                field.inner().list().is_some() || field.inner().typing()
+                field.inner().typing()
             } else if let Some(field) = field.downcast::<Amount>() {
                 field.inner().typing()
             } else if let Some(field) = field.downcast::<Typed>() {
                 field.inner().typing()
-            } else if let Some(bar) = field.downcast::<MenuBar>() {
-                bar.inner().is_open()
             } else {
                 false
             }
         })
     };
-    let fields = (state.bound.iter())
+    let busy = state.picker.widget().is_some()
+        || lists(tree, state)
+        || hands_on(state).any(|id| typing(id) == Some(true));
+    if busy { Hands::Busy } else { Hands::Off }
+}
+
+/// Whether the bar's menu, a tool's menu or a field's list is open in the window: it has all keys, and
+/// what it does not use does nothing.
+pub(crate) fn lists(tree: &impl Tree, state: &FrameState) -> bool {
+    let bar = |id: WidgetId| {
+        tree.look(id, |bar| {
+            (bar.downcast::<MenuBar>()).is_some_and(|bar| bar.inner().is_open())
+        })
+    };
+    state.menu.is_some()
+        || list_open(tree, state)
+        || hands_on(state).any(|id| bar(id) == Some(true))
+}
+
+/// Whether the list of a field is open in the window.
+fn list_open(tree: &impl Tree, state: &FrameState) -> bool {
+    let open = |id: WidgetId| {
+        tree.look(id, |field| {
+            (field.downcast::<ZoomField>()).is_some_and(|field| field.inner().list().is_some())
+        })
+    };
+    hands_on(state).any(|id| open(id) == Some(true))
+}
+
+/// The widgets of the window that are typed into or open a list.
+fn hands_on(state: &FrameState) -> impl Iterator<Item = WidgetId> {
+    let bound = (state.bound.iter())
         .filter(|(_, _, bound)| {
             matches!(
                 bound,
@@ -980,21 +1012,12 @@ pub(crate) fn hands(tree: &impl Tree, state: &FrameState) -> Hands {
                     | Bound::Field { .. }
                     | Bound::Entry { .. }
                     | Bound::Pick
+                    | Bound::Split(_)
                     | Bound::Menu
             )
         })
         .map(|(_, id, _)| *id);
-    let open = state.picker.widget().is_some() || state.menu.is_some();
-    if open
-        || [state.zoom, state.page]
-            .into_iter()
-            .chain(fields)
-            .any(|id| busy(id) == Some(true))
-    {
-        Hands::Busy
-    } else {
-        Hands::Off
-    }
+    [state.zoom, state.page].into_iter().chain(bound)
 }
 
 /// When the frame is to be refreshed with no event: [`EVERY`] from `now` while what a press holds
@@ -1150,6 +1173,7 @@ pub(crate) fn refresh(
     }
     if state.platform == Platform::Linux && changed(&|last| last.menus != shown.menus) {
         let menus = bar_menus(&shown.menus, state.platform);
+        state.letters = menus.iter().map(|menu| menu.letter).collect();
         tree.edit(MENUS, |mut bar| MenuBar::set_menus(&mut bar, menus));
         if last.is_none() {
             tree.focus_fallback(MENUS);
@@ -2794,7 +2818,8 @@ pub(crate) fn typed_run(bound: Bound, text: &str, left: bool) -> Option<Invocati
 /// open, but for the steps of an ink's opacity in the picker; a chord by [`field_chord`]. Alt+Down in the zoom field or a tool's or a panel's own is
 /// taken too: it opens the field's list.
 ///
-/// Before all that, field or not, Escape while a panel's boundary is dragged ([`drag_key`]).
+/// Before all that, field or not, Escape while a panel's boundary is dragged ([`drag_key`]), and
+/// where the bar is in the window Alt and the letter of one of its menus ([`bar_menu`]).
 pub(crate) fn takes_key(
     state: &FrameState,
     event: &KeyboardEvent,
@@ -2807,6 +2832,10 @@ pub(crate) fn takes_key(
         let step = crate::keys::of(event).filter(|(chord, _)| step_chord(*chord));
         return step.filter(|_| state.picker.in_percent());
     }
+    let taken = crate::keys::of(event);
+    if let Some(taken) = taken.filter(|(chord, key)| bar_menu(state, *chord, key).is_some()) {
+        return Some(taken);
+    }
     state.field.get()?;
     if let Some(step) = stepped(field_bound(state), event) {
         return Some(step);
@@ -2815,6 +2844,16 @@ pub(crate) fn takes_key(
         return list_field(state).map(|_| taken);
     }
     field_chord(event, bound)
+}
+
+/// The number of the bar's menu that Alt and a letter open ([`menu_of`]): none with other modifiers,
+/// nor while a tool's menu is open. The bar is in the window on Linux alone.
+fn bar_menu(state: &FrameState, chord: Chord, key: &KeyEvent) -> Option<usize> {
+    let asks = state.platform == Platform::Linux
+        && state.menu.is_none()
+        && chord.mods == Mods::ALT
+        && !key.text.is_empty();
+    (asks.then(|| menu_of(&state.letters, &key.text, chord.key)))?
 }
 
 /// Escape while a panel's boundary is dragged, which ends the drag ([`run_taken`]), then its repeats
@@ -2834,8 +2873,8 @@ fn drag_key(state: &FrameState, event: &KeyboardEvent) -> Option<(Chord, KeyEven
     taken.then(|| (Chord::new(Mods::NONE, Key::Escape), key))
 }
 
-/// The chord a field in use gives away in every window: a key down with Primary held, a character
-/// key, a chord the registry or a tool binds (`bound`), its character not a, c, v, x or z (the text
+/// The chord a field in use gives away in every window: a key down with Primary or Control held (on
+/// macOS a person's own chord may have Control alone, and no menu item carries it), a character key, a chord the registry or a tool binds (`bound`), its character not a, c, v, x or z (the text
 /// area's select all, copy, cut, the window's paste; on AZERTY the physical Q and W type a and z).
 /// With Shift, a is given away too. The chord is by physical key ([`crate::keys::of`]), and so is
 /// the undo's, under a layout of another alphabet: it never runs a command of the page from a
@@ -2852,7 +2891,19 @@ pub(crate) fn field_chord(
         return None;
     }
     let (chord, key) = crate::keys::of(event)?;
-    (chord.mods.primary && chord.key != Key::Z && bound(chord)).then_some((chord, key))
+    let held = chord.mods.primary || chord.mods.control;
+    (held && chord.key != Key::Z && bound(chord)).then_some((chord, key))
+}
+
+/// What becomes of a key that no field in use gave away, where a text field of any window has the
+/// keys: a chord of [`field_chord`] runs, as one from a field in use does, and
+/// any other that types nothing ([`crate::keys::types_nothing`]) is dropped. None: the field gets it.
+pub(crate) fn not_typed(
+    event: &KeyboardEvent,
+    bound: impl Fn(Chord) -> bool,
+) -> Option<Option<(Chord, KeyEvent)>> {
+    let chord = field_chord(event, bound);
+    (chord.is_some() || crate::keys::types_nothing(event)).then_some(chord)
 }
 
 /// The field in use where it is one that may have a list.
@@ -2952,8 +3003,8 @@ pub(crate) fn bound_chord(shell: &Shell, chord: Chord) -> bool {
 
 /// A chord [`takes_key`] took from the field in use: the field's edit taken as its leaving takes
 /// it, the value in effect shown, then the shell runs the key; the focus stays in
-/// the field. The key of a list opens it, which drops the edit. The application's `Signal::Key` and
-/// the test bench's keys (`Bench::key_event`) both come here.
+/// the field. One from a field of the picker ([`not_typed`]) leaves what is typed there. The key of a list opens it, which drops the edit. The application's `Signal::Key` and
+/// the test bench's keys (`Bench::key_event`) both come here; `repeat`: of a held key.
 pub(crate) fn run_taken(
     tree: &mut (impl Tree + Focus),
     state: &FrameState,
@@ -2961,13 +3012,25 @@ pub(crate) fn run_taken(
     window: ifpdf_view_commands::WindowId,
     chord: Chord,
     event: &KeyEvent,
+    repeat: bool,
 ) {
     // No field gives Escape away: it is a drag's ([`drag_key`]).
     if chord.key == Key::Escape {
         tree.edit(ROOT, |mut root| FrameRoot::stop_drag(&mut root));
         return;
     }
-    if let Some(id) = state.picker.widget() {
+    if state.picker.widget().is_none()
+        && let Some(menu) = bar_menu(state, chord, event)
+    {
+        // A field's open list has all keys, as the bar's own menu has all but these.
+        if !repeat && !list_open(tree, state) {
+            let bar = tree.edit(MENUS, |bar| bar.ctx.widget_id());
+            tree.focus(bar);
+            tree.edit(MENUS, |mut bar| MenuBar::open(&mut bar, menu));
+        }
+        return;
+    }
+    if let Some(id) = state.picker.widget().filter(|_| step_chord(chord)) {
         let take =
             |mut picker: WidgetMut<'_, dyn Widget>| Picker::take_percent(&mut picker.downcast());
         let step = PickerInput::OpacityStep {
@@ -3008,7 +3071,9 @@ pub(crate) fn run_taken(
             shell.input(window, input);
         }
     }
-    shell.key(window, chord, event);
+    if !repeat || shell.repeats(chord) {
+        shell.key(window, chord, event);
+    }
 }
 
 /// The action of the toolbar's zoom field or page field, `field`: Enter and leaving with a typed
@@ -3312,7 +3377,7 @@ pub(crate) mod tests {
         WINDOW_DRAWER, WINDOW_SECTION, WINDOW_WIDTH,
     };
     use ifpdf_view_commands::{
-        CLOSE_WINDOW, INK_ALL, INK_ALONE, INK_ALONE_NEXT, KEYS_GIVE, MAGNIFIER, MIRROR, PAGE_NEXT,
+        CLOSE_WINDOW, INK_ALL, INK_ALONE, INK_ALONE_NEXT, KEYS_GIVE, MIRROR, PAGE_NEXT,
         PAGE_PREVIOUS, PLACE_PREVIOUS, QUIT, TextKey, WindowRequest, ZOOM_FIT, ZOOM_IN,
         ZOOM_NATURAL, ZOOM_OUT, ZOOM_PIXELS, ZOOM_SET, Zoom,
     };
@@ -4245,7 +4310,13 @@ pub(crate) mod tests {
         key(&mut bench, Code::Enter);
         assert!(!data(&bench).arrangement.toolbar, "the toolbar is hidden");
         assert_eq!(open_menu(&bench), None);
+        // An open menu has all keys: none reaches the page behind it.
         key(&mut bench, Code::F10);
+        ran(&mut bench);
+        key(&mut bench, Code::PageDown);
+        chord(&mut bench, Code::KeyM, "M", primary() | Modifiers::SHIFT);
+        assert_eq!(ran(&mut bench), []);
+        assert_eq!(open_menu(&bench).as_deref(), Some("File"));
         key(&mut bench, Code::Escape);
         assert_eq!(open_menu(&bench), None);
         let status = data(&bench).status;
@@ -4259,6 +4330,27 @@ pub(crate) mod tests {
         key(&mut bench, Code::PageDown);
         let status = data(&bench).status;
         assert!(status.contains("Page 2 of 3"), "status: {status}");
+
+        // Alt and a menu's letter: the character typed, from a field too, which
+        // types nothing (Dvorak has "d" at the key H); of another alphabet the Latin letter at the
+        // key's place; a Latin letter of no menu opens nothing (AZERTY has "z" at the key W).
+        run(&mut bench, "window.toolbar", json!({ "shown": true }));
+        click_on(&mut bench, into_field);
+        let text = field_text(&bench);
+        let alt = Modifiers::ALT;
+        chord(&mut bench, Code::KeyH, "d", alt);
+        assert_eq!(open_menu(&bench).as_deref(), Some("Document"));
+        assert_eq!(field_text(&bench), text);
+        chord(&mut bench, Code::KeyV, "м", alt);
+        assert_eq!(open_menu(&bench).as_deref(), Some("View"));
+        key(&mut bench, Code::Escape);
+        run(&mut bench, "app.language", json!({ "language": "ru" }));
+        chord(&mut bench, Code::KeyD, "в", alt);
+        assert_eq!(open_menu(&bench).as_deref(), Some("Вид"));
+        key(&mut bench, Code::Escape);
+        run(&mut bench, "app.language", json!({ "language": "en" }));
+        chord(&mut bench, Code::KeyW, "z", alt);
+        assert_eq!(open_menu(&bench), None);
     }
 
     /// The Window menu with three open windows, one of a long name, in both languages.
@@ -6160,6 +6252,20 @@ pub(crate) mod tests {
             view.scale()
         };
         assert!((scale(&bench) - 2.0).abs() < 1e-9, "the click is not lost");
+
+        // On a Mac a press with Control is a right click, which goes to the tool.
+        let mac = cfg!(target_os = "macos");
+        run(&mut bench, "view.zoom.set", json!({ "scale": 4.0 }));
+        let tags = vec![thing(&bench, middle, 0, true)];
+        give(&mut bench, tags, aside);
+        let own = rect(&bench, boxes(&bench)[0]);
+        tool.heard.lock().expect("the list").clear();
+        let on = Point::new(own.center().x, own.y0 + 12.0);
+        press_at(&mut bench, on, PointerButton::Primary, true);
+        let heard = std::mem::take(&mut *tool.heard.lock().expect("the list"));
+        assert_eq!(heard.contains(&PointerKind::Down), mac, "{heard:?}");
+        let ran = (scale(&bench) - 2.0).abs() < 1e-9;
+        assert_eq!(ran, !mac, "the box's command");
 
         // A button in a box: its rows stay while it is held, and it runs at its release.
         run(&mut bench, "view.zoom.set", json!({ "scale": 4.0 }));
@@ -10507,6 +10613,8 @@ pub(crate) mod tests {
         let mut bench = bench_with(Arc::new(Stub), 1200, 750, &[&Pinning]);
         let file = File::new("inks", &ifpdf_view_document::testing::inks_pdf());
         open(&mut bench, &file);
+        // The step from 1 to 2 moves the anchor by whole pixels, as a label stands on them.
+        run(&mut bench, "view.zoom.set", json!({ "scale": 1.0 }));
         run(
             &mut bench,
             TOOL_PICK.as_str(),
@@ -11462,8 +11570,14 @@ pub(crate) mod tests {
         );
         assert!(tool_menu(&bench).is_none(), "closed at the pick");
 
-        // Escape closes it, and never reaches the tool, which would drop the band.
+        // Escape closes it, and never reaches the tool, which would drop the band; the keys it does
+        // not use do nothing.
         right_menu(&mut bench, at);
+        ran(&mut bench);
+        key(&mut bench, Code::PageDown);
+        chord(&mut bench, Code::KeyM, "M", primary() | Modifiers::SHIFT);
+        assert_eq!(ran(&mut bench), [], "the menu has all keys");
+        assert!(tool_menu(&bench).is_some(), "open after other keys");
         key(&mut bench, Code::Escape);
         assert!(tool_menu(&bench).is_none(), "closed at Escape");
         assert!(ran(&mut bench).is_empty(), "nothing run at Escape");
@@ -15346,13 +15460,14 @@ pub(crate) mod tests {
         assert_eq!(ran(&mut bench), vec![]);
     }
 
-    /// A bench at Fit (157 %) with the frame tests' three pages, `three.pdf` in a folder
-    /// named by `folder`: tests run side by side, and one's file must not be another's.
+    /// A bench at Fit (156 %: 626 / 400 of 72 ppi rounded down, 112) with the frame tests' three
+    /// pages, `three.pdf` in a folder named by `folder`: tests run side by side, and one's file
+    /// must not be another's.
     fn zoom_bench(folder: &str) -> (Bench, File) {
         let file = File::in_folder(folder, "three", &three_pages());
         let mut bench = bench(Arc::new(Stub), 1200, 750);
         open(&mut bench, &file);
-        assert_eq!(field_text(&bench), "157 %");
+        assert_eq!(field_text(&bench), "156 %");
         ran(&mut bench);
         (bench, file)
     }
@@ -15460,10 +15575,10 @@ pub(crate) mod tests {
         // 3: the zoom text does not change; the field's own restore shows it.
         let (mut bench, _file) = zoom_bench("zoom-field");
         click_on(&mut bench, into_field);
-        type_text(&mut bench, "157");
+        type_text(&mut bench, "156");
         named(&mut bench, NamedKey::Enter);
-        assert_eq!(ran(&mut bench), [zoom_set(157.0)]);
-        assert_eq!(field_text(&bench), "157 %");
+        assert_eq!(ran(&mut bench), [zoom_set(156.0)]);
+        assert_eq!(field_text(&bench), "156 %");
 
         // 4: refused text, Escape and the chevron run nothing and show the zoom again; leaving runs
         // the typed zoom.
@@ -15477,12 +15592,12 @@ pub(crate) mod tests {
         type_text(&mut bench, "abc");
         named(&mut bench, NamedKey::Enter);
         assert_eq!(ran(&mut bench), []);
-        assert_eq!(field_text(&bench), "157 %");
+        assert_eq!(field_text(&bench), "156 %");
         click_on(&mut bench, into_field);
         type_text(&mut bench, "300");
         named(&mut bench, NamedKey::Escape);
         assert_eq!(ran(&mut bench), []);
-        assert_eq!(field_text(&bench), "157 %");
+        assert_eq!(field_text(&bench), "156 %");
         assert!(
             !data(&bench).status.contains(&stopped),
             "Escape stayed the field's"
@@ -15492,7 +15607,7 @@ pub(crate) mod tests {
         click_on(&mut bench, chevron);
         assert_eq!(ran(&mut bench), [], "the chevron drops the edit");
         assert!(zoom_list(&bench).is_some(), "the chevron opens the list");
-        assert_eq!(field_text(&bench), "157 %");
+        assert_eq!(field_text(&bench), "156 %");
         key(&mut bench, Code::Escape);
         click_on(&mut bench, into_field);
         type_text(&mut bench, "300");
@@ -16455,7 +16570,8 @@ pub(crate) mod tests {
         chord(&mut bench, Code::Digit5, "5", none);
         assert_eq!(ran(&mut bench), [], "the picker is open");
 
-        // Whatever row holds the digit; another key runs.
+        // Whatever row holds the digit, and any other key without a chord's
+        // modifier; a chord runs.
         let to_hand = json!({ "row": { "tool": "view.hand" }, "keys": "Digit5", "take": true });
         run(&mut bench, KEYS_GIVE.as_str(), to_hand);
         ran(&mut bench);
@@ -16463,7 +16579,28 @@ pub(crate) mod tests {
         chord(&mut bench, Code::Digit5, "5", none);
         assert_eq!(ran(&mut bench), [], "Hand's digit, the picker open");
         chord(&mut bench, Code::KeyZ, "z", none);
-        assert_eq!(ran(&mut bench), [picks(MAGNIFIER)]);
+        key(&mut bench, Code::PageDown);
+        assert_eq!(ran(&mut bench), [], "the picker open");
+        let mirror = Invocation::bare(MIRROR.as_str());
+        chord(&mut bench, Code::KeyM, "M", primary() | Modifiers::SHIFT);
+        assert_eq!(ran(&mut bench), std::slice::from_ref(&mirror));
+        // From a field of the picker too, which keeps what is typed.
+        let picker = bench.state.picker.widget().expect("open");
+        let field = {
+            let picker = bench.harness.get_widget_with_id(picker);
+            let picker = picker.downcast::<Picker>().expect("a picker");
+            picker.inner().first_field().expect("a field")
+        };
+        assert!(bench.harness.render_root().focus_on(Some(field)));
+        (bench.harness).edit_widget_with_id(field, |mut area| {
+            crate::view::select_all(area.downcast());
+        });
+        type_text(&mut bench, "5");
+        ran(&mut bench);
+        chord(&mut bench, Code::KeyM, "M", primary() | Modifiers::SHIFT);
+        assert_eq!(ran(&mut bench), [mirror], "from the field");
+        assert_eq!(area_text(&bench, field), "5");
+        assert_eq!(bench.state.picker.widget(), Some(picker), "still open");
         named(&mut bench, NamedKey::Escape);
         assert_eq!(bench.state.picker.widget(), None, "closed");
         ran(&mut bench);
@@ -16671,6 +16808,14 @@ pub(crate) mod tests {
 
         let given = |text: &str| super::field_chord(&acme::primary(Code::KeyZ, text), |_| true);
         assert_eq!((given("z"), given("я")), (None, None));
+        // On a Mac a person's own chord may have Control and no Command.
+        let control = KeyboardEvent {
+            code: Code::KeyK,
+            key: Logical::Character("k".into()),
+            modifiers: Modifiers::CONTROL,
+            ..KeyboardEvent::default()
+        };
+        assert!(super::field_chord(&control, |_| true).is_some());
     }
 
 
@@ -16684,7 +16829,7 @@ pub(crate) mod tests {
         chord(&mut bench, Code::Digit0, "0", primary());
         let fit = Invocation::bare(ZOOM_FIT.as_str());
         assert_eq!(ran(&mut bench), [zoom_set(3.0), fit]);
-        assert_eq!(field_text(&bench), "157 %");
+        assert_eq!(field_text(&bench), "156 %");
 
         // 6: AZERTY's places: the physical Q types "a", the physical W types "z".
         let (mut bench, _file) = zoom_bench("zoom-keys");
@@ -16968,8 +17113,8 @@ pub(crate) mod tests {
             assert!(b.shell.modifiers(window, alt), "Alt opens it at rest");
             assert!(shown(b));
             assert!(
-                !b.shell.modifiers(window, held(true, true, false)),
-                "Shift besides"
+                b.shell.modifiers(window, held(true, true, false)),
+                "Shift besides: the tool's line may turn"
             );
             assert!(shown(b));
             assert!(b.shell.modifiers(window, none), "let go, it closes");

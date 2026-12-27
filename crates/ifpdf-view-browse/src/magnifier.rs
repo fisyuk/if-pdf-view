@@ -26,9 +26,11 @@ pub const MAGNIFIER_ICON: &str =
 /// The toolbar's group of what moves about the document, View's first.
 pub const NAVIGATE: u16 = 1;
 
-/// A release within this many logical pixels of the press on both axes is a click, as View's
-/// tools take it.
-const CLICK: f64 = 3.0;
+/// A release within this many logical pixels of the press on both axes is a click, and before that
+/// no rectangle is drawn: a toolkit's default distance for the start of a drag.
+/// View's other tools take 3, where a short line is meant; a rectangle that small
+/// would zoom about a hundred times.
+const CLICK: f64 = 10.0;
 
 /// The zoom of a click: the scale times this, or divided by it for a right click.
 const FACTOR: f64 = 2.0;

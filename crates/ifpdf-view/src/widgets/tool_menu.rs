@@ -5,8 +5,8 @@
 //! scroll does nothing. Its columns are the bar's dropdown's ([`Column`]): the menu, and its open
 //! submenu beside the submenu's row; [`place`] puts them in the window. A row is marked on hover
 //! and a submenu's row opens it; a click on a row runs it. Up and Down move the mark, Right and
-//! Left go into and out of the submenu, Enter runs, Escape closes (the submenu first); other keys
-//! pass on. It takes the focus once its subwindow is in (the frame's `menu_focus`) and closes when
+//! Left go into and out of the submenu, Enter runs, Escape closes (the submenu first); other
+//! keys do nothing. It takes the focus once its subwindow is in (the frame's `menu_focus`) and closes when
 //! the window loses it. Its action is [`Closed`], once.
 
 use ifpdf_view_commands::{Invocation, Key, Mods};
@@ -88,6 +88,7 @@ impl ToolMenu {
         let mut menu = ToolMenu {
             menus: vec![BarMenu {
                 title: String::new(),
+                letter: None,
                 rows,
             }],
             nav: Nav {
@@ -288,6 +289,8 @@ impl Widget for ToolMenu {
                 let Some((chord, _)) = crate::keys::of(key) else {
                     return;
                 };
+                // As the bar's menus: what an open one does not use does nothing.
+                ctx.set_handled();
                 if chord.mods != Mods::NONE {
                     return;
                 }
@@ -305,7 +308,6 @@ impl Widget for ToolMenu {
                 {
                     self.step(ctx, step);
                 }
-                ctx.set_handled();
             }
             TextEvent::WindowFocusChange(false) => self.close(ctx, None),
             _ => {}

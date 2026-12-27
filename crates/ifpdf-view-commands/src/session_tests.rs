@@ -721,6 +721,12 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
 }
 
+/// Fit's scale where `room` is the most that the area lets, on a display of `display`: its ppi
+/// rounded down.
+fn whole(room: f64, display: f64) -> f64 {
+    (72.0 * room * display).floor() / 72.0 / display
+}
+
 /// the zoom arithmetic over display scales 1 and 2, on a portrait page and the same page
 /// turned.
 #[test]
@@ -745,8 +751,9 @@ fn zoom_modes_over_display_scales() {
             let (width, height) = (pw * view.scale(), ph * view.scale());
             let [x, y] = view.origin();
             assert!(
-                (close(width, 800.0) && close(x, 0.0) && close(y, (600.0 - height) / 2.0))
-                    || (close(height, 600.0) && close(y, 0.0) && close(x, (800.0 - width) / 2.0)),
+                close(view.scale(), whole((800.0 / pw).min(600.0 / ph), display))
+                    && close(x, (800.0 - width) / 2.0)
+                    && close(y, (600.0 - height) / 2.0),
                 "fit, page {page}, display {display}: {width} × {height} at {x}, {y}"
             );
             assert!(width <= 800.0 + 1e-9 && height <= 600.0 + 1e-9);
@@ -834,6 +841,43 @@ fn a_page_that_fits_stays_centered() {
             }
         }
     }
+}
+
+/// Fit's scale is of a whole ppi, rounded down, on displays of every scale: the page is
+/// inside the room and less than one ppi smaller than the room lets it be; under 24 ppi it is what
+/// the room gives. The scale a page prepared ahead is given is the shown one's. Defects: a picture
+/// stretched at Fit, a page out of the window, another key for the page prepared ahead.
+#[test]
+fn fit_is_of_a_whole_ppi() {
+    let folder = Folder::new("256-fit");
+    let stub = Stub::new(A4, false);
+    let mut bench = Bench::new(stub.clone(), 2);
+    let w = bench.window;
+    bench.open(&folder.file("a4.pdf", &pdf(&[[595, 842]])));
+    bench.drain(&stub);
+    let (mut whole, mut small) = (0, 0);
+    for display in [1.0, 1.25, 1.5, 2.0] {
+        for side in (90..1400).step_by(7).map(f64::from) {
+            let area = [side * 0.8, side];
+            bench.session.set_area(w, area[0], area[1], display);
+            bench.session.set_zoom(w, Zoom::Fit, None);
+            let view = bench.view();
+            let room = (area[0] / A4[0]).min(area[1] / A4[1]);
+            let [most, ppi] = [room, view.scale()].map(|scale| scale * display * 72.0);
+            let at = format!("{area:?} on {display}: {ppi} of {most}");
+            if most < 24.0 {
+                assert!(close(view.scale(), room), "{at}");
+                small += 1;
+            } else {
+                assert!((ppi - ppi.round()).abs() < 1e-6, "{at}");
+                assert!(ppi <= most + 1e-6 && most - ppi < 1.0, "{at}");
+                assert_eq!(f64::from(view.ppi()), ppi.round(), "{at}");
+                whole += 1;
+            }
+            assert_eq!(view.fit_of(A4), Some(view.scale()), "{at}");
+        }
+    }
+    assert!(whole > 0 && small > 0);
 }
 
 /// a zoom out and a wider window add no gray where the page's near or far corner stood in
@@ -1076,7 +1120,8 @@ fn the_view_goes_back_and_forward() {
         bench.run("view.place.previous", json!({}));
     }
     let (page, _, scale, _) = stop(&bench);
-    assert!(page == 1 && close(scale, 400.0 / A4[1]), "{page}, {scale}");
+    let fit = whole(400.0 / A4[1], 1.0);
+    assert!(page == 1 && close(scale, fit), "{page}, {scale}");
 }
 
 /// broken inputs through `file.open` leave their code in the window's message and the
@@ -2859,9 +2904,14 @@ mod magnifier {
         let press = [100.0, 100.0];
         down(b, t, left, press);
         assert_eq!(overlay(b, t), [], "a click draws nothing");
-        assert_eq!(up(b, t, left, [102.0, 98.0]), zoom_set(scale * 2.0, press));
+        // A hand that slips in a click is still a click.
+        moved(b, t, [109.0, 91.0]);
+        assert_eq!(overlay(b, t), [], "nor does one that slips");
+        assert_eq!(up(b, t, left, [109.0, 91.0]), zoom_set(scale * 2.0, press));
+        let past = run(ZOOM_RECT.as_str(), rect(100.0, 100.0, 111.0, 100.0));
+        assert_eq!(drag(b, t, press, [111.0, 100.0]), past, "past a click");
         down(b, t, right, press);
-        assert_eq!(up(b, t, right, [102.0, 98.0]), zoom_set(scale / 2.0, press));
+        assert_eq!(up(b, t, right, [109.0, 91.0]), zoom_set(scale / 2.0, press));
         down(b, t, right, press);
         moved(b, t, [200.0, 100.0]);
         assert_eq!(overlay(b, t), [], "a right drag draws nothing");
@@ -3904,6 +3954,156 @@ fn a_coarser_level_under_missing_tiles() {
         "by the fit image"
     );
     stub.open_all();
+}
+
+/// Polls until a call of the stub from `from` on is at `ppi`, `each` asked after every poll; its
+/// index. The gates of the calls before `from` are opened after the first poll: a stopped one
+/// holds its worker of the pool, and one that the new view still wants is waited for.
+fn call_at(
+    bench: &mut Bench,
+    stub: &Stub,
+    (from, ppi): (usize, u32),
+    each: impl Fn(&Bench),
+) -> usize {
+    let start = crate::hang_tests::start();
+    loop {
+        bench.session.poll(&bench.jobs);
+        each(bench);
+        if let Some(index) = (from..stub.calls()).find(|i| stub.call(*i).1 == ppi) {
+            return index;
+        }
+        for index in 0..from {
+            stub.open(index);
+        }
+        start.check("the call comes");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// the bridge stays under every pan while the ground has not come, each pan during the
+/// call of the one before, also after an ink change and a switch of smoothing.
+#[test]
+fn the_bridge_stands_until_the_ground() {
+    let g = a4_ground();
+    let (mut bench, stub, _folder) = tiles_bench("bridge-stands", &[[595, 842]]);
+    let w = bench.window;
+    let fit = Arc::clone(bench.view().shown().unwrap());
+    bench.run("view.zoom.set", json!({ "scale": 8.0 }));
+    release_until(&mut bench, &stub, Some(576), |stub, i| stub.call(i).1 == g);
+    bench.poll_until(|s| s.view(w).unwrap().shown().is_some_and(|i| i.ppi == 576));
+    let holds = |at: &'static str| {
+        let fit = Arc::clone(&fit);
+        move |bench: &Bench| {
+            assert!(bench.session.covered(w), "{at}: no paper");
+            let pictures = bench.session.pictures(w);
+            assert!(pictures.iter().any(|p| Arc::ptr_eq(p, &fit)), "{at}: Fit's");
+        }
+    };
+    let ink = ("ink.visible", json!({ "ink": "Cyan", "on": false }));
+    let steps = [
+        ("the first pan", None, -1500.0),
+        ("the second", None, -1500.0),
+        ("the third", None, -800.0),
+        ("an ink hidden", Some(ink), -700.0),
+        ("smoothing off", Some(("view.smoothing", json!({}))), 700.0),
+    ];
+    for (at, change, dy) in steps {
+        if let Some((id, settings)) = change {
+            bench.run(id, settings);
+            bench.session.poll(&bench.jobs);
+            holds(at)(&bench);
+        }
+        let from = stub.calls();
+        bench.run("view.pan", json!({ "dy": dy }));
+        call_at(&mut bench, &stub, (from, 576), holds(at));
+    }
+    bench.drain(&stub);
+    let ground = &bench.view().ground;
+    assert!(!ground.bridged && ground.image.as_ref().is_some_and(|i| i.ppi == g));
+}
+
+/// the last level's picture gives way to the ground once that one alone is in the
+/// present inks, in the window and in the navigator; so does a canceled trial's.
+#[test]
+fn old_inks_give_way_to_the_ground() {
+    let (mut bench, stub, _folder) = tiles_bench("old-inks-give-way", &[[595, 842]]);
+    let w = bench.window;
+    let zoom = |bench: &mut Bench, scale: f64| {
+        bench.run("view.zoom.set", json!({ "scale": scale }));
+    };
+    let shows = |s: &Session, image: &Arc<ViewImage>| {
+        assert!(s.covered(w), "no paper");
+        s.pictures(w).iter().any(|p| Arc::ptr_eq(p, image))
+    };
+    zoom(&mut bench, 8.0);
+    bench.drain(&stub);
+    bench.run("view.zoom.fit", json!({}));
+    bench.drain(&stub);
+    let fit = Arc::clone(bench.view().shown().unwrap());
+    let ground = bench.view().ground.image.clone().unwrap();
+    let from = stub.calls();
+    zoom(&mut bench, 4.0);
+    call_comes(&mut bench, &stub, from);
+    assert!(shows(&bench.session, &fit), "in the present inks");
+    bench.run("ink.kind", json!({ "ink": "Cyan", "kind": "technical" }));
+    bench.poll_until(|s| {
+        assert!(s.covered(w), "no paper");
+        let made = s.view(w).unwrap().ground.image.as_ref();
+        made.is_some_and(|made| !Arc::ptr_eq(made, &ground))
+    });
+    assert!(!shows(&bench.session, &fit), "in the old inks");
+    let view = bench.view();
+    let (whole, made) = (view.whole_page_image(), view.ground.image.as_ref());
+    assert!(
+        whole
+            .zip(made)
+            .is_some_and(|(whole, made)| Arc::ptr_eq(whole, made))
+    );
+
+    bench.drain(&stub);
+    bench.session.trial_start(w, "Magenta");
+    bench
+        .session
+        .trial_color(w, crate::DisplayColor::Rgb([0, 255, 0]));
+    bench.drain(&stub);
+    let tried = Arc::clone(bench.view().shown().unwrap());
+    let from = stub.calls();
+    zoom(&mut bench, 6.0);
+    call_comes(&mut bench, &stub, from);
+    assert!(shows(&bench.session, &tried), "the trial goes on");
+    bench.session.trial_end(w);
+    for _ in 0..20 {
+        assert!(!shows(&bench.session, &tried), "a canceled color");
+        bench.session.poll(&bench.jobs);
+    }
+}
+
+/// Stop Drawing leaves the tiles drawn on the screen.
+#[test]
+fn a_stop_keeps_the_tiles_drawn() {
+    let (mut bench, stub, _folder) = tiles_bench_at("stop-keeps-tiles", &[[595, 842]], Some("4x4"));
+    let w = bench.window;
+    let from = stub.calls();
+    bench.run("view.zoom.set", json!({ "scale": 8.0 }));
+    let sharp = |from: usize| move |stub: &Stub, i: usize| i >= from && stub.max_k(i) > 1;
+    let first = release_until(&mut bench, &stub, None, sharp(from));
+    stub.open(first);
+    release_until(&mut bench, &stub, None, sharp(first + 1));
+    let drawn = |s: &Session| -> Vec<Arc<ViewImage>> {
+        let mut tiles = tile_pictures(s, w, 576);
+        tiles.retain(|picture| picture.k() > 1);
+        tiles
+    };
+    bench.poll_until(|s| !drawn(s).is_empty());
+    let before = tile_pictures(&bench.session, w, 576);
+    bench.run("view.draw.stop", json!({}));
+    let after = tile_pictures(&bench.session, w, 576);
+    assert!(
+        before.len() == after.len() && before.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b)),
+        "{} tiles before the stop, {} after it",
+        before.len(),
+        after.len()
+    );
 }
 
 /// A page's numbers (f̂, ĉ), s, for [`split_bench`]: f̂ = ĉ / 4.
@@ -7210,6 +7410,68 @@ fn the_ring_draws_at_rest() {
     }
 }
 
+/// the status line goes by the visible cells, whatever call runs: none over the ring's
+/// call or the margin's with the window sharp, "Drawing…" while the window has a quick picture, or
+/// one of another smoothing, or a sharp cell to come.
+#[test]
+fn the_status_goes_by_what_the_window_shows() {
+    let drawing = Some("status-drawing");
+    for (order, name, status) in [
+        (crate::RestOrder::Sharp, "status-ring-sharp", None),
+        (crate::RestOrder::Ring, "status-ring-first", drawing),
+    ] {
+        let (mut bench, stub, _folder, _store) = ring_bench(name, order, 1 << 30);
+        let w = bench.window;
+        let from = stub.calls();
+        bench.run("view.zoom.set", json!({ "scale": 8.0 }));
+        for index in from.. {
+            call_comes(&mut bench, &stub, index);
+            if call_kind(&bench, w, &stub, index) == 'r' {
+                break;
+            }
+            stub.open(index);
+        }
+        assert!(bench.session.on_screen(w) && bench.session.busy());
+        assert_eq!(bench.view().draw_status(), status, "{order:?}");
+    }
+
+    // The margin of the sharp pass, after the window's cells.
+    let (mut bench, stub, _folder) = tiles_bench_at("status-margin", &[[595, 842]], Some("4x4"));
+    let from = stub.calls();
+    bench.run("view.zoom.set", json!({ "scale": 8.0 }));
+    let ppi = bench.view().ppi();
+    let visible = (bench.view().visible(&Field::page(a4_raster(ppi)), ppi)).unwrap();
+    for index in from.. {
+        call_comes(&mut bench, &stub, index);
+        if stub.max_k(index) > 1 {
+            if !overlap(stub.call(index).2, visible) {
+                break;
+            }
+            assert_eq!(bench.view().draw_status(), drawing, "a visible cell");
+        }
+        stub.open(index);
+    }
+    let w = bench.window;
+    bench.poll_until(|s| s.view(w).unwrap().composing.is_none());
+    assert_eq!(*bench.view().state(), crate::DrawState::Drawing);
+    assert_eq!(bench.view().draw_status(), None, "the margin alone is left");
+    bench.run("ink.visible", json!({ "ink": "Cyan", "on": false }));
+    bench.session.poll(&bench.jobs);
+    assert_eq!(bench.view().draw_status(), drawing, "new inks");
+
+    // Smoothing switched on: the picture there is of the former mode until the sharp one comes.
+    let (mut bench, stub, _folder) = tiles_bench_at("status-smoothing", &[[595, 842]], Some("off"));
+    let from = stub.calls();
+    bench.run("view.smoothing", json!({}));
+    bench.poll_until(|s| {
+        assert_eq!(s.view(w).unwrap().draw_status(), drawing, "the switch");
+        (from..stub.calls()).any(|index| stub.max_k(index) > 1)
+    });
+    bench.drain(&stub);
+    assert_eq!(bench.view().draw_status(), None);
+    assert_eq!(bench.view().shown_k(), 2);
+}
+
 
 
 #[test]
@@ -7700,27 +7962,41 @@ fn the_small_picture_follows_the_page() {
 }
 
 /// the ground refused while zoomed in, the bridge's picture stands until it goes:
-/// then none, for no other comes.
+/// then none, for no other comes. It goes with an ink changed after the refusal or before it.
+///
 #[test]
 fn the_small_picture_goes_with_its_ground() {
-    let (mut bench, stub, _folder) = small_bench("145-t-n2-refused", &inks_pdf());
-    let g = a4_ground();
-    bench.run("view.zoom.set", json!({ "scale": 8.0 }));
-    let ground = release_until(&mut bench, &stub, None, |stub, i| stub.call(i).1 == g);
-    // Refused by its ppi: a neighbor's job may end, and wake the loop, before the ground's.
-    stub.refused.store(g, Ordering::SeqCst);
-    stub.open(ground);
-    bench.drain(&stub);
-    stub.refused.store(0, Ordering::SeqCst);
-    let view = bench.view();
-    assert!(view.ground.refused.is_some() && view.ground.bridged);
-    assert_small(&bench, view.ground.image.as_ref(), "the bridge");
-    bench.run("ink.visible", json!({ "ink": "Cyan", "on": false }));
-    bench.drain(&stub);
-    assert_eq!(small(&bench), (None, false), "no other comes");
-    bench.run("view.zoom.fit", json!({}));
-    bench.drain(&stub);
-    assert_small(&bench, bench.view().shown(), "at Fit again");
+    for (name, ink_first) in [("145-t-n2-refused", false), ("145-t-n2-ink-first", true)] {
+        let (mut bench, stub, _folder) = small_bench(name, &inks_pdf());
+        let (w, g) = (bench.window, a4_ground());
+        let hide = |bench: &mut Bench| {
+            bench.run("ink.visible", json!({ "ink": "Cyan", "on": false }));
+        };
+        bench.run("view.zoom.set", json!({ "scale": 8.0 }));
+        let ground = release_until(&mut bench, &stub, None, |stub, i| stub.call(i).1 == g);
+        if ink_first {
+            bench.poll_until(|s| s.view(w).unwrap().ground.bridged);
+            hide(&mut bench);
+        }
+        // Refused by its ppi: a neighbor's job may end, and wake the loop, before the ground's.
+        stub.refused.store(g, Ordering::SeqCst);
+        stub.open(ground);
+        bench.drain(&stub);
+        stub.refused.store(0, Ordering::SeqCst);
+        let view = bench.view();
+        assert!(view.ground.refused.is_some());
+        if !ink_first {
+            assert!(view.ground.bridged);
+            assert_small(&bench, view.ground.image.as_ref(), "the bridge");
+            hide(&mut bench);
+            bench.drain(&stub);
+        }
+        assert!(bench.view().ground.image.is_none(), "no bridge in old inks");
+        assert_eq!(small(&bench), (None, false), "no other comes");
+        bench.run("view.zoom.fit", json!({}));
+        bench.drain(&stub);
+        assert_small(&bench, bench.view().shown(), "at Fit again");
+    }
 }
 
 /// no reduction runs while the navigator does not show; shown again, it catches up.

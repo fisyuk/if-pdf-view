@@ -4086,7 +4086,8 @@ fn whole_page(view: &View) -> bool {
 impl View {
     /// The whole-page picture the view already holds, the navigator's source:
     /// the shown one when it is of the whole raster in the
-    /// inks' own colors, else the ground's; none while a trial's color shows.
+    /// inks' own colors and the window draws it ([`View::shown_gives_way`]), else the ground's;
+    /// none while a trial's color shows.
     pub(crate) fn whole_page_image(&self) -> Option<&Arc<ViewImage>> {
         if !matches!(Session::want(self), schedule::What::Shown(_)) {
             return None;
@@ -4097,6 +4098,7 @@ impl View {
             let key = self.shown_key.as_ref();
             whole
                 && self.of_stage()
+                && !self.shown_gives_way()
                 && key.is_some_and(|key| matches!(key.what, schedule::What::Shown(_)))
         });
         (shown.or(self.ground.image.as_ref())).filter(|image| image.page == self.page)

@@ -33,9 +33,10 @@ use ifpdf_view_extension::Level;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ActionCtx, ChildrenIds, CollectionWidget, ComposeCtx, CursorIcon, ErasedAction,
-    EventCtx, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx, PointerButton, PointerEvent,
-    PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx, ScrollDelta, StyleProperty, StyleSet,
-    Update, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
+    EventCtx, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx, PointerButton,
+    PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx,
+    ScrollDelta, StyleProperty, StyleSet, Update, UpdateCtx, Widget, WidgetId, WidgetMut,
+    WidgetPod,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{
@@ -3895,9 +3896,12 @@ impl Widget for TagBox {
     ) {
         let primary =
             |button: Option<PointerButton>| matches!(button, None | Some(PointerButton::Primary));
+        // On macOS a press with Control is a right one, which is the surface's.
+        let right =
+            |e: &PointerButtonEvent| cfg!(target_os = "macos") && mods(e.state.modifiers).control;
         let size = ctx.content_box().size();
         match event {
-            PointerEvent::Down(e) if primary(e.button) => {
+            PointerEvent::Down(e) if primary(e.button) && !right(e) => {
                 let at = ctx.local_position(e.state.position);
                 self.pressed = self.runs_at(at, size);
                 if self.pressed {

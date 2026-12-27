@@ -188,7 +188,8 @@ impl Session {
     /// replace those of the old one (a picture never gives way to one of lower k). The inks are
     /// the same, so the composite generation stays: the ground keeps its tiles, composites and
     /// image (its pixels are k 1 in every mode), the composites kept across needs stay, and the
-    /// shown image until a new one replaces it; a bridged ground image, the old k's, goes.
+    /// shown image until a new one replaces it; so does a bridged ground image, of the old k but in
+    /// the right inks, until the ground's own comes.
     /// `composing` stays: with the composite generation kept, the stopped job's result is of
     /// the current generation and clears it, so no second composite job starts beside one
     /// still running and the window is not marked idle under it.
@@ -198,10 +199,6 @@ impl Session {
         };
         view.picture_generation += 1;
         view.composites.clear();
-        if view.ground.bridged {
-            view.ground.image = None;
-            view.ground.bridged = false;
-        }
         view.in_flight = None;
         view.held = None;
         view.partial = None;

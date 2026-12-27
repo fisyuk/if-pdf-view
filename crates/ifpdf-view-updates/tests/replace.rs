@@ -665,7 +665,8 @@ fn killed_while_staging() {
     };
     stand.wait("the staging", || match SYSTEM {
         System::MacosUniversal => begun(stand.exchange(), "mount-"),
-        System::WindowsX64 => begun(stand.exchange(), "plan.json"),
+        // By the whole name: `plan.json.<id>.tmp` is a plan not yet written.
+        System::WindowsX64 => stand.exchange().join("plan.json").is_file(),
         _ => begun(stand.root.join("app"), "."),
     });
     kill(press.id());

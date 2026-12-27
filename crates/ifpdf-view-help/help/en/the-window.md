@@ -1,7 +1,7 @@
 ---
 covers: cmd:window.toolbar, cmd:window.side, cmd:window.arrangement.reset, cmd:window.new, cmd:window.front
 related: hand-and-magnifier, quality-control, settings
-words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows, restart, reopen windows, Window menu, window list, switch windows, single instance, one instance
+words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows, restart, reopen windows, Window menu, window list, switch windows, single instance, one instance, held key, key repeat, Control-click, menu keys
 ---
 # The Window
 
@@ -47,3 +47,8 @@ A document window: the toolbar on top, the drawers on the left, the side panel o
 - A row that a click acts on also works from the keyboard, such as a code in the list of {check:view.barcodes} or a row of {panel:view.messages} that leads to an object: {key:Tab} comes to it, and {key:Enter} or {key:Space} does what a click does. The rows of a tree, as in {panel:view.objects}, do not.
 - An open list stays inside the window: near the right edge it moves left, and where it does not fit under its field it opens over it if there is more room there, and scrolls if it is still too long.
 - A tool's settings that do not fit into one row of the options bar go on in the next row.
+- While a menu or a field's list is open, the keys it does not use do nothing: nothing runs on the page behind it.
+- While the color picker is open, {key:Escape} closes it, and of the other keys only hot keys with Cmd or Ctrl or with a function key run.
+- Holding a hot key repeats only these commands: {cmd:view.page.previous}, {cmd:view.page.next}, {cmd:view.zoom.in}, {cmd:view.zoom.out}, {cmd:view.place.previous}, {cmd:view.place.next}, {cmd:ink.alone.next} and {cmd:ink.alone.previous}. Any other command runs once a press.
+- On Linux, Alt with the first letter of a menu's name opens that menu, from a text field too.
+- On macOS, a click with Control held on the page does what a right click does, with every tool.

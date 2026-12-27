@@ -636,17 +636,20 @@ impl Bench {
     /// what the field in use gives away runs as a chord, the rest goes to the widgets.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
         let event = seen(event);
+        let repeat = event.repeat;
         let bound = |chord| frame::bound_chord(&self.shell, chord);
-        match frame::takes_key(&self.state, &event, bound) {
-            Some((chord, key)) => frame::run_taken(
+        let taken = frame::takes_key(&self.state, &event, bound);
+        let taken = taken.or_else(|| give(&mut self.harness, event, bound));
+        if let Some((chord, key)) = taken {
+            frame::run_taken(
                 &mut self.harness,
                 &self.state,
                 &mut self.shell,
                 self.window,
                 chord,
                 &key,
-            ),
-            None => give(&mut self.harness, event),
+                repeat,
+            );
         }
         self.settle();
     }
@@ -659,7 +662,7 @@ impl Bench {
         from: Kind,
         typed: Option<Invocation>,
         chord: Chord,
-        key: &KeyEvent,
+        (key, repeat): (&KeyEvent, bool),
     ) -> bool {
         if let Some(run) = typed {
             self.shell.run(self.window, run);
@@ -673,6 +676,9 @@ impl Bench {
         let (KeyRoute::Command, Some(run)) = (windows.key(1, chord, bound), run) else {
             return false;
         };
+        if repeat && !self.shell.repeats(chord) {
+            return false;
+        }
         match windows.command(1, &run.id) {
             Route::Run(window) => {
                 self.shell.key(window, chord, key);
@@ -689,8 +695,8 @@ impl Bench {
             let TextEvent::Keyboard(key) = event else {
                 return false;
             };
-            let taken = crate::keys::of(&key);
-            taken.is_some_and(|(chord, key)| self.app_chord(from, None, chord, &key))
+            let (taken, repeat) = (crate::keys::of(&key), key.repeat);
+            taken.is_some_and(|(chord, key)| self.app_chord(from, None, chord, (&key, repeat)))
         })
     }
 
@@ -776,6 +782,7 @@ impl PanelBench<'_> {
     /// a press that closed the window comes to nobody.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
         let event = seen(event);
+        let repeat = event.repeat;
         let mut panels = self.bench.panels.iter();
         if event.state == KeyState::Up && !panels.any(|own| own.state.panel == self.panel) {
             return;
@@ -784,8 +791,9 @@ impl PanelBench<'_> {
         let own = own.expect("the panel's own window is closed");
         let shell = &mut self.bench.shell;
         let bound = |chord| frame::bound_chord(shell, chord);
-        let Some((chord, key)) = panel_window::gives_key(&own.state, &event, bound) else {
-            give(&mut own.harness, event);
+        let taken = panel_window::gives_key(&own.state, &event, bound);
+        let taken = taken.or_else(|| give(&mut own.harness, event, bound));
+        let Some((chord, key)) = taken else {
             let left = left_over(&mut own.harness);
             if self.bench.app_keys(self.kind(), left) {
                 let (bench, panel) = (&mut *self.bench, self.panel);
@@ -804,7 +812,7 @@ impl PanelBench<'_> {
             return self.settle();
         }
         let typed = panel_window::closing(&mut own.harness, &own.state, shell.session());
-        if (self.bench).app_chord(self.kind(), typed, chord, &key) {
+        if (self.bench).app_chord(self.kind(), typed, chord, (&key, repeat)) {
             let (bench, panel) = (&mut *self.bench, self.panel);
             PanelBench { bench, panel }.close();
         }
@@ -926,6 +934,7 @@ impl SettingsBench<'_> {
     /// As [`PanelBench::key_event`]; a press that closes the window has no release here.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
         let event = seen(event);
+        let repeat = event.repeat;
         let own = self.bench.settings.as_mut();
         let own = own.expect("the settings window is closed");
         let shell = &mut self.bench.shell;
@@ -937,8 +946,9 @@ impl SettingsBench<'_> {
             return self.settle();
         }
         let bound = |chord| frame::bound_chord(shell, chord);
-        let Some((chord, key)) = settings_window::gives_key(&own.state, &event, bound) else {
-            give(&mut own.harness, event);
+        let taken = settings_window::gives_key(&own.state, &event, bound);
+        let taken = taken.or_else(|| give(&mut own.harness, event, bound));
+        let Some((chord, key)) = taken else {
             let left = left_over(&mut own.harness);
             if self.bench.app_keys(Kind::App(AppWindow::Settings), left) {
                 SettingsBench { bench: self.bench }.close();
@@ -957,7 +967,7 @@ impl SettingsBench<'_> {
         }
         let typed = settings_window::closing(&mut own.harness, &own.state);
         let from = Kind::App(AppWindow::Settings);
-        if self.bench.app_chord(from, typed, chord, &key) {
+        if self.bench.app_chord(from, typed, chord, (&key, repeat)) {
             SettingsBench { bench: self.bench }.close();
         }
         self.settle();
@@ -1031,12 +1041,20 @@ pub(crate) fn seen(mut event: KeyboardEvent) -> KeyboardEvent {
     event
 }
 
-/// A key no field gave away, by the application's road (`app.rs`, `window_event`): a chord types
-/// nothing in a text field, the rest goes to the widgets.
-fn give<R: Widget>(harness: &mut TestHarness<R>, event: KeyboardEvent) {
-    if !(crate::keys::types_nothing(&event) && crate::keys::in_text(harness.render_root())) {
-        harness.process_text_event(TextEvent::Keyboard(event));
+/// A key no field in use gave away, by the application's road (`app.rs`, `window_event`): what of it
+/// in a text field is a chord to run ([`frame::not_typed`]); the rest goes to the widgets.
+fn give<R: Widget>(
+    harness: &mut TestHarness<R>,
+    event: KeyboardEvent,
+    bound: impl Fn(Chord) -> bool,
+) -> Option<(Chord, KeyEvent)> {
+    if let Some(chord) = frame::not_typed(&event, bound)
+        && crate::keys::in_text(harness.render_root())
+    {
+        return chord;
     }
+    harness.process_text_event(TextEvent::Keyboard(event));
+    None
 }
 
 /// The events no widget of the window took.

@@ -41,7 +41,7 @@ use crate::panels::WRONG_ICON;
 use crate::registry::{Command, CommandId, NoOutput, Spec};
 use crate::remarks::{self, REMARKS_TITLE};
 use crate::session::thumbnails::Signs;
-use crate::view::{DrawState, View, apply};
+use crate::view::{View, apply};
 use crate::{
     Content, Error, Icon, Invocation, Mark, Overlay, PageRect, Registrar, RunContext, Shape, Space,
     Style, Text, TextKey,
@@ -225,8 +225,8 @@ pub(crate) struct Omitted {
     met: Vec<usize>,
     /// The inks of the page the picture lacks ([`colorless`]).
     inks: Vec<String>,
-    /// Whether the window draws ([`DrawState::Drawing`]): a call in flight may still bring a
-    /// record of the part shown.
+    /// Whether the window draws what it shows ([`View::drawing`]): a call in flight may still bring
+    /// a record of the part shown.
     drawing: bool,
     /// The row open in the window, when it is of what it shows, its turn's place among how many, and
     /// whether there are more.
@@ -630,7 +630,7 @@ impl Session {
             notes,
             met,
             inks,
-            drawing: *view.state() == DrawState::Drawing,
+            drawing: view.drawing(),
             open,
             kept,
             shown: view.omitted.clone(),

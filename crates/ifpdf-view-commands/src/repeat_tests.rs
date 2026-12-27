@@ -1086,9 +1086,10 @@ fn above_and_below_only() {
     let near = stage.iter().zip(should).all(|(a, b)| (a - b).abs() < 1e-9);
     assert!(near, "{stage:?}");
     let view = bench.view();
-    // The window's height holds 1.5 frames; its width the frame.
+    // The window's height holds 1.5 frames, by a whole ppi; its width the frame.
     let scale = view.scale();
-    let fits = (scale * 1.5 * high - 320.0).abs() < 1e-6 && scale * (right - left) <= 480.0;
+    let fits = (scale - super::whole(320.0 / (1.5 * high), 1.0)).abs() < 1e-9
+        && scale * (right - left) <= 480.0;
     assert!(fits, "{scale}");
     let middle = [f64::midpoint(left, right), f64::midpoint(top, bottom)];
     let at = view.area_point(middle).expect("a page");

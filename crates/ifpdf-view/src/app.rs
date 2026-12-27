@@ -23,7 +23,9 @@ use ifpdf_view_commands::jobs::Wake;
 use ifpdf_view_commands::reopen::{Again, Reopen, WindowPlace};
 use ifpdf_view_commands::timing::Parts;
 use ifpdf_view_commands::updates::UpdateState;
-use ifpdf_view_commands::{AppWindow, Chord, Hands, Invocation, Key, Mods, TextKey, WindowRequest};
+use ifpdf_view_commands::{
+    AppWindow, Chord, Hands, Invocation, Key, Mods, PointerKind, TextKey, WindowRequest,
+};
 use ifpdf_view_drawing::EngineRender;
 use imaging_wgpu::wgpu;
 use masonry::app::RenderRootSignal;
@@ -38,7 +40,9 @@ use masonry_winit::winit::application::ApplicationHandler;
 #[cfg(target_os = "linux")]
 use masonry_winit::winit::dpi::PhysicalSize;
 use masonry_winit::winit::dpi::{LogicalSize, Position};
-use masonry_winit::winit::event::{DeviceEvent, DeviceId, KeyEvent, StartCause, WindowEvent};
+use masonry_winit::winit::event::{
+    DeviceEvent, DeviceId, KeyEvent, MouseButton, StartCause, WindowEvent,
+};
 #[cfg(target_os = "linux")]
 use masonry_winit::winit::event_loop::AsyncRequestSerial;
 use masonry_winit::winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -49,6 +53,8 @@ use masonry_winit::winit::window::{
 
 use crate::frame::{self, Focus};
 use crate::menu::Platform;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::menu::layer::Called;
 use crate::question::{Held, Question};
 use crate::renderer::{DrawnBy, WindowRenderer, no_picture, past_the_toolkit};
 use crate::shell::groups::{Came, Group};
@@ -77,14 +83,22 @@ pub(crate) enum Signal {
     /// are taken (`copies`). Dropped unanswered, it says they are not.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     Given(crate::copies::Request, std::sync::mpsc::Sender<bool>),
-    /// A native menu's item was chosen: its id in the menus' core.
+    /// A native menu's item was called: its id in the menus' core, and by what.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    Menu(String),
+    Menu(String, Called),
     /// A click in the Edit menu, for the text field with the focus.
     #[cfg(target_os = "macos")]
     Edit(crate::keys::Edit),
-    /// A chord taken from the field in use before Masonry saw its key (`Driver::takes_key`).
-    Key(ifpdf_view_commands::Chord, ifpdf_view_commands::KeyEvent),
+    /// A chord taken from the field in use before Masonry saw its key (`Driver::takes_key`), and
+    /// whether the key is held.
+    Key(
+        ifpdf_view_commands::Chord,
+        ifpdf_view_commands::KeyEvent,
+        bool,
+    ),
+    /// A side button of the mouse was let go in a document window: Previous View, `back`, or Next
+    /// View.
+    SideButton { back: bool },
     /// A key the Settings window's page of the keys took the same way.
     Heard(crate::settings_window::Heard),
     /// Whether the keys of the window go to a text field (`Application::in_text`).
@@ -365,9 +379,9 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     {
         let proxy = Mutex::new(proxy.clone());
         let cell = cell.clone();
-        crate::menu::layer::install_events(move |item| {
+        crate::menu::layer::install_events(move |item, called| {
             if let (Ok(proxy), Ok(window)) = (proxy.lock(), cell.lock()) {
-                send(&proxy, *window, Signal::Menu(item));
+                send(&proxy, *window, Signal::Menu(item, called));
             }
         });
     }
@@ -958,13 +972,18 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         }
         match event {
             // A Mac's pressure trackpad sends the pressure among the moves; nothing here reads it.
-            WindowEvent::CursorMoved { .. } | WindowEvent::TouchpadPressure { .. } => {}
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::TouchpadPressure { .. } => {}
             WindowEvent::RedrawRequested => {
                 self.owed_round(event_loop, Turn::Redraw(handle.into()));
             }
             _ => self.owed_round(event_loop, Turn::Event),
         }
-        self.driver.moving = matches!(event, WindowEvent::CursorMoved { .. });
+        self.driver.moving = matches!(
+            event,
+            WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. }
+        );
         let redraw = matches!(event, WindowEvent::RedrawRequested);
         let focused = matches!(event, WindowEvent::Focused(true));
         let look = match &event {
@@ -987,6 +1006,22 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             && let Some((_, window)) = self.driver.session_window(handle)
         {
             self.driver.shell.seen(window, seen);
+        }
+        // The side buttons are no press on what is under the pointer: the toolkit never gets them.
+        // They act at the release, as Windows' own.
+        if let WindowEvent::MouseInput {
+            button: button @ (MouseButton::Back | MouseButton::Forward),
+            state,
+            ..
+        } = &event
+        {
+            if !state.is_pressed()
+                && let Some((id, _)) = self.driver.session_window(handle)
+            {
+                let back = *button == MouseButton::Back;
+                self.signal(event_loop, id, Signal::SideButton { back });
+            }
+            return;
         }
         // The hands on the window: a press before its widgets see it, for what it runs
         // polls; what else there is after they have.
@@ -1074,9 +1109,17 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                     .handle_user_event(event_loop, event, &mut self.driver);
                 return;
             }
-            // A chord nobody took types nothing in a field: the text area would type
-            // its letter.
-            if crate::keys::types_nothing(&pressed) && self.in_text(event_loop, handle) {
+            // A chord nobody took runs from any text field or types nothing there:
+            // the text area would type its letter.
+            let bound = |chord| frame::bound_chord(&self.driver.shell, chord);
+            if let Some(chord) = frame::not_typed(&pressed, bound)
+                && self.in_text(event_loop, handle)
+            {
+                if let Some((chord, key)) = chord
+                    && let Some(&id) = self.driver.handles.get(&handle)
+                {
+                    self.signal(event_loop, id, Signal::Key(chord, key, pressed.repeat));
+                }
                 return;
             }
         }
@@ -1263,6 +1306,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             self.state.next_timer_wakeup(),
             self.driver.wake_at,
             self.driver.shell.owes().map(|since| since + OWED),
+            self.driver.shell.hover_due(),
         ];
         let wakeup = wakes.into_iter().flatten().min();
         #[cfg(target_os = "windows")]
@@ -1287,8 +1331,10 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             self.driver.wake_at = None;
             send(&self.driver.proxy, self.main, Signal::Wake);
         }
-        // A round owed that no redraw made.
-        if (self.driver.shell.owes()).is_some_and(|since| since + OWED <= now) {
+        // A round owed that no redraw made, or the last hover, whose time has come.
+        let owed = self.driver.shell.owes().map(|since| since + OWED);
+        let due = owed.into_iter().chain(self.driver.shell.hover_due()).min();
+        if due.is_some_and(|due| due <= now) {
             send(&self.driver.proxy, self.main, Signal::Wake);
         }
         self.state
@@ -1409,7 +1455,8 @@ struct Driver {
     /// When the loop wakes for the Timing Log drawer's stale content and the log
     /// window's next read.
     wake_at: Option<Instant>,
-    /// The window's event handled now is a move of the pointer: its round may wait.
+    /// The window's event handled now is a move of the pointer or a turn of the wheel: its round may
+    /// wait.
     moving: bool,
     /// The answer to the last [`Signal::InText`].
     in_text: bool,
@@ -1745,6 +1792,7 @@ impl Driver {
 
     /// Every window refreshed after a round.
     fn refresh(&mut self, ctx: &mut DriverCtx<'_>) {
+        self.shell.refreshing(Instant::now());
         // every text a widget shows this round resolves in the stored language.
         crate::content::set_language(self.shell.session().language());
         // A scroll or a zoom moves the page under a resting pointer: the aim is asked each round.
@@ -2198,6 +2246,12 @@ impl Driver {
         }
     }
 
+    /// Whether a document window's menu or list is open, which has all keys ([`frame::lists`]).
+    fn lists(&self, id: WindowId, ctx: &mut DriverCtx<'_>) -> bool {
+        let state = self.frames.get(&id);
+        state.is_some_and(|state| frame::lists(ctx.render_root(id), state))
+    }
+
     /// The signal of a key the window's field in use gives away before Masonry sees it, if it does.
     fn takes_key(
         &self,
@@ -2223,7 +2277,7 @@ impl Driver {
                 .filter(|(chord, _)| self.kinds.help_step(id, *chord).is_some())?,
             Fields::Nobody => return None,
         };
-        Some((id, Signal::Key(chord, key)))
+        Some((id, Signal::Key(chord, key, event.repeat)))
     }
 
     /// Reads the display of window `id` by [`look`]: described anew also after a focus on a system
@@ -3183,18 +3237,20 @@ impl Driver {
             }
             return;
         }
+        let repeat = key.repeat;
         let Some((chord, key)) = crate::keys::of(key) else {
             return;
         };
-        self.app_chord(id, chord, &key, ctx);
+        self.app_chord(id, chord, (&key, repeat), ctx);
     }
 
     /// [`Self::app_key`] by its chord: also the one a field in use gave away ([`Self::takes_key`]).
+    /// Of a held key, `repeat`, only a command that steps runs.
     fn app_chord(
         &mut self,
         id: WindowId,
         chord: Chord,
-        key: &ifpdf_view_commands::KeyEvent,
+        (key, repeat): (&ifpdf_view_commands::KeyEvent, bool),
         ctx: &mut DriverCtx<'_>,
     ) {
         let shell = &self.shell;
@@ -3202,6 +3258,7 @@ impl Driver {
             .kinds
             .key(id, chord, |chord| frame::bound_chord(shell, chord))
         {
+            KeyRoute::Command if repeat && !shell.repeats(chord) => {}
             KeyRoute::Command => {
                 let run = self.shell.session().shortcuts().run_of(chord);
                 let Some(command) = run.map(|run| run.id.clone()) else {
@@ -3606,9 +3663,10 @@ impl Driver {
         }
     }
 
-    /// Gives the shell an input of the window `id`. True: it was a move, and the round after it waits
-    /// ([`Shell::due`]), the redraw asked here; the moves come many to a frame, and a round for each
-    /// would leave the frames no time.
+    /// Gives the shell an input of the window `id`. True: it was a move or a turn of the wheel, and
+    /// the round after it waits ([`Shell::due`]), the redraw asked here, or a hover's refresh does
+    /// ([`Shell::hovered`]); the moves come many to a frame, and a round for each would leave the
+    /// frames no time.
     fn give(
         &mut self,
         id: WindowId,
@@ -3617,7 +3675,9 @@ impl Driver {
         input: Input,
     ) -> bool {
         let moves = match &input {
-            Input::Pointer(event) => event.kind == ifpdf_view_commands::PointerKind::Move,
+            Input::Pointer(event) => {
+                matches!(event.kind, PointerKind::Move | PointerKind::Wheel { .. })
+            }
             Input::Navigate(_) => true,
             _ => false,
         };
@@ -3628,11 +3688,11 @@ impl Driver {
         }
         let within = ctx.window(id).handle().id().into();
         self.shell.moved(within, window, input);
-        let waits = self.shell.owes().is_some();
-        if waits {
-            ctx.window(id).handle().request_redraw();
+        if self.shell.owes().is_none() {
+            return !self.shell.hovered(Instant::now());
         }
-        waits
+        ctx.window(id).handle().request_redraw();
+        true
     }
 }
 
@@ -3915,13 +3975,14 @@ impl AppDriver for Driver {
                         self.shell.run(window, invocation);
                     }
                 }
-                Signal::Key(chord, key) => match self.kinds.fields(id) {
+                Signal::Key(chord, key, repeat) => match self.kinds.fields(id) {
                     Fields::Document => {
                         if let (Some(&window), Some(state)) =
                             (self.windows.get(&id), self.frames.get(&id))
                         {
                             let root = ctx.render_root(id);
-                            frame::run_taken(root, state, &mut self.shell, window, chord, &key);
+                            let shell = &mut self.shell;
+                            frame::run_taken(root, state, shell, window, chord, &key, repeat);
                         }
                     }
                     Fields::Panel | Fields::Settings => {
@@ -3932,18 +3993,27 @@ impl AppDriver for Driver {
                         } else {
                             // The edit first, as the document window's field.
                             self.take_typed(id, ctx);
-                            self.app_chord(id, chord, &key, ctx);
+                            self.app_chord(id, chord, (&key, repeat), ctx);
                         }
                     }
-                    // Never `app_chord`: the document's zoom has the same chords.
-                    Fields::Help => {
-                        let step = self.kinds.help_step(id, chord);
-                        let run = (self.helps.get(&id).zip(step))
-                            .and_then(|(state, step)| crate::help_window::ask_size(state, step));
-                        self.run_asked(id, run, ctx);
-                    }
-                    Fields::Nobody => {}
+                    Fields::Help => match self.kinds.help_step(id, chord) {
+                        // Never `app_chord`: the document's zoom has the same chords.
+                        Some(step) => {
+                            let run = (self.helps.get(&id))
+                                .and_then(|state| crate::help_window::ask_size(state, step));
+                            self.run_asked(id, run, ctx);
+                        }
+                        None => self.app_chord(id, chord, (&key, repeat), ctx),
+                    },
+                    Fields::Nobody => self.app_chord(id, chord, (&key, repeat), ctx),
                 },
+                Signal::SideButton { back } => {
+                    if !self.lists(id, ctx)
+                        && let Some(&window) = self.windows.get(&id)
+                    {
+                        self.shell.side_button(window, back);
+                    }
+                }
                 Signal::Heard(heard) => {
                     let run = self.settings.get_mut(&id).and_then(|state| {
                         crate::settings_window::heard(ctx.render_root(id), state, heard)
@@ -3959,7 +4029,11 @@ impl AppDriver for Driver {
                 }
 
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
-                Signal::Menu(item) => match self.menus.resolve(&item) {
+                Signal::Menu(item, called) => match self.menus.resolve(&item) {
+                    // Resolved all the same: the system has turned the item's check.
+                    Some(_) if called != Called::Choice && self.lists(id, ctx) => {}
+                    // The system calls the item for each repeat of a held key, too.
+                    Some((_, run)) if called == Called::Held && !self.shell.steps(&run.id) => {}
                     Some((window, run)) if self.windows.contains_key(&id) => {
                         self.shell.menu(window, run);
                     }

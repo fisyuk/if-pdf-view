@@ -90,6 +90,31 @@ fn a_chosen_set_acts_in_every_window() {
         bench.key_event(event);
     }
     assert_eq!(bench.ran(), [alone(3).run()], "held");
+
+    // Of the commands only the steps run at a repeat; a key no command has is the tool's, whose pan
+    // goes on.
+    let hold = |bench: &mut Bench, chord: &str| -> Vec<String> {
+        let [down, up] = chord_strokes(read(chord));
+        let held = KeyboardEvent {
+            repeat: true,
+            ..down.clone()
+        };
+        for event in [down, held.clone(), held, up] {
+            bench.key_event(event);
+        }
+        bench.ran().into_iter().map(|run| run.id).collect()
+    };
+    assert_eq!(hold(&mut bench, "Primary+Shift+M"), ["view.mirror"]);
+    assert_eq!(hold(&mut bench, "PageDown"), ["view.page.next"; 3]);
+    hold(&mut bench, "H");
+    assert_eq!(hold(&mut bench, "Right"), ["view.pan"; 3]);
+    let field = bench.harness.get_widget(crate::frame::ZOOM).inner().area();
+    assert!(bench.harness.render_root().focus_on(Some(field)));
+    assert_eq!(
+        hold(&mut bench, "Primary+Shift+M"),
+        ["view.mirror"],
+        "a field"
+    );
 }
 
 /// The chords of the menus of `platform`, with the title each stands by.

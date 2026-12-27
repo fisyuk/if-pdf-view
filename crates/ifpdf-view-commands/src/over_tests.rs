@@ -2150,12 +2150,13 @@ fn the_check_comes_in_its_order() {
         (bench.registrar.guest_module(Arc::new(trial.maker()))).unwrap();
         bench.registrar.give_points(&mut bench.session).unwrap();
         let w = bench.window;
-        // The view stands under `L`, 144 ppi, and shows a part of the page, a ring around it.
+        // The view stands under `L`, 144 ppi, and shows a part of the page, a ring around it. Fit is
+        // over 36 ppi, half of 100 %, or `L` were 100 %: 440 / 842 of 72 ppi is 37.
         let checked = 100;
         bench.run("meter.ppi", json!({ "ppi": checked }));
         let store = TileStore::open(&folder.0.join("tiles"), 1 << 30).unwrap();
         (bench.session).set_tile_cache(TileCache::new(1 << 30, Some(store)));
-        bench.session.set_area(w, 430.0, 430.0, 1.0);
+        bench.session.set_area(w, 440.0, 440.0, 1.0);
         bench.run("view.zoom.set", json!({ "scale": 1.9 }));
         bench.drain(&stub);
         let (low, high) = Session::level_ppis(bench.view()).expect("levels");

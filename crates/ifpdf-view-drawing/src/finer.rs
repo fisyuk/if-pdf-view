@@ -5,7 +5,9 @@
 //! window's 2 or 4 and the finer tiles are of k 1, it is the own tile, byte for byte: the engine
 //! averages the same samples. Lines of width 0, and those thinner than a pixel with `/SA true`,
 //! aside: the own tile has them a pixel wide (`Options::output_pixel`), the finer tiles a pixel of
-//! their own, so here they stay gray until the own tile comes.
+//! their own, so here they stay gray until the own tile comes. So do the straight horizontal
+//! and vertical lines of any width with `/SA true`: the own tile has them on its whole pixels, the
+//! finer tiles on theirs.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};

@@ -1377,6 +1377,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     })?;
     r.command(OnInks::<NoInkSettings> {
         spec: Spec::new(INK_ALONE_NEXT)
+            .repeats()
             .menu(MenuPlace::new(MenuId::View, 5, 0))
             .chord(bare(Key::Period)),
         act: |_, _, inks, _| {
@@ -1387,6 +1388,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     })?;
     r.command(OnInks::<NoInkSettings> {
         spec: Spec::new(INK_ALONE_PREVIOUS)
+            .repeats()
             .menu(MenuPlace::new(MenuId::View, 5, 0))
             .chord(bare(Key::Comma)),
         act: |_, _, inks, _| {

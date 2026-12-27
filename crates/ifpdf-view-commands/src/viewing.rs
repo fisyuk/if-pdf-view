@@ -232,6 +232,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(ReloadFile)?;
     r.command(Act::<NoSettings> {
         spec: Spec::new(PAGE_PREVIOUS)
+            .repeats()
             .menu(MenuPlace::new(MenuId::Document, 0, 0))
             .chord(key(Key::PageUp))
             .toolbar(bar(8).apart(), PREVIOUS_ICON),
@@ -239,6 +240,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     })?;
     r.command(Act::<NoSettings> {
         spec: Spec::new(PAGE_NEXT)
+            .repeats()
             .menu(MenuPlace::new(MenuId::Document, 0, 1))
             .chord(key(Key::PageDown))
             .toolbar(bar(9), NEXT_ICON),
@@ -281,6 +283,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     })?;
     r.command(Checked::<FactorSettings> {
         spec: Spec::new(ZOOM_IN)
+            .repeats()
             .menu(MenuPlace::new(MenuId::View, 1, 0))
             .chord(primary(Key::Equal))
             .toolbar(bar(7), ZOOM_IN_ICON),
@@ -289,6 +292,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     })?;
     r.command(Checked::<FactorSettings> {
         spec: Spec::new(ZOOM_OUT)
+            .repeats()
             .menu(MenuPlace::new(MenuId::View, 1, 1))
             .chord(primary(Key::Minus))
             .toolbar(bar(5), ZOOM_OUT_ICON),
@@ -297,6 +301,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     })?;
     r.command(Act::<NoSettings> {
         spec: Spec::new(PLACE_PREVIOUS)
+            .repeats()
             .menu(MenuPlace::new(MenuId::View, 1, 2))
             .chord(primary(Key::BracketLeft))
             .also(Chord::new(Mods::ALT, Key::Left), json!({})),
@@ -304,6 +309,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     })?;
     r.command(Act::<NoSettings> {
         spec: Spec::new(PLACE_NEXT)
+            .repeats()
             .menu(MenuPlace::new(MenuId::View, 1, 3))
             .chord(primary(Key::BracketRight))
             .also(Chord::new(Mods::ALT, Key::Right), json!({})),
