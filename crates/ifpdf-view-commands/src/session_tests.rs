@@ -2,7 +2,7 @@
 //! the crate, since the openings' part applies finished jobs by the session's own function.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 #[cfg(unix)]
 use super::FilePermission;
 use super::{Kind, Opened, Session, WindowId};
+use crate::folder_tests::Folder;
 use crate::info::InfoState;
 use crate::jobs::{JobStop, Jobs};
 use crate::navigator::NAVIGATOR;
@@ -65,112 +66,6 @@ fn assembled(objects: &[String]) -> Vec<u8> {
         format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
     );
     out
-}
-
-/// A temporary folder of the test, removed when its last handle is dropped: a bench that
-/// writes to a store in it holds one as its last field, so the folder outlives the store's
-/// writer whatever the test binds.
-#[derive(Clone)]
-struct Folder(
-    PathBuf,
-    #[allow(
-        dead_code,
-        reason = "held for its drop: the last handle removes the folder"
-    )]
-    Arc<Removal>,
-);
-
-/// The removal of a test's folder, at the drop of its last handle.
-struct Removal(PathBuf);
-
-impl Drop for Removal {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The live processes' ids by the system's list; `None` where it cannot be read.
-fn live_processes() -> Option<HashSet<u32>> {
-    #[cfg(windows)]
-    let (program, args) = ("tasklist", ["/fo", "csv", "/nh"]);
-    #[cfg(not(windows))]
-    let (program, args) = ("ps", ["-A", "-o", "pid="]);
-    let out = std::process::Command::new(program)
-        .args(args)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let field = |line: &str| -> Option<u32> {
-        if cfg!(windows) {
-            line.split(',').nth(1)?.trim_matches('"').parse().ok()
-        } else {
-            line.trim().parse().ok()
-        }
-    };
-    Some(text.lines().filter_map(field).collect())
-}
-
-/// Once a run: removes the folders `ifpdf-view-<name>-<process>` that earlier runs left, of
-/// processes no longer alive. A name ending in digits before the process
-/// (a time stamp's) is not taken for a test's.
-fn sweep_folders() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let (Some(live), Ok(entries)) = (live_processes(), std::fs::read_dir(std::env::temp_dir()))
-        else {
-            return;
-        };
-        let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(rest) = name
-                .to_str()
-                .and_then(|name| name.strip_prefix("ifpdf-view-"))
-            else {
-                continue;
-            };
-            let Some((before, process)) = rest.rsplit_once('-') else {
-                continue;
-            };
-            let before = before.rsplit('-').next().unwrap_or(before);
-            if !digits(process) || process.len() > 10 || process.starts_with('0') || digits(before)
-            {
-                continue;
-            }
-            let Ok(process) = process.parse::<u32>() else {
-                continue;
-            };
-            if process != std::process::id()
-                && !live.contains(&process)
-                && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-    });
-}
-
-impl Folder {
-    fn new(name: &str) -> Folder {
-        sweep_folders();
-        let path = Folder::path(name);
-        std::fs::create_dir_all(&path).expect("the folder is made");
-        Folder(path.clone(), Arc::new(Removal(path)))
-    }
-
-    /// The path of the folder `name` of this process.
-    fn path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("ifpdf-view-{name}-{}", std::process::id()))
-    }
-
-    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.0.join(name);
-        std::fs::write(&path, bytes).expect("the file is written");
-        path
-    }
 }
 
 /// A call of `plates` the stub records.
@@ -250,7 +145,7 @@ thread_local! {
 
 impl Stub {
     fn new(size: [f64; 2], gated: bool) -> Arc<Stub> {
-        let stub = Arc::new(Stub {
+        Stub::known(Stub {
             size,
             boxes: STUB_BOXES,
             gated,
@@ -262,7 +157,13 @@ impl Stub {
             calls: Mutex::new(Vec::new()),
             numbers: Mutex::new(std::collections::HashMap::new()),
             composed: Mutex::new(Vec::new()),
-        });
+        })
+    }
+
+    /// `stub`, its gates opened by [`Bench::drop`]. A stub taken out of its `Arc` and changed is
+    /// another to [`MADE`]: it comes here again.
+    fn known(stub: Stub) -> Arc<Stub> {
+        let stub = Arc::new(stub);
         MADE.with(|made| made.borrow_mut().push(Arc::downgrade(&stub)));
         stub
     }
@@ -287,7 +188,7 @@ impl Stub {
 
 
     fn inks() -> Arc<Stub> {
-        Arc::new(Stub {
+        Stub::known(Stub {
             numbered: false,
             ..Arc::into_inner(Stub::new(A4, false)).unwrap()
         })
@@ -628,10 +529,10 @@ impl Bench {
         );
     }
 
-    /// Opens the gate of the stub's call `index`, shut, waits until its job's result is sent and
-    /// polls once: the result is applied or dropped. It waits for that job's own result, the next
-    /// one its worker sends; a result of any other job does not end the wait.
-    fn release(&mut self, stub: &Stub, index: usize) {
+    /// Opens the gate of the stub's call `index`, shut, and waits until its job's result is sent.
+    /// It waits for that job's own result, the next one its worker sends; a result of any other
+    /// job does not end the wait. No poll: no poll brings what it waits for.
+    fn returned(&self, stub: &Stub, index: usize) {
         let worker = stub.worker(index);
         let sent = |bench: &Bench| bench.sent.lock().unwrap().get(&worker).copied();
         let before = sent(self);
@@ -641,7 +542,25 @@ impl Bench {
             start.check("the job returns");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// [`Bench::returned`], then one poll: the result is applied or dropped.
+    fn release(&mut self, stub: &Stub, index: usize) {
+        self.returned(stub, index);
         self.session.poll(&self.jobs);
+    }
+
+    /// Opens the composites' gates until every job given has told: its result is sent, the wake
+    /// counted. That is the end, for a job is given by a poll or a command alone, and none runs
+    /// here; a wake of an earlier job, counted late, does not end the wait. No plates call may be
+    /// held at its gate.
+    fn all_sent(&self, stub: &Stub) {
+        let start = crate::hang_tests::start();
+        while (self.woken.load(Ordering::SeqCst) as u64) < self.jobs.given() {
+            stub.open_composites();
+            start.check("every job given tells");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn run(&mut self, id: &str, settings: Value) {
@@ -668,7 +587,8 @@ impl Bench {
         self.view().message().map(|error| error.code)
     }
 
-    /// Polls until no job runs, opening every gate of `stub` on the way.
+    /// Polls until no job runs, opening every gate of `stub` on the way. The guard alone: its end is
+    /// the idleness that `Wait::polled` fails at.
     fn drain(&mut self, stub: &Stub) {
         let start = crate::hang_tests::start();
         loop {
@@ -3306,7 +3226,7 @@ fn release_until(
     ppi: Option<u32>,
     stop: impl Fn(&Stub, usize) -> bool,
 ) -> usize {
-    let start = crate::hang_tests::start();
+    let mut start = crate::hang_tests::start();
     let from = stub.calls();
     let mut index = from.saturating_sub(8);
     loop {
@@ -3322,7 +3242,7 @@ fn release_until(
             index += 1;
         }
         index = calls.saturating_sub(8).max(index.min(calls));
-        start.check("the call comes");
+        start.polled(&bench.session, "the call comes");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -3651,13 +3571,7 @@ fn the_probe_goes_on_across_needs() {
         "the probe's first call, one block"
     );
     // Its result comes after the pan: the old need asks nothing more.
-    let before = bench.woken.load(Ordering::SeqCst);
-    stub.open(first);
-    let start = crate::hang_tests::start();
-    while bench.woken.load(Ordering::SeqCst) == before {
-        start.check("the job returns");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    bench.returned(&stub, first);
     bench.run("view.pan", json!({ "dx": 1500.0 }));
     bench.poll_until(|_| stub.calls() == first + 2);
     let held = bench.view().in_flight.clone().expect("the pan's need");
@@ -4343,7 +4257,7 @@ fn the_screen_comes_before_the_margin() {
         let mut calls = Vec::new();
         let mut index = stub.calls();
         loop {
-            // Asked, or idle at two polls in a row with none.
+            // Asked, or idle at two polls in a row with none: the end `Wait::polled` would fail at.
             let start = crate::hang_tests::start();
             let mut idle = 0;
             while stub.calls() == index && idle < 2 {
@@ -4741,13 +4655,7 @@ fn composites_follow_the_view() {
         "the first job alone runs"
     );
     // The first job ends, its result not yet applied.
-    let woken = bench.woken.load(Ordering::SeqCst);
-    let start = crate::hang_tests::start();
-    while bench.woken.load(Ordering::SeqCst) == woken {
-        stub.open_composites();
-        start.check("the first job ends");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    bench.all_sent(&stub);
     let job: Vec<(u32, u32)> = stub
         .composed_keys(composed)
         .into_iter()
@@ -4858,13 +4766,7 @@ fn no_image_for_a_left_need() {
         "the view left the need"
     );
     // The last job ends before the next poll, which applies it with the left need held.
-    let woken = bench.woken.load(Ordering::SeqCst);
-    let start = crate::hang_tests::start();
-    while bench.woken.load(Ordering::SeqCst) == woken {
-        stub.open_composites();
-        start.check("the last job ends");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    bench.all_sent(&stub);
     for _ in 0..20 {
         bench.session.poll(&bench.jobs);
     }
@@ -5190,11 +5092,14 @@ fn the_timing_log_tells_what_held_a_need() {
         (region.x, region.y, region.width, region.height) == (0, 0, raster.0, raster.1)
     };
     let ground = release_in_turn(&mut bench, &stub, stub.calls(), whole);
-    let held = Instant::now();
     bench.run("view.zoom.set", json!({ "scale": 2.0 }));
-    for _ in 0..5 {
-        bench.session.poll(&bench.jobs);
+    bench.session.poll(&bench.jobs);
+    // The log counts from the first skip, in the poll above: read after it, the time told is the
+    // longer one whatever the machine does.
+    let held = Instant::now();
+    for _ in 0..4 {
         std::thread::sleep(Duration::from_millis(10));
+        bench.session.poll(&bench.jobs);
     }
     let waited = held.elapsed().as_secs_f64() * 1000.0;
     bench.release(&stub, ground);
@@ -5220,9 +5125,10 @@ fn the_timing_log_tells_what_held_a_need() {
         .find(|e| e.name == "job" && e.text("kind") == Some("plates"))
         .and_then(|e| e.int("id"))
         .unwrap();
-    let panned = Instant::now();
     bench.run("view.pan", json!({ "dx": 800.0 + f64::from(TILE_SIDE) }));
     bench.poll_until(|_| stub.canceled(gated));
+    // The log counts from the stop, which is over: the time told is the longer one.
+    let panned = Instant::now();
     std::thread::sleep(Duration::from_millis(20));
     let held = panned.elapsed().as_secs_f64() * 1000.0;
     bench.release(&stub, gated);
@@ -5269,14 +5175,8 @@ fn the_logs_time_never_goes_back_over_one_polls_results() {
     });
     let from = log(&bench).len();
     // Both end before the next poll takes them.
-    let woken = bench.woken.load(Ordering::SeqCst);
     stub.composites_gated.store(false, Ordering::SeqCst);
-    stub.open_composites();
-    let start = crate::hang_tests::start();
-    while bench.woken.load(Ordering::SeqCst) < woken + 2 {
-        start.check("both jobs end");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    bench.all_sent(&stub);
     bench.session.poll(&bench.jobs);
     let events = log(&bench);
     let taken = &events[from..];
@@ -5452,7 +5352,7 @@ fn frames_show_milestones_met_before_they_began() {
     let a = action_a(&bench, "view.zoom.set");
     bench.poll_until(|_| stub.calls() > first);
     // The poll that meets `screen`, bracketed by two instants around P.
-    let started = crate::hang_tests::start();
+    let mut started = crate::hang_tests::start();
     let (before, after) = loop {
         stub.open_all();
         let before = Instant::now();
@@ -5461,7 +5361,7 @@ fn frames_show_milestones_met_before_they_began() {
         if named(&bench, a, "screen").is_some() {
             break (before, after);
         }
-        started.check("screen is met");
+        started.polled(&bench.session, "screen is met");
         std::thread::sleep(Duration::from_millis(1));
     };
     let tick = Duration::from_micros(10);
@@ -6299,6 +6199,7 @@ fn a_piece_choice_redraws_the_window() {
     bench.run("app.piece", json!({ "size": "256" }));
     stub.open(stale);
     let number = u8::try_from(stale + 1).unwrap();
+    // The guard alone: no poll, the tiles land by the job's own thread.
     let start = crate::hang_tests::start();
     let keys = loop {
         let keys: Vec<TileKey> = stub
@@ -6766,10 +6667,13 @@ fn the_debug_readouts() {
     let a = action_a(&bench, "view.zoom.set");
     bench.poll_until(|_| stub.calls() > first);
     bench.release(&stub, first);
-    let start = crate::hang_tests::start();
+    let mut start = crate::hang_tests::start();
     while engine_calls(&bench, a) == 0 {
-        start.check("the call's job.end");
         bench.session.poll(&bench.jobs);
+        if engine_calls(&bench, a) > 0 {
+            break;
+        }
+        start.polled(&bench.session, "the call's job.end");
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(ended(&bench, a), None, "the zoom still draws");
@@ -7812,7 +7716,7 @@ fn assert_small(bench: &Bench, whole: Option<&Arc<ViewImage>>, at: &str) {
 /// navigator.
 fn small_bench(folder: &str, pdf: &[u8]) -> (Bench, Arc<Stub>, Folder) {
     let folder = Folder::new(folder);
-    let stub = Arc::new(Stub {
+    let stub = Stub::known(Stub {
         numbered: false,
         ..Arc::into_inner(Stub::new(A4, true)).unwrap()
     });
@@ -7860,6 +7764,7 @@ fn the_small_picture_asks_nothing() {
         }
         asked.push(calls(&stub, asked[0].len()));
         bench.session.go_to_page(bench.window, |page, _| page + 1);
+        // The guard alone: the end is the idleness that `Wait::polled` fails at.
         let start = crate::hang_tests::start();
         let mut next = stub.calls();
         loop {
@@ -8028,6 +7933,7 @@ fn the_small_picture_rests_while_hidden() {
         bench.run("ink.visible", json!({ "ink": "Cyan", "on": on }));
         on = !on;
         // Each state from the change to the drawn view.
+        // The guard alone: the end is the idleness that `Wait::polled` fails at.
         let start = crate::hang_tests::start();
         loop {
             bench.session.poll(&bench.jobs);
@@ -8405,8 +8311,9 @@ fn release_level(
     let w = bench.window;
     let mut shares = Vec::new();
     for _ in 0..count {
-        let start = crate::hang_tests::start();
+        let mut start = crate::hang_tests::start();
         let next = loop {
+            bench.session.poll(&bench.jobs);
             let shut: Vec<usize> = (calls_at(stub, (1, ppi)).into_iter())
                 .filter(|i| stub.shut(*i))
                 .collect();
@@ -8414,9 +8321,8 @@ fn release_level(
             if let Some(&next) = shut.first() {
                 break next;
             }
-            start.check("the next level call comes");
+            start.polled(&bench.session, "the next level call comes");
             std::thread::sleep(Duration::from_millis(1));
-            bench.session.poll(&bench.jobs);
         };
         bench.release(stub, next);
         shares.push(bench.session.preparing(w));
@@ -8645,8 +8551,9 @@ fn the_level_is_planned_at_the_first_picture() {
         let (w, (low, _)) = (bench.window, level_ppis(&bench));
         let expected = first_share(&bench);
         assert!(expected > 0.0);
-        let start = crate::hang_tests::start();
+        let mut start = crate::hang_tests::start();
         loop {
+            bench.session.poll(&bench.jobs);
             let shown = bench.view().shown().is_some();
             assert_eq!(
                 bench.session.preparing(w),
@@ -8657,9 +8564,8 @@ fn the_level_is_planned_at_the_first_picture() {
                 break;
             }
             (0..stub.calls()).for_each(|i| stub.open(i));
-            start.check("the first picture is shown");
+            start.polled(&bench.session, "the first picture is shown");
             std::thread::sleep(Duration::from_millis(1));
-            bench.session.poll(&bench.jobs);
         }
         // The full pass reaches the stub from a thread of its own: waited for, not timed.
         let held = |bench: &Bench| match rest {
@@ -8669,10 +8575,14 @@ fn the_level_is_planned_at_the_first_picture() {
                 .session_rest()
                 .is_some_and(|at| at > std::time::Instant::now()),
         };
+        let mut start = crate::hang_tests::start();
         while !held(&bench) {
-            start.check("what holds the blocks back stands");
-            std::thread::sleep(Duration::from_millis(1));
             bench.session.poll(&bench.jobs);
+            if held(&bench) {
+                break;
+            }
+            start.polled(&bench.session, "what holds the blocks back stands");
+            std::thread::sleep(Duration::from_millis(1));
         }
         std::thread::sleep(Duration::from_millis(20));
         for _ in 0..5 {
@@ -9094,7 +9004,7 @@ fn rest_order_case(name: &str, size: [f64; 2], side: f64, scale: f64, spent: boo
         bench.session.set_prepare(crate::Prepare::Rest);
         let from = stub.calls();
         bench.run("view.pan", json!({ "dx": 0.0, "dy": 30.0 }));
-        // Until 2L's first call, or the end.
+        // Until 2L's first call, or the end, the idleness that `Wait::polled` fails at.
         let start = crate::hang_tests::start();
         loop {
             stub.open_all();
@@ -9157,7 +9067,7 @@ fn the_level_at_rest_starts_at_the_full_picture() {
         (400.0, 64, true),
         off,
     );
-    let start = crate::hang_tests::start();
+    let mut start = crate::hang_tests::start();
     loop {
         stub.open_all();
         bench.session.poll(&bench.jobs);
@@ -9173,7 +9083,7 @@ fn the_level_at_rest_starts_at_the_full_picture() {
             );
             break;
         }
-        start.check("(d) the full picture comes");
+        start.polled(&bench.session, "(d) the full picture comes");
         std::thread::sleep(Duration::from_millis(1));
     }
     bench.session.set_prepare(crate::Prepare::Off);

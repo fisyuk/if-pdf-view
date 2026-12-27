@@ -414,7 +414,7 @@ fn boxed(
     let [width, height] = page.map(point);
     let whole = [0.0, 0.0, width, height];
     let folder = Folder::new(name);
-    let stub = Arc::new(Stub {
+    let stub = Stub::known(Stub {
         boxes: PageBoxes {
             media: stub_box(true, whole),
             crop: stub_box(false, whole),

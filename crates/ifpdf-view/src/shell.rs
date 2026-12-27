@@ -3451,7 +3451,8 @@ mod tests {
         let window = shell.open_window();
         shell.session.set_area(window, 520.0, 520.0, 1.0);
         shell.open_path(window, file.path(), OpenFrom::CommandLine);
-        assert!(shell.openings.contains_key(&window), "an opening is on");
+        // The opening itself may be over already: the document may come in the command's own poll.
+        assert!(shell.to_screen.contains_key(&window), "an opening is on");
         let until = |shell: &mut Shell, what: &str, done: &dyn Fn(&Shell) -> bool| {
             let from = Instant::now();
             while !done(shell) {
@@ -3503,8 +3504,17 @@ mod tests {
         let pdf = File::new("curve-drop", &three_pages());
         shell.open_path(window, pdf.path(), OpenFrom::CommandLine);
         shell.settle();
-        let folder = std::env::temp_dir().join(format!("ifpdf-134-drop-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).expect("a folder");
+        /// A folder gone with the test, failed or not.
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+        let name = format!("ifpdf-view-dropped-curve-{}", std::process::id());
+        let gone = Gone(std::env::temp_dir().join(name));
+        let folder = &gone.0;
+        std::fs::create_dir_all(folder).expect("a folder");
         let [lower, upper] = ["press.csv", "LOUD.CSV"].map(|name| {
             let path = folder.join(name);
             std::fs::write(&path, made_csv()).expect("written");
@@ -3605,7 +3615,6 @@ mod tests {
         pick(&mut shell, false);
         let off = dropped(&mut shell, &lower, OpenFrom::Drop);
         assert_eq!(off, opened(&lower), "the tool off");
-        std::fs::remove_dir_all(&folder).ok();
     }
 
     /// what runs for files that come together, by where they come from and what the window

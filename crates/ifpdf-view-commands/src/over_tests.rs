@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::inks::{Latch, PANTONE, TestHost, defined, opened, points, sourced_bench};
 use super::layers::on_layer;
-use super::{A4, Bench, Folder, Kind, MADE, Session, Stub, WindowId, a4_ground, pdf};
+use super::{A4, Bench, Folder, Kind, Session, Stub, WindowId, a4_ground, pdf};
 use crate::inks::DisplayColor;
 use crate::jobs::Job;
 use crate::panels::lines;
@@ -484,7 +484,7 @@ pub(super) fn every_picture(
     marks: ([u8; 3], u8),
 ) -> (Vec<Arc<ViewImage>>, u32) {
     let folder = Folder::new(folder);
-    let stub = Arc::new(Stub {
+    let stub = Stub::known(Stub {
         numbered: false,
         ..Arc::into_inner(Stub::new(A4, true)).unwrap()
     });
@@ -498,6 +498,7 @@ pub(super) fn every_picture(
     // Step by step: one call's gate opened a poll.
     let mut settle = |bench: &mut Bench, at: &str| {
         let mut next = 0;
+        // The guard alone: the end is the idleness that `Wait::polled` fails at.
         let start = crate::hang_tests::start();
         loop {
             bench.session.poll(&bench.jobs);
@@ -1913,7 +1914,6 @@ impl Render for Strip {
 fn strip_bench(name: &str) -> (Bench, Arc<Stub>, Arc<Strip>, Folder) {
     let folder = Folder::new(name);
     let stub = super::breaks::gated();
-    MADE.with(|made| made.borrow_mut().push(Arc::downgrade(&stub)));
     let strip = Arc::new(Strip {
         stub: Arc::clone(&stub),
         fails: Mutex::default(),
@@ -2049,11 +2049,14 @@ fn a_page_is_marked_at_the_measurement_resolution() {
     let composites = bench.session.stops(w, Kind::Composite);
     assert_eq!(composites.len(), 1, "one poll starts the composite");
     stub.composites_gated.store(false, Ordering::SeqCst);
-    let start = crate::hang_tests::start();
+    let mut start = crate::hang_tests::start();
     while !look(&bench) {
         stub.open_composites();
         bench.session.poll(&bench.jobs);
-        start.check("the marks of the sums come");
+        if look(&bench) {
+            break;
+        }
+        start.polled(&bench.session, "the marks of the sums come");
     }
     bench.drain(&stub);
 
@@ -2262,6 +2265,7 @@ fn the_check_gives_way_to_every_move() {
         let stopped = flew.iter().all(|index| stub.canceled(*index));
         assert!(stopped, "{id}: stopped");
         flew.iter().for_each(|index| stub.open(*index));
+        // The guard alone: a held job runs until the ten polls are counted.
         let start = crate::hang_tests::start();
         let mut polls = 0;
         while polls < 10 {
@@ -2337,12 +2341,18 @@ fn the_check_that_does_not_go_on() {
     };
     *strip.fails.lock().unwrap() = Some(first);
     bench.run("coverage.measured", json!({ "on": true }));
-    let start = crate::hang_tests::start();
-    while matches!(check_state(&bench, w), PageState::Checking { .. }) || bench.session.busy() {
+    let mut start = crate::hang_tests::start();
+    let checks = |bench: &Bench| {
+        matches!(check_state(bench, w), PageState::Checking { .. }) || bench.session.busy()
+    };
+    while checks(&bench) {
         stub.open_all();
         bench.session.poll(&bench.jobs);
         assert!(blocks(&stub).len() <= BLOCKS, "a block asked again");
-        start.check("the check ends");
+        if !checks(&bench) {
+            break;
+        }
+        start.polled(&bench.session, "the check ends");
         std::thread::sleep(Duration::from_millis(1));
     }
     let asked = blocks(&stub).len();

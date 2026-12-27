@@ -273,13 +273,10 @@ fn a_pan_brings_the_block_under_the_window_next() {
 #[test]
 fn a_pass_waits_for_the_window_and_the_map_for_it() {
     for order in RestOrder::ALL {
+        // Before the bench, so gone after it.
+        let folder = Folder::new(&format!("pass-store-{}", order.name()));
         let (mut bench, _trial) = trial(&format!("k2-{}", order.name()));
-        let folder = std::env::temp_dir().join(format!(
-            "ifpdf-pass-{}-{}",
-            std::process::id(),
-            order.name()
-        ));
-        let store = TileStore::open(&folder, 1 << 30).unwrap();
+        let store = TileStore::open(&folder.0, 1 << 30).unwrap();
         (bench.session).set_tile_cache(TileCache::new(1 << 30, Some(store)));
         bench.run("view.smoothing.set", json!({ "mode": "4x4" }));
         bench.settle();
@@ -315,9 +312,6 @@ fn a_pass_waits_for_the_window_and_the_map_for_it() {
         assert_eq!(bench.stub.views(), before + drawn.len(), "{order:?}: last");
         assert_eq!(bench.stub.asked(AT, 0)[0], (1, 0), "{order:?}");
         assert_eq!(bench.stub.most.load(Ordering::SeqCst), 1, "{order:?}");
-        // The store's thread ends with the session: no write after it.
-        drop(bench);
-        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
 

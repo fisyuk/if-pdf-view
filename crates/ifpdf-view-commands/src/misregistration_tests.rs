@@ -517,13 +517,13 @@ fn a_block_shows_before_its_neighbors() {
     bench.run("view.zoom.set", json!({ "scale": 16.0 }));
     // Polls until `done`, the gates as they are.
     let until = |bench: &mut Bench, done: &dyn Fn(&Bench) -> bool| {
-        let start = crate::hang_tests::start();
+        let mut start = crate::hang_tests::start();
         loop {
             bench.session.poll(&bench.jobs);
             if done(bench) {
                 return;
             }
-            start.check("it comes");
+            start.polled(&bench.session, "it comes");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     };

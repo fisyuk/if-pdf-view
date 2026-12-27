@@ -345,6 +345,13 @@ impl Jobs {
         (stop, key)
     }
 
+    /// The jobs given so far, those of the lane apart among them.
+    #[cfg(test)]
+    pub(crate) fn given(&self) -> u64 {
+        let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        live.next
+    }
+
     /// Gives a job to the lane apart: at most [`APART`] of them run at once, on threads of its own
     /// with a stack of [`STACK`], and none keeps a worker of the pool from drawing. A thread is made as
     /// a job comes and ends when nothing is queued: what a job made on it is not left with a thread

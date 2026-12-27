@@ -32,7 +32,7 @@ use crate::{BREAK, COVERAGE, FLEXO, METER};
 pub(super) const RED: [u8; 3] = [220, 0, 0];
 const SHARE: f64 = 0.25;
 
-/// Polls until nothing runs.
+/// Polls until nothing runs, on the guard alone: that is what `Wait::polled` fails at.
 pub(super) fn settle(bench: &mut Bench) {
     let start = crate::hang_tests::start();
     loop {
@@ -231,7 +231,7 @@ fn note(bench: &Bench, checked: bool) -> String {
 
 /// The stub of the ink tests whose plates calls wait for their gates.
 pub(super) fn gated() -> Arc<Stub> {
-    Arc::new(Stub {
+    Stub::known(Stub {
         numbered: false,
         ..Arc::into_inner(Stub::new(A4, true)).unwrap()
     })
@@ -621,6 +621,7 @@ fn unmarked(bench: &mut Bench, render: &Filtering, at_: &str) {
                 (picture.rgba.as_chunks::<4>().0.iter()).any(|[r, g, b, _]| [*r, *g, *b] == RED);
             assert!(!red, "{at_}: a marked picture at {} ppi", picture.ppi);
         }
+        // The guard alone: the end is idleness but for the census held, and `Wait::polled` fails at it.
         let census = bench.session.info_job.is_none() || render.held();
         if bench.session.running.is_empty() && census {
             return;

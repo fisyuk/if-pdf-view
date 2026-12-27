@@ -59,7 +59,7 @@ fn pages_by_two(stub: &Stub, own: usize, two: &[usize]) -> Vec<usize> {
 
 /// Polls, the window's own calls let go, until `count` calls for other pages came.
 fn until(bench: &mut Bench, stub: &Stub, count: usize) {
-    let start = crate::hang_tests::start();
+    let mut start = crate::hang_tests::start();
     while small(stub, 1).len() < count {
         for index in 0..stub.calls() {
             if stub.call(index).0 == 1 {
@@ -67,7 +67,10 @@ fn until(bench: &mut Bench, stub: &Stub, count: usize) {
             }
         }
         bench.session.poll(&bench.jobs);
-        start.check("the pictures are asked");
+        if small(stub, 1).len() >= count {
+            break;
+        }
+        start.polled(&bench.session, "the pictures are asked");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -441,11 +444,14 @@ fn what_is_kept_and_what_is_refused() {
     assert_eq!(kept(&bench).0, [1, 2], "those in view alone");
     let from = small(&stub, 41).len();
     near(&mut bench, 9..=12, 1.0);
-    let start = crate::hang_tests::start();
+    let mut start = crate::hang_tests::start();
     while kept(&bench).0 != [9, 10, 11, 12] {
         bench.session.poll(&bench.jobs);
         assert!(bench.session.thumbnailing.running() <= 1, "one at a time");
-        start.check("the pictures come");
+        if kept(&bench).0 == [9, 10, 11, 12] {
+            break;
+        }
+        start.polled(&bench.session, "the pictures come");
     }
     for (index, page) in small(&stub, 41).into_iter().skip(from) {
         assert!(

@@ -25,7 +25,7 @@ type Cell = (u32, u32);
 /// A view of the ink document's first page under a smoothing mode, its opening drawn.
 fn bench(name: &str, gated: bool, mode: &str) -> (Bench, Arc<Stub>, Folder) {
     let folder = Folder::new(name);
-    let stub = Arc::new(Stub {
+    let stub = Stub::known(Stub {
         numbered: false,
         ..Arc::into_inner(Stub::new(A4, gated)).unwrap()
     });
@@ -170,16 +170,16 @@ fn calls(stub: &Stub, from: usize) -> Vec<(usize, u32, Region, u8)> {
 
 /// Opens the quick pass's calls until the full one's first waits at its gate; its index.
 fn sharp_waits(bench: &mut Bench, stub: &Stub, from: usize) -> usize {
-    let start = crate::hang_tests::start();
+    let mut start = crate::hang_tests::start();
     loop {
+        bench.session.poll(&bench.jobs);
         for index in from..stub.calls() {
             if stub.max_k(index) > 1 {
                 return index;
             }
             stub.open(index);
         }
-        bench.session.poll(&bench.jobs);
-        start.check("the full pass is asked");
+        start.polled(&bench.session, "the full pass is asked");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -389,6 +389,7 @@ fn no_quick_tile_from_memory_lies_bare() {
     stub.open_composites();
     let seen = visible(&bench);
     let mut bare: HashSet<Cell> = HashSet::new();
+    // The guard alone: the end is the idleness that `Wait::polled` fails at.
     let (mut quick, start) = (false, crate::hang_tests::start());
     while bench.session.busy() {
         bench.session.poll(&bench.jobs);
@@ -494,6 +495,7 @@ fn a_stand_in_too_late_is_not_placed() {
 
 /// Draws to the end; whether a job of stand-ins was asked on the way.
 fn asks(bench: &mut Bench, stub: &Stub) -> bool {
+    // The guard alone: the end is the idleness that `Wait::polled` fails at.
     let (mut asked, start) = (false, crate::hang_tests::start());
     loop {
         stub.open_all();

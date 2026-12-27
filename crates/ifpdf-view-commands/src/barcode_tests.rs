@@ -29,6 +29,7 @@ use ifpdf_view_extension as wire;
 
 use super::{BARCODES, FrameRead, Session, WindowId};
 use crate::extension::{Invocation, Reply};
+use crate::folder_tests::Folder;
 use crate::jobs::{JobError, Jobs};
 use crate::session::Pressure;
 use crate::session::held_frame::{Finder, FrameState, READING};
@@ -409,13 +410,10 @@ impl Bench {
 
     /// Opens `file` in the window.
     fn open(&mut self, name: &str, file: &[u8]) {
-        let folder = std::env::temp_dir().join(format!("ifpdf-codes-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join(format!("{name}.pdf"));
-        std::fs::write(&path, file).unwrap();
+        let folder = Folder::new(&format!("{name}-codes"));
+        let path = folder.file(&format!("{name}.pdf"), file);
         self.run("file.open", json!({ "path": path.to_str().unwrap() }));
         self.settle();
-        std::fs::remove_file(&path).unwrap();
     }
 
     fn run(&mut self, id: &str, settings: Value) -> Value {
@@ -442,6 +440,7 @@ impl Bench {
     /// Polls until nothing runs and nothing waits for the rest, as the window's loop does: a poll
     /// after each of both.
     fn settle(&mut self) {
+        // The guard alone: the end is the idleness that `Wait::polled` fails at.
         let start = crate::hang_tests::start();
         let mut quiet = 0;
         while quiet < 2 {
@@ -1235,9 +1234,10 @@ fn reading_a_frame_of_more_calls_tells_its_percent() {
 /// while a frame has something to read the ring may not start.
 #[test]
 fn a_frame_holds_the_ring_back() {
+    // Before the bench, so gone after it.
+    let folder = Folder::new("frame-ring-store");
     let mut bench = Bench::new("frame-ring");
-    let folder = std::env::temp_dir().join(format!("ifpdf-codes-{}-ring", std::process::id()));
-    let store = TileStore::open(&folder, 1 << 30).unwrap();
+    let store = TileStore::open(&folder.0, 1 << 30).unwrap();
     bench
         .session
         .set_tile_cache(TileCache::new(1 << 30, Some(store)));
@@ -1250,8 +1250,6 @@ fn a_frame_holds_the_ring_back() {
     bench.frame([17.0, 9.0, 52.0, 29.0]);
     assert!(!bench.session.around_ready(w), "the frame first");
     bench.stub.let_all();
-    drop(bench);
-    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 

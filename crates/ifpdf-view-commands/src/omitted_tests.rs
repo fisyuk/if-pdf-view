@@ -22,6 +22,7 @@ use ifpdf_view_extension::Level;
 use super::super::places::{page_rect, step};
 use super::super::{InfoState, Kind as Job, Session, WindowId};
 use super::REPAIRED_ICON;
+use crate::folder_tests::Folder;
 use crate::jobs::{JobError, Jobs};
 use crate::panels::WRONG_ICON;
 use crate::remarks::Remark;
@@ -134,13 +135,10 @@ impl Bench {
             jobs: Jobs::new(2, None),
             window,
         };
-        let folder = std::env::temp_dir().join(format!("ifpdf-omitted-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join(format!("{name}.pdf"));
-        std::fs::write(&path, bytes).unwrap();
+        let folder = Folder::new(&format!("{name}-omitted"));
+        let path = folder.file(&format!("{name}.pdf"), bytes);
         bench.run("file.open", json!({ "path": path.to_str().unwrap() }));
         bench.settle();
-        std::fs::remove_file(&path).unwrap();
         bench
     }
 
@@ -163,6 +161,7 @@ impl Bench {
 
     /// Polls until nothing runs and nothing waits, a poll after each of both.
     fn settle(&mut self) {
+        // The guard alone: the end is the idleness that `Wait::polled` fails at.
         let start = crate::hang_tests::start();
         let mut quiet = 0;
         while quiet < 2 {
@@ -1940,6 +1939,7 @@ fn walks(bench: &Bench) -> (usize, bool) {
 
 /// Polls until the walk in flight has landed; what the poll it landed in answered.
 fn lands(bench: &mut Bench) -> bool {
+    // The guard alone: that the walk runs is asserted each turn.
     let start = crate::hang_tests::start();
     loop {
         start.check("the walk lands");

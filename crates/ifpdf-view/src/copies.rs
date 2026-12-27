@@ -326,6 +326,10 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// A bound that decides nothing: for what is not about how long a start waits. An answer lost
+    /// for good costs it.
+    const LONG: Duration = Duration::from_secs(60);
+
     /// A claim whose end is seen.
     #[derive(Debug)]
     struct Held(Arc<AtomicBool>);
@@ -341,7 +345,6 @@ pub(crate) mod tests {
     #[test]
     fn a_start() {
         use Given::{Gone, NotNow, Refused, Taken};
-        const LONG: Duration = Duration::from_secs(60);
         // What stands in the way of the claim, by turns, then nothing; what the running copy
         // answers by turns.
         struct Row {
@@ -506,11 +509,13 @@ pub(crate) mod tests {
             std::env::temp_dir().join(name)
         }
 
-        /// The running copy of a test: it takes what is in time and notes it.
+        /// The running copy of a test: it takes what a start still waits for and notes it. Not
+        /// [`Request::is_in_time`]: that takes no time farther ahead than [`BOUND`], the product's
+        /// rule for a foreign request, and a start with [`LONG`] would ask on until 5 s are left.
         pub(crate) fn serve(claim: Claim, taken: &Arc<Mutex<Vec<PathBuf>>>) {
             let taken = taken.clone();
             claim.serve(move |request| {
-                let takes = request.is_in_time();
+                let takes = clock() < request.until;
                 if takes {
                     let mut taken = taken.lock().expect("whole");
                     taken.extend(request.paths);
@@ -554,7 +559,8 @@ pub(crate) mod tests {
                     let (taken, gate) = (&taken, &gate);
                     move || {
                         gate.wait();
-                        match begin(channel, (BOUND, GRACE), path(&at.to_string())) {
+                        // Not the product's bound: past it a start stays, a second running copy.
+                        match begin(channel, (LONG, GRACE), path(&at.to_string())) {
                             Start::Given => None,
                             Start::Stay(claim) => {
                                 serve(claim.expect("the claim"), taken);
@@ -603,7 +609,7 @@ pub(crate) mod tests {
             assert!(took < Duration::from_secs(30), "{took:?}");
             assert!(matches!(start, Start::Stay(_)), "{start:?}");
             wake.send(()).expect("it sleeps");
-            let took = told.recv_timeout(Duration::from_secs(10));
+            let took = told.recv_timeout(crate::hang_tests::HANG);
             assert_eq!(took, Ok(false), "taken after the start gave up");
         }
 
@@ -611,7 +617,8 @@ pub(crate) mod tests {
         pub(crate) fn a_copy_that_ends(channel: &Channel) {
             let claim = mine(channel);
             let start = std::thread::scope(|scope| {
-                let start = scope.spawn(|| begin(channel, (BOUND, GRACE), path("a")));
+                // Not the product's bound: past it a start stays without the claim.
+                let start = scope.spawn(|| begin(channel, (LONG, GRACE), path("a")));
                 std::thread::sleep(Duration::from_millis(100));
                 drop(claim);
                 start.join().expect("a start")
@@ -625,7 +632,8 @@ pub(crate) mod tests {
             let taken = Arc::default();
             serve(mine(channel), &taken);
             wrong();
-            let start = begin(channel, (BOUND, GRACE), name.clone());
+            // Not the product's bound: past it a start stays, and its file is not given.
+            let start = begin(channel, (LONG, GRACE), name.clone());
             assert!(matches!(start, Start::Given), "{start:?}");
             assert_eq!(*taken.lock().expect("whole"), [name]);
         }

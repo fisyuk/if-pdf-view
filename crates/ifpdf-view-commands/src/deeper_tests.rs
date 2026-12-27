@@ -79,18 +79,18 @@ fn the_view_goes_first() {
         ] {
             let from = stub.calls();
             bench.run(id, settings);
-            let start = crate::hang_tests::start();
+            let (start, mut quiet) = (crate::hang_tests::start(), 0);
             // As the window polls: the aim anew each round, the page going on under the pointer.
-            let mut quiet = Instant::now();
-            while quiet.elapsed() < rest + Duration::from_millis(50) {
+            // Until two polls in a row show no job running and no wake armed: the first may have
+            // let go a wake that the second starts the work of.
+            while quiet < 2 {
                 if deeper {
                     aim(&mut bench, [150.0, 150.0]);
                 }
                 stub.open_all();
                 bench.session.poll(&bench.jobs);
-                if bench.session.busy() {
-                    quiet = Instant::now();
-                }
+                let waits = bench.session.busy() || bench.session.wake_at().is_some();
+                quiet = if waits { 0 } else { quiet + 1 };
                 start.check("the place comes to its end");
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -190,11 +190,14 @@ fn the_view_goes_first() {
             if deeper && order == RestOrder::Sharp {
                 // The box goes before the ring: while its first call runs no other starts.
                 let begun = || calls(&stub, 0).iter().any(|call| call.1 == deep);
-                let start = crate::hang_tests::start();
+                let mut start = crate::hang_tests::start();
                 while !begun() {
                     stub.open_all();
                     bench.session.poll(&bench.jobs);
-                    start.check("the box's call");
+                    if begun() {
+                        break;
+                    }
+                    start.polled(&bench.session, "the box's call");
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 let from = stub.calls();

@@ -164,16 +164,29 @@ impl Bench {
             .map(|_| ())
     }
 
-    /// Polls until `done` holds. The guard only, not `Wait::polled`: the report's saves and
-    /// sending are not jobs `Session::busy` counts, so an idle poll proves nothing here.
+    /// Polls until `done` holds; fails at once when two polls in a row show that nothing can bring
+    /// it. Not `Wait::polled`: `Session::busy` counts neither the saves nor the report's sending
+    /// and upload.
     fn until(&mut self, done: impl Fn(&crate::Session) -> bool) {
-        let start = crate::hang_tests::start();
+        let (start, mut idle) = (crate::hang_tests::start(), 0);
         loop {
             self.session.poll(&self.jobs);
             if done(&self.session) {
                 return;
             }
             start.check("the state comes");
+            let (session, report) = (&self.session, self.session.report_ref());
+            let uploads = report.upload.as_ref().is_some_and(|pdf| pdf.step.is_some());
+            let works = session.busy()
+                || session.wake_at().is_some()
+                || session.saving()
+                || report.sending.is_some()
+                || uploads;
+            idle = if works { 0 } else { idle + 1 };
+            assert!(
+                idle < 2,
+                "the state comes: no job runs and no wake is armed"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }

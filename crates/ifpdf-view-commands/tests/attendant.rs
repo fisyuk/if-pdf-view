@@ -717,6 +717,25 @@ fn moved() -> PointerEvent {
     }
 }
 
+/// A folder of a test's own, gone with it.
+struct Folder(PathBuf);
+
+impl Folder {
+    /// The folder's path, nothing there: its user makes it.
+    fn new(name: &str) -> Folder {
+        let name = format!("ifpdf-view-{name}-{}", std::process::id());
+        let folder = Folder(std::env::temp_dir().join(name));
+        let _ = std::fs::remove_dir_all(&folder.0);
+        folder
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A file of a test's own, gone with it.
 struct File(PathBuf);
 
@@ -1494,9 +1513,10 @@ fn a_failure_leaves_an_opening_its_own_lines() {
     let mut r = attended(&book);
     let describe = Gate::default();
     let next = slow(&mut r, "opens", &describe, &Gate::opened());
+    // Before the bench, so gone after it.
+    let folder = Folder::new("attendant-logs");
     let mut bench = bench(r);
-    let logs = std::env::temp_dir().join(format!("ifpdf-117-logs-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&logs);
+    let logs = folder.0.clone();
     bench.session.set_log_folder(Some(logs.clone()));
     let window = bench.window;
     let document = bench.open(window, &file("fails", 1));
@@ -1557,7 +1577,6 @@ fn a_failure_leaves_an_opening_its_own_lines() {
     assert!(!own.iter().any(failed));
     let application = logged(&|name| name == "application");
     assert!(application.iter().any(failed));
-    let _ = std::fs::remove_dir_all(&logs);
 }
 
 /// an extension that goes off, by its switch or because it cannot be used, has its jobs stopped

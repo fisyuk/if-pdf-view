@@ -1331,18 +1331,22 @@ fn panics_are_errors_and_stops_reach_every_flag() {
 }
 
 /// dropping the pool stops the running job, never runs the queued ones, answers each of
-/// them `Stopped` and does not wait for the worker.
+/// them `Stopped` and does not wait for the worker. The running job holds its worker until
+/// the drop has returned: a drop that waited for it would hold the closing of the program until a
+/// drawing ends.
 #[test]
 fn dropping_the_pool_stops_jobs_and_does_not_wait() {
     let jobs = Jobs::new(1, None);
     let (started, running) = mpsc::channel();
-    let (saw, seen) = mpsc::channel();
-    let _looping = jobs.spawn(Job::new(move |stop| {
+    let (returned, held) = mpsc::channel::<()>();
+    let (tell, told) = mpsc::channel();
+    let looping = jobs.spawn(Job::new(move |stop| {
         let _ = started.send(());
         while !stop.is_stopped() {
             std::thread::yield_now();
         }
-        let _ = saw.send(());
+        // The bound ends a drop that waits for this job; it measures none that does not.
+        let _ = tell.send(held.recv_timeout(Duration::from_secs(60)).is_ok());
         Err(JobError::Stopped)
     }));
     running.recv().expect("the first job runs");
@@ -1357,25 +1361,17 @@ fn dropping_the_pool_stops_jobs_and_does_not_wait() {
             }))
         })
         .collect();
-    let (dropped, done) = mpsc::channel();
-    std::thread::spawn(move || {
-        drop(jobs);
-        let _ = dropped.send(());
-    });
-    // The hang guard of 15 min, no speed bound: the binary's one wait of the kind.
-    done.recv_timeout(Duration::from_secs(15 * 60))
-        .expect("the drop returns");
-    seen.recv_timeout(Duration::from_secs(15 * 60))
-        .expect("the running job saw its stop");
-    // The worker takes the queued jobs after the running one ends; give it the time to.
-    std::thread::sleep(Duration::from_millis(100));
+    drop(jobs);
+    assert!(looping.stopper().is_stopped(), "the running job is stopped");
+    let _ = returned.send(());
+    assert_eq!(told.recv(), Ok(true), "the drop waited for the running job");
+    for handle in queued {
+        assert!(matches!(handle.wait(), Err(JobError::Stopped)));
+    }
     assert!(
         ran.iter().all(|flag| !flag.load(Ordering::SeqCst)),
         "no queued job ran"
     );
-    for handle in queued {
-        assert!(matches!(handle.wait(), Err(JobError::Stopped)));
-    }
 }
 
 /// every `Error::new("…")` literal of the crate's sources is in `ERROR_CODES`, so every

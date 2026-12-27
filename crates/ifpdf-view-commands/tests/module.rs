@@ -1066,7 +1066,8 @@ fn counting(name: &str, finders: &[&'static str]) -> (Bench, Vec<[Arc<Count>; 2]
 impl Bench {
     /// A page of two inks shown in the window.
     fn open(&mut self, name: &str) {
-        let dir = std::env::temp_dir().join(format!("ifpdf-114-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ifpdf-view-{name}-module-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(format!("{name}.pdf"));
         self.files.push(Folder(dir));
@@ -1324,7 +1325,8 @@ fn a_command_that_says_so_is_refused_while_the_window_waits() {
     };
     declaration.finders = vec![finder("shop.held", true), finder("shop.free", false)];
     let mut bench = bench(&[], &[declaration]);
-    let tiles = std::env::temp_dir().join(format!("ifpdf-119-tiles-{}", std::process::id()));
+    let tiles =
+        std::env::temp_dir().join(format!("ifpdf-view-module-tiles-{}", std::process::id()));
     let store = ifpdf_view_drawing::TileStore::open(&tiles, 1 << 30).unwrap();
     bench.files.push(Folder(tiles));
     let cache = ifpdf_view_drawing::TileCache::new(1 << 30, Some(store));

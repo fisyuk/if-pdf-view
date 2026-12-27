@@ -3940,8 +3940,9 @@ pub(crate) mod tests {
     }
 
     /// Every widget of the open drawer inside the drawer's column across; down, each
-    /// in the window at the drawer's top or, scrolled by the wheel, at its end: nothing
-    /// is clipped without a way to it. Leaves the drawer at its top.
+    /// whole in the window at some place of the scroll between the drawer's top and its end, both
+    /// reached by the wheel: nothing is clipped without a way to it. Leaves the drawer at
+    /// its top.
     fn fits_the_drawer(bench: &mut Bench) {
         fn walk(
             bench: &Bench,
@@ -3975,9 +3976,10 @@ pub(crate) mod tests {
         for ((id, name, at), (same, _, then)) in top.iter().zip(end) {
             assert_eq!(id, same);
             assert!(at.x1 <= shown.x1, "{name} at {at:?}: outside {shown:?}");
-            let whole = [at, then]
-                .iter()
-                .any(|at| at.y0 >= shown.y0 && at.y1 <= shown.y1);
+            // Whole by a scroll of at least what its foot lies under the view and at most what its
+            // head lies under the view's top, of those the drawer has.
+            let (least, most) = (at.y1 - shown.y1, at.y0 - shown.y0);
+            let whole = least.max(0.0) <= most.min(at.y0 - then.y0);
             // Taller than the view, as the column of all the rows may be: its top shows at the
             // drawer's top and its end at the drawer's end; its rows are each held whole.
             let ends = at.height() > shown.height() && at.y0 >= shown.y0 && then.y1 <= shown.y1;
@@ -7402,11 +7404,20 @@ pub(crate) mod tests {
             view.expect("a view").opening()
         };
         // A quick opening may end within `run` already; `shown` below, none, tells the new file.
-        let start = crate::hang_tests::start();
+        let mut start = crate::hang_tests::start();
         while opening(&bench) {
-            start.check("the opening ends");
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            let began = std::time::Instant::now();
             bench.shell.poll();
+            if !opening(&bench) {
+                break;
+            }
+            start.check("the opening ends");
+            let stalled = start.stalled(&mut bench.shell, began, false);
+            assert!(
+                !stalled,
+                "the opening ends: nothing runs and no wake is armed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let view = bench.shell.session().view(bench.window).expect("a view");
         assert!(view.document().is_some() && view.shown().is_none());
@@ -11677,6 +11688,24 @@ pub(crate) mod tests {
         let sub = menu.get(1).expect("the submenu open").0;
         let beside = sub.x0 > column.center().x && sub.x0 <= column.x1 && sub.y0 <= row.y;
         assert!(beside, "{sub:?} beside {row:?} of {column:?}");
+        // A row's color stands where the titles of the others begin, and its own title after it.
+        let title = |text: &str| {
+            let menu = bench.state.menu.expect("a menu");
+            let label = (under::<Label>(&bench, menu).into_iter()).find(|id| {
+                label_text(&bench.harness.get_widget_with_id(*id)).as_deref() == Some(text)
+            });
+            rect(&bench, label.expect("the row's title"))
+        };
+        let (two, three) = (title("Two"), title("Three"));
+        assert!(
+            two.x0 >= three.x0 + 12.0,
+            "{two:?} after its square, {three:?}"
+        );
+        let at = Point::new(three.x0 + 6.0, two.center().y);
+        let pixel = (bench.harness.render())
+            .get_pixel(at.x as u32, at.y as u32)
+            .0;
+        assert_eq!(pixel[..3], TWO, "the square of Two at {at:?}");
         key(&mut bench, Code::Escape);
         key(&mut bench, Code::Escape);
         assert!(tool_menu(&bench).is_none(), "closed");
@@ -11719,9 +11748,12 @@ pub(crate) mod tests {
         panic!("no row {title}");
     }
 
-    /// `test.menus`: a tool whose right click answers one row and one submenu of two rows.
-    ///
+    /// `test.menus`: a tool whose right click answers one row and one submenu of two rows, the
+    /// first with a color.
     struct Menus;
+
+    /// The color of the row "Two".
+    const TWO: [u8; 3] = [200, 30, 90];
 
     impl Tool for Menus {
         fn spec(&self) -> ToolSpec {
@@ -11739,7 +11771,7 @@ pub(crate) mod tests {
                 label: plain(label),
                 run: invocation("test.row", json!({ "row": label })),
                 checked: None,
-                swatch: None,
+                swatch: (label == "Two").then_some(TWO),
             };
             match (e.kind, e.button) {
                 (PointerKind::Down, Some(ifpdf_view_commands::Button::Secondary)) => Reply::Handled,
@@ -12611,16 +12643,24 @@ pub(crate) mod tests {
         // Inside "Type", above its baseline.
         let [x, y] = LETTERS_TYPE;
         let shown = view(&bench).shown_point(x + 1.5, y + 3.0).unwrap();
-        let start = crate::hang_tests::start();
-        while bench
-            .shell
-            .session()
-            .gauge_letter(bench.window, shown)
-            .is_none()
-        {
-            start.check("the list is held");
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut start = crate::hang_tests::start();
+        let held = |bench: &Bench| {
+            let session = bench.shell.session();
+            session.gauge_letter(bench.window, shown).is_some()
+        };
+        while !held(&bench) {
+            let began = std::time::Instant::now();
             pump(&mut bench);
+            if held(&bench) {
+                break;
+            }
+            start.check("the list is held");
+            let stalled = start.stalled(&mut bench.shell, began, false);
+            assert!(
+                !stalled,
+                "the list is held: nothing runs and no wake is armed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let over = view(&bench).area_point(shown).unwrap();
         mouse(&mut bench, PointerKind::Move, false, over, false);
@@ -13611,10 +13651,8 @@ pub(crate) mod tests {
                 json!({ "place": "drawer", "width": 160 }),
             );
             run(bench, "app.language", json!({ "language": "ru" }));
-            // Tall enough for all the blocks at once: `fits_the_drawer` finds each widget whole
-            // at the drawer's top or at its end, and at 160 wide a block in the middle is at
-            // neither.
-            let size = PhysicalSize::new(1200, 2000);
+            // At 160 wide a block in the middle is whole neither at the drawer's top nor at its end.
+            let size = PhysicalSize::new(1200, 750);
             (bench.harness).process_window_event(WindowEvent::Resize(size));
             pump(bench);
             fits_the_drawer(bench);
@@ -17908,10 +17946,7 @@ pub(crate) mod tests {
             release(b, primary);
             assert_eq!(ran(b), [], "9: no tape.set");
 
-            // 10. The right button is the tape's under Space too: it cancels the line.
-            press(b, primary, from);
-            release(b, primary);
-            glide(b, 40.0, 0.0);
+            // Masonry's cancel at a focus change drops the tape's drag; the next one sets a line.
             let line = |b: &Bench| {
                 b.shell
                     .shown(b.window)
@@ -17919,6 +17954,24 @@ pub(crate) mod tests {
                     .iter()
                     .any(|mark| matches!(mark.shape, ifpdf_view_commands::Shape::Line(..)))
             };
+            press(b, primary, from);
+            glide(b, 40.0, 0.0);
+            assert!(line(b), "the line in progress");
+            b.harness
+                .process_text_event(TextEvent::WindowFocusChange(false));
+            pump(b);
+            assert!(!line(b), "the focus lost: dropped");
+            release(b, primary);
+            assert_eq!(ran(b), [], "the focus lost: no tape.set");
+            drag_with(b, primary, from, (40.0, 0.0));
+            only(&ran(b), "tape.set");
+            run(b, "tape.clear", json!({}));
+            ran(b);
+
+            // 10. The right button is the tape's under Space too: it cancels the line.
+            press(b, primary, from);
+            release(b, primary);
+            glide(b, 40.0, 0.0);
             assert!(line(b), "10: the line in progress follows");
             space(b, true);
             press(b, right, on_window(b, at(40.0, 0.0)));
@@ -19118,12 +19171,9 @@ pub(crate) mod tests {
         }
 
         /// The rounds of the window's loop, with no wait for the end of the jobs, until `done`.
-        /// It fails at once when two rounds in a row act on nothing, no job runs and no wake is
-        /// armed. The wake is the shell's, taken and held as the window's loop
-        /// holds it: the session's and the Timing Log drawer's.
+        /// It fails at once when nothing can bring it (`Wait::stalled`).
         fn until(bench: &mut Bench, what: &str, done: impl Fn(&Bench) -> bool) {
-            let start = crate::hang_tests::start();
-            let (mut held, mut idle) = (None, 0);
+            let mut start = crate::hang_tests::start();
             loop {
                 let began = std::time::Instant::now();
                 bench.shell.poll();
@@ -19132,12 +19182,8 @@ pub(crate) mod tests {
                     return;
                 }
                 start.check(Said(bench, what));
-                held = [held, bench.shell.take_wake()].into_iter().flatten().max();
-                let armed = held.is_some_and(|at| at > began);
-                let busy = bench.shell.session().busy();
-                idle = if acted || busy || armed { 0 } else { idle + 1 };
                 assert!(
-                    idle < 2,
+                    !start.stalled(&mut bench.shell, began, acted),
                     "{what}: nothing runs and no wake is armed: {:?}, {}",
                     lines(bench),
                     status(bench)
@@ -20165,7 +20211,7 @@ pub(crate) mod tests {
     /// Simulate Seamless Print where the surface's map, the widgets and the shell
     /// meet, through the engine.
     mod seamless {
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
 
         use ifpdf_view_commands::{PointerShape, REPEAT_LINES};
         use ifpdf_view_document::Document;
@@ -20179,17 +20225,49 @@ pub(crate) mod tests {
 
         /// The engine, its plates held while the first flag is up, its composites while the second
         /// is. A picture comes from plates already in memory by composites alone, so a test that
-        /// needs the picture in the making to stay in the making holds both.
+        /// needs the picture in the making to stay in the making holds both. The last: the
+        /// calls that stand at each gate now.
         #[derive(Default)]
-        struct Held(AtomicBool, AtomicBool);
+        struct Held(AtomicBool, AtomicBool, [AtomicUsize; 2]);
+
+        impl Held {
+            /// Stands at the gate `gate` while `shut`; whether it was let through, not canceled.
+            fn stand(&self, gate: usize, shut: &AtomicBool, canceled: impl Fn() -> bool) -> bool {
+                if !shut.load(Ordering::SeqCst) {
+                    return true;
+                }
+                self.2[gate].fetch_add(1, Ordering::SeqCst);
+                let through = loop {
+                    if !shut.load(Ordering::SeqCst) {
+                        break true;
+                    }
+                    if canceled() {
+                        break false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                };
+                self.2[gate].fetch_sub(1, Ordering::SeqCst);
+                through
+            }
+
+            /// Polls until a call stands at one of `gates`: the new picture is in the making.
+            fn stands(&self, bench: &mut Bench, gates: &[usize]) {
+                let start = crate::hang_tests::start();
+                loop {
+                    bench.shell.poll();
+                    if (gates.iter()).any(|gate| self.2[*gate].load(Ordering::SeqCst) > 0) {
+                        return;
+                    }
+                    start.check("a call stands at the gate");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
 
         impl Render for Held {
             fn plates(&self, d: &Document, r: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
-                while self.0.load(Ordering::SeqCst) {
-                    if canceled(&r.cancel) {
-                        return Err(DrawError::Canceled);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                if !self.stand(0, &self.0, || canceled(&r.cancel)) {
+                    return Err(DrawError::Canceled);
                 }
                 EngineRender.plates(d, r)
             }
@@ -20200,9 +20278,7 @@ pub(crate) mod tests {
                 t: &Tile,
                 s: &ShownInks,
             ) -> Result<Composite, DrawError> {
-                while self.1.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                self.stand(1, &self.1, || false);
                 EngineRender.composite(d, t, s)
             }
 
@@ -20319,10 +20395,7 @@ pub(crate) mod tests {
             let scale = view(&bench).scale() * 1.37;
             let zoom = invocation(ZOOM_SET.as_str(), json!({ "scale": scale }));
             bench.shell.input(bench.window, Input::Run(zoom));
-            for _ in 0..5 {
-                bench.shell.poll();
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            render.stands(&mut bench, &[0]);
             let shown = bench.shell.shown(bench.window);
             assert!(
                 shown
@@ -20697,11 +20770,9 @@ pub(crate) mod tests {
             render.1.store(true, Ordering::SeqCst);
             for dx in [10.0, 20.0, 30.0] {
                 to_shell(&mut bench, PointerKind::Move, side + Vec2::new(dx, 0.0));
-                for _ in 0..5 {
-                    bench.shell.poll();
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
+                bench.shell.poll();
             }
+            render.stands(&mut bench, &[0, 1]);
             assert_eq!(shape(&bench), PointerShape::EdgeUpright, "in the hand");
             let shown = bench.shell.shown(bench.window);
             let stands =

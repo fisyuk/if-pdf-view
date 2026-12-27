@@ -5168,7 +5168,8 @@ mod tests {
             assert!((width * scale - n).abs() < 1e-9, "scale {scale}: {width}");
             let whole = |v: f64| ((v * scale) - (v * scale).round()).abs() < 1e-9;
             for half in [width / 2.0, 3.0 * width / 2.0] {
-                for edge in [line.inflate(half, half), line.inset(half)] {
+                // kurbo's `inset` by a positive number grows the rectangle.
+                for edge in [line.inflate(half, half), line.inset(-half)] {
                     for v in [edge.x0, edge.y0, edge.x1, edge.y1] {
                         assert!(whole(v), "scale {scale}: an edge at {v}");
                     }

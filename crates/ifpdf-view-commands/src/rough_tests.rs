@@ -28,7 +28,7 @@ const MODES: [(&str, u8); 2] = [("off", 1), ("2x2", 2)];
 /// A view of the ink document's first page over a disk store, drawn, its calls held by gates; a
 /// stopped call is canceled. `rough`: first pictures are asked rough.
 fn bench(folder: &Folder, mode: &str, rough: bool) -> (Bench, Arc<Stub>, TileStore) {
-    let stub = Arc::new(Stub {
+    let stub = Stub::known(Stub {
         numbered: false,
         ..Arc::into_inner(Stub::new(A4, true)).unwrap()
     });

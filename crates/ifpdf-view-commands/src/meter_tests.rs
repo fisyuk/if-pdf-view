@@ -82,7 +82,7 @@ const DIE_CUT: &str = "Die cut";
 
 /// The stub of the ink tests with its plates jobs gated.
 fn gated() -> Arc<Stub> {
-    Arc::new(Stub {
+    Stub::known(Stub {
         numbered: false,
         ..Arc::into_inner(Stub::new(A4, true)).unwrap()
     })
@@ -743,7 +743,7 @@ fn the_held_points() {
 fn the_points_in_a_copy() {
     let (left, top, wide, high) = (100.0, 200.0, 170.0, 110.0);
     let frame = [left, top, left + wide, top + high];
-    let stub = Arc::new(Stub {
+    let stub = Stub::known(Stub {
         boxes: PageBoxes {
             trim: super::shown(true, frame),
             ..STUB_BOXES

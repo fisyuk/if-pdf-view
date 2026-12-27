@@ -911,7 +911,7 @@ fn a_file_is_watched_by_a_thread_of_its_own() {
         long: 5 * quick,
     };
     let file = File::new("changed-thread", &Version::new(0).bytes());
-    let (mut bench, _) = bench_of(&file);
+    let (mut bench, stub) = bench_of(&file);
     let w = bench.window;
     let looks = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&looks);
@@ -922,8 +922,11 @@ fn a_file_is_watched_by_a_thread_of_its_own() {
         }),
         ..Ops::default()
     });
+    // A job's wake is counted after its result is taken: none is left to come.
+    bench.all_sent(&stub);
     bench.session.watch_files(periods);
     bench.session.settle(&bench.jobs);
+    bench.all_sent(&stub);
     let woken = bench.woken.load(Ordering::SeqCst);
     let start = crate::hang_tests::start();
     while looks.load(Ordering::SeqCst) < 100 {

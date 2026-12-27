@@ -274,7 +274,7 @@ fn the_line_through_the_seam() {
     let mm = |by: f64| by / 25.4 * 72.0;
     let [left, top] = [300.0, 400.0];
     let frame = [left, top, left + mm(60.0), top + mm(40.0)];
-    let stub = Arc::new(Stub {
+    let stub = Stub::known(Stub {
         boxes: PageBoxes {
             trim: super::shown(true, frame),
             ..STUB_BOXES

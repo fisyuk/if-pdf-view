@@ -556,56 +556,6 @@ mod tests {
         assert!(cover(&t, &alone).is_none(), "(h) V alone");
     }
 
-
-
-    #[test]
-    #[ignore = "release only: cargo test --release -p ifpdf-view-drawing -- --ignored cover_speed"]
-    fn cover_speed() {
-        let side = 512usize;
-        let mut plates = Vec::with_capacity(68);
-        let mut names = Vec::with_capacity(68);
-        let mut seed = 0x2545_f491_u32;
-        for index in 0..68 {
-            let name = format!("P{index:02}");
-            let samples: Vec<u8> = if index == 67 {
-                vec![255; side * side]
-            } else {
-                (0..side * side)
-                    .map(|_| {
-                        seed ^= seed << 13;
-                        seed ^= seed >> 17;
-                        seed ^= seed << 5;
-                        (seed >> 24) as u8
-                    })
-                    .collect()
-            };
-            plates.push(Plate {
-                name: name.clone(),
-                equivalent: Some([0; 4]),
-                samples,
-            });
-            names.push(name);
-        }
-        let mut t = tile(&[]);
-        t.region.width = side as u32;
-        t.region.height = side as u32;
-        t.plates = plates;
-        let kinds: Vec<(&str, InkKind)> = names
-            .iter()
-            .enumerate()
-            .map(|(index, name)| (name.as_str(), if index == 67 { Opaque } else { Normal }))
-            .collect();
-        let list = shown(&kinds, false);
-        let started = std::time::Instant::now();
-        for _ in 0..48 {
-            let covered = cover(&t, &list).expect("covers");
-            std::hint::black_box(covered);
-        }
-        let took = started.elapsed();
-        // The time is the speed run's, not this test's: a note only.
-        eprintln!("48 covers of a 68-plane tile in {took:?}");
-    }
-
     /// The shown inks of `shown` on `substrate`.
     fn on(shown: ShownInks, substrate: Substrate) -> ShownInks {
         ShownInks { substrate, ..shown }

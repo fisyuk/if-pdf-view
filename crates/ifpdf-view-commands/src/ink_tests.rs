@@ -556,13 +556,7 @@ fn a_stale_composite_is_dropped() {
             .any(|call| names(&call.shown).contains(&"Die cut"))
     };
     assert!(!newer(first), "one composite job in flight");
-    let woken = bench.woken.load(Ordering::SeqCst);
-    let start = crate::hang_tests::start();
-    while bench.woken.load(Ordering::SeqCst) == woken {
-        stub.open_composites();
-        start.check("the first job returns");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    bench.all_sent(&stub);
     assert_eq!(stub.composites(), first + tiles, "the first job's tiles");
     bench.session.poll(&bench.jobs);
     assert!(

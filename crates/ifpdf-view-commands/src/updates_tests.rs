@@ -302,6 +302,7 @@ impl Bench {
 
     /// Polls until no job of the updates runs; the state it ends in.
     fn ended(&mut self) -> UpdateState {
+        // The guard alone: `Session::busy` does not count the updates' jobs.
         let start = crate::hang_tests::start();
         loop {
             self.session.poll(&self.jobs);
@@ -1136,6 +1137,7 @@ fn the_press_of_a_program_that_replaces_itself() {
     let staged = |bench: &mut Bench| {
         let before = bench.exchange.made.load(Ordering::Relaxed);
         bench.press(UPDATE_INSTALL);
+        // The guard alone: another thread's count, which no poll brings.
         let start = crate::hang_tests::start();
         while bench.exchange.made.load(Ordering::Relaxed) == before {
             start.check("the new version is made ready");
@@ -1181,6 +1183,7 @@ fn the_press_of_a_program_that_replaces_itself() {
     bench.stays();
     assert_eq!(went(&bench), 0);
     drop(shut);
+    // The guard alone: `Session::busy` does not count a file's save.
     let saving = crate::hang_tests::start();
     while bench.session.running_work().is_some() {
         saving.check("the file is saved");
@@ -1379,6 +1382,7 @@ fn the_press_where_the_system_installs() {
     assert_eq!((asked(&system), bench1.asked()[2]), (2, 0));
     assert!(!bench1.quits());
     bench1.press(UPDATE_INSTALL);
+    // The guard alone: another thread's count, which no poll brings.
     let start = crate::hang_tests::start();
     while system.starts.load(Ordering::Relaxed) == 0 {
         start.check("the installed version is started");

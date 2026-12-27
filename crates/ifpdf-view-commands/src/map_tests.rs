@@ -54,14 +54,14 @@ fn kinds(bench: &Bench) -> Vec<Kind> {
 }
 
 /// Polls as the window does, the lens aimed at `at` each round, labeling each engine call as it
-/// comes by the jobs running then and opening it, until the session has been quiet for its rest
-/// and 50 ms: `v` the view's, `r` the ring's, `l` the lens's, `m` the map's, `?` none alone.
+/// comes by the jobs running then and opening it, until two polls in a row show no job running and
+/// no wake armed (the first may have let go a wake that the second starts the work of): `v` the
+/// view's, `r` the ring's, `l` the lens's, `m` the map's, `?` none alone.
 fn rest(bench: &mut Bench, stub: &Stub, at: Option<[f64; 2]>) -> String {
     let (from, deep) = (stub.calls(), deep_ppi(bench));
-    let wait = bench.session.rest + Duration::from_millis(50);
     let mut labels = String::new();
-    let (start, mut quiet) = (crate::hang_tests::start(), Instant::now());
-    while quiet.elapsed() < wait {
+    let (start, mut quiet) = (crate::hang_tests::start(), 0);
+    while quiet < 2 {
         if let Some(at) = at {
             aim(bench, at);
         }
@@ -82,31 +82,30 @@ fn rest(bench: &mut Bench, stub: &Stub, at: Option<[f64; 2]>) -> String {
             });
         }
         stub.open_all();
-        if bench.session.busy() {
-            quiet = Instant::now();
-        }
+        let waits = bench.session.busy() || bench.session.wake_at().is_some();
+        quiet = if waits { 0 } else { quiet + 1 };
         start.check(format_args!("the rest comes: {labels}"));
     }
     labels
 }
 
-/// Polls, opening every call, until a map call comes; its index, its gate closed.
+/// Polls, opening every call so far and each later one not at the lens's ppi, until a map call
+/// comes; its index, its gate closed.
 fn map_call(bench: &mut Bench, stub: &Stub) -> usize {
-    let (start, deep) = (crate::hang_tests::start(), deep_ppi(bench));
+    let (mut start, deep) = (crate::hang_tests::start(), deep_ppi(bench));
+    stub.open_all();
+    let opened = stub.calls();
+    let map = |index: &usize| *index >= opened && stub.call(*index).1 == deep;
     loop {
-        stub.open_all();
-        let opened = stub.calls();
-        bench.session.poll(&bench.jobs);
-        if bench.session.view(bench.window).unwrap().map.in_flight {
-            let asked = Instant::now();
-            while asked.elapsed() < Duration::from_millis(500) {
-                if let Some(index) = (opened..stub.calls()).find(|i| stub.call(*i).1 == deep) {
-                    return index;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        for index in (0..stub.calls()).filter(|index| !map(index)) {
+            stub.open(index);
         }
-        start.check("a map call comes");
+        stub.open_composites();
+        bench.session.poll(&bench.jobs);
+        if let Some(index) = (opened..stub.calls()).find(map) {
+            return index;
+        }
+        start.polled(&bench.session, "a map call comes");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -260,7 +259,7 @@ fn the_map_comes_last() {
     bench.session.set_map(true);
     bench.run("view.zoom.set", json!({ "scale": 1.6 }));
     bench.run("tiles.read", json!({}));
-    let (window, from, start) = (bench.window, stub.calls(), crate::hang_tests::start());
+    let (window, from, mut start) = (bench.window, stub.calls(), crate::hang_tests::start());
     let mut searched = false;
     while !bench.view().map.in_flight {
         stub.open_all();
@@ -268,7 +267,10 @@ fn the_map_comes_last() {
         searched |= kinds(&bench).contains(&Kind::Search);
         let due = bench.session.search_due(window) || bench.session.search_in_flight();
         assert!(!(bench.view().map.in_flight && due), "the map waits");
-        start.check("the map comes");
+        if bench.view().map.in_flight {
+            break;
+        }
+        start.polled(&bench.session, "the map comes");
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(searched && stub.calls() > from, "the search drew");
@@ -388,12 +390,15 @@ fn the_map_is_bounded_and_ends() {
     let (mut bench, stub) = bench_in(&folder.0, 1, 300.0, 16 * tile);
     bench.session.set_map(true);
     bench.run("view.zoom.set", json!({ "scale": 1.6 }));
-    // The pins are watched for 400 ms at least: a window of observation, no verdict on time.
-    let (begun, start) = (Instant::now(), crate::hang_tests::start());
+    // The pins are watched for 400 ms at least, a window of observation, and until two polls in a
+    // row show no job running and no wake armed, as in `rest`.
+    let (begun, start, mut quiet) = (Instant::now(), crate::hang_tests::start(), 0);
     let from = stub.calls();
-    while begun.elapsed() < Duration::from_millis(400) || bench.session.busy() {
+    while begun.elapsed() < Duration::from_millis(400) || quiet < 2 {
         stub.open_all();
         bench.session.poll(&bench.jobs);
+        let waits = bench.session.busy() || bench.session.wake_at().is_some();
+        quiet = if waits { 0 } else { quiet + 1 };
         let (pins, bound) = pinned(&bench);
         assert!(pins <= bound / 4, "{pins} over a quarter of {bound}");
         start.check("the state comes");
@@ -499,12 +504,15 @@ fn the_map_is_bounded_and_ends() {
     bench.session.set_front(two);
     bench.session.set_map(true);
     bench.run("view.zoom.set", json!({ "scale": 1.6 }));
-    // The pins are watched for 400 ms at least: a window of observation, no verdict on time.
-    let (begun, start) = (Instant::now(), crate::hang_tests::start());
+    // The pins are watched for 400 ms at least, a window of observation, and until two polls in a
+    // row show no job running and no wake armed, as in `rest`.
+    let (begun, start, mut quiet) = (Instant::now(), crate::hang_tests::start(), 0);
     let mut order = Vec::new();
-    while begun.elapsed() < Duration::from_millis(400) || bench.session.busy() {
+    while begun.elapsed() < Duration::from_millis(400) || quiet < 2 {
         stub.open_all();
         bench.session.poll(&bench.jobs);
+        let waits = bench.session.busy() || bench.session.wake_at().is_some();
+        quiet = if waits { 0 } else { quiet + 1 };
         let maps: Vec<_> = [one, two]
             .into_iter()
             .filter(|w| {
@@ -551,17 +559,34 @@ fn the_work_at_rest_starts_by_itself() {
         let mut seen = bench.woken.load(Ordering::SeqCst);
         let mut polled = false;
         // As the window's loop: a poll at a job's result or at `wake_at`, and none else; the
-        // engine answers the view's calls only after the rest.
+        // engine answers the view's calls only after the rest. The loop holds the instant it was
+        // told, for `wake_at` names one only while it is ahead. A rest that ends between the poll
+        // and the question is neither seen by the poll nor named after it: the loop holds that
+        // instant too, which the window's loop does not.
+        let mut held: Option<Instant> = None;
         while !(map && (ring || around == Around::Off)) {
             let woken = bench.woken.load(Ordering::SeqCst);
-            let due = bench
-                .session
-                .wake_at()
-                .is_some_and(|at| Instant::now() >= at);
+            // No poll comes any more: no wake is new, every job given has told, no instant is held.
+            let told = woken as u64 >= bench.jobs.given();
+            assert!(
+                !(polled && woken == seen && told && held.is_none()),
+                "{around:?}: the work at rest stalls (ring {ring}, map {map})"
+            );
+            let began = Instant::now();
+            let due = held.is_some_and(|at| began >= at);
             if woken != seen || due || !polled {
                 seen = woken;
                 polled = true;
+                held = held.filter(|_| !due);
                 bench.session.poll(&bench.jobs);
+                let wake = bench.session.wake_at();
+                // Read once `wake_at` has answered: read before it, the gap stays.
+                let now = Instant::now();
+                let missed = bench
+                    .session
+                    .session_rest()
+                    .filter(|at| *at > began && *at <= now);
+                held = [held, wake, missed].into_iter().flatten().min();
             }
             if moved.elapsed() > rest + Duration::from_millis(30) {
                 stub.open_all();

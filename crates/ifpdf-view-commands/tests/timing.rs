@@ -17,16 +17,25 @@ mod hang {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    use ifpdf_view_commands::Session;
+
     /// The hang guard of every wait in this binary, not a speed check.
     pub const HANG: Duration = Duration::from_secs(15 * 60);
 
     static HUNG: AtomicBool = AtomicBool::new(false);
 
     /// A wait's start.
-    pub struct Wait(Instant);
+    pub struct Wait {
+        start: Instant,
+        /// The polls in a row that showed no work.
+        idle: u32,
+    }
 
     pub fn start() -> Wait {
-        Wait(Instant::now())
+        Wait {
+            start: Instant::now(),
+            idle: 0,
+        }
     }
 
     impl Wait {
@@ -38,10 +47,24 @@ mod hang {
                 !HUNG.load(Ordering::SeqCst),
                 "{what}: a hang already seen in this test binary"
             );
-            if self.0.elapsed() >= HANG {
+            if self.start.elapsed() >= HANG {
                 HUNG.store(true, Ordering::SeqCst);
                 panic!("{what}: no end within the hang guard of {HANG:?}");
             }
+        }
+
+        /// After a poll of `session` that did not bring the state: [`Wait::check`], and a failure
+        /// at once when this poll and the one before showed no job running and no wake armed: two,
+        /// for a wake that came due after a poll is started by the next.
+        #[track_caller]
+        pub fn polled(&mut self, session: &Session, what: impl Display) {
+            self.check(&what);
+            let waits = session.busy() || session.wake_at().is_some();
+            self.idle = if waits { 0 } else { self.idle + 1 };
+            assert!(
+                self.idle < 2,
+                "{what}: no job runs and no wake is armed, and the state has not come"
+            );
         }
     }
 }
@@ -304,7 +327,8 @@ impl Bench {
         self.registrar.registry().run_json(&mut cx, id, settings)
     }
 
-    /// Runs a command, then polls until no job and no save runs.
+    /// Runs a command, then polls until no job and no save runs, on the guard alone: that idleness is
+    /// what `Wait::polled` fails at.
     fn settle(&mut self, id: &str, settings: Value) {
         self.run(id, settings)
             .unwrap_or_else(|error| panic!("{id}: {error}"));
@@ -1118,13 +1142,13 @@ fn milestone(bench: &Bench, a: i64, name: &str) -> Option<(f64, Option<i64>)> {
 
 /// Polls until action `a` ends; its outcome.
 fn outcome(bench: &mut Bench, a: i64) -> String {
-    let start = hang::start();
+    let mut start = hang::start();
     loop {
+        bench.session.poll(&bench.jobs);
         if let Some(end) = event_of(bench, "action.end", a) {
             return end.text("outcome").unwrap_or_default().to_string();
         }
-        start.check(format_args!("action {a} ends"));
-        bench.session.poll(&bench.jobs);
+        start.polled(&bench.session, format_args!("action {a} ends"));
         std::thread::sleep(Duration::from_millis(1));
     }
 }

@@ -217,6 +217,8 @@ pub struct Bench {
     settings: Option<Settings>,
     /// What was asked of the program's window since [`Bench::asked`].
     asked: Vec<WindowRequest>,
+    /// The type of the widget that acted last.
+    acted: Option<&'static str>,
     size: (u32, u32),
     scale: f64,
     /// After the shell, which writes there until it is dropped; none: nothing is kept.
@@ -577,9 +579,15 @@ impl Bench {
     }
 
     /// Until no job runs, no command waits and no widget acts. Every call here ends so.
+    ///
+    /// # Panics
+    ///
+    /// Where a widget acts at each refresh, as a guest's whose column is made anew each time with
+    /// something that acts as it is built: the message names the widget and the last command run.
     pub fn settle(&mut self) {
-        apply(self);
-        pump(self);
+        let mut turns = Turns::default();
+        apply_by(self, &mut turns);
+        pump_by(self, &mut turns);
         self.shell.save_arrangement();
     }
 
@@ -1465,6 +1473,7 @@ pub(crate) fn bench_at(
         behind: Vec::new(),
         settings: None,
         asked: Vec::new(),
+        acted: None,
         size,
         scale,
         _folder: folder,
@@ -1476,11 +1485,18 @@ pub(crate) fn bench_at(
 /// The application's round (`app.rs`, `on_action`): one widget's action at a time, its input
 /// given to the shell and the frame refreshed before the next; the root's text events after;
 /// until no widget acts.
+#[cfg(test)]
 pub(crate) fn apply(bench: &mut Bench) {
+    apply_by(bench, &mut Turns::default());
+}
+
+/// [`apply`], its turns counted in `turns`.
+fn apply_by(bench: &mut Bench, turns: &mut Turns) {
     loop {
         let mut acted = false;
         if let Some((action, widget)) = bench.harness.pop_action_erased() {
             acted = true;
+            bench.acted = type_of(&bench.harness, widget);
             let input = input_of(&bench.state, widget, action);
             frame::into_view(&mut bench.harness, &bench.state);
             if let Some(input) = input {
@@ -1510,11 +1526,47 @@ pub(crate) fn apply(bench: &mut Bench) {
         if !acted {
             return;
         }
+        turns.count(bench);
     }
+}
+
+/// The most turns of one settling in which a widget acts. The greatest count in the suite was 11,
+/// in `the_tab_lists_and_finds`.
+const TURNS: u32 = 1_000;
+
+/// The turns of one settling in which a widget acted.
+#[derive(Default)]
+struct Turns(u32);
+
+impl Turns {
+    /// Counts one more; past [`TURNS`] the settling would have no end.
+    fn count(&mut self, bench: &Bench) {
+        self.0 += 1;
+        if self.0 <= TURNS {
+            return;
+        }
+        let widget = bench.acted.unwrap_or("none of the window");
+        let run = bench.shell.ran.last();
+        let run = run.map_or("none".to_string(), |run| {
+            format!("{} {}", run.id, run.settings)
+        });
+        panic!("a widget acts at each refresh: {widget}, last run {run}");
+    }
+}
+
+/// The short type name of `widget`; none where it is gone.
+fn type_of<R: Widget>(harness: &TestHarness<R>, widget: WidgetId) -> Option<&'static str> {
+    let widget = harness.try_get_widget_with_id(widget)?;
+    Some(widget.short_type_name())
 }
 
 /// The driver's round, settled, until no widget acts.
 pub(crate) fn pump(bench: &mut Bench) {
+    pump_by(bench, &mut Turns::default());
+}
+
+/// [`pump`], its turns counted in `turns`.
+fn pump_by(bench: &mut Bench, turns: &mut Turns) {
     loop {
         bench.shell.aimed(bench.window);
         bench.shell.settle();
@@ -1529,6 +1581,7 @@ pub(crate) fn pump(bench: &mut Bench) {
         if !settings_round(bench) && !acted {
             return;
         }
+        turns.count(bench);
     }
 }
 
@@ -1556,6 +1609,7 @@ fn settings_round(bench: &mut Bench) -> bool {
     let action = own.harness.pop_action_erased();
     let acted = action.is_some();
     if let Some((action, widget)) = action {
+        bench.acted = type_of(&own.harness, widget);
         let run = settings_window::act(&mut own.harness, &mut own.state, widget, action);
         settings_window::into_view(own.harness.render_root(), &mut own.state);
         if let Some(run) = run {
@@ -1593,6 +1647,7 @@ fn panel_action(bench: &mut Bench) -> bool {
     let window = bench.window;
     let acted = bench.panels.iter_mut().find_map(|own| {
         let (action, widget) = own.harness.pop_action_erased()?;
+        bench.acted = type_of(&own.harness, widget);
         let input = panel_window::act(&own.state, widget, action);
         panel_window::into_view(own.harness.render_root(), &own.state);
         Some(input)
@@ -1633,6 +1688,7 @@ pub(crate) fn round(bench: &mut Bench) -> bool {
     }
     while let Some((action, widget)) = bench.harness.pop_action_erased() {
         acted = true;
+        bench.acted = type_of(&bench.harness, widget);
         let input = input_of(&bench.state, widget, action);
         frame::into_view(&mut bench.harness, &bench.state);
         if let Some(input) = input {
@@ -2305,5 +2361,102 @@ command-acme-paint = Paint
         let provider = Provider::saying(says);
         (registrar.availability(provider.clone())).expect("the first");
         (registrar, provider)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ifpdf_view_commands::{Registrar, ViewExtension};
+    use ifpdf_view_extension as wire;
+    use serde_json::json;
+
+    use super::*;
+
+    /// A guest whose panel is another at each asking, with a picture, which tells its size as it is
+    /// built.
+    /// Its picture changes at each answer once its command has run.
+    #[derive(Default)]
+    struct Restless(u32, bool);
+
+    impl wire::Guest for Restless {
+        fn declare(&self) -> wire::Declaration {
+            wire::Declaration {
+                about: wire::About {
+                    id: "acme.restless".to_string(),
+                    version: "1.0".to_string(),
+                    author: "Acme".to_string(),
+                    name: "restless-name".to_string(),
+                    about: "restless-name".to_string(),
+                },
+                texts: ["en", "ru"]
+                    .map(|language| wire::TextTable {
+                        language: language.to_string(),
+                        ftl: "restless-name = Restless\npanel-restless-board = Board\n\
+                              command-restless-start = Start\n    .description = Starts.\n"
+                            .to_string(),
+                    })
+                    .into(),
+                panels: vec![wire::PanelDecl {
+                    id: "restless.board".to_string(),
+                    place: wire::PanelPlace::Side,
+                    contexts: Vec::new(),
+                    full_mode: false,
+                    title: "panel-restless-board".to_string(),
+                    window: None,
+                }],
+                commands: vec![wire::CommandDecl {
+                    id: "restless.start".to_string(),
+                    settings: json!({ "type": "object", "properties": {} }),
+                    output: json!({ "type": "object" }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        }
+
+        fn handle(
+            &mut self,
+            _reach: &mut dyn wire::Reach,
+            request: wire::Request,
+        ) -> Result<wire::Response, wire::Failure> {
+            Ok(match request {
+                wire::Request::Run { .. } => {
+                    self.1 = true;
+                    wire::Response::Output(json!({}))
+                }
+                wire::Request::Panel { .. } => {
+                    self.0 += u32::from(self.1);
+                    let picture = wire::Content::Picture {
+                        id: format!("board-{}", self.0),
+                        image: None,
+                        ratio: 1.0,
+                        name: wire::Text::Key("restless-name".to_string()),
+                    };
+                    wire::Response::Content(Some(wire::Content::List(vec![picture])))
+                }
+                _ => wire::Response::Done,
+            })
+        }
+    }
+
+    /// A module's author sees which widget keeps the bench from its rest, not a test that hangs.
+    #[test]
+    #[should_panic(
+        expected = "a widget acts at each refresh: PictureView, last run restless.start {}"
+    )]
+    fn a_widget_that_acts_at_each_refresh_ends_the_settling() {
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View registers");
+        let make = Arc::new(|| Box::new(Restless::default()) as Box<dyn wire::Guest>);
+        registrar.guest_module(make).expect("the module registers");
+        let mut bench = bench_at(
+            "ifPDF View",
+            registrar,
+            Arc::new(EngineRender),
+            (900, 600),
+            1.0,
+            None,
+        );
+        bench.run("restless.start", json!({}));
     }
 }

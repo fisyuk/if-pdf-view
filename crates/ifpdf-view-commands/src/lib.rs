@@ -228,6 +228,8 @@ pub use viewing::{
 };
 
 #[cfg(test)]
+mod folder_tests;
+#[cfg(test)]
 mod hang_tests;
 #[cfg(test)]
 mod open_files_tests;
