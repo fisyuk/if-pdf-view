@@ -1,7 +1,7 @@
 ---
 covers: panel:view.layers
 related: inks
-words: layers, optional content, OCG, show layer, hide layer, print layer, versions, language versions, processing step, ISO 19593-1, die line, dimmed layer
+words: layers, optional content, OCG, layer configuration, configurations, show layer, hide layer, print layer, versions, language versions, processing step, ISO 19593-1, die line, dimmed layer
 ---
 # Layers
 
@@ -12,12 +12,17 @@ The {panel:view.layers} section shows the document's layers as a tree, each with
 1. Click a layer's eye to hide it on the screen, and the empty frame in its place to show it again.
 2. Right-click a layer to show it alone, with the group it is in and the layers inside it; right-click it again to bring back the layers shown before.
 3. Fold or unfold a group of layers by its arrow.
-4. Click **As printed** to show the layers as the document prints them.
-5. Turn on {cmd:layer.all} to draw every layer's content, as if the document had no layers.
+4. In a file with several layer configurations, pick one in the **Configuration** list above **As printed** to show the layers as it prints them.
+5. Click **As printed** to bring back the layers as the configuration shown prints them.
+6. Turn on {cmd:layer.all} to draw every layer's content, as if the document had no layers.
 
 ## Good to know
 
-- A note under the tree names the layers that print otherwise than the file's default view.
+- A mark at the right of **As printed** appears when some layers print otherwise than the file's default view has them; its tooltip names them.
+- The **Configuration** list is there only when the file has other configurations besides its default. The first row is **Default**, with its name from the file at the right, if it has one. The others go by their names, or by **Configuration** and their place in the list. The list holds the default and up to 1,000 others.
+- A file opens with its default configuration. A pick holds for the window only and changes nothing in the file, which still prints by its default.
+- A pick drops the layers you switched. While the configuration shown is not the default, the status line has **Layer configuration** with its name or number, and the mark on **As printed** and the tooltips compare print with that configuration's default view.
+- A name too long for an open list ends with an ellipsis: rest the pointer on it to read it whole.
 - A layer locked by the file does not change. Some layers always show and print, because the file gives them a purpose (Intent) other than viewing (View).
 - Point at a layer's name to read whether it prints, how the file's default view has it if that differs, whether the file locks it, and which layers of its set it hides.
 - Some layers are one of a set: showing one hides the others.

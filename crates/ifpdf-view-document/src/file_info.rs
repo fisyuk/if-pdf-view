@@ -65,6 +65,11 @@ pub struct FileInfo {
     /// The layers of the report ([`Layers::read`]), else its refusal or the refusal of
     /// `/OCProperties`.
     pub layers: Result<Layers, Refused>,
+    /// The layers as each other configuration of `/OCProperties` `/Configs` has them, in its order,
+    /// at most 1,000; none where `layers` is refused.
+    pub configurations: Vec<Layers>,
+    /// The others of `/Configs` left out of `configurations`.
+    pub configurations_left: usize,
     /// The file's ink values, worked out when the report stands; default on a
     /// refusal. The report's raw trees, which only these read, are then dropped.
     pub values: FileValues,
@@ -192,6 +197,23 @@ impl FileInfo {
         self.layers.as_ref()
     }
 
+    /// The layers as the configuration `n` has them, 0 the default's, then
+    /// [`FileInfo::configurations`]; for one not listed the default's.
+    pub fn configuration(&self, n: usize) -> Result<&Layers, &Refused> {
+        let other = n.checked_sub(1).and_then(|n| self.configurations.get(n));
+        other.map_or_else(|| self.layers(), Ok)
+    }
+
+    /// The layers as each kept configuration besides the default has them.
+    pub fn configurations(&self) -> &[Layers] {
+        &self.configurations
+    }
+
+    /// How many configurations are not kept.
+    pub fn configurations_left(&self) -> usize {
+        self.configurations_left
+    }
+
     /// The file's ink values.
     pub fn values(&self) -> &FileValues {
         &self.values
@@ -311,17 +333,22 @@ impl Document {
             let intents_refused = engine.output_intents().err().map(|e| Refused::model(&e));
             (claims(engine), intents_refused)
         };
-        let layers = match &mut report {
+        let (layers, (configurations, configurations_left)) = match &mut report {
             Ok(report) => {
                 let layers = Layers::read(&report.data, &report.notes);
-                // Only the layers read the raw list.
+                let others = layers.as_ref().map(|of| of.configurations(&report.data));
+                let others = others.unwrap_or_default();
+                // Only the layers read the raw lists.
                 report.data.layer_inks = None;
-                layers
+                report.data.alternate_configs = Vec::new();
+                (layers, others)
             }
-            Err(refused) => Err(refused.clone()),
+            Err(refused) => (Err(refused.clone()), Default::default()),
         };
         FileInfo {
             layers,
+            configurations,
+            configurations_left,
             values,
             screens,
             bytes: self.bytes(),

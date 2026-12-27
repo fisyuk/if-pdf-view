@@ -28,6 +28,8 @@ struct Version {
     pages: usize,
     inks: Vec<&'static str>,
     layers: Vec<&'static str>,
+    /// The names of the configurations besides the default, each with the first layer off.
+    configurations: Vec<&'static str>,
     shift: usize,
     length: usize,
 }
@@ -40,6 +42,7 @@ impl Version {
             pages: 3,
             inks: vec!["Red", "Green", "Blue"],
             layers: vec!["Art", "Notes"],
+            configurations: Vec::new(),
             shift: 0,
             length,
         }
@@ -74,10 +77,14 @@ impl Version {
             );
         }
         content += &" ".repeat(self.length);
+        let configurations = self.configurations.iter();
+        let configurations: String = configurations
+            .map(|name| format!("<< /Name ({name}) /OFF [{} 0 R] >> ", self.layer(0)))
+            .collect();
         let mut objects = vec![
             format!(
                 "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{layers}] \
-                 /D << /Order [{layers}] >> >> >>"
+                 /D << /Order [{layers}] >> /Configs [{configurations}] >> >>"
             ),
             format!("<< /Type /Pages /Kids [{pages}] /Count {} >>", self.pages),
             format!(
@@ -550,25 +557,51 @@ fn a_reload_falls_back_where_the_file_has_less() {
     moved.shift = 7;
     let mut others = moved.clone();
     others.layers = vec!["Art", "Texts"];
-    for (version, there) in [(&moved, true), (&others, false)] {
-        let mut file = File::new("changed-layers", &first.bytes());
+    // A configuration picked, the same layer off over it: both stay where the file lists the same
+    // configurations; else the default is shown, nothing switched. A pick alone, with
+    // no layer switched over it, stays too, from the first picture on.
+    let [mut listed, mut kept, mut renamed] = [&first, &moved, &moved].map(Version::clone);
+    listed.configurations = vec!["Deutsch"];
+    kept.configurations = vec!["Deutsch"];
+    renamed.configurations = vec!["English"];
+    for (before, version, there, switched) in [
+        (&first, &moved, true, true),
+        (&first, &others, false, true),
+        (&listed, &kept, true, true),
+        (&listed, &kept, true, false),
+        (&listed, &renamed, false, true),
+    ] {
+        let picked = !before.configurations.is_empty();
+        let mut file = File::new("changed-layers", &before.bytes());
         let (mut bench, stub) = bench_of(&file);
-        let layer = format!("{} 0", first.layer(1));
-        bench.run("layer.visible", json!({ "layer": layer, "on": false }));
+        if picked {
+            bench.run("layer.configuration", json!({ "configuration": 2 }));
+        }
+        if switched {
+            let layer = format!("{} 0", first.layer(1));
+            bench.run("layer.visible", json!({ "layer": layer, "on": false }));
+        }
         bench.session.settle(&bench.jobs);
         let drawn = stub.calls();
         reloaded(&mut bench, &mut file, version);
         let choice = match there {
-            true => LayerChoice::States(vec![([version.layer(1), 0], false)]),
+            true => {
+                // The configuration prints the first layer off and the second on.
+                let given = usize::from(!picked)..2;
+                let state = |at| ([version.layer(at), 0], at == 1 && !switched);
+                LayerChoice::States(given.map(state).collect())
+            }
             false => LayerChoice::Document,
         };
         let calls = stub.calls.lock().unwrap();
         assert!(calls.len() > drawn, "the new version is drawn");
         assert!(calls[drawn..].iter().all(|call| call.layers == choice));
-        assert_eq!(bench.view().layers().printed(), !there);
+        assert_eq!(bench.view().layers().printed(), !(there && switched));
+        let shown = bench.view().layers().configuration();
+        assert_eq!(shown, usize::from(picked && there));
         // The choice names the layers by the numbers of their objects in this file.
-        let layers = bench.session.layers_of(bench.window).and_then(Result::ok);
-        let crossed = bench.view().layers().crossed(layers, layers);
+        let info = bench.session.ready_info(bench.window);
+        let crossed = (bench.view().layers()).crossed(info.as_deref(), info.as_deref());
         assert_eq!(crossed.choice, LayerChoice::Document);
     }
 }

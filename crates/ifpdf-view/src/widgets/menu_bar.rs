@@ -25,6 +25,7 @@ use crate::content::SECONDARY;
 use crate::frame::{HAIRLINE, MENU_BAR};
 use crate::menu::{Item, Menu, Platform, plain_title};
 use crate::widgets::choice;
+use crate::widgets::elided::Elided;
 use crate::widgets::icon::{CURRENT, INK, path_of};
 
 /// A title's room on each side, and the bar's left margin.
@@ -40,6 +41,8 @@ const CHECK: f64 = 28.0;
 const GAP: f64 = 32.0;
 const ARROW: f64 = 24.0;
 const MIN_WIDTH: f64 = 180.0;
+/// A label's room past its text's width: it clips at its box, and a last letter may stand out.
+const OVERHANG: f64 = 1.0;
 /// A row's color square: its side, and the room it takes before the
 /// title.
 const SWATCH: f64 = 12.0;
@@ -483,17 +486,17 @@ macro_rules! natural {
 
 /// A context that measures a label at its natural size: a measure's or a layout's.
 pub(crate) trait Natural {
-    fn natural(&mut self, pod: &mut WidgetPod<Label>) -> Size;
+    fn natural(&mut self, pod: &mut WidgetPod<impl Widget>) -> Size;
 }
 
 impl Natural for MeasureCtx<'_> {
-    fn natural(&mut self, pod: &mut WidgetPod<Label>) -> Size {
+    fn natural(&mut self, pod: &mut WidgetPod<impl Widget>) -> Size {
         natural!(self, pod)
     }
 }
 
 impl Natural for LayoutCtx<'_> {
-    fn natural(&mut self, pod: &mut WidgetPod<Label>) -> Size {
+    fn natural(&mut self, pod: &mut WidgetPod<impl Widget>) -> Size {
         natural!(self, pod)
     }
 }
@@ -668,7 +671,24 @@ impl Widget for MenuBar {
 }
 
 /// A row's title and chord in a dropdown.
-type Labels = (Option<WidgetPod<Label>>, Option<WidgetPod<Label>>);
+type Labels = (Option<WidgetPod<Elided>>, Option<WidgetPod<Elided>>);
+
+/// The widths of a row's title and note in `room`: their own where both fit; else the longer is
+/// cut, and of two long ones each has half.
+fn shared(room: f64, title: f64, note: f64) -> (f64, f64) {
+    let gap = if note > 0.0 { GAP } else { 0.0 };
+    let room = (room - gap).max(0.0);
+    let half = room / 2.0;
+    if title + note <= room {
+        (title, note)
+    } else if note <= half {
+        (room - note, note)
+    } else if title <= half {
+        (title, room - title)
+    } else {
+        (half, half)
+    }
+}
 
 /// A column of a dropdown: the open menu's rows, or its open submenu's; the zoom field's list.
 pub(crate) struct Column {
@@ -691,11 +711,23 @@ pub(crate) struct Column {
     /// How far the rows are scrolled up, and the most height shown; with none, all of it.
     offset: f64,
     pub(crate) view: Option<f64>,
+    /// The most width: a text past it ends in "…"; with none, as wide as its widest row.
+    pub(crate) most: Option<f64>,
 }
 
 impl Column {
     pub(crate) fn new(rows: &[Row], hot: Option<usize>) -> Column {
-        let label = |text: &str| Some(NewWidget::new(Label::new(text.to_string())).to_pod());
+        Column::made(rows, hot, Elided::new)
+    }
+
+    /// A field's list, [`Column::most`] wide at most: a text it cuts shows itself whole under a
+    /// resting pointer.
+    pub(crate) fn list(rows: &[Row], hot: Option<usize>) -> Column {
+        Column::made(rows, hot, Elided::told)
+    }
+
+    fn made(rows: &[Row], hot: Option<usize>, text: fn(String) -> Elided) -> Column {
+        let label = |title: &str| Some(NewWidget::new(text(title.to_string())).to_pod());
         let labels = rows
             .iter()
             .map(|row| match row {
@@ -704,10 +736,9 @@ impl Column {
                 }
                 Row::Submenu { title, .. } => (label(title), None),
                 Row::Gray { title, note } => {
-                    let gray = |text: &str| {
-                        let label = NewWidget::new(Label::new(text.to_string()));
-                        let color = ContentColor::new(SECONDARY.with_alpha(0.6));
-                        Some(label.with_props(color).to_pod())
+                    let gray = |words: &str| {
+                        let label = text(words.to_string()).color(SECONDARY.with_alpha(0.6));
+                        Some(NewWidget::new(label).to_pod())
                     };
                     (gray(title), gray(note))
                 }
@@ -750,6 +781,7 @@ impl Column {
             least: [0.0; 2],
             offset: 0.0,
             view: None,
+            most: None,
         }
     }
 
@@ -866,7 +898,7 @@ impl Column {
         self.offset = offset.clamp(0.0, self.range());
     }
 
-    /// The column's width from its labels.
+    /// The column's width from its labels, `most` at most.
     pub(crate) fn size(&mut self, ctx: &mut impl Natural) {
         let (mut titles, mut chords) = (0.0_f64, 0.0_f64);
         for ((title, chord), row) in self.labels.iter_mut().zip(&self.rows) {
@@ -893,7 +925,8 @@ impl Column {
         self.width = (CHECK + titles + chords + ARROW)
             .max(MIN_WIDTH)
             .max(places)
-            .ceil();
+            .ceil()
+            .min(self.most.unwrap_or(f64::INFINITY));
     }
 
     /// Lays out and places the rows' labels.
@@ -918,18 +951,24 @@ impl Column {
         let labels = self.labels.iter_mut().zip(&self.tops).zip(&self.rows);
         for (((title, chord), top), row) in labels {
             let top = self.origin.y + top - self.offset;
+            let mut natural = |label: &mut Option<WidgetPod<Elided>>| {
+                label
+                    .as_mut()
+                    .map_or(Size::ZERO, |label| ctx.natural(label))
+            };
+            let (words, note) = (natural(title), natural(chord));
+            let room = self.width - Self::title_x(row) - ARROW;
+            let (wide, noted) = shared(room, words.width, note.width);
             if let Some(title) = title {
-                let natural = ctx.natural(title);
-                ctx.run_layout(title, natural);
-                let y = top + ((ROW - natural.height) / 2.0).round();
+                ctx.run_layout(title, Size::new(wide + OVERHANG, words.height));
+                let y = top + ((ROW - words.height) / 2.0).round();
                 let x = self.origin.x + Self::title_x(row);
                 ctx.place_child(title, Point::new(x, y));
             }
             if let Some(chord) = chord {
-                let natural = ctx.natural(chord);
-                ctx.run_layout(chord, natural);
-                let x = self.origin.x + self.width - ARROW - natural.width;
-                let y = top + ((ROW - natural.height) / 2.0).round();
+                ctx.run_layout(chord, Size::new(noted + OVERHANG, note.height));
+                let x = self.origin.x + self.width - ARROW - noted;
+                let y = top + ((ROW - note.height) / 2.0).round();
                 ctx.place_child(chord, Point::new(x, y));
             }
         }
@@ -962,8 +1001,11 @@ impl Column {
             .labels
             .into_iter()
             .flat_map(|(title, chord)| title.into_iter().chain(chord));
-        for label in labels.chain(self.places) {
+        for label in labels {
             ctx.remove_child(label);
+        }
+        for place in self.places {
+            ctx.remove_child(place);
         }
     }
 

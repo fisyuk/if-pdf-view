@@ -568,7 +568,7 @@ impl ZoomField {
         let shown = this.widget.shown();
         let hot = checked(&shown);
         this.widget.hot = hot;
-        let mut column = Column::new(&shown, hot);
+        let mut column = Column::list(&shown, hot);
         column.least = this.widget.least(&mut this.ctx);
         this.ctx.mutate_later(list, move |mut list| {
             ZoomList::set_column(&mut list.downcast::<ZoomList>(), column);
@@ -692,7 +692,7 @@ impl ZoomField {
         let corner = ctx.window_point(Point::new(self.opens(), self.top));
         let chevron = Rect::from_origin_size(corner, Size::new(self.width - self.opens(), HEIGHT));
         let anchor = ctx.window_point(Point::new(0.0, self.top + HEIGHT));
-        let mut column = Column::new(&shown, hot);
+        let mut column = Column::list(&shown, hot);
         column.least = self.least(ctx);
         let list = NewWidget::new(ZoomList {
             field: ctx.field(),
@@ -1246,7 +1246,8 @@ impl ListCtx for MutateCtx<'_> {
     }
 }
 
-/// The open list: one column of the bar's dropdown look under the field, or over it.
+/// The open list: one column of the bar's dropdown look under the field, or over it, never wider
+/// than the window: a name from the file is of any length.
 pub(crate) struct ZoomList {
     field: WidgetId,
     /// The chevron's rectangle in the window: a press there is the field's, which closes the
@@ -1412,6 +1413,7 @@ impl Widget for ZoomList {
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        self.column.most = Some((size.width - 2.0 * MARGIN).max(0.0));
         self.column.size(ctx);
         let (width, tall) = (self.column.rect().width(), self.column.tall());
         let x = self.anchor.x.min(size.width - MARGIN - width).max(MARGIN);

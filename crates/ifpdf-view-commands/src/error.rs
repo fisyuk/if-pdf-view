@@ -56,7 +56,7 @@ impl std::error::Error for Error {}
 
 /// Every error code of this crate; each has the message `error-<code, '.' replaced by '-'>` in
 /// English and Russian.
-pub const ERROR_CODES: [&str; 141] = [
+pub const ERROR_CODES: [&str; 142] = [
     "command.id",
     "command.taken",
     "command.chord",
@@ -117,6 +117,7 @@ pub const ERROR_CODES: [&str; 141] = [
     "layer.unknown",
     "layer.locked",
     "layer.inert",
+    "layer.configuration",
     "substrate.lab.refused",
     "overlap.inks",
     "overlap.twice",

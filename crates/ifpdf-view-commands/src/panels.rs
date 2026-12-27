@@ -19,13 +19,14 @@ use ifpdf_view_extension::Level;
 use crate::Error;
 use crate::WindowId;
 use crate::extension::{
-    Content, Fact, Hover, Invocation, Lead, Panel, PanelSpec, PanelView, Registrar, Text, TreeItem,
+    Content, Fact, Hover, Invocation, Lead, Panel, PanelSpec, PanelView, PickOption, Registrar,
+    Text, TreeItem,
 };
 use crate::info::{BOXES, InfoState, UNITS};
 use crate::inks::{Inks, ShownKind, ValueSource, percent};
 use crate::layers::{
-    LAYER_ALL, LAYER_ALONE, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE, ViewLayers, hidden, name,
-    path_text,
+    LAYER_ALL, LAYER_ALONE, LAYER_CONFIGURATION, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE,
+    ViewLayers, hidden, name, named, path_text,
 };
 use crate::registry::Icon;
 use crate::shortcuts::{RowId, Shortcuts};
@@ -574,12 +575,13 @@ impl InkFacts<'_> {
                 }
                 lines.push(line(key("ink-details-alternate"), Text::Join(alternate)));
             }
-            if data.definitions.len() > 1 {
+            let told = ifpdf_view_document::definitions_told(data);
+            if told > 1 {
                 lines.push(warned(
                     key("ink-details-definitions"),
                     message(
                         "ink-details-definitions-value",
-                        vec![("n", data.definitions.len().to_string())],
+                        vec![("n", told.to_string())],
                     ),
                 ));
             }
@@ -841,17 +843,19 @@ fn empty() -> Content {
     }
 }
 
-/// The layers section: "As printed" with the "differs"
-/// mark, a hairline, one row per visible node of the tree (eye, printer, fold, name, lock or
-/// ring), "Show all layers"; built from the file's layers and the view's state only.
+/// The layers section: the configurations, in a file with
+/// more than its default, "As printed" with the "differs" mark, a hairline, one row per visible
+/// node of the tree (eye, printer, fold, name, lock or ring), "Show all layers"; built from the
+/// file's layers and the view's state only.
 fn layers(cx: &PanelView<'_>) -> Content {
     let Some(view) = view(cx).filter(|view| view.document().is_some()) else {
         return Content::Label(key("view-empty"));
     };
-    let layers = match info_state(cx, view) {
+    let picked = view.layers().configuration();
+    let (info, layers) = match info_state(cx, view) {
         None | Some(InfoState::Reading) => return Content::Label(key("info-reading")),
         Some(InfoState::Failed(error)) => return Content::Note(error_text(error)),
-        Some(InfoState::Ready(info)) => match info.layers() {
+        Some(InfoState::Ready(info)) => match info.configuration(picked) {
             // The report refused: drawn as printed, as with the gathering failed.
             Err(refused) if info.report.is_err() => {
                 let reason = vec![("reason", refused.message.clone())];
@@ -862,12 +866,14 @@ fn layers(cx: &PanelView<'_>) -> Content {
                 return Content::Note(message("layers-refused", reason));
             }
             Ok(layers) if layers.items.is_empty() => return Content::Label(key("layers-none")),
-            Ok(layers) => layers,
+            Ok(layers) => (info, layers),
         },
     };
     let state = view.layers();
     let differs = layers.differs();
-    let mut rows = vec![printed_row(layers, state, &differs), Content::Rule];
+    let mut rows = Vec::new();
+    rows.extend(configuration_line(info, picked));
+    rows.extend([printed_row(layers, state, &differs), Content::Rule]);
     let mut tree = Tree {
         layers,
         state,
@@ -888,12 +894,54 @@ fn layers(cx: &PanelView<'_>) -> Content {
     Content::List(rows)
 }
 
+/// The line "Configuration", `picked` the one
+/// shown: the default first, its own name beside it, then the others; none in a file without
+/// another one.
+fn configuration_line(info: &FileInfo, picked: usize) -> Option<Content> {
+    let others = info.configurations();
+    if others.is_empty() {
+        return None;
+    }
+    let option = |place: usize, name: Text, note: Text, enabled: bool| PickOption {
+        name,
+        note,
+        enabled,
+        run: run(LAYER_CONFIGURATION, json!({ "configuration": place })),
+    };
+    let own = info.layers().ok().and_then(named).unwrap_or_default();
+    let default = key("layers-configuration-default");
+    let mut options = vec![option(1, default, plain(own), true)];
+    options.extend(others.iter().zip(2..).map(|(layers, place)| {
+        let unnamed = || {
+            message(
+                "layers-configuration-unnamed",
+                vec![("n", place.to_string())],
+            )
+        };
+        let name = named(layers).map_or_else(unnamed, plain);
+        option(place, name, plain(""), true)
+    }));
+    let left = info.configurations_left();
+    if left > 0 {
+        let more = message("info-more", vec![("n", left.to_string())]);
+        options.push(option(options.len() + 1, more, plain(""), false));
+    }
+    Some(Content::Pick {
+        label: key("layers-configuration"),
+        options,
+        chosen: picked,
+    })
+}
+
 /// "As printed": selected while the view shows the print state; the "differs" mark while any
-/// layer prints otherwise than `/D` shows it.
+/// layer prints otherwise than the configuration shown has it.
 fn printed_row(layers: &Layers, state: &ViewLayers, differs: &[usize]) -> Content {
     let names: Vec<String> = differs.iter().map(|item| name(layers, *item)).collect();
     let text = message(
-        "layers-differs",
+        match state.configuration() {
+            0 => "layers-differs",
+            _ => "layers-differs-configuration",
+        },
         vec![
             ("n", differs.len().to_string()),
             ("names", names.join(", ")),
@@ -1142,10 +1190,11 @@ fn layer_row(
     if layer.counts && layer.print != layer.default {
         tip.extend([
             plain(", "),
-            key(if layer.default {
-                "layers-default-on"
-            } else {
-                "layers-default-off"
+            key(match (state.configuration(), layer.default) {
+                (0, true) => "layers-default-on",
+                (0, false) => "layers-default-off",
+                (_, true) => "layers-default-on-configuration",
+                (_, false) => "layers-default-off-configuration",
             }),
         ]);
     }

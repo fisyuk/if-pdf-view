@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::info::FormOc;
-use ifpdf_view_document::testing::layers_pdf;
+use ifpdf_view_document::testing::{configurations_pdf, layers_pdf};
 use ifpdf_view_document::{Document, FileInfo, Layers, Refused, info};
 use ifpdf_view_drawing::{
     Composite, DrawError, LayerChoice, PageBoxes, PlatesRequest, Render, ShownInks, Tile,
@@ -140,17 +140,16 @@ fn shown(bench: &Bench, names: &[&str]) -> Vec<bool> {
         .collect()
 }
 
-/// The status line's layers part, in English.
+/// The status line's layers parts, in English, a bar between them.
 fn status(bench: &Bench) -> String {
     let texts = bench.registrar.text_tables();
-    bench
-        .session
-        .layers_status(bench.window)
-        .map_or_else(String::new, |(id, args)| {
-            texts
-                .get(&Language::ENGLISH, &TextKey::message(id), &args)
-                .unwrap()
-        })
+    let parts = bench.session.layers_status(bench.window).into_iter();
+    let parts = parts.map(|(id, args)| {
+        texts
+            .get(&Language::ENGLISH, &TextKey::message(id), &args)
+            .unwrap()
+    });
+    parts.collect::<Vec<_>>().join(" | ")
 }
 
 fn choice(bench: &Bench) -> LayerChoice {
@@ -480,6 +479,83 @@ fn the_layer_state() {
     bench.drain(&stub);
 }
 
+/// a configuration picked shows the layers as it prints, the state of every layer
+/// that counts given; "As printed" goes back to it; the default is 1; a place not in the list
+/// changes nothing; the next opening shows the default. A file with the default alone has no list.
+#[test]
+fn a_configuration_of_the_layers() {
+    let folder = Folder::new("layer-configurations");
+    let stub = Stub::inks();
+    let list = |bench: &Bench| {
+        let lines = bench.panel(bench.window, crate::panels::LAYERS);
+        lines.first().cloned().unwrap()
+    };
+    let mut bench = opened(stub.clone(), &folder);
+    bench.drain(&stub);
+    assert!(!list(&bench).starts_with("Configuration"));
+
+    let path = folder.file("configurations.pdf", &configurations_pdf());
+    bench.open(&path);
+    bench.drain(&stub);
+    assert_eq!(
+        list(&bench),
+        "Configuration: (Default) Layers sample, Deutsch, Configuration 3"
+    );
+    assert_eq!(status(&bench), "");
+    let pick = |bench: &mut Bench, place: usize| {
+        bench.try_run("layer.configuration", json!({ "configuration": place }))
+    };
+    pick(&mut bench, 2).unwrap();
+    let on = ["Artwork", "Text", "Images", "Deutsch", "Varnish"];
+    let mut states = TREE.map(|name| (pair(&bench, name), on.contains(&name)));
+    states.sort_unstable();
+    let printed = LayerChoice::States(states.to_vec());
+    assert_eq!(choice(&bench), printed, "every layer but the inert Notes");
+    assert!(bench.view().layers().printed());
+    assert!(!bench.view().layers().switched(), "as this one prints");
+    let said = "Layer configuration: Deutsch".to_string();
+    assert_eq!(picture(&bench), (on.to_vec(), said.clone()));
+    assert_eq!(
+        list(&bench),
+        "Configuration: Default Layers sample, (Deutsch), Configuration 3"
+    );
+    // Whether each layer has a printer, and what is said of one that prints otherwise.
+    let lines = layer_lines(&bench);
+    let prints = TREE.map(|name| lines[name].1[0].as_str());
+    let otherwise = "Does not print, on in this configuration's default view";
+    let expected = TREE.map(|name| match name {
+        "Dieline" => otherwise,
+        _ if on.contains(&name) => "Prints",
+        _ => "Does not print",
+    });
+    assert_eq!(prints, expected);
+
+    visible(&mut bench, "Images", false);
+    assert!(bench.view().layers().switched(), "an eye clicked");
+    assert_eq!(status(&bench), format!("{said} | Layers: 1 changed"));
+    let before = bench.view().layers().clone();
+    for place in [0, 4] {
+        let error = pick(&mut bench, place).unwrap_err();
+        assert_eq!(
+            (error.code, error.args),
+            ("layer.configuration", vec![("n", place.to_string())])
+        );
+        assert_eq!(*bench.view().layers(), before, "{place}");
+    }
+    bench.run("layer.printed", json!({}));
+    assert_eq!(choice(&bench), printed, "back to this configuration");
+
+    pick(&mut bench, 1).unwrap();
+    assert_eq!(choice(&bench), LayerChoice::Document);
+    assert_eq!(status(&bench), "");
+    pick(&mut bench, 3).unwrap();
+    assert_eq!(status(&bench), "Layer configuration: 3");
+    bench.open(&path);
+    bench.drain(&stub);
+    assert_eq!(bench.view().layers().configuration(), 0);
+    assert_eq!(choice(&bench), LayerChoice::Document);
+}
+
 /// whether the layers shown hide a form, by its optional content's entries: each line
 /// of the rule, a group and a membership dictionary over one switched layer apart.
 #[test]
@@ -527,6 +603,13 @@ fn a_form_under_layers() {
         entry(true, &[art, die], Some(true)),
     ] {
         assert!(!hidden(&switched, &[of]), "nothing claimed");
+    }
+    // Every state given, as under a configuration picked, this one as it prints.
+    let given = LayerChoice::States(vec![(listed[die].id, false)]);
+    assert!(hidden(&given, &[group(false)]), "as it prints");
+    assert!(!hidden(&given, &[group(true)]), "as it prints");
+    for printed in [false, true] {
+        assert!(!hidden(&given, &[member(printed)]), "nothing claimed");
     }
     let artwork = entry(false, &[art], Some(true));
     assert!(hidden(&printed, &[artwork, group(false)]), "one hides it");

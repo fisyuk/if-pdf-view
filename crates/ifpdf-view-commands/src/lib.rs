@@ -126,7 +126,8 @@ pub use inks::{
 };
 pub use keys::{Chord, HELP_COPY, HELP_SELECT_ALL, Key, Mods, Platform, primary_name};
 pub use layers::{
-    LAYER_ALL, LAYER_ALONE, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE, ViewLayers, path_text,
+    LAYER_ALL, LAYER_ALONE, LAYER_CONFIGURATION, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE,
+    StatusPart, ViewLayers, path_text,
 };
 pub use layout::Layout;
 pub use methods::{KeptMethod, MethodKind, MethodName, built_in_methods};

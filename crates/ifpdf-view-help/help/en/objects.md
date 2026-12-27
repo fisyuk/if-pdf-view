@@ -23,7 +23,7 @@ The {panel:view.objects} drawer lists the page's Form XObjects (parts kept in th
 - The properties show only what the object has: **Name**, **Alias**, **Content name**, **Position**, **Size**, **Rotation**, **Trim size**, **Bleed**, **Die shape**, **Margins**, **Page**, **Time stamp** and **Source file**. **Position** is measured as {tool:view.tape} measures, from the top left of the page shown, downward. **Rotation** is 0° to 360°, **mirrored** when the object is flipped.
 - A value that is read as the file writes it, its meaning not checked yet, shows **not checked** after it.
 - Objects on hidden layers are rows too. While the layers shown hide an object, its row is dimmed: point at its name to read **Hidden by layers**. A dimmed row works as the others do.
-- Some objects show by a rule over layers. After you switch one of those layers, such a row is not dimmed.
+- Some objects show by a rule over layers. After you switch one of those layers, or while a layer configuration other than the default is picked, such a row is not dimmed.
 - Rows of one list go in reading order, from the top of their boxes to the left, not in painting order.
 - A note under the tree tells what was not read: an object whose data could not be read, a page with too many objects or levels, a text cut short.
 - Reading a big sheet takes a moment and can be stopped with {cmd:view.draw.stop}.

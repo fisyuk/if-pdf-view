@@ -2113,6 +2113,46 @@ pub fn names_pdf() -> Vec<u8> {
     pages_pdf(100.0, 100.0, &[(resources_1, page_1), spot(), spot()])
 }
 
+/// One page of 100 × 100 points with the spot "X" of two Separation spaces: one over DeviceCMYK, a
+/// magenta, and one over DeviceGray.
+pub fn two_separations_pdf() -> Vec<u8> {
+    let resources = format!(
+        "<< /ColorSpace << /A {} /B [/Separation /X /DeviceGray << /FunctionType 2 /Domain [0 1] \
+         /C0 [1] /C1 [0.5] /N 1 >>] >> >>",
+        separation("X", [0.0, 1.0, 0.0, 0.0])
+    );
+    let content = b"/A cs 1 scn 10 10 20 20 re f /B cs 1 scn 50 10 20 20 re f".to_vec();
+    pages_pdf(100.0, 100.0, &[(resources, content)])
+}
+
+/// One page of 100 × 100 points with a DeviceN of "X" and "Y" set before a Separation "X", whose
+/// color is the one the DeviceN gives X alone.
+pub fn mix_first_pdf() -> Vec<u8> {
+    let resources = format!(
+        "<< /ColorSpace << /N [/DeviceN [/X /Y] /DeviceCMYK 5 0 R] /X {} >> >>",
+        separation("X", [0.0, 1.0, 0.0, 0.0])
+    );
+    let function = stream(
+        "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]",
+        b"{ 0 3 1 roll 0 }",
+    );
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources {resources} \
+             /Contents 4 0 R >>"
+        )
+        .into_bytes(),
+        stream(
+            "",
+            b"/N cs 1 1 scn 10 10 20 20 re f /X cs 1 scn 50 10 20 20 re f",
+        ),
+        function,
+    ];
+    assemble(&objects, "")
+}
+
 /// The layers of [`layers_pdf`] in `/OCGs` order, objects 5 to 13, each `(name, its page 1
 /// properties tag, its page 1 content)`. Text and Images are
 /// drawn inside Artwork's marked content; Dieline's content is the form `/Die`, whose `/OC` is
@@ -2175,7 +2215,11 @@ fn die_form(oc: bool) -> Vec<u8> {
     stream(&dict, b"/Die CS 1 SCN 1 w 20 20 160 160 re S")
 }
 
-fn layers_file(order: bool, shown: Option<&[&str]>) -> Vec<u8> {
+/// The name of `/D` in the layers sample.
+const LAYERS_NAME: &str = "Layers sample";
+
+/// `name` is `/D`'s; `configs` is the text of `/Configs`, its key and its array, or empty.
+fn layers_file(order: bool, shown: Option<&[&str]>, name: &str, configs: &str) -> Vec<u8> {
     let properties: Vec<String> = LAYER_SHAPES
         .iter()
         .enumerate()
@@ -2196,9 +2240,9 @@ fn layers_file(order: bool, shown: Option<&[&str]>) -> Vec<u8> {
         Some(_) => String::from("<< /Type /Catalog /Pages 2 0 R >>"),
         None => format!(
             "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R 7 0 R 8 0 R \
-             9 0 R 10 0 R 11 0 R 12 0 R 13 0 R] /D << /Name (Layers sample) {order}\
+             9 0 R 10 0 R 11 0 R 12 0 R 13 0 R] /D << /Name ({name}) {order}\
              /OFF [9 0 R 12 0 R 13 0 R] /RBGroups [[8 0 R 9 0 R]] /Locked [11 0 R] \
-             /AS [<< /Event /Print /Category [/Print] /OCGs [10 0 R] >>] >> >> >>"
+             /AS [<< /Event /Print /Category [/Print] /OCGs [10 0 R] >>] >>{configs} >> >>"
         ),
     };
     let kids = if shown.is_some() {
@@ -2234,18 +2278,38 @@ fn layers_file(order: bool, shown: Option<&[&str]>) -> Vec<u8> {
 /// `/Locked [Varnish]`, Dieline on in `/D` and off in print by the Print event's `/AS`; Old
 /// version in no `/Order` place. Page 2: Artwork's frame and the die line form.
 pub fn layers_pdf() -> Vec<u8> {
-    layers_file(true, None)
+    layers_file(true, None, LAYERS_NAME, "")
+}
+
+/// [`layers_pdf`] with three entries of `/Configs`: "Deutsch",
+/// `/OFF` English and Old version and the Print event's `/AS` over Dieline, no `/Order`,
+/// `/RBGroups` or `/Locked`; a null; and one without a name, all off but Artwork, Text and Deutsch,
+/// `/Order [Notes [Artwork]]`, `/RBGroups []`, `/Locked [Artwork]`.
+pub fn configurations_pdf() -> Vec<u8> {
+    configurations_named(LAYERS_NAME, "Deutsch")
+}
+
+/// [`configurations_pdf`] with other names of `/D` and of the first entry, in ASCII without
+/// parentheses or backslashes.
+pub fn configurations_named(default: &str, first: &str) -> Vec<u8> {
+    let configs = format!(
+        " /Configs [<< /Name ({first}) /OFF [8 0 R 13 0 R] \
+         /AS [<< /Event /Print /Category [/Print] /OCGs [10 0 R] >>] >> null \
+         << /BaseState /OFF /ON [5 0 R 6 0 R 9 0 R] /Order [12 0 R [5 0 R]] \
+         /RBGroups [] /Locked [5 0 R] >>]"
+    );
+    layers_file(true, None, default, &configs)
 }
 
 /// [`layers_pdf`] without `/Order`.
 pub fn layers_pdf_unordered() -> Vec<u8> {
-    layers_file(false, None)
+    layers_file(false, None, LAYERS_NAME, "")
 }
 
 /// [`layers_pdf`]'s page 1 alone with the shapes of the `shown` layers only and no optional
 /// content: the oracle of a drawing with those layers shown.
 pub fn layers_rewrite(shown: &[&str]) -> Vec<u8> {
-    layers_file(true, Some(shown))
+    layers_file(true, Some(shown), LAYERS_NAME, "")
 }
 
 /// The name of object 10 of [`stray_layers_pdf`], in its file in UTF-16BE (ISO 32000-2, 7.9.2.2).

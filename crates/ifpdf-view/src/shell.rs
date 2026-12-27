@@ -3021,8 +3021,8 @@ impl Shell {
                 if !inks.is_empty() {
                     status.push(inks);
                 }
-                // The layers' state, after the inks'.
-                if let Some((id, args)) = self.session.layers_status(window) {
+                // The layers' configuration and state, after the inks'.
+                for (id, args) in self.session.layers_status(window) {
                     status.push(text(id, &args));
                 }
             }

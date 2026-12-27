@@ -1,6 +1,7 @@
 //! The view's layers and their commands: the shown state
 //! of each layer of the file information where it differs from print, the layer shown alone with
-//! the changes it replaced, "Show all layers" and the folded nodes of the tree. Per window, reset
+//! the changes it replaced, "Show all layers", the folded nodes of the tree and the configuration
+//! of layers all of it is over. Per window, reset
 //! by every opening, kept across pages, never saved or written. Every command reads (nothing in
 //! the document changes), none is offered to the MCP server; on a window with no document each
 //! changes nothing and returns `Ok`; before the file information, or with its layers refused,
@@ -9,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use ifpdf_view_document::{FileInfo, Layers, Node, info};
+use ifpdf_view_document::{FileInfo, Layer, Layers, Node, info};
 use ifpdf_view_drawing::LayerChoice;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -24,11 +25,15 @@ pub const LAYER_VISIBLE: CommandId = CommandId::new("layer.visible");
 pub const LAYER_ALONE: CommandId = CommandId::new("layer.alone");
 pub const LAYER_ALL: CommandId = CommandId::new("layer.all");
 pub const LAYER_PRINTED: CommandId = CommandId::new("layer.printed");
+pub const LAYER_CONFIGURATION: CommandId = CommandId::new("layer.configuration");
 pub const LAYER_FOLD: CommandId = CommandId::new("layer.fold");
 
 /// The layers of a window's view.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ViewLayers {
+    /// The configuration picked, as [`FileInfo::configuration`] counts them: what is shown, "print"
+    /// below included, is over it.
+    pub(crate) configuration: usize,
     /// An item's shown state where it differs from its print state; while a layer is shown
     /// alone, the alone set's.
     pub(crate) changes: BTreeMap<usize, bool>,
@@ -43,7 +48,16 @@ pub struct ViewLayers {
     pub(crate) choice: LayerChoice,
 }
 
+/// A part of the status line: a message id and its arguments.
+pub type StatusPart = (&'static str, Vec<(&'static str, String)>);
+
 impl ViewLayers {
+    /// The configuration picked: 0 the file's default, then the others in its order. The place a
+    /// person sees is one more.
+    pub fn configuration(&self) -> usize {
+        self.configuration
+    }
+
     /// Whether "Show all layers" is on.
     pub fn all(&self) -> bool {
         self.all
@@ -59,35 +73,49 @@ impl ViewLayers {
         !self.all && self.alone.is_none() && self.changes.is_empty()
     }
 
-    /// Whether the pictures are drawn with other layers than the print's own:
-    /// [`ViewLayers::printed`] is false also for a layer alone that changes nothing, and every
-    /// layer is drawn too where the engine refused `/OCProperties`, with nothing switched.
+    /// Whether the pictures are drawn with other layers than the configuration picked prints:
+    /// [`ViewLayers::printed`] is false also for a layer
+    /// alone that changes nothing, and every layer is drawn too where the engine refused
+    /// `/OCProperties`, with nothing switched.
     pub fn switched(&self) -> bool {
         match self.choice {
-            LayerChoice::States(_) => true,
+            // Over the default only what is switched is given.
+            LayerChoice::States(_) => self.configuration == 0 || !self.changes.is_empty(),
             LayerChoice::Absent => self.all,
             LayerChoice::Document => false,
         }
     }
 
-    /// This state in another version of the file, by its layers `new` and the `old` ones: what is
-    /// switched, alone or shown whole only where both list the same names in the same order, for a
-    /// change goes by a layer's place; the folded nodes; never the choice, whose object ids are the
-    /// old file's.
-    pub(crate) fn crossed(&self, old: Option<&Layers>, new: Option<&Layers>) -> ViewLayers {
-        let names = |of: &Layers| of.items.iter().map(|item| item.name.clone()).collect();
-        let same = (old.zip(new)).is_some_and(|(old, new)| {
-            let (old, new): (Vec<_>, Vec<_>) = (names(old), names(new));
-            old == new
+    /// This state in another version of the file, by its information `new` and the `old` one: the
+    /// configuration picked only where both list the same ones, by count, names and order; what is
+    /// switched, alone or shown whole only over the configuration it was switched in, and where
+    /// both list the same layer names in the same order, for a change goes by a layer's place; the
+    /// folded nodes, but a tree that is another one for the pick lost is open; never the choice,
+    /// whose object ids are the old file's.
+    pub(crate) fn crossed(&self, old: Option<&FileInfo>, new: Option<&FileInfo>) -> ViewLayers {
+        let was = old.and_then(|info| info.configuration(self.configuration).ok());
+        let now = new.and_then(|info| info.layers().ok());
+        let same = (was.zip(now)).is_some_and(|(was, now)| {
+            let names = |of: &Layers| of.items.iter().map(|item| item.name.clone()).collect();
+            let (was, now): (Vec<_>, Vec<_>) = (names(was), names(now));
+            was == now
         });
-        let folded = self.folded.clone();
-        if !same {
+        let kept = self.configuration == 0
+            || (old.zip(new)).is_some_and(|(old, new)| configurations(old) == configurations(new));
+        let mut folded = self.folded.clone();
+        if !kept && was.map(|of| &of.tree) != now.map(|of| &of.tree) {
+            folded.clear();
+        }
+        let configuration = if kept { self.configuration } else { 0 };
+        if !(same && kept) {
             return ViewLayers {
+                configuration,
                 folded,
                 ..ViewLayers::default()
             };
         }
         ViewLayers {
+            configuration,
             changes: self.changes.clone(),
             alone: self.alone.clone(),
             all: self.all,
@@ -122,9 +150,11 @@ impl ViewLayers {
         }
     }
 
-    /// The choice of this state: `Absent` while all are shown or the engine refused
-    /// `/OCProperties`; else `States` of every change, sorted by id; else `Document`.
-    /// `Document` too with no layer information (`None`: before it, its gathering failed or its
+    /// The choice of this state over `layers`, those of the configuration picked: `Absent`
+    /// while all are shown or the engine refused `/OCProperties`; else, over the default
+    /// configuration, `States` of every change, sorted by id, and `Document` without one; over
+    /// another one, `States` of every layer that counts, for the engine reads a layer not given by
+    /// `/D`, in a membership dictionary without `/AS`. `Document` too with no layer information (`None`: before it, its gathering failed or its
     /// report refused) and for a file with no layers.
     pub(crate) fn choose(&self, layers: Option<Result<&Layers, ()>>) -> LayerChoice {
         match layers {
@@ -132,33 +162,65 @@ impl ViewLayers {
             Some(Err(())) => LayerChoice::Absent,
             Some(Ok(layers)) if layers.items.is_empty() => LayerChoice::Document,
             Some(Ok(_)) if self.all => LayerChoice::Absent,
-            Some(Ok(_)) if self.changes.is_empty() => LayerChoice::Document,
             Some(Ok(layers)) => {
-                let mut states: Vec<([u32; 2], bool)> = self
-                    .changes
-                    .iter()
-                    .filter_map(|(item, on)| layers.items.get(*item).map(|layer| (layer.id, *on)))
+                let given = |(item, layer): &(usize, &Layer)| {
+                    self.changes.contains_key(item) || (self.configuration > 0 && layer.counts)
+                };
+                let mut states: Vec<([u32; 2], bool)> = (layers.items.iter().enumerate())
+                    .filter(given)
+                    .map(|(item, layer)| (layer.id, self.state(layers, item)))
                     .collect();
+                if states.is_empty() {
+                    return LayerChoice::Document;
+                }
                 states.sort_unstable();
                 LayerChoice::States(states)
             }
         }
     }
 
-    /// The status line's part, a message id and its arguments: none as printed.
-    pub fn status(&self, layers: &Layers) -> Option<(&'static str, Vec<(&'static str, String)>)> {
+    /// The status line's parts over `layers`, those of the configuration picked: that one's
+    /// name, or its place in the list, where it is not the default; then what is switched. None as
+    /// the default prints.
+    pub fn status(&self, layers: &Layers) -> Vec<StatusPart> {
+        let mut parts = Vec::new();
+        if self.configuration > 0 {
+            let place = || (self.configuration + 1).to_string();
+            let name = named(layers).map_or_else(place, str::to_string);
+            parts.push(("status-layers-configuration", vec![("name", name)]));
+        }
         if self.all {
-            return Some(("status-layers-all", Vec::new()));
+            parts.push(("status-layers-all", Vec::new()));
+        } else if let Some((item, _)) = &self.alone {
+            parts.push(("status-layers-alone", vec![("layer", name(layers, *item))]));
+        } else if !self.changes.is_empty() {
+            let changed = self.changes.len().to_string();
+            parts.push(("status-layers-changed", vec![("changed", changed)]));
         }
-        if let Some((item, _)) = &self.alone {
-            return Some(("status-layers-alone", vec![("layer", name(layers, *item))]));
+        parts
+    }
+
+    /// Back to what the configuration picked prints.
+    fn print(&mut self) {
+        self.all = false;
+        self.alone = None;
+        self.changes.clear();
+    }
+
+    /// Picks the configuration `n` of `info`, as it prints; the folded nodes stay where its tree is
+    /// the one before, for a fold goes by its place there. `None`, with nothing changed, where the
+    /// file has no such one.
+    fn pick(&mut self, info: &FileInfo, n: usize) -> Option<()> {
+        if n > info.configurations().len() {
+            return None;
         }
-        (!self.changes.is_empty()).then(|| {
-            (
-                "status-layers-changed",
-                vec![("changed", self.changes.len().to_string())],
-            )
-        })
+        let [before, picked] = [self.configuration, n].map(|n| info.configuration(n).ok());
+        if before?.tree != picked?.tree {
+            self.folded.clear();
+        }
+        self.print();
+        self.configuration = n;
+        Some(())
     }
 
     /// Sets `item`'s state beneath all, keeping only a state that differs from print.
@@ -282,34 +344,52 @@ pub(crate) fn name(layers: &Layers, item: usize) -> String {
     layers
         .items
         .get(item)
-        .and_then(|layer| layer.name.clone())
-        .unwrap_or_else(|| layers.id_text(item))
+        .and_then(|layer| layer.name.as_deref())
+        .map_or_else(|| layers.id_text(item), str::to_string)
+}
+
+/// The `/Name` of the configuration of `layers`; none where it is blank.
+pub(crate) fn named(layers: &Layers) -> Option<&str> {
+    let name = layers.name.as_deref();
+    name.filter(|name| !name.trim().is_empty())
+}
+
+/// What tells the list of the file's configurations from another one: the names in order, the
+/// default's first, and how many are not kept.
+fn configurations(info: &FileInfo) -> (Vec<Option<&str>>, usize) {
+    let all = info.layers().into_iter().chain(info.configurations());
+    let names = all.map(|of| of.name.as_deref()).collect();
+    (names, info.configurations_left())
 }
 
 /// Whether the layers a window shows, `shown`, hide a form placed under the optional content `oc`,
 /// whose layers are indexes into `listed`: one hidden
-/// entry hides it. An entry with no layer switched from print is as it prints; a switched group is
-/// the other way round. Nothing is claimed where the answer is not known: an entry the engine
-/// could not read, and a membership dictionary with a layer switched, whose `printed` does not
-/// turn over with it.
+/// entry hides it. An entry with no layer switched from print is as it prints; a switched group, whose
+/// given state is not the one `/D` prints, is the other way round. Nothing is claimed where the answer
+/// is not known: an entry the engine could not read, and a membership dictionary with a layer given,
+/// whose `printed` does not turn over with it and may turn over though its layer is given as it
+/// prints: the engine reads `/P` without `/AS` then.
 pub(crate) fn hidden(oc: &[info::FormOc], listed: &[info::LayerData], shown: &LayerChoice) -> bool {
     let states = match shown {
         LayerChoice::Absent => return false,
         LayerChoice::Document => &[][..],
         LayerChoice::States(states) => states.as_slice(),
     };
-    let switched = |layer: &usize| {
-        let layer = listed.get(*layer);
-        layer.is_some_and(|layer| states.binary_search_by_key(&layer.id, |s| s.0).is_ok())
+    let given = |layer: &usize| {
+        let layer = listed.get(*layer)?;
+        let at = states.binary_search_by_key(&layer.id, |s| s.0).ok()?;
+        let (_, on) = states.get(at)?;
+        Some(*on != (layer.print == info::State::On))
     };
     oc.iter().any(|entry| {
         let Some(printed) = entry.printed else {
             return false;
         };
-        match (entry.layers.iter().any(switched), entry.membership) {
-            (false, _) => !printed,
-            (true, false) => printed,
-            (true, true) => false,
+        let mut given = entry.layers.iter().filter_map(given);
+        if entry.membership {
+            given.next().is_none() && !printed
+        } else {
+            given.any(|switched| switched) == printed
         }
     })
 }
@@ -400,13 +480,17 @@ fn parse_path(text: &str) -> Option<Vec<usize>> {
 }
 
 impl Session {
-    /// The file's layers for a window's document: `None` with no layer information, before it,
+    /// The file's layers for a window's document, as the configuration picked there has them:
+    /// `None` with no layer information, before it,
     /// with its gathering failed or its report refused (the document drawn as printed); `Err`
     /// with the engine's refusal of `/OCProperties` (`layer_config.refused`).
     pub fn layers_of(&self, window: WindowId) -> Option<Result<&Layers, ()>> {
-        let id = self.view(window)?.document?;
-        match self.file_info(id)? {
-            InfoState::Ready(info) if info.report.is_ok() => Some(info.layers().map_err(|_| ())),
+        let view = self.view(window)?;
+        match self.file_info(view.document?)? {
+            InfoState::Ready(info) if info.report.is_ok() => {
+                let layers = info.configuration(view.layers.configuration);
+                Some(layers.map_err(|_| ()))
+            }
             InfoState::Reading | InfoState::Ready(_) | InfoState::Failed(_) => None,
         }
     }
@@ -423,7 +507,7 @@ impl Session {
     }
 
     /// The file information of a window's document, when gathered.
-    fn ready_info(&self, window: WindowId) -> Option<Arc<FileInfo>> {
+    pub(crate) fn ready_info(&self, window: WindowId) -> Option<Arc<FileInfo>> {
         let id = self.view(window)?.document?;
         match self.file_info(id)? {
             InfoState::Ready(info) => Some(Arc::clone(info)),
@@ -431,13 +515,12 @@ impl Session {
         }
     }
 
-    /// The status line's layers part of a window.
-    pub fn layers_status(
-        &self,
-        window: WindowId,
-    ) -> Option<(&'static str, Vec<(&'static str, String)>)> {
-        let layers = self.layers_of(window)?.ok()?;
-        self.view(window)?.layers().status(layers)
+    /// The status line's layers parts of a window.
+    pub fn layers_status(&self, window: WindowId) -> Vec<StatusPart> {
+        let (Some(view), Some(Ok(layers))) = (self.view(window), self.layers_of(window)) else {
+            return Vec::new();
+        };
+        view.layers().status(layers)
     }
 
     /// Makes the window's choice the one of its layer state and information; a changed choice
@@ -482,6 +565,13 @@ struct NoLayerSettings {}
 
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ConfigurationSettings {
+    /// The place in the list: 1 the default, then the others in the document's order.
+    configuration: usize,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct FoldSettings {
     /// The node's tree path, "0/2".
     node: String,
@@ -490,7 +580,8 @@ struct FoldSettings {
     folded: Option<bool>,
 }
 
-/// What a layer command does to the layer state of the window it runs in.
+/// What a layer command does to the layer state of the window it runs in, by the layers of the
+/// configuration picked there.
 type Act<S> = fn(&Layers, &mut ViewLayers, S) -> Result<(), Error>;
 
 /// A layer command on the window it runs in.
@@ -524,7 +615,8 @@ where
         let mut state = view.layers.clone();
         let unknown = || Error::new("layer.unknown").arg("layer", (self.named)(&settings));
         let info = session.ready_info(window).ok_or_else(unknown)?;
-        let layers = info.layers().map_err(|_| unknown())?;
+        let layers = info.configuration(state.configuration);
+        let layers = layers.map_err(|_| unknown())?;
         (self.act)(layers, &mut state, settings)?;
         session.with_view(window, |view| view.layers = state);
         session.relayer(window);
@@ -544,7 +636,43 @@ fn item(layers: &Layers, layer: &str) -> Result<usize, Error> {
         .ok_or_else(|| Error::new("layer.unknown").arg("layer", layer))
 }
 
-/// Registers the five layer commands.
+/// `layer.configuration`.
+struct Configuration;
+
+impl Command for Configuration {
+    type Settings = ConfigurationSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(LAYER_CONFIGURATION)
+    }
+
+    fn run(
+        &self,
+        cx: &mut RunContext<'_>,
+        settings: ConfigurationSettings,
+    ) -> Result<NoOutput, Error> {
+        let Some(window) = cx.window() else {
+            return Ok(NoOutput {});
+        };
+        let session = cx.session();
+        let Some(view) = session.view(window).filter(|view| view.document.is_some()) else {
+            return Ok(NoOutput {});
+        };
+        let mut state = view.layers.clone();
+        let place = settings.configuration;
+        let picked = (session.ready_info(window)).and_then(|info| {
+            let n = place.checked_sub(1)?;
+            state.pick(&info, n)
+        });
+        picked.ok_or_else(|| Error::new("layer.configuration").arg("n", place.to_string()))?;
+        session.with_view(window, |view| view.layers = state);
+        session.relayer(window);
+        Ok(NoOutput {})
+    }
+}
+
+/// Registers the six layer commands.
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(OnLayers::<VisibleSettings> {
         spec: Spec::new(LAYER_VISIBLE),
@@ -567,14 +695,13 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(OnLayers::<NoLayerSettings> {
         spec: Spec::new(LAYER_PRINTED).menu(MenuPlace::new(MenuId::View, 5, 1)),
         act: |_, state, _| {
-            state.all = false;
-            state.alone = None;
-            state.changes.clear();
+            state.print();
             Ok(())
         },
         named: |_| String::new(),
         check: None,
     })?;
+    r.command(Configuration)?;
     r.command(OnLayers::<AllSettings> {
         spec: Spec::new(LAYER_ALL).menu(MenuPlace::new(MenuId::View, 5, 2)),
         act: |_, state, s| {

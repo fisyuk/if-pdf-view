@@ -2031,8 +2031,10 @@ fn the_file_lines_in_ink_details() {
                 let copper = (inks.iter_mut())
                     .find(|ink| ink.name == "Copper")
                     .expect("Copper");
-                let first = copper.definitions[0].clone();
-                copper.definitions.push(first);
+                copper.definitions[0].source = info::DefSource::Separation;
+                let mut other = copper.definitions[0].clone();
+                other.alternate = "DeviceGray".to_string();
+                copper.definitions.push(other);
                 copper.dropped = Some(vec![[2, 2]]);
                 let mut all = copper.clone();
                 all.name = "All".to_string();

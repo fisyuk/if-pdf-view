@@ -743,12 +743,14 @@ impl Session {
         self.stages.spawned = true;
     }
 
-    /// Whether the first picture of `opened` depends on its information: a layer not as printed, or
-    /// an ink alone that may be gone. Not for the document made anew, whose layers and inks are the
-    /// same.
+    /// Whether the first picture of `opened` depends on its information: a layer not as printed,
+    /// another configuration of the layers than the default, or an ink alone that may be gone. Not
+    /// for the document made anew, whose layers and inks are the same.
     fn asks_information(&self, window: WindowId, opened: &Opened, same: bool) -> bool {
-        let depends = (self.views.get(&window))
-            .is_some_and(|view| !view.layers.printed() || view.inks.left_alone().is_some());
+        let depends = (self.views.get(&window)).is_some_and(|view| {
+            let layers = !view.layers.printed() || view.layers.configuration() > 0;
+            layers || view.inks.left_alone().is_some()
+        });
         depends && !(same && self.made_anew_alike(window, &opened.document))
     }
 
@@ -907,14 +909,14 @@ impl Session {
             Some(InfoState::Ready(information)) => Some(information),
             _ => None,
         };
-        let layers = gathered.and_then(|information| information.layers().ok());
         let inks = gathered.and_then(|information| information.inks().ok());
         let there = |ink: &str| inks.is_some_and(|inks| inks.iter().any(|one| one.name == ink));
+        let before = self.ready_info(window);
         let pages = new.page_count();
         Some(Crossing {
             page: view.page.min(pages).max(1),
             pages,
-            layers: (view.layers).crossed(self.layers_of(window).and_then(Result::ok), layers),
+            layers: (view.layers).crossed(before.as_deref(), gathered.map(|new| &**new)),
             inks_shown: view.inks.left_alone().is_some_and(|ink| !there(ink)),
         })
     }

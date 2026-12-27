@@ -3,9 +3,11 @@
 //! of `/Order` (ISO 32000-2:2020, §8.11.4.3, Table 99), its radio sets and the layers in no
 //! `/Order` place in a last group; what is painted under each of them, page by page, and the
 //! processing steps of the inks, from
-//! `ifpdf_info::Data::layer_inks`. View reads no layer fact from the file itself.
+//! `ifpdf_info::Data::layer_inks`; and the same layers as each other configuration of the file has
+//! them, from `Data::alternate_configs`. View reads no layer fact from the file
+//! itself.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -21,6 +23,9 @@ const LIMIT: &str = "info.limit";
 /// by its length (`ifpdf_info::LAYER_ITEMS`), and a set of many layers on many pages is their
 /// product. Past it nothing is claimed.
 const WORK: usize = 1 << 24;
+
+/// The most configurations kept beside the default.
+const CONFIGURATIONS: usize = 1000;
 
 /// A processing step (ISO 19593-1), in the file's own words, checked against no list.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -51,19 +56,21 @@ pub struct InkSteps {
     pub outside: bool,
 }
 
-/// One layer (OCG) of the file, once per object id.
+/// One layer (OCG) of the file, once per object id, as one configuration has it. Its name and its
+/// step are one text for all of them: a file may list a million states.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layer {
     /// The OCG's object number and generation: the key of the view's state and of the engine's
     /// `LayerChoice::States`.
     pub id: [u32; 2],
     /// `/Name` as text.
-    pub name: Option<String>,
-    /// On when printed: `/D`, then the Print event's `/AS` entries (the engine's reading).
+    pub name: Option<Arc<str>>,
+    /// On when printed: the configuration, `/D` by default, then the `/AS` entries of its Print
+    /// event (the engine's reading).
     pub print: bool,
-    /// On in `/D` alone, without `/AS`.
+    /// On in the configuration alone, without `/AS`.
     pub default: bool,
-    /// In `/D`'s `/Locked`: no switch changes it.
+    /// In the configuration's `/Locked`: no switch changes it.
     pub locked: bool,
     /// False when the group's state changes nothing in the drawing (§8.11.2.3): its content is
     /// always drawn and printed.
@@ -83,8 +90,23 @@ struct Painted {
     without: BTreeMap<usize, Pages>,
 }
 
+/// What is painted under the layers, by a tree of them: of configurations with equal trees one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Paintings {
+    /// By item.
+    painted: Vec<Painted>,
+    /// The pages of which `painted` may lack something.
+    unknown: Pages,
+}
+
+/// A set of layers with something painted under exactly them, as items, and the pages it is on.
+struct Set {
+    under: BTreeSet<usize>,
+    pages: Pages,
+}
+
 /// A node of the layer tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Node {
     /// A layer, an index into [`Layers::items`], with its sublayers.
     Layer { item: usize, children: Vec<Node> },
@@ -104,21 +126,20 @@ impl Node {
     }
 }
 
-/// The file's layers: the items, their tree, the radio sets and `/D`'s name.
+/// The file's layers as one configuration has them, the default one (`/D`) or another: the items,
+/// the same in the same order in all, their tree, the radio sets and the configuration's name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Layers {
     pub items: Vec<Layer>,
-    pub tree: Vec<Node>,
+    /// One for the configurations with equal trees.
+    pub tree: Arc<Vec<Node>>,
     /// `/RBGroups`, each a set of indices into `items`.
     pub sets: Vec<Vec<usize>>,
-    /// `/D`'s `/Name`.
+    /// The configuration's `/Name`.
     pub name: Option<String>,
     /// The inks with a processing step, by name.
-    steps: BTreeMap<String, InkSteps>,
-    /// By item.
-    painted: Vec<Painted>,
-    /// The pages of which `painted` may lack something.
-    unknown: Pages,
+    steps: Arc<BTreeMap<String, InkSteps>>,
+    paintings: Arc<Paintings>,
 }
 
 impl Layers {
@@ -136,154 +157,81 @@ impl Layers {
                 message: refused.text.clone(),
             });
         }
-        // An id met again keeps its first item (no panic, no second row).
-        let mut items: Vec<Layer> = Vec::new();
-        let mut first: BTreeMap<[u32; 2], usize> = BTreeMap::new();
-        let mut map: Vec<usize> = Vec::with_capacity(data.layers.len());
-        for layer in &data.layers {
-            let item = *first.entry(layer.id).or_insert_with(|| {
-                items.push(Layer {
-                    id: layer.id,
-                    name: layer.name.clone(),
-                    print: layer.print == info::State::On,
-                    default: layer.default == info::State::On,
-                    locked: layer.locked,
-                    counts: layer.counts,
-                    step: layer.processing_step.as_ref().map(|step| {
-                        Arc::new(Step {
-                            group: step.group.clone(),
-                            kind: step.kind.clone(),
-                        })
-                    }),
-                });
-                items.len() - 1
-            });
-            map.push(item);
-        }
+        let (items, map) = listed(data);
         let config = data.layer_config.as_ref();
         let order = config.map_or(&[][..], |config| config.order.as_slice());
-        let mut placed = vec![false; items.len()];
-        let mut at = 0;
-        let mut tree = build(order, &mut at, 0, &map, &mut placed);
-        let outside: Vec<Node> = (0..items.len())
-            .filter(|&item| !placed.get(item).copied().unwrap_or(true))
-            .map(|item| Node::Layer {
-                item,
-                children: Vec::new(),
-            })
-            .collect();
-        if order.is_empty() {
-            tree.extend(outside);
-        } else if !outside.is_empty() {
-            tree.push(Node::Outside { children: outside });
-        }
-        let sets = config
-            .map(|config| {
-                config
-                    .rb_groups
-                    .iter()
-                    .map(|group| {
-                        let mut set: Vec<usize> = Vec::new();
-                        for item in group.iter().filter_map(|&index| map.get(index).copied()) {
-                            if !set.contains(&item) {
-                                set.push(item);
-                            }
-                        }
-                        set
-                    })
-                    .filter(|set| !set.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut layers = Layers {
+        let tree = Arc::new(tree(order, &map, items.len()));
+        let mut spend = budget();
+        let (steps, paintings) = {
+            let inks = data.layer_inks.as_deref().unwrap_or_default();
+            // Past the budget neither, and no page is known.
+            ink_steps(&items, inks, &map, &mut spend)
+                .and_then(|steps| {
+                    let painted = gather(&tree, items.len(), &sets_of(inks, &map), &mut spend)?;
+                    let unknown = unknown(data, notes);
+                    Some((steps, Paintings { painted, unknown }))
+                })
+                .unwrap_or_else(|| (BTreeMap::new(), Paintings::unread()))
+        };
+        Ok(Layers {
             items,
             tree,
-            sets,
+            sets: config.map_or_else(Vec::new, |config| radio_sets(&config.rb_groups, &map)),
             name: config.and_then(|config| config.name.clone()),
-            steps: BTreeMap::new(),
-            painted: Vec::new(),
-            unknown: unknown(data, notes),
-        };
-        layers.paintings(data.layer_inks.as_deref().unwrap_or_default(), &map);
-        Ok(layers)
+            steps: Arc::new(steps),
+            paintings: Arc::new(paintings),
+        })
     }
 
-    /// Fills `steps` and `painted` from the engine's `sets`, whose layers `map` turns into items;
-    /// past [`WORK`] neither, and no page is known.
-    fn paintings(&mut self, sets: &[info::LayerInks], map: &[usize]) {
-        let mut left = WORK;
-        let mut spend = |cost: usize| {
-            left = left.checked_sub(cost)?;
-            Some(())
-        };
-        let mut above = vec![BTreeSet::new(); self.items.len()];
-        let done = over(&self.tree, &mut Vec::new(), &mut above, &mut spend)
-            .and_then(|()| self.gather(sets, map, &above, &mut spend));
-        match done {
-            Some((steps, painted)) => {
-                self.steps = steps;
-                self.painted = painted;
-            }
-            None => self.unknown = everything(),
+    /// These layers, the default configuration's by `data`, as each other configuration of the
+    /// file has them, at most [`CONFIGURATIONS`], and
+    /// how many are left out. What is painted goes by the layers above an item: a tree met before
+    /// has its paintings, the others share one budget, and past it nothing of them is known.
+    pub(crate) fn configurations(&self, data: &info::Data) -> (Vec<Layers>, usize) {
+        let entries = &data.alternate_configs;
+        if entries.is_empty() {
+            return (Vec::new(), 0);
         }
-    }
-
-    fn gather(
-        &self,
-        sets: &[info::LayerInks],
-        map: &[usize],
-        above: &[BTreeSet<usize>],
-        spend: &mut impl FnMut(usize) -> Option<()>,
-    ) -> Option<(BTreeMap<String, InkSteps>, Vec<Painted>)> {
-        let mut steps: BTreeMap<&str, (BTreeSet<usize>, bool)> = BTreeMap::new();
-        let mut painted = vec![Painted::default(); self.items.len()];
-        for set in sets {
-            let under: BTreeSet<usize> = (set.layers.iter())
-                .filter_map(|&index| map.get(index).copied())
-                .collect();
-            let stepped: Vec<usize> = (under.iter().copied())
-                .filter(|&item| self.items.get(item).is_some_and(|l| l.step.is_some()))
-                .collect();
-            spend(stepped.len().saturating_mul(set.inks.len()))?;
-            for ink in &set.inks {
-                let (of, outside) = steps.entry(&ink.name).or_default();
-                of.extend(&stepped);
-                *outside |= stepped.is_empty();
-            }
-            let pages = joined(
-                set.inks
-                    .iter()
-                    .flat_map(|ink| &ink.pages)
-                    .copied()
-                    .collect(),
-            );
-            for &item in &under {
-                let (Some(own), Some(above)) = (painted.get_mut(item), above.get(item)) else {
-                    continue;
-                };
-                spend(pages.len().saturating_mul(1 + above.len()))?;
-                own.pages.extend(&pages);
-                for &layer in above.difference(&under) {
-                    own.without.entry(layer).or_default().extend(&pages);
+        let (_, map) = listed(data);
+        let sets = sets_of(data.layer_inks.as_deref().unwrap_or_default(), &map);
+        let mut spend = budget();
+        let mut met = HashMap::from([(Arc::clone(&self.tree), Arc::clone(&self.paintings))]);
+        let read = |entry: &info::AlternateConfig| {
+            let mut items = self.items.clone();
+            // Backwards, for an id met again keeps its first.
+            for (state, &item) in entry.layers.iter().zip(&map).rev() {
+                if let Some(layer) = items.get_mut(item) {
+                    layer.print = state.print == info::State::On;
+                    layer.default = state.default == info::State::On;
+                    layer.locked = state.locked;
                 }
             }
-        }
-        for own in &mut painted {
-            own.pages = joined(std::mem::take(&mut own.pages));
-            for pages in own.without.values_mut() {
-                *pages = joined(std::mem::take(pages));
+            let tree = Arc::new(tree(&entry.order, &map, items.len()));
+            let known = met.get_key_value(&tree);
+            let (tree, paintings) = match known {
+                Some((tree, paintings)) => (Arc::clone(tree), Arc::clone(paintings)),
+                None => {
+                    let painted = gather(&tree, items.len(), &sets, &mut spend);
+                    let paintings = painted.map(|painted| Paintings {
+                        painted,
+                        unknown: self.paintings.unknown.clone(),
+                    });
+                    let paintings = Arc::new(paintings.unwrap_or_else(Paintings::unread));
+                    met.insert(Arc::clone(&tree), Arc::clone(&paintings));
+                    (tree, paintings)
+                }
+            };
+            Layers {
+                items,
+                tree,
+                sets: radio_sets(&entry.rb_groups, &map),
+                name: entry.name.clone(),
+                steps: Arc::clone(&self.steps),
+                paintings,
             }
-        }
-        let steps = steps.into_iter().filter(|(_, (of, _))| !of.is_empty());
-        let steps = steps.map(|(ink, (of, outside))| {
-            let mut met = BTreeSet::new();
-            let steps = (of.iter())
-                .filter_map(|&item| self.items.get(item)?.step.as_ref())
-                .filter(|step| met.insert(Arc::as_ref(step)));
-            let steps = steps.cloned().collect();
-            (ink.to_string(), InkSteps { steps, outside })
-        });
-        Some((steps.collect(), painted))
+        };
+        let kept = entries.iter().take(CONFIGURATIONS).map(read).collect();
+        (kept, entries.len().saturating_sub(CONFIGURATIONS))
     }
 
     /// The processing steps of the ink named `ink`; none without one.
@@ -294,18 +242,18 @@ impl Layers {
     /// Whether everything painted under a layer on `page` (from 1) is known: where not, nothing
     /// may be claimed by [`Layers::painted`] and [`Layers::only_under`].
     pub fn known(&self, page: usize) -> bool {
-        !holds(&self.unknown, page)
+        !holds(&self.paintings.unknown, page)
     }
 
     /// Whether something is painted under `item` on `page`, shown or not.
     pub fn painted(&self, item: usize, page: usize) -> bool {
-        (self.painted.get(item)).is_some_and(|own| holds(&own.pages, page))
+        (self.paintings.painted.get(item)).is_some_and(|own| holds(&own.pages, page))
     }
 
     /// Whether `item` is painted on `page`, and there under `above`, a layer above it in the
     /// tree, every time: the tree alone does not say so, for content need not be nested.
     pub fn only_under(&self, item: usize, above: usize, page: usize) -> bool {
-        self.painted.get(item).is_some_and(|own| {
+        self.paintings.painted.get(item).is_some_and(|own| {
             let without = own.without.get(&above);
             holds(&own.pages, page) && !without.is_some_and(|pages| holds(pages, page))
         })
@@ -332,7 +280,7 @@ impl Layers {
             .position(|layer| layer.id == [number, generation])
     }
 
-    /// The items whose print state differs from their `/D` state.
+    /// The items whose print state differs from the configuration's own.
     pub fn differs(&self) -> Vec<usize> {
         (0..self.items.len())
             .filter(|&item| {
@@ -357,6 +305,163 @@ impl Layers {
     pub fn sets_of(&self, item: usize) -> impl Iterator<Item = &Vec<usize>> {
         self.sets.iter().filter(move |set| set.contains(&item))
     }
+}
+
+impl Paintings {
+    /// Of which nothing is known.
+    fn unread() -> Paintings {
+        Paintings {
+            painted: Vec::new(),
+            unknown: everything(),
+        }
+    }
+}
+
+/// The layers of `data` by the default configuration, and the item of each: an id met again keeps
+/// its first item (no panic, no second row).
+fn listed(data: &info::Data) -> (Vec<Layer>, Vec<usize>) {
+    let mut items: Vec<Layer> = Vec::new();
+    let mut first: BTreeMap<[u32; 2], usize> = BTreeMap::new();
+    let mut map: Vec<usize> = Vec::with_capacity(data.layers.len());
+    for layer in &data.layers {
+        let item = *first.entry(layer.id).or_insert_with(|| {
+            items.push(Layer {
+                id: layer.id,
+                name: layer.name.as_deref().map(Arc::from),
+                print: layer.print == info::State::On,
+                default: layer.default == info::State::On,
+                locked: layer.locked,
+                counts: layer.counts,
+                step: layer.processing_step.as_ref().map(|step| {
+                    Arc::new(Step {
+                        group: step.group.clone(),
+                        kind: step.kind.clone(),
+                    })
+                }),
+            });
+            items.len() - 1
+        });
+        map.push(item);
+    }
+    (items, map)
+}
+
+/// The tree of `order` over `count` items, those in no place of it in the last group; without an
+/// `order` all of them in a row.
+fn tree(order: &[info::OrderEntry], map: &[usize], count: usize) -> Vec<Node> {
+    let mut placed = vec![false; count];
+    let mut at = 0;
+    let mut tree = build(order, &mut at, 0, map, &mut placed);
+    let outside: Vec<Node> = (0..count)
+        .filter(|&item| !placed.get(item).copied().unwrap_or(true))
+        .map(|item| Node::Layer {
+            item,
+            children: Vec::new(),
+        })
+        .collect();
+    if order.is_empty() {
+        tree.extend(outside);
+    } else if !outside.is_empty() {
+        tree.push(Node::Outside { children: outside });
+    }
+    tree
+}
+
+/// The radio sets of `groups`, each item once in a set.
+fn radio_sets(groups: &[Vec<usize>], map: &[usize]) -> Vec<Vec<usize>> {
+    let sets = groups.iter().map(|group| {
+        let mut met = BTreeSet::new();
+        let items = group.iter().filter_map(|&index| map.get(index).copied());
+        items.filter(|item| met.insert(*item)).collect::<Vec<_>>()
+    });
+    sets.filter(|set| !set.is_empty()).collect()
+}
+
+/// What gives `None` once more than [`WORK`] was taken of it.
+fn budget() -> impl FnMut(usize) -> Option<()> {
+    let mut left = WORK;
+    move |cost| {
+        left = left.checked_sub(cost)?;
+        Some(())
+    }
+}
+
+/// The processing steps of the inks, by name; `None` as `spend` refuses.
+fn ink_steps(
+    items: &[Layer],
+    sets: &[info::LayerInks],
+    map: &[usize],
+    spend: &mut impl FnMut(usize) -> Option<()>,
+) -> Option<BTreeMap<String, InkSteps>> {
+    let mut steps: BTreeMap<&str, (BTreeSet<usize>, bool)> = BTreeMap::new();
+    for set in sets {
+        let under = set.layers.iter().filter_map(|&index| map.get(index));
+        let stepped: BTreeSet<usize> = (under.copied())
+            .filter(|&item| items.get(item).is_some_and(|l| l.step.is_some()))
+            .collect();
+        spend(stepped.len().saturating_mul(set.inks.len()))?;
+        for ink in &set.inks {
+            let (of, outside) = steps.entry(&ink.name).or_default();
+            of.extend(&stepped);
+            *outside |= stepped.is_empty();
+        }
+    }
+    let steps = steps.into_iter().filter(|(_, (of, _))| !of.is_empty());
+    let steps = steps.map(|(ink, (of, outside))| {
+        let mut met = BTreeSet::new();
+        let steps = (of.iter())
+            .filter_map(|&item| items.get(item)?.step.as_ref())
+            .filter(|step| met.insert(Arc::as_ref(step)));
+        let steps = steps.cloned().collect();
+        (ink.to_string(), InkSteps { steps, outside })
+    });
+    Some(steps.collect())
+}
+
+/// The engine's sets, whose layers `map` turns into items; not the empty one.
+fn sets_of(sets: &[info::LayerInks], map: &[usize]) -> Vec<Set> {
+    let sets = sets.iter().map(|set| {
+        let pages = set.inks.iter().flat_map(|ink| &ink.pages);
+        Set {
+            under: (set.layers.iter())
+                .filter_map(|&index| map.get(index).copied())
+                .collect(),
+            pages: joined(pages.copied().collect()),
+        }
+    });
+    sets.filter(|set| !set.under.is_empty()).collect()
+}
+
+/// Where each of `count` items is painted, by the layers above it in `tree`; `None` as `spend`
+/// refuses.
+fn gather(
+    tree: &[Node],
+    count: usize,
+    sets: &[Set],
+    spend: &mut impl FnMut(usize) -> Option<()>,
+) -> Option<Vec<Painted>> {
+    let mut above = vec![BTreeSet::new(); count];
+    over(tree, &mut Vec::new(), &mut above, spend)?;
+    let mut painted = vec![Painted::default(); count];
+    for Set { under, pages } in sets {
+        for &item in under {
+            let (Some(own), Some(above)) = (painted.get_mut(item), above.get(item)) else {
+                continue;
+            };
+            spend(pages.len().max(1).saturating_mul(1 + above.len()))?;
+            own.pages.extend(pages);
+            for &layer in above.difference(under) {
+                own.without.entry(layer).or_default().extend(pages);
+            }
+        }
+    }
+    for own in &mut painted {
+        own.pages = joined(std::mem::take(&mut own.pages));
+        for pages in own.without.values_mut() {
+            *pages = joined(std::mem::take(pages));
+        }
+    }
+    Some(painted)
 }
 
 fn everything() -> Pages {
@@ -467,7 +572,7 @@ mod tests {
     use ifpdf_host::Cancel;
 
     use super::{Layers, Node};
-    use crate::testing::{layers_heavy_pdf, layers_pdf, layers_pdf_unordered};
+    use crate::testing::{configurations_pdf, layers_heavy_pdf, layers_pdf, layers_pdf_unordered};
     use crate::{Document, info};
 
     fn gathered(bytes: Vec<u8>) -> crate::FileInfo {
@@ -483,7 +588,8 @@ mod tests {
             .map(|node| {
                 let head = match node {
                     Node::Layer { item, .. } => {
-                        layers.items[*item].name.clone().unwrap_or_default()
+                        let name = layers.items[*item].name.as_deref();
+                        name.unwrap_or_default().to_string()
                     }
                     Node::Label { text, .. } => format!("\"{text}\""),
                     Node::Outside { .. } => String::from("outside"),
@@ -564,6 +670,51 @@ mod tests {
         let twice = Layers::read(&data, &report.notes).expect("the layers");
         assert_eq!(twice.items.len(), 9);
         assert_eq!(twice.items[0].name.as_deref(), Some("Artwork"));
+    }
+
+    /// the layers as the other configurations of the file have them, the null entry
+    /// taking no place. Defects: a state on the wrong item, `/D`'s locks kept, `/D`'s tree or sets
+    /// under an own `/Order` or `/RBGroups`.
+    #[test]
+    fn the_other_configurations_of_the_sample() {
+        let info = gathered(configurations_pdf());
+        let default = info.layers().expect("the layers");
+        let [german, unnamed] = info.configurations() else {
+            panic!("not two: {:#?}", info.configurations());
+        };
+        let named = |layers: &Layers, which: fn(&super::Layer) -> bool| -> Vec<String> {
+            let items = layers.items.iter().filter(|layer| which(layer));
+            items
+                .map(|layer| layer.name.as_deref().unwrap_or_default().to_string())
+                .collect()
+        };
+        let off = ["English", "Old version"];
+        assert_eq!(german.name.as_deref(), Some("Deutsch"));
+        assert_eq!(named(german, |layer| !layer.default), off);
+        assert_eq!(
+            named(german, |layer| !layer.print),
+            ["English", "Dieline", "Old version"]
+        );
+        assert_eq!(named(german, |layer| layer.locked), [""; 0]);
+        assert_eq!((&german.tree, &german.sets), (&default.tree, &default.sets));
+
+        let on = ["Artwork", "Text", "Deutsch"];
+        assert_eq!(unnamed.name, None);
+        assert_eq!(named(unnamed, |layer| layer.default), on);
+        assert_eq!(named(unnamed, |layer| layer.print), on);
+        assert_eq!(named(unnamed, |layer| layer.locked), ["Artwork"]);
+        assert_eq!(
+            names(unnamed, &unnamed.tree),
+            [
+                "Notes [Artwork]",
+                "outside [Text, Images, English, Deutsch, Dieline, Varnish, Old version]",
+            ]
+        );
+        assert_eq!(unnamed.sets, Vec::<Vec<usize>>::new());
+        for layers in [german, unnamed] {
+            assert!(layers.ink_steps("Die cut").is_some(), "the steps of an ink");
+        }
+        assert_eq!(gathered(layers_pdf()).configurations(), []);
     }
 
     /// what is painted under each layer and the steps of the inks, by the engine's

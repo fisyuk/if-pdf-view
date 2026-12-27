@@ -36,6 +36,7 @@ words: densitometer, eyedropper, color picker, ink values, separation values, pe
 - Original does not show while you drag, in an area reading, with {check:view.misregistration} on, at a point that {cmd:repeat.on} reads in several places, or while the profiles are ignored.
 - With {check:view.flexo} on, the box shows each ink in the file and on the print; with {check:view.misregistration} on, it reads where the inks are on the screen.
 - While the layers on the screen are switched from those that print, or {cmd:layer.all} is on, the box says **Layers not as printed**: the values are those of the picture shown. {cmd:layer.printed} brings back the layers that print.
+- A layer configuration picked in {panel:view.layers} is no such switch: the values are then those of that configuration, not of the default one the file prints by, and the box does not say so.
 - Hold Alt for {cmd:tool.deeper}: see {page:deeper-zoom}.
 - Ink area adds up the area of every ink, so it can be larger than the area you dragged: two inks at 100 % over the same place count twice. A Technical ink, shown in parentheses, is in none of the totals.
 - The covered areas are in mm², in² or pt², by the window's units.

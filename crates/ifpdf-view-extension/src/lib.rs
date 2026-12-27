@@ -3496,8 +3496,8 @@ pub struct Font {
 /// tool (another tool, page or file); the measurement resolution set; whether the picture shown
 /// has its inks shifted there by a pixel at least, and whether its copies lend (Overhang) or a
 /// cut decides there (the staggered cut); the print of Simulate Flexo while it is the window's
-/// check in use; and, `switched`, whether the layers are not as the print has them: the picture,
-/// and what is read of it, shows what they were switched to.
+/// check in use; and, `switched`, whether the layers are switched from what the layer configuration
+/// shown prints: the picture, and what is read of it, shows what they were switched to.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Meter {

@@ -185,6 +185,7 @@ impl Document {
             output_intents: Vec::new(),
             layers: Vec::new(),
             layer_config: None,
+            alternate_configs: Vec::new(),
             pages: Vec::new(),
             inks,
             color_spaces: Vec::new(),
@@ -211,6 +212,8 @@ impl Document {
             }),
             intents_refused: None,
             layers: Ok(Layers::default()),
+            configurations: Vec::new(),
+            configurations_left: 0,
             values: FileValues::default(),
             screens: Screens::default(),
             format: Some(FormatInfo {

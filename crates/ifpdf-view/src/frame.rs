@@ -7512,13 +7512,13 @@ pub(crate) mod tests {
             widget.children().into_iter().find_map(boxed)
         }
         use masonry::subwindows::Tooltip;
-        let shown = |widget: WidgetMut<'_, dyn Widget>| {
-            widget.ctx.get_attached_subwindow::<Tooltip>().is_some()
-        };
-        if !bench.harness.edit_widget_with_id(widget, shown) {
-            return None;
-        }
-        let (id, text) = boxed(bench.harness.render_root().get_subwindow_root(1))?;
+        let shown =
+            |widget: WidgetMut<'_, dyn Widget>| widget.ctx.get_attached_subwindow::<Tooltip>();
+        let shown = bench.harness.edit_widget_with_id(widget, shown)?;
+        // Over an open list it is not the first of the subwindows.
+        let root = bench.harness.render_root();
+        let mut over = (1..).map(|at| root.get_subwindow_root(at));
+        let (id, text) = boxed(over.find(|over| over.ctx().subwindow_id() == Some(shown))?)?;
         Some((text, rect(bench, id)))
     }
 
@@ -12025,7 +12025,7 @@ pub(crate) mod tests {
         // A row's color stands where the titles of the others begin, and its own title after it.
         let title = |text: &str| {
             let menu = bench.state.menu.expect("a menu");
-            let label = (under::<Label>(&bench, menu).into_iter()).find(|id| {
+            let label = (under::<Elided>(&bench, menu).into_iter()).find(|id| {
                 label_text(&bench.harness.get_widget_with_id(*id)).as_deref() == Some(text)
             });
             rect(&bench, label.expect("the row's title"))
@@ -12426,17 +12426,8 @@ pub(crate) mod tests {
         let list = bench.harness.get_widget_with_id(field);
         let list = list.downcast::<ZoomField>().unwrap().inner().list();
         let list = list.expect("the chevron opens the list");
-        let said = |id: &WidgetId| {
-            let label = bench.harness.get_widget_with_id(*id);
-            label
-                .downcast::<Label>()
-                .unwrap()
-                .inner()
-                .text()
-                .to_string()
-        };
-        let labels = under::<Label>(&bench, list);
-        let texts: Vec<String> = labels.iter().map(said).collect();
+        let labels = list_labels(&bench, list);
+        let texts = list_texts(&bench, list);
         let expected = [
             "Free",
             "Test text",
@@ -12606,23 +12597,21 @@ pub(crate) mod tests {
         list.downcast::<ZoomList>().unwrap().inner().boxed()
     }
 
+    /// The labels of a list's rows and places.
+    fn list_labels(bench: &Bench, list: WidgetId) -> Vec<WidgetId> {
+        let list = bench.harness.get_widget_with_id(list);
+        list.children().iter().map(|label| label.id()).collect()
+    }
+
     /// The texts of a list's rows and places.
     fn list_texts(bench: &Bench, list: WidgetId) -> Vec<String> {
-        let text = |id: &WidgetId| {
-            let label = bench.harness.get_widget_with_id(*id);
-            label
-                .downcast::<Label>()
-                .unwrap()
-                .inner()
-                .text()
-                .to_string()
-        };
-        under::<Label>(bench, list).iter().map(text).collect()
+        let list = bench.harness.get_widget_with_id(list);
+        list.children().iter().filter_map(label_text).collect()
     }
 
     /// A click on the middle of the row or place of a list that says `text`.
     fn click_row(bench: &mut Bench, list: WidgetId, text: &str) {
-        let labels = under::<Label>(bench, list);
+        let labels = list_labels(bench, list);
         let at = list_texts(bench, list).iter().position(|one| one == text);
         let label = labels[at.unwrap_or_else(|| panic!("{text} in the list"))];
         let at = rect(bench, label).center();
@@ -12681,7 +12670,7 @@ pub(crate) mod tests {
             click_at(bench, (at.x, at.y));
             let units = bench.harness.get_widget_with_id(units_button(bench));
             let list = units.downcast::<ZoomField>().unwrap().inner().list();
-            let rows = under::<Label>(bench, list.expect("the chevron opens the list"));
+            let rows = list_labels(bench, list.expect("the chevron opens the list"));
             let named = |row: &&WidgetId| {
                 label_text(&bench.harness.get_widget_with_id(**row)).is_some_and(|row| row == name)
             };
@@ -13402,7 +13391,12 @@ pub(crate) mod tests {
 
     /// The stub's frame on `testing::layers_pdf()`, Inks folded and Layers unfolded.
     fn layers_bench() -> (Bench, File) {
-        let file = File::new("layers", &ifpdf_view_document::testing::layers_pdf());
+        layers_bench_of("layers", &ifpdf_view_document::testing::layers_pdf())
+    }
+
+    /// [`layers_bench`] on the file `pdf`.
+    fn layers_bench_of(name: &str, pdf: &[u8]) -> (Bench, File) {
+        let file = File::new(name, pdf);
         let mut bench = bench(Arc::new(Stub), 1200, 750);
         open(&mut bench, &file);
         let w = bench.window;
@@ -13449,6 +13443,81 @@ pub(crate) mod tests {
         let fold = bound(&bench, Part::Sections, "layer.fold", settings);
         click(&mut bench, fold);
         assert_render_snapshot!(bench.harness, "layers_3_folded");
+    }
+
+    /// The command of the line "Configuration" for a place in its list.
+    fn configuration(place: usize) -> Invocation {
+        let settings = json!({ "configuration": place });
+        invocation("layer.configuration", settings)
+    }
+
+    /// The list of the line "Configuration", opened by a click.
+    fn configuration_list(bench: &mut Bench) -> WidgetId {
+        let field = |bench: &Bench, id: WidgetId| {
+            let field = bench.harness.get_widget_with_id(id);
+            let field = field.downcast::<ZoomField>().expect("a choice");
+            (field.inner().listed(), field.inner().list())
+        };
+        let bound = bench.state.bound.iter();
+        let mut picks = bound.filter(|(_, _, bound)| *bound == Bound::Pick);
+        let line = picks.find(|(_, id, _)| {
+            let (rows, _) = field(bench, *id);
+            rows.iter().any(|(_, run)| *run == configuration(2))
+        });
+        let line = line.expect("the line").1;
+        click(bench, line);
+        field(bench, line).1.expect("the list")
+    }
+
+    /// the line "Configuration" over the tree, its list opened and "Deutsch" picked.
+    #[test]
+    fn the_layer_configurations() {
+        let pdf = ifpdf_view_document::testing::configurations_pdf();
+        let (mut bench, _file) = layers_bench_of("layer-configurations", &pdf);
+        let list = configuration_list(&mut bench);
+        let list = list_box(&bench, list);
+        // The list's inset of 4, then rows of 24.
+        let row = Point::new(list.center().x, list.y0 + 4.0 + 24.0 * 1.5);
+        press_at(&mut bench, row, PointerButton::Primary, false);
+        assert_eq!(ran(&mut bench), [configuration(2)]);
+        assert_render_snapshot!(bench.harness, "layers_4_configuration");
+    }
+
+    /// names of the file longer than the window is wide, a title and a note: the open
+    /// list stays inside the window, each cut there, whole for a screen reader and under a resting
+    /// pointer; a click on the cut title picks its row.
+    #[test]
+    fn a_long_name_in_an_open_list() {
+        let (default, other) = ("Standard ".repeat(30), "Deutsch ".repeat(30));
+        let (default, other) = (default.trim_end(), other.trim_end());
+        let pdf = ifpdf_view_document::testing::configurations_named(default, other);
+        let (mut bench, _file) = layers_bench_of("long-configurations", &pdf);
+        let list = configuration_list(&mut bench);
+        let inside = list_box(&bench, list);
+        assert!(inside.x0 >= 0.0 && inside.x1 <= 1200.0, "{inside:?}");
+        let labels = list_labels(&bench, list);
+        let texts = list_texts(&bench, list);
+        assert_eq!(texts, ["Default", default, other, "Configuration 3"]);
+        for (id, text) in labels.iter().zip(&texts) {
+            let place = rect(&bench, *id);
+            let label = bench.harness.get_widget_with_id(*id);
+            let label = label.downcast::<Elided>().expect("a cut label");
+            let (drawn, whole) = (label.inner().drawn_width(), label.inner().whole_width());
+            assert!(
+                place.x0 >= inside.x0 && place.x0 + drawn <= inside.x1,
+                "{text}"
+            );
+            let long = text == default || text == other;
+            assert_eq!(drawn < whole, long, "{text}: cut");
+        }
+        let (title, note) = (rect(&bench, labels[0]), rect(&bench, labels[1]));
+        assert!(title.x1 < note.x0, "{title:?} before {note:?}");
+        rest_on(&mut bench, labels[2]);
+        let said = tooltip(&mut bench, labels[2]).map(|(text, _)| text);
+        assert_eq!(said.as_deref(), Some(other));
+        let row = rect(&bench, labels[2]).center();
+        press_at(&mut bench, row, PointerButton::Primary, false);
+        assert_eq!(ran(&mut bench), [configuration(2)]);
     }
 
     /// the pointer resting on the name of a form the layers hide says so, for the row

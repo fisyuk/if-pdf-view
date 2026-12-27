@@ -20,6 +20,7 @@ The {panel:view.ink.details} drawer tells what the file says about each ink: its
 
 - **Processing step** (ISO 19593-1) is there for an ink painted on a layer the file gives a step, in the file's own words: the group, then the type, several steps parted by a semicolon. All pages count, and layers that do not print too. An ink painted outside such layers as well has **also outside any step** at the end of the line.
 - A value's source is told beside it: from the file, by the printing method, a default, or changed on the screen.
+- **Definitions** appears only where the file's definitions of an ink differ, two on one page included. An ink's part in a DeviceN mix counts only where it gives the ink a noticeably different color.
 - When the file defines one ink in different ways, the line says the values differ and none is applied.
 - Screening set by objects is not read yet: such a page says **other objects: not set**.
 - A process ink (Cyan, Magenta, Yellow, Black) shows its pages like a spot ink; one that no page marks has no such line.
