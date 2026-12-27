@@ -44,7 +44,7 @@ const MOST_FILES: u64 = 262_144;
 
 
 
-pub const TILE_FORMAT: u32 = 11;
+pub const TILE_FORMAT: u32 = 12;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");
@@ -1117,7 +1117,8 @@ fn encode_all(tiles: &[Arc<Tile>], notes: &PageNotes) -> Vec<Vec<u8>> {
 
 /// The file: the magic, the format, the key, the region, the planes' names and equivalents, the
 /// page's notes (a count, then per note its code and text, each a length and its UTF-8 bytes,
-/// and its object, a flag and two numbers), the page's omissions, then its repairs
+/// its object, a flag and two numbers, and the name of its layer, a length, 0 for none, and its
+/// bytes), the page's omissions, then its repairs
 /// ([`encode_records`]), its CMYK profiles (a count, then per profile the 32 bytes of its digest,
 /// the flag whether it was replaced, the flag of a description and that text, a length and its
 /// UTF-8 bytes), the flag of the lines and with them the ground's values, the samples of each
@@ -1172,6 +1173,9 @@ fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
         out.push(flag);
         out.extend_from_slice(&number.to_le_bytes());
         out.extend_from_slice(&generation.to_le_bytes());
+        let layer = note.layer().unwrap_or_default();
+        out.extend_from_slice(&u32::try_from(layer.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(layer.as_bytes());
     }
     encode_records(&mut out, notes.omissions(), notes.more());
     encode_records(&mut out, notes.repairs(), notes.more_repairs());
@@ -1484,7 +1488,9 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
             1 => Some(object),
             _ => return None,
         };
-        notes.push(PageNote::new(code, text, object));
+        let length = at.u32()? as usize;
+        let layer = String::from_utf8(at.take(length)?.to_vec()).ok()?;
+        notes.push(PageNote::new(code, text, object).with_layer(layer));
     }
     let (omissions, more) = decode_records(&mut at)?;
     let (repairs, more_repairs) = decode_records(&mut at)?;

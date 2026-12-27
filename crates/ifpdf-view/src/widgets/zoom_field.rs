@@ -180,6 +180,8 @@ pub(crate) struct ZoomField {
     rows: Vec<Row>,
     tabs: Option<Tabs>,
     name: String,
+    /// What a screen reader says of a setting's choice after its name.
+    described: Option<String>,
     /// The room above and below the box: the field stands in the toolbar's height.
     top: f64,
     /// The open list and its mark, which the keys move here and the pointer there.
@@ -248,6 +250,11 @@ impl ZoomField {
     pub(crate) fn setting(mut self) -> Self {
         self.setting = true;
         self.width = SETTING;
+        self
+    }
+
+    pub(crate) fn described(mut self, said: Option<String>) -> Self {
+        self.described = said;
         self
     }
 
@@ -364,6 +371,7 @@ impl ZoomField {
             rows,
             tabs: None,
             name: name.to_string(),
+            described: None,
             top,
             list: None,
             hot: None,
@@ -1073,6 +1081,9 @@ impl Widget for ZoomField {
 
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
         node.set_label(self.name.clone());
+        if let Some(said) = &self.described {
+            node.set_description(said.clone());
+        }
         if self.words.is_some() {
             node.set_value(self.given.clone());
         }

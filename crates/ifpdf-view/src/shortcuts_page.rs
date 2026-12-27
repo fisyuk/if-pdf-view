@@ -32,10 +32,12 @@ use masonry::widgets::{Flex, Label, TextAction, TextArea, TextInput};
 use serde_json::json;
 use tracing::{Span, trace_span};
 
+use crate::content;
 use crate::frame::Focus;
 use crate::settings_window::{BODY, HEAD, SCROLL, WHEEL};
 use crate::view::Tree;
 use crate::widgets::elided::Elided;
+use crate::widgets::explain::{Explain, Explained};
 use crate::widgets::ink_row::Rule;
 use crate::widgets::menu_bar::Row;
 use crate::widgets::scroll::Scroll;
@@ -849,6 +851,8 @@ pub(crate) struct Page {
     language: Language,
     /// The headings of the tab ([`TITLES`]).
     titles: Option<[WidgetId; 2]>,
+    /// The icon by the heading Mouse: the note of the rows under it.
+    icon: Option<WidgetId>,
     keys: Arc<Shortcuts>,
     /// What the find field holds, and what the list was made for.
     query: String,
@@ -894,6 +898,11 @@ struct Bar {
 }
 
 impl Page {
+    /// The icon by the heading Mouse.
+    pub(crate) fn icon(&self) -> Option<WidgetId> {
+        self.icon
+    }
+
     /// The name of a set is being typed.
     pub(crate) fn is_naming(&self) -> bool {
         self.naming
@@ -1263,8 +1272,10 @@ fn refresh_list(
     let fresh = page.is_none();
     let titles =
         fresh.then(|| TITLES.map(|id| NewWidget::new(Caption::title(&words.say(id, &[])))));
+    let icon = fresh.then(|| content::explain(texts, &session.wheel_note()));
     let page = page.get_or_insert_with(|| Page {
         language: language.clone(),
+        icon: icon.as_ref().map(NewWidget::id),
         titles: titles
             .as_ref()
             .map(|titles| titles.each_ref().map(NewWidget::id)),
@@ -1281,7 +1292,7 @@ fn refresh_list(
         naming: false,
         bar: None,
     });
-    if let Some(titles) = titles {
+    if let Some((titles, icon)) = titles.zip(icon) {
         let area = TextArea::new_editable("")
             .with_word_wrap(false)
             .with_style(StyleProperty::FontSize(15.0));
@@ -1314,7 +1325,9 @@ fn refresh_list(
             let rows = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
             let rows =
                 NewWidget::new(rows).with_props((Gap::ZERO, Padding::from_vh(0.0.px(), SIDE.px())));
-            let [mouse, keys] = titles.map(|title| {
+            let [mouse, keys] = titles.map(NewWidget::erased);
+            let mouse = NewWidget::new(Explained::new(mouse, icon, None)).erased();
+            let [mouse, keys] = [mouse, keys].map(|title| {
                 NewWidget::new(Flex::row().with_fixed(title)).with_props(Padding {
                     top: TITLE_OVER.px(),
                     bottom: TITLE_UNDER.px(),
@@ -1341,6 +1354,13 @@ fn refresh_list(
         for (title, id) in page.titles.into_iter().flatten().zip(TITLES) {
             tree.edit_id(title, |mut title| {
                 Caption::set_text(&mut title.downcast(), words.say(id, &[]));
+            });
+        }
+        if let Some(icon) = page.icon {
+            let name = words.say("settings-about", &[]);
+            let note = content::text(texts, &session.wheel_note());
+            tree.edit_id(icon, |mut icon| {
+                Explain::set(&mut icon.downcast(), name, note);
             });
         }
     } else if Arc::ptr_eq(&page.keys, keys) && page.query == page.listed {
@@ -1379,7 +1399,6 @@ fn refresh_list(
     let held = focused_row(tree, page);
     page.entries = tree.edit(BODY, |mut body| {
         Flex::clear(&mut body);
-        body.insert_prop(Gap::ZERO);
         if now.is_empty() {
             let none = Label::new(words.say("keys-nothing", &[]));
             let none = NewWidget::new(none).with_props(ContentColor::new(GRAY));
@@ -1475,13 +1494,6 @@ fn draw_mode(tree: &mut (impl Tree + Focus), page: &mut Page, words: &Words<'_>,
         page.asked = Some([yes, no]);
         tree.focus(yes);
     }
-}
-
-/// The body as the other tabs have it.
-pub(crate) fn leave(tree: &mut impl Tree) {
-    tree.edit(BODY, |mut body| {
-        body.remove_prop::<Gap>();
-    });
 }
 
 /// What an action says of the focus of the page's buttons.

@@ -23,7 +23,7 @@ use super::{AppWindow, RunContext, Session, WindowId, WindowRequest};
 use crate::arrangement::{Arrangement, NO_TILE_MEMORY, TILE_DISK_GIB, TILE_MEMORY_MIB};
 use crate::availability::Lacking;
 use crate::display::{DisplayShown, Measure};
-use crate::extension::{LengthField, PickOption, Takes};
+use crate::extension::{LengthField, PickOption, SettingNote, Takes};
 use crate::guest::{Hosted, OpacityField, Origin};
 use crate::info::UNITS;
 use crate::methods::{Brought, MethodKind, MethodName, Methods, built_in_methods};
@@ -635,21 +635,29 @@ impl Session {
         WheelDoes::of(word, held)
     }
 
-    /// The Controls tab's three rows of the wheel; the third's label and the note under
-    /// it name the primary modifier as the menus do.
-    fn wheel_rows(&self) -> Vec<Content> {
-        let primary = crate::keys::primary_name(self.platform).to_string();
-        let with_key = |message: &str| Text::Message {
+    /// The text `message` with the primary modifier as the menus name it.
+    fn with_primary(&self, message: &str) -> Text {
+        Text::Message {
             key: TextKey::message(message),
-            args: vec![("key", primary.clone())],
-        };
+            args: vec![("key", crate::keys::primary_name(self.platform).to_string())],
+        }
+    }
+
+    /// The note of the Controls tab's rows of the wheel, one for the three: the Window shows
+    /// it by the heading over them.
+    pub fn wheel_note(&self) -> Text {
+        self.with_primary("settings-note-wheel")
+    }
+
+    /// The Controls tab's three rows of the wheel.
+    fn wheel_rows(&self) -> Vec<Content> {
         WheelHeld::ALL
             .into_iter()
             .map(|held| {
                 let label = match held {
                     WheelHeld::None => key("settings-wheel"),
                     WheelHeld::Shift => key("settings-wheel-shift"),
-                    WheelHeld::Primary => with_key("settings-wheel-primary"),
+                    WheelHeld::Primary => self.with_primary("settings-wheel-primary"),
                 };
                 let options = held
                     .choices()
@@ -669,7 +677,7 @@ impl Session {
                         options,
                         chosen,
                     }),
-                    note: (held == WheelHeld::Primary).then(|| with_key("settings-note-wheel")),
+                    note: Some(SettingNote::Heading(self.wheel_note())),
                 }
             })
             .collect()
@@ -700,7 +708,7 @@ impl Session {
         setting(
             "settings-files",
             choice("settings-files", options.to_vec(), chosen),
-            Some(key("settings-note-files")),
+            about("settings-note-files"),
         )
     }
 
@@ -719,7 +727,7 @@ impl Session {
         setting(
             "settings-files-inside",
             choice("settings-files-inside", options.to_vec(), chosen),
-            Some(key("settings-note-files-inside")),
+            about("settings-note-files-inside"),
         )
     }
 
@@ -735,7 +743,7 @@ impl Session {
         setting(
             "settings-changed",
             choice("settings-changed", options.to_vec(), chosen),
-            Some(key("settings-note-changed")),
+            about("settings-note-changed"),
         )
     }
 
@@ -2054,8 +2062,13 @@ fn invocation(id: CommandId, settings: serde_json::Value) -> Invocation {
     }
 }
 
+/// The explanation of a row, under its icon.
+fn about(message: &str) -> Option<SettingNote> {
+    Some(SettingNote::About(key(message)))
+}
+
 /// A row of the form.
-fn setting(label: &str, control: Content, note: Option<Text>) -> Content {
+fn setting(label: &str, control: Content, note: Option<SettingNote>) -> Content {
     Content::Setting {
         label: key(label),
         control: Box::new(control),
@@ -2367,7 +2380,7 @@ impl Session {
             Content::Setting {
                 label: key("settings-display-measured"),
                 control: Box::new(Content::List(vec![field, reset])),
-                note: Some(key("settings-note-display")),
+                note: Some(SettingNote::InSight(key("settings-note-display"))),
             },
         ]
     }
@@ -2426,17 +2439,17 @@ impl Session {
                     setting(
                         "settings-smoothing",
                         choice("settings-smoothing", smoothing, mode),
-                        Some(key("settings-note-smoothing")),
+                        about("settings-note-smoothing"),
                     ),
                     setting(
                         "settings-overlay",
                         choice("settings-overlay", overlay_options(), overlay),
-                        Some(key("settings-note-overlay")),
+                        about("settings-note-overlay"),
                     ),
                     setting(
                         "settings-piece",
                         choice("settings-piece", pieces, piece),
-                        Some(key("settings-note-piece")),
+                        about("settings-note-piece"),
                     ),
                     setting(
                         "settings-prepare",
@@ -2451,7 +2464,7 @@ impl Session {
                                 .to_vec(),
                             Some(usize::from(!start.prepare)),
                         ),
-                        Some(key("settings-note-prepare")),
+                        about("settings-note-prepare"),
                     ),
                     setting(
                         "settings-profiles",
@@ -2467,7 +2480,7 @@ impl Session {
                                 .to_vec(),
                             Some(usize::from(!start.object_profiles)),
                         ),
-                        Some(key("settings-note-profiles")),
+                        about("settings-note-profiles"),
                     ),
                     setting(
                         "settings-ppi",
@@ -2482,12 +2495,12 @@ impl Session {
                     setting(
                         "settings-deeper",
                         self.deeper_options(),
-                        Some(key("deeper-zoom-note")),
+                        about("deeper-zoom-note"),
                     ),
                     setting(
                         "settings-reticle",
                         self.reticle_options(),
-                        Some(key("reticle-note")),
+                        about("reticle-note"),
                     ),
                 ]);
                 rows
@@ -2519,7 +2532,7 @@ impl Session {
                             enabled: true,
                             hint: None,
                         },
-                        Some(key("settings-note-debug")),
+                        about("settings-note-debug"),
                     ),
                 ]
             }
@@ -2586,7 +2599,7 @@ impl Session {
                     setting(
                         "settings-memory",
                         pick("settings-memory", memory, at(&offered, mib)),
-                        unlimited,
+                        unlimited.map(SettingNote::InSight),
                     ),
                     setting(
                         "settings-disk",
@@ -2595,7 +2608,7 @@ impl Session {
                             disk,
                             at(&TILE_DISK_GIB, start.tile_disk_gib),
                         ),
-                        Some(key("settings-note-disk")),
+                        about("settings-note-disk"),
                     ),
                     setting(
                         "settings-close",
@@ -2606,7 +2619,7 @@ impl Session {
                             enabled: true,
                             hint: None,
                         },
-                        Some(key("settings-note-free-on-close")),
+                        about("settings-note-free-on-close"),
                     ),
                     Content::Setting {
                         label: Text::Plain(String::new()),
@@ -2620,7 +2633,7 @@ impl Session {
                             enabled: true,
                             hint: None,
                         }),
-                        note: Some(key("settings-note-free-disk-on-close")),
+                        note: about("settings-note-free-disk-on-close"),
                     },
                     Content::Setting {
                         label: Text::Plain(String::new()),
@@ -2629,7 +2642,7 @@ impl Session {
                             run: invocation(APP_CACHE_CLEAR, json!({})),
                             enabled: true,
                         }),
-                        note: Some(in_use),
+                        note: Some(SettingNote::InSight(in_use)),
                     },
                 ]
             }
@@ -2669,7 +2682,10 @@ impl Session {
             .collect();
         // After the fields were asked: an answer out of place stops the extension.
         let open = self.methods_open();
-        let mut rows = vec![Content::Note(key("settings-note-methods"))];
+        let mut rows = vec![Content::Explained {
+            text: key("settings-methods"),
+            about: key("settings-note-methods"),
+        }];
         if open {
             let add = Content::Entry {
                 label: key("settings-add-method-hint"),
@@ -2712,7 +2728,7 @@ impl Session {
             Content::Setting {
                 label,
                 control: Box::new(control),
-                note: noted.then(|| key(note)),
+                note: noted.then(|| SettingNote::InSight(key(note))),
             }
         };
         rows.extend(listed.into_iter().map(row));

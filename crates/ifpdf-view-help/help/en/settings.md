@@ -1,7 +1,7 @@
 ---
 covers: cmd:app.settings, cmd:app.extensions, cmd:app.extension, cmd:app.method.add, cmd:app.method.kind, cmd:app.method.remove, cmd:app.files, cmd:app.files.inside, cmd:app.changed, panel:view.timing, panel:view.debug
 related: zoom-and-pages, deeper-zoom, inkspector, inks
-words: keyboard shortcuts, hot keys, hotkeys, key bindings, custom shortcuts, remap keys, shortcut set, DXF, background of DXF drawings, preferences, options, settings, language, units, cache, memory, anti-aliasing, edge smoothing, ink opacity, semi-opaque ink, simulation, timing log, report a problem, debug, PDF bomb, display size, screen size, ruler, calibrate, DPI, extensions, plug-ins, plugins, add-ons, switch off a tool, hide a tool, hide a panel, turn off a panel, prepare on open, embedded profiles, ICC profiles of CMYK objects, building tiles, tiles, render ahead, prerender, free memory, on close, close document, disk cache, disk space, delete cached tiles, printing methods, ink kind, opaque ink, open files in, files from other programs, file open and drop, drag and drop, open recent, this window, new window, front window, double click, when an open file changes, notify, reload at once, auto reload, mouse wheel, scroll wheel, wheel zoom, turn pages with the wheel, controls, mouse settings
+words: keyboard shortcuts, hot keys, hotkeys, key bindings, custom shortcuts, remap keys, shortcut set, DXF, background of DXF drawings, preferences, options, settings, language, units, cache, memory, anti-aliasing, edge smoothing, ink opacity, semi-opaque ink, simulation, timing log, report a problem, debug, PDF bomb, display size, screen size, ruler, calibrate, DPI, extensions, plug-ins, plugins, add-ons, switch off a tool, hide a tool, hide a panel, turn off a panel, prepare on open, embedded profiles, ICC profiles of CMYK objects, building tiles, tiles, render ahead, prerender, free memory, on close, close document, disk cache, disk space, delete cached tiles, printing methods, ink kind, opaque ink, open files in, files from other programs, file open and drop, drag and drop, open recent, this window, new window, front window, double click, when an open file changes, notify, reload at once, auto reload, mouse wheel, scroll wheel, wheel zoom, turn pages with the wheel, controls, mouse settings, explanation, tooltip, info icon
 ---
 # Settings
 
@@ -11,8 +11,9 @@ The Settings window holds the application's settings in tabs: View, Controls, Lo
 
 1. Choose {menu:app.settings} to open the window.
 2. Click a tab and change a setting; it takes effect at once and is kept for the next launch.
-3. For the settings of an extension, click the Extensions tab and then Settings… in the extension's row.
-4. To return to the list, click ‹ Extensions above the settings.
+3. To read what a setting does, point at the round “i” icon after it.
+4. For the settings of an extension, click the Extensions tab and then Settings… in the extension's row.
+5. To return to the list, click ‹ Extensions above the settings.
 
 ## Settings
 
@@ -108,5 +109,8 @@ Some rows have one switch for two functions: {check:view.barcodes} with its fram
 
 ## Good to know
 
+- The “i” icon also opens its explanation when {key:Tab} brings you to it. A click holds the explanation open until the next click, {key:Escape}, a turn of the wheel, your move to another control or the opening of another explanation; {key:Escape} then closes the explanation alone, not the window.
+- On the **Controls** tab, one icon by the heading **Mouse** explains the three **Wheel** rows. On the **Printing Methods** tab, the icon stands at the end of the line at the top.
+- What depends on the current state stays in sight, with no icon: the memory and disk in use, what **Unlimited** stands for, and that an open document names a printing method. While you measure the display with a ruler, the instruction under the field stays in sight too.
 - A number or a length typed in a field is applied when the window closes, as when you leave the field; a text that is no value of the field is dropped. A name typed into Add Method, where the tab has that field, is added only by {key:Enter}.
 - {cmd:window.close} and most other hot keys with Cmd or Ctrl work with the cursor in a field; copy, cut, paste and select all stay with the field. The find field under **Keyboard Shortcuts** on the **Controls** tab is different: it takes such keys, {cmd:window.close} included, to find their row.

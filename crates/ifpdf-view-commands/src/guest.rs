@@ -17,8 +17,8 @@ use serde_json::Value;
 
 use crate::extension::{
     Aim, Button, CheckGroup, CheckSpec, Content, Extension, Invocation, KeyEvent, Mark, MenuEntry,
-    Overlay, PagePoint, PointerEvent, PointerKind, PointerShape, Registrar, Reply, Shape, Space,
-    Style, Text, Tool, ToolContext, ToolSpec, ToolView,
+    Overlay, PagePoint, PointerEvent, PointerKind, PointerShape, Registrar, Reply, SettingNote,
+    Shape, Space, Style, Text, Tool, ToolContext, ToolSpec, ToolView,
 };
 use crate::frame_tool::FrameDrag;
 use crate::keys::{Chord, Key, Mods};
@@ -1211,7 +1211,8 @@ impl Hosted {
             } => Content::Setting {
                 label: text(label)?,
                 control: boxed(control)?,
-                note: maybe(note)?,
+                // A guest does not say whether its note is a state: it is an explanation.
+                note: maybe(note)?.map(SettingNote::About),
             },
             W::Bar {
                 needed,

@@ -36,7 +36,7 @@ fn memory_row(bench: &Bench) -> (Vec<u32>, Option<u32>, Option<String>) {
         Some(Content::Setting { note, .. }) => note,
         other => panic!("{other:?}"),
     };
-    let figure = note.and_then(|note| match note {
+    let figure = note.and_then(|note| match note.text().clone() {
         Text::Message { args, .. } => Some(args[0].1.clone()),
         Text::Plain(none) if none.is_empty() => None,
         other => panic!("{other:?}"),

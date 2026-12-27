@@ -2,7 +2,8 @@
 //! and for the places an end of a measure snaps to:
 //! walked once a window in a job of its own kind, started at a
 //! poll where a tool that reads it is in hand, held for its key (the document's bytes, the page, the
-//! layers drawn), and asked by [`Session::gauge_edge`] and [`Session::snap_place`] at the tool's
+//! layers drawn), read by the engine's notes on layers too,
+//! and asked by [`Session::gauge_edge`] and [`Session::snap_place`] at the tool's
 //! pointer events alone. Both gather their lines by one function. The box asked goes to the engine through the inverse of the page's device matrix, the edges come back through
 //! it, each where its ink's plate stands in the picture shown and in each copy of a repeat
 //! that reaches the strip, none under a staggered cut.
@@ -11,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ifpdf_host::Cancel;
-use ifpdf_view_drawing::{DrawError, LayerChoice, Painted, Strokes, wire_mask};
+use ifpdf_view_drawing::{DrawError, LayerChoice, PageNote, Painted, Strokes, wire_mask};
 use ifpdf_view_qc::snap::{FINE, Near, Of, Spot, middle_box, side_box, snapped};
 use ifpdf_view_qc::{BUDGET, Strip, TOLERANCE, caught, strip_box};
 
@@ -51,6 +52,29 @@ impl Session {
         })
     }
 
+    /// The walk of what `view` shows, or the code of its refusal; `None` while it is not in.
+    pub(super) fn walk_held<'a>(
+        &self,
+        view: &'a View,
+    ) -> Option<&'a Result<Arc<Painted>, &'static str>> {
+        let key = self.geometry_key(view)?;
+        (view.geometry.held.as_ref()).filter(|_| view.geometry.key == Some(key))
+    }
+
+    /// Whether Messages reads the walk of the page `window` shows: it is the open drawer, "Engine
+    /// notes" is unfolded, and a note of the page is on a layer or on a rule over layers.
+    fn notes_read_walk(&self, window: WindowId) -> bool {
+        let Some(view) = self.views.get(&window) else {
+            return false;
+        };
+        !view.means
+            && view.omitted.others
+            && self.messages_open(window)
+            && (self.page_notes(window, view.page))
+                .is_some_and(|notes| notes.notes().iter().any(PageNote::of_optional_content))
+    }
+
+
 
 
 
@@ -83,7 +107,8 @@ impl Session {
             let gauge = self.reads_in_hand(window, crate::extension::ToolRead::Geometry);
             // a window in a mode walks its page too.
             // A document that is not a PDF has none.
-            let wanted = !view.means && (gauge || view.mode != Mode::Preview);
+            let wanted = !view.means
+                && (gauge || view.mode != Mode::Preview || self.notes_read_walk(window));
             if wanted && !view.opening && geometry.held.is_none() && !walks {
                 self.start_geometry(window, key, jobs);
             }
@@ -127,7 +152,8 @@ impl Session {
 
     /// A walk's answer of the view's geometry generation, held for its key: the geometry, or a
     /// refusal's code (no message: the picture has its own); a stopped one or an older one is
-    /// dropped. Nothing shown changes by it.
+    /// dropped. Of what is shown only the engine's notes change by it, whoever asked for the walk:
+    /// `true` where they read it.
     pub(crate) fn apply_geometry(
         &mut self,
         window: WindowId,
@@ -146,7 +172,7 @@ impl Session {
                     view.geometry.held = Some(Ok(Arc::from(painted)));
                 }
             }
-            Err(JobError::Stopped) => {}
+            Err(JobError::Stopped) => return false,
             Err(error) => {
                 let error = error.to_error();
                 view.geometry.held = Some(Err(error.code));
@@ -156,7 +182,7 @@ impl Session {
                 }
             }
         }
-        false
+        self.notes_read_walk(window)
     }
 
     /// What a window's composites lay over them in a mode:

@@ -32,8 +32,8 @@ use std::sync::Arc;
 
 use ifpdf_view_commands::{
     BrailleCell, CellLook, CommandId, Content, EntryRow, EntryTabs, Fact, Icon, Invocation,
-    Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NOTE_FIELD, PAGE_GO, PickOption, Takes,
-    Text, TextKey, Texts, TreeNode, Units, ZOOM_IN, ZOOM_OUT,
+    Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NOTE_FIELD, PAGE_GO, PickOption,
+    SettingNote, Takes, Text, TextKey, Texts, TreeNode, Units, ZOOM_IN, ZOOM_OUT,
 };
 use ifpdf_view_extension::Level;
 use masonry::TextAlign;
@@ -57,6 +57,7 @@ use crate::widgets::amount::{Amount, Typed, number, signed};
 use crate::widgets::choice::Choice;
 use crate::widgets::detail::{Detail, Lines};
 use crate::widgets::elided::Elided;
+use crate::widgets::explain::{Explain, Explained};
 use crate::widgets::graph::GraphView;
 use crate::widgets::icon::INK;
 use crate::widgets::icon::IconButton;
@@ -129,6 +130,8 @@ pub(crate) enum Bound {
     Note,
     /// The mark of an amount's note, the note set in place; runs nothing.
     Tip,
+    /// The icon of what a setting does; runs nothing.
+    Explain,
     /// The navigator's picture or its slider, set in place: the shell turns its act
     /// into a command on the view as it is.
     Navigate,
@@ -199,6 +202,7 @@ impl Bound {
                 | Bound::Cells
                 | Bound::Note
                 | Bound::Tip
+                | Bound::Explain
                 | Bound::Navigate
                 | Bound::Thumbnails(_)
                 | Bound::Rail(..)
@@ -253,6 +257,7 @@ impl Bound {
             | Bound::Cells
             | Bound::Note
             | Bound::Tip
+            | Bound::Explain
             | Bound::Navigate
             | Bound::Picture { .. }
             | Bound::Stepped(..)
@@ -611,6 +616,8 @@ pub(crate) const DEGREES: f64 = 68.0;
 /// A setting's label and its note.
 const SETTING_LABEL: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(0xaa, 0xaa, 0xaa);
 const SETTING_NOTE: masonry::peniko::Color = masonry::peniko::Color::from_rgb8(0x88, 0x88, 0x88);
+/// Between the rows of a tab of the Settings window.
+pub(crate) const ROW_GAP: f64 = 14.0;
 /// The width of a setting's label column.
 const SETTING_COLUMN: f64 = 190.0;
 /// Between a setting's label column and its values, beside the toolkit's gap on each side.
@@ -867,119 +874,19 @@ pub(crate) fn build(
             label,
             options,
             chosen,
-        } => {
-            let shown: Vec<String> = options.iter().map(|(name, _)| text(texts, name)).collect();
-            let (choice, ids) = Choice::new(&text(texts, label), &shown, *chosen);
-            let choice = NewWidget::new(choice);
-            bound.push((choice.id(), Bound::Choice));
-            for (id, (_, run)) in ids.into_iter().zip(options) {
-                bound.push((id, Bound::Run(run.clone())));
-            }
-            choice.erased()
-        }
-        // the label right-aligned in its column, the control beside it, the note
-        // under the control, wrapping.
+        } => choice(texts, label, (options, *chosen), None, bound),
         Content::Setting {
             label,
             control,
             note,
-        } => {
-            // The label's line at the middle of a control's 26 pixels, of the 32 of a button beside
-            // it, or at the first line of a text or a checkbox's.
-            let button = |item: &Content| matches!(item, Content::Button { .. });
-            let top = match control.as_ref() {
-                Content::Label(_) => 0.0,
-                Content::Toggle { .. } => 1.0,
-                Content::List(items) if items.iter().any(button) => 7.0,
-                _ => 4.0,
-            };
-            let shown = text(texts, label);
-            let style = (ContentColor::new(SETTING_LABEL), Padding::top(top.px()));
-            let line = Flex::row()
-                .main_axis_alignment(MainAxisAlignment::End)
-                .cross_axis_alignment(CrossAxisAlignment::Start);
-            // A name longer than the column wraps in it, inside a word too.
-            let anywhere = StyleProperty::OverflowWrap(OverflowWrap::Anywhere);
-            let name = Label::new(shown)
-                .with_style(anywhere)
-                .with_text_alignment(TextAlign::End);
-            // As wide as the name itself where it fits, else as the column.
-            let fit = Dimensions::width(Dim::FitContent);
-            let props = (LineBreaking::WordWrap, fit, style.0, style.1);
-            let line = line.with_fixed(NewWidget::new(name).with_props(props));
-            let column = SizedBox::new(NewWidget::new(line)).width(SETTING_COLUMN.px());
-            let row = matches!(control.as_ref(), Content::List(_));
-            let control = match control.as_ref() {
-                // A text wraps in the column as the note does, never cut.
-                //
-                Content::Label(said) => NewWidget::new(Label::new(text(texts, said)))
-                    .with_props(LineBreaking::WordWrap)
-                    .erased(),
-                // A line led by an amount or a choice of the setting's own name says the name once,
-                // in the label column;
-                // one led by a text says it whole.
-                Content::List(items)
-                    if matches!(items.first(), Some(Content::Amount { label: own, .. } | Content::Pick { label: own, .. }) if own == label)
-                        || matches!(items.first(), Some(Content::Label(_))) =>
-                {
-                    // A choice, a number and a button together leave less between them, and the
-                    // choice says what the number is.
-                    let picks = matches!(items.first(), Some(Content::Pick { .. }));
-                    let apart = if picks { 4.0 } else { 12.0 };
-                    let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
-                    for (at, item) in items.iter().enumerate() {
-                        let built = match item {
-                            Content::Amount { .. } if at == 0 => {
-                                amount_line(texts, item, true, bound)
-                            }
-                            Content::Pick {
-                                label,
-                                options,
-                                chosen,
-                            } if at == 0 => {
-                                Some(setting_pick(texts, label, (options, *chosen), bound))
-                            }
-                            Content::Stepped { amount, step } => {
-                                Some(stepped_line(texts, amount, *step, picks, bound))
-                            }
-                            Content::Label(said) => {
-                                Some(NewWidget::new(Label::new(text(texts, said))).erased())
-                            }
-                            _ => None,
-                        };
-                        let built = built.unwrap_or_else(|| build(texts, item, false, bound));
-                        line = line.with_fixed(built).with_fixed_spacer(apart.px());
-                    }
-                    NewWidget::new(line).erased()
-                }
-                Content::List(items) if items.iter().any(|i| matches!(i, Content::Whole(_))) => {
-                    setting_text(texts, items, bound)
-                }
-                // The label column names it; Tab comes to it, as to the other settings.
-                Content::Pick {
-                    label,
-                    options,
-                    chosen,
-                } => setting_pick(texts, label, (options, *chosen), bound),
-                _ => build(texts, control, row, bound),
-            };
-            let mut right = Flex::column()
-                .cross_axis_alignment(CrossAxisAlignment::Start)
-                .with_fixed(control);
-            if let Some(note) = note {
-                let note = NewWidget::new(Label::new(text(texts, note)))
-                    .with_props((LineBreaking::WordWrap, ContentColor::new(SETTING_NOTE)));
-                bound.push((note.id(), Bound::Note));
-                right = right.with_fixed_spacer(4.0.px()).with_fixed(note);
-            }
-            NewWidget::new(
-                Flex::row()
-                    .cross_axis_alignment(CrossAxisAlignment::Start)
-                    .with_fixed(NewWidget::new(column))
-                    .with_fixed_spacer(SETTING_APART.px())
-                    .with(NewWidget::new(right), 1.0),
-            )
-            .erased()
+        } => setting_row(texts, label, control, note.as_ref(), None, bound),
+        Content::Explained { text: line, about } => {
+            let line = NewWidget::new(Label::new(text(texts, line)))
+                .with_props((LineBreaking::WordWrap, ContentColor::new(SECONDARY)));
+            bound.push((line.id(), Bound::Note));
+            let icon = explain(texts, about);
+            bound.push((icon.id(), Bound::Explain));
+            NewWidget::new(Explained::new(line.erased(), icon, None)).erased()
         }
         Content::Field {
             label,
@@ -2063,12 +1970,220 @@ fn setting_pick(
     texts: &Texts,
     label: &Text,
     (options, chosen): (&[PickOption], usize),
+    said: Option<String>,
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
     let (given, rows) = picked(texts, options, chosen);
-    let field = NewWidget::new(ZoomField::pick(&text(texts, label), given, rows).setting());
+    let field = ZoomField::pick(&text(texts, label), given, rows).setting();
+    let field = NewWidget::new(field.described(said));
     bound.push((field.id(), Bound::Pick));
     field.erased()
+}
+
+/// The segments of a choice, described by `said` to a screen reader.
+fn choice(
+    texts: &Texts,
+    label: &Text,
+    (options, chosen): (&[(Text, Invocation)], Option<usize>),
+    said: Option<String>,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let shown: Vec<String> = options.iter().map(|(name, _)| text(texts, name)).collect();
+    let (choice, ids) = Choice::new(&text(texts, label), &shown, chosen);
+    let choice = NewWidget::new(choice.described(said));
+    bound.push((choice.id(), Bound::Choice));
+    for (id, (_, run)) in ids.into_iter().zip(options) {
+        bound.push((id, Bound::Run(run.clone())));
+    }
+    choice.erased()
+}
+
+/// The icon of what a setting does, `about`.
+pub(crate) fn explain(texts: &Texts, about: &Text) -> NewWidget<Explain> {
+    let name = text(texts, &Text::Key(TextKey::message("settings-about")));
+    NewWidget::new(Explain::new(name, text(texts, about)))
+}
+
+/// A row of a tab of the Settings window: of a setting, what it does is under an icon after its
+/// control; in a panel ([`build`]) it is a line under it.
+pub(crate) fn build_in_settings(
+    texts: &Texts,
+    row: &Content,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    match row {
+        Content::Setting {
+            label,
+            control,
+            note,
+        } => {
+            let about = match note {
+                Some(SettingNote::About(about) | SettingNote::Heading(about)) => Some(about),
+                Some(SettingNote::InSight(_)) | None => None,
+            };
+            let about = about.map(|about| text(texts, about));
+            setting_row(texts, label, control, note.as_ref(), Some(about), bound)
+        }
+        Content::List(items)
+            if items
+                .iter()
+                .any(|item| matches!(item, Content::Setting { .. })) =>
+        {
+            let mut list = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
+            for item in items {
+                list = list.with_fixed(build_in_settings(texts, item, bound));
+            }
+            let gap = Gap::new(ROW_GAP.px());
+            NewWidget::new(list).with_props(gap).erased()
+        }
+        _ => build(texts, row, false, bound),
+    }
+}
+
+/// the label right-aligned in its column, the control beside it, the note under the
+/// control, wrapping. In the Settings window, `described`, the control is described by what is in it
+/// and has the icon of an explanation of its own after it.
+fn setting_row(
+    texts: &Texts,
+    label: &Text,
+    control: &Content,
+    note: Option<&SettingNote>,
+    described: Option<Option<String>>,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    // The label's line at the middle of a control's 26 pixels, of the 32 of a button beside
+    // it, or at the first line of a text or a checkbox's.
+    let button = |item: &Content| matches!(item, Content::Button { .. });
+    let top = match control {
+        Content::Label(_) => 0.0,
+        Content::Toggle { .. } => 1.0,
+        Content::List(items) if items.iter().any(button) => 7.0,
+        _ => 4.0,
+    };
+    let shown = text(texts, label);
+    let style = (ContentColor::new(SETTING_LABEL), Padding::top(top.px()));
+    let line = Flex::row()
+        .main_axis_alignment(MainAxisAlignment::End)
+        .cross_axis_alignment(CrossAxisAlignment::Start);
+    // A name longer than the column wraps in it, inside a word too.
+    let anywhere = StyleProperty::OverflowWrap(OverflowWrap::Anywhere);
+    let name = Label::new(shown)
+        .with_style(anywhere)
+        .with_text_alignment(TextAlign::End);
+    // As wide as the name itself where it fits, else as the column.
+    let fit = Dimensions::width(Dim::FitContent);
+    let props = (LineBreaking::WordWrap, fit, style.0, style.1);
+    let line = line.with_fixed(NewWidget::new(name).with_props(props));
+    let column = SizedBox::new(NewWidget::new(line)).width(SETTING_COLUMN.px());
+    let row = matches!(control, Content::List(_));
+    let in_settings = described.is_some();
+    let said = described.flatten();
+    // One that says its description itself; the rest are in a group that does.
+    let says = matches!(control, Content::Choice { .. } | Content::Pick { .. });
+    let group = said.clone().filter(|_| !says).map(|said| {
+        // A checkbox under another of the same label has none beside it.
+        let name = match control {
+            Content::Toggle { label: own, .. } if text(texts, label).is_empty() => own,
+            _ => label,
+        };
+        [text(texts, name), said]
+    });
+    let control = match control {
+        // A text wraps in the column as the note does, never cut.
+        //
+        Content::Label(said) => NewWidget::new(Label::new(text(texts, said)))
+            .with_props(LineBreaking::WordWrap)
+            .erased(),
+        // A line led by an amount or a choice of the setting's own name says the name once,
+        // in the label column;
+        // one led by a text says it whole.
+        Content::List(items)
+            if matches!(items.first(), Some(Content::Amount { label: own, .. } | Content::Pick { label: own, .. }) if own == label)
+                || matches!(items.first(), Some(Content::Label(_))) =>
+        {
+            // A choice, a number and a button together leave less between them, and the
+            // choice says what the number is.
+            let picks = matches!(items.first(), Some(Content::Pick { .. }));
+            let apart = if picks { 4.0 } else { 12.0 };
+            let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+            for (at, item) in items.iter().enumerate() {
+                let built = match item {
+                    Content::Amount { .. } if at == 0 => amount_line(texts, item, true, bound),
+                    Content::Pick {
+                        label,
+                        options,
+                        chosen,
+                    } if at == 0 => Some(setting_pick(
+                        texts,
+                        label,
+                        (options, *chosen),
+                        said.clone(),
+                        bound,
+                    )),
+                    Content::Stepped { amount, step } => {
+                        Some(stepped_line(texts, amount, *step, picks, bound))
+                    }
+                    Content::Label(said) => {
+                        Some(NewWidget::new(Label::new(text(texts, said))).erased())
+                    }
+                    _ => None,
+                };
+                let built = built.unwrap_or_else(|| build(texts, item, false, bound));
+                line = line.with_fixed(built).with_fixed_spacer(apart.px());
+            }
+            NewWidget::new(line).erased()
+        }
+        Content::List(items) if items.iter().any(|i| matches!(i, Content::Whole(_))) => {
+            setting_text(texts, items, bound)
+        }
+        // The label column names it; Tab comes to it, as to the other settings.
+        Content::Pick {
+            label,
+            options,
+            chosen,
+        } => setting_pick(texts, label, (options, *chosen), said, bound),
+        Content::Choice {
+            label,
+            options,
+            chosen,
+        } => choice(texts, label, (options, *chosen), said, bound),
+        _ => build(texts, control, row, bound),
+    };
+    let control = match note {
+        Some(SettingNote::About(about)) if in_settings => {
+            let icon = explain(texts, about);
+            bound.push((icon.id(), Bound::Explain));
+            NewWidget::new(Explained::new(control, icon, group)).erased()
+        }
+        _ => control,
+    };
+    let mut right = Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_fixed(control);
+    let under = note.filter(|note| match note {
+        SettingNote::InSight(_) => true,
+        SettingNote::About(_) => !in_settings,
+        SettingNote::Heading(_) => false,
+    });
+    if let Some(note) = under {
+        let note = NewWidget::new(Label::new(text(texts, note.text())))
+            .with_props((LineBreaking::WordWrap, ContentColor::new(SETTING_NOTE)));
+        bound.push((note.id(), Bound::Note));
+        right = right.with_fixed_spacer(4.0.px()).with_fixed(note);
+    }
+    let mut right = NewWidget::new(right);
+    if in_settings {
+        // A line under its control stands nearer to it than to the next row.
+        right = right.with_props(Gap::ZERO);
+    }
+    NewWidget::new(
+        Flex::row()
+            .cross_axis_alignment(CrossAxisAlignment::Start)
+            .with_fixed(NewWidget::new(column))
+            .with_fixed_spacer(SETTING_APART.px())
+            .with(right, 1.0),
+    )
+    .erased()
 }
 
 /// The nodes of a tree, each indented by its level.

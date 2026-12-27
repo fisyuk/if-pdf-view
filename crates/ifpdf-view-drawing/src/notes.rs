@@ -17,7 +17,11 @@ use ifpdf_model::RepairedSet;
 /// The engine's code of the smoothing of one call (`ifpdf_preview::NO_AA`): not the page's.
 pub(crate) const NO_AA: &str = ifpdf_preview::NO_AA;
 
-/// One note of the engine on a page: its code, its text word for word, and the object it names.
+/// The engine's code of a note on optional content ([`PageNote::of_optional_content`]).
+const OPTIONAL_CONTENT: &str = "pdf.oc";
+
+/// One note of the engine on a page: its code, its text word for word, the object it names, and that
+/// object's name where it is a layer.
 /// Whether it stands for an object not drawn is the record's to say ([`PageNotes::carried`]),
 /// never its words'.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +29,7 @@ pub struct PageNote {
     code: String,
     text: String,
     object: Option<[u32; 2]>,
+    layer: Option<String>,
 }
 
 impl PageNote {
@@ -35,7 +40,14 @@ impl PageNote {
             code: code.into(),
             text: text.into(),
             object,
+            layer: None,
         }
+    }
+
+    /// The same on a layer of the name `name`; an empty one is none.
+    pub fn with_layer(mut self, name: impl Into<String>) -> Self {
+        self.layer = Some(name.into()).filter(|name| !name.is_empty());
+        self
     }
 
     /// The engine's code: for [`PageNotes::carried`] and the store, never shown.
@@ -52,6 +64,40 @@ impl PageNote {
     /// The number and generation of the object the engine names.
     pub fn object(&self) -> Option<[u32; 2]> {
         self.object
+    }
+
+    /// The name of the layer the note is on: of an optional content group (`/Type /OCG`), read from
+    /// the file with the note, for a layer missing from the file's `/OCGs` is in no list of layers.
+    /// `None` for a membership dictionary, a dictionary of no type and a layer without a name.
+    pub fn layer(&self) -> Option<&str> {
+        self.layer.as_deref()
+    }
+
+    /// Whether the note is on a layer or a rule over layers it names: its place is that of their
+    /// content on the page ([`crate::Painted::layer`]).
+    pub fn of_optional_content(&self) -> bool {
+        self.code == OPTIONAL_CONTENT && self.object.is_some()
+    }
+}
+
+/// The name of the layer `id` of `document`: the text of the `/Name` of an optional content group;
+/// `None` for any other object, a missing or an empty name, or an object that cannot be read.
+pub(crate) fn layer_name(
+    document: &ifpdf_model::Document,
+    id: ifpdf_model::ObjId,
+) -> Option<String> {
+    use ifpdf_model::Object;
+    let group = document.value(id).ok()??;
+    let read = |key: &[u8]| match group.dict()?.get(key)? {
+        Object::Ref(id) => document.value(*id).ok()??.object().cloned(),
+        object => Some(object.clone()),
+    };
+    if read(b"Type")?.as_name() != Some(b"OCG") {
+        return None;
+    }
+    match read(b"Name")? {
+        Object::Str(bytes) => Some(ifpdf_model::text(&bytes)).filter(|name| !name.is_empty()),
+        _ => None,
     }
 }
 
@@ -906,6 +952,16 @@ impl Gone {
     }
 }
 
+/// The records a note leads to ([`PageNotes::records`]), each list in the page's order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoteRecords {
+    /// Places in [`PageNotes::omissions`].
+    pub omissions: Vec<usize>,
+    /// Objects of defects: the defect's place in [`PageNotes::defects`] and the object's in
+    /// [`PageNotes::repairs`], one of [`Defect::objects`].
+    pub objects: Vec<(usize, usize)>,
+}
+
 /// What the engine said of a page: its notes in the engine's order without repeats, and its two
 /// sets of records, what it left out and what it drew with a repair. The defects
 /// of the repairs are found when a set is built or gains, not at every picture.
@@ -1011,9 +1067,11 @@ impl PageNotes {
     }
 
     /// The set of an engine call: its warnings without [`NO_AA`], which speaks of the call's
-    /// smoothing, its record of what it left out and its record of what it repaired.
+    /// smoothing, those on optional content with the layer's name as `layer` reads it, its record of
+    /// what it left out and its record of what it repaired.
     pub(crate) fn of_engine(
         warnings: &[ifpdf_model::Warning],
+        layer: impl Fn(ifpdf_model::ObjId) -> Option<String>,
         omitted: &ifpdf_model::Omissions,
         repaired: &RepairedSet,
     ) -> Self {
@@ -1026,11 +1084,16 @@ impl PageNotes {
             (warnings.iter())
                 .filter(|warning| warning.code != NO_AA)
                 .map(|warning| {
-                    PageNote::new(
+                    let note = PageNote::new(
                         warning.code,
                         warning.text.as_str(),
                         warning.object.map(numbers),
-                    )
+                    );
+                    let named = warning.object.filter(|_| note.of_optional_content());
+                    match named.and_then(&layer) {
+                        Some(name) => note.with_layer(name),
+                        None => note,
+                    }
                 }),
         )
         .with_omissions(
@@ -1185,6 +1248,44 @@ impl PageNotes {
     /// object drawn with a repair.
     pub fn repaired(&self, note: &PageNote) -> bool {
         (self.repaired.list.iter()).any(|repair| repair.carries(note))
+    }
+
+    /// The records `note` leads to. Of the notes of its code and text, a record belongs to the one
+    /// that names its object (the outer paint of a pattern's cell has the pattern's number, and the
+    /// cell's note names the pattern), else to the one that names its stream, an omission's own, a
+    /// repair's that of its cause. A note leads to its records; one without any, or without an
+    /// object, to those that belong to none (a glyph's note names the glyph's stream, its record the
+    /// text's).
+    pub fn records(&self, note: &PageNote) -> NoteRecords {
+        let named: Vec<[u32; 2]> = (self.notes.iter())
+            .filter(|other| other.code == note.code && other.text == note.text)
+            .filter_map(PageNote::object)
+            .collect();
+        let owner = |object: Option<[u32; 2]>, stream: Option<[u32; 2]>| {
+            let known = |id: &[u32; 2]| named.contains(id);
+            object.filter(known).or(stream.filter(known))
+        };
+        let omissions: Vec<_> = (self.omitted.list.iter().enumerate())
+            .filter(|(_, omission)| omission.carries(note))
+            .map(|(at, omission)| (at, owner(omission.object(), omission.place().0)))
+            .collect();
+        let objects: Vec<_> = (self.defects.iter().enumerate())
+            .flat_map(|(defect, of)| of.objects.iter().map(move |&at| (defect, at)))
+            .filter_map(|of| Some((of, self.repaired.list.get(of.1)?)))
+            .filter(|(_, repair)| repair.carries(note))
+            .map(|(of, repair)| (of, owner(repair.object(), repair.cause.0)))
+            .collect();
+        let owners = (omissions.iter().map(|(_, of)| of)).chain(objects.iter().map(|(_, of)| of));
+        let mut owners = owners.flatten();
+        let own = note.object.filter(|id| owners.any(|of| of == id));
+        NoteRecords {
+            omissions: (omissions.into_iter().filter(|(_, of)| *of == own))
+                .map(|(at, _)| at)
+                .collect(),
+            objects: (objects.into_iter().filter(|(_, of)| *of == own))
+                .map(|(of, _)| of)
+                .collect(),
+        }
     }
 
     /// Whether there is no note, no omission and no repair.

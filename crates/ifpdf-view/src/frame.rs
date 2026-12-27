@@ -28,8 +28,8 @@ use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
     Chord, Content, DRAWER_WIDTH, Graph, HELP_SHOW, Hands, INK_PICKER, Invocation, Key, KeyEvent,
     MARK_PICKER, Mods, Navigator, NavigatorAct, PAGE_GO, PanelPicture, SECTION_FOLD, SECTION_FULL,
-    SIDE_WIDTH, SUBSTRATE_PICKER, Takes, Texts, Thumbnails, ToolbarPlace, WINDOW_SECTION,
-    WINDOW_WIDTH, ZOOM_SET,
+    SIDE_WIDTH, SUBSTRATE_PICKER, SettingNote, Takes, Texts, Thumbnails, ToolbarPlace,
+    WINDOW_SECTION, WINDOW_WIDTH, ZOOM_SET,
 };
 use masonry::accesskit::{Action, ActionRequest, Node, Role, TreeId};
 use masonry::core::keyboard::{Code, Key as Logical, KeyState};
@@ -2709,6 +2709,7 @@ pub(crate) fn input_of(
             | Bound::Cells
             | Bound::Note
             | Bound::Tip
+            | Bound::Explain
             | Bound::Choice
             | Bound::Stepped(..),
         ) => None,
@@ -3175,7 +3176,8 @@ pub(crate) fn shows(texts: &Texts, item: &Content, out: &mut Vec<Shows>) {
         // The control's before the note, as `content::build` binds them.
         Content::Setting { control, note, .. } => {
             shows(texts, control, out);
-            out.extend((note.iter()).map(|note| Shows::Note(content::text(texts, note))));
+            let under = note.iter().map(|note| content::text(texts, note.text()));
+            out.extend(under.map(Shows::Note));
         }
         Content::Group {
             side,
@@ -3256,9 +3258,8 @@ pub(crate) fn blank(item: &Content) -> Content {
         Content::Pick { chosen, .. } => *chosen = 0,
         Content::Setting { control, note, .. } => {
             **control = blank(control);
-            if let Some(note) = note {
-                *note = none();
-            }
+            // In a panel each kind is a line under the control.
+            *note = note.take().map(|_| SettingNote::InSight(none()));
         }
         // Not what its widget is made of: the part shown, the names, what the marks run.
         Content::Graph(graph) => {
@@ -5396,7 +5397,8 @@ pub(crate) mod tests {
     /// the engine's notes unfolded in the drawer at its least width, on a page with a
     /// DeviceN color set by `sc` in its content and in a form XObject, through the engine; then in
     /// Russian, where the heading's words do not fit. Defects: a note's text in a strip a few
-    /// letters wide, a cut object number; the count of the notes cut with the words.
+    /// letters wide, a cut number of the form or a cut "Place unknown", to which the number of the
+    /// other row gives way; the count of the notes cut with the words.
     #[test]
     fn the_engine_notes_in_the_drawer_at_its_least_width() {
         let file = File::new("notes", &ifpdf_view_document::testing::devicen_sc_pdf());
@@ -5420,6 +5422,21 @@ pub(crate) mod tests {
             words.x1 <= count.x0 && count.width() > 0.0 && count.x1 <= row.x1,
             "the count at {count:?} after {words:?} in the row {row:?}"
         );
+    }
+
+    /// the engine's notes on layers and on a form unfolded, that of the "Dieline" shown:
+    /// its row selected, and the bold frame round what the layer draws on the page. Defects: a long
+    /// name of a layer or "Place unknown" cut in the drawer, a frame that is not seen.
+    #[test]
+    fn a_note_of_the_engine_shows_its_layer_in_the_window() {
+        let file = File::new("layers", &ifpdf_view_document::testing::stray_layers_pdf());
+        let mut bench = bench(Arc::new(EngineRender), 1200, 750);
+        open(&mut bench, &file);
+        let messages = json!({ "id": ifpdf_view_commands::MESSAGES, "open": true });
+        run(&mut bench, "window.drawer", messages);
+        run(&mut bench, "omitted.others", json!({ "shown": true }));
+        run(&mut bench, "notes.show", json!({ "note": 1 }));
+        assert_render_snapshot!(bench.harness, "omitted_3_note_of_a_layer");
     }
 
     /// The box of the drawer's row that holds the label `text`.

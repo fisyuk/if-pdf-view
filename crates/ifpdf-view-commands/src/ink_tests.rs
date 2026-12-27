@@ -3386,7 +3386,11 @@ fn method_rows(bench: &Bench) -> Vec<MethodRow> {
     let Content::List(rows) = content else {
         panic!("{content:?}")
     };
-    assert!(matches!(rows[0], Content::Note(_)), "{:?}", rows[0]);
+    assert!(
+        matches!(rows[0], Content::Explained { .. }),
+        "{:?}",
+        rows[0]
+    );
     let said = |text: &crate::Text| english(bench, text);
     let part = |part: &Content| match part {
         Content::Label(text) => said(text),
@@ -3440,7 +3444,14 @@ fn method_rows(bench: &Bench) -> Vec<MethodRow> {
             Content::List(parts) => parts.iter().map(part).collect(),
             control => vec![part(control)],
         };
-        (said(label), note.as_ref().map(said), parts)
+        // A state of the document.
+        let in_sight = matches!(note, None | Some(crate::SettingNote::InSight(_)));
+        assert!(in_sight, "{note:?}");
+        (
+            said(label),
+            note.as_ref().map(|note| said(note.text())),
+            parts,
+        )
     };
     rows[1..].iter().map(row).collect()
 }

@@ -6,11 +6,14 @@
 //! outlines come from the same
 //! geometry: [`Painted::outlines`], with the crosses of the images' frames made after the walk.
 
+use std::collections::HashMap;
+
 use ifpdf_geometry::{
-    Answer, Edge, Flow, Hit, Kind, Object, Options, PageGeometry, Paint, Part, Query, Region,
-    StrokeAs,
+    Answer, Edge, Flow, Hit, Kind, Object, OcEntry, Options, PageGeometry, Paint, Part, Query,
+    Region, StrokeAs,
 };
 use ifpdf_host::Cancel;
+use ifpdf_model::BoxKind;
 use ifpdf_view_document::Document;
 
 use crate::{DrawError, LayerChoice, canceled, engine_of, page_of, refused};
@@ -25,6 +28,17 @@ pub struct Painted {
     crosses: Vec<(u32, Cross)>,
     /// The code of the crosses' query's refusal: the frames have no crosses.
     crosses_refused: Option<&'static str>,
+    /// Where the content of each layer and each rule over layers is, by its object.
+    layers: HashMap<[u32; 2], LayerPlace>,
+}
+
+/// Where the content of a layer, or of a rule over layers, is on a page ([`Painted::layer`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LayerPlace {
+    /// The box round what of it the page shows, `[x0, y0, x1, y1]` in default user space.
+    At([f64; 4]),
+    /// The page has objects of it, none visible.
+    Hidden,
 }
 
 /// The lines of an image's cross, two points each.
@@ -77,11 +91,24 @@ impl Painted {
                 (Vec::new(), Some(code))
             }
         };
+        let crop = (found.effective(BoxKind::Crop).ok()).map(|crop| {
+            let crop = crop.value;
+            [crop.left, crop.bottom, crop.right, crop.top]
+        });
+        let layers = layer_places(geometry.objects(), crop);
         Ok(Painted {
             geometry,
             crosses,
             crosses_refused,
+            layers,
         })
+    }
+
+    /// Where the content of `object` is: of an optional content group or a membership dictionary by
+    /// its number and generation. `None` where the walk has no object of it, or the visible ones all
+    /// lie off the page; it has none for the content of a tiling pattern's cell and of a soft mask.
+    pub fn layer(&self, object: [u32; 2]) -> Option<LayerPlace> {
+        self.layers.get(&object).copied()
     }
 
     /// How many objects the page has.
@@ -240,6 +267,56 @@ impl Painted {
             _ => Some(found),
         })
     }
+}
+
+/// The places of the layers of `objects` ([`Painted::layer`]): an object is of every group and
+/// membership dictionary in its `oc` and of every group such a dictionary names. The box is round the
+/// visible ones without the forms' (a form's is its `/BBox`, not what it paints, and its content comes
+/// as objects of its own), each cut to `crop` before they are joined, a line or a point staying one.
+fn layer_places(objects: &[Object], crop: Option<[f64; 4]>) -> HashMap<[u32; 2], LayerPlace> {
+    // The box so far, and whether an object of the layer is visible.
+    let mut found: HashMap<[u32; 2], (Option<[f64; 4]>, bool)> = HashMap::new();
+    for object in objects {
+        let boxed = (object.visible && !matches!(object.kind, Kind::Form))
+            .then(|| {
+                let [x0, y0, x1, y1] = object.bounds;
+                crop.map_or(object.bounds, |[left, bottom, right, top]| {
+                    [x0.max(left), y0.max(bottom), x1.min(right), y1.min(top)]
+                })
+            })
+            .filter(|[x0, y0, x1, y1]| x0 <= x1 && y0 <= y1);
+        let mut add = |id: [u32; 2]| {
+            // A direct dictionary has no number.
+            if id == [0, 0] {
+                return;
+            }
+            let (joined, visible) = found.entry(id).or_default();
+            *visible |= object.visible;
+            if let Some([x0, y0, x1, y1]) = boxed {
+                *joined = Some(match *joined {
+                    Some([a, b, c, d]) => [a.min(x0), b.min(y0), c.max(x1), d.max(y1)],
+                    None => [x0, y0, x1, y1],
+                });
+            }
+        };
+        for entry in object.oc.iter() {
+            match entry {
+                OcEntry::Group { object, .. } => add(*object),
+                OcEntry::Membership { object, groups } => {
+                    object.iter().copied().for_each(&mut add);
+                    groups.iter().for_each(|(group, _)| add(*group));
+                }
+                _ => {}
+            }
+        }
+    }
+    let place = |(joined, visible): (Option<[f64; 4]>, bool)| match joined {
+        Some(at) => Some(LayerPlace::At(at)),
+        None => (!visible).then_some(LayerPlace::Hidden),
+    };
+    (found.into_iter())
+        .filter_map(|(id, of)| Some((id, place(of)?)))
+        .collect()
 }
 
 /// the indices in `shown` of the inks the part of
@@ -679,6 +756,29 @@ mod tests {
         set.cancel();
         let stopped = one.outlines(page, 0.1, &INKS, true, &set);
         assert!(matches!(stopped, Err(DrawError::Canceled)), "{stopped:?}");
+    }
+
+    /// where the layers of `stray_layers_pdf`'s page 1 are. Defects: an object past the
+    /// page's edge or a form's `/BBox` stretching the box; a straight hairline dropped (the top edge,
+    /// 180, is the line's alone); hidden content framed; a layer named only through a membership
+    /// dictionary lost.
+    #[test]
+    fn the_places_of_the_layers_of_a_page() {
+        use ifpdf_view_document::testing::stray_layers_pdf;
+        let document = Document::open(stray_layers_pdf()).expect("the file opens");
+        let page = Painted::new(&document, 1, &LayerChoice::Document, &Cancel::new());
+        let page = page.expect("page 1");
+        let at = |sides: [f64; 4]| Some(LayerPlace::At(sides));
+        for (object, place) in [
+            (5, at([20.0, 20.0, 190.0, 180.0])),
+            (6, None),
+            (7, Some(LayerPlace::Hidden)),
+            (8, at([100.0, 20.0, 120.0, 40.0])),
+            (10, Some(LayerPlace::Hidden)),
+            (12, at([20.0, 30.0, 35.0, 110.0])),
+        ] {
+            assert_eq!(page.layer([object, 0]), place, "object {object}");
+        }
     }
 
     /// the cross of frames `edges_pdf()` has not.

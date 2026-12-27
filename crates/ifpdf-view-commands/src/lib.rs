@@ -108,8 +108,9 @@ pub use extension::{
     Invocation, KeyEvent, Lead, LengthField, Lines, Mark, MenuEntry, NOTE_FIELD, Overlay,
     PagePoint, PageRect, PaletteGroup, PaletteItem, Panel, PanelContext, PanelPlace, PanelSpec,
     PanelView, PickOption, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply,
-    Selection, SelectionKind, Shape, Space, Style, SurfacePoint, Tag, Takes, Text, Tool,
-    ToolContext, ToolFactory, ToolGate, ToolSpec, ToolView, TreatmentPart, TreeItem, TreeNode,
+    Selection, SelectionKind, SettingNote, Shape, Space, Style, SurfacePoint, Tag, Takes, Text,
+    Tool, ToolContext, ToolFactory, ToolGate, ToolSpec, ToolView, TreatmentPart, TreeItem,
+    TreeNode,
 };
 pub use gauge::{
     CAPITAL_SHARE, GAUGE, GAUGE_CLEAR, GAUGE_COLOR, GAUGE_DROP, GAUGE_FADING, GAUGE_KEEP,
@@ -170,7 +171,8 @@ pub use session::meter::{
 pub use session::misregistration::{MISREGISTRATION, MISREGISTRATION_AGAIN, MISREGISTRATION_APART};
 pub use session::modes::{Mode, PREVIEW, WIREFRAME};
 pub use session::omitted::{
-    OMITTED_LIST, OMITTED_OTHERS, OMITTED_ROWS, OMITTED_SHOW, REPAIRED_LIST, REPAIRED_SHOW, Sign,
+    NOTES_SHOW, OMITTED_LIST, OMITTED_OTHERS, OMITTED_ROWS, OMITTED_SHOW, REPAIRED_LIST,
+    REPAIRED_SHOW, Sign,
 };
 pub use session::open_files::OpenFiles;
 pub use session::overlaps::OVERLAP;

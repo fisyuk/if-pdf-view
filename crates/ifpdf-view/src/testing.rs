@@ -1247,6 +1247,7 @@ fn runs(bound: &Bound) -> Vec<(&Invocation, Option<&str>)> {
         | Bound::Cells
         | Bound::Note
         | Bound::Tip
+        | Bound::Explain
         | Bound::Navigate
         | Bound::Picture { .. }
         | Bound::Stepped(..)

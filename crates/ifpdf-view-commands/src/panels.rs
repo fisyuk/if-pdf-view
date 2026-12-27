@@ -1490,6 +1490,7 @@ fn messages(cx: &PanelView<'_>) -> Content {
             rows.extend(crate::session::omitted::messages(
                 &omitted,
                 repaired.as_deref(),
+                &cx.session().notes_lead(cx.window(), &omitted),
             ));
         }
         None if rows.is_empty() => rows.push(Content::Label(key("panel-messages-none"))),
@@ -1956,6 +1957,10 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 let chosen = chosen.map(|(name, _)| format!(": ({})", text(texts, name)));
                 let label = text(texts, label);
                 out.push(format!("{pad}{label}{}", chosen.unwrap_or_default()));
+            }
+            Content::Explained { text: line, about } => {
+                let [line, about] = [line, about].map(|of| text(texts, of));
+                out.push(format!("{pad}{line} (i) {about}"));
             }
             Content::Field { label, .. } | Content::Setting { label, .. } => {
                 out.push(format!("{pad}{}", text(texts, label)))

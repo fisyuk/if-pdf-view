@@ -216,6 +216,7 @@ impl Widget for Segment {
 /// The control: its segments side by side, each as wide as its text.
 pub(crate) struct Choice {
     label: String,
+    described: Option<String>,
     segments: Vec<WidgetPod<Segment>>,
 }
 
@@ -234,9 +235,16 @@ impl Choice {
         let ids = segments.iter().map(NewWidget::id).collect();
         let choice = Choice {
             label: label.to_string(),
+            described: None,
             segments: segments.into_iter().map(NewWidget::to_pod).collect(),
         };
         (choice, ids)
+    }
+
+    /// What a screen reader says of it after its name.
+    pub(crate) fn described(mut self, said: Option<String>) -> Choice {
+        self.described = said;
+        self
     }
 
     /// The chosen option set in place.
@@ -301,6 +309,9 @@ impl Widget for Choice {
 
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
         node.set_label(self.label.clone());
+        if let Some(said) = &self.described {
+            node.set_description(said.clone());
+        }
     }
 
     fn children_ids(&self) -> ChildrenIds {

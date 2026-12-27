@@ -987,12 +987,41 @@ pub enum Content {
         run: Invocation,
     },
     /// One row of a settings form: `label` right-aligned in a column, `control` beside
-    /// it (a `List` laid out as a row), `note` under the control.
+    /// it (a `List` laid out as a row), `note` where its kind says.
     Setting {
         label: Text,
         control: Box<Content>,
-        note: Option<Text>,
+        note: Option<SettingNote>,
     },
+    /// A line of a tab of the settings that says what the tab lists, the rest of it, `about`, under
+    /// the icon at its end.
+    Explained {
+        text: Text,
+        about: Text,
+    },
+}
+
+/// What a row of the settings says beside its control.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingNote {
+    /// What the setting does, the same whatever its state: in the Settings window under an icon after
+    /// the control. An extension's note is of this kind.
+    About(Text),
+    /// The same of several rows, under the one icon by their heading.
+    Heading(Text),
+    /// A state, or what the hands do meanwhile: a line under the control, always in sight.
+    InSight(Text),
+}
+
+impl SettingNote {
+    /// Its words.
+    pub fn text(&self) -> &Text {
+        match self {
+            SettingNote::About(text) | SettingNote::Heading(text) | SettingNote::InSight(text) => {
+                text
+            }
+        }
+    }
 }
 
 impl Content {

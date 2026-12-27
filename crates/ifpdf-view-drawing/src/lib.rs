@@ -96,13 +96,13 @@ pub use cover::{
 pub use cut::{CUT_NEAR, Class, Cut, CutEdge, CutFace, CutPlace, Mask};
 pub use field::{Field, Repeat, Run};
 pub use finer::{FINER_BYTES, FINER_RATIO, Finer, finer};
-pub use geometry::{Painted, PaintedEdge, Strokes};
+pub use geometry::{LayerPlace, Painted, PaintedEdge, Strokes};
 pub use letters::{LETTER_GLYPHS, LetterFont, LetterRun, Letters};
 pub use light::{LeveledBase, Overlay, TrialLevels, apply_levels, shaded, simulate, trial_levels};
 pub use lines::{Lines, lines_over};
 pub use notes::{
-    CmykProfile, Defect, Kind, NOT_DRAWN_YET_CODE, Omission, PageNote, PageNotes, Reason, Repair,
-    RepairReason,
+    CmykProfile, Defect, Kind, NOT_DRAWN_YET_CODE, NoteRecords, Omission, PageNote, PageNotes,
+    Reason, Repair, RepairReason,
 };
 pub use overview::{OVERVIEW, overview};
 pub use print::{Print, Table, print};
@@ -894,7 +894,10 @@ impl EngineRender {
             ifpdf_render::Error::Limit { what: "spots", .. } => Failure::Spots(engine_error(error)),
             error => Failure::Other(engine_error(error)),
         })?;
-        let notes = PageNotes::of_engine(&preview.warnings, &preview.omitted, &preview.repaired)
+        let engine = engine_of(document)?;
+        let layer = |id| notes::layer_name(engine, id);
+        let (omitted, repaired) = (&preview.omitted, &preview.repaired);
+        let notes = PageNotes::of_engine(&preview.warnings, layer, omitted, repaired)
             .with_profiles(CmykProfile::of_engine(&preview.output_dependence));
         let plates = preview.plates;
         if plates.width != region.width || plates.height != region.height {

@@ -25,7 +25,7 @@ use crate::info::InfoState;
 use crate::jobs::{JobStop, Jobs};
 use crate::navigator::NAVIGATOR;
 use crate::view::{DrawState, MAX_LEVEL, Orientation, View, Zoom};
-use crate::{Registrar, RunContext, ViewExtension};
+use crate::{Registrar, RunContext, SettingNote, ViewExtension};
 
 /// A PDF of pages with the media boxes `pages`: header, body, cross-reference table and trailer
 /// (ISO 32000-1, 7.5); the offsets of the table are counted from the bytes written.
@@ -6363,7 +6363,7 @@ fn the_settings_tabs_follow_the_session() {
             Content::Setting { note, .. } => note.as_ref(),
             _ => None,
         };
-        line == Some(&in_use(0, None))
+        line == Some(&SettingNote::InSight(in_use(0, None)))
     });
     assert!(shown, "the in-use line");
     let texts = bench.registrar.text_tables();

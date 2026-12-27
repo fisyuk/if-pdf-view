@@ -2198,6 +2198,76 @@ pub fn layers_rewrite(shown: &[&str]) -> Vec<u8> {
     layers_file(true, Some(shown))
 }
 
+/// The name of object 10 of [`stray_layers_pdf`], in its file in UTF-16BE (ISO 32000-2, 7.9.2.2).
+pub const STRAY_NAME: &str = "Βερνίκι 1";
+
+/// Two pages of 200 × 200 points cropped to `[10 10 190 190]`, on which the engine has notes of
+/// layers and of a form. The layers, the "Dieline" 5, the
+/// "Empty" 6 and [`STRAY_NAME`] 10 missing from the catalog's `/OCGs`, the "Off" 7 with an intent of
+/// no meaning and the "Listed off" 9 off; the membership dictionary 8 over 5; 12 of no type; and the
+/// form 11 whose color is set by `sc` in a Separation. Page 1, black fills: under 5 the rectangles
+/// `[20 20 50 50]`, `[170 150 230 170]` past the crop box, `[400 400 420 420]` off the page, and a line
+/// of width 0 from (20, 180) to (100, 180); under 6 nothing; under 7 `[60 60 80 80]`; under 8
+/// `[100 20 120 40]`; under 9 and in it 10 `[140 20 160 40]`; under 12 `[20 100 30 110]` and the form
+/// 13, whose `/BBox` is the page's, with `[30 30 35 35]`; the form 11, 40 × 30, at (60, 120), (120,
+/// 120) and off the page, and under 9 at (20, 160). Page 2: under 5 `[40 40 60 60]`, under 9 the form
+/// 11 at (20, 160).
+pub fn stray_layers_pdf() -> Vec<u8> {
+    let page = |content: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /CropBox [10 10 190 190] \
+             /Resources << /Properties << /L5 5 0 R /L6 6 0 R /L7 7 0 R /L8 8 0 R /L9 9 0 R \
+             /L10 10 0 R /L12 12 0 R >> /XObject << /F 11 0 R /G 13 0 R >> >> \
+             /Contents {content} 0 R >>"
+        )
+        .into_bytes()
+    };
+    let page_1 = b"0 0 0 1 k 0 0 0 1 K \
+/OC /L5 BDC 20 20 30 30 re f 170 150 60 20 re f 400 400 20 20 re f \
+0 w 20 180 m 100 180 l S EMC \
+/OC /L6 BDC EMC \
+/OC /L7 BDC 60 60 20 20 re f EMC \
+/OC /L8 BDC 100 20 20 20 re f EMC \
+/OC /L9 BDC /OC /L10 BDC 140 20 20 20 re f EMC EMC \
+/OC /L12 BDC 20 100 10 10 re f /G Do EMC \
+q 1 0 0 1 60 120 cm /F Do Q q 1 0 0 1 120 120 cm /F Do Q q 1 0 0 1 300 300 cm /F Do Q \
+/OC /L9 BDC q 1 0 0 1 20 160 cm /F Do Q EMC";
+    let page_2 = b"0 0 0 1 k /OC /L5 BDC 40 40 20 20 re f EMC \
+/OC /L9 BDC q 1 0 0 1 20 160 cm /F Do Q EMC";
+    let mut named = b"<< /Type /OCG /Name <FEFF".to_vec();
+    for unit in STRAY_NAME.encode_utf16() {
+        named.extend_from_slice(format!("{unit:04X}").as_bytes());
+    }
+    named.extend_from_slice(b"> >>");
+    let spot = format!(
+        "/Type /XObject /Subtype /Form /BBox [0 0 40 30] /Resources << /ColorSpace << /S {} >> >>",
+        separation("Spot", [0.0, 1.0, 0.0, 0.0])
+    );
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R 9 0 R] /D << /OFF \
+          [7 0 R 9 0 R] >> >> >>"
+            .to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 14 0 R] /Count 2 >>".to_vec(),
+        page(4),
+        stream("", page_1),
+        b"<< /Type /OCG /Name (Dieline) >>".to_vec(),
+        b"<< /Type /OCG /Name (Empty) >>".to_vec(),
+        b"<< /Type /OCG /Name (Off) /Intent /Bogus >>".to_vec(),
+        b"<< /Type /OCMD /OCGs 5 0 R /P /Bogus >>".to_vec(),
+        b"<< /Type /OCG /Name (Listed off) >>".to_vec(),
+        named,
+        stream(&spot, b"/S cs 1 sc 0 0 40 30 re f"),
+        b"<< /Name (No type) >>".to_vec(),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << >>",
+            b"0 0 0 1 k 30 30 5 5 re f",
+        ),
+        page(15),
+        stream("", page_2),
+    ];
+    assemble(&objects, "")
+}
+
 /// A page of 100 × 100 points with one black square, 10 to 90, under a membership dictionary whose
 /// two readings differ: its `/OCGs` with the `/P` AnyOn is one layer, off, so by them the square is
 /// hidden; its `/VE` is Not of that layer, so by the expression, which has preference, it shows

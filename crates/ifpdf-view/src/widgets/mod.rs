@@ -13,6 +13,7 @@ pub(crate) mod braille;
 pub(crate) mod choice;
 pub(crate) mod detail;
 pub(crate) mod elided;
+pub(crate) mod explain;
 pub(crate) mod graph;
 pub(crate) mod handle;
 pub(crate) mod icon;

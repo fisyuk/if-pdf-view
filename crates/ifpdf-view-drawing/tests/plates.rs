@@ -892,6 +892,36 @@ fn the_notes_tell_what_the_engine_left_out() {
     }
 }
 
+/// the names of the layers the engine's notes on `stray_layers_pdf`'s page 1
+/// are on, read from the file through the window's own call. Defects: the raw bytes of a UTF-16 name;
+/// a membership dictionary, a dictionary of no type or a form called a layer.
+#[test]
+fn a_note_on_a_layer_has_the_layers_name() {
+    use ifpdf_view_document::testing::{STRAY_NAME, stray_layers_pdf};
+    let document = Document::open(stray_layers_pdf()).unwrap();
+    let raster = EngineRender.raster(&document, 1, 72).unwrap();
+    let (_, notes) = (EngineRender)
+        .plates_noted(&document, &request(1, whole(raster), 1))
+        .expect("the plates");
+    let mut named: Vec<_> = (notes.notes().iter())
+        .map(|note| (note.object(), note.layer()))
+        .collect();
+    named.sort_unstable();
+    let layer = |object, name| (Some([object, 0]), name);
+    assert_eq!(
+        named,
+        [
+            layer(5, Some("Dieline")),
+            layer(6, Some("Empty")),
+            layer(7, Some("Off")),
+            layer(8, None),
+            layer(10, Some(STRAY_NAME)),
+            layer(11, None),
+            layer(12, None),
+        ]
+    );
+}
+
 /// an image lost when it is opened, under a `gs` the engine skips. The
 /// call of a window it does not touch gives its repair, for the window never opened it; the call
 /// of the whole page its omission, with the same operator and box, and no such repair. In their

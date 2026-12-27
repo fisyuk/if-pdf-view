@@ -1,5 +1,5 @@
 //! The tooltips, one box for all: a note's by the pointer ([`show`]), a button's by the
-//! button ([`show_beside`]).
+//! button ([`show_beside`]), a setting's by its icon ([`super::explain`]).
 //!
 //! The mark of a note: a small (i), 16 × 16, in the secondary
 //! color; a pointer resting on it shows the note in the toolkit's tooltip, its text wrapped, and a
@@ -9,14 +9,15 @@
 use ifpdf_view_commands::Icon;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
-    AccessCtx, ChildrenIds, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx, PropertiesMut,
-    PropertiesRef, QueryCtx, RegisterCtx, StyleSet, SubwindowType, Update, UpdateCtx, Widget,
-    WidgetId, WidgetMut, WidgetPod, WidgetRef,
+    AccessCtx, BrushIndex, ChildrenIds, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx,
+    PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx, StyleSet, SubwindowType, Update,
+    UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod, WidgetRef,
 };
 use masonry::dpi::LogicalPosition;
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, Point, Rect, Size, Stroke, Vec2};
 use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
+use masonry::parley::{FontContext, LayoutContext};
 use masonry::properties::{
     Background, BorderColor, BorderWidth, Dimensions, LineBreaking, Padding,
 };
@@ -42,7 +43,7 @@ const EDGE: f64 = 1.0;
 const OFF: f64 = 6.0;
 /// Between a button's tooltip and the window's edges.
 const MARGIN: f64 = 8.0;
-const MARK: Icon = Icon(
+pub(crate) const MARK: Icon = Icon(
     "M12 3C17 3 21 7 21 12C21 17 17 21 12 21C7 21 3 17 3 12C3 7 7 3 12 3ZM12 11V16.5M12 7.5V8.8",
 );
 
@@ -82,7 +83,7 @@ pub(crate) enum Side {
 impl Side {
     /// The corner of a tooltip of `size` in a `window`: [`OFF`] from the buttons' `group`,
     /// centered on `button` along the edge, [`MARGIN`] inside the window.
-    fn place(self, button: Rect, group: Rect, size: Size, window: Size) -> Point {
+    pub(crate) fn place(self, button: Rect, group: Rect, size: Size, window: Size) -> Point {
         let middle = button.center() - size.to_vec2() / 2.0;
         let above = Point::new(middle.x, group.y0 - OFF - size.height);
         let under = Point::new(middle.x, group.y1 + OFF);
@@ -107,13 +108,17 @@ impl Side {
     }
 }
 
-/// The box of every tooltip and its size: `text` wrapped, a short one in a box of its own width.
-fn boxed(ctx: &mut UpdateCtx<'_>, text: &str) -> (NewWidget<SizedBox>, Size) {
+/// The box of every tooltip and its size: `text` wrapped, `widest` at most, a short one in a box of
+/// its own width.
+pub(crate) fn boxed(
+    (font, layout): (&mut FontContext, &mut LayoutContext<BrushIndex>),
+    text: &str,
+    widest: f64,
+) -> (NewWidget<SizedBox>, Size) {
     let mut styles = StyleSet::new(theme::TEXT_SIZE_NORMAL);
     theme::default_text_styles(&mut styles);
-    let (font, layout) = ctx.text_contexts();
     let line = lay_text(font, layout, &styles, text, None).width();
-    let width = WIDTH.min(f64::from(line).ceil() + 1.0);
+    let width = widest.min(f64::from(line).ceil() + 1.0);
     let height = lay_text(font, layout, &styles, text, Some(width as f32)).height();
     let around = 2.0 * (PAD + EDGE);
     let size = Size::new(width + around, f64::from(height) + around);
@@ -132,7 +137,7 @@ fn boxed(ctx: &mut UpdateCtx<'_>, text: &str) -> (NewWidget<SizedBox>, Size) {
 /// The tooltip of `text`, left of the pointer and over it: what asks for it stands by the
 /// window's right edge, and the toolkit moves nothing back inside.
 pub(crate) fn show(ctx: &mut UpdateCtx<'_>, text: &str, at: LogicalPosition<f64>) {
-    let (note, size) = boxed(ctx, text);
+    let (note, size) = boxed(ctx.text_contexts(), text, WIDTH);
     // Right over what the pointer rests on, so what is under it stays in sight; under it where
     // there is no room above.
     let above = at.y - SIDE - size.height;
@@ -147,7 +152,7 @@ pub(crate) fn show(ctx: &mut UpdateCtx<'_>, text: &str, at: LogicalPosition<f64>
 /// The tooltip of the button that asks for it, on its `side`, clear of its `group` (the
 /// button's own coordinates).
 pub(crate) fn show_beside(ctx: &mut UpdateCtx<'_>, text: &str, side: Side, group: Rect) {
-    let (note, _) = boxed(ctx, text);
+    let (note, _) = boxed(ctx.text_contexts(), text, WIDTH);
     let in_window = ctx.window_transform();
     let beside = Beside {
         note: note.to_pod(),

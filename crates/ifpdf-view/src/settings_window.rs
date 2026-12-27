@@ -5,14 +5,15 @@
 //! (`Session::settings_pages`) stands in place of the Extensions tab's list, under a head with the
 //! button back and the extension's name. The Controls tab has its content, the
 //! mouse's rows, over the page of the keyboard shortcuts (`shortcuts_page`). At every round the
-//! shown tab's content is built and compared with the last: a change of shape (another tab, another language, another list of
-//! options) builds the body again with its bindings; a change of values alone sets them in place (a
+//! shown tab's content is built and compared with the last: a change of shape (another tab, another
+//! language, another list of options) builds the body again with its bindings; a change of values alone sets them in place (a
 //! choice's chosen option, a toggle's state, a field's value, a note's text), so the focus stays
 //! where it was. What is in hand stays: a change waits while the body is pressed, a list
 //! of it is open or a text half typed ([`refresh`]), and after the body is built anew the focus is
 //! on the control it was on, or on a field that asks for it as it appears. The tab is the
 //! window's own view state, as the log window's chips are: it opens on View and keeps its tab
-//! while open.
+//! while open. What a setting does is under an icon after its control,
+//! a state in a line under it; Escape closes the open box first ([`hears`]).
 
 use std::mem::{Discriminant, discriminant};
 use std::time::Instant;
@@ -20,7 +21,8 @@ use std::time::Instant;
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
     APP_EXTENSION, APP_EXTENSIONS, APP_SETTINGS, Chord, Content, DISPLAY_CALIBRATE, DisplayShown,
-    Invocation, KeyEvent, Language, Session, SettingsPage, SettingsTab, TextKey, Texts,
+    Invocation, KeyEvent, Language, Session, SettingNote, SettingsPage, SettingsTab, TextKey,
+    Texts,
 };
 use masonry::accesskit::{Action, ActionRequest, Node, Role, TreeId};
 use masonry::app::RenderRoot;
@@ -40,13 +42,14 @@ use masonry::properties::{ContentColor, Gap, Padding};
 use masonry::widgets::{ButtonPress, Checkbox, Flex, Label};
 use tracing::{Span, trace_span};
 
-use crate::content::{self, Bound};
+use crate::content::{self, Bound, ROW_GAP};
 use crate::frame::{Focus, areas, closing_run, field_chord, of_field, step_in, stepped, typed_run};
-use crate::shortcuts_page::{self, Heard, KeysFocus, Page};
+use crate::shortcuts_page::{self, KeysFocus, Page};
 use crate::view::Tree;
 use crate::widgets::amount::{Amount, AmountAct, Typed};
 use crate::widgets::choice::Choice;
 use crate::widgets::elided::Elided;
+use crate::widgets::explain::{Explain, ExplainAct};
 use crate::widgets::menu_bar::Row;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::zoom_field::{ZoomAct, ZoomField, opens_list};
@@ -83,12 +86,9 @@ const TAB: f64 = 24.0;
 const TAB_PAD: f64 = 8.0;
 const TAB_GAP: f64 = 4.0;
 const ROW: f64 = 2.0 * ROW_PAD_Y + TAB + 1.0;
-/// The body's room and the gap between its rows.
+/// The body's room.
 const BODY_PAD_X: f64 = 18.0;
 const BODY_PAD_Y: f64 = 14.0;
-const ROW_GAP: f64 = 10.0;
-/// The gap between the mouse's rows, which leave the room to the keys under them.
-const WHEEL_GAP: f64 = 14.0;
 /// Between the head's button back and the extension's name.
 const HEAD_GAP: f64 = 12.0;
 
@@ -534,6 +534,8 @@ pub(crate) struct State {
     /// A change of the shown tab waits for a press to be let go or for a list to close, which may
     /// bring no round of their own ([`wake`]).
     waits: bool,
+    /// The icon whose box is open: Escape closes it first ([`hears`]).
+    open: Option<WidgetId>,
 }
 
 /// A page's head: its page, the words of its button back and the extension's name, and the button
@@ -563,7 +565,9 @@ pub(crate) fn root(now: Instant) -> (NewWidget<SettingsRoot>, State) {
             bottom: BODY_PAD_Y.px(),
             left: BODY_PAD_X.px(),
             right: BODY_PAD_X.px(),
-        });
+        })
+        // The spacers are the gaps, on every tab alike.
+        .with_props(Gap::ZERO);
     let root = SettingsRoot {
         tabs: row.to_pod(),
         head: NewWidget::new(Flex::column()).with_tag(HEAD).to_pod(),
@@ -611,7 +615,9 @@ pub(crate) fn round(
         state.app = shell.name().to_string();
     }
     refresh(tree, state, shell.session(), shell.texts());
-    let focused = tree.focused().filter(|_| state.page.is_some());
+    // The icon by the mouse's heading is not the keys' either.
+    let page = state.page.as_ref();
+    let focused = (tree.focused()).filter(|id| page.is_some_and(|page| page.icon() != Some(*id)));
     state.keys = focused.filter(|id| state.bound.iter().all(|(own, _)| own != id));
     shell.settings_shown(Some(state.tab));
 }
@@ -680,6 +686,9 @@ pub(crate) fn refresh(
             bound.iter().any(|(id, _)| *id == focused) || areas(tree, &bound).contains(&focused)
         })
     };
+    if !same_tab {
+        shut(tree, state);
+    }
     if !same_tab || state.tabs != tabs {
         let current = page.map_or(state.tab, |_| SettingsTab::Extensions);
         tree.edit(TABS, |mut row| TabRow::set(&mut row, &tabs, current));
@@ -704,9 +713,7 @@ pub(crate) fn refresh(
         None
     } else {
         state.waits = false;
-        if state.page.take().is_some() {
-            shortcuts_page::leave(tree);
-        }
+        state.page = None;
         set_head(tree, state, texts, page)
     };
     // The place is of the list the shown page stands for.
@@ -737,23 +744,27 @@ pub(crate) fn refresh(
         }
         focused = focused_control(tree, &state.bound, &controls(texts, &old, &state.bound));
     }
+    // The box goes with its icon, that of the heading Mouse stays.
+    let of_heading = state.page.as_ref().and_then(Page::icon);
+    if state.open != of_heading {
+        shut(tree, state);
+    }
     let rows = match &content {
         Content::List(items) => items.as_slice(),
         other => std::slice::from_ref(other),
     };
     let mut bound = Vec::new();
-    let (of, gap) = if with_keys {
-        (WHEEL, WHEEL_GAP)
-    } else {
-        (BODY, ROW_GAP)
-    };
+    let of = if with_keys { WHEEL } else { BODY };
     tree.edit(of, |mut body| {
         Flex::clear(&mut body);
         for (at, row) in rows.iter().enumerate() {
             if at > 0 {
-                Flex::add_fixed_spacer(&mut body, gap.px());
+                Flex::add_fixed_spacer(&mut body, ROW_GAP.px());
             }
-            Flex::add_fixed(&mut body, content::build(texts, row, false, &mut bound));
+            Flex::add_fixed(
+                &mut body,
+                content::build_in_settings(texts, row, &mut bound),
+            );
         }
     });
     // The fields the tab had; another tab had none of them.
@@ -791,6 +802,13 @@ pub(crate) fn refresh(
         .filter(|field| bound.iter().any(|(id, _)| id == field));
     state.bound = bound;
     state.shown = Some((state.tab, language, content));
+}
+
+/// Closes the open box: the toolkit keeps one whose icon is gone.
+fn shut(tree: &mut impl Tree, state: &mut State) {
+    if let Some(icon) = state.open.take() {
+        tree.edit_id(icon, |mut icon| Explain::shut(&mut icon.downcast()));
+    }
 }
 
 /// Shows the head of `page`, none over a tab; the page it was of where that one is shown no more. The
@@ -1061,6 +1079,20 @@ pub(crate) fn act(
         }
         Err(action) => action,
     };
+    if let Some(act) = action.downcast_ref::<ExplainAct>() {
+        match act {
+            ExplainAct::Came => state.focused = Some(widget),
+            ExplainAct::Open(true) => {
+                // One box at a time, whatever holds the other: Escape closes the one it finds.
+                if state.open != Some(widget) {
+                    shut(tree, state);
+                }
+                state.open = Some(widget);
+            }
+            ExplainAct::Open(false) => state.open = state.open.filter(|open| *open != widget),
+        }
+        return None;
+    }
     give_back(tree, state, &action);
     if let Some(focus) = shortcuts_page::focus_of(&action) {
         if focus == KeysFocus::Came && state.given_back.take() != Some(widget) {
@@ -1186,10 +1218,23 @@ pub(crate) fn gives_key(
         .or_else(|| field_chord(event, bound))
 }
 
-/// A key the page of the keys takes before the window's widgets ([`shortcuts_page::hears`]).
+/// What the window does with a key before its widgets.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Heard {
+    /// Escape closes the open box of an icon, and that alone.
+    Shut,
+    /// The page of the keys takes it.
+    Keys(shortcuts_page::Heard),
+}
+
+/// A key the window takes before its widgets: Escape with the box of an icon open, and what the page
+/// of the keys takes ([`shortcuts_page::hears`]).
 pub(crate) fn hears(state: &State, event: &KeyboardEvent) -> Option<Heard> {
+    if state.open.is_some() && event.key == Key::Named(NamedKey::Escape) && event.state.is_down() {
+        return Some(Heard::Shut);
+    }
     let page = state.page.as_ref()?;
-    shortcuts_page::hears(page, event)
+    shortcuts_page::hears(page, event).map(Heard::Keys)
 }
 
 /// Whether every key of the window goes to the page of the keys, and none to a menu.
@@ -1204,8 +1249,13 @@ pub(crate) fn heard(
     state: &mut State,
     heard: Heard,
 ) -> Option<Invocation> {
-    let page = state.page.as_mut()?;
-    shortcuts_page::heard(tree, page, heard)
+    match heard {
+        Heard::Shut => {
+            shut(tree, state);
+            None
+        }
+        Heard::Keys(heard) => shortcuts_page::heard(tree, state.page.as_mut()?, heard),
+    }
 }
 
 /// What a step of the number of the field in use runs, by [`step_in`].
@@ -1230,6 +1280,11 @@ pub(crate) fn into_view(root: &mut RenderRoot, state: &mut State) {
             target_node: widget.to_raw().into(),
             data: None,
         });
+        // The box of an icon scrolled so stands by it again.
+        let icon = root.get_widget(widget);
+        if icon.is_some_and(|icon| icon.downcast::<Explain>().is_some()) {
+            root.edit_widget(widget, |mut icon| Explain::follow(&mut icon.downcast()));
+        }
     }
 }
 
@@ -1257,6 +1312,8 @@ enum Slot {
     Stepped(String, Bound),
     /// A tip's (i).
     Tip,
+    /// The icon of what a setting does.
+    Explain,
     /// What a row runs, after its items' own.
     Row(Bound),
 }
@@ -1274,6 +1331,7 @@ impl Slot {
             | Slot::Stepped(_, bound)
             | Slot::Row(bound) => bound,
             Slot::Tip => Bound::Tip,
+            Slot::Explain => Bound::Explain,
         }
     }
 }
@@ -1288,9 +1346,18 @@ fn slots(texts: &Texts, item: &Content, out: &mut Vec<Slot>) {
         }
         Content::Setting { control, note, .. } => {
             slots(texts, control, out);
-            if let Some(note) = note {
-                out.push(Slot::Note(content::text(texts, note)));
+            match note {
+                Some(SettingNote::InSight(note)) => {
+                    out.push(Slot::Note(content::text(texts, note)));
+                }
+                Some(SettingNote::About(_)) => out.push(Slot::Explain),
+                // By the heading, which is no part of the content.
+                Some(SettingNote::Heading(_)) | None => {}
             }
+        }
+        Content::Explained { text, .. } => {
+            out.push(Slot::Note(content::text(texts, text)));
+            out.push(Slot::Explain);
         }
         Content::Choice {
             options, chosen, ..
@@ -1376,7 +1443,8 @@ fn blank(item: &Content) -> Content {
         Content::Setting { control, note, .. } => {
             let blanked = blank(control);
             **control = blanked;
-            if let Some(note) = note {
+            // Another explanation is another shape: the control is described by it too.
+            if let Some(SettingNote::InSight(note)) = note {
                 *note = none();
             }
         }
@@ -1471,7 +1539,7 @@ fn set_in_place(
                         Label::set_text(&mut widget.downcast::<Label>(), text.clone());
                     });
                 }
-                Slot::Run(_) | Slot::Amount(_) | Slot::Tip | Slot::Row(_) => {}
+                Slot::Run(_) | Slot::Amount(_) | Slot::Tip | Slot::Explain | Slot::Row(_) => {}
             }
         }
         *binding = now.bound();
@@ -1492,8 +1560,10 @@ mod tests {
     use ifpdf_view_extension as wire;
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
     use masonry::core::{
-        KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetId, WidgetRef,
+        KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetId, WidgetMut, WidgetRef,
+        WindowEvent,
     };
+    use masonry::dpi::PhysicalSize;
     use masonry::kurbo::{Point, Vec2};
     use masonry::theme::default_property_set;
     use masonry::widgets::{Checkbox, Label};
@@ -1504,7 +1574,7 @@ mod tests {
         DISPLAY_CALIBRATE, SCROLL, SIZE, SettingsRoot, State, TABS, WINDOW, act, closing, fronted,
         into_view, refresh, repaint, root, set_display, size, wake,
     };
-    use crate::content::Bound;
+    use crate::content::{self, Bound};
     use crate::frame::tests::{Dye, kept_methods};
     use crate::shell::Shell;
     use crate::shortcuts_page::Page;
@@ -1614,8 +1684,8 @@ mod tests {
 
     /// The tab's widget.
     fn tab(bench: &Bench, tab: SettingsTab) -> WidgetId {
-        let at = SettingsTab::ALL.iter().position(|other| *other == tab);
         let row = bench.harness.get_widget(TABS).inner();
+        let at = row.offered.iter().position(|other| *other == tab);
         row.tabs[at.expect("a tab")].id()
     }
 
@@ -1660,6 +1730,12 @@ mod tests {
         let widget = tab(&bench, SettingsTab::View);
         click(&mut bench, widget);
         let place = |bench: &Bench| bench.harness.get_widget(SCROLL).inner().offset();
+        // View fits the window; a lower one scrolls it.
+        let lower = |bench: &mut Bench, high: f64| {
+            let size = PhysicalSize::new(SIZE.0 as u32, high as u32);
+            (bench.harness.render_root()).handle_window_event(WindowEvent::Resize(size));
+        };
+        lower(&mut bench, 400.0);
         bench.harness.mouse_move((360.0, 300.0));
         bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
         assert!(place(&bench) > 0.0, "the form is scrolled");
@@ -1667,6 +1743,7 @@ mod tests {
         bench.shell.run(bench.window, asks);
         round(&mut bench);
         assert_eq!((bench.state.tab, place(&bench)), (SettingsTab::View, 0.0));
+        lower(&mut bench, SIZE.1);
         let russian = run("app.language", json!({ "language": "ru" }));
         let widget = option(&bench, "Русский");
         let ran = click(&mut bench, widget);
@@ -3419,7 +3496,10 @@ mod tests {
                     enabled: true,
                 };
                 rows.push(setting("shown", show, Some(words("note"))));
-                C::List(rows)
+                match is("nested") {
+                    true => C::List(vec![C::List(rows)]),
+                    false => C::List(rows),
+                }
             }
         }
 
@@ -3693,6 +3773,24 @@ mod tests {
             );
         }
 
+        /// a note of a guest's setting is under an icon as View's own.
+        #[test]
+        fn a_note_of_an_extensions_tab_is_reached_by_tab() {
+            let mut bench = shelves(json!({}));
+            let icons = super::explained::walk(&mut bench, "About this setting");
+            assert_eq!(icons, 1);
+        }
+
+        /// rows in a list of their own stand as far apart as those of the tab.
+        #[test]
+        fn nested_rows_stand_as_the_tabs_own() {
+            let [flat, nested] = [false, true].map(|nested| {
+                let bench = shelves(json!({ "nested": nested }));
+                ["Name:", "Size:", "Shown:"].map(|text| placed(&bench, labeled(&bench, text)))
+            });
+            assert_eq!(flat, nested);
+        }
+
         /// The scroll place of what stands under the tabs.
         fn place(bench: &Bench) -> f64 {
             bench.harness.get_widget(SCROLL).inner().offset()
@@ -3880,6 +3978,33 @@ mod tests {
             }
         }
 
+        /// A copy with a source of updates that is never asked, installed by the system through
+        /// `portal`, else by itself.
+        pub(super) fn updates(
+            portal: Option<ifpdf_view_commands::updates::Desktop>,
+        ) -> ifpdf_view_commands::updates::Setup {
+            ifpdf_view_commands::updates::Setup {
+                source: Arc::new(Silent),
+                channel: "testers",
+                keys: &[[9; 32]],
+                name: "Test View".to_string(),
+                product: "test-view".to_string(),
+                version: "0.1.0".to_string(),
+                number: 100,
+                system: None,
+                system_version: None,
+                clock: |_| None,
+                state: None,
+                cache: None,
+                opener: Arc::new(|_, _| ifpdf_view_commands::updates::Handed::Canceled),
+                file: None,
+                replaces: Arc::new(ifpdf_view_commands::updates::Itself(Arc::new(
+                    crate::platform::replace::Here,
+                ))),
+                portal,
+            }
+        }
+
 
 
         #[test]
@@ -3896,28 +4021,7 @@ mod tests {
                 let mut bench = bench_of(registrar, None);
                 let wide = size(bench.shell.session()).0;
                 assert_eq!(wide, if title.is_some() { 860.0 } else { 760.0 });
-                bench
-                    .shell
-                    .set_updates(ifpdf_view_commands::updates::Setup {
-                        source: Arc::new(Silent),
-                        channel: "testers",
-                        keys: &[[9; 32]],
-                        name: "Test View".to_string(),
-                        product: "test-view".to_string(),
-                        version: "0.1.0".to_string(),
-                        number: 100,
-                        system: None,
-                        system_version: None,
-                        clock: |_| None,
-                        state: None,
-                        cache: None,
-                        opener: Arc::new(|_, _| ifpdf_view_commands::updates::Handed::Canceled),
-                        file: None,
-                        replaces: Arc::new(ifpdf_view_commands::updates::Itself(Arc::new(
-                            crate::platform::replace::Here,
-                        ))),
-                        portal: None,
-                    });
+                bench.shell.set_updates(updates(None));
                 command(&mut bench, "app.language", json!({ "language": language }));
                 let (titles, boxes) = tab_row(&bench);
                 let more = 1 + usize::from(title.is_some());
@@ -4430,5 +4534,353 @@ mod tests {
             settings.settle_all();
         }
         assert_eq!(bench.ran(), []);
+    }
+    /// What a setting does, under its icon.
+    mod explained {
+        use ifpdf_view_commands::updates::{Commits, Desktop, Portal, Refusal};
+        use ifpdf_view_commands::{Content, SettingNote, Text};
+        use ifpdf_view_updates::Stop;
+        use masonry::accesskit::{NodeId, TreeId};
+        use masonry::kurbo::Rect;
+
+        use super::*;
+        use crate::widgets::explain::{Explain, NoteBox};
+
+        /// The notes of a tab: what is under an icon, those of a whole list among them, and what
+        /// stays in sight.
+        #[derive(Default)]
+        struct Notes {
+            under: Vec<String>,
+            of_list: Vec<String>,
+            sight: Vec<String>,
+        }
+
+        fn collect(content: &Content, say: &dyn Fn(&Text) -> String, out: &mut Notes) {
+            match content {
+                Content::List(items) => items.iter().for_each(|item| collect(item, say, out)),
+                Content::Setting { note, .. } => match note {
+                    Some(SettingNote::InSight(note)) => out.sight.push(say(note)),
+                    Some(SettingNote::About(note) | SettingNote::Heading(note)) => {
+                        out.under.push(say(note));
+                    }
+                    None => {}
+                },
+                Content::Explained { text, about } => {
+                    out.sight.push(say(text));
+                    out.under.push(say(about));
+                    out.of_list.push(say(about));
+                }
+                _ => {}
+            }
+        }
+
+        /// The notes of the tab shown, each text once, no empty one.
+        fn notes(bench: &Bench) -> Notes {
+            let mut out = Notes::default();
+            let (.., content) = bench.state.shown.as_ref().expect("a tab");
+            let say = |text: &Text| content::text(bench.shell.texts(), text);
+            collect(content, &say, &mut out);
+            out.under.sort();
+            out.under.dedup();
+            out.sight.retain(|text| !text.is_empty());
+            out
+        }
+
+        fn labels(widget: WidgetRef<'_, dyn Widget>, out: &mut Vec<String>) {
+            if let Some(label) = widget.downcast::<Label>() {
+                out.push(label.text().to_string());
+            }
+            for child in widget.children() {
+                labels(child, out);
+            }
+        }
+
+        /// The text and the place of the open box.
+        fn shown(bench: &mut Bench) -> Option<(String, Rect)> {
+            let icon = bench.state.open?;
+            let open = |widget: WidgetMut<'_, dyn Widget>| {
+                widget.ctx.get_attached_subwindow::<NoteBox>().is_some()
+            };
+            assert!(bench.harness.edit_widget_with_id(icon, open), "a box");
+            let root = bench.harness.render_root().get_subwindow_root(1);
+            let place = root.downcast::<NoteBox>().expect("the box").inner().place();
+            let mut text = Vec::new();
+            labels(root, &mut text);
+            Some((text.concat(), place))
+        }
+
+        /// How many icons have their box open.
+        fn boxes(bench: &mut Bench) -> usize {
+            let open = |widget: WidgetMut<'_, dyn Widget>| {
+                widget.ctx.get_attached_subwindow::<NoteBox>().is_some()
+            };
+            let all = icons(bench).into_iter();
+            all.filter(|icon| bench.harness.edit_widget_with_id(*icon, open))
+                .count()
+        }
+
+        fn at(bench: &mut Bench, tab: SettingsTab) {
+            let widget = super::tab(bench, tab);
+            click(bench, widget);
+        }
+
+        /// Every icon of the tab, in its order.
+        fn icons(bench: &Bench) -> Vec<WidgetId> {
+            fn find(widget: WidgetRef<'_, dyn Widget>, out: &mut Vec<WidgetId>) {
+                if widget.downcast::<Explain>().is_some() {
+                    out.push(widget.id());
+                }
+                for child in widget.children() {
+                    find(child, out);
+                }
+            }
+            let mut out = Vec::new();
+            find(bench.harness.root_widget().as_dyn(), &mut out);
+            out
+        }
+
+        fn place(bench: &Bench, widget: WidgetId) -> Rect {
+            let widget = bench.harness.get_widget_with_id(widget);
+            (widget.ctx().window_transform()).transform_rect_bbox(widget.ctx().border_box())
+        }
+
+        /// Escape as the application gives it: to the window first. Whether the window took it.
+        fn escape(bench: &mut Bench) -> bool {
+            let event = KeyboardEvent {
+                state: KeyState::Down,
+                key: Key::Named(NamedKey::Escape),
+                code: Code::Escape,
+                ..KeyboardEvent::default()
+            };
+            let Some(heard) = super::super::hears(&bench.state, &event) else {
+                return false;
+            };
+            let ran = super::super::heard(&mut bench.harness, &mut bench.state, heard);
+            assert_eq!(ran, None);
+            round(bench);
+            true
+        }
+
+        /// The pointer opens the box and closes it as it leaves; a click holds it until the next
+        /// one; Escape closes it and is not the box's again; the box of another icon closes the one
+        /// held, by a click or by the focus, so that Escape leaves none; the focus opens it and
+        /// closes it as it leaves; the box is no more as the wheel turns or another tab shows.
+        #[test]
+        fn a_box_by_the_pointer_the_focus_and_a_click() {
+            let mut bench = bench();
+            let icon = icons(&bench)[0];
+            let over = place(&bench, icon);
+            let away = (5.0, over.y1);
+            assert_eq!(shown(&mut bench), None);
+
+            bench.harness.mouse_move(over.center());
+            round(&mut bench);
+            let (text, note) = shown(&mut bench).expect("over the icon");
+            assert!(notes(&bench).under.contains(&text), "{text}");
+            assert!(note.y0 >= over.y1, "{note:?} under {over:?}");
+            assert_render_snapshot!(bench.harness, "settings_20_note");
+            bench.harness.mouse_move(away);
+            round(&mut bench);
+            assert_eq!(shown(&mut bench), None, "the pointer left");
+
+            assert_eq!(click(&mut bench, icon), []);
+            bench.harness.mouse_move(away);
+            round(&mut bench);
+            assert_eq!(shown(&mut bench), Some((text.clone(), note)), "held");
+            click(&mut bench, icon);
+            assert_eq!(shown(&mut bench), None, "the next click");
+
+            click(&mut bench, icon);
+            assert!(shown(&mut bench).is_some());
+            assert!(escape(&mut bench));
+            assert_eq!(shown(&mut bench), None, "Escape");
+            assert!(!escape(&mut bench), "with no box it is not the window's");
+
+            // The box of the second icon stands under it and leaves the first free.
+            let held = icons(&bench)[1];
+            for by_click in [true, false] {
+                if by_click {
+                    click(&mut bench, held);
+                } else {
+                    for focus in [None, Some(held)] {
+                        bench.harness.render_root().focus_on(focus);
+                        bench.harness.mouse_move(away);
+                        round(&mut bench);
+                    }
+                }
+                assert_eq!((bench.state.open, boxes(&mut bench)), (Some(held), 1));
+                bench.harness.mouse_move(over.center());
+                round(&mut bench);
+                assert_eq!((bench.state.open, boxes(&mut bench)), (Some(icon), 1));
+                assert!(escape(&mut bench));
+                assert_eq!((bench.state.open, boxes(&mut bench)), (None, 0));
+            }
+            bench.harness.mouse_move(away);
+            round(&mut bench);
+
+            for focus in [None, Some(icon)] {
+                bench.harness.render_root().focus_on(focus);
+                // What the harness has to do waits for an event.
+                bench.harness.mouse_move(away);
+                round(&mut bench);
+            }
+            assert_eq!(shown(&mut bench), Some((text, note)), "the focus");
+            tab_key(&mut bench);
+            round(&mut bench);
+            assert_eq!(shown(&mut bench), None, "the focus left");
+
+            click(&mut bench, icon);
+            bench.harness.mouse_wheel(Vec2::new(0.0, -1.0));
+            round(&mut bench);
+            assert_eq!(shown(&mut bench), None, "the wheel");
+
+            click(&mut bench, icon);
+            let asks = run("app.settings", json!({ "tab": "memory" }));
+            bench.shell.run(bench.window, asks);
+            round(&mut bench);
+            assert_eq!(bench.state.open, None, "another tab");
+            assert!(!escape(&mut bench));
+        }
+
+        /// By Tab alone every note of the tab shown opens, whole in the window at its least size and
+        /// off its icon; a screen reader hears it at the icon, by the icon's name, and at the
+        /// control; with no box open what stays in sight is there and the notes are not. How many
+        /// icons it has.
+        pub(super) fn walk(bench: &mut Bench, name: &str) -> usize {
+            let mut said = Vec::new();
+            labels(bench.harness.root_widget().as_dyn(), &mut said);
+            let Notes {
+                mut under,
+                of_list,
+                sight,
+            } = notes(bench);
+            for text in &sight {
+                assert!(said.contains(text), "not in sight: {text}");
+            }
+            for text in &under {
+                assert!(!said.contains(text), "in sight: {text}");
+            }
+            let all = icons(bench);
+            let window = Rect::from_origin_size((0.0, 0.0), size(bench.shell.session()));
+            let mut met = Vec::new();
+            for _ in 0..200 {
+                if met.len() == all.len() {
+                    break;
+                }
+                tab_key(bench);
+                round(bench);
+                let focused = bench.harness.focused_widget_id();
+                let Some(icon) = focused.filter(|id| all.contains(id)) else {
+                    assert_eq!(shown(bench), None);
+                    continue;
+                };
+                let (text, note) = shown(bench).expect("the box of the focus");
+                let over = place(bench, icon);
+                assert!(window.contains_rect(over), "{over:?}: {text}");
+                assert!(window.contains_rect(note), "{note:?}: {text}");
+                assert!(
+                    note.y0 >= over.y1 || note.y1 <= over.y0,
+                    "{note:?} {over:?}"
+                );
+                let (own, others) = described(bench, &text, icon);
+                assert_eq!(own.as_deref(), Some(name));
+                assert_eq!(others.is_empty(), of_list.contains(&text), "{text}");
+                assert!(others.iter().all(|name| !name.is_empty()), "{text}");
+                under.retain(|note| *note != text);
+                met.push(icon);
+            }
+            assert_eq!(met, all, "in the tab's order");
+            assert_eq!(under, [""; 0], "not reached");
+            met.len()
+        }
+
+        /// The name of `icon` for a screen reader, whose description is `text`, and the names of the
+        /// others so described.
+        fn described(
+            bench: &mut Bench,
+            text: &str,
+            icon: WidgetId,
+        ) -> (Option<String>, Vec<String>) {
+            fn all(widget: WidgetRef<'_, dyn Widget>, out: &mut Vec<WidgetId>) {
+                out.push(widget.id());
+                for child in widget.children() {
+                    all(child, out);
+                }
+            }
+            let mut ids = Vec::new();
+            all(bench.harness.root_widget().as_dyn(), &mut ids);
+            bench.harness.redraw();
+            let tree = bench.harness.access_tree();
+            let (mut own, mut others) = (None, Vec::new());
+            for id in ids {
+                let node = (tree.state()).node_by_tree_local_id(NodeId::from(id), TreeId::ROOT);
+                let Some(node) = node.filter(|node| node.description().as_deref() == Some(text))
+                else {
+                    continue;
+                };
+                match id == icon {
+                    true => own = node.label(),
+                    false => others.push(node.label().unwrap_or_default()),
+                }
+            }
+            (own, others)
+        }
+
+        /// A system that installs the updates and is never asked to.
+        struct System;
+
+        impl Portal for System {
+            fn installed(&self) -> Result<Commits, Refusal> {
+                Err(Refusal::Absent)
+            }
+
+            fn update(&self, _: &Stop, _: &mut dyn FnMut(f64)) -> Result<(), Refusal> {
+                Err(Refusal::Absent)
+            }
+
+            fn start(&self) -> Result<(), Refusal> {
+                Err(Refusal::Absent)
+            }
+        }
+
+        /// Every tab of View in both languages, Memory with no limit and Display Size by the ruler,
+        /// Updates of a copy that installs by itself and of one the system installs.
+        #[test]
+        fn every_note_is_reached_by_tab() {
+            for (language, name) in [
+                ("en", "About this setting"),
+                ("ru", "Пояснение к настройке"),
+            ] {
+                for tab in SettingsTab::ALL {
+                    let mut bench = match tab {
+                        SettingsTab::Methods => methods_bench(),
+                        _ => bench_on(Some(test_display(96.0))),
+                    };
+                    let speaks = run("app.language", json!({ "language": language }));
+                    bench.shell.run(bench.window, speaks);
+                    round(&mut bench);
+                    if tab == SettingsTab::View && language == "en" {
+                        measure(&mut bench);
+                    }
+                    at(&mut bench, tab);
+                    let icons = walk(&mut bench, name);
+                    assert_eq!(icons == 0, tab == SettingsTab::Extensions, "{tab:?}");
+                }
+                let system = Desktop {
+                    portal: Arc::new(System),
+                    id: "test.view".to_string(),
+                };
+                for portal in [None, Some(system)] {
+                    let mut bench = bench();
+                    bench.shell.set_updates(super::offered::updates(portal));
+                    let speaks = run("app.language", json!({ "language": language }));
+                    bench.shell.run(bench.window, speaks);
+                    round(&mut bench);
+                    at(&mut bench, SettingsTab::Updates);
+                    assert_eq!(bench.state.tab, SettingsTab::Updates);
+                    assert_eq!(walk(&mut bench, name), 1);
+                }
+            }
+        }
     }
 }

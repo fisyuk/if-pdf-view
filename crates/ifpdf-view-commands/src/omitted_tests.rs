@@ -4,6 +4,7 @@
 
 
 
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,9 +20,9 @@ use serde_json::{Value, json};
 use ifpdf_view_extension::Level;
 
 use super::super::places::{page_rect, step};
-use super::super::{Session, WindowId};
+use super::super::{InfoState, Kind as Job, Session, WindowId};
 use super::REPAIRED_ICON;
-use crate::jobs::Jobs;
+use crate::jobs::{JobError, Jobs};
 use crate::panels::WRONG_ICON;
 use crate::remarks::Remark;
 use crate::session::tests::to_corner;
@@ -461,14 +462,14 @@ fn the_window_tells_what_was_left_out() {
         bench.messages()[6..],
         [
             "- Engine notes (3)",
-            "! Object 12 0",
+            ">! Object 12 0",
             &format!("({IMAGE})"),
-            "! Not Drawn",
+            "! Not Drawn (Place unknown)",
             &format!("({ANNOTATION})"),
             "= (an entry of this test is read as absent)",
         ]
     );
-    // The notes' rows run nothing: a press brings no page.
+    // The note of the object with a place leads to it, that of the one without runs nothing.
     let runs: Vec<bool> = (bench.content(crate::MESSAGES).iter())
         .skip_while(|content| {
             !matches!(content, Content::Row { items, .. }
@@ -480,7 +481,7 @@ fn the_window_tells_what_was_left_out() {
             _ => None,
         })
         .collect();
-    assert_eq!(runs, [false, false]);
+    assert_eq!(runs, [true, false]);
     // A box far past the page brings the page, not a few pixels of it.
     bench.run("omitted.show", json!({ "page": 3, "at": 1 }));
     bench.settle();
@@ -492,7 +493,7 @@ fn the_window_tells_what_was_left_out() {
         "page 3 shown {width} wide in {}",
         view.area().width
     );
-    // Its row alone is selected.
+    // Its row alone of the objects' is selected.
     let messages = bench.messages();
     let rows: Vec<&String> = (messages.iter())
         .take_while(|line| !line.ends_with("Engine notes (2)"))
@@ -1892,4 +1893,312 @@ fn the_window_draws_by_the_visibility_expression() {
         messages.iter().any(|line| line.contains("/VE")),
         "{messages:#?}"
     );
+}
+
+/// The engine's own render of `bytes` with Messages closed.
+fn engine_bench(name: &str, bytes: &[u8]) -> Bench {
+    Bench::of(name, Arc::new(EngineRender), bytes)
+}
+
+fn drawer(bench: &mut Bench, open: bool) {
+    let of = json!({ "id": crate::MESSAGES, "open": open });
+    bench.run("window.drawer", of);
+}
+
+fn fold(bench: &mut Bench, shown: bool) {
+    bench.run("omitted.others", json!({ "shown": shown }));
+}
+
+/// The rows of the engine's notes: the line, its tooltip and the note a click shows.
+fn note_rows(bench: &Bench) -> Vec<(String, Option<String>, Option<Value>)> {
+    let lines = bench.messages();
+    (bench.content(crate::MESSAGES).iter().zip(lines))
+        .skip_while(|(_, line)| !line.starts_with("- Engine notes"))
+        .skip(1)
+        .filter_map(|(content, line)| match content {
+            Content::Row { tooltip, run, .. } => {
+                let run = run.as_ref().map(|run| {
+                    assert_eq!(run.id, "notes.show");
+                    run.settings.clone()
+                });
+                Some((line, tooltip.as_ref().map(|tip| bench.say(tip)), run))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The walks of the window's page in flight, and whether one is held.
+fn walks(bench: &Bench) -> (usize, bool) {
+    let running = bench.session.running.iter();
+    let view = bench.session.view(bench.window).expect("the view");
+    (
+        running.filter(|job| job.kind == Job::Geometry).count(),
+        bench.session.walk_held(view).is_some(),
+    )
+}
+
+/// Polls until the walk in flight has landed; what the poll it landed in answered.
+fn lands(bench: &mut Bench) -> bool {
+    let start = crate::hang_tests::start();
+    loop {
+        start.check("the walk lands");
+        assert_eq!(walks(bench), (1, false), "one walk");
+        let changed = bench.session.poll(&bench.jobs);
+        if walks(bench).1 {
+            return changed;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The bold frames: whether dashed, and the corners.
+fn strong(bench: &Bench) -> Vec<(bool, [[f64; 2]; 4])> {
+    (all_frames(&bench.overlay()).into_iter())
+        .filter(|(_, _, strong)| *strong)
+        .map(|(dashed, corners, _)| (dashed, corners))
+        .collect()
+}
+
+fn selected_notes(bench: &Bench) -> Vec<String> {
+    (note_rows(bench).into_iter())
+        .map(|(line, ..)| line)
+        .filter(|line| line.starts_with('>'))
+        .collect()
+}
+
+fn refused_note(bench: &mut Bench, of: Value) {
+    let refused = bench.try_run("notes.show", of.clone());
+    assert_eq!(refused.expect_err("no place").code, "notes.place", "{of}");
+}
+
+/// the rows of the engine's notes and the walk their layers need. Defects: a page
+/// walked with nobody to read it; "Waiting…" left standing once the walk is in, whoever asked for it;
+/// "Hidden" or "Place unknown" said of what is not known yet; a row that leads nowhere and runs; a
+/// form that every layer drawn shows, told as without a place.
+#[test]
+fn the_notes_rows_say_where_they_lead() {
+    let file = ifpdf_view_document::testing::stray_layers_pdf();
+    let words = |bench: &Bench| -> Vec<String> {
+        let rows = note_rows(bench).into_iter();
+        rows.map(|(line, ..)| line).collect()
+    };
+
+    // No walk with Messages closed, nor with "Engine notes" folded, nor of a page whose notes are on
+    // no layer.
+    let mut bench = engine_bench("stray_rows", &file);
+    fold(&mut bench, true);
+    bench.settle();
+    assert_eq!(walks(&bench), (0, false), "Messages closed");
+    fold(&mut bench, false);
+    drawer(&mut bench, true);
+    bench.settle();
+    assert_eq!(walks(&bench), (0, false), "folded");
+    let other = ifpdf_view_document::testing::devicen_sc_pdf();
+    let mut other = engine_bench("no_layers", &other);
+    drawer(&mut other, true);
+    fold(&mut other, true);
+    other.settle();
+    assert!(!words(&other).is_empty());
+    assert_eq!(walks(&other), (0, false), "no note on a layer");
+
+    // Unfolded: one walk, and till it lands no place of a layer is known.
+    fold(&mut bench, true);
+    bench.session.poll(&bench.jobs);
+    let waiting = note_rows(&bench);
+    assert_eq!(waiting.len(), 7);
+    for (line, _, run) in &waiting[..6] {
+        assert!(line.ends_with("(Waiting…)") && run.is_none(), "{line}");
+    }
+    assert!(lands(&mut bench), "the landing draws the rows anew");
+    bench.settle();
+    assert_eq!(walks(&bench), (0, true));
+    let stray = ifpdf_view_document::testing::STRAY_NAME;
+    let row = |line: &str, tip: Option<&str>, note: Option<usize>| {
+        let run = note.map(|note| json!({ "page": 1, "note": note }));
+        (line.to_string(), tip.map(str::to_string), run)
+    };
+    assert_eq!(
+        note_rows(&bench),
+        [
+            row("Layer “Dieline”", Some("Object 5 0"), Some(1)),
+            row("Layer “Empty” (Place unknown)", Some("Object 6 0"), None),
+            row("Layer “Off” (Hidden)", Some("Object 7 0"), None),
+            row("Object 8 0", None, Some(4)),
+            row(
+                &format!("Layer “{stray}” (Hidden)"),
+                Some("Object 10 0"),
+                None
+            ),
+            row("Object 12 0", None, Some(6)),
+            row("Form XObject (Object 11 0)", None, Some(7)),
+        ]
+    );
+
+    // Whether an object is a form only the file information tells.
+    let view = bench.session.view(bench.window).expect("the view");
+    let id = view.document().expect("a document");
+    let known = (bench.session.info.insert(id, InfoState::Reading)).expect("read");
+    assert_eq!(
+        note_rows(&bench)[6],
+        row("Object 11 0 (Waiting…)", Some("Object 11 0"), None)
+    );
+    bench.session.info.insert(id, known);
+
+    // Page 2: its form stands under a layer that is off; switched on, print still leaves it out.
+    bench.go(2);
+    assert_eq!(
+        words(&bench),
+        ["Layer “Dieline”", "Form XObject (Object 11 0) (Hidden)"]
+    );
+    bench.run("layer.visible", json!({ "layer": "9 0", "on": true }));
+    bench.settle();
+    assert_eq!(
+        words(&bench)[1],
+        "Form XObject (Object 11 0) (Place unknown)"
+    );
+    // With every layer drawn it stands on the page, and the engine has no word of the layers.
+    bench.run("layer.all", json!({}));
+    bench.settle();
+    let form = json!({ "page": 2, "note": 1 });
+    assert_eq!(
+        note_rows(&bench),
+        [("Form XObject (Object 11 0)".to_string(), None, Some(form))]
+    );
+
+    // The gauge asked for the walk, the fold was opened after: it lands for the rows all the same. A
+    // refused one says so in the rows alone.
+    let mut bench = engine_bench("stray_gauge", &file);
+    (bench.registrar.give_points(&mut bench.session)).expect("what the tools read");
+    drawer(&mut bench, true);
+    bench.run("tool.pick", json!({ "id": crate::gauge::GAUGE }));
+    bench.session.poll(&bench.jobs);
+    assert_eq!(walks(&bench), (1, false), "the gauge's walk");
+    fold(&mut bench, true);
+    assert!(lands(&mut bench), "the landing draws the rows anew");
+    let view = bench.session.view(bench.window).expect("the view");
+    let generation = view.geometry.generation;
+    let refused = Err(JobError::Failed(Error::new("draw.page")));
+    assert!((bench.session).apply_geometry(bench.window, generation, refused));
+    assert_eq!(words(&bench)[0], "Layer “Dieline” (Place unknown)");
+    let view = bench.session.view(bench.window).expect("the view");
+    assert!(view.message().is_none(), "no word in the window's message");
+}
+
+/// a click on a note with places of its own. Defects: a placement of a form that is off
+/// the page or not drawn in the turn; a frame without its row; the place of a layer on the page shown
+/// taken for that on another page.
+#[test]
+fn a_note_leads_to_its_layer_or_form() {
+    let file = ifpdf_view_document::testing::stray_layers_pdf();
+    let mut bench = engine_bench("stray_click", &file);
+    drawer(&mut bench, true);
+    for (turn, bounds) in [
+        ("1 of 2", [60.0, 120.0, 100.0, 150.0]),
+        ("2 of 2", [120.0, 120.0, 160.0, 150.0]),
+        ("1 of 2", [60.0, 120.0, 100.0, 150.0]),
+    ] {
+        bench.run("notes.show", json!({ "note": 7 }));
+        bench.settle();
+        assert_eq!(strong(&bench), [(true, CORNERS(bounds))], "{turn}");
+        assert_eq!(
+            selected_notes(&bench),
+            [format!(">Form XObject (Object 11 0) ({turn})")]
+        );
+    }
+
+    bench.run("notes.show", json!({ "page": 1, "note": 1 }));
+    assert_eq!(
+        all_frames(&bench.overlay()),
+        [(true, CORNERS([20.0, 20.0, 190.0, 180.0]), true)]
+    );
+    assert_eq!(selected_notes(&bench), [">Layer “Dieline”"]);
+    fold(&mut bench, false);
+    assert_eq!(all_frames(&bench.overlay()), []);
+
+    fold(&mut bench, true);
+    refused_note(&mut bench, json!({ "note": 2 }));
+    refused_note(&mut bench, json!({ "note": 8 }));
+    bench.go(2);
+    refused_note(&mut bench, json!({ "page": 1, "note": 1 }));
+}
+
+/// a click on a note with a mark, all of one code and one text. Defects: the note of
+/// one stream leading to an object of another; a note's place in its list taken for a record's; a
+/// repair counted to the stream it paints in, not to its cause's; the turn standing on the first
+/// object, or a defect opened at its first; the objects the engine only counted left out of the turn's
+/// number.
+#[test]
+fn a_marked_note_leads_to_its_own_objects() {
+    let one = |stream: u32, offset: u64, left: f64| {
+        Omission::new(Kind::Image, "image_data", FIXED, A)
+            .at([stream, 0], offset)
+            .with_bounds([left, 10.0, left + 8.0, 18.0])
+    };
+    let mended = |cause: u32, offset: u64, left: f64| {
+        Repair::new(Kind::Fill, "operands", FIXED, A)
+            .at([8, 0], offset)
+            .caused([cause, 0], offset)
+            .with_bounds([left, 60.0, left + 8.0, 68.0])
+    };
+    let notes = [9, 4, 10, 8, 7].map(|object| PageNote::new(FIXED, A, Some([object, 0])));
+    let page = PageNotes::new(notes)
+        .with_omissions(
+            [
+                one(7, 1, 10.0),
+                one(8, 1, 30.0),
+                one(4, 1, 50.0).with_object([10, 0]),
+                one(8, 2, 70.0),
+            ],
+            [],
+        )
+        .with_repairs([mended(8, 30, 20.0), mended(4, 40, 40.0)], []);
+    // Page 2: one defect, with all the objects the engine lists of it and more it only counted.
+    let listed = 128;
+    let many = PageNotes::new([PageNote::new(FIXED, A, Some([4, 0]))]).with_repairs(
+        (0..listed).map(|at| mended(4, at, 40.0)),
+        [("operands".to_string(), 5)],
+    );
+    let render = Noted {
+        pages: HashMap::from([(1, page), (2, many)]),
+        ..Noted::default()
+    };
+    let mut bench = Bench::new("marked_notes", render);
+    drawer(&mut bench, true);
+    fold(&mut bench, true);
+    let left_out = |left: f64| (false, CORNERS([left, 10.0, left + 8.0, 18.0]));
+    let repaired = |left: f64| (true, CORNERS([left, 60.0, left + 8.0, 68.0]));
+    // The note, the object it opens, and its row then.
+    for (note, opens, row) in [
+        (4, left_out(30.0), "8 0 (1 of 3)"),
+        (4, left_out(70.0), "8 0 (2 of 3)"),
+        (4, repaired(20.0), "8 0 (3 of 3)"),
+        (4, left_out(30.0), "8 0 (1 of 3)"),
+        (5, left_out(10.0), "7 0"),
+        (3, left_out(50.0), "10 0"),
+        (2, repaired(40.0), "4 0"),
+        (2, repaired(40.0), "4 0"),
+    ] {
+        bench.run("notes.show", json!({ "note": note }));
+        bench.settle();
+        assert_eq!(strong(&bench), [opens], "note {note}, {row}");
+        assert_eq!(selected_notes(&bench), [format!(">! ~ Object {row}")]);
+    }
+    let of_nine = &note_rows(&bench)[0];
+    assert_eq!(of_nine.0, "! ~ Object 9 0 (Place unknown)");
+    assert!(of_nine.2.is_none());
+    refused_note(&mut bench, json!({ "note": 1 }));
+    bench.go(2);
+    bench.run("notes.show", json!({ "note": 1 }));
+    assert_eq!(
+        selected_notes(&bench),
+        [format!(">~ Object 4 0 (1 of {listed}+)")]
+    );
+
+    // A note without an object leads to the record of no note's.
+    let mut bench = Bench::new("noted_click", noted());
+    drawer(&mut bench, true);
+    bench.go(3);
+    bench.run("notes.show", json!({ "page": 3, "note": 2 }));
+    assert!(bench.messages().contains(&">! Stroke".to_string()));
 }

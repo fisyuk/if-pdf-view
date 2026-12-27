@@ -1,8 +1,8 @@
 //! The places of a row of Messages: a click on a row of "About This
-//! File", "Not Drawn" or "Repaired" brings one of them into the window and makes its frame the bold
+//! File", "Not Drawn" or "Repaired", or of the engine's notes, brings one of them into the window and makes its frame the bold
 //! one, which blinks; the next click on the same row the next one, round. Here are the open row with
 //! its turn ([`Open`]), the move ([`Session::bring_place`]), the steps of the blinking ([`step`]) and
-//! `remarks.show`; what the three lists hold is `omitted.rs`'s and `remarks.rs`'s.
+//! `remarks.show`; what the lists hold is `omitted.rs`'s and `remarks.rs`'s.
 //!
 //! And the place a command of an extension's showed: moved to by the
 //! same rules, a frame of View's own round it that blinks as long and goes ([`Brought`]), and a double
@@ -17,7 +17,7 @@ use ifpdf_view_extension::Level;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::omitted::{Sight, at_least};
+use super::omitted::{Sight, To, at_least};
 use super::{Session, WindowId, meter, omitted};
 use crate::panels::MESSAGES;
 use crate::registry::CommandId;
@@ -109,13 +109,15 @@ impl Brought {
     }
 }
 
-/// A row of the three lists of Messages, by its index from 0: in the page's list, or in
-/// [`Session::remarks`].
+/// A row of the lists of Messages, by its index from 0: in the page's list, or in
+/// [`Session::remarks`]. Of the engine's notes one that has places of its own: one with a mark opens
+/// the row of an object of the lists above.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Opened {
     Omission(usize),
     Defect(usize),
     Remark(usize),
+    Note(usize),
 }
 
 /// The rows both lists of the page showed at the click on the open row, and where the click left the
@@ -130,7 +132,7 @@ pub(crate) struct Kept {
     pub defects: Vec<(usize, bool)>,
 }
 
-/// The open row of Messages: one of the three lists, so opening one closes another's.
+/// The open row of Messages: one of all its lists, so opening one closes another's.
 #[derive(Clone, Debug)]
 pub(crate) struct Open {
     pub row: Opened,
@@ -218,7 +220,7 @@ impl Session {
     }
 
     /// The places of `row`, of `page` where the page's lists have it; `None` where there is no such
-    /// row, or a defect with no object left.
+    /// row, a defect with no object left, or a note without places of its own known now.
     pub(crate) fn places(&self, window: WindowId, page: usize, row: Opened) -> Option<Places> {
         let notes = || self.page_notes(window, page);
         Some(match row {
@@ -250,6 +252,10 @@ impl Session {
                     more: remark.more,
                 }
             }
+            Opened::Note(at) => match self.note_leads(window, page, &*notes()?, at)?.to {
+                To::Places(places) => places,
+                To::Records { .. } | To::Nowhere(_) => return None,
+            },
         })
     }
 
@@ -390,7 +396,7 @@ impl Session {
         let open = view.omitted.opened(view)?;
         let level = match open.row {
             Opened::Omission(_) => Level::Error,
-            Opened::Defect(_) => Level::Warning,
+            Opened::Defect(_) | Opened::Note(_) => Level::Warning,
             Opened::Remark(at) => self.remarks(window).get(at)?.level,
         };
         let place = *(self.places(window, open.page, open.row)?.list).get(open.at)?;

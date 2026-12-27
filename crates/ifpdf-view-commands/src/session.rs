@@ -64,6 +64,7 @@ pub(crate) const REFUSED_WAITING: &[&str] = &[
     "ink.black",
     "meter.point",
     "meter.area",
+    "notes.show",
     "omitted.show",
     "remarks.show",
     "repaired.show",

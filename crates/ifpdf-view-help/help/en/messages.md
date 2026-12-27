@@ -1,7 +1,7 @@
 ---
 covers: panel:view.messages
 related: opening-a-file
-words: messages, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, pure black in four inks
+words: messages, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, pure black in four inks
 ---
 # Messages
 
@@ -16,13 +16,18 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 5. Under "Repaired", read what the engine drew with a repair: a row per defect, with the kinds of its objects, their number and why.
 6. Click a row, or the text under it, to go to its object: a frame round it blinks three times and then stays.
 7. Click the same row again to go to the next object; the row says which one is shown, such as "2 of 3".
-8. Open Engine notes, the last row of the drawer, to read what the engine said of the page: its own words, unchanged, with their number. It is there only when the engine said something, and is closed at first.
+8. Open **Engine notes**, the last row of the drawer, to read what the engine said of the page: its own words, unchanged, with their number. It is there only when the engine said something, and is closed at first.
+9. Click a note, or the row over it, to go to what it is about and frame it; click again for the next place.
 
 ## Good to know
 
 - A broken file or a page View cannot draw gives a message, never a crash.
 - A click does not move the page when the object is already whole in the window and big enough to see; otherwise the object is brought to the middle. The zoom changes only for an object too small to make out or larger than the window.
 - The frames are solid red for errors and "Not Drawn", dashed yellow on dark for warnings and "Repaired". They are on the page only while the drawer is open.
+- In **Engine notes**, a note about a layer, or about a rule over layers, frames one box round what is visible of its content on the page; the row of a layer gives its name, with the object number in the tooltip. A note about a form XObject goes to its places on the page, one a click.
+- A note marked with a warning triangle or a wrench leads to its objects under "Not Drawn" or "Repaired" and selects their row, with the frame of that list. The frame of a layer or a form XObject is dashed yellow, and no note is framed before a click.
+- A note's row with nothing to show says why: **Waiting…** while the page or the file information is being read, **Hidden** where the layer's content is not shown or a layer keeps the form XObject from print, **Place unknown** in other cases, such as a note about an object that is neither a layer nor a form XObject. A note that names no object and has no mark is only read.
+- Closing **Engine notes** removes the frame of a layer or a form XObject.
 - With reduced motion on in the system settings, the frame does not blink.
 - A row under "About This File" leads to an object only where the message has a place on a page. One with several objects says how many, such as "3 places".
 - In a file for CMYK print, "About This File" warns of RGB objects, of Lab objects and of output intents that differ, as soon as the file information is read. A file counts as one for CMYK print when it has an output intent with a CMYK profile, a color space of four components, or a painted spot or registration color.

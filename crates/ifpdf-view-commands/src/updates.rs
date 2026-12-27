@@ -24,7 +24,7 @@ use ifpdf_view_updates::{Asked, Download, Error as Fault, Newest, Source, Stop, 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::extension::{Content, Extension, Registrar, Text};
+use crate::extension::{Content, Extension, Registrar, SettingNote, Text};
 use crate::jobs::{Job, JobError, JobHandle, Jobs};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
 use crate::reopen::Reopen;
@@ -1652,7 +1652,8 @@ impl Session {
                 ],
                 chosen: Some(usize::from(!auto)),
             }),
-            note: Some(key(self.update_checks_note())),
+            // By how View is installed, not by a state: an explanation.
+            note: Some(SettingNote::About(key(self.update_checks_note()))),
         }
     }
 
