@@ -15,12 +15,13 @@ use crate::{Document, Refused, info};
 
 /// The most bytes of a profile, the engine's own bound (`ifpdf_icc::Limits`, and the budget
 /// `ifpdf_info` decodes a profile by).
-const PROFILE_BYTES: usize = 64 << 20;
+pub(crate) const PROFILE_BYTES: usize = 64 << 20;
 
 /// The subtype a PDF/X file names its printing condition by (ISO 15930-7, 6.4.2.1).
 pub(crate) const PDFX: &str = "GTS_PDFX";
 
-/// A CMYK profile embedded in an output intent, by its header alone.
+/// A CMYK profile embedded in an output intent, or one given in its place
+/// ([`crate::GivenProfile`]), by its header alone.
 #[derive(Clone, PartialEq, Eq)]
 pub struct IntentProfile {
     pub bytes: Arc<[u8]>,
@@ -28,8 +29,8 @@ pub struct IntentProfile {
     pub sha256: [u8; 32],
     /// The profile's own description; none for a profile without a readable one.
     pub description: Option<String>,
-    /// The object of its stream.
-    pub(crate) stream: ObjId,
+    /// The object of its stream; none for a given one.
+    pub(crate) stream: Option<ObjId>,
 }
 
 /// The bytes are told by their number.
@@ -112,7 +113,7 @@ fn read(engine: &ifpdf_model::Document) -> Result<Arc<IntentProfile>, NotUsed> {
         sha256: crate::sha256(&bytes),
         bytes: Arc::from(bytes),
         description: profile.description.clone(),
-        stream: id,
+        stream: Some(id),
     }))
 }
 

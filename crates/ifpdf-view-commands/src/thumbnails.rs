@@ -11,7 +11,7 @@ use ifpdf_view_document::Document;
 use ifpdf_view_drawing::work::{Budget, with_call_want};
 use ifpdf_view_drawing::{
     CUT_PAGE_BYTES, Drawn, Field, InkKind, Kept, Overlay, PlatesRequest, Render, ShownInk,
-    ShownInks, Tile, ViewImage,
+    ShownInks, Tile, ViewImage, output_key,
 };
 use ifpdf_view_extension::Level;
 
@@ -233,6 +233,9 @@ struct Flying {
     bytes: usize,
     overlay: Overlay,
     early: bool,
+    /// The [`output_key`] it is drawn under: one of another than the document's present one is no
+    /// picture of it.
+    output: Option<[u8; 32]>,
     handle: JobHandle,
     log: JobLog,
     stopped: bool,
@@ -639,6 +642,10 @@ impl Session {
             let Some(open) = self.documents.get_mut(&one.document) else {
                 continue;
             };
+            // A stopped job that had ended gives its picture all the same.
+            if one.output != output_key(&open.document) {
+                continue;
+            }
             match result.map(|value| value.downcast::<Arc<ViewImage>>()) {
                 Ok(Ok(image)) => {
                     let picture = Picture {
@@ -802,6 +809,7 @@ impl Session {
             return;
         };
         let document = open.document.clone();
+        let output = output_key(&document);
         let kept = (!pressed).then(|| {
             // The walk of a page of lines alone is the window's.
             let made = || {
@@ -823,7 +831,10 @@ impl Session {
                 whole,
                 (k, k),
                 &open.kept,
-                Drawn::default(),
+                Drawn {
+                    output,
+                    ..Drawn::default()
+                },
                 Cancel::new(),
             )
         };
@@ -845,6 +856,7 @@ impl Session {
             bytes: raster_bytes(one.raster),
             overlay,
             early,
+            output,
             handle,
             log,
             stopped: false,

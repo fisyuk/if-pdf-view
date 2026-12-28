@@ -1530,7 +1530,7 @@ fn host_places_are_absolute() {
 pub(super) struct Latch(std::sync::Mutex<bool>, std::sync::Condvar);
 
 impl Latch {
-    fn wait(&self) {
+    pub(super) fn wait(&self) {
         let mut open = self.0.lock().unwrap();
         while !*open {
             open = self.1.wait(open).unwrap();

@@ -86,16 +86,16 @@ fn lut8<const N: usize>(inputs: u8, nodes: &[[u8; N]]) -> Vec<u8> {
 /// so that its colors are far from the built-in ISO Coated v2. Another `description` is another
 /// profile.
 pub fn cmyk_profile(description: &str) -> Vec<u8> {
-    cmyk_profile_of(description, 0.7)
+    profile_of_black(description, 0.7)
 }
 
 /// [`cmyk_profile`] with other tables: its black is paler, so a color goes to other inks.
 pub fn pale_cmyk_profile(description: &str) -> Vec<u8> {
-    cmyk_profile_of(description, 0.35)
+    profile_of_black(description, 0.35)
 }
 
-/// The profile whose black takes the part `black` of the light.
-fn cmyk_profile_of(description: &str, black: f32) -> Vec<u8> {
+/// [`cmyk_profile`] whose black takes the part `black` of the light.
+pub fn profile_of_black(description: &str, black: f32) -> Vec<u8> {
     // The PCS as 8 bits (ICC.1:2001-04, 6.5.7): L of 0 to 100 as 0 to 255, a and b plus 128.
     let paper: Vec<[u8; 3]> = (0..16u8)
         .map(|corner| {
@@ -131,8 +131,7 @@ fn cmyk_profile_of(description: &str, black: f32) -> Vec<u8> {
 }
 
 /// A profile of a header and a description alone, of the space `space` (its ICC signature).
-#[cfg(test)]
-pub(crate) fn profile_of(description: &str, space: &[u8; 4]) -> Vec<u8> {
+pub fn profile_of(description: &str, space: &[u8; 4]) -> Vec<u8> {
     icc(description, [0x02, 0x10, 0x00, 0x00], space, Vec::new())
 }
 
@@ -261,12 +260,49 @@ pub fn mixed_colors_pdf() -> Vec<u8> {
 /// stream's dictionary, and `/S`, the spot ink "Spot"; the graphics states `/Half`, opacity 0.5,
 /// and `/Over`, overprint of mode 1.
 pub fn fields_pdf(profiles: &[(&[u8], &str)], fields: &[&[&str]]) -> Vec<u8> {
+    fields_of(&[], profiles, fields, ("", ""), Vec::new())
+}
+
+/// [`fields_pdf`] for the printing condition of `intent`, embedded in a `GTS_PDFX` intent, or
+/// without one: the pages' contents and objects are the same under any. Beside its spaces the paints
+/// have `/L`, a Lab one, `/G`, a CalGray one, and `/Im`, an image of 2 × 2 pixels in DeviceRGB.
+pub fn fields_for_pdf(
+    intent: Option<&[u8]>,
+    profiles: &[(&[u8], &str)],
+    fields: &[&[&str]],
+) -> Vec<u8> {
+    let intent = intent.map(|profile| ("GTS_PDFX", "Custom", Embedded::Profile(profile.to_vec())));
+    let spaces = "/L [/Lab << /WhitePoint [0.9642 1 0.8249] /Range [-128 127 -128 127] >>] \
+                  /G [/CalGray << /WhitePoint [0.9505 1 1.089] /Gamma 2.2 >>]";
+    let image = format!("/XObject << /Im {} 0 R >>", 5 + profiles.len());
+    let pixels = [230, 40, 30, 40, 200, 60, 30, 60, 210, 120, 110, 40];
+    let body = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB \
+                /BitsPerComponent 8";
+    let objects = vec![stream(body, &pixels)];
+    fields_of(
+        intent.as_slice(),
+        profiles,
+        fields,
+        (spaces, &image),
+        objects,
+    )
+}
+
+/// The page of [`fields_pdf`] with the output intents `intents`, more color spaces and resources,
+/// and the objects these name, numbered after the profiles.
+fn fields_of(
+    intents: &[(&str, &str, Embedded)],
+    profiles: &[(&[u8], &str)],
+    fields: &[&[&str]],
+    (more_spaces, more): (&str, &str),
+    more_objects: Vec<Vec<u8>>,
+) -> Vec<u8> {
     let spaces: String = (0..profiles.len())
         .map(|at| format!("/P{at} [/ICCBased {} 0 R] ", 5 + at))
         .collect();
     let resources = format!(
-        "<< /ColorSpace << {spaces} /S {} >> /ExtGState << /Half << /ca 0.5 >> \
-         /Over << /op true /OP true /OPM 1 >> >> >>",
+        "<< /ColorSpace << {spaces} /S {} {more_spaces} >> /ExtGState << /Half << /ca 0.5 >> \
+         /Over << /op true /OP true /OPM 1 >> >> {more} >>",
         separation("Spot", [0.0, 0.6, 0.9, 0.0])
     );
     let width = 200.0 / fields.len() as f32;
@@ -276,8 +312,9 @@ pub fn fields_pdf(profiles: &[(&[u8], &str)], fields: &[&[&str]]) -> Vec<u8> {
         .collect();
     let objects = (profiles.iter())
         .map(|(profile, more)| stream(&format!("/N 4 {more}"), profile))
+        .chain(more_objects)
         .collect();
-    intents_page_pdf(&[], &resources, &content, objects)
+    intents_page_pdf(intents, &resources, &content, objects)
 }
 
 /// Five pages of 300 × 200 points for CMYK print by "Coated FOGRA39": page 1 has objects with

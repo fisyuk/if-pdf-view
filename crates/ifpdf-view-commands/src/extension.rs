@@ -17,6 +17,7 @@ use crate::registry::{
     APPLICATION, Checker, Command, Icon, Registry, Runner, Spec, ToolbarPlace, is_id,
 };
 use crate::session::attend::Whose;
+use crate::session::omitted::at_least;
 use crate::session::{Session, WindowId};
 use crate::texts::{Language, TextKey, Texts};
 use crate::units::Units;
@@ -1071,11 +1072,13 @@ impl SettingNote {
     }
 }
 
-/// The place of its row a [`Content::Places`] is at: `at`, from 1, of `count`.
+/// The place of its row a [`Content::Places`] is at: `at`, from 1, of `count`, and `more` where there
+/// may be others past them: "1 of 128+".
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaceTurn {
     pub at: u32,
     pub count: u32,
+    pub more: bool,
     pub previous: Invocation,
     pub next: Invocation,
 }
@@ -1083,13 +1086,17 @@ pub struct PlaceTurn {
 impl PlaceTurn {
     /// "2 of 5".
     pub fn note(&self) -> Text {
-        place_at(&self.at.to_string(), &self.count.to_string())
+        place_at(&self.at.to_string(), &self.of())
+    }
+
+    fn of(&self) -> String {
+        at_least(self.count as usize, self.more)
     }
 
     /// The notes no other of the row's is wider than: a digit's width is the font's.
     pub fn widest(&self) -> Vec<Text> {
-        let count = self.count.to_string();
-        let widest = |digit: char| place_at(&digit.to_string().repeat(count.len()), &count);
+        let digits = self.count.to_string().len();
+        let widest = |digit: char| place_at(&digit.to_string().repeat(digits), &self.of());
         ('0'..='9').map(widest).collect()
     }
 }

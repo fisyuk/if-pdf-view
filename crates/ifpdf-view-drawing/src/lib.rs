@@ -100,7 +100,8 @@ pub mod work;
 
 pub use areas::{AreaCell, AreaPlanes, Areas, area_layer, area_over, area_planes};
 pub use colors::{
-    Conversion, OwnColor, PictureProfile, output_profile, picked_tints, prepare, simulation_sha256,
+    Conversion, OwnColor, PictureProfile, file_sha256, given, kept_intent, output_key,
+    output_profile, picked_tints, prepare, simulation_sha256,
 };
 pub use comments::{CommentArea, CommentLayer, MARGIN, comment_regions};
 pub use compose::{
@@ -319,7 +320,7 @@ impl Kept {
         layers: &LayerChoice,
         cancel: &Cancel,
     ) -> Result<PageWalk, DrawError> {
-        self.joined(document, (page, layers.clone()), false, cancel)
+        self.joined(document, walk_key(document, page, layers), false, cancel)
     }
 
     /// [`Kept::walk`] for a reader whose answer is the same under any layers
@@ -331,7 +332,7 @@ impl Kept {
         layers: &LayerChoice,
         cancel: &Cancel,
     ) -> Result<PageWalk, DrawError> {
-        self.joined(document, (page, layers.clone()), true, cancel)
+        self.joined(document, walk_key(document, page, layers), true, cancel)
     }
 
     fn joined(
@@ -1049,6 +1050,14 @@ impl EngineRender {
         request: &PlatesRequest,
         threads: Option<usize>,
     ) -> Result<(Vec<Tile>, PageNotes), Failure> {
+        // A picture of one profile never goes under the key of another.
+        if request.drawn.output != output_key(document) {
+            return Err(refused(
+                "draw.output",
+                "the request's output is not the document's".to_string(),
+            )
+            .into());
+        }
         let page = page_of(document, request.page)?;
         let raster = self.raster(document, request.page, request.ppi)?;
         let region = request.region;
@@ -1131,7 +1140,7 @@ impl EngineRender {
             None => region,
         };
         let colors = colors(document)?;
-        let options = request_options(request, region, &colors.profiles, threads)?;
+        let options = request_options(document, request, region, &colors.profiles, threads)?;
         let preview = ifpdf_preview::preview_plates_max_k(
             engine_of(document)?,
             page,
@@ -1148,7 +1157,10 @@ impl EngineRender {
             &preview.repaired,
             &preview.noted,
         )
-        .with_profiles(CmykProfile::of_engine(&preview.output_dependence));
+        .with_profiles(CmykProfile::of_engine(
+            &preview.output_dependence,
+            kept_intent(document),
+        ));
         let plates = preview.plates;
         if plates.width != region.width || plates.height != region.height {
             return Err(refused(
@@ -1230,7 +1242,7 @@ fn walk_of(document: &Document, request: &PlatesRequest) -> Option<Arc<Walk<Pain
     if !document.made().is_some_and(|made| made.lines) {
         return None;
     }
-    let key = (request.page, request.drawn.layers.clone());
+    let key = walk_key(document, request.page, &request.drawn.layers);
     let walked = walked(document, &key);
     match &request.kept {
         Some(kept) => Some(kept.walks.as_ref()?.take(key, walked)),
@@ -1238,12 +1250,19 @@ fn walk_of(document: &Document, request: &PlatesRequest) -> Option<Arc<Walk<Pain
     }
 }
 
+/// The key of the walk of `page` under `layers`: with the output for a page of lines alone.
+fn walk_key(document: &Document, page: usize, layers: &LayerChoice) -> walk::Key {
+    let lines = document.made().is_some_and(|made| made.lines);
+    let output = lines.then(|| output_key(document)).flatten();
+    (page, layers.clone(), output)
+}
+
 /// What walks the page of `key` in `document`.
 fn walked(
     document: &Document,
     key: &walk::Key,
 ) -> impl FnOnce(&Cancel) -> Result<Painted, DrawError> + Send + 'static {
-    let (document, (page, layers)) = (document.clone(), key.clone());
+    let (document, (page, layers, _)) = (document.clone(), key.clone());
     // One walk serves the drawer of lines and the tools: it tells the lines' colors and dashes too.
     let lines = document.made().is_some_and(|made| made.lines);
     move |cancel: &Cancel| {
@@ -1279,7 +1298,7 @@ fn give_own(
     tiles: &mut [Tile],
 ) -> Result<PageNotes, Failure> {
     let colors = colors(document)?;
-    let options = request_options(request, request.region, &colors.profiles, threads)?;
+    let options = request_options(document, request, request.region, &colors.profiles, threads)?;
     let engine = engine_of(document)?;
     let mut given =
         ifpdf_preview::spot_colours(engine, page, &options).map_err(Failure::of_engine)?;
@@ -1319,6 +1338,7 @@ fn give_own(
 /// The options of both engine calls of `request`, its plates in `region` and its inks' colors: they
 /// share a reading of the content only by the same ones.
 fn request_options(
+    document: &Document,
     request: &PlatesRequest,
     region: Region,
     profiles: &Profiles,
@@ -1338,7 +1358,11 @@ fn request_options(
         ImageFilter::Off => ifpdf_render::ImageFilter::Off,
     };
     options.render.icc_cmyk = match request.drawn.profiles {
-        ObjectProfiles::Used => ifpdf_render::IccCmyk::Convert,
+        // An object with the output intent's profile keeps its numbers under a given one.
+        ObjectProfiles::Used => match kept_intent(document) {
+            Some(own) => ifpdf_render::IccCmyk::listed([own]),
+            None => ifpdf_render::IccCmyk::Convert,
+        },
         ObjectProfiles::Ignored => ifpdf_render::IccCmyk::Device,
     };
     options.render.keys.force.opaque = request.drawn.opaque;

@@ -1009,9 +1009,15 @@ pub struct CmykProfile {
 }
 
 impl CmykProfile {
-    pub(crate) fn of_engine(dependence: &ifpdf_render::OutputDependence) -> Vec<CmykProfile> {
+    /// The profiles of one call's objects; `kept` ([`crate::kept_intent`]) is left out where the
+    /// whole of it was read as `DeviceCMYK`: under a given profile it converts nothing.
+    pub(crate) fn of_engine(
+        dependence: &ifpdf_render::OutputDependence,
+        kept: Option<[u8; 32]>,
+    ) -> Vec<CmykProfile> {
         (dependence.cmyk_sources.iter())
             .filter(|source| !source.equals_output)
+            .filter(|source| !(source.replaced && Some(source.sha256) == kept))
             .map(|source| CmykProfile {
                 sha256: source.sha256,
                 description: source.description.clone(),

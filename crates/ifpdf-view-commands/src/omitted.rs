@@ -5,8 +5,9 @@
 //! while Messages is open; the marks "Drawn with omissions" and "Drawn with repairs" of the page
 //! shown, its triangle, which stands for the errors and warnings about the file too, and
 //! its wrench; and the commands `omitted.show`, `omitted.list`,
-//! `omitted.others`, `omitted.rows`, `repaired.show`, `repaired.list` and `notes.show`, and
-//! `remarks.list` of the remarks about the file; and what a
+//! `omitted.others`, `omitted.rows`, `repaired.show`, `repaired.list` and `notes.show`,
+//! `remarks.list` of the remarks about the file and `messages.copy` of the open row;
+//! and what a
 //! note of the engine's leads to.
 //! Where a click on a row
 //! leads and its bold frame are `places.rs`'s.
@@ -35,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::places::{
-    self, Kept, Open, Opened, Places, REMARKS_SHOW, RemarksShowSettings, page_rect,
+    self, Kept, Open, Opened, PlaceGo, Places, REMARKS_SHOW, RemarksShowSettings, Which, page_rect,
 };
 use super::{InfoState, Session, WindowId, meter};
 use crate::arrangement::PAGE_GO;
@@ -45,8 +46,8 @@ use crate::remarks::{self, REMARKS_TITLE};
 use crate::session::thumbnails::Signs;
 use crate::view::{DrawState, View, apply, invert};
 use crate::{
-    Content, Error, Icon, Invocation, Language, Mark, Overlay, PageRect, Registrar, RunContext,
-    Shape, Space, Style, Text, TextKey,
+    Content, Error, Icon, Invocation, Language, Mark, Overlay, PageRect, PanelView, Registrar,
+    RunContext, Shape, Space, Style, Text, TextKey,
 };
 
 /// `omitted.show`: an object of a page's list shown.
@@ -66,6 +67,8 @@ pub const NOTES_SHOW: CommandId = CommandId::new("notes.show");
 pub const REPAIRED_LIST: CommandId = CommandId::new("repaired.list");
 /// `remarks.list`: the errors, warnings and notes about the file as data.
 pub const REMARKS_LIST: CommandId = CommandId::new("remarks.list");
+/// `messages.copy`: the text of the open row on the clipboard.
+pub const MESSAGES_COPY: CommandId = CommandId::new("messages.copy");
 
 /// The rows each list shows until `omitted.rows` asks for all: two items each, 50 items, as
 /// `TREE_CAP`. The frames share the bound.
@@ -236,6 +239,8 @@ pub(crate) struct Omitted {
     open: Option<(Opened, usize, Places)>,
     /// The rows kept from the click on the open row, while the window looks where it left it.
     kept: Option<Arc<Kept>>,
+    /// Whether a list of places brought the window nearer ([`Session::zoomed_in`]).
+    near: bool,
     shown: OmittedShown,
 }
 
@@ -392,6 +397,13 @@ impl Omitted {
     fn turn(&self, row: Opened) -> Option<(usize, &Places)> {
         let (open, at, places) = self.open.as_ref()?;
         (*open == row).then_some((*at, places))
+    }
+
+    /// The buttons under the row `row`, which runs `show`, where it is the open one and has a place
+    /// ([`places::buttons`]).
+    fn buttons(&self, row: Opened, show: &Invocation) -> Option<Content> {
+        let (at, places) = self.turn(row)?;
+        places::buttons(at, (&places.list, places.more), self.near, show)
     }
 }
 
@@ -737,6 +749,7 @@ impl Session {
             told,
             open,
             kept,
+            near: view.zoomed_in.is_some(),
             shown: view.omitted.clone(),
         })
     }
@@ -1110,7 +1123,7 @@ impl Session {
     }
 
     /// The rows Messages lists of both lists of the page shown, for a click on one of them to keep.
-    pub(super) fn rows_listed(&self, window: WindowId) -> (Vec<usize>, Vec<(usize, bool)>) {
+    pub(super) fn rows_listed(&self, window: WindowId) -> places::RowsListed {
         let Some(omitted) = self.omitted(window) else {
             return (Vec::new(), Vec::new());
         };
@@ -1159,18 +1172,19 @@ impl Session {
         let (row, places) = row
             .and_then(|row| Some((row, self.places(window, page, row)?)))
             .ok_or_else(|| Error::new("omitted.object").arg("page", page).arg("at", at))?;
-        self.show_row(window, page, row, &places, None, omitted_run(page, at))
+        let by = omitted_run(page, at);
+        self.show_row(window, page, row, &places, Which::Own, by)
     }
 
     /// `repaired.show`: as `omitted.show`, of the defect `at` (from 1) of a page's list: brings one
-    /// of its objects with a place, `place` or the next in turn ([`Session::show_row`]). An `at` the
+    /// of its objects with a place, `which` ([`Session::show_row`]). An `at` the
     /// list lacks, or one with no object left, is `repaired.defect`.
     fn show_repaired(
         &mut self,
         window: WindowId,
         page: Option<usize>,
         at: Option<usize>,
-        place: Option<usize>,
+        which: Which,
     ) -> Result<(), Error> {
         let Some(at) = at else {
             self.with_view(window, |view| view.omitted.open = None);
@@ -1188,19 +1202,22 @@ impl Session {
                     .arg("page", page)
                     .arg("at", at)
             })?;
-        self.show_row(window, page, row, &places, place, repaired_run(page, at))
+        self.show_row(window, page, row, &places, which, repaired_run(page, at))
     }
 
     /// `notes.show`: goes to what the note `at` (from 1) of a page is about, as `omitted.show`: to
-    /// the next of its own places, "Engine notes" unfolded so that its row is there, or to the next
-    /// of the objects of the lists above, whose row becomes the open one, so that it says where the
-    /// turn is; the first is the first in sight, else the first of all. A note the page lacks, or one
+    /// `which` of its own places, "Engine notes" unfolded so that its row is there, or to one of the
+    /// objects of the lists above, whose row becomes the open one, so that it says where the turn is
+    /// and has the buttons, which go by its own turn. The note's own row has none then, so each press
+    /// on it goes on to the next of the note's; the first
+    /// is the first in sight, else the first of all. A note the page lacks, or one
     /// with no place known now, is `notes.place`.
     fn show_note(
         &mut self,
         window: WindowId,
         page: Option<usize>,
         at: Option<usize>,
+        go: Option<PlaceGo>,
     ) -> Result<(), Error> {
         let Some(at) = at else {
             self.with_view(window, |view| view.omitted.open = None);
@@ -1219,7 +1236,8 @@ impl Session {
         match leads.to {
             To::Nowhere(_) => Err(refused()),
             To::Places(places) => {
-                self.show_row(window, page, Opened::Note(index), &places, None, by)?;
+                let which = Which::of(None, go);
+                self.show_row(window, page, Opened::Note(index), &places, which, by)?;
                 self.with_view(window, |view| view.omitted.others = true);
                 Ok(())
             }
@@ -1233,13 +1251,83 @@ impl Session {
                         let seen = |one: &(_, _, _)| here && sight.meets(Some(one.2));
                         turn.iter().position(seen).unwrap_or(0)
                     };
-                    turn.get(open.map_or_else(first, |at| (at + 1) % turn.len()))
+                    let go = go.unwrap_or(PlaceGo::Next);
+                    turn.get(open.map_or_else(first, |at| go.from(at, turn.len())))
                 });
                 let &(row, place, _) = next.ok_or_else(refused)?;
                 let places = self.places(window, page, row).ok_or_else(refused)?;
-                self.show_row(window, page, row, &places, Some(place + 1), by)
+                self.show_row(window, page, row, &places, Which::At(place + 1), by)
             }
         }
+    }
+
+    /// The number of the object the open row `open` is at, where the engine gives one.
+    fn object_in_turn(&self, window: WindowId, open: &Open) -> Option<[u32; 2]> {
+        let notes = self.page_notes(window, open.page)?;
+        match open.row {
+            Opened::Omission(at) => notes.omissions().get(at)?.object(),
+            Opened::Defect(at) => {
+                let objects = notes.defects().get(at)?.objects().iter();
+                let repairs = objects.filter_map(|&at| notes.repairs().get(at));
+                (repairs.filter(|repair| repair.bounds().is_some()))
+                    .nth(open.at)?
+                    .object()
+            }
+            Opened::Note(at) => {
+                let note = notes.notes().get(at)?;
+                // Those with a place alone.
+                let (objects, _) = notes.concerned(note);
+                match objects.is_empty() {
+                    true => note.object(),
+                    false => objects.get(open.at)?.object(),
+                }
+            }
+            Opened::Remark(_) => None,
+        }
+    }
+
+    /// What `messages.copy` copies: the open row as Messages shows it, in one line: its page, the
+    /// words of its row, the number of the object it is at where they lack it, and the text under it.
+    /// `None` where Messages shows no open row.
+    fn open_row_words(&self, window: WindowId) -> Option<Vec<Text>> {
+        let view = self.views.get(&window)?;
+        let open = view.omitted.opened(view)?;
+        let (page, show) = match open.row {
+            Opened::Omission(at) => (open.page, omitted_run(open.page, at + 1)),
+            Opened::Defect(at) => (open.page, repaired_run(open.page, at + 1)),
+            Opened::Note(at) => (open.page, note_run(open.page, at + 1)),
+            Opened::Remark(at) => {
+                let place = self.remarks(window).get(at)?.places.get(open.at)?;
+                (place.page, places::remark_run(at + 1))
+            }
+        };
+        let Content::List(rows) = crate::panels::messages(&PanelView::new(self, window)) else {
+            return None;
+        };
+        let (mut row, mut under) = (Vec::new(), Vec::new());
+        for content in &rows {
+            match content {
+                Content::Row { items, run, .. } if run.as_ref() == Some(&show) => {
+                    row.extend(items.iter().filter_map(said));
+                }
+                Content::Under { text, run } if *run == show => under.extend(said(text)),
+                _ => {}
+            }
+        }
+        if row.is_empty() && under.is_empty() {
+            return None;
+        }
+        let object = (self.object_in_turn(window, open).map(object_name))
+            .filter(|object| !row.contains(object));
+        let page = message("panel-pages-page", &[("n", page.to_string())]);
+        Some(
+            [page]
+                .into_iter()
+                .chain(row)
+                .chain(object)
+                .chain(under)
+                .collect(),
+        )
     }
 }
 
@@ -1300,6 +1388,14 @@ fn concerned_places(page: usize, notes: &PageNotes, note: &PageNote) -> Option<L
         called: Called::Kinds(kinds, one),
         to: To::Places(Places { list, more }),
     })
+}
+
+/// The words of a label or a note of a row.
+fn said(content: &Content) -> Option<Text> {
+    match content {
+        Content::Label(text) | Content::Note(text) | Content::Whole(text) => Some(text.clone()),
+        _ => None,
+    }
 }
 
 /// The place in `turn` of the open row `row` whose own turn is at `at`.
@@ -1489,6 +1585,7 @@ fn object_rows(omitted: &Omitted, rows: &[Row<'_>], out: &mut Vec<Content>) {
                     Some(omission.text()),
                     &show,
                 ));
+                out.extend(omitted.buttons(Opened::Omission(index), &show));
             }
             Row::More(id, like) => {
                 out.push(row(
@@ -1585,6 +1682,7 @@ fn repaired_rows(
         if unplaced {
             out.push(Content::Note(key("repaired-unplaced")).under(&show));
         }
+        out.extend(omitted.buttons(Opened::Defect(at), &show));
     }
     rows_button(omitted.shown.all, rows.len(), out);
 }
@@ -1664,6 +1762,7 @@ fn note_rows(omitted: &Omitted, notes: &PageNotes, leads: &[Leads], out: &mut Ve
         } else {
             text
         });
+        out.extend(go.and_then(|go| omitted.buttons(Opened::Note(index), &go)));
     }
     rows_button(omitted.shown.all, all.len(), out);
 }
@@ -1812,9 +1911,14 @@ pub struct RepairedShowSettings {
     #[serde(default)]
     pub defect: Option<usize>,
     /// The object, from 1 among those of the defect in `repaired.list` that have bounds; left out,
-    /// the next one.
+    /// the open row's current one, or of a row not open the first in the window, else the first of
+    /// all.
     #[serde(default)]
     pub place: Option<usize>,
+    /// Of the open row, the object to go on to from the current one, round; of no effect on a row not
+    /// open or with `place`.
+    #[serde(default)]
+    pub go: Option<PlaceGo>,
 }
 
 /// The settings of `notes.show`.
@@ -1827,6 +1931,11 @@ pub struct NotesShowSettings {
     /// The note, from 1 in the page's list; left out, the open row is closed.
     #[serde(default)]
     pub note: Option<usize>,
+    /// Of the open row, the object to go on to from the current one, round; left out, the current
+    /// one. A note about objects of the lists above, whose row is then the open one, goes on to the
+    /// next of them when left out.
+    #[serde(default)]
+    pub go: Option<PlaceGo>,
 }
 
 /// The settings of `omitted.others`.
@@ -2165,9 +2274,38 @@ impl Command for ListRemarks {
     }
 }
 
+/// `messages.copy`: the open row of Messages on the clipboard, one line in the language of the
+/// interface; nothing where no row is open.
+struct CopyMessage;
+
+impl Command for CopyMessage {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(MESSAGES_COPY)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+        let window = cx
+            .window()
+            .ok_or_else(|| Error::new("command.window").arg("id", MESSAGES_COPY.as_str()))?;
+        let texts = cx.texts();
+        let session = cx.session();
+        if let Some(words) = session.open_row_words(window) {
+            let language = session.language();
+            let words = words.iter().map(|text| text.words(texts, &language));
+            let line = words.collect::<Vec<_>>().join(" · ");
+            session.copy(line.lines().collect::<Vec<_>>().join(" "));
+        }
+        Ok(NoOutput {})
+    }
+}
+
 /// Registers the commands of the lists of Messages.
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(ListRemarks)?;
+    r.command(CopyMessage)?;
     r.command(OnOmitted::<OmittedShowSettings, NoOutput> {
         spec: Spec::new(OMITTED_SHOW),
         act: |s, w, of| s.show_omitted(w, of.page, of.at).map(|()| NoOutput {}),
@@ -2182,15 +2320,24 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     })?;
     r.command(OnOmitted::<RepairedShowSettings, NoOutput> {
         spec: Spec::new(REPAIRED_SHOW),
-        act: |s, w, of| (s.show_repaired(w, of.page, of.defect, of.place)).map(|()| NoOutput {}),
+        act: |s, w, of| {
+            let which = Which::of(of.place, of.go);
+            (s.show_repaired(w, of.page, of.defect, which)).map(|()| NoOutput {})
+        },
     })?;
     r.command(OnOmitted::<RemarksShowSettings, NoOutput> {
         spec: Spec::new(REMARKS_SHOW),
-        act: |s, w, of| (s.show_remark(w, of.remark, of.place)).map(|()| NoOutput {}),
+        act: |s, w, of| {
+            let which = Which::of(of.place, of.go);
+            (s.show_remark(w, of.remark, which)).map(|()| NoOutput {})
+        },
     })?;
     r.command(OnOmitted::<NotesShowSettings, NoOutput> {
         spec: Spec::new(NOTES_SHOW),
-        act: |s, w, of| s.show_note(w, of.page, of.note).map(|()| NoOutput {}),
+        act: |s, w, of| {
+            s.show_note(w, of.page, of.note, of.go)
+                .map(|()| NoOutput {})
+        },
     })?;
     r.command(OnOmitted::<OmittedPageSettings, RepairedList> {
         spec: Spec::new(REPAIRED_LIST).mcp(),

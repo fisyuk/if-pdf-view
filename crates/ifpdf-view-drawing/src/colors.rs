@@ -1,7 +1,8 @@
 //! The profiles a document's plates and picture are made by:
 //! the CMYK profile of the file's output intent
 //! ([`ifpdf_view_document::Document::intent_profile`]) where it is fit, else the engine's built-in
-//! ISO Coated v2. One set serves every document of one profile, for as long as one of them lives.
+//! ISO Coated v2. A profile an extension gives stands in the place of the file's.
+//! One set serves every document of one profile, for as long as one of them lives.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
@@ -10,7 +11,7 @@ use std::thread;
 use ifpdf_icc::{ErrorKind, Intent, Limits, Model, Options, Precalc, Profile, Transform};
 use ifpdf_preview::{ScreenLink, SpotColour, wide_profile};
 use ifpdf_render::{Error, Profiles};
-use ifpdf_view_document::{Document, IntentProfile, NotUsed};
+use ifpdf_view_document::{Document, GivenProfile, IntentProfile, NotUsed, ProfileRefused};
 
 use crate::{DrawError, Plate, Render, WideColor, preview_error, refused};
 
@@ -189,12 +190,61 @@ pub enum PictureProfile {
     Own { description: Option<String> },
     /// The built-in one, and why the file's is not used; no reason for a file that is not a PDF.
     BuiltIn(Option<NotUsed>),
+    /// The one an extension gave, by its name, and what is shown without it, `Own` or `BuiltIn`.
+    Given {
+        name: String,
+        file: Box<PictureProfile>,
+    },
+}
+
+/// The profile an extension hands over, read and with every link built, some 50 ms: for a job's
+/// thread. The links stay for as long as it is held.
+pub fn given(name: &str, bytes: Arc<[u8]>) -> Result<Arc<GivenProfile>, ProfileRefused> {
+    let given = GivenProfile::read(name, bytes)?;
+    own_colors(&given.profile).map_err(|unfit| match unfit {
+        Unfit::TooLarge => ProfileRefused::TooLarge,
+        Unfit::Damaged => ProfileRefused::Damaged,
+        Unfit::NoLink => ProfileRefused::NoConversion,
+    })?;
+    Ok(Arc::new(given))
+}
+
+/// The given profile `document` is drawn by: none with nothing given, and where the given bytes are
+/// those of the file's profile, for then nothing is replaced and all is as the file has it. What
+/// depends on a given profile asks this and never [`Document::given`].
+pub(crate) fn in_force(document: &Document) -> Option<&Arc<GivenProfile>> {
+    let given = document.given()?;
+    (given.profile.sha256 != file_sha256(document)).then_some(given)
+}
+
+/// The SHA-256 of the given profile `document` is drawn by, which [`crate::Drawn::output`] has for
+/// it; none while the file's own profile is in force.
+pub fn output_key(document: &Document) -> Option<[u8; 32]> {
+    in_force(document).map(|given| given.profile.sha256)
 }
 
 /// Builds the links of the document's picture, some 50 ms for a profile new to the process, and tells
 /// the profile: for the end of an opening, off the interface's thread. Whoever draws without it gets
 /// the same links at the first call.
 pub fn prepare(document: &Document) -> PictureProfile {
+    let file = prepare_own(document);
+    match in_force(document) {
+        Some(given) => {
+            if let Err(error) = colors(document) {
+                // Every picture says so too.
+                tracing::warn!(%error, "no links for the given profile");
+            }
+            PictureProfile::Given {
+                name: given.name.clone(),
+                file: Box::new(file),
+            }
+        }
+        None => file,
+    }
+}
+
+/// The profile of the file's own pictures, its links built.
+fn prepare_own(document: &Document) -> PictureProfile {
     let reason = match document.intent_profile() {
         None => None,
         Some(Err(reason)) => Some(reason.clone()),
@@ -204,7 +254,7 @@ pub fn prepare(document: &Document) -> PictureProfile {
                     description: own.description.clone(),
                 };
             }
-            Err(reason) => Some(reason),
+            Err(unfit) => Some(unfit.not_used()),
         },
     };
     if let Err(error) = built_in() {
@@ -216,6 +266,11 @@ pub fn prepare(document: &Document) -> PictureProfile {
 
 /// What the document's plates and picture are made by: called for every tile and swatch.
 pub(crate) fn colors(document: &Document) -> Result<Arc<Colors>, DrawError> {
+    if let Some(given) = in_force(document) {
+        // Its links were built before it was given: never the file's picture in its place.
+        return own_colors(&given.profile)
+            .map_err(|unfit| refused("draw.link", format!("the given profile: {unfit:?}")));
+    }
     match document.intent_profile().and_then(Result::ok) {
         Some(own) => own_colors(own).or_else(|_| built_in()),
         None => built_in(),
@@ -225,15 +280,32 @@ pub(crate) fn colors(document: &Document) -> Result<Arc<Colors>, DrawError> {
 /// The SHA-256 of the document's simulation profile: the one its plates are made by. A CMYK object
 /// with these very bytes keeps its numbers.
 pub fn simulation_sha256(document: &Document) -> [u8; 32] {
+    output_key(document).unwrap_or_else(|| file_sha256(document))
+}
+
+/// That of the profile the file itself has: its output intent's, or the built-in one's.
+pub fn file_sha256(document: &Document) -> [u8; 32] {
     static BUILT_IN: LazyLock<[u8; 32]> =
         LazyLock::new(|| ifpdf_view_document::sha256(built_in_profiles().bytes().output));
     own_in_use(document).map_or(*BUILT_IN, |own| own.sha256)
 }
 
+/// The SHA-256 of the output intent's profile whose objects keep their numbers under a given one,
+/// though it is not the simulation profile then: read as `DeviceCMYK`, as they are under their own.
+/// None while the file's profile is in force.
+pub fn kept_intent(document: &Document) -> Option<[u8; 32]> {
+    in_force(document)?;
+    let own = document.intent_profile().and_then(Result::ok)?;
+    Some(own.sha256)
+}
+
 /// The bytes of the document's simulation profile, for [`Document::info_for`]: which inks get
-/// nothing holds for the plates made by it and no others. A simulation profile a person chooses has
-/// to go through here, and the information is then asked again.
+/// nothing holds for the plates made by it and no others, so under another given profile the
+/// information is asked again.
 pub fn output_profile(document: &Document) -> &[u8] {
+    if let Some(given) = in_force(document) {
+        return &given.profile.bytes;
+    }
     own_in_use(document).map_or(built_in_profiles().bytes().output, |own| &own.bytes)
 }
 
@@ -297,8 +369,27 @@ fn built_in() -> Result<Arc<Colors>, DrawError> {
     built.clone()
 }
 
+/// Why a profile gives no colors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unfit {
+    TooLarge,
+    /// The engine cannot read it.
+    Damaged,
+    /// Read, it gives no link to the inks or from them.
+    NoLink,
+}
+
+impl Unfit {
+    fn not_used(self) -> NotUsed {
+        match self {
+            Unfit::TooLarge => NotUsed::TooLarge,
+            Unfit::Damaged | Unfit::NoLink => NotUsed::Damaged,
+        }
+    }
+}
+
 /// A profile's colors, or why it is not used.
-type Outcome = Result<Arc<Colors>, NotUsed>;
+type Outcome = Result<Arc<Colors>, Unfit>;
 
 /// A profile in use, by its bytes' SHA-256.
 struct Entry {
@@ -352,11 +443,12 @@ fn build(own: &Arc<[u8]>) -> Outcome {
             .name("profile check".into())
             .spawn_scoped(scope, || check(own));
         let colors = Colors::new(profiles).map_err(|error| match error {
-            Error::Limit { .. } => NotUsed::TooLarge,
-            _ => NotUsed::Damaged,
+            Error::Limit { .. } => Unfit::TooLarge,
+            // One the engine cannot read `check` has told.
+            _ => Unfit::NoLink,
         });
         let checked = match check {
-            Ok(check) => check.join().unwrap_or(Err(NotUsed::Damaged)),
+            Ok(check) => check.join().unwrap_or(Err(Unfit::Damaged)),
             // The system gives no thread.
             Err(_) => self::check(own),
         };
@@ -370,14 +462,16 @@ fn build(own: &Arc<[u8]>) -> Outcome {
 /// picture's own links are of one intent and one way alone; without a table of the others the engine
 /// leaves the converted objects out of the page and draws the rest.
 /// Nothing is sampled, so it costs a third of a link.
-fn check(own: &[u8]) -> Result<(), NotUsed> {
-    let refused = |error: ifpdf_icc::Error| {
-        tracing::info!(%error, "the output intent's profile is not used");
+fn check(own: &[u8]) -> Result<(), Unfit> {
+    let unfit = |error: ifpdf_icc::Error, unfit: Unfit| {
+        tracing::info!(%error, "a profile is not used");
         match error.kind {
-            ErrorKind::Limit => NotUsed::TooLarge,
-            _ => NotUsed::Damaged,
+            ErrorKind::Limit => Unfit::TooLarge,
+            _ => unfit,
         }
     };
+    let refused = |error| unfit(error, Unfit::Damaged);
+    let unlinked = |error| unfit(error, Unfit::NoLink);
     let limits = Limits::default();
     let own = Profile::from_bytes(own, &limits).map_err(refused)?;
     let rgb = Profile::from_bytes(built_in_profiles().bytes().rgb, &limits).map_err(refused)?;
@@ -392,8 +486,8 @@ fn check(own: &[u8]) -> Result<(), NotUsed> {
             black_point_compensation: true,
             precalc: Precalc::Off,
         };
-        Transform::new(&own, Model::Cmyk, &rgb, Model::Rgb, &options, &limits).map_err(refused)?;
-        Transform::new(&rgb, Model::Rgb, &own, Model::Cmyk, &options, &limits).map_err(refused)?;
+        Transform::new(&own, Model::Cmyk, &rgb, Model::Rgb, &options, &limits).map_err(unlinked)?;
+        Transform::new(&rgb, Model::Rgb, &own, Model::Cmyk, &options, &limits).map_err(unlinked)?;
     }
     Ok(())
 }
@@ -402,7 +496,9 @@ fn check(own: &[u8]) -> Result<(), NotUsed> {
 mod tests {
     use ifpdf_host::Cancel;
     use ifpdf_view_document::testing::{
-        black_points_pdf, cmyk_profile, converted_pdf, fields_pdf, pale_cmyk_profile, printed_pdf,
+        Embedded, black_points_pdf, cmyk_profile, converted_pdf, fields_for_pdf, fields_pdf,
+        icc_stream, intents_page_pdf, pale_cmyk_profile, printed_pdf, profile_of, profile_of_black,
+        stream,
     };
 
     use super::*;
@@ -422,6 +518,15 @@ mod tests {
 
     /// The same drawn as `drawn` says.
     fn drawn_as(document: &Document, width: u32, drawn: Drawn) -> Tile {
+        noted_as(document, width, drawn).0
+    }
+
+    /// With the page's notes; `drawn` gets the document's output.
+    fn noted_as(document: &Document, width: u32, drawn: Drawn) -> (Tile, crate::PageNotes) {
+        let drawn = Drawn {
+            output: output_key(document),
+            ..drawn
+        };
         let request = PlatesRequest {
             page: 1,
             ppi: 72,
@@ -439,10 +544,9 @@ mod tests {
             ceiling: 4,
             rough: false,
         };
-        EngineRender
-            .plates(document, &request)
-            .expect("the plates")
-            .remove(0)
+        let (mut tiles, notes) =
+            (EngineRender.plates_noted(document, &request)).expect("the plates");
+        (tiles.remove(0), notes)
     }
 
     /// The page's one tile and its picture in all its inks.
@@ -597,6 +701,136 @@ mod tests {
         );
         let [_, rgb] = process(&drawn(&document).0);
         assert_ne!(rgb, [0; 4], "the RGB object is inked");
+    }
+
+    fn given_of(profile: &[u8]) -> Arc<GivenProfile> {
+        given("Given", Arc::from(profile)).expect("the profile is taken")
+    }
+
+
+
+
+    #[test]
+    fn a_given_profile_is_the_files_own() {
+        let [own, given, third] = [
+            cmyk_profile("As if, the file's"),
+            pale_cmyk_profile("As if, the given"),
+            profile_of_black("As if, a third", 0.5),
+        ];
+        // The image lies in the sixth of seven fields, under a spot of 0 % that overprints it.
+        let image = "q 29 0 0 100 142.5 0 cm /Im Do Q /Over gs /S cs 0 scn";
+        let page = |intent: Option<&[u8]>| {
+            let pdf = fields_for_pdf(
+                intent,
+                &[(&third, "")],
+                &[
+                    &["0.2 0.4 0.6 0.1 k"],
+                    &["/S cs 0.7 scn"],
+                    &["0.2 0.5 0.8 rg"],
+                    &["/L cs 60 -40 30 sc"],
+                    &["/G cs 0.4 sc"],
+                    &[image],
+                    &["/P0 cs 0.2 0.4 0.6 0.1 sc"],
+                ],
+            );
+            Document::open(pdf).expect("the file opens")
+        };
+        let wanted = drawn(&page(Some(&given)));
+        let given = given_of(&given);
+        let screen = profile_of("Screen", b"RGB ");
+        for (what, intent) in [
+            ("no intent", None),
+            ("an RGB one", Some(&screen)),
+            ("a CMYK one", Some(&own)),
+        ] {
+            let file = page(intent.map(Vec::as_slice));
+            assert_ne!(drawn(&file).0.plates, wanted.0.plates, "{what}: the file's");
+            let under = drawn(&file.under(Some(given.clone())));
+            assert_eq!(under.0.plates, wanted.0.plates, "{what}");
+            assert!(under.1 == wanted.1, "{what}: the picture");
+        }
+    }
+
+    /// Check 2: the objects tagged with a CMYK profile under a given one. Defects: an object of the
+    /// file's own printing condition converted; a branch that asks whether a profile is given and not
+    /// whether it is in force, whose tiles would lie under the file's own key.
+    #[test]
+    fn tagged_objects_under_a_given_profile() {
+        let [own, given, third] = [
+            cmyk_profile("Tagged, the file's"),
+            pale_cmyk_profile("Tagged, the given"),
+            profile_of_black("Tagged, a third", 0.5),
+        ];
+        let paints =
+            ["/P0 cs", "/P1 cs", "/P2 cs"].map(|space| format!("{space} 0.9 0.9 0.7 0.4 sc"));
+        let fields = [
+            &[paints[0].as_str()][..],
+            &[&paints[1]],
+            &[&paints[2]],
+            &["0.9 0.9 0.7 0.4 k"],
+        ];
+        let profiles = [
+            (own.as_slice(), ""),
+            (given.as_slice(), ""),
+            (third.as_slice(), ""),
+        ];
+        let file = Document::open(fields_for_pdf(Some(&own), &profiles, &fields));
+        let file = file.expect("the file opens").under(Some(given_of(&given)));
+        let conversion = Conversion::new(&file, &third).expect("a conversion");
+        let converted = conversion.convert([230, 230, 179, 102]).expect("numbers");
+        for profiles in [ObjectProfiles::Used, ObjectProfiles::Ignored] {
+            let (tile, notes) = noted_as(
+                &file,
+                200,
+                Drawn {
+                    profiles,
+                    ..Drawn::default()
+                },
+            );
+            let [of_own, of_given, of_third, plain] = process(&tile);
+            assert_eq!([of_own, of_given], [plain; 2], "{profiles:?}");
+            let wanted = match profiles {
+                ObjectProfiles::Used => converted,
+                ObjectProfiles::Ignored => plain,
+            };
+            let near = of_third.iter().zip(wanted).all(|(a, b)| a.abs_diff(b) <= 1);
+            assert!(near, "{profiles:?}: {of_third:?} drawn, {wanted:?} told");
+            let named: Vec<_> = notes.profiles().iter().map(|of| of.sha256).collect();
+            assert_eq!(named, [ifpdf_view_document::sha256(&third)], "{profiles:?}");
+        }
+        assert_ne!(converted, [230, 230, 179, 102]);
+
+        // The very profile of the file, on an object the listed mode draws otherwise: in a group of
+        // another ICC-based CMYK space the engine gives overprint mode 1 to DeviceCMYK alone.
+        let group = "/Type /XObject /Subtype /Form /BBox [0 0 200 100] /Resources << /ColorSpace \
+                     << /P0 [/ICCBased 5 0 R] >> /ExtGState << /Over << /op true /OPM 1 >> >> >> \
+                     /Group << /S /Transparency /I true /CS [/ICCBased 7 0 R] >>";
+        let content = "1 0 0 0 k 0 0 200 100 re f /Over gs /P0 cs 0 0.5 0 0 sc 0 0 200 100 re f";
+        let file = Document::open(intents_page_pdf(
+            &[("GTS_PDFX", "Custom", Embedded::Profile(own.clone()))],
+            "<< /XObject << /F 6 0 R >> /ExtGState << /H << /ca 0.5 >> >> >>",
+            "/H gs /F Do",
+            vec![
+                icc_stream(&own),
+                stream(group, content.as_bytes()),
+                icc_stream(&third),
+            ],
+        ));
+        let file = file.expect("the file opens");
+        let same = file.under(Some(given_of(&own)));
+        assert_eq!(output_key(&same), None);
+        assert_eq!(tile_of(&same, 200), tile_of(&file, 200));
+        assert_eq!(prepare(&same), prepare(&file));
+    }
+
+    /// Check 3, the reason only the links tell.
+    #[test]
+    fn a_given_profile_without_its_way_into_the_inks_is_refused() {
+        let mut profile = cmyk_profile("One way");
+        let tag = profile.windows(4).position(|name| name == b"B2A0");
+        profile[tag.expect("the tag")..][..4].copy_from_slice(b"none");
+        let refused = given("One way", Arc::from(profile)).err();
+        assert_eq!(refused, Some(ProfileRefused::NoConversion));
     }
 
     /// the documents of one profile share one set, which lives as long as one of them and no

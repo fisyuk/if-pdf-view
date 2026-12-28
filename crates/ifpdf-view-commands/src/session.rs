@@ -27,7 +27,7 @@ use ifpdf_view_document::{
 use ifpdf_view_drawing::{
     CUT_PAGE_BYTES, DrawError, FREED_AT_ONCE, FoundBeside, InkKind, KEPT_BYTES, Kept, KeptCounts,
     OVERVIEW, PictureProfile, Render, ShownInks, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage,
-    overview,
+    output_key, overview,
 };
 use ifpdf_view_host::disk::DiskHost;
 use ifpdf_view_host::watch::Look;
@@ -166,6 +166,8 @@ pub(crate) mod schedule;
 pub(crate) mod search;
 #[path = "settings.rs"]
 pub(crate) mod settings;
+#[path = "simulation.rs"]
+pub(crate) mod simulation;
 #[path = "smoothing.rs"]
 pub(crate) mod smoothing;
 #[path = "sums.rs"]
@@ -334,6 +336,11 @@ struct Open {
     profiles: object_profiles::Known,
     /// The walk of its pages for the warnings of its colors, while pages are left to walk.
     walking: Option<Walking>,
+    /// A walk of its pages was begun, or found none to walk: it is made once, for which colors and
+    /// profiles stand where does not depend on the simulation profile.
+    walk_made: bool,
+    /// What the walk told, once it ended.
+    walked: Option<Arc<ColorFacts>>,
 }
 
 /// The walk of a document's pages.
@@ -347,6 +354,8 @@ struct Walking {
 /// The walk in flight, the session's one.
 struct WalkJob {
     document: DocumentId,
+    /// The [`output_key`] it reads the profiles it finds by.
+    output: Option<[u8; 32]>,
     handle: JobHandle,
     log: JobLog,
     stop: Arc<WalkStop>,
@@ -370,14 +379,17 @@ impl Open {
     }
 
     /// Takes the document's information, `info`, with the profiles read by it, and tells whether
-    /// pages are to be walked for the warnings.
+    /// pages are to be walked for the warnings: once, whatever the simulation profile is after.
     fn take_info(
         &mut self,
         info: &ifpdf_view_document::FileInfo,
-        profiles: Vec<object_profiles::Read>,
+        profiles: object_profiles::Gathered,
     ) -> bool {
-        self.warn_of_colors(info, None);
+        self.warn_of_colors(info);
         self.profiles.set_read(profiles);
+        if std::mem::replace(&mut self.walk_made, true) {
+            return false;
+        }
         // Made by the job that read the information.
         let walk = self.document.color_walk(info);
         self.walking = walk
@@ -390,22 +402,20 @@ impl Open {
         self.walking.is_some()
     }
 
-    /// Puts View's own warnings by the document's information, `info`, and by the walk of its pages
-    /// among its remarks. A made PDF has none: its colors are its maker's, and no other program will
-    /// convert it.
-    fn warn_of_colors(
-        &mut self,
-        info: &ifpdf_view_document::FileInfo,
-        walked: Option<&ColorFacts>,
-    ) {
+    /// Puts View's own warnings by the document's information, `info`, and by the walk of its pages,
+    /// once that has ended, among its remarks. A made PDF has none: its colors are its maker's, and
+    /// no other program will convert it.
+    fn warn_of_colors(&mut self, info: &ifpdf_view_document::FileInfo) {
         if self.document.made().is_some() {
             return;
         }
         let own = match &self.picture {
             PictureProfile::Own { .. } => self.document.intent_profile().and_then(Result::ok),
-            PictureProfile::BuiltIn(_) => None,
+            // Under a given profile no output intent's is used.
+            PictureProfile::BuiltIn(_) | PictureProfile::Given { .. } => None,
         };
-        if let Some(colors) = info.print_colors(own.map(|own| &own.sha256), walked) {
+        let used = own.map(|own| &own.sha256);
+        if let Some(colors) = info.print_colors(used, self.walked.as_deref()) {
             let pages = self.document.page_count();
             self.remarks = crate::remarks::of_colors(&colors, &self.picture, pages);
         }
@@ -415,14 +425,23 @@ impl Open {
 /// What the gathering of a document's information gives.
 type GatheredInfo = (
     Arc<ifpdf_view_document::FileInfo>,
-    Vec<object_profiles::Read>,
+    object_profiles::Gathered,
 );
+
+/// The one gathering spawned.
+struct InfoJob {
+    document: DocumentId,
+    /// The [`output_key`] it gathers by: which inks get nothing depends on it.
+    output: Option<[u8; 32]>,
+    handle: JobHandle,
+    log: JobLog,
+}
 
 /// The information gathered before its version is shown ([`Way::Version`]), with the profiles read
 /// by it.
 pub(crate) struct Arrived {
     pub state: InfoState,
-    pub profiles: Vec<object_profiles::Read>,
+    pub profiles: object_profiles::Gathered,
 }
 
 /// Where an opening looks for the disk cache next to its file.
@@ -763,9 +782,8 @@ pub struct Session {
     /// What the guests are answered of the press and of the file information, made once.
     pub(crate) shared: crate::guest::Shared,
     /// The documents waiting for their gathering, in the order they opened.
-    info_queue: VecDeque<(DocumentId, Document)>,
-    /// The one gathering spawned: its document and its job.
-    info_job: Option<(DocumentId, JobHandle, JobLog)>,
+    info_queue: VecDeque<DocumentId>,
+    info_job: Option<InfoJob>,
     /// The documents with pages left to walk for the warnings of their colors, in the order of their
     /// information, but for the one being walked ([`Walking`]).
     walk_queue: VecDeque<DocumentId>,
@@ -779,6 +797,8 @@ pub struct Session {
     overview_jobs: HashMap<WindowId, OverviewJob>,
     /// The changes of the area shown, in flight ([`area`]).
     area_jobs: HashMap<WindowId, area::AreaJob>,
+    /// The profiles given for a window's document that are being read ([`simulation`]).
+    gifts: HashMap<WindowId, simulation::GiftJob>,
     /// How a pass's cells go to engine calls.
     call_rule: CallRule,
     /// Whether a first picture is asked rough ([`ROUGH_FIRST`]); off only in tests of the exact
@@ -979,6 +999,7 @@ impl Session {
             die_jobs: Vec::new(),
             overview_jobs: HashMap::new(),
             area_jobs: HashMap::new(),
+            gifts: HashMap::new(),
             call_rule: CallRule::default(),
             rough: ROUGH_FIRST,
             strips: ifpdf_view_drawing::work::STRIPS,
@@ -2419,6 +2440,7 @@ impl Session {
         self.running.retain(|job| job.window != id);
         self.overview_jobs.remove(&id);
         self.end_area(id);
+        self.end_gift(id);
         self.release_map(id);
         self.measuring.remove(&id);
         let removed_view = self.views.remove(&id);
@@ -2500,6 +2522,7 @@ impl Session {
             || !self.die_jobs.is_empty()
             || !self.overview_jobs.is_empty()
             || !self.area_jobs.is_empty()
+            || !self.gifts.is_empty()
             || self.thumbnailing.runs()
             || self.curve.busy()
             || self.key_files.busy()
@@ -3261,6 +3284,7 @@ impl Session {
         self.hand_over(jobs);
         changed |= self.poll_files(jobs);
         changed |= self.poll_areas(jobs);
+        changed |= self.poll_gifts(jobs);
         changed |= self.poll_reopening();
         changed |= self.poll_curve();
         changed |= self.poll_key_files();
@@ -3502,13 +3526,14 @@ impl Session {
     /// panic; a forgotten document's result is dropped. The next queued gathering starts only
     /// after this.
     fn apply_info(&mut self) -> bool {
-        let Some((id, handle, log)) = self.info_job.take() else {
+        let Some(job) = self.info_job.take() else {
             return false;
         };
-        let Some(result) = handle.try_result() else {
-            self.info_job = Some((id, handle, log));
+        let Some(result) = job.handle.try_result() else {
+            self.info_job = Some(job);
             return false;
         };
+        let (id, output) = (job.document, job.output);
         let outcome = match &result {
             Ok(_) => "finished",
             Err(JobError::Stopped) => "stopped",
@@ -3519,22 +3544,32 @@ impl Session {
         let call = CallLog {
             inks: gathered.and_then(|(info, _)| Some(info.inks().ok()?.len())),
             layers: gathered.and_then(|(info, _)| Some(info.layers().ok()?.items.len())),
-            ..CallLog::ran(&handle, outcome).unwrap_or_default()
+            ..CallLog::ran(&job.handle, outcome).unwrap_or_default()
         };
         self.job_ended(
             None,
             "info",
-            &log,
+            &job.log,
             (outcome, None),
             Some(&call),
             std::time::Instant::now(),
         );
-        let Some(state) = self.info.get_mut(&id) else {
+        let present = self
+            .documents
+            .get(&id)
+            .map(|open| output_key(&open.document));
+        let (Some(state), Some(present)) = (self.info.get_mut(&id), present) else {
             drop(result);
             self.drop_and_reclaim((), false);
             return false;
         };
-        let mut profiles = Vec::new();
+        if matches!(result, Err(JobError::Stopped)) || output != present {
+            // Stopped is that of a forgotten document or of another profile; read again if the
+            // document is here. What there is of it stays.
+            self.ask_information(id);
+            return false;
+        }
+        let mut profiles = object_profiles::Gathered::none(output);
         *state = match result {
             Ok(value) => match value.downcast::<GatheredInfo>() {
                 Ok(gathered) => {
@@ -3544,20 +3579,10 @@ impl Session {
                 }
                 Err(_) => InfoState::Failed(not_the_information()),
             },
-            Err(JobError::Stopped) => {
-                // Only a forgotten document's gathering is stopped; read again if it is not.
-                if let Some(open) = self.documents.get(&id) {
-                    self.info_queue.push_front((id, open.document.clone()));
-                }
-                return false;
-            }
             Err(error) => InfoState::Failed(not_gathered(&error)),
         };
-        if let (InfoState::Ready(info), Some(open)) = (&*state, self.documents.get_mut(&id))
-            && open.take_info(info, profiles)
-        {
-            self.walk_queue.push_back(id);
-        }
+        let state = state.clone();
+        self.know(id, &state, profiles);
         self.hear_profiles(true);
         let windows: Vec<WindowId> = self
             .views
@@ -3572,19 +3597,79 @@ impl Session {
         true
     }
 
+    /// The document `id` takes what `state`, its information, tells, with the profiles read by it.
+    fn know(&mut self, id: DocumentId, state: &InfoState, profiles: object_profiles::Gathered) {
+        let Some(open) = self.documents.get_mut(&id) else {
+            return;
+        };
+        let walks = match state {
+            InfoState::Ready(info) => open.take_info(info, profiles),
+            InfoState::Reading | InfoState::Failed(_) => {
+                open.profiles.set_read(profiles);
+                false
+            }
+        };
+        if walks {
+            self.walk_queue.push_back(id);
+        }
+    }
+
+    /// Queues the gathering of the information of the document `id` where none is there, or what is
+    /// there was read by another simulation profile than its present one, and none is on its way. One
+    /// in flight by another profile is stopped. What is there stays shown meanwhile.
+    fn ask_information(&mut self, id: DocumentId) {
+        let Some(output) = self.stale_information(id) else {
+            return;
+        };
+        if let Some(job) = (self.info_job.as_mut()).filter(|job| job.document == id) {
+            if job.output == output && !job.handle.stopper().is_stopped() {
+                return;
+            }
+            job.handle.stop();
+        }
+        if !self.info_queue.contains(&id) {
+            self.info_queue.push_back(id);
+        }
+    }
+
+    /// The [`output_key`] the information of the document `id` is to be gathered by; none where what
+    /// is there was read by it, and for a document no view shows.
+    fn stale_information(&self, id: DocumentId) -> Option<Option<[u8; 32]>> {
+        let open = self.documents.get(&id)?;
+        let output = output_key(&open.document);
+        let there = matches!(
+            self.info.get(&id),
+            Some(InfoState::Ready(_) | InfoState::Failed(_))
+        );
+        (!there || !open.profiles.read_by(output)).then_some(output)
+    }
+
     /// Spawns the gathering of the first queued document while none runs: at most one worker
-    /// gathers, the others stay free for pictures.
+    /// gathers, the others stay free for pictures. The document is taken as it is seen now.
     fn start_info(&mut self, jobs: &Jobs) {
         if self.info_job.is_some() {
             return;
         }
-        if let Some((id, document)) = self.info_queue.pop_front() {
+        while let Some(id) = self.info_queue.pop_front() {
+            // A profile given and taken back meanwhile left all as it was.
+            let (Some(output), Some(open)) = (self.stale_information(id), self.documents.get(&id))
+            else {
+                continue;
+            };
+            let (document, facts) = (open.document.clone(), open.walked.clone());
             let render = Arc::clone(&self.render);
             let handle = jobs.spawn(Job::new(move |stop| {
-                Ok(Box::new(gathered(render.as_ref(), &document, stop)?))
+                let gathered = gathered(render.as_ref(), &document, facts.as_deref(), stop)?;
+                Ok(Box::new(gathered))
             }));
             let log = self.job_spawned(None, "info", Vec::new());
-            self.info_job = Some((id, handle, log));
+            self.info_job = Some(InfoJob {
+                document: id,
+                output,
+                handle,
+                log,
+            });
+            return;
         }
     }
 
@@ -3655,6 +3740,7 @@ impl Session {
             };
             let (walk, done) = (Arc::clone(&walking.walk), Arc::clone(&walking.done));
             let document = walking.document.clone();
+            let output = output_key(&document);
             let stop = Arc::new(WalkStop::default());
             let (render, flag) = (Arc::clone(&self.render), Arc::clone(&stop));
             let handle = jobs.spawn(Job::new(move |ended| {
@@ -3672,6 +3758,7 @@ impl Session {
             let log = self.job_spawned(None, "walk", Vec::new());
             self.walk_job = Some(WalkJob {
                 document: id,
+                output,
                 handle,
                 log,
                 stop,
@@ -3717,7 +3804,9 @@ impl Session {
             }
             return false;
         };
-        let Some((facts, profiles)) = walked.facts else {
+        // The profiles of one begun under another simulation profile are read again; its pages stand.
+        let present = job.output == output_key(&open.document);
+        let Some((facts, profiles)) = walked.facts.filter(|_| present) else {
             if let Some(walking) = &mut open.walking {
                 Arc::make_mut(&mut walking.done).extend(walked.pages);
             }
@@ -3725,10 +3814,11 @@ impl Session {
             return false;
         };
         open.walking = None;
+        open.walked = Some(Arc::new(facts));
         if let Some(InfoState::Ready(info)) = self.info.get(&id) {
-            open.warn_of_colors(info, Some(&facts));
+            open.warn_of_colors(info);
         }
-        open.profiles.set_walked(profiles);
+        open.profiles.set_walked(profiles, job.output);
         true
     }
 
@@ -3953,7 +4043,12 @@ impl Session {
     }
 
     /// The whole of [`Session::install`] but the news of the links.
-    fn put_in(&mut self, window: WindowId, opened: Opened, source: Source, way: Way) -> bool {
+    fn put_in(&mut self, window: WindowId, mut opened: Opened, source: Source, way: Way) -> bool {
+        // First of all: nothing is asked of the document under another profile. A file the person
+        // opens has its own.
+        let gift = self.gift_for(window, &way);
+        opened.seen_through(gift.as_ref());
+        let output = output_key(&opened.document);
         // The old document may be at work: drawn, read, searched.
         self.stop_search(window);
         self.stop_searches();
@@ -4030,6 +4125,8 @@ impl Session {
             }
             path
         });
+        let mut profiles = object_profiles::Known::default();
+        profiles.under(&opened.document);
         self.documents.insert(
             id,
             Open {
@@ -4055,8 +4152,10 @@ impl Session {
                 sides: thumbnails::Sides::default(),
                 came: std::time::Instant::now(),
                 small: thumbnails::Small::default(),
-                profiles: object_profiles::Known::default(),
+                profiles,
                 walking: None,
+                walk_made: false,
+                walked: None,
                 source,
                 handle: opened.handle.clone(),
                 no_whole: opened.no_whole,
@@ -4078,18 +4177,11 @@ impl Session {
             None if self.info.contains_key(&id) => {}
             Some(Arrived { state, profiles }) => {
                 // Arrived with the version, not by the job of the information: the same warnings.
-                if let (InfoState::Ready(info), Some(open)) = (&state, self.documents.get_mut(&id))
-                    && open.take_info(info, profiles)
-                {
-                    self.walk_queue.push_back(id);
-                }
+                self.know(id, &state, profiles);
                 self.info.insert(id, state);
             }
             None => {
                 self.info.insert(id, InfoState::Reading);
-                if let Some(open) = self.documents.get(&id) {
-                    self.info_queue.push_back((id, open.document.clone()));
-                }
             }
         }
         self.host_queue.push((window, id, opened.handle.clone()));
@@ -4125,6 +4217,8 @@ impl Session {
                 smoothing: view.smoothing,
                 boxes_shown: view.boxes_shown,
                 whole_media: view.whole_media,
+                given: gift,
+                output,
                 mode: view.mode,
                 check: view.check,
                 repeat: view.repeat,
@@ -4206,6 +4300,9 @@ impl Session {
             }
         }
         self.drop_unused_with(old_view);
+        // What came with the document, or was carried over, may be of a profile taken back or given
+        // since.
+        self.ask_information(id);
         self.refresh_inks(window);
         if reloads || turned {
             // The information may be there already: the first picture is drawn by it, and the
@@ -4727,16 +4824,14 @@ impl Session {
         self.info.retain(|id, _| shown.contains(id));
         self.comments.drop_unused(&shown);
         self.shared.drop_unused(&shown);
-        self.info_queue.retain(|(id, _)| shown.contains(id));
+        self.info_queue.retain(|id| shown.contains(id));
         self.walk_queue.retain(|id| shown.contains(id));
         if let Some(job) = (self.walk_job.as_ref()).filter(|job| !shown.contains(&job.document)) {
             job.handle.stop();
         }
         self.timing.forget_documents(&shown);
-        if let Some((id, handle, _)) = &mut self.info_job
-            && !shown.contains(id)
-        {
-            handle.stop();
+        if let Some(job) = (self.info_job.as_ref()).filter(|job| !shown.contains(&job.document)) {
+            job.handle.stop();
         }
         self.thumbnailing.stop_readings(&shown);
         let had_work = !removed_docs.is_empty()
@@ -5517,10 +5612,12 @@ fn parse_file(
 }
 
 /// The information of `document`. A forgotten document's job is stopped (`drop_unused`): the engine
-/// ends the gathering at its next poll, and a set stop drops whatever the call gave.
+/// ends the gathering at its next poll, and a set stop drops whatever the call gave. `walked`: what
+/// the walk of its pages told, if that has ended, whose profiles are read by the same document.
 fn gathered(
     render: &dyn Render,
     document: &Document,
+    walked: Option<&ColorFacts>,
     stop: &JobStop,
 ) -> Result<GatheredInfo, JobError> {
     let cancel = Cancel::new();
@@ -5537,9 +5634,17 @@ fn gathered(
             tracing::debug!(code = %note.code, page = ?note.page, "{}", note.text);
         }
     }
-    let profiles = object_profiles::read(document, &info, || stop.is_stopped());
+    let read = object_profiles::read(document, &info, || stop.is_stopped());
     // Kept in the document: which pages are to be walked is asked on the interface's thread.
-    let _ = document.color_walk(&info);
+    let walk = document.color_walk(&info);
+    let walked = (walked.zip(walk)).and_then(|(facts, walk)| {
+        object_profiles::walked(document, &walk, facts, || stop.is_stopped())
+    });
+    let profiles = object_profiles::Gathered {
+        output: output_key(document),
+        read,
+        walked,
+    };
     if stop.is_stopped() {
         return Err(JobError::Stopped);
     }
@@ -5594,6 +5699,7 @@ fn opened(
         return Err(JobError::Stopped);
     }
     let (document, no_whole) = area::drawn(document, shows.whole);
+    let document = document.under(shows.given);
     if stop.is_stopped() {
         return Err(JobError::Stopped);
     }

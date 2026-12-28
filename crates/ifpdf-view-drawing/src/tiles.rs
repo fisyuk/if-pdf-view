@@ -136,8 +136,8 @@ impl Default for LineWeight {
     }
 }
 
-/// How a page is drawn: its layers, the filter of its images, the profiles of its CMYK objects and
-/// the weight of its lines. Part of every tile's key.
+/// How a page is drawn: its layers, the filter of its images, the profiles of its CMYK objects,
+/// the weight of its lines and the given profile it is drawn by. Part of every tile's key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Drawn {
     pub layers: LayerChoice,
@@ -152,6 +152,9 @@ pub struct Drawn {
     pub comments: bool,
     /// Read on a page of lines alone; the default on any other.
     pub lines: LineWeight,
+    /// The SHA-256 of the given profile the document is drawn by: [`crate::output_key`] of it, and
+    /// a request with another is refused. None while the file's own profile is in force.
+    pub output: Option<[u8; 32]>,
 }
 
 impl Drawn {
@@ -159,16 +162,18 @@ impl Drawn {
     /// ([`LayerChoice::options`]), so every tile kept on disk stays good. Each of
     /// [`ImageFilter::Off`], [`ObjectProfiles::Ignored`], `opaque` and `comments`, in this order,
     /// makes of it the first 8 bytes, big-endian, of SHA-256 over that value as 8 bytes big-endian,
-    /// then its letter: `I`, `P`, `O`, `C`. Last, a weight of lines that is not the default adds `W` and its
-    /// number as a byte in the same way. Stable across processes.
+    /// then its letter: `I`, `P`, `O`, `C`. Then a weight of lines that is not the default adds `W` and its
+    /// number as a byte in the same way, and last an `output` adds `G` and its 32 bytes. Stable across processes.
     pub fn options(&self) -> u64 {
         let weight = [b'W', self.lines.0];
-        let letters: [(bool, &[u8]); 5] = [
+        let output = [b"G".as_slice(), &self.output.unwrap_or_default()].concat();
+        let letters: [(bool, &[u8]); 6] = [
             (self.images == ImageFilter::Off, b"I"),
             (self.profiles == ObjectProfiles::Ignored, b"P"),
             (self.opaque, b"O"),
             (self.comments, b"C"),
             (self.lines != LineWeight::default(), &weight),
+            (self.output.is_some(), &output),
         ];
         (letters.into_iter().filter(|(set, _)| *set)).fold(
             self.layers.options(),
@@ -2296,6 +2301,7 @@ pub(crate) mod tests {
                         opaque,
                         comments,
                         lines: LineWeight::new(pixels),
+                        output: None,
                     };
                     seen.push(drawn(1).options());
                     thick.extend([2, 8].map(|pixels| drawn(pixels).options()));
@@ -2312,6 +2318,49 @@ pub(crate) mod tests {
             seen.sort_unstable();
             seen.dedup();
             assert_eq!(seen.len(), 24, "{layers:?}: a key for each");
+
+            let output = |output| {
+                let drawn = Drawn {
+                    layers: layers.clone(),
+                    output,
+                    ..Drawn::default()
+                };
+                drawn.options()
+            };
+            assert_eq!(output(None), layers.options());
+            seen.extend([output(Some([1; 32])), output(Some([2; 32]))]);
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), 26, "{layers:?}: a key for each profile");
+        }
+    }
+
+
+
+    #[test]
+    fn a_request_has_the_output_of_its_document() {
+        use ifpdf_view_document::testing::{pale_cmyk_profile, printed_pdf};
+        let file = Document::open(printed_pdf(None)).expect("the file opens");
+        let given = crate::given("Given", pale_cmyk_profile("The guard").into());
+        let under = file.under(Some(given.expect("the profile is taken")));
+        let of = crate::output_key(&under);
+        assert!(of.is_some());
+        for (what, document, output, taken) in [
+            ("the file's", &file, None, true),
+            ("the given one's", &under, of, true),
+            ("forgotten", &under, None, false),
+            ("left from the given one", &file, of, false),
+        ] {
+            let mut request = need(0, 0, 1, 1);
+            request.region = Region {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 100,
+            };
+            request.drawn.output = output;
+            let drawn = crate::EngineRender.plates(document, &request);
+            assert_eq!(drawn.is_ok(), taken, "{what}: {:?}", drawn.err());
         }
     }
 

@@ -841,6 +841,11 @@ mod tests {
 
     /// The tile `region` of such a page asked alone, its lines at `lines`.
     fn drawn_in(pdf: Vec<u8>, region: Region, lines: LineWeight) -> (Tile, Kept) {
+        tile_in(&of_lines(pdf), region, lines)
+    }
+
+    /// The document of such a page.
+    fn of_lines(pdf: Vec<u8>) -> Document {
         let made = ifpdf_view_document::MadeOf {
             id: String::from("test.fills"),
             format: String::from("Fills"),
@@ -850,8 +855,7 @@ mod tests {
             time: std::time::Duration::ZERO,
             lines: true,
         };
-        let document = Document::open_made(pdf, made).expect("the page opens");
-        tile_in(&document, region, lines)
+        Document::open_made(pdf, made).expect("the page opens")
     }
 
     /// The page of `document` in one tile, one sample to a pixel.
@@ -862,19 +866,61 @@ mod tests {
     /// The tile `region` of `document` asked alone, its lines at `lines`.
     fn tile_in(document: &Document, region: Region, lines: LineWeight) -> (Tile, Kept) {
         let kept = Kept::with_cut_pages(document, crate::KEPT_BYTES, crate::CUT_PAGE_BYTES);
+        (tile_kept(document, region, lines, &kept), kept)
+    }
+
+    /// [`tile_in`] with the store `kept` of the document.
+    fn tile_kept(document: &Document, region: Region, lines: LineWeight, kept: &Kept) -> Tile {
         let request = PlatesRequest {
             region,
             max_k: 1,
             kept: Some(kept.clone()),
             drawn: Drawn {
                 lines,
+                output: crate::output_key(document),
                 ..Drawn::default()
             },
             ..crate::tiles::tests::need(0, 0, 1, 1)
         };
         let drawn = EngineRender.plates(document, &request).expect("the tiles");
-        let tile = drawn.into_iter().next().expect("one tile");
-        (tile, kept)
+        drawn.into_iter().next().expect("one tile")
+    }
+
+
+
+
+    #[test]
+    fn the_lines_have_the_inks_of_the_given_profile() {
+        use ifpdf_view_document::testing::pale_cmyk_profile;
+        let given = crate::given("Given", pale_cmyk_profile("The lines").into());
+        let given = given.expect("the profile is taken");
+        let line = "10 48 m 86 48 l S ";
+        let pdf = page(&format!(
+            "0 g 0 0 96 96 re f 1 w 1 0 0 RG {}",
+            in_level(0, line)
+        ));
+        let file = of_lines(pdf.clone());
+        let under = file.under(Some(given.clone()));
+        let kept = Kept::with_cut_pages(&file, crate::KEPT_BYTES, crate::CUT_PAGE_BYTES);
+        let tile = |document: &Document, kept: &Kept| {
+            tile_kept(document, whole(), LineWeight::default(), kept)
+        };
+        let before = tile(&file, &kept);
+        let after = tile(&under, &kept);
+        assert!(after.lines.is_some(), "a page of lines");
+        assert_ne!(before.plates, after.plates);
+        let anew = of_lines(pdf.clone()).under(Some(given.clone()));
+        let (anew, _) = tile_in(&anew, whole(), LineWeight::default());
+        assert_eq!(after.plates, anew.plates);
+
+        let file = Document::open(pdf).expect("the page opens");
+        let kept = Kept::with_cut_pages(&file, crate::KEPT_BYTES, crate::CUT_PAGE_BYTES);
+        let walk = |document: &Document| {
+            let layers = LayerChoice::Document;
+            (kept.walk(document, 1, &layers, &Cancel::new())).expect("the walk")
+        };
+        let _held = [walk(&file), walk(&file.under(Some(given)))];
+        assert_eq!(kept.walks_started(), 1);
     }
 
     /// A thing of a scene, its color the place of its level.

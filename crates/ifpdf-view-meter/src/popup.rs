@@ -3,7 +3,7 @@
 
 use ifpdf_view_extension::{
     Answer, Content, Failure, InkKind, ListedInk, Meter, MeterPrint, Native, PagePoint, Popup,
-    Query, Reach, ReadAt, Reading, Text, Unit, Values, apply,
+    Query, Reach, ReadAt, Reading, Simulation, Text, Unit, Values, apply,
 };
 use ifpdf_view_guests::units::{covered, in_unit, length};
 
@@ -108,6 +108,7 @@ pub(crate) fn popup(reach: &mut dyn Reach, window: u64) -> Result<Option<Popup>,
         rows.extend(file_only(&meter));
         rows.extend(layers_line(&meter));
         rows.extend(reading.and_then(|reading| capped(reading, meter.ppi)));
+        rows.extend(given_profile(reach, window)?);
         return Ok(Some(Popup {
             rows: Content::List(rows),
             width: POPUP_AREA,
@@ -150,6 +151,13 @@ pub(crate) fn popup(reach: &mut dyn Reach, window: u64) -> Result<Option<Popup>,
         print.as_ref(),
         &outcomes,
     ));
+    if let Some(line) = given_profile(reach, window)? {
+        // Under the lines on converted points, which have a rule of their own.
+        if outcomes.iter().all(|outcome| *outcome == Outcome::Same) {
+            rows.push(Content::Rule);
+        }
+        rows.push(line);
+    }
     Ok(Some(Popup {
         width: POPUP_NAMES + column * columns as f64,
         rows: Content::List(rows),
@@ -182,6 +190,21 @@ fn original<'a>(readings: &[Option<Values>], outcomes: &'a [Outcome]) -> Option<
         ([Some(_)], [Outcome::Converted { original, .. }]) => Some(original),
         _ => None,
     }
+}
+
+/// The last line, while an extension's profile is in force in place of the file's: which one the
+/// values are for.
+fn given_profile(reach: &mut dyn Reach, window: u64) -> Result<Option<Content>, Failure> {
+    let told = match reach.ask(Query::SimulationProfile { window })? {
+        Answer::SimulationProfile(told) => told,
+        _ => return Err(out_of_place("simulation_profile")),
+    };
+    let Some(Simulation::Given { name, .. }) = told.map(|told| told.simulation) else {
+        return Ok(None);
+    };
+    let name: String = name.chars().take(PROFILE_NAME).collect();
+    let line = vec![key("info-simulation"), plain(": "), plain(name)];
+    Ok(Some(Content::Note(Text::Join(line))))
 }
 
 /// The lines under the table on the points an embedded profile converts, alike ones together; of

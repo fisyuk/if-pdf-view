@@ -120,6 +120,12 @@ pub enum News {
     Inks {
         window: WindowId,
     },
+    /// Another given profile stands for a document told before, or none any more
+    /// ([`Effect::SimulationProfile`](ifpdf_view_extension::Effect::SimulationProfile)); one carried
+    /// over to the document that took its place is no news.
+    Simulation {
+        window: WindowId,
+    },
     /// A document window gained the system's focus: told at each gain, the same window's too.
     Focused {
         window: WindowId,
@@ -159,6 +165,7 @@ impl News {
             | News::Page { window }
             | News::Zoom { window }
             | News::Inks { window }
+            | News::Simulation { window }
             | News::PanelWindow { window, .. }
             | News::Focused { window }
             | News::Stopped { window } => Some(*window),
@@ -430,6 +437,7 @@ struct Seen {
     page: usize,
     scale: f64,
     inks: ShownInks,
+    given: Option<super::simulation::Gift>,
 }
 
 /// What an attendant's part of a step did: its turn answered `changed`, a failure was told.
@@ -531,6 +539,9 @@ fn differences(told: &[(WindowId, Option<Seen>)], now: &[(WindowId, Option<Seen>
                 if before.inks != now.inks {
                     news.push(News::Inks { window });
                 }
+                if before.given != now.given {
+                    news.push(News::Simulation { window });
+                }
             }
             before => {
                 let before = before.map(|before| before.document);
@@ -626,6 +637,7 @@ impl Session {
                 page: view.page(),
                 scale: view.scale(),
                 inks: view.shown_inks(),
+                given: view.given().cloned(),
             })
         };
         (self.windows.iter())

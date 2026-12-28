@@ -26,7 +26,8 @@ impl Document {
     /// It has a [`Document::hash`] of its own, for its tiles, and tells of the file what the document
     /// it is made of does ([`Document::file`]).
     pub fn whole(&self) -> Result<Option<Document>, ifpdf_model::Error> {
-        let file = self.file();
+        // A given profile is laid on the copy after it is made ([`Document::under`]).
+        let file = &self.file().under(None);
         let (Kind::Pdf(engine), Some(again)) = (&file.kind, &file.again) else {
             return Ok(None);
         };

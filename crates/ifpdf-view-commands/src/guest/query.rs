@@ -155,6 +155,9 @@ pub(super) fn look(
         }
         wire::Query::Repeat { window } => wire::Answer::Repeat(repeat(session, of(window))),
         wire::Query::Layers { window } => wire::Answer::Layers(layers(session, of(window))),
+        wire::Query::SimulationProfile { window } => {
+            wire::Answer::SimulationProfile(simulation_profile(id, session, of(window)))
+        }
         wire::Query::Held { window, finder } => {
             // Of its own finders alone: another extension's state is not its to read.
             let own = (session.finder_of(id, &finder))
@@ -313,6 +316,27 @@ fn layers(session: &Session, window: WindowId) -> Option<wire::Layers> {
     })
 }
 
+/// The profile the window's document is shown through, as the extension `id` is told it.
+fn simulation_profile(
+    id: &str,
+    session: &Session,
+    window: WindowId,
+) -> Option<wire::SimulationProfile> {
+    use crate::session::simulation::hex;
+    let view = session.view(window)?;
+    let document = session.document(view.document()?)?;
+    Some(wire::SimulationProfile {
+        simulation: simulation(session.picture_profile(view.document()?)),
+        sha256: hex(&ifpdf_view_drawing::simulation_sha256(document)),
+        file_sha256: hex(&ifpdf_view_drawing::file_sha256(document)),
+        given: view.given().map(|gift| match gift.by == id {
+            true => wire::Giver::Asking,
+            false => wire::Giver::Another,
+        }),
+        reading: session.reads_gift(window, id),
+    })
+}
+
 /// The ways the core draws a shift of `microns` by on the window's document (`Session::apart_by`)
 /// at its picture's ppi, and the shift its picture carries.
 fn ways(session: &Session, window: WindowId, microns: u32) -> Option<wire::Ways> {
@@ -378,25 +402,29 @@ pub(crate) struct Shared {
     beyond: Mutex<OfInfo<Beyond>>,
 }
 
-/// By document, its file information and what that was converted to; its profile of the picture is
-/// the same as long as it is open.
-type OfInfo<T> = HashMap<DocumentId, (Arc<FileInfo>, Arc<T>)>;
+/// By document, its file information with the profile of its pictures, and what these were converted
+/// to.
+type OfInfo<T> = HashMap<DocumentId, ((Arc<FileInfo>, Option<PictureProfile>), Arc<T>)>;
 
-/// What `file`, the information of `document`, is converted to by `make`, made once.
+/// What `file`, the information of `document`, is converted to by `make`, with the profile `picture`
+/// where it names that: made once.
 fn once<T>(
     kept: &Mutex<OfInfo<T>>,
     document: DocumentId,
     file: &Arc<FileInfo>,
+    picture: Option<&PictureProfile>,
     make: impl FnOnce() -> T,
 ) -> Arc<T> {
     let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((of, made)) = kept.get(&document)
+    if let Some(((of, by), made)) = kept.get(&document)
         && Arc::ptr_eq(of, file)
+        && by.as_ref() == picture
     {
         return Arc::clone(made);
     }
     let made = Arc::new(make());
-    kept.insert(document, (Arc::clone(file), Arc::clone(&made)));
+    let of = (Arc::clone(file), picture.cloned());
+    kept.insert(document, (of, Arc::clone(&made)));
     made
 }
 
@@ -446,7 +474,9 @@ impl Shared {
         file: &Arc<FileInfo>,
         picture: Option<&PictureProfile>,
     ) -> Arc<wire::FileFacts> {
-        once(&self.facts, document, file, || facts(file, picture, 1))
+        once(&self.facts, document, file, picture, || {
+            facts(file, picture, 1)
+        })
     }
 
     /// Lets go the facts of the documents no view shows.
@@ -686,7 +716,7 @@ pub(super) fn beyond(session: &Session, window: WindowId) -> Arc<Beyond> {
     let Some((document, InfoState::Ready(file))) = info else {
         return Arc::default();
     };
-    once(&session.shared.beyond, document, file, || {
+    once(&session.shared.beyond, document, file, None, || {
         let why = |refused: &ifpdf_view_document::Refused| crate::error::why(&refused.code);
         let unread = |of: &ifpdf_view_document::ProfilesUnread| {
             let told = |refused: &ifpdf_view_document::Refused| ProfileUnread {
@@ -756,6 +786,12 @@ fn simulation(picture: Option<&PictureProfile>) -> wire::Simulation {
         Some(PictureProfile::Own { description }) => {
             return wire::Simulation::Own {
                 description: description.clone(),
+            };
+        }
+        Some(PictureProfile::Given { name, file }) => {
+            return wire::Simulation::Given {
+                name: name.clone(),
+                file: Box::new(simulation(Some(file))),
             };
         }
         Some(PictureProfile::BuiltIn(reason)) => reason.as_ref(),

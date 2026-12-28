@@ -172,9 +172,10 @@
 //!
 //! An error or a warning may name the places of the objects it is about ([`Remark::places`]). A click
 //! on it in Messages brings the first place into the window and frames it, in red or in yellow: the
-//! frame blinks three times and stays while Messages is open. The next click on the same row shows
-//! the next place, on whatever page it is, and after the last the first again; the row says "2 of 5".
-//! A row with no place runs nothing, unless its remark asks ([`Remark::asks`]).
+//! frame blinks three times and stays while Messages is open. A click on the open row stays at its
+//! place; Previous and Next under the row go to the others, on whatever page they are, and round
+//! from the last to the first; the row says "2 of 5". A row with no place runs nothing, unless its
+//! remark asks ([`Remark::asks`]).
 //!
 //! The triangle stands on every page, at every zoom, with every panel closed, and nothing hides it;
 //! a press on it opens Messages. Where something of the page is not drawn it is red too: it has the
@@ -347,7 +348,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 31);
+pub const INTERFACE: (u16, u16) = (0, 32);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -2097,6 +2098,18 @@ pub enum Request {
     /// (Simulate Seamless Print), or the other area of the page, the whole media box or the crop box;
     /// answered by [`Response::Done`].
     Frame { window: u64 },
+    /// Another profile given by an extension stands for the window's document, or none any more
+    /// ([`Effect::SimulationProfile`]); what it is now is told by [`Query::SimulationProfile`].
+    /// Answered by [`Response::Done`]. Not sent for a profile carried over to the document made anew,
+    /// read again or shown by the other area of its pages: after [`Request::Opened`] it is asked anew.
+    Simulation { window: u64 },
+    /// The profile the extension gave as `name` is not taken, for `reason`; what stood before it
+    /// stands. To the extension that gave it alone; answered by [`Response::Done`].
+    SimulationRefused {
+        window: u64,
+        name: String,
+        reason: ProfileRefused,
+    },
     /// The window is closed; answered by [`Response::Done`].
     Closed { window: u64 },
     /// The boxes beside what the tool found; answered by [`Response::Tags`].
@@ -2566,6 +2579,29 @@ pub enum Effect {
     /// Of an extension that declares a format with [`Gives::Pdf`] alone; any other that asks is
     /// stopped, and so is one that gives a longer answer.
     RemakeFile { answer: Value },
+    /// Show the document of the window the command ran in through the CMYK profile `given`, as if
+    /// its output intent had it, in place of the file's own; none: the file's again. The file is
+    /// not changed, and the ink values of its `DeviceCMYK` and spot colors are not. View reads it
+    /// in a job, the page unmoved, and tells it by [`Request::Simulation`] or
+    /// [`Request::SimulationRefused`]. The one in force given again by the same extension, with the
+    /// same bytes and name, brings no news: that it is read is told by `reading` of
+    /// [`Query::SimulationProfile`]. One given while another is read takes its place, and that one
+    /// is told no more. It stands while the document is in the window, the document made anew, read
+    /// again after a change of its file or shown by the other area of its pages among them, and
+    /// until any extension gives another: only the one that gave it takes it back, and under it
+    /// lies the file's. It goes with the extension switched off or stopped. A built-in extension's
+    /// alone (an outside one is stopped for asking), and without JSON, for the bytes.
+    #[serde(skip)]
+    SimulationProfile { given: Option<ProfileFile> },
+}
+
+/// An ICC profile as [`Effect::SimulationProfile`] gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileFile {
+    /// What View calls it on the screen: trimmed and cut to 200 characters; the profile's own
+    /// description in place of an empty one.
+    pub name: String,
+    pub icc: Arc<[u8]>,
 }
 
 /// The guest to View, during a call.
@@ -2689,6 +2725,9 @@ pub enum Query {
     /// `view.info.whole`); answered by [`Answer::Whole`], none whole for a window that does not
     /// exist.
     Whole { window: u64 },
+    /// The profile the window's document is shown through, and whose it is; answered by
+    /// [`Answer::SimulationProfile`], `None` with no document.
+    SimulationProfile { window: u64 },
     /// A question of a built-in extension in a type both it and View are built with, answered by
     /// [`Answer::Native`]; one of a type View does not know stops the extension. It has no JSON,
     /// so an outside extension cannot ask it.
@@ -2735,6 +2774,7 @@ pub enum Answer {
     Raster(Option<(u32, u32)>),
     Mode(Option<String>),
     Whole(Whole),
+    SimulationProfile(Option<SimulationProfile>),
     Native(Native),
 }
 
@@ -3814,14 +3854,56 @@ pub struct FileFacts {
     pub made: Option<String>,
 }
 
-/// The profile a document's pictures are shown through: the file's own, of its output intent, or
+/// The profile a document's pictures are shown through: the file's own, of its output intent;
 /// View's built-in one, ISO Coated v2, with why the file's is not used (none for a file that is not
-/// a PDF).
+/// a PDF); or one an extension gave ([`Effect::SimulationProfile`]), with what is shown without it,
+/// never another `Given`. One given with the very bytes of the file's changes nothing: it is told as
+/// the file's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Simulation {
     Own { description: Option<String> },
     BuiltIn { reason: Option<IntentUnused> },
+    Given { name: String, file: Box<Simulation> },
+}
+
+/// What [`Query::SimulationProfile`] tells.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulationProfile {
+    pub simulation: Simulation,
+    /// The SHA-256 of the profile in force, 64 lower-case digits.
+    pub sha256: String,
+    /// That of the file's: the same where nothing is given, or what is given has the same bytes.
+    pub file_sha256: String,
+    /// Whose profile stands in place of the file's; none with nothing given.
+    pub given: Option<Giver>,
+    /// A profile of the asking extension is being read.
+    pub reading: bool,
+}
+
+/// Whose the given profile is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Giver {
+    Asking,
+    Another,
+}
+
+/// Why a given profile is not taken: larger than View or its engine takes; no ICC profile; not
+/// whole, or not to be read; of 5 to 15 inks (how many); of another color space than CMYK (its ICC
+/// signature); of another class than an output device's, `prtr` (its signature); or no conversion to
+/// its inks or from them can be built.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProfileRefused {
+    TooLarge,
+    NotIcc,
+    Damaged,
+    TooManyInks(u8),
+    NotCmyk(String),
+    NotPrint(String),
+    NoConversion,
 }
 
 /// Why no profile of the output intents is used: there is no intent; it embeds no profile; its

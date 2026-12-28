@@ -6853,8 +6853,8 @@ pub(crate) mod tests {
     }
 
     /// the second press of a double click on a row of Messages brings the place of
-    /// the first one nearer, its turn unmoved; a slow second click goes on to the next, the zoom
-    /// unmoved. Defects: the second press taken for a click; a click that zooms.
+    /// the first one nearer, its turn unmoved; a slow second click stays too, the
+    /// zoom unmoved. Defects: the second press taken for a click; a click that zooms.
     #[test]
     fn a_double_click_on_a_row_of_messages_brings_its_place_nearer() {
         use ifpdf_view_extension::Level;
@@ -6874,7 +6874,7 @@ pub(crate) mod tests {
                 (1, "1 of 2", false),
                 match quick {
                     true => (2, "1 of 2", true),
-                    false => (1, "2 of 2", false),
+                    false => (1, "1 of 2", false),
                 },
             ] {
                 let of = |(_, id, bound): &(Part, WidgetId, Bound)| {
@@ -6891,6 +6891,105 @@ pub(crate) mod tests {
                 assert!(nearer || scale(&bench) == fit, "quick {quick}");
             }
         }
+    }
+
+    /// The zoom button under the open row and the name a screen reader hears.
+    fn zoom_button(bench: &mut Bench) -> (WidgetId, String) {
+        use masonry::accesskit::{NodeId, TreeId};
+        let place = ifpdf_view_commands::ZOOM_PLACE.as_str();
+        let button = (bench.state.bound.iter()).find_map(|(_, id, bound)| {
+            matches!(bound, Bound::Run(run) if run.id == place).then_some(*id)
+        });
+        let button = button.expect("the zoom button");
+        bench.harness.redraw();
+        let tree = bench.harness.access_tree();
+        let node = (tree.state()).node_by_tree_local_id(NodeId::from(button), TreeId::ROOT);
+        let name = node.and_then(|node| node.label()).expect("a name");
+        (button, name)
+    }
+
+
+
+
+
+
+    #[test]
+    fn the_buttons_under_an_open_row_of_messages() {
+        use ifpdf_view_extension::Level;
+
+        let places = [
+            [10.0, 70.0, 12.0, 72.0],
+            [60.0, 70.0, 62.0, 72.0],
+            [30.0, 20.0, 32.0, 22.0],
+        ];
+        let remarks = vec![placed(Level::Error, "A picture was not found.", &places)];
+        let pdf = ifpdf_view_document::testing::info_pdf();
+        let mut bench = told_of(Arc::new(EngineRender), ((1200, 750), 1.0), pdf, remarks);
+        let messages = json!({ "id": ifpdf_view_commands::MESSAGES, "open": true });
+        run(&mut bench, "window.drawer", messages);
+        let scale =
+            |bench: &Bench| (bench.shell.session().view(bench.window).expect("a view")).scale();
+        let row = |bench: &Bench| {
+            let row = bench.state.bound.iter().find_map(|(_, id, bound)| {
+                matches!(bound, Bound::Row { run: Some(run), .. } if run.id == "remarks.show")
+                    .then_some(*id)
+            });
+            row.expect("the row")
+        };
+        let go = |bench: &Bench, to: &str| {
+            let settings = json!({ "remark": 1, "go": to });
+            bound(bench, Part::Drawer, "remarks.show", settings)
+        };
+        let turn = |bench: &Bench| labels_under(bench, row(bench)).pop().expect("the turn");
+
+        let first = row(&bench);
+        click(&mut bench, first);
+        assert_eq!(turn(&bench), "1 of 3");
+        let fit = scale(&bench);
+        for (count, stands) in [(1, "2 of 3"), (2, "3 of 3")] {
+            let at = rect(&bench, go(&bench, "next")).center();
+            press_counted(&mut bench, at, PointerButton::Primary, false, count);
+            pump(&mut bench);
+            assert_eq!((turn(&bench).as_str(), scale(&bench)), (stands, fit));
+        }
+        let open = row(&bench);
+        click(&mut bench, open);
+        assert_eq!(turn(&bench), "3 of 3", "a click on the open row");
+        let previous = go(&bench, "previous");
+        click(&mut bench, previous);
+        assert_eq!(turn(&bench), "2 of 3");
+        for (nearer, name) in [
+            (true, "Back to the Zoom Before"),
+            (false, "Zoom In on This Place"),
+        ] {
+            let (button, _) = zoom_button(&mut bench);
+            click(&mut bench, button);
+            assert_eq!(scale(&bench) > fit, nearer);
+            assert_eq!(zoom_button(&mut bench).1, name);
+            assert_eq!(turn(&bench), "2 of 3");
+        }
+        let copy = ifpdf_view_commands::MESSAGES_COPY.as_str();
+        let copy = bound(&bench, Part::Drawer, copy, json!({}));
+        click(&mut bench, copy);
+        assert_eq!(
+            bench.harness.clipboard_contents(),
+            "Page 1 · Error · 2 of 3 · A picture was not found."
+        );
+
+        run(&mut bench, "app.language", json!({ "language": "ru" }));
+        let narrow = json!({ "place": "drawer", "width": 160 });
+        run(&mut bench, WINDOW_WIDTH.as_str(), narrow);
+        let drawer = rect(&bench, bench.harness.get_widget(DRAWER).id());
+        let copy = ifpdf_view_commands::MESSAGES_COPY.as_str();
+        let copy = bound(&bench, Part::Drawer, copy, json!({}));
+        let (zoom, _) = zoom_button(&mut bench);
+        for button in [go(&bench, "previous"), go(&bench, "next"), zoom, copy] {
+            let at = rect(&bench, button);
+            assert!(at.x0 >= drawer.x0 && at.x1 <= drawer.x1, "{at:?}");
+        }
+        bench.harness.mouse_move(DOCUMENT);
+        pump(&mut bench);
+        assert_render_snapshot!(bench.harness, "messages_buttons_narrow");
     }
 
     /// with every panel closed, a warning about the file and an object drawn with a repair:
@@ -22279,21 +22378,6 @@ pub(crate) mod tests {
                 let framed = own_frame(&bench).expect("a code framed");
                 at_code(&bench, framed, code);
             }
-        }
-
-        /// The zoom button under the open row and the name a screen reader hears.
-        fn zoom_button(bench: &mut Bench) -> (WidgetId, String) {
-            use masonry::accesskit::{NodeId, TreeId};
-            let place = ifpdf_view_commands::ZOOM_PLACE.as_str();
-            let button = (bench.state.bound.iter()).find_map(|(_, id, bound)| {
-                matches!(bound, Bound::Run(run) if run.id == place).then_some(*id)
-            });
-            let button = button.expect("the zoom button");
-            bench.harness.redraw();
-            let tree = bench.harness.access_tree();
-            let node = (tree.state()).node_by_tree_local_id(NodeId::from(button), TreeId::ROOT);
-            let name = node.and_then(|node| node.label()).expect("a name");
-            (button, name)
         }
 
 

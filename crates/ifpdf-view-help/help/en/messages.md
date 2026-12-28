@@ -1,7 +1,7 @@
 ---
 covers: panel:view.messages
 related: opening-a-file, dxf-unit
-words: messages, not known, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, zoom, double click, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, transparency group, blending, CMYK in RGB group, gray in RGB group, pure black in four inks, wrong color operator, empty bounding box, BBox
+words: messages, not known, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, zoom, double click, previous, next, copy a message, clipboard, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, transparency group, blending, CMYK in RGB group, gray in RGB group, pure black in four inks, wrong color operator, empty bounding box, BBox
 ---
 # Messages
 
@@ -15,27 +15,28 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 2. Read the message. With none, the drawer says "No messages".
 3. Under **About This File**, read the errors and warnings about the file, and its notes.
 4. Under **Not Drawn** (2), read what the engine left out of the part of the page the window shows: a row per object, and why.
-5. Under **Repaired** (3), read what the engine drew with a repair: a row per defect, with the kinds of its objects, their number and why.
-6. Click a row, or the text under it, to go to its object: a frame round it (4) blinks three times and then stays.
-7. Click the same row again to go to the next object; the row says which one is shown, such as "2 of 3".
-8. Double-click a row to bring its object nearer.
-9. Open **Engine notes**, the last row of the drawer, to read what the engine said of the page: its own words, unchanged, with their number. It is there only when the engine said something, and is closed at first.
-10. Click a note, or the row over it, to go to what it is about and frame it; click again for the next place.
+5. Under **Repaired** (4), read what the engine drew with a repair: a row per defect, with the kinds of its objects, their number and why.
+6. Click a row, or the text under it, to go to its object: a frame round it (5) blinks three times and then stays. A click on the open row stays at the same object.
+7. Where a row stands for several objects, click **Previous** or **Next** under the open row to go from one to another; the count between them, such as 2 of 5, says which one you are at.
+8. Click the magnifier under the row, **Zoom In on This Place**, to bring the object nearer, and click it again, now **Back to the Zoom Before**, to get back the zoom you had. A double click on a row brings its object nearer too.
+9. Click **Copy** (3) under the open row to put the message on the clipboard: one line of text with the page, the object and the reason.
+10. Open **Engine notes**, the last row of the drawer, to read what the engine said of the page: its own words, unchanged, with their number. It is there only when the engine said something, and is closed at first.
+11. Click a note, or the row over it, to go to what it is about and frame it. The open row of a note has the same buttons.
 
 ## Good to know
 
 - A broken file or a page View cannot draw gives a message, never a crash.
-- A click never zooms in. It does not move the page when the object is already whole in the window, however small; an object past the window's edge goes to the middle at the same zoom, and one larger than the window is brought farther. The bold frame of the object shown stays large enough to see, even where the object is tiny.
+- A click on a row, or on **Previous** or **Next**, never zooms in. It does not move the page when the object is already whole in the window, however small; an object past the window's edge goes to the middle at the same zoom, and one larger than the window is brought farther. The bold frame of the object shown stays large enough to see, even where the object is tiny.
 - The frames are solid red for errors and **Not Drawn**, dashed yellow on dark for warnings and **Repaired**. They are on the page only while the drawer is open.
 - While {cmd:repeat.on} is on, an object is framed in every copy of the page that shows it in the window.
-- In **Engine notes**, a note about a layer, or about a rule over layers, frames one box round what is visible of its content on the page; the row of a layer gives its name, with the object number in the tooltip. A note about a form XObject goes to its places on the page, one a click.
-- A note about objects written against the rules but listed under neither **Not Drawn** nor **Repaired**, such as a color set by the wrong operator or a form XObject with an empty box, frames those objects, one a click, in dashed yellow. Its row names their kinds, such as **Fill**, **Text** or **Form XObject**, with the number of the content stream in the tooltip.
+- In **Engine notes**, a note about a layer, or about a rule over layers, frames one box round what is visible of its content on the page; the row of a layer gives its name, with the object number in the tooltip. A note about a form XObject goes to its places on the page; **Previous** and **Next** go from one to another.
+- A note about objects written against the rules but listed under neither **Not Drawn** nor **Repaired**, such as a color set by the wrong operator or a form XObject with an empty box, frames those objects in dashed yellow; **Previous** and **Next** go from one to another. Its row names their kinds, such as **Fill**, **Text** or **Form XObject**, with the number of the content stream in the tooltip.
 - A note that stands for many cases, ending in "(more such cases: …)", leads to every object the engine lists for this message, those of the earlier cases with notes of their own too, so the total in its row may be larger than the number in the note. A plus after the total, such as "1 of 128+", says that there may be more.
-- A note marked with a warning triangle or a wrench leads to its objects under **Not Drawn** or **Repaired** and selects their row, with the frame of that list. The other frames a note sets are dashed yellow, and no note is framed before a click.
+- A note marked with a warning triangle or a wrench leads to its objects under **Not Drawn** or **Repaired** and selects their row, with the frame of that list. Each click on such a note goes to the next of these objects, and the buttons stand under their row, not under the note. The other frames a note sets are dashed yellow, and no note is framed before a click.
 - A note's row with nothing to show says why: **Waiting…** while the page or the file information is being read, **Hidden** where the layers shown hide the layer's content or the form XObject, **Place unknown** in other cases, such as a note that has no objects to frame and is about neither a layer nor a form XObject. A note that names no object and has no mark is only read.
 - Closing **Engine notes** removes the frame of a note that has no warning triangle or wrench.
 - With reduced motion on in the system settings, the frame does not blink.
-- A row under **About This File** leads to an object only where the message has a place on a page. One with several objects says how many, such as "3 places".
+- A row under **About This File** leads to an object only where the message has a place on a page. One with several objects says how many, such as "3 places". The open row has the same buttons; a row that leads to no object has none.
 - The row about the unit of a DXF drawing that names none leads to no object: a click opens the window that asks for the unit. See {page:dxf-unit}.
 - In a file for CMYK print, **About This File** warns of RGB objects, of Lab objects and of output intents that differ, as soon as the file information is read. A file counts as one for CMYK print when it has an output intent with a CMYK profile, a color space of four components, or a painted spot or registration color.
 - The warnings of RGB and Lab objects name the profile their ink values are converted to and, in a file of several pages, the pages; another program may give other values. Gray, spot inks with an RGB or Lab alternate and colors used only in a soft mask do not count. No warning says that the file breaks a standard.

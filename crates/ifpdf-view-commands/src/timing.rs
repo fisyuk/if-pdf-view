@@ -1667,7 +1667,7 @@ impl Session {
             || self
                 .info_job
                 .as_ref()
-                .is_some_and(|(id, _, _)| Some(*id) == document)
+                .is_some_and(|job| Some(job.document) == document)
     }
 
     /// A job spawned: its log, and its `job` line with `detail`.

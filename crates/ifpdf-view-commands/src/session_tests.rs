@@ -3261,6 +3261,8 @@ fn a_list_of_remarks_says_whether_the_file_was_read() {
 mod inks;
 #[path = "profiles_tests.rs"]
 mod profiles;
+#[path = "simulation_tests.rs"]
+mod simulation;
 
 #[path = "layer_tests.rs"]
 mod layers;
@@ -10687,6 +10689,7 @@ fn a_file_too_long_is_refused_unread() {
         super::area::Shows {
             limit: 0,
             whole: false,
+            given: None,
         },
         &stop,
     );
@@ -11226,7 +11229,7 @@ mod linked {
     use crate::extension::PageRect;
     use crate::history::Spot;
     use crate::link::{Follow, Place, Stand, follow};
-    use crate::session::places::{Opened as Row, Places};
+    use crate::session::places::{Opened as Row, Places, Which};
     use crate::view::MIN_LEVEL;
     use crate::{Invocation, RepeatBox};
 
@@ -11479,7 +11482,7 @@ mod linked {
                         2,
                         row,
                         &places,
-                        None,
+                        Which::Own,
                         Invocation::bare("view.pan"),
                     )
                     .expect("a place");

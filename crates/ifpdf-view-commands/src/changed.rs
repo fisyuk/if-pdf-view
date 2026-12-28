@@ -714,7 +714,7 @@ impl Session {
                 return Ok(Box::new(Remade { same, opened: None }));
             }
             let own = (&formats[..], &readers, &settings, guard);
-            let parsed = parse_file(file, own, shows, &beside, stop);
+            let parsed = parse_file(file, own, shows.clone(), &beside, stop);
             let opened = match making_of(parsed) {
                 Ok(making) => make_job(making, shows, render.as_ref(), &beside, stop)?,
                 Err(result) => result?,
@@ -770,7 +770,8 @@ impl Session {
         reload.phase = Phase::Gathering(opened);
         let render = Arc::clone(&self.render);
         let handle = jobs.spawn(Job::new(move |stop| {
-            Ok(Box::new(super::gathered(render.as_ref(), &document, stop)?))
+            let gathered = super::gathered(render.as_ref(), &document, None, stop)?;
+            Ok(Box::new(gathered))
         }));
         self.reload_runs(window, number, handle);
     }
@@ -789,7 +790,8 @@ impl Session {
         };
         let phase = std::mem::replace(&mut reload.phase, Phase::Making);
         if let Phase::Gathering(opened) = phase {
-            let mut profiles = Vec::new();
+            let output = ifpdf_view_drawing::output_key(&opened.document);
+            let mut profiles = super::object_profiles::Gathered::none(output);
             let state = match result {
                 Ok(value) => match value.downcast::<super::GatheredInfo>() {
                     Ok(gathered) => {

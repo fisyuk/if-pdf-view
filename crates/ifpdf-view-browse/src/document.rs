@@ -433,9 +433,9 @@ fn intent_rows(
     rows.extend(more);
 }
 
-/// The profile the pictures are shown through, with the mark of the file's own, and why the file's is
-/// not used where the entry of the output intents does not say it.
-///
+/// The profile the pictures are shown through, with the mark of the file's own or, of one an extension
+/// gave, what it stands in place of, and why the file's is not used
+/// where the entry of the output intents does not say it.
 fn simulation_rows(simulation: &Simulation, rows: &mut Vec<Content>) {
     rows.push(note(key("info-simulation")));
     // The mark of the file's own profile has a line of its own: beside a long name it would be cut.
@@ -445,8 +445,28 @@ fn simulation_rows(simulation: &Simulation, rows: &mut Vec<Content>) {
             Some(note(key("info-simulation-own"))),
         ),
         Simulation::BuiltIn { .. } => (key("info-simulation-built-in"), None),
+        Simulation::Given { name, file } => {
+            let instead = match &**file {
+                Simulation::Own {
+                    description: Some(own),
+                } => Text::Join(vec![
+                    key("info-simulation-instead"),
+                    plain(" "),
+                    plain(own.clone()),
+                ]),
+                Simulation::Own { description: None } => key("info-simulation-instead-unnamed"),
+                Simulation::BuiltIn { .. } | Simulation::Given { .. } => {
+                    key("info-simulation-instead-built-in")
+                }
+            };
+            (plain(name.clone()), Some(note(instead)))
+        }
     };
-    let reason = match simulation {
+    let file = match simulation {
+        Simulation::Given { file, .. } => file,
+        file => file,
+    };
+    let reason = match file {
         Simulation::BuiltIn {
             reason: Some(reason),
         } => match reason {

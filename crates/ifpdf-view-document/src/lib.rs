@@ -44,6 +44,8 @@
 //!
 //! the drawing copy that shows the whole media box ([`Document::whole`]).
 //!
+//! a document seen through a CMYK profile an extension gives ([`Document::under`]).
+//!
 //! a PDF an extension made of a file ([`Document::open_made`]) is a PDF like any other;
 //! [`Document::made`] tells what of.
 
@@ -67,6 +69,7 @@ mod color_walk;
 pub mod comments;
 mod file_info;
 mod format;
+mod given_profile;
 mod ink_list;
 mod ink_methods;
 mod inks;
@@ -86,6 +89,7 @@ pub use color_walk::{
 };
 pub use file_info::{Claims, FileInfo, Refused};
 pub use format::{FormatError, FormatFile, FormatInfo, FormatInk, FormatPage, format_hash};
+pub use given_profile::{GivenProfile, ProfileRefused};
 pub use ifpdf_conform::{Carrier, Claim};
 pub use ifpdf_info as info;
 pub use inks::{DocumentInk, Ink, InkKind, PROCESS, definitions_told, inks};
@@ -128,6 +132,8 @@ pub struct Document {
     again: Option<whole::Again>,
     /// The document a drawing copy was made of ([`Document::file`]).
     original: Option<Arc<Document>>,
+    /// [`Document::given`].
+    given: Option<Arc<GivenProfile>>,
 }
 
 /// What holds the document. The engine's is in an `Arc`: the engine's page store kept between
@@ -205,6 +211,7 @@ impl Document {
             colors: Arc::default(),
             again: Some(whole::Again { bytes, guard }),
             original: None,
+            given: None,
         })
     }
 
@@ -230,6 +237,7 @@ impl Document {
             colors: Arc::default(),
             again: None,
             original: None,
+            given: None,
         }
     }
 

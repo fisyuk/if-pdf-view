@@ -7,7 +7,8 @@ run omitted.show {"at":1}
 crop window
 callout 1 drawer view.messages
 callout 2 control omitted.show
-callout 3 control repaired.show
-callout 4 page 79 152 above
-alt en The Messages drawer (1) with a row under Not Drawn (2) and one under Repaired (3); on the page the image that is not drawn has a red frame (4).
-alt ru Панель «Сообщения» (1): по строке в разделах «Не показано» (2) и «Исправлено при показе» (3); непоказанное изображение обведено красным (4).
+callout 3 control messages.copy right
+callout 4 control repaired.show
+callout 5 page 79 152 above
+alt en Messages (1): the open row under Not Drawn (2) with the Copy button (3), a row under Repaired (4), and a red frame on the image not drawn (5).
+alt ru «Сообщения» (1): открытая строка «Не показано» (2), кнопка «Копировать» (3), строка «Исправлено при показе» (4), красный контур изображения (5).

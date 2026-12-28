@@ -1,7 +1,7 @@
 //! The walks of a document's pages, each made once for all who read it:
 //! the windows, the staggered cut, and the tiles of
 //! a page of lines alone. A walk goes on a thread of its
-//! own, is found by its page and layers while anybody holds it, and stops once nobody does. The
+//! own, is found by its page, layers and output while anybody holds it, and stops once nobody does. The
 //! holder itself keeps the last one that the tiles asked for; every other is its takers' alone.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -15,8 +15,11 @@ use crate::{DrawError, LayerChoice, canceled};
 /// How often a call that waits looks at its own flag.
 const LOOK: Duration = Duration::from_millis(5);
 
-/// What a walk is of: the page, from 1, and its layers.
-pub(crate) type Key = (usize, LayerChoice);
+/// What a walk is of: the page, from 1, its layers, and the given profile's SHA-256
+/// ([`crate::output_key`]) where the walk depends on it: that of a page of lines alone, whose colors
+/// it turns into samples of the inks. Any other holds shapes
+/// alone, and one serves under every profile.
+pub(crate) type Key = (usize, LayerChoice, Option<[u8; 32]>);
 
 /// The one place where the walks of a document's pages start.
 pub(crate) struct Walks<T>(Mutex<Held<T>>);
@@ -164,7 +167,7 @@ impl<T: Send + Sync + 'static> Walks<T> {
         let mut held = self.lock();
         let mut found = held.find(|of| *of == key);
         if found.is_none() && any_layers {
-            found = held.find(|(page, _)| *page == key.0);
+            found = held.find(|(page, _, output)| (*page, *output) == (key.0, key.2));
         }
         found.unwrap_or_else(|| held.start(key, Walk::start(walk)))
     }
@@ -251,7 +254,7 @@ mod tests {
         most: usize,
         layers: &LayerChoice,
     ) -> Arc<Walk<LayerChoice>> {
-        walks.take((1, layers.clone()), walk(told, most, layers))
+        walks.take((1, layers.clone(), None), walk(told, most, layers))
     }
 
     /// [`take`] for a taker that holds the walk itself.
@@ -262,7 +265,11 @@ mod tests {
         layers: &LayerChoice,
         any_layers: bool,
     ) -> Arc<Walk<LayerChoice>> {
-        walks.join((1, layers.clone()), any_layers, walk(told, most, layers))
+        walks.join(
+            (1, layers.clone(), None),
+            any_layers,
+            walk(told, most, layers),
+        )
     }
 
     fn walk(

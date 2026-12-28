@@ -263,7 +263,8 @@ impl Bench {
     }
 
     fn try_run(&mut self, id: &str, settings: Value) -> Result<Value, Error> {
-        let mut cx = RunContext::new(&mut self.session, Some(self.window), &self.jobs);
+        let mut cx = RunContext::new(&mut self.session, Some(self.window), &self.jobs)
+            .with_texts(self.registrar.text_tables());
         self.registrar.registry().run_json(&mut cx, id, settings)
     }
 
@@ -315,7 +316,8 @@ impl Bench {
 
     /// Messages as lines: `#` a heading with its right part, `>` a selected row, `!` the
     /// triangle, `~` the wrench, `+`/`-` a fold folded or open, `[…]` a button, `(…)` a note,
-    /// `= (…)` a note apart from the one above it.
+    /// `= (…)` a note apart from the one above it. Without the buttons of the open row's place
+    /// ([`Bench::place_buttons`]).
     fn messages(&self) -> Vec<String> {
         let item = |content: &Content| match content {
             Content::Label(text) => self.say(text),
@@ -326,6 +328,7 @@ impl Bench {
             other => panic!("not in a row: {other:?}"),
         };
         (self.content(crate::MESSAGES).iter())
+            .filter(|content| !matches!(content, Content::Places { .. }))
             .map(Content::told)
             .map(|content| match content {
                 Content::Label(text) | Content::Whole(text) => self.say(text),
@@ -350,6 +353,34 @@ impl Bench {
                 other => panic!("not in Messages: {other:?}"),
             })
             .collect()
+    }
+
+    /// The buttons of a place in Messages, those of the open row alone, and the line over them.
+    fn place_buttons(&self) -> Option<(String, Content)> {
+        let content = self.content(crate::MESSAGES);
+        let is = |content: &Content| matches!(content, Content::Places { .. });
+        assert!(content.iter().filter(|content| is(content)).count() <= 1);
+        let at = content.iter().position(is)?;
+        let over = match content[at - 1].told() {
+            Content::Note(text) | Content::Whole(text) => self.say(text),
+            other => panic!("over the buttons: {other:?}"),
+        };
+        Some((over, content[at].clone()))
+    }
+
+    /// Presses Next, or Previous, of the open row; the row then.
+    fn turn(&mut self, next: bool) -> String {
+        let Some((_, Content::Places { turn, .. })) = self.place_buttons() else {
+            panic!("the buttons of the open row");
+        };
+        let turn = turn.expect("several places");
+        let run = if next { turn.next } else { turn.previous };
+        self.run(&run.id, run.settings);
+        self.settle();
+        let lines = self.messages().into_iter();
+        let open: Vec<String> = lines.filter(|line| line.starts_with('>')).collect();
+        assert_eq!(open.len(), 1, "{open:?}");
+        open.concat()
     }
 }
 
@@ -1569,9 +1600,10 @@ fn remark(bench: &mut Bench, remarks: &[Placed<'_>]) {
 }
 
 /// the places of a remark, on two pages, in turn: its page, "n
-/// of m" and the frames at each click, the turn begun anew at another row, a place named. Defects:
-/// all bold at once, a turn that sticks or carries over to another row, a remark that never leaves
-/// its page, a step that shows another object at each run.
+/// of m" and the frames at each step, back too, a click on the open row that stays, the turn begun
+/// anew at another row, whatever way it is asked to go, a place named. Defects: all bold at once, a
+/// turn that sticks or carries over to another row, a remark that never leaves its page, a click on
+/// the open row that goes on.
 #[test]
 fn a_remark_shows_its_places_in_turn() {
     let mut bench = Bench::new("turn", Noted::default());
@@ -1604,6 +1636,8 @@ fn a_remark_shows_its_places_in_turn() {
             assert_eq!(all_frames(&bench.overlay()), expected);
         };
     let first = json!({ "remark": 1 });
+    let next = json!({ "remark": 1, "go": "next" });
+    let previous = json!({ "remark": 1, "go": "previous" });
     let on_two = [(true, warned, thin), (false, third, bold)];
     step(
         first.clone(),
@@ -1611,34 +1645,37 @@ fn a_remark_shows_its_places_in_turn() {
         ">! Error (1 of 3)",
         &[(false, two, thin), (false, one, bold)],
     );
-    step(
-        first.clone(),
-        1,
-        ">! Error (2 of 3)",
-        &[(false, one, thin), (false, two, bold)],
-    );
-    step(first.clone(), 2, ">! Error (3 of 3)", &on_two);
+    for settings in [&next, &first] {
+        step(
+            settings.clone(),
+            1,
+            ">! Error (2 of 3)",
+            &[(false, one, thin), (false, two, bold)],
+        );
+    }
+    step(next.clone(), 2, ">! Error (3 of 3)", &on_two);
     // The other row: its second place alone is in the window.
     step(
-        json!({ "remark": 2 }),
+        json!({ "remark": 2, "go": "previous" }),
         2,
         ">! Warning (2 of 2)",
         &[(false, third, thin), (true, warned, bold)],
     );
     step(first.clone(), 2, ">! Error (3 of 3)", &on_two);
     step(
-        first.clone(),
+        next.clone(),
         1,
         ">! Error (1 of 3)",
         &[(false, two, thin), (false, one, bold)],
     );
+    step(previous, 2, ">! Error (3 of 3)", &on_two);
     step(
         json!({ "remark": 1, "place": 2 }),
         1,
         ">! Error (2 of 3)",
         &[(false, one, thin), (false, two, bold)],
     );
-    step(first, 2, ">! Error (3 of 3)", &on_two);
+    step(next, 2, ">! Error (3 of 3)", &on_two);
     let mut refused = |settings: Value| {
         (bench.try_run("remarks.show", settings))
             .expect_err("no such place")
@@ -1652,6 +1689,7 @@ fn a_remark_shows_its_places_in_turn() {
 }
 
 /// the row clicked stays under the pointer.
+///
 ///
 ///
 ///
@@ -1694,7 +1732,11 @@ fn the_row_clicked_stays_where_it_is() {
     let stands = line(&bench);
     assert_eq!(dimmed(&bench), [false, false]);
     for turn in 1..=3 {
-        bench.run("repaired.show", json!({ "page": 2, "defect": 2 }));
+        let mut settings = json!({ "page": 2, "defect": 2 });
+        if turn > 1 {
+            settings["go"] = json!("next");
+        }
+        bench.run("repaired.show", settings);
         assert_eq!(line(&bench), stands, "click {turn}");
         let drawing = |bench: &Bench| {
             *bench.session.view(bench.window).unwrap().state() == DrawState::Drawing
@@ -1727,6 +1769,17 @@ fn the_row_clicked_stays_where_it_is() {
     assert_eq!(line(&bench), stands, "the first press");
     let scale = |bench: &Bench| bench.session.view(bench.window).unwrap().scale();
     let whole = scale(&bench);
+    for back in [false, true] {
+        let Some((_, Content::Places { zoom, near, .. })) = bench.place_buttons() else {
+            panic!("the buttons of the open row");
+        };
+        assert_eq!(near, back);
+        bench.run(&zoom.id, zoom.settings);
+        bench.settle();
+        assert_eq!(scale(&bench) > whole, !back);
+        assert_eq!(line(&bench), stands, "the zoom button, back {back}");
+        assert_eq!(dimmed(&bench), [!back; 2]);
+    }
     assert!(bench.session.bring_nearer(bench.window, &row));
     assert!(scale(&bench) > whole, "nearer");
     assert_eq!(line(&bench), stands, "the second press");
@@ -1907,6 +1960,172 @@ fn a_second_press_on_a_row_of_messages_brings_its_place_nearer() {
     let form = |run: &Invocation| run.settings["note"] == json!(7);
     let at = rows(&bench, "notes.show").iter().position(form);
     presses(&mut bench, "notes.show", at.expect("the form's note"), true);
+}
+
+/// under the open row of each list, after its last line, the turn
+/// where it has several places, by its own command, with a plus where there may be more, the zoom to
+/// the place it is at, and Copy, which gives the row in one line; a row with no place has none.
+/// Defects: the buttons over the reason, or under another row; Next that goes by a note's turn; a
+/// plus lost; Copy in English in a Russian window, or the engine's words changed; the number of an
+/// object with no place, which the turn passes over, copied for another's.
+#[test]
+fn the_open_row_has_the_buttons_of_its_place() {
+    let copied = |bench: &mut Bench| {
+        bench.run("messages.copy", json!({}));
+        bench.session.take_copy()
+    };
+    let zoom_to = |bench: &Bench| match bench.place_buttons() {
+        Some((over, Content::Places { turn, zoom, .. })) => {
+            assert_eq!(zoom.id, "view.zoom.place");
+            let sides = ["left", "bottom", "right", "top"];
+            let sides = sides.map(|side| zoom.settings[side].as_f64().expect("a side"));
+            let turn = turn.map(|turn| bench.say(&turn.note()));
+            (over, turn, zoom.settings["page"].clone(), sides)
+        }
+        other => panic!("no buttons: {other:?}"),
+    };
+    let [_, images] = crowds();
+    let mut bench = Bench::new(
+        "buttons",
+        Noted {
+            pages: mended(),
+            ..Noted::default()
+        },
+    );
+    drawer(&mut bench, true);
+    assert_eq!(copied(&mut bench), None, "no open row");
+    bench.go(2);
+    let some = |text: &str| Some(text.to_string());
+
+    // One place: no turn.
+    bench.run("omitted.show", json!({ "page": 2, "at": 1 }));
+    let reason = bench.say(&Text::Key(TextKey::message("omitted-reason-image-dict")));
+    assert_eq!(zoom_to(&bench), (reason.clone(), None, json!(2), LEFT_OUT));
+    let line = format!("Page 2 · Image · Object 12 0 · {reason}");
+    assert_eq!(copied(&mut bench), Some(line));
+
+    // Several, the text the last of them, with its number.
+    bench.run("repaired.show", json!({ "page": 2, "defect": 1 }));
+    let reason = bench.say(&Text::Key(TextKey::message("repaired-reason-operands")));
+    let at = |n: usize| {
+        (
+            reason.clone(),
+            some(&format!("{n} of 3")),
+            json!(2),
+            SECOND[n - 1],
+        )
+    };
+    assert_eq!(zoom_to(&bench), at(1));
+    assert_eq!(bench.turn(false), ">~ Fill, Text (3 of 3)");
+    assert_eq!(zoom_to(&bench), at(3));
+    let line = format!("Page 2 · Fill, Text · 3 of 3 · Object 31 0 · {reason}");
+    assert_eq!(copied(&mut bench), Some(line));
+    assert_eq!(bench.turn(true), ">~ Fill, Text (1 of 3)");
+    let line = format!("Page 2 · Fill, Text · 1 of 3 · {reason}");
+    assert_eq!(copied(&mut bench), Some(line));
+
+    // More than the engine lists: under the line that says so.
+    bench.run("repaired.show", json!({ "page": 2, "defect": 3 }));
+    let unplaced = bench.say(&Text::Key(TextKey::message("repaired-unplaced")));
+    let first = (unplaced, some("1 of 128+"), json!(2), images[0]);
+    assert_eq!(zoom_to(&bench), first);
+    assert_eq!(bench.turn(false), ">~ Image (128 of 128+)");
+
+    // A remark, whose place is on another page than the one shown.
+    let (one, two) = ([10.0, 10.0, 30.0, 30.0], [60.0, 60.0, 80.0, 80.0]);
+    remark(&mut bench, &[(Level::Error, &[(3, one), (1, two)])]);
+    bench.run("remarks.show", json!({ "remark": 1 }));
+    let words = "a remark".to_string();
+    assert_eq!(zoom_to(&bench), (words, some("1 of 2"), json!(3), one));
+    bench.turn(true);
+    assert_eq!(
+        copied(&mut bench),
+        some("Page 1 · Error · 2 of 2 · a remark")
+    );
+
+    // Its place not known: no buttons.
+    let mut bench = Bench::new("no_buttons", noted());
+    drawer(&mut bench, true);
+    bench.go(2);
+    bench.run("omitted.show", json!({ "page": 2, "at": 2 }));
+    assert!(bench.messages().iter().any(|line| line.starts_with('>')));
+    assert_eq!(bench.place_buttons(), None);
+
+    // The engine's words stay English in a Russian window. A note about objects of a list above has
+    // no buttons: the row of its object has, and goes by its own turn.
+    let file = ifpdf_view_document::testing::noted_pdf();
+    let mut bench = engine_bench("buttons_note", &file);
+    drawer(&mut bench, true);
+    fold(&mut bench, true);
+    bench.run("notes.show", json!({ "note": 1 }));
+    assert_eq!(bench.turn(false), ">Fill (3 of 3)");
+    let (words, turn, page, sides) = zoom_to(&bench);
+    assert_eq!((turn, page), (some("3 of 3"), json!(1)));
+    assert_eq!(sides, [100.0, 20.0, 130.0, 50.0]);
+    bench.run("app.language", json!({ "language": "ru" }));
+    let line = copied(&mut bench).expect("the note");
+    assert!(
+        line.starts_with("Страница 1 · Заливка · 3 из 3 · "),
+        "{line}"
+    );
+    assert!(line.ends_with(&words) && words.is_ascii(), "{line}");
+
+    let mut bench = Bench::new(
+        "buttons_marked",
+        Noted {
+            pages: mended(),
+            ..Noted::default()
+        },
+    );
+    drawer(&mut bench, true);
+    fold(&mut bench, true);
+    bench.run("repaired.show", json!({ "page": 1, "defect": 1 }));
+    let own = bench.place_buttons();
+    bench.run("notes.show", json!({ "page": 1, "note": 1 }));
+    let of_note = bench.place_buttons();
+    let runs = |shown: Option<(String, Content)>| match shown {
+        Some((
+            over,
+            Content::Places {
+                turn: Some(turn), ..
+            },
+        )) => (over, turn.next),
+        other => panic!("no turn: {other:?}"),
+    };
+    assert_eq!(runs(own), runs(of_note));
+
+    // The first object, with a number and no place, is not in the turn: of a defect, of a note.
+    let objects = || {
+        let one = |n: u32| repair(Kind::Fill, "operands", A, n.into()).with_object([n, 0]);
+        let placed = |(n, bounds)| one(n).with_bounds(bounds);
+        [one(77)]
+            .into_iter()
+            .chain([(31, SECOND[0]), (32, SECOND[1])].map(placed))
+    };
+    let of_note = PageNotes::new([PageNote::new(FIXED, A, Some([4, 0]))])
+        .with_noted(objects().map(|one| one.caused([4, 0], 0)), []);
+    let of_defect = fixed_notes(&[A]).with_repairs(objects(), []);
+    let mut bench = Bench::new(
+        "buttons_no_place",
+        Noted {
+            pages: HashMap::from([(1, of_defect), (2, of_note)]),
+            ..Noted::default()
+        },
+    );
+    drawer(&mut bench, true);
+    for (page, command, settings) in [
+        (1, "repaired.show", json!({ "page": 1, "defect": 1 })),
+        (2, "notes.show", json!({ "page": 2, "note": 1 })),
+    ] {
+        bench.go(page);
+        bench.run(command, settings);
+        for n in [1, 2] {
+            let line = copied(&mut bench).expect("the open row");
+            let row = format!("Page {page} · Fill · {n} of 2 · Object {} 0 · ", 30 + n);
+            assert!(line.starts_with(&row), "{line}");
+            bench.turn(false);
+        }
+    }
 }
 
 /// the steps of the blinking and the wakes they ask for. Defects:
@@ -2255,7 +2474,9 @@ fn fold(bench: &mut Bench, shown: bool) {
 /// The rows of the engine's notes: the line, its tooltip and the note a click shows.
 fn note_rows(bench: &Bench) -> Vec<(String, Option<String>, Option<Value>)> {
     let lines = bench.messages();
-    (bench.content(crate::MESSAGES).iter().zip(lines))
+    (bench.content(crate::MESSAGES).iter())
+        .filter(|content| !matches!(content, Content::Places { .. }))
+        .zip(lines)
         .skip_while(|(_, line)| !line.starts_with("- Engine notes"))
         .skip(1)
         .filter_map(|(content, line)| match content {
@@ -2452,12 +2673,13 @@ fn a_note_leads_to_its_layer_or_form() {
     let file = ifpdf_view_document::testing::stray_layers_pdf();
     let mut bench = engine_bench("stray_click", &file);
     drawer(&mut bench, true);
-    for (turn, bounds) in [
+    let [one, two] = [
         ("1 of 2", [60.0, 120.0, 100.0, 150.0]),
         ("2 of 2", [120.0, 120.0, 160.0, 150.0]),
-        ("1 of 2", [60.0, 120.0, 100.0, 150.0]),
-    ] {
-        bench.run("notes.show", json!({ "note": 7 }));
+    ];
+    let (stay, next) = (Value::Null, json!("next"));
+    for (go, (turn, bounds)) in [(&next, one), (&stay, one), (&next, two), (&next, one)] {
+        bench.run("notes.show", json!({ "note": 7, "go": go }));
         bench.settle();
         assert_eq!(strong(&bench), [(true, CORNERS(bounds))], "{turn}");
         assert_eq!(
@@ -2486,7 +2708,7 @@ fn a_note_leads_to_its_layer_or_form() {
 /// one stream leading to an object of another; a note's place in its list taken for a record's; a
 /// repair counted to the stream it paints in, not to its cause's; the turn standing on the first
 /// object, or a defect opened at its first; the objects the engine only counted left out of the turn's
-/// number.
+/// number; a click on the note that stays, for its row has no buttons.
 #[test]
 fn a_marked_note_leads_to_its_own_objects() {
     let one = |stream: u32, offset: u64, left: f64| {
@@ -2543,6 +2765,13 @@ fn a_marked_note_leads_to_its_own_objects() {
         assert_eq!(strong(&bench), [opens], "note {note}, {row}");
         assert_eq!(selected_notes(&bench), [format!(">! ~ Object {row}")]);
     }
+    for (go, row) in [("previous", "4 0"), ("next", "4 0")] {
+        bench.run("notes.show", json!({ "note": 2, "go": go }));
+        assert_eq!(selected_notes(&bench), [format!(">! ~ Object {row}")]);
+    }
+    bench.run("notes.show", json!({ "note": 4 }));
+    bench.run("notes.show", json!({ "note": 4, "go": "previous" }));
+    assert_eq!(selected_notes(&bench), [">! ~ Object 8 0 (3 of 3)"]);
     let of_nine = &note_rows(&bench)[0];
     assert_eq!(of_nine.0, "! ~ Object 9 0 (Place unknown)");
     assert!(of_nine.2.is_none());
@@ -2588,7 +2817,7 @@ fn a_note_leads_to_the_objects_it_is_about() {
     };
     // The note clicked, the box its frame then stands round, and its row.
     let click = |bench: &mut Bench, note: usize, bounds: [f64; 4], line: &str| {
-        bench.run("notes.show", json!({ "note": note }));
+        bench.run("notes.show", json!({ "note": note, "go": "next" }));
         bench.settle();
         assert_eq!(strong(bench), [(true, CORNERS(bounds))], "{line}");
         assert_eq!(selected_notes(bench), [line]);

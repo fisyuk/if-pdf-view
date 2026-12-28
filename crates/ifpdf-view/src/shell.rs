@@ -3386,6 +3386,12 @@ impl Shell {
                     }
                     status.push(text(color.key, &args));
                 }
+                // The profile an extension gave in place of the file's, in yellow.
+                if let Some(part) = self.session.simulation_status(window) {
+                    let at = status.len();
+                    warned = Some(warned.map_or(at, |parts| parts.start)..at + 1);
+                    status.push(crate::content::text_in(texts, &language, &part));
+                }
                 // The embedded profiles of CMYK objects left out, in yellow.
                 if let Some(id) = self.session.profiles_status(window) {
                     let at = status.len();
@@ -5153,6 +5159,112 @@ mod tests {
         ]
         .join(super::BETWEEN);
         assert!(status.contains(&line), "{status}");
+    }
+
+
+
+    #[test]
+    fn the_given_profile_is_a_yellow_part() {
+        use ifpdf_view_document::testing::{cmyk_profile, fields_for_pdf};
+        use ifpdf_view_extension as wire;
+
+        /// Gives its profile, or takes it back where it is none.
+        struct Giver;
+        impl wire::Guest for Giver {
+            fn declare(&self) -> wire::Declaration {
+                wire::Declaration {
+                    about: wire::About {
+                        id: "giver".to_string(),
+                        name: "giver-name".to_string(),
+                        ..Default::default()
+                    },
+                    commands: vec![wire::CommandDecl {
+                        id: "giver.give".to_string(),
+                        settings: json!({ "type": "object", "properties": { "on": {} } }),
+                        output: json!({ "type": "object" }),
+                        ..Default::default()
+                    }],
+                    texts: vec![wire::TextTable {
+                        language: "en".to_string(),
+                        ftl: "giver-name = Giver\ncommand-giver-give = Give\n    .description = Gives.\n"
+                            .to_string(),
+                    }],
+                    ..Default::default()
+                }
+            }
+
+            fn handle(
+                &mut self,
+                _: &mut dyn wire::Reach,
+                request: wire::Request,
+            ) -> Result<wire::Response, wire::Failure> {
+                let wire::Request::Run { settings, .. } = request else {
+                    return Ok(wire::Response::Done);
+                };
+                let given = (settings["on"] == json!(true)).then(|| wire::ProfileFile {
+                    name: "Press 7, coated".to_string(),
+                    icc: cmyk_profile("Press").into(),
+                });
+                Ok(wire::Response::Ran {
+                    output: json!({}),
+                    effects: vec![wire::Effect::SimulationProfile { given }],
+                })
+            }
+        }
+
+        let (own, object) = (cmyk_profile("Shop CMYK"), cmyk_profile("Object"));
+        for (intent, line) in [
+            (
+                Some(own.as_slice()),
+                "Simulation profile: Press 7, coated in place of the output intent",
+            ),
+            (
+                None,
+                "Simulation profile: Press 7, coated in place of ISO Coated v2 (built-in)",
+            ),
+        ] {
+            let field: &[&str] = &["/P0 cs 0.2 0.4 0.6 0.1 sc"];
+            let pdf = fields_for_pdf(intent, &[(&object, "")], &[field]);
+            let file = File::new("given-profile", &pdf);
+            let mut registrar = Registrar::new();
+            registrar
+                .add(&ViewExtension)
+                .expect("View's extension registers");
+            registrar
+                .guest_module(Arc::new(|| Box::new(Giver)))
+                .expect("the giver registers");
+            let render = Arc::new(ifpdf_view_drawing::EngineRender);
+            let mut shell =
+                Shell::new("ifPDF View", registrar, render, None, None).expect("the shell starts");
+            let window = shell.open_window();
+            let area = Input::Area {
+                width: 600.0,
+                height: 400.0,
+                scale: 1.0,
+            };
+            shell.input(window, area);
+            shell.open_path(window, file.path(), OpenFrom::CommandLine);
+            shell.settle();
+            let yellow = |shell: &mut Shell, id: &str, on: bool| {
+                let (id, settings) = (id.to_string(), json!({ "on": on }));
+                shell.run(window, Invocation { id, settings });
+                shell.settle();
+                let shown = shell.shown(window);
+                let part = (shown.status_warning).map(|part| shown.status[part].to_string());
+                (part, shown.status)
+            };
+            let (part, status) = yellow(&mut shell, "giver.give", true);
+            assert_eq!(part.as_deref(), Some(line));
+            let after = ["sRGB preview", line].join(super::BETWEEN);
+            assert!(status.contains(&after), "{status}");
+            let both = [line, "Embedded CMYK profiles ignored"].join(super::BETWEEN);
+            assert_eq!(yellow(&mut shell, "profiles.used", false).0, Some(both));
+            assert_eq!(
+                yellow(&mut shell, "profiles.used", true).0.as_deref(),
+                Some(line)
+            );
+            assert_eq!(yellow(&mut shell, "giver.give", false).0, None);
+        }
     }
 
     /// the status bar tells a save that succeeded by the file's name, without a document

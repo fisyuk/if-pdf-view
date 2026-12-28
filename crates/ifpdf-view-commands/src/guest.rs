@@ -215,7 +215,7 @@ impl Hosted {
     }
 
     /// The border around its own part, which its stop is one with.
-    fn border(&self) -> Border {
+    pub(crate) fn border(&self) -> Border {
         Border {
             id: self.id,
             stop: self.stopped.clone(),
@@ -332,10 +332,14 @@ impl Hosted {
         let mut brought = Vec::new();
         let mut remakes = false;
         let mut answers = Vec::new();
+        let mut profiles = Vec::new();
         for effect in effects {
             let refused = match (&effect, self.origin) {
                 (wire::Effect::Copy { .. }, Origin::Outside) => {
                     Some("an outside extension asks to copy")
+                }
+                (wire::Effect::SimulationProfile { .. }, Origin::Outside) => {
+                    Some("an outside extension asks to give a profile")
                 }
                 (wire::Effect::Show { .. }, Origin::Outside) => {
                     Some("an outside extension asks to show a place")
@@ -368,6 +372,15 @@ impl Hosted {
                     return Err(self.stopped_error());
                 }
                 wire::Effect::Copy { text } => copied = Some(text),
+                wire::Effect::SimulationProfile { given } => {
+                    let window = window
+                        .filter(|window| {
+                            let view = cx.session().view(*window);
+                            view.is_some_and(|view| view.document.is_some())
+                        })
+                        .ok_or_else(|| Error::new("command.window").arg("id", id))?;
+                    profiles.push((window, given));
+                }
                 wire::Effect::Show { page, rect, tool } => {
                     let window =
                         window.ok_or_else(|| Error::new("command.window").arg("id", id))?;
@@ -505,6 +518,12 @@ impl Hosted {
                     methods.set(&method, crate::methods::Brought::Percent(percent));
                 }
             });
+        }
+        for (window, given) in profiles {
+            match given {
+                Some(file) => (cx.session()).give_profile(window, self.id, file.name, file.icc),
+                None => cx.session().take_back_profile(window, self.id),
+            }
         }
         if remakes {
             let (session, jobs) = cx.session_and_jobs();
@@ -1034,6 +1053,7 @@ impl Hosted {
                     Ok(crate::PlaceTurn {
                         at: of.at,
                         count: of.count,
+                        more: false,
                         previous: run(of.previous)?,
                         next: run(of.next)?,
                     })
@@ -3680,6 +3700,24 @@ impl Session {
                 tracing::warn!(extension = hosted.id, %error, "extension's news failed");
             }
         }
+    }
+
+    /// Tells the extension `id` alone `news`, answered by [`wire::Response::Done`]: another answer
+    /// stops it.
+    pub(crate) fn tell_guest(&self, id: &str, news: wire::Request) {
+        let Some(hosted) = self.listing.guests.iter().find(|hosted| hosted.id == id) else {
+            return;
+        };
+        let mut reach = Look {
+            id: hosted.id,
+            session: self,
+        };
+        let error = match hosted.call(&mut reach, news) {
+            Ok(wire::Response::Done) => return,
+            Ok(_) => hosted.wrong("simulation_refused"),
+            Err(error) => error,
+        };
+        tracing::warn!(extension = hosted.id, %error, "extension's news failed");
     }
 
     /// `tool` was picked in `window`, by itself or by its section opening: the guest owning it

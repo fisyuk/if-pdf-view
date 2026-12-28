@@ -1651,14 +1651,15 @@ fn not_checked(label: &str, value: String) -> Content {
 /// what the engine left out of the part of the page the
 /// window shows and what it repaired there; with
 /// neither, "No messages".
-fn messages(cx: &PanelView<'_>) -> Content {
+pub(crate) fn messages(cx: &PanelView<'_>) -> Content {
     let mut rows = Vec::new();
     if let Some(error) = view(cx).and_then(View::message) {
         rows.push(Content::Whole(error_text(error)));
     }
     let turn = cx.session().remark_turn(cx.window());
+    let near = cx.session().zoomed_in(cx.window());
     let (remarks, profiles) = cx.session().listed_remarks(cx.window());
-    rows.extend(crate::remarks::messages(&remarks, turn));
+    rows.extend(crate::remarks::messages(&remarks, turn, near));
     if profiles {
         rows.push(crate::remarks::numbers_button());
     }

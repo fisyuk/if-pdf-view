@@ -35,6 +35,7 @@ use crate::session::meter::{MeterBasis, MeterMark, MeterState};
 use crate::session::modes::Mode;
 use crate::session::schedule::ShownKey;
 use crate::session::settings::LineWidth;
+use crate::session::simulation::Gift;
 use crate::session::smoothing::Smoothing;
 use crate::session::trial::Trial;
 use crate::split::Pass;
@@ -934,6 +935,10 @@ pub struct View {
     /// The page's whole media box is wished in place of its crop box ([`crate::session`]'s `area`);
     /// kept while the window lives, never stored.
     pub(crate) whole_media: bool,
+    /// The profile an extension gave for the document, and the digest its page is drawn under, none
+    /// while the file's own profile is in force: both set by [`crate::session`]'s `simulation` alone.
+    pub(crate) given: Option<Gift>,
+    pub(crate) output: Option<[u8; 32]>,
     /// Preview or a mode of an extension's: Preview
     /// when the window opens; kept while the window lives, never stored.
     pub(crate) mode: Mode,
@@ -1109,6 +1114,9 @@ impl View {
             smoothing: _,
             boxes_shown: _,
             whole_media: _,
+            // Laid on the new version before it came into the window.
+            given: _,
+            output: _,
             mode: _,
             check: _,
             repeat: _,
@@ -1258,6 +1266,8 @@ impl Default for View {
             line_width: LineWidth::default(),
             boxes_shown: false,
             whole_media: false,
+            given: None,
+            output: None,
             mode: Mode::Preview,
             check: None,
             repeat: false,
@@ -1650,6 +1660,7 @@ impl View {
         Drawn {
             layers: self.layers.choice.clone(),
             profiles: self.profiles,
+            output: self.output,
             ..Drawn::default()
         }
     }

@@ -22,7 +22,7 @@ use crate::error::{info_refused, refused_args};
 use crate::panels::{WRONG_ICON, error_text, unread_words};
 use crate::session::object_profiles::{ObjectProfile, PROFILES_USED};
 use crate::session::omitted::at_least;
-use crate::session::places::{remark_run, turn_note};
+use crate::session::places::{buttons, remark_run, turn_note};
 use crate::session::{Session, WindowId, meter};
 use crate::view::apply;
 use crate::{Content, InfoState, Invocation, PageRect, Text, TextKey, units};
@@ -193,7 +193,8 @@ pub(crate) fn of_colors(
         converted("colors-lab", &colors.lab, &colors.lab_kinds),
         converted("colors-rgb-group", &colors.rgb_group, &[]),
         converted("colors-gray-group", &colors.gray_group, &[]),
-        (colors.intents.as_ref()).map(|differing| intents(differing.used, &differing.others)),
+        (colors.intents.as_ref())
+            .map(|differing| intents(differing.used, &differing.others, picture)),
     ];
     (texts.into_iter().flatten())
         .map(|text| Remark {
@@ -345,12 +346,14 @@ fn percents(samples: [u8; 4]) -> [u32; 4] {
 /// The simulation profile in a sentence on a profile of an object called `object`, by its name in
 /// the drawer Document; one of the very same name says so.
 fn simulation(picture: &PictureProfile, object: Option<&str>) -> Text {
-    let PictureProfile::Own { description } = picture else {
-        return key("info-simulation-built-in");
+    let (name, same) = match picture {
+        PictureProfile::Own { description } => (description.as_deref(), "profiles-same-name"),
+        PictureProfile::Given { name, .. } => (Some(name.as_str()), "profiles-same-name-given"),
+        PictureProfile::BuiltIn(_) => return key("info-simulation-built-in"),
     };
-    match description.as_deref().and_then(named) {
+    match name.and_then(named) {
         Some(name) if object == Some(&*name) => Text::Message {
-            key: TextKey::message("profiles-same-name"),
+            key: TextKey::message(same),
             args: vec![("profile", name)],
         },
         Some(name) => Text::Plain(name),
@@ -360,10 +363,12 @@ fn simulation(picture: &PictureProfile, object: Option<&str>) -> Text {
 
 /// To what the ink values are converted, by the profile's name in the drawer Document.
 fn conversion(picture: &PictureProfile) -> Text {
-    let PictureProfile::Own { description } = picture else {
-        return key("colors-converted-built-in");
+    let name = match picture {
+        PictureProfile::Own { description } => description.as_deref(),
+        PictureProfile::Given { name, .. } => Some(name.as_str()),
+        PictureProfile::BuiltIn(_) => return key("colors-converted-built-in"),
     };
-    match description.as_deref().and_then(named) {
+    match name.and_then(named) {
         Some(name) => Text::Message {
             key: TextKey::message("colors-converted"),
             args: vec![("profile", name)],
@@ -372,8 +377,9 @@ fn conversion(picture: &PictureProfile) -> Text {
     }
 }
 
-/// The warning of output intents that differ: the used one and the others, or that none is used.
-fn intents(used: Option<&IntentData>, others: &[&IntentData]) -> Text {
+/// The warning of output intents that differ: the used one and the others, or that none is used and
+/// for which profile, that of `picture`, the ink values are then.
+fn intents(used: Option<&IntentData>, others: &[&IntentData], picture: &PictureProfile) -> Text {
     let mut called = Vec::new();
     let mut parts = match used {
         Some(used) => vec![
@@ -414,7 +420,14 @@ fn intents(used: Option<&IntentData>, others: &[&IntentData]) -> Text {
     }
     parts.push(plain("."));
     if used.is_none() {
-        parts.extend([plain(" "), key("intents-built-in")]);
+        let values = match picture {
+            PictureProfile::Given { name, .. } => Text::Message {
+                key: TextKey::message("intents-given"),
+                args: vec![("profile", named(name).unwrap_or_default())],
+            },
+            _ => key("intents-built-in"),
+        };
+        parts.extend([plain(" "), values]);
     }
     Text::Join(parts)
 }
@@ -452,7 +465,7 @@ fn intent<'a>(intent: &'a IntentData, called: &mut Vec<(String, &'a IntentData)>
 
 /// A name out of the file for a sentence: [`undisturbed`] and of [`NAME_MAX`] characters at most;
 /// none of a blank one.
-fn named(name: &str) -> Option<String> {
+pub(crate) fn named(name: &str) -> Option<String> {
     let name = undisturbed(name);
     let name = name.trim();
     let mut cut: String = name.chars().take(NAME_MAX).collect();
@@ -516,10 +529,12 @@ fn plain(text: &str) -> Text {
 /// triangle in the color of its level and the word of it; nothing where there are no remarks. One with
 /// places runs `remarks.show`, a press on its text too, and has their number, and so does one that
 /// asks about the file, a note under the word of it with no triangle; the open one, `turn`, by
-/// its index and its place in turn, says which of them is shown.
+/// its index and its place in turn, says which of them is shown, and has the buttons of a
+/// place under its text ([`buttons`]), `near` as the window is.
 pub(crate) fn messages<'a>(
     remarks: impl IntoIterator<Item = &'a Remark>,
     turn: Option<(usize, usize)>,
+    near: bool,
 ) -> Vec<Content> {
     let mut remarks = remarks.into_iter().enumerate().peekable();
     if remarks.peek().is_none() {
@@ -577,6 +592,10 @@ pub(crate) fn messages<'a>(
             Some(run) => text.under(run),
             None => text,
         });
+        rows.extend(turn.zip(run).and_then(|((_, at), run)| {
+            let places = (&remark.places[..], remark.more);
+            buttons(at, places, near, &run)
+        }));
     }
     rows
 }
@@ -682,17 +701,23 @@ mod tests {
 
     /// The warning of a file's output intents, the used one that of the file's own choice.
     fn of_intents(intents: &[(&str, &str, Embedded)], used: bool) -> String {
-        let pdf = intents_page_pdf(intents, "<< >>", "0 0 0 1 k 0 0 9 9 re f", Vec::new());
-        let document = Document::open(pdf).expect("the file opens");
-        let info = document.info(&Cancel::new());
-        let sha256 = (document.intent_profile().and_then(Result::ok)).map(|own| own.sha256);
-        let colors = info.print_colors(sha256.as_ref().filter(|_| used), None);
         let picture = if used {
             own("Any")
         } else {
             PictureProfile::BuiltIn(None)
         };
-        let mut said = english(&colors.expect("for CMYK print"), &picture, 1);
+        of_intents_by(intents, &picture)
+    }
+
+    /// The same, the pictures drawn by `picture`.
+    fn of_intents_by(intents: &[(&str, &str, Embedded)], picture: &PictureProfile) -> String {
+        let used = matches!(picture, PictureProfile::Own { .. });
+        let pdf = intents_page_pdf(intents, "<< >>", "0 0 0 1 k 0 0 9 9 re f", Vec::new());
+        let document = Document::open(pdf).expect("the file opens");
+        let info = document.info(&Cancel::new());
+        let sha256 = (document.intent_profile().and_then(Result::ok)).map(|own| own.sha256);
+        let colors = info.print_colors(sha256.as_ref().filter(|_| used), None);
+        let mut said = english(&colors.expect("for CMYK print"), picture, 1);
         assert_eq!(said.len(), 1, "{said:?}");
         said.remove(0)
     }
@@ -731,6 +756,16 @@ mod tests {
             of_intents(&bare, false),
             "The output intents differ, and none is used: A (PDF/X), B (PDF/X), C (PDF/X) … and 3 \
              more. Ink values are for ISO Coated v2 (built-in)."
+        );
+        // None is used under a profile an extension gave: the values are for that one.
+        let given = PictureProfile::Given {
+            name: "Press 7, coated".to_string(),
+            file: Box::new(PictureProfile::BuiltIn(None)),
+        };
+        assert_eq!(
+            of_intents_by(&bare[..2], &given),
+            "The output intents differ, and none is used: A (PDF/X), B (PDF/X). Ink values are for \
+             Press 7, coated."
         );
         // One condition twice is no other profile.
         let twice = [

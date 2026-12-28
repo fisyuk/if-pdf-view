@@ -105,7 +105,7 @@ fn choose(bench: &mut Bench, on: bool) {
 }
 
 /// Holds a point in the middle of the field `at` of `count`.
-fn hold(bench: &mut Bench, at: usize, count: usize, add: bool) {
+pub(super) fn hold(bench: &mut Bench, at: usize, count: usize, add: bool) {
     let x = (at as f64 + 0.5) * 200.0 / count as f64;
     let point = json!({ "page": 1, "x": x, "y": 50, "add": add });
     bench.run("meter.point", point);
@@ -372,7 +372,7 @@ fn a_profile_of_the_walk_stands_once() {
 
 /// The profiles the walk of a hostile file found: no more than 16 are tried, the pages of the others
 /// are told as not checked; the reading ends where it is stopped, not where the walk gives way; and the
-/// walk has their bytes until the reading ends, and no longer.
+/// walk keeps their bytes, by which they are read again under a given profile.
 #[test]
 fn the_reading_of_the_walks_profiles_is_bounded_and_stopped() {
     const COUNT: usize = 18;
@@ -422,7 +422,7 @@ fn the_reading_of_the_walks_profiles_is_bounded_and_stopped() {
     assert!(found.unread.iter().all(|(of, _)| of.cause == unchecked));
     let unread = found.unread.iter().flat_map(|(_, pages)| pages);
     assert_eq!(unread.map(|[first, last]| last - first + 1).sum::<u32>(), 2);
-    assert_eq!(held(), 0);
+    assert_eq!(held(), COUNT, "read again under another simulation profile");
     stop.stop();
     assert!(read(&|| stop.is_stopped()).is_none());
 }

@@ -1,13 +1,13 @@
 //! The places of a row of Messages: a click on a row of "About This
 //! File", "Not Drawn" or "Repaired", or of the engine's notes, brings one of them into the window and makes its frame the bold
-//! one, which blinks; the next click on the same row the next one, round. Here are the open row with
-//! its turn ([`Open`]), the move ([`Session::bring_place`]), the steps of the blinking ([`step`]) and
+//! one, which blinks; a click on the open row stays at it, and the buttons under the row go to the
+//! others, round. Here are the open row with its turn ([`Open`]), the move ([`Session::bring_place`]), the steps of the blinking ([`step`]) and
 //! `remarks.show`; what the lists hold is `omitted.rs`'s and `remarks.rs`'s.
 //!
 //! And the place a command of an extension's showed: moved to by the
 //! same rules, a frame of View's own round it that blinks as long and goes ([`Brought`]). A double
-//! click on the row of either brings its place nearer, and so does the zoom button under the row of an
-//! extension's, whose next press gives the zoom before back:
+//! click on the row of either brings its place nearer, and so does the zoom button under the row,
+//! whose next press gives the zoom before back:
 //! nothing else does.
 
 use std::collections::HashMap;
@@ -22,11 +22,12 @@ use serde_json::json;
 
 use super::omitted::{Sight, To, at_least};
 use super::{Session, WindowId, meter, omitted};
-use crate::extension::place_at;
+use crate::extension::{PlaceTurn, place_at};
 use crate::panels::MESSAGES;
 use crate::registry::CommandId;
 use crate::view::{View, Zoom, apply, invert};
-use crate::{Content, Error, Invocation, Overlay, PageRect};
+use crate::viewing::zoom_place_run;
+use crate::{Content, Error, Invocation, Overlay, PageRect, Text, TextKey};
 
 /// `remarks.show`: an object an error or a warning about the file is about, shown.
 pub const REMARKS_SHOW: CommandId = CommandId::new("remarks.show");
@@ -132,6 +133,10 @@ pub(crate) enum Opened {
     Note(usize),
 }
 
+/// The rows Messages lists of both lists of the page ([`Session::rows_listed`]): those of the
+/// omissions, and those of the defects with their lines.
+pub(crate) type RowsListed = (Vec<usize>, Vec<(usize, bool)>);
+
 /// The rows both lists of the page showed at the click on the open row, and where the click left the
 /// window: while it looks there they stay, so that the row stays under the pointer.
 #[derive(Debug)]
@@ -146,7 +151,7 @@ pub(crate) struct Kept {
 
 impl Kept {
     /// `rows` ([`Session::rows_listed`]) as they stood before the press that left `view` here.
-    fn at(view: &View, rows: (Vec<usize>, Vec<(usize, bool)>)) -> Arc<Kept> {
+    fn at(view: &View, rows: RowsListed) -> Arc<Kept> {
         let (omissions, defects) = rows;
         Arc::new(Kept {
             sight: Sight::of(view),
@@ -162,7 +167,7 @@ pub(crate) struct Open {
     pub row: Opened,
     /// The key of the drawn options and the page a row of the page's lists is of.
     options: u64,
-    page: usize,
+    pub page: usize,
     /// The place in turn, from 0 in [`Places::list`].
     pub at: usize,
     pub clicked: Instant,
@@ -186,6 +191,47 @@ pub(crate) struct Places {
     pub more: bool,
 }
 
+/// Which of the places of the open row of Messages its command goes on to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PlaceGo {
+    Next,
+    Previous,
+}
+
+impl PlaceGo {
+    /// The place after or before `at`, from 0, of `count`, round.
+    pub(super) fn from(self, at: usize, count: usize) -> usize {
+        match self {
+            _ if count == 0 => 0,
+            PlaceGo::Next => (at + 1) % count,
+            PlaceGo::Previous => (at + count - 1) % count,
+        }
+    }
+}
+
+/// The place a press on a row is about.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Which {
+    /// Of the open row the one it is at.
+    Own,
+    /// Of the open row the one after or before it.
+    Go(PlaceGo),
+    /// This one, from 1.
+    At(usize),
+}
+
+impl Which {
+    /// Of a command's settings: `place` before `go`.
+    pub(super) fn of(place: Option<usize>, go: Option<PlaceGo>) -> Which {
+        match (place, go) {
+            (Some(place), _) => Which::At(place),
+            (None, Some(go)) => Which::Go(go),
+            (None, None) => Which::Own,
+        }
+    }
+}
+
 /// When each window's overlay was last asked for ([`Session::omitted_overlay`]).
 pub(crate) type Looked = Mutex<HashMap<WindowId, Instant>>;
 
@@ -194,6 +240,42 @@ pub(crate) type Looked = Mutex<HashMap<WindowId, Instant>>;
 pub(crate) fn turn_note(at: usize, count: usize, more: bool) -> Option<Content> {
     (count > 1 || count == 1 && more)
         .then(|| Content::Note(place_at(&(at + 1).to_string(), &at_least(count, more))))
+}
+
+/// The buttons under the open row that runs `show` and is at its place `at`, from 0, of `list`, with
+/// `more` where there may be others: Previous, the count and Next where it has several, the zoom,
+/// `near` or not, and Copy. `None` for a row with no place.
+pub(crate) fn buttons(
+    at: usize,
+    (list, more): (&[PageRect], bool),
+    near: bool,
+    show: &Invocation,
+) -> Option<Content> {
+    let place = list.get(at)?;
+    let number = |of: usize| u32::try_from(of).unwrap_or(u32::MAX);
+    let go = |to: PlaceGo| {
+        let mut run = show.clone();
+        if let Some(settings) = run.settings.as_object_mut() {
+            settings.insert("go".to_string(), json!(to));
+        }
+        run
+    };
+    let turn = (list.len() > 1).then(|| PlaceTurn {
+        at: number(at + 1),
+        count: number(list.len()),
+        more,
+        previous: go(PlaceGo::Previous),
+        next: go(PlaceGo::Next),
+    });
+    let sides = [place.left, place.bottom, place.right, place.top];
+    let copy = Invocation::bare(omitted::MESSAGES_COPY.as_str());
+    Some(Content::Places {
+        depth: 0,
+        turn,
+        zoom: zoom_place_run(place.page, sides),
+        near,
+        right: vec![(Text::Key(TextKey::message("place-copy")), copy)],
+    })
 }
 
 pub(crate) fn page_rect(page: usize, [left, bottom, right, top]: [f64; 4]) -> PageRect {
@@ -283,9 +365,9 @@ impl Session {
 
     /// A click on `row`, or its command: makes it the window's open one, goes to the page of the
     /// place in turn and brings it ([`Session::bring_place`]), all one step of the history. In turn
-    /// is `place`, from 1, where it is given; else of the row open already the one after the last
-    /// shown, round; else the first that meets the part of the page in the window, or the first of
-    /// all. A row with no place goes to `page`, that of the page's lists it is of. `by` is what the
+    /// is the place `which` names by its number; else of the row open already the one it is at, or the
+    /// one after or before it, round; else the first that meets the part of the page in the window, or
+    /// the first of all. A row with no place goes to `page`, that of the page's lists it is of. `by` is what the
     /// row runs, for the second press of a double click on it ([`Session::bring_nearer`]).
     pub(crate) fn show_row(
         &mut self,
@@ -293,7 +375,7 @@ impl Session {
         page: usize,
         row: Opened,
         places: &Places,
-        place: Option<usize>,
+        which: Which,
         by: Invocation,
     ) -> Result<(), Error> {
         let Some(view) = self.views.get(&window) else {
@@ -304,17 +386,17 @@ impl Session {
         let turn = (view.omitted.opened(view))
             .filter(|open| open.row == row && (here || !of_list))
             .map(|open| open.at);
-        let at = match (place, turn) {
-            (Some(place), _) => {
-                (place.checked_sub(1).filter(|at| *at < list.len())).ok_or_else(|| {
+        let at = match (which, turn) {
+            (Which::At(place), _) => (place.checked_sub(1).filter(|at| *at < list.len()))
+                .ok_or_else(|| {
                     Error::new("messages.place")
                         .arg("place", place)
                         .arg("count", at_least(list.len(), places.more))
-                })?
-            }
-            (None, Some(at)) if at + 1 < list.len() => at + 1,
-            (None, Some(_)) => 0,
-            (None, None) => {
+                })?,
+            (Which::Go(go), Some(at)) => go.from(at, list.len()),
+            (Which::Own, Some(at)) if at < list.len() => at,
+            (Which::Own, Some(_)) => 0,
+            (_, None) => {
                 let sight = Sight::of(view);
                 let meets = |place: &PageRect| {
                     let bounds = [place.left, place.bottom, place.right, place.top];
@@ -476,24 +558,20 @@ impl Session {
         let Some(place) = brought.map(|(_, brought)| brought.place) else {
             return false;
         };
-        let kept = (self.keeps(window)).then(|| self.rows_listed(window));
+        let kept = (self.keeps(window, place)).then(|| self.rows_listed(window));
         self.with_view(window, |view| view.history.settle());
         let way_back = self.take_zoomed_in(window);
         self.zoom_in_on(window, place);
         self.put_zoomed_in(window, way_back);
-        if let (Some(rows), Some(view)) = (kept, self.views.get_mut(&window)) {
-            let kept = Kept::at(view, rows);
-            if let Some(open) = &mut view.omitted.open {
-                open.kept = Some(kept);
-            }
-        }
+        self.keep_rows(window, kept);
         true
     }
 
     /// `view.zoom.place`, the zoom button under an open row, which waits for no answer of the row's
     /// extension: goes to the page of `place` and brings the place nearer as a double click on the row
     /// does; near already, gives the zoom before back and has the place in sight as a click on the row
-    /// does. One step of the history. Nothing for a page the document has not.
+    /// does. One step of the history; the rows of the page's lists stay, as after that double click, where
+    /// the place is that of the open one. Nothing for a page the document has not.
     pub(crate) fn zoom_place(&mut self, window: WindowId, place: PageRect) {
         if self.refused_waiting(window) {
             return;
@@ -504,6 +582,7 @@ impl Session {
             return;
         };
         view.history.settle();
+        let kept = (self.keeps(window, place)).then(|| self.rows_listed(window));
         let from = self.spot(window);
         let way_back = self.take_zoomed_in(window);
         self.in_one_step(window, |session| {
@@ -515,6 +594,7 @@ impl Session {
                 session.zoom_in_on(window, place);
             }
         });
+        self.keep_rows(window, kept);
         self.moved_from(window, from);
     }
 
@@ -568,15 +648,25 @@ impl Session {
         }
     }
 
-    /// Whether the place shown last in `window` is that of the open row of Messages, and its click
-    /// kept the rows of the page's lists.
-    fn keeps(&self, window: WindowId) -> bool {
-        let place_of = |(view, brought): (&View, &Brought)| {
+    /// Whether `place` is that of the open row of Messages in `window`, and its click kept the rows
+    /// of the page's lists.
+    fn keeps(&self, window: WindowId, place: PageRect) -> bool {
+        let of_open = |view: &View| {
             let open = (view.omitted.opened(view)).filter(|open| open.kept.is_some())?;
             let places = self.places(window, open.page, open.row)?;
-            Some(places.list.get(open.at) == Some(&brought.place))
+            Some(places.list.get(open.at) == Some(&place))
         };
-        self.brought(window).and_then(place_of) == Some(true)
+        self.views.get(&window).and_then(of_open) == Some(true)
+    }
+
+    /// Keeps `rows`, listed before a move of the open row's place, where the move left `window`.
+    fn keep_rows(&mut self, window: WindowId, rows: Option<RowsListed>) {
+        if let (Some(rows), Some(view)) = (rows, self.views.get_mut(&window)) {
+            let kept = Kept::at(view, rows);
+            if let Some(open) = &mut view.omitted.open {
+                open.kept = Some(kept);
+            }
+        }
     }
 
     /// The frame round the place an extension's command showed last, in the look of a warning's bold
@@ -612,7 +702,7 @@ impl Session {
         self.windows.iter().filter_map(of).min()
     }
 
-    /// `remarks.show`: the object `place` of the remark `at`, both from 1 in the order of Messages
+    /// `remarks.show`: the object `which` of the remark `at`, from 1 in the order of Messages
     /// ([`Session::show_row`]). With no `at`, closes the open row; with no document, nothing; one the
     /// list lacks, a note or a remark without places is `remarks.place`; one that asks opens the
     /// question about the file instead.
@@ -620,7 +710,7 @@ impl Session {
         &mut self,
         window: WindowId,
         at: Option<usize>,
-        place: Option<usize>,
+        which: Which,
     ) -> Result<(), Error> {
         let Some(at) = at else {
             self.with_view(window, |view| view.omitted.open = None);
@@ -642,7 +732,7 @@ impl Session {
         let (row, places) = (row.and_then(|row| Some((row, self.places(window, 0, row)?))))
             .filter(|(_, places)| !places.list.is_empty())
             .ok_or_else(|| Error::new("remarks.place").arg("at", at))?;
-        self.show_row(window, 0, row, &places, place, by)
+        self.show_row(window, 0, row, &places, which, by)
     }
 }
 
@@ -662,7 +752,12 @@ pub struct RemarksShowSettings {
     /// closed.
     #[serde(default)]
     pub remark: Option<usize>,
-    /// The object, from 1 in the message's order; left out, the next one.
+    /// The object, from 1 in the message's order; left out, the open row's current one, or of a row
+    /// not open the first in the window, else the first of all.
     #[serde(default)]
     pub place: Option<usize>,
+    /// Of the open row, the object to go on to from the current one, round; of no effect on a row not
+    /// open or with `place`.
+    #[serde(default)]
+    pub go: Option<PlaceGo>,
 }

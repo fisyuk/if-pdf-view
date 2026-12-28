@@ -5,8 +5,9 @@
 //! [`Way::Area`], which keeps what the person has there and what is known of the file.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
-use ifpdf_view_document::Document;
+use ifpdf_view_document::{Document, GivenProfile};
 
 use super::meter::MeterMark;
 use super::{
@@ -19,12 +20,14 @@ use crate::texts::TextKey;
 use crate::timing::{CallLog, JobLog};
 use crate::view::Coming;
 
-/// What an opening's end needs of its window: how much a kept store may hold, and whether the
-/// window wishes the whole media box.
-#[derive(Clone, Copy)]
+/// What an opening's end needs of its window: how much a kept store may hold, whether the window
+/// wishes the whole media box, and the profile given for its document, which the first picture of
+/// that document made anew, read again or by its other area is drawn by.
+#[derive(Clone)]
 pub(crate) struct Shows {
     pub limit: u64,
     pub whole: bool,
+    pub given: Option<Arc<GivenProfile>>,
 }
 
 /// A change of the area shown, in flight, the window's one.
@@ -139,9 +142,11 @@ impl View {
 impl Session {
     /// What an opening's end needs of `window`.
     pub(super) fn shows(&self, window: WindowId) -> Shows {
+        let view = self.views.get(&window);
         Shows {
             limit: self.kept_limit,
-            whole: (self.views.get(&window)).is_some_and(|view| view.whole_media),
+            whole: view.is_some_and(|view| view.whole_media),
+            given: (view.and_then(View::given)).map(|gift| Arc::clone(&gift.profile)),
         }
     }
 
@@ -268,13 +273,15 @@ impl Session {
     }
 
     /// Moves what is known of the file from the document `old` to `new`, the same one by its other
-    /// area: nothing of it is asked, gathered or walked again. The walk in flight goes on for `new`:
-    /// the two share one, which lets go of its profiles at its end and cannot be made twice.
+    /// area: nothing of it is asked, gathered or walked again, but by another simulation profile
+    /// than it was read by ([`Session::ask_information`]). The walk in flight goes on for `new`, for
+    /// it is made once.
     pub(super) fn carry_area(&mut self, old: DocumentId, new: DocumentId) {
         let Some(from) = self.documents.get_mut(&old) else {
             return;
         };
         let (profiles, walking) = (std::mem::take(&mut from.profiles), from.walking.take());
+        let (walk_made, walked) = (from.walk_made, from.walked.take());
         let (version, beside) = (from.version.clone(), from.beside.clone());
         let remarks = std::mem::take(&mut from.remarks);
         let (answer, about) = (from.answer.take(), from.about.take());
@@ -282,6 +289,8 @@ impl Session {
             return;
         };
         to.profiles = profiles;
+        to.profiles.under(&to.document);
+        (to.walk_made, to.walked) = (walk_made, walked);
         to.walking = walking.map(|mut walking| {
             walking.document = to.document.clone();
             walking

@@ -179,8 +179,8 @@ pub use session::meter::{
 pub use session::misregistration::{MISREGISTRATION, MISREGISTRATION_AGAIN, MISREGISTRATION_APART};
 pub use session::modes::{Mode, PREVIEW, WIREFRAME};
 pub use session::omitted::{
-    NOTES_SHOW, OMITTED_LIST, OMITTED_OTHERS, OMITTED_ROWS, OMITTED_SHOW, REMARKS_LIST,
-    REPAIRED_LIST, REPAIRED_SHOW, Sign,
+    MESSAGES_COPY, NOTES_SHOW, OMITTED_LIST, OMITTED_OTHERS, OMITTED_ROWS, OMITTED_SHOW,
+    REMARKS_LIST, REPAIRED_LIST, REPAIRED_SHOW, Sign,
 };
 pub use session::open_files::OpenFiles;
 pub use session::overlaps::OVERLAP;
@@ -188,7 +188,7 @@ pub use session::panel_window::WindowContent;
 pub use session::picture::{
     PagePicture, PanelPicture, PictureAct, PictureDo, PictureOf, PictureSize,
 };
-pub use session::places::REMARKS_SHOW;
+pub use session::places::{PlaceGo, REMARKS_SHOW};
 pub use session::quality::{CHECK_PICK, COVERAGE, ColorPick, MarkColor, MarkPick, QUALITY};
 pub use session::repeat::{
     INK_STEPS, OVERHANG, OWN_FRAMES, PLATE_TRIM, REPEAT_BY, REPEAT_COLOR, REPEAT_COPIES,

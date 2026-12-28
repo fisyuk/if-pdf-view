@@ -159,7 +159,7 @@ impl Session {
     /// Frees a finders' store on a thread of its own, up to 2 GiB of it. No reclaim follows here: at
     /// a page's end it would purge the memory the next page's store takes again;
     /// [`Session::reclaim_stores`] makes up for it.
-    fn let_store_go(&mut self, store: Option<Arc<Kept>>) {
+    pub(super) fn let_store_go(&mut self, store: Option<Arc<Kept>>) {
         let Some(store) = store else {
             return;
         };
