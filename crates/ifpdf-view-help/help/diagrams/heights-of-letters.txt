@@ -1,0 +1,2 @@
+alt en The letters H and x with two bands from the baseline: to the top of the x, the x-height, and to the top of the H, the cap height.
+alt ru Буквы H и x и две полосы от базовой линии: до верха x — высота строчных, до верха H — высота прописных.

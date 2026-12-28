@@ -1,0 +1,2 @@
+alt en The sign of a caught end: a square on the end of a line, a diamond on a corner, a cross where lines cross, an hourglass on a line.
+alt ru Значок на привязанном конце: квадрат на окончании линии, ромб на углу, крестик на пересечении, песочные часы на самой линии.
