@@ -80,7 +80,6 @@ pub use scene::{Look, Picture, SceneError, draw_scene};
 mod about_window;
 mod app;
 mod callout;
-#[cfg(any(target_os = "linux", test))]
 mod clipboard;
 mod content;
 #[cfg(any(target_os = "windows", target_os = "linux", test))]

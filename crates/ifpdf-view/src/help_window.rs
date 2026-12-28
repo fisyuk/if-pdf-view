@@ -2566,7 +2566,7 @@ fn scroll(root: &mut RenderRoot, event: &KeyboardEvent) -> bool {
 /// field has the keys, also when it lets one go by, as when an input method composes. A held key
 /// copies once, as in a field.
 pub(crate) fn key(root: &mut RenderRoot, event: &KeyboardEvent) -> Option<Own> {
-    if crate::keys::in_text(root) {
+    if crate::keys::focused_text(root).is_some() {
         return None;
     }
     if scroll(root, event) {
@@ -2594,10 +2594,9 @@ pub(crate) fn key(root: &mut RenderRoot, event: &KeyboardEvent) -> Option<Own> {
 /// Whether Copy and Select All of the Edit menu do something to the help page: the page selected any
 /// time, for each has its title, and the selection copied when it gives something ([`key`]). Neither
 /// where no page is, and while a text field has the keys.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn edits(root: &RenderRoot) -> [bool; 2] {
     let page = root.get_widget_with_tag(PAGE);
-    let page = page.filter(|_| !crate::keys::in_text(root));
+    let page = page.filter(|_| crate::keys::focused_text(root).is_none());
     page.map_or([false; 2], |page| [page.inner().copied().is_some(), true])
 }
 

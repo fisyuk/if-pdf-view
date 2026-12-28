@@ -23,6 +23,17 @@ use super::tip::{self, Side};
 use crate::shell::Input;
 use crate::surface::{Surface, SurfaceInput, mods};
 
+/// Whether a press is the right button's, which opens a menu: on macOS one with Control too.
+pub(crate) fn right_press(press: &PointerButtonEvent) -> bool {
+    match press.button {
+        Some(PointerButton::Secondary) => true,
+        None | Some(PointerButton::Primary) => {
+            cfg!(target_os = "macos") && mods(press.state.modifiers).control
+        }
+        _ => false,
+    }
+}
+
 /// The sign's side and its distance from the page area's edges.
 pub(crate) const SIDE: f64 = 24.0;
 pub(crate) const OFF: f64 = 8.0;
@@ -110,14 +121,9 @@ impl Widget for Chain {
     ) {
         let primary =
             |button: Option<PointerButton>| matches!(button, None | Some(PointerButton::Primary));
-        // On macOS a press with Control is a right one.
-        let right = |e: &PointerButtonEvent| {
-            e.button == Some(PointerButton::Secondary)
-                || cfg!(target_os = "macos") && primary(e.button) && mods(e.state.modifiers).control
-        };
         match event {
             PointerEvent::Down(e) => {
-                if right(e) {
+                if right_press(e) {
                     ctx.mutate_later(self.surface, |mut surface| {
                         let corner = surface.downcast::<Surface>().widget.chain_corner();
                         let menu = Input::LinkMenu(corner);

@@ -30,6 +30,9 @@ ifpdf-xmp = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7
 # engine's `Cargo.lock` also holds has exactly the engine's version.
 # The answer of `NSWorkspace` (`crates/ifpdf-view/src/platform/replace.rs`).
 block2 = "0.5.1"
+# The clipboard of a text field's menu on Windows and X11 (`crates/ifpdf-view/src/clipboard.rs`): the crate
+# `masonry_winit` reads it with, which it keeps to itself.
+copypasta = { version = "0.10.2", default-features = false, features = ["x11"] }
 crc32fast = "1.5.6"
 dispatch2 = "0.3.1"
 embed-resource = "3.0.12"

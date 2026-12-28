@@ -207,11 +207,13 @@ fn a_press_is_the_key_of_its_sign() {
     assert_eq!(dead(none), Logical::Named(NamedKey::Dead), "composes");
 }
 
-/// The chords of the menus of `platform`, with the title each stands by.
+/// The chords of the menus of `platform`, with the title each stands by, but for the four of a text field:
+/// its own keys, which no map has.
 fn in_menus(bench: &mut Bench, platform: Platform) -> Vec<(String, Chord)> {
     fn walk(items: &[Item], found: &mut Vec<(String, Chord)>) {
         for item in items {
             match item {
+                Item::Run { run, .. } if crate::keys::Edit::of(run).is_some() => {}
                 Item::Run { title, chord, .. } => {
                     found.extend(chord.map(|chord| (title.clone(), chord)));
                 }

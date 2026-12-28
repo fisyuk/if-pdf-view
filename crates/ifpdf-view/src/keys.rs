@@ -2,17 +2,16 @@
 //! a key by the letter or the sign it types, under a layout of another alphabet by its place on the
 //! US one. Primary is Command on macOS and Control elsewhere.
 
-use ifpdf_view_commands::{Chord, Key, KeyEvent, Layout, Mods, Platform};
-use masonry::app::RenderRoot;
-#[cfg(any(target_os = "macos", test))]
-use masonry::app::RenderRootSignal;
-
-use crate::widgets::text_edit::TextEdit;
-#[cfg(any(target_os = "macos", test))]
-use masonry::core::TextEvent;
+use ifpdf_view_commands::{Chord, Invocation, Key, KeyEvent, Layout, Mods, Platform};
+use masonry::app::{RenderRoot, RenderRootSignal};
 use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
-use masonry::core::{KeyboardEvent, Modifiers};
+use masonry::core::{ErasedAction, KeyboardEvent, Modifiers, TextEvent, WidgetId};
+use masonry::kurbo::Point;
 use masonry_winit::winit::keyboard::KeyCode;
+
+use crate::view::Tree;
+use crate::widgets::menu_bar::Picked;
+use crate::widgets::text_edit::{Borrower, MenuAsked, TextEdit};
 
 /// The chord and the tool's key event of a key press; `None` for a release or a key View does
 /// not name.
@@ -241,18 +240,46 @@ pub(crate) fn latin(event: &KeyboardEvent, platform: Platform) -> Option<&'stati
     found.map(|(letter, _)| letter)
 }
 
-/// Whether the widget that has the keys is a text field's, in any window.
-pub(crate) fn in_text(root: &RenderRoot) -> bool {
-    let focused = root.focused_widget().and_then(|id| root.get_widget(id));
-    focused.is_some_and(|widget| widget.downcast::<TextEdit>().is_some())
+/// The text field of the window that has the focus, in any window, whoever has its keys now.
+pub(crate) fn focused_text(tree: &impl Tree) -> Option<WidgetId> {
+    let id = tree.focused()?;
+    let text = tree.look(id, |widget| widget.downcast::<TextEdit>().is_some());
+    text.filter(|text| *text).map(|_| id)
 }
 
-/// What a click in the Edit menu of macOS asks of the text field with the focus, and of the
-/// help page.
-#[cfg(any(target_os = "macos", test))]
+/// Whether the keys of the window go to a text field: one has the focus and has not lent them
+/// ([`lent`]).
+pub(crate) fn in_text(tree: &impl Tree) -> bool {
+    focused_text(tree).is_some() && lent(tree).is_none()
+}
+
+/// Who has the keys that the text field with the focus has lent: its own menu, or the bar of the
+/// window.
+pub(crate) fn lent(tree: &impl Tree) -> Option<Borrower> {
+    let id = tree.focused()?;
+    let text = |widget: masonry::core::WidgetRef<'_, dyn masonry::core::Widget>| {
+        widget
+            .downcast::<TextEdit>()
+            .and_then(|text| text.inner().lent())
+    };
+    tree.look(id, text).flatten()
+}
+
+/// Closes the menu that has the keys of the text field with the focus, if one has: they are the
+/// text's again.
+pub(crate) fn take_back(tree: &mut impl Tree) {
+    if let Some(id) = focused_text(tree) {
+        tree.edit_id(id, |mut text| TextEdit::take_back(&mut text.downcast()));
+    }
+}
+
+/// What a menu asks of the text field with the focus: the field's own and the Edit menu, which on
+/// macOS asks it of the help page too. Undo and Redo are of macOS' menu alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Edit {
+    #[cfg(any(target_os = "macos", test))]
     Undo,
+    #[cfg(any(target_os = "macos", test))]
     Redo,
     Cut,
     Copy,
@@ -260,10 +287,54 @@ pub(crate) enum Edit {
     SelectAll,
 }
 
+/// The four that a menu drawn by View and the bar of Windows have, by the names their rows carry.
+const PICKS: [(Edit, &str); 4] = [
+    (Edit::Cut, "text.cut"),
+    (Edit::Copy, "text.copy"),
+    (Edit::Paste, "text.paste"),
+    (Edit::SelectAll, "text.select-all"),
+];
+
+impl Edit {
+    /// What a row of a menu carries for it. No command of the registry: it acts on a field's text, not
+    /// on the document or the application, as the system's items of macOS do.
+    pub(crate) fn run(self) -> Invocation {
+        let own = PICKS.iter().find(|(edit, _)| *edit == self);
+        Invocation::bare(own.map_or("", |(_, name)| name))
+    }
+
+    /// The one a picked row carries ([`Edit::run`]); none for a command. Asked before a pick goes to the
+    /// shell, which knows none of the four.
+    pub(crate) fn of(run: &Invocation) -> Option<Edit> {
+        let own = PICKS.iter().find(|(_, name)| *name == run.id);
+        own.map(|(edit, _)| *edit)
+    }
+}
+
+/// What a text field's menu tells the window, in any kind of window.
+pub(crate) enum TextMenu {
+    /// The menu is to open at this point of the window ([`MenuAsked`]).
+    Asked(Point),
+    /// A row was picked, of the field's menu or of a bar drawn by View.
+    Picked(Edit),
+}
+
+impl TextMenu {
+    /// The one `action` is; none for an action of the window's own widgets, a command picked in the bar
+    /// with them.
+    pub(crate) fn of(action: &ErasedAction) -> Option<TextMenu> {
+        if let Some(MenuAsked(at)) = action.downcast_ref::<MenuAsked>() {
+            return Some(TextMenu::Asked(*at));
+        }
+        let picked = action.downcast_ref::<Picked>()?;
+        Edit::of(&picked.0).map(TextMenu::Picked)
+    }
+}
+
 /// Does `edit` in the window's text field with the focus, by the event the toolkit makes of the
 /// item's key; `pasted` reads the clipboard. With no such field Copy and Select All are the help
-/// page's, by the function of their keys. `false`: neither.
-#[cfg(any(target_os = "macos", test))]
+/// page's, by the function of their keys. `false`: neither. The menu that had the field's keys is
+/// closed by then ([`take_back`]).
 pub(crate) fn edit(
     root: &mut RenderRoot,
     edit: Edit,
@@ -271,12 +342,14 @@ pub(crate) fn edit(
 ) -> bool {
     let [_, page] = crate::help_window::edits(root);
     let page = page && matches!(edit, Edit::Copy | Edit::SelectAll);
-    if !page && !in_text(root) {
+    if !page && focused_text(root).is_none() {
         return false;
     }
     let held = Modifiers::empty();
     let (letter, code, held) = match edit {
+        #[cfg(any(target_os = "macos", test))]
         Edit::Undo => ("z", Code::KeyZ, held),
+        #[cfg(any(target_os = "macos", test))]
         Edit::Redo => ("z", Code::KeyZ, Modifiers::SHIFT),
         Edit::Cut => ("x", Code::KeyX, held),
         Edit::Copy => ("c", Code::KeyC, held),

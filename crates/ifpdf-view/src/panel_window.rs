@@ -525,7 +525,8 @@ pub(crate) fn hands(tree: &impl Tree, state: &State) -> Hands {
         return Hands::Pressing;
     }
     let mut fields = state.bound().filter(|(_, bound)| takes_hands(bound));
-    if state.picker.widget().is_some() || fields.any(|(id, _)| typed_into(tree, id)) {
+    let lent = crate::keys::lent(tree).is_some();
+    if lent || state.picker.widget().is_some() || fields.any(|(id, _)| typed_into(tree, id)) {
         Hands::Busy
     } else {
         Hands::Off
@@ -1390,7 +1391,14 @@ mod tests {
             bench.shell.focus_on(window, Some(acme::PANEL));
             bench.shell.focus_lost(window);
             let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            // The menu of the field holds it back too, with nothing typed.
+            let field = own.find(acme::LIST, &json!({}))[0];
+            own.click_by(field, ifpdf_view_commands::Button::Secondary, false);
             let (harness, shown) = own.parts();
+            assert_eq!(hands(harness, shown), Hands::Busy);
+            own.key(Key::Escape);
+            let (harness, shown) = own.parts();
+            assert_eq!(hands(harness, shown), Hands::Off);
             let area = areas(harness, &shown.beside)
                 .first()
                 .copied()

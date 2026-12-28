@@ -8,14 +8,17 @@
 //! Left go into and out of the submenu, Enter runs, Escape closes (the submenu first); other
 //! keys do nothing. It takes the focus once its subwindow is in (the frame's `menu_focus`) and closes when
 //! the window loses it. Its action is [`Closed`], once.
+//!
+//! The menu of a text field is one too, attached to the text: it takes no focus and sets the
+//! text's back at a press, gets its keys from the text ([`ToolMenu::lent_key`]) and tells it how it
+//! closed.
 
-use ifpdf_view_commands::{Invocation, Key, Mods};
+use ifpdf_view_commands::Invocation;
 use masonry::accesskit::{Node, Role};
-use masonry::core::keyboard::KeyState;
 use masonry::core::{
-    AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerButton,
-    PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, Subwindow,
-    TextEvent, Widget, WidgetId, WidgetMut,
+    AccessCtx, ChildrenIds, EventCtx, KeyboardEvent, LayoutCtx, MeasureCtx, NewWidget, PaintCtx,
+    PointerButton, PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx,
+    Subwindow, TextEvent, Widget, WidgetId, WidgetMut,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Size};
@@ -23,6 +26,7 @@ use masonry::layout::{LenReq, Length};
 use tracing::{Span, trace_span};
 
 use crate::widgets::menu_bar::{BarMenu, Column, Nav, NavKey, Row, Step};
+use crate::widgets::text_edit::TextEdit;
 
 /// How far the columns stay inside the window's edges.
 const MARGIN: f64 = 4.0;
@@ -81,6 +85,8 @@ pub(crate) struct ToolMenu {
     done: bool,
     /// A primary press began in a column: its release picks.
     pressed: bool,
+    /// The text field it is the menu of, which keeps the focus.
+    of: Option<WidgetId>,
 }
 
 impl ToolMenu {
@@ -100,9 +106,35 @@ impl ToolMenu {
             sub_of: None,
             done: false,
             pressed: false,
+            of: None,
         };
         menu.columns = menu.made();
         menu
+    }
+
+    /// The menu of the text field `text`.
+    pub(crate) fn of_text(rows: Vec<Row>, at: Point, text: WidgetId) -> ToolMenu {
+        ToolMenu {
+            of: Some(text),
+            ..ToolMenu::new(rows, at)
+        }
+    }
+
+    /// A key of the text that has lent this menu its keys.
+    pub(crate) fn lent_key(this: &mut WidgetMut<'_, Self>, key: &KeyboardEvent) {
+        let nav = crate::keys::of(key).and_then(|(chord, _)| NavKey::of(chord));
+        let run = match nav.and_then(|nav| this.widget.key(nav)) {
+            Some(Step::Run(run)) => Some(run),
+            Some(Step::Close) => None,
+            Some(Step::Stay) => return Self::sync(this),
+            None => return,
+        };
+        if let Some(text) = this.widget.of.filter(|_| !this.widget.done) {
+            this.widget.done = true;
+            (this.ctx).mutate_later(text, |mut text| {
+                TextEdit::menu_over(&mut text.downcast(), run);
+            });
+        }
     }
 
     fn rows(&self) -> &[Row] {
@@ -168,6 +200,13 @@ impl ToolMenu {
         self.columns.iter().map(seen).collect()
     }
 
+    /// The lines of the first column, each lit or dimmed.
+    #[cfg(test)]
+    pub(crate) fn lines(&self) -> Vec<(&str, bool)> {
+        let rows = self.columns.first().map(|column| &column.rows[..]);
+        crate::widgets::menu_bar::lit(rows.unwrap_or_default())
+    }
+
     /// The middle of the row titled `title` in the window, in any column.
     #[cfg(test)]
     pub(crate) fn row_middle(&self, title: &str) -> Option<Point> {
@@ -193,7 +232,12 @@ impl ToolMenu {
     fn close(&mut self, ctx: &mut EventCtx<'_>, run: Option<Invocation>) {
         if !self.done {
             self.done = true;
-            ctx.submit_action::<Closed>(Closed(run));
+            match self.of {
+                Some(text) => ctx.mutate_later(text, |mut text| {
+                    TextEdit::menu_over(&mut text.downcast(), run);
+                }),
+                None => ctx.submit_action::<Closed>(Closed(run)),
+            }
         }
     }
 
@@ -246,6 +290,10 @@ impl Widget for ToolMenu {
             PointerEvent::Down(PointerButtonEvent { button, state, .. }) => {
                 let point = ctx.local_position(state.position);
                 self.pressed = false;
+                // A press elsewhere than on the focused widget takes the focus from it.
+                if let Some(text) = self.of {
+                    ctx.set_focus(text);
+                }
                 if !self.inside(point) {
                     self.close(ctx, None);
                 } else if *button == Some(PointerButton::Primary) {
@@ -291,21 +339,7 @@ impl Widget for ToolMenu {
                 };
                 // As the bar's menus: what an open one does not use does nothing.
                 ctx.set_handled();
-                if chord.mods != Mods::NONE {
-                    return;
-                }
-                let nav = match chord.key {
-                    Key::Left => NavKey::Left,
-                    Key::Right => NavKey::Right,
-                    Key::Up => NavKey::Up,
-                    Key::Down => NavKey::Down,
-                    Key::Enter => NavKey::Enter,
-                    Key::Escape => NavKey::Escape,
-                    _ => return,
-                };
-                if key.state == KeyState::Down
-                    && let Some(step) = self.key(nav)
-                {
+                if let Some(step) = NavKey::of(chord).and_then(|nav| self.key(nav)) {
                     self.step(ctx, step);
                 }
             }
@@ -315,7 +349,7 @@ impl Widget for ToolMenu {
     }
 
     fn accepts_focus(&self) -> bool {
-        true
+        self.of.is_none()
     }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {

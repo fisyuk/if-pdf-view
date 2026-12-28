@@ -1,12 +1,54 @@
 //! The clipboard where View does it itself, under Wayland: the keys
 //! by which a text field asks for it and what became of a copy, judged by
 //! what the system told since. `platform::wayland` does the work and holds every Wayland object.
-//! Elsewhere the toolkit's own clipboard serves, so outside the tests this module is Linux's alone.
+//! Elsewhere the toolkit's own clipboard serves the keys, so outside the tests that part is Linux's
+//! alone. On every system: what the clipboard holds and its text, for the menus of a text field,
+//! since the toolkit keeps its clipboard to itself.
 
+#[cfg(any(target_os = "linux", test))]
 use ifpdf_view_commands::{Key, Platform};
+#[cfg(any(target_os = "linux", test))]
 use masonry::core::KeyboardEvent;
 
+/// Whether the clipboard holds a text, by its types alone: what it holds is not read. On Linux it
+/// always may: there the answer comes from another program, after a wait.
+pub(crate) fn holds_text() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::platform::macos::holds_text();
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+        use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+        #[allow(unsafe_code)]
+        // SAFETY: a question by a number; it opens nothing and takes no pointer.
+        unsafe {
+            IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT)) != 0
+        }
+    }
+    #[cfg(target_os = "linux")]
+    true
+}
+
+/// The text on the clipboard: on Windows and X11 by the crate the toolkit reads it with.
+pub(crate) fn text() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return crate::platform::macos::clipboard();
+    #[cfg(not(target_os = "macos"))]
+    {
+        use copypasta::{ClipboardContext, ClipboardProvider};
+        let read = ClipboardContext::new().and_then(|mut clipboard| clipboard.get_contents());
+        match read {
+            Ok(text) => Some(text),
+            Err(error) => {
+                tracing::info!(%error, "no text on the clipboard");
+                None
+            }
+        }
+    }
+}
+
 /// What a key asks of the clipboard in a text field.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     Copy,
@@ -14,7 +56,22 @@ pub(crate) enum Asked {
     Paste,
 }
 
+#[cfg(target_os = "linux")]
+impl Asked {
+    /// What a pick of a menu asks, where it is of the clipboard.
+    pub(crate) fn by(edit: crate::keys::Edit) -> Option<Asked> {
+        use crate::keys::Edit;
+        match edit {
+            Edit::Cut => Some(Asked::Cut),
+            Edit::Copy => Some(Asked::Copy),
+            Edit::Paste => Some(Asked::Paste),
+            _ => None,
+        }
+    }
+}
+
 /// What a key pressed with Ctrl asks, by [`crate::keys::letter`].
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn asked(event: &KeyboardEvent) -> Option<Asked> {
     if !event.modifiers.ctrl() {
         return None;
@@ -28,6 +85,7 @@ pub(crate) fn asked(event: &KeyboardEvent) -> Option<Asked> {
 }
 
 /// What the system told since the newest copy was given to it.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Seen {
     /// A text is on the clipboard: a new one was set while the keyboard is with View.
@@ -41,6 +99,7 @@ pub(crate) enum Seen {
 }
 
 /// What became of a copy.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Became {
     /// It stands on the clipboard, or stood there: nothing is said.
@@ -54,6 +113,7 @@ pub(crate) enum Became {
 /// What became of a copy by what was `seen` since, in any order; `waited`: its second has passed.
 /// `None`: too early to say. A clipboard keeper may read the text and take the clipboard over at
 /// once, so an end after a selection or a reading is no refusal.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn became(seen: &[Seen], waited: bool) -> Option<Became> {
     if seen.contains(&Seen::Selection) || seen.contains(&Seen::Send) {
         Some(Became::Copied)

@@ -30,9 +30,15 @@ use ifpdf_view_commands::{
     SMOOTHING_SET, SmoothingMode, TOOL_PICK, Text, TextKey, UNLINK, WINDOW_DRAWER, WINDOW_FRONT,
     WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR, WindowId, visible_drawers,
 };
+use masonry::core::WidgetId;
+use masonry::kurbo::Point;
 use serde_json::json;
 
+use crate::keys::Edit;
 use crate::shell::Shell;
+use crate::view::Tree;
+use crate::widgets::menu_bar::bar_rows;
+use crate::widgets::text_edit::TextEdit;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 use crate::windows::Fields;
 
@@ -114,6 +120,70 @@ pub(crate) enum Item {
     },
     Separator,
     System(System),
+}
+
+/// What the menus do to a text field, in their order: one group for the clipboard, one for Select
+/// All. The field's own menu has them alone, the Edit menu of Windows and Linux first. `on`: which can do
+/// something now.
+fn of_text(text: &impl Fn(&TextKey) -> String, on: [bool; 4]) -> [Vec<Item>; 2] {
+    let item = |edit: Edit, message: &str, key: Key, enabled: bool| Item::Run {
+        title: text(&TextKey::message(message)),
+        run: edit.run(),
+        chord: Some(Chord::new(Mods::PRIMARY, key)),
+        checked: None,
+        enabled,
+    };
+    let [cut, copy, paste, all] = on;
+    [
+        vec![
+            item(Edit::Cut, "edit-cut", Key::X, cut),
+            item(Edit::Copy, "edit-copy", Key::C, copy),
+            item(Edit::Paste, "edit-paste", Key::V, paste),
+        ],
+        vec![item(Edit::SelectAll, "edit-select-all", Key::A, all)],
+    ]
+}
+
+/// Opens the menu of the text field `field` at the point `at` of its window, its lines by what the text is
+/// now; `pastes`: the clipboard holds a text.
+pub(crate) fn open_on_text(
+    tree: &mut impl Tree,
+    (field, at): (WidgetId, Point),
+    pastes: bool,
+    shell: &Shell,
+    platform: Platform,
+) {
+    let has = tree.look(field, |widget| {
+        (widget.downcast::<TextEdit>()).map(|text| text.inner().has())
+    });
+    let Some([any, selected]) = has.flatten() else {
+        return;
+    };
+    let (texts, session) = (shell.registrar().text_tables(), shell.session());
+    let language = session.language();
+    let text = |key: &TextKey| {
+        texts
+            .get(&language, key, &[])
+            .unwrap_or_else(|| key.id.clone())
+    };
+    let groups = of_text(&text, [selected, selected, pastes, any]);
+    let rows = bar_rows(&joined(groups.into()), session.shortcuts(), platform);
+    tree.edit_id(field, |mut text| {
+        TextEdit::open_menu(&mut text.downcast(), rows, at);
+    });
+}
+
+/// Lights what the Edit menu does to a text field where one has the focus (`on`): off macOS, where the
+/// system itself lights its own items.
+pub(crate) fn light(menus: &mut [Menu], on: bool) {
+    let edit = menus.iter_mut().filter(|menu| menu.id == MenuId::Edit);
+    for item in edit.flat_map(|menu| &mut menu.items) {
+        if let Item::Run { run, enabled, .. } = item
+            && Edit::of(run).is_some()
+        {
+            *enabled = on;
+        }
+    }
 }
 
 /// A title without the access key's mark.
@@ -395,7 +465,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
                 settings.push(item);
                 continue;
             }
-            place = (MenuId::Edit, 0, place.2);
+            place = (MenuId::Edit, 2, place.2);
         }
         // Off macOS About ends the Help menu, and the updates stand over it.
         if !mac && spec.id == UPDATE_CHECK {
@@ -654,6 +724,9 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
         ];
         let edit = edit.map(|group| group.into_iter().map(system).collect());
         groups.insert(format!("{:?}", MenuId::Edit), edit.to_vec());
+    } else if let Some(edit) = groups.get_mut(&format!("{:?}", MenuId::Edit)) {
+        // Lit by the round where a text field has the focus ([`light`]).
+        edit.splice(0..0, of_text(&text, [false; 4]));
     }
     let mut take = |key: &str| groups.remove(key).unwrap_or_default();
     let mut application = take("Application");
@@ -714,7 +787,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use ifpdf_view_commands::{
@@ -732,7 +805,7 @@ mod tests {
     use crate::view::tests::{File as PdfFile, three_pages};
     use crate::windows::Fields;
 
-    fn shell() -> (Shell, WindowId) {
+    pub(crate) fn shell() -> (Shell, WindowId) {
         let mut registrar = Registrar::new();
         registrar
             .add(&ViewExtension)
@@ -903,7 +976,12 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                let expected = [title("app.settings"), title("app.extensions")];
+                let own = ["edit-cut", "edit-copy", "edit-paste", "edit-select-all"]
+                    .map(|message| russian(&TextKey::message(message)));
+                let [cut, copy, paste, all] = own;
+                let set = [title("app.settings"), title("app.extensions")];
+                let [settings, extensions] = set;
+                let expected = [cut, copy, paste, all, settings, extensions];
                 assert_eq!(titles, expected, "{platform:?}");
             }
         }
@@ -961,6 +1039,7 @@ mod tests {
                 let count = runs.iter().filter(|id| **id == spec.id.as_str()).count();
                 assert_eq!(count, expected, "{platform:?}: {}", spec.id.as_str());
             }
+            // Off macOS what the menu does to a text field comes first, dimmed by the model.
             // Settings… after About on macOS; elsewhere in Edit, between File
             // and View, with Primary+Comma; Extensions… right after it. On macOS Edit is
             // the system's own items alone.
@@ -970,12 +1049,22 @@ mod tests {
                 let expected = ["Undo", "Redo", "-", "Cut", "Copy", "Paste", "Select All"];
                 assert_eq!(items, expected);
             } else {
-                assert_eq!(items, ["Settings…", "Extensions…"], "{platform:?}");
-                let chord = match &edit.items[..] {
-                    [Item::Run { chord, .. }, _] => chord.map(|chord| chord_text(chord, platform)),
-                    _ => None,
-                };
-                assert_eq!(chord.as_deref(), Some("Ctrl+,"), "{platform:?}");
+                let own = ["Cut", "Copy", "Paste", "-", "Select All", "-"];
+                let expected = [&own[..], &["Settings…", "Extensions…"]].concat();
+                assert_eq!(items, expected, "{platform:?}");
+                let chords: Vec<(String, bool)> = (edit.items.iter())
+                    .filter_map(|item| match item {
+                        Item::Run { chord, enabled, .. } => {
+                            Some((chord_text((*chord)?, platform), *enabled))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let own = ["Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+A"].map(|text| (text, false));
+                let expected = own.into_iter().chain([("Ctrl+,", true)]);
+                let expected: Vec<(String, bool)> =
+                    expected.map(|(text, on)| (text.to_string(), on)).collect();
+                assert_eq!(chords, expected, "{platform:?}");
             }
             for menu in &menus {
                 let items = lines(&menu.items);

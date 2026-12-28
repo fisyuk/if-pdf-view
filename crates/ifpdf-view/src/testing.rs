@@ -27,8 +27,8 @@ use masonry::core::pointer::{
     PointerUpdate,
 };
 use masonry::core::{
-    FromDynWidget, KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetId, WidgetMut,
-    WidgetRef, WidgetTag,
+    ErasedAction, FromDynWidget, KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget,
+    WidgetId, WidgetMut, WidgetRef, WidgetTag,
 };
 use masonry::dpi::PhysicalPosition;
 use masonry::kurbo::{Point, Rect, Vec2};
@@ -39,7 +39,7 @@ use serde_json::Value;
 use crate::App;
 use crate::content::{Bound, Read};
 use crate::frame::{self, FrameRoot, FrameState, SIDE_SCROLL, Spot, frame, input_of, refresh};
-use crate::keys::Presses;
+use crate::keys::{Presses, TextMenu};
 use crate::menu::Platform;
 use crate::panel_window::{self, PanelRoot};
 use crate::settings_window::{self, SettingsRoot};
@@ -670,7 +670,9 @@ impl Bench {
         }
         let repeat = event.repeat;
         let bound = |chord| frame::bound_chord(&self.shell, chord);
-        let taken = frame::takes_key(&self.state, &event, bound);
+        let lent = crate::keys::lent(&self.harness);
+        let taken = frame::lent_key(lent, Some(&self.state), &event)
+            .unwrap_or_else(|| frame::takes_key(&self.state, &event, bound));
         let moves = frame::moves_focus(&event).then(|| self.harness.focused_widget_id());
         let taken = taken.or_else(|| give(&mut self.harness, event, &self.shell));
         if let Some((chord, key)) = taken {
@@ -864,7 +866,8 @@ impl PanelBench<'_> {
         }
         let shell = &mut self.bench.shell;
         let bound = |chord| frame::bound_chord(shell, chord);
-        let taken = panel_window::gives_key(&own.state, &event, bound);
+        let taken = frame::lent_key(crate::keys::lent(&own.harness), None, &event)
+            .unwrap_or_else(|| panel_window::gives_key(&own.state, &event, bound));
         let taken = taken.or_else(|| give(&mut own.harness, event, shell));
         let Some((chord, key)) = taken else {
             let left = left_over(&mut own.harness);
@@ -1026,7 +1029,9 @@ impl SettingsBench<'_> {
             return self.settle();
         }
         let shell = &mut self.bench.shell;
-        if let Some(heard) = settings_window::hears(&own.state, &event) {
+        let lent = frame::lent_key(crate::keys::lent(&own.harness), None, &event);
+        let hears = || settings_window::hears(&own.state, &event);
+        if let Some(heard) = lent.is_none().then(hears).flatten() {
             let run = settings_window::heard(&mut own.harness, &mut own.state, heard);
             if let Some(run) = run {
                 shell.run(self.bench.window, run);
@@ -1034,7 +1039,7 @@ impl SettingsBench<'_> {
             return self.settle();
         }
         let bound = |chord| frame::bound_chord(shell, chord);
-        let taken = settings_window::gives_key(&own.state, &event, bound);
+        let taken = lent.unwrap_or_else(|| settings_window::gives_key(&own.state, &event, bound));
         let taken = taken.or_else(|| give(&mut own.harness, event, shell));
         let Some((chord, key)) = taken else {
             let left = left_over(&mut own.harness);
@@ -1145,7 +1150,7 @@ fn passes<R: Widget>(
     event: &KeyboardEvent,
 ) -> bool {
     let passes = presses.passes(event);
-    if crate::keys::presses(event) && crate::keys::in_text(harness.render_root()) {
+    if crate::keys::presses(event) && crate::keys::in_text(&*harness.render_root()) {
         presses.over(event);
     }
     passes
@@ -1160,12 +1165,34 @@ fn give<R: Widget>(
 ) -> Option<(Chord, KeyEvent)> {
     let command = frame::command_of(shell, &event);
     let platform = shell.session().shortcuts().platform();
-    let in_text = || crate::keys::in_text(harness.render_root());
+    let in_text = || crate::keys::in_text(&*harness.render_root());
     match frame::fate(&event, command.as_deref(), platform, in_text) {
         frame::Fate::Runs(chord, key) => return Some((chord, key)),
         frame::Fate::Dropped => {}
         frame::Fate::Widgets => {
             harness.process_text_event(TextEvent::Keyboard(event));
+        }
+    }
+    None
+}
+
+/// An action of a text field's menu done as `Driver::of_text` does it, but for the clipboard: no test reads
+/// the system's, so Paste is always lit and pastes nothing. Any other action comes back.
+fn text_menu<R: Widget>(
+    harness: &mut TestHarness<R>,
+    shell: &Shell,
+    (widget, action): (WidgetId, ErasedAction),
+) -> Option<ErasedAction> {
+    let root = harness.render_root();
+    match TextMenu::of(&action) {
+        None => return Some(action),
+        Some(TextMenu::Asked(at)) => {
+            let platform = shell.session().shortcuts().platform();
+            crate::menu::open_on_text(root, (widget, at), true, shell, platform);
+        }
+        Some(TextMenu::Picked(edit)) => {
+            crate::keys::take_back(root);
+            crate::keys::edit(root, edit, || None);
         }
     }
     None
@@ -1598,7 +1625,8 @@ fn apply_by(bench: &mut Bench, turns: &mut Turns) {
         if let Some((action, widget)) = bench.harness.pop_action_erased() {
             acted = true;
             bench.acted = type_of(&bench.harness, widget);
-            let input = input_of(&bench.state, widget, action);
+            let own = text_menu(&mut bench.harness, &bench.shell, (widget, action));
+            let input = own.and_then(|action| input_of(&bench.state, widget, action));
             frame::into_view(&mut bench.harness, &bench.state);
             if let Some(input) = input {
                 bench.shell.input(bench.window, input);
@@ -1613,7 +1641,8 @@ fn apply_by(bench: &mut Bench, turns: &mut Turns) {
         bench.shell.settle();
         let shown = bench.shell.shown(bench.window);
         view::refresh(&mut bench.harness, &shown, bench.shell.texts());
-        let data = data(bench);
+        let mut data = data(bench);
+        frame::light(&mut bench.harness, &mut data, &mut bench.state);
         let left = refresh(
             &mut bench.harness,
             bench.shell.texts(),
@@ -1711,7 +1740,10 @@ fn settings_round(bench: &mut Bench) -> bool {
     let acted = action.is_some();
     if let Some((action, widget)) = action {
         bench.acted = type_of(&own.harness, widget);
-        let input = settings_window::act(&mut own.harness, &mut own.state, widget, action);
+        let action = text_menu(&mut own.harness, &bench.shell, (widget, action));
+        let input = action.and_then(|action| {
+            settings_window::act(&mut own.harness, &mut own.state, widget, action)
+        });
         settings_window::into_view(own.harness.render_root(), &mut own.state);
         if let Some(input) = input {
             bench.shell.input(bench.window, input);
@@ -1752,7 +1784,8 @@ fn panel_action(bench: &mut Bench) -> bool {
     let acted = bench.panels.iter_mut().find_map(|own| {
         let (action, widget) = own.harness.pop_action_erased()?;
         bench.acted = type_of(&own.harness, widget);
-        let input = panel_window::act(&own.state, widget, action);
+        let action = text_menu(&mut own.harness, &bench.shell, (widget, action));
+        let input = action.and_then(|action| panel_window::act(&own.state, widget, action));
         panel_window::into_view(own.harness.render_root(), &own.state);
         Some(input)
     });
@@ -1776,7 +1809,8 @@ pub(crate) fn round(bench: &mut Bench) -> bool {
         &bench.shell.shown(bench.window),
         bench.shell.texts(),
     );
-    let data = data(bench);
+    let mut data = data(bench);
+    frame::light(&mut bench.harness, &mut data, &mut bench.state);
     let left = refresh(
         &mut bench.harness,
         bench.shell.texts(),
@@ -1793,7 +1827,8 @@ pub(crate) fn round(bench: &mut Bench) -> bool {
     while let Some((action, widget)) = bench.harness.pop_action_erased() {
         acted = true;
         bench.acted = type_of(&bench.harness, widget);
-        let input = input_of(&bench.state, widget, action);
+        let own = text_menu(&mut bench.harness, &bench.shell, (widget, action));
+        let input = own.and_then(|action| input_of(&bench.state, widget, action));
         frame::into_view(&mut bench.harness, &bench.state);
         if let Some(input) = input {
             bench.shell.input(bench.window, input);

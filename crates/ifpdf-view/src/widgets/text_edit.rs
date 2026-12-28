@@ -3,19 +3,24 @@
 //! pair keeps its editor to itself, so it can neither take a letter back nor bring its caret into
 //! view, nor say what is selected in it. Ours stands on the same editor (`parley`) and says the
 //! toolkit's [`TextAction`]: changed, entered, canceled.
+//!
+//! The right button opens the menu of the text: Cut, Copy, Paste, Select All. The menu leaves
+//! the focus in the text, which lends it its keys while it is open ([`Borrower`]): a menu that took the
+//! focus would have the field run or drop what is typed. The bar of Linux borrows them the same way.
 
 use std::mem::take;
 use std::ops::Range;
 
+use ifpdf_view_commands::Invocation;
 use masonry::TextAlign;
 use masonry::accesskit::{Action, ActionData, Node, Role};
-use masonry::core::keyboard::{Key, KeyState, NamedKey};
+use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
 use masonry::core::{
     AccessCtx, AccessEvent, ActionCtx, ArcStr, BrushIndex, ChildrenIds, ComposeCtx, CursorIcon,
     ErasedAction, EventCtx, Ime, KeyboardEvent, LayoutCtx, MeasureCtx, NewWidget, NoAction,
     PaintCtx, PlainEditorAccessibility, PointerButton, PointerEvent, PropertiesMut, PropertiesRef,
-    QueryCtx, RegisterCtx, StyleProperty, TextEvent, TimerKey, Update, UpdateCtx, Widget, WidgetId,
-    WidgetMut, WidgetPod, paint_background, paint_border, render_text,
+    QueryCtx, RegisterCtx, StyleProperty, SubwindowType, TextEvent, TimerKey, Update, UpdateCtx,
+    Widget, WidgetId, WidgetMut, WidgetPod, paint_background, paint_border, render_text,
     set_accesskit_brush_properties,
 };
 use masonry::imaging::Painter;
@@ -31,6 +36,10 @@ use masonry::theme;
 use masonry::util::{Duration, Instant, bounding_box_to_rect};
 use masonry::widgets::{InsertNewline, Label, TextAction};
 use tracing::{Span, trace_span};
+
+use crate::widgets::chain::right_press;
+use crate::widgets::menu_bar::{MenuBar, Picked, Row};
+use crate::widgets::tool_menu::ToolMenu;
 
 /// The caret's half of a blink, and how long it blinks after the last key.
 const BLINK: Duration = Duration::from_millis(500);
@@ -71,7 +80,25 @@ pub(crate) struct TextEdit {
     /// The caret is in the lit half of its blink, and the end of the blinking.
     lit: bool,
     until: Option<Instant>,
+    /// Who has the keys of the text, and the last key pressed while they were lent: until its release
+    /// its repeats do nothing here, for the text would take them for its own Enter or Escape.
+    lent: Option<Borrower>,
+    held: Option<Code>,
 }
+
+/// Who has the keys that a text with the focus has lent, while it is open: the text's own menu, or the
+/// bar of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Borrower {
+    Menu(WidgetId),
+    Bar(WidgetId),
+}
+
+/// The right button went down on a text, which has the focus by now: its menu is to open at this point
+/// of the window. The window makes the lines, for it alone reaches the clipboard and the words
+/// ([`crate::menu::of_text`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MenuAsked(pub(crate) Point);
 
 /// Where the caret stands: its line in the window's coordinates, told after a key, a letter, a paste
 /// and an undo, and where the text is asked to come into view. A field of one line, and any that is
@@ -332,6 +359,8 @@ impl TextEdit {
             history: History::default(),
             lit: true,
             until: None,
+            lent: None,
+            held: None,
         }
     }
 
@@ -393,6 +422,135 @@ impl TextEdit {
             left || !self.history.done.is_empty(),
             !left && !self.history.undone.is_empty(),
         ]
+    }
+
+    pub(crate) fn lent(&self) -> Option<Borrower> {
+        self.lent
+    }
+
+    /// Whether there is any text, and any selected: what the lines of the menu ask.
+    pub(crate) fn has(&self) -> [bool; 2] {
+        [
+            !self.editor.raw_text().is_empty(),
+            self.selected().is_some(),
+        ]
+    }
+
+    /// The right button at the point `at` of the window, on the text or on the padding of its box: on
+    /// the selection shown it stays, elsewhere the caret goes to the nearest point of the text; then the
+    /// menu is asked for. Called while the focus is where it was before the press.
+    fn right_pressed(this: &mut WidgetMut<'_, Self>, at: Point) {
+        if this.widget.editor.is_composing() || this.ctx.is_disabled() {
+            return;
+        }
+        let room = this.ctx.content_box();
+        let own = this.ctx.to_local(at);
+        let own = Point::new(own.x.clamp(room.x0, room.x1), own.y.clamp(room.y0, room.y1));
+        let text = &mut *this.widget;
+        let own = own + text.by();
+        let (fonts, layouts) = this.ctx.text_contexts();
+        text.editor.refresh_layout(fonts, layouts);
+        let selection = text.editor.selection_geometry();
+        let mut parts = selection.into_iter();
+        let stays = text.focused && parts.any(|(part, _)| bounding_box_to_rect(part).contains(own));
+        if !stays {
+            let mut driver = text.editor.driver(fonts, layouts);
+            driver.move_to_point(own.x as f32, own.y as f32);
+            text.seen = text.editor.generation();
+            text.history.open = None;
+            text.place();
+            this.ctx.request_render();
+        }
+        this.ctx.submit_untyped_action(Box::new(MenuAsked(at)));
+    }
+
+    /// Opens the menu of `rows` at the point `at` of the window; nothing where the text has lost the
+    /// focus since it asked.
+    pub(crate) fn open_menu(this: &mut WidgetMut<'_, Self>, rows: Vec<Row>, at: Point) {
+        if !this.widget.focused {
+            return;
+        }
+        Self::take_back(this);
+        let menu = NewWidget::new(ToolMenu::of_text(rows, at, this.ctx.widget_id()));
+        this.widget.lent = Some(Borrower::Menu(menu.id()));
+        (this.ctx).create_attached_subwindow(SubwindowType::Other, menu, Point::ZERO);
+    }
+
+    /// The bar's menu is open and has the keys from now on.
+    pub(crate) fn lend(this: &mut WidgetMut<'_, Self>, bar: WidgetId) {
+        if this.widget.lent != Some(Borrower::Bar(bar)) {
+            Self::take_back(this);
+            this.widget.lent = Some(Borrower::Bar(bar));
+        }
+    }
+
+    /// The bar's menu is closed: the keys are the text's again.
+    pub(crate) fn given_back(this: &mut WidgetMut<'_, Self>, bar: WidgetId) {
+        let lent = &mut this.widget.lent;
+        *lent = lent.filter(|lent| *lent != Borrower::Bar(bar));
+    }
+
+    /// The keys are the text's again: the menu that has them is closed.
+    pub(crate) fn take_back(this: &mut WidgetMut<'_, Self>) {
+        match this.widget.lent.take() {
+            Some(Borrower::Menu(_)) => {
+                if let Some(id) = this.ctx.get_attached_subwindow::<ToolMenu>() {
+                    this.ctx.remove_subwindow(id);
+                }
+            }
+            Some(Borrower::Bar(bar)) => this.ctx.mutate_later(bar, |mut bar| {
+                MenuBar::close(&mut bar.downcast());
+            }),
+            None => {}
+        }
+    }
+
+    /// The text's menu is over, with the row picked or none.
+    pub(crate) fn menu_over(this: &mut WidgetMut<'_, Self>, run: Option<Invocation>) {
+        Self::take_back(this);
+        if let Some(run) = run {
+            this.ctx.submit_untyped_action(Box::new(Picked(run)));
+        }
+    }
+
+    /// Whether a key is not the text's: one of a text that has lent its keys goes to who has them, and
+    /// the repeats of the last of those do nothing until its release.
+    fn lends(&mut self, ctx: &mut EventCtx<'_>, key: &KeyboardEvent) -> bool {
+        let down = key.state == KeyState::Down;
+        if let Some(to) = self.lent {
+            if down {
+                self.held = Some(key.code);
+            } else if self.held == Some(key.code) {
+                self.held = None;
+            }
+            let key = key.clone();
+            match to {
+                Borrower::Menu(menu) => ctx.mutate_later(menu, move |mut menu| {
+                    ToolMenu::lent_key(&mut menu.downcast(), &key);
+                }),
+                Borrower::Bar(bar) => ctx.mutate_later(bar, move |mut bar| {
+                    MenuBar::lent_key(&mut bar.downcast(), &key);
+                }),
+            }
+            ctx.set_handled();
+            return true;
+        }
+        if self.held != Some(key.code) {
+            return false;
+        }
+        if down && key.repeat {
+            ctx.set_handled();
+            return true;
+        }
+        self.held = None;
+        false
+    }
+
+    /// Ends the lending from an event of the text's own.
+    fn ends_lending(&self, ctx: &mut EventCtx<'_>) {
+        if self.lent.is_some() {
+            ctx.mutate_self_later(|mut text| Self::take_back(&mut text.downcast()));
+        }
     }
 
     /// Puts `text` in place of the one there, the caret at its end; nothing before it can be taken
@@ -644,6 +802,7 @@ impl TextEdit {
         match event {
             Ime::Enabled => {}
             Ime::Preedit(text, caret) if !text.is_empty() => {
+                self.ends_lending(ctx);
                 if self.history.composed.is_none() {
                     self.history.composed = Some(self.state());
                 }
@@ -659,6 +818,7 @@ impl TextEdit {
                 }
             }
             Ime::Commit(text) => {
+                self.ends_lending(ctx);
                 let before = take(&mut self.history.composed).unwrap_or_else(|| self.state());
                 self.drive(ctx, |driver| driver.insert_or_replace_selection(text));
                 self.history.note(Made::Whole, &before, &self.state());
@@ -707,6 +867,14 @@ impl Widget for TextEdit {
             (at.x as f32, at.y as f32)
         };
         match event {
+            PointerEvent::Down(down) if right_press(down) => {
+                let at = ctx.to_window(ctx.local_position(down.state.position));
+                ctx.request_focus();
+                ctx.mutate_self_later(move |mut text| {
+                    Self::right_pressed(&mut text.downcast(), at);
+                });
+                ctx.set_handled();
+            }
             PointerEvent::Down(down)
                 if matches!(down.button, None | Some(PointerButton::Primary)) =>
             {
@@ -749,7 +917,11 @@ impl Widget for TextEdit {
             ctx.cancel_timer(BLINKER);
         }
         match event {
-            TextEvent::Keyboard(key) => self.key(ctx, key),
+            TextEvent::Keyboard(key) => {
+                if !self.lends(ctx, key) {
+                    self.key(ctx, key);
+                }
+            }
             TextEvent::Ime(ime) => self.compose(ctx, ime),
             TextEvent::ClipboardPaste(text) => {
                 // An empty one deletes the selection: Cut of the window's own under Wayland (`app.rs`).
@@ -759,7 +931,12 @@ impl Widget for TextEdit {
                 self.tell(ctx);
             }
             // The caret and the selection's color.
-            TextEvent::WindowFocusChange(_) => ctx.request_paint_only(),
+            TextEvent::WindowFocusChange(_) => {
+                if leaves {
+                    self.ends_lending(ctx);
+                }
+                ctx.request_paint_only();
+            }
         }
     }
 
@@ -799,6 +976,15 @@ impl Widget for TextEdit {
         if let Update::FocusChanged(focused) = event {
             self.focused = *focused;
             self.place();
+        }
+        let gone = matches!(
+            event,
+            Update::FocusChanged(false)
+                | Update::DisabledChanged(true)
+                | Update::StashedChanged(true)
+        );
+        if gone && self.lent.is_some() {
+            ctx.mutate_self_later(|mut text| Self::take_back(&mut text.downcast()));
         }
         match event {
             Update::FontsChanged => {
@@ -1096,9 +1282,17 @@ impl Widget for TextBox {
         _props: &mut PropertiesMut<'_>,
         event: &PointerEvent,
     ) {
-        if let PointerEvent::Down(down) = event
-            && matches!(down.button, None | Some(PointerButton::Primary))
-        {
+        let PointerEvent::Down(down) = event else {
+            return;
+        };
+        if right_press(down) {
+            let at = ctx.to_window(ctx.local_position(down.state.position));
+            ctx.set_focus(self.text.id());
+            ctx.mutate_later(self.text.id(), move |mut text| {
+                TextEdit::right_pressed(&mut text.downcast(), at);
+            });
+            ctx.set_handled();
+        } else if matches!(down.button, None | Some(PointerButton::Primary)) {
             ctx.set_focus(self.text.id());
         }
     }
@@ -1205,6 +1399,7 @@ impl Widget for TextBox {
 
 #[cfg(test)]
 mod tests {
+    use ifpdf_view_commands::Platform;
     use masonry::accesskit::{
         Action, ActionData, ActionRequest, TextPosition, TextSelection, TreeId,
     };
@@ -1220,8 +1415,12 @@ mod tests {
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use masonry::TextAlign;
+    use masonry::kurbo::Point;
 
-    use super::{TextBox, TextEdit};
+    use super::{Borrower, TextBox, TextEdit};
+    use crate::keys::{Edit, TextMenu};
+    use crate::menu::open_on_text;
+    use crate::widgets::tool_menu::ToolMenu;
 
     const PRIMARY: Modifiers = if cfg!(target_os = "macos") {
         Modifiers::META
@@ -1246,10 +1445,17 @@ mod tests {
     }
 
     fn pressed(key: Key, held: Modifiers) -> TextEvent {
+        // An open menu reads the key's place.
+        let code = match key {
+            Key::Named(NamedKey::ArrowDown) => Code::ArrowDown,
+            Key::Named(NamedKey::Enter) => Code::Enter,
+            Key::Named(NamedKey::Escape) => Code::Escape,
+            _ => Code::Unidentified,
+        };
         TextEvent::Keyboard(KeyboardEvent {
             state: KeyState::Down,
             key,
-            code: Code::Unidentified,
+            code,
             modifiers: held,
             ..KeyboardEvent::default()
         })
@@ -1654,6 +1860,134 @@ mod tests {
             });
             assert_eq!(now(&bench).1, [false, false], "{case:?}");
         }
+    }
+
+    /// The menu of the right button in a box: the press on the selection keeps it, elsewhere it
+    /// moves the caret, on the padding too; whatever closes the menu, the text, its selection and the focus
+    /// stand, and the menu is gone. What an input method tells of a focus just given closes nothing.
+    #[test]
+    fn the_menu_of_a_text_in_a_box() {
+        use NamedKey::{ArrowDown, Enter};
+        type Lines = Vec<(String, bool)>;
+        let none = Modifiers::empty();
+        let named = |key: NamedKey| Do::Key(Key::Named(key), none);
+        let (shell, _) = crate::menu::tests::shell();
+        let field = TextBox::new(NewWidget::new(TextEdit::new("ab дом"))).boxed();
+        // Room for a press outside the menu.
+        let params = TestHarnessParams::size_and_padding((400, 300), 4);
+        let mut harness = TestHarness::create_with(default_property_set(), field, params);
+        let id = harness.root_widget().children()[0].id();
+        let text = harness.make_dyn_tag_for_widget(id);
+        let mut bench = Bench {
+            harness,
+            text,
+            at: (0.0, 0.0),
+        };
+        let open = |bench: &Bench<TextBox>| -> Option<Lines> {
+            let text = bench.harness.get_widget(bench.text);
+            let lent = text.downcast::<TextEdit>().expect("our text").lent()?;
+            let Borrower::Menu(menu) = lent else {
+                panic!("{lent:?}");
+            };
+            let menu = bench.harness.get_widget_with_id(menu);
+            let menu = menu.downcast::<ToolMenu>().expect("the menu");
+            let lines = menu.inner().lines().into_iter();
+            Some(lines.map(|(title, on)| (title.to_string(), on)).collect())
+        };
+        // The right button at a point, and what the window does of it.
+        let right = |bench: &mut Bench<TextBox>, at: Point| {
+            let button = Some(PointerButton::Secondary);
+            let (pointer, state) = mouse((at.x, at.y), 1, none);
+            let event = PointerButtonEvent {
+                pointer,
+                button,
+                state,
+            };
+            let harness = &mut bench.harness;
+            harness.process_pointer_event(PointerEvent::Down(event.clone()));
+            harness.process_pointer_event(PointerEvent::Up(event));
+            while let Some((action, widget)) = harness.pop_action_erased() {
+                if let Some(TextMenu::Asked(at)) = TextMenu::of(&action) {
+                    let root = harness.render_root();
+                    open_on_text(root, (widget, at), true, &shell, Platform::Linux);
+                }
+            }
+            // The harness hears what the root asks for: the subwindow, below a copy.
+            harness.edit_root_widget(|_| {});
+        };
+        let now = |bench: &Bench<TextBox>| {
+            let text = bench.harness.get_widget(bench.text);
+            let text = text.downcast::<TextEdit>().expect("our text");
+            let focused = bench.harness.focused_widget_id() == Some(text.id());
+            (text.state(), focused)
+        };
+        let lines = |lit: [bool; 4]| -> Option<Lines> {
+            let titles = ["Cut", "Copy", "Paste", "Select All"].map(str::to_string);
+            Some(titles.into_iter().zip(lit).collect())
+        };
+        let box_id = bench.harness.root_id();
+        let whole = crate::testing::rect_in(&bench.harness, box_id);
+        let word = Point::new(40.0, 14.0);
+
+        // On the padding, the field without the focus: the caret at the nearest point of the text.
+        let padding = Point::new(whole.x0 + 1.0, whole.y0 + 1.0);
+        assert!(!crate::testing::rect_in(&bench.harness, id).contains(padding));
+        right(&mut bench, padding);
+        assert_eq!(open(&bench), lines([false, false, true, true]));
+        assert!(now(&bench).1, "the focus in the text");
+        assert_eq!(now(&bench).0.at, (0, 0));
+        bench.run(&named(NamedKey::Escape));
+        assert_eq!(open(&bench), None);
+
+        // On the selection.
+        bench.run(&Do::Press(word.x, word.y, 2, none));
+        bench.run(&Do::Release);
+        let selected = now(&bench);
+        assert_eq!(selected.0.at, (3, 9), "the word");
+        while bench.harness.pop_action_erased().is_some() {}
+        for close in ["pick", "Escape", "outside", "window"] {
+            right(&mut bench, word);
+            assert_eq!(open(&bench), lines([true; 4]), "{close}");
+            bench.run(&Do::Compose(Ime::Disabled));
+            bench.run(&Do::Compose(Ime::Enabled));
+            assert!(open(&bench).is_some(), "{close}: an input method");
+            match close {
+                "pick" => {
+                    for key in [ArrowDown, ArrowDown, Enter] {
+                        bench.run(&named(key));
+                    }
+                    let (action, _) = bench.harness.pop_action_erased().expect("a pick");
+                    let Some(TextMenu::Picked(edit)) = TextMenu::of(&action) else {
+                        panic!("{action:?}");
+                    };
+                    assert_eq!(edit, Edit::Copy);
+                    let root = bench.harness.render_root();
+                    assert!(crate::keys::edit(root, edit, || None));
+                    bench.harness.edit_root_widget(|_| {});
+                    assert_eq!(bench.harness.clipboard_contents(), "дом");
+                }
+                "Escape" => bench.run(&named(NamedKey::Escape)),
+                "outside" => {
+                    bench.run(&Do::Press(390.0, 290.0, 1, none));
+                    bench.run(&Do::Release);
+                }
+                _ => bench.run(&Do::Window(false)),
+            }
+            assert_eq!(open(&bench), None, "{close}");
+            assert_eq!(now(&bench), selected, "{close}");
+            bench.run(&Do::Window(true));
+            let left = bench.harness.pop_action_erased();
+            assert!(left.is_none(), "{close}: {left:?}");
+        }
+
+        // Beside it, on the first letters.
+        right(&mut bench, Point::new(whole.x0 + 8.0, word.y));
+        assert_eq!(open(&bench), lines([false, false, true, true]));
+        let (state, focused) = now(&bench);
+        assert!(
+            focused && state.at.0 == state.at.1 && state.at.0 <= 2,
+            "{state:?}"
+        );
     }
 
     /// A line longer than its field stays one line and is moved no further than its caret asks: the

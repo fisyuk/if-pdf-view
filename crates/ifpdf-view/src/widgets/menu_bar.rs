@@ -3,15 +3,18 @@
 //! submenu beside its item. F10 opens the first menu; Left and Right move along the bar or into
 //! and out of a submenu, Up and Down along a menu, Enter runs or opens the item, Escape closes;
 //! a click on a title opens or closes its menu, one outside the bar and the dropdown closes it.
-//! While a menu is open the bar takes every key, so none reaches the registry.
+//! While a menu is open the bar takes every key, so none reaches the registry. Where a text field of the
+//! window has the focus ([`MenuBar::set_text`]) the bar leaves it there and borrows the text's keys, and
+//! a press in the bar or its dropdown sets the focus back.
 //! A picked item is the bar's action, [`Picked`].
 
-use ifpdf_view_commands::{Icon, Invocation, Key, Mods, Shortcuts};
+use ifpdf_view_commands::{Chord, Icon, Invocation, Key, Mods, Shortcuts};
 use masonry::accesskit::{Action, Node, NodeId, Role};
 use masonry::core::{
-    AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, MutateCtx, NewWidget, PaintCtx,
-    PointerButton, PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx,
-    Subwindow, SubwindowId, SubwindowType, TextEvent, Widget, WidgetId, WidgetMut, WidgetPod,
+    AccessCtx, ChildrenIds, EventCtx, KeyboardEvent, LayoutCtx, MeasureCtx, MutateCtx, NewWidget,
+    PaintCtx, PointerButton, PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef,
+    RegisterCtx, Subwindow, SubwindowId, SubwindowType, TextEvent, Widget, WidgetId, WidgetMut,
+    WidgetPod,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, Line, Point, Rect, RoundedRect, Size, Stroke, Vec2};
@@ -27,6 +30,7 @@ use crate::menu::{Item, Menu, Platform, plain_title};
 use crate::widgets::choice;
 use crate::widgets::elided::Elided;
 use crate::widgets::icon::{CURRENT, INK, path_of};
+use crate::widgets::text_edit::TextEdit;
 
 /// A title's room on each side, and the bar's left margin.
 const TITLE_PAD: f64 = 10.0;
@@ -85,6 +89,20 @@ pub(crate) enum Row {
         names: Vec<String>,
         chosen: usize,
     },
+}
+
+/// The titles of the lines of a menu that run something, and whether each is lit.
+#[cfg(test)]
+pub(crate) fn lit(rows: &[Row]) -> Vec<(&str, bool)> {
+    let mut lines = Vec::new();
+    for row in rows {
+        match row {
+            Row::Run { title, .. } => lines.push((title.as_str(), true)),
+            Row::Gray { title, .. } => lines.push((title.as_str(), false)),
+            _ => {}
+        }
+    }
+    lines
 }
 
 /// A menu as the bar draws it.
@@ -189,6 +207,22 @@ pub(crate) enum NavKey {
     Down,
     Enter,
     Escape,
+}
+
+impl NavKey {
+    /// The one a chord is to an open menu.
+    pub(crate) fn of(chord: Chord) -> Option<NavKey> {
+        Some(match chord.key {
+            _ if chord.mods != Mods::NONE => return None,
+            Key::Left => NavKey::Left,
+            Key::Right => NavKey::Right,
+            Key::Up => NavKey::Up,
+            Key::Down => NavKey::Down,
+            Key::Enter => NavKey::Enter,
+            Key::Escape => NavKey::Escape,
+            _ => return None,
+        })
+    }
 }
 
 fn selectable(row: &Row) -> bool {
@@ -321,9 +355,18 @@ pub(crate) struct MenuBar {
     titles: Vec<WidgetPod<Label>>,
     /// Each title's cell: its left edge and its width.
     cells: Vec<(f64, f64)>,
+    /// The text field of the window with the focus, as last told, and the one whose keys the open menu
+    /// has.
+    text: Option<WidgetId>,
+    borrowed: Option<WidgetId>,
 }
 
 impl MenuBar {
+    /// Whether the keys of a text field serve an open menu, so that the bar is not to take the focus.
+    pub(crate) fn borrows(&self) -> bool {
+        self.text.is_some()
+    }
+
     /// Whether a menu of it is open.
     pub(crate) fn is_open(&self) -> bool {
         self.nav.open.is_some()
@@ -338,6 +381,9 @@ trait Popup {
     fn in_window(&self, point: Point) -> Point;
     fn own(&self) -> (WidgetId, Size);
     fn repaint(&mut self);
+    /// Lends the bar the keys of the text field `text`, or gives them back.
+    fn borrow(&mut self, text: WidgetId, on: bool);
+    fn run(&mut self, picked: Picked);
 }
 
 macro_rules! popup {
@@ -366,6 +412,21 @@ macro_rules! popup {
             fn repaint(&mut self) {
                 self.request_paint_only();
             }
+
+            fn borrow(&mut self, text: WidgetId, on: bool) {
+                let bar = self.widget_id();
+                self.mutate_later(text, move |mut text| {
+                    let mut text = text.downcast::<TextEdit>();
+                    match on {
+                        true => TextEdit::lend(&mut text, bar),
+                        false => TextEdit::given_back(&mut text, bar),
+                    }
+                });
+            }
+
+            fn run(&mut self, picked: Picked) {
+                self.submit_action::<Picked>(picked);
+            }
         }
     };
 }
@@ -380,6 +441,22 @@ impl MenuBar {
             nav: Nav::default(),
             titles: Vec::new(),
             cells: Vec::new(),
+            text: None,
+            borrowed: None,
+        }
+    }
+
+    /// The menu titled `title`, open or not.
+    #[cfg(test)]
+    pub(crate) fn menu(&self, title: &str) -> Option<&BarMenu> {
+        self.menus.iter().find(|menu| menu.title == title)
+    }
+
+    /// The text field of the window that has the focus now. A menu that has the keys of another closes.
+    pub(crate) fn set_text(this: &mut WidgetMut<'_, Self>, text: Option<WidgetId>) {
+        this.widget.text = text;
+        if this.widget.borrowed.is_some_and(|own| Some(own) != text) {
+            Self::close(this);
         }
     }
 
@@ -429,13 +506,48 @@ impl MenuBar {
         Self::sync(this.widget, &mut this.ctx);
     }
 
-    fn close(this: &mut WidgetMut<'_, Self>) {
+    pub(crate) fn close(this: &mut WidgetMut<'_, Self>) {
         this.widget.nav.close();
         Self::sync(this.widget, &mut this.ctx);
     }
 
-    /// Brings the dropdown to the state: none while closed, else the open menu's.
-    fn sync(&self, ctx: &mut impl Popup) {
+    /// A key of the text field whose keys the open menu has.
+    pub(crate) fn lent_key(this: &mut WidgetMut<'_, Self>, key: &KeyboardEvent) {
+        if let Some((chord, _)) = crate::keys::of(key)
+            && this.widget.nav.open.is_some()
+        {
+            this.widget.key(&mut this.ctx, chord);
+        }
+    }
+
+    /// A key while a menu is open: F10 closes it.
+    fn key(&mut self, ctx: &mut impl Popup, chord: Chord) {
+        let step = match NavKey::of(chord) {
+            Some(key) => self.nav.key(&self.menus, key),
+            None if chord == Chord::new(Mods::NONE, Key::F10) => Step::Close,
+            None => return,
+        };
+        match step {
+            Step::Stay => {}
+            Step::Close => self.nav.close(),
+            Step::Run(run) => ctx.run(Picked(run)),
+        }
+        self.sync(ctx);
+    }
+
+    /// Brings the dropdown to the state: none while closed, else the open menu's; and the keys of the
+    /// text field in use with it.
+    fn sync(&mut self, ctx: &mut impl Popup) {
+        let wanted = self.text.filter(|_| self.nav.open.is_some());
+        if self.borrowed != wanted {
+            if let Some(text) = self.borrowed {
+                ctx.borrow(text, false);
+            }
+            if let Some(text) = wanted {
+                ctx.borrow(text, true);
+            }
+            self.borrowed = wanted;
+        }
         if let Some(id) = ctx.dropdown() {
             ctx.remove_dropdown(id);
         }
@@ -445,7 +557,8 @@ impl MenuBar {
             let (x, _) = self.cells.get(open).copied().unwrap_or((BAR_LEFT, 0.0));
             let (id, size) = ctx.own();
             let bar = Rect::from_origin_size(ctx.in_window(Point::ZERO), size);
-            let dropdown = Dropdown::new(id, &menu.rows, &self.nav.hot, bar);
+            let mut dropdown = Dropdown::new(id, &menu.rows, &self.nav.hot, bar);
+            dropdown.text = self.borrowed;
             let at = ctx.in_window(Point::new(x, MENU_BAR));
             ctx.create_dropdown(NewWidget::new(dropdown), at);
         }
@@ -521,7 +634,13 @@ impl Widget for MenuBar {
                         self.nav.close();
                     } else {
                         self.nav.open(cell);
-                        ctx.request_focus();
+                        if self.text.is_none() {
+                            ctx.request_focus();
+                        }
+                    }
+                    // A press elsewhere than on the focused widget takes the focus from it.
+                    if let Some(text) = self.text {
+                        ctx.set_focus(text);
                     }
                     self.sync(ctx);
                     ctx.set_handled();
@@ -554,40 +673,15 @@ impl Widget for MenuBar {
                 // An open menu has all keys: what it does not use does nothing.
                 if self.nav.open.is_some() {
                     ctx.set_handled();
-                }
-                if chord.mods != Mods::NONE {
-                    return;
-                }
-                if chord.key == Key::F10 {
-                    if self.nav.open.is_some() {
-                        self.nav.close();
-                    } else if !self.menus.is_empty() {
+                    self.key(ctx, chord);
+                } else if chord == Chord::new(Mods::NONE, Key::F10) {
+                    if !self.menus.is_empty() {
                         self.nav.open(0);
                         ctx.request_focus();
                     }
                     self.sync(ctx);
                     ctx.set_handled();
-                    return;
                 }
-                if self.nav.open.is_none() {
-                    return;
-                }
-                let key = match chord.key {
-                    Key::Left => NavKey::Left,
-                    Key::Right => NavKey::Right,
-                    Key::Up => NavKey::Up,
-                    Key::Down => NavKey::Down,
-                    Key::Enter => NavKey::Enter,
-                    Key::Escape => NavKey::Escape,
-                    _ => return,
-                };
-                match self.nav.key(&self.menus, key) {
-                    Step::Stay => {}
-                    Step::Close => self.nav.close(),
-                    Step::Run(run) => ctx.submit_action::<Picked>(Picked(run)),
-                }
-                self.sync(ctx);
-                ctx.set_handled();
             }
             TextEvent::WindowFocusChange(false) if self.nav.open.is_some() => {
                 self.nav.close();
@@ -1217,6 +1311,8 @@ pub(crate) struct Dropdown {
     columns: Vec<Column>,
     /// The row of the first column whose submenu the second shows.
     sub_of: Option<usize>,
+    /// The text field whose keys the bar has: a press here leaves it the focus.
+    text: Option<WidgetId>,
 }
 
 impl Dropdown {
@@ -1234,6 +1330,7 @@ impl Dropdown {
             bar_rect,
             columns,
             sub_of,
+            text: None,
         }
     }
 
@@ -1279,6 +1376,11 @@ impl Widget for Dropdown {
         event: &PointerEvent,
     ) {
         match event {
+            PointerEvent::Down(_) => {
+                if let Some(text) = self.text {
+                    ctx.set_focus(text);
+                }
+            }
             PointerEvent::Move(update) => {
                 let point = ctx.local_position(update.current.position);
                 let mut changed = false;

@@ -578,6 +578,22 @@ pub(crate) fn clipboard() -> Option<String> {
     }
 }
 
+/// Whether the clipboard holds what [`clipboard`] reads, asked by its types alone: a reading of what
+/// another program copied may have the system ask the person.
+pub(crate) fn holds_text() -> bool {
+    // SAFETY: as in `clipboard`; the answer is one of the types asked for, or nil.
+    unsafe {
+        let board: Option<Retained<AnyObject>> =
+            msg_send_id![class!(NSPasteboard), generalPasteboard];
+        let types = NSArray::from_vec(vec![NSString::from_str("public.utf8-plain-text")]);
+        board.is_some_and(|board| {
+            let found: Option<Retained<NSString>> =
+                msg_send_id![&board, availableTypeFromArray: &*types];
+            found.is_some()
+        })
+    }
+}
+
 /// Has the system ask whether each item of the bar's menu at `index` is lit
 /// (`validateMenuItem:`); the menu library sets every item itself and turns the asking off. Keeps
 /// the menu's words for Undo and Redo ([`window_validate`]).

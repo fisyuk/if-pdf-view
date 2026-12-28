@@ -3,7 +3,7 @@
 //! next, and the map from an item's id to its window and invocation. The menu library's layer
 //! (`menu::layer`) implements `Backend`; the tests fake it.
 //!
-//! Built once: after a command only checks and titles are set; a menu is made again only when
+//! Built once: after a command only checks and titles are set, and on Windows what is lit; a menu is made again only when
 //! its shape changes (an item added, removed or moved, an invocation but one of Link With or a chord
 //! changed): on
 //! Windows each changed top-level menu, on macOS the whole tree. After every menu event every
@@ -242,6 +242,9 @@ pub(crate) trait Backend {
     fn replace(&mut self, window: WindowId, index: usize, menu: &NativeMenu);
     fn set_checked(&mut self, window: WindowId, id: &str, checked: bool);
     fn set_text(&mut self, window: WindowId, id: &str, text: &str);
+    /// The item at `place` of the window's bar lit or dimmed (Windows): the place of its menu in the
+    /// bar, then of a submenu's or its own in each.
+    fn set_enabled(&mut self, window: WindowId, place: &[usize], enabled: bool);
     /// The window's bar taken off before the window closes (Windows).
     fn remove(&mut self, window: WindowId);
 }
@@ -321,6 +324,7 @@ impl Native {
                 }
                 Step::Checked(id, checked) => backend.set_checked(window, &id, checked),
                 Step::Text(id, text) => backend.set_text(window, &id, &text),
+                Step::Enabled(place, on) => backend.set_enabled(window, &place, on),
             }
         }
         installed.menus = next;
@@ -374,9 +378,11 @@ enum Step {
     Replace(usize),
     Checked(String, bool),
     Text(String, String),
+    Enabled(Vec<usize>, bool),
 }
 
 /// A node as its shape: what a change of makes the menu again.
+///
 ///
 #[derive(PartialEq)]
 enum Shape<'a> {
@@ -386,7 +392,7 @@ enum Shape<'a> {
     System(SystemItem),
 }
 
-fn shape(items: &[Node]) -> Vec<Shape<'_>> {
+fn shape(items: &[Node], platform: Platform) -> Vec<Shape<'_>> {
     items
         .iter()
         .map(|node| match node {
@@ -396,19 +402,22 @@ fn shape(items: &[Node]) -> Vec<Shape<'_>> {
                 checked,
                 enabled,
                 ..
-            } => Shape::Item(id, shortcut, checked.is_some(), *enabled),
-            Node::Submenu { id, title, items } => Shape::Submenu(id, title, shape(items)),
+            } => {
+                let enabled = *enabled || platform == Platform::Windows;
+                Shape::Item(id, shortcut, checked.is_some(), enabled)
+            }
+            Node::Submenu { id, title, items } => Shape::Submenu(id, title, shape(items, platform)),
             Node::Separator => Shape::Separator,
             Node::System(System { item, .. }) => Shape::System(*item),
         })
         .collect()
 }
 
-fn same_shape(old: &NativeMenu, new: &NativeMenu) -> bool {
+fn same_shape(old: &NativeMenu, new: &NativeMenu, platform: Platform) -> bool {
     old.id == new.id
         && old.title == new.title
         && old.windows == new.windows
-        && shape(&old.items) == shape(&new.items)
+        && shape(&old.items, platform) == shape(&new.items, platform)
 }
 
 /// The steps from the installed tree to the next.
@@ -421,7 +430,7 @@ fn plan(installed: &Installed, next: &[NativeMenu], platform: Platform) -> Vec<S
         .iter()
         .zip(next)
         .enumerate()
-        .filter(|(_, (old, new))| !same_shape(old, new))
+        .filter(|(_, (old, new))| !same_shape(old, new, platform))
         .map(|(index, _)| index)
         .collect();
     if !changed.is_empty() && platform == Platform::MacOs {
@@ -430,22 +439,37 @@ fn plan(installed: &Installed, next: &[NativeMenu], platform: Platform) -> Vec<S
     let mut steps: Vec<Step> = changed.iter().map(|&index| Step::Replace(index)).collect();
     for (index, (old, new)) in old.iter().zip(next).enumerate() {
         if !changed.contains(&index) {
-            settings(&old.items, &new.items, installed, &mut steps);
+            settings((&old.items, &new.items), &[index], installed, &mut steps);
         }
     }
     steps
 }
 
-/// Checks and texts that differ, or all of them when they are stale.
-fn settings(old: &[Node], new: &[Node], installed: &Installed, steps: &mut Vec<Step>) {
-    for (old, new) in old.iter().zip(new) {
+/// Checks and texts that differ, or all of them when they are stale, and what is lit or dimmed where that
+/// is no part of the shape; `parent`: the place of the menu in the bar ([`Backend::set_enabled`]).
+fn settings(
+    (old, new): (&[Node], &[Node]),
+    parent: &[usize],
+    installed: &Installed,
+    steps: &mut Vec<Step>,
+) {
+    for (index, (old, new)) in old.iter().zip(new).enumerate() {
+        let place = || [parent, &[index]].concat();
         match (old, new) {
             (
                 Node::Item {
-                    checked: was, id, ..
+                    checked: was,
+                    id,
+                    enabled: lit,
+                    ..
                 },
-                Node::Item { checked, .. },
+                Node::Item {
+                    checked, enabled, ..
+                },
             ) => {
+                if lit != enabled {
+                    steps.push(Step::Enabled(place(), *enabled));
+                }
                 if let Some(checked) = *checked
                     && (installed.stale_checks || *was != Some(checked))
                 {
@@ -456,7 +480,7 @@ fn settings(old: &[Node], new: &[Node], installed: &Installed, steps: &mut Vec<S
                 }
             }
             (Node::Submenu { items: was, .. }, Node::Submenu { items, .. }) => {
-                settings(was, items, installed, steps);
+                settings((was, items), &place(), installed, steps);
             }
             _ => {}
         }
@@ -490,6 +514,7 @@ mod tests {
         Replace(WindowId, usize),
         Checked(WindowId, String, bool),
         Text(WindowId, String, String),
+        Enabled(WindowId, Vec<usize>, bool),
         Remove(WindowId),
     }
 
@@ -512,6 +537,9 @@ mod tests {
         fn set_text(&mut self, window: WindowId, id: &str, text: &str) {
             self.0
                 .push(Call::Text(window, id.to_string(), text.to_string()));
+        }
+        fn set_enabled(&mut self, window: WindowId, place: &[usize], enabled: bool) {
+            self.0.push(Call::Enabled(window, place.to_vec(), enabled));
         }
         fn remove(&mut self, window: WindowId) {
             self.0.push(Call::Remove(window));
@@ -1199,7 +1227,6 @@ mod tests {
         // Windows, two windows: an event from the second window's bar runs in the second.
         let (mut shell, w1) = shell(&file);
         let w2 = shell.open_window();
-        // A document in both: Reload is dimmed without one, which makes the bar again.
         shell.open_path(w2, file.path(), OpenFrom::CommandLine);
         shell.settle();
         let mut native = Native::new(Platform::Windows);
@@ -1213,6 +1240,17 @@ mod tests {
             );
         }
         assert_eq!(fake.take(), [Call::Install(w1), Call::Install(w2)]);
+        // A text field gets the focus and loses it: the four lines of the Edit menu lit and dimmed in
+        // place, for a menu made again moves the titles right of it.
+        for on in [true, false] {
+            let mut menus = model(&shell, w1, Platform::Windows);
+            let edit = menus.iter().position(|menu| menu.id == MenuId::Edit);
+            crate::menu::light(&mut menus, on);
+            native.update(w1, &menus, shell.session().shortcuts(), &mut fake);
+            let edit = edit.expect("the Edit menu");
+            let lit = [0, 1, 2, 4].map(|line| Call::Enabled(w1, vec![edit, line], on));
+            assert_eq!(fake.take(), lit);
+        }
         let id = id_in(&shell, w2, Platform::Windows, &toolbar);
         assert_eq!(native.resolve(&id), Some((w2, toolbar.clone())));
         native.close(w2, &mut fake);

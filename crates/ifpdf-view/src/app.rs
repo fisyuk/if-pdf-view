@@ -54,6 +54,7 @@ use masonry_winit::winit::window::{
 use tracing::Level;
 
 use crate::frame::{self, Fate, Focus};
+use crate::keys::{Edit, TextMenu};
 use crate::menu::Platform;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::menu::layer::Called;
@@ -64,6 +65,7 @@ use crate::shell::groups::{Came, Group};
 use crate::shell::{Input, OpenFrom, Shell, Turn};
 use crate::store::Store;
 use crate::view;
+use crate::widgets::text_edit::Borrower;
 use crate::windows::{Fields, KeyRoute, Kind, Route, Show, Windows};
 use crate::{Identity, Launch, RunError};
 
@@ -89,7 +91,7 @@ pub(crate) enum Signal {
     /// A native menu's item was called: its id in the menus' core, and by what.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     Menu(String, Called),
-    /// A click in the Edit menu, for the text field with the focus.
+    /// A click in the Edit menu of macOS, for the text field with the focus.
     #[cfg(target_os = "macos")]
     Edit(crate::keys::Edit),
     /// A chord taken from the field in use before Masonry saw its key (`Driver::takes_key`), and
@@ -104,8 +106,13 @@ pub(crate) enum Signal {
     SideButton { back: bool },
     /// A key the Settings window's page of the keys took the same way.
     Heard(crate::settings_window::Heard),
-    /// Whether the keys of the window go to a text field (`Application::in_text`).
+    /// Whether the keys of the window go to a text field (`Application::in_text`), and who has them where
+    /// it has lent them.
     InText,
+    /// The press, the key or the tap before may have moved the focus: a round where the Edit menu stands
+    /// for another text field than the last one did.
+    #[cfg(not(target_os = "macos"))]
+    Lights,
     /// Which widget of the window has the focus (`Driver::focused`).
     Focused,
     /// A Tab or an arrow went through the toolkit, the focus on this widget till then
@@ -616,6 +623,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             surface_asked: HashSet::new(),
             moving: false,
             in_text: false,
+            lent: None,
             focused: None,
             layout: None,
             #[cfg(target_os = "linux")]
@@ -928,6 +936,7 @@ impl Application {
             return false;
         };
         self.driver.in_text = false;
+        self.driver.lent = None;
         self.signal(event_loop, id, Signal::InText);
         self.driver.in_text
     }
@@ -1322,11 +1331,12 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             if !self.presses.entry(handle).or_default().passes(&pressed) {
                 return;
             }
-            if crate::keys::presses(&pressed) && self.in_text(event_loop, handle) {
+            let in_text = self.in_text(event_loop, handle);
+            if crate::keys::presses(&pressed) && in_text {
                 self.presses.entry(handle).or_default().over(&pressed);
             }
             #[cfg(target_os = "linux")]
-            if self.field_key(event_loop, handle, key, modifiers) {
+            if in_text && self.field_key(event_loop, handle, key, modifiers) {
                 return;
             }
             if frame::moves_focus(&pressed)
@@ -1346,8 +1356,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             // Quit runs from behind an open menu or list too.
             let command = frame::command_of(&self.driver.shell, &pressed);
             let platform = ifpdf_view_commands::Platform::current();
-            let in_text = || self.in_text(event_loop, handle);
-            match frame::fate(&pressed, command.as_deref(), platform, in_text) {
+            match frame::fate(&pressed, command.as_deref(), platform, || in_text) {
                 Fate::Runs(chord, key) => {
                     if let Some(&id) = self.driver.handles.get(&handle) {
                         self.signal(event_loop, id, Signal::Key(chord, key, pressed.repeat));
@@ -1478,6 +1487,10 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         #[cfg(target_os = "macos")]
         if handled {
             self.in_text(event_loop, handle);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if handled && let Some((id, _)) = self.driver.session_window(handle) {
+            self.signal(event_loop, id, Signal::Lights);
         }
         if redraw {
             self.driver.shell.drawn(handle.into());
@@ -1806,6 +1819,8 @@ struct Driver {
     focused: Option<WidgetId>,
     /// The answer to the last [`Signal::InText`].
     in_text: bool,
+    /// Who has the keys of the text field with the focus, told with `in_text`.
+    lent: Option<Borrower>,
     /// The keyboard's layout, as last told; none before the first.
     layout: Option<Layout>,
     /// The answer to the last [`Signal::Surface`].
@@ -1894,7 +1909,8 @@ impl Driver {
         let root = focused.map(|id| ctx.render_root(id));
         let (on, undoes, page) = root.map_or((false, [false; 2], [false; 2]), |root| {
             let page = crate::help_window::edits(root);
-            (crate::keys::in_text(root), crate::keys::undoes(root), page)
+            let on = crate::keys::focused_text(root).is_some();
+            (on, crate::keys::undoes(root), page)
         });
         crate::platform::macos::set_in_text(on, undoes, page);
     }
@@ -2132,8 +2148,7 @@ impl Driver {
             return false;
         };
         let root = ctx.render_root(id);
-        let field = root.focused_widget();
-        let Some(field) = field.filter(|_| crate::keys::in_text(root)) else {
+        let Some(field) = crate::keys::focused_text(root) else {
             return false;
         };
         if asked == Asked::Paste {
@@ -2157,6 +2172,43 @@ impl Driver {
             root.handle_text_event(TextEvent::ClipboardPaste(String::new()));
         }
         true
+    }
+
+    /// What a menu asks of the text field of the window that has the focus: the field's own menu, the bar of
+    /// Linux, the Edit menu of Windows and macOS. `false`: nothing there to do it to. The menu that
+    /// has the text's keys is closed first.
+    fn edit(&mut self, id: WindowId, edit: Edit, ctx: &mut DriverCtx<'_>) -> bool {
+        crate::keys::take_back(ctx.render_root(id));
+        #[cfg(target_os = "linux")]
+        if self.drops.is_some()
+            && let Some(asked) = crate::clipboard::Asked::by(edit)
+        {
+            return self.field(id, (asked, false), ctx);
+        }
+        crate::keys::edit(ctx.render_root(id), edit, crate::clipboard::text)
+    }
+
+    /// An action of a text field's menu, in any kind of window: the menu asked for, or a pick of what
+    /// [`Edit`] knows, of the bar too. Any other comes back.
+    fn of_text(
+        &mut self,
+        id: WindowId,
+        ctx: &mut DriverCtx<'_>,
+        widget: WidgetId,
+        action: ErasedAction,
+    ) -> Option<ErasedAction> {
+        match TextMenu::of(&action) {
+            None => return Some(action),
+            Some(TextMenu::Asked(at)) => {
+                let pastes = crate::clipboard::holds_text();
+                let root = ctx.render_root(id);
+                crate::menu::open_on_text(root, (widget, at), pastes, &self.shell, self.platform);
+            }
+            Some(TextMenu::Picked(edit)) => {
+                self.edit(id, edit, ctx);
+            }
+        }
+        None
     }
 
     /// A failure of the clipboard or of a drop told in the front document window.
@@ -2218,7 +2270,8 @@ impl Driver {
                 );
             }
             if let Some(state) = self.frames.get_mut(&id) {
-                let data = self.shell.frame(window, self.platform);
+                let mut data = self.shell.frame(window, self.platform);
+                frame::light(root, &mut data, state);
                 // A row under the pointer that went away runs its `leave`.
                 if let Some(leave) = frame::refresh(root, self.shell.texts(), &data, state) {
                     left.push((window, leave));
@@ -2645,11 +2698,12 @@ impl Driver {
         }
     }
 
-    /// Whether a document window's menu or list is open, which has all keys but Quit's
+    /// Whether a text's menu, or a document window's menu or list, is open, which has all keys but Quit's
     /// ([`frame::lists`], [`frame::fate`]).
     fn lists(&self, id: WindowId, ctx: &mut DriverCtx<'_>) -> bool {
+        let root = ctx.render_root(id);
         let state = self.frames.get(&id);
-        state.is_some_and(|state| frame::lists(ctx.render_root(id), state))
+        crate::keys::lent(root).is_some() || state.is_some_and(|state| frame::lists(root, state))
     }
 
     /// The signal of a key the window's field in use gives away before Masonry sees it, if it does.
@@ -2661,6 +2715,10 @@ impl Driver {
     ) -> Option<(WindowId, Signal)> {
         let id = *self.handles.get(&handle)?;
         let event = ui_events_winit::keyboard::from_winit_keyboard_event(key.clone(), modifiers);
+        // A menu that has the keys of a text field keeps them all, in every kind of window.
+        if let Some(taken) = frame::lent_key(self.lent, self.frames.get(&id), &event) {
+            return taken.map(|(chord, key)| (id, Signal::Key(chord, key, event.repeat)));
+        }
         let settings = self.settings.get(&id);
         if let Some(heard) = settings.and_then(|state| crate::settings_window::hears(state, &event))
         {
@@ -4582,6 +4640,9 @@ impl AppDriver for Driver {
         widget: WidgetId,
         action: ErasedAction,
     ) {
+        let Some(action) = self.of_text(id, ctx, widget, action) else {
+            return self.after(ctx);
+        };
         if matches!(self.kinds.kind(id), Some(Kind::App(_))) {
             self.pay();
             self.app_action(id, ctx, widget, action);
@@ -4826,10 +4887,19 @@ impl AppDriver for Driver {
                     return;
                 }
                 Signal::InText => {
-                    self.in_text = crate::keys::in_text(ctx.render_root(id));
+                    let root = ctx.render_root(id);
+                    self.in_text = crate::keys::in_text(root);
+                    self.lent = crate::keys::lent(root);
                     #[cfg(target_os = "macos")]
                     self.tell_text(ctx);
                     return;
+                }
+                #[cfg(not(target_os = "macos"))]
+                Signal::Lights => {
+                    let text = crate::keys::focused_text(ctx.render_root(id));
+                    if self.frames.get(&id).is_none_or(|state| state.text == text) {
+                        return;
+                    }
                 }
                 Signal::Layout(told) => {
                     let layout = told.map(|told| *told);
@@ -5016,8 +5086,7 @@ impl AppDriver for Driver {
                 }
                 #[cfg(target_os = "macos")]
                 Signal::Edit(edit) => {
-                    let root = ctx.render_root(id);
-                    if !crate::keys::edit(root, edit, crate::platform::macos::clipboard) {
+                    if !self.edit(id, edit, ctx) {
                         return;
                     }
                 }
@@ -5030,6 +5099,12 @@ impl AppDriver for Driver {
                             && self.lists(id, ctx) => {}
                     // The system calls the item for each repeat of a held key, too.
                     Some((_, run)) if called == Called::Held && !self.shell.steps(&run.id) => {}
+                    // The Edit menu of Windows, for the text field of the bar's window.
+                    Some((window, run)) if Edit::of(&run).is_some() => {
+                        if let Some((id, edit)) = self.masonry_window(window).zip(Edit::of(&run)) {
+                            self.edit(id, edit, ctx);
+                        }
+                    }
                     Some((window, run)) if self.windows.contains_key(&id) => {
                         self.shell.menu(window, run);
                     }

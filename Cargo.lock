@@ -2091,6 +2091,7 @@ name = "ifpdf-view"
 version = "0.1.0"
 dependencies = [
  "block2 0.5.1",
+ "copypasta",
  "dispatch2",
  "ed25519-dalek",
  "embed-resource",

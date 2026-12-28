@@ -82,6 +82,7 @@ use crate::widgets::section;
 use crate::widgets::sortable::{DropArea, Dropped};
 use crate::widgets::strip::{self, Strip};
 use crate::widgets::swatch::{Swatch, SwatchPressed};
+use crate::widgets::text_edit::Borrower;
 use crate::widgets::thumbnails::{Act, Grid};
 use crate::widgets::tip::{Side, Tip};
 use crate::widgets::tool_menu::{Closed, ToolMenu};
@@ -362,12 +363,14 @@ impl Widget for FrameRoot {
         event: &TextEvent,
     ) {
         escaped(ctx, event, &self.noted);
-        if let (Some(bar), TextEvent::Keyboard(key)) = (&self.bar, event)
+        if let (Some(bar), TextEvent::Keyboard(key)) = (&mut self.bar, event)
             && let Some((chord, _)) = crate::keys::of(key)
             && chord.mods == Mods::NONE
             && chord.key == Key::F10
         {
-            ctx.set_focus(bar.id());
+            if !ctx.get_raw(bar).0.borrows() {
+                ctx.set_focus(bar.id());
+            }
             ctx.mutate_later(bar.id(), |mut bar| {
                 MenuBar::open(&mut bar.downcast::<MenuBar>(), 0);
             });
@@ -648,6 +651,8 @@ pub(crate) struct FrameState {
     before: Option<Before>,
     /// The letters of the bar's menus, in their order ([`bar_menu`]).
     letters: Vec<Option<char>>,
+    /// The text field with the focus as of the last round ([`light`]).
+    pub(crate) text: Option<WidgetId>,
     /// The open tool menu, and whether it is yet to take the focus: as the picker's
     /// field, not in the pass that adds its subwindow.
     menu: Option<WidgetId>,
@@ -834,6 +839,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         letters: Vec::new(),
         menu: None,
         menu_focus: false,
+        text: None,
         zoom: zoom_id,
         page: page_id,
         field: Cell::new(None),
@@ -1151,6 +1157,21 @@ pub(crate) fn into_view(tree: &mut (impl Tree + Focus), state: &FrameState) {
     }
 }
 
+/// The Edit menu's lines for a text lit by the window's text field with the focus, and the bar of Linux told
+/// of that field, whose keys it borrows: before [`refresh`], each round. On
+/// macOS the system lights its own.
+pub(crate) fn light(tree: &mut impl Tree, shown: &mut FrameShown, state: &mut FrameState) {
+    if state.platform == Platform::MacOs {
+        return;
+    }
+    let text = crate::keys::focused_text(tree);
+    crate::menu::light(&mut shown.menus, text.is_some());
+    if state.platform == Platform::Linux && state.text != text {
+        tree.edit(MENUS, |mut bar| MenuBar::set_text(&mut bar, text));
+    }
+    state.text = text;
+}
+
 /// What the hands do in the window: a button held on any of its widgets, or a
 /// list, the picker or a menu open, or a text half typed. The focus alone is not hands: it stays in a
 /// field after its value is taken.
@@ -1180,7 +1201,7 @@ pub(crate) fn typed_into(tree: &impl Tree, id: WidgetId) -> bool {
     busy == Some(true)
 }
 
-/// Whether the bar's menu, a tool's menu or a field's list is open in the window: it has all keys but
+/// Whether the bar's menu, a tool's or a text's menu or a field's list is open in the window: it has all keys but
 /// Quit's ([`fate`]), and what it does not use does nothing.
 pub(crate) fn lists(tree: &impl Tree, state: &FrameState) -> bool {
     let bar = |id: WidgetId| {
@@ -1189,6 +1210,7 @@ pub(crate) fn lists(tree: &impl Tree, state: &FrameState) -> bool {
         })
     };
     state.menu.is_some()
+        || crate::keys::lent(tree).is_some()
         || list_open(tree, state)
         || hands_on(state).any(|id| bar(id) == Some(true))
 }
@@ -3546,6 +3568,21 @@ pub(crate) fn takes_key(
     field_chord(event, bound, Platform::current())
 }
 
+/// What a window gives away of a key before its widgets while a text field of it has lent its keys to a menu:
+/// nothing, but Alt and a letter of the bar while the bar has them. None: no text has, and
+/// the window's own rule says it. Asked by `Driver::takes_key` and the benches ahead of every other rule.
+pub(crate) fn lent_key(
+    lent: Option<Borrower>,
+    state: Option<&FrameState>,
+    event: &KeyboardEvent,
+) -> Option<Option<(Chord, KeyEvent)>> {
+    let state = state.filter(|_| matches!(lent, Some(Borrower::Bar(_))));
+    lent.map(|_| {
+        let opens = |chord, key: &KeyEvent| bar_menu(state?, chord, key);
+        crate::keys::of(event).filter(|(chord, key)| opens(*chord, key).is_some())
+    })
+}
+
 /// The number of the bar's menu that Alt and a letter open ([`menu_of`]): none with other modifiers,
 /// nor while a tool's menu is open. The bar is in the window on Linux alone.
 fn bar_menu(state: &FrameState, chord: Chord, key: &KeyEvent) -> Option<usize> {
@@ -3797,7 +3834,10 @@ pub(crate) fn run_taken(
         // A field's open list has all keys, as the bar's own menu has all but these.
         if !repeat && !list_open(tree, state) {
             let bar = tree.edit(MENUS, |bar| bar.ctx.widget_id());
-            tree.focus(bar);
+            // A text field keeps the focus and lends the bar its keys.
+            if !tree.edit(MENUS, |bar| bar.widget.borrows()) {
+                tree.focus(bar);
+            }
             tree.edit(MENUS, |mut bar| MenuBar::open(&mut bar, menu));
         }
         return;
@@ -4413,6 +4453,11 @@ pub(crate) mod tests {
         tag: WidgetTag<W>,
         text: &str,
     ) -> WidgetId {
+        label_in(bench, bench.harness.get_widget(tag).id(), text)
+    }
+
+    /// [`label_id`] under a widget by its id.
+    fn label_in(bench: &Bench, id: WidgetId, text: &str) -> WidgetId {
         fn walk(widget: masonry::core::WidgetRef<'_, dyn Widget>, text: &str) -> Option<WidgetId> {
             if label_text(&widget).is_some_and(|label| label == text) {
                 return Some(widget.id());
@@ -4422,7 +4467,6 @@ pub(crate) mod tests {
                 .into_iter()
                 .find_map(|child| walk(child, text))
         }
-        let id = bench.harness.get_widget(tag).id();
         walk(bench.harness.get_widget_with_id(id), text)
             .unwrap_or_else(|| panic!("a label reads {text}"))
     }
@@ -17544,6 +17588,95 @@ pub(crate) mod tests {
 
     fn zoom_set(percent: f64) -> Invocation {
         invocation(ZOOM_SET.as_str(), json!({ "percent": percent }))
+    }
+
+    /// A menu over a field being typed in: the field's own and the bar leave it the focus and take
+    /// its keys, so what is typed neither runs nor goes, no chord runs behind them, and the hands are on the
+    /// window. The Edit menu's lines for a text are lit with the field and dimmed with the page.
+    #[test]
+    fn a_menu_over_a_field_being_typed_in() {
+        use crate::widgets::text_edit::Borrower;
+        use ifpdf_view_commands::Hands;
+
+        let (mut bench, _file) = zoom_bench("field menu");
+        let right = |bench: &mut Bench| {
+            let (x, y) = into_field(bench);
+            press_at(bench, Point::new(x, y), PointerButton::Secondary, false);
+            let lent = crate::keys::lent(&bench.harness);
+            assert!(matches!(lent, Some(Borrower::Menu(_))), "{lent:?}");
+        };
+        let hands = |bench: &Bench| super::hands(&bench.harness, &bench.state);
+        click_on(&mut bench, into_field);
+        assert_eq!(hands(&bench), Hands::Off);
+        right(&mut bench);
+        assert_eq!(hands(&bench), Hands::Busy);
+        key(&mut bench, Code::Escape);
+        assert_eq!(hands(&bench), Hands::Off);
+
+        chord(&mut bench, Code::KeyA, "a", primary());
+        type_text(&mut bench, "15");
+        right(&mut bench);
+        chord(&mut bench, Code::KeyM, "M", primary() | Modifiers::SHIFT);
+        chord(&mut bench, Code::KeyW, "w", Modifiers::empty());
+        assert_eq!(field_text(&bench), "15");
+        for (state, repeat) in [
+            (KeyState::Down, false),
+            (KeyState::Down, true),
+            (KeyState::Up, false),
+        ] {
+            bench.key_event(KeyboardEvent {
+                state,
+                repeat,
+                code: Code::Escape,
+                key: Logical::Named(NamedKey::Escape),
+                ..KeyboardEvent::default()
+            });
+        }
+        assert_eq!(crate::keys::lent(&bench.harness), None);
+        assert_eq!(field_text(&bench), "15");
+        assert_eq!(ran(&mut bench), []);
+
+        // The bar of Linux.
+        let lit = |bench: &Bench| {
+            let bar = bench.harness.get_widget(MENUS);
+            let edit = bar.inner().menu("Edit").expect("the Edit menu");
+            let lines = crate::widgets::menu_bar::lit(&edit.rows);
+            assert_eq!(lines[3].0, "Select All");
+            lines[..4].iter().map(|(_, on)| *on).collect::<Vec<_>>()
+        };
+        let edit = label_id(&bench, MENUS, "Edit");
+        click(&mut bench, edit);
+        assert_eq!(open_menu(&bench).as_deref(), Some("Edit"));
+        assert_eq!(lit(&bench), [true; 4]);
+        assert_eq!(hands(&bench), Hands::Busy);
+        key(&mut bench, Code::ArrowRight);
+        assert_eq!(open_menu(&bench).as_deref(), Some("View"));
+        chord(&mut bench, Code::KeyE, "e", Modifiers::ALT);
+        assert_eq!(open_menu(&bench).as_deref(), Some("Edit"));
+        let list = bench.harness.render_root().get_subwindow_root(1).id();
+        let line = label_in(&bench, list, "Select All");
+        click(&mut bench, line);
+        assert_eq!(open_menu(&bench), None);
+        let selected = |bench: &Bench| {
+            let area = bench.harness.get_widget(ZOOM).inner().area();
+            let area = bench.harness.get_widget_with_id(area);
+            let area = area.downcast::<crate::widgets::text_edit::TextEdit>();
+            let area = area.expect("the field's text");
+            area.inner().selected().map(str::to_string)
+        };
+        assert_eq!(selected(&bench).as_deref(), Some("15"));
+        assert_eq!(field_text(&bench), "15");
+        assert_eq!(ran(&mut bench), []);
+        key(&mut bench, Code::F10);
+        assert_eq!(open_menu(&bench).as_deref(), Some("File"));
+        key(&mut bench, Code::Escape);
+        assert_eq!(
+            (open_menu(&bench), field_text(&bench)),
+            (None, "15".to_string())
+        );
+
+        click_at(&mut bench, DOCUMENT);
+        assert_eq!(lit(&bench), [false; 4]);
     }
 
     /// the command of a step in a field by the text in it, `None` where it runs none: from

@@ -48,10 +48,13 @@ rustix = { workspace = true, features = ["fs", "process"] }
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 muda = { workspace = true }
 
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+copypasta = { workspace = true }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 # The color space of a display's output (`src/platform/screen_color/windows.rs`): `windows-sys` has no COM.
 windows = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_ColorSystem", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_ColorSystem", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["fs", "mm", "process", "time"] }

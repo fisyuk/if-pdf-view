@@ -232,6 +232,18 @@ impl Backend for Layer {
         }
     }
 
+    /// By the item's place: the library's own dims with `MF_DISABLED`, which is not drawn gray.
+    fn set_enabled(&mut self, window: WindowId, place: &[usize], enabled: bool) {
+        #[cfg(target_os = "windows")]
+        if let Some(&hwnd) = self.handles.get(&window)
+            && !lit::set(hwnd, place, enabled)
+        {
+            tracing::warn!(?place, "a menu item is not lit or dimmed");
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (window, place, enabled);
+    }
+
     fn remove(&mut self, window: WindowId) {
         let Some(made) = self.bars.remove(&window) else {
             return;
@@ -384,6 +396,38 @@ fn code(key: Key) -> Option<Code> {
         Key::Delete => Code::Delete,
         _ => return None,
     })
+}
+
+/// An item of a window's own menu lit or dimmed in place.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod lit {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnableMenuItem, GetMenu, GetSubMenu, HMENU, MF_BYPOSITION, MF_ENABLED, MF_GRAYED,
+    };
+
+    /// The menu that the item at `place` ([`super::Backend::set_enabled`]) stands in, and its place there.
+    pub(super) fn found(hwnd: isize, place: &[usize]) -> Option<(HMENU, u32)> {
+        let (last, path) = place.split_last()?;
+        // SAFETY: reads of a live window's menu; a menu or a place that is not there answers with null.
+        let menu = unsafe {
+            path.iter().fold(GetMenu(hwnd as HWND), |menu, index| {
+                GetSubMenu(menu, i32::try_from(*index).unwrap_or(-1))
+            })
+        };
+        (!menu.is_null()).then_some((menu, u32::try_from(*last).ok()?))
+    }
+
+    /// `false`: there is no such item.
+    pub(super) fn set(hwnd: isize, place: &[usize], on: bool) -> bool {
+        let Some((menu, index)) = found(hwnd, place) else {
+            return false;
+        };
+        let state = if on { MF_ENABLED } else { MF_GRAYED };
+        // SAFETY: a menu of the live window, found above; -1 for an item that is not there.
+        unsafe { EnableMenuItem(menu, index, MF_BYPOSITION | state) != -1 }
+    }
 }
 
 /// The bar's pixels kept opaque. muda paints its dark bar with GDI, which leaves the
@@ -546,11 +590,15 @@ mod tests {
         DeleteDC, DeleteObject, GdiFlush, SelectObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetMenu, SendMessageW, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DestroyWindow, GetMenu, GetMenuState, MF_BYPOSITION, MF_GRAYED,
+        SendMessageW, WS_OVERLAPPEDWINDOW,
     };
     use windows_sys::w;
 
-    use super::opaque;
+    use ifpdf_view_commands::{Invocation, WindowId};
+
+    use super::super::native::{Backend, NativeMenu, Node, Shortcut};
+    use super::{Layer, lit, opaque};
 
     /// The row as the window's procedures paint it into a 32-bit picture in memory, by the
     /// message with which the system asks for the bar's background: its pixels as 0xAARRGGBB.
@@ -599,12 +647,9 @@ mod tests {
         }
     }
 
-    /// The bar of a hidden window, painted by muda alone and then with `opaque::keep`: the same
-    /// colors, every pixel's alpha 255. Defects: no procedure set, one that runs before muda's
-    /// paint, a fill that changes the colors or misses a part of the row.
-    #[test]
-    fn the_bar_is_opaque_after_its_paint() {
-        // SAFETY: a window of this thread, never shown, destroyed below after the bar is off it.
+    /// A window of this thread, never shown; the test takes its bar off and destroys it.
+    fn hidden_window() -> HWND {
+        // SAFETY: a system class, no parent, no menu and no data.
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
@@ -622,6 +667,66 @@ mod tests {
             )
         };
         assert!(!hwnd.is_null(), "a hidden window");
+        hwnd
+    }
+
+    /// An item lit and dimmed by its place in the bar of a hidden window: that one alone, and gray.
+    /// Defects: the separators not counted, the bar's own title dimmed, an item disabled and not gray.
+    #[test]
+    fn an_item_is_dimmed_by_its_place() {
+        let hwnd = hidden_window();
+        let item = |name: &str| Node::Item {
+            id: name.to_string(),
+            title: name.to_string(),
+            shortcut: Shortcut::None,
+            checked: None,
+            enabled: true,
+            run: Invocation::bare(name),
+        };
+        let menu = |name: &str| NativeMenu {
+            id: name.to_string(),
+            title: name.to_string(),
+            items: vec![item("a"), Node::Separator, item("b"), item("c")],
+            windows: false,
+            help: false,
+            edit: false,
+        };
+        let window = WindowId(1);
+        let mut layer = Layer::default();
+        layer.handles.insert(window, hwnd as isize);
+        layer.install(window, &[menu("File"), menu("Edit")]);
+        let gray = || {
+            // The system has a separator gray at all times: line 1 is not asked.
+            let places = (0..2).flat_map(|menu| [0, 2, 3].map(move |line| vec![menu, line]));
+            let places = places.chain([vec![0], vec![1]]);
+            let is_gray = |place: &Vec<usize>| {
+                let (menu, line) = lit::found(hwnd as isize, place).expect("a menu");
+                // SAFETY: the menu of the live window.
+                unsafe { GetMenuState(menu, line, MF_BYPOSITION) & MF_GRAYED != 0 }
+            };
+            places.filter(is_gray).collect::<Vec<_>>()
+        };
+        let before = gray();
+        layer.set_enabled(window, &[1, 2], false);
+        let dimmed = gray();
+        layer.set_enabled(window, &[1, 2], true);
+        let after = gray();
+        layer.remove(window);
+        // SAFETY: made above; its bar is off it.
+        unsafe { DestroyWindow(hwnd) };
+        let none: Vec<Vec<usize>> = Vec::new();
+        assert_eq!(
+            (before, dimmed, after),
+            (none.clone(), vec![vec![1, 2]], none)
+        );
+    }
+
+    /// The bar of a hidden window, painted by muda alone and then with `opaque::keep`: the same
+    /// colors, every pixel's alpha 255. Defects: no procedure set, one that runs before muda's
+    /// paint, a fill that changes the colors or misses a part of the row.
+    #[test]
+    fn the_bar_is_opaque_after_its_paint() {
+        let hwnd = hidden_window();
         let bar = Bar::new();
         bar.append(&Submenu::new("File", true)).expect("a menu");
         // SAFETY: the window is live; the bar is taken off it before it is destroyed.
