@@ -1,0 +1,2 @@
+alt en A vignette from 10 % to nothing: whole in the file, ending in an edge at 2 % on the print, and that end marked red in the check.
+alt ru Растяжка от 10 % до нуля: целая в файле, на оттиске обрывается на 2 %, в проверке этот конец отмечен красным.

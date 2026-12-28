@@ -464,14 +464,14 @@ fn gather(
     Some(painted)
 }
 
-fn everything() -> Pages {
+pub(crate) fn everything() -> Pages {
     vec![[1, u32::MAX]]
 }
 
 /// The pages of which the layer inks may lack something: all, without the list or
 /// past a limit; the unread ones; those whose run with every layer shown failed; and those with a
 /// JPEG 2000 image, which the engine leaves out where it has no `/ColorSpace`.
-fn unknown(data: &info::Data, notes: &[info::Note]) -> Pages {
+pub(crate) fn unknown(data: &info::Data, notes: &[info::Note]) -> Pages {
     let limited = notes.iter().any(|note| note.code == LIMIT);
     let (false, Some(_), Some(features)) = (limited, &data.layer_inks, features_shown(data)) else {
         return everything();
@@ -484,7 +484,7 @@ fn unknown(data: &info::Data, notes: &[info::Note]) -> Pages {
 }
 
 /// `pages` ascending, the ranges that meet as one.
-fn joined(mut pages: Pages) -> Pages {
+pub(crate) fn joined(mut pages: Pages) -> Pages {
     pages.sort_unstable();
     let mut out = Pages::new();
     for [first, last] in pages {
@@ -497,7 +497,7 @@ fn joined(mut pages: Pages) -> Pages {
 }
 
 /// Whether `pages`, as [`joined`] gives them, hold `page`.
-fn holds(pages: &[[u32; 2]], page: usize) -> bool {
+pub(crate) fn holds(pages: &[[u32; 2]], page: usize) -> bool {
     let Ok(page) = u32::try_from(page) else {
         return false;
     };

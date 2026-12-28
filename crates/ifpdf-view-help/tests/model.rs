@@ -1323,6 +1323,7 @@ fn site_pictures() -> Pictures {
     site::LANGUAGES.map(drawn).into()
 }
 
+/// The files of the export by their paths. A picture is bytes, not a text: it is read with losses.
 fn exported(help: &Help, pictures: &Pictures) -> Result<BTreeMap<String, String>, Vec<String>> {
     let stamp = Stamp {
         version: "1.2".to_string(),
@@ -1331,7 +1332,11 @@ fn exported(help: &Help, pictures: &Pictures) -> Result<BTreeMap<String, String>
     };
     let files = site::files(help, &registrar(), APP, &stamp, pictures)?;
     let text = |file: site::File| {
-        let text = String::from_utf8(file.bytes).expect("UTF-8");
+        let text = if file.path.ends_with(".webp") {
+            String::from_utf8_lossy(&file.bytes).into_owned()
+        } else {
+            String::from_utf8(file.bytes).expect("UTF-8")
+        };
         (file.path, text)
     };
     Ok(files.into_iter().map(text).collect())

@@ -13,7 +13,8 @@ use std::sync::Arc;
 use ifpdf_view_document::info::Context;
 use ifpdf_view_document::{Document, FileInfo};
 use ifpdf_view_drawing::{
-    Conversion, Drawn, ImageFilter, LayerChoice, ObjectProfiles, TileCache, simulation_sha256,
+    Conversion, Drawn, ImageFilter, LayerChoice, LineWeight, ObjectProfiles, TileCache,
+    simulation_sha256,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -149,26 +150,37 @@ impl Known {
         self.join();
     }
 
-    /// Takes the engine's answers to the drawings of `document` under `layers`.
-    pub fn hear(&mut self, cache: &TileCache, document: &Document, layers: &LayerChoice) {
+    /// Takes the engine's answers to the drawings of `document` under `layers`, its lines of the
+    /// weight `lines` or of 1, by which an area is read.
+    pub fn hear(
+        &mut self,
+        cache: &TileCache,
+        document: &Document,
+        (layers, lines): (&LayerChoice, LineWeight),
+    ) {
         let mut heard = false;
+        let mut weights = vec![LineWeight::default(), lines];
+        weights.dedup();
         for profiles in [ObjectProfiles::Used, ObjectProfiles::Ignored] {
             for images in [ImageFilter::Document, ImageFilter::Off] {
-                let drawn = Drawn {
-                    layers: layers.clone(),
-                    images,
-                    profiles,
-                    opaque: false,
-                };
-                for (page, notes) in cache.drawn_notes(document, &drawn) {
-                    for profile in notes.profiles() {
-                        let kept = profiles == ObjectProfiles::Ignored && !profile.replaced;
-                        let told = (self.told.entry(profile.sha256)).or_insert_with(|| Told {
-                            description: profile.description.clone(),
-                            ..Told::default()
-                        });
-                        heard |= told.pages.insert(page) || kept && !told.kept;
-                        told.kept |= kept;
+                for &lines in &weights {
+                    let drawn = Drawn {
+                        layers: layers.clone(),
+                        images,
+                        profiles,
+                        opaque: false,
+                        lines,
+                    };
+                    for (page, notes) in cache.drawn_notes(document, &drawn) {
+                        for profile in notes.profiles() {
+                            let kept = profiles == ObjectProfiles::Ignored && !profile.replaced;
+                            let told = (self.told.entry(profile.sha256)).or_insert_with(|| Told {
+                                description: profile.description.clone(),
+                                ..Told::default()
+                            });
+                            heard |= told.pages.insert(page) || kept && !told.kept;
+                            told.kept |= kept;
+                        }
                     }
                 }
             }
@@ -298,7 +310,8 @@ impl Session {
         self.profiles_heard = notes;
         for view in self.views.values() {
             if let Some(open) = view.document.and_then(|id| self.documents.get_mut(&id)) {
-                (open.profiles).hear(&self.cache, &open.document, &view.layers.choice);
+                let drawn = (&view.layers.choice, view.drawn().lines);
+                (open.profiles).hear(&self.cache, &open.document, drawn);
             }
         }
     }

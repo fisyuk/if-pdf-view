@@ -23,12 +23,13 @@ words: densitometer, eyedropper, color picker, ink values, separation values, pe
 | Setting | What it does | Range |
 |---|---|---|
 | What to measure | Points by clicks, or an area by a rectangle. | Points, Area |
-| Inkspector Resolution, ppi | The resolution points and areas are read at, in {page:settings}; {check:view.coverage} uses it too, with At Inkspector resolution on. | 72 to 1200 ppi, 300 at first |
+| Inkspector Resolution, ppi | The resolution points and areas are read at (on a DXF drawing, areas alone), in {page:settings}; {check:view.coverage} uses it too, with At Inkspector resolution on. | 72 to 1200 ppi, 300 at first |
 
 ## Good to know
 
 - A click reads the ink values from the file; dragging with the button held reads the picture on the screen.
-- The box lists every ink above zero. For points on a page of up to 12 inks, it lists the inks at zero too.
+- On a DXF drawing a point is read as the picture shows it, not at **Inkspector Resolution**, so it is read anew after a zoom or another **Line Weight in Drawings**. An area there is read at **Inkspector Resolution** with the thinnest lines. The loupe does not change what a point reads: see {page:deeper-zoom}.
+- The box lists every ink above zero. For points on a page of up to 12 inks, it lists the page's other inks of the {panel:view.inks} section at zero too.
 - Where the box is too tall for the window, the inks at the end of the list are left out, and a line **+ n more** says how many. The totals and the notes stay. A taller window shows more inks.
 - The ink values of RGB, Lab and ICC-based colors depend on the Simulation profile: see {page:document-and-pages}.
 - Click a CMYK object converted by its embedded profile: the box has the columns Original and Converted, a total for each and a line with the profile. Original is the ink values as they are with {cmd:profiles.used} off. With {check:view.flexo} on there is a third column, Print.

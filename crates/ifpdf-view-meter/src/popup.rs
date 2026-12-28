@@ -390,6 +390,28 @@ fn ink_label(inks: &[ListedInk], name: &str) -> Content {
     }
 }
 
+/// The inks besides `names` that read above 0.0 in one of `readings`, the listed ones first: a
+/// total counts every plate, so what it adds up has a row whatever the list says.
+fn others<'a>(inks: &'a [ListedInk], names: &[&str], readings: &[&'a Values]) -> Vec<&'a str> {
+    let listed = inks.iter().map(|ink| ink.name.as_str());
+    let read = (readings.iter()).flat_map(|reading| reading.sums.keys().map(String::as_str));
+    let mut others: Vec<&str> = Vec::new();
+    for name in listed.chain(read) {
+        if !names.contains(&name) && !others.contains(&name) && above(name, readings) {
+            others.push(name);
+        }
+    }
+    others
+}
+
+/// Whether the ink `name` reads above 0.0 in one of `readings`.
+fn above(name: &str, readings: &[&Values]) -> bool {
+    readings.iter().any(|reading| {
+        let sum = reading.sums.get(name);
+        sum.is_some_and(|sum| tenths(*sum, reading.pixels) > 0)
+    })
+}
+
 /// The inks' rows as a list of their own, the one that gives way where the box is too high (`Popup`);
 /// none where no ink is listed.
 fn ink_list(rows: Vec<Content>) -> Option<Content> {
@@ -397,8 +419,8 @@ fn ink_list(rows: Vec<Content>) -> Option<Content> {
 }
 
 /// The pop-up's rows for points, a column for each of `readings`, "…" where one is not
-/// there: the points' numbers after the `passed` ones, the listed inks with a plate on the page,
-/// zeros too, the total. With `print` a point has two columns, in the file and on the print, and
+/// there: the points' numbers after the `passed` ones, the listed inks the page uses, zeros too,
+/// any other ink above 0.0 at a point, the total. With `print` a point has two columns, in the file and on the print, and
 /// one alone no number.
 /// Of more than [`POPUP_INKS`] such inks only those above 0.0 at a point at least. By `outcomes`,
 /// those of the points in the same order, one point that an embedded profile converts has one more
@@ -413,14 +435,12 @@ pub fn points_block(
     let original = original(readings, outcomes);
     let on_page = inks.iter().filter(|ink| ink.on_page);
     let mut names: Vec<&str> = on_page.map(|ink| ink.name.as_str()).collect();
+    let there: Vec<&Values> = readings.iter().flatten().chain(original).collect();
+    let others = others(inks, &names, &there);
     if names.len() > POPUP_INKS {
-        names.retain(|name| {
-            readings.iter().flatten().chain(original).any(|reading| {
-                let sum = reading.sums.get(*name);
-                sum.is_some_and(|sum| tenths(*sum, reading.pixels) > 0)
-            })
-        });
+        names.retain(|name| above(name, &there));
     }
+    names.extend(others);
     // A cell for each reading by `file`, with `print` one more by `printed`.
     let cells = |file: &dyn Fn(&Values) -> Text, printed: &dyn Fn(&OnPrint, &Values) -> Text| {
         let mut cells: Vec<Text> = original.map(file).into_iter().collect();
@@ -480,7 +500,8 @@ pub fn points_block(
 }
 
 /// The pop-up's rows for an area: its size, in `unit` as shown by `device`, then, once it is
-/// read, each listed ink above 0.0 with its percent and its covered area, then the totals.
+/// read, each ink above 0.0, the listed ones first, with its percent and its covered area, then
+/// the totals.
 pub fn area_block(
     inks: &[ListedInk],
     unit: Unit,
@@ -493,10 +514,8 @@ pub fn area_block(
         rows.push(Content::Label(plain("…")));
         return rows;
     };
-    let above = inks.iter().filter_map(|ink| {
-        let sum = *reading.sums.get(&ink.name)?;
-        (tenths(sum, reading.pixels) > 0).then_some((ink.name.as_str(), sum))
-    });
+    let above = (others(inks, &[], &[reading]).into_iter())
+        .filter_map(|name| Some((name, *reading.sums.get(name)?)));
     let inks_rows = above.map(|(name, sum)| {
         let counted = kind(inks, name) != InkKind::Technical;
         let pct = percent_text(sum, reading.pixels);

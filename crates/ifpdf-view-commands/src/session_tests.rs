@@ -1,7 +1,7 @@
 //! The session's views, openings and pictures, headless. Inside
 //! the crate, since the openings' part applies finished jobs by the session's own function.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -40,11 +40,18 @@ pub(crate) fn pdf(pages: &[[u32; 2]]) -> Vec<u8> {
             pages.len()
         ),
     ];
+    let contents = 3 + pages.len();
     for [width, height] in pages {
         objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /Resources << >> /MediaBox [0 0 {width} {height}] >>"
+            "<< /Type /Page /Parent 2 0 R /Resources << >> /MediaBox [0 0 {width} {height}] \
+             /Contents {contents} 0 R >>"
         ));
     }
+    let paint = "1 1 1 1 k 0 0 9 9 re f";
+    let length = paint.len();
+    objects.push(format!(
+        "<< /Length {length} >>\nstream\n{paint}\nendstream"
+    ));
     assembled(&objects)
 }
 
@@ -87,6 +94,8 @@ struct Call {
     kept: Option<ifpdf_view_drawing::Kept>,
     /// Whether it has the layers as the file has them.
     plain: bool,
+    /// How thick it draws the lines of a page of lines.
+    lines: ifpdf_view_drawing::LineWeight,
     /// The most strips the call may go in.
     strips: usize,
     /// The threads the call may ask of a budget without end: its job's share, at least a call's
@@ -313,6 +322,7 @@ impl Render for Stub {
                 rough: request.rough,
                 kept: request.kept.clone(),
                 plain: request.drawn == ifpdf_view_drawing::Drawn::default(),
+                lines: request.drawn.lines,
                 strips: ifpdf_view_drawing::work::strips_most(),
                 want: want_now(&request.cancel),
                 worker: std::thread::current().id(),
@@ -2765,6 +2775,18 @@ impl Render for Long {
             .map(|i| ifpdf_view_document::info::IntentData {
                 condition_identifier: Some(format!("Intent {i}")),
                 ..intent.clone()
+            })
+            .collect();
+        let ink = (info.document_inks.iter())
+            .find(|ink| ink.declared)
+            .expect("an ink")
+            .clone();
+        info.document_inks = (0..101)
+            .map(|i| {
+                let mut ink = ink.clone();
+                ink.name = format!("Ink {i}");
+                ink.kind = ifpdf_view_document::InkKind::Spot;
+                ink
             })
             .collect();
         let ink = data.inks[0].clone();
@@ -6573,6 +6595,120 @@ fn store_bench(
     bench.open(&path);
     bench.drain(&stub);
     (bench, stub, folder, store)
+}
+
+/// `app.lineweight` draws a drawing again and no ordinary page, Auto by the display of
+/// the window; a point on a drawing is read from the picture shown, again when the zoom, the choice or
+/// the display changes it, and an area at the setting's ppi by the thinnest lines. Defects: an ordinary
+/// PDF drawn again, or under another key; a window that keeps the old thickness until a zoom; a click on
+/// a line that reads the ground; a held point that says ink where the zoom has left the ground.
+#[test]
+fn the_line_weight_is_of_drawings_alone() {
+    let folder = Folder::new("line-weight");
+    // In inches, a slanted line across a page near A4.
+    let drawing = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n\
+                   0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n8\n21\n11\n\
+                   0\nENDSEC\n0\nEOF\n";
+    let drawing = folder.file("a.dxf", drawing.as_bytes());
+    let ordinary = folder.file("a.pdf", &pdf(&[[595, 842]]));
+    let stub = Stub::new(A4, false);
+    let mut bench = Bench::new(stub.clone(), 1);
+    (bench.registrar.give_points(&mut bench.session)).expect("View's points hold");
+    let w = bench.window;
+    open_in(&mut bench, &stub, w, &drawing);
+    let opened = stub.call(stub.calls() - 1).1;
+    let weights = |stub: &Stub| -> BTreeSet<u32> {
+        (stub.calls.lock().unwrap().iter())
+            .map(|c| c.lines.pixels())
+            .collect()
+    };
+    assert_eq!(
+        (weights(&stub), opened),
+        (BTreeSet::from([2]), bench.view().ppi()),
+        "Auto at 1"
+    );
+    let other = bench.session.open_window();
+    open_in(&mut bench, &stub, other, &ordinary);
+    assert!(bench.view().lines() && !bench.session.views[&other].lines());
+    // Runs the command, or gives the area its scale, and tells the ppi and the weight of each call.
+    let calls = |bench: &mut Bench, from: usize| -> BTreeSet<(u32, u32)> {
+        bench.drain(&stub);
+        let calls = stub.calls.lock().unwrap();
+        let of = |call: &Call| (call.ppi, call.lines.pixels());
+        calls[from..].iter().map(of).collect()
+    };
+    let run = |bench: &mut Bench, id: &str, settings: Value| {
+        let from = stub.calls();
+        bench.run(id, settings);
+        calls(bench, from)
+    };
+    let weight = |bench: &mut Bench, width: &str| {
+        run(bench, "app.lineweight", json!({ "width": width })) //
+    };
+    let on_scale = |bench: &mut Bench, scale: f64| {
+        let from = stub.calls();
+        bench.session.set_area(w, 800.0, 600.0, scale);
+        calls(bench, from)
+    };
+    let zoom = |bench: &mut Bench, scale: f64| {
+        run(bench, "view.zoom.set", json!({ "scale": scale })) //
+    };
+    let ppi = |bench: &Bench| bench.view().ppi();
+
+    let before = bench.session.views[&other].picture_generation;
+    let drawn = weight(&mut bench, "4");
+    assert_eq!(drawn, BTreeSet::from([(ppi(&bench), 4)]));
+    let after = bench.session.views[&other].picture_generation;
+    assert_eq!(before, after, "the ordinary page");
+    assert_eq!(
+        weight(&mut bench, "auto"),
+        BTreeSet::new(),
+        "from the cache"
+    );
+    let drawn = on_scale(&mut bench, 2.0);
+    assert_eq!(drawn, BTreeSet::from([(ppi(&bench), 4)]), "Auto at 2");
+    assert_eq!(on_scale(&mut bench, 1.0), BTreeSet::new(), "from the cache");
+
+    // The held point: the reading of the picture shown, and whether it is another than before.
+    weight(&mut bench, "4");
+    zoom(&mut bench, 2.0);
+    let read = |bench: &Bench, what: &str| {
+        let view = bench.view();
+        let readings: Vec<u32> = view.meter().readings.iter().map(|r| r.ppi).collect();
+        assert_eq!(readings, [view.ppi()], "{what}");
+        view.meter_generation
+    };
+    let point = json!({ "page": 1, "x": 300.0, "y": 400.0, "add": false });
+    let drawn = run(&mut bench, "meter.point", point);
+    assert_eq!(drawn, BTreeSet::new(), "from the picture's own tile");
+    let first = read(&bench, "a click");
+    assert_ne!(ppi(&bench), bench.session.meter_ppi(w));
+    zoom(&mut bench, 3.0);
+    let zoomed = read(&bench, "after a zoom");
+    assert!(zoomed > first, "read again after a zoom");
+    let at = ppi(&bench);
+    assert!(weight(&mut bench, "2").contains(&(at, 2)));
+    let chosen = read(&bench, "after a choice");
+    assert!(chosen > zoomed, "read again after a choice");
+    // Under Auto a display of another scale: with the same pixels of the page, then with others.
+    weight(&mut bench, "auto");
+    let auto = read(&bench, "under Auto");
+    bench.session.set_area(w, 400.0, 300.0, 2.0);
+    zoom(&mut bench, 1.5);
+    assert_eq!(ppi(&bench), at);
+    let moved = read(&bench, "the same ppi");
+    assert!(moved > auto, "read again for the weight alone");
+    on_scale(&mut bench, 1.0);
+    assert_ne!(ppi(&bench), at);
+    assert!(read(&bench, "another ppi") > moved);
+
+    weight(&mut bench, "3");
+    let area = json!({
+        "page": 1, "left": 300.0, "bottom": 400.0, "right": 310.0, "top": 410.0,
+    });
+    let setting = bench.session.meter_ppi(w);
+    let drawn = run(&mut bench, "meter.area", area);
+    assert_eq!(drawn, BTreeSet::from([(setting, 1)]), "an area");
 }
 
 /// a Piece Size choice redraws the window from scratch, serving no tile it did

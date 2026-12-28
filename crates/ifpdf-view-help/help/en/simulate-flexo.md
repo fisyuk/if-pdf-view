@@ -19,6 +19,8 @@ Shows roughly how the highlights will come out on a flexo press: tints below the
 6. With such a file, point at a curve's name under the graph to see its line over the others.
 7. Pick {tool:view.meter} and click a place: it shows each ink in the file and on the print.
 
+{diagram:flexo-numbers}
+
 ## Settings
 
 | Setting | What it does | Range |

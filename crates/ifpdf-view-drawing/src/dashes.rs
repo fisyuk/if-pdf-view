@@ -505,11 +505,13 @@ fn onward(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> bool {
 
 /// Lays `pattern` on `part`, one of [`Track::parts`], flattened within `tolerance`: the dashes
 /// that meet `area` go to `out` as polylines in their order along it, a dot as one point. `pixel` is
-/// the length of a device pixel.
+/// the length of a device pixel, and `into` how far the round end of a dash of the line's weight
+/// reaches past that of the thinnest line: a dash is drawn in by it.
+///
 pub(crate) fn lay(
     part: &Track,
     pattern: &Pattern,
-    [tolerance, pixel]: [f64; 2],
+    [tolerance, pixel, into]: [f64; 3],
     area: [f64; 4],
     out: &mut Vec<Vec<[f64; 2]>>,
 ) {
@@ -523,7 +525,8 @@ pub(crate) fn lay(
         return;
     }
     let line = Line::of(part, tolerance);
-    let gaps = Gaps::of(&pattern.lengths, line.length(), part.closed, GAP * pixel);
+    let least = [GAP * pixel, into];
+    let gaps = Gaps::of(&pattern.lengths, line.length(), part.closed, least);
     // Where the last dash given begins: one that meets the area twice is given once.
     let mut given = f64::NEG_INFINITY;
     for [from, to] in line.within(area) {
@@ -534,7 +537,7 @@ pub(crate) fn lay(
         for dash in gaps.dashes(from, to) {
             if dash[0] > given {
                 given = dash[0];
-                out.push(line.cut(dash));
+                out.push(line.cut(gaps.drawn_in(dash, into)));
             }
         }
     }
@@ -638,16 +641,23 @@ struct Gaps {
 }
 
 impl Gaps {
-    /// None where the part is solid: shorter than the pattern, or with every gap shorter than
-    /// `least`.
-    fn of(pattern: &[f64], end: f64, closed: bool, least: f64) -> Option<Gaps> {
+    /// None where the part is solid: shorter than the pattern, or with less than `least` left of
+    /// every gap once the dashes beside it, drawn in by `into`, have reached over it.
+    fn of(pattern: &[f64], end: f64, closed: bool, [least, into]: [f64; 2]) -> Option<Gaps> {
+        // A dash too short to be drawn in by all of it is a point in its middle.
+        let over = |dash: Option<&f64>| (into - dash.copied().unwrap_or(0.0) / 2.0).max(0.0);
         let mut length = 0.0;
         let mut period = Vec::new();
         for (i, part) in pattern.iter().enumerate() {
             let from = length;
             length += part;
-            // By the pattern's own length: the same on every part of a page.
-            if i % 2 == 1 && *part >= least && *part > 0.0 {
+            if i % 2 == 0 {
+                continue;
+            }
+            // By the pattern's own lengths: the same on every part of a page.
+            let before = over(pattern.get(i - 1));
+            let after = over(pattern.get(i + 1).or(pattern.first()));
+            if *part - before - after >= least && *part > 0.0 {
                 period.push([from, length]);
             }
         }
@@ -684,6 +694,18 @@ impl Gaps {
             end,
             shut,
         })
+    }
+
+    /// The dash `from`–`to` drawn in by `into` at each end that has a gap, a shorter one to the point
+    /// in its middle; the ends of the part stay where they are.
+    fn drawn_in(&self, [from, to]: [f64; 2], into: f64) -> [f64; 2] {
+        match (!self.shut && from <= 0.0, !self.shut && to >= self.end) {
+            (true, true) => [from, to],
+            (true, false) => [from, (to - into).max(from)],
+            (false, true) => [(from + into).min(to), to],
+            (false, false) if to - from > 2.0 * into => [from + into, to - into],
+            (false, false) => [(from + to) / 2.0; 2],
+        }
     }
 
     /// The dashes that meet the lengths `from` to `to`, those before passed over by division.
@@ -741,15 +763,20 @@ mod tests {
         }
     }
 
-    /// The dashes of `track`, a device pixel `pixel` long.
-    fn laid(track: &Track, lengths: &[f64], corners: bool, pixel: f64) -> Vec<Vec<[f64; 2]>> {
+    /// The dashes of `track`, a device pixel `pixel` long, drawn in by `into`.
+    fn laid(
+        track: &Track,
+        lengths: &[f64],
+        corners: bool,
+        [pixel, into]: [f64; 2],
+    ) -> Vec<Vec<[f64; 2]>> {
         let pattern = Pattern {
             lengths: lengths.to_vec(),
             corners,
         };
         let mut out = Vec::new();
         for part in track.parts(corners) {
-            lay(&part, &pattern, [1e-4, pixel], ALL, &mut out);
+            lay(&part, &pattern, [1e-4, pixel, into], ALL, &mut out);
         }
         out
     }
@@ -795,55 +822,120 @@ mod tests {
 
     /// An open line has at each end at least half the first dash, one too short for the pattern is
     /// solid, a dash of no length is a point, and a gap under two device pixels is not drawn.
+    ///
+    ///
     #[test]
     fn a_line_begins_and_ends_with_a_dash() {
         let line = |length: f64| open(&[[0.0, 0.0], [length, 0.0]]);
-        type Row<'a> = (f64, &'a [f64], f64, &'a [[f64; 2]]);
+        type Row<'a> = (f64, &'a [f64], [f64; 2], &'a [[f64; 2]]);
         let four = [2.0, 0.5, 0.0, 1.0];
-        let rows: [Row; 8] = [
+        let rows: [Row; 12] = [
             (
                 10.0,
                 &[2.0, 1.0],
-                0.1,
+                [0.1, 0.0],
                 &[[0.0, 1.5], [2.5, 4.5], [5.5, 7.5], [8.5, 10.0]],
             ),
-            (2.9, &[2.0, 1.0], 0.1, &[[0.0, 2.9]]),
+            (2.9, &[2.0, 1.0], [0.1, 0.0], &[[0.0, 2.9]]),
             // Three periods but for the page's rounding.
             (
                 8.9999,
                 &[2.0, 1.0],
-                0.1,
+                [0.1, 0.0],
                 &[[0.0, 1.0], [2.0, 4.0], [5.0, 7.0], [8.0, 9.0]],
             ),
             (
                 5.2,
                 &[2.0, 0.5, 0.0, 0.5],
-                0.1,
+                [0.1, 0.0],
                 &[[0.0, 2.1], [2.6, 2.6], [3.1, 5.2]],
             ),
             (
                 10.0,
                 &four,
-                0.1,
+                [0.1, 0.0],
                 &[[0.0, 2.5], [3.0, 3.0], [4.0, 6.0], [6.5, 6.5], [7.5, 10.0]],
             ),
-            (10.0, &four, 0.3, &[[0.0, 3.0], [4.0, 6.5], [7.5, 10.0]]),
-            (10.0, &four, 0.6, &[[0.0, 10.0]]),
+            (
+                10.0,
+                &four,
+                [0.3, 0.0],
+                &[[0.0, 3.0], [4.0, 6.5], [7.5, 10.0]],
+            ),
+            (10.0, &four, [0.6, 0.0], &[[0.0, 10.0]]),
             // Dots alone, the first and the last at the ends.
             (
                 3.0,
                 &[0.0, 1.0],
-                0.1,
+                [0.1, 0.0],
                 &[[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]],
+            ),
+            // Drawn in: the inner ends alone at the ends of the line.
+            (
+                10.0,
+                &[2.0, 1.0],
+                [0.1, 0.4],
+                &[[0.0, 1.1], [2.9, 4.1], [5.9, 7.1], [8.9, 10.0]],
+            ),
+            // Dashes too short for it, half of one at each end of the line: points.
+            (
+                9.0,
+                &[2.0, 1.0],
+                [0.1, 1.2],
+                &[[0.0, 0.0], [3.0, 3.0], [6.0, 6.0], [9.0, 9.0]],
+            ),
+            // The dash of 0.5 reaches 0.25 over each gap, that of 2 over none: of the two gaps one has
+            // less than two pixels left.
+            (
+                10.0,
+                &[2.0, 0.5, 0.5, 1.0],
+                [0.15, 0.5],
+                &[[0.0, 2.5], [4.5, 6.5], [8.5, 10.0]],
+            ),
+            // A dot reaches over the gaps beside it by all of `into`.
+            (
+                5.4,
+                &[2.0, 0.6, 0.0, 0.6],
+                [0.1, 0.3],
+                &[[0.0, 1.8], [2.7, 2.7], [3.6, 5.4]],
             ),
         ];
         for (length, pattern, pixel, expected) in rows {
             let dashes = laid(&line(length), pattern, false, pixel);
-            let what = format!("{pattern:?} on {length}, a pixel of {pixel}");
+            let what = format!("{pattern:?} on {length}, a pixel and into {pixel:?}");
             near(&ends(&dashes, 0), expected, &what);
             for (dash, [from, to]) in dashes.iter().zip(expected) {
                 assert_eq!(dash.len() == 1, from == to, "{what}: {dash:?}");
             }
+        }
+
+        // Closed, by the length along a circle of radius 10: a gap at its start, then a dash over it,
+        // for its last gap is too short to be drawn.
+        let circle = arc(0, 8);
+        let around = 10.0 * std::f64::consts::TAU;
+        for (pattern, count, gap) in [
+            (&[2.0, 1.0][..], 21.0, [2.0, 3.0]),
+            (&[2.0, 1.0, 1.0, 0.1], 15.0, [2.0, 3.0]),
+        ] {
+            let period = around / count;
+            let stretch = period / pattern.iter().sum::<f64>();
+            let gap = gap.map(|v| v * stretch);
+            let shut = pattern.len() == 2;
+            let mut expected = vec![[if shut { 0.4 } else { 0.0 }, gap[0] - 0.4]];
+            expected.extend((1..count as usize).map(|i| {
+                let from = (i - 1) as f64 * period;
+                [from + gap[1] + 0.4, from + period + gap[0] - 0.4]
+            }));
+            if !shut {
+                expected.push([around - period + gap[1] + 0.4, around]);
+            }
+            let dashes = laid(&circle, pattern, false, [0.1, 0.4]);
+            let along = |[x, y]: [f64; 2]| (10.0 * y.atan2(x) + 0.1).rem_euclid(around) - 0.1;
+            let found: Vec<_> = (dashes.iter())
+                .map(|dash| [dash[0], dash[dash.len() - 1]].map(along))
+                .map(|[from, to]| [from, if to < from { to + around } else { to }])
+                .collect();
+            near(&found, &expected, &format!("{pattern:?} on a circle"));
         }
     }
 
@@ -854,10 +946,10 @@ mod tests {
     fn a_pattern_begins_anew_at_corners_alone() {
         let legs = open(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]);
         let one = [[0.0, 1.5], [2.5, 4.5], [5.5, 7.5], [8.5, 10.0]];
-        let dashes = laid(&legs, &[2.0, 1.0], true, 0.1);
+        let dashes = laid(&legs, &[2.0, 1.0], true, [0.1, 0.0]);
         near(&ends(&dashes[..4], 0), &one, "the first leg");
         near(&ends(&dashes[4..], 1), &one, "the second leg");
-        let dashes = laid(&legs, &[2.0, 1.0], false, 0.1);
+        let dashes = laid(&legs, &[2.0, 1.0], false, [0.1, 0.0]);
         let along = |[x, y]: [f64; 2]| x + y;
         let ends = |dash: &Vec<[f64; 2]>| [dash[0], dash[dash.len() - 1]].map(along);
         let dashes: Vec<_> = dashes.iter().map(ends).collect();
@@ -879,7 +971,7 @@ mod tests {
         let circle = arc(0, 8);
         let turn = std::f64::consts::TAU / 21.0;
         for corners in [false, true] {
-            let dashes = laid(&circle, &[2.0, 1.0], corners, 0.1);
+            let dashes = laid(&circle, &[2.0, 1.0], corners, [0.1, 0.0]);
             let angle = |[x, y]: [f64; 2]| y.atan2(x).rem_euclid(std::f64::consts::TAU);
             let found: Vec<_> = (dashes.iter())
                 .map(|dash| [dash[0], dash[dash.len() - 1]].map(angle))
@@ -891,13 +983,13 @@ mod tests {
         }
 
         let three = arc(1, 7);
-        let [with, without] = [true, false].map(|own| laid(&three, &[2.0, 1.0], own, 0.1));
+        let [with, without] = [true, false].map(|own| laid(&three, &[2.0, 1.0], own, [0.1, 0.0]));
         assert_eq!(with, without, "an arc of three pieces");
         // A straight piece that touches it is a part of its own.
         let mut longer = three.clone();
         let [x, y] = longer.pieces[2][2];
         longer.pieces.push(straight([x, y], [x + 7.0, y + 7.0]));
-        let dashes = laid(&longer, &[2.0, 1.0], true, 0.1);
+        let dashes = laid(&longer, &[2.0, 1.0], true, [0.1, 0.0]);
         assert_eq!(dashes[..with.len()], with);
         assert_eq!(dashes.len(), with.len() + 4);
     }
@@ -912,7 +1004,7 @@ mod tests {
         };
         let area = [1.5e9, -1.0, 1.5e9 + 300.0, 1.0];
         let mut out = Vec::new();
-        lay(&line, &pattern, [0.1, 0.1], area, &mut out);
+        lay(&line, &pattern, [0.1, 0.1, 0.0], area, &mut out);
         assert!((100..=102).contains(&out.len()), "{}", out.len());
         for dash in &out {
             assert!(dash[1][0] >= area[0] && dash[0][0] <= area[2], "{dash:?}");

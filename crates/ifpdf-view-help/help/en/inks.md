@@ -1,7 +1,7 @@
 ---
-covers: panel:view.inks, cmd:ink.alone, cmd:ink.kind, cmd:ink.method, cmd:app.overlay
+covers: panel:view.inks, cmd:ink.alone, cmd:ink.kind, cmd:ink.method, cmd:app.overlay, cmd:app.process
 related: substrate, ink-details, layers, settings
-words: separations, plates, spot color, show ink, hide ink, single plate, ink order, print order, ink sequence, printing sequence, opaque ink, ink opacity, semi-opaque ink, translucent ink, spot ink overprint, solidity, simulation, white, varnish, technical ink, printing method, offset, gravure, flexo, screen printing, inkjet, toner
+words: process inks, CMYK, not on page, missing ink, separations, plates, spot color, show ink, hide ink, single plate, ink order, print order, ink sequence, printing sequence, opaque ink, ink opacity, semi-opaque ink, translucent ink, spot ink overprint, solidity, simulation, white, varnish, technical ink, printing method, offset, gravure, flexo, screen printing, inkjet, toner
 ---
 # Inks
 
@@ -15,6 +15,20 @@ The {panel:view.inks} section lists the document's inks in print order and sets 
 4. Turn on **Show one ink in black** to see the one ink shown in grays, darker where there is more of it.
 5. Click an ink's swatch to open its picker: a display color in RGB or Lab, its kind, its opacity, its printing method and its place in the print order.
 6. Drag an ink up or down to change the print order; held near the upper or lower edge of the panel, it scrolls a long list. **Reset print order** brings back the document's order.
+
+## Which inks are listed
+
+The list holds the inks the file has, process and spot inks alike: a file in spot inks alone lists those, without Cyan, Magenta, Yellow and Black. An ink the current page does not use is dimmed, and its tooltip says **Not on page** with the page number. An ink's place in the list, and so its digit, can differ from file to file.
+
+- A file with CMYK colors, those of images too, lists all four process inks, also where one of them is zero everywhere.
+- A transparency group in another color space, such as RGB, is converted to the process inks, so the list may hold more of them than the colors of the objects name.
+- An ink that only a switched-off layer paints counts as used on the page.
+- While View reads the file information, and where it cannot read it or a page, all four process inks are listed.
+
+The **Process Inks in the List** setting, on the **View** tab of {page:settings}, acts in every window at once:
+
+- **From the File**, the choice at first: only the inks the file has.
+- **Always All Four**: Cyan, Magenta, Yellow and Black stand first in every file, unless the document's print order or a move of yours puts another ink before them; those it does not have are dimmed as not on the page.
 
 ## Ink kinds
 
@@ -65,6 +79,5 @@ A method that is **Normal**, **Opaque** or **Semi-opaque** gives that kind to it
 - While the picker is open, the page shows the color, kind and opacity that **OK** would keep, also those a printing method or **Reset** brings. A new place in the print order shows only after **OK**.
 - While the page shows the marks or the simulation of a check, outlines or a seamless repeat, a change to or from **Technical** shows only after **OK**.
 - A method you choose for an ink lasts while the document is open; the list of methods is kept for the next launch.
-- An ink the current page does not use is marked **Not on page**.
 - Point at a long ink name to read it whole.
 - {cmd:ink.all} shows every ink again.

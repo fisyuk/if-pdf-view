@@ -336,7 +336,7 @@ impl Session {
             let host = self.source_path(document).is_none();
             let lost = [
                 count("update-lost-kinds", inks.own_values()),
-                count("update-lost-hidden", inks.hidden.len()),
+                count("update-lost-hidden", inks.hidden_count()),
                 count("update-lost-layers", view.layers.changes.len()),
                 substrate.then(|| Text::Key(TextKey::message("update-lost-substrate"))),
                 count("update-lost-points", view.meter.points().len()),

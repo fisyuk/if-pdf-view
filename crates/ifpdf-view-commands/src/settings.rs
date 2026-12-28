@@ -14,7 +14,7 @@ use ifpdf_view_drawing::{DiskPlace, Dropped, FREED_AT_ONCE};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
-use ifpdf_view_drawing::Overlay;
+use ifpdf_view_drawing::{LineWeight, Overlay};
 use ifpdf_view_extension::Level;
 use serde_json::json;
 
@@ -43,6 +43,9 @@ pub const APP_EXTENSIONS: CommandId = CommandId::new("app.extensions");
 pub const APP_EXTENSION: CommandId = CommandId::new("app.extension");
 /// `app.piece`: the setting Piece Size; redraws the window it runs in.
 pub const APP_PIECE: CommandId = CommandId::new("app.piece");
+/// `app.lineweight`: how thick the lines of drawings are shown, in every window;
+/// no menu place, no chord, no MCP tool.
+pub const APP_LINEWEIGHT: CommandId = CommandId::new("app.lineweight");
 /// `app.language`: the interface's language.
 pub const APP_LANGUAGE: CommandId = CommandId::new("app.language");
 /// `app.cache.memory`: the memory cache's bound.
@@ -69,6 +72,9 @@ pub const APP_PREPARE: CommandId = CommandId::new("app.prepare");
 /// `app.overlay`: "Ink Opacity", the mode of every window; no
 /// menu place, no chord, no MCP tool.
 pub const APP_OVERLAY: CommandId = CommandId::new("app.overlay");
+/// `app.process`: "Process Inks in the List", on or off, off at
+/// first; no menu place, no chord, no MCP tool.
+pub const APP_PROCESS: CommandId = CommandId::new("app.process");
 /// `app.cache.clear`: drops the drawn pieces no window shows, in memory and on disk.
 pub const APP_CACHE_CLEAR: CommandId = CommandId::new("app.cache.clear");
 /// `app.cache.free`: whether closing a document's last window drops its cached tiles.
@@ -133,6 +139,91 @@ impl PieceSize {
     }
 }
 
+/// A thickness of the lines of drawings: Auto, by the
+/// scale of the display, or whole pixels of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum LineWidth {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "1")]
+    One,
+    #[serde(rename = "2")]
+    Two,
+    #[serde(rename = "3")]
+    Three,
+    #[serde(rename = "4")]
+    Four,
+    #[serde(rename = "6")]
+    Six,
+    #[serde(rename = "8")]
+    Eight,
+}
+
+impl LineWidth {
+    /// The choices in the Settings window's order.
+    pub const ALL: [LineWidth; 7] = [
+        LineWidth::Auto,
+        LineWidth::One,
+        LineWidth::Two,
+        LineWidth::Three,
+        LineWidth::Four,
+        LineWidth::Six,
+        LineWidth::Eight,
+    ];
+
+    /// The stored value: 0 for Auto, else the pixels.
+    pub fn pixels(self) -> u32 {
+        match self {
+            LineWidth::Auto => 0,
+            LineWidth::One => 1,
+            LineWidth::Two => 2,
+            LineWidth::Three => 3,
+            LineWidth::Four => 4,
+            LineWidth::Six => 6,
+            LineWidth::Eight => 8,
+        }
+    }
+
+    /// The choice of a stored value; any other is Auto.
+    pub fn of(pixels: u32) -> LineWidth {
+        let mut all = LineWidth::ALL.into_iter();
+        all.find(|width| width.pixels() == pixels)
+            .unwrap_or_default()
+    }
+
+    /// The settings' name: `auto` or the pixels.
+    pub fn name(self) -> &'static str {
+        match self {
+            LineWidth::Auto => "auto",
+            LineWidth::One => "1",
+            LineWidth::Two => "2",
+            LineWidth::Three => "3",
+            LineWidth::Four => "4",
+            LineWidth::Six => "6",
+            LineWidth::Eight => "8",
+        }
+    }
+
+    /// The weight on a display of `scale`: Auto is as strong to the eye on every one.
+    pub(crate) fn weight(self, scale: f64) -> LineWeight {
+        LineWeight::new(match self {
+            LineWidth::Auto => (AUTO_LINE * scale).round() as u32,
+            chosen => chosen.pixels(),
+        })
+    }
+}
+
+/// The pixels of a line under Auto on a display of scale 1.
+const AUTO_LINE: f64 = 2.0;
+
+/// The settings of `app.lineweight`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LineWeightSettings {
+    pub width: LineWidth,
+}
+
 /// The settings of `app.prepare`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -184,6 +275,13 @@ impl OverlayMode {
 #[serde(deny_unknown_fields)]
 pub struct OverlaySettings {
     pub mode: OverlayMode,
+}
+
+/// The settings of `app.process`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessSettings {
+    pub on: bool,
 }
 
 /// The settings of `app.method.add`.
@@ -861,6 +959,37 @@ impl Session {
         }
     }
 
+    /// The stored setting "Line Weight in Drawings".
+    pub fn line_width(&self) -> LineWidth {
+        LineWidth::of(self.start.line_weight)
+    }
+
+    /// `app.lineweight`: the setting, and every window by it at once; one whose lines it changes
+    /// draws its view again.
+    pub(crate) fn choose_line_width(&mut self, width: LineWidth) {
+        self.set_application(|arrangement| arrangement.line_weight = width.pixels());
+        for window in self.windows.clone() {
+            let Some(view) = self.views.get_mut(&window) else {
+                continue;
+            };
+            let before = view.drawn().lines;
+            view.line_width = width;
+            if view.drawn().lines != before {
+                self.draw_anew(window, |_| {});
+                self.forget_prepared(window);
+            }
+        }
+    }
+
+    /// The levels drawn ahead of a window are stopped and planned again at rest: they are known by
+    /// their page and ppi alone, not by how they were drawn.
+    pub(crate) fn forget_prepared(&mut self, window: WindowId) {
+        self.stop_prepare(window);
+        if let Some(view) = self.views.get_mut(&window) {
+            view.prepare.done.clear();
+        }
+    }
+
     /// `app.prepare`: "Prepare on Open" stored and applied: `Open` for on, `Rest` for off.
     pub(crate) fn choose_prepare(&mut self, on: bool) {
         self.set_application(|arrangement| arrangement.prepare = on);
@@ -900,6 +1029,23 @@ impl Session {
             if let Some(view) = self.views.get_mut(&window) {
                 view.inks.overlay = overlay;
             }
+            self.compose_if_shown_differs(window, &before);
+        }
+    }
+
+    /// `app.process`: the setting, and every window's list by it at once.
+    pub(crate) fn choose_process(&mut self, on: bool) {
+        self.set_application(|arrangement| arrangement.process = on);
+        self.spread_process();
+    }
+
+    /// Every window's inks listed again by the stored setting, from the information at hand: no
+    /// reading and no engine call. A window composes again only where a choice of the person comes
+    /// or goes with its ink.
+    pub(crate) fn spread_process(&mut self) {
+        for window in self.windows.clone() {
+            let before = self.shown_inks(window);
+            self.refresh_inks(window);
             self.compose_if_shown_differs(window, &before);
         }
     }
@@ -1056,10 +1202,7 @@ impl Session {
             store.clear();
         }
         for window in self.windows.clone() {
-            self.stop_prepare(window);
-            if let Some(view) = self.views.get_mut(&window) {
-                view.prepare.done.clear();
-            }
+            self.forget_prepared(window);
         }
         for open in self.documents.values_mut() {
             (open.prepare_bytes, open.prepare_capped) = (0, false);
@@ -1738,6 +1881,23 @@ impl Command for PrepareOnOpen {
     }
 }
 
+/// `app.process`.
+struct ProcessInks;
+
+impl Command for ProcessInks {
+    type Settings = ProcessSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_PROCESS)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: ProcessSettings) -> Result<NoOutput, Error> {
+        cx.session().choose_process(settings.on);
+        Ok(NoOutput {})
+    }
+}
+
 /// `app.overlay`.
 struct InkOpacity;
 
@@ -1751,6 +1911,27 @@ impl Command for InkOpacity {
 
     fn run(&self, cx: &mut RunContext<'_>, settings: OverlaySettings) -> Result<NoOutput, Error> {
         cx.session().choose_overlay(settings.mode);
+        Ok(NoOutput {})
+    }
+}
+
+/// `app.lineweight`.
+struct DrawingLineWeight;
+
+impl Command for DrawingLineWeight {
+    type Settings = LineWeightSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_LINEWEIGHT)
+    }
+
+    fn run(
+        &self,
+        cx: &mut RunContext<'_>,
+        settings: LineWeightSettings,
+    ) -> Result<NoOutput, Error> {
+        cx.session().choose_line_width(settings.width);
         Ok(NoOutput {})
     }
 }
@@ -2070,6 +2251,8 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(Piece)?;
     r.command(PrepareOnOpen)?;
     r.command(InkOpacity)?;
+    r.command(DrawingLineWeight)?;
+    r.command(ProcessInks)?;
     r.command(AddMethod)?;
     r.command(SetMethodKind)?;
     r.command(RemoveMethod)?;
@@ -2335,6 +2518,22 @@ fn overlay_options() -> Vec<(Text, Invocation)> {
     OverlayMode::ALL.map(option).to_vec()
 }
 
+/// The Line Weight in Drawings options, each its text and `app.lineweight` with its width.
+fn line_width_options() -> Vec<(Text, Invocation)> {
+    let option = |width: LineWidth| {
+        let text = match width {
+            LineWidth::Auto => key("settings-auto"),
+            chosen => Text::Message {
+                key: TextKey::message("settings-line-weight-pixels"),
+                args: vec![("number", chosen.name().to_string())],
+            },
+        };
+        let run = invocation(APP_LINEWEIGHT, json!({ "width": width.name() }));
+        (text, run)
+    };
+    LineWidth::ALL.map(option).to_vec()
+}
+
 /// The Piece Size options, each its text and `app.piece` with its size.
 pub(crate) fn piece_options() -> Vec<(Text, Invocation)> {
     PieceSize::ALL
@@ -2508,6 +2707,8 @@ impl Session {
                 let mode = smoothing_chosen(stored.mode());
                 let overlay =
                     (OverlayMode::ALL.iter()).position(|mode| *mode == self.overlay_mode());
+                let width = self.line_width();
+                let width = LineWidth::ALL.iter().position(|one| *one == width);
                 let pieces = piece_options();
                 let piece = self.piece_chosen();
                 let ppi = start.meter_ppi;
@@ -2550,9 +2751,32 @@ impl Session {
                         about("settings-note-smoothing"),
                     ),
                     setting(
+                        "settings-line-weight",
+                        pick(
+                            "settings-line-weight",
+                            line_width_options(),
+                            width.unwrap_or(0),
+                        ),
+                        about("settings-note-line-weight"),
+                    ),
+                    setting(
                         "settings-overlay",
                         choice("settings-overlay", overlay_options(), overlay),
                         about("settings-note-overlay"),
+                    ),
+                    setting(
+                        "settings-process",
+                        choice(
+                            "settings-process",
+                            [("file", false), ("all", true)]
+                                .map(|(name, on)| {
+                                    let text = key(&format!("settings-process-{name}"));
+                                    (text, invocation(APP_PROCESS, json!({ "on": on })))
+                                })
+                                .to_vec(),
+                            Some(usize::from(start.process)),
+                        ),
+                        about("settings-note-process"),
                     ),
                     setting(
                         "settings-piece",

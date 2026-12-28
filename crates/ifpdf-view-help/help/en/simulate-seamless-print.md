@@ -22,10 +22,16 @@ Shows the page among copies of itself, edge to edge, as it prints round a cylind
 2. With **By ink…**, choose the ink under **Ink** (technical inks come first), then **Bounding box** or **Shape** under **Frame**.
 3. With **Shape**, the copies are cut by the ink's outline. In **Step width** and **Step height**, set the step from the start of one copy to the start of the next; at the shape's own width or height the copies touch.
 
+{diagram:box-or-shape}
+
 ## Trim, overhang and staggered cut
 
 1. Turn on **Plate trim** to cut the plate's technical margins before the copies meet, or **Overhang** to step the copies closer by the amount, so that each overlaps its neighbor; each by side: **Left and right**, **Top and bottom**.
 2. Turn on **Staggered cut** to cut each copy by a die line with interlocking steps; choose the die line's ink under **Die line**.
+
+{diagram:trim-and-overhang}
+
+{diagram:staggered-cut}
 
 ## Settings
 

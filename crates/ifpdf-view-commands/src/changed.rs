@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ifpdf_view_document::Document;
+use ifpdf_view_document::{Document, InkKind};
 use ifpdf_view_host::watch::{Look, Mark, Periods};
 use ifpdf_view_host::{Digest, HostError, Stop};
 
@@ -910,8 +910,15 @@ impl Session {
             Some(InfoState::Ready(information)) => Some(information),
             _ => None,
         };
-        let inks = gathered.and_then(|information| information.inks().ok());
-        let there = |ink: &str| inks.is_some_and(|inks| inks.iter().any(|one| one.name == ink));
+        let all = self.start.process;
+        let there = |ink: &str| {
+            gathered.is_some_and(|information| {
+                let mut inks = information.document_inks.iter();
+                inks.any(|one| {
+                    one.name == ink && (one.declared || (all && one.kind == InkKind::Process))
+                })
+            })
+        };
         let before = self.ready_info(window);
         let pages = new.page_count();
         Some(Crossing {

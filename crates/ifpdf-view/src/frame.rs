@@ -17759,7 +17759,7 @@ pub(crate) mod tests {
         let (mut bench, _file) = zoom_bench("zoom-keys");
         click_on(&mut bench, into_field);
         let open = PickerInput::Open {
-            ink: "Cyan".to_string(),
+            ink: "PANTONE 485 C".to_string(),
             top: 100.0,
         };
         bench.shell.input(bench.window, Input::Picker(open));
@@ -23064,6 +23064,8 @@ pub(crate) mod tests {
                 let mut bench = bench_at(Arc::new(EngineRender), (1200, 750), scale, &[]);
                 let chosen = json!({ "background": background });
                 run(&mut bench, "dxf.background", chosen);
+                // Of the thinnest line nothing is left where a column is passed over.
+                run(&mut bench, "app.lineweight", json!({ "width": "1" }));
                 open(&mut bench, &file);
                 run(
                     &mut bench,

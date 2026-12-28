@@ -326,13 +326,13 @@ impl Painted {
     /// The paths of the visible strokes within `area` (default user space, half-open as the
     /// engine's), as polylines within `tolerance` points, in paint order (`PageGeometry::edges`),
     /// whole over the gaps the file's own dashes leave. On a page that tells its lines the dashes of
-    /// a dashed one that meet the area stand in its place, by the length `pixel` of a device pixel
-    /// ([`dashes::lay`]), and each line has its color. No work bound; a stop by `cancel` is
-    /// [`DrawError::Canceled`].
+    /// a dashed one that meet the area stand in its place, by the length `pixel` of a device pixel and
+    /// drawn in by `into` for the line's weight ([`dashes::lay`]), and each line has its color. No work
+    /// bound; a stop by `cancel` is [`DrawError::Canceled`].
     pub(crate) fn middles(
         &self,
         area: [f64; 4],
-        [tolerance, pixel]: [f64; 2],
+        [tolerance, pixel, into]: [f64; 3],
         cancel: &Cancel,
     ) -> Result<Middles, DrawError> {
         let mut query = Query::default();
@@ -349,7 +349,7 @@ impl Painted {
                     let object = &hit.object.index;
                     if let Some((pattern, parts)) = told.and_then(|t| t.dashed.get(object)) {
                         for part in parts {
-                            let near = [tolerance, pixel];
+                            let near = [tolerance, pixel, into];
                             dashes::lay(part, pattern, near, area, &mut found.lines);
                         }
                     } else {
@@ -1090,7 +1090,9 @@ mod tests {
         let painted =
             Painted::of_lines(&document, 1, &LayerChoice::Document, &cancel).expect("the walk");
         let area = [0.0, 0.0, 100.0, 100.0];
-        let dashes = painted.middles(area, [0.1, 1.0], &cancel).expect("dashes");
+        let dashes = painted
+            .middles(area, [0.1, 1.0, 0.0], &cancel)
+            .expect("dashes");
         // 80 long: 4 periods, the first and the last dash half.
         assert_eq!(dashes.lines.len(), 5);
         let edges = (painted.edges(area, 0.1, Strokes::Middle, &["Black"], &mut { 1 << 20 }))

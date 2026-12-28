@@ -1,0 +1,2 @@
+alt en Slanted labels repeated by their boxes, with empty places between them, and by their shape, nested, with the two steps marked.
+alt ru Косые этикетки: по габаритам между ними пустые места, по контуру они входят одна в другую; отмечены оба шага.

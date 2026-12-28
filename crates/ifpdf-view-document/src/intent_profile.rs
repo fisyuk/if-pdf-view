@@ -6,6 +6,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use ifpdf_model::ObjId;
 use ifpdf_model::filter::Work;
 
 use crate::{Document, info};
@@ -25,6 +26,8 @@ pub struct IntentProfile {
     pub sha256: [u8; 32],
     /// The profile's own description; none for a profile without a readable one.
     pub description: Option<String>,
+    /// The object of its stream.
+    pub(crate) stream: ObjId,
 }
 
 /// The bytes are told by their number.
@@ -73,8 +76,8 @@ impl Document {
     /// Read at each call, off the interface's thread.
     pub fn embedded_profile(&self, object: &str) -> Option<Vec<u8>> {
         let (number, generation) = object.split_once(' ')?;
-        let id = ifpdf_model::ObjId::new(number.parse().ok()?, generation.parse().ok()?);
-        decoded(self.engine()?, id).ok()
+        let id = ObjId::new(number.parse().ok()?, generation.parse().ok()?);
+        decoded(self.engine()?, id, PROFILE_BYTES).ok()
     }
 }
 
@@ -96,7 +99,7 @@ fn read(engine: &ifpdf_model::Document) -> Result<Arc<IntentProfile>, NotUsed> {
         let first = ordered.first().ok_or(NotUsed::NoIntent)?;
         return Err(refused(engine, *first));
     };
-    let bytes = decoded(engine, id)?;
+    let bytes = decoded(engine, id, PROFILE_BYTES)?;
     // ICC.1:2022, 7.2.2: the field is the exact size of the profile. With another one the tables of
     // a cut profile, or of a whole one, are read wrong and no link tells of it.
     let size = (bytes.first_chunk::<4>()).map(|size| u32::from_be_bytes(*size));
@@ -107,6 +110,7 @@ fn read(engine: &ifpdf_model::Document) -> Result<Arc<IntentProfile>, NotUsed> {
         sha256: crate::sha256(&bytes),
         bytes: Arc::from(bytes),
         description: profile.description.clone(),
+        stream: id,
     }))
 }
 
@@ -119,19 +123,23 @@ fn refused(
         // Shorter than a header, it has no space.
         (Some(profile), _) => (profile.space.clone()).map_or(NotUsed::Damaged, NotUsed::Space),
         // The report has no profile for a failed decoding of any kind: the stream tells which.
-        (None, Some(id)) => decoded(engine, id).err().unwrap_or(NotUsed::Damaged),
+        (None, Some(id)) => (decoded(engine, id, PROFILE_BYTES).err()).unwrap_or(NotUsed::Damaged),
         (None, None) if data.profile_ref => NotUsed::External,
         (None, None) => NotUsed::NoProfile,
     }
 }
 
-/// The bytes of the profile's stream.
-fn decoded(engine: &ifpdf_model::Document, id: ifpdf_model::ObjId) -> Result<Vec<u8>, NotUsed> {
+/// The bytes of the profile's stream, `most` at most.
+pub(crate) fn decoded(
+    engine: &ifpdf_model::Document,
+    id: ObjId,
+    most: usize,
+) -> Result<Vec<u8>, NotUsed> {
     let value = engine.value(id).ok().flatten().ok_or(NotUsed::Damaged)?;
     let stream = value.stream().ok_or(NotUsed::Damaged)?;
     let mut bytes = Vec::new();
     let mut work = Work::new(PROFILE_BYTES);
-    match engine.decode(stream, PROFILE_BYTES, &mut work, |block| {
+    match engine.decode(stream, most, &mut work, |block| {
         bytes.extend_from_slice(block);
     }) {
         Ok(_) => Ok(bytes),

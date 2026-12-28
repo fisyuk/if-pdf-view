@@ -188,6 +188,14 @@ pub struct Arrangement {
     /// while it is not the default, as the two ring settings.
     #[serde(default, skip_serializing_if = "is_piece_default")]
     pub piece: u32,
+    /// The setting Line Weight in Drawings: 0 for Auto, else whole
+    /// pixels of the display, one of [`LINE_WEIGHTS`]; another value, Auto. Stored only while it is
+    /// not the default.
+    #[serde(
+        default = "line_weight_default",
+        skip_serializing_if = "is_line_weight_default"
+    )]
+    pub line_weight: u32,
     /// The interface's language, `en` or `ru`; absent or another value, `en`.
     #[serde(
         default = "language_default",
@@ -272,6 +280,13 @@ pub struct Arrangement {
         skip_serializing_if = "is_overlay_default"
     )]
     pub overlay: String,
+    /// "Process Inks in the List", one for the application: on,
+    /// Cyan, Magenta, Yellow and Black are listed whatever the file has; absent, off.
+    #[serde(
+        default = "process_default",
+        skip_serializing_if = "is_process_default"
+    )]
+    pub process: bool,
     /// The minimum dot in tenths of a percent, one for the application:
     /// 0, or 4 to 500; absent, 20. Stored only while
     /// not the default, as the two after it.
@@ -671,6 +686,10 @@ pub struct Arrangement {
 
 /// The Piece Size values: Auto (0), then the sides.
 pub const PIECE_SIZES: [u32; 4] = [0, 256, 512, 1024];
+/// The Line Weight in Drawings values: Auto (0), then pixels of the display.
+pub const LINE_WEIGHTS: [u32; 7] = [0, 1, 2, 3, 4, 6, 8];
+/// The one of them that holds until another is chosen.
+const LINE_WEIGHT: u32 = 0;
 /// The interface's languages.
 pub const LANGUAGES: [&str; 2] = ["en", "ru"];
 /// The Memory Cache values in MiB, Unlimited (0) last: half of
@@ -718,6 +737,14 @@ fn is_piece_default(piece: &u32) -> bool {
     *piece == 0
 }
 
+fn line_weight_default() -> u32 {
+    LINE_WEIGHT
+}
+
+fn is_line_weight_default(weight: &u32) -> bool {
+    *weight == LINE_WEIGHT
+}
+
 fn is_deeper_map_default(on: &bool) -> bool {
     *on == deeper_map_default()
 }
@@ -752,6 +779,10 @@ fn is_object_profiles_default(on: &bool) -> bool {
 
 fn is_overlay_default(mode: &String) -> bool {
     *mode == overlay_default()
+}
+
+fn is_process_default(on: &bool) -> bool {
+    *on == process_default()
 }
 
 fn is_free_on_close_default(on: &bool) -> bool {
@@ -1114,6 +1145,10 @@ fn overlay_default() -> String {
     crate::OverlayMode::default().name().to_string()
 }
 
+fn process_default() -> bool {
+    false
+}
+
 fn free_on_close_default() -> bool {
     true
 }
@@ -1197,6 +1232,7 @@ impl Arrangement {
             smoothing: smoothing_default(),
             smoothing_grid: smoothing_grid_default(),
             piece: 0,
+            line_weight: line_weight_default(),
             language: language_default(),
             checks: checks_default(),
             tile_memory_mib: tile_memory_default(),
@@ -1210,6 +1246,7 @@ impl Arrangement {
             prepare: prepare_default(),
             object_profiles: object_profiles_default(),
             overlay: overlay_default(),
+            process: process_default(),
             minimum_dot: minimum_dot_default(),
             break_color: mark_color_default(),
             break_fading: break_fading_default(),
@@ -1332,6 +1369,9 @@ impl Arrangement {
         if !PIECE_SIZES.contains(&self.piece) {
             self.piece = 0;
         }
+        if !LINE_WEIGHTS.contains(&self.line_weight) {
+            self.line_weight = 0;
+        }
         self.around = crate::Around::of(&self.around).name().to_string();
         self.rest_order = crate::RestOrder::of(&self.rest_order).name().to_string();
         self.minimum_dot = curve::clamp_dot(self.minimum_dot);
@@ -1436,9 +1476,10 @@ impl Arrangement {
 
     /// The stored form: JSON, the fields in the struct's order; the values that have a default
     /// only while not the default: `language`, `keep_logs`, `debug_panel`, the meter's ppi, the
-    /// coverage limit, smoothing and its grid, the two cache bounds, the disk cache's place, `piece`, `around`,
-    /// `rest_order`, Highlight Break's three, Total ink coverage's two, Highlight Overprints' four,
-    /// the Size Gauge's three, the deeper zoom's four, the unit of lengths, `overlay` and `checks`.
+    /// coverage limit, smoothing and its grid, the two cache bounds, the disk cache's place, `piece`,
+    /// `line_weight`, `around`, `rest_order`, Highlight Break's three, Total ink coverage's two,
+    /// Highlight Overprints' four, the Size Gauge's three, the deeper zoom's four, the unit of
+    /// lengths, `overlay`, `process` and `checks`.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
@@ -1864,6 +1905,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     smoothing: a.smoothing,
                     smoothing_grid: a.smoothing_grid,
                     piece: a.piece,
+                    line_weight: a.line_weight,
                     language: std::mem::take(&mut a.language),
                     checks: std::mem::take(&mut a.checks),
                     tile_memory_mib: a.tile_memory_mib,
@@ -1877,6 +1919,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     prepare: a.prepare,
                     object_profiles: a.object_profiles,
                     overlay: std::mem::take(&mut a.overlay),
+                    process: a.process,
                     minimum_dot: a.minimum_dot,
                     break_color: std::mem::take(&mut a.break_color),
                     break_fading: a.break_fading,
@@ -2003,7 +2046,9 @@ mod tests {
         let mut stored: Value =
             serde_json::from_str(&Arrangement::defaults(&[]).to_json()).unwrap();
         let object = stored.as_object_mut().unwrap();
-        assert!(!object.contains_key("piece"), "only a choice is stored");
+        for key in ["piece", "line_weight"] {
+            assert!(!object.contains_key(key), "{key}: only a choice is stored");
+        }
         for key in [
             "language",
             "keep_logs",
@@ -2027,9 +2072,10 @@ mod tests {
                 a.tile_memory_mib,
                 a.tile_disk_gib,
                 a.debug_panel,
+                a.line_weight,
             )
         };
-        let defaults = (0, "en".to_string(), super::NO_TILE_MEMORY, 4, false);
+        let defaults = (0, "en".to_string(), super::NO_TILE_MEMORY, 4, false, 0);
         fn breaks(a: &Arrangement) -> (u32, &str, u32) {
             (a.minimum_dot, &a.break_color, a.break_fading)
         }
@@ -2154,6 +2200,7 @@ mod tests {
         // (b)
         let object = stored.as_object_mut().unwrap();
         object.insert("piece".into(), json!(300));
+        object.insert("line_weight".into(), json!(5));
         object.insert("language".into(), json!("de"));
         object.insert("tile_memory_mib".into(), json!(3000));
         object.insert("tile_disk_gib".into(), json!(7));
@@ -2352,6 +2399,7 @@ mod tests {
             ("log.keep", json!({ "on": false })),
             ("app.smoothing", json!({ "mode": "4x4" })),
             ("app.piece", json!({ "size": "512" })),
+            ("app.lineweight", json!({ "width": "3" })),
             ("app.language", json!({ "language": "ru" })),
             ("app.cache.memory", json!({ "mib": 2048 })),
             ("app.cache.disk", json!({ "gib": 16 })),
@@ -2475,7 +2523,7 @@ mod tests {
         assert_eq!(entry(beside), entry(frame), "every frame's");
         assert_eq!(frame.methods, library, "kept by Reset Layout");
         assert_eq!(beside.methods, library, "every frame's");
-        assert_eq!(settings(frame), (512, "ru".to_string(), 2048, 16, true));
+        assert_eq!(settings(frame), (512, "ru".to_string(), 2048, 16, true, 3));
         let sizes = [frame, beside].map(|a| a.thumbnail_size);
         assert_eq!(sizes, [48.0; 2], "every frame's, kept by Reset Layout");
         let sizes = [frame, beside].map(|a| a.help_text);
@@ -2615,10 +2663,10 @@ mod tests {
         assert_eq!(kept, last, "the last 20");
     }
 
-    /// `piece`, `around`, `rest_order`, Highlight Break's three, Total ink coverage's two,
-    /// Highlight Overprints' four, Simulate Flexo's four, Simulate
-    /// Misregistration's distance, Simulate Seamless Print's three, the unit of
-    /// lengths, the meter's ppi, the coverage limit, smoothing and its
+    /// `piece`, `line_weight`, `around`, `rest_order`, Highlight Break's three, Total ink
+    /// coverage's two, Highlight Overprints' four, Simulate Flexo's four,
+    /// Simulate Misregistration's distance, Simulate Seamless Print's three,
+    /// the unit of lengths, the meter's ppi, the coverage limit, smoothing and its
     /// grid and the two cache bounds; each choice is named alone and reads back; a default taken
     /// again is absent. The choices of the tools that are extensions are kept in their entries,
     /// their old keys never written again.
@@ -2637,6 +2685,7 @@ mod tests {
             let stored: Value = serde_json::from_str(&text).unwrap();
             let keys = [
                 "piece",
+                "line_weight",
                 "around",
                 "rest_order",
                 "minimum_dot",
@@ -2720,6 +2769,12 @@ mod tests {
                 json!({ "size": "512" }),
                 json!({ "size": "auto" }),
                 ("piece", json!(512)),
+            ),
+            (
+                "app.lineweight",
+                json!({ "width": "3" }),
+                json!({ "width": "auto" }),
+                ("line_weight", json!(3)),
             ),
             (
                 "app.around",

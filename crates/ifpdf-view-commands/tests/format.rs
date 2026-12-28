@@ -337,7 +337,20 @@ fn a_sheet_and_a_pdf_of_the_same_page_show_the_same() {
                 [of_sheet, of_pdf].map(|window| sheet(window).bottom),
                 [false, true]
             );
-            let inks = |view: &ifpdf_view_commands::View| format!("{:?}", view.inks().list());
+            // The PDF's DeviceCMYK declares all four process inks, the sheet file Magenta alone.
+            let ours = |name: &str| ["Magenta", "Varnish"].contains(&name);
+            let inks = |view: &ifpdf_view_commands::View| {
+                let list = view.inks().list().iter();
+                format!(
+                    "{:?}",
+                    list.filter(|ink| ours(&ink.name)).collect::<Vec<_>>()
+                )
+            };
+            assert_eq!(
+                [a, b].map(|view| view.inks().list().len()),
+                [2, 5],
+                "{what}"
+            );
             assert_eq!(inks(a), inks(b), "{what}");
             same_tiles(&bench.tiles(of_sheet), &bench.tiles(of_pdf), page, &what);
             for [x, y] in [

@@ -408,6 +408,88 @@ fn a_reload_keeps_what_was_set() {
     }
 }
 
+/// Magenta hidden or alone while the information is read, in a document that declares
+/// it by the four components of a color alone, with no record of its own, and in one that does not.
+/// The first keeps the choice, over the file's next version too; the second has no row to undo it by
+/// and shows Magenta.
+#[test]
+fn a_choice_holds_for_a_listed_ink() {
+    // Overprint mode 1 leaves the components at zero of `k` unmarked: no record of Magenta.
+    let four = |paint: &str| {
+        ifpdf_view_document::testing::page_pdf(
+            "",
+            "/Resources << /ExtGState << /O << /OP true /op true /OPM 1 >> >> >>",
+            &format!("/O gs {paint} 0 0 50 50 re f"),
+            &[],
+        )
+    };
+    let cyan = ifpdf_view_document::testing::separation("Cyan", [1.0, 0.0, 0.0, 0.0]);
+    let one = ifpdf_view_document::testing::page_pdf(
+        "",
+        &format!("/Resources << /ColorSpace << /C {cyan} >> >>"),
+        "/C cs 1 scn 0 0 50 50 re f",
+        &[],
+    );
+    let magenta = || Some(String::from("Magenta"));
+    let hide = ("ink.visible", json!({ "ink": "Magenta", "on": false }));
+    let alone = ("ink.alone", json!({ "ink": "Magenta" }));
+    for (name, bytes, declared, (command, settings)) in [
+        ("hidden-listed", four("1 0 0 0 k"), true, hide.clone()),
+        ("alone-listed", four("1 0 0 0 k"), true, alone.clone()),
+        ("hidden-not-listed", one.clone(), false, hide),
+        ("alone-not-listed", one, false, alone),
+    ] {
+        let mut file = File::new(name, &bytes);
+        let gathering = Arc::new(super::Gathering {
+            stub: Stub::inks(),
+            calls: AtomicUsize::new(0),
+            entries: Mutex::new(std::sync::mpsc::channel().0),
+            latch: Default::default(),
+        });
+        let mut bench = Bench::new(gathering.clone(), 2);
+        points(&mut bench);
+        bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+        bench.open(&file.path);
+        let w = bench.window;
+        bench.poll_until(|s| s.view(w).is_some_and(|view| view.shown().is_some()));
+        bench.run(command, settings);
+        gathering.release();
+        bench.session.settle(&bench.jobs);
+
+        let info = bench.session.ready_info(w).expect("the information");
+        let recorded = info.inks().expect("inks").iter();
+        assert_eq!(
+            recorded.filter(|ink| ink.name == "Magenta").count(),
+            0,
+            "{name}: no record"
+        );
+        let inks = bench.view().inks();
+        let listed = inks.list().iter().any(|ink| ink.name == "Magenta");
+        let shown = |bench: &Bench| {
+            let shown = bench.session.shown_inks(w);
+            shown.inks.iter().any(|ink| ink.name == "Magenta")
+        };
+        assert_eq!(listed, declared, "{name}");
+        if !declared {
+            assert_eq!(inks.alone(), None, "{name}");
+            assert!(bench.view().inks_status().is_empty(), "{name}: silent");
+            assert!(shown(&bench), "{name}");
+        } else if command == "ink.visible" {
+            assert!(inks.hidden("Magenta") && !shown(&bench), "{name}");
+        } else {
+            assert_eq!(inks.alone().map(String::from), magenta(), "{name}");
+            let old = self::shown(&bench, w);
+            file.save(&four("0.5 0 0 0 k"));
+            notice(&mut bench, &file);
+            bench.run("file.reload", json!({}));
+            bench.session.settle(&bench.jobs);
+            assert_ne!(self::shown(&bench, w), old, "the next version");
+            let still = bench.view().inks().alone().map(String::from);
+            assert_eq!(still, magenta(), "{name}: over the next version");
+        }
+    }
+}
+
 /// The warnings of the colors View converts are of the version shown:
 /// its information comes with it, not by a job after it.
 #[test]

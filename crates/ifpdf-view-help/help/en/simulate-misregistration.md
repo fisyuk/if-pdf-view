@@ -7,6 +7,8 @@ words: misregistration, registration, register, out of register, trapping, trap,
 
 Moves the inks apart in random directions, up to a distance you set, so you see the gaps a press's misregistration would open and whether the trapping covers them.
 
+{diagram:misregistration-gap}
+
 {scene:simulate-misregistration}
 
 ## How to use

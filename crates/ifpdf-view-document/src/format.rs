@@ -158,9 +158,10 @@ impl Document {
     /// lists only a PDF has are empty, never refused.
     pub(crate) fn format_info(&self, file: &dyn FormatFile) -> FileInfo {
         let count = u32::try_from(file.pages().len()).unwrap_or(u32::MAX);
-        let inks = (file.inks().iter().enumerate())
+        let inks: Vec<InkData> = (file.inks().iter().enumerate())
             .map(|(index, ink)| ink_data(file, index, ink))
             .collect();
+        let document_inks = crate::inks::of_format(&inks);
         let data = Data {
             schema: info::SCHEMA,
             file: FileData {
@@ -216,6 +217,7 @@ impl Document {
             configurations_left: 0,
             values: FileValues::default(),
             screens: Screens::default(),
+            document_inks,
             format: Some(FormatInfo {
                 name: file.format().to_string(),
                 pages: file.pages().iter().map(|page| page.name.clone()).collect(),

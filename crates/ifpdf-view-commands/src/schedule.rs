@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
-use ifpdf_view_document::{Document, InkKind};
+use ifpdf_view_document::{Document, InkKind, PROCESS};
 use ifpdf_view_drawing::{
     Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP, Look, OVERLAP, Offsets, Part,
     Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInks, Substrate, TILE_SIDE, Tile,
@@ -337,7 +337,7 @@ pub(crate) fn census_spots(census: Option<&InfoState>, page: usize) -> Option<us
 /// The plates of a page counted before any is drawn, for the memory they take: four and its spot
 /// colors where the census has them (`spots`), else the window's inks, at least four.
 pub(super) fn plates_counted(spots: Option<usize>, view: &View) -> usize {
-    spots.map_or(view.inks.list.len().max(4), |spots| 4 + spots)
+    spots.map_or(view.inks.every().len().max(4), |spots| 4 + spots)
 }
 
 fn units(equivalent: [f64; 4]) -> [u16; 4] {
@@ -2200,7 +2200,7 @@ impl Session {
         let shift = (view.treatment.as_deref()).and_then(|treatment| treatment.shift.as_ref());
         if (need.page, need.ppi, &need.drawn) != (view.page, view.ppi(), &view.drawn())
             || !matches!(Self::want(view), What::Shown(_))
-            || view.inks.list().is_empty()
+            || view.inks.every().is_empty()
             || view.fresh.is_some()
             || view.samples()
             || need.field.repeats()
@@ -2972,8 +2972,9 @@ impl Session {
         true
     }
 
-    /// Lists the view's inks: the document's from the file information when ready,
-    /// else the current page's plates; a plate no listed ink matches appended. Each swatch is
+    /// Lists the view's inks: the document's from the file information when ready, the
+    /// four process inks always among them, listed only where the document has them; else the
+    /// current page's plates, all in use; a plate no ink matches appended. Each swatch is
     /// the first definition's equivalent through the render's link, else the plate's once a
     /// plate of the ink is drawn; computed once per document.
     pub(crate) fn refresh_inks(&mut self, window: WindowId) {
@@ -3000,7 +3001,7 @@ impl Session {
             })
             .unwrap_or_default();
         let gathered = match self.info.get(&id) {
-            Some(InfoState::Ready(info)) => info.inks().ok().map(ifpdf_view_document::inks),
+            Some(InfoState::Ready(info)) => info.inks().ok().map(|_| info.document_inks.clone()),
             _ => None,
         };
         // The file's values once the information has arrived: none from a refusal.
@@ -3009,30 +3010,30 @@ impl Session {
             Some(InfoState::Failed(_)) => Some(ifpdf_view_document::FileValues::default()),
             _ => None,
         };
-        let listed = gathered.is_some();
-        // Name, spot, on the page, the equivalent of the information, the plate's.
-        let mut rows: Vec<(String, bool, bool, Option<[u16; 4]>)> = Vec::new();
+        let (told, all) = (gathered.is_some(), self.start.process);
+        // Name, spot, listed and on the page, the equivalent of the information.
+        type Row = (String, bool, [bool; 2], Option<[u16; 4]>);
+        let mut rows: Vec<Row> = Vec::new();
         match gathered {
             Some(inks) => {
                 for ink in inks {
-                    rows.push((
-                        ink.name.clone(),
-                        ink.kind == InkKind::Spot,
-                        ink.on_page(page),
-                        ink.equivalent.map(units),
-                    ));
+                    let on_page = ink.on_page(page);
+                    let spot = ink.kind == InkKind::Spot;
+                    let equivalent = ink.equivalent.map(units);
+                    let listed = ink.declared || (all && !spot);
+                    rows.push((ink.name, spot, [listed, on_page], equivalent));
                 }
             }
             None => {
                 for (name, _) in &plates {
-                    let process = ["Cyan", "Magenta", "Yellow", "Black"].contains(&name.as_str());
-                    rows.push((name.clone(), !process, true, None));
+                    let process = PROCESS.contains(&name.as_str());
+                    rows.push((name.clone(), !process, [true; 2], None));
                 }
             }
         }
         for (name, _) in &plates {
             if !rows.iter().any(|row| row.0 == *name) {
-                rows.push((name.clone(), true, true, None));
+                rows.push((name.clone(), true, [true; 2], None));
             }
         }
         let document = open.document.clone();
@@ -3042,7 +3043,7 @@ impl Session {
         };
         let substrate = view.substrate.drawn();
         let mut list = Vec::with_capacity(rows.len());
-        for (name, spot, on_page, equivalent) in rows {
+        for (name, spot, [listed, on_page], equivalent) in rows {
             let equivalent = equivalent.or_else(|| {
                 plates
                     .iter()
@@ -3068,13 +3069,15 @@ impl Session {
                 shade: view.shades.get(&name).copied(),
                 name,
                 spot,
+                listed,
                 on_page,
             });
         }
         view.inks.file = file;
         view.inks.relist(list);
-        // An ink alone that the document made anew does not have would leave its page empty.
-        if listed && (view.inks.alone.as_ref()).is_some_and(|ink| view.inks.find(ink).is_none()) {
+        // An ink alone that the document does not have would leave its page empty, with no row to
+        // undo it.
+        if told && (view.inks.alone()).is_some_and(|ink| view.inks.known(ink).is_err()) {
             view.inks.alone = None;
         }
     }
@@ -3230,9 +3233,7 @@ impl Session {
             return;
         };
         view.shades = shades;
-        for ink in &mut view.inks.list {
-            ink.shade = view.shades.get(&ink.name).copied();
-        }
+        view.inks.reshade(&view.shades);
     }
 
     /// The session's tile cache, shared by its windows.

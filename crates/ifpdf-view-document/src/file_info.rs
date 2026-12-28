@@ -7,7 +7,7 @@ use ifpdf_conform::{Claim, RuleSet};
 use ifpdf_host::Cancel;
 use ifpdf_info as info;
 
-use crate::{Document, FormatInfo, Kind, Layers, Screens, values::FileValues};
+use crate::{Document, DocumentInk, FormatInfo, Kind, Layers, Screens, values::FileValues};
 
 /// An engine refusal of one part: its code and text, kept as the engine gave them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +75,10 @@ pub struct FileInfo {
     pub values: FileValues,
     /// The screenings per page and per listed ink.
     pub screens: Screens,
+    /// The inks the list goes by: the four process inks always, then the spot inks, each with
+    /// whether the document has it and the pages that use it. On a refusal the four, on
+    /// every page.
+    pub document_inks: Vec<DocumentInk>,
     /// The format of a file that is not a PDF; its lists are then empty.
     pub format: Option<FormatInfo>,
     /// The name of the format of the file a PDF was made of ([`Document::made`]): `bytes` is that
@@ -333,12 +337,19 @@ impl Document {
             let intents_refused = engine.output_intents().err().map(|e| Refused::model(&e));
             (claims(engine), intents_refused)
         };
+        let document_inks = match &report {
+            Ok(report) => {
+                let stopped = || cancel.is_cancelled();
+                crate::inks::of_pdf(self, engine, &report.data, &report.notes, &stopped)
+            }
+            Err(_) => crate::inks::not_read(),
+        };
         let (layers, (configurations, configurations_left)) = match &mut report {
             Ok(report) => {
                 let layers = Layers::read(&report.data, &report.notes);
                 let others = layers.as_ref().map(|of| of.configurations(&report.data));
                 let others = others.unwrap_or_default();
-                // Only the layers read the raw lists.
+                // Only the layers and the document's inks read the raw lists.
                 report.data.layer_inks = None;
                 report.data.alternate_configs = Vec::new();
                 (layers, others)
@@ -351,6 +362,7 @@ impl Document {
             configurations_left,
             values,
             screens,
+            document_inks,
             bytes: self.bytes(),
             version: version(engine.version()),
             header: version(engine.header()),

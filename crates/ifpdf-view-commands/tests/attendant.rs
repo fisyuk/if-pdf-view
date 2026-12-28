@@ -745,11 +745,11 @@ impl Drop for File {
     }
 }
 
-/// A document of `pages` blank pages, named by the test.
+/// A document of `pages` pages alike, a corner in the four process inks, named by the test.
 fn file(name: &str, pages: usize) -> File {
     let name = format!("ifpdf-117-{name}-{}.pdf", std::process::id());
     let path = std::env::temp_dir().join(name);
-    let pages = vec![("<< >>".to_string(), Vec::new()); pages];
+    let pages = vec![("<< >>".to_string(), b"1 1 1 1 k 0 0 9 9 re f".to_vec()); pages];
     let bytes = ifpdf_view_document::testing::pages_pdf(200.0, 200.0, &pages);
     std::fs::write(&path, bytes).expect("the file is written");
     File(path)

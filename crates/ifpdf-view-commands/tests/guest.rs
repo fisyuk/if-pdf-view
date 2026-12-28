@@ -2288,7 +2288,7 @@ fn the_inks_list_the_hidden_ones_too() {
     let before = inks(&mut asked);
     let shown: Vec<&str> = before.inks.iter().map(|ink| ink.name.as_str()).collect();
     let listed_shown: Vec<&str> = (before.listed.iter())
-        .filter(|ink| ink.shown && ink.on_page)
+        .filter(|ink| ink.shown)
         .map(|ink| ink.name.as_str())
         .collect();
     assert_eq!(

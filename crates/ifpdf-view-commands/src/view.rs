@@ -32,6 +32,7 @@ use crate::session::letters::HeldLetters;
 use crate::session::meter::{MeterBasis, MeterMark, MeterState};
 use crate::session::modes::Mode;
 use crate::session::schedule::ShownKey;
+use crate::session::settings::LineWidth;
 use crate::session::smoothing::Smoothing;
 use crate::session::trial::Trial;
 use crate::split::Pass;
@@ -824,6 +825,9 @@ pub struct View {
     /// a ppi never over the view's, and shown pixel for pixel.
     ///
     pub(crate) lines: bool,
+    /// How thick such lines are drawn: the setting's choice, set as a document opens and by
+    /// `app.lineweight`.
+    pub(crate) line_width: LineWidth,
     /// The boxes are drawn over the page; kept while the window lives, never stored.
     pub(crate) boxes_shown: bool,
     /// Preview or a mode of an extension's: Preview
@@ -1036,6 +1040,7 @@ impl View {
             boxes: _,
             means: _,
             lines: _,
+            line_width: _,
             marked: _,
             shown_treatment: _,
             pointer: _,
@@ -1135,6 +1140,7 @@ impl Default for View {
             smoothing: Smoothing::default(),
             means: false,
             lines: false,
+            line_width: LineWidth::default(),
             boxes_shown: false,
             mode: Mode::Preview,
             check: None,
@@ -1319,8 +1325,8 @@ impl View {
     /// The inks that judge a place empty under Overhang: the
     /// page's inks but the technical kinds, shown or hidden, for the print has them all.
     pub(crate) fn printing(&self) -> Vec<String> {
-        let list = self.inks.list().iter();
-        let printing = list.filter(|ink| self.inks.kind(&ink.name) != InkKind::Technical);
+        let every = self.inks.every().iter();
+        let printing = every.filter(|ink| self.inks.kind(&ink.name) != InkKind::Technical);
         printing.map(|ink| ink.name.clone()).collect()
     }
 
@@ -1501,16 +1507,19 @@ impl View {
         (self.treatment.as_deref()).map_or(ImageFilter::Document, |treatment| treatment.images)
     }
 
-    /// How the window draws its page: the view's layers and [`View::images`].
+    /// How the window draws its page: the view's layers, [`View::images`] and, on a page of lines
+    /// alone, their weight on the display the window stands on now.
     pub(crate) fn drawn(&self) -> Drawn {
+        let lines = self.lines.then(|| self.line_width.weight(self.area.scale));
         Drawn {
             images: self.images(),
+            lines: lines.unwrap_or_default(),
             ..self.read_as()
         }
     }
 
     /// How the page is drawn for what reads its plates, whatever the window's tool: the view's
-    /// layers and profiles, and the file's filter of images.
+    /// layers and profiles, the file's filter of images and the thinnest lines.
     pub(crate) fn read_as(&self) -> Drawn {
         Drawn {
             layers: self.layers.choice.clone(),

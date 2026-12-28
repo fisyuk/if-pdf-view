@@ -18,6 +18,8 @@ words: caliper, gauge, type size, x-height, font size, minimum text size, legibi
 5. To change the color of the lines, click the color swatch left of **Fading**: click a ready color, or type or pick any other and press **OK**. Type the **Fading** in percent beside it. Right-click the band for **Save**, {cmd:gauge.snap}, {cmd:gauge.estimate} and {cmd:gauge.reset}.
 6. Press {key:Escape} to clear the band.
 
+{diagram:clicks-at-a-slant}
+
 ## Settings
 
 | Setting | What it does | Range |

@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_drawing::{
-    Cut, DrawError, Field, ImageFilter, InkKind, LayerChoice, Look, Region, Repeat, TILE_SIDE,
-    Tile, fetch, printed, printed_cells, tile_cells,
+    Cut, DrawError, Drawn, Field, ImageFilter, InkKind, LayerChoice, LineWeight, Look, Region,
+    Repeat, TILE_SIDE, Tile, fetch, printed, printed_cells, tile_cells,
 };
 pub use ifpdf_view_qc::Reading;
 use ifpdf_view_qc::{
@@ -143,12 +143,10 @@ pub enum Live {
     Ready(Reading),
 }
 
-/// The inks a view's readings count: every listed ink, keyed by name, counted unless its kind is
+/// The inks a view's readings count: every ink, listed or not, keyed by name, counted unless its kind is
 /// Technical, shown or hidden.
 pub(crate) fn meter_inks(view: &View) -> Vec<Ink> {
-    view.inks
-        .list
-        .iter()
+    (view.inks.every().iter())
         .map(|ink| Ink {
             name: ink.name.clone(),
             counted: view.inks.kind(&ink.name) != InkKind::Technical,
@@ -185,6 +183,10 @@ pub(crate) struct MeterBasis {
     shift: Option<(Apart, u32)>,
     /// Of points alone: the Overhang or the staggered cut of the picture shown ([`shown_lends`]).
     lends: Option<Lends>,
+    /// Of points on a page of lines alone: the ppi they are read at ([`lines_ppi`]) and the weight of
+    /// the lines, by which a place shows a line or the ground.
+    ///
+    lines: Option<(u32, LineWeight)>,
 }
 
 /// What the readings of `mark` depend on now.
@@ -199,7 +201,15 @@ fn basis(view: &View, mark: &MeterMark) -> MeterBasis {
         inks,
         shift: points.then(|| shown_shift(view)).flatten(),
         lends: points.then(|| shown_lends(view)).flatten(),
+        lines: (points.then(|| lines_ppi(view)).flatten()).map(|ppi| (ppi, view.drawn().lines)),
     }
+}
+
+/// On a page of lines alone the ppi of the picture shown, for the reason of [`shown_shift`], the
+/// view's while none is shown: a point there is read as it is seen, not at the setting's ppi.
+fn lines_ppi(view: &View) -> Option<u32> {
+    let shown = view.shown_key.as_ref().map(|key| key.ppi);
+    (view.lines).then(|| shown.unwrap_or_else(|| view.ppi()))
 }
 
 /// The shift of the picture shown and its ppi, while it moves an ink there by a pixel at least:
@@ -931,9 +941,10 @@ impl Session {
     }
 
     /// For each window with a held mark: a changed counted set or ink list, and for points another
-    /// shift or ppi of the picture shown, drops its readings (a new generation); points wait while
-    /// that shift is not known, their readings kept. With a place not read, no job on
-    /// it, no stop since and no opening in flight, its job starts. Whether anything shown changed.
+    /// shift or ppi of the picture shown, or on a page of lines another weight, drops its readings (a
+    /// new generation); points wait while that shift is not known, their readings kept.
+    /// With a place not read, no job on it, no stop since and no opening in flight, its job starts.
+    /// Whether anything shown changed.
     pub(crate) fn schedule_meter(&mut self, jobs: &Jobs) -> bool {
         let mut changed = false;
         for window in self.windows.clone() {
@@ -978,7 +989,8 @@ impl Session {
     /// The meter job of one place, the first point without a reading or the area: its
     /// region at `held_ppi` of the setting, its plates by the plates job's own request builder
     /// with `max_k` 1, then `read`. A point of a shifted picture is read at the picture's ppi, each
-    /// ink at its own origin, from the tiles the sharp picture is made of, mostly held already.
+    /// ink at its own origin, from the tiles the sharp picture is made of, mostly held already; one on
+    /// a page of lines alone from them too, while an area there is read by the thinnest lines.
     fn start_meter(&mut self, window: WindowId, jobs: &Jobs) {
         let setting = self.meter_ppi(window);
         let Some(view) = self.views.get(&window) else {
@@ -1007,7 +1019,14 @@ impl Session {
         let plates = inks.len().max(1);
         let document = open.document.clone();
         let kept = open.kept.clone();
-        let drawn = view.drawn();
+        let drawn = match point {
+            true => view.drawn(),
+            false => Drawn {
+                images: view.images(),
+                ..view.read_as()
+            },
+        };
+        let shown = lines_ppi(view).filter(|_| point);
         let spots = census_spots(view.document.and_then(|id| self.info.get(&id)), page);
         let render = Arc::clone(&self.render);
         let cache = self.cache.clone();
@@ -1030,7 +1049,7 @@ impl Session {
             };
             let ppi = match (shift, lent) {
                 (Some((_, ppi)), _) | (None, Some((_, _, ppi))) => ppi,
-                (None, None) => held_ppi(rect, setting, plates, raster_at),
+                (None, None) => shown.unwrap_or_else(|| held_ppi(rect, setting, plates, raster_at)),
             };
             let raster = guarded(|| render.raster(&document, page, ppi)).map_err(failed)?;
             let region = if point {

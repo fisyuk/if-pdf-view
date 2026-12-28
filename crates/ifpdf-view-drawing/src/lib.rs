@@ -122,10 +122,10 @@ pub use store::{
 };
 pub use tiles::{
     AroundCall, CacheStats, Drawn, Dropped, FREED_AT_ONCE, GROUND_PIXELS, GROUND_SIDE, ImageFilter,
-    LayerChoice, MapCall, ObjectProfiles, PREVIEW_OPTIONS, Plate, PlatesRequest, ROUGH_K, Ring,
-    TILE_CACHE_BYTES, Tile, TileCache, TileKey, blocks, cells_area, center_out, fetch, ground_ppi,
-    in_map_call, in_memory, lacking, lacking_near, lookup, quick_first, render_around,
-    render_level, render_map, render_missing, tile_cells, tile_region,
+    LayerChoice, LineWeight, MapCall, ObjectProfiles, PREVIEW_OPTIONS, Plate, PlatesRequest,
+    ROUGH_K, Ring, TILE_CACHE_BYTES, Tile, TileCache, TileKey, blocks, cells_area, center_out,
+    fetch, ground_ppi, in_map_call, in_memory, lacking, lacking_near, lookup, quick_first,
+    render_around, render_level, render_map, render_missing, tile_cells, tile_region,
 };
 pub use wire::wire_mask;
 
@@ -941,7 +941,7 @@ impl EngineRender {
         threads: usize,
     ) -> Result<(Vec<Tile>, PageNotes), Failure> {
         let cells = tile_cells(region, raster)?;
-        let lined = walk.map(|_| lines::MARGIN);
+        let lined = walk.map(|_| request.drawn.lines.margin());
         let ringed = (request.max_k >= 2).then_some(tiles::RING);
         let region = match lined.max(ringed) {
             Some(margin) => grown(region, margin, raster),
@@ -1030,7 +1030,7 @@ impl EngineRender {
             let drawn = (region, planes.as_slice());
             lines::smooth_tiles(
                 &mut tiles,
-                &painted,
+                (&painted, request.drawn.lines),
                 matrix,
                 drawn,
                 threads,

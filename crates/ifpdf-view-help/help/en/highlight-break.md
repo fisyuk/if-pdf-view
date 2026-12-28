@@ -7,6 +7,8 @@ words: minimum dot, highlight dot, dot loss, break-off, fade-out, vignette break
 
 Marks the places where an ink's tint is below the minimum dot, the smallest dot your press holds and prints: there the tint will drop out on the print and leave a hard edge.
 
+{diagram:vignette-break}
+
 {scene:highlight-break}
 
 ## How to use

@@ -1970,6 +1970,7 @@ impl Session {
         self.bound_tile_memory();
         self.remake_methods();
         self.spread_overlay();
+        self.spread_process();
         // The store is read after the extensions registered: a built-in one's settings come from
         // the keys it kept before, once and here alone.
         self.settings_from_before();
@@ -2499,8 +2500,12 @@ impl Session {
         view.display = display;
         view.display_ppi = ppi;
         view.measure = measure;
+        let before = view.drawn().lines;
         view.area = area;
         view.relayout(Keep::Place);
+        if view.drawn().lines != before {
+            self.forget_prepared(window);
+        }
         self.area_ran(begun);
     }
 
@@ -2868,11 +2873,7 @@ impl Session {
         // The side reverses an Opaque ink's covering: the covered composites and the
         // trial's bases of the other side are stale. Technical and Varnish inks lie over all.
         if view.orientation.back() != back
-            && view
-                .inks
-                .list
-                .iter()
-                .any(|ink| view.inks.kind(&ink.name) == InkKind::Opaque)
+            && (view.inks.every().iter()).any(|ink| view.inks.kind(&ink.name) == InkKind::Opaque)
         {
             raise_composite(view);
         }
@@ -3695,6 +3696,7 @@ impl Session {
             .then(std::time::Instant::now);
         let mut old_view = None;
         let profiles = self.opening_profiles();
+        let line_width = self.line_width();
         if let Some(view) = self.views.get_mut(&window) {
             let area = view.area;
             let next = View {
@@ -3703,6 +3705,7 @@ impl Session {
                 pages,
                 means,
                 lines,
+                line_width,
                 area,
                 picture_generation: view.picture_generation,
                 composite_generation: view.composite_generation,

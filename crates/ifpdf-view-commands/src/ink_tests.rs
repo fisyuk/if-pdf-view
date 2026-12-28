@@ -233,6 +233,49 @@ fn the_ink_state() {
     assert!(bench.session.stops(w, Kind::Composite).is_empty());
 }
 
+/// a document of one Separation Cyan lists Cyan alone, though its pages have ink on
+/// all four plates; the picture, the file's look and the total go by all four, and no plate of a
+/// process ink not listed comes back as a spot ink.
+#[test]
+fn the_picture_goes_by_every_plate() {
+    let folder = Folder::new("inks-not-listed");
+    let stub = Stub::inks();
+    let mut bench = Bench::new(stub.clone(), 2);
+    bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+    let cyan = ifpdf_view_document::testing::separation("Cyan", [1.0, 0.0, 0.0, 0.0]);
+    let page = (
+        format!("<< /ColorSpace << /C {cyan} >> >>"),
+        b"/C cs 1 scn 0 0 99 99 re f".to_vec(),
+    );
+    let file = folder.file(
+        "cyan.pdf",
+        &pages_pdf(595.0, 842.0, &[page.clone(), page.clone(), page]),
+    );
+    bench.open(&file);
+    bench.drain(&stub);
+    points(&mut bench);
+    bench.run("tool.pick", json!({ "id": crate::METER }));
+    let point = json!({ "page": 1, "x": 100.0, "y": 600.0 });
+    bench.run("meter.point", point);
+    bench.drain(&stub);
+    let reading = bench.view().meter().readings.first().expect("a reading");
+    assert!(reading.sums["Magenta"] > 0, "Magenta has ink there");
+    assert_eq!(reading.total_sum, reading.sums.values().sum::<u64>());
+
+    // The stub's page of the four plates alone.
+    bench.session.go_to_page(bench.window, |_, _| 3);
+    bench.drain(&stub);
+    let inks = bench.view().inks();
+    let listed: Vec<(&str, bool)> = (inks.list().iter())
+        .map(|ink| (ink.name.as_str(), ink.spot))
+        .collect();
+    assert_eq!(listed, [("Cyan", false)]);
+    assert_eq!(rows(&bench).len(), 2, "All inks and Cyan");
+    let four = ["Cyan", "Magenta", "Yellow", "Black"];
+    assert_eq!(names(&bench.session.shown_inks(bench.window)), four);
+    assert_eq!(names(&inks.filed()), four);
+}
+
 fn bench_window(session: &crate::Session) -> crate::WindowId {
     session.windows()[0]
 }
@@ -2404,6 +2447,103 @@ fn the_mode_reaches_every_window() {
     for window in [next.window, window] {
         assert_eq!(next.session.shown_inks(window).overlay, Overlay::Simple);
     }
+}
+
+/// "Process Inks in the List", on and off again, in two windows of Red and White, White
+/// Opaque: in the first White is moved directly under Black while the setting is on, in the second
+/// the file's order puts White first. The list has the file's two inks alone, or with the process
+/// inks at the head of the plate order, dimmed, the file's order and the move laid over them; the
+/// picture stays, its order too, and no plates are asked. What was chosen for a process ink goes
+/// from the picture with its row and comes back with it.
+#[test]
+fn the_process_inks_always_listed() {
+    let folder = Folder::new("inks-always-listed");
+    let stub = Stub::inks();
+    let of = |name: &str, intent: &str| {
+        let spot = ifpdf_view_document::testing::separation;
+        let spaces = format!(
+            "/R {} /W {}",
+            spot("Red", [0.0, 1.0, 1.0, 0.0]),
+            spot("White", [0.0; 4])
+        );
+        let bytes = ifpdf_view_document::testing::page_pdf(
+            intent,
+            &format!("/Resources << /ColorSpace << {spaces} >> >>"),
+            "/R cs 1 scn 0 0 50 50 re f /W cs 1 scn 50 50 50 50 re f",
+            &[],
+        );
+        folder.file(name, &bytes)
+    };
+    let mut bench = Bench::new(stub.clone(), 2);
+    points(&mut bench);
+    bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+    bench.open(&of("moved.pdf", ""));
+    bench.drain(&stub);
+    let windows = [bench.window, bench.session.open_window()];
+    let ordered = "/OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier \
+                   (Custom) /MixingHints << /PrintingOrder [/White /Cyan /Magenta /Yellow /Black \
+                   /Red] >> >>]";
+    super::open_in(&mut bench, &stub, windows[1], &of("ordered.pdf", ordered));
+    bench.session.settle(&bench.jobs);
+    for window in windows {
+        let opaque = json!({ "ink": "White", "kind": "opaque" });
+        bench.run_in(window, "ink.kind", opaque);
+    }
+    bench.run("app.process", json!({ "on": true }));
+    // The list's own number: directly after Black.
+    bench.run("ink.order.move", json!({ "ink": "White", "to": 5 }));
+    bench.session.settle(&bench.jobs);
+
+    // The stub's page has plates of two more spot inks, after all of the file's.
+    let listed = |bench: &Bench| {
+        windows.map(|window| {
+            let view = bench.session.view(window).expect("the window");
+            let list = view.inks().list().iter().map(|ink| {
+                let dimmed = if ink.on_page { "" } else { " -" };
+                format!("{}{dimmed}", ink.name)
+            });
+            let ours: Vec<String> = list
+                .filter(|name| ![PANTONE, "Die cut"].contains(&name.as_str()))
+                .collect();
+            ours.join(", ")
+        })
+    };
+    let drawn = |bench: &Bench| windows.map(|window| bench.session.shown_inks(window));
+    let on = [
+        "Cyan -, Magenta -, Yellow -, Black -, White, Red",
+        "White, Cyan -, Magenta -, Yellow -, Black -, Red",
+    ];
+    assert_eq!(listed(&bench), on);
+    let (before, plates) = (drawn(&bench), stub.calls());
+    for (process, expected) in [
+        (false, ["White, Red"; 2]),
+        (true, on),
+        (false, ["White, Red"; 2]),
+    ] {
+        bench.run("app.process", json!({ "on": process }));
+        bench.drain(&stub);
+        assert_eq!(listed(&bench), expected, "{process}");
+        assert_eq!(drawn(&bench), before, "{process}: the picture");
+    }
+
+    bench.run("app.process", json!({ "on": true }));
+    bench.run("ink.visible", json!({ "ink": "Magenta", "on": false }));
+    let color = json!({ "ink": "Cyan", "r": 200, "g": 100, "b": 0 });
+    bench.run("ink.color.rgb", color);
+    bench.run("ink.kind", json!({ "ink": "Cyan", "kind": "opaque" }));
+    bench.drain(&stub);
+    let chosen = drawn(&bench);
+    let composed = bench.view().composite_generation;
+    bench.run("app.process", json!({ "on": false }));
+    assert_eq!(drawn(&bench), before, "as the file gives them");
+    assert!(
+        bench.view().composite_generation > composed,
+        "composed again"
+    );
+    bench.run("app.process", json!({ "on": true }));
+    assert_eq!(drawn(&bench), chosen, "the choices hold again");
+    bench.drain(&stub);
+    assert_eq!(stub.calls(), plates, "no plates");
 }
 
 /// The engine, its calls for plates and for composites counted.

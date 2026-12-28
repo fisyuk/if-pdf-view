@@ -1043,6 +1043,29 @@ pub fn comments_pdf() -> Vec<u8> {
     assemble(&objects, "")
 }
 
+/// One page of 100 × 100 points: `catalog` and `page` are more entries of the two dictionaries, and
+/// `objects`, each a dictionary's entries and the bytes of its stream, if it is one, are the
+/// objects from 5 on.
+pub fn page_pdf(
+    catalog: &str,
+    page: &str,
+    content: &str,
+    objects: &[(&str, Option<&[u8]>)],
+) -> Vec<u8> {
+    let mut all = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>").into_bytes(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R {page} >>")
+            .into_bytes(),
+        stream("", content.as_bytes()),
+    ];
+    all.extend(objects.iter().map(|(entries, bytes)| match bytes {
+        Some(bytes) => stream(entries, bytes),
+        None => format!("<< {entries} >>").into_bytes(),
+    }));
+    assemble(&all, "")
+}
+
 /// The side of a square of [`inks_pdf`]: 15 mm in points.
 pub const INKS_SQUARE: f32 = 42.52;
 

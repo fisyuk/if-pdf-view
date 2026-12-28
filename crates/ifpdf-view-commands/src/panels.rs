@@ -188,10 +188,8 @@ fn inks(cx: &PanelView<'_>) -> Content {
         id: crate::INK_ALL.as_str().to_string(),
         settings: json!({}),
     };
-    let process = inks
-        .list()
-        .iter()
-        .filter(|ink| !ink.spot)
+    let (process, spots): (Vec<_>, Vec<_>) = inks.list().iter().partition(|ink| !ink.spot);
+    let colors = (process.into_iter().chain(spots))
         .filter_map(|ink| ink.swatch)
         .take(4)
         .collect();
@@ -205,7 +203,7 @@ fn inks(cx: &PanelView<'_>) -> Content {
                 enabled: true,
             },
             Content::Swatches {
-                colors: process,
+                colors,
                 label: key("inks-all"),
             },
         ],

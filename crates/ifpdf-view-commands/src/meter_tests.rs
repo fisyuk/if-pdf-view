@@ -1602,6 +1602,15 @@ fn the_box_lists_every_ink() {
     assert_eq!(listed(&points_block(&inks, 0, &fewer, None, &[])), 12);
     let every = [Some(reading(1, &[])), Some(reading(1, &[]))];
     assert_eq!(listed(&points_block(&inks, 0, &every, None, &[])), 14);
+    // An ink with a plate that is not listed: in the total, so in a row above 0.0 alone.
+    let beside = |v: u64| {
+        let mut reading = reading(1, &[]);
+        reading.sums.insert("Black".to_string(), v);
+        [Some(reading)]
+    };
+    for (v, rows) in [(1, 15), (0, 14)] {
+        assert_eq!(listed(&points_block(&inks, 0, &beside(v), None, &[])), rows);
+    }
 
     let rect = ifpdf_view_meter::Rect {
         page: 1,
@@ -1612,6 +1621,11 @@ fn the_box_lists_every_ink() {
     };
     let rows = area_block(&inks, unit, None, rect, Some(&reading(1, &[])));
     assert_eq!(listed(&rows), 14);
+    for (v, rows) in [(1, 15), (0, 14)] {
+        let [reading] = beside(v);
+        let area = area_block(&inks, unit, None, rect, reading.as_ref());
+        assert_eq!(listed(&area), rows);
+    }
     let zeros = row_lines(&of_guest(area_block(
         &inks,
         unit,

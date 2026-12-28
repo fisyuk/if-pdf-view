@@ -3063,9 +3063,12 @@ pub struct Values {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inks {
+    /// The listed inks that are shown.
     pub inks: Vec<ShownInk>,
     pub black: bool,
-    /// Every listed ink in print order, shown or hidden, with a plate on the page or not.
+    /// Every listed ink in print order, shown or hidden, used by the page or not. A process ink is
+    /// listed only where the document has it or the person asks for all four, so none is found by
+    /// its place.
     #[serde(default)]
     pub listed: Vec<ListedInk>,
     /// What the inks are printed on.
@@ -3100,8 +3103,8 @@ pub enum SubstrateKind {
     Metallized,
 }
 
-/// A listed ink: its name; whether it has a plate on the page shown; whether its eye is open
-/// (shown); its kind as it applies; its own color (its shade while its kind is Opaque, Technical
+/// A listed ink: its name; whether the page shown uses it, on a hidden layer too; whether its eye
+/// is open (shown); its kind as it applies; its own color (its shade while its kind is Opaque, Technical
 /// or Varnish and it has one, else its screen color; none while not known); and the display color
 /// the person chose for it, none while it shows its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

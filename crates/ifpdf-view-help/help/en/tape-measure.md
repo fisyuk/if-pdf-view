@@ -18,6 +18,8 @@ words: ruler, measure distance, length, angle, dimension, tape, trap width, snap
 5. Drag the line with the right mouse button to move it whole: whichever end has the closer place to snap to brings the line there.
 6. Press {key:Escape} to clear the line.
 
+{diagram:where-an-end-catches}
+
 ## Settings
 
 | Setting | What it does | Range |

@@ -80,7 +80,7 @@ pub use file_info::{Claims, FileInfo, Refused};
 pub use format::{FormatError, FormatFile, FormatInfo, FormatInk, FormatPage, format_hash};
 pub use ifpdf_conform::{Carrier, Claim};
 pub use ifpdf_info as info;
-pub use inks::{Ink, InkKind, PROCESS, definitions_told, inks};
+pub use inks::{DocumentInk, Ink, InkKind, PROCESS, definitions_told, inks};
 pub use intent_profile::{IntentProfile, NotUsed};
 pub use layers::{InkSteps, Layer, Layers, Node, Step};
 pub use made::MadeOf;

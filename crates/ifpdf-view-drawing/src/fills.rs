@@ -419,7 +419,7 @@ mod tests {
     use super::*;
     use crate::dashes;
     use crate::geometry::Painted;
-    use crate::{EngineRender, Kept, LayerChoice, PlatesRequest, Render, Tile};
+    use crate::{Drawn, EngineRender, Kept, LayerChoice, LineWeight, PlatesRequest, Render, Tile};
     use ifpdf_view_document::Document;
 
     const SIDE: u32 = 96;
@@ -629,6 +629,11 @@ mod tests {
 
     /// The page as the window's drawer has it, a page of lines, in one tile.
     fn drawn(pdf: Vec<u8>) -> (Tile, Kept) {
+        drawn_in(pdf, whole(), LineWeight::default())
+    }
+
+    /// The tile `region` of such a page asked alone, its lines at `lines`.
+    fn drawn_in(pdf: Vec<u8>, region: Region, lines: LineWeight) -> (Tile, Kept) {
         let made = ifpdf_view_document::MadeOf {
             id: String::from("test.fills"),
             format: String::from("Fills"),
@@ -638,16 +643,26 @@ mod tests {
             time: std::time::Duration::ZERO,
             lines: true,
         };
-        tile_of(&Document::open_made(pdf, made).expect("the page opens"))
+        let document = Document::open_made(pdf, made).expect("the page opens");
+        tile_in(&document, region, lines)
     }
 
     /// The page of `document` in one tile, one sample to a pixel.
     fn tile_of(document: &Document) -> (Tile, Kept) {
+        tile_in(document, whole(), LineWeight::default())
+    }
+
+    /// The tile `region` of `document` asked alone, its lines at `lines`.
+    fn tile_in(document: &Document, region: Region, lines: LineWeight) -> (Tile, Kept) {
         let kept = Kept::with_cut_pages(document, crate::KEPT_BYTES, crate::CUT_PAGE_BYTES);
         let request = PlatesRequest {
-            region: whole(),
+            region,
             max_k: 1,
             kept: Some(kept.clone()),
+            drawn: Drawn {
+                lines,
+                ..Drawn::default()
+            },
             ..crate::tiles::tests::need(0, 0, 1, 1)
         };
         let drawn = EngineRender.plates(document, &request).expect("the tiles");
@@ -683,7 +698,7 @@ mod tests {
                         (from[0] * way[0] + from[1] * way[1]) / (way[0] * way[0] + way[1] * way[1]);
                     let t = along.clamp(0.0, 1.0);
                     let off = (from[0] - t * way[0]).hypot(from[1] - t * way[1]);
-                    let width = crate::lines::WIDTH;
+                    let width = crate::LineWeight::default().width();
                     (
                         (width / 2.0 + 0.5 - off).clamp(0.0, 1.0),
                         off <= width / 2.0,
@@ -1104,5 +1119,49 @@ mod tests {
 
         let none = told(&format!("{area}/Span /Solid BDC {line}")).expect("no level");
         assert!(none.is_none(), "no level at all");
+    }
+
+    /// a line 8 wide, 3.4 pixels past the border of a tile that is asked alone, without
+    /// a level and in one over an earlier fill. Defects: its body cut at the border, for a raster or
+    /// paths read no farther than the thinnest line needs; the fill's color over its outer part.
+    #[test]
+    fn a_thick_line_over_a_tiles_border() {
+        const WIDE: u32 = 300;
+        let resources = "/Properties << /D0 << /Color [1 0 0] >> /D1 << /Color [0 0 1] >> >>";
+        let tile = |content: &str| {
+            let content = format!("0 g 0 0 {WIDE} {SIDE} re f 0 w 1 j 1 J 0 0 1 RG {content}");
+            let pdf = crate::dashes::pdf([WIDE as usize, SIDE as usize], resources, &content);
+            let region = Region {
+                width: crate::TILE_SIDE,
+                ..whole()
+            };
+            drawn_in(pdf, region, LineWeight::new(8)).0
+        };
+        let line = "259.4 -20 m 259.4 116 l S ";
+        let block = [[200.0, -9.0], [290.0, -9.0], [290.0, 99.0], [200.0, 99.0]];
+        let block = in_level(0, &(subpath(&block) + "f "));
+        let inks = |tile: &Tile, x: u32| -> Vec<(String, u8)> {
+            let at = (48 * tile.region.width + x) as usize;
+            let plates = tile.plates.iter();
+            (plates.map(|plate| (plate.name.clone(), plate.samples[at]))).collect()
+        };
+        for (what, line, under) in [
+            ("no level", line.to_owned(), String::new()),
+            ("over a fill", in_level(1, line), block),
+        ] {
+            // Its inks, of the same line within the tile.
+            let color = inks(&tile(&line.replace("259.4", "100.5")), 100);
+            let tile = tile(&(under.clone() + &line));
+            let shares = &tile.lines.as_ref().expect("a page of lines").share;
+            // It stands on the border of pixels nearest to it, 259.
+            for x in 250..256 {
+                let share = (4.5 - (259.0 - f64::from(x) - 0.5)).clamp(0.0, 1.0);
+                let has_line = share > 0.0;
+                let share = if under.is_empty() { share } else { 1.0 };
+                let found = shares[(48 * tile.region.width + x) as usize];
+                assert_eq!(f64::from(found), share * 255.0, "{what} at {x}");
+                assert_eq!(inks(&tile, x) == color, has_line, "{what} at {x}");
+            }
+        }
     }
 }

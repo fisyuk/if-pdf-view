@@ -122,7 +122,7 @@ impl Lit {
 
 
     pub(crate) fn of(view: &View) -> Lit {
-        let kinds: Vec<(String, InkKind)> = (view.inks.list().iter())
+        let kinds: Vec<(String, InkKind)> = (view.inks.every().iter())
             .map(|ink| {
                 (
                     ink.name.clone(),

@@ -7,6 +7,8 @@ words: overprint, overprinting, trapping, trap, spread, choke, ink overlap, knoc
 
 Marks the places where inks lie over each other, so every overprint and every trap of the page shows at once. Colors mixed of several inks and color images are marked too.
 
+{diagram:overprint-and-trap}
+
 {scene:highlight-overprints}
 
 ## How to use

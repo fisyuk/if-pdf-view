@@ -1,9 +1,9 @@
 //! The smooth lines of a page of lines alone: View draws them itself
-//! from their exact paths, [`WIDTH`] device pixels wide, the engine's one-sample raster giving each
-//! its inks. The plates hold whole inks; the color of a pixel a line covers in
-//! part is mixed with the ground's on the screen, last. The solids and the
-//! letters of View's own drawings are fills beside them: a pixel
-//! has the inks of one line or one fill.
+//! from their exact paths, as wide as their [`LineWeight`] says, the engine's one-sample raster giving
+//! each its inks. The plates hold whole inks; the color of a pixel a line covers
+//! in part is mixed with the ground's on the screen, last. The solids
+//! and the letters of View's own drawings are fills beside them:
+//! a pixel has the inks of one line or one fill.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -14,27 +14,15 @@ use crate::cover::{CHECKER_CELL, CHECKER_DARK, SubstrateKind, checker};
 use crate::fills::{Covered, covered};
 use crate::format::Plane;
 use crate::geometry::Painted;
-use crate::tiles::{Plate, Tile};
+use crate::tiles::{LineWeight, Plate, Tile};
 use crate::wire::{segment, segments};
 use crate::{DrawError, Region};
-
-/// A line's width, device pixels.
-pub const WIDTH: f64 = 1.25;
 
 /// The power the share is raised to on a dark ground, where a line's thin parts look paler.
 pub const DARK_CURVE: f64 = 0.5;
 
 /// A ground whose red, green and blue sum to less is dark.
 const DARK: u32 = 384;
-
-/// How far from a line's path a pixel's middle may lie to have a share of it.
-const REACH: f64 = WIDTH / 2.0 + 0.5;
-
-/// The square of the distance within which a line covers a pixel's middle.
-const BODY: f64 = WIDTH / 2.0 * (WIDTH / 2.0);
-
-/// How far a tile's lines read the raster about it and the paths, pixels.
-pub(crate) const MARGIN: u32 = 2;
 
 /// Within this of the next pixel a coordinate is in it: a line on the border of two pixels falls to
 /// the same one in the two tiles that meet there.
@@ -48,6 +36,34 @@ const NEAR: f64 = 0.1;
 
 /// Squares of distances no further apart than this are of one distance, computed two ways.
 const AS_NEAR: f64 = 1e-6;
+
+impl LineWeight {
+    /// How far from a line's path a pixel's middle may lie to have a share of it.
+    fn reach(self) -> f64 {
+        self.width() / 2.0 + 0.5
+    }
+
+    /// The square of the distance within which a line covers a pixel's middle.
+    fn body(self) -> f64 {
+        self.width() / 2.0 * (self.width() / 2.0)
+    }
+
+    /// How far a tile's lines read the raster about it and the paths, pixels: the reach, the half
+    /// pixel of [`stood`] and the neighbor of [`Raster::inks`].
+    pub(crate) fn margin(self) -> u32 {
+        (self.width() / 2.0).ceil() as u32 + 1
+    }
+
+    /// How far a line's round end reaches past that of the thinnest line, pixels.
+    fn over(self) -> f64 {
+        (self.width() - LineWeight::default().width()) / 2.0
+    }
+
+    /// The share of a pixel whose middle lies this far from a line, by the square of the distance.
+    fn share_of(self, square: f64) -> f64 {
+        (self.reach() - square.sqrt()).clamp(0.0, 1.0)
+    }
+}
 
 /// The smooth lines of a tile. The plates hold a line's whole inks wherever its share
 /// is above 0; the picture mixes its color with the ground's by the share, last.
@@ -80,6 +96,7 @@ pub(crate) struct Told<'a> {
     pub lines: &'a [usize],
     pub objects: &'a [u32],
     pub fills: Option<&'a Covered>,
+    pub weight: LineWeight,
 }
 
 impl Told<'_> {
@@ -89,7 +106,7 @@ impl Told<'_> {
     /// greater share, else the one that covers it, else the greater share.
     fn pixel(&self, at: usize, square: f64, line: u32) -> (f64, Option<usize>) {
         let line = line as usize;
-        let share = share_of(square);
+        let share = self.weight.share_of(square);
         let color = self.lines.get(line).copied();
         let Some((covered, own)) = self.fills.and_then(|fills| {
             let own = fills.own.get(at).copied().flatten()?;
@@ -99,7 +116,7 @@ impl Told<'_> {
         };
         let later = (self.objects.get(line)).is_some_and(|object| *object >= own.object);
         let line_has = share > 0.0
-            && match (square <= BODY, own.middle) {
+            && match (square <= self.weight.body(), own.middle) {
                 (true, true) => later,
                 (true, false) => true,
                 (false, true) => false,
@@ -111,11 +128,6 @@ impl Told<'_> {
         let color = if line_has { color } else { Some(own.color) };
         (share.max(covered), color)
     }
-}
-
-/// The share of a pixel whose middle lies this far from a line, by the square of the distance.
-fn share_of(square: f64) -> f64 {
-    (REACH - square.sqrt()).clamp(0.0, 1.0)
 }
 
 impl Raster<'_> {
@@ -156,21 +168,28 @@ impl Raster<'_> {
     }
 }
 
-/// a level or an upright segment between the middles of the pixels its ends lie in, any
-/// other as it is.
-fn stood([p, q]: [[f64; 2]; 2]) -> [[f64; 2]; 2] {
+/// a level or an upright segment between the middles of the pixels its ends lie in, or at
+/// an even weight between the nearest borders of pixels, so that it has no gray edges; any other as it
+/// is.
+fn stood([p, q]: [[f64; 2]; 2], weight: LineWeight) -> [[f64; 2]; 2] {
     let (dx, dy) = ((p[0] - q[0]).abs(), (p[1] - q[1]).abs());
     if dy <= dx * LEVEL || dx <= dy * LEVEL {
-        [p, q].map(|end| end.map(|v| (v + BORDER).floor() + 0.5))
+        let half = if weight.pixels().is_multiple_of(2) {
+            0.5
+        } else {
+            0.0
+        };
+        [p, q].map(|end| end.map(|v| (v + BORDER + half).floor() + 0.5 - half))
     } else {
         [p, q]
     }
 }
 
 /// The samples of each plane and the share of the pixels of `cell` that the paths `lines`, in paint
-/// order, cover through `matrix`, default user space to the page's raster.
+/// order, cover at `weight` through `matrix`, default user space to the page's raster.
+///
 pub(crate) fn smooth(
-    lines: &[Vec<[f64; 2]>],
+    (lines, weight): (&[Vec<[f64; 2]>], LineWeight),
     matrix: [f64; 6],
     cell: Region,
     raster: Raster<'_>,
@@ -189,13 +208,14 @@ pub(crate) fn smooth(
     };
     let mut own = vec![[0.0f32; 2]; points];
     let mut of = vec![0u32; whole];
+    let (reach, body) = (weight.reach(), weight.body());
     for (line, place) in lines.iter().zip(0u32..) {
         for ends in segments(line, matrix) {
             // Stood in the raster's pixels, not in the cell's: the same in every tile.
-            let ends = stood(ends).map(|[x, y]| [x - origin[0], y - origin[1]]);
-            segment(size, ends, REACH, |at, center, off| {
+            let ends = stood(ends, weight).map(|[x, y]| [x - origin[0], y - origin[1]]);
+            segment(size, ends, reach, |at, center, off| {
                 let square = off[0] * off[0] + off[1] * off[1];
-                if square > REACH * REACH {
+                if square > reach * reach {
                     return;
                 }
                 let Some(nearest) = nearest.get_mut(at) else {
@@ -203,7 +223,7 @@ pub(crate) fn smooth(
                 };
                 // The last painted that covers the pixel's middle, else the nearest: once one covers
                 // it, a nearer one covers it too.
-                if square <= BODY || square < *nearest + as_near {
+                if square <= body || square < *nearest + as_near {
                     if let Some(own) = own.get_mut(at) {
                         *own = [center[0] - off[0], center[1] - off[1]].map(|v| v as f32);
                     } else if let Some(of) = of.get_mut(at) {
@@ -220,7 +240,7 @@ pub(crate) fn smooth(
     for (at, (square, share)) in nearest.iter().zip(&mut shares).enumerate() {
         let (covered, color) = match raster.colors {
             Some(told) => told.pixel(at, *square, of.get(at).copied().unwrap_or(0)),
-            None => (share_of(*square), None),
+            None => (weight.share_of(*square), None),
         };
         let covered = (covered * 255.0).round() as u8;
         if covered == 0 {
@@ -257,11 +277,11 @@ pub(crate) fn smooth(
 }
 
 /// Draws the lines of `painted` into `tiles`, cut out of the `planes` of `region` of the page's
-/// raster, on up to `threads` threads: `matrix` leads from default user space to the raster. A tile
-/// whose paths are refused stays the engine's.
+/// raster, on up to `threads` threads, at `weight`: `matrix` leads from default user space to the
+/// raster. A tile whose paths are refused stays the engine's.
 pub(crate) fn smooth_tiles(
     tiles: &mut [Tile],
-    painted: &Painted,
+    (painted, weight): (&Painted, LineWeight),
     matrix: [f64; 6],
     (region, planes): (Region, &[Plane]),
     threads: usize,
@@ -290,9 +310,10 @@ pub(crate) fn smooth_tiles(
     if !(scale.is_finite() && scale > 0.0) {
         return Ok(());
     }
+    let near = [NEAR / scale, 1.0 / scale, weight.over() / scale];
     let one = |tile: &mut Tile| -> Result<(), DrawError> {
         let cell = tile.region;
-        let margin = f64::from(MARGIN);
+        let margin = f64::from(weight.margin());
         let [left, top] = [f64::from(cell.x) - margin, f64::from(cell.y) - margin];
         let [right, bottom] = [
             f64::from(cell.x + cell.width) + margin,
@@ -312,7 +333,7 @@ pub(crate) fn smooth_tiles(
             ],
             |[x0, y0, x1, y1], [x, y]| [x0.min(*x), y0.min(*y), x1.max(*x), y1.max(*y)],
         );
-        let lines = match painted.middles(area, [NEAR / scale, 1.0 / scale], cancel) {
+        let lines = match painted.middles(area, near, cancel) {
             Ok(lines) => lines,
             Err(DrawError::Canceled) => return Err(DrawError::Canceled),
             Err(_) => return Ok(()),
@@ -327,9 +348,10 @@ pub(crate) fn smooth_tiles(
                 lines: &lines.colors,
                 objects: &lines.objects,
                 fills: fills.as_ref(),
+                weight,
             }),
         };
-        let (inks, share) = smooth(&lines.lines, matrix, cell, raster);
+        let (inks, share) = smooth((&lines.lines, weight), matrix, cell, raster);
         for (plate, samples) in tile.plates.iter_mut().zip(inks) {
             plate.samples = samples;
         }
@@ -587,7 +609,8 @@ mod tests {
             colors: None,
         };
         for (what, line, place) in rows {
-            let (inks, shares) = smooth(std::slice::from_ref(&line), SAME, CELL, raster);
+            let at = |pixels| (std::slice::from_ref(&line), LineWeight::new(pixels));
+            let (inks, shares) = smooth(at(1), SAME, CELL, raster);
             for (at, (share, ink)) in (0..).zip(shares.iter().zip(&inks[0])) {
                 let pixel = [at % 48, at / 48];
                 let ends = place.unwrap_or([line[0], line[line.len() - 1]]);
@@ -600,7 +623,7 @@ mod tests {
                         _ => 0,
                     },
                     None => {
-                        let share = WIDTH / 2.0 + 0.5 - distance(pixel, ends);
+                        let share = 1.25 / 2.0 + 0.5 - distance(pixel, ends);
                         (share.clamp(0.0, 1.0) * 255.0).round() as u8
                     }
                 };
@@ -610,6 +633,20 @@ mod tests {
                     if expected > 0 { 200 } else { 0 },
                     "{what} at {pixel:?}"
                 );
+            }
+            // Across the line, away from its round ends.
+            let level = line[0][1] == line[line.len() - 1][1];
+            for pixels in [2, 3, 8] {
+                if place.is_none() || line.len() < 2 {
+                    continue;
+                }
+                let (_, shares) = smooth(at(pixels), SAME, CELL, raster);
+                let across = (0..48).map(|v| if level { v * 48 + 20 } else { 17 * 48 + v });
+                let across: Vec<u8> = across.map(|at| shares[at]).collect();
+                let full = across.iter().filter(|share| **share == 255).count();
+                assert_eq!(full, pixels as usize, "{what} at {pixels}: {across:?}");
+                let gray = across.iter().any(|share| !matches!(share, 0 | 255));
+                assert!(!gray, "{what} at {pixels}: {across:?}");
             }
         }
     }
@@ -641,13 +678,13 @@ mod tests {
             colors: None,
         };
         let paths = lines.map(|ends| ends.to_vec());
-        let (inks, shares) = smooth(&paths, SAME, CELL, raster);
+        let (inks, shares) = smooth((&paths, LineWeight::default()), SAME, CELL, raster);
         let mut crossed = 0;
         for (at, share) in (0..).zip(&shares) {
             let pixel = [at % 48, at / 48];
             let own = [inks[0][at as usize], inks[1][at as usize]];
             let [earlier, later] = lines.map(|ends| distance(pixel, ends));
-            if later <= WIDTH / 2.0 {
+            if later <= 1.25 / 2.0 {
                 assert_eq!(own, INKS[1], "the later line at {pixel:?}");
                 let [x, y] = foot(pixel, lines[0]).map(|v| v as usize);
                 let there = [planes[0].2[y * 48 + x], planes[1].2[y * 48 + x]];

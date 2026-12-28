@@ -32,6 +32,7 @@ words: loupe, magnifier, zoom lens, reticle, crosshair, chevron, type size, prec
 - With {tool:view.gauge}, {cmd:gauge.snap} does not pull a line off a place the arrows brought it to, and a line the arrows moved across has the ± of a loupe pixel, finer than the view's.
 - With {tool:view.gauge}, while a click would snap a line to an edge, the loupe shows that place, also off a band that is already on the page, and the arrows start from it. Arrows that started there beside the band move only the point, not the band, until you press a mouse button.
 - The loupe is drawn from the same tiles (the squares the page is drawn in) as the document, so it shows what the view shows, sharper.
+- On a DXF drawing the loupe's lines are as many screen pixels thick as the view's, so beside the magnified drawing they look thinner. {tool:view.meter} reads a point as the view shows it, not the loupe: to read close to a line, zoom in.
 - With {tool:view.gauge}, the line of the band is drawn over the reticle you chose; it is open close to the point and breaks where it would cross a number or a unit.
 - Near the largest zoom, the loupe magnifies fewer times.
 - When the window rests, it draws ahead, in its free time, the tiles the loupe will need, outward from the pointer, and gives way at once whenever the view or the loupe needs to draw. {cmd:app.deeper.map} in the {panel:view.debug} drawer turns this off or on.

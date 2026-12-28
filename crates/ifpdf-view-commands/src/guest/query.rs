@@ -305,10 +305,10 @@ fn ways(session: &Session, window: WindowId, microns: u32) -> Option<wire::Ways>
     let view = session.view(window)?;
     let apart = session.apart_by(window, microns)?;
     let ppi = view.ppi();
-    let listed = view.inks();
-    let mut inks: Vec<&str> = (listed.list().iter())
+    let of = view.inks();
+    let mut inks: Vec<&str> = (of.every().iter())
         .map(|ink| ink.name.as_str())
-        .filter(|name| listed.kind(name) != ifpdf_view_drawing::InkKind::Technical)
+        .filter(|name| of.kind(name) != ifpdf_view_drawing::InkKind::Technical)
         .collect();
     inks.sort_unstable();
     inks.dedup();
@@ -523,13 +523,13 @@ fn meter(session: &Session, window: WindowId) -> Option<wire::Meter> {
     })
 }
 
-/// The tables of the print `by`: the common one, and those of the inks listed that print otherwise,
-/// hidden ones too, for the pop-up reads them all.
+/// The tables of the print `by`: the common one, and those of the inks that print otherwise, hidden
+/// ones and those not listed too, for the pop-up reads them all.
 fn meter_print(view: &crate::view::View, by: &ifpdf_view_qc::Flexo) -> wire::MeterPrint {
     let mut made = HashMap::new();
     let mut table = |of| made.entry(of).or_insert_with(|| by.table_by(of)).to_vec();
-    let listed = view.inks().list().iter();
-    let own = listed.map(|ink| (&ink.name, by.of(&ink.name)));
+    let every = view.inks().every().iter();
+    let own = every.map(|ink| (&ink.name, by.of(&ink.name)));
     wire::MeterPrint {
         table: Some(table(Of::Common)),
         inks: own
@@ -554,8 +554,8 @@ fn curve_of(of: Of) -> wire::CurveOf {
     }
 }
 
-/// The inks a window shows, in print order, and every ink listed; `None` with no document. By the
-/// simple reading whatever the mode, as [`listed_inks`]: the interface knows an ink that covers
+/// The listed inks a window shows, in print order, and every ink listed; `None` with no document. By
+/// the simple reading whatever the mode, as [`listed_inks`]: the interface knows an ink that covers
 /// and one that does not.
 pub(crate) fn inks(session: &Session, window: WindowId) -> Option<wire::Inks> {
     let view = session.view(window)?;
@@ -568,6 +568,7 @@ pub(crate) fn inks(session: &Session, window: WindowId) -> Option<wire::Inks> {
     }
     Some(wire::Inks {
         inks: (shown.inks.into_iter())
+            .filter(|ink| view.inks().holds(&ink.name))
             .map(|ink| wire::ShownInk {
                 name: ink.name,
                 color: ink.color,
