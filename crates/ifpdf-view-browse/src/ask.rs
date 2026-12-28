@@ -37,6 +37,10 @@ pub struct ObjectProfile {
 /// or before its reading began.
 pub struct CommentsAsk(pub u64);
 
+/// The answer is an `Option<String>`: why the comments of the page the window shows cannot be drawn;
+/// none where they can, or are not drawn at all.
+pub struct CommentsRefusedAsk(pub u64);
+
 /// The comments of a document, as far as they are read.
 #[derive(Clone, Debug)]
 pub enum CommentsTold {

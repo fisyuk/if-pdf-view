@@ -15,7 +15,9 @@ use ifpdf_view_extension::{
 };
 use serde_json::{Value, json};
 
-use crate::ask::{CommentsAsk, CommentsTold, Date, FileComment, FileComments, FileStatus};
+use crate::ask::{
+    CommentsAsk, CommentsRefusedAsk, CommentsTold, Date, FileComment, FileComments, FileStatus,
+};
 use crate::{TREE_CAP, about, out_of_place, shows};
 
 /// The drawer's id, its extension's too.
@@ -24,8 +26,8 @@ pub const COMMENTS: &str = "view.comments";
 const SHOW: &str = "comments.show";
 /// Shows the run of the list with a comment in it.
 const FROM: &str = "comments.from";
-/// Shows or hides the numbers and the frame on the page.
-const NUMBERS: &str = "comments.numbers";
+/// Shows or hides the comments on the page, their numbers and the frame.
+const ON_PAGE: &str = "comments.on.page";
 /// Gives the comments as data.
 const LIST: &str = "comments.list";
 
@@ -101,10 +103,25 @@ fn told(reach: &mut dyn Reach, window: u64) -> Result<Option<CommentsTold>, Fail
     }
 }
 
-/// Whether the numbers stand on the page: they do until a person hides them.
-fn numbers(reach: &mut dyn Reach) -> Result<bool, Failure> {
+/// Why the comments of the page shown cannot be drawn, if they cannot.
+fn refused(reach: &mut dyn Reach, window: u64) -> Result<Option<String>, Failure> {
+    match reach.ask(Query::Native(Native::new(CommentsRefusedAsk(window))))? {
+        Answer::Native(answer) => (answer.of::<Option<String>>().cloned())
+            .ok_or_else(|| out_of_place(COMMENTS, "refused comments")),
+        _ => Err(out_of_place(COMMENTS, "refused comments")),
+    }
+}
+
+/// Whether the comments, their numbers and the frame stand on the page by the extension's kept
+/// settings: they do until a person hides them. The session draws the comments by it too.
+pub fn comments_on_page(kept: Option<&Value>) -> bool {
+    kept.and_then(|kept| kept.get("on_page")) != Some(&Value::Bool(false))
+}
+
+/// [`comments_on_page`] as it is now.
+fn on_page(reach: &mut dyn Reach) -> Result<bool, Failure> {
     match reach.ask(Query::Settings)? {
-        Answer::Settings(kept) => Ok(kept.get("numbers") != Some(&Value::Bool(false))),
+        Answer::Settings(kept) => Ok(comments_on_page(Some(&kept))),
         _ => Err(out_of_place(COMMENTS, "settings")),
     }
 }
@@ -494,7 +511,7 @@ fn list_output() -> Value {
     comment["attachment"] = text.clone();
     comment["prints"] = json!({
         "type": "boolean",
-        "description": "It is set to print: drawn with the page and counted as ink.",
+        "description": "It is set to print: a RIP that prints annotations prints it.",
     });
     comment["replies"] = list(object(reply, true));
     object(
@@ -573,14 +590,21 @@ impl CommentsDrawer {
             return one("comments-none");
         }
         let mut rows = Vec::new();
-        let on = all > 0 && numbers(reach)?;
+        let on = all > 0 && on_page(reach)?;
         if all > 0 {
             rows.push(Content::Toggle {
-                label: key("comments-numbers"),
+                label: key("comments-on-page"),
                 on,
-                run: run(NUMBERS, json!({ "shown": !on })),
+                run: run(ON_PAGE, json!({ "shown": !on })),
                 enabled: true,
             });
+        }
+        if let Some(reason) = refused(reach, window)? {
+            let reason = vec![("reason", cut_reason(&reason))];
+            rows.push(Content::Note(Text::message(
+                "comments-page-refused",
+                reason,
+            )));
         }
         heads(&comments, &mut rows);
         let shown = shows(reach, COMMENTS, window)?;
@@ -613,7 +637,7 @@ impl CommentsDrawer {
         let Some(CommentsTold::Ready(comments)) = told(reach, window)? else {
             return Ok(Vec::new());
         };
-        if comments.items.is_empty() || !numbers(reach)? {
+        if comments.items.is_empty() || !on_page(reach)? {
             return Ok(Vec::new());
         }
         let Some(shown) = shows(reach, COMMENTS, window)? else {
@@ -670,17 +694,17 @@ impl CommentsDrawer {
                 }
                 Ok(Response::Output(data(told(reach, window)?.as_ref())))
             }
-            NUMBERS => {
-                let shown = match setting(NUMBERS, settings, "shown")? {
+            ON_PAGE => {
+                let shown = match setting(ON_PAGE, settings, "shown")? {
                     Some(Value::Bool(shown)) => shown,
                     Some(_) => {
                         return Err(Failure::new("command.settings")
-                            .arg("id", NUMBERS)
+                            .arg("id", ON_PAGE)
                             .arg("reason", "`shown` is neither true nor false"));
                     }
-                    None => !numbers(reach)?,
+                    None => !on_page(reach)?,
                 };
-                let settings = json!({ "numbers": shown });
+                let settings = json!({ "on_page": shown });
                 match reach.ask(Query::Save { settings })? {
                     Answer::Done => Ok(Response::Output(json!({ "shown": shown }))),
                     _ => Err(out_of_place(COMMENTS, "save")),
@@ -766,7 +790,7 @@ impl Guest for CommentsDrawer {
                 CommandDecl {
                     menu: menu(2),
                     ..command(
-                        NUMBERS,
+                        ON_PAGE,
                         object(shown(json!(["boolean", "null"])), false),
                         object(shown(json!("boolean")), true),
                     )
@@ -776,7 +800,7 @@ impl Guest for CommentsDrawer {
                     ..command(LIST, object(json!({}), false), list_output())
                 },
             ],
-            checked: vec![NUMBERS.to_string()],
+            checked: vec![ON_PAGE.to_string()],
             marks: true,
             panels: vec![PanelDecl {
                 id: COMMENTS.to_string(),
@@ -802,7 +826,7 @@ impl Guest for CommentsDrawer {
             }
             Request::Panel { .. } => Response::Content(None),
             Request::Marks { window } => Response::Marks(self.marks(reach, window)?),
-            Request::Checked { .. } => Response::Checked(numbers(reach)?),
+            Request::Checked { .. } => Response::Checked(on_page(reach)?),
             // Another document, or the same file made anew, whose comments are read anew.
             Request::Opened { window, .. } | Request::Closed { window } => {
                 self.windows.remove(&window);
@@ -838,6 +862,9 @@ mod tests {
                 Query::Native(question) if question.of::<CommentsAsk>().is_some() => {
                     let comments = Some(CommentsTold::Ready(self.comments.clone()));
                     Answer::Native(Native::new(comments))
+                }
+                Query::Native(question) if question.of::<CommentsRefusedAsk>().is_some() => {
+                    Answer::Native(Native::new(None::<String>))
                 }
                 Query::Settings => Answer::Settings(self.kept.clone()),
                 Query::Save { settings } => {
@@ -1013,14 +1040,14 @@ mod tests {
             assert_eq!(refused, Err(Failure::new("comments.number").arg("n", n)));
         }
 
-        ran(&mut guest, &mut told, NUMBERS, json!({}));
+        ran(&mut guest, &mut told, ON_PAGE, json!({}));
         assert_eq!(marks(&mut guest, &mut told), []);
-        ran(&mut guest, &mut told, NUMBERS, json!({ "shown": true }));
+        ran(&mut guest, &mut told, ON_PAGE, json!({ "shown": true }));
         assert_eq!(numbered(&marks(&mut guest, &mut told)), upright);
     }
 
-
-
+    /// the list shows a run at a time, and of a comment as much as
+    /// `TEXT_SHOWN` and `CHOSEN_SHOWN` let; a name stands on one line.
     #[test]
     fn the_list_is_bounded() {
         let (mut guest, mut told) = (CommentsDrawer::new(), view(items(51)));

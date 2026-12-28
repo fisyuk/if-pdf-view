@@ -62,7 +62,7 @@ pub struct LetterFont {
 
 impl Letters {
     /// The text of `page` (numbered as [`crate::EngineRender`] asks the engine) of `document`
-    /// under `layers`, the annotations as the pictures draw them, at most [`LETTER_GLYPHS`]
+    /// under `layers`, without its comments, at most [`LETTER_GLYPHS`]
     /// glyphs, without what the engine finds hidden whole.
     pub fn new(
         document: &Document,
@@ -72,7 +72,7 @@ impl Letters {
     ) -> Result<Letters, DrawError> {
         let found = page_of(document, page)?;
         let mut options = Options::default();
-        options.annotations = AnnotationChoice::Print;
+        options.annotations = AnnotationChoice::WithoutMarkup;
         options.layers = layers.engine();
         options.limits.glyphs = LETTER_GLYPHS;
         options.shown = true;

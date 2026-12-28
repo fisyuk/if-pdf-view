@@ -131,7 +131,7 @@ pub enum Strokes {
 
 impl Painted {
     /// Walks `page` (numbered as [`crate::EngineRender`] asks the engine) of `document` under
-    /// `layers`, the annotations as the pictures draw them. On a page of lines with the levels that tell
+    /// `layers`, without its comments. On a page of lines with the levels that tell
     /// the lines of a hatch, which nobody reads on another.
     pub fn new(
         document: &Document,
@@ -323,7 +323,7 @@ impl Painted {
     ) -> Result<(Painted, Option<[f64; 4]>), DrawError> {
         let found = page_of(document, page)?;
         let mut options = Options::default();
-        options.annotations = AnnotationChoice::Print;
+        options.annotations = AnnotationChoice::WithoutMarkup;
         options.layers = layers.engine();
         options.cancel = cancel.clone();
         options.marked = marked;
@@ -957,7 +957,7 @@ pub(crate) fn flatten([p0, p1, p2, p3]: [[f64; 2]; 4], tolerance: f64, out: &mut
 }
 
 /// The engine's refusal as View's: stopped where `cancel` is set, else its code.
-fn geometry_error(error: ifpdf_geometry::Error, cancel: &Cancel) -> DrawError {
+pub(crate) fn geometry_error(error: ifpdf_geometry::Error, cancel: &Cancel) -> DrawError {
     if canceled(cancel) {
         DrawError::Canceled
     } else {

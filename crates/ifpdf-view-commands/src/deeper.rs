@@ -137,6 +137,11 @@ impl Deeper {
         self.generation
     }
 
+    /// The ppi of the cells wanted.
+    pub(crate) fn ppi(&self) -> Option<u32> {
+        self.need.as_ref().map(|(_, need)| need.ppi)
+    }
+
     /// Its job's result, if one is in flight, is to be thrown away.
     pub(crate) fn stop(&mut self) {
         self.generation += 1;
@@ -623,6 +628,8 @@ impl Session {
             view.around.stop();
             self.stop_jobs(window, Some(Kind::Around));
         }
+        self.stop_comment_layers(window);
+        self.settle_comments(window);
         let Some(view) = self.views.get(&window) else {
             return;
         };
@@ -650,6 +657,7 @@ impl Session {
                     printing: view.printing(),
                     areas: AreaWork::of(view),
                     wire,
+                    comments: Self::comments_over(view, need.ppi, true),
                 };
                 let detail = vec![
                     ("purpose", Value::Code(Purpose::Shown.code())),

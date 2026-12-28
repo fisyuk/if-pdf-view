@@ -148,6 +148,7 @@ fn expected(bench: &Bench, stand: &ViewImage) -> Vec<u8> {
         printing: view.printing(),
         areas: None,
         wire: None,
+        comments: None,
     };
     let render: Arc<dyn Render> = Stub::inks();
     let purpose = Purpose::Shown;

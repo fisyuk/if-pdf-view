@@ -31,6 +31,7 @@ use ifpdf_view_drawing::{
     work::{Budget, Strips, with_call_want, with_strips},
 };
 
+use super::comment_pass::Over;
 use super::geometry::{AreaWork, AreasLaid, Wire};
 use super::timing::{CallLog, FullK, RingLog, Value};
 use super::trial::{Fold, FoldAreas, FoldPlanes, GroundBase};
@@ -54,7 +55,7 @@ use crate::view::{
 
 /// The most tiles a composite job takes while the view has a partial: the
 /// next job chooses again by the need then current.
-const COMPOSITE_BATCH: usize = 32;
+pub(super) const COMPOSITE_BATCH: usize = 32;
 
 /// What a composite job composes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +241,9 @@ pub(super) fn call_log(value: &(dyn std::any::Any + Send)) -> Option<(CallLog, O
     if let Some(ground) = value.downcast_ref::<GroundFetched>() {
         return Some((ground.log.clone(), None));
     }
+    if let Some(comments) = value.downcast_ref::<super::comment_pass::CommentsDone>() {
+        return Some((comments.log.clone(), None));
+    }
     if let Some(deeper) = value.downcast_ref::<super::deeper::DeeperDone>() {
         return Some((deeper.log.clone(), None));
     }
@@ -299,6 +303,36 @@ fn raise_generation(view: &mut View) {
         trial.owns.clear();
         trial.own_folds.clear();
     }
+}
+
+/// Raises the composite generation for some cells of the same inks, whose comments came or went:
+/// their composites, tile pictures and a trial's bases go, and the pictures of the deeper zoom. The
+/// image on the screen stands under them until its next one is made.
+pub(crate) fn raise_cells(view: &mut View, keys: &HashSet<TileKey>) {
+    view.composite_generation += 1;
+    // A cell goes at every k of its tile.
+    let cell = |key: &TileKey| TileKey { k: 0, ..*key };
+    let cells: HashSet<TileKey> = keys.iter().map(cell).collect();
+    let stays = |key: &TileKey| !cells.contains(&cell(key));
+    view.composites.retain(|key, _| stays(key));
+    view.ground.composites.retain(|key, _| stays(key));
+    view.composites_kept.retain_pinned(stays);
+    if let Some(trial) = &mut view.trial {
+        trial.bases.retain(|key, _| stays(key));
+        trial.folds.retain(|key, _| stays(key));
+        trial.owns.retain(|key, _| stays(key));
+        trial.own_folds.retain(|key, _| stays(key));
+    }
+    if let Some(partial) = &mut view.partial {
+        let need = &partial.need;
+        let of = |key: &&TileKey| {
+            (key.page, key.ppi, key.options) == (need.page, need.ppi, need.drawn.options())
+        };
+        for key in keys.iter().filter(of) {
+            partial.pictures.remove(&(key.column, key.row));
+        }
+    }
+    view.deeper.new_inks();
 }
 
 /// The CMYK equivalent of the file information (0–1) in the composite's units (32760 at 100 %).
@@ -903,7 +937,7 @@ impl Session {
         }
         // The deeper zoom's call goes first, one in flight or one that may start now, and nothing
         // else of it is waited for.
-        if self.deeper_goes(window) {
+        if self.deeper_goes(window) || self.comments_go(window) {
             return false;
         }
         let Some(open) = view.document.and_then(|id| self.documents.get(&id)) else {
@@ -1325,7 +1359,10 @@ impl Session {
                 && Self::held_now(view).is_some_and(|held| !held.quick)
                 && Self::whole_held(view)
         };
-        if !(Self::full_flies(view) || whole()) || self.deeper_goes(window) {
+        if !(Self::full_flies(view) || whole())
+            || self.deeper_goes(window)
+            || self.comments_go(window)
+        {
             return false;
         }
         if view.prepare.waits.is_none() {
@@ -1782,6 +1819,7 @@ impl Session {
             }) || !matches!(self.need(*other), Ok(None))
                 || self.picture_comes(*other)
                 || self.deeper_goes(*other)
+                || self.comments_go(*other)
         };
         if self.search_in_flight()
             || self.check_waited()
@@ -2401,6 +2439,12 @@ impl Session {
         };
         let document = open.document.clone();
         let render = Arc::clone(&self.render);
+        let ppi = match (purpose, held) {
+            (Purpose::Ground, _) => view.ground.held.as_ref().map(|ground| ground.ppi),
+            (Purpose::Stand, _) => None,
+            (_, held) => held.map(|held| held.need.ppi),
+        };
+        let comments = Self::comments_over(view, ppi.unwrap_or_else(|| view.ppi()), false);
         let generation = view.composite_generation;
         let trial = if matches!(purpose, Purpose::Shown | Purpose::Ground | Purpose::Stand) {
             0
@@ -2424,6 +2468,7 @@ impl Session {
                 printing: view.printing(),
                 areas: AreaWork::of(view),
                 wire,
+                comments,
             },
             purpose,
             self.timing.on(),
@@ -2628,7 +2673,7 @@ impl Session {
 
     /// The image the held tiles have still to give the window, every cell's tile there: none for
     /// one shown already.
-    fn image_due(view: &View) -> Option<ShownKey> {
+    pub(super) fn image_due(view: &View) -> Option<ShownKey> {
         let held = Self::shown_pass(view)?;
         let key = ShownKey {
             page: held.need.page,
@@ -4254,6 +4299,8 @@ pub(super) struct Shown {
     pub areas: Option<AreaWork>,
     /// The outlines of a window in a mode, laid last.
     pub wire: Option<Arc<Wire>>,
+    /// The page's comments, right over the artwork; none where none is drawn.
+    pub comments: Option<Arc<Over>>,
 }
 
 /// The look of the layout's faults: an overlap in the seam lines' color, a gap in its
@@ -4545,7 +4592,8 @@ pub(super) fn composite_job(
                 filled.map(|filled| (laid, filled))
             })
             .transpose()?;
-        /// A cell's picture, with whether it is whole and at its own tile's k; or its base with what
+        /// A cell's picture, with whether it is whole, at its own tile's k and with the comments it
+        /// is to have; or its base with what
         /// the apply takes.
         enum Made {
             Shown(Composite, bool),
@@ -4600,6 +4648,16 @@ pub(super) fn composite_job(
                             } else {
                                 (Some(compose_tile(render, document, &printed, inks)?), None)
                             };
+                            // The page's comments, right over the artwork; a base keeps them for
+                            // the apply. A composite without a cell's own layer is not its last.
+                            let (comments, settled) = (shown.comments.as_ref())
+                                .map_or((None, true), |over| over.cell(&held.key));
+                            if let Some(composite) = &mut composite
+                                && let Some(comments) = &comments
+                            {
+                                let Region { x, y, width, .. } = tile.region;
+                                comments.lay(tile.region, &mut composite.rgba, (x, y), width);
+                            }
                             // the artwork faded under View's marks,
                             // with or without the outlines; a base keeps it for the apply.
                             let fade = (shown.wire.as_deref()).map(|wire| wire.artwork);
@@ -4680,8 +4738,8 @@ pub(super) fn composite_job(
                             }
                             if let Some(mut composite) = composite {
                                 composite.k = part.k;
-                                let whole =
-                                    (composite.region, composite.k) == (held.region, held.key.k);
+                                let whole = settled
+                                    && (composite.region, composite.k) == (held.region, held.key.k);
                                 out.push(Made::Shown(composite, whole));
                             }
                             if let Some((mut base, planes, levels, grounds)) = kept {
@@ -4690,6 +4748,7 @@ pub(super) fn composite_job(
                                     planes,
                                     levels,
                                     grounds,
+                                    comments,
                                     marked,
                                     areas,
                                     faults,
@@ -4805,6 +4864,9 @@ fn apply_bands(
                         }
                         let of = (&kept.planes, kept.levels.as_ref());
                         made.over(base, of, grounds, band, (origin.0, top), width);
+                        if let Some(comments) = &kept.comments {
+                            comments.lay(region, band, (origin.0, top), width);
+                        }
                         // the order of the composite job, the fading under the marks.
                         if let Some(artwork) = kept.fade {
                             fade_over(region, artwork, band, (origin.0, top), width);

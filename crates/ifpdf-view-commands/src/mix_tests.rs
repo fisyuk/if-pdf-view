@@ -3,8 +3,8 @@
 
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{
-    Drawn, EngineRender, InkKind, Lines, Overlay, PREVIEW_OPTIONS, PlatesRequest, ShownInk,
-    SubstrateKind, picked_tints,
+    CommentLayer, Drawn, EngineRender, InkKind, Lines, Overlay, PREVIEW_OPTIONS, PlatesRequest,
+    ShownInk, SubstrateKind, picked_tints,
 };
 
 use super::*;
@@ -184,7 +184,121 @@ fn the_mix_is_last() {
                 made.over(&base, of, &colors, &mut band, (0, 0), WIDTH);
                 assert_eq!(row(&band), there, "{what}");
             }
+            the_comments_go_with_the_trial(&document, &tile, &shown);
         }
+    }
+}
+
+/// The page's comments over `tile`, one that covers and one that lets the artwork through: a trial's
+/// apply over its base is the composite made after OK, faded the same. Defect: the comments left out
+/// of an apply, or laid once the artwork is faded.
+fn the_comments_go_with_the_trial(document: &Document, tile: &Arc<Tile>, shown: &ShownInks) {
+    const FADE: u8 = 40;
+    let raster = (tile.region.width, tile.region.height);
+    let samples = |cyan: [u8; 4]| Tile {
+        plates: vec![
+            Plate::new(
+                "Cyan",
+                Some([32760, 0, 0, 0]),
+                [255, 128, 255, 255].repeat(8),
+            ),
+            Plate::new("Magenta", Some([0, 32760, 0, 0]), cyan.repeat(8)),
+        ],
+        lines: None,
+        ..(**tile).clone()
+    };
+    let mut covered = samples([255, 200, 0, 0]);
+    let without = samples([0; 4]);
+    covered.plates[0].samples = [0, 128, 255, 255].repeat(8).into();
+    let compose = |tile: &Tile, shown: &ShownInks| {
+        compose_tile(&EngineRender, document, tile, (shown, shown))
+    };
+    let layer = CommentLayer::new(&without, &covered, &[tile.region], raster, compose);
+    let layer = layer.unwrap_or_else(|_| panic!("the layer"));
+    let over = Arc::new(Over::testing(raster, tile.key, layer));
+    let jobs = crate::jobs::Jobs::new(1, None);
+    let made = |purpose, (covering, composed): (&ShownInks, &ShownInks), fold: &[String], over| {
+        let cells = picture_cells(
+            std::slice::from_ref(tile),
+            &Field::page(raster),
+            tile.region,
+        );
+        let part = |cell: &PictureCell| Part {
+            region: cell.region,
+            k: cell.key.k,
+        };
+        let cells: Vec<_> = (cells.into_iter())
+            .map(|cell| (cell.clone(), part(&cell)))
+            .collect();
+        let shown = Shown {
+            covering: covering.clone(),
+            composed: composed.clone(),
+            fold: fold.to_vec(),
+            treatment: None,
+            printing: Vec::new(),
+            areas: None,
+            wire: None,
+            comments: over,
+        };
+        let render: Arc<dyn Render> = Arc::new(EngineRender);
+        let job = composite_job(render, document.clone(), cells, None, shown, purpose, false);
+        let handle = jobs.spawn(job);
+        let start = crate::hang_tests::start();
+        let result = loop {
+            match handle.try_result() {
+                Some(result) => break result,
+                None => start.check("the composites are made"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let value = result.unwrap_or_else(|_| panic!("the composites"));
+        *value.downcast::<Composed>().expect("composites")
+    };
+    let picture = |over| {
+        let made = made(Purpose::Shown, (shown, shown), &[], over);
+        let (composite, whole) = made.composites.into_iter().next().expect("one");
+        assert!(whole, "it is kept across needs");
+        composite.rgba
+    };
+    let mut after = picture(Some(Arc::clone(&over)));
+    let bare = picture(None);
+    let apart = |at: usize| after[at * 4..at * 4 + 3] != bare[at * 4..at * 4 + 3];
+    assert!(apart(0) && apart(1) && !apart(2), "the comments lie there");
+    fade_over(tile.region, FADE, &mut after, (0, 0), WIDTH);
+
+    for tried in ["Cyan", "Black"] {
+        let (base, fold) = trial_split(shown, tried).expect("a split");
+        let mut of = made(
+            Purpose::Base,
+            (shown, &base),
+            &fold,
+            Some(Arc::clone(&over)),
+        );
+        let base = of.bases.pop().expect("a base");
+        let (_, mut kept) = of.folds.pop().expect("its fold");
+        kept.fade = Some(FADE);
+        let colors = fold.iter().map(|name| {
+            let ink = shown.inks.iter().find(|ink| ink.name == *name);
+            let color = ink.and_then(|ink| ink.color).expect("a color");
+            let plate = tile.plates.iter().find(|plate| plate.name == *name);
+            let tints = picked_tints(&EngineRender, document, plate, color);
+            (name.as_str(), tints.expect("the tints"))
+        });
+        let opacities: Vec<_> = (shown.inks.iter())
+            .map(|ink| (ink.name.clone(), ink.opacity))
+            .collect();
+        let mut image = ViewImage::new(1, tile.key.ppi, Field::page(raster), tile.region);
+        let pairs = [(Arc::new(kept), Arc::new(base))];
+        let substrate = &shown.substrate;
+        apply_bands(
+            &mut image,
+            &pairs,
+            colors.collect(),
+            &opacities,
+            substrate,
+            false,
+        );
+        assert_eq!(row(&image.rgba), row(&after), "{tried}");
     }
 }
 

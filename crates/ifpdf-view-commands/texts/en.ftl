@@ -239,8 +239,8 @@ command-comments-show = Next Comment
     .description = Go to the place of the next comment in the file, or of the comment by its number, and choose it in Comments.
 command-comments-from = Show a Comment in the List
     .description = Show the part of the list in Comments that holds the comment by its number.
-command-comments-numbers = Numbers of Comments
-    .description = Show or hide the numbers of the comments on the page and the frame around the chosen one.
+command-comments-on-page = Comments on the Page
+    .description = Show or hide the comments on the page, their numbers and the frame around the chosen one.
 command-comments-list = List Comments
     .description = Give the comments in the file with their places, authors, dates, texts, statuses and replies.
 command-repeat-on = Simulate Seamless Print
@@ -472,17 +472,18 @@ fonts-refused = The fonts could not be read: { $reason }
 fonts-none = No fonts
 fonts-count-one = { $n } font, { $m } not embedded
 fonts-count = { $n } fonts, { $m } not embedded
-comments-numbers = Numbers on the Page
+comments-on-page = Comments on the Page
+comments-page-refused = The comments of this page cannot be drawn: { $reason }
 comments-numbers-cut = Only the first { $n } numbers are on the page.
 comments-reading = Reading comments…
 comments-none = This file has no comments.
 comments-print = { $number ->
-        [one] { $number } of { $all } comments is set to print: it is drawn with the page and counts as ink.
-       *[other] { $number } of { $all } comments are set to print: they are drawn with the page and count as ink.
+        [one] { $number } of { $all } comments is set to print: a RIP that prints annotations prints it. Ink readings here leave comments out.
+       *[other] { $number } of { $all } comments are set to print: a RIP that prints annotations prints them. Ink readings here leave comments out.
     }
 comments-print-all = { $number ->
-        [one] The comment is set to print: it is drawn with the page and counts as ink.
-       *[other] The comments are set to print: they are drawn with the page and count as ink.
+        [one] The comment is set to print: a RIP that prints annotations prints it. Ink readings here leave comments out.
+       *[other] The comments are set to print: a RIP that prints annotations prints them. Ink readings here leave comments out.
     }
 comments-page = p. { $page }
 comments-date = { $year }-{ $month }-{ $day } { $hour }:{ $minute }
@@ -514,6 +515,7 @@ comments-kind-pencil = Pencil
 comments-kind-attachment = Attachment
 comments-kind-sound = Sound
 comments-kind-redaction = Redaction
+comments-kind-projection = Projection
 font-type = Type
 font-embedded-name = Embedded
 font-embedded-no = no
@@ -1713,6 +1715,7 @@ log-row-opening = opening the file
 log-row-info = file information
 log-row-walk = kinds of objects for the color warnings
 log-row-comments = comments of the file
+log-row-comment-layers = comments over the page
 log-row-meter = Inkspector
 log-row-search = Search
 log-row-coverage = Total ink coverage of the page
@@ -2086,7 +2089,7 @@ extension-view-modes-about = Shows the outlines of the page’s objects alone, o
 extension-view-magnifier-about = Zooms the view to an area dragged around, in at a click, out at a right click.
 extension-view-navigator-about = Shows the whole page with the part in the window, to move it and zoom.
 extension-view-document-about = Lists the document’s information and fonts.
-extension-view-comments-about = Lists the comments in the file and shows their numbers on the page.
+extension-view-comments-about = Lists the comments in the file and shows them on the page with their numbers.
 extension-view-dxf = DXF Drawings
 extension-view-dxf-about = Opens DXF drawings at their real size, with their colors and layers.
 

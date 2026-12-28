@@ -1055,7 +1055,7 @@ mod tests {
                 "-",
                 "Page Boxes ·",
                 "Switch Units",
-                "Numbers of Comments ✓",
+                "Comments on the Page ✓",
                 "Next Comment",
                 "-",
                 "Hide Toolbar",
@@ -1275,7 +1275,7 @@ mod tests {
                 "-",
                 "Page Boxes ·",
                 "Switch Units",
-                "Numbers of Comments ✓",
+                "Comments on the Page ✓",
                 "Next Comment",
             ]
         );

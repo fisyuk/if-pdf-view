@@ -13,6 +13,7 @@ use ifpdf_view_browse::{
 use ifpdf_view_document::comments::{
     Comment, CommentDate, CommentKind, Comments, Reply, State, Status,
 };
+use ifpdf_view_drawing::CommentArea;
 
 use super::timing::{CallLog, JobLog};
 use super::{DocumentId, Session, View, WindowId};
@@ -41,6 +42,8 @@ struct Read {
     state: CommentsState,
     /// What the extension is answered, made once.
     told: CommentsTold,
+    /// Where the engine draws the comments of a page, of the pages it was asked of.
+    areas: std::collections::HashMap<usize, CommentArea>,
 }
 
 impl Reading {
@@ -58,6 +61,17 @@ impl Reading {
         }
     }
 
+    /// Where the comments of a page are drawn, if the engine was asked.
+    pub(super) fn area(&self, id: DocumentId, page: usize) -> Option<&CommentArea> {
+        self.read.get(&id)?.areas.get(&page)
+    }
+
+    pub(super) fn set_area(&mut self, id: DocumentId, page: usize, area: CommentArea) {
+        if let Some(read) = self.read.get_mut(&id) {
+            read.areas.insert(page, area);
+        }
+    }
+
     fn set(&mut self, id: DocumentId, state: CommentsState) {
         let told = match &state {
             CommentsState::Reading => CommentsTold::Reading,
@@ -67,7 +81,8 @@ impl Reading {
                 CommentsTold::Failed(reason.map_or_else(String::new, |(_, why)| why.clone()))
             }
         };
-        self.read.insert(id, Read { state, told });
+        let areas = std::collections::HashMap::new();
+        self.read.insert(id, Read { state, told, areas });
     }
 }
 
@@ -281,5 +296,6 @@ fn kind(kind: CommentKind) -> &'static str {
         CommentKind::Attachment => "attachment",
         CommentKind::Sound => "sound",
         CommentKind::Redaction => "redaction",
+        CommentKind::Projection => "projection",
     }
 }

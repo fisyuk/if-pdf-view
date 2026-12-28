@@ -2171,12 +2171,16 @@ fn comments_are_read_of_the_documents_shown() {
     assert_eq!(commented(&bench.session, last), Some(9));
 
     let english = [
-        "is set to print: it is drawn with the page and counts as ink.",
-        "are set to print: they are drawn with the page and count as ink.",
+        "is set to print: a RIP that prints annotations prints it. Ink readings here leave comments \
+         out.",
+        "are set to print: a RIP that prints annotations prints them. Ink readings here leave \
+         comments out.",
     ];
     let russian = [
-        "стоит отметка «Печатать»: оно нарисовано вместе со страницей и входит в замеры красок.",
-        "стоит отметка «Печатать»: они нарисованы вместе со страницей и входят в замеры красок.",
+        "стоит отметка «Печатать»: RIP, который выводит аннотации, выведет и его. В замеры красок \
+         замечания не входят.",
+        "стоит отметка «Печатать»: RIP, который выводит аннотации, выведет и их. В замеры красок \
+         замечания не входят.",
     ];
     for (print, all, en, ru) in [
         (1, 3, ("1 of 3 comments", 0), ("У 1 замечания из 3", 0)),
@@ -3072,6 +3076,8 @@ fn long_lists_are_capped() {
 
 #[path = "break_tests.rs"]
 mod breaks;
+#[path = "comment_pass_tests.rs"]
+mod comment_pass;
 
 #[path = "cache_tests.rs"]
 mod cache;

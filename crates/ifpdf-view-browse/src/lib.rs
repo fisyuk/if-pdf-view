@@ -17,10 +17,10 @@ mod navigator;
 use ifpdf_view_extension::{About, Answer, Failure, Query, Reach, Shows};
 
 pub use ask::{
-    CommentsAsk, CommentsTold, Date, FileComment, FileComments, FileReply, FileStatus, GapsAsk,
-    ObjectProfile, ObjectProfiles, ProfilesAsk,
+    CommentsAsk, CommentsRefusedAsk, CommentsTold, Date, FileComment, FileComments, FileReply,
+    FileStatus, GapsAsk, ObjectProfile, ObjectProfiles, ProfilesAsk,
 };
-pub use comments::{COMMENTS, CommentsDrawer};
+pub use comments::{COMMENTS, CommentsDrawer, comments_on_page};
 pub use document::{DOCUMENT, Document, FONTS, TREE_CAP};
 pub use magnifier::{MAGNIFIER, MAGNIFIER_ICON, Magnifier, NAVIGATE};
 pub use navigator::{NAVIGATOR, Navigator};

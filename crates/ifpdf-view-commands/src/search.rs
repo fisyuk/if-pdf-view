@@ -40,6 +40,7 @@ fn busy(kind: Kind) -> bool {
         | Kind::Apply
         | Kind::Ground
         | Kind::Around
+        | Kind::CommentLayers
         | Kind::Prepare
         | Kind::Deeper
         | Kind::Map

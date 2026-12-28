@@ -39,11 +39,23 @@ pub struct Comments {
     pub items: Vec<Comment>,
     /// The items that could not be read, a comment listed without its text among them.
     pub unread: usize,
+    /// The pages of these items, ascending.
+    pub unread_on: Vec<usize>,
     /// The pages whose comments could not be read: ranges `[first, last]` from 1, ascending and
     /// apart.
     pub unread_pages: Vec<[usize; 2]>,
     /// A limit ended the reading: the file has more.
     pub cut: bool,
+}
+
+/// What the reader knows of the comments of one page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OnPage {
+    None,
+    /// The places of all of them, as [`Comment::place`].
+    Places(Vec<[f64; 4]>),
+    /// Some could not be read, or a limit ended the reading: there may be more.
+    NotWhole,
 }
 
 /// A comment: the head of a thread, with the members of its group.
@@ -83,7 +95,7 @@ pub struct Reply {
     pub object: Option<[u32; 2]>,
 }
 
-/// The markup annotations of ISO 32000-1, Table 169.
+/// The markup annotations of ISO 32000-2, Table 171.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommentKind {
     Note,
@@ -103,6 +115,7 @@ pub enum CommentKind {
     Attachment,
     Sound,
     Redaction,
+    Projection,
 }
 
 impl CommentKind {
@@ -125,6 +138,7 @@ impl CommentKind {
             b"FileAttachment" => CommentKind::Attachment,
             b"Sound" => CommentKind::Sound,
             b"Redact" => CommentKind::Redaction,
+            b"Projection" => CommentKind::Projection,
             _ => return None,
         })
     }
@@ -180,7 +194,11 @@ pub fn read(document: &Document, cancel: &Cancel) -> Result<Comments, Stopped> {
         let reading = Reading { pdf, cancel };
         match reading.annots(&page) {
             Ok(Some(annots)) => {
+                let unread = comments.unread;
                 reading.page(&page, &annots, &mut comments, &mut budget)?;
+                if comments.unread > unread {
+                    comments.unread_on.push(number);
+                }
             }
             Ok(None) => {}
             Err(Unread) => comments.page_unread(number),
@@ -201,6 +219,28 @@ fn go_on(cancel: &Cancel) -> Result<(), Stopped> {
 }
 
 impl Comments {
+    /// The comments of `page`, from 1.
+    pub fn on_page(&self, page: usize) -> OnPage {
+        let last = self.items.last().map_or(1, |comment| comment.page);
+        let unread = |range: &[usize; 2]| (range[0]..=range[1]).contains(&page);
+        if (self.cut && page >= last)
+            || self.unread_on.binary_search(&page).is_ok()
+            || self.unread_pages.iter().any(unread)
+        {
+            return OnPage::NotWhole;
+        }
+        let from = self.items.partition_point(|comment| comment.page < page);
+        let of_page = self.items.iter().skip(from);
+        let places: Vec<_> = (of_page.take_while(|comment| comment.page == page))
+            .map(|comment| comment.place)
+            .collect();
+        if places.is_empty() {
+            OnPage::None
+        } else {
+            OnPage::Places(places)
+        }
+    }
+
     fn page_unread(&mut self, number: usize) {
         match self.unread_pages.last_mut() {
             Some([_, last]) if *last + 1 == number => *last = number,
@@ -879,8 +919,8 @@ mod tests {
     use ifpdf_host::Cancel;
 
     use super::{
-        COMMENTS, CommentDate, CommentKind, Comments, NAME, State, Status, Stopped, TEXT, TEXTS,
-        read,
+        COMMENTS, CommentDate, CommentKind, Comments, NAME, OnPage, State, Status, Stopped, TEXT,
+        TEXTS, read,
     };
     use crate::Document;
     use crate::testing::{assemble, comments_pdf};
@@ -996,6 +1036,20 @@ mod tests {
         assert_eq!(comments.unread, 1);
         assert_eq!(comments.unread_pages, [[3, 3]]);
         assert!(!comments.cut);
+        let unread = comments.unread_on.clone();
+        assert_eq!(unread.len(), 1);
+        for page in 1..=4 {
+            let listed: Vec<_> = (comments.items.iter())
+                .filter(|comment| comment.page == page)
+                .map(|comment| comment.place)
+                .collect();
+            let wanted = match listed.is_empty() {
+                _ if page == 3 || unread.contains(&page) => OnPage::NotWhole,
+                true => OnPage::None,
+                false => OnPage::Places(listed),
+            };
+            assert_eq!(comments.on_page(page), wanted, "page {page}");
+        }
 
         let replies: Vec<Vec<_>> = (comments.items.iter())
             .map(|c| {

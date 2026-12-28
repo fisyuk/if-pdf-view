@@ -109,8 +109,8 @@
 //!    anything else on it nothing is shown. On a page with one, every stroke and every fill but the
 //!    ground stands in such a level, those of hidden layers too, and it is the innermost level round
 //!    the object: the `/OC` of a layer goes outside it. The content of a form XObject and the
-//!    appearance of an annotation count as the page's; a level round the `Do` of a form holds for what
-//!    the form paints in no level of its own. Two things that paint nothing are passed over, invisible
+//!    appearance of an annotation that is no comment count as the page's; a level round the `Do` of a
+//!    form holds for what the form paints in no level of its own. Two things that paint nothing are passed over, invisible
 //!    text and a `Separation` `None`, and no others: a `DeviceN` of `None` alone and what a clip leaves
 //!    nothing of are judged as what paints.
 //! 2. **The ground** is the first object of the page, a path filled and not stroked, in no such level

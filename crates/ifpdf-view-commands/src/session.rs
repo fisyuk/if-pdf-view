@@ -89,6 +89,8 @@ pub(crate) mod breaks;
 pub(crate) mod catch;
 #[path = "changed.rs"]
 pub(crate) mod changed;
+#[path = "comment_pass.rs"]
+pub(crate) mod comment_pass;
 #[path = "comments.rs"]
 pub(crate) mod comments;
 #[cfg(test)]
@@ -535,6 +537,9 @@ enum Kind {
     /// A job of the deeper zoom, its tiles or their composites, under its own generation.
     ///
     Deeper,
+    /// A call for the layers of the page's comments and their making, under the view's own number
+    /// ([`comment_pass`]).
+    CommentLayers,
     /// A map call at rest, one in the session, under the view's map generation.
     ///
     Map,
@@ -771,6 +776,8 @@ pub struct Session {
     ground: bool,
     /// The limit of each document's kept store and of their sum.
     kept_limit: u64,
+    /// Over these bytes a view's layers of comments of no cell it shows go ([`comment_pass`]).
+    comment_layer_bytes: u64,
     /// The windows by when they were last in front, the front one last.
     front: Vec<WindowId>,
     /// The memory pressure last reported.
@@ -960,6 +967,7 @@ impl Session {
             strips: ifpdf_view_drawing::work::STRIPS,
             ground: true,
             kept_limit: kept_limit(),
+            comment_layer_bytes: comment_pass::COMMENT_LAYER_BYTES,
             front: Vec::new(),
             pressure: Pressure::Normal,
             timing: Timing::new(),
@@ -1735,6 +1743,7 @@ impl Session {
                     let pinned = &view.composites;
                     view.composites_kept
                         .retain_pinned(|key| pinned.contains_key(key));
+                    Self::drop_far_comments(view);
                 }
                 let dropped = self.cache.trim_later();
                 let off = dropped.len() > FREED_AT_ONCE;
@@ -2787,6 +2796,7 @@ impl Session {
         }
         view.coming = Coming::Nothing;
         view.around.stop();
+        view.comment_layers.stop();
         view.prepare.stop();
         view.map.stop();
         view.deeper.stop();
@@ -3173,6 +3183,9 @@ impl Session {
                 Kind::Around => self.apply_around(job.window, job.generation, result),
                 Kind::Prepare => self.apply_prepare(job.window, job.generation, result),
                 Kind::Deeper => self.apply_deeper(job.window, job.generation, result),
+                Kind::CommentLayers => {
+                    self.apply_comment_layers(job.window, job.generation, result)
+                }
                 Kind::Map => self.apply_map(job.window, job.generation, result),
                 Kind::Search => self.apply_search(job.window, job.generation, result),
                 Kind::Coverage => self.apply_check(job.generation, result),
@@ -3276,6 +3289,7 @@ impl Session {
             Kind::Around => view.around.generation,
             Kind::Prepare => view.prepare.generation,
             Kind::Deeper => view.deeper.generation(),
+            Kind::CommentLayers => view.comment_layers.generation,
             Kind::Map => view.map.generation,
             Kind::Search => view.search.generation,
             Kind::Frame => view.held_frame.generation,
@@ -4071,6 +4085,7 @@ impl Session {
                     ..held_frame::FrameHeld::default()
                 },
                 deeper: deeper::Deeper::after(&view.deeper),
+                comment_layers: comment_pass::CommentLayers::after(&view.comment_layers),
                 map: crate::map::MapState {
                     generation: view.map.generation + 1,
                     ..crate::map::MapState::default()
@@ -4176,6 +4191,10 @@ impl Session {
             }
         };
         let Some(ask) = ask else {
+            // The page's comments, before all that is drawn ahead.
+            if self.start_comment_layers(window, jobs) {
+                return true;
+            }
             // Work at rest: the ring's next call. The sharp pass is asked now if a plan
             // with nothing to draw held it back, or if the rest came since the need was asked: no
             // later wake would ask it.
@@ -4209,6 +4228,7 @@ impl Session {
             self.stop_jobs(window, Some(Kind::Around));
         }
         self.stop_maps();
+        self.stop_comment_layers(window);
         self.stop_deeper(window);
         let Some(view) = self.views.get_mut(&window) else {
             return false;
@@ -4350,6 +4370,7 @@ impl Session {
     fn schedule_of(&mut self, windows: &[WindowId], jobs: &Jobs) -> bool {
         let mut changed = false;
         for &window in windows {
+            self.settle_comments(window);
             changed |= self.ask(window, jobs);
         }
         for &window in windows {
@@ -4374,6 +4395,7 @@ impl Session {
                 && view.composing.is_none()
                 && view.ground.in_flight.is_none()
                 && !view.around.in_flight
+                && !view.comment_layers.in_flight
                 && !view.held_back
             {
                 view.state = DrawState::Idle;
@@ -4384,6 +4406,7 @@ impl Session {
             // The work at rest again: the poll that showed the full picture starts it, with no
             // event after it.
             if matches!(self.need(window), Ok(None)) {
+                self.start_comment_layers(window, jobs);
                 self.start_around(window, jobs);
                 self.start_map(window, jobs);
                 // The rest may have come since: what it lets the view ask is asked in this poll.
@@ -4576,10 +4599,12 @@ impl Session {
         view.ground.image = None;
         view.ground.bridged = false;
         stop_ground(view);
+        view.comment_layers.stop();
         resume(view);
         self.stop_jobs(window, Some(Kind::Plates));
         self.stop_jobs(window, Some(Kind::Ground));
         self.stop_jobs(window, Some(Kind::Composite));
+        self.stop_jobs(window, Some(Kind::CommentLayers));
     }
 
     /// Stops the jobs of a window, of one kind or of all.

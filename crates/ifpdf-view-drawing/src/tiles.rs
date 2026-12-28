@@ -146,6 +146,9 @@ pub struct Drawn {
     /// Transparency off, overprint as it is: tells whether transparency mixes a point's numbers.
     /// Never set for a picture.
     pub opaque: bool,
+    /// The page with its comments, as a screen shows them: for the layers of the comments alone
+    /// ([`crate::CommentLayer`]), never for a picture or a reading.
+    pub comments: bool,
     /// Read on a page of lines alone; the default on any other.
     pub lines: LineWeight,
 }
@@ -153,16 +156,17 @@ pub struct Drawn {
 impl Drawn {
     /// The value of [`TileKey::options`]: by default that of the layers
     /// ([`LayerChoice::options`]), so every tile kept on disk stays good. Each of
-    /// [`ImageFilter::Off`], [`ObjectProfiles::Ignored`] and `opaque`, in this order, makes of it
-    /// the first 8 bytes, big-endian, of SHA-256 over that value as 8 bytes big-endian, then its
-    /// letter: `I`, `P`, `O`. Last, a weight of lines that is not the default adds `W` and its
+    /// [`ImageFilter::Off`], [`ObjectProfiles::Ignored`], `opaque` and `comments`, in this order,
+    /// makes of it the first 8 bytes, big-endian, of SHA-256 over that value as 8 bytes big-endian,
+    /// then its letter: `I`, `P`, `O`, `C`. Last, a weight of lines that is not the default adds `W` and its
     /// number as a byte in the same way. Stable across processes.
     pub fn options(&self) -> u64 {
         let weight = [b'W', self.lines.0];
-        let letters: [(bool, &[u8]); 4] = [
+        let letters: [(bool, &[u8]); 5] = [
             (self.images == ImageFilter::Off, b"I"),
             (self.profiles == ObjectProfiles::Ignored, b"P"),
             (self.opaque, b"O"),
+            (self.comments, b"C"),
             (self.lines != LineWeight::default(), &weight),
         ];
         (letters.into_iter().filter(|(set, _)| *set)).fold(
@@ -2273,21 +2277,23 @@ pub(crate) mod tests {
         // the filter of images in the key. The default keeps every tile on
         // disk; `Off` is a key of its own over the file's layers and over `Absent`.
         // so are the profiles ignored, and transparency off beside them.
-        // so is each weight of lines over any of them.
+        // so is each weight of lines over any of them. so is the page with its comments.
         assert_eq!(Drawn::default().options(), PREVIEW_OPTIONS);
         for layers in [LayerChoice::Document, LayerChoice::Absent] {
             let (mut seen, mut thick) = (Vec::new(), Vec::new());
             for images in [ImageFilter::Document, ImageFilter::Off] {
-                for (profiles, opaque) in [
-                    (ObjectProfiles::Used, false),
-                    (ObjectProfiles::Ignored, false),
-                    (ObjectProfiles::Ignored, true),
+                for (profiles, opaque, comments) in [
+                    (ObjectProfiles::Used, false, false),
+                    (ObjectProfiles::Ignored, false, false),
+                    (ObjectProfiles::Ignored, true, false),
+                    (ObjectProfiles::Used, false, true),
                 ] {
                     let drawn = |pixels| Drawn {
                         layers: layers.clone(),
                         images,
                         profiles,
                         opaque,
+                        comments,
                         lines: LineWeight::new(pixels),
                     };
                     seen.push(drawn(1).options());
@@ -2300,11 +2306,11 @@ pub(crate) mod tests {
             let mut off = layers.options().to_be_bytes().to_vec();
             off.push(b'I');
             let off = ifpdf_view_document::sha256(&off);
-            assert_eq!(seen[3].to_be_bytes(), off[..8]);
+            assert_eq!(seen[4].to_be_bytes(), off[..8]);
             seen.extend(thick);
             seen.sort_unstable();
             seen.dedup();
-            assert_eq!(seen.len(), 18, "{layers:?}: a key for each");
+            assert_eq!(seen.len(), 24, "{layers:?}: a key for each");
         }
     }
 

@@ -58,16 +58,17 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ifpdf_host::Cancel;
-use ifpdf_model::BoxKind;
+use ifpdf_model::{AnnotationChoice, BoxKind};
 use ifpdf_preview::{PreviewOptions, Show};
 use ifpdf_render::{
     ColorLimits, KeptDocument, KeptStats, Limits, Options, Plane, Plates, Profiles, Window,
 };
-use ifpdf_view_document::comments::{self, Comments, Stopped};
+use ifpdf_view_document::comments::{Comments, Stopped};
 use ifpdf_view_document::{ColorWalk, Document, FileInfo, WalkEnd, WalkStop};
 
 mod areas;
 mod colors;
+mod comments;
 mod compose;
 mod cover;
 mod cut;
@@ -99,6 +100,7 @@ pub mod work;
 
 pub use areas::{AreaCell, AreaPlanes, Areas, area_layer, area_over, area_planes};
 pub use colors::{Conversion, OwnColor, PictureProfile, picked_tints, prepare, simulation_sha256};
+pub use comments::{CommentArea, CommentLayer, MARGIN, comment_regions};
 pub use compose::{
     Beneath, Composite, Look, OVER, ShownInk, ShownInks, ViewImage, apply_trial, black, fade_over,
     mark_over, on_substrate, outline_over, trial_split,
@@ -110,6 +112,7 @@ pub use cover::{
 pub use cut::{CUT_NEAR, Class, Cut, CutEdge, CutFace, CutPlace, Mask};
 pub use field::{Field, Repeat, Run};
 pub use finer::{FINER_BYTES, FINER_RATIO, Finer, finer};
+use geometry::geometry_error;
 pub use geometry::{InkRing, LayerPlace, Painted, PaintedEdge, Strokes};
 pub use letters::{LETTER_GLYPHS, LetterFont, LetterRun, Letters};
 pub use light::{
@@ -512,7 +515,17 @@ pub trait Render: Send + Sync {
     }
     /// The comments of the file, by default the Document crate's reader, which a set `cancel` ends.
     fn comments(&self, document: &Document, cancel: &Cancel) -> Result<Comments, Stopped> {
-        comments::read(document, cancel)
+        ifpdf_view_document::comments::read(document, cancel)
+    }
+    /// Where the page with its comments differs from the page without them, which a set `cancel` ends;
+    /// by default nowhere.
+    fn comment_area(
+        &self,
+        _document: &Document,
+        _page: usize,
+        _cancel: &Cancel,
+    ) -> Result<CommentArea, DrawError> {
+        Ok(CommentArea::default())
     }
 }
 
@@ -837,6 +850,25 @@ impl Render for EngineRender {
         }
         Ok((geometry.width, geometry.height))
     }
+
+    fn comment_area(
+        &self,
+        document: &Document,
+        page: usize,
+        cancel: &Cancel,
+    ) -> Result<CommentArea, DrawError> {
+        let Some(engine) = document.engine() else {
+            return Ok(CommentArea::default());
+        };
+        let page = page_of(document, page)?;
+        let mut options = ifpdf_geometry::Options::default();
+        options.cancel = cancel.clone();
+        let area = ifpdf_geometry::markup_on_screen(engine, &page, &options);
+        Ok(match area.map_err(|error| geometry_error(error, cancel))? {
+            ifpdf_geometry::MarkupArea::Boxes(boxes) => CommentArea::Boxes(boxes),
+            _ => CommentArea::Page,
+        })
+    }
 }
 
 /// A plates call's failure, the spot ceiling's refusal apart.
@@ -1108,7 +1140,7 @@ impl EngineRender {
             None => None,
         };
         if let Some(painted) = painted
-            && let Ok(matrix) = self.raster_matrix(document, request, raster)
+            && let Ok(matrix) = self.raster_matrix(document, request.page, request.ppi, raster)
         {
             let drawn = (region, planes.as_slice());
             lines::smooth_tiles(
@@ -1128,12 +1160,13 @@ impl EngineRender {
     fn raster_matrix(
         &self,
         document: &Document,
-        request: &PlatesRequest,
+        page: usize,
+        ppi: u32,
         raster: (u32, u32),
     ) -> Result<[f64; 6], DrawError> {
-        let scale = f64::from(request.ppi) / 72.0;
-        let device = engine_boxes(document, request.page)?.device;
-        let [_, height] = self.size(document, request.page)?;
+        let scale = f64::from(ppi) / 72.0;
+        let device = engine_boxes(document, page)?.device;
+        let [_, height] = self.size(document, page)?;
         let [a, b, c, d, e, f] = device.map(|value| value * scale);
         let rounding = f64::from(raster.1) - height * scale;
         Ok([a, b, c, d, e, f + rounding])
@@ -1259,6 +1292,9 @@ fn request_options(
         ObjectProfiles::Ignored => ifpdf_render::IccCmyk::Device,
     };
     options.render.keys.force.opaque = request.drawn.opaque;
+    if request.drawn.comments {
+        options.render.annotations = AnnotationChoice::MarkupOnScreen;
+    }
     if let Some(spots) = request.spots {
         options.render.color.spots = spots;
     }
@@ -1306,10 +1342,12 @@ fn preview_error(error: ifpdf_render::Error) -> DrawError {
     refused("draw.link", message.strip_prefix(": ").unwrap_or(message))
 }
 
-/// The options that fix a page's raster: `ppi`, its limits and the crop box. A picture's
-/// options add to these only what changes no geometry.
+/// The options that fix a page's raster: `ppi`, its limits and the crop box, and the page's
+/// comments left out, as every reading leaves them. A
+/// picture's options add to these only what changes no geometry.
 fn box_options(ppi: u32) -> Options {
     let mut options = Options::new(ppi);
+    options.annotations = AnnotationChoice::WithoutMarkup;
     options.resolution = None;
     options.page_box = BoxKind::Crop;
     options

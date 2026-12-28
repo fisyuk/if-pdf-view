@@ -1173,6 +1173,96 @@ pub fn comments_pdf() -> Vec<u8> {
     assemble(&objects, "")
 }
 
+/// The crop box of [`commented_pdf`]'s pages, off the origin: left, bottom, right, top.
+pub const COMMENTED_CROP: [f32; 4] = [20.0, 30.0, 260.0, 210.0];
+
+/// Two pages at `/Rotate` `rotate`, cropped to [`COMMENTED_CROP`], of artwork in process inks, the
+/// spot ink "Spot", text and an RGB image, none of it transparent, and their comments, which
+/// `comments` alone keeps. Page 1: a rectangle that prints and has no appearance, over the edge of
+/// the Cyan field; a text for the screen alone, on opaque white over the spot field; a link with a
+/// border, no comment. Page 2: a highlight in Multiply over text, and a stamp of an ink of its own,
+/// "Stamp", with its text, its frame and its RGB image, over the edge of the tint.
+pub fn commented_pdf(rotate: u16, comments: bool) -> Vec<u8> {
+    let [left, bottom, right, top] = COMMENTED_CROP;
+    let page = |content: usize, annots: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 240] \
+             /CropBox [{left} {bottom} {right} {top}] /Rotate {rotate} /Resources << /Font << \
+             /F 7 0 R >> /ColorSpace << /S {} >> /XObject << /Im 8 0 R >> >> \
+             /Contents {content} 0 R /Annots [{annots}] >>",
+            separation("Spot", [0.0, 0.9, 0.7, 0.0]),
+        )
+        .into_bytes()
+    };
+    let shown = |refs: &'static str| if comments { refs } else { "" };
+    let image = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB \
+                 /BitsPerComponent 8";
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        page(5, &format!("9 0 R {}", shown("10 0 R 11 0 R"))),
+        page(6, shown("12 0 R 13 0 R")),
+        stream(
+            "",
+            b"1 0 0 0 k 40 50 80 60 re f /S cs 0.8 scn 140 50 90 60 re f \
+              q 40 0 0 40 40 140 cm /Im Do Q \
+              0 0 0 1 k BT /F 24 Tf 100 150 Td (Artwork) Tj ET",
+        ),
+        stream(
+            "",
+            b"0.4 0.5 0.5 0.2 k 140 50 90 60 re f 0 0 0 1 k \
+              BT /F 24 Tf 40 160 Td (Highlighted) Tj ET",
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        stream(
+            image,
+            &[200, 40, 40, 40, 200, 40, 40, 40, 200, 230, 230, 20],
+        ),
+        b"<< /Type /Annot /Subtype /Link /Rect [180 140 240 190] /F 4 /Border [0 0 2] \
+          /C [0 0 1] >>"
+            .to_vec(),
+    ];
+    if comments {
+        let stamp = format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 80 40] /Resources << /Font << /B 16 0 R >> \
+             /ColorSpace << /T {} >> /XObject << /Im 17 0 R >> >>",
+            separation("Stamp", [0.0, 1.0, 0.0, 0.0]),
+        );
+        objects.extend([
+            b"<< /Type /Annot /Subtype /Square /Rect [90 70 150 130] /F 4 /C [1 0 0] \
+              /BS << /W 3 >> /T (Anna) /Contents (Move this) >>"
+                .to_vec(),
+            b"<< /Type /Annot /Subtype /FreeText /Rect [160 60 220 90] /DA (0 g /F 10 Tf) \
+              /T (Boris) /Contents (Wrong red) /AP << /N 14 0 R >> >>"
+                .to_vec(),
+            b"<< /Type /Annot /Subtype /Highlight /Rect [38 154 164 186] /F 4 /C [1 1 0] \
+              /QuadPoints [38 186 164 186 38 154 164 154] /AP << /N 15 0 R >> >>"
+                .to_vec(),
+            b"<< /Type /Annot /Subtype /Stamp /Rect [100 80 180 120] /F 4 /Subj (Approved) \
+              /AP << /N 18 0 R >> >>"
+                .to_vec(),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 60 30] /Resources << /Font << \
+                 /F 7 0 R >> >>",
+                b"0 0 0 0 k 0 0 60 30 re f 0 0 0 1 k BT /F 10 Tf 4 10 Td (Wrong red) Tj ET",
+            ),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 126 32] /Group << /S /Transparency >> \
+                 /Resources << /ExtGState << /G << /BM /Multiply >> >> >>",
+                b"/G gs 0 0 1 0 k 0 0 126 32 re f",
+            ),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold >>".to_vec(),
+            stream(image, &[10, 90, 160, 160, 90, 10, 90, 160, 10, 10, 160, 90]),
+            stream(
+                &stamp,
+                b"/T cs 1 scn /T CS 1 SCN 3 w 2 2 76 36 re S BT /B 14 Tf 24 14 Td (OK) Tj ET \
+                  q 12 0 0 12 6 14 cm /Im Do Q",
+            ),
+        ]);
+    }
+    assemble(&objects, "")
+}
+
 /// One page of 100 × 100 points: `catalog` and `page` are more entries of the two dictionaries, and
 /// `objects`, each a dictionary's entries and the bytes of its stream, if it is one, are the
 /// objects from 5 on.

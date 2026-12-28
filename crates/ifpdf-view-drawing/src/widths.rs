@@ -83,7 +83,7 @@ fn strokes(
     let page = page_of(document, page)?;
     let engine = engine_of(document)?;
     let options = Options {
-        annotations: AnnotationChoice::Print,
+        annotations: AnnotationChoice::WithoutMarkup,
         ..Options::default()
     };
     let mut interpreter = Interpreter::with_layers(engine, engine.layers_ignored(), options);

@@ -14,6 +14,7 @@ use ifpdf_view_drawing::{
     fade_over,
 };
 
+use super::comment_pass::FoldComments;
 use super::schedule::Parts;
 use super::{Kind, Session, WindowId};
 use crate::inks::DisplayColor;
@@ -65,6 +66,8 @@ pub(crate) struct Fold {
     pub levels: Option<TrialLevels>,
     /// The bases of the ground of a tile with lines, in the order of `Tile::grounds`.
     pub grounds: Vec<GroundBase>,
+    /// The layers of the page's comments over it.
+    pub comments: Option<FoldComments>,
     pub marked: Option<(Vec<u8>, Look)>,
     pub areas: Option<FoldAreas>,
     /// The mask of the layout's faults and their look, where the tile has any.

@@ -54,6 +54,9 @@ impl View {
             let one: &Arc<Composite> = one;
             sum.add(one, one.rgba.len());
         }
+        for one in self.comment_layers.layers() {
+            sum.add(one, usize::try_from(one.bytes()).unwrap_or(usize::MAX));
+        }
         // A trial's bases are in words, two bytes each.
         for one in (self.trial.iter()).flat_map(|t| t.bases.values().chain(t.owns.values())) {
             sum.add(one, size_of_val(one.rgba.as_slice()));

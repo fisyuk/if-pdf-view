@@ -21,7 +21,7 @@ use ifpdf_content::{
 use ifpdf_host::Cancel;
 use ifpdf_image::JpxColor;
 use ifpdf_model::filter::Work;
-use ifpdf_model::{ObjId, Object};
+use ifpdf_model::{AnnotationChoice, ObjId, Object};
 
 use crate::info::{InkKind, Pages, Role};
 use crate::print_colors::converted;
@@ -499,8 +499,11 @@ impl ColorWalk {
         let layers = (self.engine.layers()).unwrap_or_else(|_| self.engine.layers_absent());
         let work = || {
             let whole = Whole(stop);
-            let mut interpreter =
-                Interpreter::with_layers(&self.engine, layers.clone(), Options::default());
+            let options = Options {
+                annotations: AnnotationChoice::WithoutMarkup,
+                ..Options::default()
+            };
+            let mut interpreter = Interpreter::with_layers(&self.engine, layers.clone(), options);
             interpreter.set_gs_reading(true);
             while let Some(begun) = stop.begin(pages) {
                 interpreter.set_cancel(begun.cancel.clone());

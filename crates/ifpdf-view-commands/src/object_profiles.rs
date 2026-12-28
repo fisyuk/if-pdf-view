@@ -270,6 +270,7 @@ impl Known {
                         images,
                         profiles,
                         opaque: false,
+                        comments: false,
                         lines,
                     };
                     for (page, notes) in cache.drawn_notes(document, &drawn) {

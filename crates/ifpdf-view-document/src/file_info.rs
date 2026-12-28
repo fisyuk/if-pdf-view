@@ -6,6 +6,7 @@
 use ifpdf_conform::{Claim, RuleSet};
 use ifpdf_host::Cancel;
 use ifpdf_info as info;
+use ifpdf_model::AnnotationChoice;
 
 use crate::{Document, DocumentInk, FormatInfo, Kind, Layers, Screens, values::FileValues};
 
@@ -293,6 +294,8 @@ impl Document {
     fn pdf_info(&self, engine: &ifpdf_model::Document, cancel: &Cancel) -> FileInfo {
         // the raw trees and the screening per page; no `DotGain` sampling.
         let mut request = info::Request::default();
+        // a comment is no part of the job.
+        request.annotations = AnnotationChoice::WithoutMarkup;
         request.equivalent = Some(ifpdf_inks::equivalent);
         request.trees = true;
         request.screening = info::Screening::Pages;
@@ -397,8 +400,50 @@ fn claims(engine: &ifpdf_model::Document) -> Result<Claims, Refused> {
 mod tests {
     use ifpdf_host::Cancel;
 
-    use crate::testing::{Embedded, filtered_hidden_pdf, info_pdf, info_pdf_broken, intents_pdf};
-    use crate::{Carrier, Document, Refused, info};
+    use std::sync::Mutex;
+
+    use crate::testing::{
+        Embedded, commented_pdf, filtered_hidden_pdf, info_pdf, info_pdf_broken, intents_pdf,
+    };
+    use crate::{Carrier, ColorFacts, Document, Refused, WalkStop, info};
+
+    /// of a file with comments, printed ones among them, and of the same file without
+    /// them the inks, the color spaces, the fonts, the images and the facts of the walk for the
+    /// warnings of colors are the same.
+    #[test]
+    fn no_list_of_a_file_counts_its_comments() {
+        let [with, without] = [true, false].map(|comments| {
+            let document = Document::open(commented_pdf(0, comments)).expect("the file opens");
+            let info = document.info(&Cancel::new());
+            let walk = document.color_walk(&info).expect("a report");
+            let ended = Mutex::new(Vec::new());
+            walk.walk(&[1, 2], 1, &WalkStop::default(), &|page, end| {
+                ended.lock().expect("no panic").push((page, end));
+            });
+            let ended = ended.into_inner().expect("no panic");
+            let facts = ColorFacts::of(ended.iter().map(|(page, end)| (*page, end)));
+            let data = info.report.expect("a report").data;
+            [
+                format!("{:#?}", info.document_inks),
+                format!("{:#?}", data.inks),
+                format!("{:#?}", data.color_spaces),
+                format!("{:#?}", data.fonts),
+                format!("{:#?}", data.images),
+                format!("{facts:#?}"),
+            ]
+        });
+        let lists = [
+            "inks listed",
+            "inks",
+            "color spaces",
+            "fonts",
+            "images",
+            "colors",
+        ];
+        for ((list, with), without) in lists.iter().zip(&with).zip(&without) {
+            assert_eq!(with, without, "{list}");
+        }
+    }
 
     /// The one profile of drawing of both test files: page 1's `ICCBased` fill.
     fn assert_object_profile(info: &crate::FileInfo) {

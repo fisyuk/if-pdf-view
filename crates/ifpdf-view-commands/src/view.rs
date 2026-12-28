@@ -977,6 +977,8 @@ pub struct View {
     pub(crate) prepare: crate::prepare::PrepareState,
     /// The deeper zoom beside the pointer.
     pub(crate) deeper: crate::session::deeper::Deeper,
+    /// The comments over the page.
+    pub(crate) comment_layers: crate::session::comment_pass::CommentLayers,
     /// The map for the lens: the deeper zoom's pieces drawn ahead at rest.
     pub(crate) map: crate::map::MapState,
     /// The piece of a tool's search in flight.
@@ -1143,6 +1145,7 @@ impl View {
             redraws: _,
             moved: _,
             deeper: _,
+            comment_layers: _,
             map: _,
             held_frame: _,
             omitted: _,
@@ -1255,6 +1258,7 @@ impl Default for View {
             around: crate::around::AroundState::default(),
             prepare: crate::prepare::PrepareState::default(),
             deeper: crate::session::deeper::Deeper::default(),
+            comment_layers: crate::session::comment_pass::CommentLayers::default(),
             map: crate::map::MapState::default(),
             search: crate::session::search::SearchState::default(),
             held_frame: crate::session::held_frame::FrameHeld::default(),
