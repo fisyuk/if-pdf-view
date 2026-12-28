@@ -16,7 +16,7 @@ const NEAR: f64 = 1.0 / 16.0;
 const TURNED: f64 = 1.0 / 256.0;
 /// A smaller share is of the rounding of the sums alone.
 const LEAST: f32 = 1.0e-4;
-/// The stop is looked at once in so many fills.
+/// The stop is looked at once in so many fills, or rings of one.
 const FILLS_A_LOOK: usize = 256;
 
 /// The fill of one object, its edges from the corner of its box.
@@ -138,26 +138,79 @@ impl Found {
     }
 }
 
+/// The box of the boxes of all.
+fn around(found: &[Found]) -> [f64; 4] {
+    found.iter().map(|ring| ring.bounds).fold(NOWHERE, |a, b| {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]
+    })
+}
+
+/// Of each ring the number of the others that hold it, as `holds` says. The rings are taken in the
+/// order of the low sides of their boxes along the longer side of the box of all, and each asks only
+/// those still open there: what holds it begins no later and ends no sooner.
+fn rounds(
+    found: &[Found],
+    cancel: &Cancel,
+    mut holds: impl FnMut(&Found, &Found) -> bool,
+) -> Result<Vec<usize>, DrawError> {
+    let [x0, y0, x1, y1] = around(found);
+    let upright = y1 - y0 > x1 - x0;
+    let sides = |ring: &Found| {
+        let [x0, y0, x1, y1] = ring.bounds;
+        if upright { (y0, y1) } else { (x0, x1) }
+    };
+    let mut order: Vec<(usize, &Found)> = found.iter().enumerate().collect();
+    order.sort_by(|a, b| sides(a.1).0.total_cmp(&sides(b.1).0));
+    let mut round = vec![0; found.len()];
+    let mut open: Vec<(usize, &Found)> = Vec::new();
+    let mut asked = 0;
+    // Those that begin at one place are all open before any of them asks.
+    for group in order.chunk_by(|a, b| sides(a.1).0 == sides(b.1).0) {
+        let Some(&(_, first)) = group.first() else {
+            continue;
+        };
+        open.retain(|&(_, other)| sides(other).1 >= sides(first).0);
+        open.extend_from_slice(group);
+        for &(i, ring) in group {
+            if asked % FILLS_A_LOOK == 0 && crate::canceled(cancel) {
+                return Err(DrawError::Canceled);
+            }
+            asked += 1;
+            let holders = (open.iter())
+                .filter(|&&(j, other)| j != i && holds(other, ring))
+                .count();
+            if let Some(to) = round.get_mut(i) {
+                *to = holders;
+            }
+        }
+    }
+    Ok(round)
+}
+
 impl Fill {
     /// The rings of a hit are the boundary of its area and do not cross, but tell nothing by their
     /// direction: each is turned by the number of the others round it, an even one as an outer ring,
     /// an odd one as a hole.
-    pub(crate) fn of(object: u32, color: usize, edges: &[Edge]) -> Option<Fill> {
-        let found: Vec<Found> = edges.iter().filter_map(Found::of).collect();
-        let bounds = found.iter().map(|ring| ring.bounds).fold(NOWHERE, |a, b| {
-            [
-                a[0].min(b[0]),
-                a[1].min(b[1]),
-                a[2].max(b[2]),
-                a[3].max(b[3]),
-            ]
-        });
-        let round: Vec<usize> = (found.iter().enumerate())
-            .map(|(i, ring)| {
-                let others = found.iter().enumerate().filter(|(j, _)| *j != i);
-                others.filter(|(_, other)| other.holds(ring)).count()
-            })
-            .collect();
+    pub(crate) fn of(
+        object: u32,
+        color: usize,
+        edges: &[Edge],
+        cancel: &Cancel,
+    ) -> Result<Option<Fill>, DrawError> {
+        let mut found = Vec::new();
+        for (i, edge) in edges.iter().enumerate() {
+            if i % FILLS_A_LOOK == 0 && crate::canceled(cancel) {
+                return Err(DrawError::Canceled);
+            }
+            found.extend(Found::of(edge));
+        }
+        let bounds = around(&found);
+        let round = rounds(&found, cancel, Found::holds)?;
         let from = |[x, y]: [f64; 2]| [(x - bounds[0]) as f32, (y - bounds[1]) as f32];
         let rings: Vec<Ring> = (found.into_iter().zip(round))
             .map(|(ring, round)| {
@@ -172,12 +225,12 @@ impl Fill {
                 }
             })
             .collect();
-        (!rings.is_empty()).then_some(Fill {
+        Ok((!rings.is_empty()).then_some(Fill {
             object,
             color,
             bounds,
             rings,
-        })
+        }))
     }
 
     /// The bytes it holds.
@@ -471,6 +524,160 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A circle of four cubics.
+    fn round_ring([x, y]: [f64; 2], r: f64) -> Edge {
+        let k = r * 0.552_284_75;
+        let segments = vec![
+            [[x + r, y + k], [x + k, y + r], [x, y + r]],
+            [[x - k, y + r], [x - r, y + k], [x - r, y]],
+            [[x - r, y - k], [x - k, y - r], [x, y - r]],
+            [[x + k, y - r], [x + r, y - k], [x + r, y]],
+        ];
+        Edge::Curves {
+            start: [x + r, y],
+            segments,
+            closed: true,
+        }
+    }
+
+    /// `count` letters "o" side by side: a ring and its hole.
+    fn letters(count: usize) -> Vec<Edge> {
+        (0..count)
+            .flat_map(|i| {
+                let at = [7.0 * i as f64, 0.0];
+                [round_ring(at, 3.0), round_ring(at, 1.5)]
+            })
+            .collect()
+    }
+
+    fn found(edges: &[Edge]) -> Vec<Found> {
+        edges.iter().filter_map(Found::of).collect()
+    }
+
+    /// The rule as it says it: every ring asks every other.
+    fn all_by_all(found: &[Found]) -> Vec<usize> {
+        (found.iter().enumerate())
+            .map(|(i, ring)| {
+                let others = found.iter().enumerate().filter(|(j, _)| *j != i);
+                others.filter(|(_, other)| other.holds(ring)).count()
+            })
+            .collect()
+    }
+
+    fn polygon(points: [[f64; 2]; 4]) -> Edge {
+        Edge::Line {
+            points: points.to_vec(),
+            closed: true,
+        }
+    }
+
+    /// Its first side is the right one, so the box may lie on a low side of another that holds it.
+    fn square([x0, y0, x1, y1]: [f64; 4]) -> Edge {
+        polygon([[x1, y0], [x1, y1], [x0, y1], [x0, y0]])
+    }
+
+    fn diamond([x0, y0, x1, y1]: [f64; 4]) -> Edge {
+        let [x, y] = [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
+        polygon([[x1, y], [x, y1], [x0, y], [x, y0]])
+    }
+
+    /// A line, a column or a block of letters in any order: rings in holes in rings to a depth of
+    /// four, on a low side of the one round them or off it, some with a box twice, some all in a
+    /// frame.
+    fn seeded(seed: u64) -> Vec<Edge> {
+        let mut state = seed + 1;
+        let mut below = move |most: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % most
+        };
+        let [columns, rows] = [[30, 1], [1, 30], [10, 4]][seed as usize % 3];
+        let mut out = Vec::new();
+        if below(2) == 0 {
+            let [right, top] = [columns, rows].map(|count| 20.0 * f64::from(count));
+            out.push(square([-2.0, -2.0, right, top]));
+        }
+        for at in 0..columns * rows {
+            let [x, y] = [at % columns, at / columns].map(|place| 20.0 * f64::from(place));
+            let mut side = [x, y, x + 16.0, y + 16.0];
+            let depth = 1 + below(4);
+            for level in 1..=depth {
+                let leaf = level == depth && below(3) == 0;
+                out.push(if leaf { diamond(side) } else { square(side) });
+                if below(8) == 0 {
+                    let twice = if below(2) == 0 { diamond } else { square };
+                    out.push(twice(side));
+                }
+                let [x0, y0, x1, y1] = side;
+                side = [
+                    x0 + below(3) as f64,
+                    y0 + below(3) as f64,
+                    x1 - 1.0 - below(2) as f64,
+                    y1 - 1.0 - below(2) as f64,
+                ];
+            }
+        }
+        for i in (1..out.len()).rev() {
+            out.swap(i, below(i as u64 + 1) as usize);
+        }
+        out
+    }
+
+    #[test]
+    fn the_rings_round_a_ring_are_those_of_all_by_all() {
+        for seed in 0..60 {
+            let found = found(&seeded(seed));
+            let round = rounds(&found, &Cancel::new(), Found::holds).expect("no stop");
+            assert_eq!(round, all_by_all(&found), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn an_object_of_many_rings_stops() {
+        let edges = letters(FILLS_A_LOOK);
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let made = Fill::of(0, 0, &edges, &cancel);
+        assert!(matches!(made, Err(DrawError::Canceled)), "{made:?}");
+        // A stop that comes while the rings are asked.
+        let cancel = Cancel::new();
+        let stopping = |other: &Found, ring: &Found| {
+            cancel.cancel();
+            other.holds(ring)
+        };
+        let asked = rounds(&found(&edges), &cancel, stopping);
+        assert!(matches!(asked, Err(DrawError::Canceled)), "{asked:?}");
+    }
+
+    #[test]
+    fn a_line_of_letters_asks_few_of_its_rings() {
+        let found = found(&letters(4_000));
+        let mut asked = 0;
+        let counted = |other: &Found, ring: &Found| {
+            asked += 1;
+            other.holds(ring)
+        };
+        rounds(&found, &Cancel::new(), counted).expect("no stop");
+        assert!(asked < 20 * found.len(), "{asked}");
+    }
+
+
+    #[test]
+    #[ignore = "a probe, run by hand with --release"]
+    fn fill_of_ten_thousand_letters() {
+        let edges = letters(10_000);
+        let least = (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let fill = Fill::of(0, 0, &edges, &Cancel::new());
+                std::hint::black_box(fill.expect("no stop"));
+                start.elapsed()
+            })
+            .min();
+        println!("Fill::of, 10,000 letters, 20,000 rings, least of 5: {least:?}");
     }
 
     /// The area of `ring`, in page points, within the pixel at `x`, `y`: the ring cut by the pixel's

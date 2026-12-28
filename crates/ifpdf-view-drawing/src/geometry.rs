@@ -193,6 +193,7 @@ impl Painted {
         };
         let mut dashed: HashMap<u32, (Arc<Pattern>, Vec<Track>)> = HashMap::new();
         let mut fills = Vec::new();
+        let mut stopped = None;
         let mut query = Query::default();
         query.region = Region::Page;
         if told.fills {
@@ -222,14 +223,21 @@ impl Painted {
                         Some(Thing {
                             fill: Some(color), ..
                         }),
-                    ) if hit.object.visible => {
-                        fills.extend(Fill::of(object, *color, &hit.edges));
-                    }
+                    ) if hit.object.visible => match Fill::of(object, *color, &hit.edges, cancel) {
+                        Ok(fill) => fills.extend(fill),
+                        Err(error) => {
+                            stopped = Some(error);
+                            return Flow::Stop;
+                        }
+                    },
                     _ => {}
                 }
                 Flow::Continue
             })
             .map_err(|error| refusal(geometry_error(error, cancel)))?;
+        if let Some(error) = stopped {
+            return Err(refusal(error));
+        }
         let held = |part: &Track| size_of::<Track>() + size_of_val::<[_]>(part.pieces.as_slice());
         let bytes = (dashed.values().flat_map(|(_, parts)| parts).map(held)).sum::<usize>()
             + fills.iter().map(Fill::held).sum::<usize>();
