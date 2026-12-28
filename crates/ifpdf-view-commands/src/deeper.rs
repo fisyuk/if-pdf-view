@@ -257,12 +257,12 @@ impl Session {
     }
 
     /// The message `hint` of a tool's options, or while its deeper zoom is off the one that names
-    /// the key in its place.
+    /// the key in its place; the primary key by its name on this system.
     pub(crate) fn deeper_hint(&self, tool: &str, hint: &str) -> Text {
         if self.deeper_on(tool) {
-            key(hint)
+            self.with_primary(hint)
         } else {
-            key(&format!("{hint}-deeper"))
+            self.with_primary(&format!("{hint}-deeper"))
         }
     }
 

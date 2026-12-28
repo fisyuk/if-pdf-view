@@ -255,6 +255,7 @@ fn a_module_in_the_window() {
         pages: &[("en/boards.md", PAGE), ("ru/boards.md", PAGE)],
         entries: &[],
         contents: &[(None, "boards\n")],
+        diagrams: &[],
     };
     let app = App::new(Identity::new("works-view", "Works", "1.0"));
     let app = app.help(help("works.boards")).expect("the first is taken");

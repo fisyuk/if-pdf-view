@@ -8465,6 +8465,8 @@ pub(crate) mod tests {
         };
         let file = File::new("overlaps", &overlaps_pdf());
         let mut bench = bench(Arc::new(EngineRender), 1200, 750);
+        // The hint names the primary key: "Ctrl" on every system the pictures are drawn on.
+        (bench.shell.session_mut()).set_platform(ifpdf_view_commands::Platform::Linux);
         open(&mut bench, &file);
         let icon = tool_icon(&bench, OVERLAP, true);
         click(&mut bench, icon);
@@ -11048,6 +11050,8 @@ pub(crate) mod tests {
     #[test]
     fn the_tape_measure_in_the_frame() {
         let (mut bench, _file) = inks_bench(1200, 750);
+        // The hint names the primary key: "Ctrl" on every system the pictures are drawn on.
+        (bench.shell.session_mut()).set_platform(ifpdf_view_commands::Platform::Linux);
         run(&mut bench, TOOL_PICK.as_str(), json!({ "id": "view.tape" }));
         run(
             &mut bench,
@@ -11253,6 +11257,33 @@ pub(crate) mod tests {
         );
     }
 
+    /// The hint of a tool on its bar's plate, in English or Russian: it begins as one of `begins`,
+    /// names the primary key, and nothing cuts it.
+    fn hint_stands_whole(bench: &Bench, begins: [&str; 2], what: &str) {
+        let hint = (laid(bench).plate.iter())
+            .flat_map(|(item, _)| under::<Elided>(bench, *item))
+            .find_map(|id| {
+                let label = bench.harness.get_widget_with_id(id);
+                let shown = label.downcast::<Elided>()?;
+                let text = shown.inner().text().to_string();
+                let begun = begins.iter().any(|begin| text.starts_with(begin));
+                begun.then(|| {
+                    (
+                        text,
+                        shown.inner().whole_width(),
+                        shown.inner().drawn_width(),
+                    )
+                })
+            });
+        let (text, whole, drawn) = hint.unwrap_or_else(|| panic!("{what}: no hint"));
+        assert!(
+            text.contains("Ctrl") && !text.contains('$'),
+            "{what}: {text}"
+        );
+        assert!(drawn >= whole, "{what}: {drawn} of {whole}, {text}");
+    }
+
+
 
 
 
@@ -11269,6 +11300,7 @@ pub(crate) mod tests {
             )
             .expect("the Russian table");
         let (mut bench, _file) = inks_bench(1200, 750);
+        (bench.shell.session_mut()).set_platform(ifpdf_view_commands::Platform::Linux);
         type Fits = fn(&Bench, &str);
         // the Barcode tool has no bar; its lines stand in Quality Control.
         let tape: Fits = |bench, what| {
@@ -11291,6 +11323,7 @@ pub(crate) mod tests {
                 .contains(&label.as_str())
             });
             assert_eq!(names.count(), 4, "{what}: {labels:?}");
+            hint_stands_whole(bench, ["Click both ends", "Два щелчка"], what);
         };
         let tools: [(&str, Fits); 2] = [("view.tape", tape), ("view.meter", fits::<Elided>)];
         for (tool, on, fits) in tools
@@ -11756,13 +11789,13 @@ pub(crate) mod tests {
                 "the hint",
                 vec![("gauge.show", json!({ "size": 0 })), deeper(true)],
                 &[],
-                &["Click twice, or drag · Shift: turns it"],
+                &["Click twice, or drag · Shift: turn · Ctrl: no snap"],
             ),
             (
                 "the hint with the key",
                 vec![deeper(false)],
                 &[],
-                &["Click twice, or drag · Shift: turn · Alt: deeper"],
+                &["Click twice, or drag · Shift: turn · Ctrl: no snap · Alt: deeper"],
             ),
             (
                 "the angle from the artwork",
@@ -11774,7 +11807,7 @@ pub(crate) mod tests {
                 "Angle",
                 vec![("gauge.show", json!({ "angle": 24.0 }))],
                 &[],
-                &["Click twice, or drag · Shift: turn · Alt: deeper"],
+                &["Click twice, or drag · Shift: turn · Ctrl: no snap · Alt: deeper"],
             ),
             (
                 "Save",
@@ -11835,6 +11868,7 @@ pub(crate) mod tests {
             (least().0, true, LEAST_CENTER),
         ] {
             let (mut bench, _file) = sizes_bench(window, 750);
+            (bench.shell.session_mut()).set_platform(ifpdf_view_commands::Platform::Linux);
             run(
                 &mut bench,
                 TOOL_PICK.as_str(),
@@ -11855,6 +11889,9 @@ pub(crate) mod tests {
                     let laid = laid(&bench);
                     let column = laid.column;
                     assert_eq!(column.width(), width, "{what}");
+                    if width == 880.0 && state.starts_with("the hint") {
+                        hint_stands_whole(&bench, ["Click twice, or drag", "Два щелчка"], &what);
+                    }
                     let now = bench.shell.session().view(bench.window).map(|v| v.area());
                     assert_eq!(*area.get_or_insert(now), now, "{what}: the view's area");
                     // The size's field, by its name; the plate hangs from it where it fits whole
@@ -18054,8 +18091,9 @@ pub(crate) mod tests {
             let on_raster = Point::new(844.9, 844.2);
             let [x, y] = [on_raster.x / 8.0, on_raster.y / 8.0];
             let aim = [x, 198.43 - y];
-            // So wide that the tool's options stand on one row, over none of the page's pixels.
-            let mut bench = bench_at(Arc::new(EngineRender), (1000, 400), 2.0, &[]);
+            // So wide that the tool's options stand on one row, and so high that they and their hint
+            // stand over none of the pixels compared.
+            let mut bench = bench_at(Arc::new(EngineRender), (1000, 500), 2.0, &[]);
             let b = &mut bench;
             open(b, &file);
             run(b, TOOL_PICK.as_str(), json!({ "id": TAPE }));
@@ -18179,6 +18217,8 @@ pub(crate) mod tests {
             let file = File::in_folder(folder, "reticle", &reticle_page());
             let mut bench = bench_at(Arc::new(EngineRender), size, display, &[]);
             let b = &mut bench;
+            // The hint names the primary key: "Ctrl" on every system the pictures are drawn on.
+            (b.shell.session_mut()).set_platform(ifpdf_view_commands::Platform::Linux);
             open(b, &file);
             run(b, TOOL_PICK.as_str(), json!({ "id": tool }));
 
@@ -18484,6 +18524,8 @@ pub(crate) mod tests {
             );
             let mut bench = bench(Arc::new(EngineRender), 1200, 750);
             let b = &mut bench;
+            // The hint names the primary key: "Ctrl" on every system the pictures are drawn on.
+            (b.shell.session_mut()).set_platform(ifpdf_view_commands::Platform::Linux);
             open(b, &file);
             run(b, ZOOM_SET.as_str(), json!({ "scale": 0.8 }));
             run(b, TOOL_PICK.as_str(), json!({ "id": TAPE }));
@@ -18507,6 +18549,8 @@ pub(crate) mod tests {
             let file = File::in_folder("tape-snapped", "snaps", &pdf);
             let mut bench = bench(Arc::new(EngineRender), 1200, 750);
             let b = &mut bench;
+            // The hint names the primary key: "Ctrl" on every system the pictures are drawn on.
+            (b.shell.session_mut()).set_platform(ifpdf_view_commands::Platform::Linux);
             open(b, &file);
             run(b, ZOOM_SET.as_str(), json!({ "scale": 3.0 }));
             run(b, TOOL_PICK.as_str(), json!({ "id": TAPE }));
@@ -20827,7 +20871,7 @@ pub(crate) mod tests {
             render.fails.store(true, Ordering::SeqCst);
             render.search.store(usize::MAX, Ordering::SeqCst);
             frame(&mut bench);
-            let error = "The page cannot be drawn: a refusal of the test (draw.region).";
+            let error = "The page cannot be drawn: a refusal of the test.";
             comes(&mut bench, &[error], "");
 
             render.fails.store(false, Ordering::SeqCst);

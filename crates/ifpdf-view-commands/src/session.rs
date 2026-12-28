@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use ifpdf_host::Cancel;
-use ifpdf_view_document::{Document, Guard};
+use ifpdf_view_document::{Document, Guard, NotOpened, refused};
 use ifpdf_view_drawing::{
     CUT_PAGE_BYTES, DrawError, FREED_AT_ONCE, InkKind, KEPT_BYTES, Kept, KeptCounts, OVERVIEW,
     PictureProfile, Render, ShownInks, TILE_CACHE_BYTES, TileCache, ViewImage, overview,
@@ -104,6 +104,8 @@ pub(crate) mod geometry;
 pub(crate) mod given;
 #[path = "held_frame.rs"]
 pub(crate) mod held_frame;
+#[path = "key_file.rs"]
+pub(crate) mod key_file;
 #[path = "key_sets.rs"]
 pub(crate) mod key_sets;
 #[path = "letters.rs"]
@@ -739,6 +741,8 @@ pub struct Session {
     copied: Option<String>,
     /// The read of a curve file of Simulate Flexo on its way, and the look after it.
     curve: curve::CurveState,
+    /// The files of key sets on their way, and what is told of the last one.
+    key_files: key_sets::KeyFiles,
     /// The last unit in effect that was not points, where a click on the toolbar's units goes from
     /// points; never stored.
     units_back: Units,
@@ -874,6 +878,7 @@ impl Session {
             measuring: HashSet::new(),
             copied: None,
             curve: curve::CurveState::new(),
+            key_files: key_sets::KeyFiles::default(),
             units_back: Units::default(),
             recent: crate::Recent::default(),
             recent_changes: Vec::new(),
@@ -2299,6 +2304,7 @@ impl Session {
             || !self.overview_jobs.is_empty()
             || self.thumbnailing.runs()
             || self.curve.busy()
+            || self.key_files.busy()
             || self.files.reading()
     }
 
@@ -3003,6 +3009,7 @@ impl Session {
         changed |= self.poll_files(jobs);
         changed |= self.poll_reopening();
         changed |= self.poll_curve();
+        changed |= self.poll_key_files();
         changed |= self.attend(jobs);
         // After the attendants, which may stop or end the one that opens it, and before the
         // pictures start: no later poll is sure to come.
@@ -4439,16 +4446,24 @@ fn refuse_page(view: &mut View, error: &DrawError) {
 }
 
 /// The error a person reads for a refusal of the drawing: `draw.empty` for a page with nothing
-/// to draw, `draw.page` for every other, with the engine's code and message.
+/// to draw, `draw.page` for every other, with the engine's code, its message without that code, and
+/// `why`, by which the texts choose the sentence.
 pub(crate) fn draw_error(error: &DrawError) -> Error {
     match error {
         DrawError::Refused { code, message } => {
-            let error = if *code == "draw.empty" {
-                Error::new("draw.empty")
-            } else {
-                Error::new("draw.page")
+            let message = (message.strip_prefix(code))
+                .and_then(|rest| rest.strip_prefix(": "))
+                .unwrap_or(message);
+            let told =
+                |error: &'static str| Error::new(error).arg("code", code).arg("message", message);
+            let why = match *code {
+                "draw.empty" => return told("draw.empty"),
+                "render.not_ready" | "pdf.unsupported" | "pdf.encrypted" => "feature",
+                "pdf.malformed" => "damaged",
+                "render.limit" | "pdf.limit" => "complex",
+                _ => "other",
             };
-            error.arg("code", code).arg("message", message)
+            told("draw.page").arg("why", why)
         }
         DrawError::Reader { code, args } => Error {
             code,
@@ -4456,7 +4471,8 @@ pub(crate) fn draw_error(error: &DrawError) -> Error {
         },
         other => Error::new("draw.page")
             .arg("code", "draw.canceled")
-            .arg("message", other),
+            .arg("message", other)
+            .arg("why", "other"),
     }
 }
 
@@ -4777,9 +4793,12 @@ fn read_file(
 }
 
 /// A file that is no PDF the engine opens.
-fn no_pdf(name: &str, reason: &dyn std::fmt::Display) -> Error {
-    let error = Error::new("open.pdf").arg("name", name);
-    error.arg("reason", reason)
+fn no_pdf(name: &str, refused: &NotOpened) -> Error {
+    Error::new("open.pdf")
+        .arg("name", name)
+        .arg("reason", &refused.reason)
+        .arg("code", refused.code)
+        .arg("why", refused.why)
 }
 
 /// The refusal of a `source` whose file was not read. One the `sandbox` does not show sets `lacks`.
@@ -4861,7 +4880,7 @@ fn parse_file(
         version: info.version,
     };
     let name = &info.display_name;
-    let no_pdf = |reason: &dyn std::fmt::Display| JobError::Failed(no_pdf(name, reason));
+    let no_pdf = |refused: NotOpened| JobError::Failed(no_pdf(name, &refused));
     let opens: Vec<_> = formats.iter().filter(|format| format.opens()).collect();
     let of = |format: &crate::guest::Format| {
         let given = settings.get(format.extension());
@@ -4888,7 +4907,8 @@ fn parse_file(
                 guard,
             }));
         }
-        let document = Document::open_shared(bytes, guard).map_err(|error| no_pdf(&error))?;
+        let document =
+            Document::open_shared(bytes, guard).map_err(|error| no_pdf(refused(&error, guard)))?;
         let name = (info.display_name, handle, version);
         return opened(name, document, MadeBeside::default(), limit, stop);
     }
@@ -4917,7 +4937,9 @@ fn parse_file(
         }
         // A reader takes the bytes for its own: copied only where another window's reload has them.
         Some(format) => format.open(Arc::unwrap_or_clone(bytes), readers, stop)?,
-        None => Document::open_shared(bytes, guard).map_err(|error| no_pdf(&error))?,
+        None => {
+            Document::open_shared(bytes, guard).map_err(|error| no_pdf(refused(&error, guard)))?
+        }
     };
     opened(
         (info.display_name, handle, version),
@@ -5049,7 +5071,8 @@ pub enum WindowRequest {
     /// Ask the person for a file by the system's file dialog; the chosen path runs `file.open`.
     ChooseFile(WindowId),
     /// Ask the person where to save by the system's save dialog, `name` suggested; the chosen
-    /// path runs `invocation` again with it as the setting `key`.
+    /// path runs `invocation` again with it as the setting `key`. The name
+    /// is given with its real extension: the dialog of macOS and Windows takes its type from it.
     SaveFile {
         window: WindowId,
         invocation: Invocation,

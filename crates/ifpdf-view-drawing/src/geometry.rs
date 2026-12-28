@@ -17,8 +17,8 @@ use ifpdf_host::Cancel;
 use ifpdf_model::BoxKind;
 use ifpdf_view_document::Document;
 
-use crate::dashes::{self, Pattern, Track};
-use crate::fills::Fill;
+use crate::dashes::{self, Color, Pattern, Thing, Track, Wrong};
+use crate::fills::{self, Fill};
 use crate::{DrawError, LayerChoice, canceled, engine_of, page_of, refused};
 
 /// The painted geometry of one page, walked once, with the crosses of its images'
@@ -43,7 +43,7 @@ pub struct Painted {
 struct Lines {
     /// The samples of each color by the plates' names in View.
     samples: Vec<Vec<(String, u8)>>,
-    /// The place of the color of each line and each fill, by its object.
+    /// The place of the color of each line, by its object.
     colors: HashMap<u32, usize>,
     /// The dashed lines, by their objects: the parts their patterns lie on, exact and whole, for a
     /// tile's are cut at its edges and tell no more where on the line they lie.
@@ -77,6 +77,12 @@ pub enum LayerPlace {
     /// The page has objects of it, none visible.
     Hidden,
 }
+
+/// What of the ground [`dashes::told`] does not see: the box of an object says nothing of its path.
+const NO_RECTANGLE: Wrong = Wrong {
+    object: 0,
+    reason: "in no level of lines, and no ground, for it is not one rectangle",
+};
 
 /// The lines of an image's cross, two points each.
 type Cross = Vec<[[f64; 2]; 2]>;
@@ -114,20 +120,42 @@ impl Painted {
         layers: &LayerChoice,
         cancel: &Cancel,
     ) -> Result<Painted, DrawError> {
-        Painted::walked(document, page, layers, false, cancel)
+        Painted::walked(document, page, layers, false, cancel).map(|(painted, _)| painted)
     }
 
     /// The walk of a page of lines, for View's drawer ([`crate::lines`]): that of [`Painted::new`],
-    /// and what the page tells of its lines, their colors drawn.
+    /// and what the page tells of its lines, the colors it names drawn. A page that breaks a rule of
+    /// the interface ("A page of lines" of `ifpdf-view-extension`) is refused, and so stays the
+    /// engine's; the log says why, of every other refusal too.
     pub(crate) fn of_lines(
         document: &Document,
         page: usize,
         layers: &LayerChoice,
         cancel: &Cancel,
     ) -> Result<Painted, DrawError> {
-        let mut painted = Painted::walked(document, page, layers, true, cancel)?;
-        let Some(told) = dashes::told(&painted.geometry) else {
-            return Ok(painted);
+        let logged = |object: Option<u32>, error: DrawError| {
+            if error != DrawError::Canceled {
+                tracing::warn!(
+                    format = document.made().map(|made| made.id.as_str()),
+                    page,
+                    object,
+                    reason = %error,
+                    "a page of lines is left to the engine, without lines of View's"
+                );
+            }
+            error
+        };
+        let refusal = |error: DrawError| logged(None, error);
+        let (mut painted, crop) =
+            Painted::walked(document, page, layers, true, cancel).map_err(refusal)?;
+        let told = match dashes::told(&painted.geometry, crop) {
+            Ok(Some(told)) if painted.ground_is_a_rectangle(cancel).map_err(refusal)? => told,
+            Ok(None) => return Ok(painted),
+            wrong => {
+                let wrong = wrong.err().unwrap_or(NO_RECTANGLE);
+                let error = refused("draw.lines", wrong.reason);
+                return Err(logged(Some(wrong.object), error));
+            }
         };
         let mut dashed: HashMap<u32, (Arc<Pattern>, Vec<Track>)> = HashMap::new();
         let mut fills = Vec::new();
@@ -143,27 +171,53 @@ impl Painted {
             .edges(&query, &mut |hit: Hit<'_>| {
                 let object = hit.object.index;
                 match (hit.part, told.objects.get(&object)) {
-                    (Part::Stroke, Some((_, Some(pattern)))) => {
+                    (
+                        Part::Stroke,
+                        Some(Thing {
+                            pattern: Some(pattern),
+                            ..
+                        }),
+                    ) => {
                         let entry = dashed.entry(object);
                         let (_, parts) = entry.or_insert_with(|| (Arc::clone(pattern), Vec::new()));
                         let tracks = hit.edges.iter().filter_map(Track::of);
                         parts.extend(tracks.flat_map(|track| track.parts(pattern.corners)));
                     }
-                    (Part::Fill, Some((color, _))) if hit.object.visible => {
+                    (
+                        Part::Fill,
+                        Some(Thing {
+                            fill: Some(color), ..
+                        }),
+                    ) if hit.object.visible => {
                         fills.extend(Fill::of(object, *color, &hit.edges));
                     }
                     _ => {}
                 }
                 Flow::Continue
             })
-            .map_err(|error| geometry_error(error, cancel))?;
+            .map_err(|error| refusal(geometry_error(error, cancel)))?;
         let held = |part: &Track| size_of::<Track>() + size_of_val::<[_]>(part.pieces.as_slice());
         let bytes = (dashed.values().flat_map(|(_, parts)| parts).map(held)).sum::<usize>()
             + fills.iter().map(Fill::held).sum::<usize>();
+        let named: Vec<&[f64]> = (told.colors.iter())
+            .filter_map(|color| match color {
+                Color::Told(parts) => Some(parts.as_slice()),
+                Color::Own(_) => None,
+            })
+            .collect();
+        let drawn = match named.is_empty() {
+            true => Vec::new(),
+            false => dashes::samples(document, &named, cancel).map_err(refusal)?,
+        };
+        let mut drawn = drawn.into_iter();
+        let samples = (told.colors.into_iter()).map(|color| match color {
+            Color::Told(_) => drawn.next().unwrap_or_default(),
+            Color::Own(samples) => samples,
+        });
         painted.told = Some(Lines {
-            samples: dashes::samples(document, &told.colors, cancel)?,
+            samples: samples.collect(),
             colors: (told.objects.into_iter())
-                .map(|(object, (color, _))| (object, color))
+                .filter_map(|(object, thing)| Some((object, thing.stroke?)))
                 .collect(),
             dashed,
             fills,
@@ -172,13 +226,38 @@ impl Painted {
         Ok(painted)
     }
 
+    /// The ground of the page is one rectangle, or the page has none. The first hit of the query is
+    /// its fill, and ends it.
+    fn ground_is_a_rectangle(&self, cancel: &Cancel) -> Result<bool, DrawError> {
+        let Some(ground) = dashes::ground(&self.geometry) else {
+            return Ok(true);
+        };
+        // Wider than the ground: an edge is cut to the region, whose far sides are not in it.
+        let [x0, y0, x1, y1] = ground.bounds;
+        let mut query = Query::default();
+        query.region = Region::Rect([x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0]);
+        query.budget = None;
+        query.cancel = cancel.clone();
+        let mut rectangle = false;
+        (self.geometry)
+            .edges(&query, &mut |hit: Hit<'_>| {
+                rectangle = hit.object.index == ground.index
+                    && hit.part == Part::Fill
+                    && fills::rectangle(&hit.edges, ground.bounds);
+                Flow::Stop
+            })
+            .map_err(|error| geometry_error(error, cancel))?;
+        Ok(rectangle)
+    }
+
+    /// The walk, and the page's crop box.
     fn walked(
         document: &Document,
         page: usize,
         layers: &LayerChoice,
         marked: bool,
         cancel: &Cancel,
-    ) -> Result<Painted, DrawError> {
+    ) -> Result<(Painted, Option<[f64; 4]>), DrawError> {
         let found = page_of(document, page)?;
         let mut options = Options::default();
         options.annotations = true;
@@ -199,13 +278,14 @@ impl Painted {
             [crop.left, crop.bottom, crop.right, crop.top]
         });
         let layers = layer_places(geometry.objects(), crop);
-        Ok(Painted {
+        let painted = Painted {
             geometry,
             crosses,
             crosses_refused,
             layers,
             told: None,
-        })
+        };
+        Ok((painted, crop))
     }
 
     /// Where the content of `object` is: of an optional content group or a membership dictionary by
@@ -240,12 +320,7 @@ impl Painted {
     /// none, and so no ink of the ground, else.
     pub(crate) fn ground(&self) -> Vec<(String, u8)> {
         let fill = dashes::ground(&self.geometry).and_then(|object| object.fill.as_ref());
-        (fill.iter().flat_map(|paint| paint.inks.iter()))
-            .filter_map(|ink| {
-                let sample = (ink.tint?.clamp(0.0, 1.0) * 255.0).round() as u8;
-                Some((ifpdf_view_document::info::name(&ink.name), sample))
-            })
-            .collect()
+        fill.map(dashes::inks_of).unwrap_or_default()
     }
 
     /// The paths of the visible strokes within `area` (default user space, half-open as the

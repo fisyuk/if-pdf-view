@@ -112,7 +112,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "raster", "inks", "layers",
         ],
     ),
-    ("refused", &["w", "a", "code"]),
+    ("refused", &["w", "a", "code", "cause"]),
     ("prepared", &["w", "a", "ms", "cause"]),
     (
         "document",
@@ -125,6 +125,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "pages",
             "hash_ms",
             "code",
+            "cause",
             "made",
             "made_bytes",
             "make_ms",

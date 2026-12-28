@@ -1232,7 +1232,7 @@ fn layer_row(
 /// Objects: the page it shows ("Page n of m", none with no document), then by the
 /// reading of its forms: "Reading the forms…", the stop, the failure's reason, one line for no
 /// forms, else the tree, the notes and the selected node's properties
-/// with "Show on Sheet".
+/// with "Show on Page".
 fn objects(cx: &PanelView<'_>) -> Content {
     use crate::session::objects::ObjectsShown;
     let Some(view) = view(cx).filter(|view| view.document().is_some()) else {
@@ -1248,7 +1248,7 @@ fn objects(cx: &PanelView<'_>) -> Content {
     let (session, window) = (cx.session(), cx.window());
     let layout = match session.objects_shown(window) {
         None => {
-            rows.push(Content::Label(key("objects-none")));
+            rows.push(Content::Note(key("objects-none")));
             return Content::List(rows);
         }
         Some(ObjectsShown::Reading) => {
@@ -1266,7 +1266,7 @@ fn objects(cx: &PanelView<'_>) -> Content {
         Some(ObjectsShown::Read { layout }) => layout,
     };
     if layout.roots.is_empty() {
-        rows.push(Content::Label(key("objects-none")));
+        rows.push(Content::Note(key("objects-none")));
     }
     let state = session.objects_state_ref(window);
     let unit = view.units();
@@ -1647,10 +1647,7 @@ fn not_checked(label: &str, value: String) -> Content {
 fn messages(cx: &PanelView<'_>) -> Content {
     let mut rows = Vec::new();
     if let Some(error) = view(cx).and_then(View::message) {
-        rows.push(Content::Label(Text::Message {
-            key: TextKey::error(error.code),
-            args: error.args.clone(),
-        }));
+        rows.push(Content::Whole(error_text(error)));
     }
     let turn = cx.session().remark_turn(cx.window());
     let profiles = cx.session().profile_remarks(cx.window());

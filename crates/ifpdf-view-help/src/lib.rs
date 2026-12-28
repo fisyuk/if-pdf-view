@@ -23,6 +23,7 @@
 
 mod added;
 mod check;
+mod diagram;
 mod entry_name;
 mod generated;
 pub mod news;
@@ -36,14 +37,16 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::OnceLock;
 
+use diagram::Parts;
 use ifpdf_view_commands::{Language, Offer, Platform, Registrar, Shortcuts, TextKey};
 
 pub use added::Added;
 pub use check::functions;
+pub use diagram::{Diagram, Drawing};
 pub use news::{Entry, Kind, count_since, opened, parse_entry};
 pub use page::{Block, Head, Inline, ParseError, Reference, Source, parse_page};
 pub use render::menu_path;
-pub use scene::{Anchor, Crop, Scene, parse_scene};
+pub use scene::{Anchor, Callout, Crop, Scene, Side, parse_scene};
 pub use search::{Hit, Index};
 
 mod files {
@@ -227,6 +230,9 @@ pub struct Help {
     /// The contents: depth and page id, in order.
     contents: Vec<(usize, String)>,
     scenes: BTreeMap<String, String>,
+    diagrams: BTreeMap<String, Diagram>,
+    /// Who brings the files of a diagram, whole or not, by its id; none: View.
+    diagram_owners: BTreeMap<String, Option<&'static str>>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) entry_problems: Vec<Problem>,
     /// Who adds an entry, by its name; none: View.
@@ -258,22 +264,26 @@ impl Help {
             pages: BTreeMap::new(),
             contents: Vec::new(),
             scenes: BTreeMap::new(),
+            diagrams: BTreeMap::new(),
+            diagram_owners: BTreeMap::new(),
             entries: Vec::new(),
             entry_problems: Vec::new(),
             entry_owners: BTreeMap::new(),
             problems: Vec::new(),
         };
+        let of_view = |name: &str| format!("crates/ifpdf-view-help/help/{name}");
         let mut contents = None;
+        let mut parts = Parts::default();
         for (name, bytes) in files {
-            let file = format!("crates/ifpdf-view-help/help/{name}");
-            let text = match std::str::from_utf8(bytes) {
+            let file = of_view(name);
+            // Before the test for UTF-8: a diagram's files are not all text.
+            if parts.take(name, bytes).is_some() {
+                continue;
+            }
+            let text = match text_of(bytes) {
                 Ok(text) => text,
-                Err(e) => {
-                    help.problems.push(Problem {
-                        file,
-                        line: line_at(bytes, e.valid_up_to()),
-                        text: "not UTF-8".to_string(),
-                    });
+                Err(ParseError { line, text }) => {
+                    help.problems.push(Problem { file, line, text });
                     continue;
                 }
             };
@@ -301,6 +311,10 @@ impl Help {
                     text: "not a file of the help tree".to_string(),
                 });
             }
+        }
+        for (name, ParseError { line, text }) in help.add_parts(parts, None) {
+            let file = of_view(&name);
+            help.problems.push(Problem { file, line, text });
         }
         help.contents = match contents {
             None => RESERVED.iter().map(|id| (0, id.to_string())).collect(),
@@ -330,6 +344,27 @@ impl Help {
         }
         help.entries.sort_by(|a, b| a.name.cmp(&b.name));
         help
+    }
+
+    /// Adds the diagrams of `parts`, which `by` brings: their problems, each with its file. One with
+    /// a problem is not there.
+    pub(crate) fn add_parts(
+        &mut self,
+        parts: Parts<'_>,
+        by: Option<&'static str>,
+    ) -> Vec<(String, ParseError)> {
+        (self.diagram_owners).extend(parts.ids().map(|id| (id.to_string(), by)));
+        let (mut whole, mut problems) = parts.whole(by);
+        whole.retain(|id, _| {
+            let scene = self.scenes.contains_key(id);
+            if scene {
+                let text = format!("`{id}` is a scene too: the two share one set of ids");
+                problems.push((format!("diagrams/{id}.txt"), ParseError { line: 1, text }));
+            }
+            !scene
+        });
+        self.diagrams.extend(whole);
+        problems
     }
 
     /// The problems of the files as a whole and of every page that does not parse.
@@ -405,6 +440,11 @@ impl Help {
     /// The text of a scene file.
     pub fn scene(&self, id: &str) -> Option<&str> {
         self.scenes.get(id).map(String::as_str)
+    }
+
+    /// A diagram whose files are whole.
+    pub fn diagram(&self, id: &str) -> Option<&Diagram> {
+        self.diagrams.get(id)
     }
 
     /// The ids of the scenes, in order.
@@ -597,6 +637,14 @@ impl Help {
         }
         problems
     }
+}
+
+/// A file's text, else its problem.
+fn text_of(bytes: &[u8]) -> Result<&str, ParseError> {
+    std::str::from_utf8(bytes).map_err(|error| ParseError {
+        line: line_at(bytes, error.valid_up_to()),
+        text: "not UTF-8".to_string(),
+    })
 }
 
 /// The line of the byte `at`, from 1.

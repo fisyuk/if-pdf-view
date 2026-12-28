@@ -24,3 +24,5 @@ or choose {menu:view.zoom.in}.
 > on two lines.
 
 {scene:zoom-in}
+
+{diagram:trap}

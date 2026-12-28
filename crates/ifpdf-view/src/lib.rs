@@ -72,12 +72,14 @@ use ifpdf_view_commands::{Error, Extension, Language, Registrar, ViewWithout};
 use ifpdf_view_help::{Added, Help};
 use ifpdf_view_updates::{Source, System, replace};
 
+pub use callout::Target;
 pub use export::ExportError;
 pub use ifpdf_view_help::site::Stamp;
 pub use scene::{Look, Picture, SceneError, draw_scene};
 
 mod about_window;
 mod app;
+mod callout;
 #[cfg(any(target_os = "linux", test))]
 mod clipboard;
 mod content;

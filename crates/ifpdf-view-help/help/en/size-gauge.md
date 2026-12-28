@@ -35,6 +35,7 @@ words: caliper, gauge, type size, x-height, font size, minimum text size, legibi
 
 ## Good to know
 
+- To place or move a line freely for a moment, hold Cmd on macOS or Ctrl on Windows and Linux.
 - The ± beside the size tells how exactly the lines could be placed at that zoom. Zoom in and place them again for a smaller one.
 - The list of the Size field also opens from the keyboard: with the cursor in the field, hold Alt (Option on the Mac) and press {key:Down}.
 - While no band follows the pointer, point at live text: a box beside it gives the font and the type size in points, and says if the font is not embedded. Text wholly under a solid fill, for example a white box, or under an opaque image is not read. Under a gradient, a pattern or a transparent object, and on a very complex page, the box may still appear, so it does not prove that the text is visible.

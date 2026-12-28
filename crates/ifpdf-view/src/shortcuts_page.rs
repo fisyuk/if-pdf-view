@@ -7,9 +7,9 @@
 use std::sync::Arc;
 
 use ifpdf_view_commands::{
-    Chord, Invocation, KEYS_BACK, KEYS_DELETE, KEYS_DUPLICATE, KEYS_GIVE, KEYS_RENAME, KEYS_SET,
-    Key, KeySet, Language, MenuId, Mods, Refusal, RowId, STANDARD, Session, Shortcuts, TextKey,
-    Texts, menu_title,
+    Chord, Invocation, KEYS_BACK, KEYS_DELETE, KEYS_DUPLICATE, KEYS_EXPORT, KEYS_GIVE, KEYS_IMPORT,
+    KEYS_RENAME, KEYS_SET, Key, KeySet, KeysNote, Language, MenuId, Mods, Platform, Refusal, RowId,
+    STANDARD, Session, Shortcuts, TextKey, Texts, menu_title,
 };
 use masonry::accesskit::{Action, Live, Node, Role};
 use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
@@ -840,6 +840,10 @@ pub(crate) struct Page {
     /// The name of the chosen set is being changed, in the drop-down's place.
     naming: bool,
     bar: Option<Bar>,
+    /// The bar shows the note on a set's file that the session has now.
+    noted: bool,
+    /// The note is put away: by its OK or a button of the bar.
+    put: bool,
 }
 
 /// What the bar of the sets was made for.
@@ -852,15 +856,19 @@ struct BarShown {
     naming: bool,
     /// The name of the set that is asked about.
     deletes: Option<String>,
+    /// What is told of a set's file; it waits while a set is named or asked about.
+    note: Option<String>,
 }
 
 /// The bar of the sets, its widgets by the order Tab takes: the drop-down or the field of the name,
-/// Duplicate, Rename…, Delete.
+/// Duplicate, Rename…, Delete, Import…, Export….
 struct Bar {
     shown: BarShown,
-    parts: [WidgetId; 4],
+    parts: [WidgetId; 6],
     /// The buttons of its strip that asks.
     asked: Option<[WidgetId; 2]>,
+    /// The button of its strip that tells.
+    ok: Option<WidgetId>,
 }
 
 impl Page {
@@ -875,6 +883,52 @@ impl Page {
     pub(crate) fn takes_keys(&self) -> bool {
         self.finding || self.mode.row().is_some() || self.held.is_some()
     }
+
+    /// The note on a set's file shows.
+    pub(crate) fn is_noted(&self) -> bool {
+        self.noted
+    }
+
+    /// Whether the note was put away since the last time this was asked.
+    pub(crate) fn take_put(&mut self) -> bool {
+        std::mem::take(&mut self.put)
+    }
+}
+
+/// The words of a note on a set's file, the rows named as the list names them.
+pub(crate) fn note_text(
+    texts: &Texts,
+    language: &Language,
+    note: &KeysNote,
+    platform: Platform,
+    app: &str,
+) -> String {
+    let words = Words { texts, language };
+    let (idle, of, rows) = match note {
+        KeysNote::Failed(error) => return texts.error(language, error),
+        KeysNote::Idle { idle, of, rows } => (*idle, *of, rows),
+    };
+    let counts = [("idle", idle.to_string()), ("number", of.to_string())];
+    let told = |id: &str, names: String| {
+        let of = words.say("keys-idle-of", &counts);
+        let args = [("of", of), ("number", idle.to_string()), ("rows", names)];
+        words.say(id, &args)
+    };
+    if rows.is_empty() {
+        return told("keys-idle-unknown", String::new());
+    }
+    let names = rows.iter();
+    let names = names.map(|row| row.name(texts, language, platform, app));
+    let names = names.collect::<Vec<_>>().join(", ");
+    let more = idle.saturating_sub(rows.len());
+    let names = match more {
+        0 => names,
+        _ => words.say(
+            "keys-idle-more",
+            &[("rows", names), ("more", more.to_string())],
+        ),
+    };
+    told("keys-idle", names)
 }
 
 /// The rows that `query` finds, under the captions of their groups: by a part of the name, in any
@@ -933,7 +987,7 @@ pub(crate) fn refresh(
     app: &str,
 ) -> bool {
     refresh_list(tree, page, session, texts, app);
-    (page.as_mut()).is_some_and(|page| refresh_bar(tree, page, session, texts))
+    (page.as_mut()).is_some_and(|page| refresh_bar(tree, page, session, texts, app))
 }
 
 /// The bar of the sets, made anew where what it shows changed, the focus at the same place of it. An
@@ -943,7 +997,9 @@ fn refresh_bar(
     page: &mut Page,
     session: &Session,
     texts: &Texts,
+    app: &str,
 ) -> bool {
+    page.noted = false;
     let (sets, chosen) = (session.key_sets(), session.key_set());
     let old = page.bar.as_ref().map(|bar| &bar.shown);
     if old.is_some_and(|old| {
@@ -954,8 +1010,15 @@ fn refresh_bar(
             (page.mode, page.drawn, page.asked) = (Mode::Nobody, Mode::Nobody, None);
         }
     }
+    let language = page.language.clone();
+    let words = Words {
+        texts,
+        language: &language,
+    };
+    let quiet = !page.naming && !matches!(page.mode, Mode::Deletes(_));
+    let note = session.keys_note().filter(|_| quiet);
     let shown = BarShown {
-        language: page.language.clone(),
+        language: language.clone(),
         sets,
         chosen,
         naming: page.naming,
@@ -963,8 +1026,10 @@ fn refresh_bar(
             Mode::Deletes(name) => Some(name.clone()),
             _ => None,
         },
+        note: note.map(|note| note_text(texts, &language, note, page.keys.platform(), app)),
     };
     if old == Some(&shown) {
+        page.noted = shown.note.is_some();
         return false;
     }
     if let Some(bar) = &page.bar
@@ -975,10 +1040,6 @@ fn refresh_bar(
     {
         return true;
     }
-    let words = Words {
-        texts,
-        language: &shown.language,
-    };
     let focused = tree.focused();
     let held = page.bar.as_ref().and_then(|bar| {
         let mut parts = bar.parts.iter();
@@ -988,6 +1049,7 @@ fn refresh_bar(
         let mut asked = bar.asked.iter().flatten();
         asked.any(|button| Some(*button) == focused)
     });
+    let was_told = (page.bar.as_ref()).is_some_and(|bar| bar.ok.is_some() && bar.ok == focused);
     let own = shown.chosen.is_some();
     let choice = if shown.naming {
         let given = (shown.chosen.as_ref()).map_or_else(String::new, |set| set.name.clone());
@@ -1006,13 +1068,17 @@ fn refresh_bar(
         let face = if on { Face::Act } else { Face::Off };
         NewWidget::new(KeysButton::new(text.clone(), text, face)).disabled(!on)
     };
+    // By their places in the bar.
+    let on = [true, true, own, own, true, own];
     let buttons = [
-        button("keys-sets-duplicate", true),
-        button("keys-sets-rename", own),
-        button("keys-sets-delete", own),
+        button("keys-sets-duplicate", on[1]),
+        button("keys-sets-rename", on[2]),
+        button("keys-sets-delete", on[3]),
+        button("keys-sets-import", on[4]),
+        button("keys-sets-export", on[5]),
     ];
-    let [duplicate, rename, delete] = buttons.each_ref().map(NewWidget::id);
-    let ids = [choice.id(), duplicate, rename, delete];
+    let [duplicate, rename, delete, import, export] = buttons.each_ref().map(NewWidget::id);
+    let ids = [choice.id(), duplicate, rename, delete, import, export];
     let label = Label::new(words.say("keys-sets-label", &[]));
     let mut parts = vec![
         NewWidget::new(label)
@@ -1027,7 +1093,9 @@ fn refresh_bar(
         let buttons = ["keys-sets-delete", "keys-cancel"].map(|id| words.say(id, &[]));
         Strip::new(text, &buttons)
     });
+    let told = (shown.note.clone()).map(|text| Strip::new(text, &[words.say("picker-ok", &[])]));
     let mut asked = Vec::new();
+    let mut ok = None;
     tree.edit_id(page.sets, |mut bar| {
         let mut bar = bar.downcast::<Flex>();
         Flex::clear(&mut bar);
@@ -1036,6 +1104,10 @@ fn refresh_bar(
             Flex::add_fixed_spacer(&mut bar, CAPTION_UNDER.px());
             Flex::add_fixed(&mut bar, strip);
             asked = ids;
+        } else if let Some((strip, ids)) = told {
+            Flex::add_fixed_spacer(&mut bar, CAPTION_UNDER.px());
+            Flex::add_fixed(&mut bar, strip);
+            ok = ids.first().copied();
         }
     });
     let was_naming = page.bar.as_ref().is_some_and(|bar| bar.shown.naming);
@@ -1050,15 +1122,17 @@ fn refresh_bar(
         if focused.is_none() || held == Some(0) {
             tree.focus(ids[0]);
         }
-    } else if let Some(at) = held.or(was_asked.then_some(3)) {
+    } else if let Some(at) = held.or(was_asked.then_some(3)).or(was_told.then_some(0)) {
         // Delete goes gray with the set it deleted.
-        let part = ids.get(at).filter(|_| at < 2 || own);
+        let part = ids.get(at).filter(|_| on.get(at) == Some(&true));
         tree.focus(*part.unwrap_or(&ids[0]));
     }
+    page.noted = shown.note.is_some();
     page.bar = Some(Bar {
         shown,
         parts: ids,
         asked: asked.try_into().ok(),
+        ok,
     });
     false
 }
@@ -1111,6 +1185,8 @@ fn act_bar(page: &mut Page, part: usize) -> Option<Invocation> {
             None
         }
         (3, Some(_)) => Some(Invocation::bare(KEYS_DELETE.as_str())),
+        (4, _) => Some(Invocation::bare(KEYS_IMPORT.as_str())),
+        (5, Some(_)) => Some(Invocation::bare(KEYS_EXPORT.as_str())),
         _ => None,
     }
 }
@@ -1144,16 +1220,18 @@ pub(crate) fn take_name(tree: &mut impl Tree, page: &Page) -> Option<Invocation>
     name.flatten().map(run_rename)
 }
 
-/// The bar's line: its parts one after another, 8 apart, the drop-down as wide as the others leave
-/// it, so that the buttons stand at the right.
+/// The bar's two lines: the label and the drop-down over the rest of the width; under them what
+/// changes the sets from the left edge and what is done with a file to the right one.
 struct BarLine {
     parts: Vec<WidgetPod<dyn Widget>>,
 }
 
 impl BarLine {
     const APART: f64 = 8.0;
-    /// The place of the drop-down.
+    /// The place of the drop-down, the last of the first line.
     const REST: usize = 1;
+    /// The place of the first of the parts at the right edge.
+    const RIGHT: usize = 5;
 }
 
 impl Widget for BarLine {
@@ -1174,7 +1252,7 @@ impl Widget for BarLine {
         _cross_length: Option<Length>,
     ) -> Length {
         match (axis, len_req) {
-            (Axis::Vertical, _) => CELL.px(),
+            (Axis::Vertical, _) => (2.0 * CELL + BarLine::APART).px(),
             (_, LenReq::FitContent(space)) => space,
             _ => 0.0.px(),
         }
@@ -1184,17 +1262,23 @@ impl Widget for BarLine {
         let mut sizes: Vec<Size> = (self.parts.iter_mut())
             .map(|part| ctx.compute_size(part, SizeDef::fit(size), size.into()))
             .collect();
-        let others: f64 = (sizes.iter().enumerate())
-            .filter(|(at, _)| *at != BarLine::REST)
-            .map(|(_, part)| part.width + BarLine::APART)
-            .sum();
+        let wide =
+            |sizes: &[Size]| -> f64 { sizes.iter().map(|part| part.width + BarLine::APART).sum() };
+        let label = wide(sizes.get(..BarLine::REST).unwrap_or_default());
+        let right = wide(sizes.get(BarLine::RIGHT..).unwrap_or_default()) - BarLine::APART;
         if let Some(rest) = sizes.get_mut(BarLine::REST) {
-            rest.width = (size.width - others).max(0.0);
+            rest.width = (size.width - label).max(0.0);
         }
-        let mut x = 0.0;
-        for (part, own) in self.parts.iter_mut().zip(sizes) {
+        let (mut x, mut line) = (0.0, 0.0);
+        for (at, (part, own)) in self.parts.iter_mut().zip(sizes).enumerate() {
+            if at == BarLine::REST + 1 {
+                (x, line) = (0.0, CELL + BarLine::APART);
+            }
+            if at == BarLine::RIGHT {
+                x = (size.width - right).max(x);
+            }
             ctx.run_layout(part, own);
-            let y = ((size.height - own.height) / 2.0).max(0.0);
+            let y = line + ((CELL - own.height) / 2.0).max(0.0);
             ctx.place_child(part, Point::new(x, y));
             x += own.width + BarLine::APART;
         }
@@ -1271,6 +1355,8 @@ fn made(tree: &mut impl Tree, words: &Words<'_>, keys: &Arc<Shortcuts>) -> Page 
         held: None,
         naming: false,
         bar: None,
+        noted: false,
+        put: false,
     }
 }
 
@@ -1514,8 +1600,11 @@ pub(crate) fn act(
         return act_choice(page, action);
     }
     action.downcast_ref::<KeysPressed>()?;
-    if let Some(part) = part {
+    if part.is_some() || page.bar.as_ref().is_some_and(|bar| bar.ok == Some(widget)) {
+        page.put = true;
         tree.focus(widget);
+    }
+    if let Some(part) = part {
         return act_bar(page, part);
     }
     if let Some([yes, no]) = page.asked
@@ -1784,9 +1873,15 @@ impl Page {
         self.entries.iter().map(|(_, id)| *id)
     }
 
-    /// The bar's drop-down or its field of the name, Duplicate, Rename…, Delete.
-    pub(crate) fn bar(&self) -> [WidgetId; 4] {
+    /// The bar's drop-down or its field of the name, Duplicate, Rename…, Delete, Import…, Export….
+    pub(crate) fn bar(&self) -> [WidgetId; 6] {
         self.bar.as_ref().expect("the bar").parts
+    }
+
+    /// The words of the note on a set's file and its OK.
+    pub(crate) fn told(&self) -> Option<(String, WidgetId)> {
+        let bar = self.bar.as_ref().expect("the bar");
+        bar.shown.note.clone().zip(bar.ok)
     }
 
     /// The widget of the row `id`.

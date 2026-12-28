@@ -516,7 +516,7 @@ pub fn area_block(
 
 /// The total rows of an area's reading: the covered areas of all
 /// inks added up, the mean of the inks' sum in percent, and its maximum, each with one value and by
-/// its short name, the whole one in the tooltip.
+/// its short name; no tooltip, for the pop-up takes no pointer.
 fn total_rows(unit: Unit, reading: &Values) -> Vec<Content> {
     let row = |label: &str, text: Text, area: Option<Text>| Content::Row {
         items: vec![
@@ -525,7 +525,7 @@ fn total_rows(unit: Unit, reading: &Values) -> Vec<Content> {
         ],
         selected: false,
         dimmed: false,
-        tooltip: Some(key(label)),
+        tooltip: None,
         run: None,
         context: None,
         tree: None,

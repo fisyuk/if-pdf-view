@@ -160,8 +160,9 @@ pub use session::flexo::{FLEXO, FLEXO_GRAPH, FLEXO_PRINTS, FLEXO_RANGE};
 pub use session::given::{Opening, WaitingFile, Watch};
 pub use session::held_frame::FrameState;
 pub use session::key_sets::{
-    KEYS_BACK, KEYS_DELETE, KEYS_DUPLICATE, KEYS_GIVE, KEYS_RENAME, KEYS_SET, KeySet,
-    KeysBackSettings, KeysGiveSettings, KeysRenameSettings, KeysSetSettings, STANDARD,
+    KEYS_BACK, KEYS_DELETE, KEYS_DUPLICATE, KEYS_EXPORT, KEYS_GIVE, KEYS_IMPORT, KEYS_RENAME,
+    KEYS_SET, KeySet, KeysBackSettings, KeysGiveSettings, KeysNote, KeysRenameSettings,
+    KeysSetSettings, STANDARD,
 };
 /// The least width of a value's column beside the Inkspector's Original.
 pub const CELL_ORIGINAL: f64 = ifpdf_view_meter::POPUP_ORIGINAL;

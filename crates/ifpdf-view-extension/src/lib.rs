@@ -91,6 +91,62 @@
 //!   random `/ID`): View keeps drawn pages by the SHA-256 of the made PDF.
 //! - View makes it again at every opening and keeps no made PDF on disk.
 //!
+//! ## A page of lines
+//!
+//! Where [`Gives::Pdf`] says `lines`, View draws the lines of the pages itself, thin and smooth on the
+//! pixels of the display. The page tells it of everything else by marked content (ISO 32000-2, 14.6)
+//! with the tag [`LINES_TAG`], a *level*, and there of its lines what their paths do not say:
+//!
+//! ```text
+//! 0 0 0 0 k 0 0 96 96 re f                                        the ground
+//!
+//! /IFPDFLine /Dashed BDC [12 8] 0 d                               /Dashed << /Dash [12 8] >>
+//!
+//!
+//! ```
+//!
+//! 1. **Which pages.** Each page is judged by itself. A page with no such level is of lines alone: of
+//!    anything else on it nothing is shown. On a page with one, every stroke and every fill but the
+//!    ground stands in such a level, those of hidden layers too, and it is the innermost level round
+//!    the object: the `/OC` of a layer goes outside it. The content of a form XObject and the
+//!    appearance of an annotation count as the page's; a level round the `Do` of a form holds for what
+//!    the form paints in no level of its own. Two things that paint nothing are passed over, invisible
+//!    text and a `Separation` `None`, and no others: a `DeviceN` of `None` alone and what a clip leaves
+//!    nothing of are judged as what paints.
+//! 2. **The ground** is the first object of the page, a path filled and not stroked, in no such level
+//!    and in no layer, shown or hidden: one rectangle (`re`), its sides along the page's, that covers
+//!    the whole crop box. Its ink is taken for the whole page. It stands in the page's own content,
+//!    before the `Do` of any form; inside a form it is an object as every other. A page without one
+//!    lies on the bare paper, and then its first object stands in a level as every other.
+//! 3. **The list** of a level is a property list (ISO 32000-2, 14.6.2): named in `/Properties`, itself
+//!    direct or a reference, or written in the content; its values are direct. `BMC` or an empty list
+//!    is a solid line, a letter or an arrowhead in its own paint. Name a list that many objects use in
+//!    `/Properties`: one written in the content is for few, for a page holds a bounded number of those.
+//! 4. **The keys**, and no others:
+//!    - [`LINES_COLOR`]: `[gray]` or `[r g b]`, each 0 to 1, shown in place of the object's paint.
+//!      Without it the object is painted in inks of its own, at any tint: `Separation` or `DeviceN` (not
+//!      `All`), `DeviceGray`, `DeviceCMYK`, or `Indexed` over one of these with its table a string. A
+//!      color that has to be converted (RGB, Lab, ICC-based) needs the key; the ground, which cannot
+//!      have one, is never in such a color.
+//!    - [`LINES_DASH`]: an even number of lengths in points of the page, a dash and a gap in turn, none
+//!      negative, their sum over 0; a dash of 0 is a dot. View lays them so that a line begins and ends
+//!      with a dash, and leaves out gaps too short for the display.
+//!    - [`LINES_CORNERS`]: a boolean; `true`: the pattern begins anew at each corner.
+//! 5. **Not read:** the line width, the dashes of `d`, opacity, overprint. A pixel has the inks of one
+//!    thing: the last painted there.
+//!
+//!
+//!
+//! 6. **Not on such a page:** an image, an image mask, a shading, a pattern, with [`LINES_COLOR`] or
+//!    without.
+//! 7. **A page that breaks one of 1 to 6** is shown as the PDF it is, but without edge smoothing, which
+//!    a document of lines does not have. The person is told nothing; the log names the page, the
+//!    object by its place in the painting, from 0, and the reason.
+//! 8. **Size.** A page of 2,000,000 short lines is drawn. One path holds at most 1,048,576 operators
+//!    (`m`, `l`, `c`, `h`): over it the page is refused whole, as in any PDF, and nothing is shown. So
+//!    cut a long run of lines into paths of about 1,000 lines, which are also read fastest.
+//!
+//!
 //! ## What goes wrong
 //!
 //! | What happens | What the person sees |
@@ -102,8 +158,9 @@
 //! | An `about` of [`Response::Made`] over [`ABOUT_MAX`] | the same, with View's reason |
 //! | Over 2 GiB, nothing given, no PDF, cut off, encrypted | the PDF made of the file cannot be opened, with the reason |
 //! | A place on a page the made PDF has not, or wholly outside that page's crop box | the document, and the remark without that place |
+//! | A page that breaks a rule of "A page of lines" | the document, that page as the PDF it is, without View's own lines; the log says why |
 //!
-//! Any of these but the last ends the opening of that file alone. What the person should know of a
+//! Any of these but the last two ends the opening of that file alone. What the person should know of a
 //! PDF that was made goes back as the remarks of [`Response::Made`], each a [`Remark`] of a
 //! [`Level`]. The document opens whatever they say: a file that must not open is a failure.
 //!
@@ -289,7 +346,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 24);
+pub const INTERFACE: (u16, u16) = (0, 25);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -450,6 +507,16 @@ pub const STOPPED: &str = "extension.stopped";
 /// making of a PDF was canceled, or the reader went over a limit. An outside reader's call ends
 /// there; a built-in one gives the failure back.
 pub const ENDED: &str = "format.ended";
+
+/// The tag of the marked content by which a page of lines tells View of its lines, letters and solids
+/// (the crate's page, "A page of lines").
+pub const LINES_TAG: &str = "IFPDFLine";
+/// The key of a level's list with the color shown in place of the object's paint.
+pub const LINES_COLOR: &str = "Color";
+/// The key of a level's list with the dashes and gaps of its lines, points.
+pub const LINES_DASH: &str = "Dash";
+/// The key of a level's list by which the dashes begin anew at each corner.
+pub const LINES_CORNERS: &str = "Corners";
 
 /// Who an extension is, in its declaration: its name and what it does are text keys of its own
 /// Fluent tables (a built-in one's of View's).
@@ -3689,10 +3756,9 @@ pub enum Gives {
         /// extension.
         #[serde(default)]
         from_pdf: bool,
-        /// Every page the extension makes is of lines alone; View draws the lines itself, thin and
-        /// smooth on the pixels of the display. Of anything else on such a page nothing is shown, but
-        /// for the texts and fills of View's own drawings, which tell the drawer of themselves in a way
-        /// that is no part of the interface.
+        /// Every page the extension makes is of lines; View draws them itself, thin and smooth on the
+        /// pixels of the display. Letters, solids and dashes are shown where the page tells of them
+        /// (the crate's page, "A page of lines").
         #[serde(default)]
         lines: bool,
     },

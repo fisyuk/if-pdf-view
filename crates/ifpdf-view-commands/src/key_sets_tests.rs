@@ -5,13 +5,15 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use super::KeysNote;
+use crate::folder_tests::Folder;
 use crate::jobs::Jobs;
 use crate::keys::{Chord, Platform};
 use crate::layout::Layout;
 use crate::layout::tests::{FRENCH, GERMAN, layout};
 use crate::{
     Arrangement, HAND, METER, MINIMIZE, MIRROR, Registrar, RowId, RunContext, Session,
-    TURN_CLOCKWISE, ViewExtension, WindowId,
+    TURN_CLOCKWISE, ViewExtension, WindowId, WindowRequest,
 };
 
 struct Bench {
@@ -76,6 +78,25 @@ impl Bench {
 
     fn stored(&self) -> Value {
         json!(self.session.start_arrangement())
+    }
+
+    /// Runs `id` on the file at `path` and waits for its job; the note it leaves, taken.
+    fn carry(&mut self, id: &str, path: &std::path::Path) -> Option<KeysNote> {
+        let with = json!({ "path": path.to_str().expect("a path") });
+        assert_eq!(self.run(id, with), Ok(()));
+        self.settle();
+        let note = self.session.keys_note().cloned();
+        self.session.keys_note_shown();
+        self.session.put_keys_note_away();
+        assert_eq!(self.session.keys_note(), None);
+        note
+    }
+
+    fn settle(&mut self) {
+        while self.session.busy() {
+            self.session.poll(&self.jobs);
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -169,7 +190,7 @@ impl tracing::Subscriber for Warnings {
 }
 
 /// Test 4: a stored form with pieces this build does not know starts, with a line in the log for
-/// each, and writes them back whole; Reset Layout keeps the sets.
+/// each set, and writes them back whole; Reset Layout keeps the sets.
 #[test]
 fn a_foreign_piece_of_the_stored_keys() {
     let foreign = [
@@ -185,15 +206,17 @@ fn a_foreign_piece_of_the_stored_keys() {
     let start = |stored: Value| {
         let lines = Arc::new(AtomicUsize::new(0));
         let warnings = Warnings(Arc::clone(&lines), Mutex::new(0));
+        // While a process has one subscriber, a warning first given on another thread is kept as off
+        // for all of them; the tests beside this one give the same warnings.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let bench = tracing::subscriber::with_default(warnings, || Bench::new(stored));
         (bench, lines.load(Ordering::Relaxed))
     };
 
     let (mut bench, lines) = start(json!({ "key_set": "4", "key_sets": [set, 7] }));
     assert_eq!(
-        lines,
-        foreign.len() + 1,
-        "a line for each and for the set that is none"
+        lines, 2,
+        "a line for the set's entries and for the set that is none"
     );
     assert_eq!((bench.runs("F6"), bench.runs("F7")), (None, Some(METER)));
     assert_eq!(bench.runs("Escape"), Some(crate::DRAW_STOP.as_str()));
@@ -309,4 +332,123 @@ fn another_layout_is_another_map() {
     assert!(!Arc::ptr_eq(&us, &german));
     bench.session.set_layout(layout(GERMAN));
     assert!(Arc::ptr_eq(&german, &of(&bench)));
+}
+
+
+
+#[test]
+fn a_set_goes_there_and_back() {
+    let folder = Folder::new("key-set-there");
+    let mirror = RowId::command(MIRROR.as_str());
+    let entries = json!([
+        { "tool": HAND, "keys": "Y" },
+        { "command": MIRROR.as_str(), "keys": "Primary+Alt+K" },
+        { "tool": METER, "keys": "F5" },
+        { "command": "view.of.tomorrow", "keys": "F6" },
+        { "command": "ink.alone", "settings": { "place": 99 }, "keys": "F7" },
+        { "command": "view.place.previous", "slot": 2, "keys": "" },
+    ]);
+    let set = json!({ "id": "3", "name": "Mine", "keys": entries });
+    let stored = json!({ "key_set": "3", "key_sets": [set] });
+    let mut mac = Bench::with(stored, Platform::MacOs, Layout::default());
+    let (there, back) = (folder.0.join("there.json"), folder.0.join("back.json"));
+    assert_eq!(mac.carry("app.keys.export", &there), None);
+
+    // The ink meter is switched off there: its row is known, not offered.
+    let mut linux = Bench::with(json!({}), Platform::Linux, layout(GERMAN));
+    let off = json!({ "id": linux.session.owner(METER), "on": false });
+    assert_eq!(linux.run("app.extension", off), Ok(()));
+    let note = Some(KeysNote::Idle {
+        idle: 4,
+        of: 5,
+        rows: vec![mirror, RowId::tool(METER)],
+    });
+    assert_eq!(linux.carry("app.keys.import", &there), note);
+    let first = linux.stored()["key_sets"][0].clone();
+    assert_eq!(first["keys"], entries);
+    assert_eq!((linux.runs("Z"), linux.runs("F7")), (Some(HAND), None));
+    assert_eq!(linux.carry("app.keys.export", &back), None);
+    let bytes = |path| std::fs::read(path).expect("the file");
+    assert_eq!(bytes(&back), bytes(&there));
+
+    assert_eq!(linux.carry("app.keys.import", &there), note);
+    let both = ["Mine", "Mine 2"].map(String::from);
+    assert_eq!(linux.names(), (both.to_vec(), Some(both[1].clone())));
+    assert_eq!(linux.stored()["key_sets"][0], first);
+
+    // The second keys of Help are no row on macOS, whose own they are.
+    let help: RowId =
+        serde_json::from_value(json!({ "command": "help.show", "slot": 2 })).expect("a row");
+    let mut entry = json!(help);
+    entry["keys"] = json!("F7");
+    let file = json!({ "format": "ifpdf-view-keys", "version": 1, "keys": [entry] });
+    let path = folder.file("help.json", file.to_string().as_bytes());
+    let note = KeysNote::Idle {
+        idle: 1,
+        of: 1,
+        rows: vec![help],
+    };
+    assert_eq!(mac.carry("app.keys.import", &path), Some(note));
+}
+
+
+
+#[test]
+fn the_files_of_the_sets() {
+    let folder = Folder::new("key-set-files");
+    let mut bench = Bench::new(json!({}));
+    assert_eq!(bench.run("app.keys.export", json!({})), Err("keys.ready"));
+    let hand = RowId::tool(HAND);
+    assert_eq!(bench.give(&hand, "F7", false), Ok(()));
+
+    let code = |note: Option<KeysNote>| match note {
+        Some(KeysNote::Failed(error)) => error.code,
+        other => panic!("no failure: {other:?}"),
+    };
+    let nowhere = folder.0.join("none").join("keys.json");
+    assert_eq!(code(bench.carry("app.keys.export", &nowhere)), "keys.write");
+    assert!(!nowhere.exists());
+
+    let mut cx = RunContext::new(&mut bench.session, Some(bench.window), &bench.jobs);
+    (bench.registrar.registry())
+        .run_json(&mut cx, "app.keys.export", json!({}))
+        .expect("it asks");
+    let asked = cx.take_requests();
+    let [
+        WindowRequest::SaveFile {
+            invocation,
+            key,
+            name,
+            ..
+        },
+    ] = &asked[..]
+    else {
+        panic!("no question: {asked:?}");
+    };
+    assert_eq!(
+        (*key, name.as_str()),
+        ("path", "ifpdf-view-keys-My Set.json")
+    );
+    let path = folder.0.join("asked.json");
+    let mut with = invocation.settings.clone();
+    with[*key] = json!(path.to_str());
+    assert_eq!(bench.run("app.keys.duplicate", json!({})), Ok(()));
+    assert_eq!(bench.run("app.keys.back", json!({ "row": hand })), Ok(()));
+    assert_eq!(bench.run(&invocation.id, with), Ok(()));
+    bench.settle();
+    let written = std::fs::read(&path).expect("the file");
+    let written: Value = serde_json::from_slice(&written).expect("JSON");
+    assert_eq!(written["name"], json!("My Set"));
+    assert_eq!(written["keys"], json!([{ "tool": HAND, "keys": "F7" }]));
+
+    let before = bench.stored();
+    let bad = folder.file("bad.json", b"{}");
+    assert_eq!(code(bench.carry("app.keys.import", &bad)), "keys.form");
+    assert_eq!(bench.stored(), before);
+
+    let nameless = br#"{ "format": "ifpdf-view-keys", "version": 1, "keys": [] }"#;
+    let nameless = folder.file("nameless.json", nameless);
+    let mut fresh = Bench::new(json!({}));
+    assert_eq!(fresh.carry("app.keys.import", &nameless), None);
+    assert_eq!(fresh.names().1.as_deref(), Some("My Set"));
 }

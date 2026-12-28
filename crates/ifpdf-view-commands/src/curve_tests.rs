@@ -28,7 +28,7 @@ use crate::{
 /// The tool's note, the (i) of its first number.
 const NOTE: &str = "Roughly how the highlights will print; not a proof. An ink printed by offset \
                     loses its highlights here too. Shown without edge smoothing. Not for files \
-                    already made of halftone dots.";
+                    already screened (halftoned).";
 
 /// The lines of the tool's settings in `window`, after its name.
 fn tool_lines(bench: &Bench, window: WindowId) -> Vec<String> {
@@ -662,8 +662,8 @@ fn the_states_of_the_section() {
         None,
         "a command of the tool succeeded"
     );
-    let weakens = "! This curve mostly weakens the ink. Is it the plates’ compensation curve, or \
-                   the gain alone?";
+    let weakens = "! This curve mostly lowers the tone values. Is it the plates’ compensation \
+                   curve, or the gain alone?";
     let dots = ", 6 dots";
     seen(
         &bench,

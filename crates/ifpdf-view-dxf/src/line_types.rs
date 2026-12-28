@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use ifpdf_view_extension::Stopped;
+use ifpdf_view_extension::{LINES_COLOR, LINES_CORNERS, LINES_DASH, Stopped};
 use ifpdf_view_shapes::model::POINTS_PER_MM;
 
 use crate::aside::Item;
@@ -167,11 +167,11 @@ fn entry(color: [u8; 3], pattern: &[f64], corners: bool) -> String {
         numbers(&mut out, values);
         out.trim_end().to_string()
     };
-    let mut out = format!("<< /Color [{}]", array(&stroke(color)));
+    let mut out = format!("<< /{LINES_COLOR} [{}]", array(&stroke(color)));
     if !pattern.is_empty() {
-        let _ = write!(out, " /Dash [{}]", array(pattern));
+        let _ = write!(out, " /{LINES_DASH} [{}]", array(pattern));
         if corners {
-            out.push_str(" /Corners true");
+            let _ = write!(out, " /{LINES_CORNERS} true");
         }
     }
     out.push_str(" >>");

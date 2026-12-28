@@ -1,7 +1,8 @@
-# The Hand and the Magnifier in the toolbar.
+# The Hand and the Magnifier in the toolbar of a small window.
 sample label
-window 800 500
-crop toolbar
+window 640 400
+run window.side {"shown":false}
+crop window
 callout 1 button view.hand
 callout 2 button view.magnifier
 alt en The toolbar with the Hand button pressed (1) and the Magnifier button beside it (2).

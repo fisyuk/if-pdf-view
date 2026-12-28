@@ -326,6 +326,38 @@ fn limits(length: usize, guard: Guard) -> ifpdf_model::Limits {
     }
 }
 
+/// Why a PDF is not opened: the engine's `code` and whole `reason`, for the log and automation, and
+/// `why`, by which the texts choose what the person reads (`pdf-why-<why>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotOpened {
+    pub code: &'static str,
+    pub reason: String,
+    pub why: &'static str,
+}
+
+/// The refusal of a file opened under `guard`: `bomb` only where [`limits`] without the guard would
+/// lift the bound. The nesting's stays, and the engine gives it no code of its own: it is told by
+/// its message. An impossible `/Size` of a cross-reference stream is `bomb` too, though no guard
+/// lifts it: the opening without the guard then says `large`.
+pub fn refused(error: &ifpdf_model::Error, guard: Guard) -> NotOpened {
+    use ifpdf_model::ErrorKind;
+    let why = match error.kind {
+        ErrorKind::Malformed => "damaged",
+        ErrorKind::Encrypted => "encrypted",
+        ErrorKind::Limit if guard == Guard::On && !error.message.contains(NESTED) => "bomb",
+        ErrorKind::Limit => "large",
+        _ => "unsupported",
+    };
+    NotOpened {
+        code: error.code(),
+        reason: error.to_string(),
+        why,
+    }
+}
+
+/// The engine's words for a value nested past `Limits::depth`.
+const NESTED: &str = "nested too deeply";
+
 /// A bound no real file reaches, far enough from the end of `usize` that no sum in the engine
 /// overflows.
 const UNBOUNDED: usize = 1 << 40;
@@ -351,7 +383,9 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Document, Guard, LONGEST_PDF, UNBOUNDED, length_refused, limits};
+    use ifpdf_model::{Error, ErrorKind};
+
+    use super::{Document, Guard, LONGEST_PDF, UNBOUNDED, length_refused, limits, refused};
     use crate::testing::{deep_pdf, many_entries_pdf};
 
     /// A small file keeps the engine's defaults but for the two ceilings its shares by the length
@@ -399,8 +433,9 @@ mod tests {
     fn the_guard_off_lifts_every_bound_but_the_depth() {
         let open = |pdf: Vec<u8>, guard| Document::open_shared(Arc::new(pdf), guard);
         let limit = "pdf.limit";
-        let refused = open(many_entries_pdf(), Guard::On).err().expect("refused");
-        assert_eq!(refused.code(), limit);
+        let bomb = open(many_entries_pdf(), Guard::On).err().expect("refused");
+        assert_eq!(bomb.code(), limit);
+        assert_eq!(refused(&bomb, Guard::On).why, "bomb");
         let opened = open(many_entries_pdf(), Guard::Off).expect("opens");
         assert_eq!(opened.page_count(), 1);
         // The other bounds, that no small file here reaches: every one on the structure is lifted,
@@ -422,8 +457,28 @@ mod tests {
             }
         );
         for guard in [Guard::On, Guard::Off] {
-            let refused = open(deep_pdf(), guard).err().expect("refused");
-            assert_eq!(refused.code(), limit, "{guard:?}");
+            let deep = open(deep_pdf(), guard).err().expect("refused");
+            assert_eq!(deep.code(), limit, "{guard:?}");
+            assert_eq!(refused(&deep, guard).why, "large", "{guard:?}");
+        }
+    }
+
+    /// Each kind of the engine's refusal has its words, and only a bound the guard sets names it.
+    #[test]
+    fn a_refusal_says_why_by_its_kind_and_the_guard() {
+        let rows = [
+            (ErrorKind::Malformed, Guard::On, "damaged"),
+            (ErrorKind::Encrypted, Guard::On, "encrypted"),
+            (ErrorKind::Unsupported, Guard::On, "unsupported"),
+            (ErrorKind::Argument, Guard::On, "unsupported"),
+            (ErrorKind::Limit, Guard::On, "bomb"),
+            (ErrorKind::Limit, Guard::Off, "large"),
+        ];
+        for (kind, guard, why) in rows {
+            let error = Error::new(kind, "the engine's words");
+            let told = refused(&error, guard);
+            assert_eq!(told.why, why, "{kind:?}, {guard:?}");
+            assert_eq!((told.code, told.reason), (error.code(), error.to_string()));
         }
     }
 

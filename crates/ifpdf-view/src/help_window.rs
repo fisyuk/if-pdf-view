@@ -44,14 +44,15 @@ use masonry::{TextAlign, TextAlignOptions};
 use tracing::{Span, trace_span};
 
 use crate::about_window::Link;
+use crate::callout::{Detail, Place as Beside, places_always, tenth};
 use crate::content::SECONDARY;
-use crate::help_pictures::{Asked, Cache, Runner};
+use crate::help_pictures::{Asked, Cache, Runner, diagram_scale};
 use crate::help_select::{self, Measure, Selection, Spot, Taken, Words};
 use crate::scene::Picture;
 use crate::settings_window::WINDOW;
 use crate::view::Tree;
 use crate::widgets::icon::{CURRENT, IconButton, Pressed};
-use crate::widgets::scroll::{PULL, PULL_MORE, PULL_STEP, Scroll};
+use crate::widgets::scroll::{PULL, PULL_MORE, PULL_STEP, ROOM, Scroll};
 use crate::widgets::sortable::THRESHOLD;
 use crate::widgets::tip::Side;
 
@@ -90,6 +91,10 @@ const PAGE_LINE: f32 = 1.5;
 /// A callout's badge: its radius, its white line.
 const BADGE: f64 = 10.0;
 const BADGE_LINE: f64 = 1.5;
+/// A callout's line to its target and the dot it ends with, the dot's radius: the white, on it the
+/// blue.
+const POINTER: [f64; 2] = [3.5, 1.8];
+const DOT: [f64; 2] = [3.2, 2.2];
 /// The height of a picture that will not draw.
 const UNAVAILABLE: f64 = 80.0;
 /// The edge past which a drag scrolls the page is this far inside the box, or in a window on the
@@ -97,6 +102,8 @@ const UNAVAILABLE: f64 = 80.0;
 const EDGE: f64 = 2.0;
 /// How far an arrow key scrolls the page, as the scroll's own.
 const LINE: f64 = 120.0;
+/// The narrowest column a page has: that of the least window, beside the bar of its scroll.
+pub(crate) const LEAST_COLUMN: f64 = MIN_SIZE.0 - CONTENTS - 2.0 * MARGIN - ROOM;
 /// How often the window asks a round while a picture draws.
 const POLL: Duration = Duration::from_millis(100);
 
@@ -153,25 +160,25 @@ pub(crate) struct Open(pub String);
 /// A picture as the page shows it.
 #[derive(Clone)]
 pub(crate) enum Shown {
-    /// Drawing: a placeholder of the scene's window size, logical pixels.
+    /// Drawing: a placeholder of the size of the scene's window or of the diagram, logical pixels.
     Drawing(Size),
-    /// Drawn: the image, its size in logical pixels, its callouts in those pixels.
+    /// Drawn: the image, its size in logical pixels, what its callouts point at in those pixels.
     Drawn {
         image: ImageBrush,
         size: Size,
-        callouts: Vec<Point>,
+        callouts: Vec<(Rect, Option<ifpdf_view_help::Side>)>,
+        /// Where its badges would hide something; of a picture with callouts alone.
+        detail: Option<Arc<Detail>>,
     },
-    /// The scene failed or is missing: "Picture unavailable".
+    /// The scene or the diagram failed or is missing: "Picture unavailable".
     Unavailable,
 }
 
 impl Shown {
-    fn drawn(picture: &Picture, scale: f64) -> Shown {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
+    /// `picture`, drawn for `scale` × 100 ([`Asked::scale`]).
+    fn drawn(picture: &Picture, scale: u32) -> Shown {
+        let scale = f64::from(scale) / 100.0;
+        let scale = if scale > 0.0 { scale } else { 1.0 };
         let image = ImageBrush::new(ImageData {
             data: picture.rgba.clone().into(),
             format: ImageFormat::Rgba8,
@@ -183,13 +190,16 @@ impl Shown {
             f64::from(picture.width) / scale,
             f64::from(picture.height) / scale,
         );
-        let callouts = (picture.callouts.iter())
-            .map(|[x, y]| Point::new(x / scale, y / scale))
-            .collect();
+        let detail = (!picture.callouts.is_empty())
+            .then(|| Detail::new(&picture.rgba, picture.width, picture.height, scale))
+            .map(Arc::new);
         Shown::Drawn {
             image,
             size,
-            callouts,
+            callouts: (picture.callouts.iter())
+                .map(|target| target.at(scale))
+                .collect(),
+            detail,
         }
     }
 }
@@ -320,7 +330,7 @@ struct Sheet_ {
     images: Vec<(ImageBrush, Affine)>,
     /// Every picture's place, whatever its state, in the items' order.
     pictures: Vec<Rect>,
-    badges: Vec<(Point, Badge)>,
+    badges: Vec<(Beside, Badge)>,
 }
 
 /// A place in a sheet that stays the same at another size of its texts: a stretch between two of
@@ -402,6 +412,29 @@ impl Badge {
     }
 }
 
+/// Paints badges with their lines, all lines under all badges. `at` maps the units of the places,
+/// where a badge has its own size, to the painter's.
+pub(crate) fn paint_badges(badges: &[(Beside, Badge)], painter: &mut Painter<'_>, at: Affine) {
+    let lines =
+        || (badges.iter().map(|(place, _)| place)).filter(|place| place.center != place.end);
+    for ((wide, dot), color) in POINTER.into_iter().zip(DOT).zip([Color::WHITE, CURRENT]) {
+        for place in lines() {
+            let line = masonry::kurbo::Line::new(place.center, place.end);
+            (painter
+                .stroke(line, &Stroke::new(wide), color)
+                .transform(at))
+            .draw();
+            (painter
+                .fill(Circle::new(place.end, dot), color)
+                .transform(at))
+            .draw();
+        }
+    }
+    for (place, badge) in badges {
+        badge.paint(painter, at * Affine::translate(place.center.to_vec2()));
+    }
+}
+
 /// What a table's column asks for, its cells' padding in: the width of its longest word and of its
 /// longest text on one line.
 #[derive(Clone, Copy, Default)]
@@ -477,6 +510,9 @@ pub(crate) struct Sheet {
     /// As laid out at the width before: its scroll asks two at each layout, with its bar and
     /// without.
     spare: Option<Sheet_>,
+    /// The places of the badges of these items' pictures: the item, the tenth of the shrink they
+    /// hold for, the places in the picture's logical pixels.
+    places: Vec<(usize, f64, Vec<Beside>)>,
     /// What each table's columns ask for, its first row before them; with no page laid, none.
     asked: Asks,
     /// Its own height, as laid out.
@@ -500,6 +536,7 @@ impl Sheet {
             size: 1.0,
             laid: None,
             spare: None,
+            places: Vec::new(),
             asked: Vec::new(),
             tall: 0.0,
             held: None,
@@ -523,6 +560,7 @@ impl Sheet {
         self.items = items;
         self.laid = None;
         self.spare = None;
+        self.places.clear();
         self.asked.clear();
     }
 
@@ -728,6 +766,7 @@ impl Sheet {
                             image,
                             size,
                             callouts,
+                            detail,
                         } => {
                             let shown = fit(*size);
                             let shrink = shown.width / size.width.max(1.0);
@@ -735,10 +774,25 @@ impl Sheet {
                             let at = Affine::translate((MARGIN, y))
                                 * Affine::scale(shown.width / pixels);
                             sheet.images.push((image.clone(), at));
-                            for (n, point) in callouts.iter().enumerate() {
-                                let center =
-                                    Point::new(MARGIN + point.x * shrink, y + point.y * shrink);
-                                sheet.badges.push((center, Badge::new(font, cx, n + 1)));
+                            if let Some(detail) = detail {
+                                let tenth = tenth(shrink);
+                                let key = |(of, at, _): &&(usize, f64, _)| (*of, *at) == (n, tenth);
+                                if self.places.iter().find(key).is_none() {
+                                    let found = places_always(detail, callouts, shrink);
+                                    self.places.push((n, tenth, found));
+                                }
+                                let at = |at: Point| {
+                                    Point::new(MARGIN + at.x * shrink, y + at.y * shrink)
+                                };
+                                let found = self.places.iter().find(key);
+                                let found = found.into_iter().flat_map(|(_, _, found)| found);
+                                for (number, place) in found.enumerate() {
+                                    let place = Beside {
+                                        center: at(place.center),
+                                        end: at(place.end),
+                                    };
+                                    sheet.badges.push((place, Badge::new(font, cx, number + 1)));
+                                }
                             }
                             y += shown.height;
                             shown.width
@@ -1271,9 +1325,7 @@ impl Widget for Sheet {
         for (image, at) in &laid.images {
             painter.draw_image(image, *at);
         }
-        for (center, badge) in &laid.badges {
-            badge.paint(painter, Affine::translate(center.to_vec2()));
-        }
+        paint_badges(&laid.badges, painter, Affine::IDENTITY);
         let brushes = brushes();
         for text in &laid.texts {
             let at = Affine::translate(text.at.to_vec2());
@@ -1876,25 +1928,32 @@ fn ask_pictures(state: &mut State, registrar: &Registrar) {
     let mut asked = Vec::new();
     state.pictures.clear();
     for block in &page.blocks {
-        let Block::Picture(scene) = block else {
-            continue;
+        let language = state.language.tag();
+        let (scene, scale, size) = match block {
+            Block::Picture(scene) => {
+                let parsed = (state.help.scene(scene)).map(ifpdf_view_help::parse_scene);
+                let size = parsed.and_then(Result::ok).map(|parsed| parsed.window);
+                (scene, scale, size)
+            }
+            Block::Diagram(id) => {
+                let drawing = (state.help.diagram(id)).map(|diagram| diagram.drawing(language));
+                let size = drawing.map(|drawing| (drawing.width, drawing.height));
+                (id, diagram_scale(state.scale), size)
+            }
+            _ => continue,
         };
         let want = Asked {
             scene: scene.clone(),
-            language: state.language.tag().to_string(),
+            language: language.to_string(),
             scale,
         };
         let shown = if let Some(picture) = state.cache.get(&want) {
-            Shown::drawn(&picture, state.scale)
+            Shown::drawn(&picture, want.scale)
+        } else if let Some((width, height)) = size {
+            asked.push(want);
+            Shown::Drawing(Size::new(f64::from(width), f64::from(height)))
         } else {
-            match (state.help.scene(scene)).map(ifpdf_view_help::parse_scene) {
-                Some(Ok(parsed)) => {
-                    asked.push(want);
-                    let (width, height) = parsed.window;
-                    Shown::Drawing(Size::new(f64::from(width), f64::from(height)))
-                }
-                _ => Shown::Unavailable,
-            }
+            Shown::Unavailable
         };
         state.pictures.insert(scene.clone(), shown);
     }
@@ -1902,9 +1961,13 @@ fn ask_pictures(state: &mut State, registrar: &Registrar) {
     state.runner.open(asked);
 }
 
-/// What a screen reader says of `scene`'s picture: its `alt` in the window's language, if it has
-/// one; what the page shows, `unavailable`, where the scene is missing or does not parse.
+/// What a screen reader says of the picture of `scene`, a scene or a diagram: its `alt` in the
+/// window's language, if it has one; what the page shows, `unavailable`, where it is missing or the
+/// scene does not parse.
 fn alt(help: &Help, scene: &str, language: &Language, unavailable: &str) -> Option<String> {
+    if let Some(diagram) = help.diagram(scene) {
+        return Some(diagram.drawing(language.tag()).alt.clone());
+    }
     match help.scene(scene).map(ifpdf_view_help::parse_scene) {
         Some(Ok(parsed)) if language.tag() == "ru" => parsed.alt_ru,
         Some(Ok(parsed)) => parsed.alt_en,
@@ -1967,7 +2030,7 @@ fn page_items(
                 }
             }
             Block::Note(runs) => items.push(note(runs.clone())),
-            Block::Picture(scene) => items.push(Item::Picture {
+            Block::Picture(scene) | Block::Diagram(scene) => items.push(Item::Picture {
                 scene: scene.clone(),
                 alt: alt(help, scene, language, &unavailable),
                 shown: pictures.get(scene).cloned().unwrap_or(Shown::Unavailable),
@@ -2071,7 +2134,7 @@ pub(crate) fn refresh(
             let shown = match result {
                 Ok(picture) => {
                     let picture = Arc::new(picture);
-                    let shown = Shown::drawn(&picture, state.scale);
+                    let shown = Shown::drawn(&picture, asked.scale);
                     state.cache.put(asked.clone(), picture);
                     shown
                 }
@@ -2275,7 +2338,7 @@ mod tests {
         BrushIndex, ErasedAction, FromDynWidget, KeyboardEvent, Modifiers, NewWidget,
         PointerButton, TextEvent, Widget, WidgetMut, WidgetTag,
     };
-    use masonry::kurbo::{Point, Rect, Vec2};
+    use masonry::kurbo::{Point, Rect, Size, Vec2};
     use masonry::parley::{Affinity, Cursor, Layout, Selection};
     use masonry::theme::default_property_set;
     use masonry::widgets::ButtonPress;
@@ -2283,11 +2346,12 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        BACK, BAR, CELL, CONTENTS_SCROLL, CONTENTS_SHEET, ENGLISH, FORWARD, HEADING_SIZE, HelpRoot,
-        INDENT, Item, LARGER, MARGIN, Made, Of, Open, PAGE, PAGE_SCROLL, RUSSIAN, SEARCH_FIELD,
-        SMALLER, Sheet, Shown, State, TEXT_SIZE, WEB, act, baseline, go, key, refresh, root, show,
-        site_address, text, web,
+        BACK, BAR, Badge, CELL, CONTENTS_SCROLL, CONTENTS_SHEET, ENGLISH, FORWARD, HEADING_SIZE,
+        HelpRoot, INDENT, Item, LARGER, MARGIN, Made, Of, Open, PAGE, PAGE_SCROLL, RUSSIAN,
+        SEARCH_FIELD, SMALLER, Sheet, Shown, State, TEXT_SIZE, WEB, act, baseline, go, key,
+        refresh, root, show, site_address, text, web,
     };
+    use crate::callout::Target;
     use crate::help_pictures::{Asked, Cache, Runner};
     use crate::scene::Picture;
     use crate::settings_window::WINDOW;
@@ -2312,7 +2376,7 @@ mod tests {
 
     /// The fixture tree of `tests/fixtures/help`: a page of every block kind and a page under it.
     fn fixture() -> &'static Help {
-        let files: [(&str, &[u8]); 4] = [
+        let files: [(&str, &[u8]); 7] = [
             (
                 "contents.txt",
                 include_bytes!("../tests/fixtures/help/contents.txt"),
@@ -2328,6 +2392,18 @@ mod tests {
             (
                 "scenes/two-callouts.txt",
                 include_bytes!("../tests/fixtures/help/scenes/two-callouts.txt"),
+            ),
+            (
+                "diagrams/gap.en.webp",
+                include_bytes!("../tests/fixtures/help/diagrams/gap.en.webp"),
+            ),
+            (
+                "diagrams/gap.ru.webp",
+                include_bytes!("../tests/fixtures/help/diagrams/gap.ru.webp"),
+            ),
+            (
+                "diagrams/gap.txt",
+                include_bytes!("../tests/fixtures/help/diagrams/gap.txt"),
             ),
         ];
         Box::leak(Box::new(Help::new(&files, &[])))
@@ -2348,12 +2424,14 @@ mod tests {
             width,
             height,
             rgba,
-            callouts: vec![[40.0, 30.0], [250.0, 150.0]],
+            callouts: [[26.0, 16.0, 54.0, 44.0], [236.0, 136.0, 264.0, 164.0]]
+                .map(|rect| Target { rect, side: None })
+                .to_vec(),
         }
     }
 
     /// The page of every block kind, English, Linux, 900 × 600; its picture kept, so its two
-    /// callouts' badges stand at their points.
+    /// callouts' badges stand beside their targets.
     fn pictured() -> TestHarness<HelpRoot> {
         pictured_with().1
     }
@@ -2648,6 +2726,38 @@ mod tests {
             resize(&mut shell, (&mut harness, &mut state), 100);
             assert_eq!(laid(&mut harness, PAGE).0, page, "back at 100 %");
         }
+
+        // A column that shrinks the picture: its badges, which keep their size, stand off their
+        // targets still, by the least gap as shown.
+        let (mut harness, mut state) = window(&shell, fixture(), (500, 700));
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        let session = shell.session();
+        go(
+            &mut harness,
+            &mut state,
+            session,
+            registrar,
+            texts,
+            "blocks",
+            1.0,
+        );
+        harness.edit_widget(PAGE, |sheet: WidgetMut<'_, Sheet>| {
+            let laid = sheet.widget.laid.as_ref().expect("the sheet is laid out");
+            let (shown, targets) = (laid.pictures[0], picture().callouts);
+            let shrink = shown.width() / 320.0;
+            assert!((0.6..0.7).contains(&shrink), "{shrink}");
+            assert_eq!(laid.badges.len(), targets.len());
+            for ((place, _), target) in laid.badges.iter().zip(targets) {
+                let [x0, y0, x1, y1] = target.rect.map(|edge| edge * shrink);
+                let target = Rect::new(x0, y0, x1, y1) + shown.origin().to_vec2();
+                let near = Point::new(
+                    place.center.x.clamp(target.x0, target.x1),
+                    place.center.y.clamp(target.y0, target.y1),
+                );
+                let gap = place.center.distance(near) - Badge::REACH;
+                assert!(gap >= 8.0, "{gap}");
+            }
+        });
     }
 
     /// at another size the page and the contents stay at what stood at the
@@ -2916,7 +3026,7 @@ mod tests {
         let (id, name, _) = image(&mut harness);
         assert_eq!(name, scene.alt_en);
 
-        let drawn = Shown::drawn(&picture(), 1.0);
+        let drawn = Shown::drawn(&picture(), 100);
         state.pictures.insert("two-callouts".to_string(), drawn);
         show(&mut harness, &mut state, registrar, texts, false);
         let (of, name, size) = image(&mut harness);
@@ -2934,6 +3044,44 @@ mod tests {
         );
         let (of, name, _) = image(&mut harness);
         assert_eq!((of, name), (id, scene.alt_ru), "in Russian");
+    }
+
+    /// A diagram stands in the page at one size on any display, its room kept from its header while
+    /// it is decoded; the display's scale chooses the pixels alone.
+    #[test]
+    fn a_diagram_keeps_its_room() {
+        let shell = shell();
+        let (registrar, texts, session) = (shell.registrar(), shell.texts(), shell.session());
+        for (scale, pixels) in [(1.25, 120), (3.0, 240)] {
+            let (mut harness, mut state) = window(&shell, fixture(), (900, 600));
+            state.runner = Runner::new(Box::new(|asked, cancel| {
+                crate::app::help_picture(fixture(), asked, cancel)
+            }));
+            go(
+                &mut harness,
+                &mut state,
+                session,
+                registrar,
+                texts,
+                "second",
+                scale,
+            );
+            let Shown::Drawing(room) = state.pictures["gap"] else {
+                panic!("it is not decoded yet");
+            };
+            let start = crate::hang_tests::start();
+            while state.waiting > 0 {
+                start.check("the diagram comes");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let now = Instant::now();
+                refresh(&mut harness, &mut state, session, registrar, texts, now);
+            }
+            let Shown::Drawn { image, size, .. } = &state.pictures["gap"] else {
+                panic!("it is not drawn at {scale}");
+            };
+            assert_eq!((room, *size), (Size::new(120.0, 80.0), room), "at {scale}");
+            assert_eq!(image.image.width, pixels, "at {scale}");
+        }
     }
 
     const NUMBERS: &[u8] = b"---\ncovers: tool:view.tape\nextension: acme.numbers\n---\n\
@@ -2979,6 +3127,7 @@ mod tests {
             ],
             entries: &[],
             contents: &[(None, "numbers\n")],
+            diagrams: &[],
         };
         let help: &'static Help = Box::leak(Box::new(Help::joined(&[added]).expect("it joins")));
         let window = |shell: &Shell| {

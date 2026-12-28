@@ -887,7 +887,8 @@ fn the_overlaps_settings(bench: &mut Bench, stub: &Stub, folder: &Folder, other:
     assert_eq!(look(bench, w), ([220, 0, 0], 25));
     let note = format!(
         "(i) Checked at view resolution, {} ppi, without edge smoothing. A line one pixel wide \
-         may be only a joint of overprinting shapes or a narrow gap between them: zoom in, and \
+         may be only the line where overprinting shapes meet or a narrow gap between them: zoom \
+         in, and \
          an overlap grows wider. Measure its width there with Tape Measure. Inside an image a \
          strip thinner than a pixel may be missed: zoom in to be sure. Ink under 0.4 % does not \
          count.",
@@ -1229,7 +1230,7 @@ fn the_prints_settings(bench: &mut Bench, stub: &Stub, other: WindowId) {
     let lines = |[dot, prints, range]: [&str; 3], graph: &[&str]| -> Vec<String> {
         let note = "(i) Roughly how the highlights will print; not a proof. An ink printed by \
                     offset loses its highlights here too. Shown without edge smoothing. Not for \
-                    files already made of halftone dots. Take the curve of the printing itself, \
+                    files already screened (halftoned). Take the curve of the printing itself, \
                     not the one that corrects the plates.";
         let palette = [
             "Find",
@@ -1381,7 +1382,7 @@ fn the_shifts_settings(bench: &mut Bench, stub: &Stub) {
     };
     let metric =
         |apart: &str, hint: &str| lines(&format!("[{apart}] mm"), "±0.1 mm per ink is 0.2", hint);
-    let small = "At this zoom the shift is under a pixel: zoom in on a joint.";
+    let small = "At this zoom the shift is under a pixel: zoom in where two inks meet.";
     let measure = "Measure a trap with Tape Measure.";
     let one = "One ink is shown: it has nothing to part from.";
 

@@ -967,10 +967,34 @@ pub(crate) fn picked(texts: &Texts, options: &[PickOption], chosen: usize) -> (S
     (given.unwrap_or_default(), rows)
 }
 
+/// The value of a [`Content::Detail`] with a no-break space between a number and its unit, so that no
+/// line ends between them.
+fn unparted(value: &str) -> String {
+    const UNITS: [&str; 7] = ["%", "mm", "in", "pt", "мм", "пт", "дюйм"];
+    let mut shown = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some((before, after)) = rest.split_once(' ') {
+        let unit = UNITS.iter().any(|unit| {
+            (after.strip_prefix(unit))
+                .is_some_and(|next| !next.starts_with(|c: char| c.is_alphanumeric()))
+        });
+        shown.push_str(before);
+        shown.push(if unit && before.ends_with(|c: char| c.is_ascii_digit()) {
+            '\u{a0}'
+        } else {
+            ' '
+        });
+        rest = after;
+    }
+    shown + rest
+}
+
 /// The [`Content::Detail`]s of a list, whose names share one column.
 pub(crate) fn details(texts: &Texts, items: &[Content]) -> Arc<Lines> {
     let lines = items.iter().filter_map(|item| match item {
-        Content::Detail { name, value, .. } => Some([name, value].map(|of| text(texts, of))),
+        Content::Detail { name, value, .. } => {
+            Some([text(texts, name), unparted(&text(texts, value))])
+        }
         _ => None,
     });
     Lines::new(lines.collect(), NAME)
@@ -1028,8 +1052,8 @@ pub(crate) fn build_listed(
     } else {
         masonry::theme::TEXT_COLOR
     };
-    let [name, value] =
-        [(name, SECONDARY), (value, color)].map(|(of, color)| wrapped(texts, of, color));
+    let name = wrapped(texts, name, SECONDARY);
+    let value = wrapped(texts, &Text::Plain(unparted(&text(texts, value))), color);
     NewWidget::new(Detail::new(name, value, Arc::clone(details))).erased()
 }
 
@@ -2862,8 +2886,16 @@ mod tests {
     use ifpdf_view_extension::Level;
     use masonry_testing::TestHarness;
 
-    use super::{Align, NewWidget, PointerButton, degrees, typed};
+    use super::{Align, NewWidget, PointerButton, degrees, typed, unparted};
     use crate::widgets::icon::Pressed;
+
+    /// a number keeps its unit on its line, and only a whole word is a unit.
+    #[test]
+    fn a_number_is_not_parted_from_its_unit() {
+        assert_eq!(unparted("18.28 mm"), "18.28\u{a0}mm");
+        assert_eq!(unparted("100 %"), "100\u{a0}%");
+        assert_eq!(unparted("2 inks"), "2 inks");
+    }
 
     /// a shown and a hidden thing have one frame in one place, the eye only of the shown one
     /// in it; a row with no eye has no frame; the empty cell takes a click as the full one.

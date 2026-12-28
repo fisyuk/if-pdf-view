@@ -1,4 +1,5 @@
 start
+installing
 opening-a-file
   dxf-unit
 the-window
@@ -32,6 +33,7 @@ quality-control
   simulate-seamless-print
 reference
   settings
+  report-a-problem
   keyboard-shortcuts
   all-commands
   whats-new

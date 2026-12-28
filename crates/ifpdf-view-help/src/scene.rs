@@ -42,6 +42,41 @@ pub enum Anchor {
     Page(f64, f64),
 }
 
+/// The side of its target a callout's badge stands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Above,
+    Below,
+    Left,
+    Right,
+}
+
+impl Side {
+    pub const ALL: [Side; 4] = [Side::Above, Side::Below, Side::Left, Side::Right];
+
+    /// The word of a scene file.
+    pub fn word(self) -> &'static str {
+        match self {
+            Side::Above => "above",
+            Side::Below => "below",
+            Side::Left => "left",
+            Side::Right => "right",
+        }
+    }
+
+    /// The side `word` names.
+    pub fn of(word: &str) -> Option<Side> {
+        Side::ALL.into_iter().find(|side| side.word() == word)
+    }
+}
+
+/// A callout: what it points at, and the side its badge stands on; none: the program's choice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Callout {
+    pub anchor: Anchor,
+    pub side: Option<Side>,
+}
+
 /// A scene as written.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
@@ -51,8 +86,8 @@ pub struct Scene {
     /// The commands in order, with their settings (an empty object when none is written).
     pub runs: Vec<(String, Value)>,
     pub crop: Crop,
-    /// The callouts' anchors, numbered from 1 in this order.
-    pub callouts: Vec<Anchor>,
+    /// The callouts, numbered from 1 in this order.
+    pub callouts: Vec<Callout>,
     /// What the picture shows, in English and in Russian, for someone who does not see it.
     pub alt_en: Option<String>,
     pub alt_ru: Option<String>,
@@ -160,34 +195,18 @@ pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
                         format!("callout {}: numbered from 1 in order", callouts.len() + 1),
                     ));
                 }
-                callouts.push(anchor_of(anchor).ok_or_else(|| {
+                callouts.push(callout_of(anchor).ok_or_else(|| {
                     fail(
                         number,
                         "an anchor is `button <id>`, `section <panel id>`, `drawer <panel id>`, \
-                         `check <check or command id>`, `options`, `status` or `page <x> <y>`"
+                         `check <check or command id>`, `options`, `status` or `page <x> <y>`; \
+                         after it at most a side, `above`, `below`, `left` or `right`"
                             .into(),
                     )
                 })?);
             }
             "alt" => {
-                let (language, sentence) = rest.split_once(' ').unwrap_or((rest, ""));
-                let alt = match language {
-                    "en" if alt_en.is_none() && alt_ru.is_none() => &mut alt_en,
-                    "ru" if alt_ru.is_none() => &mut alt_ru,
-                    _ => {
-                        return Err(fail(
-                            number,
-                            "`alt en <sentence>`, then `alt ru <sentence>`, each once".into(),
-                        ));
-                    }
-                };
-                if sentence.trim().is_empty() || sentence.trim() != sentence {
-                    return Err(fail(
-                        number,
-                        format!("`alt {language}`: one sentence, one blank before it"),
-                    ));
-                }
-                *alt = Some(sentence.to_string());
+                add_alt(rest, &mut alt_en, &mut alt_ru).map_err(|text| fail(number, text))?;
             }
             _ => {
                 return Err(fail(
@@ -210,6 +229,57 @@ pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
         alt_en,
         alt_ru,
     })
+}
+
+/// Takes what follows the word of an `alt` statement; else what is wrong with it.
+fn add_alt(rest: &str, en: &mut Option<String>, ru: &mut Option<String>) -> Result<(), String> {
+    let (language, sentence) = rest.split_once(' ').unwrap_or((rest, ""));
+    let alt = match language {
+        "en" if en.is_none() && ru.is_none() => en,
+        "ru" if ru.is_none() => ru,
+        _ => return Err("`alt en <sentence>`, then `alt ru <sentence>`, each once".into()),
+    };
+    if sentence.trim().is_empty() || sentence.trim() != sentence {
+        return Err(format!(
+            "`alt {language}`: one sentence, one blank before it"
+        ));
+    }
+    *alt = Some(sentence.to_string());
+    Ok(())
+}
+
+/// The file of a diagram's words: its two `alt` statements, English and Russian, and no other.
+pub(crate) fn parse_alts(text: &str) -> Result<(String, String), ParseError> {
+    let (mut en, mut ru) = (None, None);
+    let lines = lines(text)?;
+    for (at, line) in lines.iter().enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let told = match line.strip_prefix("alt ") {
+            Some(rest) => add_alt(rest, &mut en, &mut ru),
+            None => Err("a diagram has `alt en` and `alt ru` alone".to_string()),
+        };
+        told.map_err(|text| ParseError { line: at + 1, text })?;
+    }
+    match (en, ru) {
+        (Some(en), Some(ru)) => Ok((en, ru)),
+        (en, _) => Err(ParseError {
+            line: lines.len(),
+            text: format!(
+                "no `alt {} <sentence>`",
+                if en.is_none() { "en" } else { "ru" }
+            ),
+        }),
+    }
+}
+
+/// An anchor with the side after it, if one is.
+fn callout_of(text: &str) -> Option<Callout> {
+    let sided = (text.rsplit_once(' ')).and_then(|(anchor, word)| Some((anchor, Side::of(word)?)));
+    let (anchor, side) = sided.map_or((text, None), |(anchor, side)| (anchor, Some(side)));
+    let anchor = anchor_of(anchor)?;
+    Some(Callout { anchor, side })
 }
 
 fn anchor_of(text: &str) -> Option<Anchor> {

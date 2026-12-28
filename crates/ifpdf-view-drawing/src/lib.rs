@@ -149,8 +149,8 @@ pub struct Region {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DrawError {
     Canceled,
-    /// The engine's or this crate's code (`draw.page`, `draw.region`, `draw.bits`, `draw.empty`)
-    /// and message.
+    /// The engine's or this crate's code (`draw.page`, `draw.region`, `draw.bits`, `draw.empty`,
+    /// `draw.lines`) and message.
     Refused {
         code: &'static str,
         message: String,
@@ -1113,8 +1113,12 @@ fn preview_options(
     })
 }
 
-fn preview_error(error: impl fmt::Display) -> DrawError {
-    refused("draw.link", error)
+/// A failure of the link to the display's colors, under View's own code: the engine's goes from the
+/// text, which is what a person reads.
+fn preview_error(error: ifpdf_render::Error) -> DrawError {
+    let text = error.to_string();
+    let message = text.strip_prefix(error.code()).unwrap_or(&text);
+    refused("draw.link", message.strip_prefix(": ").unwrap_or(message))
 }
 
 /// The options that fix a page's raster: `ppi`, its limits and the crop box. A picture's
@@ -1157,9 +1161,14 @@ fn page_of(document: &Document, page: usize) -> Result<ifpdf_model::Page<'_>, Dr
     }
 }
 
+/// The engine's refusal: its code and text, but of a page it cannot draw yet the list alone, without
+/// the hint about a switch of the engine's command line.
 fn engine_error(error: ifpdf_render::Error) -> DrawError {
     match error {
         ifpdf_render::Error::Cancelled => DrawError::Canceled,
+        ifpdf_render::Error::NotReady(missing) => {
+            refused("render.not_ready", ifpdf_render::missing_list(&missing))
+        }
         error => refused(error.code(), error),
     }
 }
@@ -1181,6 +1190,23 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// of a page the engine cannot draw yet a person reads the list, not the engine's code nor
+    /// its hint about a switch.
+    #[test]
+    fn a_page_not_ready_is_told_by_the_list_alone() {
+        let missing = ifpdf_render::Missing {
+            task: "R6",
+            features: Vec::new(),
+            kinds: vec!["a kind".to_string()],
+        };
+        let told = engine_error(ifpdf_render::Error::NotReady(vec![missing]));
+        let DrawError::Refused { code, message } = told else {
+            panic!("refused, not canceled");
+        };
+        assert_eq!(code, "render.not_ready");
+        assert_eq!(message, "not supported yet: (a kind)");
+    }
 
     /// the preview's cancel flag is the request's own: setting the request's flag after
     /// the options are built cancels the options' flag too.

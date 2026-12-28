@@ -2,17 +2,23 @@
 //! the application settings and written back whole, whatever in them this build does not know; the
 //! commands that change them; and the map in effect, made anew as they change.
 
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{RunContext, Session};
+use super::key_file::{self, KeyFile, Refused};
+use super::open_files::write_whole;
+use super::{RunContext, Session, WindowRequest};
 use crate::Error;
-use crate::extension::Registrar;
+use crate::extension::{Invocation, Registrar};
+use crate::jobs::{Job, JobError, JobHandle, Jobs};
 use crate::keys::{Chord, Platform};
 use crate::layout::Layout;
+use crate::methods::clean_name;
 use crate::registry::{Command, CommandId, NoOutput, NoSettings, Spec};
 use crate::shortcuts::{Change, Declared, OwnKeys, RowId, Shortcuts};
 
@@ -28,9 +34,16 @@ pub const KEYS_DELETE: CommandId = CommandId::new("app.keys.delete");
 pub const KEYS_GIVE: CommandId = CommandId::new("app.keys.give");
 /// Brings a row's Standard keys back.
 pub const KEYS_BACK: CommandId = CommandId::new("app.keys.back");
+/// Writes an own set to a file; without a path it asks where by the system's dialog.
+pub const KEYS_EXPORT: CommandId = CommandId::new("app.keys.export");
+/// Adds the set of a file and chooses it; without a path it asks for one by the system's dialog.
+pub const KEYS_IMPORT: CommandId = CommandId::new("app.keys.import");
 
 /// The id of the ready set Standard. Own sets have numbers.
 pub const STANDARD: &str = "standard";
+
+/// How many entries of a set without effect the log shows.
+const TOLD: usize = 8;
 
 /// An own set of keys as the bar shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +112,54 @@ fn entry(row: &RowId, keys: Option<Chord>) -> Value {
         entry.insert("keys".to_string(), Value::String(keys));
     }
     entry
+}
+
+/// What the Settings window tells of a set's file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeysNote {
+    /// Of the `of` entries of an imported set that give keys `idle` have no effect here; the first
+    /// `rows` of them that View knows, on any system.
+    Idle {
+        idle: usize,
+        of: usize,
+        rows: Vec<RowId>,
+    },
+    /// Why an import or an export failed.
+    Failed(Error),
+}
+
+/// How many rows without effect a note names.
+const NAMED: usize = 3;
+
+/// The files of sets on their way, and the one note, of the last of them that has something to tell.
+#[derive(Default)]
+pub(crate) struct KeyFiles {
+    /// The import's read, and its file's name.
+    import: Option<(String, JobHandle)>,
+    exports: Vec<JobHandle>,
+    note: Option<KeysNote>,
+    /// The Settings window has shown the note.
+    shown: bool,
+}
+
+impl KeyFiles {
+    /// Whether a file is read or written.
+    pub(crate) fn busy(&self) -> bool {
+        self.import.is_some() || !self.exports.is_empty()
+    }
+
+    fn tell(&mut self, note: KeysNote) {
+        (self.note, self.shown) = (Some(note), false);
+    }
+}
+
+/// Reads at most one byte over the limit, so a larger file is refused by its size.
+fn read_file(path: &Path) -> Result<KeyFile, Refused> {
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path).map_err(|_| Refused::Read)?;
+    let limit = u64::try_from(key_file::FILE_BYTES).unwrap_or(u64::MAX) + 1;
+    (file.take(limit).read_to_end(&mut bytes)).map_err(|_| Refused::Read)?;
+    key_file::read(&bytes)
 }
 
 /// The two stored fields of the application settings.
@@ -183,6 +244,24 @@ impl Session {
             a.key_sets.clone_from(&stored.sets);
         });
         self.remake_shortcuts();
+        self.put_keys_note_away();
+    }
+
+    /// What is to be told of a set's file.
+    pub fn keys_note(&self) -> Option<&KeysNote> {
+        self.key_files.note.as_ref()
+    }
+
+    /// The Settings window shows the note now.
+    pub fn keys_note_shown(&mut self) {
+        self.key_files.shown = self.key_files.note.is_some();
+    }
+
+    /// The note goes, if it has been shown: it was put away, or what it told of is past.
+    pub fn put_keys_note_away(&mut self) {
+        if std::mem::take(&mut self.key_files.shown) {
+            self.key_files.note = None;
+        }
     }
 
     /// Makes the map anew, and another one only where something in it changed.
@@ -200,8 +279,9 @@ impl Session {
         }
     }
 
-    /// One line in the log for each stored piece without effect, at the start: it is kept. Once both
-    /// the store is read and a layout is known, for the layout may give a chord its effect.
+    /// The stored pieces without effect in the log, at the start, a line for each set: they are kept,
+    /// and an ordinary thing in a set of another system. Once both the store is read and a layout is
+    /// known, for the layout may give a chord its effect.
     pub(super) fn tell_unread_keys(&mut self) {
         if self.layout.is_none() || !std::mem::take(&mut self.keys_untold) {
             return;
@@ -220,11 +300,17 @@ impl Session {
             tracing::warn!(%chosen, "the chosen key set is not stored: Standard's keys");
         }
         for (at, set) in read_sets {
-            for entry in entries(stored, at) {
-                let acts = read(entry).is_some_and(|own| self.shortcuts.may_hold(&own));
-                if !acts {
-                    tracing::warn!(set = %set.name, %entry, "stored keys without effect: kept");
-                }
+            let acts = |entry: &Value| {
+                let own = read(entry);
+                own.is_some_and(|own| self.shortcuts.may_hold(&own))
+            };
+            let idle: Vec<&Value> = (entries(stored, at).iter())
+                .filter(|entry| !acts(entry))
+                .collect();
+            if !idle.is_empty() {
+                let first: Vec<String> = idle.iter().take(TOLD).map(|e| e.to_string()).collect();
+                let (count, first) = (idle.len(), first.join(", "));
+                tracing::warn!(set = %set.name, count, %first, "stored keys without effect: kept");
             }
         }
     }
@@ -275,11 +361,10 @@ impl Session {
     fn rename_keys(&mut self, name: &str) -> Result<(), Error> {
         let mut stored = self.stored_keys();
         let at = stored.at().ok_or_else(|| Error::new("keys.ready"))?;
-        let name = name.trim();
-        if name.is_empty() {
+        let Some(name) = clean_name(name) else {
             return Ok(());
-        }
-        let name = self.free_name(name, Some(at));
+        };
+        let name = self.free_name(&name, Some(at));
         if let Some(set) = stored.sets.get_mut(at).and_then(Value::as_object_mut) {
             set.insert("name".to_string(), Value::String(name));
         }
@@ -296,6 +381,123 @@ impl Session {
         stored.chosen = Value::Null;
         self.store_keys(&stored);
         Ok(())
+    }
+
+    /// The own set `id`, the chosen one for none, and its place.
+    fn own_set(&self, id: Option<&str>) -> Result<(usize, KeySet), Error> {
+        let chosen = self.key_set().map(|set| set.id);
+        let id = id.or(chosen.as_deref()).unwrap_or(STANDARD);
+        if id == STANDARD {
+            return Err(Error::new("keys.ready"));
+        }
+        (sets(&self.start.key_sets).into_iter())
+            .find(|(_, set)| set.id == id)
+            .ok_or_else(|| Error::new("keys.unknown").arg("what", id))
+    }
+
+    /// Writes the set at `at` to `path` in a job.
+    fn export_keys(&mut self, (at, set): (usize, KeySet), path: PathBuf, jobs: &Jobs) {
+        let keys = entries(&self.start.key_sets, at).to_vec();
+        let open = self.open_files();
+        let handle = jobs.spawn(Job::new(move |_| {
+            let text = key_file::write(&set.name, &keys);
+            write_whole(&open, &path, text.as_bytes(), "keys.write").map_err(JobError::Failed)?;
+            Ok(Box::new(keys.len()))
+        }));
+        self.key_files.exports.push(handle);
+    }
+
+    /// Reads the set of the file at `path` in a job, in the place of an import on its way.
+    fn import_keys(&mut self, path: PathBuf, jobs: &Jobs) {
+        if let Some((_, former)) = self.key_files.import.take() {
+            former.stop();
+        }
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        let name = name.to_string_lossy().into_owned();
+        let handle = jobs.spawn(Job::new(move |_| Ok(Box::new(read_file(&path)))));
+        self.key_files.import = Some((name, handle));
+    }
+
+    /// Takes the files that are read or written.
+    pub(super) fn poll_key_files(&mut self) -> bool {
+        let mut changed = false;
+        for handle in std::mem::take(&mut self.key_files.exports) {
+            let Some(result) = handle.try_result() else {
+                self.key_files.exports.push(handle);
+                continue;
+            };
+            changed = true;
+            match result {
+                Ok(count) => {
+                    let entries = count.downcast::<usize>().map_or(0, |count| *count);
+                    tracing::info!(entries, "a key set is exported");
+                }
+                Err(error) => {
+                    let error = error.to_error();
+                    tracing::warn!(code = error.code, "a key set is not exported");
+                    self.key_files.tell(KeysNote::Failed(error));
+                }
+            }
+        }
+        if let Some((name, handle)) = self.key_files.import.take() {
+            let Some(result) = handle.try_result() else {
+                self.key_files.import = Some((name, handle));
+                return changed;
+            };
+            changed = true;
+            let read = (result.ok())
+                .and_then(|any| any.downcast::<Result<KeyFile, Refused>>().ok())
+                .map_or(Err(Refused::Read), |read| *read);
+            match read {
+                Ok(file) => self.add_keys(&file),
+                Err(refused) => {
+                    let error = match refused {
+                        Refused::Read => Error::new("keys.read"),
+                        Refused::Large => Error::new("keys.large"),
+                        Refused::Form => Error::new("keys.form"),
+                        Refused::Newer => Error::new("keys.newer"),
+                    };
+                    tracing::warn!(code = error.code, "a key set is not imported");
+                    let error = error.arg("file", name);
+                    self.key_files.tell(KeysNote::Failed(error));
+                }
+            }
+        }
+        changed
+    }
+
+    /// Adds the set of a file, chooses it and tells what of it has no effect here.
+    fn add_keys(&mut self, file: &KeyFile) {
+        let name = match &file.name {
+            Some(name) => self.free_name(name, None),
+            None => self.first_name(),
+        };
+        let mut stored = self.stored_keys();
+        stored.add(&name, file.keys.clone());
+        self.store_keys(&stored);
+
+        let map = &self.shortcuts;
+        let (mut idle, mut of, mut rows) = (file.dropped, file.dropped, Vec::new());
+        for entry in &file.keys {
+            let text = entry.get("keys").and_then(Value::as_str);
+            let (Some(row), Some(text)) = (row_of(entry), text.filter(|text| !text.is_empty()))
+            else {
+                continue;
+            };
+            of += 1;
+            let keys = Chord::read(text).map(|place| map.layout().key(place));
+            if keys.is_some() && map.row(&row).is_some_and(|row| row.keys == keys) {
+                continue;
+            }
+            idle += 1;
+            if rows.len() < NAMED && self.declared_keys.knows(&row) {
+                rows.push(row);
+            }
+        }
+        tracing::info!(entries = file.keys.len(), idle, "a key set is imported");
+        if idle > 0 {
+            self.key_files.tell(KeysNote::Idle { idle, of, rows });
+        }
     }
 
     /// Changes the chosen set, in Standard one made of it now: a changed entry goes to its end.
@@ -358,6 +560,84 @@ pub struct KeysBackSettings {
     pub take: bool,
 }
 
+/// The settings of [`KEYS_EXPORT`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KeysExportSettings {
+    /// The id of an own set; absent, the chosen one.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Where the set is written, never over a file open in View; absent, the save dialog asks.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// The settings of [`KEYS_IMPORT`]: the file's path; absent, the system's dialog asks for it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KeysImportSettings {
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+struct Export;
+
+impl Command for Export {
+    type Settings = KeysExportSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(KEYS_EXPORT)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, with: KeysExportSettings) -> Result<NoOutput, Error> {
+        let set = cx.session().own_set(with.id.as_deref())?;
+        if let Some(path) = with.path {
+            let (session, jobs) = cx.session_and_jobs();
+            session.export_keys(set, PathBuf::from(path), jobs);
+        } else if let Some(window) = cx.window() {
+            // The set the dialog names is the one written, whatever is chosen by its answer.
+            let (_, set) = set;
+            cx.request(WindowRequest::SaveFile {
+                window,
+                invocation: Invocation {
+                    id: KEYS_EXPORT.as_str().to_string(),
+                    settings: json!({ "id": set.id }),
+                },
+                key: "path",
+                name: key_file::file_name(&set.name),
+            });
+        }
+        Ok(NoOutput {})
+    }
+}
+
+struct Import;
+
+impl Command for Import {
+    type Settings = KeysImportSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(KEYS_IMPORT)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, with: KeysImportSettings) -> Result<NoOutput, Error> {
+        if let Some(path) = with.path {
+            let (session, jobs) = cx.session_and_jobs();
+            session.import_keys(PathBuf::from(path), jobs);
+        } else if let Some(window) = cx.window() {
+            cx.request(WindowRequest::OpenFile {
+                window,
+                invocation: Invocation::bare(KEYS_IMPORT.as_str()),
+                key: "path",
+                extensions: &["json"],
+            });
+        }
+        Ok(NoOutput {})
+    }
+}
+
 /// A command over the chosen set.
 macro_rules! keys_command {
     ($name:ident, $id:expr, $settings:ty, |$session:ident, $with:ident| $act:expr) => {
@@ -412,7 +692,9 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(Rename)?;
     r.command(Delete)?;
     r.command(Give)?;
-    r.command(Back)
+    r.command(Back)?;
+    r.command(Export)?;
+    r.command(Import)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! The help and What's New for a site, the half that draws and writes
 //! ([`App::export_help`](crate::App::export_help)): the pictures of the scenes by several threads,
-//! their WebP, the new folder. The texts, the names and the index are `ifpdf_view_help::site`'s,
+//! their WebP, the diagrams decoded, the new folder. The texts, the names and the index are `ifpdf_view_help::site`'s,
 //! whose doc comment has the form of the output.
 
 use std::collections::BTreeMap;
@@ -15,6 +15,7 @@ use ifpdf_view_help::site::{self, Drawn, File, LANGUAGES, Pictures, Stamp};
 use ifpdf_view_help::{Help, functions, parse_scene};
 use image_webp::{ColorType, WebPEncoder};
 
+use crate::help_pictures::{decoded, diagram_scale};
 use crate::scene::{Look, draw_scene};
 
 /// The pictures' scale: a picture of the site has twice its logical size in pixels.
@@ -84,7 +85,8 @@ pub(crate) fn export(
     written(folder, &files)
 }
 
-/// The pictures of the scenes the pages show, and what stopped the others. A picture that was not
+/// The pictures of the scenes the pages show, and what stopped the others; also what does not
+/// decode of the diagrams they show, whose files go to the site as they are. A picture that was not
 /// drawn has an empty one in its place, so that the site's half names its own problems alone.
 fn drawn(help: &Help) -> (Pictures, Vec<String>) {
     let jobs: Vec<(String, &'static str)> = (site::scenes(help).into_iter())
@@ -134,6 +136,18 @@ fn drawn(help: &Help) -> (Pictures, Vec<String>) {
             }
         });
         pictures.insert((id, language), picture);
+    }
+    for id in site::diagrams(help) {
+        // One that is not there is the site's half to tell.
+        let Some(diagram) = help.diagram(&id) else {
+            continue;
+        };
+        for language in LANGUAGES {
+            let webp = &diagram.drawing(language).webp;
+            if let Err(why) = decoded(webp, diagram_scale(SCALE)) {
+                problems.push(format!("diagrams/{id}.{language}.webp: {why}"));
+            }
+        }
     }
     (pictures, problems)
 }
@@ -228,6 +242,31 @@ mod tests {
 
         super::webp(3, 3, &rgba).expect_err("a row is missing");
         super::webp(3, 1, &rgba).expect_err("a row too many");
+    }
+
+    /// A diagram as the window and the export decode it: whole, or each four pixels as their mean; a
+    /// file cut in its data is refused.
+    #[test]
+    fn decoded() {
+        use crate::help_pictures::{decoded, diagram_scale};
+        // Two rows of 4 pixels: the left four differ, the right four are one color.
+        let rows: [[[u8; 3]; 4]; 2] = [
+            [[0, 10, 200], [40, 10, 0], [7, 8, 9], [7, 8, 9]],
+            [[80, 10, 100], [120, 50, 100], [7, 8, 9], [7, 8, 9]],
+        ];
+        let rgba: Vec<u8> = (rows.iter().flatten())
+            .flat_map(|[r, g, b]| [*r, *g, *b, 255])
+            .collect();
+        let file = super::webp(4, 2, &rgba).expect("a picture");
+        let whole = decoded(&file, diagram_scale(2.0)).expect("it decodes");
+        assert_eq!((whole.width, whole.height), (4, 2));
+        assert_eq!(whole.rgba, rgba);
+        let half = decoded(&file, diagram_scale(1.0)).expect("it decodes");
+        assert_eq!((half.width, half.height), (2, 1));
+        assert_eq!(half.rgba, [60, 20, 100, 255, 7, 8, 9, 255]);
+
+        let cut = file.get(..file.len() - 6).expect("the file is longer");
+        assert!(decoded(cut, 200).is_err(), "a file cut in its data");
     }
 
     /// A folder found is not touched; a write that fails leaves no folder.

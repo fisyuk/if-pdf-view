@@ -222,9 +222,9 @@ fn note(bench: &Bench, checked: bool) -> String {
         return "This view is not checked yet.".to_string();
     }
     format!(
-        "Checked at view resolution, {} ppi, without edge smoothing. On a whole sheet a thin \
-         strip may be missed: zoom in to be sure. Ink under 0.4 %, or weaker than the minimum \
-         dot by less than 0.4 %, may not be marked.",
+        "Checked at view resolution, {} ppi, without edge smoothing. With the whole sheet in \
+         view a thin strip may be missed: zoom in to be sure. A tint under 0.4 %, or below the \
+         minimum dot by less than 0.4 %, may not be marked.",
         bench.view().ppi()
     )
 }

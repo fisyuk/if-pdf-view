@@ -174,6 +174,7 @@ fn page() {
             },
             Block::Note(vec![text("A note on two lines.", false)]),
             Block::Picture("zoom-in".into()),
+            Block::Diagram("trap".into()),
         ],
     };
     assert_eq!(parsed, expected);
@@ -184,6 +185,7 @@ fn page() {
     };
     refused("# T\n\nA paragraph\n- an item\n", 4);
     refused("# T\n\nSee {scene:zoom-in} here.\n", 3);
+    refused("# T\n\n{diagram:trap}\nmore\n", 4);
     refused("# T\n\nA **bold\n", 3);
     refused("# T\n\nA { brace\n", 3);
     refused("# T\n\n| a |\n| b |\n", 4);
@@ -252,6 +254,14 @@ fn refs() {
     assert_eq!(problems.len(), 2, "{problems:?}");
     assert!(problems[0].contains("view.zoom.nowhere"));
     assert!(problems[1].contains("group.nowhere"));
+
+    // A tab of View's that not every program shows.
+    let tab = "---\ncovers: tab:updates\n---\n# T\n\nText.\n";
+    let help = Help::new(&[("en/t.md", tab.as_bytes())], &[]);
+    assert_eq!(help.problems(), []);
+    let mut told = help.check(&registrar, &[]);
+    told.retain(|problem| problem.contains("tab:updates"));
+    assert_eq!(told, Vec::<String>::new());
 }
 
 /// the contents' order and depth; a page without its Russian file shows the English one.
@@ -554,9 +564,150 @@ fn news() {
     assert_eq!(kept, Some(12));
 }
 
+/// A file with the header of a diagram's, `width` × `height` pixels, and no picture after it. At the
+/// sizes of 640 or 600 by 402 its bytes are UTF-8 too, so that a file of a test tree can hold them.
+const fn webp(width: u32, height: u32) -> [u8; 26] {
+    let [a, b, c, d] = ((width - 1) | (height - 1) << 14).to_le_bytes();
+    let mut file = *b"RIFF\x12\0\0\0WEBPVP8L\x05\0\0\0\x2f....\0";
+    file[21] = a;
+    file[22] = b;
+    file[23] = c;
+    file[24] = d;
+    file
+}
+
+const DIAGRAM_ALT: &str = "alt en A gap between \"A\" and B.\nalt ru Зазор между \"A\" и B.\n";
+
+/// The files of a diagram, and what is wrong with them: the header of the pictures, which gives the
+/// size a page keeps for one, and the three files of an id.
+#[test]
+fn diagram_files() {
+    type Files = BTreeMap<&'static str, Vec<u8>>;
+    let (en, ru, alt) = ("gap.en.webp", "gap.ru.webp", "gap.txt");
+    let good = || -> Files {
+        BTreeMap::from([
+            (en, webp(640, 402).to_vec()),
+            (ru, webp(3200, 2000).to_vec()),
+            (alt, DIAGRAM_ALT.as_bytes().to_vec()),
+        ])
+    };
+    let help = |files: &Files| {
+        let named: Vec<(String, &[u8])> = (files.iter())
+            .map(|(name, bytes)| {
+                let folder = if name.starts_with("gap.") {
+                    "diagrams/"
+                } else {
+                    ""
+                };
+                (format!("{folder}{name}"), bytes.as_slice())
+            })
+            .collect();
+        let named: Vec<(&str, &[u8])> = (named.iter())
+            .map(|(name, bytes)| (name.as_str(), *bytes))
+            .collect();
+        Help::new(&named, &[])
+    };
+    let whole = help(&good());
+    assert_eq!(whole.problems(), []);
+    let diagram = whole.diagram("gap").expect("the diagram");
+    let sizes = ["en", "ru"].map(|language| {
+        let drawing = diagram.drawing(language);
+        (drawing.width, drawing.height)
+    });
+    assert_eq!(sizes, [(320, 201), (1600, 1000)], "half the pixels");
+    assert_eq!(diagram.drawing("ru").alt, "Зазор между \"A\" и B.");
+
+    type Row = (&'static str, fn(&mut Files), &'static str, &'static str);
+    let rows: [Row; 10] = [
+        (
+            "the extended form",
+            |files| files.get_mut("gap.en.webp").expect("it")[15] = b'X',
+            "gap.en.webp",
+            "extended form",
+        ),
+        (
+            "marked as having transparency",
+            |files| files.get_mut("gap.en.webp").expect("it")[24] |= 0x10,
+            "gap.en.webp",
+            "transparency",
+        ),
+        (
+            "an odd side",
+            |files| drop(files.insert("gap.ru.webp", webp(640, 401).to_vec())),
+            "gap.ru.webp",
+            "640 × 401",
+        ),
+        (
+            "too wide",
+            |files| drop(files.insert("gap.ru.webp", webp(3202, 400).to_vec())),
+            "gap.ru.webp",
+            "at most 3200 × 2000",
+        ),
+        (
+            "too high",
+            |files| drop(files.insert("gap.ru.webp", webp(640, 2002).to_vec())),
+            "gap.ru.webp",
+            "at most 3200 × 2000",
+        ),
+        (
+            "cut within its header",
+            |files| files.get_mut("gap.en.webp").expect("it").truncate(23),
+            "gap.en.webp",
+            "cut short",
+        ),
+        (
+            "no Russian picture",
+            |files| drop(files.remove("gap.ru.webp")),
+            "gap.ru.webp",
+            "no such file",
+        ),
+        (
+            "no words",
+            |files| drop(files.remove("gap.txt")),
+            "gap.txt",
+            "no such file",
+        ),
+        (
+            "no Russian words",
+            |files| {
+                files
+                    .get_mut("gap.txt")
+                    .expect("it")
+                    .truncate(DIAGRAM_ALT.find("alt ru").expect("it"))
+            },
+            "gap.txt",
+            "no `alt ru",
+        ),
+        (
+            "the id of a scene",
+            |files| drop(files.insert("scenes/gap.txt", b"sample label\n".to_vec())),
+            "gap.txt",
+            "a scene too",
+        ),
+    ];
+    for (row, change, file, needle) in rows {
+        let mut files = good();
+        change(&mut files);
+        let help = help(&files);
+        let problems = help.problems();
+        assert_eq!(problems.len(), 1, "{row}: {problems:?}");
+        assert!(
+            problems[0].file.ends_with(&format!("/diagrams/{file}")),
+            "{row}: {problems:?}"
+        );
+        assert!(problems[0].text.contains(needle), "{row}: {problems:?}");
+        assert!(help.diagram("gap").is_none(), "{row}");
+    }
+}
+
 const PLANS: &[u8] = b"---\ncovers: cmd:works.load\nrelated: inks\nwords: blueprint\n---\n\
-    # Plans\n\nA plan is loaded.\n";
-const PLANS_RU: &[u8] = "# Планы\n\nПлан загружается.\n".as_bytes();
+    # Plans\n\nA plan is loaded.\n\n{diagram:plan-gap}\n";
+const PLANS_RU: &[u8] = "# Планы\n\nПлан загружается.\n\n{diagram:plan-gap}\n".as_bytes();
+const PLAN_GAP: Pages = &[
+    ("diagrams/plan-gap.en.webp", &webp(640, 402)),
+    ("diagrams/plan-gap.ru.webp", &webp(600, 402)),
+    ("diagrams/plan-gap.txt", DIAGRAM_ALT.as_bytes()),
+];
 const BOARDS: &[u8] = b"# Boards\n\nA board is chosen.\n";
 const BOARDS_RU: &[u8] = "# Картон\n\nКартон выбирается.\n".as_bytes();
 const NEWS: &[u8] = "---\nkind: new\npages: cmd:works.load\n---\n\n## en: Plans\n\nLoads.\n\n\
@@ -574,6 +725,7 @@ fn plans(contents: Blocks) -> Added {
         pages: &[("en/plans.md", PLANS), ("ru/plans.md", PLANS_RU)],
         entries: &[("WORKS-1.md", NEWS, NUMBER, "2026-12-22")],
         contents,
+        diagrams: PLAN_GAP,
     }
 }
 
@@ -584,6 +736,7 @@ fn boards(contents: Blocks) -> Added {
         pages: &[("en/boards.md", BOARDS), ("ru/boards.md", BOARDS_RU)],
         entries: &[],
         contents,
+        diagrams: &[],
     }
 }
 
@@ -667,6 +820,19 @@ fn joined() {
     assert_eq!(help.target("cmd:works.load", &everything), "plans");
     let related = help.page("plans", &cx).related;
     assert_eq!(related, [("inks".to_string(), help.title("inks", &cx))]);
+    let shown = help.page("plans", &cx).blocks;
+    assert_eq!(shown.last(), Some(&Block::Diagram("plan-gap".to_string())));
+    // Its own diagram is there for a module's page, another module's is not.
+    let borrows: Pages = &[
+        ("en/boards.md", b"# Boards\n\n{diagram:plan-gap}\n"),
+        ("ru/boards.md", BOARDS_RU),
+    ];
+    let both = Help::joined(&[plans(&[]), with("works.boards", borrows, &[])]);
+    let both = both.expect("they join");
+    assert!(both.diagram("plan-gap").is_some());
+    let mut told = both.check(&registrar, &[]);
+    told.retain(|problem| problem.contains("diagram"));
+    assert_eq!(told, ["works.boards: en/boards.md: no diagram `plan-gap`"]);
     assert_eq!(count_since(help.entries(), NUMBER - 1), 1);
     assert_eq!(count_since(help.entries(), NUMBER), 0);
 }
@@ -675,13 +841,25 @@ fn joined() {
 /// anything else with the module and the reason.
 #[test]
 fn joined_refused() {
+    const OF_A_SCENE: Pages = &[("diagrams/the-window.txt", DIAGRAM_ALT.as_bytes())];
+    const NO_RUSSIAN: Pages = &[
+        ("diagrams/board.en.webp", &webp(640, 402)),
+        ("diagrams/board.txt", DIAGRAM_ALT.as_bytes()),
+    ];
     let both = |pages, entries| Added {
         by: "works.boards",
         pages,
         entries,
         contents: &[],
+        diagrams: &[],
     };
-    let taken: [(Added, &str, &str); 4] = [
+    let drawn = |diagrams| Added {
+        diagrams,
+        ..both(&[], &[])
+    };
+    let taken: [(Added, &str, &str); 6] = [
+        (drawn(PLAN_GAP), "plan-gap", "works.plans"),
+        (drawn(OF_A_SCENE), "the-window", "view"),
         (both(&[("en/inks.md", BOARDS)], &[]), "inks", "view"),
         (
             both(&[("ru/plans.md", BOARDS_RU)], &[]),
@@ -706,7 +884,8 @@ fn joined_refused() {
         assert_eq!(told, [Some(name), Some(first), Some("works.boards")]);
     }
     let wrong_name = both(&[("boards.md", BOARDS)], &[]);
-    let failed: [(Added, &str); 7] = [
+    let failed: [(Added, &str); 8] = [
+        (drawn(NO_RUSSIAN), "no file `diagrams/board.ru.webp`"),
         (
             boards(&[(Some("no-page"), "boards\n")]),
             "`no-page`, which View has not",
@@ -880,6 +1059,7 @@ fn with(by: &'static str, pages: Pages, contents: Blocks) -> Added {
         pages,
         entries: &[],
         contents,
+        diagrams: &[],
     }
 }
 
@@ -1081,10 +1261,14 @@ fn site_files() -> BTreeMap<&'static str, String> {
              {{key:Enter}}** {to} <1:1> & {{menu:app.quit}}.\n\n- {{tool:view.magnifier}}\n- \
              {{panel:view.inks}} {and} {{check:view.coverage}}\n\n1. {see} {{page:start}}.\n2. {see} \
              {{page:whats-new}}.\n\n## {title}: {press}\n\n| {cells} | B |\n|---|---|\n| \"a\" | \
-             **b** |\n\n> {note}\n\n{{scene:zoom-in}}\n"
+             **b** |\n\n> {note}\n\n{{scene:zoom-in}}\n\n{{diagram:gap}}\n"
         )
     };
+    let drawing = |width| String::from_utf8(webp(width, 402).to_vec()).expect("UTF-8");
     BTreeMap::from([
+        ("diagrams/gap.en.webp", drawing(640)),
+        ("diagrams/gap.ru.webp", drawing(600)),
+        ("diagrams/gap.txt", DIAGRAM_ALT.to_string()),
         (
             "contents.txt",
             "start\n  zoom\nwhats-new\nkeyboard-shortcuts\nall-commands\n".to_string(),
@@ -1159,11 +1343,12 @@ fn exported(help: &Help, pictures: &Pictures) -> Result<BTreeMap<String, String>
 #[test]
 fn site_pages() {
     let files = exported(&site_help(&site_files(), &[]), &site_pictures()).expect("it exports");
-    let hash = |language: &str| -> String {
-        let digest = Sha256::digest(format!("picture {language}"));
+    let hash_of = |bytes: &[u8]| -> String {
+        let digest = Sha256::digest(bytes);
         let digits: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         digits[..12].to_string()
     };
+    let hash = |language: &str| hash_of(format!("picture {language}").as_bytes());
     let english = format!(
         r#"<h2 id="zoom-press">Zoom: Press</h2>
 <p>Press <strong>Zoom In (<span class="mac"><kbd>⌘=</kbd></span><span class="pc"><kbd>Ctrl+=</kbd></span>) and <span class="mac"><kbd>Return</kbd></span><span class="pc"><kbd>Enter</kbd></span></strong> for &lt;1:1&gt; &amp; <span class="mac">ifPDF View › Quit ifPDF View</span><span class="pc">File › Exit / File › Quit</span>.</p>
@@ -1173,8 +1358,10 @@ fn site_pages() {
 <table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>&quot;a&quot;</td><td><strong>b</strong></td></tr></tbody></table>
 <aside><p>A note.</p></aside>
 <figure><img src="/view/help/pictures/zoom-in-en-{}.webp" alt="The &quot;Zoom In&quot; button." width="800" height="500"></figure>
+<figure><img src="/view/help/pictures/gap-en-{}.webp" alt="A gap between &quot;A&quot; and B." width="320" height="201"></figure>
 "#,
-        hash("en")
+        hash("en"),
+        hash_of(&webp(640, 402))
     );
     assert_eq!(files["en/zoom.html"], english);
     let russian = format!(
@@ -1186,10 +1373,14 @@ fn site_pages() {
 <table><thead><tr><th>А</th><th>B</th></tr></thead><tbody><tr><td>&quot;a&quot;</td><td><strong>b</strong></td></tr></tbody></table>
 <aside><p>Заметка.</p></aside>
 <figure><img src="/view/help/pictures/zoom-in-ru-{}.webp" alt="Кнопка &quot;Увеличить&quot;." width="800" height="500"></figure>
+<figure><img src="/view/help/pictures/gap-ru-{}.webp" alt="Зазор между &quot;A&quot; и B." width="300" height="201"></figure>
 "#,
-        hash("ru")
+        hash("ru"),
+        hash_of(&webp(600, 402))
     );
     assert_eq!(files["ru/zoom.html"], russian);
+    let file = format!("pictures/gap-en-{}.webp", hash_of(&webp(640, 402)));
+    assert_eq!(files[&file].as_bytes(), webp(640, 402), "the file as it is");
 
     let keys = &files["en/keyboard-shortcuts.html"];
     let quit = "<tr><td><span class=\"mac\">Quit ifPDF View</span><span class=\"pc\">Exit / Quit</span>\

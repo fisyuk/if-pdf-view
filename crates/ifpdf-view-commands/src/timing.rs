@@ -209,6 +209,14 @@ pub struct Event {
     pub fields: Vec<(&'static str, Value)>,
 }
 
+/// The engine's code in an error of an opening or of a page, which the window does not show. Of
+/// any other error nothing: an extension's argument may hold words of a file.
+fn cause(error: &Error) -> Option<Value> {
+    matches!(error.code, "open.pdf" | "format.pdf" | "draw.page")
+        .then(|| error.get("code").map(|code| Value::Text(code.to_string())))
+        .flatten()
+}
+
 impl Event {
     pub(crate) fn new(name: &'static str) -> Event {
         Event {
@@ -1304,7 +1312,8 @@ impl Session {
                 Event::new("refused")
                     .with("w", window.0)
                     .with("a", begun.a)
-                    .with("code", error.code),
+                    .with("code", error.code)
+                    .maybe("cause", cause(error)),
             );
             self.end_at_once(window, begun.a, "refused");
             return;
@@ -1523,7 +1532,7 @@ impl Session {
         }
         let inputs = self.inputs(window);
         let refused = match self.views.get(&window).map(|view| &view.state) {
-            Some(DrawState::Refused(error)) => Some(error.code),
+            Some(DrawState::Refused(error)) => Some((error.code, cause(error))),
             _ => None,
         };
         let quiet = self.on_screen(window) && !self.window_busy(window);
@@ -1595,13 +1604,14 @@ impl Session {
             row.screen = reached.screen;
             row.sharp = reached.sharp;
         }
-        if let Some(code) = refused {
+        if let Some((code, cause)) = refused {
             self.timing.push_at(
                 at,
                 Event::new("refused")
                     .with("w", window.0)
                     .with("a", a)
-                    .with("code", code),
+                    .with("code", code)
+                    .maybe("cause", cause),
             );
             self.timing.end(window, at, "refused", None);
         } else if settled {
@@ -2066,7 +2076,7 @@ impl Session {
     /// opening's, or one that [`Session::refusal_line`] tells.
     fn failure_line(&mut self, window: WindowId, a: Option<u64>, error: &Error) {
         let event = Event::new("document").with("w", window.0).maybe("a", a);
-        let event = event.with("code", error.code);
+        let event = (event.with("code", error.code)).maybe("cause", cause(error));
         self.timing
             .push_via(Instant::now(), event, Via::Application);
     }

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use ifpdf_view_commands::{
     CLOSE_WINDOW, Chord, DRAW_STOP, HAND, INK_ALL, INK_ALONE, INK_ALONE_NEXT, INK_ALONE_PREVIOUS,
-    Invocation, KEYS_DELETE, KEYS_DUPLICATE, KEYS_GIVE, KEYS_RENAME, KEYS_SET, Language, MAGNIFIER,
-    PLACE_NEXT, Platform, QUIT, RowId, STANDARD, Shortcuts, TAPE, TOOL_PICK, TURN_CLOCKWISE, UNITS,
-    ZOOM_NATURAL,
+    Invocation, KEYS_DELETE, KEYS_DUPLICATE, KEYS_EXPORT, KEYS_GIVE, KEYS_IMPORT, KEYS_RENAME,
+    KEYS_SET, KeysNote, Language, MAGNIFIER, MIRROR, PLACE_NEXT, Platform, QUIT, RowId, STANDARD,
+    Shortcuts, TAPE, TOOL_PICK, TURN_CLOCKWISE, UNITS, WindowRequest, ZOOM_NATURAL,
 };
 use ifpdf_view_help::{Block, Context, Help};
 use masonry::accesskit::{Live, NodeId, Role, Toggled, TreeId};
@@ -31,6 +31,7 @@ use crate::shortcuts_page::{self, ListedKeys};
 use crate::testing::{
     self, Bench, FRENCH, GERMAN, Own, acme, chord_strokes, chord_text, data, layout_of,
 };
+use crate::view::tests::File;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::zoom_field::ZoomField;
 
@@ -923,8 +924,8 @@ fn taken_keys_ask() {
     assert_eq!(row_shown(&mut bench, &clockwise), idle());
 }
 
-/// The bar's drop-down or field, Duplicate, Rename…, Delete.
-fn bar(bench: &mut Bench) -> [WidgetId; 4] {
+/// The bar's drop-down or field, Duplicate, Rename…, Delete, Import…, Export….
+fn bar(bench: &mut Bench) -> [WidgetId; 6] {
     let mut settings = bench.settings().expect("open");
     let (_, state) = settings.parts();
     state.page.as_ref().expect("the tab shows").bar()
@@ -1029,13 +1030,14 @@ fn the_bar_of_the_sets() {
     assert_eq!(chosen(&bench), None);
     assert_eq!(asked(&mut bench), None);
     assert_eq!(in_bar(&mut bench), Some(0));
-    // Nothing of Standard is renamed or deleted.
-    for part in [2, 3] {
+    // Nothing of Standard is renamed, deleted or exported.
+    for part in 0..6 {
         let widget = bar(&mut bench)[part];
         let mut settings = bench.settings().expect("open");
         let (harness, _) = settings.parts();
         let widget = harness.get_widget_with_id(widget);
-        assert!(widget.ctx().is_disabled(), "{part}");
+        let own = [2, 3, 5].contains(&part);
+        assert_eq!(widget.ctx().is_disabled(), own, "{part}");
     }
 
     let right = bench.session().key_sets()[0].id.clone();
@@ -1045,6 +1047,159 @@ fn the_bar_of_the_sets() {
     assert!(!bench.session().key_set().expect("a copy").filled);
     assert_eq!(click_bar(&mut bench, 3), bare(KEYS_DELETE.as_str()));
     assert_eq!(asked(&mut bench), None);
+
+    // A set's file: both buttons ask by the system's dialogs.
+    click_bar(&mut bench, 1);
+    bench.asked();
+    assert_eq!(click_bar(&mut bench, 5), bare(KEYS_EXPORT.as_str()));
+    let id = bench.session().key_set().expect("the copy").id;
+    let window = bench.window();
+    let export = WindowRequest::SaveFile {
+        window,
+        invocation: Invocation {
+            id: KEYS_EXPORT.as_str().to_string(),
+            settings: json!({ "id": id }),
+        },
+        key: "path",
+        name: "ifpdf-view-keys-My Set.json".to_string(),
+    };
+    assert_eq!(bench.asked(), [export]);
+    assert_eq!(click_bar(&mut bench, 4), bare(KEYS_IMPORT.as_str()));
+    let import = WindowRequest::OpenFile {
+        window,
+        invocation: Invocation::bare(KEYS_IMPORT.as_str()),
+        key: "path",
+        extensions: &["json"],
+    };
+    assert_eq!(bench.asked(), [import]);
+}
+
+/// The words of the note on a set's file and its OK.
+fn told(bench: &mut Bench) -> Option<(String, WidgetId)> {
+    let mut settings = bench.settings().expect("open");
+    let (_, state) = settings.parts();
+    state.page.as_ref().expect("the tab shows").told()
+}
+
+/// Runs the export or the import `id` with `path`, as the dialog's answer does, and waits for it.
+fn carry(bench: &mut Bench, id: &str, path: &std::path::Path) {
+    bench.run(id, json!({ "path": path.to_str().expect("a path") }));
+    bench.ran();
+}
+
+/// A set's file named `name` with the `keys`.
+fn key_file(name: &str, keys: &serde_json::Value) -> File {
+    let file = json!({ "format": "ifpdf-view-keys", "version": 1, "name": "Mine", "keys": keys });
+    File::named("key-set-strip", name, file.to_string().as_bytes())
+}
+
+/// A set of which five of six have no effect on Linux: Ctrl+Alt with a letter types on many
+/// keyboards, and is refused but on macOS.
+fn lossy() -> File {
+    let keys = json!([
+        { "command": MIRROR.as_str(), "keys": "Primary+Alt+K" },
+        { "tool": TAPE, "keys": "Primary+Alt+J" },
+        { "tool": HAND, "keys": "H" },
+        { "command": TURN_CLOCKWISE.as_str(), "keys": "Primary+Alt+L" },
+        { "command": PLACE_NEXT.as_str(), "keys": "Primary+Alt+G" },
+        { "command": "view.of.tomorrow", "keys": "F6" },
+    ]);
+    key_file("lossy.json", &keys)
+}
+
+
+
+
+
+#[test]
+fn the_strip_tells_of_a_file() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    bench.shell.session_mut().set_platform(Platform::Linux);
+    open_tab(&mut bench);
+    let lossy = lossy();
+    let import = KEYS_IMPORT.as_str();
+    let says =
+        "5 of 6 shortcuts do not work here: Mirror, Tape Measure, Rotate Clockwise and 2 more";
+
+    carry(&mut bench, import, lossy.path());
+    let (text, ok) = told(&mut bench).expect("a note");
+    assert_eq!(text, says);
+    assert_eq!(in_bar(&mut bench), None, "it takes no focus");
+    click(&mut bench, ok);
+    assert_eq!(told(&mut bench), None);
+    assert_eq!(in_bar(&mut bench), Some(0));
+    carry(&mut bench, import, lossy.path());
+    assert!(told(&mut bench).is_some());
+    bench.run(KEYS_SET.as_str(), json!({ "id": "standard" }));
+    assert_eq!(told(&mut bench), None, "another set");
+    carry(&mut bench, import, lossy.path());
+    assert!(told(&mut bench).is_some());
+    click_bar(&mut bench, 1);
+    assert_eq!(told(&mut bench), None, "a press on Duplicate");
+
+    // It waits for the answer to the question.
+    click_bar(&mut bench, 3);
+    let question = asked(&mut bench).expect("the question");
+    let bad = File::named("key-set-strip", "bad.json", b"{}");
+    carry(&mut bench, import, bad.path());
+    assert_eq!(asked(&mut bench), Some(question));
+    assert_eq!(told(&mut bench), None);
+    click(&mut bench, question[0]);
+    let form = "bad.json is not a set of keys saved by ifPDF View.";
+    let text = told(&mut bench).map(|(text, _)| text);
+    assert_eq!(text.as_deref(), Some(form));
+
+    // A failure while Settings is closed is told as it opens, once.
+    let good = key_file("good.json", &json!([{ "tool": HAND, "keys": "H" }]));
+    carry(&mut bench, import, good.path());
+    bench.settings().expect("open").close();
+    carry(
+        &mut bench,
+        KEYS_EXPORT.as_str(),
+        &bad.path().join("keys.json"),
+    );
+    assert_eq!(bench.message(), None, "the strip's alone");
+    open_tab(&mut bench);
+    let (text, ok) = told(&mut bench).expect("the failure");
+    assert!(text.starts_with("The set of keys is not saved: "), "{text}");
+    click(&mut bench, ok);
+    for _ in 0..2 {
+        bench.settings().expect("open").close();
+        open_tab(&mut bench);
+        assert_eq!(told(&mut bench), None);
+        // Seen and not put away, it goes with the window too.
+        carry(&mut bench, import, bad.path());
+        assert!(told(&mut bench).is_some());
+    }
+
+    // The counts agree with their words.
+    let mirror = [RowId::command(MIRROR.as_str())];
+    let say = |language: &str, idle: usize, of: usize, rows: &[RowId]| {
+        let rows = rows.to_vec();
+        let note = KeysNote::Idle { idle, of, rows };
+        let language = Language::new(language.to_string());
+        shortcuts_page::note_text(bench.shell.texts(), &language, &note, Platform::Linux, "")
+    };
+    for (told, text) in [
+        (
+            say("en", 1, 1, &mirror),
+            "1 of 1 shortcut does not work here: Mirror",
+        ),
+        (
+            say("en", 1, 9, &[]),
+            "1 of 9 shortcuts is for a command this program does not have",
+        ),
+        (
+            say("ru", 21, 21, &mirror),
+            "Здесь не работает 21 из 21 сочетания: Зеркально и ещё 20",
+        ),
+        (
+            say("ru", 2, 14, &[]),
+            "2 из 14 сочетаний относятся к командам, которых в этой программе нет",
+        ),
+    ] {
+        assert_eq!(told, text);
+    }
 }
 
 /// The focus in the find field, as Tab brings it.
@@ -1217,14 +1372,14 @@ fn tab_goes_from_the_switch_to_the_part() {
         }
         went
     };
-    let [choice, duplicate, ..] = bar(&mut bench);
+    let [choice, duplicate, _, _, import, _] = bar(&mut bench);
     let mut settings = bench.settings().expect("open");
     let (harness, state) = settings.parts();
     let page = state.page.as_ref().expect("the tab shows");
     let cell = page.shown(harness, &RowId::tool(HAND)).cell;
     let find = find_area(harness, state).0;
     let list = harness.edit_widget(settings_window::SCROLL, |scroll| scroll.ctx.widget_id());
-    let expected = [keyboard, mouse, choice, duplicate, find, list, cell];
+    let expected = [keyboard, mouse, choice, duplicate, import, find, list, cell];
     assert_eq!(went(&mut bench, expected.len()), expected);
 
     click(&mut bench, mouse);
@@ -1274,8 +1429,8 @@ fn the_tab_pictured() {
     }
 }
 
-/// both parts end where the switch and the find field do, the set's list taking the room
-/// the buttons leave; the wheel's choices stand in the same columns, the last one taking the rest;
+/// both parts end where the switch and the find field do, the set's list over its line and
+/// Export… under it, and Duplicate begins where they do; the wheel's choices stand in the same columns, the last one taking the rest;
 /// every name is in one line, in either language, on every system, narrow and wide.
 #[test]
 fn the_parts_end_at_one_edge() {
@@ -1296,7 +1451,7 @@ fn the_parts_end_at_one_edge() {
                     harness.process_window_event(WindowEvent::Resize(size));
                     settings.settle_all();
                 }
-                let [choice, .., delete] = bar(&mut bench);
+                let [choice, duplicate, .., export] = bar(&mut bench);
                 let case = format!("{language} {system:?} {wide}");
                 let halves = halves(&mut bench);
                 let mut settings = bench.settings().expect("open");
@@ -1310,10 +1465,12 @@ fn the_parts_end_at_one_edge() {
                 let page = state.page.as_ref().expect("the tab shows");
                 let find = page.find();
                 let hand = page.widget(&RowId::tool(HAND));
-                for one in [find, delete, hand] {
+                for one in [find, choice, export, hand] {
                     let x1 = boxed(harness, one).x1;
                     assert!((x1 - edge).abs() < 1.0, "{case}: {x1} against {edge}");
                 }
+                let x0 = boxed(harness, duplicate).x0;
+                assert!((x0 - left.x0).abs() < 1.0, "{case}: {x0} against {left}");
                 // The list draws across its place: its chevron ends where its box does.
                 let parts: Vec<_> = (harness.get_widget_with_id(choice).children().iter())
                     .map(|part| part.id())
@@ -1395,7 +1552,8 @@ fn one_line(widget: WidgetRef<'_, dyn Widget>, out: &mut Vec<String>) {
     }
 }
 
-/// The tab as a row waits, as it asks about taken keys, and with the list of the sets open.
+/// The tab as a row waits, as it asks about taken keys, with the list of the sets open, and after an
+/// import that lost keys.
 #[test]
 fn the_states_of_the_tab_pictured() {
     let picture = |bench: &mut Bench, name: &str| {
@@ -1417,6 +1575,9 @@ fn the_states_of_the_tab_pictured() {
         settings.parts().0.render_root().focus_on(Some(choice));
         in_settings(&mut bench, "Space");
         picture(&mut bench, &name("19_shortcuts_sets"));
+        in_settings(&mut bench, "Escape");
+        carry(&mut bench, KEYS_IMPORT.as_str(), lossy().path());
+        picture(&mut bench, &name("22_shortcuts_import"));
     }
 }
 
@@ -1442,6 +1603,10 @@ fn the_names_of_the_tab() {
         page.back(harness, &clockwise),
     ];
     let hand = page.shown(harness, &RowId::tool(HAND)).cell;
+    let [.., import, export] = page.bar();
+    for (button, said) in [(import, "Import…"), (export, "Export…")] {
+        assert_eq!(heard(harness, button), (Role::Button, said.to_string()));
+    }
     assert_eq!(
         heard(harness, cell),
         (Role::Button, "Rotate Clockwise, F6".to_string())

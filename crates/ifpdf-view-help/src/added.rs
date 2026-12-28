@@ -1,12 +1,13 @@
-//! What modules add to the help: their pages, entries and lines
-//! of the contents, joined with View's into one help.
+//! What modules add to the help: their pages, diagrams, entries
+//! and lines of the contents, joined with View's into one help.
 
 use std::cmp::Reverse;
 
 use ifpdf_view_commands::Error;
 
-use crate::page::{ParseError, is_page_id, parse_page};
-use crate::{Files, Help, RESERVED, news, parse_entry, parse_lines};
+use crate::diagram::Parts;
+use crate::page::{is_page_id, parse_page};
+use crate::{Files, Help, Problem, RESERVED, news, parse_entry, parse_lines, text_of};
 
 /// What a module adds to the help, compiled into its own crate.
 #[derive(Clone, Copy, Debug)]
@@ -20,6 +21,9 @@ pub struct Added {
     /// Lines in the form of `contents.txt`, each block with the page of View it stands after;
     /// `None`: at the end.
     pub contents: &'static [(Option<&'static str>, &'static str)],
+    /// `diagrams/<id>.en.webp`, `diagrams/<id>.ru.webp` and `diagrams/<id>.txt` with their bytes,
+    /// for its own pages.
+    pub diagrams: &'static [(&'static str, &'static [u8])],
 }
 
 /// Who brings View's own files, as the registrar names View's extension.
@@ -47,6 +51,7 @@ impl Help {
         let mut blocks = Vec::new();
         for module in added {
             let pages = help.add_pages(module)?;
+            help.add_diagrams(module)?;
             help.add_entries(module)?;
             for (after, text) in module.contents {
                 let block = help.placed(*after, text);
@@ -123,6 +128,42 @@ impl Help {
         Ok(ids)
     }
 
+    /// Adds a module's diagrams. A file that is no diagram's is a problem, as View's own.
+    fn add_diagrams(&mut self, module: &Added) -> Result<(), Error> {
+        let mut parts = Parts::default();
+        for (name, bytes) in module.diagrams {
+            let reason = match parts.take(name, bytes) {
+                Some(true) => continue,
+                Some(false) => format!("the file `{name}` twice"),
+                None => format!(
+                    "`{name}` is neither `diagrams/<id>.en.webp`, `diagrams/<id>.ru.webp` nor \
+                     `diagrams/<id>.txt`"
+                ),
+            };
+            return Err(failed(module.by, reason));
+        }
+        for id in parts.ids() {
+            let first = match self.diagram_owners.get(id) {
+                Some(by) => Some(by.unwrap_or(VIEW)),
+                None => self.scenes.contains_key(id).then_some(VIEW),
+            };
+            if let Some(first) = first {
+                return Err(taken("diagram", id, first, module.by));
+            }
+        }
+        if let Some(file) = parts.missing() {
+            return Err(failed(module.by, format!("no file `{file}`")));
+        }
+        for (file, error) in self.add_parts(parts, Some(module.by)) {
+            self.problems.push(Problem {
+                file: format!("{}: {file}", module.by),
+                line: error.line,
+                text: error.text,
+            });
+        }
+        Ok(())
+    }
+
     /// Adds a module's entries of What's New.
     fn add_entries(&mut self, module: &Added) -> Result<(), Error> {
         for (name, bytes, number, date) in module.entries {
@@ -197,13 +238,6 @@ impl Help {
             lines,
         })
     }
-}
-
-fn text_of(bytes: &[u8]) -> Result<&str, ParseError> {
-    std::str::from_utf8(bytes).map_err(|error| ParseError {
-        line: crate::line_at(bytes, error.valid_up_to()),
-        text: "not UTF-8".to_string(),
-    })
 }
 
 /// The refusal of a name two bring.

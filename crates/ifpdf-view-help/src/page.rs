@@ -53,6 +53,8 @@ pub enum Block<T> {
     Note(Vec<T>),
     /// A scene's picture, by the scene id.
     Picture(String),
+    /// A diagram, by its id.
+    Diagram(String),
 }
 
 /// The head of a page. `covers` holds references `<kind>:<id>` (`tool:view.hand`); `extension` the
@@ -78,12 +80,18 @@ pub struct Source {
 /// The kinds a page's head may cover.
 pub const COVER_KINDS: [&str; 5] = ["tool", "panel", "check", "cmd", "tab"];
 
+/// Whether `id` is a tab of the Settings window of View's own, the one of updates too, which shows
+/// only in a program with a source of them.
+pub(crate) fn is_own_tab(id: &str) -> bool {
+    let mut own = SettingsTab::ALL.into_iter().chain([SettingsTab::Updates]);
+    own.any(|tab| tab.id() == id)
+}
+
 /// Whether `reference` has the form of one a page's head may cover: a kind and an id of the code,
 /// for a tab of the Settings window also one of View's own, whose ids are one word.
 fn is_covered(reference: &str) -> bool {
-    let own = |id: &str| SettingsTab::ALL.iter().any(|tab| tab.id() == id);
     reference.split_once(':').is_some_and(|(kind, id)| {
-        COVER_KINDS.contains(&kind) && (is_code_id(id) || (kind == "tab" && own(id)))
+        COVER_KINDS.contains(&kind) && (is_code_id(id) || (kind == "tab" && is_own_tab(id)))
     })
 }
 
@@ -97,7 +105,7 @@ fn is_words(id: &str) -> bool {
     })
 }
 
-/// A page id or a scene id: runs of `[a-z0-9]` joined by `-`.
+/// The id of a page, a scene or a diagram: runs of `[a-z0-9]` joined by `-`.
 pub fn is_page_id(id: &str) -> bool {
     !id.is_empty()
         && id.split('-').all(|run| {
@@ -272,6 +280,12 @@ fn numbered(line: &str) -> Option<(usize, &str)> {
     Some((number.parse().ok()?, rest))
 }
 
+/// The block of a picture's id.
+type OfId = fn(String) -> Block<Inline>;
+
+/// How the line of a picture begins, and its block.
+const PICTURES: [(&str, OfId); 2] = [("{scene:", Block::Picture), ("{diagram:", Block::Diagram)];
+
 /// Whether a line begins as a block other than a paragraph.
 fn opens_block(line: &str) -> bool {
     line.starts_with('#')
@@ -279,7 +293,7 @@ fn opens_block(line: &str) -> bool {
         || numbered(line).is_some()
         || line.starts_with('|')
         || line.starts_with('>')
-        || line.starts_with("{scene:")
+        || PICTURES.iter().any(|(form, _)| line.starts_with(form))
 }
 
 /// One block: its non-blank `lines`, the first at line `first`.
@@ -343,17 +357,19 @@ fn block(lines: &[&str], first: usize) -> Result<Block<Inline>, ParseError> {
         }
         return Ok(Block::Note(inline(&text.join(" "), first)?));
     }
-    if head.starts_with("{scene:") {
-        let id = head
-            .strip_prefix("{scene:")
-            .and_then(|rest| rest.strip_suffix('}'))
-            .filter(|id| is_page_id(id));
+    let picture =
+        (PICTURES.iter()).find_map(|(form, block)| Some((form, block, head.strip_prefix(form)?)));
+    if let Some((form, block, rest)) = picture {
+        let id = rest.strip_suffix('}').filter(|id| is_page_id(id));
         return match id {
             Some(_) if lines.len() > 1 => {
                 fail(first + 1, "a picture is one line, then a blank line")
             }
-            Some(id) => Ok(Block::Picture(id.to_string())),
-            None => fail(first, "a picture is a line that is exactly `{scene:<id>}`"),
+            Some(id) => Ok(block(id.to_string())),
+            None => fail(
+                first,
+                format!("a picture is a line that is exactly `{form}<id>}}`"),
+            ),
         };
     }
     for (i, line) in lines.iter().enumerate().skip(1) {
@@ -500,7 +516,7 @@ fn reference(inner: &str, line: usize) -> Result<Reference, ParseError> {
         },
         "page" if is_page_id(id) => Ok(Reference::Page(id.to_string())),
         "page" => fail(line, format!("`{{{inner}}}`: `{id}` is no page id")),
-        "scene" => fail(
+        "scene" | "diagram" => fail(
             line,
             format!("`{{{inner}}}` inline: a picture is a line of its own, a block"),
         ),

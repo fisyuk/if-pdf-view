@@ -1096,6 +1096,19 @@ fn broken_inputs_are_messages() {
     bench.open(&truncated);
     bench.session.settle(&bench.jobs);
     assert_eq!(bench.message(), Some("open.pdf"));
+    // The engine's code is the log's, not the person's.
+    let error = bench.view().message().expect("refused").clone();
+    for language in [crate::Language::ENGLISH, crate::Language::RUSSIAN] {
+        let words = bench.registrar.text_tables().error(&language, &error);
+        let (before, after) = words.split_once("truncated.pdf").expect("the file's name");
+        assert!(
+            !before.contains("pdf.") && !after.contains("pdf."),
+            "{words}"
+        );
+    }
+    let told = log(&bench);
+    let told = told.iter().rfind(|event| event.name == "document");
+    assert_eq!(told.and_then(|e| e.text("cause")), Some("pdf.malformed"));
     bench.open(&empty);
     bench.session.settle(&bench.jobs);
     // The engine refuses a page tree with no pages at opening ("pdf.malformed: no pages in the
@@ -2596,7 +2609,7 @@ fn the_fonts_drawer() {
         missing.iter().any(|line| line.starts_with("Shown with: ")),
         "{missing:#?}"
     );
-    for (name, embedded) in [("Subset", "subset"), ("Whole", "whole")] {
+    for (name, embedded) in [("Subset", "subset"), ("Whole", "full")] {
         let facts = block(&lines, name);
         assert!(
             facts.contains(&format!("Embedded: {embedded}")),
@@ -5024,6 +5037,44 @@ fn each_pixel_cut_once() {
     let pictures = bench.session.pictures(w);
     assert_eq!(pictures.len(), 1, "the fit's image alone");
     assert!(Arc::ptr_eq(&pictures[0], bench.view().shown().unwrap()));
+}
+
+/// a page's refusal says its sentence by the engine's code, which is not in it.
+#[test]
+fn a_page_not_drawn_is_told_without_the_engines_code() {
+    let mut registrar = crate::Registrar::new();
+    (registrar.add(&crate::ViewExtension)).expect("View's extension registers");
+    let rows = [
+        (
+            "render.not_ready",
+            "not supported yet: (a kind)",
+            "This version of the program cannot draw the page: not supported yet: (a kind).",
+        ),
+        (
+            "pdf.malformed",
+            "pdf.malformed: no /Kids",
+            "The page cannot be drawn: its data is damaged.",
+        ),
+        (
+            "render.limit",
+            "render.limit: memory: need 2, limit 1",
+            "The page cannot be drawn: it is too large or too complex.",
+        ),
+        (
+            "render.options",
+            "render.options: no such depth",
+            "The page cannot be drawn: no such depth.",
+        ),
+    ];
+    for (code, message, says) in rows {
+        let message = message.to_string();
+        let error = super::draw_error(&DrawError::Refused { code, message });
+        assert_eq!(error.get("code"), Some(code));
+        let words = registrar
+            .text_tables()
+            .error(&crate::Language::ENGLISH, &error);
+        assert_eq!(words, says);
+    }
 }
 
 /// The timing log's events.

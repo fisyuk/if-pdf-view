@@ -2232,6 +2232,7 @@ dependencies = [
  "ifpdf-render",
  "ifpdf-text",
  "ifpdf-view-document",
+ "ifpdf-view-extension",
  "lz4_flex",
  "png",
  "tracing",

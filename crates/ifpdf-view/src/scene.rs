@@ -22,7 +22,7 @@ use ifpdf_view_commands::{
     Error, Extension, Invocation, Language, Registrar, TILE_MEMORY_MIB, ViewExtension, WindowId,
 };
 use ifpdf_view_drawing::Render;
-use ifpdf_view_help::{Anchor, Crop, Scene};
+use ifpdf_view_help::{Anchor, Callout, Crop, Scene};
 use masonry::app::WindowSizePolicy;
 use masonry::app::{RenderRoot, RenderRootOptions, RenderRootSignal, VisualLayerKind};
 use masonry::core::{ErasedAction, WidgetId};
@@ -34,8 +34,9 @@ use masonry::parley::{FontContext, LayoutContext};
 use masonry::peniko::{Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use masonry::theme::default_property_set;
 
+use crate::callout::{Detail, Place, Target, places};
 use crate::frame::{self, FrameState, Spot};
-use crate::help_window::Badge;
+use crate::help_window::{Badge, LEAST_COLUMN, paint_badges};
 use crate::menu::Platform;
 use crate::renderer::Processor;
 use crate::shell::Shell;
@@ -54,15 +55,15 @@ pub struct Look {
     pub scale: f64,
 }
 
-/// A drawn scene: its pixels and its callouts' points.
+/// A drawn scene: its pixels and what its callouts point at.
 #[derive(Clone, Debug)]
 pub struct Picture {
     pub width: u32,
     pub height: u32,
     /// RGBA rows of `width`, no padding, opaque.
     pub rgba: Vec<u8>,
-    /// The callouts' points in the picture's pixels, numbered from 1 in this order.
-    pub callouts: Vec<[f64; 2]>,
+    /// What the callouts point at, numbered from 1 in this order.
+    pub callouts: Vec<Target>,
 }
 
 impl Picture {
@@ -78,27 +79,12 @@ impl Picture {
     }
 
     /// The picture, drawn at `scale`, with the badges of its callouts painted in, as the Help window
-    /// paints them over it; refused where the picture's edge would cut one.
+    /// paints them over it at its full size; refused where one has no place beside its target.
     pub(crate) fn with_badges(self, scale: f64) -> Result<Picture, SceneError> {
         if self.callouts.is_empty() {
             return Ok(self);
         }
-        let (width, height) = (f64::from(self.width), f64::from(self.height));
-        let reach = Badge::REACH * scale;
-        for (i, [x, y]) in self.callouts.iter().enumerate() {
-            let edge = x.min(*y).min(width - x).min(height - y);
-            if edge < reach {
-                return Err(SceneError::Anchor {
-                    number: i + 1,
-                    why: format!(
-                        "{:.1} logical pixels from the picture's edge, which cuts its badge: at \
-                         least {}",
-                        edge / scale,
-                        Badge::REACH
-                    ),
-                });
-            }
-        }
+        let places = self.places(scale, 1.0)?;
         let image = ImageBrush::new(ImageData {
             data: self.rgba.into(),
             format: ImageFormat::Rgba8,
@@ -112,20 +98,44 @@ impl Picture {
             let sink: &mut dyn PaintSink = &mut scene;
             let mut painter = Painter::new(sink);
             painter.draw_image(&image, Affine::IDENTITY);
-            for (i, [x, y]) in self.callouts.iter().enumerate() {
-                let place = Affine::translate((*x, *y)) * Affine::scale(scale);
-                Badge::new(&mut fonts, &mut layouts, i + 1).paint(&mut painter, place);
-            }
+            let badges: Vec<(Place, Badge)> = (places.into_iter().enumerate())
+                .map(|(i, place)| (place, Badge::new(&mut fonts, &mut layouts, i + 1)))
+                .collect();
+            paint_badges(&badges, &mut painter, Affine::scale(scale));
         }
         let rgba = rasterized(&mut scene, self.width, self.height)?;
         Ok(Picture { rgba, ..self })
     }
 
-    /// The callouts' points as text, one `<n> <x> <y>` line each: what is kept beside the PNG.
+    /// The places of its badges where the picture, drawn at `scale`, is shown at `shrink` of its
+    /// logical size; refused where a callout has none on the side its scene names.
+    fn places(&self, scale: f64, shrink: f64) -> Result<Vec<Place>, SceneError> {
+        let detail = Detail::new(&self.rgba, self.width, self.height, scale);
+        let targets: Vec<_> = self.callouts.iter().map(|each| each.at(scale)).collect();
+        places(&detail, &targets, shrink).map_err(|index| {
+            let side = (self.callouts.get(index).and_then(|each| each.side))
+                .map_or(String::new(), |side| format!(" `{}`", side.word()));
+            SceneError::Anchor {
+                number: index + 1,
+                why: format!(
+                    "no room{side} beside its target for its badge where the picture is shown at \
+                     {shrink:.2} of its size"
+                ),
+            }
+        })
+    }
+
+    /// What the callouts point at as text, one `<n> <x0> <y0> <x1> <y1>[ <side>]` line each: what is
+    /// kept beside the PNG.
     pub fn callout_lines(&self) -> String {
         let mut text = String::new();
-        for (n, [x, y]) in self.callouts.iter().enumerate() {
-            text.push_str(&format!("{} {x:.1} {y:.1}\n", n + 1));
+        for (n, Target { rect, side }) in self.callouts.iter().enumerate() {
+            let [x0, y0, x1, y1] = rect;
+            text.push_str(&format!("{} {x0:.1} {y0:.1} {x1:.1} {y1:.1}", n + 1));
+            if let Some(side) = side {
+                text.push_str(&format!(" {}", side.word()));
+            }
+            text.push('\n');
         }
         text
     }
@@ -144,7 +154,7 @@ pub enum SceneError {
     Unsettled,
     /// The crop is not shown.
     Crop(String),
-    /// A callout's anchor is not shown, or lies outside the crop.
+    /// A callout's anchor is not shown or lies outside the crop, or its badge has no place.
     Anchor { number: usize, why: String },
     /// The cancel flag was raised.
     Canceled,
@@ -265,22 +275,24 @@ pub fn draw_scene(
     }
     let crop = run.crop(&scene.crop)?;
     let mut callouts = Vec::new();
-    for (i, anchor) in scene.callouts.iter().enumerate() {
+    for (i, Callout { anchor, side }) in scene.callouts.iter().enumerate() {
         let number = i + 1;
-        let point = run.anchor(anchor).ok_or_else(|| SceneError::Anchor {
+        let target = run.anchor(anchor).ok_or_else(|| SceneError::Anchor {
             number,
             why: format!("{anchor:?} is not shown"),
         })?;
-        if !crop.contains(point) {
+        if !crop.contains(target.center()) {
             return Err(SceneError::Anchor {
                 number,
                 why: format!("{anchor:?} lies outside the crop"),
             });
         }
-        callouts.push([
-            (point.x - crop.x0) * look.scale,
-            (point.y - crop.y0) * look.scale,
-        ]);
+        let shown =
+            (target.intersect(crop) - crop.origin().to_vec2()).scale_from_origin(look.scale);
+        callouts.push(Target {
+            rect: [shown.x0, shown.y0, shown.x1, shown.y1],
+            side: *side,
+        });
     }
     if canceled() {
         return Err(SceneError::Canceled);
@@ -347,9 +359,9 @@ impl Run {
             .ok_or_else(|| SceneError::Crop(format!("{crop:?}")))
     }
 
-    /// An anchor's point in the window, logical pixels: a part's center, or a page point through
-    /// the view's transform.
-    fn anchor(&self, anchor: &Anchor) -> Option<Point> {
+    /// An anchor's rectangle in the window, logical pixels: a part's, or of no size at a page point
+    /// brought through the view's transform.
+    fn anchor(&self, anchor: &Anchor) -> Option<Rect> {
         let spot = match anchor {
             Anchor::Button(id) => Spot::Button(id),
             Anchor::Section(panel) => Spot::SectionHeader(panel),
@@ -363,10 +375,12 @@ impl Run {
                 let [ax, ay] = view.area_point(shown)?;
                 let area = frame::spot_rect(&self.root, &self.state, Spot::Document)?;
                 let point = Point::new(area.x0 + ax, area.y0 + ay);
-                return area.contains(point).then_some(point);
+                return area
+                    .contains(point)
+                    .then(|| Rect::from_points(point, point));
             }
         };
-        frame::spot_rect(&self.root, &self.state, spot).map(|rect| rect.center())
+        frame::spot_rect(&self.root, &self.state, spot)
     }
 
     /// The crop's pixels at `scale`.
@@ -374,7 +388,7 @@ impl Run {
         &mut self,
         crop: Rect,
         scale: f64,
-        callouts: Vec<[f64; 2]>,
+        callouts: Vec<Target>,
     ) -> Result<Picture, SceneError> {
         let (layers, _) = self.root.redraw();
         let width = (crop.width() * scale).round() as u32;
@@ -469,8 +483,10 @@ impl Drop for SampleFile {
 }
 
 /// `--draw-scene <scene id or file> … --out <dir> [--language en|ru] [--scale <s>]`: each scene
-/// drawn into `<dir>/<scene>.png`, its callouts' points into `<dir>/<scene>.txt`, one line
-/// `<scene> <ms>` printed per draw. The first error ends the run with its line.
+/// drawn into `<dir>/<scene>.png` with its badges at full size, what its callouts point at into
+/// `<dir>/<scene>.txt`, one line `<scene> <ms>` printed per draw. The first error ends the run with
+/// its line; a callout with no place for its badge is one, at full size or in the smallest Help
+/// window.
 pub(crate) fn command_line(
     arguments: impl Iterator<Item = std::ffi::OsString>,
     out: &mut dyn std::io::Write,
@@ -519,9 +535,13 @@ pub(crate) fn command_line(
         let scene = ifpdf_view_help::parse_scene(&text)
             .map_err(|error| format!("{named}, line {}: {}", error.line, error.text))?;
         let began = Instant::now();
-        let picture = draw_scene(&scene, &[], Arc::clone(&render), &look, &never)
-            .map_err(|error| format!("{named}: {error}"))?;
+        let refused = |error: SceneError| format!("{named}: {error}");
+        let picture = draw_scene(&scene, &[], Arc::clone(&render), &look, &never);
+        let picture = picture.map_err(refused)?;
         let ms = began.elapsed().as_millis();
+        let least = LEAST_COLUMN / (f64::from(picture.width) / scale);
+        picture.places(scale, least.min(1.0)).map_err(refused)?;
+        let picture = picture.with_badges(scale).map_err(refused)?;
         let png = picture.png().map_err(|error| format!("{named}: {error}"))?;
         let write = |path: PathBuf, bytes: &[u8]| {
             std::fs::write(&path, bytes).map_err(|error| format!("{}: {error}", path.display()))
@@ -571,43 +591,62 @@ mod tests {
         let picture = draw_scene(&scene, &[], render, &look, &AtomicBool::new(false))
             .expect("the scene is drawn");
         assert_eq!(f64::from(picture.height), frame::OPTIONS);
-        let [[_, y]] = picture.callouts[..] else {
+        let [target] = picture.callouts[..] else {
             panic!("one callout: {:?}", picture.callouts);
         };
-        assert!((0.0..=frame::OPTIONS).contains(&y), "{y}");
+        let bar = [0.0, 0.0, f64::from(picture.width), frame::OPTIONS];
+        assert_eq!((target.rect, target.side), (bar, None));
     }
 
-    /// The badges at scale 2 on a gray picture of 60 by 40 logical pixels: one the edge would cut is
-    /// refused by its number; one in the middle has its color 8 logical pixels from its center, and
-    /// the picture's gray 13 from it.
+    /// The badges at scale 2 on a gray picture of 100 by 80 logical pixels: a callout with no
+    /// room on the side it names is refused by its number; beside a target in the middle the badge, its line
+    /// and the dot at the line's end stand at the rule's places, in their color, and off them, across
+    /// the line, is the picture's gray.
     #[test]
     fn badges() {
         let gray = [0x90, 0x90, 0x90, 0xff];
         let picture = |callouts| Picture {
-            width: 120,
-            height: 80,
-            rgba: gray.repeat(120 * 80),
+            width: 200,
+            height: 160,
+            rgba: gray.repeat(200 * 160),
             callouts,
         };
-        let middle = [60.0, 40.0];
-        let cut = picture(vec![middle, [60.0, 10.0]]).with_badges(2.0);
+        let middle = Target {
+            rect: [90.0, 70.0, 110.0, 90.0],
+            side: None,
+        };
+        let top = Target {
+            rect: [20.0, 0.0, 40.0, 20.0],
+            side: Some(ifpdf_view_help::Side::Above),
+        };
+        let cut = picture(vec![middle, top]).with_badges(2.0);
         let Err(SceneError::Anchor { number, why }) = cut else {
-            panic!("a badge at the edge is refused");
+            panic!("a badge with no place is refused");
         };
         assert_eq!(number, 2, "{why}");
-        assert!(why.starts_with("5.0 logical pixels"), "{why}");
 
-        let drawn = (picture(vec![middle]).with_badges(2.0)).expect("a badge in the middle");
-        assert_eq!((drawn.width, drawn.height), (120, 80));
+        let whole = picture(vec![middle]);
+        let [Place { center, end }] = whole.places(2.0, 1.0).expect("a place")[..] else {
+            panic!("one place");
+        };
+        let drawn = whole.with_badges(2.0).expect("a badge beside the middle");
+        assert_eq!((drawn.width, drawn.height), (200, 160));
         let blue = crate::widgets::icon::CURRENT.to_rgba8().to_u8_array();
-        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let at = |logical: i32| {
-                let (x, y) = (60 + 2 * logical * dx, 40 + 2 * logical * dy);
-                let start = usize::try_from(4 * (120 * y + x)).expect("in the picture");
-                drawn.rgba[start..start + 4].to_vec()
-            };
-            assert_eq!(at(8), blue, "{dx} {dy}: the badge");
-            assert_eq!(at(13), gray, "{dx} {dy}: the picture");
+        let at = |point: Point| {
+            let (x, y) = ((point.x * 2.0) as usize, (point.y * 2.0) as usize);
+            let start = 4 * (200 * y + x);
+            drawn.rgba[start..start + 4].to_vec()
+        };
+        let along = (end - center).normalize();
+        let across = masonry::kurbo::Vec2::new(-along.y, along.x);
+        let line = center + along * (Badge::REACH + 3.0);
+        for (what, point, off) in [
+            ("the badge", center + across * 8.0, 5.0),
+            ("the line", line, 3.0),
+            ("the dot", end + across * 1.5, 3.0),
+        ] {
+            assert_eq!(at(point), blue, "{what}");
+            assert_eq!(at(point + across * off), gray, "off {what}");
         }
     }
 

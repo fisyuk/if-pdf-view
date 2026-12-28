@@ -106,6 +106,7 @@ fn added() {
         ],
         entries: &[],
         contents: &[(Some("inks"), "  plans\n")],
+        diagrams: &[],
     };
     let of = |added: &[Added]| {
         let help = Help::joined(added).expect("they join");
@@ -127,6 +128,7 @@ fn added() {
         ],
         entries: &[],
         contents: &[(None, "boards\nsizes\n"), (Some("start"), "boards\n")],
+        diagrams: &[],
     };
     let mut found = of(&[whole, broken]);
     for needle in [

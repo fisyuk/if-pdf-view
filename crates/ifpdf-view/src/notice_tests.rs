@@ -226,6 +226,7 @@ fn pictures_of_the_strip() {
         for (name, size) in [("wide", (1000, 600)), ("narrow", least)] {
             file.save(1);
             let mut bench = shows(&file, size);
+            (bench.shell.session_mut()).set_platform(ifpdf_view_commands::Platform::Linux);
             bench.run("app.language", json!({ "language": language }));
             bench.run("tool.pick", json!({ "id": "view.gauge" }));
             look_often(&mut bench);

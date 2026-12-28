@@ -2,7 +2,15 @@
 
 Every update of this repository, the newest first; the time is UTC. По-русски: [CHANGELOG.ru.md](CHANGELOG.ru.md).
 
-## 2026-12-28 00:09 · the newest update
+## 2026-12-28 01:03 · the newest update
+
+**New: Export Shortcut Set.** In Settings › Controls › Keyboard, Export saves your own set of keyboard shortcuts to a file, and Import adds it on another computer with macOS, Windows or Linux, and says if some shortcuts do not work there. On macOS and Windows, save dialogs add a file extension you leave out.
+
+**Improved: Help.** The help has two new pages, Installing ifPDF View and Report a Problem. In its pictures, a number now stands beside the button or part it marks, with a short line, and no longer covers it.
+
+**Improved: Messages.** A file that does not open and a page that cannot be drawn are now explained in plain words; for a file stopped by the PDF bomb protection, the message tells how to open it. The hints of Tape Measure and Size Gauge show how to measure without snapping. On a page without forms, Objects now says what it shows; its button Show on Sheet is now Show on Page.
+
+## 2026-12-28 00:09 · [`f31bb98d3c3a`](https://github.com/fisyuk/if-pdf-view/commit/f31bb98d3c3ae135ec47e35ff51bf31cfd92f61a)
 
 **Fixed: Report a Problem.** Help › Report a Problem no longer keeps a window snapshot left from an earlier report or another document: it takes a new one. Once you have written a title or description or added pictures, the snapshot stays while the window shows the same document, and Retake replaces it.
 
@@ -38,15 +46,15 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-27 18:08 · [`1cd35c426298`](https://github.com/fisyuk/if-pdf-view/commit/1cd35c42629850224a9a82db100fd3b65d82e202)
 
-**Fixed: Keyboard Shortcuts.** Shortcuts now follow your keyboard layout (on Linux, under Wayland): the key marked with the letter or sign that a menu or tooltip shows runs the command, on German or French keyboards too. Your own shortcuts stay on the same keys, and you can now assign the keys ;, ' and \ as well.
-
 **Fixed: Controls.** ifPDF View no longer crashes when you open the Controls tab of the Settings window a second time, for example on coming back from another tab.
+
+**Fixed: Keyboard Shortcuts.** Shortcuts now follow your keyboard layout (on Linux, under Wayland): the key marked with the letter or sign that a menu or tooltip shows runs the command, on German or French keyboards too. Your own shortcuts stay on the same keys, and you can now assign the keys ;, ' and \ as well.
 
 ## 2026-12-27 15:09 · [`076f5f104db9`](https://github.com/fisyuk/if-pdf-view/commit/076f5f104db9f0d000657d6d9df2a528d7163b4c)
 
-**Improved: Inkspector.** For points and areas, the box lists every ink above zero, not only the first 12. If the box is too tall for the window, a line "+ n more" stands in place of the last inks, and the totals stay whole.
-
 **Improved: Controls.** The Controls tab of the Settings window now has two parts, Keyboard and Mouse, with a switch at the top. Each has the whole tab to itself: the wheel rows no longer take height from the list of keyboard shortcuts.
+
+**Improved: Inkspector.** For points and areas, the box lists every ink above zero, not only the first 12. If the box is too tall for the window, a line "+ n more" stands in place of the last inks, and the totals stay whole.
 
 **Improved: Engine Notes.** In Messages, a click on an engine note about a color set by the wrong operator, or about a form XObject with an empty box, frames its objects, one after another; a note that stands for many cases leads to them too. More JPEG 2000 images are drawn, such as ones with transparency or very large ones, and some change in color.
 
@@ -58,9 +66,9 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-27 12:15 · [`4be0f06c097f`](https://github.com/fisyuk/if-pdf-view/commit/4be0f06c097f7f745cabae6dc46594172eabeb78)
 
-**Improved: DXF Drawings.** While View builds the page of a DXF drawing, the document still shown in the window now redraws after a pan or zoom, and Inkspector and the Barcodes and Total Ink Coverage checks work on it. In other windows, these checks and the pictures in Pages no longer wait for the drawing. The checks also go on in every window while View reloads a drawing that has changed on disk.
-
 **Improved: Pages.** In a document of millions of pages the Pages drawer now opens at once, and its first pictures come about a second after the document. On Windows and Linux, quitting after Clear or lowering Disk Cache no longer waits for the old cache files to be deleted. On every system the next launch deletes what is left.
+
+**Improved: DXF Drawings.** While View builds the page of a DXF drawing, the document still shown in the window now redraws after a pan or zoom, and Inkspector and the Barcodes and Total Ink Coverage checks work on it. In other windows, these checks and the pictures in Pages no longer wait for the drawing. The checks also go on in every window while View reloads a drawing that has changed on disk.
 
 ## 2026-12-27 11:54 · [`777ef1263b4d`](https://github.com/fisyuk/if-pdf-view/commit/777ef1263b4d0ed43529661a716b503c4b045a27)
 
@@ -74,9 +82,9 @@ Under the hood only: nothing changes for the user.
 
 **New: Arrange Windows.** On macOS and Windows, Window › Arrange puts the document windows Side by Side or Stacked on one display, and the window you are in stays in front. A document window can also be made smaller than before.
 
-**Improved: Processing step.** Ink Details and a layer's tooltip in Layers name the file's processing step, such as Structural, Cutting. Layers dims a layer with nothing on the page or hidden with the layer above it. The page shows the ink kind picked in Inks before OK, and an ink dragged to the panel's edge scrolls a long list. The Inkspector says when layers are not as printed. Messages follows the layers shown.
-
 **Improved: Barcodes.** Where a frame of the Barcode tool finds no code, its pop-up, or the list with Pop-ups off, now says how many layers are off in the window. A pop-up stays while Barcodes works in another window, and an open row left with fewer codes by other layers shows its first.
+
+**Improved: Processing step.** Ink Details and a layer's tooltip in Layers name the file's processing step, such as Structural, Cutting. Layers dims a layer with nothing on the page or hidden with the layer above it. The page shows the ink kind picked in Inks before OK, and an ink dragged to the panel's edge scrolls a long list. The Inkspector says when layers are not as printed. Messages follows the layers shown.
 
 **Fixed: Startup Error Message.** When ifPDF View cannot start, for example without a graphics driver, a message now says why and where the details are. On Windows, OK now comes before Cancel, and file dialogs stay over their window. On macOS, a Display Size set by ruler survives a change of system language. On GNOME, the window you pick in the Window menu comes to the front.
 
@@ -96,11 +104,11 @@ Under the hood only: nothing changes for the user.
 
 **Improved: Barcodes.** A frame of the Barcode tool now finds turned codes far more often, with small and large modules. Two neighbors at the same angle are both read, and a turned code is far less often listed twice or with a wrong rotation. A damaged code, very thin or large, is more often marked “Looks like a barcode, not read”.
 
-**Fixed: Simulate Seamless Print.** Staggered cut and the Shape frame now cut right a label whose window holds a ring or is drawn twice. A new frame leaves no gray beside the copies, the Inkspector reads the pixel shown at a seam, deep zoom is faster with Overhang or a die line, and Timing Log shows the time of Ink shape read.
-
 **Fixed: Layers.** After Show Layer Alone, a click on an eye leaves the rest of the picture as it is; after Show All Layers, the others stay shown, except locked ones and layers of a set. A sublayer you show brings the layers above it. Point at a layer's name to read whether it prints. An ink of 70 % solidity that the file calls opaque is simulated at 70 %, and Objects dims the forms that layers hide.
 
 **Fixed: Size Gauge.** The Size Gauge no longer gives the font and size of text wholly under a solid fill, such as a white box, or an opaque image. With a band on the page, Deeper Zoom shows where a click puts the line, and a size typed by hand is saved exactly, not rounded. Stop Drawing now also stops the search for edges and the reading of text until the view changes.
+
+**Fixed: Simulate Seamless Print.** Staggered cut and the Shape frame now cut right a label whose window holds a ring or is drawn twice. A new frame leaves no gray beside the copies, the Inkspector reads the pixel shown at a seam, deep zoom is faster with Overhang or a die line, and Timing Log shows the time of Ink shape read.
 
 ## 2026-12-27 04:13 · [`8c961781f66d`](https://github.com/fisyuk/if-pdf-view/commit/8c961781f66d64f238e2e1b4d9257e426970151d)
 
@@ -108,9 +116,9 @@ Under the hood only: nothing changes for the user.
 
 **Improved: Keys and Mouse.** Keys pressed while a menu is open no longer act on the page behind it, and a held hot key repeats only page, view, zoom and ink steps. Most hot keys with Cmd or Ctrl also work from text fields. On macOS, Control-click is a right click; mouse side buttons run Previous View and Next View; on Linux, Alt with a menu's first letter opens it; a Magnifier click that slips up to 10 pixels stays a click.
 
-**Fixed: Hand.** On a heavy page, moving the page after a zoom now shows a coarse picture, not white, until the sharp one arrives. "Drawing" leaves the status line once the window is sharp, and Stop Drawing keeps the sharp parts already drawn.
-
 **Fixed: Edge Smoothing.** With View › Edge Smoothing at 2 × 2 or 4 × 4, straight horizontal and vertical lines of zero width, and other such lines where the PDF asks for them to be adjusted to the pixels, are drawn on whole pixels. Fit to Window no longer stretches the page's picture slightly: text and edges are sharper there, and no gray strip is left beside these lines.
+
+**Fixed: Hand.** On a heavy page, moving the page after a zoom now shows a coarse picture, not white, until the sharp one arrives. "Drawing" leaves the status line once the window is sharp, and Stop Drawing keeps the sharp parts already drawn.
 
 ## 2026-12-27 01:05 · [`e5b1ea071f3a`](https://github.com/fisyuk/if-pdf-view/commit/e5b1ea071f3afd42110a0768605f177fb73c3314)
 

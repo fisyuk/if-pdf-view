@@ -22,7 +22,9 @@
 //!   Windows, and where Linux has another one, both joined by ` / `. The generated pages group the
 //!   commands by the menu each declares, the same for every system.
 //!
-//! **`pictures/<scene>-<en|ru>-<12 hex digits of the SHA-256>.webp`**: the scenes the pages show.
+//! **`pictures/<scene>-<en|ru>-<12 hex digits of the SHA-256>.webp`**: the scenes the
+//! pages show, and in the same form of name the diagrams, `<diagram>` for `<scene>`, each the file
+//! as it is in the help.
 //!
 //! **`index.json`**: `version`, `view`, `commit` ([`Stamp`]); `contents`: `{page, depth}` in order;
 //! `pages`: `{id, address, title: {en, ru}, related: [id], was: [id]}` for every page of the
@@ -51,8 +53,8 @@ use sha2::{Digest as _, Sha256};
 use crate::entry_name::without_task;
 use crate::generated;
 use crate::{
-    ALL_COMMANDS, Block, Context, Entry, Help, KEYBOARD_SHORTCUTS, Kind, RESERVED, START, Span,
-    WHATS_NEW, parse_scene, render,
+    ALL_COMMANDS, Block, Context, Entry, Help, Inline, KEYBOARD_SHORTCUTS, Kind, RESERVED, START,
+    Span, WHATS_NEW, parse_scene, render,
 };
 
 /// The languages of the site, English first.
@@ -94,14 +96,27 @@ pub struct File {
 
 /// The scenes the pages of the contents show, by id, each once: those to draw in both languages.
 pub fn scenes(help: &Help) -> Vec<String> {
+    shown(help, |block| match block {
+        Block::Picture(scene) => Some(scene.clone()),
+        _ => None,
+    })
+}
+
+/// The diagrams the pages of the contents show, by id, each once.
+pub fn diagrams(help: &Help) -> Vec<String> {
+    shown(help, |block| match block {
+        Block::Diagram(diagram) => Some(diagram.clone()),
+        _ => None,
+    })
+}
+
+/// What `of` finds in the blocks of the contents' pages, in order, each once.
+fn shown(help: &Help, of: fn(&Block<Inline>) -> Option<String>) -> Vec<String> {
     let mut out = Vec::new();
     for (_, id) in help.contents() {
         for language in LANGUAGES {
             if let Some(Ok(source)) = help.source(id, language) {
-                out.extend(source.blocks.iter().filter_map(|block| match block {
-                    Block::Picture(scene) => Some(scene.clone()),
-                    _ => None,
-                }));
+                out.extend(source.blocks.iter().filter_map(of));
             }
         }
     }
@@ -368,6 +383,9 @@ fn block(each: [&Block<Span>; 3]) -> Option<Block<Run>> {
         [Block::Picture(a), Block::Picture(b), Block::Picture(c)] if a == b && a == c => {
             Block::Picture(a.clone())
         }
+        [Block::Diagram(a), Block::Diagram(b), Block::Diagram(c)] if a == b && a == c => {
+            Block::Diagram(a.clone())
+        }
         _ => return None,
     })
 }
@@ -400,7 +418,7 @@ fn texts(block: &Block<Run>) -> Vec<String> {
         Block::Table { heads, rows } => (heads.iter().chain(rows.iter().flatten()))
             .map(|cell| text_of(cell))
             .collect(),
-        Block::Picture(_) => Vec::new(),
+        Block::Picture(_) | Block::Diagram(_) => Vec::new(),
     }
 }
 
@@ -447,7 +465,7 @@ impl<'a> Site<'a> {
         });
     }
 
-    /// The pictures' files, and the `<figure>` of each by scene and language.
+    /// The pictures' files, and the `<figure>` of each by its scene or diagram and language.
     fn figures(&mut self, pictures: &Pictures) -> BTreeMap<(String, &'static str), String> {
         let mut out = BTreeMap::new();
         for id in scenes(self.help) {
@@ -477,25 +495,46 @@ impl<'a> Site<'a> {
                 let (Some(alt), Some(drawn)) = (alt, drawn) else {
                     continue;
                 };
-                let hash: String = sha256(&drawn.webp).chars().take(12).collect();
-                let name = format!("pictures/{id}-{language}-{hash}.webp");
-                out.insert(
-                    key,
-                    format!(
-                        "<figure><img src=\"/view/help/{name}\" alt=\"{}\" width=\"{}\" \
-                         height=\"{}\"></figure>",
-                        escaped(alt),
-                        drawn.width,
-                        drawn.height
-                    ),
-                );
-                self.files.push(File {
-                    path: name,
-                    bytes: drawn.webp.clone(),
-                });
+                let size = (drawn.width, drawn.height);
+                let figure = self.figure(&id, language, alt, size, &drawn.webp);
+                out.insert(key, figure);
+            }
+        }
+        for id in diagrams(self.help) {
+            let Some(diagram) = self.help.diagram(&id) else {
+                self.problems
+                    .push(format!("diagrams/{id}: no such diagram"));
+                continue;
+            };
+            for language in LANGUAGES {
+                let one = diagram.drawing(language);
+                let size = (one.width, one.height);
+                let figure = self.figure(&id, language, &one.alt, size, &one.webp);
+                out.insert((id.clone(), language), figure);
             }
         }
         out
+    }
+
+    /// Writes the file of a picture: its `<figure>`.
+    fn figure(
+        &mut self,
+        id: &str,
+        language: &str,
+        alt: &str,
+        (width, height): (u32, u32),
+        webp: &[u8],
+    ) -> String {
+        let hash: String = sha256(webp).chars().take(12).collect();
+        let path = format!("pictures/{id}-{language}-{hash}.webp");
+        let figure = format!(
+            "<figure><img src=\"/view/help/{path}\" alt=\"{}\" width=\"{width}\" \
+             height=\"{height}\"></figure>",
+            escaped(alt)
+        );
+        let bytes = webp.to_vec();
+        self.files.push(File { path, bytes });
+        figure
     }
 
     /// The pages of the contents: their files, their places in the index and in each language's
@@ -727,7 +766,7 @@ impl<'a> Site<'a> {
                     )
                 }
                 // One without its figure is told among the pictures.
-                Block::Picture(scene) => (figures.get(&(scene.clone(), language)))
+                Block::Picture(id) | Block::Diagram(id) => (figures.get(&(id.clone(), language)))
                     .cloned()
                     .unwrap_or_default(),
             };

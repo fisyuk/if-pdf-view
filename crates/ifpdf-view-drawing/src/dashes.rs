@@ -1,22 +1,22 @@
 //! The dashed lines of a page of lines. The page has every
-//! line whole, and every fill, in a marked-content level of View's own that tells its color and its
-//! dashes; here the levels are read, the dashes laid on the lines, and the inks of the colors drawn: a
-//! pixel of such a page has the inks of its line's or its fill's color, for in the picture a dashed
-//! line covers what its gaps show.
+//! line whole, and every fill, in a marked-content level by the rules of the extensions' interface
+//! (`ifpdf-view-extension`, "A page of lines") that tells its dashes and may tell its color; here the
+//! levels are read, the dashes laid on the lines, and the inks of the colors told drawn: a pixel of
+//! such a page has the inks of its line's or its fill's color, told or its own paint's, for in the
+//! picture a dashed line covers what its gaps show.
 
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use ifpdf_geometry::{Edge, Kind, Marked, Node, Object, PageGeometry, Properties};
+use ifpdf_geometry::{Edge, Ink, Kind, Marked, Node, Object, PageGeometry, Paint, Properties};
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
+use ifpdf_view_extension::{LINES_COLOR, LINES_CORNERS, LINES_DASH, LINES_TAG};
 
 use crate::colors::colors;
 use crate::{DrawError, Region, engine_error, engine_of, page_of, preview_options, refused};
 
-/// The tag of the levels, which `ifpdf-view-dxf` writes (`page.rs` and `line_types.rs` there).
-const TAG: &[u8] = b"IFPDFLine";
 /// A gap shorter than this is not drawn, device pixels: a level dash covers every pixel it touches,
 /// so a shorter gap would show on slanted lines alone.
 const GAP: f64 = 2.0;
@@ -38,84 +38,218 @@ pub(crate) struct Pattern {
     pub(crate) corners: bool,
 }
 
+/// How far from the crop box's sides those of the ground may lie, points.
+const COVERS: f64 = 0.01;
+/// The engine keeps a bounded number of a page's lists, and cuts an object it cannot read.
+const CUT: &str = "the list of its level could not be read whole";
+
 /// What the level of a line or a fill tells.
+#[derive(Default)]
 struct Level {
-    /// The operands of `g` or of `rg`.
-    color: Vec<f64>,
+    /// The operands of `g` or of `rg`; none where the object shows its own paint.
+    color: Option<Vec<f64>>,
     pattern: Option<Arc<Pattern>>,
 }
 
+/// The color of a line or a fill.
+#[derive(Debug)]
+pub(crate) enum Color {
+    /// Told by the level: the operands of `g` or of `rg`.
+    Told(Vec<f64>),
+    /// Of the object's own paint: the samples by the plates' names in View.
+    Own(Vec<(String, u8)>),
+}
+
+/// What tells two colors apart; the list of the inks of a paint is one for all paints like it.
+#[derive(PartialEq, Eq, Hash)]
+enum Key {
+    Told(Vec<u64>),
+    Own(*const Ink),
+}
+
+/// An object as its level tells it.
+#[derive(Debug)]
+pub(crate) struct Thing {
+    /// The places of the colors of its fill and of its stroke.
+    pub(crate) fill: Option<usize>,
+    pub(crate) stroke: Option<usize>,
+    pub(crate) pattern: Option<Arc<Pattern>>,
+}
+
 /// What the page's levels tell of its lines.
+#[derive(Debug)]
 pub(crate) struct Told {
     /// The colors, each once.
-    pub(crate) colors: Vec<Vec<f64>>,
-    /// By the object of each line and each fill the place of its color, and its pattern where it is
-    /// dashed.
-    pub(crate) objects: HashMap<u32, (usize, Option<Arc<Pattern>>)>,
+    pub(crate) colors: Vec<Color>,
+    /// Every line and every fill but the ground, by its object.
+    pub(crate) objects: HashMap<u32, Thing>,
     /// The page has fills beside its ground.
     pub(crate) fills: bool,
 }
 
-/// The level of View's own that this one is.
-fn ours(level: &Marked) -> Option<Level> {
-    match &level.properties {
-        Properties::Named {
-            entry: Some(entry), ..
-        } if level.tag.as_deref() == Some(TAG) => read(entry),
-        _ => None,
-    }
+/// The first object, in paint order, that breaks a rule of a page with levels, and the rule.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Wrong {
+    pub(crate) object: u32,
+    pub(crate) reason: &'static str,
+}
+
+/// The level is ours by its tag alone, whether its list can be read or not.
+fn ours(level: &Marked) -> bool {
+    level.tag.as_deref() == Some(LINES_TAG.as_bytes())
 }
 
 /// The ground of the page: its first object where that is a filled path in no level of ours. A page
-/// with no ground may begin with a solid of the drawing.
+/// with no ground may begin with a solid of the drawing. On a page
+/// with levels [`told`] asks more of it.
 pub(crate) fn ground(geometry: &PageGeometry) -> Option<&Object> {
     let first = geometry.objects().first()?;
     let level = first
         .marked
         .and_then(|at| geometry.marked().get(at as usize));
-    let ground = first.kind == Kind::Path && first.fill.is_some() && level.and_then(ours).is_none();
+    let ground = first.kind == Kind::Path && first.fill.is_some() && !level.is_some_and(ours);
     ground.then_some(first)
 }
 
-/// What the levels of a page tell; none where one of its strokes, or of its fills but the ground,
-/// stands in no level of ours.
-pub(crate) fn told(geometry: &PageGeometry) -> Option<Told> {
-    let levels: Vec<Option<Level>> = geometry.marked().iter().map(ours).collect();
-    if levels.iter().all(Option::is_none) {
-        return None;
+/// The rule the ground of a page with levels breaks.
+fn no_ground(object: &Object, crop: Option<[f64; 4]>) -> Option<&'static str> {
+    let [x0, y0, x1, y1] = object.bounds;
+    let covers = crop.is_some_and(|[left, bottom, right, top]| {
+        x0 <= left + COVERS && y0 <= bottom + COVERS && x1 >= right - COVERS && y1 >= top - COVERS
+    });
+    if object.stroke.is_some() {
+        Some("in no level of lines, and no ground, for it is stroked too")
+    } else if !object.oc.is_empty() {
+        Some("in no level of lines, and no ground, for it is in a layer")
+    } else if !covers {
+        Some("in no level of lines, and no ground, for it does not cover the crop box")
+    } else if !object.fill.as_ref().is_some_and(in_own_inks) {
+        Some("the ground is not painted in inks of its own")
+    } else {
+        None
     }
-    let mut places: HashMap<Vec<u64>, usize> = HashMap::new();
+}
+
+/// The paint is of inks whose samples it tells itself: not converted, no pattern, not `All`, for which
+/// there is no plate.
+fn in_own_inks(paint: &Paint) -> bool {
+    let known = |ink: &Ink| ink.tint.is_some() && ink.name != b"All";
+    !paint.converted
+        && paint.pattern.is_none()
+        && !paint.inks.is_empty()
+        && paint.inks.iter().all(known)
+}
+
+/// The samples of the inks of a paint by the plates' names in View, without those of a tint that
+/// varies.
+pub(crate) fn inks_of(paint: &Paint) -> Vec<(String, u8)> {
+    (paint.inks.iter())
+        .filter_map(|ink| {
+            let sample = (ink.tint?.clamp(0.0, 1.0) * 255.0).round() as u8;
+            Some((ifpdf_view_document::info::name(&ink.name), sample))
+        })
+        .collect()
+}
+
+/// What the levels of a page with the crop box `crop` tell; none where no object stands in one of
+/// ours. A page that has one and breaks a rule of the interface ("A page of lines") is wrong whole.
+pub(crate) fn told(geometry: &PageGeometry, crop: Option<[f64; 4]>) -> Result<Option<Told>, Wrong> {
+    let levels: Vec<Option<Result<Level, &'static str>>> = (geometry.marked().iter())
+        .map(|level| ours(level).then(|| listed(&level.properties)))
+        .collect();
+    if levels.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let mut places: HashMap<Key, usize> = HashMap::new();
     let mut colors = Vec::new();
     let mut objects = HashMap::new();
     let mut fills = false;
-    let ground = ground(geometry).filter(|ground| ground.stroke.is_none());
+    let ground = ground(geometry).map(|ground| ground.index);
     for object in geometry.objects() {
-        let filled = object.fill.is_some();
-        let is_ground = ground.is_some_and(|ground| ground.index == object.index);
-        if is_ground || !(filled || object.stroke.is_some()) {
+        if object.fill.is_none() && object.stroke.is_none() {
             continue;
         }
-        fills |= filled;
-        let level = levels.get(object.marked? as usize)?.as_ref()?;
-        let key = level.color.iter().map(|part| part.to_bits()).collect();
-        let place = *places.entry(key).or_insert_with(|| {
-            colors.push(level.color.clone());
-            colors.len() - 1
-        });
-        objects.insert(object.index, (place, level.pattern.clone()));
+        let wrong = |reason: &'static str| Wrong {
+            object: object.index,
+            reason,
+        };
+        if ground == Some(object.index) {
+            match no_ground(object, crop) {
+                Some(reason) => return Err(wrong(reason)),
+                None => continue,
+            }
+        }
+        if !matches!(object.kind, Kind::Path | Kind::Text) {
+            return Err(wrong("an image, an image mask or a shading"));
+        }
+        let level = object
+            .marked
+            .and_then(|at| levels.get(at as usize)?.as_ref());
+        let level = match level {
+            Some(Ok(level)) => level,
+            Some(Err(reason)) => return Err(wrong(reason)),
+            None => return Err(wrong("in no level of lines")),
+        };
+        let mut place = |paint: &Paint| {
+            if paint.pattern.is_some() {
+                return Err(wrong("painted by a pattern"));
+            }
+            let key = match &level.color {
+                Some(color) => Key::Told(color.iter().map(|part| part.to_bits()).collect()),
+                None if in_own_inks(paint) => Key::Own(paint.inks.as_ptr()),
+                None => {
+                    return Err(wrong(
+                        "not painted in inks of its own, and its level has no color",
+                    ));
+                }
+            };
+            Ok(*places.entry(key).or_insert_with(|| {
+                colors.push(match &level.color {
+                    Some(color) => Color::Told(color.clone()),
+                    None => Color::Own(inks_of(paint)),
+                });
+                colors.len() - 1
+            }))
+        };
+        fills |= object.fill.is_some();
+        let thing = Thing {
+            fill: object.fill.as_ref().map(&mut place).transpose()?,
+            stroke: object.stroke.as_ref().map(&mut place).transpose()?,
+            pattern: level.pattern.clone(),
+        };
+        objects.insert(object.index, thing);
     }
-    Some(Told {
+    Ok(Some(Told {
         colors,
         objects,
         fills,
-    })
+    }))
 }
 
-/// A list as the page writes it: `/Color` with one number or three, `/Dash` for a dashed line,
-/// `/Corners true` where its pattern begins anew at corners.
-fn read(entry: &Node) -> Option<Level> {
-    let Node::Dict(entries) = entry else {
-        return None;
+/// What the property list of a level of ours tells, or the rule it breaks.
+fn listed(properties: &Properties) -> Result<Level, &'static str> {
+    match properties {
+        Properties::Absent => Ok(Level::default()),
+        Properties::Inline(list) => read(list),
+        Properties::Named {
+            entry: Some(list), ..
+        } => read(list),
+        _ => Err("the list of its level is not in /Properties, or cannot be read"),
+    }
+}
+
+/// A list as the page writes it, itself direct or a reference: [`LINES_COLOR`] with one number or
+/// three, [`LINES_DASH`] for a dashed line, [`LINES_CORNERS`] `true` where its pattern begins anew at
+/// corners.
+fn read(list: &Node) -> Result<Level, &'static str> {
+    let entries = match list {
+        Node::Object { node, .. } => &**node,
+        list => list,
+    };
+    let entries = match entries {
+        Node::Dict(entries) => entries,
+        Node::Cut => return Err(CUT),
+        _ => return Err("the list of its level is no dictionary"),
     };
     let numbers = |node: &Node| -> Option<Vec<f64>> {
         let Node::Array(items) = node else {
@@ -132,26 +266,34 @@ fn read(entry: &Node) -> Option<Level> {
     };
     let (mut color, mut lengths, mut corners) = (None, None, false);
     for (key, value) in entries {
-        match key.as_slice() {
-            b"Color" => {
-                let parts = numbers(value)?;
-                let fit = matches!(parts.len(), 1 | 3) && parts.iter().all(|part| *part <= 1.0);
-                color = fit.then_some(parts);
+        if *value == Node::Cut {
+            return Err(CUT);
+        }
+        match std::str::from_utf8(key) {
+            Ok(LINES_COLOR) => {
+                let parts = numbers(value).filter(|parts| {
+                    matches!(parts.len(), 1 | 3) && parts.iter().all(|part| *part <= 1.0)
+                });
+                color = Some(parts.ok_or("/Color is not one or three numbers from 0 to 1")?);
             }
-            b"Dash" => {
-                let parts = numbers(value)?;
-                let fit = parts.len() % 2 == 0 && parts.iter().sum::<f64>() > 0.0;
-                lengths = Some(fit.then_some(parts)?);
+            Ok(LINES_DASH) => {
+                let parts = numbers(value)
+                    .filter(|parts| parts.len() % 2 == 0 && parts.iter().sum::<f64>() > 0.0);
+                lengths = Some(parts.ok_or(
+                    "/Dash is not an even number of lengths, none negative, their sum over 0",
+                )?);
             }
-            b"Corners" => corners = *value == Node::Bool(true),
-            _ => return None,
+            Ok(LINES_CORNERS) => {
+                let Node::Bool(value) = value else {
+                    return Err("/Corners is not a boolean");
+                };
+                corners = *value;
+            }
+            _ => return Err("the list of its level has an unknown key"),
         }
     }
     let pattern = lengths.map(|lengths| Arc::new(Pattern { lengths, corners }));
-    Some(Level {
-        color: color?,
-        pattern,
-    })
+    Ok(Level { color, pattern })
 }
 
 /// The samples of each of `colors` by the plates' names in View, as the plates of `document` have
@@ -159,7 +301,7 @@ fn read(entry: &Node) -> Option<Level> {
 /// profiles of the plates, each read in its middle.
 pub(crate) fn samples(
     document: &Document,
-    colors_of: &[Vec<f64>],
+    colors_of: &[&[f64]],
     cancel: &Cancel,
 ) -> Result<Vec<Vec<(String, u8)>>, DrawError> {
     const SIDE: usize = 3;
@@ -170,7 +312,7 @@ pub(crate) fn samples(
     let [width, height] = [across * SIDE, down * SIDE];
     let mut content = String::new();
     for (i, color) in colors_of.iter().enumerate() {
-        for part in color {
+        for part in *color {
             let _ = write!(content, "{part} ");
         }
         let fill = if color.len() == 1 { "g" } else { "rg" };

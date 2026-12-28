@@ -144,7 +144,7 @@ impl Index {
                     }
                 }
             }
-            Block::Picture(_) => {}
+            Block::Picture(_) | Block::Diagram(_) => {}
         }
     }
 

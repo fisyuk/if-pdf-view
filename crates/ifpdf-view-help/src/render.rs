@@ -170,5 +170,6 @@ pub(crate) fn block(
                 .collect(),
         },
         Block::Picture(id) => Block::Picture(id.clone()),
+        Block::Diagram(id) => Block::Diagram(id.clone()),
     }
 }

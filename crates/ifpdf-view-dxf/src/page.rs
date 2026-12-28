@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
-use ifpdf_view_extension::Stopped;
+use ifpdf_view_extension::{LINES_TAG, Stopped};
 use ifpdf_view_shapes::geom::Bbox;
 use ifpdf_view_shapes::{Path, Point, Segment};
 use schemars::JsonSchema;
@@ -443,7 +443,7 @@ fn content<'a>(
         // Marked content of View's own, which `ifpdf-view-drawing` finds by this tag (`dashes.rs`
         // there): a PDF reader passes it over (ISO 32000-2, 14.6.1).
         if let Some(list) = list.filter(|_| level.is_none()) {
-            let _ = writeln!(out, "/IFPDFLine /D{list} BDC");
+            let _ = writeln!(out, "/{LINES_TAG} /D{list} BDC");
             level = Some(list);
         }
         match what {

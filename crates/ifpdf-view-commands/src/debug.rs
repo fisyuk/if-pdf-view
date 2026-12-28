@@ -505,6 +505,7 @@ fn controls(cx: &PanelView<'_>) -> Vec<Content> {
             options: super::settings::piece_options(),
             chosen: session.piece_chosen(),
         },
+        Content::Whole(key("debug-around")),
         Content::Choice {
             label: key("debug-around"),
             options: options(
@@ -517,6 +518,7 @@ fn controls(cx: &PanelView<'_>) -> Vec<Content> {
                 .iter()
                 .position(|each| *each == session.around().0),
         },
+        Content::Whole(key("debug-rest-order")),
         Content::Choice {
             label: key("debug-rest-order"),
             options: options(
@@ -529,6 +531,7 @@ fn controls(cx: &PanelView<'_>) -> Vec<Content> {
                 .iter()
                 .position(|each| *each == session.around().1),
         },
+        Content::Whole(key("debug-map")),
         Content::Choice {
             label: key("debug-map"),
             options: [false, true]

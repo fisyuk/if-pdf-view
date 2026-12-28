@@ -633,7 +633,13 @@ pub(crate) fn round(
     if let Some(mouse) = state.picked.take() {
         shell.choose_controls_part(mouse);
     }
+    if state.page.as_mut().is_some_and(Page::take_put) {
+        shell.session_mut().put_keys_note_away();
+    }
     refresh(tree, state, shell.session(), shell.texts());
+    if state.page.as_ref().is_some_and(Page::is_noted) {
+        shell.session_mut().keys_note_shown();
+    }
     shell.settings_shown(Some(state.tab));
 }
 

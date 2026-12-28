@@ -187,6 +187,17 @@ impl Fill {
     }
 }
 
+/// The edges of a fill are those of one rectangle, the box `[x0, y0, x1, y1]` of its object: the area
+/// tells, to a part of it that the rounding of the engine's numbers stays under.
+pub(crate) fn rectangle(edges: &[Edge], [x0, y0, x1, y1]: [f64; 4]) -> bool {
+    const ROUNDED: f64 = 1.0e-5;
+    let whole = (x1 - x0) * (y1 - y0);
+    let [edge] = edges else {
+        return false;
+    };
+    Found::of(edge).is_some_and(|ring| (ring.area().abs() / 2.0 - whole).abs() <= whole * ROUNDED)
+}
+
 /// What the fills cover of a tile, pixel by pixel.
 pub(crate) struct Covered {
     /// The sum of their shares, each up to 1.
@@ -406,6 +417,7 @@ impl Sums {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dashes;
     use crate::geometry::Painted;
     use crate::{EngineRender, Kept, LayerChoice, PlatesRequest, Render, Tile};
     use ifpdf_view_document::Document;
@@ -626,15 +638,19 @@ mod tests {
             time: std::time::Duration::ZERO,
             lines: true,
         };
-        let document = Document::open_made(pdf, made).expect("the page opens");
-        let kept = Kept::with_cut_pages(&document, crate::KEPT_BYTES, crate::CUT_PAGE_BYTES);
+        tile_of(&Document::open_made(pdf, made).expect("the page opens"))
+    }
+
+    /// The page of `document` in one tile, one sample to a pixel.
+    fn tile_of(document: &Document) -> (Tile, Kept) {
+        let kept = Kept::with_cut_pages(document, crate::KEPT_BYTES, crate::CUT_PAGE_BYTES);
         let request = PlatesRequest {
             region: whole(),
             max_k: 1,
             kept: Some(kept.clone()),
             ..crate::tiles::tests::need(0, 0, 1, 1)
         };
-        let drawn = EngineRender.plates(&document, &request).expect("the tiles");
+        let drawn = EngineRender.plates(document, &request).expect("the tiles");
         let tile = drawn.into_iter().next().expect("one tile");
         (tile, kept)
     }
@@ -816,5 +832,277 @@ mod tests {
             tile.lines.as_ref().expect("lines").share[80 * SIDE as usize + 28],
             0
         );
+    }
+
+    /// The tint transform of a made-up ink.
+    const INK: &str = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >>";
+
+    /// The page of this content by the rules of the interface ("A page of lines"): `/C0` to `/C2` inks
+    /// of its own, `/C3` the space of all plates, `/P0` a pattern, `/F0` a font that is not in the file;
+    /// the lists `/Solid`, `/Dashed`, `/Red`, the layer `/L0`, and `/Ref` and the form `/Fm` where the
+    /// file has them.
+    fn ruled(content: &str) -> Vec<u8> {
+        let space = |name: &str| format!("[/Separation /{name} /DeviceCMYK {INK}]");
+        let [cut, fold, size, all] = ["BoardCut", "Board#23Fold", "Size", "All"].map(space);
+        let resources = format!(
+            "/ColorSpace << /C0 {cut} /C1 {fold} /C2 {size} /C3 {all} >> \
+             /Properties << /Solid << >> /Dashed << /Dash [12 8] >> /Red << /Color [1 0 0] >> \
+             /Ref 5 0 R /L0 << /Type /OCG /Name (Layer) >> >> /XObject << /Fm 6 0 R >> \
+             /Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceCMYK \
+             /Coords [0 0 96 0] /Function {INK} >> >> >> \
+             /Font << /F0 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+        );
+        crate::dashes::pdf([SIDE as usize; 2], &resources, content)
+    }
+
+    /// The file with these objects more, by an update.
+    fn updated(pdf: Vec<u8>, objects: [(u32, &str); 2]) -> Vec<u8> {
+        let mut pdf = String::from_utf8(pdf).expect("a text");
+        let (_, before) = pdf.rsplit_once("startxref\n").expect("the table's place");
+        let before = before.lines().next().expect("a number").to_owned();
+        let mut table = String::new();
+        for (id, object) in objects {
+            table += &format!("{id} 1\n{:010} 00000 n \n", pdf.len());
+            pdf += &format!("{id} 0 obj\n{object}\nendobj\n");
+        }
+        let start = pdf.len();
+        pdf += &format!(
+            "xref\n{table}trailer\n<< /Size 7 /Root 1 0 R /Prev {before} >>\n\
+             startxref\n{start}\n%%EOF\n"
+        );
+        pdf.into_bytes()
+    }
+
+    /// The ground, a line, its arrowhead, a dashed line, a letter and a square filled and stroked in
+    /// two inks.
+    const RULED: [&str; 6] = [
+        "0 0 0 0 k 0 0 96 96 re f 0.3 w 1 j 1 J ",
+        "/IFPDFLine /Solid BDC /C0 CS 1 SCN 10 80 m 86 80 l S EMC ",
+        "/IFPDFLine /Solid BDC /C0 cs 1 scn 86 80 m 74 85 l 74 75 l h f EMC ",
+        "/IFPDFLine /Dashed BDC /C1 CS 1 SCN 10 60 m 86 60 l S EMC ",
+        "/IFPDFLine BMC /C2 cs 1 scn BT /F0 40 Tf 12 12 Td (I) Tj ET EMC ",
+        "/IFPDFLine /Solid BDC /C2 cs 1 scn /C0 CS 1 SCN 60 12 20 20 re B EMC ",
+    ];
+
+
+
+
+
+    #[test]
+    fn a_pixel_has_the_inks_of_the_page() {
+        let dots = "/IFPDFLine /Solid BDC /C0 CS 1 SCN 20.5 45.5 m 20.51 45.5 l S \
+             40.5 45.5 m 40.5 45.5 l S EMC ";
+        let pdf = ruled(&(RULED.concat() + dots));
+        let (tile, _) = drawn(pdf.clone());
+        assert!(tile.lines.is_some(), "a page of lines");
+        let document = Document::open(pdf).expect("the page opens");
+        let info = document.info(&Cancel::new());
+        let listed = ifpdf_view_document::inks(info.inks().expect("the inks"));
+        for (what, [x, y], ink) in [
+            ("the solid line", [40, 16], Some("BoardCut")),
+            ("the arrowhead", [77, 14], Some("BoardCut")),
+            ("a dash", [38, 36], Some("Board#23Fold")),
+            ("a gap", [28, 36], None),
+            ("the letter", [17, 70], Some("Size")),
+            ("the square", [70, 74], Some("Size")),
+            ("its side", [60, 74], Some("BoardCut")),
+            ("a line of 0.01 points", [20, 50], Some("BoardCut")),
+            ("a line of no length", [40, 50], None),
+        ] {
+            let expected: Vec<_> = ink.iter().map(|ink| (ink.to_string(), 255)).collect();
+            assert_eq!(inks_of(&tile, x, y), expected, "{what}");
+            let known = |ink: &&str| listed.iter().any(|one| one.name == **ink);
+            assert!(ink.iter().all(known), "{what}: {listed:?}");
+        }
+    }
+
+
+
+
+    #[test]
+    fn a_page_that_breaks_a_rule_is_the_pdf() {
+        let letter = RULED[4].replace("/IFPDFLine BMC ", "").replace("EMC ", "");
+        let corner = "1 0 0 0 k 0 0 m 96 0 l 0 96 l h f 0.3 w 1 j 1 J ".to_owned();
+        for (what, at, instead) in [
+            ("a letter in no level", 4, letter),
+            ("a ground that is a triangle", 0, corner),
+        ] {
+            let mut content = RULED.map(str::to_owned);
+            content[at] = instead;
+            let pdf = ruled(&content.concat());
+            let (tile, _) = drawn(pdf.clone());
+            let (plain, _) = tile_of(&Document::open(pdf).expect("the page opens"));
+            assert!(tile.lines.is_none(), "{what}: no lines of View's");
+            assert_eq!(tile.plates, plain.plates, "{what}");
+        }
+    }
+
+    /// the rules of the interface's "A page of lines", a branch of the reading to a row.
+    /// Red here with a rule changed means a new number of the interface.
+    #[test]
+    fn the_rules_of_a_page_of_lines() {
+        let told = |content: &str| {
+            let list = "<< /Dash [12 8] >>";
+            let arrow = "0 1 1 0 k 10 10 20 20 re f";
+            let form = format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 96 96] /Length {} >>\n\
+                 stream\n{arrow}\nendstream",
+                arrow.len()
+            );
+            let pdf = updated(ruled(content), [(5, list), (6, &form)]);
+            let document = Document::open(pdf).expect("the page opens");
+            let engine = crate::engine_of(&document).expect("the engine's");
+            let mut options = ifpdf_geometry::Options::default();
+            options.marked = true;
+            let page = crate::page_of(&document, 1).expect("the page");
+            let geometry =
+                ifpdf_geometry::PageGeometry::new(engine, &page, &options).expect("the walk");
+            dashes::told(&geometry, Some([0.0, 0.0, 96.0, 96.0]))
+        };
+        let line = "/C0 CS 1 SCN 10 80 m 86 80 l S EMC ";
+        let area = "10 10 20 20 re f ";
+
+        // The object, its pattern, and whether the level tells the color of its fill.
+        for (what, content, object, pattern, color) in [
+            (
+                "a list by reference",
+                format!("/IFPDFLine /Ref BDC {line}"),
+                1,
+                Some([12.0, 8.0]),
+                None,
+            ),
+            (
+                "a list in the content",
+                format!("/IFPDFLine << /Dash [12 8] >> BDC {line}"),
+                1,
+                Some([12.0, 8.0]),
+                None,
+            ),
+            ("no list", format!("/IFPDFLine BMC {line}"), 1, None, None),
+            (
+                "a color told for one to be converted",
+                format!("/IFPDFLine /Red BDC 0 1 0 rg {area} EMC "),
+                1,
+                None,
+                Some(true),
+            ),
+            (
+                "a form in a level",
+                String::from("/IFPDFLine BMC /Fm Do EMC "),
+                2,
+                None,
+                Some(false),
+            ),
+        ] {
+            let told = told(&(RULED[0].to_owned() + &content));
+            let told = told.expect(what).expect(what);
+            assert_eq!(told.objects.len(), 1, "{what}");
+            let thing = told.objects.get(&object).expect(what);
+            let lengths = thing.pattern.as_ref().map(|of| of.lengths.as_slice());
+            assert_eq!(lengths, pattern.as_ref().map(|of| &of[..]), "{what}");
+            let of_level = |place: usize| matches!(told.colors[place], dashes::Color::Told(_));
+            assert_eq!(thing.fill.map(of_level), color, "{what}");
+        }
+
+        // After the ground and a good line, and a word of the reason.
+        let good = RULED[1];
+        for (what, content, reason) in [
+            (
+                "a letter in no level",
+                "/C2 cs 1 scn BT /F0 40 Tf 12 12 Td (I) Tj ET ".to_owned(),
+                "in no level",
+            ),
+            (
+                "a list not in /Properties",
+                format!("/IFPDFLine /None BDC {line}"),
+                "/Properties",
+            ),
+            (
+                "an unknown key",
+                format!("/IFPDFLine << /Width 1 >> BDC {line}"),
+                "unknown key",
+            ),
+            (
+                "three lengths",
+                format!("/IFPDFLine << /Dash [6 2 6] >> BDC {line}"),
+                "/Dash",
+            ),
+            (
+                "a color of four numbers",
+                format!("/IFPDFLine << /Color [0 0 0 1] >> BDC {line}"),
+                "/Color",
+            ),
+            (
+                "corners by a number",
+                format!("/IFPDFLine << /Corners 5 >> BDC {line}"),
+                "/Corners",
+            ),
+            (
+                "a stroke to be converted",
+                "/IFPDFLine BMC 1 0 0 RG 10 40 m 86 40 l S EMC ".to_owned(),
+                "inks of its own",
+            ),
+            (
+                "all plates",
+                format!("/IFPDFLine BMC /C3 cs 1 scn {area} EMC "),
+                "inks of its own",
+            ),
+            (
+                "an image mask",
+                "/IFPDFLine /Red BDC q 8 0 0 8 10 10 cm BI /W 8 /H 1 /IM true ID A EI Q EMC "
+                    .to_owned(),
+                "image mask",
+            ),
+            (
+                "a pattern",
+                format!("/IFPDFLine /Red BDC /Pattern cs /P0 scn {area} EMC "),
+                "pattern",
+            ),
+        ] {
+            let wrong = told(&format!("{}{good}{content}", RULED[0]));
+            let wrong = wrong.expect_err(what);
+            assert_eq!(wrong.object, 2, "{what}: {wrong:?}");
+            assert!(wrong.reason.contains(reason), "{what}: {wrong:?}");
+        }
+
+        for (what, content, object, reason) in [
+            (
+                "a ground to be converted",
+                format!("1 0 0 rg 0 0 96 96 re f {good}"),
+                0,
+                "inks of its own",
+            ),
+            (
+                "a ground stroked too",
+                format!("0 0 0 0 k 0 0 96 96 re B {good}"),
+                0,
+                "stroked",
+            ),
+            (
+                "a ground in a layer",
+                format!("/OC /L0 BDC {}EMC {good}", RULED[0]),
+                0,
+                "in a layer",
+            ),
+            (
+                "a small first fill in no level",
+                format!("0 0 0 0 k {area}{good}"),
+                0,
+                "crop box",
+            ),
+            (
+                "the only level wrong",
+                format!("{}/IFPDFLine /None BDC {line}", RULED[0]),
+                1,
+                "/Properties",
+            ),
+        ] {
+            let wrong = told(&content).expect_err(what);
+            assert_eq!(wrong.object, object, "{what}: {wrong:?}");
+            assert!(wrong.reason.contains(reason), "{what}: {wrong:?}");
+        }
+
+        let none = told(&format!("{area}/Span /Solid BDC {line}")).expect("no level");
+        assert!(none.is_none(), "no level at all");
     }
 }

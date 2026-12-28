@@ -636,7 +636,7 @@ impl Session {
     }
 
     /// The text `message` with the primary modifier as the menus name it.
-    fn with_primary(&self, message: &str) -> Text {
+    pub(crate) fn with_primary(&self, message: &str) -> Text {
         Text::Message {
             key: TextKey::message(message),
             args: vec![("key", crate::keys::primary_name(self.platform).to_string())],
@@ -1243,6 +1243,9 @@ impl Session {
     /// an attendant is told of it ([`crate::News::SettingsTab`]) follows from it.
     pub fn set_settings_shown(&mut self, tab: Option<SettingsTab>) {
         self.settings_shown = tab;
+        if tab.is_none() {
+            self.put_keys_note_away();
+        }
     }
 
     /// The tab shown, if the extension `id` declared it.

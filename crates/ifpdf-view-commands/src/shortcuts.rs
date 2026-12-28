@@ -417,6 +417,11 @@ impl Declared {
             .map_or(&[], |(_, rows)| rows)
     }
 
+    /// Whether a row is declared on any of the systems, this one or another.
+    pub(crate) fn knows(&self, id: &RowId) -> bool {
+        (self.systems.iter()).any(|(_, rows)| rows.iter().any(|row| row.id == *id))
+    }
+
     /// The name of a set made from Standard, in `language`.
     pub(crate) fn own_name(&self, language: &str) -> &str {
         (self.names.iter().find(|(tag, ..)| *tag == language))

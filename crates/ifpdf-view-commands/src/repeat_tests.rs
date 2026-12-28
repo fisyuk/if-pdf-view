@@ -1961,7 +1961,11 @@ fn the_frame_by_an_ink() {
         "{stored:?}"
     );
     let error = bench.try_run("repeat.step", json!({ "height": 20.0, "units": "mm" }));
-    assert_eq!(error.expect_err("refused").code, "repeat.step");
+    let error = error.expect_err("refused");
+    assert_eq!(error.code, "repeat.step");
+    // The unit's word is the language's.
+    let words = (bench.registrar.text_tables()).error(&crate::Language::RUSSIAN, &error);
+    assert!(words.contains(" мм") && !words.contains("mm"), "{words}");
     bench.run("repeat.stagger", json!({ "on": true }));
     settle(&mut bench);
     let both = effect_of(&bench);

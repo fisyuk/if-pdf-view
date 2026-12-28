@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use ifpdf_host::Cancel;
 use ifpdf_view_document::{
     Document, FormatError, FormatFile, FormatInk, FormatPage, Guard, LONGEST_PDF, MadeOf,
-    format_hash, length_refused, sha256,
+    NotOpened, format_hash, length_refused, sha256,
 };
 use ifpdf_view_drawing::{Render, canceled};
 use ifpdf_view_extension as wire;
@@ -214,10 +214,10 @@ impl Format {
         name: &str,
         length: u64,
         head: &[u8],
-    ) -> Option<String> {
+    ) -> Option<NotOpened> {
         length_refused(length)
             .filter(|_| claims(formats, name, head).is_none())
-            .map(|error| error.to_string())
+            .map(|error| ifpdf_view_document::refused(&error, Guard::Off))
     }
 
     /// The extension whose format it is.
@@ -524,7 +524,8 @@ impl Format {
         // The source goes before the PDF is read, which takes memory of its own.
         drop(bytes);
         let document = Document::open_made_guarded(given.whole(), made, guard)
-            .map_err(|error| JobError::Failed(self.no_pdf(name, &error)))?;
+            .map_err(|error| ifpdf_view_document::refused(&error, guard))
+            .map_err(|refused| JobError::Failed(self.no_pdf(name, &refused)))?;
         let boxes = |page| guarded(|| render.boxes(&document, page)).ok();
         let pages = document.page_count();
         unshown += remarks::drop_unshown(&mut remarks, pages, boxes, || stop.is_stopped())
@@ -545,11 +546,14 @@ impl Format {
     fn unmade(&self, name: &str, end: End, over: bool, stop: &JobStop) -> JobError {
         match end {
             End::Canceled => self.canceled(stop),
-            End::Broken(_) if over => {
+            End::Broken(reason) if over => {
                 let longest = u64::try_from(LONGEST_PDF).unwrap_or(u64::MAX);
-                let reason = length_refused(longest.saturating_add(1));
-                let reason = reason.map(|error| error.to_string()).unwrap_or_default();
-                JobError::Failed(self.no_pdf(name, &reason))
+                let refused = length_refused(longest.saturating_add(1))
+                    .map(|error| ifpdf_view_document::refused(&error, Guard::Off));
+                JobError::Failed(match refused {
+                    Some(refused) => self.no_pdf(name, &refused),
+                    None => self.failed(&reason),
+                })
             }
             End::Broken(reason) => JobError::Failed(self.failed(&reason)),
         }
@@ -567,11 +571,13 @@ impl Format {
     }
 
     /// The error of the file `name` whose PDF cannot be opened.
-    fn no_pdf(&self, name: &str, reason: &dyn std::fmt::Display) -> Error {
+    fn no_pdf(&self, name: &str, refused: &NotOpened) -> Error {
         Error::new("format.pdf")
             .arg("name", name)
             .arg("format", &self.decl.name)
-            .arg("reason", reason)
+            .arg("reason", &refused.reason)
+            .arg("code", refused.code)
+            .arg("why", refused.why)
     }
 
     /// The error of a file the reader failed on.
@@ -1172,6 +1178,7 @@ mod tests {
         // The words for a file of that length, whoever made it.
         let words = length_refused(LONGEST_PDF as u64 + 1).expect("over the bound");
         assert_eq!(error.get("reason"), Some(&*words.to_string()));
+        assert_eq!(error.get("why"), Some("large"), "no protection is at work");
     }
 
     /// a panic, an answer out of place and silence are a no. While the silent call runs the

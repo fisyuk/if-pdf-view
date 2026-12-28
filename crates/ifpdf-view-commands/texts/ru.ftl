@@ -47,7 +47,7 @@ command-view-page-last = Последняя страница
 command-view-zoom-fit = По размеру окна
     .description = Уместить в окне всю страницу.
 command-view-zoom-natural = Реальный размер
-    .description = Показать страницу на этом экране в натуральную величину.
+    .description = Показать страницу на этом экране в реальном размере. Размер экрана задаётся в настройках: «{ settings-tab-view }» › «{ command-app-display-size }».
 command-view-zoom-pixels = Пиксель в пиксель
     .description = Показать страницу так, чтобы 1/72 дюйма страницы занимала один пиксель экрана.
 command-view-zoom-in = Увеличить
@@ -71,7 +71,7 @@ command-view-turn-counterclockwise = Повернуть против часов�
 command-view-mirror = Зеркально
     .description = Показать страницу в зеркальном отражении слева направо.
 command-view-back = Оборотная сторона
-    .description = Показать изображение с обратной стороны материала, как сквозь прозрачную плёнку: в отражении слева направо.
+    .description = Показать изображение с оборотной стороны материала, как сквозь прозрачную плёнку: в отражении слева направо.
 command-view-orientation-reset = Сбросить поворот и отражение
     .description = Показать страницу без поворота и отражения, с лицевой стороны.
 command-view-draw-stop = Остановить отрисовку
@@ -186,7 +186,7 @@ command-flexo-graph = { check-view-flexo }: график
 command-flexo-way = { check-view-flexo }: по минимальной точке или по кривой
     .description = Выбрать, по каким данным имитировать печать.
 command-flexo-curve = { check-view-flexo }: загрузить кривую
-    .description = Загрузить кривую растискивания из файла.
+    .description = Загрузить кривую печатного процесса из файла.
 command-flexo-plates = { check-view-flexo }: печатные формы с компенсацией
     .description = Показать оттиск с печатных форм, изготовленных с компенсацией растискивания из файла или без неё.
 command-flexo-ink = { check-view-flexo }: кривая для краски
@@ -198,7 +198,7 @@ command-misregistration-again = { check-view-misregistration }: другой в�
 command-barcodes-frame = Считать штрихкоды в рамке
     .description = Считать штрихкоды внутри рамки на странице и оставить рамку на месте.
 command-barcodes-clear = Убрать рамку штрихкода
-    .description = Убрать рамку штрихкода; если чтение ещё идёт, оно прервётся.
+    .description = Убрать рамку штрихкода; если считывание ещё идёт, оно прервётся.
 command-barcodes-popups = Подписи штрихкодов на странице
     .description = Показать подписи штрихкодов на странице или убрать их.
 command-barcodes-popup = Раскрыть подпись штрихкода
@@ -341,7 +341,7 @@ command-objects-whole = Показать весь список объектов
 command-objects-show = Показать на странице
     .description = Увеличить изображение так, чтобы объект, выбранный на панели «Объекты», заполнил окно.
 objects-reading = Чтение объектов…
-objects-none = На этой странице нет вложенных объектов.
+objects-none = Здесь показаны части, из которых собран лист, например этикетки: каждая хранится в файле как одно целое (Form XObject). На этой странице таких частей нет.
 objects-group = Группа
 objects-item = Элемент
 objects-form = Объект
@@ -644,11 +644,11 @@ omitted-reason-limit = Объект пропущен: превышено огр�
 omitted-reason-stream-data = Содержимое страницы повреждено и прочитано не до конца: остальное не показано.
 omitted-reason-pattern = Не удалось построить узор: у его элемента нет номера объекта, шаг равен нулю, или рамка либо матрица заданы не числами.
 omitted-reason-unmodeled = Программа пока не умеет показывать такие объекты: в файле объект есть, его не видно только на экране.
-status-repaired = Показано с исправлениями (ошибок: { $number }), см. «Сообщения»
-status-omitted-repaired = Показано не всё (пропущено объектов: { $omitted }), есть исправления (ошибок: { $repaired }), см. «Сообщения»
-status-omitted-some-repaired = Показано не всё, есть исправления (ошибок: { $repaired }), см. «Сообщения»
+status-repaired = Показано с исправлениями (видов ошибок: { $number }), см. «Сообщения»
+status-omitted-repaired = Показано не всё (пропущено объектов: { $omitted }), есть исправления (видов ошибок: { $repaired }), см. «Сообщения»
+status-omitted-some-repaired = Показано не всё, есть исправления (видов ошибок: { $repaired }), см. «Сообщения»
 repaired-title = Исправлено при показе
-repaired-count = ошибок: { $number }
+repaired-count = видов ошибок: { $number }
 repaired-note = Объекты, записанные в файле с нарушением стандарта PDF: при показе испорченные данные пропущены или заменены. Сам файл не меняется. По строке на каждую ошибку, с числом затронутых объектов в видимой части страницы. Плюс после числа означает, что могут быть и другие, их место неизвестно. Щелчок по строке показывает один из этих объектов, следующий щелчок — следующий; открытая строка считает все объекты страницы с этой ошибкой, место которых известно. После щелчка строки остаются на местах, пока вы сами не сдвинете страницу; у бледной строки в окне ничего нет. Пока панель «Сообщения» открыта, они обведены на странице пунктиром; если их больше 25 или известны места не всех, пунктир появляется после щелчка по строке.
 repaired-mark = Показано с исправлениями
 repaired-mark-tip = Показано с исправлениями: ошибки файла перечислены в «Сообщениях».
@@ -847,11 +847,8 @@ meter-covered-mm = { NUMBER($a) } мм²
 meter-covered-in = { NUMBER($a) } дюйм²
 meter-covered-pt = { NUMBER($a) } пт²
 meter-total-short = Сумма, %
-meter-total-area = Площадь запечатки всех красок в сумме: место с двумя красками считается дважды
 meter-total-area-short = Площадь запечатки
-meter-total-mean = Сумма красок, средняя
 meter-total-mean-short = Сумма красок, средняя
-meter-total-max = Сумма красок, максимум
 meter-total-max-short = Сумма красок, максимум
 meter-area-mm = Область { NUMBER($w) } × { NUMBER($h) } мм
 meter-area-in = Область { NUMBER($w) } × { NUMBER($h) }"
@@ -902,7 +899,7 @@ codes-all = Все { $n }
 codes-first = Первые { $n }
 codes-next = Следующий ({ $k } из { $n })
 codes-copy = Копировать
-codes-reading = Чтение…
+codes-reading = Считывание…
 codes-none-frame = Штрихкод не найден
 codes-layers-off = Скрыто слоёв в этом окне: { $n }
 codes-frame = Рамка
@@ -934,7 +931,7 @@ gs1-30 = Количество
 gs1-310 = Масса нетто, кг
 gs1-400 = Номер заказа покупателя
 status-frame-wait = Штрихкод: ожидание…
-status-frame-reading = Штрихкод: чтение…
+status-frame-reading = Штрихкод: считывание…
 status-frame-none = Штрихкод: не найден
 status-frame-unread = Штрихкод: похоже на код, не считывается
 status-codes = Штрихкоды: { $number }
@@ -997,7 +994,7 @@ flexo-load = Загрузить кривую…
 flexo-nofile = кривая не загружена
 flexo-remove = Удалить кривую
 flexo-reading = чтение { $file }…
-flexo-wanted = Нужна кривая растискивания самой печати, а не кривая компенсации для печатных форм.
+flexo-wanted = Нужна кривая самого печатного процесса, а не кривая компенсации для печатных форм.
 flexo-compensated = Формы с компенсацией
 flexo-weakens = Эта кривая в основном уменьшает тон. Возможно, это кривая компенсации для печатных форм или в файле записан прирост, а не тон на оттиске?
 flexo-newer = Возможно, файл записан в более новой версии формата, чем поддерживает View. Проверьте кривую по графику.
@@ -1077,8 +1074,8 @@ repeat-ink-outside = Краска «{ $ink }» здесь выходит за Cr
 repeat-ink-open = В краске «{ $ink }» на этой странице нет замкнутого контура: копии стыкуются по габаритам.
 repeat-ink-failed = Не удалось прочитать краску «{ $ink }»: { $reason }
 magnifier-hint = Перетаскивание: увеличить область · Щелчок: увеличить · Правый щелчок: уменьшить · Пробел или средняя кнопка: Рука
-tape-hint = Щёлкните в начале и в конце · Shift: 45° · Esc: сброс
-tape-hint-deeper = Щёлкните в начале и в конце · Shift: 45° · Alt: лупа
+tape-hint = Два щелчка · Правая кнопка: сдвиг · Shift: 45° · { $key }: без привязки · Esc: сброс
+tape-hint-deeper = Два щелчка · Правая кнопка: сдвиг · Shift: 45° · { $key }: без привязки · Alt: лупа
 tape-snap = Привязка к краям
 tape-sizes = Ширина и высота
 tape-ends = Координаты концов
@@ -1107,8 +1104,8 @@ gauge-sizes = Размеры
 gauge-free = Любой
 gauge-snap = Привязка к краям
 gauge-estimate = Оценка кегля
-gauge-hint = Два щелчка или перетаскивание · Shift: поворот
-gauge-hint-deeper = Два щелчка · Shift: поворот · Alt: лупа
+gauge-hint = Два щелчка или перетаскивание · Shift: поворот · { $key }: без привязки
+gauge-hint-deeper = Два щелчка · Shift: поворот · { $key }: без привязки · Alt: лупа
 gauge-hint-angle = Два щелчка вдоль строки, третий — высота
 gauge-hint-angle-deeper = Два щелчка вдоль строки, третий — высота · Alt: лупа
 gauge-larger = Больше страницы
@@ -1243,7 +1240,12 @@ error-command-reserved = Сочетание клавиш { $chord } команд
 error-keys-refused = Клавиши { $keys } нельзя назначить для «{ $row }».
 error-keys-taken = Клавиши { $keys } уже заняты: «{ $taken }».
 error-keys-unknown = Нет такой команды, набора или клавиши: «{ $what }».
-error-keys-ready = Готовый набор клавиш нельзя переименовать или удалить.
+error-keys-ready = Готовый набор клавиш нельзя переименовать, удалить или экспортировать.
+error-keys-read = Не удалось прочитать { $file }: файла нет, или у View нет к нему доступа.
+error-keys-large = Файл { $file } слишком велик для набора клавиш.
+error-keys-form = { $file } — не набор клавиш, сохранённый в ifPDF View.
+error-keys-newer = Файл { $file } сохранён более новой версией ifPDF View. Обновите программу, чтобы его импортировать.
+error-keys-write = Не удалось сохранить набор клавиш: { $reason }
 error-panel-unknown = Панели «{ $id }» нет.
 error-tool-unknown = Инструмента «{ $id }» нет.
 error-tool-unavailable = Инструмент «{ $id }» сейчас недоступен.
@@ -1261,13 +1263,20 @@ error-attendant-stopped = «{ $id }» не работает до перезап�
 error-extension-outside = Расширение «{ $id }» использует имя «{ $name }», на которое не имеет права.
 error-extension-failed = Ошибка расширения «{ $id }»: { $reason }.
 error-format-failed = Не удалось прочитать файл в формате «{ $format }»: { $reason }.
-error-format-pdf = Не удалось открыть PDF, созданный из файла «{ $name }» (формат «{ $format }»): { $reason }.
+error-format-pdf =
+    { $why ->
+        [damaged] Не удалось открыть PDF, созданный из файла «{ $name }» (формат «{ $format }»): { pdf-why-damaged }.
+        [encrypted] Не удалось открыть PDF, созданный из файла «{ $name }» (формат «{ $format }»): { pdf-why-encrypted }.
+        [bomb] Не удалось открыть PDF, созданный из файла «{ $name }» (формат «{ $format }»): { pdf-why-bomb }. { pdf-why-bomb-advice }
+        [large] Не удалось открыть PDF, созданный из файла «{ $name }» (формат «{ $format }»): { pdf-why-large }.
+       *[unsupported] Не удалось открыть PDF, созданный из файла «{ $name }» (формат «{ $format }»): { pdf-why-unsupported }.
+    }
 error-text-syntax = Ошибка в файле текстов из { $source } ({ $language }): { $reason }.
 error-text-language = Неизвестный код языка: «{ $language }».
 error-text-taken = Текст «{ $id }» ({ $language }) из { $second } уже есть в { $first }.
 error-job-panicked = Внутренняя ошибка фоновой задачи: { $message }.
 error-job-stopped = Фоновая задача остановлена.
-error-frame-stopped = Чтение остановлено: рамка прочитана не полностью.
+error-frame-stopped = Считывание остановлено: рамка считана не полностью.
 error-open-host =
     { $why ->
         [not-found] Файл «{ $name }» не найден.
@@ -1278,7 +1287,20 @@ error-open-host =
         [io] Не удалось прочитать файл «{ $name }»: { $message }.
        *[other] Не удалось прочитать файл «{ $name }».
     }
-error-open-pdf = Не удалось открыть «{ $name }» как PDF: { $reason }.
+error-open-pdf =
+    { $why ->
+        [damaged] Не удалось открыть «{ $name }»: { pdf-why-damaged }.
+        [encrypted] Не удалось открыть «{ $name }»: { pdf-why-encrypted }.
+        [bomb] Не удалось открыть «{ $name }»: { pdf-why-bomb }. { pdf-why-bomb-advice }
+        [large] Не удалось открыть «{ $name }»: { pdf-why-large }.
+       *[unsupported] Не удалось открыть «{ $name }»: { pdf-why-unsupported }.
+    }
+pdf-why-damaged = файл повреждён, или это не PDF
+pdf-why-encrypted = файл зашифрован, а такие файлы пока не поддерживаются
+pdf-why-unsupported = в файле есть то, что пока не поддерживается
+pdf-why-bomb = файл не укладывается в ограничения защиты от PDF-бомб
+pdf-why-large = файл слишком большой или слишком сложный
+pdf-why-bomb-advice = Если вы доверяете файлу, отключите защиту на панели «{ panel-view-debug }» (её включает флажок «{ command-app-debug }» в настройках, на вкладке «{ settings-tab-log }»), откройте файл ещё раз и снова включите защиту.
 error-structure-read = Не удалось прочитать страницу: { $reason }.
 error-file-reveal = Не удалось показать файл в файловом менеджере. Файл: { $path }
 error-page-picture = Не удалось создать изображение страницы: { $reason }.
@@ -1286,7 +1308,13 @@ error-save-open = Не сохранено: файл { $name } открыт в if
 error-open-empty = В документе «{ $name }» нет страниц.
 error-open-command = Файл «{ $name }» можно открыть, только если он лежит в папке на этом компьютере.
 error-open-path = Не удалось открыть «{ $path }»: в имени есть недопустимые символы.
-error-draw-page = Не удалось показать страницу: { $message } ({ $code }).
+error-draw-page =
+    { $why ->
+        [feature] Эта версия программы не может показать страницу: { $message }.
+        [damaged] Не удалось показать страницу: её данные повреждены.
+        [complex] Не удалось показать страницу: она слишком большая или слишком сложная.
+       *[other] Не удалось показать страницу: { $message }.
+    }
 error-draw-empty = На странице нечего показать: { $message }.
 error-info-read = Не удалось прочитать сведения о файле: { $reason }.
 error-ink-unknown = В документе нет краски «{ $ink }».
@@ -1339,15 +1367,27 @@ error-repeat-frame = Эту рамку нельзя взять за раппор
 error-repeat-amount = { $what ->
     [overhang] { repeat-overhang }
    *[trim] { repeat-trim }
-}: 0 или от { NUMBER($least) } до { NUMBER($most) }.
+}: 0 или от { NUMBER($least) } до { NUMBER($most) }{ $unit ->
+    [in] "
+    [pt] {" "}пт
+   *[mm] {" "}мм
+}.
 error-repeat-die = Краска { $ink } в этом документе не техническая.
 error-repeat-die-none = В документе нет технической краски с контуром высечки.
-error-repeat-own = Своя рамка должна лежать внутри CropBox, каждая её сторона — не меньше { NUMBER($least) }.
+error-repeat-own = Своя рамка должна лежать внутри CropBox, каждая её сторона — не меньше { NUMBER($least) }{ $unit ->
+    [in] "
+    [pt] {" "}пт
+   *[mm] {" "}мм
+}.
 error-repeat-ink = Краски «{ $ink }» в этом документе нет.
 error-repeat-step = { $what ->
     [height] { repeat-step-height }
    *[width] { repeat-step-width }
-}: от { NUMBER($least) } до { NUMBER($most) } для этого контура.
+}: от { NUMBER($least) } до { NUMBER($most) }{ $unit ->
+    [in] "
+    [pt] {" "}пт
+   *[mm] {" "}мм
+} для этого контура.
 error-repeat-no-shape = На этой странице рамка не построена по контуру краски «{ $ink }».
 error-meter-outside = Точка или область за пределами страницы.
 error-meter-full = Одновременно можно замерить не больше { $n } точек; щелчок без Shift начинает заново.
@@ -1576,7 +1616,7 @@ log-row-info = сведения о файле
 log-row-meter = Инкспектор
 log-row-search = Поиск
 log-row-coverage = Сумма красок страницы
-log-row-codes = Чтение штрихкодов
+log-row-codes = Считывание штрихкодов
 log-row-die = Чтение контура краски
 log-row-composite = сведение · фрагментов { $tiles }
 log-row-apply = изменение применено
@@ -1587,7 +1627,7 @@ log-row-around = фрагменты вокруг видимой области
 log-row-prepare = фрагменты страницы заранее
 log-row-deeper = фрагменты для лупы
 log-row-map = фрагменты для лупы заранее
-log-row-barcodes = чтение штрихкодов в рамке
+log-row-barcodes = считывание штрихкодов в рамке
 log-row-geometry = контуры страницы для калибра
 log-row-letters = текст страницы для калибра
 log-row-objects = чтение объектов страницы
@@ -1777,6 +1817,10 @@ command-app-keys-give = Изменить горячую клавишу
     .description = Назначить команде или инструменту другие клавиши или убрать их.
 command-app-keys-back = Вернуть горячую клавишу
     .description = Вернуть команде или инструменту исходные клавиши.
+command-app-keys-export = Экспортировать набор клавиш
+    .description = Сохранить свой набор горячих клавиш в файл.
+command-app-keys-import = Импортировать набор клавиш
+    .description = Добавить набор горячих клавиш из файла и перейти на него.
 keys-my-set = Мой набор
 keys-standard = Стандартный
 # The name of a command's row with one more hot key of it: "Previous View, second keys".
@@ -1800,8 +1844,25 @@ keys-sets-own = Ваши наборы
 keys-sets-duplicate = Дублировать
 keys-sets-rename = Переименовать…
 keys-sets-delete = Удалить
+keys-sets-import = Импорт…
+keys-sets-export = Экспорт…
 keys-sets-delete-ask = Удалить «{ $name }»?
 keys-sets-name = Название набора
+# After an import: the keys of the set without effect here, of how many, and the commands they are
+# for.
+keys-idle-of = { $idle } из { $number } { $number ->
+        [one] сочетания
+       *[other] сочетаний
+    }
+keys-idle = { $number ->
+        [one] Здесь не работает
+       *[other] Здесь не работают
+    } { $of }: { $rows }
+keys-idle-more = { $rows } и ещё { $more }
+keys-idle-unknown = { $of } { $number ->
+        [one] относится к команде, которой
+       *[other] относятся к командам, которых
+    } в этой программе нет
 keys-find = Найдите команду или нажмите её клавиши
 keys-nothing = Нет команды с таким названием или с такими клавишами.
 keys-set = Задать…
@@ -1843,7 +1904,7 @@ settings-clear = Очистить
 settings-note-display = Приложите к линии линейку, введите измеренную длину и нажмите Enter. После этого «Реальный размер» и масштаб 100 % покажут страницу на этом экране в точном размере. Значение запоминается только для этого экрана.
 settings-note-smoothing = Действует сразу во всех открытых окнах и в новых. Выкл: края ступенчатые, отрисовка самая быстрая. 2 × 2: края гладкие, отсчётов вчетверо меньше, чем при 4 × 4. 4 × 4: самые гладкие края.
 settings-note-overlay = Действует сразу во всех открытых окнах и в новых. Имитация: полукроющая краска закрывает нижние на заданный процент. Упрощённо: закрывает полностью или не закрывает совсем.
-settings-note-prepare = Страница заранее отрисовывается целиком и для масштаба 100 %, поэтому потом увеличивается до 100 % мгновенно. Esc показывает страницу сразу, не дожидаясь. Выкл: страница появляется раньше, но отрисовывается уже при просмотре.
+settings-note-prepare = Страница заранее отрисовывается целиком и для масштаба 100 %, поэтому при увеличении до 100 % она видна сразу, а чёткой становится чуть позже. Esc показывает страницу сразу, не дожидаясь. Выкл: страница появляется раньше, но отрисовывается уже при просмотре.
 settings-note-profiles = Как открываются файлы. Учитывать: краски объектов CMYK, встроенный профиль которых отличается от профиля печати, пересчитываются. Не учитывать: значения красок остаются как в файле. Для отдельного окна это меняется в меню «Вид», уже открытые файлы остаются как есть.
 settings-note-piece = Сторона квадратного фрагмента в пикселях экрана, который отрисовывается за один раз. «Авто» подбирает её для каждой страницы по времени отрисовки. После изменения страница в окне отрисовывается заново.
 settings-note-unlimited = Без ограничения кэш занимает не больше половины памяти этого компьютера: { NUMBER($n) } ГБ
@@ -1882,7 +1943,7 @@ extension-view-magnifier-about = Увеличивает обведённую о�
 extension-view-navigator-about = Показывает всю страницу и отмечает рамкой часть, видимую в окне; рамку можно двигать, а масштаб — менять.
 extension-view-document-about = Показывает сведения о документе и его шрифты.
 extension-view-dxf = Чертежи DXF
-extension-view-dxf-about = Открывает чертежи DXF в натуральную величину, с их цветами и слоями.
+extension-view-dxf-about = Открывает чертежи DXF в реальном размере, с их цветами и слоями.
 
 ## The background of DXF drawings
 

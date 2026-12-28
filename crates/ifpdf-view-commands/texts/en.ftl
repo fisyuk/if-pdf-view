@@ -47,7 +47,7 @@ command-view-page-last = Last Page
 command-view-zoom-fit = Fit to Window
     .description = Show the whole page inside the window.
 command-view-zoom-natural = Natural Size
-    .description = Show the page at its real size on this display, or at the given pixels per inch.
+    .description = Show the page at its real size on this display, or at the given pixels per inch. The size of the display is set in Settings › { settings-tab-view } › { command-app-display-size }.
 command-view-zoom-pixels = Pixel for Pixel
     .description = Show one pixel of the display for each pixel of the page at the given pixels per inch.
 command-view-zoom-in = Zoom In
@@ -69,9 +69,9 @@ command-view-turn-clockwise = Rotate Clockwise
 command-view-turn-counterclockwise = Rotate Counterclockwise
     .description = Turn the view of the page a quarter turn counterclockwise about the center of the window; the document does not change.
 command-view-mirror = Mirror
-    .description = Show the page as its mirror image, flipped left to right about the center of the window; without a setting, switch it.
+    .description = Show the page as its mirror image, flipped left to right about the center of the window.
 command-view-back = Back Side
-    .description = Show the sheet from its back, as through a clear substrate: flipped left to right about the center of the window; without a setting, switch it.
+    .description = Show the print from its back, as through a clear substrate: flipped left to right about the center of the window.
 command-view-orientation-reset = Reset Orientation
     .description = Show the page upright and from the front.
 command-view-draw-stop = Stop Drawing
@@ -84,13 +84,13 @@ command-tool-deeper = Deeper Zoom
 command-view-page-go = Go to Page
     .description = Show the page of the given number, from 1.
 command-window-toolbar = Toolbar
-    .description = Show or hide the toolbar; without a setting, switch it.
+    .description = Show or hide the toolbar.
 command-window-side = Side Panel
-    .description = Show or hide the side panel; without a setting, switch it.
+    .description = Show or hide the side panel.
 command-window-drawer = Drawer
     .description = Open or close a drawer on the left; opening one closes the other.
 command-window-section = Section
-    .description = Show or close a section of the side panel; without a setting, switch it.
+    .description = Show or close a section of the side panel.
 command-window-section-fold = Fold Section
     .description = Fold a section of the side panel to its header, or unfold it.
 command-window-section-move = Move Section
@@ -98,21 +98,21 @@ command-window-section-move = Move Section
 command-window-width = Panel Width
     .description = Set the width of the drawer or of the side panel.
 command-view-boxes = Page Boxes
-    .description = Draw the page's boxes over it, each in its color; without a setting, switch them.
+    .description = Draw the page's boxes over it, each in its color.
 command-view-preview = Print View
     .description = Show the page as it prints.
 command-view-wireframe = Wireframe
-    .description = Show only the outlines of the page's objects, on white; without a setting, switch it.
+    .description = Show only the outlines of the page's objects, on white.
 command-wireframe-images = Wireframe Image Frames
     .description = Outline the images' frames, with a cross, in Wireframe, in every window.
 command-view-units = Switch Units
-    .description = Show lengths in millimeters, inches or points, in every window; without a setting, the next unit.
+    .description = Show lengths in millimeters, inches or points, in every window: each time the next unit.
 command-view-thumbnails-size = Thumbnail Size
     .description = Set the size of the page pictures in Pages, in every window.
 command-help-text-size = Help Text Size
     .description = Set the size of the text in the Help window, 100 to 200 %.
 command-view-info-whole = Show Whole List
-    .description = Show a long list of the file information whole in the window, not cut short, while its document stays; without a setting, switch it.
+    .description = Show a long list of the file information whole in the window, not cut short, while its document stays.
 command-ink-visible = Show Ink
     .description = Show or hide an ink of the document on the screen; every other ink stays as it is on the screen now, also while one ink is shown alone (the inks shown before it are then forgotten).
 command-ink-alone = Show Ink Alone
@@ -124,7 +124,7 @@ command-ink-alone-previous = Previous Ink
 command-ink-all = All Inks
     .description = Show every ink of the document on the screen again.
 command-ink-black = Show One Ink in Black
-    .description = Show the one ink shown (alone by a right click, or the others hidden) as a gray film, darker where more ink, instead of in its color; with two or more inks shown it has no effect.
+    .description = Show the one ink shown (alone by a right click, or the others hidden) in grays, darker where there is more ink, instead of in its color; with two or more inks shown it has no effect.
 command-ink-color-rgb = Ink Display Color (RGB)
     .description = Show an ink on the screen in a color of the display's sRGB, multiplied over the other inks; its own color clears the change. Nothing in the document changes.
 command-ink-color-lab = Ink Display Color (Lab)
@@ -132,7 +132,7 @@ command-ink-color-lab = Ink Display Color (Lab)
 command-ink-color-reset = Reset Ink Color
     .description = Show an ink on the screen in its own color again.
 command-ink-kind = Ink Kind
-    .description = Show an ink as normal, opaque (it hides the inks printed before it), semi-opaque (it covers them by the percent that its file, host or printing method gives), technical (not printed, drawn over all inks) or varnish (drawn over all inks at half strength). Nothing in the document changes.
+    .description = Show an ink as normal, opaque (it hides the inks printed before it), semi-opaque (it covers them by the percent that the file, the program that opened the document or the printing method gives), technical (not printed, drawn over all inks) or varnish (drawn over all inks at half strength). Nothing in the document changes.
 command-ink-method = Printing Method
     .description = Set the printing method of an ink on the screen. Nothing in the document changes.
 command-ink-order-move = Move in Print Order
@@ -142,7 +142,7 @@ command-meter-point = Measure a Point
 command-meter-live = Read Live
     .description = Read each ink at a point of the page from the picture on the screen while the button is held; nothing is kept.
 command-meter-mode = Points or Area
-    .description = Choose whether the Inkspector measures points or an area; without a setting, switch it.
+    .description = Choose whether the Inkspector measures points or an area.
 command-meter-area = Measure an Area
     .description = Read each ink's mean value and the total ink coverage over a rectangle of the page from its plates. Nothing in the document changes.
 command-meter-clear = Clear the Measurement
@@ -152,15 +152,15 @@ command-meter-ppi = Measurement Resolution
 command-meter-limit = Total Ink Coverage Limit
     .description = Set the total ink coverage, in percent, over which places are marked.
 command-check-pick = Quality Control Tool
-    .description = Turn a quality control tool on, the one that was on off; without `on`, switch it.
+    .description = Turn a quality control tool on, the one that was on off.
 command-check-dot = Minimum Dot
-    .description = Set the weakest dot that prints, in percent; Highlight Break marks every weaker ink.
+    .description = Set the smallest dot that prints, in percent; Highlight Break marks every tint below it.
 command-break-color = Highlight Break Color
-    .description = Choose the color in which Highlight Break marks weak ink.
+    .description = Choose the color in which Highlight Break marks tints below the minimum dot.
 command-break-fading = Highlight Break Fading
     .description = Set how much the artwork is faded around the marks of Highlight Break, in percent: 0 keeps its colors, 100 makes a white sheet.
 command-coverage-measured = Total Ink Coverage at Inkspector Resolution
-    .description = Check the whole page at the Inkspector resolution, not at the resolution of the view; without a setting, switch it.
+    .description = Check the whole page at the Inkspector resolution, not at the resolution of the view.
 command-coverage-color = Total Ink Coverage Color
     .description = Choose the color in which Total Ink Coverage marks the places over the limit.
 command-coverage-fading = Total Ink Coverage Fading
@@ -180,7 +180,7 @@ command-overlap-fading = Highlight Overprints Fading
 command-flexo-prints = { check-view-flexo }: Prints At
     .description = Set what the minimum dot comes out as on the print, in percent.
 command-flexo-range = { check-view-flexo }: Gain Up To
-    .description = Set the percent up to which the print strengthens the highlights.
+    .description = Set the tone, in percent, up to which the preview adds dot gain to the highlights.
 command-flexo-graph = { check-view-flexo }: Graph
     .description = Fold the graph or choose the part it shows.
 command-flexo-way = { check-view-flexo }: Numbers or Curve
@@ -294,15 +294,15 @@ command-layer-visible = Show Layer
 command-layer-alone = Show Layer Alone
     .description = Show one layer with the layers above and under it alone on the screen; the same layer again shows the layers shown before. Nothing in the document changes.
 command-layer-all = Show All Layers
-    .description = Draw every layer's content on the screen, as if the document had no layers; without a setting, switch it.
+    .description = Draw every layer's content on the screen, as if the document had no layers.
 command-layer-printed = Layers as Printed
     .description = Show the layers on the screen as they print again; of several layer configurations, as the one shown prints.
 command-layer-configuration = Layer Configuration
     .description = Show the layers as another configuration of the document prints them, by its place in the list: 1 is the default, then the others in the document's order.
 command-layer-fold = Fold Layer
-    .description = Fold or unfold a layer or a group of the Layers section; without a setting, switch it.
+    .description = Fold or unfold a layer or a group of the Layers section.
 command-profiles-used = Use Embedded Profiles of CMYK Objects
-    .description = Convert the CMYK objects whose embedded profile differs from the simulation profile, or show their ink values as in the file; without a setting, switch it. Nothing in the document changes.
+    .description = Convert the CMYK objects whose embedded profile differs from the simulation profile, or show their ink values as in the file. Nothing in the document changes.
 command-profiles-used-hint = Only CMYK objects whose embedded profile differs from the simulation profile. Other CMYK is always shown by its numbers.
 command-substrate-kind = Substrate Kind
     .description = Show the inks printed on paper or board, on clear film or on metallized film, in that kind's default color. Nothing in the document changes.
@@ -313,7 +313,7 @@ command-substrate-color-lab = Substrate Color (Lab)
 command-substrate-reset = Reset Substrate
     .description = Show the inks on white paper again.
 command-window-section-full = Full Section
-    .description = Show a section of the side panel in its full mode, or in its short one; without a setting, switch it.
+    .description = Show a section of the side panel in its full mode, or in its short one.
 command-window-arrangement-reset = Reset Arrangement
     .description = Bring the toolbar, the drawers and the side panel back to their first arrangement.
 
@@ -326,7 +326,7 @@ tool-view-magnifier = Magnifier
 tool-view-tape = Tape Measure
     .description = Measure the distance and angle between two points of the page: drag, or click both ends; Shift keeps steps of 45°; Esc to clear.
 tool-view-gauge = Size Gauge
-    .description = Measure a height or a width by a band over the whole view: click twice, or drag; a line or the band is dragged; choose a size and put it on one text after another; Shift turns the band for one time; Esc to clear.
+    .description = Measure a height or a width by a band over the whole view: click twice, or drag; a line or the band is dragged; choose a size and put it on one text after another; Shift measures the other way once; Esc to clear.
 tool-view-barcode = Barcode
     .description = Drag a frame around a barcode to read it.
 
@@ -335,13 +335,13 @@ command-objects-highlight = Highlight a Form
 command-objects-select = Select a Form
     .description = Select a form of the Objects tree and show its properties; with no form, none.
 command-objects-fold = Fold a Form
-    .description = Fold or unfold a form's row of the Objects tree; without a setting, switch it.
+    .description = Fold or unfold a form's row of the Objects tree.
 command-objects-whole = Show a Whole List of Forms
     .description = Show every row of a form's list of the Objects tree, or of its top list with no form.
-command-objects-show = Show on Sheet
+command-objects-show = Show on Page
     .description = Zoom so the box of the form selected in Objects fills the window.
 objects-reading = Reading the forms…
-objects-none = No forms on this page.
+objects-none = Objects shows the parts a sheet is laid out of, such as the labels on it, each kept in the file as one thing (a Form XObject). This page has none.
 objects-group = Group
 objects-item = Item
 objects-form = Form
@@ -357,7 +357,7 @@ objects-copies = { $number ->
        *[other] { $number } copies
     }
 objects-copy = { $n } of { $of }
-objects-show = Show on Sheet
+objects-show = Show on Page
 objects-name = Name
 objects-alias = Alias
 objects-content-name = Content name
@@ -461,7 +461,7 @@ font-type = Type
 font-embedded-name = Embedded
 font-embedded-no = no
 font-embedded-part = subset
-font-embedded-whole = whole
+font-embedded-whole = full
 font-shown = Shown with
 font-pages = Pages
 pages-size = Page size
@@ -744,7 +744,7 @@ status-inks-opacity = , ink opacity changed
 status-inks-order = , print order changed
 status-inks-substrate = , substrate changed
 status-inks-file = , ink values from the file
-status-inks-host = , ink values from the host
+status-inks-host = , ink values from another program
 status-inks-method = , ink kinds by the printing method
 status-layers-configuration = Layer configuration: { $name }
 status-layers-changed = Layers: { $changed } changed
@@ -854,11 +854,8 @@ meter-covered-mm = { $a } mm²
 meter-covered-in = { $a } in²
 meter-covered-pt = { $a } pt²
 meter-total-short = Total, %
-meter-total-area = Ink area: all inks added up; a place with two inks counts twice
 meter-total-area-short = Ink area
-meter-total-mean = Total ink coverage, average
 meter-total-mean-short = Total ink coverage, average
-meter-total-max = Total ink coverage, max
 meter-total-max-short = Total ink coverage, max
 meter-area-mm = Area { $w } × { $h } mm
 meter-area-in = Area { $w } × { $h } in
@@ -965,11 +962,11 @@ look-cyan = Cyan
 look-brown = Brown
 look-fading = Fading
 mode-images = Image frames
-break-note = Checked at view resolution, { $ppi } ppi, without edge smoothing. On a whole sheet a thin strip may be missed: zoom in to be sure. Ink under 0.4 %, or weaker than the minimum dot by less than 0.4 %, may not be marked.
+break-note = Checked at view resolution, { $ppi } ppi, without edge smoothing. With the whole sheet in view a thin strip may be missed: zoom in to be sure. A tint under 0.4 %, or below the minimum dot by less than 0.4 %, may not be marked.
 break-wait = This view is not checked yet.
 check-view-overlap = Highlight overprints
     .menu = Highlight Overprints
-overlap-note = Checked at view resolution, { $ppi } ppi, without edge smoothing. A line one pixel wide may be only a joint of overprinting shapes or a narrow gap between them: zoom in, and an overlap grows wider. Measure its width there with Tape Measure. Inside an image a strip thinner than a pixel may be missed: zoom in to be sure. Ink under 0.4 % does not count.
+overlap-note = Checked at view resolution, { $ppi } ppi, without edge smoothing. A line one pixel wide may be only the line where overprinting shapes meet or a narrow gap between them: zoom in, and an overlap grows wider. Measure its width there with Tape Measure. Inside an image a strip thinner than a pixel may be missed: zoom in to be sure. Ink under 0.4 % does not count.
 overlap-note-number = A pixel counts the ink of every shape that touches it: a line one pixel wide between two places may take the color of a greater number, and a narrow trap beside one more ink may count it too. Inside images and in small letters a pixel may miss an ink and count fewer. Zoom in to tell.
 overlap-any = Any number of inks
 overlap-unit = inks
@@ -996,14 +993,14 @@ flexo-whole = 0–100 %
 flexo-file = in the file
 flexo-print = on the print
 flexo-holds = Holds for every printing ink shown.
-flexo-note = Roughly how the highlights will print; not a proof. An ink printed by offset loses its highlights here too. Shown without edge smoothing. Not for files already made of halftone dots.
+flexo-note = Roughly how the highlights will print; not a proof. An ink printed by offset loses its highlights here too. Shown without edge smoothing. Not for files already screened (halftoned).
 flexo-load = Load Curve…
 flexo-nofile = no curve loaded
 flexo-remove = Remove Curve
 flexo-reading = reading { $file }…
 flexo-wanted = Take the curve of the printing itself, not the one that corrects the plates.
 flexo-compensated = Compensated plates
-flexo-weakens = This curve mostly weakens the ink. Is it the plates’ compensation curve, or the gain alone?
+flexo-weakens = This curve mostly lowers the tone values. Is it the plates’ compensation curve, or the gain alone?
 flexo-newer = This file may be newer than View can read. Check the curve by eye.
 flexo-changed = The file has changed since it was read.
 flexo-again = Read Again
@@ -1029,7 +1026,7 @@ misregistration-between = { $unit ->
 misregistration-again = Shift Again
 misregistration-several = try about ten
 misregistration-measure = Measure a trap with { tool-view-tape }.
-misregistration-small = At this zoom the shift is under a pixel: zoom in on a joint.
+misregistration-small = At this zoom the shift is under a pixel: zoom in where two inks meet.
 misregistration-one = One ink is shown: it has nothing to part from.
 repeat-note = A gap narrower than one or two screen pixels shows only when you zoom in on the seam.
 repeat-by = Repeat by
@@ -1081,8 +1078,8 @@ repeat-ink-outside = { $ink } reaches outside the crop box here.
 repeat-ink-open = { $ink } has no closed shape on this page: repeated by its box.
 repeat-ink-failed = { $ink } cannot be read here: { $reason }
 magnifier-hint = Drag: zoom to the area · Click: zoom in · Right click: zoom out · Space or the middle button: Hand
-tape-hint = Click both ends · Shift: 45° · Esc: clear
-tape-hint-deeper = Click both ends · Shift: 45° · Alt: deeper
+tape-hint = Click both ends · Right button: move · Shift: 45° · { $key }: no snap · Esc: clear
+tape-hint-deeper = Click both ends · Right button: move · Shift: 45° · { $key }: no snap · Alt: deeper
 tape-snap = Snap to edges
 tape-sizes = Width and height
 tape-ends = Ends
@@ -1111,8 +1108,8 @@ gauge-sizes = Sizes
 gauge-free = Free
 gauge-snap = Snap to edges
 gauge-estimate = Type size estimate
-gauge-hint = Click twice, or drag · Shift: turns it
-gauge-hint-deeper = Click twice, or drag · Shift: turn · Alt: deeper
+gauge-hint = Click twice, or drag · Shift: turn · { $key }: no snap
+gauge-hint-deeper = Click twice, or drag · Shift: turn · { $key }: no snap · Alt: deeper
 gauge-hint-angle = Two clicks along the text, then one for its height
 gauge-hint-angle-deeper = Two clicks along the text, then its height · Alt: deeper
 gauge-larger = Exceeds the page
@@ -1156,8 +1153,8 @@ gauge-note = Where it is from
 gauge-letter = { $font }, { $size } pt
 gauge-letter-loose = { $font }, not embedded, { $size } pt
 gauge-font-unnamed = a font without a name
-gauge-type-both = Type size ≈ { $c } pt as a capital, { $x } pt as an x
-gauge-type-x = Type size ≈ { $x } pt as an x
+gauge-type-both = Type size ≈ { $c } pt by cap height, { $x } pt by x-height
+gauge-type-x = Type size ≈ { $x } pt by x-height
 inks-opaque-tip = Opaque: hides the inks printed before it
 inks-semi-opaque-tip = Semi-opaque, { $percent } %: covers the inks printed before it by { $percent } %
 inks-technical-tip = Technical: not printed, drawn over all inks
@@ -1191,8 +1188,8 @@ screen-function = own dot function
 screen-unread = not read
 source-file = from the file
 source-file-value = from the file, { $value }
-source-host = from the host
-source-host-value = from the host, { $value }
+source-host = from another program
+source-host-value = from another program, { $value }
 source-default = default
 source-changed = changed
 source-differ = file: values differ
@@ -1247,7 +1244,12 @@ error-command-reserved = The hot key { $chord } of “{ $id }” belongs to the 
 error-keys-refused = The keys { $keys } cannot be given to “{ $row }”.
 error-keys-taken = The keys { $keys } belong to “{ $taken }”.
 error-keys-unknown = There is no command, set or key “{ $what }”.
-error-keys-ready = A ready set of keys is not renamed or deleted.
+error-keys-ready = A ready set of keys is not renamed, deleted or exported.
+error-keys-read = { $file } cannot be read: it is not there, or View may not open it.
+error-keys-large = { $file } is too large for a set of keys.
+error-keys-form = { $file } is not a set of keys saved by ifPDF View.
+error-keys-newer = { $file } was saved by a newer ifPDF View. Update the program to import it.
+error-keys-write = The set of keys is not saved: { $reason }
 error-panel-unknown = There is no panel “{ $id }” of that kind.
 error-tool-unknown = There is no tool “{ $id }”.
 error-tool-unavailable = The tool “{ $id }” is unavailable now.
@@ -1265,7 +1267,14 @@ error-attendant-stopped = “{ $id }” is stopped for this session: { $reason }
 error-extension-outside = The extension “{ $id }” declares “{ $name }”, outside what it may name.
 error-extension-failed = The extension “{ $id }” failed: { $reason }.
 error-format-failed = The file cannot be read as “{ $format }”: { $reason }.
-error-format-pdf = The PDF made of “{ $name }” as “{ $format }” cannot be opened: { $reason }.
+error-format-pdf =
+    { $why ->
+        [damaged] The PDF made of “{ $name }” as “{ $format }” cannot be opened: { pdf-why-damaged }.
+        [encrypted] The PDF made of “{ $name }” as “{ $format }” cannot be opened: { pdf-why-encrypted }.
+        [bomb] The PDF made of “{ $name }” as “{ $format }” cannot be opened: { pdf-why-bomb }. { pdf-why-bomb-advice }
+        [large] The PDF made of “{ $name }” as “{ $format }” cannot be opened: { pdf-why-large }.
+       *[unsupported] The PDF made of “{ $name }” as “{ $format }” cannot be opened: { pdf-why-unsupported }.
+    }
 error-text-syntax = A text table of { $source } ({ $language }) does not parse: { $reason }.
 error-text-language = “{ $language }” is not a language tag.
 error-text-taken = The text “{ $id }” ({ $language }) of { $second } is already brought by { $first }.
@@ -1282,7 +1291,20 @@ error-open-host =
         [io] The file “{ $name }” cannot be read: { $message }.
        *[other] The file “{ $name }” cannot be read.
     }
-error-open-pdf = The file “{ $name }” cannot be opened as a PDF: { $reason }.
+error-open-pdf =
+    { $why ->
+        [damaged] The file “{ $name }” cannot be opened: { pdf-why-damaged }.
+        [encrypted] The file “{ $name }” cannot be opened: { pdf-why-encrypted }.
+        [bomb] The file “{ $name }” cannot be opened: { pdf-why-bomb }. { pdf-why-bomb-advice }
+        [large] The file “{ $name }” cannot be opened: { pdf-why-large }.
+       *[unsupported] The file “{ $name }” cannot be opened: { pdf-why-unsupported }.
+    }
+pdf-why-damaged = it is damaged, or it is not a PDF
+pdf-why-encrypted = it is encrypted, and such files are not supported yet
+pdf-why-unsupported = it uses a part of PDF that is not supported yet
+pdf-why-bomb = it goes beyond the limits of the PDF bomb protection
+pdf-why-large = it is too large or too complex to open
+pdf-why-bomb-advice = If you trust the file, turn the protection off (Settings › { settings-tab-log } › { command-app-debug }, then the { panel-view-debug } drawer), open the file again, then turn the protection back on.
 error-structure-read = The page could not be read: { $reason }.
 error-file-reveal = The file manager did not show the file. The file: { $path }
 error-page-picture = The page's picture cannot be drawn: { $reason }.
@@ -1290,11 +1312,17 @@ error-save-open = Not saved: { $name } is open in ifPDF View. Choose another nam
 error-open-empty = The document “{ $name }” has no pages.
 error-open-command = The file “{ $name }” can be opened only from a folder on this computer.
 error-open-path = The path “{ $path }” cannot be opened: its name is not valid Unicode.
-error-draw-page = The page cannot be drawn: { $message } ({ $code }).
+error-draw-page =
+    { $why ->
+        [feature] This version of the program cannot draw the page: { $message }.
+        [damaged] The page cannot be drawn: its data is damaged.
+        [complex] The page cannot be drawn: it is too large or too complex.
+       *[other] The page cannot be drawn: { $message }.
+    }
 error-draw-empty = The page has nothing to draw: { $message }.
 error-info-read = The file information could not be read: { $reason }.
 error-ink-unknown = The document has no ink “{ $ink }”.
-error-ink-semi-refused = The ink “{ $ink }” cannot be shown as semi-opaque: its file, host and printing method give it no opacity of 1–99 %.
+error-ink-semi-refused = The ink “{ $ink }” cannot be shown as semi-opaque: the file, the program that opened the document and the printing method give it no opacity of 1–99 %.
 error-method-refused = The list of printing methods cannot take this change.
 error-method-unknown = The list has no printing method “{ $method }”.
 error-ink-lab-refused = The Lab color of the ink “{ $ink }” cannot be shown: its conversion for the display was refused.
@@ -1343,15 +1371,27 @@ error-repeat-frame = This page cannot be repeated by that box: { $reason ->
 error-repeat-amount = { $what ->
     [overhang] { repeat-overhang }
    *[trim] { repeat-trim }
-} takes 0, or from { $least } to { $most }.
+} takes 0, or from { $least } to { $most }{ $unit ->
+    [in] {" "}in
+    [pt] {" "}pt
+   *[mm] {" "}mm
+}.
 error-repeat-die = { $ink } is not a technical ink of this document.
 error-repeat-die-none = This document has no technical ink to cut by.
-error-repeat-own = The own frame must lie in the crop box and be at least { $least } each way.
+error-repeat-own = The own frame must lie in the crop box and be at least { $least }{ $unit ->
+    [in] {" "}in
+    [pt] {" "}pt
+   *[mm] {" "}mm
+} each way.
 error-repeat-ink = { $ink } is not an ink of this document.
 error-repeat-step = { $what ->
     [height] { repeat-step-height }
    *[width] { repeat-step-width }
-} takes from { $least } to { $most } for this shape.
+} takes from { $least } to { $most }{ $unit ->
+    [in] {" "}in
+    [pt] {" "}pt
+   *[mm] {" "}mm
+} for this shape.
 error-repeat-no-shape = { $ink } has no shape in effect on this page.
 error-meter-outside = The point or area is outside the page.
 error-meter-full = At most { $n } points are measured at once; a click without Shift starts again.
@@ -1387,7 +1427,7 @@ command-log-save = Save Timing Log…
 command-log-keep = Keep Timing Logs of Files
     .description = Keep a timing log of each opened file in the application's folder, for a report of a problem. It holds times and numbers: no names, paths or text of the files.
 command-log-report = Save Report…
-    .description = Save a report as one zip file: the timing log of the window's file and of this session, a description of the system and, with `attach`, a copy of the file.
+    .description = Save a report as one zip file: the timing log of the window's file and of this session, a description of the system and, if you wish, a copy of the file.
 panel-view-timing = Timing Summary
 panel-timing-intro = The latest actions in this window, newest first. Times from the action.
 panel-timing-none = No actions yet
@@ -1582,7 +1622,7 @@ log-row-die = Ink shape read
 log-row-composite = composite · tiles { $tiles }
 log-row-apply = trial applied
 log-row-reload = reloading the file
-log-row-host = the host's ink definitions
+log-row-host = ink definitions from another program
 log-row-original = Inkspector, embedded profiles ignored
 log-row-around = tiles around the view
 log-row-prepare = tiles built ahead
@@ -1644,7 +1684,7 @@ log-s = { $value } s
 ## Edge smoothing
 
 command-view-smoothing = Smooth Edges
-    .description = Smooth the edges of the page in this window by the grid of samples per pixel chosen in Settings, or draw them unsmoothed; without a setting, switch it. The setting stays.
+    .description = Smooth the edges of the page in this window by the grid of samples per pixel chosen in Settings, or draw them unsmoothed. The setting stays.
 command-view-smoothing-set = Edge Smoothing
     .description = Set the edge smoothing of this window: off, 2 × 2 or 4 × 4 samples per pixel.
 # Window › Arrange.
@@ -1708,7 +1748,7 @@ settings-tab-extensions = Extensions
 settings-tab-dxf = DXF
 settings-about = About this setting
 settings-methods = The printing methods and what each brings to the inks printed by it.
-settings-note-methods = What a method brings applies where neither you nor the file nor the host says otherwise. A method you pick for an ink yourself goes over the file and the host.
+settings-note-methods = What a method brings applies where neither you nor the file nor the program that opened the document says otherwise. A method you pick for an ink yourself goes over the file and that program.
 settings-add-method = Add Method:
 settings-add-method-hint = Name of the method
 settings-method-remove = Remove
@@ -1765,7 +1805,7 @@ deeper-zoom-note = How many times closer than the view
 settings-reticle = Reticle:
 reticle-chevron = Chevron
 reticle-crosshair = Crosshair
-reticle-note = Chevron also estimates a type size by a capital's height
+reticle-note = Chevron also estimates a type size by cap height
 command-app-keys-set = Keyboard Shortcut Set
     .description = Choose the set of keyboard shortcuts for every window.
 command-app-keys-duplicate = Duplicate Shortcut Set
@@ -1778,6 +1818,10 @@ command-app-keys-give = Change Keyboard Shortcut
     .description = Give a command or a tool other keys, or none.
 command-app-keys-back = Restore Keyboard Shortcut
     .description = Give a command or a tool its first keys back.
+command-app-keys-export = Export Shortcut Set
+    .description = Save your chosen set of keyboard shortcuts to a file.
+command-app-keys-import = Import Shortcut Set
+    .description = Add a set of keyboard shortcuts from a file and choose it.
 keys-my-set = My Set
 keys-standard = Standard
 # The name of a command's row with one more hot key of it: "Previous View, second keys".
@@ -1801,8 +1845,25 @@ keys-sets-own = Your sets
 keys-sets-duplicate = Duplicate
 keys-sets-rename = Rename…
 keys-sets-delete = Delete
+keys-sets-import = Import…
+keys-sets-export = Export…
 keys-sets-delete-ask = Delete { $name }?
 keys-sets-name = Set Name
+# After an import: the keys of the set without effect here, of how many, and the commands they are
+# for.
+keys-idle-of = { $idle } of { $number } { $number ->
+        [one] shortcut
+       *[other] shortcuts
+    }
+keys-idle = { $of } { $number ->
+        [one] does not work here
+       *[other] do not work here
+    }: { $rows }
+keys-idle-more = { $rows } and { $more } more
+keys-idle-unknown = { $of } { $number ->
+        [one] is for a command this program does not have
+       *[other] are for commands this program does not have
+    }
 keys-find = Find a command or press its keys
 keys-nothing = No command has this name or these keys.
 keys-set = Set…
@@ -1844,7 +1905,7 @@ settings-clear = Clear
 settings-note-display = Hold a ruler to the line, type the length it shows and press Enter. Natural Size and 100 % then show pages at their real size on this display. Kept for this display alone.
 settings-note-smoothing = At once in every open window and in new ones. Off: stepped edges, the fastest. 2 × 2: smooth, a quarter of the samples of 4 × 4. 4 × 4: the smoothest.
 settings-note-overlay = At once in every open window and in new ones. Simulation: an ink covers by its opacity, mixed as light. Simple: it covers fully or not at all.
-settings-note-prepare = Builds the tiles of the whole page and of 100 % before the page shows, so zooming to 100 % is at once. Esc opens at once. Off: the page shows sooner and its tiles are built while you look.
+settings-note-prepare = Builds the tiles of the whole page and of 100 % before the page shows, so a zoom to 100 % shows the page at once and sharp a little later. Esc opens at once. Off: the page shows sooner and its tiles are built while you look.
 settings-note-profiles = How files open. Use: CMYK objects whose embedded profile differs from the simulation profile are converted to it. Ignore: their ink values stay as in the file. The menu View changes it for one window; files already open stay as they are.
 settings-note-piece = The side, in screen pixels, of the square one drawing call asks. Auto chooses per page by its measured cost. A choice redraws the window's view from scratch.
 settings-note-unlimited = Up to half of this computer's memory: { $n } GB

@@ -2839,15 +2839,14 @@ impl Shell {
         Some(NoticeShown {
             text: match &strip.failed {
                 Some(error) => {
-                    let wraps = matches!(error.code, "open.pdf" | "format.pdf" | "format.failed");
-                    let cause = error
-                        .args
-                        .iter()
-                        .find(|(name, _)| wraps && *name == "reason");
-                    let reason = match cause {
-                        Some((_, cause)) => cause.clone(),
-                        None => text(TextKey::error(error.code), &error.args),
+                    let cause = match error.code {
+                        "open.pdf" | "format.pdf" => (error.get("why"))
+                            .map(|why| text(TextKey::message(format!("pdf-why-{why}")), &[])),
+                        "format.failed" => error.get("reason").map(str::to_string),
+                        _ => None,
                     };
+                    let reason =
+                        cause.unwrap_or_else(|| text(TextKey::error(error.code), &error.args));
                     text(TextKey::message("changed-failed"), &[("reason", reason)])
                 }
                 None => text(TextKey::message("changed-on-disk"), &[]),

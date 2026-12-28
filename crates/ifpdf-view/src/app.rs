@@ -1546,11 +1546,15 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
 }
 
 /// A help picture drawn from its scene in a session of its own, by the engine.
-fn help_picture(
+pub(crate) fn help_picture(
     help: &ifpdf_view_help::Help,
     asked: &crate::help_pictures::Asked,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<crate::scene::Picture, String> {
+    if let Some(diagram) = help.diagram(&asked.scene) {
+        let webp = &diagram.drawing(&asked.language).webp;
+        return crate::help_pictures::decoded(webp, asked.scale);
+    }
     let text = help.scene(&asked.scene).ok_or("no such scene")?;
     let scene = ifpdf_view_help::parse_scene(text)
         .map_err(|error| format!("line {}: {}", error.line, error.text))?;

@@ -4,9 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use ifpdf_view_commands::{Language, Offer, Platform, Registrar, SettingsTab, Shortcuts};
+use ifpdf_view_commands::{Language, Offer, Platform, Registrar, Shortcuts};
 
-use crate::page::{Block, Inline, Source};
+use crate::page::{Block, Inline, Source, is_own_tab};
 use crate::{Context, Help, PICTURES};
 
 /// Every tool, panel and check of the registry, as `covered` of [`Help::check`] takes them:
@@ -168,10 +168,7 @@ impl Help {
                 .registry()
                 .specs()
                 .any(|spec| spec.id.as_str() == id),
-            "tab" => {
-                let mut own = SettingsTab::ALL.iter();
-                own.any(|tab| tab.id() == id) || registrar.settings_tabs().any(|tab| tab == id)
-            }
+            "tab" => is_own_tab(id) || registrar.settings_tabs().any(|tab| tab == id),
             "page" => self.has_page(id),
             _ => false,
         }
@@ -200,10 +197,18 @@ impl Help {
                     }
                 }
                 for block in &source.blocks {
-                    if let Block::Picture(scene) = block
-                        && self.scene(scene).is_none()
-                    {
-                        out.push(format!("{name}: no scene `{scene}`"));
+                    match block {
+                        Block::Picture(scene) if self.scene(scene).is_none() => {
+                            out.push(format!("{name}: no scene `{scene}`"));
+                        }
+                        // One of View's or its own, not of another module's, which may be away.
+                        Block::Diagram(diagram)
+                            if (self.diagrams.get(diagram))
+                                .is_none_or(|each| each.by.is_some_and(|of| of != by)) =>
+                        {
+                            out.push(format!("{name}: no diagram `{diagram}`"));
+                        }
+                        _ => {}
                     }
                 }
             }

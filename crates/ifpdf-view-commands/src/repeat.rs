@@ -1245,8 +1245,9 @@ impl Session {
         let view = window.and_then(|window| self.views.get(&window));
         let unit = view.map(View::units).unwrap_or_default();
         let refused = || {
-            let least = units::length(OWN_LEAST, unit);
-            Error::new("repeat.own").arg("least", format!("{least} {}", unit.short()))
+            Error::new("repeat.own")
+                .arg("least", units::length(OWN_LEAST, unit))
+                .arg("unit", unit.short())
         };
         let Some(view) = view.filter(|view| view.page == rect.page) else {
             return Err(refused());
@@ -1306,8 +1307,9 @@ impl Session {
         let view = window.and_then(|window| self.views.get(&window));
         let unit = view.map(View::units).unwrap_or_default();
         let refused = || {
-            let least = units::length(OWN_LEAST, unit);
-            Error::new("repeat.own").arg("least", format!("{least} {}", unit.short()))
+            Error::new("repeat.own")
+                .arg("least", units::length(OWN_LEAST, unit))
+                .arg("unit", unit.short())
         };
         // A side not over 0 is refused, not taken as its size the other way.
         let sides = [settings.width, settings.height];
@@ -1396,14 +1398,13 @@ impl Session {
             let points = typed * per;
             if !within(points, side) {
                 let scale = 10f64.powi(i32::from(size_decimals(unit)));
-                let shown = |points: f64, round: fn(f64) -> f64| {
-                    let number = round(points / per * scale) / scale;
-                    format!("{number} {}", unit.short())
-                };
+                let shown =
+                    |points: f64, round: fn(f64) -> f64| round(points / per * scale) / scale;
                 return Err(Error::new("repeat.step")
                     .arg("what", what)
                     .arg("least", shown(side / 2.0, f64::ceil))
-                    .arg("most", shown(side * 2.0, f64::floor)));
+                    .arg("most", shown(side * 2.0, f64::floor))
+                    .arg("unit", unit.short()));
             }
             *step = points;
         }
@@ -1441,13 +1442,13 @@ impl Session {
         }
         let scale = 10f64.powi(i32::from(amount_decimals(unit)));
         let shown = |microns: u32, round: fn(f64) -> f64| {
-            let number = round(f64::from(microns) / microns_in(unit) * scale) / scale;
-            format!("{number} {}", unit.short())
+            round(f64::from(microns) / microns_in(unit) * scale) / scale
         };
         Err(Error::new("repeat.amount")
             .arg("what", what)
             .arg("least", shown(bounds[0], f64::ceil))
-            .arg("most", shown(most, f64::floor)))
+            .arg("most", shown(most, f64::floor))
+            .arg("unit", unit.short()))
     }
 
     /// `repeat.trim` and `repeat.overhang`: the amounts given, each 0 or within its bounds, the

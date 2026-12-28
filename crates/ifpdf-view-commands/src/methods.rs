@@ -15,7 +15,7 @@ use crate::inks::opacity_at;
 use crate::texts::{Language, TextKey, Texts};
 use crate::{ENGLISH_TEXTS, RUSSIAN_TEXTS};
 
-/// The most characters of a method's name.
+/// The most characters of a name a person gives: a method's, a key set's.
 const NAME_LENGTH: usize = 64;
 /// The word a file writes for no method.
 const UNKNOWN: &str = "unknown";
@@ -188,14 +188,26 @@ pub fn built_in_methods() -> impl Iterator<Item = &'static str> {
     ENTRIES.iter().map(|entry| entry.id)
 }
 
-/// A name cleaned: control characters out, runs of space made one, trimmed, at most
-/// [`NAME_LENGTH`] characters; `None` for an empty one and for the word of no method.
-fn clean(given: &str) -> Option<String> {
-    let spoken: String = given.chars().filter(|c| !c.is_control()).collect();
+/// Whether a character turns the direction of the text around it.
+fn turns(c: char) -> bool {
+    matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A name cleaned, a method's or a key set's: control characters and those that turn the direction
+/// of text out, runs of space made one, trimmed, at most [`NAME_LENGTH`] characters; `None` where
+/// nothing is left.
+pub(crate) fn clean_name(given: &str) -> Option<String> {
+    let kept = |c: &char| !c.is_control() && !turns(*c);
+    let spoken: String = given.chars().filter(kept).collect();
     let words: Vec<&str> = spoken.split_whitespace().collect();
     let cut: String = words.join(" ").chars().take(NAME_LENGTH).collect();
     let name = cut.trim_end();
-    (!name.is_empty() && !same(name, UNKNOWN)).then(|| name.to_string())
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// A method's name cleaned; `None` for an empty one and for the word of no method.
+fn clean(given: &str) -> Option<String> {
+    clean_name(given).filter(|name| !same(name, UNKNOWN))
 }
 
 /// Every name that finds a built-in, without case: its id, its names in the built-in languages

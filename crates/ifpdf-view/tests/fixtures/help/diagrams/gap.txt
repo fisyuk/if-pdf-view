@@ -1,0 +1,2 @@
+alt en A gap between two bars.
+alt ru Зазор между двумя полосами.

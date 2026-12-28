@@ -10,18 +10,74 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
+use ifpdf_view_help::Side;
+
+use crate::callout::Target;
 use crate::scene::Picture;
 
 /// The only theme there is.
 const THEME: &str = "light";
 
-/// What a picture is drawn for: its scene, the language and the display's scale.
+/// What a picture is drawn for: its scene or diagram, whose ids are one set, the language and the display's scale.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Asked {
     pub scene: String,
     pub language: String,
     /// The scale × 100, so the key compares exactly.
     pub scale: u32,
+}
+
+/// The scale a diagram's file is drawn for, × 100.
+const WHOLE: u32 = 200;
+
+/// The scale a diagram is asked at for a display of `scale`: whole, or halved where the display
+/// would draw it at half its pixels or near it, and lose thin lines.
+pub(crate) fn diagram_scale(scale: f64) -> u32 {
+    if scale < 1.5 { WHOLE / 2 } else { WHOLE }
+}
+
+/// The picture in a diagram's file at `scale` ([`diagram_scale`]): whole, else the mean of each
+/// 2 × 2 pixels.
+pub(crate) fn decoded(webp: &[u8], scale: u32) -> Result<Picture, String> {
+    let told = |error: image_webp::DecodingError| error.to_string();
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(webp)).map_err(told)?;
+    let (width, height) = decoder.dimensions();
+    // The help's parser refuses it by the header; three bytes a pixel are read below.
+    if decoder.has_alpha() {
+        return Err("it has transparency".to_string());
+    }
+    let length = decoder.output_buffer_size().ok_or("it is too large")?;
+    let mut rgb = vec![0; length];
+    decoder.read_image(&mut rgb).map_err(told)?;
+    let (pixels, _) = rgb.as_chunks::<3>();
+    if scale == WHOLE {
+        let rgba = pixels.iter().flat_map(|[r, g, b]| [*r, *g, *b, u8::MAX]);
+        return Ok(Picture {
+            width,
+            height,
+            rgba: rgba.collect(),
+            callouts: Vec::new(),
+        });
+    }
+    let row = width as usize;
+    let mut rgba = Vec::with_capacity(pixels.len());
+    for rows in pixels.chunks_exact((2 * row).max(1)) {
+        let (upper, lower) = rows.split_at(row);
+        let (upper, lower) = (upper.as_chunks::<2>().0, lower.as_chunks::<2>().0);
+        for ([a, b], [c, d]) in upper.iter().zip(lower) {
+            for (((a, b), c), d) in a.iter().zip(b).zip(c).zip(d) {
+                let sum = u16::from(*a) + u16::from(*b) + u16::from(*c) + u16::from(*d);
+                rgba.push(u8::try_from((sum + 2) / 4).unwrap_or(u8::MAX));
+            }
+            rgba.push(u8::MAX);
+        }
+    }
+    Ok(Picture {
+        width: width / 2,
+        height: height / 2,
+        rgba,
+        callouts: Vec::new(),
+    })
 }
 
 
@@ -66,8 +122,14 @@ impl Cache {
         let callouts = lines
             .lines()
             .map(|line| {
-                let mut words = line.split(' ').skip(1).map(str::parse::<f64>);
-                Some([words.next()?.ok()?, words.next()?.ok()?])
+                let mut words = line.split(' ').skip(1);
+                let mut edge = || words.next()?.parse::<f64>().ok();
+                let rect = [edge()?, edge()?, edge()?, edge()?];
+                let side = match words.next() {
+                    Some(word) => Some(Side::of(word)?),
+                    None => None,
+                };
+                Some(Target { rect, side })
             })
             .collect::<Option<Vec<_>>>()?;
         let picture = Arc::new(Picture {
@@ -235,12 +297,21 @@ mod tests {
         }
     }
 
+    /// One with a side and one without.
+    fn callouts() -> Vec<Target> {
+        let target = |rect, side| Target { rect, side };
+        vec![
+            target([1.0, 0.0, 2.0, 0.5], Some(Side::Below)),
+            target([1.0, 0.5, 1.0, 0.5], None),
+        ]
+    }
+
     fn picture(shade: u8) -> Picture {
         Picture {
             width: 2,
             height: 1,
             rgba: vec![shade, shade, shade, 255, 0, 0, 0, 255],
-            callouts: vec![[1.0, 0.5]],
+            callouts: callouts(),
         }
     }
 
@@ -311,8 +382,8 @@ mod tests {
         let mut fresh = Cache::new(Some(root.clone()), Some(2));
         let read = fresh.get(&asked("one")).expect("read back from the disk");
         assert_eq!(
-            (read.rgba.as_slice(), read.callouts.as_slice()),
-            (picture(30).rgba.as_slice(), &[[1.0, 0.5]][..])
+            (&read.rgba, &read.callouts),
+            (&picture(30).rgba, &callouts())
         );
         std::fs::remove_dir_all(&root).expect("the test's folder removed");
     }

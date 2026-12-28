@@ -26,7 +26,9 @@ fn over_window(over: &Window) -> rfd::AsyncFileDialog {
 
 /// Asks where to save for `window` by the system's save dialog, `name` suggested; a chosen path
 /// runs `invocation` again with it as the setting `key` (`Signal::Run`). A path that is not
-/// Unicode is dropped with a warning: a command's settings are JSON.
+/// Unicode is dropped with a warning: a command's settings are JSON. On macOS and Windows the name's
+/// extension is the dialog's type of file, by which the system completes a name typed without one;
+/// on Linux that is the desktop's affair.
 pub(crate) fn save(
     proxy: EventLoopProxy,
     window: WindowId,
@@ -35,7 +37,16 @@ pub(crate) fn save(
     key: &'static str,
     name: String,
 ) {
-    let dialog = over_window(over).set_file_name(name).save_file();
+    let dialog = over_window(over);
+    let extension = std::path::Path::new(&name).extension();
+    let dialog = match extension.and_then(|extension| extension.to_str()) {
+        Some(extension) if !cfg!(target_os = "linux") => {
+            let (kind, patterns) = filter(&[extension], &[extension], false);
+            dialog.add_filter(kind, &patterns)
+        }
+        _ => dialog,
+    };
+    let dialog = dialog.set_file_name(name).save_file();
     answer(dialog, proxy, window, invocation, key);
 }
 
@@ -57,7 +68,8 @@ pub(crate) fn open(
 
 /// A dialog's filter: its name of `names`, and a pattern of each extension, for `linux` or not. The
 /// filter is case-sensitive on Linux alone: a pattern of both cases there, the
-/// plain extension elsewhere. Every dialog that opens a file takes its filter here.
+/// plain extension elsewhere. Every dialog that opens a file takes its filter here, and on macOS and
+/// Windows the one that saves.
 fn filter(names: &[&str], extensions: &[&str], linux: bool) -> (String, Vec<String>) {
     let patterns = extensions.iter().map(|extension| match linux {
         true => both_cases(extension),

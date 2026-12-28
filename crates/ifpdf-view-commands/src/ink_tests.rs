@@ -1791,7 +1791,7 @@ fn the_host_values_win() {
     assert_eq!(inks.source_of_place("Magenta"), ValueSource::File);
     assert_eq!(
         status(&bench),
-        "Inks: 7 of 7, ink values from the file, ink values from the host"
+        "Inks: 7 of 7, ink values from the file, ink values from another program"
     );
 }
 
@@ -3305,7 +3305,7 @@ fn a_change_of_the_library() {
     let (mut bench, stub) = method_bench("White", file, Some(placed), None, &folder);
     bench.drain(&stub);
     let line = status(&bench);
-    assert!(line.contains("from the host"), "{line}");
+    assert!(line.contains("from another program"), "{line}");
     assert!(!line.contains("printing method"), "{line}");
 }
 

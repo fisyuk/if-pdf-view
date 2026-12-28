@@ -126,8 +126,10 @@ fn scenes() {
             match draw_scene(&scene, &[], render, &look, &AtomicBool::new(false)) {
                 Ok(picture) => {
                     let (w, h) = (f64::from(picture.width), f64::from(picture.height));
-                    let outside = (picture.callouts.iter())
-                        .position(|[x, y]| !(0.0..=w).contains(x) || !(0.0..=h).contains(y));
+                    let outside = (picture.callouts.iter()).position(|target| {
+                        let [x0, y0, x1, y1] = target.rect;
+                        x0 < 0.0 || y0 < 0.0 || x1 > w || y1 > h || x0 > x1 || y0 > y1
+                    });
                     if let Some(n) = outside {
                         failed.push(format!("{name} {language}: callout {} outside", n + 1));
                     }
