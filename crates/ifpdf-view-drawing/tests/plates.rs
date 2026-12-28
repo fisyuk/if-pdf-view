@@ -9,7 +9,7 @@ use ifpdf_preview::PreviewOptions;
 use ifpdf_render::{Options, Profiles, Samples};
 use ifpdf_view_document::testing::{
     Jp2Color, cmyk_profile, form, icc_stream, inner_profile_pdf, jpeg2000, names_pdf,
-    objects_pages_pdf, pages_pdf, separation,
+    objects_pages_pdf, page_pdf, pages_pdf, separation,
 };
 use ifpdf_view_document::{Document, PageColors, WalkEnd, WalkStop, inks};
 use ifpdf_view_drawing::{
@@ -1576,6 +1576,61 @@ fn inked(document: &Document, page: usize) -> BTreeMap<String, Vec<u8>> {
         .filter(|plate| plate.samples.iter().any(|sample| *sample != 0))
         .map(|plate| (plate.name.clone(), plate.samples.to_vec()))
         .collect()
+}
+
+/// the inks in use are those with something on their plates, by
+/// each profile the plates are drawn in: the built-in one, the file's own, and the built-in one
+/// where the file's own is refused. Defect: the information asked for other plates than those drawn,
+/// which hides an ink that is on its plate.
+#[test]
+fn the_inks_in_use_are_those_of_the_plates() {
+    let fields = |paints: &[&str]| -> String {
+        let field = |(at, paint)| format!("{paint} {} 10 20 80 re f\n", 5 + 30 * at);
+        paints.iter().enumerate().map(field).collect()
+    };
+    let whites = page_pdf(
+        "",
+        "/Resources << /ColorSpace << /G [/CalGray << /WhitePoint [0.9505 1 1.089] >>] >> >>",
+        &fields(&["1 1 1 rg", "/G cs 1 sc", "0 0 0 1 k"]),
+        &[],
+    );
+    let printed = |profile: &[u8], group: &str, paints: &[&str]| {
+        page_pdf(
+            "/OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier \
+             (Custom) /DestOutputProfile 5 0 R >>]",
+            &format!("{group} /Resources << /ColorSpace << /I [/ICCBased 5 0 R] >> >>"),
+            &fields(paints),
+            &[("/N 4", Some(profile))],
+        )
+    };
+    let own = cmyk_profile("The plates of the list");
+    let mut refused = cmyk_profile("The list, refused");
+    // The first is the tag table's: the signatures stand before the data.
+    let tag = refused.windows(4).position(|name| name == b"B2A0");
+    refused[tag.expect("the tag")..][..4].copy_from_slice(b"none");
+    let black = "/I cs 0 0 0 1 sc";
+    let group = "/Group << /S /Transparency /CS [/ICCBased 5 0 R] >>";
+    for (what, pdf, expected) in [
+        ("the built-in profile", whites, &["Black"][..]),
+        (
+            "the file's own profile",
+            printed(&own, group, &["0 g", black]),
+            &["Black"],
+        ),
+        (
+            "the file's own profile, refused",
+            printed(&refused, "", &[black]),
+            &["Black", "Cyan", "Magenta", "Yellow"],
+        ),
+    ] {
+        let document = Document::open(pdf).expect(what);
+        let info = EngineRender.info(&document, &Cancel::new());
+        let used = info.document_inks.iter().filter(|ink| ink.on_page(1));
+        let used: BTreeSet<&str> = used.map(|ink| ink.name.as_str()).collect();
+        let drawn = inked(&document, 1);
+        assert_eq!(used, drawn.keys().map(String::as_str).collect(), "{what}");
+        assert!(used.iter().eq(expected), "{what}: {used:?}");
+    }
 }
 
 /// Whether two pages have the same plates. One level of 255 is no change: a group with a space is

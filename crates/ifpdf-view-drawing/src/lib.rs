@@ -99,7 +99,9 @@ mod wire;
 pub mod work;
 
 pub use areas::{AreaCell, AreaPlanes, Areas, area_layer, area_over, area_planes};
-pub use colors::{Conversion, OwnColor, PictureProfile, picked_tints, prepare, simulation_sha256};
+pub use colors::{
+    Conversion, OwnColor, PictureProfile, output_profile, picked_tints, prepare, simulation_sha256,
+};
 pub use comments::{CommentArea, CommentLayer, MARGIN, comment_regions};
 pub use compose::{
     Beneath, Composite, Look, OVER, ShownInk, ShownInks, ViewImage, apply_trial, black, fade_over,
@@ -495,10 +497,11 @@ pub trait Render: Send + Sync {
     fn boxes(&self, document: &Document, page: usize) -> Result<PageBoxes, DrawError> {
         engine_boxes(document, page)
     }
-    /// The file information; by default [`Document::info`], which a set `cancel` ends soon.
+    /// The file information; by default [`Document::info_for`] the profile of the document's plates
+    /// ([`output_profile`]), which a set `cancel` ends soon.
     /// The session's one seam to the engine, so the tests' stubs reach the gathering too.
     fn info(&self, document: &Document, cancel: &Cancel) -> FileInfo {
-        document.info(cancel)
+        document.info_for(output_profile(document), cancel)
     }
     /// Walks `pages` for the facts of their colors and tells `ended` of each page begun, until
     /// `stop` ends it; by default [`ColorWalk::walk`] on as many of the machine's threads as a walk

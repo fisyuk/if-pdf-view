@@ -22,7 +22,11 @@ The {panel:view.inks} section lists the document's inks in print order and sets 
 
 The list holds the inks the file has, process and spot inks alike: a file in spot inks alone lists those, without Cyan, Magenta, Yellow and Black. An ink the current page does not use is dimmed, and its tooltip says **Not on page** with the page number. An ink's place in the list, and so its digit, can differ from file to file.
 
-- A file with CMYK colors, those of images too, lists all four process inks, also where one of them is zero everywhere.
+- A file with CMYK colors, those of images too, lists all four process inks, also where one of them is zero everywhere; such an ink is dimmed.
+- A page uses an ink only where something gives it more than 0 %. On a page with black CMYK text alone, Cyan, Magenta and Yellow are dimmed, and with CMYK white objects alone all four are. A spot ink at a tint of 0 % is dimmed too.
+- An image counts with every ink of its color space, whatever its pixels hold.
+- An ink also counts as used where View cannot tell that it gets nothing, as with a color in RGB or Lab other than white, a color in an ICC profile other than the **Simulation profile**, or a blend mode or a transparency group that can turn white into ink.
+- The registration color above 0 % puts every process ink, and every spot ink the page names, in use.
 - A transparency group in another color space, such as RGB, is converted to the process inks, so the list may hold more of them than the colors of the objects name.
 - An ink that only a switched-off layer paints counts as used on the page.
 - While View reads the file information, and where it cannot read it or a page, all four process inks are listed.

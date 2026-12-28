@@ -130,11 +130,7 @@ fn refused(
 }
 
 /// The bytes of the profile's stream, `most` at most.
-pub(crate) fn decoded(
-    engine: &ifpdf_model::Document,
-    id: ObjId,
-    most: usize,
-) -> Result<Vec<u8>, NotUsed> {
+fn decoded(engine: &ifpdf_model::Document, id: ObjId, most: usize) -> Result<Vec<u8>, NotUsed> {
     let value = engine.value(id).ok().flatten().ok_or(NotUsed::Damaged)?;
     let stream = value.stream().ok_or(NotUsed::Damaged)?;
     let mut bytes = Vec::new();

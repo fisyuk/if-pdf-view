@@ -77,8 +77,8 @@ pub struct FileInfo {
     /// The screenings per page and per listed ink.
     pub screens: Screens,
     /// The inks the list goes by: the four process inks always, then the spot inks, each with
-    /// whether the document has it and the pages that use it. On a refusal the four, on
-    /// every page.
+    /// whether the document has it and the pages that use it. On a refusal the
+    /// four, on every page.
     pub document_inks: Vec<DocumentInk>,
     /// The format of a file that is not a PDF; its lists are then empty.
     pub format: Option<FormatInfo>,
@@ -283,15 +283,33 @@ impl Document {
     /// painted, hidden ones too: `data.forms`). Run it on a worker, never on the interface thread. A set `cancel` ends it
     /// at the engine's next poll, with `report` refused by the engine's cancel code and `claims`
     /// by the same refusal. A file that is not a PDF is answered at once
-    /// ([`Document::format_info`]).
+    /// ([`Document::format_info`]). For tests and examples, which draw no plates: without their
+    /// profile fewer inks are known to get nothing, and nothing told is wrong. The program asks
+    /// [`Document::info_for`].
     pub fn info(&self, cancel: &Cancel) -> FileInfo {
+        self.information(None, cancel)
+    }
+
+    /// [`Document::info`] of a document whose plates are drawn in the CMYK profile
+    /// `output_profile`, by its bytes: with other bytes than those of the drawing an ink that is on
+    /// its plate could be told as not in use.
+    pub fn info_for(&self, output_profile: &[u8], cancel: &Cancel) -> FileInfo {
+        self.information(Some(output_profile), cancel)
+    }
+
+    fn information(&self, output_profile: Option<&[u8]>, cancel: &Cancel) -> FileInfo {
         match &self.kind {
-            Kind::Pdf(engine) => self.pdf_info(engine, cancel),
+            Kind::Pdf(engine) => self.pdf_info(engine, output_profile, cancel),
             Kind::Format(file) => self.format_info(file.as_ref()),
         }
     }
 
-    fn pdf_info(&self, engine: &ifpdf_model::Document, cancel: &Cancel) -> FileInfo {
+    fn pdf_info(
+        &self,
+        engine: &ifpdf_model::Document,
+        output_profile: Option<&[u8]>,
+        cancel: &Cancel,
+    ) -> FileInfo {
         // the raw trees and the screening per page; no `DotGain` sampling.
         let mut request = info::Request::default();
         // a comment is no part of the job.
@@ -308,6 +326,13 @@ impl Document {
         request.features_shown = true;
         // what is painted under each layer, page by page; of the same run.
         request.layer_inks = true;
+        // the inks by the values of the paintings, for the plates View draws.
+        // The guide allows `white` for the default color options alone, and View compensates the
+        // black point: measured, no white differs by it.
+        request.ink_values = info::InkValues::Colors;
+        request.output_profile = output_profile;
+        request.extent = Some(ifpdf_inks::extent);
+        request.white = Some(ifpdf_inks::white);
         // The opening's own hash of the same bytes, so the engine does not take it again: of a made
         // PDF not the file's.
         request.file_sha256 = Some(self.hash);
@@ -341,10 +366,7 @@ impl Document {
             (claims(engine), intents_refused)
         };
         let document_inks = match &report {
-            Ok(report) => {
-                let stopped = || cancel.is_cancelled();
-                crate::inks::of_pdf(self, engine, &report.data, &report.notes, &stopped)
-            }
+            Ok(report) => crate::inks::of_pdf(&report.data),
             Err(_) => crate::inks::not_read(),
         };
         let (layers, (configurations, configurations_left)) = match &mut report {
@@ -354,6 +376,7 @@ impl Document {
                 let others = others.unwrap_or_default();
                 // Only the layers and the document's inks read the raw lists.
                 report.data.layer_inks = None;
+                report.data.ink_values = None;
                 report.data.alternate_configs = Vec::new();
                 (layers, others)
             }

@@ -144,7 +144,8 @@ pub struct Drawn {
     pub images: ImageFilter,
     pub profiles: ObjectProfiles,
     /// Transparency off, overprint as it is: tells whether transparency mixes a point's numbers.
-    /// Never set for a picture.
+    /// Never set for a picture, and its plates are not for showing beside the list of inks, which
+    /// may tell an ink of theirs as not in use.
     pub opaque: bool,
     /// The page with its comments, as a screen shows them: for the layers of the comments alone
     /// ([`crate::CommentLayer`]), never for a picture or a reading.

@@ -227,10 +227,20 @@ pub(crate) fn colors(document: &Document) -> Result<Arc<Colors>, DrawError> {
 pub fn simulation_sha256(document: &Document) -> [u8; 32] {
     static BUILT_IN: LazyLock<[u8; 32]> =
         LazyLock::new(|| ifpdf_view_document::sha256(built_in_profiles().bytes().output));
-    match document.intent_profile().and_then(Result::ok) {
-        Some(own) if own_colors(own).is_ok() => own.sha256,
-        _ => *BUILT_IN,
-    }
+    own_in_use(document).map_or(*BUILT_IN, |own| own.sha256)
+}
+
+/// The bytes of the document's simulation profile, for [`Document::info_for`]: which inks get
+/// nothing holds for the plates made by it and no others. A simulation profile a person chooses has
+/// to go through here, and the information is then asked again.
+pub fn output_profile(document: &Document) -> &[u8] {
+    own_in_use(document).map_or(built_in_profiles().bytes().output, |own| &own.bytes)
+}
+
+/// The file's own profile where the plates are made by it.
+fn own_in_use(document: &Document) -> Option<&Arc<IntentProfile>> {
+    let own = document.intent_profile().and_then(Result::ok);
+    own.filter(|own| own_colors(own).is_ok())
 }
 
 /// From the inks of an object's profile to the inks of the document's simulation profile, by the

@@ -197,6 +197,7 @@ impl Document {
             trees: None,
             screening: None,
             layer_inks: None,
+            ink_values: None,
             forms: None,
             features_shown: None,
         };

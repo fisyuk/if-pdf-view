@@ -2267,6 +2267,35 @@ fn block(lines: &[String], name: &str) -> Vec<String> {
         .collect()
 }
 
+/// an ink that a page paints with zeros alone, dimmed in the
+/// list and with no page in Ink Details. Defects: the line by the paintings, and the row and the
+/// line by different facts.
+#[test]
+fn an_ink_at_zero_is_on_no_page() {
+    let folder = Folder::new("an-ink-at-zero");
+    let pdf = pages_pdf(
+        200.0,
+        100.0,
+        &[("<< >>".into(), "0 0 0 1 k 10 10 50 50 re f".into())],
+    );
+    let mut bench = Bench::new(Stub::new(A4, false), 2);
+    let one = bench.window;
+    bench.session.set_area(one, 800.0, 600.0, 1.0);
+    bench.open(&folder.file("black.pdf", &pdf));
+    bench.session.settle(&bench.jobs);
+    let lines = bench.panel(one, crate::INK_DETAILS);
+    let listed = bench.session.view(one).expect("the page").inks().list();
+    for (name, on_page, pages) in [
+        ("Cyan", false, "Pages: not painted"),
+        ("Black", true, "Pages: 1"),
+    ] {
+        let row = listed.iter().find(|ink| ink.name == name).expect(name);
+        assert_eq!(row.on_page, on_page, "{name}");
+        let said = block(&lines, name);
+        assert!(said.contains(&pages.to_string()), "{name}: {said:#?}");
+    }
+}
+
 /// what the status line says of the display's colors in each
 /// state, and in yellow where they are not the page's. Defects: a profile called applied where nothing
 /// was, another display's state left untold, and a warning at every start.

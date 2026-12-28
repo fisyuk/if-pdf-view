@@ -471,7 +471,7 @@ pub(crate) fn everything() -> Pages {
 /// The pages of which the layer inks may lack something: all, without the list or
 /// past a limit; the unread ones; those whose run with every layer shown failed; and those with a
 /// JPEG 2000 image, which the engine leaves out where it cannot read the color of its data.
-pub(crate) fn unknown(data: &info::Data, notes: &[info::Note]) -> Pages {
+fn unknown(data: &info::Data, notes: &[info::Note]) -> Pages {
     let limited = notes.iter().any(|note| note.code == LIMIT);
     let (false, Some(_), Some(features)) = (limited, &data.layer_inks, features_shown(data)) else {
         return everything();
@@ -753,6 +753,7 @@ mod tests {
 
         let report = info.report.as_ref().expect("the report");
         assert_eq!(report.data.layer_inks, None, "only the layers read it");
+        assert_eq!(report.data.ink_values, None, "only the inks read it");
         let mut data = report.data.clone();
         let set = |layers: &[usize], inks: &[(&str, u32)]| info::LayerInks {
             layers: layers.to_vec(),

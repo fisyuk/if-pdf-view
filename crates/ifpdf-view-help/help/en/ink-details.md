@@ -23,4 +23,4 @@ The {panel:view.ink.details} drawer tells what the file says about each ink: its
 - **Definitions** appears only where the file's definitions of an ink differ, two on one page included. An ink's part in a DeviceN mix counts only where it gives the ink a noticeably different color.
 - When the file defines one ink in different ways, the line says the values differ and none is applied.
 - Screening set by objects is not read yet: such a page says **other objects: not set**.
-- A process ink (Cyan, Magenta, Yellow, Black) shows its pages like a spot ink; one that no page marks has no such line.
+- **Pages** names the pages where the ink gets more than 0 %, or where View cannot tell that it gets nothing; hidden layers and the registration color do not count. A process ink (Cyan, Magenta, Yellow, Black) shows its pages like a spot ink. Where no page gives an ink anything, the line says **not painted** or is not there.

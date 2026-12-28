@@ -666,7 +666,13 @@ impl InkFacts<'_> {
             ));
         }
         screen_lines(self.info.screens().labels(self.at, self.name), lines);
-        let painted = match &data.painted {
+        // By the facts of the ink's row; `All`, which has none, by the paintings.
+        let mut inks = self.info.document_inks.iter();
+        let painted = match inks.find(|ink| ink.name == self.name) {
+            Some(ink) => Some(&ink.visible),
+            None => data.painted.as_ref(),
+        };
+        let painted = match painted {
             Some(painted) if !painted.is_empty() => units::page_numbers(painted),
             _ => key("info-not-painted"),
         };
