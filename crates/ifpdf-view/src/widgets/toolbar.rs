@@ -248,18 +248,31 @@ pub(crate) struct Toolbar {
     /// The hairlines of the last layout, and its step.
     lines: Vec<f64>,
     step: u8,
+    /// What it is called for a screen reader.
+    name: String,
 }
 
 impl Toolbar {
     /// A toolbar of the zoom field alone, the page field without a place.
-    pub(crate) fn new(zoom: NewWidget<ZoomField>, page: NewWidget<ZoomField>) -> Toolbar {
+    pub(crate) fn new(
+        zoom: NewWidget<ZoomField>,
+        page: NewWidget<ZoomField>,
+        name: String,
+    ) -> Toolbar {
         Toolbar {
             zoom: zoom.to_pod(),
             page: page.to_pod(),
             items: vec![Item::zoom(ZOOM_FIELD)],
             lines: Vec::new(),
             step: 0,
+            name,
         }
+    }
+
+    /// It is called `name` now.
+    pub(crate) fn set_name(this: &mut WidgetMut<'_, Self>, name: String) {
+        this.widget.name = name;
+        this.ctx.request_accessibility_update();
     }
 
     /// Replaces all but the zoom field and the page field, which keep their edits and their focus.
@@ -414,10 +427,12 @@ impl Widget for Toolbar {
     }
 
     fn accessibility_role(&self) -> Role {
-        Role::GenericContainer
+        Role::Toolbar
     }
 
-    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        strip::tell(node, &self.name, Axis::Horizontal);
+    }
 
     fn children_ids(&self) -> ChildrenIds {
         let id = |item: &Item| match &item.what {

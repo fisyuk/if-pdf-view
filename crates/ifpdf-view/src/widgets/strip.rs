@@ -4,7 +4,7 @@
 //! [`step`] alone.
 
 use ifpdf_view_commands::Mods;
-use masonry::accesskit::{Node, Role};
+use masonry::accesskit::{Node, Orientation, Role};
 use masonry::core::keyboard::{Key, NamedKey};
 use masonry::core::{
     AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx,
@@ -20,8 +20,9 @@ use super::icon::Keys;
 use crate::keys::mods;
 
 /// How each of a strip's icon buttons takes the keys, by whether it is enabled: Tab stops at the one
-/// at `current`, else at the first enabled one.
+/// at `current`, else, and where `current` is none of them, at the first enabled one.
 pub(crate) fn keys(enabled: &[bool], current: Option<usize>) -> Vec<Keys> {
+    let current = current.filter(|at| *at < enabled.len());
     let stop = current.or_else(|| enabled.iter().position(|on| *on));
     let keys = |at: usize| match Some(at) == stop {
         true => Keys::Stop,
@@ -80,15 +81,46 @@ pub(crate) struct Strip {
     axis: Axis,
     /// The enabled buttons, in their order.
     stops: Vec<WidgetId>,
+    /// What it is called for a screen reader, and whether its buttons are one choice.
+    name: String,
+    choice: bool,
+}
+
+/// Names a node that is around a strip's buttons and tells it which arrows go over them.
+pub(crate) fn tell(node: &mut Node, name: &str, axis: Axis) {
+    node.set_label(name);
+    node.set_orientation(match axis {
+        Axis::Horizontal => Orientation::Horizontal,
+        Axis::Vertical => Orientation::Vertical,
+    });
 }
 
 impl Strip {
-    pub(crate) fn new(line: NewWidget<Flex>, axis: Axis, stops: Vec<WidgetId>) -> Strip {
+    pub(crate) fn new(
+        line: NewWidget<Flex>,
+        axis: Axis,
+        stops: Vec<WidgetId>,
+        name: String,
+    ) -> Strip {
         Strip {
             line: line.to_pod(),
             axis,
             stops,
+            name,
+            choice: false,
         }
+    }
+
+    /// Its buttons are one choice, not a toolbar.
+    pub(crate) fn of_a_choice(mut self) -> Strip {
+        self.choice = true;
+        self
+    }
+
+    /// It is called `name` now.
+    pub(crate) fn set_name(this: &mut WidgetMut<'_, Strip>, name: String) {
+        this.widget.name = name;
+        this.ctx.request_accessibility_update();
     }
 
     /// Its line has other buttons now.
@@ -134,10 +166,15 @@ impl Widget for Strip {
     fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
 
     fn accessibility_role(&self) -> Role {
-        Role::GenericContainer
+        match self.choice {
+            true => Role::RadioGroup,
+            false => Role::Toolbar,
+        }
     }
 
-    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        tell(node, &self.name, self.axis);
+    }
 
     fn children_ids(&self) -> ChildrenIds {
         ChildrenIds::from_slice(&[self.line.id()])

@@ -18,15 +18,15 @@ use ifpdf_view_commands::{
     Language, Offer, Platform, Registrar, Session, Shortcuts, TextKey, Texts,
 };
 use ifpdf_view_help::{Block, Context, Help, Page, START, Span as Run};
-use masonry::accesskit::{self, Node, NodeId, Role};
+use masonry::accesskit::{Action, AriaCurrent, Node, Role};
 use masonry::app::RenderRoot;
 use masonry::core::keyboard::{Key, KeyState, NamedKey};
 use masonry::core::{
-    AccessCtx, BrushIndex, ChildrenIds, CursorIcon, ErasedAction, EventCtx, KeyboardEvent,
-    LayoutCtx, MeasureCtx, Modifiers, NewWidget, PaintCtx, PointerButton, PointerButtonEvent,
-    PointerEvent, PointerState, PointerUpdate, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx,
-    StyleProperty, StyleSet, Update, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod, WidgetTag,
-    render_text,
+    AccessCtx, AccessEvent, AllowRawMut, BrushIndex, ChildrenIds, CursorIcon, ErasedAction,
+    EventCtx, KeyboardEvent, LayoutCtx, MeasureCtx, Modifiers, NewWidget, PaintCtx, PointerButton,
+    PointerButtonEvent, PointerEvent, PointerState, PointerUpdate, PropertiesMut, PropertiesRef,
+    QueryCtx, RegisterCtx, StyleProperty, StyleSet, TextEvent, Update, UpdateCtx, Widget, WidgetId,
+    WidgetMut, WidgetPod, WidgetTag, render_text,
 };
 use masonry::dpi::LogicalPosition;
 use masonry::imaging::Painter;
@@ -38,7 +38,7 @@ use masonry::parley::{
 };
 use masonry::peniko::{Brush, Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use masonry::properties::{ContentColor, Padding};
-use masonry::theme::{self, TEXT_COLOR};
+use masonry::theme::{self, FOCUS_COLOR, TEXT_COLOR};
 use masonry::widgets::{Button, ButtonPress, Label, TextAction};
 use masonry::{TextAlign, TextAlignOptions};
 use tracing::{Span, trace_span};
@@ -46,6 +46,7 @@ use tracing::{Span, trace_span};
 use crate::about_window::Link;
 use crate::callout::{Detail, Place as Beside, places_always, tenth};
 use crate::content::SECONDARY;
+use crate::frame::Focus;
 use crate::help_pictures::{Asked, Cache, Runner, diagram_scale};
 use crate::help_select::{self, Measure, Selection, Spot, Taken, Words};
 use crate::scene::Picture;
@@ -54,6 +55,7 @@ use crate::view::Tree;
 use crate::widgets::icon::{CURRENT, IconButton, Pressed};
 use crate::widgets::scroll::{PULL, PULL_MORE, PULL_STEP, ROOM, Scroll};
 use crate::widgets::sortable::THRESHOLD;
+use crate::widgets::strip;
 use crate::widgets::text_edit::{TextBox, TextEdit};
 use crate::widgets::tip::Side;
 
@@ -317,6 +319,21 @@ struct Laid {
     links: Vec<(Range<usize>, String)>,
 }
 
+impl Laid {
+    /// Where in the sheet these bytes of it stand, a box a line.
+    fn boxes(&self, bytes: &Range<usize>) -> Vec<Rect> {
+        let end = |byte, side| Cursor::from_byte_index(&self.layout, byte, side);
+        let start = end(bytes.start, Affinity::Downstream);
+        let end = end(bytes.end, Affinity::Upstream);
+        let mut boxes = Vec::new();
+        Bounds::new(start, end).geometry_with(&self.layout, |line, _| {
+            let line = Rect::new(line.x0, line.y0, line.x1, line.y1);
+            boxes.push(line + self.at.to_vec2());
+        });
+        boxes
+    }
+}
+
 /// A sheet laid out at a width.
 #[derive(Default)]
 struct Sheet_ {
@@ -490,6 +507,205 @@ struct Held {
     dragged: bool,
 }
 
+/// What of a sheet the keys and a screen reader come to one by one.
+#[derive(Clone, PartialEq)]
+enum What {
+    Link {
+        page: String,
+        words: String,
+        /// Whether Tab stops at it: at each link of the page, at one line of the contents.
+        stop: bool,
+        /// In the contents, whether its page is the one shown; none in the page.
+        shown: Option<bool>,
+    },
+    Picture {
+        scene: String,
+        alt: String,
+    },
+}
+
+/// The links and the pictures of `items`, in their order, each with its number among its kind: the
+/// links of the contents, their lines, where `shown` is the page shown.
+fn parts(items: &[Item], shown: Option<&str>) -> Vec<(usize, What)> {
+    let mut parts = Vec::new();
+    let (mut links, mut pictures) = (0, 0);
+    for item in items {
+        let texts = match item {
+            Item::Text { runs, .. } => std::slice::from_ref(runs),
+            Item::Row { cells, .. } => cells,
+            Item::Picture { scene, alt, .. } => {
+                if let Some(alt) = alt.clone() {
+                    let scene = scene.clone();
+                    parts.push((pictures, What::Picture { scene, alt }));
+                }
+                pictures += 1;
+                continue;
+            }
+        };
+        for run in texts.iter().flatten() {
+            let Some(page) = &run.link else { continue };
+            let link = What::Link {
+                page: page.clone(),
+                words: run.text.clone(),
+                stop: true,
+                shown: shown.map(|shown| shown == page),
+            };
+            parts.push((links, link));
+            links += 1;
+        }
+    }
+    if shown.is_some() {
+        let on = |what: &What| {
+            matches!(
+                what,
+                What::Link {
+                    shown: Some(true),
+                    ..
+                }
+            )
+        };
+        let at = parts.iter().position(|(_, what)| on(what)).unwrap_or(0);
+        for (n, (_, what)) in parts.iter_mut().enumerate() {
+            if let What::Link { stop, .. } = what {
+                *stop = n == at;
+            }
+        }
+    }
+    parts
+}
+
+/// How far the line around a focused link stands from its words' sides.
+const AROUND: f64 = 2.0;
+
+/// A link or a picture of a sheet, over it, where the keys and a screen reader find it. It
+/// paints the line around a link with the focus alone, and takes no pointer: presses are the sheet's.
+struct Part {
+    what: What,
+    /// A link's words, a box a line, from its own corner.
+    boxes: Vec<Rect>,
+}
+
+impl Part {
+    /// Its link opened. Another page takes the links of this one away in [`Sheet::set`], the focus
+    /// with them: the keys are the new page's.
+    fn open(&self, ctx: &mut EventCtx<'_>) {
+        if let What::Link { page, .. } = &self.what {
+            ctx.submit_action::<Open>(Open(page.clone()));
+        }
+    }
+}
+
+impl AllowRawMut for Part {}
+
+impl Widget for Part {
+    type Action = Open;
+
+    fn accepts_pointer_interaction(&self) -> bool {
+        false
+    }
+
+    fn accepts_focus(&self) -> bool {
+        matches!(self.what, What::Link { stop: true, .. })
+    }
+
+    /// Enter opens at its release, as a button acts.
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        if let TextEvent::Keyboard(key) = event
+            && key.key == Key::Named(NamedKey::Enter)
+            && key.modifiers.is_empty()
+        {
+            if key.state.is_up() {
+                self.open(ctx);
+            }
+            ctx.set_handled();
+        }
+    }
+
+    fn on_access_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _: &mut PropertiesMut<'_>,
+        event: &AccessEvent,
+    ) {
+        if event.action == Action::Click {
+            self.open(ctx);
+            ctx.set_handled();
+        }
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _: &mut PropertiesMut<'_>, event: &Update) {
+        if let Update::FocusChanged(_) = event {
+            ctx.request_paint_only();
+        }
+    }
+
+    fn register_children(&mut self, _: &mut RegisterCtx<'_>) {}
+
+    fn measure(
+        &mut self,
+        _: &mut MeasureCtx<'_>,
+        _: &PropertiesRef<'_>,
+        _: Axis,
+        _: LenReq,
+        _: Option<Length>,
+    ) -> Length {
+        Length::ZERO
+    }
+
+    fn layout(&mut self, _: &mut LayoutCtx<'_>, _: &PropertiesRef<'_>, _: Size) {}
+
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, painter: &mut Painter<'_>) {
+        if ctx.is_focus_target() {
+            for line in &self.boxes {
+                let edge = line.inset(-0.5).to_rounded_rect(3.0);
+                painter.stroke(edge, &Stroke::new(1.0), FOCUS_COLOR).draw();
+            }
+        }
+    }
+
+    fn accessibility_role(&self) -> Role {
+        match self.what {
+            What::Link { .. } => Role::Link,
+            What::Picture { .. } => Role::Image,
+        }
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        match &self.what {
+            What::Link { words, shown, .. } => {
+                node.set_label(words.clone());
+                node.add_action(Action::Click);
+                // The toolkit offers it at a stop of Tab alone.
+                node.add_action(Action::Focus);
+                if *shown == Some(true) {
+                    node.set_aria_current(AriaCurrent::Page);
+                }
+            }
+            What::Picture { alt, .. } => node.set_label(alt.clone()),
+        }
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::new()
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("HelpPart", id = id.trace())
+    }
+}
+
+/// A part of a sheet: what it is, its number among its kind, its widget.
+struct Stood {
+    what: What,
+    nth: usize,
+    pod: WidgetPod<Part>,
+}
+
 /// A column of texts, table rows and pictures, its links pressed by the pointer; the page and the
 /// contents are each one, in a scroll. The page's words are selected too.
 pub(crate) struct Sheet {
@@ -498,9 +714,11 @@ pub(crate) struct Sheet {
     texts: Vec<Words>,
     /// What is selected of them: empty after a mere press, none before one on this page.
     selection: Option<Selection>,
-    /// The scene and the accessibility node of every picture, in the items' order. Beside the
-    /// items, which are built anew at each show: a node that changes loses a screen reader's place.
-    pictures: Vec<(String, NodeId)>,
+    /// Its links and pictures, in the items' order. Beside the items, which are built anew at each
+    /// show: a widget that changes loses the focus and a screen reader's place.
+    parts: Vec<Stood>,
+    /// The page shown when they were made.
+    page: String,
     /// What a screen reader names it, and its whole text.
     name: String,
     role: Role,
@@ -531,7 +749,8 @@ impl Sheet {
             items: Vec::new(),
             texts: Vec::new(),
             selection: None,
-            pictures: Vec::new(),
+            parts: Vec::new(),
+            page: String::new(),
             name,
             role,
             line: (role == Role::Document).then_some(PAGE_LINE),
@@ -609,26 +828,88 @@ impl Sheet {
         asked
     }
 
-    fn set(this: &mut WidgetMut<'_, Sheet>, items: Vec<Item>, name: String, size: f64) {
-        let mut before = std::mem::take(&mut this.widget.pictures);
-        this.widget.pictures = (items.iter())
-            .filter_map(|item| match item {
-                Item::Picture { scene, .. } => Some(scene),
-                _ => None,
-            })
-            .map(|scene| {
-                // The first one left of the scene: its n-th picture keeps the n-th's node.
-                let kept = before.iter().position(|(of, _)| of == scene);
-                let id = kept.map_or_else(AccessCtx::next_node_id, |k| before.remove(k).1);
-                (scene.clone(), id)
-            })
-            .collect();
+    /// Shows `items`, `page` the page shown. What the focus is to go to, which only its caller can
+    /// give: the line made anew of the page whose line had it, in the contents.
+    fn set(
+        this: &mut WidgetMut<'_, Sheet>,
+        items: Vec<Item>,
+        name: String,
+        size: f64,
+        page: &str,
+    ) -> Option<WidgetId> {
+        let contents = this.widget.role == Role::Navigation;
+        let wanted = parts(&items, contents.then_some(page));
+        let links = |what: &&What| matches!(what, What::Link { .. });
+        let same = this.widget.page == page
+            && (this
+                .widget
+                .parts
+                .iter()
+                .map(|part| &part.what)
+                .filter(links))
+            .eq(wanted.iter().map(|(_, what)| what).filter(links));
+        let mut before = std::mem::take(&mut this.widget.parts);
+        let mut focused = None;
+        for part in &mut before {
+            if let What::Link { page, .. } = &part.what
+                && this.ctx.get_mut(&mut part.pod).ctx.is_focus_target()
+            {
+                focused = Some(page.clone());
+            }
+        }
+        let mut goes_to = None;
+        for (nth, what) in wanted {
+            // The links are the same all together or none; of a scene, its n-th picture keeps the
+            // n-th's widget.
+            let kept = before.iter().position(|part| match (&part.what, &what) {
+                (What::Link { .. }, What::Link { .. }) => same,
+                (What::Picture { scene, .. }, What::Picture { scene: of, .. }) => scene == of,
+                _ => false,
+            });
+            let part = match kept.map(|at| before.remove(at)) {
+                Some(mut part) => {
+                    if part.what != what {
+                        let mut own = this.ctx.get_mut(&mut part.pod);
+                        own.widget.what = what.clone();
+                        own.ctx.request_accessibility_update();
+                    }
+                    Stood { what, nth, ..part }
+                }
+                None => {
+                    let part = Part {
+                        what: what.clone(),
+                        boxes: Vec::new(),
+                    };
+                    let pod = NewWidget::new(part).to_pod();
+                    if let What::Link { page, .. } = &what
+                        && contents
+                        && focused.as_ref() == Some(page)
+                    {
+                        goes_to = Some(pod.id());
+                    }
+                    Stood { what, nth, pod }
+                }
+            };
+            this.widget.parts.push(part);
+        }
+        for part in before {
+            this.ctx.remove_child(part.pod);
+        }
+        this.ctx.children_changed();
+        this.widget.page = page.to_string();
         this.widget.hold(items);
         this.widget.name = name;
         this.widget.size = size;
         this.ctx.request_layout();
         this.ctx.request_render();
         this.ctx.request_accessibility_update();
+        goes_to
+    }
+
+    /// The widgets of its links, in their order.
+    fn links(&self) -> impl Iterator<Item = WidgetId> {
+        let links = |part: &&Stood| matches!(part.what, What::Link { .. });
+        self.parts.iter().filter(links).map(|part| part.pod.id())
     }
 
     /// The sheet laid out at `width`, once per width, content and size.
@@ -1029,13 +1310,7 @@ impl Sheet {
                     boxes.push(Rect::from_origin_size(text.at, size));
                 }
                 Of::Words { item, cell } if (item, cell) == (next.item, next.cell) => {
-                    let end = |byte, side| Cursor::from_byte_index(&text.layout, byte, side);
-                    let start = end(next.bytes.start, Affinity::Downstream);
-                    let end = end(next.bytes.end, Affinity::Upstream);
-                    Bounds::new(start, end).geometry_with(&text.layout, |line, _| {
-                        let line = Rect::new(line.x0, line.y0, line.x1, line.y1);
-                        boxes.push(line + text.at.to_vec2());
-                    });
+                    boxes.extend(text.boxes(&next.bytes));
                     taken.next();
                 }
                 _ => {}
@@ -1220,6 +1495,18 @@ impl Widget for Sheet {
         }
     }
 
+    /// Up and Down go over the lines of the contents, one stop of Tab.
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        if self.role == Role::Navigation {
+            strip::step(ctx, event, Axis::Vertical, &Vec::from_iter(self.links()));
+        }
+    }
+
     fn on_anim_frame(
         &mut self,
         ctx: &mut UpdateCtx<'_>,
@@ -1272,7 +1559,11 @@ impl Widget for Sheet {
         }
     }
 
-    fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        for part in &mut self.parts {
+            ctx.register_child(&mut part.pod);
+        }
+    }
 
     fn measure(
         &mut self,
@@ -1298,6 +1589,30 @@ impl Widget for Sheet {
         let (font, layout) = ctx.text_contexts();
         self.lay(font, layout, size.width);
         self.tall = size.height;
+        let Some(laid) = &self.laid else {
+            return;
+        };
+        let links = laid.texts.iter().flat_map(|text| {
+            let links = text.links.iter();
+            links.map(|(bytes, _)| text.boxes(bytes))
+        });
+        let links = Vec::from_iter(links);
+        for part in &mut self.parts {
+            let boxes = match part.what {
+                What::Link { .. } => {
+                    let lines = links.get(part.nth).into_iter().flatten();
+                    lines.map(|line| line.inflate(AROUND, 0.0)).collect()
+                }
+                What::Picture { .. } => Vec::from_iter(laid.pictures.get(part.nth).copied()),
+            };
+            let place = boxes.iter().copied().reduce(|a, b| a.union(b));
+            let place = place.unwrap_or(Rect::ZERO);
+            let (own, _) = ctx.get_raw_mut(&mut part.pod);
+            let inside = boxes.iter().map(|line| *line - place.origin().to_vec2());
+            own.boxes = inside.collect();
+            ctx.run_layout(&mut part.pod, place.size());
+            ctx.place_child(&mut part.pod, place.origin());
+        }
     }
 
     fn paint(
@@ -1339,8 +1654,12 @@ impl Widget for Sheet {
         self.role
     }
 
-    fn accessibility(&mut self, ctx: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
         node.set_label(self.name.clone());
+        if self.role == Role::Navigation {
+            // Its lines say themselves.
+            return;
+        }
         let text: Vec<String> = (self.items.iter())
             .filter_map(|item| match item {
                 Item::Text { runs, .. } => Some(ifpdf_view_help::spans_text(runs)),
@@ -1354,25 +1673,10 @@ impl Widget for Sheet {
             })
             .collect();
         node.set_description(text.join("\n"));
-        let alts = self.items.iter().filter_map(|item| match item {
-            Item::Picture { alt, .. } => Some(alt),
-            _ => None,
-        });
-        let places = self.laid.iter().flat_map(|laid| &laid.pictures);
-        for ((alt, (_, id)), place) in alts.zip(&self.pictures).zip(places) {
-            let Some(alt) = alt else {
-                continue;
-            };
-            let mut picture = Node::new(Role::Image);
-            picture.set_label(alt.clone());
-            picture.set_bounds(accesskit::Rect::new(place.x0, place.y0, place.x1, place.y1));
-            node.push_child(*id);
-            ctx.tree_update().nodes.push((*id, picture));
-        }
     }
 
     fn children_ids(&self) -> ChildrenIds {
-        ChildrenIds::new()
+        self.parts.iter().map(|part| part.pod.id()).collect()
     }
 
     fn make_trace_span(&self, id: WidgetId) -> Span {
@@ -1636,11 +1940,13 @@ pub(crate) fn root(
 ) -> (NewWidget<HelpRoot>, State) {
     // One line in the buttons' size, its padding the zoom field's kind: with the defaults its text
     // stood cut at the field's bottom.
+    let find = text(texts, &language, "help-search");
     let area = TextEdit::new("")
+        .named(&find)
         .with_word_wrap(false)
         .with_style(StyleProperty::FontSize(TEXT_SIZE));
     let search = TextBox::new(NewWidget::new(area))
-        .with_placeholder(text(texts, &language, "help-search"))
+        .with_placeholder(find)
         .with_clip(true);
     let search = search.padded(Padding {
         top: 5.0.px(),
@@ -1748,7 +2054,7 @@ fn take_size(state: &mut State, session: &Session) -> bool {
 /// The window opened at `reference` (a page id or `tool:`, `panel:`, `check:`, `cmd:`, `tab:`) by
 /// what the program offers now, its display at `scale`: the page shown, the one before kept behind.
 pub(crate) fn go(
-    tree: &mut impl Tree,
+    tree: &mut (impl Tree + Focus),
     state: &mut State,
     session: &Session,
     registrar: &Registrar,
@@ -1764,7 +2070,7 @@ pub(crate) fn go(
 
 /// The page of `reference` shown by the offer kept, the one before kept behind.
 fn open(
-    tree: &mut impl Tree,
+    tree: &mut (impl Tree + Focus),
     state: &mut State,
     registrar: &Registrar,
     texts: &Texts,
@@ -1822,7 +2128,7 @@ fn read_on(
 /// window's language. `opened`: a page opened or the language switched, its pictures asked anew.
 /// At another size of the text the reader's place in the page and in the contents stays.
 fn show(
-    tree: &mut impl Tree,
+    tree: &mut (impl Tree + Focus),
     state: &mut State,
     registrar: &Registrar,
     texts: &Texts,
@@ -1872,13 +2178,19 @@ fn show(
             root.ctx.request_render();
         });
     }
-    tree.edit(PAGE, |mut sheet| Sheet::set(&mut sheet, items, name, size));
+    let page = &state.page;
+    tree.edit(PAGE, |mut sheet| {
+        Sheet::set(&mut sheet, items, name, size, page)
+    });
     if opened {
         tree.edit(PAGE_SCROLL, |mut scroll| Scroll::to_top(&mut scroll));
     }
-    tree.edit(CONTENTS_SHEET, |mut sheet| {
-        Sheet::set(&mut sheet, contents, String::new(), size)
+    let line = tree.edit(CONTENTS_SHEET, |mut sheet| {
+        Sheet::set(&mut sheet, contents, String::new(), size, page)
     });
+    if let Some(line) = line {
+        tree.focus(line);
+    }
     let [page, contents] = places;
     read_on(tree, PAGE, PAGE_SCROLL, page);
     read_on(tree, CONTENTS_SHEET, CONTENTS_SCROLL, contents);
@@ -1918,7 +2230,9 @@ fn show(
         });
     }
     tree.edit(SEARCH_FIELD, |mut input| {
-        TextBox::set_placeholder(&mut input, text(texts, &language, "help-search"));
+        let find = text(texts, &language, "help-search");
+        TextEdit::set_name(&mut TextBox::text_mut(&mut input), &find);
+        TextBox::set_placeholder(&mut input, find);
     });
 }
 
@@ -2122,7 +2436,7 @@ pub(crate) fn fronted(state: &mut State, now: Instant) {
 /// The pictures drawn since the last round shown and kept, the page shown again where the program
 /// offers another than before or has another size of the text; the repaint asked once due.
 pub(crate) fn refresh(
-    tree: &mut impl Tree,
+    tree: &mut (impl Tree + Focus),
     state: &mut State,
     session: &Session,
     registrar: &Registrar,
@@ -2220,15 +2534,22 @@ fn scrolls(event: &KeyboardEvent, page: f64) -> Option<f64> {
     }
 }
 
-/// The page scrolled by a key no widget took, unless the contents have the focus or a text field
-/// has; Space is also the button's that has it. Whether the key is one that scrolls.
+/// The page scrolled by a key no widget took, one of its links with the focus too, unless the contents
+/// have it, whose scroll it is then at the end too, or a text field has; Space is also the button's that
+/// has it. Whether the key is one that scrolls.
 fn scroll(root: &mut RenderRoot, event: &KeyboardEvent) -> bool {
     let own =
         |tag: WidgetTag<Scroll<Sheet>>| (root.get_widget_with_tag(tag)).map(|scroll| scroll.id());
     let focused = root.focused_widget();
     let space = matches!(event.key, Key::Character(_));
-    let page = focused.is_none() || focused == own(PAGE_SCROLL);
-    if (space && !page) || focused.is_some_and(|id| own(CONTENTS_SCROLL) == Some(id)) {
+    let on_link = |tag: WidgetTag<Sheet>| {
+        let sheet = root.get_widget_with_tag(tag);
+        sheet.is_some_and(|sheet| sheet.inner().links().any(|link| focused == Some(link)))
+    };
+    let page = focused.is_none() || focused == own(PAGE_SCROLL) || on_link(PAGE);
+    let contents =
+        focused.is_some_and(|id| own(CONTENTS_SCROLL) == Some(id)) || on_link(CONTENTS_SHEET);
+    if (space && !page) || contents {
         return false;
     }
     root.edit_widget_with_tag(PAGE_SCROLL, |mut page| {
@@ -2273,7 +2594,7 @@ pub(crate) fn key(root: &mut RenderRoot, event: &KeyboardEvent) -> Option<Own> {
 /// A press or a typed key of the window's own: back, forward, `EN | RU`, a link, the search; the
 /// command a button of the text's size asks for.
 pub(crate) fn act(
-    tree: &mut impl Tree,
+    tree: &mut (impl Tree + Focus),
     state: &mut State,
     registrar: &Registrar,
     texts: &Texts,
@@ -2336,11 +2657,11 @@ mod tests {
         Button, HELP_TEXT_SIZE, Invocation, Language, Offer, Platform, Registrar, ViewExtension,
     };
     use ifpdf_view_help::{Help, Span as Run};
-    use masonry::accesskit::{Role, TreeId};
+    use masonry::accesskit::{Action, ActionRequest, AriaCurrent, Node, Role, TreeId};
     use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
     use masonry::core::{
         BrushIndex, ErasedAction, FromDynWidget, KeyboardEvent, Modifiers, NewWidget,
-        PointerButton, TextEvent, Widget, WidgetMut, WidgetTag,
+        PointerButton, TextEvent, Widget, WidgetId, WidgetMut, WidgetTag,
     };
     use masonry::kurbo::{Point, Rect, Size, Vec2};
     use masonry::parley::{Affinity, Cursor, Layout, Selection};
@@ -2360,7 +2681,7 @@ mod tests {
     use crate::scene::Picture;
     use crate::settings_window::WINDOW;
     use crate::shell::Shell;
-    use crate::testing::{down_at, press_at, up_at};
+    use crate::testing::{down_at, nodes_of, press_at, reader, texts_named, up_at};
     use crate::view::tests::Stub;
     use crate::widgets::icon::{IconButton, Pressed};
     use crate::widgets::scroll::Scroll;
@@ -2372,6 +2693,18 @@ mod tests {
             f: impl FnOnce(WidgetMut<'_, W>) -> R,
         ) -> R {
             self.edit_widget(tag, f)
+        }
+    }
+
+    impl crate::frame::Focus for TestHarness<HelpRoot> {
+        fn focus(&mut self, id: WidgetId) -> bool {
+            self.render_root().focus(id)
+        }
+
+        fn open_list(&mut self, _: WidgetId) {}
+
+        fn show_widget(&mut self, id: WidgetId) {
+            self.render_root().show_widget(id);
         }
     }
 
@@ -2969,11 +3302,15 @@ mod tests {
             .map(|(id, key)| Some(format!("{} ({key})", title(id))))
         };
         assert_eq!(names(&mut harness), of("en"));
+        let search =
+            |language: &str| [text(shell.texts(), &Language::new(language), "help-search")];
+        assert_eq!(texts_named(&mut harness), search("en"));
         let russian: ErasedAction = Box::new(ButtonPress { button: None });
         let button = (state.buttons[3], &russian);
         let (registrar, texts) = (shell.registrar(), shell.texts());
         act(&mut harness, &mut state, registrar, texts, button);
         assert_eq!(names(&mut harness), of("ru"));
+        assert_eq!(texts_named(&mut harness), search("ru"));
     }
 
     /// a page's picture is one image under the sheet, named by
@@ -3008,8 +3345,8 @@ mod tests {
             let tree = harness.access_tree().state();
             let sheet = tree.node_by_tree_local_id(sheet.into(), TreeId::ROOT);
             let images: Vec<_> = (sheet.expect("the sheet's node").children())
+                .filter(|node| node.role() == Role::Image)
                 .map(|node| {
-                    assert_eq!(node.role(), Role::Image);
                     let bounds = node.raw_bounds().expect("its place");
                     (node.id(), node.label(), bounds.size())
                 })
@@ -3230,7 +3567,7 @@ mod tests {
         assert_eq!(top(&mut first), scrolled, "the page stands where it stood");
         let mark = vec![Item::text(vec![Run::plain("a mark")], TEXT_SIZE, 0.0)];
         first.0.edit_widget(PAGE, |mut sheet| {
-            Sheet::set(&mut sheet, mark, String::new(), 1.0);
+            Sheet::set(&mut sheet, mark, String::new(), 1.0, "start");
         });
         round(&shell, &mut first);
         assert_eq!(said(&mut first.0), ["a mark"], "nothing built anew");
@@ -3432,7 +3769,7 @@ mod tests {
         // A later press of a series whose first opened another page finds no selection there.
         harness.edit_root_widget(|mut sheet| {
             let link = Item::text(vec![Run::link("Another page", "another")], TEXT_SIZE, 0.0);
-            Sheet::set(&mut sheet, vec![link], String::new(), 1.0);
+            Sheet::set(&mut sheet, vec![link], String::new(), 1.0, "another");
         });
         let link = upper.center();
         for count in [2, 4] {
@@ -3606,27 +3943,154 @@ mod tests {
         assert_eq!(press(&mut harness, a, primary, false), Some(None));
     }
 
+    /// The page's offset after `key`, given as the driver gives it: to the widgets, then to the
+    /// window, what Tab or an arrow reached brought into view.
+    fn typed(harness: &mut TestHarness<HelpRoot>, name: &Logical, modifiers: Modifiers) -> f64 {
+        for state in [KeyState::Down, KeyState::Up] {
+            let event = KeyboardEvent {
+                state,
+                key: name.clone(),
+                modifiers,
+                ..KeyboardEvent::default()
+            };
+            let before = harness.focused_widget_id();
+            let handled = harness.process_text_event(TextEvent::Keyboard(event.clone()));
+            if !handled.is_handled() {
+                let _ = key(harness.render_root(), &event);
+            }
+            if crate::frame::moves_focus(&event) {
+                crate::frame::follow(harness.render_root(), before, None);
+            }
+        }
+        harness.edit_widget(PAGE_SCROLL, |scroll| scroll.widget.offset())
+    }
+
+    /// Tab stops at the links of the page and Enter opens them, the focus kept while
+    /// a picture draws and the page scrolled by its keys; the contents are one stop, their lines gone
+    /// over by the arrows, and their keys never scroll the page. A press on a link takes no focus.
+    #[test]
+    fn links_by_the_keys() {
+        let page = |title: &str, link: &str| {
+            let list = "- A line.\n".repeat(20);
+            format!(
+                "---\ncovers: tool:view.{link}\n---\n# {title}\n\nGo to {{page:{link}}}.\n\n\
+                 {{scene:two-callouts}}\n\n{list}\nThen to {{page:three}}.\n"
+            )
+        };
+        let [one, two, three] = [("One", "two"), ("Two", "one"), ("Three", "one")]
+            .map(|(title, link)| page(title, link));
+        let scene = include_bytes!("../tests/fixtures/help/scenes/two-callouts.txt");
+        let files: [(&str, &[u8]); 5] = [
+            ("contents.txt", b"one\n  two\nthree\n"),
+            ("en/one.md", one.as_bytes()),
+            ("en/two.md", two.as_bytes()),
+            ("en/three.md", three.as_bytes()),
+            ("scenes/two-callouts.txt", scene),
+        ];
+        let help = Box::leak(Box::new(Help::new(&files, &[])));
+        let shell = shell();
+        let (registrar, texts, session) = (shell.registrar(), shell.texts(), shell.session());
+        let (mut harness, mut state) = window(&shell, help, (900, 300));
+        let harness = &mut harness;
+        go(harness, &mut state, session, registrar, texts, "one", 1.0);
+        let on = |harness: &mut TestHarness<HelpRoot>, name: NamedKey| {
+            typed(harness, &Logical::Named(name), Modifiers::empty())
+        };
+        let link = |name: &str| (Role::Link, name.to_string());
+        let mut opened = |harness: &mut TestHarness<HelpRoot>| {
+            let (Open(page), id) = harness.pop_action::<Open>().expect("a page opened");
+            let action: ErasedAction = Box::new(Open(page));
+            act(harness, &mut state, registrar, texts, (id, &action));
+            state.page.clone()
+        };
+
+        harness.focus_on(PAGE_SCROLL);
+        on(harness, NamedKey::Tab);
+        assert_eq!(reader(harness), link("Two"));
+        let space = Logical::Character(" ".into());
+        for down in [Logical::Named(NamedKey::PageDown), space.clone()] {
+            assert!(typed(harness, &down, Modifiers::empty()) > 0.0, "{down:?}");
+            assert_eq!(on(harness, NamedKey::Home), 0.0);
+        }
+        assert_eq!(reader(harness), link("Two"), "the keys scroll alone");
+        assert!(
+            on(harness, NamedKey::Tab) > 0.0,
+            "the last link comes into view"
+        );
+        assert_eq!(reader(harness), link("Three"));
+        let (picture, _) = nodes_of(harness, &[Role::Image])[0].clone();
+        let asked = ActionRequest {
+            action: Action::ScrollIntoView,
+            target_tree: TreeId::ROOT,
+            target_node: picture,
+            data: None,
+        };
+        let before = on(harness, NamedKey::End);
+        harness.process_access_event(asked);
+        let after = harness.edit_widget(PAGE_SCROLL, |scroll| scroll.widget.offset());
+        assert!(after < before, "the picture is above: {after}");
+
+        // Enter on a link of the page: the keys are the new page's, whose first link is next.
+        on(harness, NamedKey::Enter);
+        assert_eq!(opened(harness), "three");
+        assert_eq!(harness.focused_widget_id(), None);
+        on(harness, NamedKey::Tab);
+        assert_eq!(reader(harness), link("One"));
+
+        // The contents: the line of the page shown, its neighbors by the arrows, no page scrolled.
+        let current = |harness: &mut TestHarness<HelpRoot>| -> Vec<String> {
+            let links = nodes_of(harness, &[Role::Link]).into_iter();
+            let current = links.filter(|(_, node)| node.aria_current() == Some(AriaCurrent::Page));
+            let name = |(_, node): (_, Node)| node.label().unwrap_or_default().to_string();
+            current.map(name).collect()
+        };
+        assert_eq!(current(harness), ["Three"]);
+        let nodes = nodes_of(harness, &[Role::Navigation]);
+        assert_eq!(nodes[0].1.description(), None, "its lines say themselves");
+        harness.focus_on(CONTENTS_SCROLL);
+        on(harness, NamedKey::Tab);
+        assert_eq!(reader(harness), link("Three"));
+        on(harness, NamedKey::ArrowUp);
+        assert_eq!(reader(harness), link("Two"));
+        for name in [NamedKey::End, NamedKey::End, NamedKey::PageDown] {
+            assert_eq!(on(harness, name), 0.0, "{name:?} is the contents'");
+        }
+        assert_eq!(typed(harness, &space, Modifiers::empty()), 0.0, "Space");
+        on(harness, NamedKey::Enter);
+        assert_eq!(opened(harness), "two");
+        assert_eq!(reader(harness), link("Two"), "the focus stays on the line");
+        assert_eq!(current(harness), ["Two"]);
+        on(harness, NamedKey::Tab);
+        let scroll = harness.get_widget(PAGE_SCROLL).id();
+        assert_eq!(harness.focused_widget_id(), Some(scroll), "one stop");
+
+        // A press on a link opens it, the focus not taken; a picture drawn leaves the focus.
+        on(harness, NamedKey::Tab);
+        assert_eq!(reader(harness), link("One"));
+        let drawn = Shown::drawn(&self::picture(), 100);
+        state.pictures.insert("two-callouts".to_string(), drawn);
+        show(harness, &mut state, registrar, texts, false);
+        assert_eq!(reader(harness), link("One"), "a picture drawn meanwhile");
+        let at = harness.edit_widget(PAGE, |sheet| {
+            let laid = sheet.widget.laid.as_ref().expect("laid out");
+            let link = laid.texts.iter().find(|text| !text.links.is_empty());
+            let link = link.expect("a link");
+            sheet
+                .ctx
+                .to_window(link.boxes(&link.links[0].0)[0].center())
+        });
+        harness.render_root().focus_on(None);
+        harness.mouse_move(at);
+        press_at(harness, at, Button::Primary, false, 1);
+        assert_eq!(harness.focused_widget_id(), None);
+        let page = harness.pop_action::<Open>().map(|(Open(page), _)| page);
+        assert_eq!(page.as_deref(), Some("one"));
+    }
+
     /// with no Tab first the keys scroll the page, after it opens, after one is
     /// chosen, and after a press on it; in the search field they are the field's.
     #[test]
     fn the_keys_scroll_the_page_at_once() {
-        // The page's offset after `key`, given as the driver gives it: to the widgets, then to the
-        // window.
-        fn typed(harness: &mut TestHarness<HelpRoot>, name: &Logical, modifiers: Modifiers) -> f64 {
-            for state in [KeyState::Down, KeyState::Up] {
-                let event = KeyboardEvent {
-                    state,
-                    key: name.clone(),
-                    modifiers,
-                    ..KeyboardEvent::default()
-                };
-                let handled = harness.process_text_event(TextEvent::Keyboard(event.clone()));
-                if !handled.is_handled() {
-                    let _ = key(harness.render_root(), &event);
-                }
-            }
-            harness.edit_widget(PAGE_SCROLL, |scroll| scroll.widget.offset())
-        }
         // Each key moves the page its way, from its start and back there.
         fn scrolls(harness: &mut TestHarness<HelpRoot>, when: &str) {
             let space = Logical::Character(" ".into());

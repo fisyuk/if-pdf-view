@@ -7,7 +7,7 @@
 //! A picked item is the bar's action, [`Picked`].
 
 use ifpdf_view_commands::{Icon, Invocation, Key, Mods, Shortcuts};
-use masonry::accesskit::{Node, Role};
+use masonry::accesskit::{Action, Node, NodeId, Role};
 use masonry::core::{
     AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, MutateCtx, NewWidget, PaintCtx,
     PointerButton, PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx,
@@ -706,6 +706,9 @@ pub(crate) struct Column {
     places: Vec<WidgetPod<Label>>,
     boxes: Vec<Rect>,
     pub(crate) place_hot: Option<usize>,
+    /// The nodes of a field's list for a screen reader ([`Choosable`]), each with its row; none of a
+    /// menu.
+    options: Vec<(usize, WidgetPod<Choosable>)>,
     /// The least widths of the titles and of the notes: those of rows not shown.
     pub(crate) least: [f64; 2],
     /// How far the rows are scrolled up, and the most height shown; with none, all of it.
@@ -723,7 +726,46 @@ impl Column {
     /// A field's list, [`Column::most`] wide at most: a text it cuts shows itself whole under a
     /// resting pointer.
     pub(crate) fn list(rows: &[Row], hot: Option<usize>) -> Column {
-        Column::made(rows, hot, Elided::told)
+        let mut column = Column::made(rows, hot, Elided::told);
+        let mut place = 0;
+        for (at, (row, (title, note))) in rows.iter().zip(&column.labels).enumerate() {
+            let (name, checked, gray) = match row {
+                Row::Run { title, checked, .. } => (title, *checked, false),
+                Row::Gray { title, .. } => (title, None, true),
+                _ => continue,
+            };
+            let option = Choosable {
+                name: name.clone(),
+                checked,
+                gray,
+                place,
+                words: title.iter().chain(note).map(WidgetPod::id).collect(),
+            };
+            column.options.push((at, NewWidget::new(option).to_pod()));
+            place += 1;
+        }
+        column
+    }
+
+    /// The node of a row of a field's list.
+    pub(crate) fn option(&self, row: usize) -> Option<WidgetId> {
+        let option = self.options.iter().find(|(at, _)| *at == row);
+        option.map(|(_, option)| option.id())
+    }
+
+    /// The row the node of this widget tells.
+    pub(crate) fn row_of(&self, option: WidgetId) -> Option<usize> {
+        let of = |(row, pod): &(usize, WidgetPod<Choosable>)| (pod.id() == option).then_some(*row);
+        self.options.iter().find_map(of)
+    }
+
+    /// The nodes that stand right under a field's list, and how many of them are its rows: the words
+    /// of a row are under its own.
+    pub(crate) fn told(&self) -> (Vec<NodeId>, usize) {
+        let options = self.options.iter().map(|(_, option)| option.id());
+        let places = self.places.iter().map(WidgetPod::id);
+        let ids = options.chain(places).map(NodeId::from).collect();
+        (ids, self.options.len())
     }
 
     fn made(rows: &[Row], hot: Option<usize>, text: fn(String) -> Elided) -> Column {
@@ -778,6 +820,7 @@ impl Column {
             places,
             boxes: Vec::new(),
             place_hot: None,
+            options: Vec::new(),
             least: [0.0; 2],
             offset: 0.0,
             view: None,
@@ -831,8 +874,7 @@ impl Column {
             .position(|(row, top)| selectable(row) && y >= *top && y < top + row_height(row))
     }
 
-    /// A row's box, its rows scrolled, for the bench.
-    #[cfg(any(test, feature = "testing"))]
+    /// A row's box, its rows scrolled.
     pub(crate) fn row_rect(&self, row: usize) -> Option<Rect> {
         let (top, kind) = (self.top(row)?, self.rows.get(row)?);
         let at = Point::new(self.origin.x, self.origin.y + top - self.offset);
@@ -972,6 +1014,16 @@ impl Column {
                 ctx.place_child(chord, Point::new(x, y));
             }
         }
+        for at in 0..self.options.len() {
+            let row = self
+                .options
+                .get(at)
+                .and_then(|(row, _)| self.row_rect(*row));
+            if let (Some(over), Some((_, option))) = (row, self.options.get_mut(at)) {
+                ctx.run_layout(option, over.size());
+                ctx.place_child(option, over.origin());
+            }
+        }
     }
 
     pub(crate) fn register(&mut self, ctx: &mut RegisterCtx<'_>) {
@@ -986,6 +1038,9 @@ impl Column {
         for place in &mut self.places {
             ctx.register_child(place);
         }
+        for (_, option) in &mut self.options {
+            ctx.register_child(option);
+        }
     }
 
     pub(crate) fn ids(&self, ids: &mut ChildrenIds) {
@@ -993,6 +1048,7 @@ impl Column {
             ids.extend(title.iter().chain(chord).map(|label| label.id()));
         }
         ids.extend(self.places.iter().map(WidgetPod::id));
+        ids.extend(self.options.iter().map(|(_, option)| option.id()));
     }
 
     /// Gives up every label, so that another column can take this one's place.
@@ -1006,6 +1062,9 @@ impl Column {
         }
         for place in self.places {
             ctx.remove_child(place);
+        }
+        for (_, option) in self.options {
+            ctx.remove_child(option);
         }
     }
 
@@ -1084,6 +1143,69 @@ impl Column {
             let thumb = thumb.to_rounded_rect(THUMB / 2.0);
             painter.fill(thumb, HAIRLINE).draw();
         }
+    }
+}
+
+/// The node of a row of a field's open list, laid over it: it paints nothing and takes no
+/// pointer, and what a screen reader asks of it goes to the list.
+struct Choosable {
+    name: String,
+    /// The option in effect, not the marked one; none where the row says neither.
+    checked: Option<bool>,
+    gray: bool,
+    /// Its place among the options, from 0.
+    place: usize,
+    words: Vec<WidgetId>,
+}
+
+impl Widget for Choosable {
+    type Action = masonry::core::NoAction;
+
+    fn accepts_pointer_interaction(&self) -> bool {
+        false
+    }
+
+    fn register_children(&mut self, _: &mut RegisterCtx<'_>) {}
+
+    fn measure(
+        &mut self,
+        _: &mut MeasureCtx<'_>,
+        _: &PropertiesRef<'_>,
+        _: Axis,
+        _: LenReq,
+        _: Option<Length>,
+    ) -> Length {
+        Length::ZERO
+    }
+
+    fn layout(&mut self, _: &mut LayoutCtx<'_>, _: &PropertiesRef<'_>, _: Size) {}
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::ListBoxOption
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        node.set_label(self.name.clone());
+        node.set_position_in_set(self.place);
+        match self.gray {
+            true => node.set_disabled(),
+            false => node.add_action(Action::Click),
+        }
+        if let Some(checked) = self.checked {
+            node.set_selected(checked);
+        }
+        node.set_children(Vec::from_iter(self.words.iter().map(|id| (*id).into())));
+        crate::widgets::listing::over(node);
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::new()
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("Choosable", id = id.trace())
     }
 }
 

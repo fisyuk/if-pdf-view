@@ -47,6 +47,8 @@ const AROUND: (f64, f64) = (6.0, 12.0);
 pub(crate) struct TextEdit {
     editor: PlainEditor<BrushIndex>,
     runs: PlainEditorAccessibility,
+    /// What a screen reader calls the text: its field's name, for the focus stands here.
+    name: String,
     /// The gray words of the box, for a screen reader.
     placeholder: ArcStr,
     /// The editor's state last laid out or painted.
@@ -315,6 +317,7 @@ impl TextEdit {
         TextEdit {
             editor,
             runs: PlainEditorAccessibility::default(),
+            name: String::new(),
             placeholder: "".into(),
             seen: Generation::default(),
             wraps: true,
@@ -335,6 +338,20 @@ impl TextEdit {
     pub(crate) fn with_style(mut self, style: impl Into<StyleProperty>) -> Self {
         self.editor.edit_styles().insert(style.into());
         self
+    }
+
+    /// The text of the field so named.
+    pub(crate) fn named(mut self, name: &str) -> Self {
+        self.name = name.to_string();
+        self
+    }
+
+    /// Its field is called `name` now.
+    pub(crate) fn set_name(this: &mut WidgetMut<'_, Self>, name: &str) {
+        if this.widget.name != name {
+            this.widget.name = name.to_string();
+            this.ctx.request_accessibility_update();
+        }
     }
 
     /// Whether a line longer than the field is broken.
@@ -950,6 +967,9 @@ impl Widget for TextEdit {
     ) {
         if !self.placeholder.is_empty() {
             node.set_placeholder(self.placeholder.to_string());
+        }
+        if !self.name.is_empty() {
+            node.set_label(self.name.clone());
         }
         let ink = ink(ctx.is_disabled());
         let at = ctx.border_box_translation() - self.by();

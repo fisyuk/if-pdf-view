@@ -64,7 +64,7 @@ pub(crate) fn title(
     let help_id = help.id();
     let row = NewWidget::new(row.with_fixed(help)).with_props(Gap::ZERO);
     let stops = mode_id.into_iter().chain([help_id]).collect();
-    let row = NewWidget::new(Strip::new(row, Axis::Horizontal, stops));
+    let row = NewWidget::new(Strip::new(row, Axis::Horizontal, stops, title.to_string()));
     (
         NewWidget::new(SizedBox::new(row).height(28.0.px())),
         mode_id,
@@ -128,7 +128,7 @@ pub(crate) fn header(
     let [fold, close, help] = ids;
     let stops = [Some(fold), mode_id, Some(help), window_id, Some(close)];
     let stops = stops.into_iter().flatten().collect();
-    let row = NewWidget::new(Strip::new(row, Axis::Horizontal, stops));
+    let row = NewWidget::new(Strip::new(row, Axis::Horizontal, stops, title.to_string()));
     let header = SizedBox::new(row).height(28.0.px());
     (NewWidget::new(header), ids, mode_id, window_id)
 }

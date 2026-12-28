@@ -55,6 +55,7 @@ use crate::widgets::choice::{Choice, Fill};
 use crate::widgets::elided::Elided;
 use crate::widgets::explain::{Explain, ExplainAct};
 use crate::widgets::ink_row::RowAct;
+use crate::widgets::listing::{Lay, Listing};
 use crate::widgets::menu_bar::Row;
 use crate::widgets::ring;
 use crate::widgets::scroll::Scroll;
@@ -803,8 +804,22 @@ pub(crate) fn refresh(
             true => content::build_wheel_row,
             false => content::build_in_settings,
         };
+        let title = (state.tabs.iter()).find(|(tab, _)| *tab == state.tab);
+        let _titled = content::titled(title.map_or("", |(_, title)| title));
+        // An extension's rows stand in one list of all its tab's items.
+        let listed = rows.iter().any(|row| matches!(row, Content::Row { .. }));
+        let list = listed.then(|| {
+            let item = |row| content::listed(row, build(texts, row, &mut bound));
+            let items = rows.iter().map(item).collect();
+            let (stretch, gap) = (false, ROW_GAP.px());
+            NewWidget::new(Listing::new(content::title(), Lay { stretch, gap }, items))
+        });
+        let rows = if listed { &[][..] } else { rows };
         tree.edit(BODY, |mut body| {
             Flex::clear(&mut body);
+            if let Some(list) = list {
+                Flex::add_fixed(&mut body, list);
+            }
             for (at, row) in rows.iter().enumerate() {
                 if at > 0 {
                     Flex::add_fixed_spacer(&mut body, ROW_GAP.px());
@@ -1686,6 +1701,7 @@ mod tests {
         WindowRequest,
     };
     use ifpdf_view_extension as wire;
+    use masonry::accesskit::Role;
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
     use masonry::core::{
         KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetId, WidgetMut, WidgetRef,
@@ -1706,6 +1722,7 @@ mod tests {
     use crate::frame::tests::{Dye, kept_methods};
     use crate::shell::Shell;
     use crate::shortcuts_page::Page;
+    use crate::testing::{options, reader};
     use crate::view::tests::{File, Stub};
     use crate::widgets::amount::{Amount, Typed};
     use crate::widgets::choice::Segment;
@@ -1987,10 +2004,17 @@ mod tests {
             (space(), &["1 GB", "512 MB", "Unlimited"], 0),
         ] {
             assert_eq!(press(&mut bench, open.0, open.1), []);
-            assert_eq!(says(&mut bench, memory), (chosen, true));
+            assert_eq!(says(&mut bench, memory), (chosen.clone(), true));
             for row in up {
                 press(&mut bench, named(NamedKey::ArrowUp), Code::ArrowUp);
-                assert_eq!(says(&mut bench, memory), (row.to_string(), true));
+                // The choice says the option in effect, its open list the marked row.
+                assert_eq!(says(&mut bench, memory), (chosen.clone(), true));
+                let marked = (Role::ListBoxOption, row.to_string());
+                assert_eq!(reader(&mut bench.harness), marked);
+                let rows = options(&mut bench.harness).into_iter();
+                let told = rows.filter(|(_, _, on)| *on == Some(true));
+                let told: Vec<String> = told.map(|(_, name, _)| name).collect();
+                assert_eq!(told, [chosen.clone()], "the chosen one alone");
             }
             chosen = up[up.len() - 1].to_string();
             let ran = press(&mut bench, enter().0, enter().1);

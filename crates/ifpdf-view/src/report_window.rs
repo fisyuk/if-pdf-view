@@ -616,15 +616,19 @@ fn linked(
 pub(crate) fn root(model: &Model, texts: &Texts, now: Instant) -> (NewWidget<Root>, State) {
     let language = model.language.clone();
     let names = NAME_IDS.map(|id| say(texts, &language, id, &[]));
+    let [_, title_said, description_said] = names.clone();
     let [type_name, title_name, description_name] = names.map(|name| label(name, SECONDARY));
     let (kinds, ids) = choice(texts, &language, model.kind);
     let kind = NewWidget::new(SizedBox::new(NewWidget::new(kinds))).with_tag(KIND);
     let style = StyleProperty::FontSize(TEXT_SIZE);
-    let title = TextEdit::new(&model.title).with_style(style.clone());
+    let title = TextEdit::new(&model.title)
+        .named(&title_said)
+        .with_style(style.clone());
     let title = NewWidget::new(title).with_tag(TITLE_AREA);
     let title_id = title.id();
     let title = TextBox::new(title).boxed().with_tag(TITLE);
     let description = TextEdit::new(&model.description)
+        .named(&description_said)
         .with_style(style)
         .with_word_wrap(true)
         .with_insert_newline(InsertNewline::OnEnter);
@@ -784,6 +788,13 @@ pub(crate) fn show(
         for (tag, id) in NAME_TAGS.into_iter().zip(NAME_IDS) {
             let text = say(texts, &language, id, &[]);
             tree.edit(tag, |mut name| Label::set_text(&mut name, text));
+        }
+        for (tag, id) in [TITLE_AREA, DESCRIPTION_AREA]
+            .into_iter()
+            .zip(&NAME_IDS[1..])
+        {
+            let text = say(texts, &language, id, &[]);
+            tree.edit(tag, |mut area| TextEdit::set_name(&mut area, &text));
         }
         let (kinds, ids) = choice(texts, &language, model.kind);
         tree.edit(KIND, |mut kind| {
@@ -1404,9 +1415,10 @@ mod tests {
 
     use super::{
         Asked, Bound, DESCRIPTION_AREA, DESCRIPTION_FIELD, DESCRIPTION_SCROLL, File, Line,
-        MIN_SIZE, Model, ROOT, Root, SIZE, State, TITLE_AREA, act, root, show, thumbnail,
+        MIN_SIZE, Model, NAME_IDS, ROOT, Root, SIZE, State, TITLE_AREA, act, root, show, thumbnail,
     };
     use crate::settings_window::WINDOW;
+    use crate::testing::texts_named;
     use crate::widgets::link::Link;
     use crate::widgets::scroll::clear_of_bar;
     use crate::widgets::text_edit::TextEdit;
@@ -2024,6 +2036,21 @@ mod tests {
             );
             assert_eq!(bench.harness.focused_widget_id(), Some(field));
             bench.harness.focus_on(DESCRIPTION_AREA);
+        }
+        for language in [Language::ENGLISH, Language::RUSSIAN] {
+            let [_, title, description] = NAME_IDS.map(|id| super::say(texts, &language, id, &[]));
+            let model = Model {
+                language,
+                ..cleared.clone()
+            };
+            let _ = show(
+                &mut bench.harness,
+                &mut bench.state,
+                model,
+                Some(&shot),
+                texts,
+            );
+            assert_eq!(texts_named(&mut bench.harness), [title, description]);
         }
     }
 

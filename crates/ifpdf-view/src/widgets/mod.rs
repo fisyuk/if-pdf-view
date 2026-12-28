@@ -21,6 +21,7 @@ pub(crate) mod handle;
 pub(crate) mod icon;
 pub(crate) mod ink_row;
 pub(crate) mod link;
+pub(crate) mod listing;
 pub(crate) mod log_list;
 pub(crate) mod mark;
 pub(crate) mod menu_bar;

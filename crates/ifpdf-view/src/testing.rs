@@ -19,6 +19,8 @@ use ifpdf_view_commands::{
 };
 use ifpdf_view_drawing::{EngineRender, Render};
 use masonry::accesskit::Action;
+#[cfg(test)]
+use masonry::accesskit::{Node, NodeId, Role};
 use masonry::core::keyboard::{Code, Key as Logical, KeyState};
 use masonry::core::pointer::{
     PointerButtonEvent, PointerEvent, PointerGesture, PointerGestureEvent, PointerState,
@@ -667,10 +669,11 @@ impl Bench {
             return self.settle();
         }
         let repeat = event.repeat;
+        let platform = self.shell.session().shortcuts().platform();
         let bound = |chord| frame::bound_chord(&self.shell, chord);
         let taken = frame::takes_key(&self.state, &event, bound);
         let moves = frame::moves_focus(&event).then(|| self.harness.focused_widget_id());
-        let taken = taken.or_else(|| give(&mut self.harness, event, bound));
+        let taken = taken.or_else(|| give(&mut self.harness, event, bound, platform));
         if let Some((chord, key)) = taken {
             frame::run_taken(
                 &mut self.harness,
@@ -859,9 +862,10 @@ impl PanelBench<'_> {
             return self.settle();
         }
         let shell = &mut self.bench.shell;
+        let platform = shell.session().shortcuts().platform();
         let bound = |chord| frame::bound_chord(shell, chord);
         let taken = panel_window::gives_key(&own.state, &event, bound);
-        let taken = taken.or_else(|| give(&mut own.harness, event, bound));
+        let taken = taken.or_else(|| give(&mut own.harness, event, bound, platform));
         let Some((chord, key)) = taken else {
             let left = left_over(&mut own.harness);
             if self.bench.app_keys(self.kind(), left) {
@@ -1029,9 +1033,10 @@ impl SettingsBench<'_> {
             }
             return self.settle();
         }
+        let platform = shell.session().shortcuts().platform();
         let bound = |chord| frame::bound_chord(shell, chord);
         let taken = settings_window::gives_key(&own.state, &event, bound);
-        let taken = taken.or_else(|| give(&mut own.harness, event, bound));
+        let taken = taken.or_else(|| give(&mut own.harness, event, bound, platform));
         let Some((chord, key)) = taken else {
             let left = left_over(&mut own.harness);
             if self.bench.app_keys(Kind::App(AppWindow::Settings), left) {
@@ -1153,8 +1158,9 @@ fn give<R: Widget>(
     harness: &mut TestHarness<R>,
     event: KeyboardEvent,
     bound: impl Fn(Chord) -> bool,
+    platform: Platform,
 ) -> Option<(Chord, KeyEvent)> {
-    if let Some(chord) = frame::not_typed(&event, bound, Platform::current())
+    if let Some(chord) = frame::not_typed(&event, bound, platform)
         && crate::keys::in_text(harness.render_root())
     {
         return chord;
@@ -1850,6 +1856,57 @@ pub(crate) fn rect_in<R: Widget>(harness: &TestHarness<R>, widget: WidgetId) -> 
     widget.ctx().window_transform().transform_rect_bbox(whole)
 }
 
+/// What a screen reader's focus stands on: its role and its name.
+#[cfg(test)]
+pub(crate) fn reader<R: Widget>(harness: &mut TestHarness<R>) -> (Role, String) {
+    harness.redraw();
+    let focused = harness.access_tree().state().focus_in_tree();
+    let at = focused.active_descendant().unwrap_or(focused);
+    (at.role(), at.label().unwrap_or_default())
+}
+
+/// The nodes of the window with one of these roles, in the tree's order.
+#[cfg(test)]
+pub(crate) fn nodes_of<R: Widget>(
+    harness: &mut TestHarness<R>,
+    roles: &[Role],
+) -> Vec<(NodeId, Node)> {
+    harness.redraw();
+    let mut nodes = vec![harness.access_tree().state().root()];
+    let mut found = Vec::new();
+    while let Some(node) = nodes.pop() {
+        if roles.contains(&node.role()) {
+            found.push((node.locate().0, node.data().clone()));
+        }
+        let children: Vec<_> = node.children().collect();
+        nodes.extend(children.into_iter().rev());
+    }
+    found
+}
+
+/// The names a screen reader says of the texts typed into in the window; each has one.
+#[cfg(test)]
+pub(crate) fn texts_named<R: Widget>(harness: &mut TestHarness<R>) -> Vec<String> {
+    let texts = nodes_of(harness, &[Role::TextInput, Role::MultilineTextInput]);
+    let name = |(_, node): (_, Node)| node.label().unwrap_or_default().to_string();
+    let names: Vec<String> = texts.into_iter().map(name).collect();
+    assert!(names.iter().all(|name| !name.is_empty()), "{names:?}");
+    names
+}
+
+/// The rows of the open list for a screen reader: the node, the name and whether it is the chosen one.
+#[cfg(test)]
+pub(crate) fn options<R: Widget>(
+    harness: &mut TestHarness<R>,
+) -> Vec<(NodeId, String, Option<bool>)> {
+    let rows = nodes_of(harness, &[Role::ListBoxOption]).into_iter();
+    rows.map(|(id, node)| {
+        let name = node.label().unwrap_or_default().to_string();
+        (id, name, node.is_selected())
+    })
+    .collect()
+}
+
 /// A click on the widget's center.
 #[cfg(test)]
 pub(crate) fn press(bench: &mut Bench, widget: WidgetId) {
@@ -2209,9 +2266,13 @@ command-acme-paint = Paint
 
     impl wire::Guest for Numbers {
         fn declare(&self) -> wire::Declaration {
+            // One text of its own in Russian: what is not told of a change of language is seen by it.
             let table = |language: &str| wire::TextTable {
                 language: language.to_string(),
-                ftl: TEXTS.to_string(),
+                ftl: match language {
+                    "ru" => TEXTS.replacen("Numbers", "Числа", 1),
+                    _ => TEXTS.to_string(),
+                },
             };
             let chord = |key: &str| {
                 Some(wire::Chord {

@@ -69,6 +69,7 @@ use crate::widgets::icon::{IconButton, Keys, Pressed};
 use crate::widgets::ink_row::{
     Cells, Meter, PressedAgain, ROW, RowAct, SecondPress, Step, hold_click,
 };
+use crate::widgets::listing::{self, Lay, Listing};
 use crate::widgets::menu_bar::{MenuBar, Picked, Row, bar_menus, bar_rows, menu_of};
 use crate::widgets::navigator::{NavigatorView, ZoomSlider};
 use crate::widgets::notice::{Notice, NoticeShown};
@@ -109,6 +110,9 @@ pub(crate) const ZOOM: WidgetTag<ZoomField> = WidgetTag::named("zoom");
 pub(crate) const PAGE: WidgetTag<ZoomField> = WidgetTag::named("page number");
 pub(crate) const STRIP_COLUMN: WidgetTag<Flex> = WidgetTag::named("strip");
 const DRAWERS: WidgetTag<Strip> = WidgetTag::named("drawers");
+/// The texts a screen reader calls the toolbar and the strip of drawers by.
+const TOOLBAR_NAME: &str = "command-window-toolbar";
+const DRAWERS_NAME: &str = "frame-drawers";
 pub(crate) const DRAWER: WidgetTag<Flex> = WidgetTag::named("drawer");
 const DRAWER_SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("drawer scroll");
 pub(crate) const OPTIONS_ROW: WidgetTag<Options> = WidgetTag::named("options");
@@ -763,12 +767,17 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         .with_props((Gap::ZERO, Padding::all(4.0.px())));
     let root = FrameRoot {
         bar,
-        toolbar: NewWidget::new(Toolbar::new(zoom, page))
+        toolbar: NewWidget::new(Toolbar::new(zoom, page, text(TOOLBAR_NAME)))
             .with_tag(TOOLBAR_ROW)
             .to_pod(),
-        strip: NewWidget::new(Strip::new(column, Axis::Vertical, Vec::new()))
-            .with_tag(DRAWERS)
-            .to_pod(),
+        strip: NewWidget::new(Strip::new(
+            column,
+            Axis::Vertical,
+            Vec::new(),
+            text(DRAWERS_NAME),
+        ))
+        .with_tag(DRAWERS)
+        .to_pod(),
         drawer: NewWidget::new(Scroll::new(
             NewWidget::new(Flex::column().cross_axis_alignment(CrossAxisAlignment::Start))
                 .with_tag(DRAWER),
@@ -1242,8 +1251,8 @@ fn scroll_to_heading(tree: &mut impl Tree, drawer: Option<&PanelShown>, heading:
         let mut body = Flex::get_mut(&mut column, 1);
         let mut body = body.downcast::<SizedBox>();
         let mut items = SizedBox::child_mut(&mut body)?;
-        let mut items = items.downcast::<Flex>();
-        let item = Flex::get_mut(&mut items, at);
+        let mut items = items.downcast::<Listing>();
+        let item = Listing::item_mut(&mut items, at)?;
         Some((item.ctx.window_transform() * Point::ZERO).y - top.y)
     });
     if let Some(y) = y {
@@ -1472,6 +1481,12 @@ pub(crate) fn refresh(
         tree.edit(ZOOM, |mut field| {
             ZoomField::set_names(&mut field, &text("frame-zoom"), &text("frame-zoom-list"));
         });
+        tree.edit(TOOLBAR_ROW, |mut bar| {
+            Toolbar::set_name(&mut bar, text(TOOLBAR_NAME));
+        });
+        tree.edit(DRAWERS, |mut strip| {
+            Strip::set_name(&mut strip, text(DRAWERS_NAME));
+        });
         tree.edit(PAGE, |mut field| {
             ZoomField::set_names(&mut field, &text("frame-page"), "");
         });
@@ -1636,7 +1651,7 @@ pub(crate) fn refresh(
                 let mut body = Flex::get_mut(&mut column, 1);
                 let mut body = body.downcast::<SizedBox>();
                 if let Some(mut items) = SizedBox::child_mut(&mut body) {
-                    let mut items = items.downcast::<Flex>();
+                    let mut items = items.downcast::<Listing>();
                     update_items(texts, &mut items, old, new, changed, false, bound);
                 }
                 rebind_help(bound, &new.help);
@@ -1647,6 +1662,7 @@ pub(crate) fn refresh(
             if let Some(drawer) = &shown.drawer {
                 let mode = mode_text(texts, drawer);
                 let help = content::text(texts, &ifpdf_view_commands::Text::Key(key("frame-help")));
+                let _titled = content::titled(&drawer.title);
                 let (title, mode, help) = section::title(&drawer.title, mode.as_deref(), &help);
                 bound.header.extend(mode.map(|id| (id, mode_run(drawer))));
                 bound.header.push((help, help_run(&drawer.help)));
@@ -1716,6 +1732,7 @@ pub(crate) fn refresh(
         let mut bound = Vec::new();
         tree.edit(OPTIONS_ROW, |mut row| {
             let name = NewWidget::new(Label::new(shown.tool.clone())).erased();
+            let _titled = content::titled(&shown.tool);
             let item = |gap: f64, whole: NewWidget<dyn Widget>| Item {
                 gap,
                 whole,
@@ -1862,7 +1879,7 @@ pub(crate) fn refresh(
                         };
                         let mut area = area.downcast::<DropArea>();
                         let mut items = DropArea::child_mut(&mut area);
-                        let mut items = items.downcast::<Flex>();
+                        let mut items = items.downcast::<Listing>();
                         let rows = holds_rows(&new.content);
                         update_items(texts, &mut items, old, new, changed, rows, bound);
                         rebind_help(bound, &new.help);
@@ -2739,7 +2756,7 @@ fn listed_items(content: &Content) -> &[Content] {
 /// alike: an item whose texts alone differ keeps its widgets, any other is made again.
 fn update_items(
     texts: &Texts,
-    items: &mut WidgetMut<'_, Flex>,
+    items: &mut WidgetMut<'_, Listing>,
     old: &PanelShown,
     new: &PanelShown,
     changed: Vec<(usize, &Content)>,
@@ -2748,6 +2765,8 @@ fn update_items(
 ) {
     let (old_items, new_items) = (listed_items(&old.content), listed_items(&new.content));
     debug_assert_eq!(old.id, new.id, "one panel's items");
+    let _titled = content::titled(&new.title);
+    let mut made = Vec::new();
     for (at, item) in changed {
 
 
@@ -2768,17 +2787,13 @@ fn update_items(
             }
         }
         let mut item_bound = Vec::new();
-        let widget = section_item(
-            texts,
-            item,
-            Stands::of(new_items, at, rows),
-            &mut item_bound,
-        );
-        Flex::set_fixed(items, at, widget);
+        let stands = Stands::of(new_items, at, rows);
+        made.push((at, section_item(texts, item, stands, &mut item_bound)));
         if let Some(slot) = bound.items.get_mut(at) {
             *slot = item_bound;
         }
     }
+    Listing::replace(items, made);
 }
 
 /// The text of a panel's mode button, "More" or, while full, "Less"; none without a full mode.
@@ -2823,26 +2838,23 @@ fn listed(
     items: &[Content],
     rows: bool,
     bound: &mut SectionBound,
-) -> NewWidget<Flex> {
-    let mut list = Flex::column().cross_axis_alignment(if rows {
-        CrossAxisAlignment::Stretch
-    } else {
-        CrossAxisAlignment::Start
-    });
+) -> NewWidget<Listing> {
+    let gap = match items.first() {
+        _ if rows => Length::ZERO,
+        // A tool's settings stand 4 apart, 10 under the icons.
+        Some(Content::Palette(_)) => 4.0.px(),
+        Some(Content::Navigator(_)) => 6.0.px(),
+        _ => DEFAULT_GAP,
+    };
+    let mut made = Vec::new();
     for (at, item) in items.iter().enumerate() {
         let mut item_bound = Vec::new();
         let stands = Stands::of(items, at, rows);
-        list = list.with_fixed(section_item(texts, item, stands, &mut item_bound));
+        made.push(section_item(texts, item, stands, &mut item_bound));
         bound.items.push(item_bound);
     }
-    let list = NewWidget::new(list);
-    match items.first() {
-        _ if rows => list.with_props(Gap::ZERO),
-        // A tool's settings stand 4 apart, 10 under the icons.
-        Some(Content::Palette(_)) => list.with_props(Gap::new(4.0.px())),
-        Some(Content::Navigator(_)) => list.with_props(Gap::new(6.0.px())),
-        _ => list,
-    }
+    let lay = Lay { stretch: rows, gap };
+    NewWidget::new(Listing::new(content::title(), lay, made))
 }
 
 /// A content that is no list: its widget, its bindings as one item.
@@ -2856,6 +2868,7 @@ fn whole(texts: &Texts, content: &Content, bound: &mut SectionBound) -> NewWidge
 /// A section: a column of its header and, unfolded, its content.
 fn section_widget(texts: &Texts, panel: &PanelShown) -> (NewWidget<Flex>, SectionBound) {
     let text = |id: &str| content::text(texts, &ifpdf_view_commands::Text::Key(key(id)));
+    let _titled = content::titled(&panel.title);
     let mode = mode_text(texts, panel);
     let own = panel.window.map(|_| text("panel-show-window"));
     let (header, [fold, close, help], mode, window) = section::header(
@@ -3056,14 +3069,9 @@ impl Stands {
 fn section_item(
     texts: &Texts,
     item: &Content,
-    Stands {
-        rows,
-        last,
-        tools,
-        nearer,
-    }: Stands,
+    stands: Stands,
     bound: &mut Vec<(WidgetId, Bound)>,
-) -> NewWidget<dyn Widget> {
+) -> listing::Item {
     let widget = match item {
         // Its text wrapped at the panel's edge, so a narrow side panel keeps its width,
         // a tool's checkbox too.
@@ -3082,12 +3090,29 @@ fn section_item(
             run,
             enabled,
             tip,
-        } if !rows => {
+        } if !stands.rows => {
             let press = content::Press::new(texts, label, run, *enabled, tip.as_ref());
             content::wrapped_button(press, bound)
         }
         _ => content::build(texts, item, false, bound),
     };
+    // What it is to the list around it: a wrapper hides it.
+    let kind = content::kind(item, widget.id());
+    let widget = seated(item, widget, stands);
+    listing::Item { widget, kind }
+}
+
+/// An item's `widget` where it stands among the others.
+fn seated(
+    item: &Content,
+    widget: NewWidget<dyn Widget>,
+    Stands {
+        rows,
+        last,
+        tools,
+        nearer,
+    }: Stands,
+) -> NewWidget<dyn Widget> {
     if nearer > 0.0 {
         let child = widget.to_pod();
         return NewWidget::new(Nearer { child, by: nearer }).erased();
@@ -6716,8 +6741,8 @@ pub(crate) mod tests {
             let node = tree.node_by_tree_local_id(NodeId::from(id), TreeId::ROOT);
             node.map(|node| node.role())
         };
-        assert_eq!(role(row), Some(Role::Row));
-        assert_ne!(role(under), Some(Role::Row));
+        assert_eq!(role(row), Some(Role::ListItem));
+        assert_ne!(role(under), Some(Role::ListItem));
 
         let place = rect(&bench, under).center();
         press_at(&mut bench, place, PointerButton::Primary, false);
@@ -10021,6 +10046,7 @@ pub(crate) mod tests {
 
 
 
+
     #[test]
     fn a_number_left_by_tab() {
         let (mut bench, _file) = zoom_bench("leaving");
@@ -10032,6 +10058,12 @@ pub(crate) mod tests {
             line.downcast::<Amount>().expect("an amount").inner().area()
         };
         let focused = |bench: &Bench| bench.harness.focused_widget_id();
+        // The color of a line, the stop after its number.
+        let at_color = |bench: &Bench, case: &str| {
+            let id = focused(bench).unwrap_or_else(|| panic!("{case}: no focus"));
+            let name = bench.harness.get_widget_with_id(id).short_type_name();
+            assert_eq!(name, "Swatch", "{case}: at the color");
+        };
 
         // (a)
         let limit = area(&bench, 0);
@@ -10041,6 +10073,8 @@ pub(crate) mod tests {
         let limit = invocation("meter.limit", json!({ "percent": 280 }));
         assert_eq!(ran(&mut bench), [limit], "(a)");
         assert_eq!(area_text(&bench, area(&bench, 0)), "280");
+        tab(&mut bench, false);
+        at_color(&bench, "(a)");
         tab(&mut bench, false);
         assert_eq!(focused(&bench), Some(area(&bench, 1)), "(a): in Fading");
         typed_in(&mut bench, "35");
@@ -10079,7 +10113,10 @@ pub(crate) mod tests {
         tab(&mut bench, false);
         assert_eq!(ran(&mut bench), number("2", "3"), "(c): refused");
         assert_eq!(shown(&bench), ["2", "3"]);
+        at_color(&bench, "(c)");
+        tab(&mut bench, false);
         assert_eq!(focused(&bench), Some(row(&bench, 1)), "(c): the second row");
+        tab(&mut bench, true);
         tab(&mut bench, true);
         assert_eq!(focused(&bench), Some(row(&bench, 0)), "(c): the first row");
         tab(&mut bench, false);
@@ -10094,6 +10131,8 @@ pub(crate) mod tests {
         tab(&mut bench, false);
         assert_eq!(ran(&mut bench), number("2", "44"), "(c)");
         assert_ne!(row(&bench, 1), second, "(c): the rows made anew");
+        at_color(&bench, "(c), Tab goes on");
+        tab(&mut bench, false);
         assert_eq!(focused(&bench), Some(row(&bench, 1)), "(c): Tab goes on");
         typed_in(&mut bench, "5");
         assert_eq!(shown(&bench), ["44", "5"]);
@@ -10101,6 +10140,8 @@ pub(crate) mod tests {
         tab(&mut bench, true);
         assert_eq!(ran(&mut bench), number("3", "5"), "(c): back");
         assert_ne!(row(&bench, 0), first, "(c): the rows made anew");
+        at_color(&bench, "(c), Shift+Tab goes on");
+        tab(&mut bench, true);
         assert_eq!(
             focused(&bench),
             Some(row(&bench, 0)),
@@ -11235,7 +11276,13 @@ pub(crate) mod tests {
             assert!(!space(&mut bench), "{which}: the choice takes Space");
             assert_eq!(heard(&mut bench, id), ("Small".to_string(), true));
             named(&mut bench, NamedKey::ArrowDown);
-            assert_eq!(heard(&mut bench, id), ("Middle".to_string(), true));
+            // The choice says the option in effect, the reader's focus is on the marked row.
+            assert_eq!(heard(&mut bench, id), ("Small".to_string(), true));
+            let marked = (
+                masonry::accesskit::Role::ListBoxOption,
+                "Middle".to_string(),
+            );
+            assert_eq!(testing::reader(&mut bench.harness), marked);
             named(&mut bench, NamedKey::Enter);
             assert_eq!(ran(&mut bench), [Choices::run(which, 1)]);
             let now = choice(&bench, which);
@@ -11336,7 +11383,12 @@ pub(crate) mod tests {
         // At the panel's lower edge the room is over the field.
         assert!((list.y1 - rect(&bench, id).y0).abs() <= 0.5, "over it");
         named(&mut bench, NamedKey::ArrowDown);
-        assert_eq!(heard(&mut bench, id), ("Middle".to_string(), true));
+        assert_eq!(heard(&mut bench, id), ("Small".to_string(), true));
+        let marked = (
+            masonry::accesskit::Role::ListBoxOption,
+            "Middle".to_string(),
+        );
+        assert_eq!(testing::reader(&mut bench.harness), marked);
     }
 
     /// the list of a choice in the side panel, wider than what is right of its
@@ -12197,12 +12249,20 @@ pub(crate) mod tests {
         all.into_iter().filter(|id| !degrees(id)).collect()
     }
 
-    /// A widget's name, as a screen reader reads it.
+    /// A widget's name, as a screen reader reads it; a field's without a list is its text's.
     fn field_name(bench: &Bench, id: WidgetId) -> String {
         use masonry::accesskit::{NodeId, TreeId};
         let tree = bench.harness.access_tree().state();
         let node = tree.node_by_tree_local_id(NodeId::from(id), TreeId::ROOT);
-        node.and_then(|node| node.label()).unwrap_or_default()
+        let name = node.and_then(|node| node.label());
+        let text = || {
+            let text = under::<crate::widgets::text_edit::TextEdit>(bench, id)
+                .into_iter()
+                .next()?;
+            let node = tree.node_by_tree_local_id(NodeId::from(text), TreeId::ROOT)?;
+            node.label()
+        };
+        name.or_else(text).unwrap_or_default()
     }
 
     /// The gauge's field of the bar named `name`, the accessibility tree brought up to date.
@@ -14368,12 +14428,12 @@ pub(crate) mod tests {
         let artwork = row(&bench, "Artwork");
         assert_eq!(
             node(&mut bench, artwork),
-            (Role::TreeItem, Some(1), Some(true), false)
+            (Role::TreeItem, Some(0), Some(true), false)
         );
         let text = row(&bench, "Text");
         assert_eq!(
             node(&mut bench, text),
-            (Role::TreeItem, Some(2), None, false)
+            (Role::TreeItem, Some(1), None, false)
         );
         // no stop of Tab, it still takes the focus from a screen reader.
         let text = NodeId::from(text);
@@ -14475,6 +14535,168 @@ pub(crate) mod tests {
         let is_typed =
             matches!(typed, Some(DisplayColor::Lab { lab, .. }) if lab == [55.0, -37.0, -50.0]);
         assert!(is_typed, "{typed:?}");
+    }
+
+    /// What a screen reader is told of a widget, after a redraw.
+    fn node_of(bench: &mut Bench, widget: WidgetId) -> masonry::accesskit::Node {
+        use masonry::accesskit::{NodeId, TreeId};
+        bench.harness.redraw();
+        let state = bench.harness.access_tree().state();
+        let node = state.node_by_tree_local_id(NodeId::from(widget), TreeId::ROOT);
+        node.expect("an accessibility node").data().clone()
+    }
+
+    /// The name a screen reader says of a widget, its own or that of the widgets it names.
+    fn name_of(bench: &mut Bench, widget: WidgetId) -> Option<String> {
+        use masonry::accesskit::{NodeId, TreeId};
+        bench.harness.redraw();
+        let state = bench.harness.access_tree().state();
+        let node = state.node_by_tree_local_id(NodeId::from(widget), TreeId::ROOT);
+        node.expect("an accessibility node").label()
+    }
+
+    /// A screen reader asks `action` of a widget; then the driver's round.
+    fn asks(bench: &mut Bench, action: masonry::accesskit::Action, widget: WidgetId) {
+        use masonry::accesskit::{ActionRequest, TreeId};
+        bench.harness.redraw();
+        bench.harness.process_access_event(ActionRequest {
+            action,
+            target_tree: TreeId::ROOT,
+            target_node: widget.into(),
+            data: None,
+        });
+        pump(bench);
+    }
+
+    /// The rows under a widget, in the tree's order.
+    fn rows_under(bench: &Bench, widget: WidgetId) -> Vec<WidgetId> {
+        fn walk(widget: masonry::core::WidgetRef<'_, dyn Widget>, out: &mut Vec<WidgetId>) {
+            if widget.short_type_name() == "InkRow" {
+                out.push(widget.id());
+            }
+            for child in widget.children() {
+                walk(child, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(bench.harness.get_widget_with_id(widget), &mut out);
+        out
+    }
+
+    /// a row is named by the words it shows, so a value set in place is in its name.
+    #[test]
+    fn a_row_is_named_by_what_it_shows() {
+        let (mut bench, _file) = inks_bench(1200, 750);
+        run(
+            &mut bench,
+            TOOL_PICK.as_str(),
+            json!({ "id": "view.meter" }),
+        );
+        let view = bench.shell.session().view(bench.window).expect("a view");
+        let ppi = f64::from(view.ppi());
+        // Two points inside Black's square and one off it, under a held button.
+        let at = |pixel: f64| view.area_point([pixel * 72.0 / ppi; 2]).expect("a page");
+        let [from, inside, outside] = [18.5, 33.5, 200.0].map(at);
+        mouse(&mut bench, PointerKind::Move, false, from, false);
+        mouse(&mut bench, PointerKind::Down, true, from, false);
+        let mut names = Vec::new();
+        let mut rows = Vec::new();
+        for at in [inside, outside] {
+            mouse(&mut bench, PointerKind::Move, true, at, false);
+            let surface = bench.harness.get_widget(crate::view::SURFACE).id();
+            let mut found = rows_under(&bench, surface);
+            found.retain(|row| labels_under(&bench, *row).contains(&"Black".to_string()));
+            let [row] = found[..] else {
+                panic!("Black's row in the box: {found:?}");
+            };
+            let shown = labels_under(&bench, row).join(" ");
+            assert_eq!(name_of(&mut bench, row), Some(shown.clone()));
+            names.push(shown);
+            rows.push(row);
+        }
+        assert_eq!(rows[0], rows[1], "set in place");
+        assert_ne!(names[0], names[1], "another value");
+
+        // What is made once with its window is called by its name in the language chosen.
+        let beside = testing::acme::Beside::default();
+        let row = json!({ "row": {
+            "items": [{ "label": { "plain": "One" } }],
+            "selected": false,
+            "dimmed": false,
+        } });
+        let row = serde_json::from_value(row).expect("a row");
+        *beside.lock().expect("whole") = Some(vec![row]);
+        let (registrar, _) = testing::acme::registrar_with(Default::default(), beside);
+        let stub = Arc::new(Stub);
+        let mut bench = testing::bench_at("Acme", registrar, stub, (1200, 750), 1.0, None);
+        bench.run(testing::acme::WINDOW, json!({}));
+        let names = |bench: &mut Bench| {
+            let bars = [
+                bench.harness.get_widget(TOOLBAR_ROW).id(),
+                bench.harness.get_widget(super::DRAWERS).id(),
+            ];
+            let bars = bars.map(|bar| name_of(bench, bar).expect("a name"));
+            let mut own = (bench.panel_window(testing::acme::PANEL)).expect("it is open");
+            let (harness, _) = own.parts();
+            harness.redraw();
+            let column = harness.get_widget(crate::panel_window::ITEMS);
+            let list = column.children().last().expect("the list").id();
+            let state = harness.access_tree().state();
+            let node = state.node_by_tree_local_id(list.into(), masonry::accesskit::TreeId::ROOT);
+            let list = node.expect("a node").label().expect("a name");
+            let [toolbar, drawers] = bars;
+            [toolbar, drawers, list]
+        };
+        assert_eq!(names(&mut bench), ["Toolbar", "Drawers", "Numbers"]);
+        bench.run("app.language", json!({ "language": "ru" }));
+        let texts = bench.shell.texts();
+        let now = ["command-window-toolbar", "frame-drawers", "acme-name"].map(|key| {
+            crate::content::text(texts, &ifpdf_view_commands::Text::Key(super::key(key)))
+        });
+        assert_eq!(names(&mut bench), now);
+        assert!(now.iter().all(|name| !name.is_ascii()), "{now:?}");
+    }
+
+    /// a screen reader opens and closes a branch, and presses a row; one hidden says so.
+    #[test]
+    fn a_branch_opens_for_a_reader() {
+        use masonry::accesskit::Action;
+        let (mut bench, _file) = layers_bench();
+        let row = |bench: &Bench, name: &str| {
+            let id = layer_id(bench, name);
+            let mut bound = bench.state.bound.iter();
+            let found = bound.find_map(|(_, widget, bound)| match bound {
+                Bound::Row {
+                    context: Some(run), ..
+                } if run.settings["layer"] == id.as_str() => Some(*widget),
+                _ => None,
+            });
+            found.expect("a row")
+        };
+        for (action, other, open) in [
+            (Action::Collapse, Action::Expand, false),
+            (Action::Expand, Action::Collapse, true),
+        ] {
+            let artwork = row(&bench, "Artwork");
+            let node = node_of(&mut bench, artwork);
+            assert!(node.supports_action(action) && !node.supports_action(other));
+            // The second time it stands so already.
+            for time in ["once", "twice"] {
+                let artwork = row(&bench, "Artwork");
+                asks(&mut bench, action, artwork);
+                let artwork = row(&bench, "Artwork");
+                let node = node_of(&mut bench, artwork);
+                assert_eq!(node.is_expanded(), Some(open), "{action:?} {time}");
+            }
+        }
+        for hidden in [true, false] {
+            let text = row(&bench, "Text");
+            asks(&mut bench, Action::Click, text);
+            let text = row(&bench, "Text");
+            let said = node_of(&mut bench, text);
+            let said = said.description().unwrap_or_default();
+            assert_eq!(said.starts_with("Hidden"), hidden, "{said:?}");
+        }
     }
 
 
@@ -24094,9 +24316,12 @@ pub(crate) mod tests {
     mod told_and_keyed {
         use ifpdf_view_commands::Key;
         use ifpdf_view_drawing::{Kind, Omission};
+        use ifpdf_view_extension as wire;
+        use masonry::accesskit::{Action, ActionRequest, Role, Toggled, TreeId};
         use masonry::widgets::Flex;
 
         use super::*;
+        use crate::testing::{acme, nodes_of, options, reader, texts_named};
         use crate::widgets::scroll::Scroll;
 
         /// A module with one drawer, `test.drawn`, and in it the same content always.
@@ -25232,6 +25457,383 @@ pub(crate) mod tests {
             }
         }
 
+        /// An extension whose rows stand in its drawer, in the options of its tool and in its tab.
+        struct Rowed;
+
+        impl wire::Guest for Rowed {
+            fn declare(&self) -> wire::Declaration {
+                let ftl = "rowed-name = Rowed\nrowed-about = Rows\nrowed-tab = Rowed Tab
+panel-rowed-branches = Branches\ntool-rowed-tool = Rowed Tool\n";
+                wire::Declaration {
+                    about: wire::About {
+                        id: "rowed".to_string(),
+                        version: "1.0".to_string(),
+                        author: "Example Author".to_string(),
+                        name: "rowed-name".to_string(),
+                        about: "rowed-about".to_string(),
+                    },
+                    texts: vec![wire::TextTable {
+                        language: "en".to_string(),
+                        ftl: ftl.to_string(),
+                    }],
+                    tools: vec![wire::ToolDecl {
+                        id: "rowed.tool".to_string(),
+                        ..Default::default()
+                    }],
+                    panels: vec![wire::PanelDecl {
+                        id: "rowed.branches".to_string(),
+                        place: wire::PanelPlace::Side,
+                        contexts: Vec::new(),
+                        full_mode: false,
+                        title: "panel-rowed-branches".to_string(),
+                        window: None,
+                    }],
+                    settings_tabs: vec![wire::SettingsTabDecl {
+                        id: "rowed.tab".to_string(),
+                        title: "rowed-tab".to_string(),
+                        own_tab: true,
+                    }],
+                    ..Default::default()
+                }
+            }
+
+            fn handle(
+                &mut self,
+                _: &mut dyn wire::Reach,
+                request: wire::Request,
+            ) -> Result<wire::Response, wire::Failure> {
+                let rows = match request {
+                    wire::Request::Panel { .. } => vec![
+                        wire_row("Branch", Some((1, Some(true)))),
+                        wire_row("Leaf", Some((2, None))),
+                    ],
+                    wire::Request::Options { .. } | wire::Request::SettingsTab { .. } => {
+                        vec![wire_row("First", None), wire_row("Second", None)]
+                    }
+                    wire::Request::Tags { .. } => return Ok(wire::Response::Tags(Vec::new())),
+                    wire::Request::Overlay { .. } => return Ok(wire::Response::Marks(Vec::new())),
+                    wire::Request::Popup { .. } => return Ok(wire::Response::Popup(None)),
+                    wire::Request::Shape { .. } => {
+                        return Ok(wire::Response::Shape(wire::PointerShape::Cross));
+                    }
+                    _ => return Ok(wire::Response::Done),
+                };
+                Ok(wire::Response::Content(Some(wire::Content::List(rows))))
+            }
+        }
+
+        /// An extension's row of `name`, of a tree at the level and open as told.
+        fn wire_row(name: &str, tree: Option<(u32, Option<bool>)>) -> wire::Content {
+            wire::Content::Row {
+                items: vec![wire::Content::Label(wire::Text::Plain(name.to_string()))],
+                selected: false,
+                dimmed: false,
+                tooltip: None,
+                run: Some(wire::Invocation {
+                    id: acme::LIST.to_string(),
+                    settings: json!({ "on": true }),
+                }),
+                context: None,
+                tree: tree.map(|(level, expanded)| wire::TreeItem {
+                    level,
+                    expanded,
+                    parent: None,
+                }),
+                hover: None,
+            }
+        }
+
+        /// The lists and the trees a screen reader is told of: the role, the name and the names of the
+        /// items. In every window: an item has a name, and around it what its role stands in; a list has
+        /// a name and an item, and a tree begins at the level 0.
+        fn lists<R: Widget>(
+            harness: &mut masonry_testing::TestHarness<R>,
+        ) -> Vec<(Role, String, Vec<String>)> {
+            assert!(strips(harness).iter().all(|(_, name)| !name.is_empty()));
+            harness.redraw();
+            let state = harness.access_tree().state();
+            let mut lists: Vec<(Role, String, Vec<String>)> = Vec::new();
+            let mut nodes = vec![(state.root(), None)];
+            while let Some((node, around)) = nodes.pop() {
+                let (role, name) = (node.role(), node.label().unwrap_or_default());
+                assert_ne!(role, Role::Row, "{name:?}");
+                let stands_in = match role {
+                    Role::TreeItem => Some(Role::Tree),
+                    Role::ListItem => Some(Role::List),
+                    Role::ListBoxOption => Some(Role::ListBox),
+                    _ => None,
+                };
+                if let Some(stands_in) = stands_in {
+                    let list = around.map(|at: usize| &mut lists[at]);
+                    let list = list.filter(|list| list.0 == stands_in);
+                    let list = list.unwrap_or_else(|| panic!("{role:?} {name:?} in no list"));
+                    assert_ne!(name, "", "{role:?} of {:?}", list.1);
+                    if role == Role::TreeItem && list.2.is_empty() {
+                        assert_eq!(node.data().level(), Some(0), "{name}");
+                    }
+                    list.2.push(name.clone());
+                }
+                let around = match role {
+                    Role::Tree | Role::List | Role::ListBox => {
+                        assert_ne!(name, "", "{role:?}");
+                        lists.push((role, name, Vec::new()));
+                        Some(lists.len() - 1)
+                    }
+                    Role::GenericContainer => around,
+                    _ => None,
+                };
+                let children: Vec<_> = node.children().collect();
+                nodes.extend(children.into_iter().rev().map(|child| (child, around)));
+            }
+            let told = lists.into_iter().map(|(role, name, items)| {
+                assert!(!items.is_empty(), "{role:?} {name} has no item");
+                (role, name, items)
+            });
+            told.collect()
+        }
+
+        /// The toolbars and the groups of radio buttons a screen reader is told of, with their names.
+        fn strips<R: Widget>(harness: &mut masonry_testing::TestHarness<R>) -> Vec<(Role, String)> {
+            harness.redraw();
+            let state = harness.access_tree().state();
+            let mut strips = Vec::new();
+            let mut nodes = vec![state.root()];
+            while let Some(node) = nodes.pop() {
+                if matches!(node.role(), Role::Toolbar | Role::RadioGroup) {
+                    strips.push((node.role(), node.label().unwrap_or_default()));
+                }
+                nodes.extend(node.children());
+            }
+            strips
+        }
+
+        /// How many items each list so named has, by its role.
+        fn items_of(told: &[(Role, String, Vec<String>)], of: &str) -> Vec<(Role, usize)> {
+            let named = told.iter().filter(|(_, name, _)| name == of);
+            named.map(|(role, _, items)| (*role, items.len())).collect()
+        }
+
+        /// every place that builds rows tells a screen reader their lists.
+        #[test]
+        fn every_row_has_its_name() {
+            use ifpdf_view_extension::Level;
+
+            const LIST: Role = Role::List;
+            let (mut bench, _file) = layers_bench();
+            let rows = trees(&bench, Part::Sections).len();
+            let told = lists(&mut bench.harness);
+            assert_eq!(items_of(&told, "Layers"), [(LIST, 1), (Role::Tree, rows)]);
+
+            // The substrate's row and the one of all of them, then the list that is sorted.
+            let (mut bench, _file) = inks_bench(1200, 750);
+            let view = bench.shell.session().view(bench.window).expect("a view");
+            let inks = view.inks().list().iter().map(|ink| ink.name.clone());
+            let inks: Vec<String> = inks.collect();
+            let panels = lists(&mut bench.harness);
+            assert_eq!(items_of(&panels, "Inks"), [(LIST, 2), (LIST, inks.len())]);
+            assert_eq!(panels.last().map(|(_, _, items)| items), Some(&inks));
+            // Its own arrows: the toolbar, the drawers, the title line of a panel, the palette under
+            // one, and the buttons of the navigator's zoom.
+            let told = strips(&mut bench.harness);
+            for (name, count) in [
+                ("Toolbar", 1),
+                ("Drawers", 1),
+                ("Inks", 1),
+                ("Quality Control", 2),
+                ("Zoom", 1),
+            ] {
+                let bars = |(role, said): &&(Role, String)| *role == Role::Toolbar && said == name;
+                assert_eq!(told.iter().filter(bars).count(), count, "{name}: {told:?}");
+            }
+            // The box of the meter has rows and no list.
+            let ppi = f64::from(view.ppi());
+            let at = view.area_point([28.0 * 72.0 / ppi; 2]).expect("a page");
+            let meter = json!({ "id": "view.meter" });
+            super::run(&mut bench, TOOL_PICK.as_str(), meter);
+            mouse(&mut bench, PointerKind::Move, false, at, false);
+            mouse(&mut bench, PointerKind::Down, true, at, false);
+            let surface = bench.harness.get_widget(crate::view::SURFACE).id();
+            assert!(!rows_under(&bench, surface).is_empty(), "the box");
+            assert_eq!(lists(&mut bench.harness), panels);
+
+            let (mut bench, _file) = zoom_bench("listed-numbers");
+            let pick = json!({ "id": OVERLAP, "on": true });
+            super::run(&mut bench, CHECK_PICK.as_str(), pick);
+            super::run(&mut bench, "overlap.add", json!({ "inks": "3" }));
+            let told = lists(&mut bench.harness);
+            assert_eq!(items_of(&told, "Quality Control"), [(LIST, 3)]);
+            // The marks' color: one of a choice and in its group, which says whether it is chosen.
+            let pick = json!({ "id": COVERAGE, "on": true });
+            super::run(&mut bench, CHECK_PICK.as_str(), pick);
+            lists(&mut bench.harness);
+            let opens = json!({ "id": "coverage.color", "settings": {} });
+            let square = bound(&bench, Part::Sections, MARK_PICKER, opens);
+            let state = bench.harness.access_tree().state();
+            let node = state.node_by_tree_local_id(square.into(), TreeId::ROOT);
+            let node = node.expect("a node");
+            let mut around = node.parent().expect("a parent");
+            while around.role() == Role::GenericContainer {
+                around = around.parent().expect("a parent");
+            }
+            let roles = (node.role(), around.role());
+            assert_eq!(roles, (Role::RadioButton, Role::RadioGroup));
+            let [name, group] = [&node, &around].map(|node| node.label().expect("a name"));
+            assert!(name.starts_with(&group), "{name} of {group}");
+            assert_eq!(node.toggled(), Some(Toggled::False));
+
+            let (mut bench, _file) = objects_bench();
+            let rows = trees(&bench, Part::Drawer).len();
+            let told = lists(&mut bench.harness);
+            assert_eq!(items_of(&told, "Objects"), [(Role::Tree, rows)]);
+
+            // Each message has a text under it.
+            let remarks = ["A picture was not found.", "A font was not found."];
+            let remarks = remarks.map(|text| about(Level::Error, text));
+            let pdf = ifpdf_view_document::testing::info_pdf();
+            let size = ((1200, 750), 1.0);
+            let mut bench = told_of(Arc::new(Stub), size, pdf, remarks.into());
+            let messages = json!({ "id": ifpdf_view_commands::MESSAGES, "open": true });
+            super::run(&mut bench, WINDOW_DRAWER.as_str(), messages);
+            let told = lists(&mut bench.harness);
+            assert_eq!(items_of(&told, "Messages"), [(LIST, 2)]);
+
+            let long = || {
+                let row = |at: u32| (at, Some(row(vec![Content::Label(plain(&at.to_string()))])));
+                Content::Rows(ifpdf_view_commands::PanelRows {
+                    panel: "test.drawn".to_string(),
+                    id: "long".to_string(),
+                    count: 300,
+                    height: 24.0,
+                    show: None,
+                    rows: (0..300).map(row).collect(),
+                })
+            };
+            let mut bench = drawn(long, 240);
+            let drawer = bench.harness.get_widget(DRAWER).id();
+            let rows = rows_under(&bench, drawer).len();
+            let told = lists(&mut bench.harness);
+            assert_eq!(items_of(&told, "Drawn"), [(LIST, rows)]);
+
+            let beside = acme::Beside::default();
+            *beside.lock().expect("whole") = Some(vec![
+                wire_row("One", None),
+                wire::Content::Note(wire::Text::Plain("Of one".to_string())),
+                wire_row("Two", None),
+                wire_row("Root", Some((1, None))),
+            ]);
+            let (mut registrar, _) = acme::registrar_with(acme::Says::default(), beside);
+            let make = Arc::new(|| Box::new(Rowed) as Box<dyn wire::Guest>);
+            registrar.guest_module(make).expect("it registers");
+            let render = Arc::new(Stub);
+            let mut bench =
+                testing::bench_at("ifPDF View", registrar, render, (1200, 750), 1.0, None);
+            super::run(
+                &mut bench,
+                TOOL_PICK.as_str(),
+                json!({ "id": "rowed.tool" }),
+            );
+            let told = lists(&mut bench.harness);
+            assert_eq!(items_of(&told, "Branches"), [(Role::Tree, 2)]);
+            assert_eq!(items_of(&told, "Rowed Tool"), [(LIST, 2)]);
+            bench.run(acme::WINDOW, json!({}));
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let told = lists(own.parts().0);
+            assert_eq!(items_of(&told, "Numbers"), [(LIST, 2), (Role::Tree, 1)]);
+            bench.run("app.settings", json!({ "tab": "rowed.tab" }));
+            let mut settings = bench.settings().expect("it is open");
+            let told = lists(settings.parts().0);
+            assert_eq!(items_of(&told, "Rowed Tab"), [(LIST, 2)]);
+            bench.run("app.extensions", json!({}));
+            let mut settings = bench.settings().expect("it is open");
+            let (harness, state) = settings.parts();
+            let switches = state
+                .bound()
+                .filter(|(_, bound)| matches!(bound, Bound::Run(run) if run.id == "app.extension"));
+            let extensions = switches.count();
+            let told = lists(harness);
+            assert_eq!(items_of(&told, "Extensions"), [(LIST, extensions)]);
+        }
+
+        /// a typed field's open list tells its rows, the marked one the reader's focus
+        /// and the one in effect the chosen; a press asked of a row's node picks that row, the list
+        /// scrolled. The texts of the window have their fields' names, and the page field is no choice.
+        #[test]
+        fn the_rows_of_an_open_list() {
+            let (mut bench, _file) = sizes_bench(1200, 750);
+            let gauge = json!({ "id": "view.gauge" });
+            super::run(&mut bench, TOOL_PICK.as_str(), gauge);
+            for place in 0..20 {
+                let mm = 1.0 + f64::from(place) / 10.0;
+                super::run(&mut bench, "gauge.keep", json!({ "size": mm }));
+            }
+            super::run(&mut bench, "gauge.show", json!({ "size": 0 }));
+            let texts = texts_named(&mut bench.harness);
+            assert!(texts.contains(&"Page Number".to_string()), "{texts:?}");
+            let choices = nodes_of(&mut bench.harness, &[Role::ComboBox]).into_iter();
+            let choices: Vec<_> = choices
+                .map(|(_, node)| node.label().map(str::to_string))
+                .collect();
+            assert!(
+                !choices.contains(&Some("Page Number".to_string())),
+                "{choices:?}"
+            );
+
+            super::open_list(&mut bench);
+            let rows = options(&mut bench.harness);
+            let field = bench
+                .harness
+                .get_widget_with_id(super::gauge_fields(&bench)[0]);
+            let field = field.downcast::<ZoomField>().expect("the size's field");
+            let runs = field.inner().listed().into_iter();
+            let runs = runs.filter(|(part, _)| matches!(part, Listed::Row(_)));
+            let runs: Vec<Invocation> = runs.map(|(_, run)| run).collect();
+            assert_eq!(rows.len(), runs.len());
+            let told = lists(&mut bench.harness);
+            assert!(
+                told.iter()
+                    .any(|(role, _, items)| *role == Role::ListBox && items.len() == rows.len())
+            );
+            let chosen = |bench: &mut Bench| -> Vec<String> {
+                let rows = options(&mut bench.harness).into_iter();
+                let chosen = rows.filter(|(_, _, on)| *on == Some(true));
+                chosen.map(|(_, name, _)| name).collect()
+            };
+            let (first, second) = (rows[0].1.clone(), rows[1].1.clone());
+            assert_eq!(
+                reader(&mut bench.harness),
+                (Role::ListBoxOption, first.clone())
+            );
+            super::named(&mut bench, NamedKey::ArrowDown);
+            assert_eq!(reader(&mut bench.harness), (Role::ListBoxOption, second));
+            assert_eq!(chosen(&mut bench), [first]);
+
+            for _ in 0..2 {
+                super::named(&mut bench, NamedKey::ArrowUp);
+            }
+            let (last, name, _) = rows[rows.len() - 1].clone();
+            assert_eq!(
+                reader(&mut bench.harness),
+                (Role::ListBoxOption, name),
+                "scrolled"
+            );
+            super::ran(&mut bench);
+            bench.harness.process_access_event(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: last,
+                data: None,
+            });
+            pump(&mut bench);
+            assert_eq!(super::ran(&mut bench), [runs[runs.len() - 1].clone()]);
+
+            let (mut bench, _file) = inks_bench(1200, 750);
+            super::open_picker_of(&mut bench, "Black");
+            let texts = texts_named(&mut bench.harness);
+            for letter in ["R", "G", "B"] {
+                assert!(texts.contains(&letter.to_string()), "{texts:?}");
+            }
+        }
+
         /// The written sheet's page 1, Objects open: its block has children.
         fn objects_bench() -> (Bench, File) {
             let mut bench = bench(Arc::new(Stub), 1200, 900);
@@ -25303,6 +25905,158 @@ pub(crate) mod tests {
             assert_eq!(ran, [["objects.select"], ["objects.fold"]], "back");
             let ran = presses(&mut bench, name(leaf), 1..=2);
             assert_eq!(ran, [["objects.select"], ["objects.select"]]);
+        }
+
+        /// a screen reader sets the color of the picker by three sliders, each its own
+        /// value alone, by a number, a text or a step; what is no number in the range changes nothing.
+        #[test]
+        fn the_picker_for_a_reader() {
+            use masonry::accesskit::ActionData;
+            let (mut bench, _file) = inks_bench(1200, 750);
+            super::open_picker_of(&mut bench, "Black");
+            let read = |bench: &mut Bench| -> Vec<(String, f64, Option<String>)> {
+                let nodes = nodes_of(&mut bench.harness, &[Role::Slider]).into_iter();
+                let nodes = nodes.map(|(_, node)| {
+                    let name = node.label().unwrap_or_default().to_string();
+                    let at = node.numeric_value().expect("a number");
+                    (name, at, node.value().map(str::to_string))
+                });
+                (nodes.filter(|(name, ..)| ["Hue", "Saturation", "Value"].contains(&name.as_str())))
+                    .collect()
+            };
+            let ask = |bench: &mut Bench, name: &str, action: Action, data: Option<ActionData>| {
+                let nodes = nodes_of(&mut bench.harness, &[Role::Slider]);
+                let of = |(_, node): &&(_, masonry::accesskit::Node)| node.label() == Some(name);
+                let target_node = nodes.iter().find(of).expect("the slider").0;
+                bench.harness.process_access_event(ActionRequest {
+                    action,
+                    target_tree: TreeId::ROOT,
+                    target_node,
+                    data,
+                });
+                pump(bench);
+            };
+            let number = |to: f64| Some(ActionData::NumericValue(to));
+            let text = |to: &str| Some(ActionData::Value(to.into()));
+            let of = |hue: f64, saturation: f64, value: f64| {
+                let percent = |name: &str, at: f64| (name.to_string(), at, Some(format!("{at} %")));
+                vec![
+                    percent("Saturation", saturation),
+                    percent("Value", value),
+                    ("Hue".to_string(), hue, None),
+                ]
+            };
+            let groups = nodes_of(&mut bench.harness, &[Role::Group]).into_iter();
+            let mut groups = groups.filter_map(|(_, node)| node.label().map(str::to_string));
+            assert!(groups.any(|name| name == "Saturation and value"));
+
+            let set = Action::SetValue;
+            ask(&mut bench, "Value", set, number(80.0));
+            ask(&mut bench, "Saturation", set, number(25.0));
+            ask(&mut bench, "Hue", set, number(120.0));
+            assert_eq!(read(&mut bench), of(120.0, 25.0, 80.0));
+            // The greatest channel of a color is its value, the least that less its saturation, and
+            // at 120 degrees green is the greatest: 204 is 80 % of 255, 153 is 75 % of 204.
+            let fields = |bench: &Bench| super::data(bench).picker.expect("open").fields;
+            assert_eq!(fields(&bench), ["153", "204", "153"]);
+
+            // The Value pattern of Windows gives a text.
+            for (said, at) in [("45", 45.0), ("46 %", 46.0), (" 47% ", 47.0)] {
+                ask(&mut bench, "Value", set, text(said));
+                assert_eq!(read(&mut bench), of(120.0, 25.0, at), "{said}");
+            }
+            for wrong in ["", "much", "101", "-1", "NaN"].map(text) {
+                ask(&mut bench, "Value", set, wrong);
+            }
+            ask(&mut bench, "Hue", set, number(361.0));
+            assert_eq!(read(&mut bench), of(120.0, 25.0, 47.0));
+
+            ask(&mut bench, "Value", Action::Increment, None);
+            ask(&mut bench, "Saturation", Action::Decrement, None);
+            ask(&mut bench, "Hue", Action::Increment, None);
+            assert_eq!(read(&mut bench), of(121.0, 24.0, 48.0));
+            ask(&mut bench, "Saturation", set, number(100.0));
+            ask(&mut bench, "Saturation", Action::Increment, None);
+            assert_eq!(
+                read(&mut bench),
+                of(121.0, 100.0, 48.0),
+                "the end of the range"
+            );
+        }
+
+        /// The slider an extension gives takes the arrows, Home and End as View's own do.
+        #[test]
+        fn a_slider_of_an_extension_by_the_keys() {
+            let content = || {
+                let end = |name: &str, at: f64| {
+                    let run = invocation("test.count", json!({ "at": at }));
+                    (plain(name), run)
+                };
+                let slider = Content::Slider {
+                    label: plain("Rate"),
+                    at: 0.5,
+                    text: plain("50 %"),
+                    ends: [end("None", 0.0), end("All", 100.0)],
+                    run: count(),
+                    key: "at".to_string(),
+                    max: 100.0,
+                };
+                Content::List(vec![slider])
+            };
+            let mut bench = drawn(content, 240);
+            let mut stops = 0;
+            while reader(&mut bench.harness) != (Role::Slider, "Rate".to_string()) {
+                super::tab(&mut bench, false);
+                stops += 1;
+                assert!(stops < 100, "Tab never comes to it");
+            }
+            for (key, to) in [
+                (NamedKey::ArrowRight, 55.0),
+                (NamedKey::ArrowLeft, 45.0),
+                (NamedKey::ArrowUp, 55.0),
+                (NamedKey::ArrowDown, 45.0),
+                (NamedKey::Home, 0.0),
+                (NamedKey::End, 100.0),
+            ] {
+                super::ran(&mut bench);
+                let event = KeyboardEvent {
+                    key: Logical::Named(key),
+                    ..KeyboardEvent::default()
+                };
+                bench.harness.process_text_event(TextEvent::Keyboard(event));
+                pump(&mut bench);
+                let ran = super::ran(&mut bench);
+                let [run] = &ran[..] else {
+                    panic!("{key:?}: {ran:?}")
+                };
+                let at = run.settings["at"].as_f64().expect("a number");
+                assert!((at - to).abs() < 1e-9, "{key:?}: {at}");
+            }
+        }
+
+        /// A choice of colors whose chosen one is none of them is reached by Tab at its first color.
+        #[test]
+        fn colors_with_none_chosen_by_tab() {
+            let content = || {
+                let color = |name: &str| (plain(name), [0, 70, 255], count());
+                Content::List(vec![Content::Colors {
+                    label: plain("Colors"),
+                    before: None,
+                    options: ["One", "Two", "Three"].map(color).to_vec(),
+                    chosen: 3,
+                }])
+            };
+            let mut bench = drawn(content, 240);
+            let drawer = bench.harness.get_widget(DRAWER).id();
+            let swatches = under::<crate::widgets::swatch::Swatch>(&bench, drawer);
+            let mut reached = Vec::new();
+            for _ in 0..60 {
+                super::tab(&mut bench, false);
+                let at = bench.harness.focused_widget_id();
+                reached.extend(swatches.iter().position(|own| Some(*own) == at));
+            }
+            reached.dedup();
+            assert_eq!(reached, [0]);
         }
     }
 }

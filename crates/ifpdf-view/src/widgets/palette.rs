@@ -33,13 +33,15 @@ pub(crate) struct Palette {
     buttons: Vec<(WidgetPod<IconButton>, bool, Option<f64>)>,
     /// The hairlines of the last layout: the middle of each.
     lines: Vec<Point>,
+    /// What it is called for a screen reader.
+    name: String,
 }
 
 impl Palette {
     /// A palette of `groups` of buttons, each button [`SIDE`] square
     /// ([`IconButton::in_palette`]), in their order; each group whether it is joined to the one
     /// before it.
-    pub(crate) fn new(groups: Vec<(Vec<NewWidget<IconButton>>, bool)>) -> Palette {
+    pub(crate) fn new(groups: Vec<(Vec<NewWidget<IconButton>>, bool)>, name: String) -> Palette {
         let width = |count: usize| count as f64 * (SIDE + GAP) - GAP;
         let counts: Vec<(usize, bool)> = (groups.iter())
             .map(|(group, joined)| (group.len(), *joined))
@@ -60,6 +62,7 @@ impl Palette {
         Palette {
             buttons,
             lines: Vec::new(),
+            name,
         }
     }
 
@@ -157,10 +160,12 @@ impl Widget for Palette {
     }
 
     fn accessibility_role(&self) -> Role {
-        Role::Group
+        Role::Toolbar
     }
 
-    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        strip::tell(node, &self.name, Axis::Horizontal);
+    }
 
     fn children_ids(&self) -> ChildrenIds {
         self.buttons

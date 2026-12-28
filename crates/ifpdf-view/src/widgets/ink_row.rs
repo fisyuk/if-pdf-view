@@ -197,9 +197,13 @@ pub(crate) struct InkRow {
     steps: bool,
     /// Of a flat list's row its own icon buttons and swatches, which Right and Left go over.
     inner: Option<Vec<WidgetId>>,
-    /// Its index in a long list, and whether it is late there: empty, its items to come.
+    /// Its place in the list it stands in, from 0, and whether it is late in a long one:
+    /// empty, its items to come.
     index: Option<u32>,
     late: bool,
+    /// The widgets whose words are its name for a screen reader, each there as long as the row: a name
+    /// written down here would go stale, for a value is set in place.
+    named: Vec<WidgetId>,
 }
 
 /// Over and under a row's wrapped text: one line of it stands as in a row of [`ROW`].
@@ -229,6 +233,7 @@ impl InkRow {
             inner: None,
             index: None,
             late: false,
+            named: Vec::new(),
         }
     }
 
@@ -243,9 +248,23 @@ impl InkRow {
         }
     }
 
-    /// The row is the `index`th of a long list, from 0.
+    /// The row is the `index`th of a list, from 0.
     pub(crate) fn stand(&mut self, index: u32) {
         self.index = Some(index);
+    }
+
+    /// The same of a row that stands there already.
+    pub(crate) fn set_stand(this: &mut WidgetMut<'_, Self>, index: u32) {
+        if this.widget.index != Some(index) {
+            this.widget.index = Some(index);
+            this.ctx.request_accessibility_update();
+        }
+    }
+
+    /// The row is named by the words of these widgets for a screen reader.
+    pub(crate) fn named(mut self, by: Vec<WidgetId>) -> Self {
+        self.named = by;
+        self
     }
 
     /// The row takes the keys: a stop of Tab, Enter, Space and a screen reader's press do there what a
@@ -367,10 +386,19 @@ impl Widget for InkRow {
         _props: &mut PropertiesMut<'_>,
         event: &AccessEvent,
     ) {
-        if self.keys && event.action == Action::Click && ctx.target() == ctx.widget_id() {
-            ctx.submit_action::<RowAct>(RowAct::Click(RowClick::by_key()));
-            ctx.set_handled();
+        if ctx.target() != ctx.widget_id() {
+            return;
         }
+        let open = self.tree.and_then(|(_, open)| open);
+        let act = match event.action {
+            Action::Click if self.keys => RowAct::Click(RowClick::by_key()),
+            // Windows sends both whichever the node offers: a branch that is so already stays.
+            Action::Expand if open == Some(false) => RowAct::Step(Step::Right),
+            Action::Collapse if open == Some(true) => RowAct::Step(Step::Left),
+            _ => return,
+        };
+        ctx.submit_action::<RowAct>(act);
+        ctx.set_handled();
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
@@ -468,8 +496,12 @@ impl Widget for InkRow {
             Role::TreeItem
         } else if self.index.is_some() {
             Role::ListItem
+        } else if self.keys && !self.named.is_empty() {
+            // No list is around it, which a list item must have
+            // (https://www.w3.org/TR/wai-aria-1.2/#listitem).
+            Role::Group
         } else {
-            Role::Row
+            Role::GenericContainer
         }
     }
 
@@ -479,8 +511,12 @@ impl Widget for InkRow {
         _props: &PropertiesRef<'_>,
         node: &mut Node,
     ) {
-        if self.selected {
-            node.set_selected(true);
+        // Windows lets a reader choose an item only where this is said, true or false.
+        if self.selected || self.tree.is_some() && self.keys {
+            node.set_selected(self.selected);
+        }
+        if !self.named.is_empty() {
+            node.set_labelled_by(self.named.iter().map(|id| (*id).into()).collect::<Vec<_>>());
         }
         if self.keys {
             node.add_action(Action::Click);
@@ -490,9 +526,15 @@ impl Widget for InkRow {
             node.add_action(Action::Focus);
         }
         if let Some((level, expanded)) = self.tree {
-            node.set_level(level as usize);
+            // The node counts from 0, the content from 1.
+            node.set_level(level.saturating_sub(1) as usize);
             if let Some(expanded) = expanded {
                 node.set_expanded(expanded);
+                node.add_action(if expanded {
+                    Action::Collapse
+                } else {
+                    Action::Expand
+                });
             }
         }
         if let Some(tooltip) = &self.tooltip {
@@ -882,6 +924,7 @@ impl Cells {
         if changed {
             // The columns follow the texts' widths.
             this.ctx.request_layout();
+            this.ctx.request_accessibility_update();
         }
     }
 }
@@ -951,12 +994,18 @@ impl Widget for Cells {
         Role::GenericContainer
     }
 
+    /// The values one after another: a row is named by them too.
     fn accessibility(
         &mut self,
         _ctx: &mut AccessCtx<'_>,
         _props: &PropertiesRef<'_>,
-        _node: &mut Node,
+        node: &mut Node,
     ) {
+        let shown = self.shown.iter().map(String::as_str);
+        let label = Vec::from_iter(shown.filter(|text| !text.is_empty())).join(" ");
+        if !label.is_empty() {
+            node.set_label(label);
+        }
     }
 
     fn children_ids(&self) -> ChildrenIds {

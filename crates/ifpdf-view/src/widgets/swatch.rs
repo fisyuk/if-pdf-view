@@ -296,7 +296,9 @@ impl Widget for Swatch {
     }
 
     fn accessibility_role(&self) -> Role {
-        if self.choice.is_some() || self.keys != Keys::None {
+        if self.choice.is_some() {
+            Role::RadioButton
+        } else if self.keys != Keys::None {
             Role::Button
         } else {
             Role::GenericContainer
@@ -316,9 +318,7 @@ impl Widget for Swatch {
         }
         if let Some((name, chosen)) = &self.choice {
             node.set_label(name.clone());
-            if *chosen {
-                node.set_selected(true);
-            }
+            node.set_toggled((*chosen).into());
         }
     }
 

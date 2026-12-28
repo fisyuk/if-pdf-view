@@ -220,10 +220,11 @@ pub(crate) struct Amount {
     edit: Option<String>,
 }
 
-/// A field with `given` in it, and its text area.
-fn input(given: &str) -> (NewWidget<TextBox>, WidgetId) {
+/// A field named `name` with `given` in it, and its text area.
+fn input(name: &str, given: &str) -> (NewWidget<TextBox>, WidgetId) {
     let area = NewWidget::new(
         TextEdit::new(given)
+            .named(name)
             .with_word_wrap(false)
             .with_text_alignment(TextAlign::End),
     );
@@ -249,7 +250,7 @@ impl Amount {
         enabled: bool,
     ) -> Amount {
         let given = shown(value, decimals);
-        let (input, area) = input(&given);
+        let (input, area) = input(&name, &given);
         let label = Elided::new(name.clone());
         let label = NewWidget::new(if enabled {
             label
@@ -289,9 +290,9 @@ impl Amount {
         self
     }
 
-    /// A row's number: the field showing `given`, `unit` after it; `name` is the group's.
+    /// A row's number: the field `name` showing `given`, `unit` after it.
     pub(crate) fn count(name: String, given: String, unit: String) -> Amount {
-        let (input, area) = input(&given);
+        let (input, area) = input(&name, &given);
         Amount {
             label: None,
             tip: None,
@@ -504,13 +505,12 @@ impl Widget for Amount {
 
     fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
 
+    /// The text in it has its name, for the focus stands there.
     fn accessibility_role(&self) -> Role {
-        Role::Group
+        Role::GenericContainer
     }
 
-    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
-        node.set_label(self.name.clone());
-    }
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
 
     fn children_ids(&self) -> ChildrenIds {
         let mut ids = ChildrenIds::new();
@@ -534,10 +534,11 @@ pub(crate) struct Typed {
 }
 
 impl Typed {
-    /// A field showing `given`.
-    pub(crate) fn new(given: String) -> Typed {
+    /// A field named `name` showing `given`.
+    pub(crate) fn new(name: &str, given: String) -> Typed {
+        let area = TextEdit::new(&given).named(name).with_word_wrap(false);
         Typed {
-            area: NewWidget::new(TextEdit::new(&given).with_word_wrap(false)).to_pod(),
+            area: NewWidget::new(area).to_pod(),
             given,
             edit: None,
         }

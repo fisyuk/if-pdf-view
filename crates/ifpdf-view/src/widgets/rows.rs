@@ -44,10 +44,12 @@ pub(crate) struct Rows {
     /// The place whose row had the focus as it was made anew: kept like the focused one until the
     /// frame has given the focus back ([`Rows::settled`]).
     refilled: Option<u32>,
+    /// What it is called for a screen reader.
+    name: String,
 }
 
 impl Rows {
-    pub(crate) fn new(shown: &PanelRows) -> Rows {
+    pub(crate) fn new(shown: &PanelRows, name: String) -> Rows {
         Rows {
             panel: shown.panel.clone(),
             id: shown.id.clone(),
@@ -57,6 +59,7 @@ impl Rows {
             told: None,
             stood: None,
             refilled: None,
+            name,
         }
     }
 
@@ -261,6 +264,7 @@ impl Widget for Rows {
         _props: &PropertiesRef<'_>,
         node: &mut Node,
     ) {
+        node.set_label(self.name.clone());
         node.set_size_of_set(self.count as usize);
     }
 
@@ -426,7 +430,7 @@ mod tests {
             show: None,
             rows: Vec::new(),
         };
-        let rows = NewWidget::new(Rows::new(&list)).with_tag(ROWS);
+        let rows = NewWidget::new(Rows::new(&list, String::new())).with_tag(ROWS);
         let id = rows.id();
         let mut params = TestHarnessParams::default();
         params.window_size = VIEW.into();

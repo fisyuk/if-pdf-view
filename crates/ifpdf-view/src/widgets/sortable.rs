@@ -72,6 +72,8 @@ pub(crate) struct Sortable {
     seen: Option<(Rect, f64)>,
     /// An Escape canceled a drag: its release is taken too.
     escaped: bool,
+    /// What it is called for a screen reader.
+    name: String,
 }
 
 /// The place (1-based) a row taken from `from` (0-based) takes when let go at local `y` among
@@ -86,6 +88,7 @@ impl Sortable {
         rows: Vec<NewWidget<dyn Widget>>,
         keys: Vec<String>,
         capturing: Vec<WidgetId>,
+        name: String,
     ) -> Self {
         Sortable {
             rows: rows.into_iter().map(NewWidget::to_pod).collect(),
@@ -97,6 +100,7 @@ impl Sortable {
             scroll: None,
             seen: None,
             escaped: false,
+            name,
         }
     }
 
@@ -359,7 +363,10 @@ impl Widget for Sortable {
         Role::List
     }
 
-    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        node.set_label(self.name.clone());
+        node.set_size_of_set(self.rows.len());
+    }
 
     fn children_ids(&self) -> ChildrenIds {
         let mut ids = ChildrenIds::new();
@@ -470,7 +477,12 @@ mod tests {
     fn harness() -> Harness {
         let row = |_| NewWidget::new(Label::new("ink")).erased();
         let keys = (0..ROWS).map(|n| n.to_string()).collect();
-        let list = Sortable::new((0..ROWS).map(row).collect(), keys, Vec::new());
+        let list = Sortable::new(
+            (0..ROWS).map(row).collect(),
+            keys,
+            Vec::new(),
+            String::new(),
+        );
         let under = SizedBox::empty().height(UNDER.px());
         let column = Flex::column()
             .with_fixed(NewWidget::new(list).with_tag(LIST))

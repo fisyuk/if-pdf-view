@@ -16,9 +16,9 @@ use ifpdf_view_commands::{
 };
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
-    AccessCtx, ActionCtx, ChildrenIds, CollectionWidget, ErasedAction, EventCtx, KeyboardEvent,
-    LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerEvent, PropertiesMut, PropertiesRef,
-    QueryCtx, RegisterCtx, Subwindow, TextEvent, Widget, WidgetId, WidgetMut, WidgetPod, WidgetRef,
+    AccessCtx, ActionCtx, ChildrenIds, ErasedAction, EventCtx, KeyboardEvent, LayoutCtx,
+    MeasureCtx, NewWidget, PaintCtx, PointerEvent, PropertiesMut, PropertiesRef, QueryCtx,
+    RegisterCtx, Subwindow, TextEvent, Widget, WidgetId, WidgetMut, WidgetPod, WidgetRef,
     WidgetTag, find_widget_under_pointer,
 };
 use masonry::imaging::Painter;
@@ -42,6 +42,7 @@ use crate::view::Tree;
 use crate::widgets::amount::AmountAct;
 use crate::widgets::graph::GraphAct;
 use crate::widgets::ink_row::{PressedAgain, RowAct, SecondPress, hold_click};
+use crate::widgets::listing::{Lay, Listing};
 use crate::widgets::picture::PictureView;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::swatch::SwatchPressed;
@@ -63,7 +64,7 @@ const GAP: f64 = 6.0;
 
 pub(crate) const ROOT: WidgetTag<PanelRoot> = WidgetTag::named("panel window");
 pub(crate) const ROW: WidgetTag<SizedBox> = WidgetTag::named("panel row");
-pub(crate) const ITEMS: WidgetTag<Flex> = WidgetTag::named("panel column");
+pub(crate) const ITEMS: WidgetTag<Listing> = WidgetTag::named("panel column");
 pub(crate) const LINE: WidgetTag<Label> = WidgetTag::named("panel status");
 
 /// What the window keeps beside its widgets: its session window and its panel, what it shows and the
@@ -152,8 +153,16 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
     let above = NewWidget::new(SizedBox::empty())
         .with_tag(ROW)
         .with_props(Padding::from_vh(6.0.px(), 12.0.px()));
-    let items = NewWidget::new(Flex::column().cross_axis_alignment(CrossAxisAlignment::Stretch))
-        .with_tag(ITEMS)
+    let lay = Lay {
+        stretch: true,
+        gap: GAP.px(),
+    };
+    let items = NewWidget::new(Listing::new(String::new(), lay, Vec::new())).with_tag(ITEMS);
+    // A sortable list looks for a scroll of the toolkit's column.
+    let items = Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Stretch)
+        .with_fixed(items);
+    let items = NewWidget::new(items)
         .with_props(Padding::from_vh(8.0.px(), 12.0.px()))
         .with_props(Gap::ZERO);
     let line = NewWidget::new(Label::new("")).with_tag(LINE);
@@ -369,6 +378,8 @@ pub(crate) fn refresh(
     state.language = Some(language);
     let last = last.as_ref();
     let none = Content::List(Vec::new());
+    let title = title(texts, &shown);
+    let _titled = content::titled(&title);
     let above = shown.above.as_ref().unwrap_or(&none);
     let old = last.map(|last| last.above.as_ref().unwrap_or(&none));
     if !in_place(tree, &state.above, texts, old, above) {
@@ -385,16 +396,14 @@ pub(crate) fn refresh(
             other => std::slice::from_ref(other),
         };
         let mut bound = Vec::new();
-        tree.edit(ITEMS, |mut list| {
-            Flex::clear(&mut list);
-            for (at, item) in items.iter().enumerate() {
-                if at > 0 {
-                    Flex::add_fixed_spacer(&mut list, GAP.px());
-                }
-                Flex::add_fixed(&mut list, content::build(texts, item, false, &mut bound));
-            }
-        });
+        let mut build =
+            |item| content::listed(item, content::build(texts, item, false, &mut bound));
+        let items = items.iter().map(&mut build).collect();
+        tree.edit(ITEMS, |mut list| Listing::set_all(&mut list, items));
         state.beside = bound;
+    }
+    if last.is_none_or(|last| last.title != shown.title) {
+        tree.edit(ITEMS, |mut list| Listing::set_name(&mut list, &title));
     }
     if last.is_none_or(|last| last.status != shown.status) {
         let status = shown.status.as_ref();

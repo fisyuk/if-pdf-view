@@ -613,7 +613,7 @@ mod tests {
 
     use super::{Asked, Root, SIZE, State, act, root, round};
     use crate::frame::{self, Focus};
-    use crate::testing::Bench;
+    use crate::testing::{Bench, texts_named};
     use crate::view::Tree;
     use crate::widgets::amount::Amount;
     use crate::{App, Identity};
@@ -770,6 +770,7 @@ mod tests {
     #[test]
     fn a_press_after_typing_counts() {
         let mut own = Own::new("press");
+        assert_eq!(texts_named(&mut own.harness).len(), 1);
         own.type_scale("0.5");
         own.press(own.row(2));
         assert_eq!(own.drafted(), (2, 0.5));

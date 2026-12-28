@@ -29,7 +29,7 @@ use crate::settings_window::{self, SettingsRoot};
 use crate::shell::ToolbarEntry;
 use crate::shortcuts_page::{self, ListedKeys};
 use crate::testing::{
-    self, Bench, FRENCH, GERMAN, Own, acme, chord_strokes, chord_text, data, layout_of,
+    self, Bench, FRENCH, GERMAN, Own, acme, chord_strokes, chord_text, data, layout_of, texts_named,
 };
 use crate::view::tests::File;
 use crate::widgets::scroll::Scroll;
@@ -625,6 +625,26 @@ fn the_tab_lists_and_finds() {
     assert_eq!(field(&mut bench), ("qq".to_string(), true));
     assert_eq!(in_settings(&mut bench, "Primary+Shift+Z"), []);
     assert_eq!(field(&mut bench), ("qqq".to_string(), true));
+}
+
+/// on Windows Ctrl+Y in the find field brings again what Ctrl+Z took, and is no chord to find;
+/// on Linux it is one.
+#[test]
+fn the_find_field_takes_the_redo_of_windows() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    for (platform, redone) in [(Platform::Windows, true), (Platform::Linux, false)] {
+        bench.shell.session_mut().set_platform(platform);
+        open_tab(&mut bench);
+        focus_find(&mut bench);
+        in_settings(&mut bench, "Escape");
+        bench.settings().expect("open").type_text("qqq");
+        in_settings(&mut bench, "Primary+Z");
+        assert_eq!(field(&mut bench), ("qq".to_string(), true));
+        assert_eq!(in_settings(&mut bench, "Primary+Y"), [], "it runs nothing");
+        let found = chord_text(Chord::read("Primary+Y").expect("a chord"), platform);
+        let text = if redone { "qqq".to_string() } else { found };
+        assert_eq!(field(&mut bench), (text, true), "{platform:?}");
+    }
 }
 
 /// Test 14: the list scrolled, keys given to a row are set in place: neither the scroll nor the
@@ -1713,6 +1733,7 @@ fn the_names_of_the_tab() {
     give(&mut bench, &clockwise, "F6");
     let mut settings = bench.settings().expect("open");
     let (harness, state) = settings.parts();
+    assert_eq!(texts_named(harness).len(), 1, "the field that finds");
     let page = state.page.as_ref().expect("the tab shows");
     let [cell, back] = [
         page.shown(harness, &clockwise).cell,

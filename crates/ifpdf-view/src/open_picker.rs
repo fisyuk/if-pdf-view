@@ -41,6 +41,12 @@ fn text(texts: &Texts, id: &str) -> String {
 /// The texts that change while it is open.
 fn live(texts: &Texts, shown: &PickerShown) -> PickerLive {
     let said = |source: &Text| content::text(texts, source);
+    let percent = |percent: String| {
+        said(&Text::Message {
+            key: TextKey::message("picker-opacity-value"),
+            args: vec![("percent", percent)],
+        })
+    };
     PickerLive {
         sources: shown.sources.each_ref().map(said),
         method: said(&shown.method),
@@ -51,14 +57,13 @@ fn live(texts: &Texts, shown: &PickerShown) -> PickerLive {
         opacity: match shown.opacity {
             // The unit after the number's field.
             Some(Some(_)) if shown.entry.is_some() => "%".to_string(),
-            Some(Some(percent)) => said(&Text::Message {
-                key: TextKey::message("picker-opacity-value"),
-                args: vec![("percent", percent.to_string())],
-            }),
+            Some(Some(number)) => percent(number.to_string()),
             // The row stays where it has no number.
             Some(None) => "–".to_string(),
             None => String::new(),
         },
+        percents: [shown.hsv[1], shown.hsv[2]]
+            .map(|part| percent((100.0 * part).round().to_string())),
     }
 }
 
@@ -112,6 +117,8 @@ fn all(texts: &Texts, shown: &PickerShown, platform: Platform) -> PickerTexts {
         ok_first: platform == Platform::Windows,
         method_label: text(texts, "picker-method"),
         opacity_label: text(texts, "picker-opacity"),
+        shades: ["hue", "field", "saturation", "value"]
+            .map(|shade| text(texts, &format!("picker-{shade}"))),
         live: live(texts, shown),
     }
 }

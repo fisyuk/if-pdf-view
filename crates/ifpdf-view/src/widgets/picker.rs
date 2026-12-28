@@ -66,12 +66,13 @@ use std::rc::Rc;
 use ifpdf_view_commands::ShownKind;
 use ifpdf_view_drawing::SubstrateKind;
 use masonry::TextAlign;
-use masonry::accesskit::{Node, Role};
+use masonry::accesskit::{Action, ActionData, Node, Role};
 use masonry::core::keyboard::{Key, KeyState, NamedKey};
 use masonry::core::{
-    AccessCtx, ActionCtx, ChildrenIds, ErasedAction, EventCtx, LayoutCtx, MeasureCtx, NewWidget,
-    PaintCtx, PointerButton, PointerEvent, PointerScrollEvent, PropertiesMut, PropertiesRef,
-    RegisterCtx, Subwindow, TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
+    AccessCtx, AccessEvent, ActionCtx, ChildrenIds, ErasedAction, EventCtx, LayoutCtx, MeasureCtx,
+    NewWidget, NoAction, PaintCtx, PointerButton, PointerEvent, PointerScrollEvent, PropertiesMut,
+    PropertiesRef, RegisterCtx, Subwindow, TextEvent, Update, UpdateCtx, Widget, WidgetId,
+    WidgetMut, WidgetPod,
 };
 use masonry::dpi::{LogicalPosition, PhysicalPosition};
 use masonry::imaging::Painter;
@@ -339,6 +340,9 @@ pub(crate) struct PickerTexts {
     pub method_label: String,
     /// "Opacity".
     pub opacity_label: String,
+    /// "Hue", "Saturation and value", "Saturation", "Value": the strip and the field for a screen
+    /// reader.
+    pub shades: [String; 4],
     pub live: PickerLive,
 }
 
@@ -355,6 +359,8 @@ pub(crate) struct PickerLive {
     pub opacity: String,
     /// The row's name and the note of the field's extension.
     pub tip: Option<(String, String)>,
+    /// The saturation and the value of the color, whole percent with the unit.
+    pub percents: [String; 2],
 }
 
 /// The index of the pending kind among the kinds' names.
@@ -672,6 +678,212 @@ enum Drag {
     Hue,
 }
 
+/// A value of the color a screen reader reads and sets: a slider is one value, and the field holds two.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shade {
+    Hue,
+    Saturation,
+    Value,
+}
+
+impl Shade {
+    /// The greatest number it has: degrees of the hue, percent of the others.
+    fn most(self) -> f64 {
+        match self {
+            Shade::Hue => 360.0,
+            Shade::Saturation | Shade::Value => 100.0,
+        }
+    }
+
+    /// Its number, whole, in a color of the picker.
+    fn of(self, [h, s, v]: [f64; 3]) -> f64 {
+        match self {
+            Shade::Hue => h.round(),
+            Shade::Saturation => (100.0 * s).round(),
+            Shade::Value => (100.0 * v).round(),
+        }
+    }
+
+    /// The press in the strip or the field that sets it to `to` and leaves the others: the field's y
+    /// runs down, the value up.
+    fn pressed(self, to: f64, [_, s, v]: [f64; 3]) -> PickerInput {
+        let part = to / self.most();
+        let field = |s: f64, v: f64| PickerInput::Field {
+            x: s * FIELD.0,
+            y: (1.0 - v) * FIELD.1,
+        };
+        match self {
+            Shade::Hue => PickerInput::Hue { y: part * FIELD.1 },
+            Shade::Saturation => field(part, v),
+            Shade::Value => field(s, part),
+        }
+    }
+}
+
+/// A [`Shade`] set to a number by a screen reader.
+#[derive(Debug)]
+struct Shaded(Shade, f64);
+
+/// The slider of a [`Shade`] for a screen reader, over the strip or the field the picker draws: it
+/// paints nothing, takes no pointer and is no stop of Tab (the three fields set the same color by
+/// the keys).
+struct ShadeSlider {
+    shade: Shade,
+    name: String,
+    at: f64,
+    /// The number with its unit; empty for the hue, whose number is read as it is.
+    said: String,
+}
+
+impl ShadeSlider {
+    fn set(this: &mut WidgetMut<'_, Self>, at: f64, said: String) {
+        if this.widget.at != at || this.widget.said != said {
+            this.widget.at = at;
+            this.widget.said = said;
+            this.ctx.request_accessibility_update();
+        }
+    }
+}
+
+/// The number a screen reader sets: a number, or a text with or without its unit.
+fn number_of(data: Option<&ActionData>) -> Option<f64> {
+    match data? {
+        ActionData::NumericValue(number) => Some(*number),
+        ActionData::Value(text) => {
+            let text = text.trim().trim_end_matches(['%', '°']).trim_end();
+            text.replace(',', ".").parse().ok()
+        }
+        _ => None,
+    }
+}
+
+impl Widget for ShadeSlider {
+    type Action = Shaded;
+
+    fn accepts_pointer_interaction(&self) -> bool {
+        false
+    }
+
+    fn on_access_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &AccessEvent,
+    ) {
+        let to = match event.action {
+            Action::Increment => Some((self.at + 1.0).min(self.shade.most())),
+            Action::Decrement => Some((self.at - 1.0).max(0.0)),
+            Action::SetValue => {
+                number_of(event.data.as_ref()).filter(|to| (0.0..=self.shade.most()).contains(to))
+            }
+            _ => return,
+        };
+        if let Some(to) = to.filter(|to| *to != self.at) {
+            ctx.submit_action::<Shaded>(Shaded(self.shade, to));
+        }
+        ctx.set_handled();
+    }
+
+    fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}
+
+    fn measure(
+        &mut self,
+        _ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        _axis: Axis,
+        _len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        Length::ZERO
+    }
+
+    fn layout(&mut self, _ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, _size: Size) {}
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::Slider
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        node.set_label(self.name.clone());
+        node.set_min_numeric_value(0.0);
+        node.set_max_numeric_value(self.shade.most());
+        node.set_numeric_value_step(1.0);
+        node.set_numeric_value(self.at);
+        if !self.said.is_empty() {
+            node.set_value(self.said.clone());
+        }
+        for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+            node.add_action(action);
+        }
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::new()
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("ShadeSlider", id = id.trace())
+    }
+}
+
+/// The color field for a screen reader: a group with the sliders of the saturation and of the value.
+struct ShadeField {
+    name: String,
+    sliders: [WidgetPod<ShadeSlider>; 2],
+}
+
+impl Widget for ShadeField {
+    type Action = NoAction;
+
+    fn accepts_pointer_interaction(&self) -> bool {
+        false
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        for slider in &mut self.sliders {
+            ctx.register_child(slider);
+        }
+    }
+
+    fn measure(
+        &mut self,
+        _ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        _axis: Axis,
+        _len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        Length::ZERO
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        for slider in &mut self.sliders {
+            ctx.run_layout(slider, size);
+            ctx.place_child(slider, Point::ZERO);
+        }
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::Group
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        node.set_label(self.name.clone());
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        self.sliders.iter().map(WidgetPod::id).collect()
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("ShadeField", id = id.trace())
+    }
+}
+
 /// What Tab stops at.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -731,6 +943,9 @@ pub(crate) struct Picker {
     method_first: Rc<Cell<usize>>,
     /// The method button has the focus: Up and Down step the method.
     method_focus: bool,
+    /// The strip and the field for a screen reader.
+    hue: WidgetPod<ShadeSlider>,
+    field: WidgetPod<ShadeField>,
 }
 
 /// The fields' letters of a model.
@@ -749,6 +964,24 @@ impl Picker {
         in_percent: Rc<Cell<bool>>,
     ) -> Picker {
         in_percent.set(false);
+        let slider = |shade: Shade, name: String, said: String| {
+            let at = shade.of(shown.hsv);
+            let slider = ShadeSlider {
+                shade,
+                name,
+                at,
+                said,
+            };
+            NewWidget::new(slider).to_pod()
+        };
+        let [hue, name, saturation, value] = texts.shades;
+        let [first, second] = texts.live.percents;
+        let hue = slider(Shade::Hue, hue, String::new());
+        let sliders = [
+            slider(Shade::Saturation, saturation, first),
+            slider(Shade::Value, value, second),
+        ];
+        let field = NewWidget::new(ShadeField { name, sliders }).to_pod();
         let percent = shown.entry.as_ref().map(|entry| entry.text.clone());
         let [new, current, reset, cancel, ok, rgb, lab] = texts.words;
         let kinds = texts.kinds;
@@ -757,6 +990,7 @@ impl Picker {
         let place = shown.place.checked_sub(1).and_then(|at| places.get(at));
         let place = place.cloned().unwrap_or_default();
         let name = kinds.get(index(&shown)).cloned().unwrap_or_default();
+        let opacity = texts.opacity_label.clone();
         let rows = [
             Label::new(texts.kind),
             Label::new(texts.order),
@@ -798,12 +1032,14 @@ impl Picker {
             labels.push(NewWidget::new(Label::new(letter)).to_pod());
         }
         let mut areas = Vec::new();
+        let mut names = letters(shown.model).into_iter().chain([opacity.as_str()]);
         let fields = shown
             .fields
             .iter()
             .chain([&percent.unwrap_or_default()])
             .map(|text| {
-                let area = NewWidget::new(TextEdit::new(text).with_word_wrap(false));
+                let area = TextEdit::new(text).with_word_wrap(false);
+                let area = NewWidget::new(area.named(names.next().unwrap_or_default()));
                 areas.push(area.id());
                 NewWidget::new(PickerField::new(area)).to_pod()
             })
@@ -859,6 +1095,8 @@ impl Picker {
             places,
             kind_focus: false,
             closed_list: false,
+            hue,
+            field,
         }
     }
 
@@ -867,6 +1105,17 @@ impl Picker {
     pub(crate) fn set(this: &mut WidgetMut<'_, Self>, shown: PickerShown, live: PickerLive) {
         let old = std::mem::replace(&mut this.widget.shown, shown);
         let shown = this.widget.shown.clone();
+        if old.hsv != shown.hsv {
+            let mut hue = this.ctx.get_mut(&mut this.widget.hue);
+            ShadeSlider::set(&mut hue, Shade::Hue.of(shown.hsv), String::new());
+            drop(hue);
+            let mut field = this.ctx.get_mut(&mut this.widget.field);
+            for (pod, said) in field.widget.sliders.iter_mut().zip(live.percents) {
+                let mut slider = field.ctx.get_mut(pod);
+                let at = slider.widget.shade.of(shown.hsv);
+                ShadeSlider::set(&mut slider, at, said);
+            }
+        }
         if old.sources != shown.sources {
             let [kind, place, method] = live.sources;
             let texts = [kind.clone(), place, method, kind];
@@ -927,6 +1176,11 @@ impl Picker {
             for (pod, letter) in pods.zip(letters(shown.model)) {
                 let mut label = this.ctx.get_mut(pod);
                 Label::set_text(&mut label, letter);
+            }
+            for (pod, letter) in this.widget.fields.iter_mut().zip(letters(shown.model)) {
+                let mut field = this.ctx.get_mut(pod);
+                let mut input = field.ctx.get_mut(&mut field.widget.input);
+                TextEdit::set_name(&mut TextBox::text_mut(&mut input), letter);
             }
         }
         if old.kind != shown.kind || old.form != shown.form {
@@ -1314,6 +1568,8 @@ impl Widget for Picker {
                 }
                 FieldAct::Escape => Some(PickerInput::Cancel),
             }
+        } else if let Some(Shaded(shade, to)) = action.downcast_ref::<Shaded>() {
+            Some(shade.pressed(*to, self.shown.hsv))
         } else if action.is::<SwatchPressed>() {
             let at = self.ready.iter().position(|square| square.id() == source);
             at.map(PickerInput::Ready)
@@ -1343,6 +1599,8 @@ impl Widget for Picker {
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
         ctx.register_child(&mut self.title);
+        ctx.register_child(&mut self.field);
+        ctx.register_child(&mut self.hue);
         for label in &mut self.labels {
             ctx.register_child(label);
         }
@@ -1398,6 +1656,8 @@ impl Widget for Picker {
             }};
         }
         put!(self.title, Rect::new(TITLE.x0, 6.0, geometry.title, 22.0));
+        put!(self.field, SV);
+        put!(self.hue, HUE);
         let right = geometry.size.width - MARGIN;
         let label_rects = [
             Rect::new(NEW.x0, 36.0, right, NEW.y0),
@@ -1692,6 +1952,8 @@ impl Widget for Picker {
     fn children_ids(&self) -> ChildrenIds {
         let mut ids = ChildrenIds::new();
         ids.push(self.title.id());
+        ids.push(self.field.id());
+        ids.push(self.hue.id());
         ids.extend(self.labels.iter().map(WidgetPod::id));
         ids.extend(self.fields.iter().map(WidgetPod::id));
         ids.extend(self.buttons.iter().map(WidgetPod::id));

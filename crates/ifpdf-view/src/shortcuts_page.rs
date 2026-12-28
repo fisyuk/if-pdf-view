@@ -1314,11 +1314,13 @@ impl Widget for BarLine {
 /// Its widgets are kept by their ids, for the toolkit frees no tag as a widget goes, and they are
 /// made again each time the keyboard's part comes.
 fn made(tree: &mut impl Tree, words: &Words<'_>, keys: &Arc<Shortcuts>) -> Page {
+    let find = words.say("keys-find", &[]);
     let area = TextEdit::new("")
+        .named(&find)
         .with_word_wrap(false)
         .with_style(StyleProperty::FontSize(15.0));
     let field = TextBox::new(NewWidget::new(area))
-        .with_placeholder(words.say("keys-find", &[]))
+        .with_placeholder(find)
         .with_clip(true);
     let field = field.padded(Padding::from_vh(5.0.px(), 12.0.px()));
     let find = field.id();
@@ -1395,7 +1397,9 @@ fn refresh_list(
         if page.language != language {
             tree.edit_id(page.find, |mut field| {
                 let mut field = field.downcast::<TextBox>();
-                TextBox::set_placeholder(&mut field, words.say("keys-find", &[]));
+                let find = words.say("keys-find", &[]);
+                TextEdit::set_name(&mut TextBox::text_mut(&mut field), &find);
+                TextBox::set_placeholder(&mut field, find);
             });
         } else if Arc::ptr_eq(&page.keys, keys) && page.own == own && page.query == page.listed {
             return draw_mode(tree, page, &words, app);

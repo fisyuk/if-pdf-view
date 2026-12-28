@@ -190,6 +190,8 @@ pub(crate) struct ZoomField {
     /// The open list and its mark, which the keys move here and the pointer there.
     list: Option<WidgetId>,
     hot: Option<usize>,
+    /// The nodes of the open list's rows, by the row, for the marked one is a screen reader's focus.
+    options: Vec<Option<WidgetId>>,
     /// The focus: the text area's (an edit), the field's own (the open list has the keys).
     child: bool,
     own: bool,
@@ -337,7 +339,7 @@ impl ZoomField {
         rows: Vec<Row>,
     ) -> Self {
         // What is typed may be longer than the field: one line, moved in it to its caret.
-        let area = TextEdit::new(&given).with_word_wrap(false);
+        let area = TextEdit::new(&given).named(name).with_word_wrap(false);
         let area = if of == Of::Page {
             area.with_text_alignment(TextAlign::Center)
         } else {
@@ -384,6 +386,7 @@ impl ZoomField {
             top,
             list: None,
             hot: None,
+            options: Vec::new(),
             child: false,
             own: false,
             editing: false,
@@ -508,6 +511,10 @@ impl ZoomField {
         if this.widget.name != name {
             this.widget.name = name.to_string();
             this.ctx.request_accessibility_update();
+            if let Some(input) = &mut this.widget.input {
+                let mut input = this.ctx.get_mut(input);
+                TextEdit::set_name(&mut TextBox::text_mut(&mut input), name);
+            }
         }
         let Some(chevron) = &mut this.widget.chevron else {
             return;
@@ -570,6 +577,8 @@ impl ZoomField {
         this.widget.hot = hot;
         let mut column = Column::list(&shown, hot);
         column.least = this.widget.least(&mut this.ctx);
+        this.widget.options = options(&column);
+        this.ctx.request_accessibility_update();
         this.ctx.mutate_later(list, move |mut list| {
             ZoomList::set_column(&mut list.downcast::<ZoomList>(), column);
         });
@@ -694,8 +703,10 @@ impl ZoomField {
         let anchor = ctx.window_point(Point::new(0.0, self.top + HEIGHT));
         let mut column = Column::list(&shown, hot);
         column.least = self.least(ctx);
+        self.options = options(&column);
         let list = NewWidget::new(ZoomList {
             field: ctx.field(),
+            name: self.name.clone(),
             chevron,
             column,
             anchor,
@@ -1085,11 +1096,18 @@ impl Widget for ZoomField {
         }
     }
 
+    /// With no list it is the text in it, which has its name, and nothing more.
     fn accessibility_role(&self) -> Role {
-        Role::ComboBox
+        match self.chevron {
+            Some(_) => Role::ComboBox,
+            None => Role::GenericContainer,
+        }
     }
 
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        if self.chevron.is_none() {
+            return;
+        }
         node.set_label(self.name.clone());
         if let Some(said) = &self.described {
             node.set_description(said.clone());
@@ -1097,23 +1115,19 @@ impl Widget for ZoomField {
         if self.words.is_some() {
             node.set_value(self.given.clone());
         }
-        if self.keyed {
-            // The open list has no nodes of its rows: its marked one is the value said.
-            let shown = self.shown();
-            let marked = self.list.and(self.hot).and_then(|row| shown.get(row));
-            if let Some(Row::Run { title, .. }) = marked {
-                node.set_value(title.clone());
-            }
+        // The open list's keys are this field's, one typed into too, so the focus is here: a reader's
+        // stands on the marked row (https://www.w3.org/WAI/ARIA/apg/patterns/combobox/).
+        let marked = self.list.and(self.hot);
+        if let Some(Some(option)) = marked.and_then(|row| self.options.get(row)) {
+            node.set_active_descendant((*option).into());
         }
-        if self.chevron.is_some() {
-            node.set_expanded(self.list.is_some());
-            node.add_action(match self.list {
-                Some(_) => Action::Collapse,
-                None => Action::Expand,
-            });
-            if self.split.is_none() {
-                node.add_action(Action::Click);
-            }
+        node.set_expanded(self.list.is_some());
+        node.add_action(match self.list {
+            Some(_) => Action::Collapse,
+            None => Action::Expand,
+        });
+        if self.split.is_none() {
+            node.add_action(Action::Click);
         }
     }
 
@@ -1195,6 +1209,12 @@ impl Widget for Chevron {
     }
 }
 
+/// The nodes of a list's rows, by the row.
+fn options(column: &Column) -> Vec<Option<WidgetId>> {
+    let rows = 0..column.rows.len();
+    rows.map(|row| column.option(row)).collect()
+}
+
 /// The row in effect: the checked one.
 fn checked(rows: &[Row]) -> Option<usize> {
     rows.iter().position(|row| {
@@ -1248,6 +1268,8 @@ impl ListCtx for MutateCtx<'_> {
 /// than the window: a name from the file is of any length.
 pub(crate) struct ZoomList {
     field: WidgetId,
+    /// Its field's, for a screen reader.
+    name: String,
     /// The chevron's rectangle in the window: a press there is the field's, which closes the
     /// list.
     chevron: Rect,
@@ -1394,6 +1416,29 @@ impl Widget for ZoomList {
         }
     }
 
+    /// What a screen reader asks of a row's node: a press picks the row, as the pointer's does.
+    fn on_access_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _: &mut PropertiesMut<'_>,
+        event: &AccessEvent,
+    ) {
+        let row = self.column.row_of(ctx.target());
+        match event.action {
+            Action::Click => {
+                if let Some(row) = row {
+                    self.pick(ctx, row);
+                }
+            }
+            Action::ScrollIntoView => {
+                self.column.reveal(row);
+                ctx.request_layout();
+            }
+            _ => {}
+        }
+        ctx.set_handled();
+    }
+
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
         self.column.register(ctx);
     }
@@ -1447,7 +1492,12 @@ impl Widget for ZoomList {
         Role::ListBox
     }
 
-    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        let (ids, rows) = self.column.told();
+        node.set_label(self.name.clone());
+        node.set_size_of_set(rows);
+        node.set_children(ids);
+    }
 
     fn children_ids(&self) -> ChildrenIds {
         let mut ids = ChildrenIds::new();
