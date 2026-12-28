@@ -105,6 +105,13 @@ pub(crate) enum Signal {
     Heard(crate::settings_window::Heard),
     /// Whether the keys of the window go to a text field (`Application::in_text`).
     InText,
+    /// Which widget of the window has the focus (`Driver::focused`).
+    Focused,
+    /// A Tab or an arrow went through the toolkit, the focus on this widget till then
+    /// (`frame::follow`).
+    Followed(Option<WidgetId>),
+    /// A pointer's button went down and through the toolkit (`frame::note`).
+    Noted,
     /// The keyboard's layout may be another: this one, or the one the system answers with when
     /// asked. It is the whole application's, told to any window.
     Layout(Option<Box<Layout>>),
@@ -596,6 +603,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             surface_asked: HashSet::new(),
             moving: false,
             in_text: false,
+            focused: None,
             layout: None,
             #[cfg(target_os = "linux")]
             asked: HashMap::new(),
@@ -818,6 +826,21 @@ impl Application {
         let event = MasonryUserEvent::AsyncAction(id, Box::new(signal));
         self.state
             .handle_user_event(event_loop, event, &mut self.driver);
+    }
+
+    /// A Tab or an arrow that found the focus on `before` has done its work, by whichever road
+    /// ([`frame::follow`]); nothing for any other key, or where it closed the window.
+    fn followed(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        handle: HandleId,
+        before: Option<Option<WidgetId>>,
+    ) {
+        if let Some(before) = before
+            && let Some(&id) = self.driver.handles.get(&handle)
+        {
+            self.signal(event_loop, id, Signal::Followed(before));
+        }
     }
 
     /// Sets the window's surface up again, after a frame that got no picture to draw into,
@@ -1228,6 +1251,8 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             );
             self.presses.entry(handle).or_default().held(&held);
         }
+        // The widget a Tab or an arrow finds the focus on.
+        let mut before = None;
         if let WindowEvent::KeyboardInput {
             event: key,
             is_synthetic: false,
@@ -1250,10 +1275,16 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             if self.field_key(event_loop, handle, key, modifiers) {
                 return;
             }
+            if frame::moves_focus(&pressed)
+                && let Some(&id) = self.driver.handles.get(&handle)
+            {
+                self.driver.focused = None;
+                self.signal(event_loop, id, Signal::Focused);
+                before = Some(self.driver.focused);
+            }
             if let Some((id, signal)) = self.driver.takes_key(handle, key, modifiers) {
-                let event = MasonryUserEvent::AsyncAction(id, Box::new(signal));
-                self.state
-                    .handle_user_event(event_loop, event, &mut self.driver);
+                self.signal(event_loop, id, signal);
+                self.followed(event_loop, handle, before);
                 return;
             }
             // A chord nobody took runs from any text field or types nothing there:
@@ -1266,6 +1297,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                     && let Some(&id) = self.driver.handles.get(&handle)
                 {
                     self.signal(event_loop, id, Signal::Key(chord, key, pressed.repeat));
+                    self.followed(event_loop, handle, before);
                 }
                 return;
             }
@@ -1299,6 +1331,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             WindowEvent::Resized(size) => Some(size),
             _ => None,
         };
+        let button = matches!(&event, WindowEvent::MouseInput { state, .. } if state.is_pressed());
         let began = Instant::now();
         if !(redraw && self.drawn_past(event_loop, handle)) {
             self.state
@@ -1309,6 +1342,10 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                     self.new_surface(event_loop, id, ask);
                 }
             }
+        }
+        self.followed(event_loop, handle, before);
+        if button && let Some(&id) = self.driver.handles.get(&handle) {
+            self.signal(event_loop, id, Signal::Noted);
         }
         if handled && let Some((id, ..)) = self.driver.hands_window(handle) {
             self.signal(event_loop, id, Signal::Hands);
@@ -1654,6 +1691,8 @@ struct Driver {
     /// The window's event handled now is a move of the pointer or a turn of the wheel: its round may
     /// wait.
     moving: bool,
+    /// The answer to the last [`Signal::Focused`].
+    focused: Option<WidgetId>,
     /// The answer to the last [`Signal::InText`].
     in_text: bool,
     /// The keyboard's layout, as last told; none before the first.
@@ -4518,6 +4557,24 @@ impl AppDriver for Driver {
                     if !self.shell.hands(window, panel, hands) && due != Some(window) {
                         return;
                     }
+                }
+                Signal::Focused => {
+                    self.focused = ctx.render_root(id).focused_widget();
+                    return;
+                }
+                Signal::Followed(before) => {
+                    let noted = (self.frames.get(&id).map(|state| &state.noted))
+                        .or_else(|| self.panels.get(&id).map(|state| &state.noted));
+                    frame::follow(ctx.render_root(id), before, noted);
+                    return;
+                }
+                Signal::Noted => {
+                    let noted = (self.frames.get(&id).map(|state| &state.noted))
+                        .or_else(|| self.panels.get(&id).map(|state| &state.noted));
+                    if let Some(noted) = noted {
+                        frame::note(ctx.render_root(id), noted);
+                    }
+                    return;
                 }
                 Signal::InText => {
                     self.in_text = crate::keys::in_text(ctx.render_root(id));

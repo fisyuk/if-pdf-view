@@ -346,7 +346,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 26);
+pub const INTERFACE: (u16, u16) = (0, 27);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1719,6 +1719,43 @@ pub fn invert(m: [f64; 6]) -> Option<[f64; 6]> {
     Some([ia, ib, ic, id, -(ia * e + ic * f), -(ib * e + id * f)])
 }
 
+/// How one window's page stands to another's, of two linked windows (Window › Link With): the
+/// setting `pair` of View's command `view.link`, and what [`Query::Linked`] answers. A shown point
+/// (from the shown box's top left, y down, as [`Shows::shown`]) of the other's page is mirrored left
+/// to right where `mirror`, turned `turn` quarter turns clockwise, both about the page's top left
+/// corner, then moved by `shift` points: that is this window's point.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkPair {
+    /// This window's page number less the other's.
+    pub page: i64,
+    pub shift: [f64; 2],
+    /// This window's zoom over the other's.
+    pub zoom: f64,
+    pub turn: u8,
+    pub mirror: bool,
+}
+
+/// A window linked with the one asked for ([`Linked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedWindow {
+    pub window: u64,
+    /// It moves alone for now.
+    pub alone: bool,
+    /// How the window asked for stands to this one.
+    pub pair: LinkPair,
+}
+
+/// The link of a window (the answer of [`Query::Linked`]): whether it moves alone for now, and the
+/// other windows, in the order they were linked in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Linked {
+    pub alone: bool,
+    pub windows: Vec<LinkedWindow>,
+}
+
 /// What a window shows (the answer of [`Query::Shows`]): the page (from 1) and the document's count
 /// of pages, the page's device
 /// matrix from its default user space to shown points (from the shown box's top left, y down;
@@ -1832,6 +1869,10 @@ pub enum Request {
     Opened { window: u64, again: bool },
     /// The window shows another page; answered by [`Response::Done`].
     Page { window: u64 },
+    /// The window's link with other windows changed: linked, linked otherwise, set to move alone or
+    /// with the others again, or no longer linked; what it is now is told by [`Query::Linked`].
+    /// Answered by [`Response::Done`].
+    Linked { window: u64 },
     /// The window shows another stage of the page: a new frame, step or axes of the repeat
     /// (Simulate Seamless Print); answered by [`Response::Done`].
     Frame { window: u64 },
@@ -2242,7 +2283,7 @@ pub enum Effect {
     /// from its own code (an outside extension has no network, and is stopped for asking).
     Browse { address: String },
     /// Run a command of View's: a built-in extension's alone, and only a command View lets a guest
-    /// run (`view.boxes`); an outside extension asking, a command off that list or settings its
+    /// run (`view.boxes`, `view.link`, `view.unlink`); an outside extension asking, a command off that list or settings its
     /// schema refuses stop the guest.
     Run { command: Invocation },
     /// Give a text to the clipboard: a built-in extension's alone (an outside one is stopped for
@@ -2307,6 +2348,9 @@ pub enum Effect {
 pub enum Query {
     /// What the window shows; answered by [`Answer::Shows`], `None` with no document.
     Shows { window: u64 },
+    /// The windows linked with the window; answered by [`Answer::Linked`], `None` where it is not
+    /// linked.
+    Linked { window: u64 },
     /// The application's unit of lengths; answered by [`Answer::Unit`].
     Unit,
     /// The tool in hand in the window; answered by [`Answer::Tool`].
@@ -2427,6 +2471,7 @@ pub enum Query {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Answer {
     Shows(Option<Shows>),
+    Linked(Option<Linked>),
     Unit(Unit),
     Tool(Option<String>),
     Text(Text),

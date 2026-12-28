@@ -182,6 +182,10 @@ impl Tree for TestHarness<SettingsRoot> {
     fn focus_text(&mut self, id: WidgetId) -> bool {
         self.render_root().focus_text(id)
     }
+
+    fn look<R>(&self, id: WidgetId, f: impl FnOnce(WidgetRef<'_, dyn Widget>) -> R) -> Option<R> {
+        self.try_get_widget_with_id(id).map(f)
+    }
 }
 
 impl frame::Focus for TestHarness<SettingsRoot> {
@@ -656,6 +660,7 @@ impl Bench {
         let repeat = event.repeat;
         let bound = |chord| frame::bound_chord(&self.shell, chord);
         let taken = frame::takes_key(&self.state, &event, bound);
+        let moves = frame::moves_focus(&event).then(|| self.harness.focused_widget_id());
         let taken = taken.or_else(|| give(&mut self.harness, event, bound));
         if let Some((chord, key)) = taken {
             frame::run_taken(
@@ -669,6 +674,11 @@ impl Bench {
             );
         }
         self.settle();
+        if let Some(before) = moves {
+            let root = self.harness.render_root();
+            frame::follow(root, before, Some(&self.state.noted));
+            self.settle();
+        }
     }
 
     /// A chord pressed in Settings or in a panel's own window, `from`, by the application's road
@@ -798,6 +808,16 @@ impl PanelBench<'_> {
     /// As [`Bench::key_event`]: the key of a list opens that of the field in use. The release after
     /// a press that closed the window comes to nobody.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
+        let moves = frame::moves_focus(&event).then(|| self.harness().focused_widget_id());
+        self.key_given(event);
+        if let Some(before) = moves {
+            let (harness, state) = self.parts();
+            frame::follow(harness.render_root(), before, Some(&state.noted));
+            self.settle();
+        }
+    }
+
+    fn key_given(&mut self, event: KeyboardEvent) {
         let event = seen(event, self.bench.shell.session().shortcuts().layout());
         let repeat = event.repeat;
         let mut panels = self.bench.panels.iter();
@@ -841,7 +861,6 @@ impl PanelBench<'_> {
     }
 
     /// Its widgets and its state.
-    #[cfg(test)]
     pub(crate) fn parts(&mut self) -> (&mut TestHarness<PanelRoot>, &panel_window::State) {
         let own = (self.bench.panels.iter_mut()).find(|open| open.state.panel == self.panel);
         let own = own.expect("the panel's own window is closed");
@@ -950,6 +969,15 @@ impl SettingsBench<'_> {
 
     /// As [`PanelBench::key_event`]; a press that closes the window has no release here.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
+        let moves = frame::moves_focus(&event).then(|| self.harness().focused_widget_id());
+        self.key_given(event);
+        if let Some(before) = moves {
+            frame::follow(self.harness().render_root(), before, None);
+            self.settle();
+        }
+    }
+
+    fn key_given(&mut self, event: KeyboardEvent) {
         let event = seen(event, self.bench.shell.session().shortcuts().layout());
         let repeat = event.repeat;
         let own = self.bench.settings.as_mut();
@@ -1798,7 +1826,7 @@ pub(crate) fn rows_apart<R: Widget>(
     assert!(wraps, "a text of more lines than one");
 }
 
-fn rect_in<R: Widget>(harness: &TestHarness<R>, widget: WidgetId) -> Rect {
+pub(crate) fn rect_in<R: Widget>(harness: &TestHarness<R>, widget: WidgetId) -> Rect {
     let widget = harness.get_widget_with_id(widget);
     let whole = widget.ctx().border_box();
     widget.ctx().window_transform().transform_rect_bbox(whole)
@@ -1874,6 +1902,15 @@ pub(crate) fn down_at<R: Widget>(
 ) {
     let down = mouse(harness, at, Some(button), shift, count);
     harness.process_pointer_event(PointerEvent::Down(button_event(button, down)));
+    let root = harness.render_root();
+    let own = (root.get_widget_with_tag(frame::ROOT)).map(|root| root.inner().noted.clone());
+    let own = own.or_else(|| {
+        let root = root.get_widget_with_tag(panel_window::ROOT)?;
+        Some(root.inner().noted.clone())
+    });
+    if let Some(noted) = own {
+        frame::note(root, &noted);
+    }
 }
 
 /// Its release.

@@ -1805,6 +1805,7 @@ fn tab_row(items: Vec<Content>, dimmed: bool) -> Content {
         context: None,
         tree: None,
         hover: None,
+        stop: None,
     }
 }
 

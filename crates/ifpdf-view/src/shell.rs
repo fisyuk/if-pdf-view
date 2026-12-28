@@ -34,6 +34,7 @@ use crate::picker::{Form, OwnSwatch, PickerInput, PickerShown, PickerState, Step
 use crate::platform::alt_hold::AltHold;
 use crate::pointer::Look;
 use crate::store::{Store, Writer};
+use crate::widgets::chain::Linked;
 
 #[path = "groups.rs"]
 pub(crate) mod groups;
@@ -107,6 +108,8 @@ pub(crate) enum Input {
     /// A sign at the page pressed by a screen reader: what its press by the pointer does, with the
     /// text key of its heading in Messages.
     Messages(&'static str),
+    /// The secondary press of a linked window's sign: its menu opens at this point of the surface.
+    LinkMenu([f64; 2]),
     /// The Linux bar's pick: as a native menu's item, by [`Shell::menu`].
     Menu(Invocation),
     /// The color picker's input: never a command.
@@ -260,6 +263,8 @@ pub(crate) struct Shown {
     pub tags: Option<Arc<[Tag]>>,
     /// The signs at the page that stand, the triangle and the wrench.
     pub signs: [Option<Sign>; 2],
+    /// The sign of a linked window.
+    pub linked: Option<Linked>,
     /// The deeper zoom beside the pointer, while it is open.
     pub deeper: Option<DeeperShown>,
     /// The pointer's look over the surface.
@@ -339,7 +344,7 @@ pub(crate) struct PageShown {
 }
 
 /// Between two parts of the status line.
-const BETWEEN: &str = "   ";
+pub(crate) const BETWEEN: &str = "   ";
 /// The percentages of the zoom field's list.
 const ZOOM_PERCENTS: [u32; 9] = [25, 50, 100, 200, 400, 800, 1600, 3200, 6400];
 
@@ -1717,6 +1722,10 @@ impl Shell {
                 let _ = self.perform(window, invocation, false);
             }
             Input::Messages(heading) => self.open_messages(window, heading),
+            Input::LinkMenu(at) => {
+                let entries = crate::menu::link_entries(self, window);
+                self.open_menu(window, MenuAt::Surface(at), entries);
+            }
             Input::Menu(invocation) => self.menu(window, invocation),
             Input::Navigate(act) => {
                 // From the view as it is: moves may come faster than the window is refreshed.
@@ -2948,6 +2957,31 @@ impl Shell {
         ZoomShown { text, list }
     }
 
+    /// The sign of a linked window; none where it is not linked.
+    fn linked(&self, window: WindowId, names: &[(WindowId, String)]) -> Option<Linked> {
+        let others = self.session.linked_with(window);
+        let first = others.first()?;
+        let alone = self.session.linked_alone(window);
+        let name = names.iter().find(|(of, _)| of == first);
+        let name = name.map(|(_, name)| name.clone()).unwrap_or_default();
+        let (id, args) = match (alone, others.len()) {
+            (false, 1) => ("sign-link-tip", vec![("name", name)]),
+            (false, count) => ("sign-link-tip-many", vec![("count", count.to_string())]),
+            (true, 1) => ("sign-link-tip-alone", vec![("name", name)]),
+            (true, _) => ("sign-link-tip-alone-many", Vec::new()),
+        };
+        let (texts, language) = (self.registrar.text_tables(), self.session.language());
+        let text = |id: &str, args: &[(&'static str, String)]| {
+            let text = texts.get(&language, &TextKey::message(id), args);
+            text.unwrap_or_default()
+        };
+        Some(Linked {
+            alone,
+            name: text("sign-link", &[]),
+            tip: text(id, &args),
+        })
+    }
+
     /// What the main view of `window` shows.
     pub(crate) fn shown(&self, window: WindowId) -> Shown {
         let Some(view) = self.session.view(window) else {
@@ -2969,6 +3003,12 @@ impl Shell {
         let mut saved =
             (self.session.saved_word(window)).map(|name| saved_text(texts, &language, name));
         let document = view.document().is_some();
+        let names = if self.session.linked(window) {
+            crate::menu::window_names(self)
+        } else {
+            Vec::new()
+        };
+        let linked = self.linked(window, &names);
         let mut status = Vec::new();
         // The yellow parts, which stand side by side: one range from the first to the last.
         let mut warned: Option<Range<usize>> = None;
@@ -2989,6 +3029,10 @@ impl Shell {
                     FileStatus::Waiting => "status-waiting-file",
                 };
                 status.push(text(id, &[]));
+            }
+            // The link, before what may be long.
+            if let Some(part) = self.session.linked_status(window, &names) {
+                status.push(crate::content::text_in(texts, &language, &part));
             }
             // The errors and the warnings about the file, before what stands after them: a narrow
             // window cuts the line from its end.
@@ -3135,6 +3179,7 @@ impl Shell {
             popup,
             tags,
             signs: self.session.signs(window),
+            linked,
             // The box stays clear of the pointer's own place, not of the one brought.
             deeper: self.session.deeper(window).map(|mut deeper| {
                 if let Some(brought) = self.lent.get(&window).and_then(|lent| lent.brought) {

@@ -20,13 +20,13 @@ use masonry::core::{
     UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod, WidgetTag,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, Point, RoundedRect, Size, Stroke};
+use masonry::kurbo::{Axis, Point, Size};
 use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
 use masonry::parley::FontWeight;
 use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{ContentColor, Gap, Padding};
-use masonry::theme::{FOCUS_COLOR, TEXT_COLOR};
+use masonry::theme::TEXT_COLOR;
 use masonry::widgets::{Button, ButtonPress, Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
@@ -39,6 +39,7 @@ use crate::widgets::elided::Elided;
 use crate::widgets::explain::{Explain, ExplainAct, Explained};
 use crate::widgets::icon::CURRENT;
 use crate::widgets::ink_row::{InkRow, RowAct, hold_click};
+use crate::widgets::ring;
 use crate::widgets::scroll::Scroll;
 
 /// The window's size in logical pixels, all of it in sight in both languages with the line of what
@@ -561,8 +562,7 @@ impl Widget for Choice {
         painter: &mut Painter<'_>,
     ) {
         if ctx.is_focus_target() {
-            let ring = RoundedRect::from_rect(ctx.content_box().inset(-1.0), 3.0);
-            painter.stroke(ring, &Stroke::new(2.0), FOCUS_COLOR).draw();
+            ring::draw(painter, ctx.content_box());
         }
     }
 

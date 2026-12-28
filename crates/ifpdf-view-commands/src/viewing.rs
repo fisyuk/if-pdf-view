@@ -50,6 +50,10 @@ pub const TURN_CLOCKWISE: CommandId = CommandId::new("view.turn.clockwise");
 pub const TURN_COUNTERCLOCKWISE: CommandId = CommandId::new("view.turn.counterclockwise");
 pub const MIRROR: CommandId = CommandId::new("view.mirror");
 pub const BACK: CommandId = CommandId::new("view.back");
+/// Linked windows: one with another, out of the link, moved alone.
+pub const LINK: CommandId = CommandId::new("view.link");
+pub const UNLINK: CommandId = CommandId::new("view.unlink");
+pub const LINK_ALONE: CommandId = CommandId::new("view.link.alone");
 pub const ORIENTATION_RESET: CommandId = CommandId::new("view.orientation.reset");
 /// The hand tool: View's own tool of the document surface.
 pub const HAND: &str = "view.hand";
@@ -372,6 +376,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             });
         },
     })?;
+    crate::session::linked::register(r)?;
     r.command(Act::<BackSettings> {
         spec: Spec::new(BACK)
             .menu(MenuPlace::new(MenuId::View, 2, 3))

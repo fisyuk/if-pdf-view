@@ -467,6 +467,7 @@ pub(crate) fn messages<'a>(
                 context: None,
                 tree: None,
                 hover: None,
+                stop: None,
             }
         }));
         let text = Content::Whole(remark.text.clone());

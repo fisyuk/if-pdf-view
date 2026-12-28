@@ -36,6 +36,7 @@ use crate::settings_window::{BODY, HEAD, SCROLL};
 use crate::view::Tree;
 use crate::widgets::elided::Elided;
 use crate::widgets::menu_bar::Row;
+use crate::widgets::ring;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::zoom_field::{ZoomAct, ZoomField};
 
@@ -307,7 +308,7 @@ impl Widget for KeysButton {
             painter.fill(head, GRAY).draw();
         }
         if ctx.is_focus_target() {
-            painter.stroke(shape, &Stroke::new(1.5), TEXT).draw();
+            ring::draw(painter, area);
         }
     }
 

@@ -1524,6 +1524,46 @@ impl Session {
         self.action_ran(Some(begun), Ok(()));
     }
 
+    /// A window that follows another is about to be moved. Nothing is
+    /// written yet: it may stand there already.
+    pub(crate) fn follow_begin(&self, window: WindowId) -> Option<Begun> {
+        if !self.timing.on || !self.views.contains_key(&window) {
+            return None;
+        }
+        Some(Begun {
+            window,
+            a: 0,
+            command: Some(crate::viewing::LINK.as_str().to_string()),
+            start: Instant::now(),
+            before: self.state(window),
+            tracker: Some(Tracker::new(self, window, Rule::Drawn)),
+            area: false,
+        })
+    }
+
+    /// The window followed `leader`: an action of its own, so that its drawing does not count for
+    /// what it did last. The command of the leader still runs, and the events held for it stay.
+    pub(crate) fn follow_ran(&mut self, begun: Option<Begun>, leader: WindowId) {
+        let Some(mut begun) = begun else {
+            return;
+        };
+        self.timing.next_action += 1;
+        begun.a = self.timing.next_action;
+        self.timing.commanded = true;
+        self.timing.push_at(
+            begun.start,
+            Event::new("action")
+                .with("w", begun.window.0)
+                .with("a", begun.a)
+                .with(
+                    "command",
+                    Value::Text(crate::viewing::LINK.as_str().to_string()),
+                )
+                .with("leader", leader.0),
+        );
+        self.action_closed(Some(begun), Ok(()));
+    }
+
     /// Evaluates a window's open action at `at`: its milestones, `settled`, a refusal of
     /// its page, its end.
     pub(crate) fn evaluate(&mut self, window: WindowId, at: Instant) {

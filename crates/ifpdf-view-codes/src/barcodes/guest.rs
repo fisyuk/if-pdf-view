@@ -490,7 +490,10 @@ impl wire::Guest for FrameGuest {
                 Response::Done
             }
             Request::Page { window } => return self.frames.turned(reach, window),
-            Request::Frame { .. } | Request::Read { .. } | Request::Shown { .. } => Response::Done,
+            Request::Frame { .. }
+            | Request::Linked { .. }
+            | Request::Read { .. }
+            | Request::Shown { .. } => Response::Done,
             Request::Plan { window, frame, .. } => Response::Plan(match frame {
                 Some(home) => self.plan(reach, window, home)?,
                 None => None,

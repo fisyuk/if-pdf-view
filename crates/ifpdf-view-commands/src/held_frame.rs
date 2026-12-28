@@ -913,13 +913,12 @@ impl Session {
             return;
         }
         let from = self.spot(window);
-        // The moves below are one step: they write into a history that is dropped.
-        let history = (self.views.get_mut(&window)).map(|view| std::mem::take(&mut view.history));
-        self.go_to_page(window, |_, _| rect.page);
-        self.bring_place(window, rect);
+        self.in_one_step(window, |session| {
+            session.go_to_page(window, |_, _| rect.page);
+            session.bring_place(window, rect);
+        });
         let blinks = self.blinks();
-        if let (Some(view), Some(history)) = (self.views.get_mut(&window), history) {
-            view.history = history;
+        if let Some(view) = self.views.get_mut(&window) {
             view.brought = Some(Brought::new(rect, by, blinks));
         }
         self.moved_from(window, from);

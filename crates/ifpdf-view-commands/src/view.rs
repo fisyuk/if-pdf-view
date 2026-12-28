@@ -62,6 +62,13 @@ pub struct Orientation {
 }
 
 impl Orientation {
+    /// The page as the PDF shows it.
+    pub(crate) const UPRIGHT: Orientation = Orientation {
+        turns: 0,
+        flipped: false,
+        back: false,
+    };
+
     /// Quarter turns clockwise, 0 to 3.
     pub fn turns(self) -> u8 {
         self.turns
@@ -103,6 +110,48 @@ impl Orientation {
             back: !self.back,
             ..self.mirror()
         }
+    }
+
+    /// This after `first`: a page shown by `first`, and the picture then shown by this, is the page
+    /// shown by the result. With the stored form "flip first, then turn" a turn made before a flip
+    /// counts backward.
+    pub(crate) fn after(self, first: Orientation) -> Orientation {
+        let turns = if self.flipped {
+            4 + self.turns - first.turns
+        } else {
+            self.turns + first.turns
+        };
+        Orientation {
+            turns: turns % 4,
+            flipped: self.flipped != first.flipped,
+            back: self.back != first.back,
+        }
+    }
+
+    /// What undoes this: a flipped one is its own inverse.
+    pub(crate) fn undone(self) -> Orientation {
+        Orientation {
+            turns: if self.flipped {
+                self.turns
+            } else {
+                (4 - self.turns) % 4
+            },
+            ..self
+        }
+    }
+
+    /// This as seen from the front: the turn and the mirror alone.
+    pub(crate) fn of_front(self) -> Orientation {
+        Orientation {
+            back: false,
+            ..self
+        }
+    }
+
+    /// The point `at` turned and mirrored about the page's top left corner: the linear part of
+    /// [`Orientation::affine`].
+    pub(crate) fn way(self, at: [f64; 2]) -> [f64; 2] {
+        apply(self.affine([0.0, 0.0]), at)
     }
 
     /// The angle as seen of a line at `page` degrees on the shown page, both counterclockwise from
@@ -809,6 +858,9 @@ pub struct View {
     /// What is on its way into the window in place of the document shown.
     pub(crate) coming: Coming,
     pub(crate) state: DrawState,
+    /// It draws nothing yet, for the window it follows has work under way;
+    /// each ask sets it anew.
+    pub(crate) held_back: bool,
     pub(crate) message: Option<Error>,
     /// The current page's boxes (`Render::boxes`), read with its size; `None` before a document.
     pub(crate) boxes: Option<Result<PageBoxes, Error>>,
@@ -1036,6 +1088,7 @@ impl View {
             composed_time: _,
             coming: _,
             state: _,
+            held_back: _,
             message: _,
             boxes: _,
             means: _,
@@ -1134,6 +1187,7 @@ impl Default for View {
             composed_time: std::time::Duration::ZERO,
             coming: Coming::Nothing,
             state: DrawState::Idle,
+            held_back: false,
             message: None,
             boxes: None,
             units: Units::Millimeters,
@@ -2262,6 +2316,34 @@ mod tests {
             start.turn_over().mirror().mirrored(),
             "a mirror over the back side is"
         );
+    }
+
+    /// two orientations in a row are one, over all pairs of turns, mirrors and
+    /// sides, and one after its inverse is upright.
+    #[test]
+    fn orientations_in_a_row() {
+        let each = || {
+            all().flat_map(|front| {
+                [
+                    front,
+                    Orientation {
+                        back: true,
+                        ..front
+                    },
+                ]
+            })
+        };
+        let at = [3.0, 5.0];
+        for a in each() {
+            for b in each() {
+                let both = a.after(b);
+                assert_eq!(both.way(at), a.way(b.way(at)), "{a:?} after {b:?}");
+                assert_eq!(both.back(), a.back() != b.back(), "{a:?} after {b:?}");
+            }
+            for upright in [a.after(a.undone()), a.undone().after(a)] {
+                assert_eq!(upright, Orientation::default(), "{a:?}");
+            }
+        }
     }
 
     /// for every turn, mirrored or not, turned over or not, a direction on the

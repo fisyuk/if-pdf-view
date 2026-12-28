@@ -57,6 +57,7 @@ use crate::reticle::{Laid, Marks, Sight, draw, marks};
 use crate::shell::{Input, Shown};
 use crate::sizes::{self, SizeLabel};
 use crate::tags::{MOST, Stands, Wanted, places, places_kept, rank};
+use crate::widgets::chain::{self, Chain, Linked};
 use crate::widgets::elided::lay_text;
 use crate::widgets::icon::path_of;
 use crate::widgets::ink_row::ROW;
@@ -282,6 +283,8 @@ pub(crate) struct Surface {
     signs: [Option<(Rect, WidgetPod<PageSign>)>; 2],
     signs_shown: [Option<Sign>; 2],
     signs_language: String,
+    /// The sign of a linked window with what it says.
+    chain: Option<(Linked, WidgetPod<Chain>)>,
     /// The buttons seen pressed and not yet released, and the pointer's last point.
     held: Vec<PointerButton>,
     last: Point,
@@ -346,6 +349,7 @@ impl Default for Surface {
             signs: [None, None],
             signs_shown: [None, None],
             signs_language: String::new(),
+            chain: None,
             size_labels: Vec::new(),
             box_lines: Vec::new(),
             pointer: None,
@@ -638,6 +642,47 @@ impl Surface {
         this.ctx.request_layout();
     }
 
+    /// The sign of a linked window, `shown`: made, set and removed.
+    fn set_chain(this: &mut WidgetMut<'_, Self>, shown: Option<&Linked>) {
+        if this.widget.chain.as_ref().map(|(says, _)| says) == shown {
+            return;
+        }
+        match (this.widget.chain.take(), shown) {
+            (Some((_, mut pod)), Some(says)) => {
+                Chain::set(&mut this.ctx.get_mut(&mut pod), says.clone());
+                this.widget.chain = Some((says.clone(), pod));
+                this.ctx.request_render();
+                return;
+            }
+            (Some((_, pod)), None) => this.ctx.remove_child(pod),
+            (None, Some(says)) => {
+                let made = NewWidget::new(Chain::new(this.ctx.widget_id(), says.clone()));
+                this.widget.chain = Some((says.clone(), made.to_pod()));
+            }
+            (None, None) => {}
+        }
+        this.ctx.children_changed();
+        this.ctx.request_layout();
+    }
+
+    /// Where that sign stands: under what the frame lays over the page.
+    fn chain_at(&self) -> Rect {
+        let corner = Point::new(chain::OFF, self.free_top + chain::OFF);
+        Rect::from_origin_size(corner, Size::new(chain::SIDE, chain::SIDE))
+    }
+
+    /// Its lower left corner, where its menu opens.
+    pub(crate) fn chain_corner(&self) -> [f64; 2] {
+        let at = self.chain_at();
+        [at.x0, at.y1]
+    }
+
+    fn paint_chain(&self, painter: &mut Painter<'_>) {
+        if let Some((says, _)) = &self.chain {
+            chain::draw(painter, self.chain_at(), says.alone);
+        }
+    }
+
     /// The pointer went off the surface, or off a sign at the page, which is the page's to the tool
     /// and to the short pop-up of a mark: while it is on either, nothing. Else the pop-up goes, and
     /// with no button held a `Leave`, so that what follows the pointer is not drawn at
@@ -645,6 +690,9 @@ impl Surface {
     pub(crate) fn left(this: &mut WidgetMut<'_, Self>) {
         let mut over = this.ctx.is_hovered();
         for (_, pod) in this.widget.signs.iter_mut().flatten() {
+            over |= this.ctx.get_mut(pod).ctx.is_hovered();
+        }
+        if let Some((_, pod)) = &mut this.widget.chain {
             over |= this.ctx.get_mut(pod).ctx.is_hovered();
         }
         if over {
@@ -901,6 +949,7 @@ impl Surface {
         let language = crate::content::language().tag().to_string();
         Surface::set_mark(this, shown.preparing, &language, texts);
         Surface::set_signs(this, &shown.signs, &language, texts);
+        Surface::set_chain(this, shown.linked.as_ref());
         let same_tags = match (&this.widget.tags, &shown.tags) {
             (Some(was), Some(now)) => Arc::ptr_eq(was, now),
             (was, now) => was.is_none() && now.is_none(),
@@ -3316,6 +3365,9 @@ impl Widget for Surface {
         for (_, pod) in self.signs.iter_mut().flatten() {
             ctx.register_child(pod);
         }
+        if let Some((_, pod)) = &mut self.chain {
+            ctx.register_child(pod);
+        }
         for (_, pod) in &mut self.tag_boxes {
             ctx.register_child(pod);
         }
@@ -3378,6 +3430,11 @@ impl Widget for Surface {
         };
         ctx.place_child(&mut self.rows, at);
         for (at, pod) in self.signs.iter_mut().flatten() {
+            ctx.run_layout(pod, at.size());
+            ctx.place_child(pod, at.origin());
+        }
+        let at = self.chain_at();
+        if let Some((_, pod)) = &mut self.chain {
             ctx.run_layout(pod, at.size());
             ctx.place_child(pod, at.origin());
         }
@@ -3686,6 +3743,7 @@ impl Widget for Surface {
             draw_signs(painter, &self.painted.marks);
             painter.pop_clip();
         }
+        self.paint_chain(painter);
         // Over the marks, as the page's signs are, and under the deeper zoom.
         self.paint_sizes(painter, overlay, area);
         self.paint_deeper(painter, area, place, display);
@@ -3693,6 +3751,7 @@ impl Widget for Surface {
         if self.mark.is_some() {
             painter.fill(area, VEIL).draw();
             draw_signs(painter, &self.painted.marks);
+            self.paint_chain(painter);
         }
         for rect in [self.label_rect, self.popup_rect].into_iter().flatten() {
             painter.fill(rect, BESIDE_BACK).draw();
@@ -3719,6 +3778,9 @@ impl Widget for Surface {
         ids.push(self.rows.id());
         ids.push(self.label.id());
         for (_, pod) in self.signs.iter().flatten() {
+            ids.push(pod.id());
+        }
+        if let Some((_, pod)) = &self.chain {
             ids.push(pod.id());
         }
         for (_, pod) in &self.tag_boxes {
@@ -5303,6 +5365,7 @@ mod tests {
                 context: None,
                 tree: None,
                 hover: None,
+                stop: None,
             };
             let label = |text: &str| Content::Label(plain(text.to_string()));
             let ink = |n: usize| {

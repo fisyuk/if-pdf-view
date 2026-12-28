@@ -24,6 +24,7 @@ use tracing::{Span, trace_span};
 use super::icon::path_of;
 use super::tip::{self, MARK, Side};
 use crate::content::SECONDARY;
+use crate::widgets::ring;
 
 /// The icon's side, its circle 16 across.
 pub(crate) const SIDE: f64 = 20.0;
@@ -233,11 +234,8 @@ impl Widget for Explain {
             painter.stroke(to * path, &Stroke::new(1.2), color).draw();
         }
         if focused {
-            let ring = Circle::new(middle, SIDE / 2.0 + 1.0);
-            let line = Stroke::new(1.5);
-            painter
-                .stroke(ring, &line, masonry::theme::FOCUS_COLOR)
-                .draw();
+            // Outside the icon, whose own circle is as white.
+            ring::round(painter, Circle::new(middle, SIDE / 2.0 + 1.0));
         }
     }
 

@@ -9,8 +9,8 @@
 use ifpdf_view_commands::{ToolbarPlace, ZOOM_FIELD};
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
-    AccessCtx, ChildrenIds, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx, PropertiesRef,
-    RegisterCtx, Widget, WidgetId, WidgetMut, WidgetPod,
+    AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx,
+    PropertiesMut, PropertiesRef, RegisterCtx, TextEvent, Widget, WidgetId, WidgetMut, WidgetPod,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Line, Point, Size, Stroke};
@@ -21,6 +21,7 @@ use tracing::{Span, trace_span};
 
 use crate::content::SECONDARY;
 use crate::frame::{HAIRLINE, TOOLBAR};
+use crate::widgets::strip;
 use crate::widgets::zoom_field::{self, ZoomField};
 
 /// Between two buttons, and before the first and after the last.
@@ -48,6 +49,8 @@ pub(crate) struct Item {
     pinned: bool,
     /// The name of the switch it is a button of.
     switch: Option<String>,
+    /// The enabled icon buttons in it, which the arrows go over.
+    stops: Vec<WidgetId>,
 }
 
 /// The widget of an [`Item`]: its own, or one of the two fields, which the toolbar keeps.
@@ -112,12 +115,21 @@ impl Item {
             what,
             pinned: false,
             switch: None,
+            stops: Vec::new(),
         }
     }
 
     /// The button as one of the switch of this name, if any.
     pub(crate) fn one_of(mut self, switch: Option<String>) -> Item {
         self.switch = switch;
+        self
+    }
+
+    /// The icon button as one the arrows go over, where it is enabled.
+    pub(crate) fn reached(mut self, enabled: bool) -> Item {
+        if let What::Own(button) = &self.what {
+            self.stops.extend(enabled.then(|| button.id()));
+        }
         self
     }
 
@@ -133,14 +145,19 @@ impl Item {
             let place = item.place;
             let rest =
                 std::iter::from_fn(|| items.next_if(|next| next.switch.as_ref() == Some(&name)));
+            let mut stops = Vec::new();
             let buttons = (std::iter::once(item).chain(rest))
+                .inspect(|item| stops.extend(&item.stops))
                 .filter_map(|item| match item.what {
                     What::Own(button) => Some(button),
                     What::Zoom | What::Page => None,
                 })
                 .collect();
             let switch = NewWidget::new(Switch { name, buttons });
-            whole.push(Item::button(place, switch.erased()));
+            whole.push(Item {
+                stops,
+                ..Item::button(place, switch.erased())
+            });
         }
         whole
     }
@@ -228,8 +245,9 @@ pub(crate) struct Toolbar {
     page: WidgetPod<ZoomField>,
     /// In the order they stand in.
     items: Vec<Item>,
-    /// The hairlines of the last layout.
+    /// The hairlines of the last layout, and its step.
     lines: Vec<f64>,
+    step: u8,
 }
 
 impl Toolbar {
@@ -240,6 +258,7 @@ impl Toolbar {
             page: page.to_pod(),
             items: vec![Item::zoom(ZOOM_FIELD)],
             lines: Vec::new(),
+            step: 0,
         }
     }
 
@@ -284,6 +303,17 @@ impl Toolbar {
 
 impl Widget for Toolbar {
     type Action = NoAction;
+
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        let shown = self.items.iter().filter(|item| !item.gone(self.step));
+        let stops: Vec<_> = shown.flat_map(|item| item.stops.clone()).collect();
+        strip::step(ctx, event, Axis::Horizontal, &stops);
+    }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
         ctx.register_child(&mut self.zoom);
@@ -332,7 +362,8 @@ impl Widget for Toolbar {
             .collect();
         let widths: Vec<f64> = sizes.iter().map(|size| size.width).collect();
         let step = (0..STEPS).find(|step| self.places(&widths, *step).2 + GAP <= size.width);
-        let (places, lines, _) = self.places(&widths, step.unwrap_or(STEPS));
+        self.step = step.unwrap_or(STEPS);
+        let (places, lines, _) = self.places(&widths, self.step);
         self.lines = lines;
         let right = size.width - GAP;
         if !(self.items.iter()).any(|item| matches!(item.what, What::Page)) {

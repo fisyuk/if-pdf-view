@@ -308,15 +308,14 @@ impl Session {
         let shown = list.get(at).copied();
         let to = shown.map_or(page, |place| place.page);
         let from = self.spot(window);
-        // The moves below are one step: they write into a history that is dropped.
-        let history = (self.views.get_mut(&window)).map(|view| std::mem::take(&mut view.history));
-        self.go_to_page(window, |_, _| to);
-        if let Some(place) = shown {
-            self.bring_place(window, place);
-        }
+        self.in_one_step(window, |session| {
+            session.go_to_page(window, |_, _| to);
+            if let Some(place) = shown {
+                session.bring_place(window, place);
+            }
+        });
         let blinks = self.blinks() == Some(true);
-        if let (Some(view), Some(history)) = (self.views.get_mut(&window), history) {
-            view.history = history;
+        if let Some(view) = self.views.get_mut(&window) {
             let sight = Sight::of(view);
             view.omitted.open = Some(Open {
                 row,

@@ -1,8 +1,7 @@
 //! A square button that paints an icon: SVG path data in a 24 × 24 box, stroked in the theme's
 //! text color, crisp at any scale; a path that does not parse draws an empty box and logs. Its
-//! title shows in a tooltip beside it. A [`focusable`](IconButton::focusable) one takes
-//! the focus as masonry's `Button` does: at a press and by Tab, Space or Enter pressing it, a ring
-//! of 2 around it. An [`eye`](IconButton::eye) is
+//! title shows in a tooltip beside it. How it takes the focus is its [`Keys`]; with it, Space or
+//! Enter press it and a ring of 2 is around it. An [`eye`](IconButton::eye) is
 //! a thin frame, the same in both its states, with a solid eye in it while its thing is shown and
 //! nothing while it is hidden.
 
@@ -10,7 +9,7 @@ use std::cell::Cell;
 
 use ifpdf_view_commands::Icon;
 use masonry::accesskit::{Action, Node, Role};
-use masonry::core::keyboard::{Key, NamedKey};
+use masonry::core::keyboard::{Key, KeyboardEvent, NamedKey};
 use masonry::core::{
     AccessCtx, AccessEvent, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, PaintCtx, PointerButton,
     PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, TextEvent, Update, UpdateCtx, Widget,
@@ -20,9 +19,9 @@ use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, BezPath, Rect, RoundedRect, Size, Stroke};
 use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::peniko::{Color, Fill};
-use masonry::theme::FOCUS_COLOR;
 use tracing::{Span, trace_span};
 
+use super::ring;
 use super::tip::{self, Side};
 
 /// The text color of the frame's icons.
@@ -44,6 +43,33 @@ const EYE: &str = "M4 12C7.5 5.33 16.5 5.33 20 12C16.5 18.67 7.5 18.67 4 12Z\
 /// whatever ground the row has.
 const CELL: f64 = 2.5;
 const CELL_INK: f32 = 0.25;
+
+/// How a button, a swatch too, takes the focus. Whichever way it has it, Space and Enter press it, or do nothing while
+/// it is gray.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Keys {
+    /// Not at all.
+    #[default]
+    None,
+    /// As masonry's `Button`: at a press and by Tab.
+    Press,
+    /// By Tab. A press leaves the keys with the document, and takes the focus off it.
+    Stop,
+    /// As a stop, but Tab passes it: an arrow leads there, or a screen reader.
+    Arrows,
+}
+
+impl Keys {
+    /// Whether Tab comes to the widget, were it enabled.
+    pub(super) fn tabbed(self) -> bool {
+        matches!(self, Keys::Press | Keys::Stop)
+    }
+}
+
+/// Whether the key presses a button: Space or Enter.
+pub(super) fn presses(key: &KeyboardEvent) -> bool {
+    matches!(&key.key, Key::Character(c) if c == " ") || key.key == Key::Named(NamedKey::Enter)
+}
 
 /// The button was pressed and released over it with the primary button, or by Space or Enter with
 /// the focus on it; `twice`: the second click of a double one.
@@ -73,8 +99,7 @@ pub(crate) struct IconButton {
     /// none: the button alone.
     tip: Side,
     group: Cell<Option<Rect>>,
-    /// Takes the focus.
-    focusable: bool,
+    keys: Keys,
     /// One choice of several, for a screen reader.
     one_of_several: bool,
 }
@@ -110,7 +135,7 @@ impl IconButton {
             note: None,
             tip: Side::Above,
             group: Cell::new(None),
-            focusable: false,
+            keys: Keys::None,
             one_of_several: false,
         }
     }
@@ -139,8 +164,13 @@ impl IconButton {
 
     /// The button taking the focus as masonry's `Button` does: at a press
     /// and by Tab; Space or Enter with the focus on it presses it; a ring of 2 drawn around it.
-    pub(crate) fn focusable(mut self) -> Self {
-        self.focusable = true;
+    pub(crate) fn focusable(self) -> Self {
+        self.keys(Keys::Press)
+    }
+
+    /// The button taking the focus so.
+    pub(crate) fn keys(mut self, keys: Keys) -> Self {
+        self.keys = keys;
         self
     }
 
@@ -193,8 +223,10 @@ impl Widget for IconButton {
         }
         match event {
             PointerEvent::Down(e) if e.button == Some(PointerButton::Primary) => {
-                if self.focusable {
+                if self.keys == Keys::Press {
                     ctx.request_focus();
+                } else if ctx.is_focus_target() {
+                    ctx.resign_focus();
                 }
                 ctx.capture_pointer();
                 ctx.request_render();
@@ -217,15 +249,12 @@ impl Widget for IconButton {
         _props: &mut PropertiesMut<'_>,
         event: &TextEvent,
     ) {
-        if !self.enabled || !self.focusable {
-            return;
-        }
         // Pressed at the key's release, as a link is: what it opens takes the keys after it.
         if let TextEvent::Keyboard(key) = event
-            && (matches!(&key.key, Key::Character(c) if c == " ")
-                || key.key == Key::Named(NamedKey::Enter))
+            && presses(key)
         {
-            if key.state.is_up() {
+            // A gray one keeps them all the same: Space would lend the Hand, Enter run its chord.
+            if key.state.is_up() && self.enabled {
                 Self::pressed(ctx, false);
             }
             ctx.set_handled();
@@ -245,7 +274,7 @@ impl Widget for IconButton {
     }
 
     fn accepts_focus(&self) -> bool {
-        self.focusable && self.enabled
+        self.keys.tabbed() && self.enabled
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
@@ -323,8 +352,7 @@ impl Widget for IconButton {
             None => painter.stroke(box_, &Stroke::new(1.0), ink).draw(),
         }
         if ctx.is_focus_target() {
-            let ring = RoundedRect::from_rect(area.inset(-1.0), 3.0);
-            painter.stroke(ring, &Stroke::new(2.0), FOCUS_COLOR).draw();
+            ring::draw(painter, area);
         }
     }
 
@@ -352,6 +380,10 @@ impl Widget for IconButton {
             node.add_action(Action::Click);
         } else {
             node.set_disabled();
+        }
+        // The toolkit offers it at a stop of Tab alone.
+        if self.keys == Keys::Arrows {
+            node.add_action(Action::Focus);
         }
         if self.one_of_several {
             node.set_toggled(self.current.into());

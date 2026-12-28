@@ -2948,6 +2948,133 @@ fn the_repeat_in_effect_is_the_cores() {
     assert_eq!((own.by, own.frame), (wire::FrameBox::Custom, [l, t, r, bo]));
 }
 
+/// A guest that notes the windows told of a change of their link.
+struct HearsLinks(Arc<Mutex<Vec<u64>>>);
+
+impl wire::Guest for HearsLinks {
+    fn declare(&self) -> wire::Declaration {
+        let mut declaration = declaration("hearing", &[], &[]);
+        declaration.texts.clear();
+        declaration
+    }
+
+    fn handle(
+        &mut self,
+        _reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        if let wire::Request::Linked { window } = request {
+            self.0.lock().unwrap().push(window);
+        }
+        Ok(wire::Response::Done)
+    }
+}
+
+/// a built-in guest links two windows by a `pair` of a turn, a mirror, a shift and a
+/// zoom: its window stands so at once and looks like the other, `Query::Linked` gives the same pair
+/// back and the other window's the inverse, and the news reaches both windows then and at Unlink. A
+/// `pair` the schema refuses stops the guest. Defect: a pair given the wrong way round.
+#[test]
+fn a_built_in_guest_links_windows_by_a_pair() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let hears = Box::new(HearsLinks(told.clone()));
+    let mut asked = Asked::with("links", Origin::BuiltIn, Some(hears));
+    let own = asked.window;
+    let path = asked._page.pdf.to_str().unwrap().to_string();
+    let other = asked.session.open_window();
+    asked.session.set_area(other, 800.0, 600.0, 2.0);
+    asked.window = other;
+    asked
+        .run("file.open", json!({ "path": path }))
+        .expect("the other opens");
+    settle(
+        &mut asked.session,
+        &asked.jobs,
+        &|s| !s.busy(),
+        "the page is drawn",
+    );
+    // Both pages larger than their windows, so that both move.
+    asked
+        .run("view.zoom.set", json!({ "scale": 12.0 }))
+        .expect("the other zooms");
+    asked.window = own;
+    let shows = |asked: &mut Asked, window: WindowId| {
+        let query = wire::Query::Shows { window: window.0 };
+        let wire::Answer::Shows(Some(shows)) = asked.ask(query).unwrap() else {
+            panic!("a page is shown");
+        };
+        shows
+    };
+    let link = |asked: &mut Asked, window: WindowId| {
+        let query = wire::Query::Linked { window: window.0 };
+        let wire::Answer::Linked(linked) = asked.ask(query).unwrap() else {
+            panic!("the link");
+        };
+        linked
+    };
+    let guest_runs = |asked: &mut Asked, id: &str, settings: Value| {
+        let command = json!({ "id": id, "settings": settings });
+        asked.run("asking.run", json!({ "command": command }))
+    };
+    assert_eq!(link(&mut asked, own), None);
+
+    // The other's page mirrored, turned by a quarter clockwise and brought back over the own one.
+    let [_, _, width, height] = shows(&mut asked, other).stage;
+    let pair = wire::LinkPair {
+        page: 0,
+        shift: [height + 3.0, width - 2.0],
+        zoom: 1.5,
+        turn: 1,
+        mirror: true,
+    };
+    let settings = json!({ "window": other.0, "pair": pair });
+    guest_runs(&mut asked, "view.link", settings).expect("the guest links");
+    let (here, there) = (shows(&mut asked, own), shows(&mut asked, other));
+    assert!((here.scale / there.scale - 1.5).abs() < 1e-9);
+    let middle = [400.0, 300.0];
+    let [x, y] = there.shown(middle);
+    // Mirrored, (x, y) is (-x, y); turned clockwise with y down, that is (-y, -x).
+    let due = [pair.shift[0] - y, pair.shift[1] - x];
+    let stands = here.shown(middle);
+    let near = |a: [f64; 2], b: [f64; 2]| (0..2).all(|at| (a[at] - b[at]).abs() < 1e-6);
+    assert!(near(stands, due), "{stands:?} for {due:?}");
+    // Alike to the eye: a step on the screen is the same step of the picture in both.
+    let [right, start] = [there.shown([415.0, 300.0]), [x, y]];
+    let along = [start[1] - right[1], start[0] - right[0]];
+    let seen = here.shown([400.0 + 15.0 * 1.5, 300.0]);
+    assert!(near([seen[0] - stands[0], seen[1] - stands[1]], along));
+
+    let linked = |window: WindowId, pair| {
+        let window = window.0;
+        let windows = vec![wire::LinkedWindow {
+            window,
+            alone: false,
+            pair,
+        }];
+        Some(wire::Linked {
+            alone: false,
+            windows,
+        })
+    };
+    assert_eq!(link(&mut asked, own), linked(other, pair));
+    // A mirrored quarter turn is its own inverse, and it swaps the axes of the shift.
+    let back = link(&mut asked, other).expect("the other's link").windows[0].pair;
+    assert_eq!((back.page, back.turn, back.mirror), (0, 1, true));
+    assert!(near(back.shift, [pair.shift[1], pair.shift[0]]), "{back:?}");
+    assert!((back.zoom * 1.5 - 1.0).abs() < 1e-12);
+    let both = [own.0, other.0];
+    assert_eq!(std::mem::take(&mut *told.lock().unwrap()), both);
+    guest_runs(&mut asked, "view.unlink", Value::Null).expect("the guest unlinks");
+    assert_eq!(std::mem::take(&mut *told.lock().unwrap()), both);
+    assert_eq!(link(&mut asked, other), None);
+
+    let none = json!({ "window": other.0, "pair": wire::LinkPair { zoom: 0.0, ..pair } });
+    let ran = guest_runs(&mut asked, "view.link", none).map_err(|error| error.code);
+    assert_eq!(ran, Err("extension.stopped"));
+    assert!(stopped(&asked.r, "asking").is_some());
+    assert!(!asked.session.linked(own));
+}
+
 
 
 
@@ -4360,9 +4487,9 @@ fn rows_out_of_place_stop_the_guest() {
             level: 2,
             expanded: None,
             parent: Some(1),
-            stop: false,
         }),
         hover: None,
+        stop: None,
     };
     // a button's reason and a row's parent come as given.
     let button = wire::Content::Button {

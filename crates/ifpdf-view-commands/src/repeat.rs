@@ -1170,12 +1170,11 @@ impl Session {
             let over = open.dies.len().saturating_sub(DIES);
             open.dies.drain(..over);
         }
-        let windows: Vec<WindowId> = (self.views.iter())
-            .filter(|(_, view)| view.document == Some(key.document))
-            .map(|(window, _)| *window)
-            .collect();
-        for window in windows {
-            self.treat(window);
+        // In the windows' order: of two linked ones at Fit the first leads.
+        for window in self.windows.clone() {
+            if self.shown_document(window) == Some(key.document) {
+                self.treat_and_lead(window);
+            }
         }
         true
     }

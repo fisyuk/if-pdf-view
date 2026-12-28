@@ -18,8 +18,8 @@ use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ActionCtx, ChildrenIds, CollectionWidget, ErasedAction, EventCtx, KeyboardEvent,
     LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerEvent, PropertiesMut, PropertiesRef,
-    QueryCtx, RegisterCtx, Subwindow, Widget, WidgetId, WidgetMut, WidgetPod, WidgetRef, WidgetTag,
-    find_widget_under_pointer,
+    QueryCtx, RegisterCtx, Subwindow, TextEvent, Widget, WidgetId, WidgetMut, WidgetPod, WidgetRef,
+    WidgetTag, find_widget_under_pointer,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Size};
@@ -30,10 +30,10 @@ use masonry::properties::{Gap, Padding};
 use masonry::widgets::{Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
-use crate::content::{self, Bound, RowKey};
+use crate::content::{self, Bound, Stood};
 use crate::frame::{
-    Focus, areas, blank, closing_run, field_chord, of_field, show, shows, step_in, stepped,
-    takes_hands, typed_into, typed_run,
+    Focus, Note, areas, blank, closing_run, escaped, field_chord, of_field, show, shows, step_in,
+    stepped, takes_hands, typed_into, typed_run,
 };
 use crate::open_picker::OpenPicker;
 use crate::picker::{PickerInput, mark_command};
@@ -84,8 +84,12 @@ pub(crate) struct State {
     focused: Cell<Option<WidgetId>>,
     /// The row of a tree an arrow leads to, to be given the focus ([`into_view`]).
     going: Cell<Option<WidgetId>>,
+    /// The control that acted last, until the next [`round`], as the frame's.
+    acted: Cell<Option<WidgetId>>,
     /// The row [`round`] gave the focus back to, whose next `Focused` scrolls nothing.
     given_back: Cell<Option<WidgetId>>,
+    /// The widget a press gave the focus to, shared with [`PanelRoot`] ([`crate::frame::escaped`]).
+    pub(crate) noted: Note,
     /// The row whose click is held back, shared with [`PanelRoot`].
     clicked: Rc<Cell<Option<WidgetId>>>,
     /// The second press of a double click on a row, shared with [`PanelRoot`].
@@ -97,6 +101,8 @@ pub(crate) struct State {
     /// Of the widgets that act, the field the focus left last, or the one the press on that swatch took
     /// it from, which has it back as the picker closes.
     before: Cell<Option<WidgetId>>,
+    /// A press had given that one the focus as the picker opened.
+    before_noted: Cell<bool>,
     /// A step of the number of the field in use ran a command ([`step`]): the next refresh that makes
     /// the field anew gives the focus to the one at its place, as a document window's.
     stepped: Cell<bool>,
@@ -114,6 +120,8 @@ pub(crate) struct PanelRoot {
     clicked: Rc<Cell<Option<WidgetId>>>,
     /// Shared with [`State`].
     second: Rc<SecondPress>,
+    /// Shared with [`State`].
+    pub(crate) noted: Note,
 }
 
 /// The parts the panel gives.
@@ -153,6 +161,7 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
         NewWidget::new(SizedBox::new(line)).with_props(Padding::from_vh(3.0.px(), 8.0.px()));
     let clicked = Rc::new(Cell::new(None));
     let second = Rc::new(SecondPress::default());
+    let noted = Note::default();
     let root = PanelRoot {
         above: above.to_pod(),
         picture: picture.to_pod(),
@@ -167,6 +176,7 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
         },
         clicked: clicked.clone(),
         second: second.clone(),
+        noted: noted.clone(),
     };
     let state = State {
         window,
@@ -180,11 +190,14 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
         focused: Cell::new(None),
         going: Cell::new(None),
         given_back: Cell::new(None),
+        acted: Cell::new(None),
+        noted,
         clicked,
         second,
         waits: false,
         picker: OpenPicker::default(),
         before: Cell::new(None),
+        before_noted: Cell::new(false),
         stepped: Cell::new(false),
     };
     (NewWidget::new(root).with_tag(ROOT), state)
@@ -212,42 +225,49 @@ pub(crate) fn round(
         // Its texts are of the language it opened in.
         state.picker.close(tree, ROOT);
     }
-    let widgets = |state: &State| Vec::from_iter(state.bound().map(|(id, _)| id));
-    let old = widgets(state);
-    let field = (state.stepped.get()).then(|| place(state, state.field.get()?));
-    let rows = |state: &State| {
-        let row = |(id, bound): (WidgetId, &Bound)| Some((id, RowKey::of(bound)?));
-        state.bound().filter_map(row).collect::<Vec<_>>()
-    };
-    let row = tree.focused().and_then(|focused| {
-        let rows = rows(state);
-        let (_, key) = rows.iter().find(|(id, _)| *id == focused)?;
-        let before = rows.iter().take_while(|(id, _)| *id != focused);
-        let before = before.filter(|(_, other)| other == key).count();
-        Some((focused, key.clone(), before))
-    });
+    let all = |state: &State| Vec::from_iter(state.bound().map(|(id, bound)| (id, bound.clone())));
+    let old = all(state);
+    let place = |id: WidgetId| Some((id, Stood::of(&old, id, false)?));
+    let field = (state.stepped.get()).then(|| place(state.field.get()?));
+    let focused = tree.focused().and_then(place);
+    // A row clicked, which has no focus, as the frame's.
+    let clicked = (state.acted.get().filter(|_| focused.is_none())).and_then(place);
+    let clicked = clicked.filter(|(_, stood)| stood.of_row());
+    let before = state.before.get().and_then(place);
     refresh(tree, state, session, texts, content);
+    let new = all(state);
+    let acted = state.acted.take();
+    let now = |(id, stood): &(WidgetId, Stood)| match new.iter().any(|(own, _)| own == id) {
+        true => Some(*id),
+        false => stood.find(&new, acted == Some(*id)),
+    };
     // A part held as it was shown is made anew by a later refresh, which the mark waits for.
     if !state.waits {
         state.stepped.set(false);
         if let Some(place) = field.flatten() {
-            refocus(tree, state, &place);
+            let own = now(&place).filter(|own| *own != place.0);
+            refocus(tree, state, own);
         }
     }
-    // A row keeps the keys when its list is made anew by its own command, or as a job ends.
-    if let Some((id, key, before)) = row
-        && tree.edit_id(id, |_| ()).is_none()
-        && let Some((row, _)) = (rows(state).into_iter().filter(|(_, of)| *of == key)).nth(before)
-        && tree.focus(row)
+    // A control keeps the keys when it is made anew by its own command, or as a job ends.
+    //
+    if let Some(place) = focused
+        && let Some(own) = now(&place).filter(|own| *own != place.0)
+    {
+        state.given_back.set(Some(own));
+        tree.give(own);
+        if state.noted.get() == Some(place.0) {
+            state.noted.set(tree.focused());
+        }
+    }
+    if let Some(place) = clicked.filter(|_| tree.focused().is_none())
+        && let Some(row) = now(&place).filter(|row| *row != place.0)
     {
         state.given_back.set(Some(row));
+        tree.anchor(row);
     }
     // Its row may be built anew: a text typed or a color picked is shown so.
-    let new = widgets(state);
-    let at = (state.before.get()).and_then(|before| old.iter().position(|id| *id == before));
-    let at = at.filter(|_| old.len() == new.len());
-    let before = at.and_then(|at| new.get(at).copied());
-    state.before.set(before);
+    state.before.set(before.as_ref().and_then(now));
     let own = |command: &Invocation| {
         let opens = |bound: &Bound| matches!(bound, Bound::Swatch(run) if mark_command(run).as_ref() == Some(command));
         state.bound().any(|(_, bound)| opens(bound))
@@ -267,25 +287,16 @@ pub(crate) fn round(
             let area = areas(tree, std::slice::from_ref(&own)).first().copied();
             tree.focus(area.unwrap_or(own.0));
         }
+        let noted = state.before_noted.take();
+        state.noted.set(tree.focused().filter(|_| noted));
     }
     title
 }
 
-/// The place of a field in the window: its binding, and how many that run the same stand before it.
-fn place(state: &State, field: WidgetId) -> Option<(WidgetId, Bound, usize)> {
-    let (_, bound) = state.bound().find(|(id, _)| *id == field)?;
-    let before = state.bound().take_while(|(id, _)| *id != field);
-    let before = before.filter(|(_, other)| other.runs_as(bound)).count();
-    Some((field, bound.clone(), before))
-}
-
-/// The focus given to the field at the place of one that is gone, made anew.
-fn refocus(tree: &mut impl Tree, state: &State, (field, bound, before): &(WidgetId, Bound, usize)) {
-    if state.bound().any(|(id, _)| id == *field) {
-        return;
-    }
-    let own = (state.bound()).filter(|(_, other)| other.runs_as(bound));
-    let Some(own) = (own.map(|(id, bound)| (id, bound.clone()))).nth(*before) else {
+/// The focus given to the field `own`, at the place of one that is gone, made anew.
+fn refocus(tree: &mut impl Tree, state: &State, own: Option<WidgetId>) {
+    let own = (state.bound()).find(|(id, _)| Some(*id) == own);
+    let Some(own) = own.map(|(id, bound)| (id, bound.clone())) else {
         return;
     };
     if let Some(area) = areas(tree, std::slice::from_ref(&own)).first() {
@@ -305,9 +316,7 @@ pub(crate) fn refresh(
     texts: &Texts,
     mut shown: WindowContent,
 ) {
-    for part in [&mut shown.above, &mut shown.beside] {
-        part.iter_mut().for_each(Content::mark_stops);
-    }
+    Content::mark_all(shown.above.iter_mut().chain(&mut shown.beside));
     let clicked = state.clicked.get();
     let pressed = tree.pressed();
     let held = |bound: &[(WidgetId, Bound)]| {
@@ -533,6 +542,14 @@ pub(crate) fn into_view(tree: &mut impl Focus, state: &State) {
 /// of content of a panel as [`crate::frame::input_of`] has them in a section, but for a row's hover; a
 /// swatch opens the color picker in this window, under itself, and what the picker does.
 pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Input> {
+    let input = asked_of(state, widget, action);
+    if matches!(input, Some(Input::Run(_))) {
+        state.acted.set(Some(widget));
+    }
+    input
+}
+
+fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Input> {
     if let Some(PressedAgain(run)) = action.downcast_ref() {
         return Some(Input::Again {
             run: Some(run.clone()),
@@ -598,7 +615,9 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
         Bound::Pick => match *action.downcast::<ZoomAct>().ok()? {
             ZoomAct::List(run) => Some(Input::Run(run)),
             ZoomAct::Focused => {
-                state.focused.set(Some(widget));
+                if state.given_back.take() != Some(widget) {
+                    state.focused.set(Some(widget));
+                }
                 None
             }
             _ => None,
@@ -609,7 +628,11 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
             _ => None,
         },
         Bound::Row {
-            run, context, tree, ..
+            run,
+            context,
+            tree,
+            eye,
+            ..
         } => {
             let click = match *action.downcast::<RowAct>().ok()? {
                 RowAct::Click(click) => click,
@@ -638,7 +661,7 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
             (state.second).clicked(run.as_ref().filter(|_| context.is_none()));
             match context {
                 Some(context) => Some(Input::Run(context)),
-                None => content::clicked(click, run, tree),
+                None => content::clicked(click, run, tree, eye),
             }
         }
         Bound::Swatch(run) if run.id == MARK_PICKER => {
@@ -647,6 +670,8 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
             let own = (pressed.focused).filter(|own| state.bound().any(|(id, _)| id == *own));
             let left = state.before.get().filter(|_| pressed.focused.is_some());
             state.before.set(own.or(left));
+            let noted = own.is_some() && state.noted.get() == own;
+            state.before_noted.set(noted);
             Some(Input::Picker(PickerInput::OpenMark {
                 command: mark_command(&run)?,
                 top: pressed.top,
@@ -680,6 +705,15 @@ impl Widget for PanelRoot {
         source: WidgetId,
     ) {
         hold_click(&self.clicked, ctx, action, source);
+    }
+
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        escaped(ctx, event, &self.noted);
     }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
@@ -994,15 +1028,17 @@ mod tests {
             let row = shown.beside.iter().find(|(_, bound)| of(bound));
             row.expect("a row").0
         };
-        let pressed = row(&mut bench, false);
+        let [stop, pressed] = [true, false].map(|on| row(&mut bench, on));
         let mut own = bench.panel_window(acme::PANEL).expect("it is open");
         let (harness, _) = own.parts();
+        // One stop of the list, its first row; an arrow goes on.
         for _ in 0..9 {
-            if harness.focused_widget_id() != Some(pressed) {
+            if harness.focused_widget_id() != Some(stop) {
                 harness.press_tab_key(false);
             }
         }
-        assert_eq!(harness.focused_widget_id(), Some(pressed));
+        own.key(Key::Down);
+        assert_eq!(own.parts().0.focused_widget_id(), Some(pressed));
         *beside.lock().expect("whole") = rows(&[true, true, false]);
         own.key(Key::Enter);
         assert_eq!(bench.ran(), [listed(false)]);
@@ -1045,6 +1081,130 @@ mod tests {
 
 
 
+
+    #[test]
+    fn a_control_made_anew_keeps_the_keys() {
+        use crate::testing::acme::{Beside, LIST, PAINT, Says, registrar_with};
+        use ifpdf_view_extension as wire;
+
+        let plain = |text: &str| wire::Text::Plain(text.to_string());
+        let runs = |on: bool| wire::Invocation {
+            id: LIST.to_string(),
+            settings: listed(on).settings,
+        };
+        let content = |on: bool, enabled: bool| {
+            let button = |name: &str, n: usize, enabled: bool| wire::Content::Button {
+                label: plain(name),
+                run: wire::Invocation {
+                    id: PAINT.to_string(),
+                    settings: json!({ "n": n, "r": 0, "g": 0, "b": 0 }),
+                },
+                enabled,
+                tip: None,
+            };
+            let options = vec![(plain("Off"), runs(false)), (plain("On"), runs(true))];
+            let choice = wire::Content::Choice {
+                label: plain("Choice"),
+                options,
+                chosen: Some(usize::from(on)),
+            };
+            let own = button("Own", usize::from(on), enabled);
+            Some(vec![choice, own, button("Last", 7, true)])
+        };
+        let beside = Beside::default();
+        *beside.lock().expect("whole") = content(false, true);
+        let (registrar, _) = registrar_with(Says::default(), Arc::clone(&beside));
+        let render = Arc::new(crate::view::tests::Stub);
+        let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+        bench.run(acme::WINDOW, json!({}));
+        bench.ran();
+        // The controls that run a command, and which of them has the focus.
+        let at = |bench: &mut Bench| {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (harness, shown) = own.parts();
+            let runs = |(_, bound): &&(WidgetId, Bound)| matches!(bound, Bound::Run(_));
+            let ids: Vec<WidgetId> = (shown.beside.iter().filter(runs))
+                .map(|(id, _)| *id)
+                .collect();
+            let focused = harness.focused_widget_id();
+            let at = ids.iter().position(|id| Some(*id) == focused);
+            (ids, at)
+        };
+        let key = |bench: &mut Bench, key: Key| {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            own.key(key);
+        };
+        for (place, on) in [(2, true), (1, false)] {
+            for _ in 0..9 {
+                if at(&mut bench).1 != Some(place) {
+                    key(&mut bench, Key::Tab);
+                }
+            }
+            let (old, focused) = at(&mut bench);
+            assert_eq!(focused, Some(place));
+            *beside.lock().expect("whole") = content(on, true);
+            key(&mut bench, Key::Space);
+            let (new, focused) = at(&mut bench);
+            assert_ne!(new, old, "{place}: made anew");
+            assert_eq!(focused, Some(place), "{place}");
+        }
+        for _ in 0..9 {
+            if at(&mut bench).1 != Some(2) {
+                key(&mut bench, Key::Tab);
+            }
+        }
+        *beside.lock().expect("whole") = content(true, false);
+        key(&mut bench, Key::Space);
+        assert_eq!(at(&mut bench).1, None, "gray");
+        key(&mut bench, Key::Tab);
+        assert_eq!(at(&mut bench).1, Some(3), "the one after it");
+    }
+
+
+    #[test]
+    fn what_tab_reaches_is_in_view() {
+        use crate::testing::acme::{Beside, PAINT, Says, registrar_with};
+        use ifpdf_view_extension as wire;
+
+        let plain = |text: &str| wire::Text::Plain(text.to_string());
+        let mut content: Vec<_> = (0..60)
+            .map(|_| wire::Content::Label(plain("Line")))
+            .collect();
+        content.push(wire::Content::Toggle {
+            label: plain("Last"),
+            on: false,
+            run: wire::Invocation {
+                id: PAINT.to_string(),
+                settings: json!({ "n": 1, "r": 0, "g": 0, "b": 0 }),
+            },
+            enabled: true,
+        });
+        let beside = Beside::default();
+        *beside.lock().expect("whole") = Some(content);
+        let (registrar, _) = registrar_with(Says::default(), beside);
+        let render = Arc::new(crate::view::tests::Stub);
+        let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+        bench.run(acme::WINDOW, json!({}));
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        let seen = |own: &mut crate::testing::PanelBench<'_>| {
+            let (harness, state) = own.parts();
+            let runs = |(_, bound): &&(WidgetId, Bound)| matches!(bound, Bound::Run(_));
+            let (check, _) = state.beside.iter().find(runs).expect("the checkbox");
+            let place = crate::testing::rect_in(harness, *check);
+            let within = place.y0 >= 0.0 && place.y1 <= super::SIZE.1;
+            (harness.focused_widget_id() == Some(*check), within)
+        };
+        assert_eq!(seen(&mut own), (false, false), "under the fold");
+        for _ in 0..9 {
+            if !seen(&mut own).0 {
+                own.key(Key::Tab);
+            }
+        }
+        assert_eq!(seen(&mut own), (true, true));
+    }
+
+
+
     #[test]
     fn the_keys_of_a_tree_in_a_panels_own_window() {
         use crate::testing::acme::{Beside, LIST, PAINT, Says, registrar_with};
@@ -1055,7 +1215,7 @@ mod tests {
             settings,
         };
         let plain = |text: &str| wire::Text::Plain(text.to_string());
-        // `First` and `Second`, a leaf under each open one.
+        // `First` and `Second`, two leaves under the open second.
         let tree = |second_open: bool| {
             let row = |name: &str, open: Option<bool>| {
                 let fold = wire::Content::Fold {
@@ -1081,6 +1241,7 @@ mod tests {
             };
             let mut rows = vec![row("First", Some(true)), row("Second", Some(second_open))];
             rows.extend(second_open.then(|| row("Leaf", None)));
+            rows.extend(second_open.then(|| row("Another", None)));
             Some(rows)
         };
         let beside = Beside::default();
@@ -1111,13 +1272,21 @@ mod tests {
                 key(&mut bench, Key::Tab);
             }
         }
-        assert_eq!(at(&mut bench), (3, Some(0)));
+        assert_eq!(at(&mut bench), (4, Some(0)));
         key(&mut bench, Key::Down);
-        assert_eq!(at(&mut bench), (3, Some(1)));
+        assert_eq!(at(&mut bench), (4, Some(1)));
         assert_eq!(bench.ran(), []);
         *beside.lock().expect("whole") = tree(false);
         key(&mut bench, Key::Left);
         assert_eq!(bench.ran(), [listed(false)]);
+        assert_eq!(at(&mut bench), (2, Some(1)));
+        // the same with the branch opened anew, two rows then under it.
+        *beside.lock().expect("whole") = tree(true);
+        key(&mut bench, Key::Right);
+        assert_eq!(bench.ran(), [listed(true)]);
+        assert_eq!(at(&mut bench), (4, Some(1)));
+        *beside.lock().expect("whole") = tree(false);
+        key(&mut bench, Key::Left);
         assert_eq!(at(&mut bench), (2, Some(1)));
     }
 
@@ -1529,6 +1698,33 @@ mod tests {
         }
         assert!(over > 0 && between > 0, "{over} over, {between} between");
         assert_eq!(bench.ran(), []);
+    }
+
+    /// Space on a swatch of a panel's own window opens the picker under it, as a click does;
+    /// a color taken makes the swatch anew, and the focus is on it as the picker closes.
+    #[test]
+    fn a_swatch_by_its_key() {
+        let (mut bench, _) = swatches(3);
+        press(&mut bench, 1);
+        let by_click = open(&mut bench).expect("the picker is open");
+        in_picker(&mut bench, CANCEL);
+        let swatch = |bench: &mut Bench| {
+            let own = bench.panel_window(acme::PANEL).expect("it is open");
+            own.find(MARK_PICKER, &acme::picks(1))[0].widget()
+        };
+        let old = swatch(&mut bench);
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        assert!(crate::frame::Focus::focus(own.parts().0, old));
+        own.key(Key::Space);
+        bench.settle();
+        assert_eq!(open(&mut bench), Some(by_click));
+        (bench.panel_window(acme::PANEL).expect("it is open")).type_text("116");
+        (bench.panel_window(acme::PANEL).expect("it is open")).key(Key::Enter);
+        assert_eq!(open(&mut bench), None);
+        let new = swatch(&mut bench);
+        assert_ne!(new, old, "made anew");
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        assert_eq!(own.parts().0.focused_widget_id(), Some(new));
     }
 
     /// In a panel's own window the picker's keys and buttons do as in the document's: Tab goes round

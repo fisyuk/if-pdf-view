@@ -6,13 +6,15 @@
 
 use ifpdf_view_commands::Icon;
 use masonry::core::{NewWidget, WidgetId};
+use masonry::kurbo::Axis;
 use masonry::layout::AsUnit;
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{Gap, Padding};
 use masonry::widgets::{Align, Button, Flex, SizedBox};
 
 use super::elided::Elided;
-use super::icon::IconButton;
+use super::icon::{IconButton, Keys};
+use super::strip::Strip;
 use super::tip::Side;
 
 pub(crate) const UNFOLDED: Icon = Icon("M7 10L12 15L17 10");
@@ -57,9 +59,12 @@ pub(crate) fn title(
     } else {
         Side::Left
     };
-    let help = NewWidget::new(IconButton::new(HELP, help, false, 24.0, 16.0).tip(side));
+    let help = IconButton::new(HELP, help, false, 24.0, 16.0).keys(Keys::Stop);
+    let help = NewWidget::new(help.tip(side));
     let help_id = help.id();
     let row = NewWidget::new(row.with_fixed(help)).with_props(Gap::ZERO);
+    let stops = mode_id.into_iter().chain([help_id]).collect();
+    let row = NewWidget::new(Strip::new(row, Axis::Horizontal, stops));
     (
         NewWidget::new(SizedBox::new(row).height(28.0.px())),
         mode_id,
@@ -86,13 +91,20 @@ pub(crate) fn header(
     // Their tooltips cover no button: above a header stand those of the section over it. Left of
     // "?" is the title's free room, or the mode's button; left of "×" is "?".
     let icon = if folded { FOLDED } else { UNFOLDED };
-    let fold = NewWidget::new(IconButton::new(icon, fold, false, 24.0, 16.0).tip(Side::Left));
+    let button = |icon: Icon, tip: &str, size: f64, side: Side, keys: Keys| {
+        NewWidget::new(
+            IconButton::new(icon, tip, false, 24.0, size)
+                .tip(side)
+                .keys(keys),
+        )
+    };
+    let fold = button(icon, fold, 16.0, Side::Left, Keys::Stop);
     let side = match mode {
         Some(_) => Side::Above,
         None => Side::Left,
     };
-    let help = NewWidget::new(IconButton::new(HELP, help, false, 24.0, 16.0).tip(side));
-    let close = NewWidget::new(IconButton::new(CLOSE, close, false, 24.0, 14.0).tip(Side::Above));
+    let help = button(HELP, help, 16.0, side, Keys::Arrows);
+    let close = button(CLOSE, close, 14.0, Side::Above, Keys::Arrows);
     let ids = [fold.id(), close.id(), help.id()];
     let mut row = Flex::row()
         .cross_axis_alignment(CrossAxisAlignment::Center)
@@ -108,12 +120,15 @@ pub(crate) fn header(
     let mut row = row.with_fixed(help);
     let mut window_id = None;
     if let Some(window) = window {
-        let button =
-            NewWidget::new(IconButton::new(OWN_WINDOW, window, false, 24.0, 16.0).tip(Side::Above));
-        window_id = Some(button.id());
-        row = row.with_fixed(button);
+        let own = button(OWN_WINDOW, window, 16.0, Side::Above, Keys::Arrows);
+        window_id = Some(own.id());
+        row = row.with_fixed(own);
     }
-    let row = row.with_fixed(close);
-    let header = SizedBox::new(NewWidget::new(row)).height(28.0.px());
+    let row = NewWidget::new(row.with_fixed(close));
+    let [fold, close, help] = ids;
+    let stops = [Some(fold), mode_id, Some(help), window_id, Some(close)];
+    let stops = stops.into_iter().flatten().collect();
+    let row = NewWidget::new(Strip::new(row, Axis::Horizontal, stops));
+    let header = SizedBox::new(row).height(28.0.px());
     (NewWidget::new(header), ids, mode_id, window_id)
 }

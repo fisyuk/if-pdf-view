@@ -22,7 +22,6 @@ use masonry::kurbo::{Affine, Axis, BezPath, Point, Rect, RoundedRect, Size, Stro
 use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::parley::Layout as TextLayout;
 use masonry::peniko::Color;
-use masonry::theme::FOCUS_COLOR;
 use tracing::{Span, trace_span};
 
 use super::elided::lay_text;
@@ -31,6 +30,7 @@ use super::tip;
 use crate::content::level_color;
 use crate::frame::HAIRLINE;
 use crate::surface::{PAPER, Piece, piece_rect, pieces};
+use crate::widgets::ring;
 
 /// The highlight around a picture, on each side.
 const RING: f64 = 4.0;
@@ -744,8 +744,7 @@ impl Widget for Cell {
             }
         }
         if ctx.is_focus_target() {
-            let ring = RoundedRect::from_rect(around.inset(-1.0), 4.0);
-            painter.stroke(ring, &Stroke::new(2.0), FOCUS_COLOR).draw();
+            ring::draw(painter, around);
         }
     }
 

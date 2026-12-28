@@ -5,12 +5,13 @@
 //! the kind's mark and the sortable rows, the toolbar with its zoom field, the
 //! palette of tools and the line of a setting with its number field, two settings on a
 //! line, the mark of a note and the navigator, the scrolling box of the drawer and the
-//! side panel with its own bar, the graph of a tool's numbers, the lines of a tool's
-//! box. Masonry's
-//! `CollapsePanel` and `Split` cannot tell View of a click, so these are ours.
+//! side panel with its own bar, a strip of icon buttons and the focus's ring, the
+//! graph of a tool's numbers, the lines of a tool's box. Masonry's `CollapsePanel`
+//! and `Split` cannot tell View of a click, so these are ours.
 
 pub(crate) mod amount;
 pub(crate) mod braille;
+pub(crate) mod chain;
 pub(crate) mod choice;
 pub(crate) mod detail;
 pub(crate) mod elided;
@@ -32,11 +33,13 @@ pub(crate) mod palette;
 pub(crate) mod picker;
 pub(crate) mod picture;
 pub(crate) mod popup_box;
+pub(crate) mod ring;
 pub(crate) mod rows;
 pub(crate) mod ruler;
 pub(crate) mod scroll;
 pub(crate) mod section;
 pub(crate) mod sortable;
+pub(crate) mod strip;
 pub(crate) mod swatch;
 pub(crate) mod thumbnails;
 pub(crate) mod tip;

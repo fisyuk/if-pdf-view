@@ -2252,20 +2252,19 @@ fn a_long_list_by_the_bench() {
     change(&shared, &mut bench, |plan| plan.lines = 2);
     assert_eq!(whole(&shared, &mut bench, full - 1).start, 0);
 
-    // 8. A list without `tree`: Tab goes on from the row in view last, and Enter runs its command.
+    // 8. A list without `tree`: Down goes on from the row in view last, and Enter runs its command.
     let focus_next = |bench: &mut Bench| {
         change(&shared, bench, |plan| {
             fold(plan, true);
             plan.flat = true;
         });
         let view = whole(&shared, bench, full - 1);
-        let (next, near) = {
+        let [above, near, next] = {
             let plan = shared.lock().unwrap();
-            (plan.at(view.end), plan.at(view.end - 1))
+            [2, 1, 0].map(|up| plan.at(view.end - up))
         };
-        bench.click_by(row_of(bench, near), Button::Secondary, false);
-        assert_eq!(picks(bench), []);
-        bench.key(Key::Tab);
+        onto(bench, above, near);
+        bench.key(Key::Down);
         let view = whole(&shared, bench, full - 1);
         assert_eq!(shared.lock().unwrap().at(view.end - 1), next);
         bench.key(Key::Enter);
@@ -2344,14 +2343,14 @@ fn late_rows_come_by_themselves() {
         bench.settle();
     };
     brings(&mut bench, 6);
-    let upper = row_of(&bench, (0, 5));
     assert_eq!(bench.find("plan.pick", &is((0, 6))), []);
 
     // On from the last of them to a late one, which runs nothing.
-    bench.click_by(upper, Button::Secondary, false);
-    bench.key(Key::Tab);
+    onto(&mut bench, (0, 4), (0, 5));
+    bench.key(Key::Down);
     bench.key(Key::Enter);
     assert_eq!(picks(&mut bench), []);
+    let upper = row_of(&bench, (0, 5));
 
     // Its place out of view, the pointer over another late one, 12 rows on.
     bench.wheel(upper, [0.0, -12.0 * ROW]);
@@ -2376,7 +2375,7 @@ fn picked_by(bench: &mut Bench, keys: &[Key]) -> Vec<Of> {
     picks(bench)
 }
 
-/// The focus on the row of a part: a click selects it, so that it is the tree's stop, and Tab comes to it
+/// The focus on the row of a part: a click selects it, so that it is the list's stop, and Tab comes to it
 /// from the part above, whose right click runs nothing.
 #[track_caller]
 fn onto(bench: &mut Bench, above: Of, of: Of) {

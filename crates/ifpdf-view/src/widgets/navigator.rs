@@ -15,12 +15,9 @@ use masonry::core::{
     TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{
-    Affine, Axis, Circle, Join, Line, Point, Rect, RoundedRect, Size, Stroke, Vec2,
-};
+use masonry::kurbo::{Affine, Axis, Circle, Join, Line, Point, Rect, Size, Stroke, Vec2};
 use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::peniko::Color;
-use masonry::theme::FOCUS_COLOR;
 use tracing::{Span, trace_span};
 
 use crate::surface::{
@@ -28,6 +25,7 @@ use crate::surface::{
     places_on, seam_lines,
 };
 use crate::widgets::icon::INK;
+use crate::widgets::ring;
 
 /// The gray box's height over its width, and the least room between the page and its edge.
 const RATIO: f64 = 138.0 / 260.0;
@@ -614,8 +612,7 @@ impl Widget for ZoomSlider {
         let knob = Circle::new((x, y), KNOB / 2.0);
         painter.fill(knob, INK).draw();
         if ctx.is_focus_target() {
-            let ring = RoundedRect::from_rect(size.to_rect().inset(-1.0), 4.0);
-            painter.stroke(ring, &Stroke::new(2.0), FOCUS_COLOR).draw();
+            ring::draw(painter, size.to_rect());
         }
     }
 

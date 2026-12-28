@@ -4,14 +4,15 @@
 //! (`menu::layer`) implements `Backend`; the tests fake it.
 //!
 //! Built once: after a command only checks and titles are set; a menu is made again only when
-//! its shape changes (an item added, removed or moved, an invocation or a chord changed): on
+//! its shape changes (an item added, removed or moved, an invocation but one of Link With or a chord
+//! changed): on
 //! Windows each changed top-level menu, on macOS the whole tree. After every menu event every
 //! check of its window is set from the model (the system flipped the clicked one), and on macOS
 //! a change of the focused window sets every check and title from that window's model.
 
 use std::collections::HashSet;
 
-use ifpdf_view_commands::{Chord, Invocation, Key, Layout, Shortcuts, WindowId};
+use ifpdf_view_commands::{Chord, Invocation, Key, LINK, Layout, Shortcuts, WindowId};
 
 use super::{Item, Menu, Platform, System, SystemItem};
 
@@ -81,7 +82,11 @@ pub(crate) struct NativeMenu {
 }
 
 /// The native tree of a window's menus: ids unique across the tree, made from the item's path
-/// (its menu, the places of its submenus, its invocation) and on Windows the window's number.
+/// (its menu, the places of its submenus, its invocation) and on Windows the window's number. A row
+/// of Link With has for its settings the windows of the list, `window` with them, and its place:
+/// its settings hold the other window's number alone, and on macOS each change of the focus between
+/// two documents would make the whole bar again. Once a window joins or leaves the list, an id from
+/// before is no row's.
 /// The keys are named by the map `keys`.
 pub(crate) fn tree(
     window: WindowId,
@@ -99,7 +104,7 @@ pub(crate) fn tree(
         .map(|menu| {
             let id = unique(&mut ids, format!("{prefix}{:?}", menu.id));
             NativeMenu {
-                items: nodes(&menu.items, &id, (keys, platform), &mut ids),
+                items: nodes(&menu.items, &id, (window, keys, platform), &mut ids),
                 id,
                 title: menu.title.clone(),
                 windows: platform == Platform::MacOs
@@ -133,13 +138,27 @@ fn escaped(title: &str) -> String {
     title.replace('&', "&&")
 }
 
+/// The numbers of the windows that the rows of Link With among `items` name, and of `window`, whose
+/// menu it is, in their order: the same list whichever of them is in front.
+fn listed(items: &[Item], window: WindowId) -> String {
+    let named = items.iter().filter_map(|item| match item {
+        Item::Run { run, .. } if run.id == LINK.as_str() => run.settings.get("window")?.as_u64(),
+        _ => None,
+    });
+    let mut numbers: Vec<u64> = named.chain([window.0]).collect();
+    numbers.sort_unstable();
+    let numbers: Vec<String> = numbers.iter().map(u64::to_string).collect();
+    numbers.join(",")
+}
+
 fn nodes(
     items: &[Item],
     parent: &str,
-    made: (&Shortcuts, Platform),
+    made: (WindowId, &Shortcuts, Platform),
     ids: &mut HashSet<String>,
 ) -> Vec<Node> {
-    let (keys, platform) = made;
+    let (window, keys, platform) = made;
+    let listed = listed(items, window);
     items
         .iter()
         .enumerate()
@@ -160,8 +179,13 @@ fn nodes(
                     }
                     _ => Shortcut::None,
                 };
+                let id = if run.id == LINK.as_str() {
+                    format!("{parent}/{}/{listed}/{index}", run.id)
+                } else {
+                    format!("{parent}/{}{}", run.id, run.settings)
+                };
                 Node::Item {
-                    id: unique(ids, format!("{parent}/{}{}", run.id, run.settings)),
+                    id: unique(ids, id),
                     title: escaped(title),
                     shortcut,
                     checked: *checked,
@@ -444,9 +468,9 @@ mod tests {
     use std::sync::Arc;
 
     use ifpdf_view_commands::{
-        BOXES, Chord, Content, DRAW_STOP, Error, Extension, HAND, Icon, Invocation, Key, Language,
-        MenuId, Mods, NEW_WINDOW, OPEN, PAGE_NEXT, Panel, PanelContext, PanelSpec, PanelView,
-        PointerEvent, QUIT, Registrar, Reply, RowId, SECTION_FULL, Shortcuts, TOOL_PICK,
+        BOXES, Chord, Content, DRAW_STOP, Error, Extension, HAND, Icon, Invocation, Key, LINK,
+        Language, MenuId, Mods, NEW_WINDOW, OPEN, PAGE_NEXT, Panel, PanelContext, PanelSpec,
+        PanelView, PointerEvent, QUIT, Registrar, Reply, RowId, SECTION_FULL, Shortcuts, TOOL_PICK,
         TURN_CLOCKWISE, TextKey, Tool, ToolContext, ToolSpec, ViewExtension, WINDOW_TOOLBAR,
         WindowId, ZOOM_IN, ZOOM_NATURAL, ZOOM_OUT,
     };
@@ -1231,6 +1255,22 @@ mod tests {
         let toolbar_id = id_in(&shell, w2, Platform::MacOs, &toolbar);
         assert!(calls.contains(&Call::Text(w2, toolbar_id.clone(), "Show Toolbar".into())));
         assert_eq!(native.resolve(&toolbar_id), Some((w2, toolbar.clone())));
+        let link = Invocation {
+            id: LINK.as_str().to_string(),
+            settings: json!({ "window": w1.0, "on": true }),
+        };
+        let row = id_in(&shell, w2, Platform::MacOs, &link);
+        assert_eq!(native.resolve(&row), Some((w2, link)), "the row of w1");
+        let w3 = shell.open_window();
+        shell.open_path(w3, file.path(), OpenFrom::CommandLine);
+        shell.settle();
+        native.update(
+            w2,
+            &model(&shell, w2, Platform::MacOs),
+            shell.session().shortcuts(),
+            &mut fake,
+        );
+        assert_eq!(native.resolve(&row), None, "a row from before w3 joined");
 
         // macOS: the window whose model the tree shows closes: the application's menu stays,
         // runs nothing until the focused window's model comes, then sets its checks and titles.

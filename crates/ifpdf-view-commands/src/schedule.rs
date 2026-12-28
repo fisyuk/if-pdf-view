@@ -3389,6 +3389,7 @@ fn show(view: &mut View, image: ViewImage, key: ShownKey, quick: bool) -> Option
     if view.in_flight.is_none()
         && view.composing.is_none()
         && view.ground.in_flight.is_none()
+        && !view.held_back
         && view.state == DrawState::Drawing
     {
         view.state = DrawState::Idle;

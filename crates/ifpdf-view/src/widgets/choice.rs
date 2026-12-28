@@ -19,6 +19,8 @@ use masonry::properties::ContentColor;
 use masonry::widgets::{ButtonPress, Label};
 use tracing::{Span, trace_span};
 
+use crate::widgets::ring;
+
 /// The border of the segments.
 pub(crate) const BORDER: Color = Color::from_rgb8(0x55, 0x55, 0x55);
 /// The chosen segment's background.
@@ -36,10 +38,11 @@ pub(crate) struct Segment {
     label: WidgetPod<Label>,
     text: String,
     chosen: bool,
+    last: bool,
 }
 
 impl Segment {
-    fn new(text: &str, chosen: bool) -> Segment {
+    fn new(text: &str, chosen: bool, last: bool) -> Segment {
         let color = if chosen { CHOSEN_TEXT } else { TEXT };
         let label =
             NewWidget::new(Label::new(text.to_string())).with_props(ContentColor::new(color));
@@ -47,6 +50,7 @@ impl Segment {
             label: label.to_pod(),
             text: text.to_string(),
             chosen,
+            last,
         }
     }
 
@@ -174,15 +178,17 @@ impl Widget for Segment {
         } else if ctx.is_hovered() {
             painter.fill(area, HOVER).draw();
         }
-        let width = if ctx.is_focus_target() { 2.0 } else { 1.0 };
-        let inset = width / 2.0;
-        let edge = Rect::new(
-            area.x0 + inset,
-            area.y0 + inset,
-            area.x1 - inset,
-            area.y1 - inset,
-        );
-        painter.stroke(edge, &Stroke::new(width), BORDER).draw();
+        painter
+            .stroke(area.inset(-0.5), &Stroke::new(1.0), BORDER)
+            .draw();
+        if ctx.is_focus_target() {
+            // The next one's left border is over its right one.
+            let covered = if self.last { 0.0 } else { 1.0 };
+            ring::draw(
+                painter,
+                Rect::new(area.x0, area.y0, area.x1 - covered, area.y1),
+            );
+        }
     }
 
     fn accessibility_role(&self) -> Role {
@@ -243,7 +249,10 @@ impl Choice {
         let segments: Vec<NewWidget<Segment>> = options
             .iter()
             .enumerate()
-            .map(|(index, text)| NewWidget::new(Segment::new(text, chosen == Some(index))))
+            .map(|(index, text)| {
+                let last = index + 1 == options.len();
+                NewWidget::new(Segment::new(text, chosen == Some(index), last))
+            })
             .collect();
         let ids = segments.iter().map(NewWidget::id).collect();
         let choice = Choice {

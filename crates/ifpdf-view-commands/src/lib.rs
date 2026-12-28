@@ -52,6 +52,7 @@ pub mod jobs;
 mod keys;
 mod layers;
 mod layout;
+mod link;
 pub mod log_rows;
 mod map;
 mod methods;
@@ -224,12 +225,12 @@ pub use texts::{Language, TextKey, Texts};
 pub use units::Units;
 pub use view::{Area, DocumentId, DrawState, MAX_LEVEL, MIN_LEVEL, Orientation, View, Zoom};
 pub use viewing::{
-    AreaPoint, BACK, BackSettings, DRAW_STOP, FactorSettings, HAND, HAND_ICON, MAGNIFIER,
-    MAGNIFIER_ICON, MIRROR, MirrorSettings, NaturalSettings, OPEN, ORIENTATION_RESET, OpenSettings,
-    PAGE_FIELD, PAGE_FIRST, PAGE_LAST, PAGE_NEXT, PAGE_PREVIOUS, PAN, PLACE_NEXT, PLACE_PREVIOUS,
-    PanSettings, PpiSettings, RECENT_CLEAR, RELOAD, RectSettings, TURN_CLOCKWISE,
-    TURN_COUNTERCLOCKWISE, UNITS_FIELD, WHEEL_NOTCH, ZOOM_FIELD, ZOOM_FIT, ZOOM_IN, ZOOM_NATURAL,
-    ZOOM_OUT, ZOOM_PIXELS, ZOOM_RECT, ZOOM_SET, ZoomSetSettings, wheel_pixels,
+    AreaPoint, BACK, BackSettings, DRAW_STOP, FactorSettings, HAND, HAND_ICON, LINK, LINK_ALONE,
+    MAGNIFIER, MAGNIFIER_ICON, MIRROR, MirrorSettings, NaturalSettings, OPEN, ORIENTATION_RESET,
+    OpenSettings, PAGE_FIELD, PAGE_FIRST, PAGE_LAST, PAGE_NEXT, PAGE_PREVIOUS, PAN, PLACE_NEXT,
+    PLACE_PREVIOUS, PanSettings, PpiSettings, RECENT_CLEAR, RELOAD, RectSettings, TURN_CLOCKWISE,
+    TURN_COUNTERCLOCKWISE, UNITS_FIELD, UNLINK, WHEEL_NOTCH, ZOOM_FIELD, ZOOM_FIT, ZOOM_IN,
+    ZOOM_NATURAL, ZOOM_OUT, ZOOM_PIXELS, ZOOM_RECT, ZOOM_SET, ZoomSetSettings, wheel_pixels,
 };
 
 #[cfg(test)]

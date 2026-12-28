@@ -74,6 +74,7 @@ pub(crate) const REFUSED_WAITING: &[&str] = &[
     "repaired.show",
     "repeat.on",
     "tool.deeper",
+    "view.link",
 ];
 
 #[path = "attend.rs"]
@@ -113,6 +114,8 @@ pub(crate) mod key_file;
 pub(crate) mod key_sets;
 #[path = "letters.rs"]
 pub(crate) mod letters;
+#[path = "linked.rs"]
+pub(crate) mod linked;
 #[path = "meter.rs"]
 pub(crate) mod meter;
 #[path = "misregistration.rs"]
@@ -795,6 +798,8 @@ pub struct Session {
     pictures: picture::Pictures,
     /// The panels in their own windows.
     panel_windows: panel_window::Open,
+    /// The windows linked with each other.
+    linked: linked::Linked,
 }
 
 impl Session {
@@ -917,6 +922,7 @@ impl Session {
             thumbnailing: thumbnails::Thumbnailing::default(),
             pictures: picture::Pictures::default(),
             panel_windows: Vec::new(),
+            linked: linked::Linked::default(),
         }
     }
 
@@ -1761,7 +1767,7 @@ impl Session {
     /// the modes' by any extension; nor
     /// smoothing over pages of lines alone, which are drawn with none ([`View::ceiling`]); nor the
     /// embedded profiles of CMYK objects where the document has none that differs; nor Arrange with
-    /// one document window. The one
+    /// one document window; nor the link's with no window to link with, or none linked. The one
     /// predicate of the menus' and the toolbar's graying and of the window's run of a command, by a
     /// key too.
     pub fn command_available(&self, window: WindowId, id: &str) -> bool {
@@ -1772,6 +1778,9 @@ impl Session {
         }
         if ARRANGES.iter().any(|of| of.as_str() == id) {
             return self.windows.len() >= 2;
+        }
+        if let Some(available) = self.link_available(window, id) {
+            return available;
         }
         let Some(view) = self.views.get(&window) else {
             return true;
@@ -2260,6 +2269,7 @@ impl Session {
         self.tell_guests(id, |window| ifpdf_view_extension::Request::Closed {
             window,
         });
+        self.unlink(id);
         self.drop_waiting(id);
         self.forget_objects(id);
         self.pictures.forget(id);
@@ -2497,6 +2507,7 @@ impl Session {
                 "the window's display"
             );
         }
+        let scale = view.scale;
         view.display = display;
         view.display_ppi = ppi;
         view.measure = measure;
@@ -2507,6 +2518,7 @@ impl Session {
             self.forget_prepared(window);
         }
         self.area_ran(begun);
+        self.sized_anew(window, scale);
     }
 
     /// Opens `source` in `window`: an opening job under a new opening generation; the opening
@@ -2908,10 +2920,17 @@ impl Session {
         self.views.get(&window)?.spot()
     }
 
-    /// Tells the window's history that its view may have moved from `from`. The five functions
-    /// above are all that move a view after its opening, and the switch of the
-    /// repeat.
+    /// Tells the window's history that its view may have moved from `from`, and moves the windows
+    /// linked with it. The five functions above are all that move a view after its opening,
+    /// and the switch of the repeat; a resize and a new frame lead by
+    /// [`Session::sized_anew`].
     pub(crate) fn moved_from(&mut self, window: WindowId, from: Option<Spot>) {
+        self.note_move(window, from);
+        self.lead_from(window, from);
+    }
+
+    /// Writes the move of a view from `from` into its history.
+    fn note_move(&mut self, window: WindowId, from: Option<Spot>) {
         let Some(view) = self.views.get_mut(&window) else {
             return;
         };
@@ -2938,26 +2957,23 @@ impl Session {
             return;
         };
         self.go_to_spot(window, &to);
+        self.lead_from(window, Some(here));
     }
 
     /// The view goes to `to`, a place of its document; its history has no part in it.
     pub(crate) fn go_to_spot(&mut self, window: WindowId, to: &Spot) {
-        let Some(view) = self.views.get_mut(&window) else {
-            return;
-        };
-        // The moves below are the step's own: they write into a history that is dropped.
-        let history = std::mem::take(&mut view.history);
-        self.go_to_page(window, |_, _| to.page);
-        self.orient(window, |_| to.orientation);
-        self.set_zoom(window, to.zoom, None);
-        if let Some(view) = self.views.get_mut(&window) {
+        self.in_one_step(window, |session| {
+            session.go_to_page(window, |_, _| to.page);
+            session.orient(window, |_| to.orientation);
+            session.set_zoom(window, to.zoom, None);
             // The last of all: the pan limits are those of the page, the turn and the scale.
-            if let Some(at) = to.center.and_then(|center| view.area_point(center)) {
+            if let Some(view) = session.views.get_mut(&window)
+                && let Some(at) = to.center.and_then(|center| view.area_point(center))
+            {
                 let middle = view.center();
                 view.pan(middle[0] - at[0], middle[1] - at[1]);
             }
-            view.history = history;
-        }
+        });
     }
 
     /// Applies every finished job on the calling thread and starts the pictures the views need;
@@ -3817,13 +3833,22 @@ impl Session {
         };
         self.asks_anew(window, asked);
         self.tell_guests(window, news);
+        if opens {
+            self.unlink(window);
+        } else {
+            self.reloaded_linked(window);
+        }
         true
     }
 
     /// Starts what a window's view asks now, if anything (one engine call per window): a new
     /// need's first job, stopping a plates job in flight of another page or ppi; the held pass's
-    /// next call; the ground. Whether anything changed.
+    /// next call; the ground. A window that follows another may start nothing yet
+    /// ([`Session::waits_for_leader`]). Whether anything changed.
     fn ask(&mut self, window: WindowId, jobs: &Jobs) -> bool {
+        if let Some(view) = self.views.get_mut(&window) {
+            view.held_back = false;
+        }
         self.ground_cap(window);
         let ask = match self.need(window) {
             Ok(ask) => ask,
@@ -3872,6 +3897,7 @@ impl Session {
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
+        let mut stopped = false;
         if view.ground.in_flight.is_some() {
             // The ground's call finishes first: it is the safety net, one call at k = 1;
             // but a move leaving the held need while a whole-page picture stands stops it,
@@ -3885,6 +3911,7 @@ impl Session {
             }
             stop_ground(view);
             self.stop_jobs(window, Some(Kind::Ground));
+            stopped = true;
         }
         let roughs = self
             .views
@@ -3906,7 +3933,7 @@ impl Session {
                     view.picture_generation += 1;
                     view.in_flight = None;
                     self.stop_jobs(window, Some(Kind::Plates));
-                    self.start_next(window, *visible, jobs);
+                    self.start_asked(window, ask, jobs);
                     return true;
                 }
                 Ask::Ground(_) => return false,
@@ -3931,6 +3958,21 @@ impl Session {
             view.composing = None;
             self.stop_jobs(window, Some(Kind::Plates));
             self.stop_jobs(window, Some(Kind::Composite));
+            stopped = true;
+        }
+        self.start_asked(window, ask, jobs) || stopped
+    }
+
+    /// Starts what a window's view asks, unless it waits for the window it follows; whether it
+    /// started.
+    fn start_asked(&mut self, window: WindowId, ask: Ask, jobs: &Jobs) -> bool {
+        if self.waits_for_leader(window, &ask) {
+            if let Some(view) = self.views.get_mut(&window) {
+                view.held_back = true;
+                view.state = DrawState::Drawing;
+            }
+            self.need_skipped(window, "leader");
+            return false;
         }
         match ask {
             Ask::New(need) => self.start_plates(window, *need, jobs),
@@ -3940,23 +3982,61 @@ impl Session {
         true
     }
 
+    /// Whether `window` starts nothing yet, for the one it follows has work under way: the
+    /// processor is the leader's until it is sharp. The leader's work, not
+    /// its need: the end of its work brings a poll, while a need can wait for a rest as long as
+    /// the hand moves. Only over a picture of its whole page, and for another place of it: an
+    /// empty page, and what is changed in the window itself, wait for nobody.
+    fn waits_for_leader(&self, window: WindowId, ask: &Ask) -> bool {
+        let leader = self.followed(window).and_then(|of| self.views.get(&of));
+        let works = leader.is_some_and(|view| {
+            view.in_flight.is_some() || view.ground.in_flight.is_some() || view.composing.is_some()
+        });
+        works
+            && self.views.get(&window).is_some_and(|view| {
+                let elsewhere = match (ask, &view.held) {
+                    (Ask::New(need), Some(held)) => {
+                        (held.need.page, &held.need.drawn, held.ceiling)
+                            == (need.page, &need.drawn, view.ceiling())
+                    }
+                    (Ask::New(_), None) => false,
+                    (Ask::Next(_) | Ask::Ground(_), _) => true,
+                };
+                elsewhere && whole_page(view)
+            })
+    }
+
     /// Makes each window's treatment what its tool and its inks ask, then starts what
     /// each view asks, one engine call per window: a new need's first job,
     /// stopping a plates job in flight of another page or ppi; the held pass's next call; the
     /// ground. Then the composites and the pictures of each. While the print's numbers wait for
     /// a picture, it is shown first, so that the poll that shows it takes them:
-    /// nothing would wake a later one.
+    /// nothing would wake a later one. The windows
+    /// that follow another come last, each after all their leader starts.
     fn schedule(&mut self, jobs: &Jobs) -> bool {
         let mut changed = false;
-        let windows = self.windows.clone();
-        for window in windows {
+        // All of them before any is asked: a new stage may lead.
+        for window in self.windows.clone() {
             if self.numbers_wait(window) {
                 changed |= self.refresh_touched(window, jobs);
             }
             self.sync_over(window);
+        }
+        let (follow, lead): (Vec<WindowId>, Vec<WindowId>) =
+            (self.windows.iter()).partition(|window| self.followed(**window).is_some());
+        changed |= self.schedule_of(&lead, jobs);
+        changed |= self.schedule_of(&follow, jobs);
+        changed
+    }
+
+    /// What [`Session::schedule`] starts for `windows`, one engine call each, then their
+    /// composites and pictures.
+    fn schedule_of(&mut self, windows: &[WindowId], jobs: &Jobs) -> bool {
+        let mut changed = false;
+        for &window in windows {
             changed |= self.ask(window, jobs);
         }
-        for window in self.windows.clone() {
+        for &window in windows {
             changed |= self.schedule_composites(window, jobs);
             let refreshed = self.refresh_touched(window, jobs);
             changed |= refreshed;
@@ -3978,6 +4058,7 @@ impl Session {
                 && view.composing.is_none()
                 && view.ground.in_flight.is_none()
                 && !view.around.in_flight
+                && !view.held_back
             {
                 view.state = DrawState::Idle;
             }

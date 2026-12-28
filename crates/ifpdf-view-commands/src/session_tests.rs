@@ -10183,3 +10183,825 @@ fn the_sheet_is_the_new_ppis_before_a_poll() {
     let side = |pt: f64| (pt * f64::from(ppi) / 72.0).ceil() as u32;
     assert_eq!(now, (side(595.0), side(842.0)), "the stub's raster");
 }
+
+/// Linked windows.
+mod linked {
+    use super::*;
+    use crate::extension::PageRect;
+    use crate::history::Spot;
+    use crate::link::{Follow, Place, Stand, follow};
+    use crate::session::places::{Opened as Row, Places};
+    use crate::view::MIN_LEVEL;
+    use crate::{Invocation, RepeatBox};
+
+    const ONE: [f64; 2] = [800.0, 600.0];
+    const TWO: [f64; 2] = [500.0, 700.0];
+    /// A pan to the limits.
+    const FAR: f64 = 1.0e6;
+
+    /// The bench's window and one more, each with a file of its own, drained.
+    struct Pair {
+        bench: Bench,
+        stub: Arc<Stub>,
+        folder: Folder,
+        one: WindowId,
+        two: WindowId,
+    }
+
+    impl Pair {
+        /// The first window of `areas` first.
+        fn new(name: &str, stub: Arc<Stub>, areas: [[f64; 2]; 2]) -> Pair {
+            let folder = Folder::new(name);
+            let mut bench = Bench::new(stub.clone(), 2);
+            let one = bench.window;
+            let two = bench.session.open_window();
+            let pages = [[595, 842]; 8];
+            for (window, name, pages, [width, height]) in [
+                (one, "a.pdf", &pages[..], areas[0]),
+                (two, "b.pdf", &pages[1..], areas[1]),
+            ] {
+                bench.session.set_area(window, width, height, 1.0);
+                let path = folder.file(name, &pdf(pages));
+                bench.run_in(window, "file.open", json!({ "path": path }));
+            }
+            bench.drain(&stub);
+            Pair {
+                bench,
+                stub,
+                folder,
+                one,
+                two,
+            }
+        }
+
+        fn plain(name: &str) -> Pair {
+            Pair::new(name, Stub::new(A4, false), [ONE, TWO])
+        }
+
+        fn run(&mut self, window: WindowId, id: &str, settings: Value) {
+            self.bench.run_in(window, id, settings);
+        }
+
+        fn view(&self, window: WindowId) -> &View {
+            self.bench.session.view(window).expect("the window")
+        }
+
+        fn spot(&self, window: WindowId) -> Spot {
+            self.view(window).spot().expect("a page")
+        }
+
+        fn link(&mut self) {
+            let with = json!({ "window": self.two.0 });
+            self.run(self.one, "view.link", with);
+        }
+
+        /// The scale, and the page's point at the area's middle.
+        fn stand(&mut self, window: WindowId, scale: f64, at: [f64; 2]) {
+            self.run(window, "view.zoom.set", json!({ "scale": scale }));
+            let view = self.view(window);
+            let ([x, y], [middle, level]) = (view.area_point(at).expect("a page"), view.center());
+            self.bench.session.pan(window, middle - x, level - y);
+        }
+
+        /// The next move of either is a step of its own.
+        fn settle(&mut self) {
+            for window in [self.one, self.two] {
+                self.bench
+                    .session
+                    .with_view(window, |view| view.history.settle());
+            }
+        }
+
+        fn steps(&self, window: WindowId) -> usize {
+            steps(self.view(window))
+        }
+    }
+
+    /// The places behind a view.
+    fn steps(view: &View) -> usize {
+        let mut history = view.history.within(usize::MAX);
+        let mut here = view.spot().expect("a page");
+        let mut steps = 0;
+        while let Some(to) = history.step(here, true) {
+            here = to;
+            steps += 1;
+        }
+        steps
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    fn same(a: &Spot, b: &Spot) -> bool {
+        let centers = a.center.expect("a page").into_iter();
+        (a.page, a.orientation) == (b.page, b.orientation)
+            && near(a.scale, b.scale)
+            && (centers.zip(b.center.expect("a page"))).all(|(a, b)| near(a, b))
+    }
+
+    /// Two windows before a move, and how the second stands to the first.
+    struct Before {
+        own: Place,
+        stand: Stand,
+        spots: [Spot; 2],
+        steps: [usize; 2],
+    }
+
+    fn before(session: &Session, [one, two]: [WindowId; 2]) -> Before {
+        let of = |window: WindowId| session.view(window).expect("the window");
+        let place = |window: WindowId| of(window).place().expect("a page");
+        Before {
+            own: place(two),
+            stand: Stand::read(&place(two), &place(one), false),
+            spots: [one, two].map(|window| of(window).spot().expect("a page")),
+            steps: [one, two].map(|window| steps(of(window))),
+        }
+    }
+
+    /// The second window stands where the first asks it to be.
+    fn follows(session: &Session, [one, two]: [WindowId; 2], was: &Before, what: &str) {
+        let view = session.view(two).expect("the window");
+        let place = |window: WindowId| {
+            (session.view(window))
+                .and_then(View::place)
+                .expect("a page")
+        };
+        let (leader, now) = (place(one), place(two));
+        let Follow::To {
+            page,
+            orientation,
+            scale,
+            center,
+        } = follow(&leader, &was.stand, &was.own, view.pages())
+        else {
+            panic!("{what}: a page");
+        };
+        assert_eq!((now.page, now.orientation), (page, orientation), "{what}");
+        assert!(near(now.scale, scale), "{what}: {} for {scale}", now.scale);
+        for axis in [0, 1] {
+            let to = if now.moves[axis] {
+                center[axis]
+            } else {
+                now.middle[axis]
+            };
+            assert!(near(now.center[axis], to), "{what}: {now:?} for {center:?}");
+        }
+    }
+
+    /// the follower's place comes of the leader's alone, whatever its own limits forbade on the
+    /// way; a page that fits stays in its middle.
+    #[test]
+    fn a_follower_comes_back() {
+        let mut pair = Pair::plain("linked-back");
+        let (one, two) = (pair.one, pair.two);
+        pair.stand(one, 2.0, [250.0, 300.0]);
+        let still = pair.spot(two);
+        assert_eq!(pair.view(two).zoom(), Zoom::Fit);
+        pair.link();
+        pair.run(one, "view.pan", json!({ "dx": -40.0, "dy": 25.0 }));
+        assert!(same(&pair.spot(two), &still), "a page at Fit stays");
+
+        pair.run(one, "view.unlink", json!({}));
+        pair.stand(one, 2.0, [250.0, 300.0]);
+        pair.stand(two, 1.7, [280.0, 420.0]);
+        pair.link();
+        let [first, start] = [one, two].map(|window| pair.spot(window));
+        for far in [-FAR, FAR] {
+            pair.run(one, "view.pan", json!({ "dx": far, "dy": far }));
+        }
+        let [x, y] = pair.spot(two).center.expect("a page");
+        assert!(
+            near(x, 30.0) && near(y, 120.0),
+            "at the leader's corner: {x}, {y}"
+        );
+        pair.run(one, "view.pan", json!({ "dx": -FAR, "dy": -FAR }));
+        let [x, y] = pair.spot(two).center.expect("a page");
+        assert!(
+            near(x, A4[0]) && near(y, A4[1]),
+            "stopped by its own limits"
+        );
+        for scale in [MAX_LEVEL, MIN_LEVEL] {
+            pair.run(one, "view.zoom.set", json!({ "scale": scale }));
+        }
+        let center = first.center.expect("a page");
+        pair.stand(one, 2.0, center);
+        assert!(same(&pair.spot(one), &first), "the leader is back");
+        let now = pair.spot(two);
+        assert!(same(&now, &start), "{now:?} for {start:?}");
+    }
+
+    fn rect(page: usize, [left, bottom, right, top]: [f64; 4]) -> PageRect {
+        PageRect {
+            page,
+            left,
+            bottom,
+            right,
+            top,
+        }
+    }
+
+    /// every way of a move to the lead, and what leads nothing.
+    #[test]
+    fn every_move_leads_once() {
+        type Act = fn(&mut Pair);
+        let run: [(&str, Act); 9] = [
+            ("a page", |pair| {
+                pair.run(pair.one, "view.page.next", json!({}))
+            }),
+            ("a pan", |pair| {
+                pair.run(pair.one, "view.pan", json!({ "dx": -30.0, "dy": -20.0 }));
+            }),
+            ("a zoom about a point", |pair| {
+                let at = json!({ "scale": 2.2, "at": { "x": 300.0, "y": 200.0 } });
+                pair.run(pair.one, "view.zoom.set", at);
+            }),
+            ("a zoomed rectangle", |pair| {
+                let sides = json!({ "left": 350.0, "top": 250.0, "right": 650.0, "bottom": 480.0 });
+                pair.run(pair.one, "view.zoom.rect", sides);
+            }),
+            ("a turn", |pair| {
+                pair.run(pair.one, "view.turn.clockwise", json!({}));
+            }),
+            ("the back side", |pair| {
+                pair.run(pair.one, "view.back", json!({}))
+            }),
+            ("a place shown by an extension", |pair| {
+                let by = Invocation::bare("view.pan");
+                let place = rect(2, [300.0, 200.0, 420.0, 300.0]);
+                pair.bench.session.show_place(pair.one, None, place, by);
+            }),
+            ("a row of Messages", |pair| {
+                let places = Places {
+                    list: vec![rect(2, [300.0, 200.0, 420.0, 300.0])],
+                    more: false,
+                };
+                let row = Row::Remark(0);
+                (pair.bench.session)
+                    .show_row(pair.one, 2, row, &places, None)
+                    .expect("a place");
+            }),
+            ("the place before", |pair| {
+                pair.run(pair.one, "view.place.previous", json!({}));
+            }),
+        ];
+        for (what, act) in run {
+            let mut pair = Pair::plain("linked-moves");
+            let both = [pair.one, pair.two];
+            pair.stand(pair.one, 1.9, [280.0, 380.0]);
+            pair.stand(pair.two, 2.6, [300.0, 430.0]);
+            pair.settle();
+            if what == "the place before" {
+                pair.run(pair.one, "view.pan", json!({ "dx": 60.0, "dy": 35.0 }));
+                pair.settle();
+            }
+            pair.link();
+            let was = before(&pair.bench.session, both);
+            act(&mut pair);
+            assert!(!same(&pair.spot(pair.one), &was.spots[0]), "{what}: moved");
+            follows(&pair.bench.session, both, &was, what);
+            assert_eq!(
+                pair.steps(pair.two),
+                was.steps[1] + 1,
+                "{what}: the follower's"
+            );
+            let led = if what == "the place before" {
+                was.steps[0] - 1
+            } else {
+                was.steps[0] + 1
+            };
+            assert_eq!(pair.steps(pair.one), led, "{what}: the leader's");
+        }
+    }
+
+
+    #[test]
+    fn a_new_stage_leads() {
+        let trimmed = || {
+            Stub::known(Stub {
+                boxes: PageBoxes {
+                    trim: shown(true, [100.0, 100.0, 400.0, 500.0]),
+                    ..STUB_BOXES
+                },
+                ..Arc::into_inner(Stub::new(A4, false)).expect("its own")
+            })
+        };
+        type Act = fn(&mut Pair);
+        let acts: [(&str, bool, [usize; 2], Act); 3] = [
+            // Every Fit of a page is one place to the history of the window that is switched.
+            ("the repeat switched", false, [0, 1], |pair| {
+                pair.run(pair.one, "repeat.on", json!({}));
+            }),
+            ("a resize", false, [0; 2], |pair| {
+                pair.bench.session.set_area(pair.one, 620.0, 470.0, 1.0);
+            }),
+            ("another frame", true, [0; 2], |pair| {
+                pair.run(pair.one, "repeat.by", json!({ "frame": RepeatBox::Media }));
+                pair.bench.drain(&pair.stub.clone());
+            }),
+        ];
+        for (what, repeats, [led, followed], act) in acts {
+            let mut pair = Pair::new("linked-stage", trimmed(), [ONE, TWO]);
+            let both = [pair.one, pair.two];
+            if repeats {
+                pair.run(pair.one, "repeat.on", json!({}));
+                pair.bench.drain(&pair.stub.clone());
+            }
+            pair.stand(pair.two, 1.6, [280.0, 380.0]);
+            assert_eq!(pair.view(pair.one).zoom(), Zoom::Fit, "{what}");
+            pair.settle();
+            pair.link();
+            let was = before(&pair.bench.session, both);
+            act(&mut pair);
+            let now = pair.spot(pair.one);
+            assert_eq!(pair.view(pair.one).zoom(), Zoom::Fit, "{what}");
+            assert!(!near(now.scale, was.spots[0].scale), "{what}: another Fit");
+            follows(&pair.bench.session, both, &was, what);
+            let steps = both.map(|window| pair.steps(window));
+            assert_eq!(
+                steps,
+                [was.steps[0] + led, was.steps[1] + followed],
+                "{what}"
+            );
+        }
+    }
+
+
+    #[test]
+    fn an_ink_read_leads() {
+        use ifpdf_view_document::testing::staggered_pdf;
+        let folder = Folder::new("linked-ink");
+        let mut bench = Bench::new(Arc::new(ifpdf_view_drawing::EngineRender), 2);
+        super::inks::points(&mut bench);
+        let path = folder.file("staggered.pdf", &staggered_pdf());
+        let both = [bench.window, bench.session.open_window()];
+        let [one, two] = both;
+        for (window, [width, height]) in [(one, [480.0, 320.0]), (two, [300.0, 380.0])] {
+            bench.session.set_area(window, width, height, 1.0);
+            bench.run_in(window, "file.open", json!({ "path": path }));
+        }
+        super::breaks::settle(&mut bench);
+        bench.run_in(one, "repeat.on", json!({}));
+        super::breaks::settle(&mut bench);
+        bench.run_in(two, "view.zoom.set", json!({ "scale": 1.5 }));
+        for window in both {
+            (bench.session).with_view(window, |view| view.history.settle());
+        }
+        bench.run_in(one, "view.link", json!({ "window": two.0 }));
+        let was = before(&bench.session, both);
+        bench.run_in(one, "repeat.by", json!({ "frame": "ink" }));
+        let fit = |bench: &Bench| bench.session.view(one).expect("the window").scale();
+        super::breaks::settle(&mut bench);
+        assert!(!near(fit(&bench), was.spots[0].scale), "another Fit");
+        follows(&bench.session, both, &was, "an ink read");
+        let steps = both.map(|window| steps(bench.session.view(window).expect("the window")));
+        assert_eq!(steps, was.steps);
+    }
+
+
+    #[test]
+    fn what_leads_nothing() {
+        type Act = fn(&mut Pair);
+        let acts: [(&str, Act); 3] = [
+            ("a resize at a plain scale", |pair| {
+                pair.bench.session.set_area(pair.one, 790.0, 610.0, 1.0);
+            }),
+            ("a pan against the edge", |pair| {
+                pair.run(pair.one, "view.pan", json!({ "dx": FAR, "dy": FAR }));
+            }),
+            ("a window alone", |pair| {
+                pair.run(pair.one, "view.link.alone", json!({}));
+                pair.run(pair.one, "view.pan", json!({ "dx": -50.0, "dy": -50.0 }));
+            }),
+        ];
+        for (what, act) in acts {
+            let mut pair = Pair::plain("linked-still");
+            pair.stand(pair.one, 1.9, [280.0, 380.0]);
+            pair.run(pair.one, "view.pan", json!({ "dx": FAR, "dy": FAR }));
+            pair.stand(pair.two, 2.6, [300.0, 430.0]);
+            pair.settle();
+            pair.link();
+            let (still, steps) = (pair.spot(pair.two), pair.steps(pair.two));
+            act(&mut pair);
+            assert_eq!(pair.spot(pair.two), still, "{what}");
+            assert_eq!(pair.steps(pair.two), steps, "{what}");
+        }
+
+        // A follower that its own limits stop does not pull the leader back.
+        let mut pair = Pair::plain("linked-still");
+        pair.stand(pair.one, 1.9, [280.0, 380.0]);
+        pair.stand(pair.two, 1.7, [150.0, 210.0]);
+        pair.link();
+        pair.run(pair.one, "view.pan", json!({ "dx": FAR, "dy": FAR }));
+        let [x, y] = pair.spot(pair.one).center.expect("a page");
+        assert!(near(x, 0.0) && near(y, 0.0), "{x}, {y}");
+
+        // A follower at Fit with no page for the leader's, resized: the leader stays at its page.
+        let mut pair = Pair::plain("linked-still");
+        pair.link();
+        pair.run(pair.one, "view.page.last", json!({}));
+        let (still, scale) = (pair.spot(pair.one), pair.view(pair.two).scale());
+        pair.bench.session.set_area(pair.two, 390.0, 540.0, 1.0);
+        assert_ne!(pair.view(pair.two).scale(), scale, "at Fit another scale");
+        assert_eq!(pair.spot(pair.one), still, "no page for the leader's");
+
+        // Three at Fit, the leader at a page the second has not: a resize of any but the leader
+        // takes nobody off a page.
+        let third = |pair: &mut Pair, name: &str, pages: usize| {
+            let three = pair.bench.session.open_window();
+            pair.bench.session.set_area(three, 640.0, 480.0, 1.0);
+            let path = pair.folder.file(name, &pdf(&[[595, 842]; 8][..pages]));
+            pair.run(three, "file.open", json!({ "path": path }));
+            pair.bench.drain(&pair.stub.clone());
+            three
+        };
+        type Gone = fn(&mut Pair);
+        let gone: [(&str, Gone); 3] = [
+            ("closed", |pair| {
+                pair.bench.session.close_window(pair.one);
+            }),
+            ("unlinked", |pair| {
+                pair.run(pair.one, "view.unlink", json!({}))
+            }),
+            ("alone", |pair| {
+                pair.run(pair.one, "view.link.alone", json!({}));
+            }),
+        ];
+        for (what, gone) in gone {
+            let mut pair = Pair::plain("linked-still");
+            let three = third(&mut pair, "c.pdf", 8);
+            pair.link();
+            pair.run(three, "view.link", json!({ "window": pair.one.0 }));
+            pair.run(pair.one, "view.page.last", json!({}));
+            gone(&mut pair);
+            assert_eq!(pair.spot(three).page, 8, "{what}");
+            pair.bench.session.set_area(pair.two, 390.0, 540.0, 1.0);
+            assert_eq!(pair.spot(three).page, 8, "the leader {what}");
+        }
+
+        // One linked with the follower that has no page for the leader's.
+        let mut pair = Pair::plain("linked-still");
+        let three = third(&mut pair, "c.pdf", 7);
+        pair.link();
+        pair.run(pair.one, "view.page.last", json!({}));
+        pair.run(three, "view.link", json!({ "window": pair.two.0 }));
+        pair.bench.session.set_area(three, 390.0, 540.0, 1.0);
+        assert_eq!(pair.spot(pair.one).page, 8, "one linked since");
+
+        // One of no area while the leader went, then with another area than before.
+        let mut pair = Pair::plain("linked-still");
+        pair.link();
+        pair.bench.session.set_area(pair.two, 0.0, 0.0, 1.0);
+        pair.run(pair.one, "view.page.last", json!({}));
+        pair.bench.session.set_area(pair.two, 390.0, 540.0, 1.0);
+        assert_eq!(pair.spot(pair.one).page, 8, "one of no area since");
+
+        // The last leader of no area while the other is resized, then with its area again.
+        let mut pair = Pair::plain("linked-still");
+        pair.link();
+        pair.run(pair.one, "view.page.last", json!({}));
+        pair.bench.session.set_area(pair.one, 0.0, 0.0, 1.0);
+        pair.bench.session.set_area(pair.two, 390.0, 540.0, 1.0);
+        pair.bench.session.set_area(pair.one, ONE[0], ONE[1], 1.0);
+        assert_eq!(pair.spot(pair.one).page, 8, "the leader of no area");
+
+        // A follower of no area, and the last leader closed.
+        let mut pair = Pair::plain("linked-still");
+        let three = third(&mut pair, "c.pdf", 8);
+        pair.link();
+        pair.run(three, "view.link", json!({ "window": pair.one.0 }));
+        pair.run(pair.one, "view.page.last", json!({}));
+        pair.bench.session.set_area(three, 0.0, 0.0, 1.0);
+        pair.bench.session.close_window(pair.one);
+        pair.bench.session.set_area(pair.two, 390.0, 540.0, 1.0);
+        pair.bench.session.set_area(three, 640.0, 480.0, 1.0);
+        assert_eq!(pair.spot(three).page, 8, "a follower of no area");
+    }
+
+    /// what ends a link and what does not.
+    #[test]
+    fn the_ends_of_a_link() {
+        let linked =
+            |pair: &Pair| [pair.one, pair.two].map(|window| pair.bench.session.linked(window));
+        let start = |name: &str| {
+            let mut pair = Pair::plain(name);
+            pair.stand(pair.one, 1.9, [280.0, 380.0]);
+            pair.stand(pair.two, 2.6, [300.0, 430.0]);
+            pair.link();
+            pair
+        };
+        let pan = json!({ "dx": -20.0, "dy": -10.0 });
+
+        // Another file, while it opens and once it stands; one that does not open.
+        let mut pair = start("linked-ends");
+        let both = [pair.one, pair.two];
+        let broken = pair.folder.file("broken.pdf", b"no PDF");
+        let other = pair.folder.file("other.pdf", &pdf(&[[595, 842]]));
+        for (path, stays) in [(broken, true), (other, false)] {
+            pair.run(pair.one, "file.open", json!({ "path": path }));
+            assert_eq!(linked(&pair), [true; 2], "while it opens");
+            let was = before(&pair.bench.session, both);
+            pair.run(pair.one, "view.pan", pan.clone());
+            assert!(!same(&pair.spot(pair.two), &was.spots[1]), "it leads");
+            follows(&pair.bench.session, both, &was, "while it opens");
+            pair.bench.drain(&pair.stub.clone());
+            assert_eq!(linked(&pair), [stays; 2], "at the end");
+        }
+
+        // The last leader closes: nothing asks for a place any more.
+        let mut pair = start("linked-ends");
+        pair.run(pair.one, "view.pan", pan.clone());
+        pair.bench.session.close_window(pair.one);
+        assert!(!pair.bench.session.linked(pair.two));
+        let still = pair.spot(pair.two);
+        pair.bench.session.set_area(pair.two, 510.0, 690.0, 1.0);
+        assert!(same(&pair.spot(pair.two), &still), "nothing moves");
+    }
+
+
+    #[test]
+    fn a_closed_leader_leads_nothing() {
+        let mut pair = Pair::plain("linked-closed");
+        let three = pair.bench.session.open_window();
+        pair.bench.session.set_area(three, 640.0, 480.0, 1.0);
+        let path = pair.folder.file("c.pdf", &pdf(&[[595, 842]; 3]));
+        pair.run(three, "file.open", json!({ "path": path }));
+        pair.bench.drain(&pair.stub.clone());
+        for (window, scale) in [(pair.one, 1.9), (pair.two, 2.6), (three, 2.1)] {
+            pair.stand(window, scale, [290.0, 400.0]);
+        }
+        pair.link();
+        pair.run(three, "view.link", json!({ "window": pair.one.0 }));
+        pair.run(pair.one, "view.pan", json!({ "dx": -20.0, "dy": -10.0 }));
+        pair.bench.session.close_window(pair.one);
+        assert!(pair.bench.session.linked(three), "two are left");
+        let still = [pair.two, three].map(|window| pair.spot(window));
+        pair.bench.session.set_area(pair.two, 510.0, 690.0, 1.0);
+        let now = [pair.two, three].map(|window| pair.spot(window));
+        assert!(now.iter().zip(&still).all(|(a, b)| same(a, b)), "{now:?}");
+    }
+
+
+    #[test]
+    fn a_reload_keeps_the_link() {
+        // Which leads last, and which goes alone first.
+        for (reloaded_leads, alone, pages) in
+            [(false, false, 3), (true, false, 3), (false, true, 8)]
+        {
+            let what = format!("{reloaded_leads}, {alone}");
+            let mut pair = Pair::plain("linked-reload");
+            pair.stand(pair.one, 1.9, [280.0, 380.0]);
+            pair.stand(pair.two, 2.6, [300.0, 430.0]);
+            pair.link();
+            let both = [pair.one, pair.two];
+            let was = before(&pair.bench.session, [pair.two, pair.one]);
+            let leader = both[usize::from(!reloaded_leads)];
+            pair.run(leader, "view.page.go", json!({ "page": 5 }));
+            pair.run(leader, "view.pan", json!({ "dx": -20.0, "dy": -10.0 }));
+            assert_eq!(pair.spot(pair.one).page, pair.spot(pair.two).page);
+            if alone {
+                pair.run(pair.one, "view.link.alone", json!({}));
+                pair.run(pair.one, "view.pan", json!({ "dx": 35.0, "dy": 25.0 }));
+            }
+            let still = both.map(|window| pair.spot(window));
+            let mut version = pdf(&vec![[595, 842]; pages]);
+            version.extend_from_slice(b"% another version\n");
+            let path = pair.folder.file("a.pdf", &version);
+            let time = std::time::SystemTime::now() + Duration::from_secs(20);
+            let file = std::fs::File::options().write(true).open(path);
+            file.and_then(|file| file.set_modified(time))
+                .expect("its time is set");
+            pair.run(pair.one, "file.reload", json!({}));
+            pair.bench.session.settle(&pair.bench.jobs);
+            let now = both.map(|window| pair.spot(window));
+            assert_eq!(pair.view(pair.one).pages(), pages, "{what}: reloaded");
+            assert!(
+                both.iter().all(|window| pair.bench.session.linked(*window)),
+                "{what}"
+            );
+            if alone {
+                assert!(pair.bench.session.linked_alone(pair.one), "{what}");
+                assert!(
+                    now.iter().zip(&still).all(|(a, b)| same(a, b)),
+                    "{what}: {now:?}"
+                );
+            } else if reloaded_leads {
+                assert_eq!((now[0].page, now[1].page), (3, 3), "{what}");
+                follows(&pair.bench.session, [pair.two, pair.one], &was, &what);
+            } else {
+                // The last leader has a page 5, the version has not: it says so and stays.
+                assert_eq!((now[0].page, now[1].page), (3, 5), "{what}");
+                pair.run(pair.two, "view.page.go", json!({ "page": 2 }));
+                follows(&pair.bench.session, [pair.two, pair.one], &was, &what);
+            }
+        }
+    }
+
+
+    #[test]
+    fn a_document_made_anew() {
+        let folder = Folder::new("linked-anew");
+        let mut bench = Bench::new(Arc::new(ifpdf_view_drawing::EngineRender), 2);
+        let path = folder.file("a.pdf", &pdf(&[[595, 842]; 2]));
+        let both = [bench.window, bench.session.open_window()];
+        let [one, two] = both;
+        for window in both {
+            bench.session.set_area(window, 800.0, 600.0, 1.0);
+            bench.run_in(window, "file.open", json!({ "path": path }));
+        }
+        bench.session.settle(&bench.jobs);
+        let made = |size: [u32; 2]| {
+            let of = ifpdf_view_document::MadeOf {
+                id: "drawing".to_string(),
+                format: "Drawing".to_string(),
+                bytes: 1,
+                hash: [7; 32],
+                hash_time: Duration::ZERO,
+                time: Duration::ZERO,
+                lines: false,
+            };
+            let document = Document::open_made(pdf(&[size; 2]), of).expect("a PDF");
+            Box::new(Opened {
+                document,
+                ..*opened(&path, "a")
+            })
+        };
+        let install = |bench: &mut Bench, size: [u32; 2], anew: bool| {
+            // An opening with no job of its own, whose document would come after this one.
+            let view = bench.session.views.get_mut(&one).expect("a view");
+            view.opening_generation += 1;
+            let generation = view.opening_generation;
+            if anew {
+                bench.session.remaking.insert(one, (generation, None));
+            }
+            assert!((bench.session).apply_opening(one, generation, Ok(made(size))));
+        };
+        install(&mut bench, [595, 842], false);
+        bench.session.settle(&bench.jobs);
+        for window in both {
+            bench.run_in(window, "view.zoom.set", json!({ "scale": 2.0 }));
+        }
+        bench.run_in(one, "view.link", json!({ "window": two.0 }));
+        bench.run_in(two, "view.pan", json!({ "dx": -25.0, "dy": -15.0 }));
+        let still = both.map(|window| {
+            bench
+                .session
+                .view(window)
+                .and_then(View::spot)
+                .expect("a page")
+        });
+        install(&mut bench, [595, 842], true);
+        assert!(bench.session.linked(one), "made anew alike");
+        let now = both.map(|window| {
+            bench
+                .session
+                .view(window)
+                .and_then(View::spot)
+                .expect("a page")
+        });
+        assert!(now.iter().zip(&still).all(|(a, b)| same(a, b)), "{now:?}");
+        bench.session.settle(&bench.jobs);
+        install(&mut bench, [600, 842], true);
+        assert!(
+            !bench.session.linked(one) && !bench.session.linked(two),
+            "another size"
+        );
+        bench.session.settle(&bench.jobs);
+    }
+
+    /// the kind of the zoom goes along where it gives the scale.
+    #[test]
+    fn the_kind_of_the_zoom() {
+        for turned in [false, true] {
+            let mut pair = Pair::new("linked-kind", Stub::new(A4, false), [ONE; 2]);
+            let zooms = |pair: &Pair| [pair.one, pair.two].map(|window| pair.view(window).zoom());
+            pair.link();
+            let mut order = [pair.one, pair.two];
+            if turned {
+                order.reverse();
+            }
+            for window in order {
+                pair.bench.session.set_area(window, 640.0, 480.0, 1.0);
+            }
+            assert_eq!(zooms(&pair), [Zoom::Fit; 2]);
+            pair.run(order[0], "view.zoom.natural", json!({}));
+            assert_eq!(zooms(&pair), [Zoom::Natural(None); 2]);
+
+            pair.run(order[0], "view.unlink", json!({}));
+            pair.stand(order[1], pair.view(order[0]).scale() / 2.0, [300.0, 400.0]);
+            pair.link();
+            pair.run(order[0], "view.zoom.fit", json!({}));
+            pair.run(order[0], "view.zoom.natural", json!({}));
+            let [whole, half] = order.map(|window| pair.view(window));
+            assert!(matches!(half.zoom(), Zoom::Scale(_)), "{:?}", half.zoom());
+            assert!(near(half.scale(), whole.scale() / 2.0));
+        }
+    }
+
+    /// Whether a view has work under way.
+    fn works(view: &View) -> bool {
+        view.in_flight.is_some() || view.ground.in_flight.is_some() || view.composing.is_some()
+    }
+
+
+
+    #[test]
+    fn the_leader_draws_first() {
+        for rest in [Duration::ZERO, Duration::from_secs(3600)] {
+            let stub = Stub::new(A4, true);
+            // The follower is the first window: the order of opening is not the order of drawing.
+            let mut pair = Pair::new("linked-first", stub.clone(), [TWO, ONE]);
+            let (leader, follower) = (pair.two, pair.one);
+            pair.bench.session.set_rough(false);
+            pair.bench.session.set_rest(rest);
+            pair.link();
+            stub.composites_gated.store(true, Ordering::SeqCst);
+            let scale = pair.view(leader).scale() * 1.7;
+            pair.run(leader, "view.zoom.set", json!({ "scale": scale }));
+            let start = crate::hang_tests::start();
+            let mut composed_alone = false;
+            loop {
+                pair.bench.session.poll(&pair.bench.jobs);
+                let (first, second) = (pair.view(leader), pair.view(follower));
+                let stands = first
+                    .shown_key
+                    .as_ref()
+                    .is_some_and(|key| key.ppi == first.ppi());
+                let done = if rest.is_zero() {
+                    stands && !first.shown_quick
+                } else {
+                    stands && !works(first)
+                };
+                if done {
+                    assert!(!works(first), "{rest:?}: nothing of the leader's is left");
+                    assert_eq!(first.shown_quick, !rest.is_zero());
+                    assert!(first.ground.image.is_some(), "{rest:?}: its ground");
+                    assert!(second.in_flight.is_some(), "{rest:?}: in the same poll");
+                    break;
+                }
+                assert!(!works(second), "{rest:?}: the follower waits");
+                assert_eq!(second.draw_status(), Some("status-drawing"), "{rest:?}");
+                if first.in_flight.is_none() && first.ground.in_flight.is_none() {
+                    // Its composites alone, at their gate: no reason for the follower to begin.
+                    composed_alone |= first.composing.is_some();
+                    stub.open_composites();
+                }
+                for index in 0..stub.calls() {
+                    stub.open(index);
+                }
+                start.check("the leader draws");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(composed_alone, "{rest:?}: its composites were seen alone");
+            stub.release();
+            pair.bench.drain(&stub);
+            assert_eq!(pair.view(follower).draw_status(), None);
+        }
+    }
+
+
+
+    #[test]
+    fn an_empty_page_waits_for_nobody() {
+        let stub = Stub::new(A4, true);
+        let mut pair = Pair::new("linked-page", stub.clone(), [TWO, ONE]);
+        let (leader, follower) = (pair.two, pair.one);
+        pair.bench.session.set_rough(false);
+        pair.bench.session.set_rest(Duration::ZERO);
+        pair.bench.session.set_call_rule(crate::CallRule::Tiles);
+        pair.stand(leader, 1.9, [300.0, 400.0]);
+        pair.stand(follower, 2.6, [300.0, 400.0]);
+        pair.bench.drain(&stub);
+        pair.link();
+        let before = stub.calls();
+        pair.run(leader, "view.page.next", json!({}));
+        pair.bench.session.poll(&pair.bench.jobs);
+        let both = [leader, follower].map(|window| pair.view(window).in_flight.is_some());
+        assert_eq!(both, [true; 2], "in one poll");
+        let [led, ppi] = [leader, follower].map(|window| pair.view(window).ppi());
+        assert_ne!(ppi, led);
+        let start = crate::hang_tests::start();
+        let shown = |pair: &Pair| {
+            let shown = pair.view(follower).shown_key.as_ref();
+            shown.is_some_and(|key| key.page == 2)
+        };
+        while !shown(&pair) {
+            pair.bench.session.poll(&pair.bench.jobs);
+            for index in before..stub.calls() {
+                // The ground's call too: at its gate it would keep the composite from the worker.
+                if stub.call(index).1 != led {
+                    stub.open(index);
+                }
+            }
+            start.check("the follower's quick picture");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let calls = (before..stub.calls()).filter(|index| stub.call(*index).1 == ppi);
+        assert!(calls.count() > 1, "a call a tile");
+        assert!(
+            pair.view(leader).in_flight.is_some(),
+            "the leader is at its first call"
+        );
+        pair.bench.drain(&stub);
+    }
+}

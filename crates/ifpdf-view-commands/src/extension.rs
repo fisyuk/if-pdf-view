@@ -550,8 +550,6 @@ pub struct TreeItem {
     pub expanded: Option<bool>,
     /// In a long list the index of the row's parent, where the list's maker gives it.
     pub parent: Option<u32>,
-    /// The row Tab comes to, one in a tree: set over a finished list by [`Content::mark_stops`].
-    pub stop: bool,
 }
 
 /// A cell of a [`Content::Braille`]: its raised dots, bits 0 to 5 for dots 1 to 6, and what stands
@@ -701,6 +699,9 @@ pub enum Content {
         /// With `Some`, the window runs `enter` when the pointer comes onto the row and `leave`
         /// when it goes off it or the row goes away.
         hover: Option<Hover>,
+        /// Whether Tab comes to the row, one of its list or its tree: set over a finished content by
+        /// [`Content::mark_stops`]. With `None` no arrow leads to the row.
+        stop: Option<bool>,
     },
     /// The first line of a section whose tool gives no number: its name with the note
     /// as its (i), at the right a state in the secondary color, set in place, and a text button.
@@ -1059,33 +1060,64 @@ impl SettingNote {
 }
 
 impl Content {
-    /// Gives each tree among the rows of this list its one stop of Tab: the
-    /// first selected row, else the tree's first. The rows of one tree are those with `tree` and no
-    /// other row between them. A long list's rows are at hand in part alone: its widget knows which
-    /// are in view.
+    /// Gives each tree among the rows of this content its one stop of Tab, and one to all its other
+    /// rows that take the keys, whatever stands between them: the first
+    /// selected row, else the first. The rows of one tree are those with `tree` and no other row
+    /// between them. A long list's rows are at hand in part alone: its widget knows which are in view.
     pub fn mark_stops(&mut self) {
-        let mut rows = Vec::new();
-        self.rows(&mut rows);
-        let of_tree = |row: &&mut Content| matches!(row, Content::Row { tree: Some(_), .. });
-        for tree in rows.split_mut(|row| !of_tree(row)) {
+        Content::mark_all([self]);
+    }
+
+    /// The same over the parts of one panel.
+    pub fn mark_all<'a>(parts: impl IntoIterator<Item = &'a mut Content>) {
+        fn mark(rows: &mut [&mut Content]) {
             let selected = |row: &&mut Content| matches!(row, Content::Row { selected: true, .. });
-            let stop = tree.iter().position(selected).unwrap_or(0);
-            for (at, row) in tree.iter_mut().enumerate() {
-                if let Content::Row {
-                    tree: Some(row), ..
-                } = row
-                {
-                    row.stop = at == stop;
+            let first = rows.iter().position(selected).unwrap_or(0);
+            for (at, row) in rows.iter_mut().enumerate() {
+                if let Content::Row { stop, .. } = row {
+                    *stop = Some(at == first);
                 }
             }
         }
+        let mut rows = Vec::new();
+        for part in parts {
+            part.rows(&mut rows);
+        }
+        let of_tree = |row: &&mut Content| matches!(row, Content::Row { tree: Some(_), .. });
+        for tree in rows.split_mut(|row| !of_tree(row)) {
+            mark(tree);
+        }
+        rows.retain(|row| !of_tree(row) && row.takes_keys());
+        mark(&mut rows);
     }
 
-    /// The rows of this list, those of the lists and the groups in it among them.
+    /// Whether it is a row that takes the keys: with a command, of a tree, or with an eye that can be
+    /// pressed.
+    pub fn takes_keys(&self) -> bool {
+        match self {
+            Content::Row {
+                items, run, tree, ..
+            } => run.is_some() || tree.is_some() || items.iter().any(|item| item.eye().is_some()),
+            _ => false,
+        }
+    }
+
+    /// What an eye runs, where it can be pressed.
+    pub fn eye(&self) -> Option<&Invocation> {
+        match self {
+            Content::Eye { run, enabled, .. } => enabled.then_some(run),
+            _ => None,
+        }
+    }
+
+    /// The rows of this list, those of the lists and the unfolded groups in it among them: a folded
+    /// group's are not built.
     fn rows<'a>(&'a mut self, out: &mut Vec<&'a mut Content>) {
         match self {
             Content::List(items) => items.iter_mut().for_each(|item| item.rows(out)),
+            Content::Group { folded: true, .. } => {}
             Content::Group { content, .. } => content.rows(out),
+            Content::Sortable { rows, .. } => rows.iter_mut().for_each(|row| row.rows(out)),
             Content::Row { .. } => out.push(self),
             _ => {}
         }

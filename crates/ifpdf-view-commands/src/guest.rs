@@ -971,7 +971,6 @@ impl Hosted {
                     level: tree.level,
                     expanded: tree.expanded,
                     parent: tree.parent,
-                    stop: false,
                 }),
                 hover: match hover {
                     Some(hover) => Some(crate::Hover {
@@ -980,6 +979,7 @@ impl Hosted {
                     }),
                     None => None,
                 },
+                stop: None,
             },
             W::Heading {
                 text: heading,
@@ -1865,24 +1865,41 @@ struct InPanel<'a> {
 /// command's own act, called as the command calls it.
 enum Deed {
     Boxes(Option<bool>),
+    Link(crate::session::linked::LinkSettings),
+    Unlink,
 }
 
 impl Deed {
     fn run(self, session: &mut Session, window: WindowId) {
         match self {
             Deed::Boxes(shown) => crate::info::show_boxes(session, window, shown),
+            // The other window may be gone, empty or waiting by now: nothing is done.
+            Deed::Link(settings) => {
+                session.link_by(window, settings);
+            }
+            Deed::Unlink => session.unlink(window),
         }
     }
 }
 
-/// The deed of a command a built-in guest asks to run: its id on the list, `view.boxes` alone,
-/// and its settings as the command's schema takes them; why not otherwise.
+/// The deed of a command a built-in guest asks to run: its id on the list, `view.boxes`, `view.link`
+/// and `view.unlink` alone, and its settings as the command's schema takes them; why not otherwise.
 fn runnable(command: &wire::Invocation) -> Result<Deed, &'static str> {
+    const REFUSED: &str = "settings of a command its schema refuses";
+    let settings = command.settings.clone();
     match command.id.as_str() {
-        id if id == crate::info::BOXES.as_str() => {
-            (crate::info::boxes_settings(command.settings.clone()))
-                .map(Deed::Boxes)
-                .map_err(|_| "settings of a command its schema refuses")
+        id if id == crate::info::BOXES.as_str() => crate::info::boxes_settings(settings)
+            .map(Deed::Boxes)
+            .map_err(|_| REFUSED),
+        id if id == crate::viewing::LINK.as_str() => {
+            crate::session::linked::link_settings(settings)
+                .map(Deed::Link)
+                .map_err(|_| REFUSED)
+        }
+        id if id == crate::viewing::UNLINK.as_str() => {
+            crate::session::linked::no_settings(settings)
+                .map(|()| Deed::Unlink)
+                .map_err(|_| REFUSED)
         }
         _ => Err("a command off the list a guest may run"),
     }

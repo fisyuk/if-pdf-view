@@ -1,16 +1,17 @@
 //! A square of a color with a hairline border, 16 × 16: the
 //! Pages drawer's key to the overlay's box colors. no
 //! color draws an empty outlined square; up to four colors cut it into quadrants (the "All inks"
-//! row); a clickable one (an ink's swatch) acts on a left click, saying its top in the window.
-//! It has no accessibility node of
-//! its own; the label beside it keeps its own. one
-//! of a choice of colors, in a cell with room for the ring of the chosen one, is a button with
-//! its color's name.
+//! row); a clickable one (an ink's swatch) acts on a left click, saying its top in the window,
+//! and takes the focus by its [`Keys`], a ring around it:
+//! then it is a button with the words beside it for its name.
+//! one of a choice of colors, in a cell with room for the
+//! ring of the chosen one, is a button with its color's name.
 
-use masonry::accesskit::{Node, Role};
+use masonry::accesskit::{Action, Node, Role};
 use masonry::core::{
-    AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, PaintCtx, PointerButton, PointerEvent,
-    PropertiesMut, PropertiesRef, RegisterCtx, Widget, WidgetId,
+    AccessCtx, AccessEvent, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, PaintCtx, PointerButton,
+    PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, TextEvent, Update, UpdateCtx, Widget,
+    WidgetId,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Rect, RoundedRect, Size, Stroke};
@@ -18,12 +19,13 @@ use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::peniko::Color;
 use tracing::{Span, trace_span};
 
-use super::icon::INK;
+use super::icon::{INK, Keys, presses};
+use super::ring;
 use super::sortable::THRESHOLD;
 
 /// A press on a clickable swatch: the swatch's top in the window, and its lower left there, under
 /// which the options bar's swatch opens its picker; the
-/// widget that had the focus, which the press takes away.
+/// widget that had the focus, which the press takes away, or by its key the swatch itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SwatchPressed {
     pub top: f64,
@@ -38,6 +40,8 @@ pub(crate) const CHOICE: Size = Size::new(22.0, 24.0);
 /// The ring's side and its corners.
 const RING: f64 = 21.0;
 const RING_CORNERS: f64 = 3.0;
+/// The outer side of the focus's ring, which has 1 between itself and the square.
+const FOCUS: f64 = 22.0;
 
 pub(crate) struct Swatch {
     /// No color: an empty square; one: filled; up to four: quadrants left to right, top to
@@ -50,6 +54,12 @@ pub(crate) struct Swatch {
     focused: Option<WidgetId>,
     /// One of a choice of colors: its color's name and whether it is the chosen one.
     choice: Option<(String, bool)>,
+    /// The name of one alone, and how it takes the focus.
+    name: String,
+    keys: Keys,
+    /// Its key is pressed on it. Enter's press closes the picker, and its release, by when the focus is
+    /// back, is no press of the swatch.
+    held: bool,
 }
 
 impl Swatch {
@@ -64,7 +74,40 @@ impl Swatch {
             pressed: None,
             focused: None,
             choice: None,
+            name: String::new(),
+            keys: Keys::None,
+            held: false,
         }
+    }
+
+    /// A clickable one by the name `name`, taking the focus so.
+    pub(crate) fn named(name: &str, colors: &[[u8; 3]], keys: Keys) -> Swatch {
+        Swatch {
+            name: name.to_string(),
+            keys,
+            ..Swatch::of(colors, true)
+        }
+    }
+
+    /// The swatch taking the focus so.
+    pub(crate) fn keys(self, keys: Keys) -> Swatch {
+        Swatch { keys, ..self }
+    }
+
+    /// Pressed by its key or a screen reader: as by a click, but the focus comes back to it.
+    fn pressed_by_key(ctx: &mut EventCtx<'_>) {
+        let focused = Some(ctx.widget_id());
+        Swatch::submit(ctx, focused);
+    }
+
+    fn submit(ctx: &mut EventCtx<'_>, focused: Option<WidgetId>) {
+        let top = ctx.to_window(Point::ZERO).y;
+        let corner = ctx.to_window(Point::new(0.0, ctx.content_box().height()));
+        ctx.submit_action::<SwatchPressed>(SwatchPressed {
+            top,
+            corner,
+            focused,
+        });
     }
 
     /// One of a choice of colors, clickable, in a cell of [`CHOICE`]; the `chosen` one ringed.
@@ -111,7 +154,11 @@ impl Widget for Swatch {
                 ctx.capture_pointer();
                 let at = ctx.local_position(e.state.position);
                 self.pressed = Some(ctx.to_window(at).y);
-                self.focused = ctx.focus_target_id();
+                // Its own focus goes for good: after the picker the keys are the document's.
+                self.focused = ctx.focus_target_id().filter(|id| *id != ctx.widget_id());
+                if ctx.is_focus_target() {
+                    ctx.resign_focus();
+                }
             }
             // A move past a drag's threshold started a drag: the press opens nothing, even when
             // let go back near it (after Escape).
@@ -136,17 +183,52 @@ impl Widget for Swatch {
                     return;
                 }
                 if ctx.is_active() && ctx.is_hovered() {
-                    let top = ctx.to_window(Point::ZERO).y;
-                    let corner = ctx.to_window(Point::new(0.0, ctx.content_box().height()));
-                    ctx.submit_action::<SwatchPressed>(SwatchPressed {
-                        top,
-                        corner,
-                        focused: self.focused,
-                    });
+                    Swatch::submit(ctx, self.focused);
                 }
                 ctx.set_handled();
             }
             _ => {}
+        }
+    }
+
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        if let TextEvent::Keyboard(key) = event
+            && ctx.is_focus_target()
+            && presses(key)
+        {
+            let held = std::mem::replace(&mut self.held, key.state.is_down());
+            if key.state.is_up() && held {
+                Swatch::pressed_by_key(ctx);
+            }
+            ctx.set_handled();
+        }
+    }
+
+    fn on_access_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &AccessEvent,
+    ) {
+        if self.keys != Keys::None && event.action == Action::Click {
+            Swatch::pressed_by_key(ctx);
+            ctx.set_handled();
+        }
+    }
+
+    fn accepts_focus(&self) -> bool {
+        self.keys.tabbed()
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        if let Update::FocusChanged(_) = event {
+            self.held = false;
+            ctx.request_render();
         }
     }
 
@@ -170,7 +252,7 @@ impl Widget for Swatch {
 
     fn paint(
         &mut self,
-        _ctx: &mut PaintCtx<'_>,
+        ctx: &mut PaintCtx<'_>,
         _props: &PropertiesRef<'_>,
         painter: &mut Painter<'_>,
     ) {
@@ -203,12 +285,21 @@ impl Widget for Swatch {
         painter
             .stroke(square.inset(-0.5), &Stroke::new(1.0), INK)
             .draw();
+        if ctx.is_focus_target() {
+            if matches!(self.choice, Some((_, true))) {
+                // The chosen one's own ring is under the focus's: it shows inside that one.
+                let gap = Rect::from_center_size(center, (SIDE + 1.0, SIDE + 1.0));
+                painter.stroke(gap, &Stroke::new(1.0), INK).draw();
+            }
+            ring::draw(painter, Rect::from_center_size(center, (FOCUS, FOCUS)));
+        }
     }
 
     fn accessibility_role(&self) -> Role {
-        match self.choice {
-            Some(_) => Role::Button,
-            None => Role::GenericContainer,
+        if self.choice.is_some() || self.keys != Keys::None {
+            Role::Button
+        } else {
+            Role::GenericContainer
         }
     }
 
@@ -218,6 +309,11 @@ impl Widget for Swatch {
         _props: &PropertiesRef<'_>,
         node: &mut Node,
     ) {
+        if self.keys != Keys::None {
+            node.set_label(self.name.clone());
+            node.add_action(Action::Click);
+            node.add_action(Action::Focus);
+        }
         if let Some((name, chosen)) = &self.choice {
             node.set_label(name.clone());
             if *chosen {

@@ -25,10 +25,10 @@ use ifpdf_view_commands::HelpTextStep;
 pub(crate) use ifpdf_view_commands::Platform;
 use ifpdf_view_commands::updates::UPDATE_CHECK;
 use ifpdf_view_commands::{
-    ABOUT, APP_EXTENSIONS, APP_SETTINGS, CHECK_PICK, Chord, Invocation, MenuId, QUIT, RECENT_CLEAR,
-    SECTION_FOLD, SECTION_FULL, SECTION_MOVE, SMOOTHING_GROUP, SMOOTHING_SET, SmoothingMode,
-    TOOL_PICK, TextKey, WINDOW_DRAWER, WINDOW_FRONT, WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR,
-    WindowId, visible_drawers,
+    ABOUT, APP_EXTENSIONS, APP_SETTINGS, CHECK_PICK, Chord, Invocation, LINK, MenuEntry, MenuId,
+    QUIT, RECENT_CLEAR, SECTION_FOLD, SECTION_FULL, SECTION_MOVE, SMOOTHING_GROUP, SMOOTHING_SET,
+    SmoothingMode, TOOL_PICK, Text, TextKey, UNLINK, WINDOW_DRAWER, WINDOW_FRONT, WINDOW_SECTION,
+    WINDOW_SIDE, WINDOW_TOOLBAR, WindowId, visible_drawers,
 };
 use serde_json::json;
 
@@ -168,14 +168,14 @@ const WINDOWS_MOST: usize = 9;
 /// The most characters of a window's name in its row.
 const NAME_MOST: usize = 50;
 
-/// The rows of the open document windows (Windows and Linux; macOS lists them by itself), in the
-/// order they were opened, the one of `window` checked and always among them.
-fn open_windows(shell: &Shell, window: WindowId) -> Vec<Item> {
+/// The document windows in the order they were opened, each by the name its rows have, two of one
+/// name numbered.
+pub(crate) fn window_names(shell: &Shell) -> Vec<(WindowId, String)> {
     let open = shell.session().windows();
     let names: Vec<String> = (open.iter())
         .map(|id| shortened(shell.document_name(*id).unwrap_or(shell.name())))
         .collect();
-    let mut rows: Vec<(WindowId, String)> = (open.iter().zip(&names).enumerate())
+    (open.iter().zip(&names).enumerate())
         .map(|(at, (id, name))| {
             let same = |names: &[String]| names.iter().filter(|other| *other == name).count();
             let title = match same(&names) {
@@ -184,7 +184,13 @@ fn open_windows(shell: &Shell, window: WindowId) -> Vec<Item> {
             };
             (*id, title)
         })
-        .collect();
+        .collect()
+}
+
+/// The rows of the open document windows (Windows and Linux; macOS lists them by itself), in the
+/// order they were opened, the one of `window` checked and always among them.
+fn open_windows(shell: &Shell, window: WindowId) -> Vec<Item> {
+    let mut rows = window_names(shell);
     let own = rows.iter().position(|(id, _)| *id == window);
     if let Some(own) = own.filter(|own| *own >= WINDOWS_MOST) {
         rows.swap(WINDOWS_MOST - 1, own);
@@ -199,6 +205,45 @@ fn open_windows(shell: &Shell, window: WindowId) -> Vec<Item> {
             enabled: true,
         })
         .collect()
+}
+
+/// Window › Link With: a row for each window that `window` can be linked with, by its
+/// name in the Window menu, checked where the two are linked: its press takes that one out. Every
+/// one of them, for one left out could not be linked at all.
+fn link_rows(shell: &Shell, window: WindowId) -> Vec<(String, Invocation, bool)> {
+    let linked = shell.session().linked_with(window);
+    let partners = shell.session().link_partners(window);
+    (window_names(shell).into_iter())
+        .filter(|(id, _)| partners.contains(id))
+        .map(|(id, name)| {
+            let together = linked.contains(&id);
+            let settings = json!({ "window": id.0, "on": !together });
+            (name, run(LINK.as_str(), settings), together)
+        })
+        .collect()
+}
+
+/// The menu of a linked window's sign: the rows of Link With, a line, Unlink.
+pub(crate) fn link_entries(shell: &Shell, window: WindowId) -> Vec<MenuEntry> {
+    let rows = link_rows(shell, window).into_iter();
+    let mut entries: Vec<MenuEntry> = rows
+        .map(|(name, run, together)| MenuEntry::Run {
+            label: Text::Plain(name),
+            run,
+            checked: Some(together),
+            swatch: None,
+        })
+        .collect();
+    if !entries.is_empty() {
+        entries.push(MenuEntry::Separator);
+    }
+    entries.push(MenuEntry::Run {
+        label: Text::Key(TextKey::message("menu-unlink")),
+        run: Invocation::bare(UNLINK.as_str()),
+        checked: None,
+        swatch: None,
+    });
+    entries
 }
 
 /// `name` of at most [`NAME_MOST`] characters: a longer one loses its middle, so that its end and
@@ -399,6 +444,32 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
         };
         add(MenuId::Window, 0, 2, arrange);
     }
+    // Link With and Unlink after Arrange, on every system; no window to link with, no
+    // submenu.
+    let rows: Vec<Item> = (link_rows(shell, window).into_iter())
+        .map(|(title, run, together)| Item::Run {
+            title,
+            run,
+            chord: None,
+            checked: Some(together),
+            enabled: true,
+        })
+        .collect();
+    if !rows.is_empty() {
+        let link = Item::Submenu {
+            title: text(&TextKey::message("menu-link-with")),
+            items: rows,
+        };
+        add(MenuId::Window, 0, 3, link);
+    }
+    let unlink = Item::Run {
+        title: text(&TextKey::message("menu-unlink")),
+        run: Invocation::bare(UNLINK.as_str()),
+        chord: keys.of_command(UNLINK.as_str()),
+        checked: None,
+        enabled: session.command_available(window, UNLINK.as_str()),
+    };
+    add(MenuId::Window, 0, 3, unlink);
     // Open Recent after Open…, the newest first, then Clear Menu; none listed, no
     // submenu.
     let recent = session.recent();
@@ -848,7 +919,9 @@ mod tests {
                 .collect();
             for spec in shell.registrar().registry().specs() {
                 let skipped = platform == Platform::MacOs && spec.id == MINIMIZE;
-                let expected = usize::from(spec.menu.is_some() && !skipped);
+                // Unlink stands by hand after Link With, with no place of its own.
+                let placed = spec.menu.is_some() || spec.id == super::UNLINK;
+                let expected = usize::from(placed && !skipped);
                 let count = runs.iter().filter(|id| **id == spec.id.as_str()).count();
                 assert_eq!(count, expected, "{platform:?}: {}", spec.id.as_str());
             }
@@ -1080,6 +1153,7 @@ mod tests {
             [
                 "Minimize",
                 "New Window",
+                "Unlink",
                 "Timing Log",
                 "-",
                 "Toolbar ✓",
@@ -1909,6 +1983,111 @@ mod tests {
         assert_eq!(of(&shell, first), left);
         shell.menu(second, row);
         assert_eq!(shell.take_requests(), [], "no such window any more");
+    }
+
+    /// Link With and Unlink in the Window menu on every system. One window: no Link
+    /// With, Unlink dimmed. With an empty window and three of one file: from the first of those a
+    /// row for each other one, by the name it has below in the menu; a press links with that very
+    /// window and checks its row, the next one takes it out. The status line says of the link the
+    /// first that holds. Defect: a row that links another window than it names.
+    #[test]
+    fn link_with_names_the_window_it_links() {
+        let link = |shell: &Shell, window, platform| {
+            let menus = model(shell, window, platform);
+            let items = menu(&menus, MenuId::Window).items.clone();
+            let mut rows = None;
+            let mut unlink = None;
+            for item in items {
+                match item {
+                    Item::Submenu { title, items } if title == "Link With" => rows = Some(items),
+                    Item::Run { title, enabled, .. } if title == "Unlink" => unlink = Some(enabled),
+                    _ => {}
+                }
+            }
+            (rows, unlink.expect("Unlink"))
+        };
+        let systems = [Platform::MacOs, Platform::Windows, Platform::Linux];
+        let (mut shell, empty) = shell();
+        for platform in systems {
+            assert_eq!(link(&shell, empty, platform), (None, false), "{platform:?}");
+        }
+        let file = PdfFile::new("linked names", &three_pages());
+        let [own, second, third] = [(); 3].map(|()| {
+            let window = shell.open_window();
+            // With no area a window neither leads nor follows.
+            let area = crate::shell::Input::Area {
+                width: 800.0,
+                height: 600.0,
+                scale: 1.0,
+            };
+            shell.input(window, area);
+            shell.run(
+                window,
+                Invocation::open_path(file.path().to_str().expect("a Unicode path")),
+            );
+            shell.settle();
+            window
+        });
+        assert_eq!(link(&shell, empty, Platform::Linux).0, None, "no document");
+        for platform in systems {
+            let (rows, unlink) = link(&shell, own, platform);
+            let rows = rows.expect("Link With");
+            let named = ["linked names.pdf:2 ·", "linked names.pdf:3 ·"];
+            assert_eq!(
+                (lines(&rows).as_slice(), unlink),
+                (&named.map(String::from)[..], false)
+            );
+            // The names are those below in the menu; the row of the third links the third.
+            if platform != Platform::MacOs {
+                let below = window_rows(&shell, own, platform);
+                assert!(below.contains(&(lines(&rows)[1].clone(), third.0)));
+            }
+            let Item::Run { run, .. } = rows[1].clone() else {
+                panic!("{rows:?}");
+            };
+            shell.menu(own, run);
+            assert_eq!(shell.session().linked_with(own), [third], "{platform:?}");
+            let (rows, unlink) = link(&shell, own, platform);
+            let rows = rows.expect("Link With");
+            let named = ["linked names.pdf:2 ·", "linked names.pdf:3 ✓"];
+            assert_eq!(
+                (lines(&rows).as_slice(), unlink),
+                (&named.map(String::from)[..], true)
+            );
+            let Item::Run { run, .. } = rows[1].clone() else {
+                panic!("{rows:?}");
+            };
+            shell.menu(own, run);
+            assert!(!shell.session().linked(own), "{platform:?}");
+            assert!(!link(&shell, own, platform).1, "{platform:?}");
+        }
+
+        let run = |shell: &mut Shell, window, id: &str, settings| {
+            let id = id.to_string();
+            shell.run(window, Invocation { id, settings });
+            shell.settle();
+        };
+        let says = |shell: &Shell, part: &str| {
+            let status = shell.shown(own).status;
+            status.split(crate::shell::BETWEEN).any(|own| own == part)
+        };
+        let page = ifpdf_view_commands::PAGE_GO.as_str();
+        run(&mut shell, own, "view.link", json!({ "window": third.0 }));
+        assert!(says(&shell, "Linked: linked names.pdf:3"));
+        run(&mut shell, own, "view.link", json!({ "window": second.0 }));
+        assert!(says(&shell, "Linked: 3 windows"));
+        run(&mut shell, own, "view.link.alone", json!({}));
+        assert!(says(&shell, "Linked, moves alone"));
+        // Page 1 beside the third's page 3: the third goes to page 1, then the other way round.
+        run(&mut shell, third, page, json!({ "page": 3 }));
+        run(&mut shell, own, "view.link.alone", json!({ "on": false }));
+        run(&mut shell, third, page, json!({ "page": 1 }));
+        assert!(says(&shell, "No page before the first"));
+        run(&mut shell, own, "view.unlink", json!({}));
+        run(&mut shell, own, page, json!({ "page": 3 }));
+        run(&mut shell, own, "view.link", json!({ "window": third.0 }));
+        run(&mut shell, third, page, json!({ "page": 3 }));
+        assert!(says(&shell, "No page 5 here"));
     }
 
     /// Window › Arrange on macOS and Windows: dimmed with one document window, with two

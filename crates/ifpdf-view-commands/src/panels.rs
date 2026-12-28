@@ -214,6 +214,7 @@ fn inks(cx: &PanelView<'_>) -> Content {
         context: None,
         tree: None,
         hover: None,
+        stop: None,
     });
     let mut sorted = Vec::new();
     let mut keys = Vec::new();
@@ -289,6 +290,7 @@ fn inks(cx: &PanelView<'_>) -> Content {
             }),
             tree: None,
             hover: None,
+            stop: None,
         });
     }
     rows.push(Content::Sortable {
@@ -973,6 +975,7 @@ fn printed_row(layers: &Layers, state: &ViewLayers, differs: &[usize]) -> Conten
         context: None,
         tree: None,
         hover: None,
+        stop: None,
     }
 }
 
@@ -1013,7 +1016,6 @@ impl Tree<'_> {
                 level: depth + 1,
                 expanded: folded.map(|folded| !folded),
                 parent: None,
-                stop: false,
             });
             // A node's row stands before its sublayers' and is made after them.
             let place = self.rows.len();
@@ -1117,6 +1119,7 @@ fn label_row(text: Text, fold: Content, tree: Option<TreeItem>) -> Content {
         context: None,
         tree,
         hover: None,
+        stop: None,
     }
 }
 
@@ -1224,6 +1227,7 @@ fn layer_row(
             .then(|| run(LAYER_ALONE, json!({ "layer": id }))),
         tree,
         hover: None,
+        stop: None,
     }
 }
 
@@ -1370,12 +1374,12 @@ fn object_rows(
                 level: depth + 1,
                 expanded: folded.map(|folded| !folded),
                 parent: None,
-                stop: false,
             }),
             hover: Some(Hover {
                 enter: objects_run(OBJECTS_HIGHLIGHT, of),
                 leave: Invocation::bare(OBJECTS_HIGHLIGHT),
             }),
+            stop: None,
         });
         if folded == Some(false) {
             object_rows(
@@ -1715,6 +1719,7 @@ fn tipped_value(label: Text, value: Text, tip: Text) -> Content {
         context: None,
         tree: None,
         hover: None,
+        stop: None,
     }
 }
 

@@ -20,16 +20,18 @@ use masonry::core::{
     WidgetPod,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, Line, Point, RoundedRect, Size, Stroke};
+use masonry::kurbo::{Axis, Line, Point, Size, Stroke};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::peniko::Color;
 use masonry::properties::ContentColor;
-use masonry::theme::{self, FOCUS_COLOR};
+use masonry::theme;
 use masonry::widgets::{Label, SizedBox};
 use tracing::{Span, trace_span};
 
-use super::icon::CURRENT;
+use super::icon::{CURRENT, presses};
+use super::strip;
 use crate::keys::mods;
+use crate::widgets::ring;
 
 /// The row's height, logical pixels.
 pub(crate) const ROW: f64 = 24.0;
@@ -46,11 +48,11 @@ pub(crate) enum RowAct {
     Hover(bool),
     /// It took the focus.
     Focused,
-    /// An arrow at a row of a tree.
+    /// An arrow at a row of a tree, up or down at one of a flat list.
     Step(Step),
 }
 
-/// What an arrow asks in a tree.
+/// What an arrow asks in a tree or a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     Down,
@@ -189,10 +191,12 @@ pub(crate) struct InkRow {
     grows: bool,
     /// Whether it takes the focus by Tab, and Enter or Space there is a click.
     keys: bool,
-    /// Whether Tab comes to it: of a tree's rows to one alone.
+    /// Whether Tab comes to it: of a tree's rows, or a list's, to one alone.
     stop: bool,
-    /// Whether it takes the arrows: a tree's row, a late one of a long tree.
+    /// Whether it takes the arrows: a tree's row, one of a flat list, a late one of a long list.
     steps: bool,
+    /// Of a flat list's row its own icon buttons and swatches, which Right and Left go over.
+    inner: Option<Vec<WidgetId>>,
     /// Its index in a long list, and whether it is late there: empty, its items to come.
     index: Option<u32>,
     late: bool,
@@ -222,17 +226,19 @@ impl InkRow {
             keys: false,
             stop: true,
             steps: false,
+            inner: None,
             index: None,
             late: false,
         }
     }
 
-    /// An empty row of a long list, its items late; of a `tree`'s the arrows go on from it.
-    pub(crate) fn late(tree: bool) -> Self {
+    /// An empty row of a long list, its items late; where its rows take the
+    /// keys the arrows go on from it.
+    pub(crate) fn late(steps: bool) -> Self {
         let empty = NewWidget::new(SizedBox::empty()).erased();
         InkRow {
             late: true,
-            steps: tree,
+            steps,
             ..InkRow::new(empty, false, false, false, None)
         }
     }
@@ -252,6 +258,13 @@ impl InkRow {
     /// Whether Tab comes to a row that takes the keys. The toolkit asks once, as the row is added.
     pub(crate) fn stop(mut self, stop: bool) -> Self {
         self.stop = stop;
+        self
+    }
+
+    /// The row is one of a flat list, the arrows going over the rows and over its `inner` buttons.
+    pub(crate) fn list(mut self, inner: Vec<WidgetId>) -> Self {
+        self.steps = true;
+        self.inner = Some(inner);
         self
     }
 
@@ -309,15 +322,23 @@ impl Widget for InkRow {
         _props: &mut PropertiesMut<'_>,
         event: &TextEvent,
     ) {
-        // Its own keys alone: a field's in the row bubble to it too. Pressed at the key's release, as
-        // a button is.
+        // Its own keys alone and the arrows of its own buttons: a field's in the row bubble to it too.
+        // Pressed at the key's release, as a button is.
         let TextEvent::Keyboard(key) = event else {
             return;
         };
-        // A tree's keys are taken with no modifier alone.
+        // The keys of a tree or a list are taken with no modifier alone.
         let plain = !self.steps || mods(key.modifiers) == Mods::default();
-        if !ctx.is_focus_target() || !plain {
+        let own = ctx.is_focus_target();
+        let inner = self.inner.as_deref().unwrap_or_default();
+        if !(own || inner.contains(&ctx.target())) || !plain {
             return;
+        }
+        if self.inner.is_some() {
+            let over = [&[ctx.widget_id()], inner].concat();
+            if strip::step(ctx, event, Axis::Horizontal, &over) {
+                return;
+            }
         }
         let step = match key.key {
             Key::Named(NamedKey::ArrowDown) => Some(Step::Down),
@@ -327,14 +348,12 @@ impl Widget for InkRow {
             _ => None,
         };
         if let Some(step) = step.filter(|_| self.steps) {
-            // At the press, a held one too; at the tree's end as well, so that nothing scrolls.
+            // At the press, a held one too; at the end as well, so that nothing scrolls.
             if key.state.is_down() {
                 ctx.submit_action::<RowAct>(RowAct::Step(step));
             }
             ctx.set_handled();
-        } else if matches!(&key.key, Key::Character(c) if c == " ")
-            || key.key == Key::Named(NamedKey::Enter)
-        {
+        } else if own && presses(key) {
             if key.state.is_up() {
                 ctx.submit_action::<RowAct>(RowAct::Click(RowClick::by_key()));
             }
@@ -440,8 +459,7 @@ impl Widget for InkRow {
         }
         // Inside the row, which its column cuts at the sides.
         if ctx.is_focus_target() {
-            let ring = RoundedRect::from_rect(area.inset(-1.0), 3.0);
-            painter.stroke(ring, &Stroke::new(2.0), FOCUS_COLOR).draw();
+            ring::draw(painter, area);
         }
     }
 
@@ -467,9 +485,11 @@ impl Widget for InkRow {
         if self.keys {
             node.add_action(Action::Click);
         }
-        if let Some((level, expanded)) = self.tree {
+        if self.tree.is_some() || self.inner.is_some() {
             // The toolkit offers it at the stop of Tab alone.
             node.add_action(Action::Focus);
+        }
+        if let Some((level, expanded)) = self.tree {
             node.set_level(level as usize);
             if let Some(expanded) = expanded {
                 node.set_expanded(expanded);

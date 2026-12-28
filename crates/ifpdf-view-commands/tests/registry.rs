@@ -588,8 +588,8 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        438,
-        "twelve built-in commands, among them four of the help, twenty-three of viewing, three of edge smoothing, twenty-five of \
+        444,
+        "twelve built-in commands, among them four of the help, twenty-three of viewing, three of the linked windows, three of edge smoothing, twenty-five of \
          the application's settings, six of the debug panel, twelve of the \
          frame, three of the information, thirteen of the inks, six of the layers, one of the embedded profiles, four of the \
          substrate, seven of the meter and twenty-two of quality control, eight of the barcodes, thirteen of the repeat, \
@@ -607,7 +607,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        438 + 12 + 13,
+        444 + 12 + 13,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
          description, and thirteen panels, the navigator one, Ink Details, Fonts and Comments"
     );
@@ -1066,6 +1066,19 @@ fn every_text_is_in_english_and_russian() {
         "profiles-mark",
         "profiles-mark-tip",
         "status-profiles-ignored",
+        // The linked windows: their menu, their sign, the status line.
+        "menu-link-with",
+        "menu-unlink",
+        "sign-link",
+        "sign-link-tip",
+        "sign-link-tip-many",
+        "sign-link-tip-alone",
+        "sign-link-tip-alone-many",
+        "status-linked",
+        "status-linked-many",
+        "status-linked-alone",
+        "status-linked-no-page",
+        "status-linked-before",
         "error-profiles-none",
         "error-profiles-reading",
         "settings-profiles",

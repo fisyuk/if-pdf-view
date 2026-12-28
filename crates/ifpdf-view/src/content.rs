@@ -64,8 +64,7 @@ use crate::widgets::detail::{Detail, Lines};
 use crate::widgets::elided::Elided;
 use crate::widgets::explain::{Explain, Explained};
 use crate::widgets::graph::GraphView;
-use crate::widgets::icon::INK;
-use crate::widgets::icon::IconButton;
+use crate::widgets::icon::{INK, IconButton, Keys};
 use crate::widgets::ink_row::{
     Cells, FactRow, Facts, InkRow, Meter, RowClick, Rule, Step, UnderRow,
 };
@@ -80,6 +79,7 @@ use crate::widgets::rows::{Made, Rows};
 use crate::widgets::ruler::Ruler;
 use crate::widgets::section::{FOLDED, UNFOLDED};
 use crate::widgets::sortable::Sortable;
+use crate::widgets::strip::{self, Strip};
 use crate::widgets::swatch::Swatch;
 use crate::widgets::thumbnails::Grid;
 use crate::widgets::tip::{self, Side, Tip};
@@ -125,6 +125,10 @@ pub(crate) enum Bound {
         hover: Option<ifpdf_view_commands::Hover>,
         /// Of a tree's row, what its keys go by.
         tree: Option<Branch>,
+        /// Of a flat row, its eye where that is on.
+        eye: Option<Invocation>,
+        /// The text under a row: a press on it is one on that row, which has the keys.
+        under: bool,
     },
     /// A clickable swatch: its run, or for `ink.picker` the Window's color picker.
     Swatch(Invocation),
@@ -232,27 +236,42 @@ impl Branch {
             Content::Fold { run, .. } => run.clone(),
             _ => None,
         };
-        let eye = |item: &Content| match item {
-            Content::Eye { run, enabled, .. } => enabled.then(|| run.clone()),
-            _ => None,
-        };
         Branch {
             level: tree.level,
             open: tree.expanded,
             parent: tree.parent,
             fold: items.iter().find_map(fold),
-            eye: items.iter().find_map(eye),
+            eye: eye_of(items),
         }
     }
 }
 
-/// What stands at an index of a tree's list.
+/// What the eye of a row of `items` runs, where it is on.
+fn eye_of(items: &[Content]) -> Option<Invocation> {
+    items.iter().find_map(Content::eye).cloned()
+}
+
+/// What stands at an index of a list.
 pub(crate) enum Beside<'a> {
     Branch(&'a Branch),
     /// A late row of a long list.
     Late,
-    /// A row of no tree.
+    /// A row of no tree that takes the keys.
+    Flat,
+    /// Any other.
     Other,
+}
+
+impl<'a> Beside<'a> {
+    pub(crate) fn of(row: &'a Bound) -> Beside<'a> {
+        match row {
+            Bound::Row {
+                tree: Some(tree), ..
+            } => Beside::Branch(tree),
+            row if RowKey::of(row).is_some() => Beside::Flat,
+            _ => Beside::Other,
+        }
+    }
 }
 
 /// Where an arrow leads, or what it runs.
@@ -273,10 +292,30 @@ pub(crate) fn step<'a>(
     rows: impl Fn(u32) -> Option<Beside<'a>>,
 ) -> Option<Stepped> {
     let goes = |to: u32| {
-        let there = matches!(rows(to)?, Beside::Branch(_) | Beside::Late);
+        let there = !matches!(rows(to)?, Beside::Other | Beside::Flat);
         there.then_some(Stepped::To(to))
     };
     let own = match (step, rows(at)?) {
+        // From a flat row over those that take no keys and over a whole tree.
+        (Step::Down | Step::Up, Beside::Flat) => {
+            let mut to = at;
+            loop {
+                to = match step {
+                    Step::Down => to.checked_add(1)?,
+                    _ => to.checked_sub(1)?,
+                };
+                if matches!(rows(to)?, Beside::Flat | Beside::Late) {
+                    return Some(Stepped::To(to));
+                }
+            }
+        }
+        (Step::Down | Step::Up, Beside::Late) => {
+            let to = match step {
+                Step::Down => at.checked_add(1)?,
+                _ => at.checked_sub(1)?,
+            };
+            return (!matches!(rows(to)?, Beside::Other)).then_some(Stepped::To(to));
+        }
         (Step::Down, _) => return goes(at.checked_add(1)?),
         (Step::Up, _) => return goes(at.checked_sub(1)?),
         (_, Beside::Branch(own)) => own,
@@ -291,7 +330,7 @@ pub(crate) fn step<'a>(
         let below = match rows(child)? {
             Beside::Branch(row) => row.level > own.level,
             Beside::Late => true,
-            Beside::Other => false,
+            Beside::Flat | Beside::Other => false,
         };
         return below.then_some(Stepped::To(child));
     }
@@ -315,30 +354,28 @@ pub(crate) fn step_among(
     at: WidgetId,
     act: Step,
 ) -> Option<Result<WidgetId, Invocation>> {
-    let rows = bound.iter().filter_map(|(id, bound)| match bound {
-        Bound::Row { tree, .. } => Some((*id, tree.as_ref())),
-        _ => None,
-    });
-    let rows: Vec<(WidgetId, Option<&Branch>)> = rows.collect();
+    let rows = bound
+        .iter()
+        .filter(|(_, bound)| matches!(bound, Bound::Row { .. }));
+    let rows: Vec<&(WidgetId, &Bound)> = rows.collect();
     let own = rows.iter().position(|(id, _)| *id == at)?;
-    let beside = |index: u32| {
-        (rows.get(index as usize)).map(|(_, row)| row.map_or(Beside::Other, Beside::Branch))
-    };
+    let beside = |index: u32| rows.get(index as usize).map(|(_, row)| Beside::of(row));
     match step(act, u32::try_from(own).ok()?, false, beside)? {
         Stepped::To(index) => rows.get(index as usize).map(|(id, _)| Ok(*id)),
         Stepped::Fold(run) => Some(Err(run)),
     }
 }
 
-/// What a left click on a row, or Enter or Space there, asks. In a tree
-/// a key on a row with no command presses the first of its own controls that is on, and a double
-/// click opens or closes a row with a triangle.
+/// What a left click on a row, or Enter or Space there, asks. A key
+/// on a row with no command presses the first of its own controls that is on, a flat row's `eye`, and a
+/// double click opens or closes a tree's row with a triangle.
 pub(crate) fn clicked(
     click: RowClick,
     run: Option<Invocation>,
     tree: Option<Branch>,
+    eye: Option<Invocation>,
 ) -> Option<Input> {
-    let (eye, fold) = tree.map(|tree| (tree.eye, tree.fold)).unwrap_or_default();
+    let (eye, fold) = tree.map_or((eye, None), |tree| (tree.eye, tree.fold));
     if click.key {
         return run.or(eye).or(fold).map(Input::Run);
     }
@@ -361,21 +398,115 @@ pub(crate) struct RowKey {
 impl RowKey {
     pub(crate) fn of(bound: &Bound) -> Option<RowKey> {
         let Bound::Row {
-            run, context, tree, ..
+            run,
+            context,
+            tree,
+            eye,
+            under: false,
+            ..
         } = bound
         else {
             return None;
         };
         let tree = tree.is_some();
-        (tree || run.is_some()).then(|| RowKey {
+        (tree || run.is_some() || eye.is_some()).then(|| RowKey {
             run: run.clone(),
             context: context.clone(),
             tree,
         })
     }
+
+    /// The same where it tells the row from its neighbors: of a tree's, by a command or a right click's.
+    fn telling(bound: &Bound) -> Option<RowKey> {
+        RowKey::of(bound).filter(|key| key.tree || !key.bare())
+    }
+
+    /// Whether it has neither a command nor a right click's.
+    pub(crate) fn bare(&self) -> bool {
+        self.run.is_none() && self.context.is_none()
+    }
+}
+
+/// The place of a control among the controls of its part, by which it is found again as they are made
+/// anew.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Stood {
+    bound: Bound,
+    /// Of a row known by a command or its tree: that, and how many equal ones stand before it.
+    row: Option<(RowKey, usize)>,
+    /// How many that run the same stand before it, and how many there are; none in a long list, whose
+    /// rows out of view cannot be counted.
+    among: Option<(usize, usize)>,
+}
+
+impl Stood {
+    /// Of the control `id` among `bound`, in a `long` list's rows or not; of the text under a row
+    /// that row's.
+    pub(crate) fn of(bound: &[(WidgetId, Bound)], id: WidgetId, long: bool) -> Option<Stood> {
+        let mut at = bound.iter().position(|(own, _)| *own == id)?;
+        if let Bound::Row {
+            run, under: true, ..
+        } = &bound.get(at)?.1
+        {
+            let row = |(_, of): &(WidgetId, Bound)| matches!(of, Bound::Row { run: own, under: false, .. } if own == run);
+            at = bound.get(..at)?.iter().rposition(row).unwrap_or(at);
+        }
+        let own = &bound.get(at)?.1;
+        let before = bound.iter().take(at);
+        let row = RowKey::telling(own).map(|key| {
+            let equal = |(_, other): &&(WidgetId, Bound)| RowKey::of(other).as_ref() == Some(&key);
+            let before = before.clone().filter(equal).count();
+            (key, before)
+        });
+        let alike = |(_, other): &&(WidgetId, Bound)| other.stands_as(own);
+        let all = bound.iter().filter(alike).count();
+        let among = (!long).then(|| (before.filter(alike).count(), all));
+        let bound = own.clone();
+        Some(Stood { bound, row, among })
+    }
+
+    /// Whether it is a row's.
+    pub(crate) fn of_row(&self) -> bool {
+        matches!(self.bound, Bound::Row { .. })
+    }
+
+    /// The control that stands there among `bound` now; `gone`: its own press may have taken it away,
+    /// and the next one then stands for it, or the last.
+    pub(crate) fn find(&self, bound: &[(WidgetId, Bound)], gone: bool) -> Option<WidgetId> {
+        if let Some((key, before)) = &self.row {
+            let mut equal = (bound.iter()).filter(|(_, of)| RowKey::of(of).as_ref() == Some(key));
+            if let Some((id, _)) = equal.nth(*before) {
+                return Some(*id);
+            }
+        }
+        let (before, all) = self.among?;
+        let mut equal = bound.iter().filter(|(_, of)| *of == self.bound);
+        if let (Some((id, _)), None) = (equal.next(), equal.next()) {
+            return Some(*id);
+        }
+        let alike = bound.iter().filter(|(_, of)| of.stands_as(&self.bound));
+        let alike: Vec<WidgetId> = alike.map(|(id, _)| *id).collect();
+        if alike.len() == all {
+            alike.get(before).copied()
+        } else if gone && alike.len() + 1 == all {
+            alike.get(before).or(alike.last()).copied()
+        } else {
+            None
+        }
+    }
 }
 
 impl Bound {
+    /// Whether it runs as `other`, a button of the toolbar with a second click and without one too: a
+    /// tool's gets it as the tool is chosen.
+    fn stands_as(&self, other: &Bound) -> bool {
+        match (self, other) {
+            (Bound::Run(run), Bound::Twice { run: other, .. })
+            | (Bound::Twice { run, .. }, Bound::Run(other)) => run.id == other.id,
+            _ => self.runs_as(other),
+        }
+    }
+
     /// Its texts are set in place.
     pub(crate) fn in_place(&self) -> bool {
         matches!(
@@ -405,8 +536,10 @@ impl Bound {
     /// Whether it is of `other`'s kind and runs its commands, their settings aside: one
     /// control before a change of its panel and after it.
     pub(crate) fn runs_as(&self, other: &Bound) -> bool {
+        let under = |bound: &Bound| matches!(bound, Bound::Row { under: true, .. });
         std::mem::discriminant(self) == std::mem::discriminant(other)
             && self.commands() == other.commands()
+            && under(self) == under(other)
     }
 
     /// The ids of the commands it runs, in the order of its parts; `None` for a part with none.
@@ -911,23 +1044,22 @@ pub(crate) fn entry_list(
 }
 
 /// An item of a tool's bar, built as in a row: its `Press` takes the focus as masonry's `Button`
-/// does. Elsewhere they stay out of the Tab order: `frame::refocus`
-/// gives the focus back to a text area, a choice from a list and a row
-/// alone, so a focusable button in rows that Tab's command makes anew would lose it.
+/// does. Elsewhere a press leaves the keys with the document, and Tab or an
+/// arrow leads to it.
 pub(crate) fn bar_item(
     texts: &Texts,
     item: &Content,
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
-    icon_press(texts, item, true, bound).unwrap_or_else(|| build(texts, item, true, bound))
+    icon_press(texts, item, Keys::Press, bound).unwrap_or_else(|| build(texts, item, true, bound))
 }
 
 /// A `Press` as a 24 × 24 icon button: on as the current tool and dimmed
-/// where not `enabled`; `focus`: it takes the focus. Any other content: none.
+/// where not `enabled`; `keys`: how it takes the focus. Any other content: none.
 fn icon_press(
     texts: &Texts,
     content: &Content,
-    focus: bool,
+    keys: Keys,
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> Option<NewWidget<dyn Widget>> {
     let Content::Press {
@@ -942,7 +1074,7 @@ fn icon_press(
     };
     let button = IconButton::new(*icon, &text(texts, label), *on, 24.0, 16.0);
     let button = if *enabled { button } else { button.disabled() };
-    let button = NewWidget::new(if focus { button.focusable() } else { button });
+    let button = NewWidget::new(button.keys(keys));
     bound.push((button.id(), Bound::Run(run.clone())));
     Some(button.erased())
 }
@@ -1010,21 +1142,20 @@ pub(crate) fn long_row(
     let mut row = match &made.row {
         Some(row) => {
             let mut row = row.clone();
-            if let Content::Row {
-                tree: Some(tree), ..
-            } = &mut row
-            {
-                tree.stop = made.stop;
+            if let Content::Row { stop, .. } = &mut row {
+                *stop = Some(made.stop);
             }
             build(texts, &row, false, bound)
         }
         None => {
-            let row = NewWidget::new(InkRow::late(made.tree).keys(made.stop));
+            let row = NewWidget::new(InkRow::late(made.steps));
             let nothing = Bound::Row {
                 run: None,
                 context: None,
                 hover: None,
                 tree: None,
+                eye: None,
+                under: false,
             };
             bound.push((row.id(), nothing));
             row.erased()
@@ -1160,6 +1291,9 @@ pub(crate) fn build(
             .erased()
         }
         Content::Palette(groups) => {
+            let tools: Vec<_> = groups.iter().flat_map(|group| &group.items).collect();
+            let current = tools.iter().position(|tool| tool.on);
+            let mut keys = strip::keys(&vec![true; tools.len()], current).into_iter();
             let mut palette = Vec::new();
             for group in groups {
                 let buttons = group.items.iter().map(|tool| {
@@ -1168,7 +1302,7 @@ pub(crate) fn build(
                     let button = IconButton::new(tool.icon, &name, tool.on, side, icon);
                     let note = tool.note.as_ref().map(|note| text(texts, note));
                     let button = button.in_palette(text(texts, &group.label), note);
-                    let button = NewWidget::new(button);
+                    let button = NewWidget::new(button.keys(keys.next().unwrap_or_default()));
                     bound.push((button.id(), Bound::Run(tool.run.clone())));
                     button
                 });
@@ -1201,14 +1335,16 @@ pub(crate) fn build(
             grid.erased()
         }
         Content::ZoomRow { at, text: zoom } => {
-            let mut button = |id: CommandId, icon| {
+            let mut button = |id: CommandId, icon, keys| {
                 let name = text(texts, &Text::Key(TextKey::command_title(id)));
-                let button = NewWidget::new(IconButton::new(icon, &name, false, 24.0, 18.0));
+                let button = IconButton::new(icon, &name, false, 24.0, 18.0).keys(keys);
+                let button = NewWidget::new(button);
                 bound.push((button.id(), Bound::Run(Invocation::bare(id.as_str()))));
                 button
             };
-            let minus = button(ZOOM_OUT, MINUS);
-            let plus = button(ZOOM_IN, PLUS);
+            let minus = button(ZOOM_OUT, MINUS, Keys::Stop);
+            let plus = button(ZOOM_IN, PLUS, Keys::Arrows);
+            let stops = vec![minus.id(), plus.id()];
             let percent = text(texts, zoom);
             let name = text(texts, &Text::Key(TextKey::message("frame-zoom")));
             let slider = NewWidget::new(ZoomSlider::new(*at, name, percent.clone()));
@@ -1224,6 +1360,7 @@ pub(crate) fn build(
                 .with_fixed(plus)
                 .with_fixed(NewWidget::new(label));
             let row = NewWidget::new(row).with_props(Gap::new(4.0.px()));
+            let row = NewWidget::new(Strip::new(row, Axis::Horizontal, stops));
             NewWidget::new(SizedBox::new(row).height(24.0.px())).erased()
         }
         Content::Picture(shown) => {
@@ -1311,7 +1448,7 @@ pub(crate) fn build(
             run,
         } => {
             let button = IconButton::new(*icon, &text(texts, tip), *on, 32.0, 20.0);
-            let button = NewWidget::new(button.tip(Side::Under));
+            let button = NewWidget::new(button.tip(Side::Under).keys(Keys::Stop));
             bound.push((button.id(), Bound::Run(run.clone())));
             NewWidget::new(
                 Flex::row()
@@ -1394,9 +1531,8 @@ pub(crate) fn build(
             bound.push((count.id(), bind));
             count.erased()
         }
-        // Out of a tool's bar, out of the Tab order (`bar_item`); `icon_press` gives one for both,
-        // so the empty label is never made.
-        Content::Press { .. } => icon_press(texts, content, false, bound)
+        // `icon_press` gives one for all, so the empty label is never made.
+        Content::Press { .. } => icon_press(texts, content, Keys::Stop, bound)
             .unwrap_or_else(|| NewWidget::new(Elided::new(String::new())).erased()),
         Content::Graph(graph) => {
             let axes = graph.axes.each_ref().map(|axis| text(texts, axis));
@@ -1428,14 +1564,18 @@ pub(crate) fn build(
         } => {
             let label = text(texts, label);
             let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+            let mut keys = strip::keys(&vec![true; options.len()], Some(*chosen)).into_iter();
+            let mut stops = Vec::new();
             for (index, (name, color, run)) in options.iter().enumerate() {
                 let name = format!("{label}: {}", text(texts, name));
                 let square = Swatch::choice(*color, name, index == *chosen);
-                let square = NewWidget::new(square);
+                let square = NewWidget::new(square.keys(keys.next().unwrap_or_default()));
+                stops.push(square.id());
                 bound.push((square.id(), Bound::Swatch(run.clone())));
                 line = line.with_fixed(square);
             }
-            let line = NewWidget::new(line).with_props(Gap::ZERO).erased();
+            let line = NewWidget::new(line).with_props(Gap::ZERO);
+            let line = NewWidget::new(Strip::new(line, Axis::Horizontal, stops)).erased();
             match before {
                 Some(before) => {
                     let before = build(texts, before, false, bound);
@@ -1476,7 +1616,9 @@ pub(crate) fn build(
             NewWidget::new(column).erased()
         }
         Content::Swatch { color, label, run } => {
-            swatch(square(color, run, bound), text(texts, label), 6.0, None)
+            let label = text(texts, label);
+            let square = square((color, &label), run, Keys::Stop, bound);
+            swatch(square, label, 6.0, None)
         }
         Content::Swatches { colors, label } => swatch(
             NewWidget::new(Swatch::of(colors, false)),
@@ -1490,10 +1632,8 @@ pub(crate) fn build(
             run,
             enabled,
         } => {
-            let button = IconButton::eye(&text(texts, label), *on).tip(Side::Left);
-            let eye = NewWidget::new(if *enabled { button } else { button.disabled() });
-            bound.push((eye.id(), Bound::Run(run.clone())));
-            eye.erased()
+            let label = text(texts, label);
+            eye(&label, (*on, *enabled), run, Keys::Stop, bound).erased()
         }
         Content::Fold {
             depth,
@@ -1666,6 +1806,8 @@ pub(crate) fn build(
                     context: None,
                     hover: None,
                     tree: None,
+                    eye: None,
+                    under: true,
                 },
             ));
             under.erased()
@@ -1705,7 +1847,7 @@ pub(crate) fn build(
                 Lead::Swatch(color) => {
                     let lead = Flex::row()
                         .cross_axis_alignment(CrossAxisAlignment::Center)
-                        .with_fixed(square(color, &None, bound))
+                        .with_fixed(square((color, ""), &None, Keys::None, bound))
                         .with_fixed_spacer(8.0.px())
                         .with(title, 1.0);
                     head.with(NewWidget::new(lead).with_props(Gap::ZERO).erased(), 1.0)
@@ -1759,7 +1901,8 @@ pub(crate) fn build(
             tooltip,
             run,
         } => {
-            let square = NewWidget::new(Swatch::of(colors, true));
+            let label = text(texts, label);
+            let square = NewWidget::new(Swatch::named(&label, colors, Keys::Stop));
             bound.push((square.id(), Bound::Swatch(run.clone())));
             // The row's tooltip is its name's: the toolkit never asks the row.
             let tip = Some(text(texts, tooltip));
@@ -1767,7 +1910,7 @@ pub(crate) fn build(
             let line = Flex::row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .with_fixed_spacer(28.0.px())
-                .with(swatch(square, text(texts, label), 8.0, tip.clone()), 1.0);
+                .with(swatch(square, label, 8.0, tip.clone()), 1.0);
             let row = NewWidget::new(InkRow::new(
                 NewWidget::new(line).with_props(Gap::ZERO).erased(),
                 false,
@@ -1782,6 +1925,8 @@ pub(crate) fn build(
                     context: None,
                     hover: None,
                     tree: None,
+                    eye: None,
+                    under: false,
                 },
             ));
             row.erased()
@@ -1812,6 +1957,7 @@ pub(crate) fn build(
             context,
             tree,
             hover,
+            stop,
         } => {
             let tooltip = tooltip.as_ref().map(|tip| text(texts, tip));
             // A line of words under a row with a mark, which runs nothing, says what that row is of
@@ -1854,6 +2000,16 @@ pub(crate) fn build(
                 .filter(|words| !words.is_empty())
                 .filter(|words| words.iter().all(|item| matches!(item, Content::Note(_))));
             let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+            let row_keys = content.takes_keys();
+            // What of the row's own takes the focus: none in a tree, whose rows alone have the keys, and
+            // in a flat list what the row's arrows lead to.
+            let list = tree.is_none() && row_keys && stop.is_some();
+            let keys = match tree {
+                Some(_) => Keys::None,
+                None if list => Keys::Arrows,
+                None => Keys::Stop,
+            };
+            let mut inner = Vec::new();
             let apart = items.len() - usize::from(second.is_some()) - words.map_or(0, <[_]>::len);
             for (index, item) in items.iter().take(apart).enumerate() {
                 if index > 0 {
@@ -1886,6 +2042,22 @@ pub(crate) fn build(
                         let button = tipped(button, press, Side::Above, bound);
                         line.with_fixed(NewWidget::new(SizedBox::new(button).height(24.0.px())))
                     }
+                    Content::Press { enabled, .. }
+                        if let Some(button) = icon_press(texts, item, keys, bound) =>
+                    {
+                        inner.extend(enabled.then(|| button.id()));
+                        line.with_fixed(button)
+                    }
+                    Content::Eye {
+                        label,
+                        on,
+                        run,
+                        enabled,
+                    } => {
+                        let eye = eye(&text(texts, label), (*on, *enabled), run, keys, bound);
+                        inner.extend(enabled.then(|| eye.id()));
+                        line.with_fixed(eye)
+                    }
                     // A first empty mark stands for a missing eye, before a switch for a
                     // missing icon, so that the switches of a list stand in one column.
                     Content::Mark { icon, .. } if index == 0 && *icon == Icon::NONE => {
@@ -1894,9 +2066,10 @@ pub(crate) fn build(
                     }
 
                     Content::Swatch { color, label, run } => {
-                        let square = square(color, run, bound);
-                        // The row's tooltip is its name's: the toolkit never asks the row.
                         let label = text(texts, label);
+                        let square = square((color, &label), run, keys, bound);
+                        inner.extend(run.is_some().then(|| square.id()));
+                        // The row's tooltip is its name's: the toolkit never asks the row.
                         line.with(swatch(square, label, 8.0, tooltip.clone()), 1.0)
                     }
                     Content::Swatches { colors, label } => {
@@ -1951,31 +2124,33 @@ pub(crate) fn build(
                 .any(|item| matches!(item, Content::Swatches { .. }));
             // With the 3 a row that grows keeps above and under what it holds: 4.
             let air = if button { 1.0 } else { 0.0 };
-            let row = NewWidget::new(
-                InkRow::new(
-                    NewWidget::new(line)
-                        .with_props((Gap::ZERO, Padding::from_vh(air.px(), Length::ZERO)))
-                        .erased(),
-                    *selected,
-                    *dimmed,
-                    summary,
-                    tooltip,
-                )
-                .tree(tree.map(|tree| (tree.level, tree.expanded)))
-                .hover(hover.is_some())
-                .grows(says.is_some() || button || words.is_some())
-                .keys(run.is_some() || tree.is_some())
-                .stop(tree.is_none_or(|tree| tree.stop)),
-            );
-            bound.push((
-                row.id(),
-                Bound::Row {
-                    run: run.clone(),
-                    context: context.clone(),
-                    hover: hover.clone(),
-                    tree: tree.map(|tree| Branch::of(tree, items)),
-                },
-            ));
+            let own = Bound::Row {
+                run: run.clone(),
+                context: context.clone(),
+                hover: hover.clone(),
+                tree: tree.map(|tree| Branch::of(tree, items)),
+                eye: eye_of(items).filter(|_| tree.is_none()),
+                under: false,
+            };
+            let mut row = InkRow::new(
+                NewWidget::new(line)
+                    .with_props((Gap::ZERO, Padding::from_vh(air.px(), Length::ZERO)))
+                    .erased(),
+                *selected,
+                *dimmed,
+                summary,
+                tooltip,
+            )
+            .tree(tree.map(|tree| (tree.level, tree.expanded)))
+            .hover(hover.is_some())
+            .grows(says.is_some() || button || words.is_some())
+            .keys(row_keys)
+            .stop(stop.unwrap_or(tree.is_none()));
+            if list {
+                row = row.list(inner);
+            }
+            let row = NewWidget::new(row);
+            bound.push((row.id(), own));
             row.erased()
         }
         Content::Group {
@@ -1988,7 +2163,7 @@ pub(crate) fn build(
             let title = text(texts, title);
             let icon = if *folded { FOLDED } else { UNFOLDED };
             let fold = IconButton::new(icon, &title, false, 24.0, 16.0);
-            let fold = NewWidget::new(fold.tip(Side::Left));
+            let fold = NewWidget::new(fold.tip(Side::Left).keys(Keys::Stop));
             bound.push((fold.id(), Bound::Run(run.clone())));
             let line = Flex::row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
@@ -2306,14 +2481,33 @@ pub(crate) fn checkbox(on: bool, label: NewWidget<Label>, enabled: bool) -> NewW
     }
 }
 
-/// A swatch's square of `color`; with `run` clickable, bound to it.
+/// An eye by its name, `on` or not and `enabled`, taking the focus by `keys`.
+fn eye(
+    name: &str,
+    (on, enabled): (bool, bool),
+    run: &Invocation,
+    keys: Keys,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<IconButton> {
+    let button = IconButton::eye(name, on).tip(Side::Left).keys(keys);
+    let eye = NewWidget::new(if enabled { button } else { button.disabled() });
+    bound.push((eye.id(), Bound::Run(run.clone())));
+    eye
+}
+
+/// A swatch's square of `color` by its name; with `run` clickable, bound to it, taking the focus by
+/// `keys`.
 fn square(
-    color: &Option<[u8; 3]>,
+    (color, name): (&Option<[u8; 3]>, &str),
     run: &Option<Invocation>,
+    keys: Keys,
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<Swatch> {
     let colors: Vec<[u8; 3]> = color.iter().copied().collect();
-    let square = NewWidget::new(Swatch::of(&colors, run.is_some()));
+    let square = NewWidget::new(match run {
+        Some(_) => Swatch::named(name, &colors, keys),
+        None => Swatch::of(&colors, false),
+    });
     if let Some(run) = run {
         bound.push((square.id(), Bound::Swatch(run.clone())));
     }
@@ -2886,8 +3080,65 @@ mod tests {
     use ifpdf_view_extension::Level;
     use masonry_testing::TestHarness;
 
-    use super::{Align, NewWidget, PointerButton, degrees, typed, unparted};
+    use super::{
+        Align, Bound, NewWidget, PointerButton, Stood, WidgetId, degrees, typed, unparted,
+    };
     use crate::widgets::icon::Pressed;
+    use masonry::widgets::Label;
+
+    /// a control made anew is found at its own place alone. A list longer by a job's row gives
+    /// it to no neighbor; one whose own press took it away gives it to the next, the last to the last; a
+    /// tool's button that gets a second click as its tool is chosen stays one.
+    #[test]
+    fn the_focus_goes_to_no_neighbor() {
+        let run = |id: &str, n: usize| Invocation {
+            id: id.to_string(),
+            settings: serde_json::json!({ "n": n }),
+        };
+        let ids: Vec<WidgetId> = (0..8)
+            .map(|_| NewWidget::new(Label::new("")).id())
+            .collect();
+        let list = |from: usize, bound: Vec<Bound>| -> Vec<(WidgetId, Bound)> {
+            ids[from..].iter().copied().zip(bound).collect()
+        };
+        let crosses = |ns: &[usize]| ns.iter().map(|n| Bound::Run(run("cross", *n))).collect();
+        let old = list(0, crosses(&[1, 2, 3]));
+        let found = |at: usize, now: &[usize], gone: bool| {
+            let now = list(4, crosses(now));
+            let stood = Stood::of(&old, ids[at], false).expect("it is there");
+            let id = stood.find(&now, gone)?;
+            now.iter().position(|(own, _)| *own == id)
+        };
+        assert_eq!(found(1, &[0, 1, 2, 3], false), Some(2), "it runs the same");
+        assert_eq!(found(1, &[4, 5, 6], false), Some(1), "as many: its place");
+        assert_eq!(found(1, &[4, 5, 6, 7], false), None, "more");
+        assert_eq!(found(1, &[1, 3], false), None, "taken by another's command");
+        assert_eq!(found(1, &[1, 3], true), Some(1), "the next one");
+        assert_eq!(found(2, &[1, 2], true), Some(1), "the last one");
+        assert_eq!(found(0, &[], true), None);
+
+        let (tool, twice) = (run("tool.pick", 1), run("zoom", 1));
+        let other = Bound::Run(run("tool.pick", 2));
+        let old = list(0, vec![Bound::Run(tool.clone()), other.clone()]);
+        let now = list(4, vec![Bound::Twice { run: tool, twice }, other]);
+        let stood = Stood::of(&old, ids[0], false).expect("it is there");
+        assert_eq!(stood.find(&now, false), Some(ids[4]));
+
+        // The text under a row stands for the row, however many texts are there now.
+        let row = |n: usize, under: bool| Bound::Row {
+            run: Some(run("show", n)),
+            context: None,
+            hover: None,
+            tree: None,
+            eye: None,
+            under,
+        };
+        let old = list(0, vec![row(1, false), row(2, false), row(2, true)]);
+        let now = [(1, false), (2, false), (2, true), (2, true)];
+        let now = list(4, now.map(|(n, under)| row(n, under)).to_vec());
+        let stood = Stood::of(&old, ids[2], false).expect("it is there");
+        assert_eq!(stood.find(&now, false), Some(ids[5]));
+    }
 
     /// a number keeps its unit on its line, and only a whole word is a unit.
     #[test]
@@ -2915,6 +3166,7 @@ mod tests {
                 context: None,
                 tree: None,
                 hover: None,
+                stop: None,
             };
             let row = super::build(registrar.text_tables(), &row, false, &mut Vec::new());
             let row = NewWidget::new(Align::left(row));

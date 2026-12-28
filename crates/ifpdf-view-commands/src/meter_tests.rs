@@ -54,6 +54,7 @@ fn of_guest(rows: Vec<wire::Content>) -> Vec<Content> {
             context: None,
             tree: None,
             hover: None,
+            stop: None,
         },
         wire::Content::Label(label) => Content::Label(text(label)),
         wire::Content::Note(note) => Content::Note(text(note)),

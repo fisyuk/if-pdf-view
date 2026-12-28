@@ -6,8 +6,8 @@
 
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
-    AccessCtx, ChildrenIds, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx, PropertiesRef,
-    RegisterCtx, Widget, WidgetId, WidgetPod,
+    AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx,
+    PropertiesMut, PropertiesRef, RegisterCtx, TextEvent, Widget, WidgetId, WidgetPod,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Line, Point, Size, Stroke};
@@ -16,6 +16,7 @@ use tracing::{Span, trace_span};
 
 use crate::frame::HAIRLINE;
 use crate::widgets::icon::IconButton;
+use crate::widgets::strip;
 
 /// A button's side and its icon's.
 pub(crate) const SIDE: f64 = 32.0;
@@ -96,6 +97,16 @@ impl Palette {
 
 impl Widget for Palette {
     type Action = NoAction;
+
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        let stops: Vec<WidgetId> = self.children_ids().into_iter().collect();
+        strip::step(ctx, event, Axis::Horizontal, &stops);
+    }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
         for (button, _, _) in &mut self.buttons {

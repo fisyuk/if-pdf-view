@@ -22,13 +22,13 @@ use tracing::{Span, trace_span};
 /// pixels, the scroll does not.
 const PART: f64 = 0.5;
 
-/// What a place's row was made from: its content, none where it was late, whether a late one or a
-/// tree's row is a stop of Tab, and whether a late one stands in a tree.
+/// What a place's row was made from: its content, none where it was late, whether it is the list's stop
+/// of Tab, which no late one is, and whether the arrows go on from a late one.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Made {
     pub row: Option<Content>,
     pub stop: bool,
-    pub tree: bool,
+    pub steps: bool,
 }
 
 pub(crate) struct Rows {
@@ -160,7 +160,7 @@ impl Rows {
 
     /// Whether the place of the row `index` is there and has not the row `now` in it.
     pub(crate) fn lacks(&self, index: u32, now: (Option<&Content>, bool, bool)) -> bool {
-        let same = |made: &Made| (made.row.as_ref(), made.stop, made.tree) == now;
+        let same = |made: &Made| (made.row.as_ref(), made.stop, made.steps) == now;
         (self.places.get(&index)).is_some_and(|(_, was)| !was.as_ref().is_some_and(same))
     }
 
@@ -388,14 +388,18 @@ mod tests {
                     level: depth + 1,
                     expanded: (depth < 2).then_some(true),
                     parent: None,
-                    stop: false,
                 }),
                 hover: None,
+                stop: None,
             };
             let row = (self.late != Some(index)).then_some(row);
-            let stop = row.is_none() && !self.tree;
-            let tree = row.is_none() && self.tree;
-            Made { row, stop, tree }
+            let steps = row.is_none();
+            Made {
+                row,
+                // Each of a plain list's, for the walk by Tab to go on from any.
+                stop: !self.tree,
+                steps,
+            }
         }
 
         /// Brings the rows into the empty places, as the frame does.
@@ -403,7 +407,7 @@ mod tests {
             let texts = Texts::new();
             for index in places(harness) {
                 let made = self.row(index);
-                let now = (made.row.as_ref(), made.stop, made.tree);
+                let now = (made.row.as_ref(), made.stop, made.steps);
                 if harness.get_widget(ROWS).inner().lacks(index, now) {
                     let row = long_row(&texts, index, &made, &mut Vec::<(WidgetId, Bound)>::new());
                     harness.edit_widget(ROWS, |mut rows| Rows::fill(&mut rows, index, row, made));

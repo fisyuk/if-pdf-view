@@ -784,7 +784,7 @@ impl Session {
     /// file or the host, or a list grown with a tile, changes the inks asked with no command.
     pub(crate) fn sync_over(&mut self, window: WindowId) {
         if !self.numbers_wait(window) {
-            self.treat(window);
+            self.treat_and_lead(window);
         }
     }
 

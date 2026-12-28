@@ -1328,6 +1328,7 @@ fn row(
         context: None,
         tree: None,
         hover: None,
+        stop: None,
     }
 }
 
@@ -1623,6 +1624,7 @@ fn note_rows(omitted: &Omitted, notes: &PageNotes, leads: &[Leads], out: &mut Ve
                 context: None,
                 tree: None,
                 hover: None,
+                stop: None,
             });
         }
         let text = Content::Note(Text::Plain(note.text().to_string()));
@@ -1714,6 +1716,7 @@ pub(crate) fn messages(
             context: None,
             tree: None,
             hover: None,
+            stop: None,
         });
         if omitted.shown.others {
             note_rows(omitted, notes, leads, &mut out);

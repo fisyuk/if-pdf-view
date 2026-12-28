@@ -81,3 +81,4 @@ A method that is **Normal**, **Opaque** or **Semi-opaque** gives that kind to it
 - A method you choose for an ink lasts while the document is open; the list of methods is kept for the next launch.
 - Point at a long ink name to read it whole.
 - {cmd:ink.all} shows every ink again.
+- The list also works from the keyboard: see {page:the-window}.

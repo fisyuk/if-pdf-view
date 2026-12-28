@@ -35,7 +35,7 @@ use masonry::core::{
     WidgetPod, WidgetTag,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, Point, Rect, RoundedRect, Size, Stroke};
+use masonry::kurbo::{Axis, Point, Rect, RoundedRect, Size};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
@@ -52,6 +52,7 @@ use crate::widgets::choice::{Choice, Fill};
 use crate::widgets::elided::Elided;
 use crate::widgets::explain::{Explain, ExplainAct};
 use crate::widgets::menu_bar::Row;
+use crate::widgets::ring;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::zoom_field::{ZoomAct, ZoomField, opens_list};
 
@@ -257,8 +258,7 @@ impl Widget for Tab {
             painter.fill(shape, HOVER).draw();
         }
         if ctx.is_focus_target() {
-            let edge = RoundedRect::from_rect(area.inset(-1.0), 5.0);
-            painter.stroke(edge, &Stroke::new(1.5), TEXT).draw();
+            ring::draw(painter, area);
         }
     }
 
@@ -1076,8 +1076,8 @@ fn focused_control(
 }
 
 /// The focus given to the control of `bound` alike `control` with `before` such before it, as
-/// `frame::refresh` gives it back among text areas; to none where there is none or
-/// it is disabled.
+/// `frame::refresh` gives it back among text areas; to none where there is none. A
+/// disabled one takes no focus, and Tab goes on from it.
 fn refocus(
     tree: &mut (impl Tree + Focus),
     bound: &[(WidgetId, Bound)],
@@ -1093,9 +1093,10 @@ fn refocus(
         return;
     };
     match areas(tree, std::slice::from_ref(one)).first() {
-        Some(area) => tree.focus_text(*area),
-        None => tree.focus(one.0),
-    };
+        Some(area) if tree.focus_text(*area) => {}
+        Some(_) => tree.anchor(one.0),
+        None => tree.give(one.0),
+    }
 }
 
 /// What tells a field typed into from the others: what it runs, by the settings too, which name the
@@ -1471,6 +1472,8 @@ fn slots(texts: &Texts, item: &Content, out: &mut Vec<Slot>) {
                 hover: hover.clone(),
                 // Its keys run nothing in this window.
                 tree: None,
+                eye: None,
+                under: false,
             }));
         }
         Content::Field {
@@ -3557,7 +3560,7 @@ mod tests {
                 let find = C::Button {
                     label: words("find"),
                     run: run("find", json!({})),
-                    enabled: true,
+                    enabled: !is("gray"),
                     tip: is("tip").then(|| words("hint")),
                 };
                 let line = C::List(vec![entry("name", "text"), find]);
@@ -3681,6 +3684,9 @@ mod tests {
                         }
                         if command.ends_with(".find") && all.get("opens") == Some(&json!(true)) {
                             all.insert("fields".to_string(), json!(true));
+                        }
+                        if command.ends_with(".find") && all.get("grays") == Some(&json!(true)) {
+                            all.extend(["gray", "line"].map(|key| (key.to_string(), json!(true))));
                         }
                         all.extend(given);
                         *self.1.lock().unwrap() = kept;
@@ -4488,6 +4494,21 @@ mod tests {
             let again = list(&bench, 1);
             assert_ne!(again, pick, "built anew");
             assert_eq!(bench.harness.focused_widget_id(), Some(again));
+        }
+
+        /// Tab goes on from a button that its own command turned gray, the tab built anew.
+        #[test]
+        fn a_gray_button_keeps_its_place() {
+            let mut bench = shelves(json!({ "grays": true }));
+            let old = control(&bench, "first.find");
+            assert!(crate::frame::Focus::focus(&mut bench.harness, old));
+            let ran = press(&mut bench, Key::Character(" ".into()), Code::Space);
+            assert_eq!(ran, [run("first.find", json!({}))]);
+            let find = control(&bench, "first.find");
+            assert!(lined(&bench) && find != old, "built anew");
+            assert_eq!(bench.harness.focused_widget_id(), None);
+            press(&mut bench, Key::Named(NamedKey::Tab), Code::Tab);
+            assert_eq!(bench.harness.focused_widget_id(), Some(list(&bench, 0)));
         }
 
         /// The first's tab with the other field, which asks for the focus, put in the place of a line

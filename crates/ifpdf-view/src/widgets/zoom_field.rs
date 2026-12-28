@@ -53,10 +53,10 @@ use masonry::widgets::{TextAction, TextArea, TextInput};
 use tracing::{Span, trace_span};
 
 use crate::widgets::amount;
-use crate::widgets::choice::BORDER;
 use crate::widgets::elided::{Elided, TextCtx, widest};
 use crate::widgets::icon::{HOVER, INK, TILE, path_of};
 use crate::widgets::menu_bar::{Column, Row, next};
+use crate::widgets::ring;
 use crate::widgets::tip::{self, Side};
 
 /// The zoom field's width, a tool's field's, and the height of both.
@@ -1080,10 +1080,8 @@ impl Widget for ZoomField {
             painter.fill(back, ground).draw();
         }
         if self.keeps() && ctx.is_focus_target() {
-            let at = Point::new(1.0, self.top + 1.0);
-            let size = Size::new(self.width - 2.0, HEIGHT - 2.0);
-            let ring = RoundedRect::from_origin_size(at, size, 3.0);
-            painter.stroke(ring, &Stroke::new(2.0), BORDER).draw();
+            let at = Point::new(0.0, self.top);
+            ring::draw(painter, Rect::from_origin_size(at, (self.width, HEIGHT)));
         }
     }
 
