@@ -46,8 +46,11 @@ impl NativeMenus {
         self.layer.handles.insert(window, hwnd);
     }
 
-    /// Brings the window's menus to its model (macOS: the focused window's).
+    /// Brings the window's menus to its model (macOS: the focused window's, and the key that the
+    /// windows keep from the menu to the map in effect).
     pub(crate) fn update(&mut self, window: WindowId, model: &[Menu], keys: &Shortcuts) {
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::set_keys(keys);
         self.core.update(window, model, keys, &mut self.layer);
     }
 

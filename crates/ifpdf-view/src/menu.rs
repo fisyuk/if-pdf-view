@@ -342,9 +342,10 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
 
 
     let mut settings = Vec::new();
-    // macOS gives a press of ⇧⌘- to the item of ⌘-, before the window sees it,
-    // unless an item has it. So the command with ⇧⌘- shows it, whichever of its rows
-    // has it, and the window runs the command's first keys.
+    // macOS gives a press of ⇧⌘- to the item of ⌘-, unless an item has it.
+    // A window of ours keeps this press itself, but
+    // over a file window of the system the menu gets it. So the command with ⇧⌘- shows it, whichever of
+    // its rows has it, and the window runs the command's first keys.
     let caught = Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::Minus);
     let caught = keys.run_of(caught).filter(|_| mac).map(|run| (run, caught));
     for spec in registrar.registry().specs() {

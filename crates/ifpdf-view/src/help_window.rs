@@ -2591,6 +2591,16 @@ pub(crate) fn key(root: &mut RenderRoot, event: &KeyboardEvent) -> Option<Own> {
     Some(Own { copy })
 }
 
+/// Whether Copy and Select All of the Edit menu do something to the help page: the page selected any
+/// time, for each has its title, and the selection copied when it gives something ([`key`]). Neither
+/// where no page is, and while a text field has the keys.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn edits(root: &RenderRoot) -> [bool; 2] {
+    let page = root.get_widget_with_tag(PAGE);
+    let page = page.filter(|_| !crate::keys::in_text(root));
+    page.map_or([false; 2], |page| [page.inner().copied().is_some(), true])
+}
+
 /// A press or a typed key of the window's own: back, forward, `EN | RU`, a link, the search; the
 /// command a button of the text's size asks for.
 pub(crate) fn act(
@@ -2673,11 +2683,12 @@ mod tests {
     use super::{
         BACK, BAR, Badge, CELL, CONTENTS_SCROLL, CONTENTS_SHEET, ENGLISH, FORWARD, HEADING_SIZE,
         HelpRoot, INDENT, Item, LARGER, MARGIN, Made, Of, Open, PAGE, PAGE_SCROLL, RUSSIAN,
-        SEARCH_FIELD, SMALLER, Sheet, Shown, State, TEXT_SIZE, WEB, act, baseline, go, key,
+        SEARCH_FIELD, SMALLER, Sheet, Shown, State, TEXT_SIZE, WEB, act, baseline, edits, go, key,
         refresh, root, show, site_address, text, web,
     };
     use crate::callout::Target;
     use crate::help_pictures::{Asked, Cache, Runner};
+    use crate::keys::{Edit, edit};
     use crate::scene::Picture;
     use crate::settings_window::WINDOW;
     use crate::shell::Shell;
@@ -3941,6 +3952,40 @@ mod tests {
         harness.mouse_move(at);
         press_at(&mut harness, at, Button::Primary, false, 1);
         assert_eq!(press(&mut harness, a, primary, false), Some(None));
+    }
+
+    /// Copy and Select All of the Edit menu are lit over the page when they do something, and a
+    /// click does what their keys do. Defects: an item lit that does nothing, or dark where its key acts.
+    #[test]
+    fn the_edit_menu_over_the_page() {
+        let shell = shell();
+        let (mut harness, _state) = blocks(&shell, (1000, 1000));
+        let done = |harness: &mut TestHarness<HelpRoot>, item| {
+            let done = edit(harness.render_root(), item, || {
+                panic!("the clipboard is read")
+            });
+            // Has the harness hear what went to the clipboard.
+            harness.edit_root_widget(|_| ());
+            done
+        };
+        assert_eq!(edits(harness.render_root()), [false, true], "at first");
+        assert!(done(&mut harness, Edit::SelectAll));
+        assert_eq!(edits(harness.render_root()), [true, true], "all of it");
+        assert!(done(&mut harness, Edit::Copy));
+        let page = copied(&mut harness).expect("the page");
+        assert_eq!(harness.clipboard_contents(), page);
+        for item in [Edit::Cut, Edit::Paste] {
+            assert!(!done(&mut harness, item), "{item:?}");
+        }
+
+        let at = point(&mut harness, (0, 0, 0));
+        press_at(&mut harness, at, Button::Primary, false, 1);
+        harness.mouse_move_to_unchecked(SEARCH_FIELD);
+        harness.mouse_button_press(Some(PointerButton::Primary));
+        harness.mouse_button_release(Some(PointerButton::Primary));
+        assert_eq!(edits(harness.render_root()), [false; 2], "the field's");
+        assert!(done(&mut harness, Edit::SelectAll));
+        assert_eq!(copied(&mut harness), None, "the field's own text");
     }
 
     /// The page's offset after `key`, given as the driver gives it: to the widgets, then to the

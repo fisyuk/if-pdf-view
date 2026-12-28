@@ -4,6 +4,8 @@
 
 use ifpdf_view_commands::{Chord, Key, KeyEvent, Layout, Mods, Platform};
 use masonry::app::RenderRoot;
+#[cfg(any(target_os = "macos", test))]
+use masonry::app::RenderRootSignal;
 
 use crate::widgets::text_edit::TextEdit;
 #[cfg(any(target_os = "macos", test))]
@@ -245,7 +247,8 @@ pub(crate) fn in_text(root: &RenderRoot) -> bool {
     focused.is_some_and(|widget| widget.downcast::<TextEdit>().is_some())
 }
 
-/// What a click in the Edit menu of macOS asks of the text field with the focus.
+/// What a click in the Edit menu of macOS asks of the text field with the focus, and of the
+/// help page.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Edit {
@@ -258,14 +261,17 @@ pub(crate) enum Edit {
 }
 
 /// Does `edit` in the window's text field with the focus, by the event the toolkit makes of the
-/// item's key; `pasted` reads the clipboard. `false`: no such field.
+/// item's key; `pasted` reads the clipboard. With no such field Copy and Select All are the help
+/// page's, by the function of their keys. `false`: neither.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn edit(
     root: &mut RenderRoot,
     edit: Edit,
     pasted: impl FnOnce() -> Option<String>,
 ) -> bool {
-    if !in_text(root) {
+    let [_, page] = crate::help_window::edits(root);
+    let page = page && matches!(edit, Edit::Copy | Edit::SelectAll);
+    if !page && !in_text(root) {
         return false;
     }
     let held = Modifiers::empty();
@@ -282,7 +288,7 @@ pub(crate) fn edit(
             return true;
         }
     };
-    root.handle_text_event(TextEvent::Keyboard(KeyboardEvent {
+    let event = KeyboardEvent {
         state: KeyState::Down,
         key: Logical::Character(letter.into()),
         code,
@@ -292,7 +298,15 @@ pub(crate) fn edit(
             held | Modifiers::CONTROL
         },
         ..KeyboardEvent::default()
-    }));
+    };
+    if page {
+        let own = crate::help_window::key(root, &event);
+        if let Some(text) = own.and_then(|own| own.copy) {
+            root.emit_signal(RenderRootSignal::ClipboardStore(text));
+        }
+    } else {
+        root.handle_text_event(TextEvent::Keyboard(event));
+    }
     true
 }
 

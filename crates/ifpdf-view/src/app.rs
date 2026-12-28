@@ -1842,16 +1842,17 @@ impl Driver {
     }
 
     /// Tells the Edit menu whether a text field has the keys in the focused window, and what of an
-    /// undo and a redo it has.
+    /// undo and a redo it has; and what Copy and Select All do to the help page there.
     #[cfg(target_os = "macos")]
     fn tell_text(&mut self, ctx: &mut DriverCtx<'_>) {
         let focused = self.cell.lock().ok().map(|cell| *cell);
         let focused = focused.filter(|id| self.handles.values().any(|other| other == id));
         let root = focused.map(|id| ctx.render_root(id));
-        let (on, undoes) = root.map_or((false, [false; 2]), |root| {
-            (crate::keys::in_text(root), crate::keys::undoes(root))
+        let (on, undoes, page) = root.map_or((false, [false; 2], [false; 2]), |root| {
+            let page = crate::help_window::edits(root);
+            (crate::keys::in_text(root), crate::keys::undoes(root), page)
         });
-        crate::platform::macos::set_in_text(on, undoes);
+        crate::platform::macos::set_in_text(on, undoes, page);
     }
 
     /// The snapshots whose window has no pass pending: drawn now, their PNG and

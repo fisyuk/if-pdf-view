@@ -9,10 +9,12 @@
 //! whatever has the keys, so the system's file windows act on them by themselves; winit's view
 //! answers none of them. A click in the menu over a window of ours therefore ends at the
 //! application's delegate, the last one asked, which passes it to the event loop, and the delegate
-//! says when the items are dimmed. The keys do not go that way: a menu uses up the key of a
+//! says when the items are dimmed. Over the page of the help it has the page's text copied and
+//! selected. The keys do not go that way: a menu uses up the key of a
 //! dimmed item, so ⌘C in the help and a key Settings records
 //! would be lost. Winit's view gets such a key first, as a key equivalent, and takes it as any
-//! press, so in a window of ours the keys never reach the menu.
+//! press, so in a window of ours the keys never reach the menu. ⇧⌘- goes the same way while the map
+//! gives it to a command, for with no item of its own the menu would give it to ⌘-.
 //!
 //! Our pointers too. Winit makes a cursor of a picture with a point for each pixel, which a
 //! display of scale 2 doubles. Winit's view gives the system its cursor by a method of `NSView`'s;
@@ -24,11 +26,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use ifpdf_view_commands::PointerShape;
+use ifpdf_view_commands::{Chord, Key, Mods, PointerShape, Shortcuts};
 use masonry_winit::app::{EventLoopProxy, WindowId};
+use masonry_winit::winit::platform::scancode::PhysicalKeyExtScancode as _;
 use masonry_winit::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use masonry_winit::winit::window::Window;
 use objc2::rc::Retained;
@@ -56,6 +59,13 @@ static EDITS: OnceLock<Box<dyn Fn(Edit) + Send + Sync>> = OnceLock::new();
 static IN_TEXT: AtomicBool = AtomicBool::new(false);
 /// Whether that field has something to take back, and something to bring again ([`set_in_text`]).
 static UNDOES: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// Whether Copy and Select All do something to the help page of that window ([`set_in_text`]).
+static PAGE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// The code of the key that the view keeps with ⇧⌘ ([`set_keys`]); [`NO_KEY`]: of none.
+static KEPT: AtomicU32 = AtomicU32::new(NO_KEY);
+/// No code of a key, for each has 16 bits.
+const NO_KEY: u32 = u32::MAX;
 
 /// The type encoding of `- (void)application:(NSApplication *)app openURLs:(NSArray *)urls`.
 const TYPES: &CStr = c"v@:@@";
@@ -199,8 +209,9 @@ const ASKS: &CStr = if cfg!(target_arch = "aarch64") {
     c"c@:@"
 };
 
-/// The actions of the Edit menu that a text field of ours can do and that come to the delegate. Undo
-/// and Redo never do: `NSWindow` answers those itself, so ours does ([`undoing`]).
+/// The actions of the Edit menu that a text field of ours or the help page can do and that come to
+/// the delegate. Undo and Redo never do: `NSWindow` answers those itself, so ours does
+/// ([`undoing`]).
 fn actions() -> [(Sel, Edit); 4] {
     [
         (sel!(cut:), Edit::Cut),
@@ -215,12 +226,12 @@ fn action(selector: Sel) -> Option<Edit> {
     found.map(|(_, edit)| edit)
 }
 
-/// Says whether a text field has the keys in the focused window, and whether it has something to take
-/// back and something to bring again: a menu asks at once, while the window's widgets are out of its
-/// reach.
-pub(crate) fn set_in_text(on: bool, undoes: [bool; 2]) {
+/// Says whether a text field has the keys in the focused window, whether it has something to take
+/// back and something to bring again, and whether Copy and Select All do something to the help page
+/// there (`help_window::edits`): a menu asks at once, while the window's widgets are out of its reach.
+pub(crate) fn set_in_text(on: bool, undoes: [bool; 2], page: [bool; 2]) {
     IN_TEXT.store(on, Ordering::Relaxed);
-    for (own, on) in UNDOES.iter().zip(undoes) {
+    for (own, on) in UNDOES.iter().zip(undoes).chain(PAGE.iter().zip(page)) {
         own.store(on, Ordering::Relaxed);
     }
 }
@@ -253,13 +264,27 @@ unsafe extern "C" fn edit(_this: &AnyObject, selector: Sel, _sender: *const AnyO
     }
 }
 
-/// `validateMenuItem:`: an item whose action nobody before the delegate took is lit where a text
-/// field of ours has the keys.
+/// Whether an item of the Edit menu is lit: each where a text field has the keys, and the two that do
+/// something to the help page, `page`.
+fn lit(edit: Edit, in_text: bool, [copy, select_all]: [bool; 2]) -> bool {
+    in_text
+        || match edit {
+            Edit::Copy => copy,
+            Edit::SelectAll => select_all,
+            Edit::Undo | Edit::Redo | Edit::Cut | Edit::Paste => false,
+        }
+}
+
+/// `validateMenuItem:`: an item whose action nobody before the delegate took is lit where it does
+/// something in a window of ours ([`lit`]).
 unsafe extern "C" fn validate(_this: &AnyObject, _cmd: Sel, item: &AnyObject) -> Bool {
     // SAFETY: the item is a live `NSMenuItem`; `action` reads its property.
     let selector: Option<Sel> = unsafe { msg_send![item, action] };
-    let another = selector.and_then(action).is_none();
-    Bool::new(another || (IN_TEXT.load(Ordering::Relaxed) && ours()))
+    let Some(edit) = selector.and_then(action) else {
+        return Bool::YES;
+    };
+    let page = PAGE.each_ref().map(|own| own.load(Ordering::Relaxed));
+    Bool::new(lit(edit, IN_TEXT.load(Ordering::Relaxed), page) && ours())
 }
 
 thread_local! {
@@ -450,8 +475,8 @@ fn cursor_of(shape: PointerShape) -> Option<Retained<NSCursor>> {
     ))
 }
 
-/// `performKeyEquivalent:`: a key of the Edit menu is a press for the view itself; any other goes
-/// the way it went.
+/// `performKeyEquivalent:`: a key of the Edit menu, and ⇧⌘- while a command has it, is a press for the
+/// view itself; any other goes the way it went.
 unsafe extern "C" fn key_equivalent(this: &AnyObject, _cmd: Sel, event: &AnyObject) -> Bool {
     // SAFETY: AppKit calls this on the main thread with a live view and a live key event, whose
     // properties are read; `keyDown:` is the method AppKit itself calls for a press; the class
@@ -463,11 +488,10 @@ unsafe extern "C" fn key_equivalent(this: &AnyObject, _cmd: Sel, event: &AnyObje
         if focused && kind == KEY_DOWN {
             let characters: Option<Retained<NSString>> = msg_send_id![event, characters];
             let characters = characters.map(|text| text.to_string()).unwrap_or_default();
-            if edits(
-                &characters,
-                msg_send![event, keyCode],
-                msg_send![event, modifierFlags],
-            ) {
+            let code: u16 = msg_send![event, keyCode];
+            let flags: usize = msg_send![event, modifierFlags];
+            let kept = u16::try_from(KEPT.load(Ordering::Relaxed)).ok();
+            if edits(&characters, code, flags) || keeps(kept, code, flags) {
                 let _: () = msg_send![this, keyDown: event];
                 return Bool::YES;
             }
@@ -510,6 +534,29 @@ fn edits(characters: &str, code: u16, flags: usize) -> bool {
         held if held == COMMAND | SHIFT => letter == "z",
         _ => false,
     }
+}
+
+/// Tells the view the map in effect, for the key it is to keep ([`kept`]).
+pub(crate) fn set_keys(keys: &Shortcuts) {
+    KEPT.store(kept(keys).map_or(NO_KEY, u32::from), Ordering::Relaxed);
+}
+
+/// The code of the key whose press with ⇧⌘ the view keeps from the menu: that of the minus in the map's
+/// layout, while ⇧⌘- runs something; with no item of ⇧⌘- the system gives the press to ⌘-.
+///
+fn kept(keys: &Shortcuts) -> Option<u16> {
+    let chord = Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::Minus);
+    keys.run_of(chord)?;
+    let place = keys.layout().place(chord).key;
+    let (_, code, _) = crate::keys::PLACES
+        .iter()
+        .find(|(key, _, _)| *key == place)?;
+    u16::try_from(code.to_scancode()?).ok()
+}
+
+/// Whether a press is ⇧⌘ alone with the key `kept`.
+fn keeps(kept: Option<u16>, code: u16, flags: usize) -> bool {
+    kept == Some(code) && flags & (SHIFT | CONTROL | OPTION | COMMAND) == SHIFT | COMMAND
 }
 
 /// The text on the clipboard, a copied file's path for a file, as the toolkit's own paste reads it.
@@ -603,7 +650,72 @@ pub(crate) fn keep_equivalents() {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMMAND, CONTROL, OPTION, SHIFT, edits};
+    use std::sync::Arc;
+
+    use ifpdf_view_commands::{Invocation, KEYS_SET, Layout, Registrar, ViewExtension};
+    use serde_json::json;
+
+    use super::{COMMAND, CONTROL, OPTION, SHIFT, actions, edits, keeps, kept, lit};
+    use crate::keys::Edit;
+    use crate::shell::Shell;
+    use crate::testing::{GERMAN, layout_of};
+    use crate::view::tests::Stub;
+
+    /// the view keeps ⇧⌘- from the menu while a command has it, by the key that the layout has
+    /// the minus on. Defects: ⇧⌘- left to Zoom Out; ⌘- taken from it; the wrong key kept where the minus
+    /// lies elsewhere; no real press kept, for each has more bits than these four.
+    #[test]
+    fn the_key_kept_from_the_menu() {
+        // `kVK_ANSI_Minus` and `kVK_ANSI_Slash` of `HIToolbox/Events.h`, and the bit of Caps Lock.
+        let (minus, slash, caps) = (27, 44, 1 << 16);
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        assert_eq!(kept(shell.session().shortcuts()), None, "the Standard set");
+        let run = Invocation {
+            id: KEYS_SET.as_str().to_string(),
+            settings: json!({ "id": "prepress-editor" }),
+        };
+        shell.run(window, run);
+        for (layout, code) in [
+            (Layout::default(), minus),
+            (layout_of(GERMAN, GERMAN), slash),
+        ] {
+            shell.set_layout(layout);
+            assert_eq!(kept(shell.session().shortcuts()), Some(code));
+        }
+        let held = SHIFT | COMMAND;
+        for (own, code, flags, keep) in [
+            (Some(slash), slash, held, true),
+            (Some(slash), slash, held | caps, true),
+            (Some(slash), slash, COMMAND, false),
+            (Some(slash), slash, held | OPTION, false),
+            (Some(slash), slash, held | CONTROL, false),
+            (Some(slash), minus, held, false),
+            (None, slash, held, false),
+        ] {
+            let of = format!("{code} with {flags:#x}, {own:?} kept");
+            assert_eq!(keeps(own, code, flags), keep, "{of}");
+        }
+    }
+
+    /// over the help page, no text field in use, Copy and Select All are lit each by its own.
+    /// Defects: the two swapped; Cut or Paste lit over a page nobody can change.
+    #[test]
+    fn the_items_lit_over_the_page() {
+        for (page, only) in [
+            ([true, false], Edit::Copy),
+            ([false, true], Edit::SelectAll),
+        ] {
+            for (_, edit) in actions() {
+                assert_eq!(lit(edit, false, page), edit == only, "{edit:?} of {page:?}");
+            }
+        }
+    }
 
     /// Which presses winit's view keeps from the menu. Defects: a key of the menu left to it under
     /// the Russian layout or with Caps Lock; a chord that is another command's taken from its item.
