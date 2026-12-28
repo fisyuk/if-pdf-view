@@ -1,10 +1,11 @@
 //! The updates of a program made of View: where a
 //! build's updates come from ([`Source`]), the signed text that describes the newest build
 //! ([`signed`]), which of two builds is the newer one ([`order`]), the download of its package
-//! ([`fetch`]), its installation in the place of the running program ([`replace`]) and one ready source, a folder of files over HTTPS ([`https`]).
+//! ([`fetch`]), its installation in the place of the running program ([`replace`]) and one ready
+//! source, a folder of files over HTTPS ([`https`]).
 //!
-//! It depends on no engine crate and no other crate of View, as the host contract does, and has
-//! no user interface: what a person reads is told by the crates above, by [`Error::code`].
+//! It depends on no engine crate and on one crate of View, the client of the network
+//! (`ifpdf-view-net`), whose types only [`https`] touches, and has no user interface: what a person reads is told by the crates above, by [`Error::code`].
 //!
 //! Rules of the workspace, G4: no `unsafe`; outside tests no
 //! `unwrap`, `expect`, `panic!` or indexing that can panic.
@@ -30,6 +31,8 @@ pub mod order;
 pub mod replace;
 pub mod running;
 pub mod signed;
+
+use https::Blocked;
 
 pub use fetch::Download;
 pub use https::Https;
@@ -177,6 +180,8 @@ pub enum SourceError {
     Answer(String),
     /// The source is there and cannot answer now: a download is tried again, as after a break.
     Unavailable(String),
+    /// Something on the way refused, and will again until a person does something.
+    Blocked(Blocked),
     /// The source wants something of the person first: its own words in `asked.language`, shown
     /// as they stand, and the id of the command whose button stands beside them, if it has one.
     Person {
@@ -199,6 +204,8 @@ pub enum Error {
     Answer(String),
     /// The source is there and cannot answer now ([`SourceError::Unavailable`]).
     Unavailable(String),
+    /// Something on the way refused ([`SourceError::Blocked`]).
+    Blocked(Blocked),
     /// No key of the program signed the text.
     Signature,
     /// An older build than one already seen under a valid signature.
@@ -244,6 +251,9 @@ impl Error {
         match self {
             Error::Network(_) => Some("update.network"),
             Error::Answer(_) | Error::Unavailable(_) => Some("update.answer"),
+            Error::Blocked(Blocked::ProxyPassword) => Some("update.proxy-password"),
+            Error::Blocked(Blocked::Proxy) => Some("update.proxy"),
+            Error::Blocked(Blocked::Certificate) => Some("update.certificate"),
             Error::Signature => Some("update.signature"),
             Error::Older { .. } => Some("update.older"),
             Error::Format(_) => Some("update.format"),
@@ -269,6 +279,7 @@ impl From<SourceError> for Error {
             SourceError::Network(text) => Error::Network(text),
             SourceError::Answer(text) => Error::Answer(text),
             SourceError::Unavailable(text) => Error::Unavailable(text),
+            SourceError::Blocked(blocked) => Error::Blocked(blocked),
             SourceError::Person { text, command } => Error::Person { text, command },
             SourceError::FromStart => {
                 Error::Answer("the source gives the file from no byte".to_string())
@@ -284,6 +295,7 @@ impl fmt::Display for Error {
             Error::Network(text) => write!(f, "no answer: {text}"),
             Error::Answer(text) => write!(f, "an answer of no use: {text}"),
             Error::Unavailable(text) => write!(f, "no answer now: {text}"),
+            Error::Blocked(blocked) => write!(f, "refused on the way: {blocked:?}"),
             Error::Signature => f.write_str("no trusted key signed the text"),
             Error::Older { seen, offered } => {
                 write!(f, "{offered} is offered, {seen} was seen before")

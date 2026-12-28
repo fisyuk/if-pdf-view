@@ -1,9 +1,12 @@
-//! The menu bar after a hold of Alt that showed the deeper zoom.
-//! On Windows the release of Alt sends the window `WM_SYSCOMMAND` with `SC_KEYMENU`, and
-//! the menu bar takes the keys. The window's
-//! subclass answers that message itself when this hold showed the box; a tap of Alt that showed
-//! none, Alt with a letter and F10 go on to the system. What is decided here is pure and
-//! compiled on every system; only the subclass is Windows'.
+//! The menu bar asked for by a key the user did not press for it. On Windows the release of Alt
+//! or F10 sends the window `WM_SYSCOMMAND` with `SC_KEYMENU`, and the menu bar takes the keys.
+//! The window's subclass answers that message
+//! itself, once, in two cases: after a hold of Alt that showed the deeper zoom,
+//! and after F10 pressed with Shift, which asks for the menu of
+//! what has the focus and not for the menu bar, though Shift be let go first or another
+//! key be pressed before F10 is up. A tap of Alt that showed no box, Alt with a letter and F10
+//! alone go on to the system. What is decided here is pure and compiled on every system; only the
+//! subclass is Windows'.
 
 use std::cell::Cell;
 
@@ -14,12 +17,15 @@ pub(crate) const SYSTEM_COMMAND: u32 = 0x0112;
 /// `SC_KEYMENU`: the menu bar asked for by a key.
 pub(crate) const KEY_MENU: usize = 0xF100;
 
-/// Whether the last hold of Alt showed the box and its message is still to come. It outlives
-/// the hold: the toolkit reports the release first, so the box is closed by then.
+/// Whether the menu's message still to come is one for the window to answer itself: the last hold
+/// of Alt showed the box, or F10 was pressed with Shift. It outlives the keys: the toolkit reports
+/// the release first, so the box is closed by then. The two are apart: a key pressed meanwhile
+/// ends the claim of the hold, not of Shift+F10, whose message still comes at F10's release.
 #[derive(Debug, Default)]
 pub(crate) struct AltHold {
     held: Cell<bool>,
-    showed: Cell<bool>,
+    shown: Cell<bool>,
+    shift_f10: Cell<bool>,
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -27,20 +33,23 @@ impl AltHold {
     /// The modifiers held changed, before the box is asked for: a new hold showed nothing yet.
     pub(crate) fn modifiers(&self, alt: bool) {
         if alt && !self.held.get() {
-            self.showed.set(false);
+            self.shown.set(false);
+            self.shift_f10.set(false);
         }
         self.held.set(alt);
     }
 
     /// Alt shows the box, at its press or by a later move in the same hold.
     pub(crate) fn shows(&self) {
-        self.showed.set(true);
+        self.shown.set(true);
     }
 
-    /// A key was pressed: the menu it may ask for, as F10 does, is its own. A modifier says
-    /// nothing here: Alt's own event comes after the change of the modifiers, so after the box,
-    /// and again while it is held.
-    pub(crate) fn pressed(&self, key: &Key) {
+    /// A key was pressed, `shift` held or not, `repeat` by the key held down. F10 asks for a menu
+    /// of its own, but not with Shift; its fresh press decides, a repeat belongs to it, though
+    /// Shift be let go or pressed by then. Another key ends the claim of a hold of Alt alone. A
+    /// modifier says nothing here: Alt's own event comes after the change of the modifiers, so
+    /// after the box, and again while it is held.
+    pub(crate) fn pressed(&self, key: &Key, shift: bool, repeat: bool) {
         let modifier = matches!(
             key,
             Key::Named(
@@ -51,26 +60,33 @@ impl AltHold {
                     | NamedKey::Super
             )
         );
-        if !modifier {
-            self.showed.set(false);
+        let f10 = *key == Key::Named(NamedKey::F10);
+        if !f10 && !modifier {
+            self.shown.set(false);
+        } else if f10 && !repeat {
+            self.shown.set(false);
+            self.shift_f10.set(shift);
         }
     }
 
-    /// Whether the window answers this message itself, the system never seeing it: once a hold.
+    /// Whether the window answers this message itself, the system never seeing it: once a hold of
+    /// Alt or a press of Shift+F10.
     pub(crate) fn takes(&self, message: u32, wparam: usize, lparam: isize) -> bool {
-        let takes = swallows(message, wparam, lparam, self.showed.get());
+        let ours = self.shown.get() || self.shift_f10.get();
+        let takes = swallows(message, wparam, lparam, ours);
         if takes {
-            self.showed.set(false);
+            self.shown.set(false);
+            self.shift_f10.set(false);
         }
         takes
     }
 }
 
-/// Whether the message opens the menu bar for Alt alone (`lparam` is the letter pressed with
-/// it) after a hold that showed the box. The four low bits of `wparam` are the system's.
+/// Whether the message opens the menu bar for Alt or F10 with no letter (`lparam` is the letter
+/// pressed with Alt) and the press was not for it. The four low bits of `wparam` are the system's.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn swallows(message: u32, wparam: usize, lparam: isize, showed: bool) -> bool {
-    showed && message == SYSTEM_COMMAND && wparam & 0xFFF0 == KEY_MENU && lparam == 0
+pub(crate) fn swallows(message: u32, wparam: usize, lparam: isize, ours: bool) -> bool {
+    ours && message == SYSTEM_COMMAND && wparam & 0xFFF0 == KEY_MENU && lparam == 0
 }
 
 /// Puts the subclass that asks `hold` on the window `hwnd`, until the window is destroyed.
@@ -84,7 +100,7 @@ pub(crate) fn watch(hwnd: isize, hold: std::rc::Rc<AltHold>) {
     #[allow(unsafe_code)]
     let set = unsafe { SetWindowSubclass(hwnd as _, Some(answer), SUBCLASS, hold as usize) };
     if set == 0 {
-        tracing::warn!("the menu bar opens after every hold of Alt: no subclass");
+        tracing::warn!("the menu bar opens after a hold of Alt and at Shift+F10: no subclass");
         // SAFETY: the pointer is `into_raw`'s own, and no window keeps it.
         #[allow(unsafe_code)]
         drop(unsafe { std::rc::Rc::from_raw(hold) });
@@ -151,7 +167,7 @@ mod tests {
                 hold.shows();
             }
             for _ in 0..3 {
-                hold.pressed(&alt);
+                hold.pressed(&alt, false, false);
             }
             hold.modifiers(false);
         };
@@ -170,7 +186,46 @@ mod tests {
         held(&hold, false);
         assert!(!menu(&hold, 0), "a hold without the box");
         held(&hold, true);
-        hold.pressed(&Key::Named(NamedKey::F10));
+        hold.pressed(&Key::Named(NamedKey::F10), false, false);
         assert!(!menu(&hold, 0), "F10 after a hold with the box");
+    }
+
+    /// The events in the toolkit's order: the modifiers change, then each key's press, the repeats
+    /// marked; the menu's message comes after F10 is let go.
+    #[test]
+    fn f10_with_shift_opens_no_menu() {
+        let shift = Key::Named(NamedKey::Shift);
+        let f10 = Key::Named(NamedKey::F10);
+        let menu = |hold: &AltHold| hold.takes(SYSTEM_COMMAND, KEY_MENU, 0);
+        let hold = AltHold::default();
+        // Shift pressed, F10 pressed.
+        let with_shift = || {
+            hold.modifiers(false);
+            hold.pressed(&shift, true, false);
+            hold.pressed(&f10, true, false);
+        };
+        with_shift();
+        assert!(menu(&hold), "Shift+F10");
+        assert!(!menu(&hold), "once");
+        with_shift();
+        hold.modifiers(false);
+        hold.pressed(&f10, false, true);
+        assert!(menu(&hold), "Shift let go first, F10 repeating");
+        with_shift();
+        hold.pressed(&Key::Named(NamedKey::ArrowDown), true, false);
+        assert!(menu(&hold), "another key before F10 is let go");
+        hold.pressed(&f10, false, false);
+        hold.pressed(&shift, true, false);
+        hold.pressed(&f10, true, true);
+        assert!(!menu(&hold), "Shift pressed while F10 alone repeats");
+        // No message came for the press with Shift.
+        with_shift();
+        hold.pressed(&f10, false, false);
+        assert!(!menu(&hold), "F10 alone after it");
+        with_shift();
+        hold.modifiers(true);
+        hold.pressed(&Key::Named(NamedKey::Alt), false, false);
+        hold.modifiers(false);
+        assert!(!menu(&hold), "a tap of Alt after it");
     }
 }

@@ -2,7 +2,13 @@
 
 Every update of this repository, the newest first; the time is UTC. По-русски: [CHANGELOG.ru.md](CHANGELOG.ru.md).
 
-## 2026-12-28 20:48 · the newest update
+## 2026-12-28 21:02 · the newest update
+
+**Improved: Check for Updates.** View now looks for updates and sends reports from Help › Report a Problem through the proxy set in your system, and also trusts the certificates your system trusts, such as your company's own. If a proxy or a certificate stops it, View says so.
+
+**Fixed: Text Fields.** On macOS, text fields now move the cursor and select by a word and to the ends of the line and of the text with the same keys as other Mac apps. The keys that delete a word are the system's too, and one can delete everything back to the start of the line.
+
+## 2026-12-28 20:48 · [`6cd1e555a257`](https://github.com/fisyuk/if-pdf-view/commit/6cd1e555a257c27335aba1d803a186d9db13ce0b)
 
 **Improved: Messages.** A click on the open row now stays at its object. Under that row, Previous and Next go from one of its objects to another, Zoom In on This Place brings the object nearer, and Copy puts the message on the clipboard.
 
@@ -126,9 +132,9 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-28 06:28 · [`9c89501d8b84`](https://github.com/fisyuk/if-pdf-view/commit/9c89501d8b84b6b01ab47f2caa032ac03efd032f)
 
-**Improved: Memory Cache.** Pages where each area uses only some of the inks, as with many spot inks, now take much less memory, so Memory Cache keeps more pages and zoom levels ready to show at once. The Barcodes check in several open documents takes less memory too. The memory lines in the Timing Log window now also show how much the pictures take.
-
 **Improved: Messages.** In a file for CMYK print, Messages names the kinds of RGB and Lab objects, such as images or text, warns of CMYK or gray objects in an RGB transparency group, of CMYK objects in a gray one and of embedded profiles that could not be read, and gives all pages of a profile used only in groups or spot inks before you open them. Tape Measure snaps to the tip of a sharp corner of a wide line.
+
+**Improved: Memory Cache.** Pages where each area uses only some of the inks, as with many spot inks, now take much less memory, so Memory Cache keeps more pages and zoom levels ready to show at once. The Barcodes check in several open documents takes less memory too. The memory lines in the Timing Log window now also show how much the pictures take.
 
 ## 2026-12-28 06:15 · [`21f63b907957`](https://github.com/fisyuk/if-pdf-view/commit/21f63b907957c1d40025380825a276e4bcb357ee)
 
@@ -150,9 +156,9 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-28 05:05 · [`25e3d7b58244`](https://github.com/fisyuk/if-pdf-view/commit/25e3d7b58244479977348ff8be5f065020f38729)
 
-**Fixed: Drawn with repairs.** Some damaged JPEG images and some CCITT fax images that were left out are now drawn, and Messages lists a damaged JPEG under Repaired. Inks and the warning of RGB objects under About This File now count a printed link or form field that has no appearance of its own; the warning also counts an RGB JPEG 2000 image that names no color space.
-
 **Fixed: Inks.** A spot ink has the color and the tints that the file gives it, on the page and in Inks: a bright orange that CMYK cannot reach is no longer dulled. The ink's swatch in the list is the color of its solid on white paper.
+
+**Fixed: Drawn with repairs.** Some damaged JPEG images and some CCITT fax images that were left out are now drawn, and Messages lists a damaged JPEG under Repaired. Inks and the warning of RGB objects under About This File now count a printed link or form field that has no appearance of its own; the warning also counts an RGB JPEG 2000 image that names no color space.
 
 ## 2026-12-28 04:58 · [`2715103743fc`](https://github.com/fisyuk/if-pdf-view/commit/2715103743fc4c181d45cff25f4afa696fded142)
 
@@ -228,11 +234,11 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-27 15:09 · [`076f5f104db9`](https://github.com/fisyuk/if-pdf-view/commit/076f5f104db9f0d000657d6d9df2a528d7163b4c)
 
+**Improved: Engine Notes.** In Messages, a click on an engine note about a color set by the wrong operator, or about a form XObject with an empty box, frames its objects, one after another; a note that stands for many cases leads to them too. More JPEG 2000 images are drawn, such as ones with transparency or very large ones, and some change in color.
+
 **Improved: Controls.** The Controls tab of the Settings window now has two parts, Keyboard and Mouse, with a switch at the top. Each has the whole tab to itself: the wheel rows no longer take height from the list of keyboard shortcuts.
 
 **Improved: Inkspector.** For points and areas, the box lists every ink above zero, not only the first 12. If the box is too tall for the window, a line "+ n more" stands in place of the last inks, and the totals stay whole.
-
-**Improved: Engine Notes.** In Messages, a click on an engine note about a color set by the wrong operator, or about a form XObject with an empty box, frames its objects, one after another; a note that stands for many cases leads to them too. More JPEG 2000 images are drawn, such as ones with transparency or very large ones, and some change in color.
 
 **Fixed: Report a Problem.** In Help › Report a Problem, a sent report's link that is too long for its line ends in “…”, and Copy Link stays in view. If the browser does not open, the message no longer shows the report's address: it asks you to copy the link and open it yourself.
 
@@ -248,9 +254,9 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-27 11:54 · [`777ef1263b4d`](https://github.com/fisyuk/if-pdf-view/commit/777ef1263b4d0ed43529661a716b503c4b045a27)
 
-**Improved: DXF Drawings.** A binary DXF now opens with File › Open, just as an ASCII DXF of the same drawing does. Stop Drawing, chosen while a large drawing opens, now ends the reading of the file too, so it no longer goes on in the background.
-
 **Improved: Messages.** Where a stop or a failure has left part of the page not drawn, Messages now says “Not known” instead of “None”. In the status line, the reason a command was refused now comes ahead of the zoom and the check's state; the line also tells when edge smoothing is lowered at the current zoom. Document tells when not everything in the file was read.
+
+**Improved: DXF Drawings.** A binary DXF now opens with File › Open, just as an ASCII DXF of the same drawing does. Stop Drawing, chosen while a large drawing opens, now ends the reading of the file too, so it no longer goes on in the background.
 
 **Fixed: Edge Smoothing.** With View › Edge Smoothing at 2 × 2 or 4 × 4, edges of a single ink, such as black text or a cyan line, are now smoothed like edges of several inks, and lines no longer break where tiles meet. Die lines in a Technical ink on a colored substrate are smooth too. With Ink Opacity at Simple, an opaque ink such as White leaves no dark line where it ends with the ink beneath.
 
@@ -288,9 +294,9 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-27 04:13 · [`8c961781f66d`](https://github.com/fisyuk/if-pdf-view/commit/8c961781f66d64f238e2e1b4d9257e426970151d)
 
-**Improved: Keys and Mouse.** Keys pressed while a menu is open no longer act on the page behind it, and a held hot key repeats only page, view, zoom and ink steps. Most hot keys with Cmd or Ctrl also work from text fields. On macOS, Control-click is a right click; mouse side buttons run Previous View and Next View; on Linux, Alt with a menu's first letter opens it; a Magnifier click that slips up to 10 pixels stays a click.
-
 **Improved: Report a Problem.** Before you send, Help › Report a Problem now states above its buttons what rights you give by sending a report, that your attached files stay yours and what not to send. These terms, Send and Save Zip stay in sight while the fields above them scroll.
+
+**Improved: Keys and Mouse.** Keys pressed while a menu is open no longer act on the page behind it, and a held hot key repeats only page, view, zoom and ink steps. Most hot keys with Cmd or Ctrl also work from text fields. On macOS, Control-click is a right click; mouse side buttons run Previous View and Next View; on Linux, Alt with a menu's first letter opens it; a Magnifier click that slips up to 10 pixels stays a click.
 
 **Fixed: Edge Smoothing.** With View › Edge Smoothing at 2 × 2 or 4 × 4, straight horizontal and vertical lines of zero width, and other such lines where the PDF asks for them to be adjusted to the pixels, are drawn on whole pixels. Fit to Window no longer stretches the page's picture slightly: text and edges are sharper there, and no gray strip is left beside these lines.
 

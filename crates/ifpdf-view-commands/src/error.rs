@@ -86,7 +86,7 @@ pub(crate) fn info_refused(refused: &Refused) -> Error {
 
 /// Every error code of this crate; each has the message `error-<code, '.' replaced by '-'>` in
 /// English and Russian.
-pub const ERROR_CODES: [&str; 154] = [
+pub const ERROR_CODES: [&str; 157] = [
     "command.id",
     "command.taken",
     "command.chord",
@@ -229,6 +229,9 @@ pub const ERROR_CODES: [&str; 154] = [
     "update.state",
     "update.network",
     "update.answer",
+    "update.proxy-password",
+    "update.proxy",
+    "update.certificate",
     "update.signature",
     "update.older",
     "update.checksum",

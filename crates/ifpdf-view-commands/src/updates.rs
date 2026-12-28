@@ -1300,7 +1300,10 @@ impl Updates {
             self.state = UpdateState::Installed;
             return;
         }
-        let why = told(&fault);
+        let mut why = told(&fault);
+        if let (Fault::Blocked(_), Some(setup)) = (&fault, &self.setup) {
+            why = why.arg("app", &setup.name);
+        }
         self.state = match self.back() {
             true => self.downloaded(Some(why)),
             false => UpdateState::Failed { step, why },

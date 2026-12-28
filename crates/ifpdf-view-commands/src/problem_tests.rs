@@ -1400,8 +1400,8 @@ fn t11_the_pdf_resumes() {
 
 /// The PDF unread at a part, the file gone after part 1 or cut short within part 2, is the
 /// file's error, not the service's: `Interrupted` with `report.pdf`; the file back, Resume ends in
-/// `Received`. The reader of a part alone tells the early end: given to the client as an end, the
-/// call would not return.
+/// `Received`. The reader of a part alone tells the early end: the client's own error at it is
+/// one of the network.
 #[test]
 fn a_pdf_that_cannot_be_read() {
     use super::{Pdf, send};
@@ -2350,6 +2350,31 @@ fn each_draft_takes_its_own_key() {
         assert!((22..=128).contains(&key.len()), "{key}");
         let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
         assert!(key.chars().all(allowed), "{key}");
+    }
+}
+
+/// each refusal on the way to the service has a sentence of its own, in both languages.
+#[test]
+fn each_refusal_on_the_way_has_its_sentence() {
+    use ifpdf_view_net::Blocked;
+    for (tag, table) in [("en", crate::ENGLISH_TEXTS), ("ru", crate::RUSSIAN_TEXTS)] {
+        let language = crate::Language::new(tag);
+        let mut texts = crate::Texts::new();
+        texts.add("view", &language, table).expect("View's texts");
+        let blocked = [Blocked::ProxyPassword, Blocked::Proxy, Blocked::Certificate];
+        let reasons = blocked.map(super::send::on_the_way);
+        // The general sentence shows its reason.
+        let general = |reason: &str| {
+            let error = crate::Error::new("report.network").arg("reason", "Timeout");
+            texts.error(&language, &error).replace("Timeout", reason)
+        };
+        let mut said = std::collections::BTreeSet::new();
+        for reason in reasons {
+            let error = crate::Error::new("report.network").arg("reason", reason);
+            let sentence = texts.error(&language, &error);
+            assert_ne!(sentence, general(reason), "{tag}, {reason}");
+            assert!(said.insert(sentence), "{tag}, {reason}");
+        }
     }
 }
 

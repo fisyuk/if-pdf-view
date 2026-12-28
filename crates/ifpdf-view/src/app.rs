@@ -1357,7 +1357,8 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 && let Some((_, window)) = self.driver.session_window(handle)
             {
                 let hold = self.driver.shell.alt_hold(window);
-                hold.pressed(&key.logical_key);
+                let shift = (self.modifiers.get(&handle)).is_some_and(|held| held.shift_key());
+                hold.pressed(&key.logical_key, shift, key.repeat);
             }
             let modifiers = self.modifiers.get(&handle).copied().unwrap_or_default();
             let pressed =

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ed25519_dalek::{Signer as _, SigningKey};
+use ifpdf_view_updates::https::Blocked;
 use ifpdf_view_updates::order::{self, LastCheck, Outcome};
 use ifpdf_view_updates::replace::{self, Failed, Own, Reason, Uninstall, Way};
 use ifpdf_view_updates::signed::{Description, Package, Program, compose, signed_bytes};
@@ -528,6 +529,39 @@ fn a_break_past_the_waits() {
     assert_eq!(bench.ended(), by_hand());
     assert_eq!(bench.source.from.lock().unwrap().last(), Some(&5));
     assert_eq!(bench.asked()[0], 2);
+}
+
+/// a refusal on the way has words of its own, with the program's name where they
+/// want one, and is not tried again by itself, neither the check nor the download.
+#[test]
+fn a_refusal_on_the_way_is_not_tried_again() {
+    for (blocked, code) in [
+        (Blocked::ProxyPassword, "update.proxy-password"),
+        (Blocked::Proxy, "update.proxy"),
+        (Blocked::Certificate, "update.certificate"),
+    ] {
+        let refused = || SourceError::Blocked(blocked);
+        let mut bench = Bench::new(of(vec![Err(refused()), text("0.2.0", 1, None)]));
+        let of_check = bench.check();
+        assert_eq!(bench.asked()[0], 1, "{code}");
+        bench.source.file.lock().unwrap().push_back((0, refused()));
+        assert_eq!(bench.check(), UpdateState::Available);
+        bench.press(UPDATE_DOWNLOAD);
+        let of_download = bench.ended();
+        assert_eq!(bench.source.from.lock().unwrap().len(), 1, "{code}");
+        let steps = [UpdateStep::Check, UpdateStep::Download];
+        for (state, expected) in [of_check, of_download].iter().zip(steps) {
+            let UpdateState::Failed { step, why } = state else {
+                panic!("{code}: {state:?}");
+            };
+            assert_eq!((*step, why.code), (expected, code));
+            let words = texts().error(&crate::Language::ENGLISH, why);
+            assert!(
+                !words.contains('$') && !words.contains("update."),
+                "{words}"
+            );
+        }
+    }
 }
 
 /// a server that cannot answer now is tried again as after a break.

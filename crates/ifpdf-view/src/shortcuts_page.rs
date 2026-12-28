@@ -1744,6 +1744,11 @@ fn finds(chord: Chord, platform: Platform) -> bool {
         Key::A | Key::C | Key::V | Key::X => chord.mods == Mods::PRIMARY,
         Key::Z => [Mods::PRIMARY, Mods::PRIMARY.with(Mods::SHIFT)].contains(&chord.mods),
         Key::Y => chord.mods == Mods::PRIMARY && platform == Platform::Windows,
+        // The caret goes and deletes by these on a Mac.
+        Key::Left | Key::Right | Key::Up | Key::Down | Key::Backspace | Key::Delete => {
+            platform == Platform::MacOs
+                && [Mods::PRIMARY, Mods::PRIMARY.with(Mods::SHIFT)].contains(&chord.mods)
+        }
         _ => false,
     };
     let escape = chord == Chord::new(Mods::NONE, Key::Escape);

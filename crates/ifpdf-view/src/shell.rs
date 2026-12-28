@@ -6585,7 +6585,7 @@ mod tests {
         };
         // An arrow as app.rs hands it on: the hold hears of the key first.
         let arrow = |shell: &mut Shell, key, mods| {
-            (shell.alt_hold(window)).pressed(&WinitKey::Named(NamedKey::ArrowLeft));
+            (shell.alt_hold(window)).pressed(&WinitKey::Named(NamedKey::ArrowLeft), false, false);
             let event = KeyEvent {
                 key,
                 mods,

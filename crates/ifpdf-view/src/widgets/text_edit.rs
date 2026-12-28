@@ -12,7 +12,7 @@
 use std::mem::take;
 use std::ops::Range;
 
-use ifpdf_view_commands::Invocation;
+use ifpdf_view_commands::{Invocation, Platform};
 use masonry::TextAlign;
 use masonry::accesskit::{Action, ActionData, Node, Role};
 use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
@@ -85,6 +85,8 @@ pub(crate) struct TextEdit {
     /// its repeats do nothing here, for the text would take them for its own Enter or Escape.
     lent: Option<Borrower>,
     held: Option<Code>,
+    /// Whose keys move the caret and delete: this system's but in a test.
+    platform: Platform,
 }
 
 /// Who has the keys that a text with the focus has lent, while it is open: the text's own menu, or the
@@ -274,15 +276,23 @@ enum Does {
         ahead: bool,
         word: bool,
     },
+    /// Deletes the selection, else from the start of the line to the caret.
+    DeleteToLineStart,
     Types(String),
     Enter,
     Cancel,
 }
 
 /// What the key pressed does; `None` for one that is not the text's. `newline`: what Enter does.
-fn asked(event: &KeyboardEvent, newline: InsertNewline) -> Option<Does> {
-    let shift = event.modifiers.shift();
-    let primary = crate::keys::mods(event.modifiers).primary;
+/// The keys are those of `platform`'s own text fields: macOS goes by a word with Option and
+/// to the ends of the line and of the text with Command, the others by a word with Ctrl.
+fn asked(event: &KeyboardEvent, newline: InsertNewline, platform: Platform) -> Option<Does> {
+    let held = event.modifiers;
+    let shift = held.shift();
+    let mac = platform == Platform::MacOs;
+    let primary = if mac { held.meta() } else { held.ctrl() };
+    let word = if mac { held.alt() } else { primary };
+    let to_end = mac && primary;
     let named = match &event.key {
         Key::Named(named) => named,
         Key::Character(typed) => {
@@ -302,20 +312,25 @@ fn asked(event: &KeyboardEvent, newline: InsertNewline) -> Option<Does> {
         }
     };
     let way = match named {
-        NamedKey::ArrowLeft if primary => Way::WordLeft,
+        NamedKey::ArrowLeft if to_end => Way::LineStart,
+        NamedKey::ArrowLeft if word => Way::WordLeft,
         NamedKey::ArrowLeft => Way::Left,
-        NamedKey::ArrowRight if primary => Way::WordRight,
+        NamedKey::ArrowRight if to_end => Way::LineEnd,
+        NamedKey::ArrowRight if word => Way::WordRight,
         NamedKey::ArrowRight => Way::Right,
+        NamedKey::ArrowUp if to_end => Way::Start,
         NamedKey::ArrowUp => Way::Up,
+        NamedKey::ArrowDown if to_end => Way::End,
         NamedKey::ArrowDown => Way::Down,
         NamedKey::Home if primary => Way::Start,
         NamedKey::Home => Way::LineStart,
         NamedKey::End if primary => Way::End,
         NamedKey::End => Way::LineEnd,
+        NamedKey::Backspace if to_end => return Some(Does::DeleteToLineStart),
         NamedKey::Delete | NamedKey::Backspace => {
             return Some(Does::Delete {
                 ahead: *named == NamedKey::Delete,
-                word: primary,
+                word,
             });
         }
         NamedKey::Enter => {
@@ -362,7 +377,15 @@ impl TextEdit {
             until: None,
             lent: None,
             held: None,
+            platform: Platform::current(),
         }
+    }
+
+    /// The keys of `platform` in place of this system's.
+    #[cfg(test)]
+    fn on(mut self, platform: Platform) -> Self {
+        self.platform = platform;
+        self
     }
 
     pub(crate) fn with_style(mut self, style: impl Into<StyleProperty>) -> Self {
@@ -761,7 +784,7 @@ impl TextEdit {
         if event.state != KeyState::Down || self.editor.is_composing() {
             return;
         }
-        let Some(does) = asked(event, self.newline) else {
+        let Some(does) = asked(event, self.newline, self.platform) else {
             return;
         };
         ctx.set_handled();
@@ -794,6 +817,19 @@ impl TextEdit {
                     (false, true) => text.backdelete_word(),
                     (false, false) => text.backdelete(),
                 });
+            }
+            Does::DeleteToLineStart => {
+                let selected = self.selected().is_some();
+                self.edit(ctx, Made::Deleted, |text| {
+                    if !selected {
+                        text.select_to_line_start();
+                    }
+                    text.delete_selection();
+                });
+                // Where the field wraps a line, the toolkit leaves the caret at the end of the line
+                // above, and the next press would delete that one: put it back at this line's start.
+                let at = self.state().at.1;
+                self.drive(ctx, |text| text.select_byte_range(at, at));
             }
             Does::Types(typed) => {
                 self.edit(ctx, Made::Typed, |text| {
@@ -1432,7 +1468,7 @@ mod tests {
     use masonry::TextAlign;
     use masonry::kurbo::Point;
 
-    use super::{Borrower, TextBox, TextEdit};
+    use super::{Borrower, State, TextBox, TextEdit};
     use crate::keys::{Edit, TextMenu};
     use crate::menu::open_on_text;
     use crate::widgets::tool_menu::ToolMenu;
@@ -1634,16 +1670,22 @@ mod tests {
         let shift = Modifiers::SHIFT;
         let named = |key: NamedKey, held| Do::Key(Key::Named(key), held);
         let typed = |text: &str, held| Do::Key(Key::Character(text.into()), held);
-        let moves = [ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home, End];
+        let arrows = [ArrowLeft, ArrowRight, ArrowUp, ArrowDown];
+        // On a Mac the toolkit's text goes by a word with Command, ours by the system's keys:
+        // those cases are compared on the other systems alone.
+        let apart = |held: Modifiers| cfg!(target_os = "macos") && held.contains(PRIMARY);
         let mut cases = Vec::new();
         for held in [none, shift, PRIMARY, PRIMARY | shift] {
+            let arrows = arrows.into_iter().filter(|_| !apart(held));
+            let moves: Vec<_> = arrows.chain([Home, End]).collect();
             // From the text's end and from its middle.
-            cases.push(moves.map(|key| named(key, held)).to_vec());
+            let moves: Vec<_> = moves.iter().map(|key| named(*key, held)).collect();
+            cases.push(moves.clone());
             let middle = [Do::Press(40.0, 14.0, 1, none), Do::Release];
-            cases.push([&middle[..], &moves.map(|key| named(key, held))].concat());
+            cases.push([&middle[..], &moves].concat());
         }
         for key in [Backspace, Delete] {
-            for held in [none, PRIMARY] {
+            for held in [none, PRIMARY].into_iter().filter(|held| !apart(*held)) {
                 let at = Do::Press(40.0, 14.0, 1, none);
                 cases.push(vec![at, named(key, held), named(key, held)]);
                 cases.push(vec![
@@ -1730,6 +1772,150 @@ mod tests {
                 }
             }
         }
+    }
+
+    const KEYS: &str = "one two\nthree four\nfive six";
+
+    /// The text and the selection of a field of `platform` with [`KEYS`], selected `from` one byte to
+    /// another, after `keys`.
+    fn keyed(platform: Platform, from: (usize, usize), keys: &[(Key, Modifiers)]) -> State {
+        keyed_in(KEYS, platform, from, keys)
+    }
+
+    /// [`keyed`] with `text` in the field.
+    fn keyed_in(
+        text: &str,
+        platform: Platform,
+        from: (usize, usize),
+        keys: &[(Key, Modifiers)],
+    ) -> State {
+        let area = TextEdit::new(text).on(platform);
+        let mut bench = Bench::of(TextBox::new(NewWidget::new(area)).boxed());
+        bench.harness.edit_root_widget(|mut field| {
+            TextEdit::select_byte_range(&mut TextBox::text_mut(&mut field), from.0, from.1);
+        });
+        for (key, held) in keys {
+            bench.run(&Do::Key(key.clone(), *held));
+        }
+        let text = bench.harness.get_widget(bench.text);
+        text.downcast::<TextEdit>().expect("our text").state()
+    }
+
+    /// On a Mac a text moves and deletes by the system's keys, from the caret in the word
+    /// "four"; the system is a value, so this runs on any.
+    #[test]
+    fn a_mac_s_keys_move_and_delete_as_the_system_s() {
+        use NamedKey::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Backspace, Delete, End, Home};
+        use Platform::{MacOs, Windows};
+        let (none, shift) = (Modifiers::empty(), Modifiers::SHIFT);
+        let (option, command) = (Modifiers::ALT, Modifiers::META);
+        let at = (16, 16);
+        let one = |platform, key, held| keyed(platform, at, &[(Key::Named(key), held)]).at;
+        // Ctrl+Right of the other systems goes by a word too.
+        let word_end = one(Windows, ArrowRight, Modifiers::CONTROL).1;
+        assert!(word_end >= 18, "{word_end}");
+        let up = one(MacOs, ArrowUp, none).1;
+        let down = one(MacOs, ArrowDown, none).1;
+        assert!(up < 8 && down > 18, "{up} {down}");
+        for held in [none, shift] {
+            for (key, with, to) in [
+                (ArrowLeft, option, 14),
+                (ArrowRight, option, word_end),
+                (ArrowLeft, command, 8),
+                (ArrowRight, command, 18),
+                (ArrowUp, command, 0),
+                (ArrowDown, command, KEYS.len()),
+                (ArrowUp, option, up),
+                (ArrowDown, option, down),
+                (Home, none, 8),
+                (End, none, 18),
+                (Home, command, 0),
+                (End, command, KEYS.len()),
+            ] {
+                let from = if held == shift { 16 } else { to };
+                let got = one(MacOs, key, with | held);
+                assert_eq!(got, (from, to), "{key:?} {:?}", with | held);
+            }
+        }
+        // A deleting key: what is left of the text and where the caret stands.
+        let gone = |platform, from: (usize, usize), key, held| {
+            let state = keyed(platform, from, &[(Key::Named(key), held)]);
+            (state.text, state.at)
+        };
+        let without = |from: usize, to: usize| {
+            let text = [&KEYS[..from], &KEYS[to..]].concat();
+            (text, (from, from))
+        };
+        assert_eq!(gone(MacOs, at, Backspace, option), without(14, 16));
+        let ahead = gone(Windows, at, Delete, Modifiers::CONTROL);
+        assert_eq!(gone(MacOs, at, Delete, option), ahead);
+        assert_eq!(gone(MacOs, at, Backspace, command), without(8, 16));
+        assert_eq!(gone(MacOs, at, Delete, command), without(16, 17));
+        for key in [Backspace, Delete] {
+            for held in [option, command] {
+                let got = gone(MacOs, (9, 11), key, held);
+                assert_eq!(got, without(9, 11), "{key:?} {held:?}");
+            }
+        }
+        // A line the field wraps: once at its start, Command+Backspace leaves the line above.
+        let long = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk";
+        let back = (Key::Named(Backspace), command);
+        let once = keyed_in(long, MacOs, (40, 40), std::slice::from_ref(&back));
+        assert!(once.at.1 > 0 && once.at.1 < 40, "{once:?}");
+        let twice = keyed_in(long, MacOs, (40, 40), &[back.clone(), back]);
+        assert_eq!(twice, once);
+    }
+
+    /// Windows and Linux go by a word with Ctrl and to the ends of the text with Ctrl+Home and
+    /// Ctrl+End; the Mac's Option and Command change nothing there.
+    #[test]
+    fn windows_and_linux_go_by_ctrl() {
+        use NamedKey::{ArrowLeft, ArrowUp, Backspace, End, Home};
+        let ctrl = Modifiers::CONTROL;
+        for platform in [Platform::Windows, Platform::Linux] {
+            for (key, held, to) in [
+                (ArrowLeft, ctrl, 14),
+                (ArrowLeft, Modifiers::ALT, 15),
+                (ArrowLeft, Modifiers::META, 15),
+                (Home, ctrl, 0),
+                (End, ctrl, KEYS.len()),
+            ] {
+                let got = keyed(platform, (16, 16), &[(Key::Named(key), held)]).at;
+                assert_eq!(got, (to, to), "{platform:?} {key:?} {held:?}");
+            }
+            let up = |held| keyed(platform, (16, 16), &[(Key::Named(ArrowUp), held)]).at;
+            assert_eq!(up(ctrl), up(Modifiers::empty()), "{platform:?}");
+            let got = keyed(platform, (16, 16), &[(Key::Named(Backspace), ctrl)]);
+            assert_eq!(got.text, "one two\nthree ur\nfive six", "{platform:?}");
+        }
+    }
+
+    /// A letter a Mac's layout types with Option is typed.
+    #[test]
+    fn a_letter_with_option_is_typed() {
+        for typed in ["∂", "a"] {
+            let key = Key::Character(typed.into());
+            let got = keyed(Platform::MacOs, (16, 16), &[(key, Modifiers::ALT)]);
+            let text = [&KEYS[..16], typed, &KEYS[16..]].concat();
+            assert_eq!(got.text, text);
+        }
+    }
+
+    /// Option+Backspace and Command+Backspace are one run of deletions, taken back and brought again.
+    #[test]
+    fn deletions_by_word_and_line_are_undone() {
+        let back = || Key::Named(NamedKey::Backspace);
+        let z = |typed: &str| Key::Character(typed.into());
+        let command = Modifiers::META;
+        let end = (KEYS.len(), KEYS.len());
+        let mut keys = vec![(back(), Modifiers::ALT), (back(), command)];
+        let after = |keys: &[_]| keyed(Platform::MacOs, end, keys).text;
+        assert_eq!(after(&keys[..1]), "one two\nthree four\nfive ");
+        assert_eq!(after(&keys), "one two\nthree four\n");
+        keys.push((z("z"), command));
+        assert_eq!(after(&keys), KEYS);
+        keys.push((z("Z"), command | Modifiers::SHIFT));
+        assert_eq!(after(&keys), "one two\nthree four\n");
     }
 
     /// A letter typed at `text`'s field.

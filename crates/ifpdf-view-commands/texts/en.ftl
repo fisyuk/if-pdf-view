@@ -1634,7 +1634,12 @@ error-report-upload = the report was received, but the service did not take the 
 }
 error-view-preparing = Tiles are still being built; Esc opens the page now.
 error-report-pdf = the PDF cannot be read ({ $reason }). It may have been moved or changed since Send.
-error-report-network = The report service cannot be reached ({ $reason }): try again, or save the report as a zip and upload it at the page.
+error-report-network = { $reason ->
+    [proxy-password] The network's proxy did not let the connection through: it asks for a name and a password. Save the report as a zip and upload it at the page.
+    [proxy] The network's proxy did not let the connection through. Save the report as a zip and upload it at the page.
+    [certificate] A certificate shown on the way to the report service is not trusted on this computer. Save the report as a zip and upload it at the page.
+   *[other] The report service cannot be reached ({ $reason }): try again, or save the report as a zip and upload it at the page.
+}
 error-report-unanswered = { $keyed ->
     [no] No number came from the service ({ $reason }). It may already have the report; sending again could store it twice.
    *[yes] No number came from the service ({ $reason }). It may already have the report. Press Send again without changing anything: it will not be stored twice.
@@ -1642,6 +1647,9 @@ error-report-unanswered = { $keyed ->
 error-update-state = There is nothing for { $id } to do now.
 error-update-network = No connection to the network.
 error-update-answer = The update address gave no usable answer.
+error-update-proxy-password = The network's proxy did not let { $app } through: it asks for a name and a password.
+error-update-proxy = The network's proxy did not let { $app } through.
+error-update-certificate = A certificate shown on the way to the update address is not trusted on this computer.
 error-update-signature = The update has no valid signature. It was not used.
 error-update-older = The address offers an older version than before. It was not used.
 error-update-checksum = The file came damaged twice.

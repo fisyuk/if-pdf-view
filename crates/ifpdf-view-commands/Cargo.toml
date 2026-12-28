@@ -20,6 +20,7 @@ ifpdf-view-guests = { path = "../ifpdf-view-guests" }
 ifpdf-view-marks = { path = "../ifpdf-view-marks" }
 ifpdf-view-meter = { path = "../ifpdf-view-meter" }
 ifpdf-view-modes = { path = "../ifpdf-view-modes" }
+ifpdf-view-net = { path = "../ifpdf-view-net" }
 ifpdf-view-press = { path = "../ifpdf-view-press" }
 ifpdf-view-seamless = { path = "../ifpdf-view-seamless" }
 ifpdf-view-tape = { path = "../ifpdf-view-tape" }
@@ -31,14 +32,12 @@ crc32fast = { workspace = true }
 flate2 = { workspace = true }
 fluent-bundle = { workspace = true }
 fluent-syntax = { workspace = true }
-rustls = { workspace = true }
 same-file = "1.0.6"
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tracing = { workspace = true }
-ureq = { workspace = true }
 
 [dev-dependencies]
 ifpdf-view-barcodes = { path = "../ifpdf-view-barcodes", features = ["testing"] }

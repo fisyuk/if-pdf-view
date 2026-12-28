@@ -1,6 +1,6 @@
-//! The ready source: a folder of files over HTTPS. The second
-//! file of View that reaches the network, and only when the
-//! session asks it to.
+//! The ready source: a folder of files over HTTPS. One of the
+//! two files of View that ask the network, by `ifpdf-view-net`,
+//! and only when the session asks it to.
 //!
 //! `<origin>/<product>/<system>.update` is the signed text, `<origin>/<path>` the file it
 //! describes; nothing runs on the other side. It sends an address with the system in it and the
@@ -8,14 +8,14 @@
 //! signed, and it holds the file's checksum.
 
 use std::io::Read as _;
-use std::sync::Arc;
 use std::time::Duration;
+
+use ifpdf_view_net::{Answer, Client, Failure, Method};
+pub use ifpdf_view_net::{Blocked, Limits, USER_AGENT};
 
 use crate::signed::TEXT_MAX;
 use crate::{Asked, Description, Newest, Source, SourceError, Stop, Take};
 
-/// What names the program to the server: no version, no system.
-pub const USER_AGENT: &str = "ifPDF-View";
 /// How many redirects are followed, each to HTTPS.
 const REDIRECTS: usize = 5;
 /// The bytes of a piece.
@@ -23,24 +23,12 @@ const PIECE: usize = 1 << 16;
 /// The one origin that is not HTTPS: this machine, for the tests and trial builds.
 pub(crate) const LOOPBACK: &str = "http://127.0.0.1:";
 
-/// How long each step of a request may take. The one of a read is also how long a download waits
-/// for its next byte.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Limits {
-    pub connect: Duration,
-    pub write: Duration,
-    pub read: Duration,
-}
-
-impl Default for Limits {
-    fn default() -> Limits {
-        Limits {
-            connect: Duration::from_secs(20),
-            write: Duration::from_secs(30),
-            read: Duration::from_secs(60),
-        }
-    }
-}
+/// The limits of a source: the one of a read is also how long a download waits for its next byte.
+const LIMITS: Limits = Limits {
+    connect: Duration::from_secs(20),
+    write: Duration::from_secs(30),
+    read: Duration::from_secs(60),
+};
 
 /// Updates from a folder of files at `origin`.
 #[derive(Clone, Debug)]
@@ -62,7 +50,7 @@ impl Https {
         (local || folder).then(|| Https {
             origin: origin.trim_end_matches('/').to_string(),
             sends,
-            limits: Limits::default(),
+            limits: LIMITS,
         })
     }
 
@@ -71,61 +59,25 @@ impl Https {
         Https { limits, ..self }
     }
 
-    /// The client of one call: TLS by rustls on ring and the environment's proxy but for this
-    /// machine, as the report's; its redirects are followed here, each looked at first. The stop
-    /// shuts it down, which ends a request blocked on the socket at once.
-    fn agent(&self, stop: &Stop) -> ureq::Agent {
-        // ring as in the report's client (`problem/send.rs`), and by its reason.
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::Rustls)
-            .unversioned_rustls_crypto_provider(provider)
-            .build();
-        let proxy = if self.origin.starts_with(LOOPBACK) {
-            None
-        } else {
-            ureq::Proxy::try_from_env()
-        };
-        let agent = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .proxy(proxy)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .user_agent(USER_AGENT)
-            .timeout_connect(Some(self.limits.connect))
-            .timeout_per_write(Some(self.limits.write))
-            .timeout_per_read(Some(self.limits.read))
-            .build()
-            .new_agent();
-        let stopped = agent.clone();
+    /// The answer to a `GET` of `<origin>/<path>`, from byte `from` on, its redirects followed,
+    /// each looked at first. The stop shuts the client of the call down, which ends a request
+    /// blocked on the socket at once.
+    fn get(&self, path: &str, from: u64, stop: &Stop) -> Result<Answer, SourceError> {
+        let client = Client::new(self.limits);
+        let stopped = client.clone();
         stop.on_stop(move || stopped.shutdown());
-        agent
-    }
-
-    /// The answer to a `GET` of `<origin>/<path>`, from byte `from` on, its redirects followed.
-    fn get(
-        &self,
-        path: &str,
-        from: u64,
-        stop: &Stop,
-    ) -> Result<ureq::http::Response<ureq::Body>, SourceError> {
-        let agent = self.agent(stop);
+        let range = format!("bytes={from}-");
+        let headers = [("Range", range.as_str())];
+        let headers = if from > 0 { &headers[..] } else { &[] };
         let mut address = format!("{}/{path}", self.origin);
         for _ in 0..=REDIRECTS {
-            let mut request = agent.get(&address);
-            if from > 0 {
-                request = request.header("Range", format!("bytes={from}-"));
+            let answer = client
+                .send(Method::Get, &address, headers, None)
+                .map_err(|failure| failed(&failure, stop))?;
+            if !matches!(answer.status(), 301 | 302 | 303 | 307 | 308) {
+                return Ok(answer);
             }
-            let response = request.call().map_err(|error| failed(&error, stop))?;
-            if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                return Ok(response);
-            }
-            let to = response
-                .headers()
-                .get("location")
-                .and_then(|to| to.to_str().ok())
-                .unwrap_or_default();
+            let to = answer.header("location").unwrap_or_default();
             address = redirected(&address, to).ok_or_else(|| {
                 SourceError::Answer("a redirect to an address outside the rules".to_string())
             })?;
@@ -138,14 +90,14 @@ impl Source for Https {
     /// None at 404: nothing is offered for this kind of copy.
     fn newest(&self, asked: &Asked<'_>, stop: &Stop) -> Result<Option<Newest>, SourceError> {
         let path = format!("{}/{}.update", asked.product, asked.system.name());
-        let response = self.get(&path, 0, stop)?;
-        match response.status().as_u16() {
+        let answer = self.get(&path, 0, stop)?;
+        match answer.status() {
             200 => {}
             404 => return Ok(None),
             other => return Err(status(other)),
         }
         let mut text = Vec::new();
-        read(response, stop, &mut |piece| {
+        read(answer, stop, &mut |piece| {
             text.extend_from_slice(piece);
             if text.len() > TEXT_MAX {
                 return Err(SourceError::Answer("the text is over 2 MB".to_string()));
@@ -166,14 +118,14 @@ impl Source for Https {
         stop: &Stop,
         take: &mut Take<'_>,
     ) -> Result<(), SourceError> {
-        let response = self.get(&of.file.path, from, stop)?;
-        match response.status().as_u16() {
+        let answer = self.get(&of.file.path, from, stop)?;
+        match answer.status() {
             200 if from == 0 => {}
-            206 if from > 0 && begins_at(&response, from) => {}
+            206 if from > 0 && begins_at(&answer, from) => {}
             200 | 206 | 416 if from > 0 => return Err(SourceError::FromStart),
             other => return Err(status(other)),
         }
-        read(response, stop, take)
+        read(answer, stop, take)
     }
 
     fn sends(&self, asked: &Asked<'_>) -> String {
@@ -187,11 +139,9 @@ impl Source for Https {
 
 /// Whether a 206 begins at byte `from` (`Content-Range: bytes <from>-<to>/<size>`, RFC 9110,
 /// 14.4).
-fn begins_at(response: &ureq::http::Response<ureq::Body>, from: u64) -> bool {
-    response
-        .headers()
-        .get("content-range")
-        .and_then(|range| range.to_str().ok())
+fn begins_at(answer: &Answer, from: u64) -> bool {
+    answer
+        .header("content-range")
         .and_then(|range| range.strip_prefix("bytes "))
         .and_then(|range| range.split_once('-'))
         .is_some_and(|(first, _)| first.parse() == Ok(from))
@@ -199,12 +149,8 @@ fn begins_at(response: &ureq::http::Response<ureq::Body>, from: u64) -> bool {
 
 /// The body to its end, piece by piece. A body the stop broke off is the stop, also where the
 /// end of the connection is the end of the body.
-fn read(
-    response: ureq::http::Response<ureq::Body>,
-    stop: &Stop,
-    take: &mut Take<'_>,
-) -> Result<(), SourceError> {
-    let mut body = response.into_body().into_reader();
+fn read(answer: Answer, stop: &Stop, take: &mut Take<'_>) -> Result<(), SourceError> {
+    let mut body = answer.reader();
     let mut piece = vec![0; PIECE];
     loop {
         let read = body.read(&mut piece);
@@ -229,26 +175,18 @@ fn status(status: u16) -> SourceError {
     }
 }
 
-/// A request without an answer, by its kind alone: the text of the system or the library may name
-/// a host or a proxy of the person's.
-fn failed(error: &ureq::Error, stop: &Stop) -> SourceError {
+/// A request without an answer, by its kind alone.
+fn failed(failure: &Failure, stop: &Stop) -> SourceError {
     if stop.is_stopped() {
         return SourceError::Stopped;
     }
-    let kind = match error {
-        ureq::Error::Io(io) => format!("{:?}", io.kind()),
-        other => format!("{other:?}")
-            .split(['(', ' ', '{'])
-            .next()
-            .unwrap_or("Other")
-            .to_string(),
-    };
-    match error {
-        ureq::Error::Protocol(_)
-        | ureq::Error::Http(_)
-        | ureq::Error::BadUri(_)
-        | ureq::Error::LargeResponseHeader(..) => SourceError::Answer(kind),
-        _ => SourceError::Network(kind),
+    if let Some(blocked) = failure.blocked() {
+        return SourceError::Blocked(blocked);
+    }
+    let kind = failure.kind().to_string();
+    match failure.useless() {
+        true => SourceError::Answer(kind),
+        false => SourceError::Network(kind),
     }
 }
 

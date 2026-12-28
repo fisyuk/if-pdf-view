@@ -56,13 +56,18 @@ mimalloc = "0.1.52"
 muda = { version = "0.22.2", default-features = false }
 objc2 = "0.5.2"
 objc2-app-kit = { version = "0.2.2", features = ["NSAccessibility", "NSApplication", "NSBitmapImageRep", "NSCursor", "NSEvent", "NSGraphics", "NSImage", "NSImageRep", "NSResponder", "NSRunningApplication", "NSScreen", "NSWorkspace", "block2"] }
+# The proxy of macOS (`crates/ifpdf-view-net/src/system/macos.rs`).
+objc2-cf-network = { version = "0.3.2", default-features = false, features = ["CFProxySupport", "std"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFArray", "CFDate", "CFDictionary", "CFError", "CFNumber", "CFRunLoop", "CFStream", "CFString", "CFURL", "std"] }
 objc2-foundation = { version = "0.2.2", features = ["NSArray", "NSError", "NSGeometry", "NSProcessInfo", "NSString", "NSThread", "NSURL"] }
 png = "0.18.1"
 pollster = "0.4.0"
 rfd = "0.18.0"
 rustix = { version = "1.1.6", features = ["event"] }
-# The report service's TLS by ring alone: ureq's own `rustls` feature brings aws-lc-rs.
+# The TLS of `crates/ifpdf-view-net` by ring alone: ureq's own `rustls` feature brings aws-lc-rs.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The system's own judgment on a certificate; ureq's feature of that name replaces the built-in roots by it.
+rustls-platform-verifier = { version = "0.7", default-features = false }
 # The cells of Data Matrix and QR alone: its finder of codes is never called.
 rxing = { version = "=0.9.4", default-features = false, features = ["datamatrix", "decoders", "encoding_rs", "qrcode"] }
 schemars = "1.2.3"
@@ -78,13 +83,17 @@ tar = { version = "0.4", default-features = false }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std"] }
 ui-events-winit = "0.3.0"
-ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# Without TLS of its own. `crates/ifpdf-view-net` stands on its `unversioned` module, which may change with a minor
+# version.
+ureq = { version = "~3.6.1", default-features = false, features = ["socks-proxy"] }
 wayland-backend = { version = "0.3.17", features = ["client_system"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+# The built-in roots, asked before the system.
+webpki-roots = "1"
 # The version wgpu has.
 windows = { version = "0.62.2", default-features = false, features = ["std", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
-windows-sys = { version = "0.61.2", features = ["Wdk_System_SystemServices", "Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Wdk_System_SystemServices", "Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_System_Com", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 # The version winit has: the keymap a Wayland compositor sends is read by the library winit loads.
 xkbcommon-dl = "0.4.2"
 zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }

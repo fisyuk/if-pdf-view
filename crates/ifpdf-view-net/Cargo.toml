@@ -1,0 +1,27 @@
+[package]
+name = "ifpdf-view-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The one client by which View reaches the network: the system's proxy and
+# the system's root certificates beside the built-in ones. No user interface, no engine crate and no other
+# crate of View; no type of these libraries leaves it.
+[dependencies]
+rustls = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+ureq = { workspace = true }
+webpki-roots = { workspace = true }
+
+# The readers of the system's proxy (`src/system.rs`).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-cf-network = { workspace = true }
+objc2-core-foundation = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

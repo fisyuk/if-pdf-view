@@ -581,7 +581,9 @@ enum Step {
 
 /// The PDF's upload in the session, from the report's answer until it settles.
 struct PdfUpload {
-    client: send::Client,
+    /// The client of the running calls; none while the upload is `Interrupted`, for the person may
+    /// be in another network at the next one.
+    client: Option<send::Client>,
     upload: send::Upload,
     /// The reported document's file and its size at Send.
     path: PathBuf,
@@ -773,7 +775,7 @@ impl Report {
             if let Some(upload) = answer.pdf_upload
                 && send::same_origin(&upload.url, origin)
             {
-                cancel(jobs, client, upload);
+                cancel(jobs, Some(client), upload);
             }
             if pdf.is_some() {
                 log.push(pdf_ended(number).with("outcome", "canceled"));
@@ -800,7 +802,7 @@ impl Report {
                     && parts.saturating_sub(1).saturating_mul(upload.part_size) < size;
                 if fits {
                     self.upload = Some(PdfUpload {
-                        client,
+                        client: Some(client),
                         missing: (1..=upload.parts).collect(),
                         upload,
                         path,
@@ -841,7 +843,7 @@ impl Report {
             return;
         };
         let (client, upload, path, size) = (
-            up.client.clone(),
+            up.client.get_or_insert_with(send::client).clone(),
             up.upload.clone(),
             up.path.clone(),
             up.size,
@@ -911,6 +913,7 @@ impl Report {
                 } else {
                     let parts = up.upload.parts;
                     let missing = u32::try_from(up.missing.len()).unwrap_or(parts);
+                    up.client = None;
                     self.draft.pdf = Pdf::Interrupted {
                         received: parts.saturating_sub(missing),
                         parts,
@@ -973,10 +976,11 @@ impl Report {
     }
 }
 
-/// Cancels an upload on a job of its own. Its failure is ignored: the service drops an expired
-/// upload.
-fn cancel(jobs: &Jobs, client: send::Client, upload: send::Upload) {
+/// Cancels an upload on a job of its own, by its `client` or a new one. Its failure is ignored:
+/// the service drops an expired upload.
+fn cancel(jobs: &Jobs, client: Option<send::Client>, upload: send::Upload) {
     let _ = jobs.spawn(Job::new(move |_| {
+        let client = client.unwrap_or_else(send::client);
         let _ = send::cancel(&client, &upload);
         Ok(Box::new(()))
     }));
@@ -989,8 +993,9 @@ fn pdf_ended(number: u64) -> Event {
 }
 
 /// `line` of a sending that failed: `refused` with the HTTP status and the contract's `error`
-/// word, `network` with the error's kind, `unanswered` with that kind or the status, else `failed`
-/// with its code alone. Nothing else of the error goes in: its `field` and `message` are the service's words.
+/// word, `network` with the error's kind or the word of a refusal on the way, `unanswered` with
+/// that kind or the status, else `failed` with its code alone. Nothing else of the error goes in:
+/// its `field` and `message` are the service's words.
 fn failed(line: Event, error: &Error) -> Event {
     let status = error.get("status").and_then(|s| s.parse::<u64>().ok());
     match (error.code, status) {
@@ -1271,7 +1276,7 @@ impl Session {
                 parts.push(send::Part::field("pdf_size", size));
                 parts.push(send::Part::field("pdf_name", name));
             }
-            let client = send::agent(service.origin);
+            let client = send::client();
             let key = key.as_ref();
             let answer = send::post_report(&client, &service, &user_agent, key, parts, &of_job)
                 .map_err(JobError::Failed)?;

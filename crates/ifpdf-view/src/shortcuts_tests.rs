@@ -649,6 +649,26 @@ fn the_find_field_takes_the_redo_of_windows() {
     }
 }
 
+/// on a Mac Command with an arrow moves the find field's caret and is no chord to find; on
+/// Linux it is one.
+#[test]
+fn the_find_field_takes_the_caret_keys_of_a_mac() {
+    let (mut bench, _file) = inks_bench(1200, 750);
+    for (platform, moves) in [(Platform::MacOs, true), (Platform::Linux, false)] {
+        bench.shell.session_mut().set_platform(platform);
+        open_tab(&mut bench);
+        focus_find(&mut bench);
+        in_settings(&mut bench, "Escape");
+        bench.settings().expect("open").type_text("qqq");
+        assert_eq!(in_settings(&mut bench, "Primary+Left"), []);
+        bench.settings().expect("open").type_text("a");
+        let found = chord_text(Chord::read("Primary+Left").expect("a chord"), platform);
+        let text = if moves { "aqqq".to_string() } else { found };
+        let now = field(&mut bench).0;
+        assert!(now.starts_with(&text), "{platform:?}: {now}");
+    }
+}
+
 /// Test 14: the list scrolled, keys given to a row are set in place: neither the scroll nor the
 /// focus moves, and ↺ brings the first ones back; a row found by its keys stays when it gets others.
 /// Defects: a list built anew at a change; one filtered again by the keys the row no longer has.

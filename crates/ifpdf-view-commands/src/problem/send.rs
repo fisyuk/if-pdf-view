@@ -1,6 +1,7 @@
 //! Sending a report to the report service: the contract's `/v1` alone,
 //! one multipart `POST` streamed from what the session holds, then the PDF
-//! by parts from its own file. One of the two files of View that reach the network (rule `Net`).
+//! by parts from its own file. One of the two files of View that ask the network, by
+//! `ifpdf-view-net` (rule `Net`).
 
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -8,6 +9,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use ifpdf_view_net::{Blocked, Failure, Limits, Method};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -139,14 +141,10 @@ impl Part {
 pub struct Key(String);
 
 impl Key {
-    /// 128 random bits as 32 hex digits, from the secure random source of the client's TLS
-    /// provider; `None` when that fails.
+    /// 128 random bits as 32 hex digits, from the client's secure random source; `None` when
+    /// that fails.
     pub fn new() -> Option<Key> {
-        // The provider of `agent`, deprecated for its key exchange alone.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let mut bytes = [0; 16];
-        provider.secure_random.fill(&mut bytes).ok()?;
+        let bytes = ifpdf_view_net::random()?;
         Some(Key(bytes.iter().map(|b| format!("{b:02x}")).collect()))
     }
 }
@@ -322,10 +320,9 @@ impl<R: Read> Read for Stoppable<R> {
     }
 }
 
-/// A part's bytes from the PDF's file: exactly `left` of them. The client reads on until the
-/// part's length is reached (ureq 3.6.0, `send_body`), so a file that ends before it is an error
-/// here, never `Ok(0)`: that call would not end. The reader keeps its own failure, which tells
-/// the person's file from the network.
+/// A part's bytes from the PDF's file: exactly `left` of them. A file that ends before them is an
+/// error here, never `Ok(0)`, and the reader keeps its own failure: that tells the person's file
+/// from the network, where the client's error alone could be of either.
 pub(super) struct PartBody<R> {
     pub(super) inner: R,
     pub(super) left: u64,
@@ -412,6 +409,23 @@ pub struct Upload {
     pub expires: String,
 }
 
+impl Upload {
+    /// The value of `Authorization`.
+    fn bearer(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
+    /// A request of the upload with no body.
+    fn ask(
+        &self,
+        client: &Client,
+        method: Method,
+        url: &str,
+    ) -> Result<ifpdf_view_net::Answer, Failure> {
+        client.send(method, url, &[("Authorization", &self.bearer())], None)
+    }
+}
+
 /// The report's answer: `201` with its number, its private link and, with `pdf_size`, the
 /// PDF's upload.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -485,78 +499,48 @@ fn wait(retry: &str) -> (&'static str, Option<u64>) {
     }
 }
 
-/// A failure to reach the service: `report.network` with the error's kind, never the system's
-/// text, which may name a path or a host of the person's.
-fn network(error: &ureq::Error) -> Error {
-    let kind = match error {
-        ureq::Error::Io(io) => format!("{:?}", io.kind()),
-        other => format!("{other:?}")
-            .split(['(', ' ', '{'])
-            .next()
-            .unwrap_or("Other")
-            .to_string(),
+/// A failure to reach the service: `report.network` with who refused on the way, else with the
+/// failure's kind; neither names anything of the person's.
+fn network(failure: &Failure) -> Error {
+    let reason = match failure.blocked() {
+        Some(blocked) => on_the_way(blocked),
+        None => failure.kind(),
     };
-    Error::new("report.network").arg("reason", kind)
+    Error::new("report.network").arg("reason", reason)
 }
 
-/// Whether the address is of this machine: no proxy is used for it.
-fn loopback(address: &str) -> bool {
-    origin(address).is_some_and(|(_, host, _)| {
-        host == "localhost" || host == "[::1]" || host.starts_with("127.")
+/// The reason of a refusal on the way: `error-report-network` has a sentence for each.
+pub(super) fn on_the_way(blocked: Blocked) -> &'static str {
+    match blocked {
+        Blocked::ProxyPassword => "proxy-password",
+        Blocked::Proxy => "proxy",
+        Blocked::Certificate => "certificate",
+    }
+}
+
+/// The client of one sending, the report and its PDF; clones share its connections.
+pub type Client = ifpdf_view_net::Client;
+
+/// A new client: the timeouts restart at every write and read, no redirect is followed (a
+/// token never goes elsewhere), every status is an answer.
+pub fn client() -> Client {
+    Client::new(Limits {
+        connect: Duration::from_secs(20),
+        write: Duration::from_secs(30),
+        read: Duration::from_secs(60),
     })
-}
-
-/// The client of one service, shared by a report's calls: clones share its connections.
-#[derive(Clone)]
-pub struct Client(ureq::Agent);
-
-/// The client: TLS by rustls on ring, the timeouts restarting at every write and read,
-/// no redirect followed (a token never goes elsewhere), the environment's proxy but for this
-/// machine, every status an answer.
-pub fn agent(address: &str) -> Client {
-
-
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(provider)
-        .build();
-    let proxy = if loopback(address) {
-        None
-    } else {
-        ureq::Proxy::try_from_env()
-    };
-    let agent = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .proxy(proxy)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_per_write(Some(Duration::from_secs(30)))
-        .timeout_per_read(Some(Duration::from_secs(60)))
-        .build()
-        .new_agent();
-    Client(agent)
 }
 
 /// An answer's status, `Retry-After` and body (at most [`limits::ANSWER`] bytes).
 fn answer(
-    response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    answer: Result<ifpdf_view_net::Answer, Failure>,
 ) -> Result<(u16, Option<String>, Vec<u8>), Error> {
-    let mut response = response.map_err(|e| network(&e))?;
-    let status = response.status().as_u16();
-    let retry = response
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(limits::ANSWER)
-        .read_to_vec()
-        .map_err(|e| network(&e))?;
+    let answer = answer.map_err(|failure| network(&failure))?;
+    let status = answer.status();
+    let retry = answer.header("retry-after").map(str::to_string);
+    let body = answer
+        .whole(limits::ANSWER)
+        .map_err(|failure| network(&failure))?;
     Ok((status, retry, body))
 }
 
@@ -571,7 +555,7 @@ fn answer(
 /// `key` goes in the header `Idempotency-Key`: a sending with a key the service has seen gets the
 /// first one's answer, so `report.unanswered` tells whether one went.
 pub fn post_report(
-    agent: &Client,
+    client: &Client,
     service: &Service,
     user_agent: &str,
     key: Option<&Key>,
@@ -586,23 +570,23 @@ pub fn post_report(
             .arg("limit", limits::BODY));
     }
     let url = format!("{}/v1/reports", service.origin.trim_end_matches('/'));
-    let mut request = agent.0.post(&url);
+    let kind = format!("multipart/form-data; boundary={boundary}");
+    let length_text = length.to_string();
+    let mut headers = vec![
+        ("User-Agent", user_agent),
+        ("Accept", "application/json"),
+        ("Content-Type", &kind),
+        ("Content-Length", &length_text),
+    ];
     if let Some(key) = key {
-        request = request.header("Idempotency-Key", key.0.as_str());
+        headers.push(("Idempotency-Key", &key.0));
     }
-    let response = request
-        .header("User-Agent", user_agent)
-        .header("Accept", "application/json")
-        .header(
-            "Content-Type",
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .header("Content-Length", length.to_string())
-        .send(ureq::SendBody::from_owned_reader(Counted {
-            inner: body,
-            left: length,
-            out: out.clone(),
-        }));
+    let body = Counted {
+        inner: body,
+        left: length,
+        out: out.clone(),
+    };
+    let response = client.send(Method::Post, &url, &headers, Some(Box::new(body)));
     let answer = answer(response);
     let whole = out.is_whole();
     let (status, retry, body) = answer.map_err(|error| match error.get("reason") {
@@ -633,7 +617,7 @@ pub fn unanswered(reason: impl ToString, keyed: bool) -> Error {
 /// `stop` stops, the part's next read fails and the connection drops, as in [`post_report`]. A
 /// file that cannot be read, or ends before the part does, is `report.pdf`.
 pub fn put_part(
-    agent: &Client,
+    client: &Client,
     upload: &Upload,
     path: &Path,
     size: u64,
@@ -646,19 +630,23 @@ pub fn put_part(
     file.seek(SeekFrom::Start(start))
         .map_err(|e| unread(e.kind()))?;
     let failed = Arc::default();
-    let response = agent
-        .0
-        .put(format!("{}/parts/{n}", upload.url))
-        .header("Authorization", format!("Bearer {}", upload.token))
-        .header("Content-Length", length.to_string())
-        .send(ureq::SendBody::from_owned_reader(Stoppable {
-            inner: PartBody {
-                inner: file,
-                left: length,
-                failed: Arc::clone(&failed),
-            },
-            stop: stop.clone(),
-        }));
+    let body = Stoppable {
+        inner: PartBody {
+            inner: file,
+            left: length,
+            failed: Arc::clone(&failed),
+        },
+        stop: stop.clone(),
+    };
+    let response = client.send(
+        Method::Put,
+        &format!("{}/parts/{n}", upload.url),
+        &[
+            ("Authorization", &upload.bearer()),
+            ("Content-Length", &length.to_string()),
+        ],
+        Some(Box::new(body)),
+    );
     if let (Err(_), Some(kind)) = (&response, failed.get()) {
         return Err(unread(*kind));
     }
@@ -670,16 +658,12 @@ pub fn put_part(
 }
 
 /// `GET <url>`: the parts the service holds, to resume.
-pub fn received(agent: &Client, upload: &Upload) -> Result<Vec<u32>, Error> {
+pub fn received(client: &Client, upload: &Upload) -> Result<Vec<u32>, Error> {
     #[derive(Deserialize)]
     struct Held {
         received: Vec<u32>,
     }
-    let response = agent
-        .0
-        .get(&upload.url)
-        .header("Authorization", format!("Bearer {}", upload.token))
-        .call();
+    let response = upload.ask(client, Method::Get, &upload.url);
     let (status, retry, body) = answer(response)?;
     if status != 200 {
         return Err(upload_refused(status, retry.as_deref(), &body));
@@ -690,12 +674,8 @@ pub fn received(agent: &Client, upload: &Upload) -> Result<Vec<u32>, Error> {
 }
 
 /// `POST <url>/complete`: the service joins the parts.
-pub fn complete(agent: &Client, upload: &Upload) -> Result<(), Error> {
-    let response = agent
-        .0
-        .post(format!("{}/complete", upload.url))
-        .header("Authorization", format!("Bearer {}", upload.token))
-        .send_empty();
+pub fn complete(client: &Client, upload: &Upload) -> Result<(), Error> {
+    let response = upload.ask(client, Method::Post, &format!("{}/complete", upload.url));
     let (status, retry, body) = answer(response)?;
     if status != 200 {
         return Err(upload_refused(status, retry.as_deref(), &body));
@@ -704,12 +684,8 @@ pub fn complete(agent: &Client, upload: &Upload) -> Result<(), Error> {
 }
 
 /// `DELETE <url>`: the upload canceled; its failure is the caller's to ignore.
-pub fn cancel(agent: &Client, upload: &Upload) -> Result<(), Error> {
-    let response = agent
-        .0
-        .delete(&upload.url)
-        .header("Authorization", format!("Bearer {}", upload.token))
-        .call();
+pub fn cancel(client: &Client, upload: &Upload) -> Result<(), Error> {
+    let response = upload.ask(client, Method::Delete, &upload.url);
     answer(response).map(|_| ())
 }
 
