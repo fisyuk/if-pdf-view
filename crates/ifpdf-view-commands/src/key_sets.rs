@@ -19,16 +19,17 @@ use crate::jobs::{Job, JobError, JobHandle, Jobs};
 use crate::keys::{Chord, Platform};
 use crate::layout::Layout;
 use crate::methods::clean_name;
+use crate::ready_sets::{READY_SETS, ReadySet};
 use crate::registry::{Command, CommandId, NoOutput, NoSettings, Spec};
 use crate::shortcuts::{Change, Declared, OwnKeys, RowId, Shortcuts};
 
-/// Chooses a set of keys by its id, [`STANDARD`] or an own one's.
+/// Chooses a set of keys by its id, a ready one's ([`Session::ready_key_sets`]) or an own one's.
 pub const KEYS_SET: CommandId = CommandId::new("app.keys.set");
 /// Copies the chosen set and chooses the copy.
 pub const KEYS_DUPLICATE: CommandId = CommandId::new("app.keys.duplicate");
-/// Renames the chosen set.
+/// Renames the chosen own set.
 pub const KEYS_RENAME: CommandId = CommandId::new("app.keys.rename");
-/// Deletes the chosen set; Standard is chosen.
+/// Deletes the chosen own set; Standard is chosen.
 pub const KEYS_DELETE: CommandId = CommandId::new("app.keys.delete");
 /// Gives a row keys, or none.
 pub const KEYS_GIVE: CommandId = CommandId::new("app.keys.give");
@@ -54,8 +55,14 @@ pub struct KeySet {
     pub filled: bool,
 }
 
+/// Whether `id` is a ready set's.
+fn is_ready(id: &str) -> bool {
+    id == STANDARD || ReadySet::of(id).is_some()
+}
+
 /// The sets among the stored `key_sets`, each with its place there: one that has no id and no name,
-/// or whose keys are no list, is none, and so is a second one of the same id.
+/// or whose keys are no list, is none, and so is one of a ready set's id or a second one of the
+/// same id.
 fn sets(stored: &Value) -> Vec<(usize, KeySet)> {
     let mut sets: Vec<(usize, KeySet)> = Vec::new();
     for (at, set) in stored.as_array().into_iter().flatten().enumerate() {
@@ -68,7 +75,7 @@ fn sets(stored: &Value) -> Vec<(usize, KeySet)> {
             Some(Value::Array(entries)) => entries.len(),
             Some(_) => continue,
         };
-        if id != STANDARD && !sets.iter().any(|(_, before)| before.id == id) {
+        if !is_ready(id) && !sets.iter().any(|(_, before)| before.id == id) {
             let set = KeySet {
                 id: id.to_string(),
                 name: name.to_string(),
@@ -170,10 +177,15 @@ struct Stored {
 }
 
 impl Stored {
-    /// The place of the chosen own set; none: Standard is in effect.
+    /// The place of the chosen own set; none: a ready one is in effect.
     fn at(&self) -> Option<usize> {
         let id = self.chosen.as_str()?;
         (sets(&self.sets).into_iter()).find_map(|(at, set)| (set.id == id).then_some(at))
+    }
+
+    /// The chosen ready set; none: an own one, or Standard.
+    fn ready(&self) -> Option<&'static ReadySet> {
+        ReadySet::of(self.chosen.as_str()?)
     }
 
     /// Adds the set `name` of `keys` and chooses it.
@@ -225,7 +237,20 @@ impl Session {
         own.map(|(_, set)| set).collect()
     }
 
-    /// The own set in effect; none: Standard.
+    /// The ready sets in the list's order, Standard the first: each its id and the message of its
+    /// name.
+    pub fn ready_key_sets(&self) -> impl Iterator<Item = (&'static str, &'static str)> + use<> {
+        let ready = READY_SETS.iter().map(|set| (set.id, set.name));
+        std::iter::once((STANDARD, "keys-standard")).chain(ready)
+    }
+
+    /// The id of the set in effect, ready or own.
+    pub fn key_set_id(&self) -> String {
+        let ready = || self.stored_keys().ready().map_or(STANDARD, |set| set.id);
+        (self.key_set()).map_or_else(|| ready().to_string(), |set| set.id)
+    }
+
+    /// The own set in effect; none: a ready one.
     pub fn key_set(&self) -> Option<KeySet> {
         let id = self.start.key_set.as_str()?;
         self.key_sets().into_iter().find(|set| set.id == id)
@@ -267,16 +292,35 @@ impl Session {
     /// Makes the map anew, and another one only where something in it changed.
     pub(crate) fn remake_shortcuts(&mut self) {
         let stored = self.stored_keys();
-        let own: Vec<OwnKeys> = (stored.at().into_iter())
-            .flat_map(|at| entries(&stored.sets, at))
-            .filter_map(read)
-            .collect();
-        let offered = |id: &str| self.offers(id);
         let layout = self.layout.clone().unwrap_or_default();
+        let own: Vec<OwnKeys> = match stored.at() {
+            Some(at) => entries(&stored.sets, at).iter().filter_map(read).collect(),
+            None => self.ready_entries(&stored, &layout),
+        };
+        let offered = |id: &str| self.offers(id);
         let made = Shortcuts::made(&self.declared_keys, offered, self.platform, &layout, &own);
         if made != *self.shortcuts {
             self.shortcuts = Arc::new(made);
         }
+    }
+
+    /// The entries of the ready set in effect for this system, as an own set stores them: by the
+    /// places its keys have on `layout`. None for Standard.
+    fn ready_entries(&self, stored: &Stored, layout: &Layout) -> Vec<OwnKeys> {
+        let entries = (stored.ready().into_iter()).flat_map(|set| set.entries(self.platform));
+        entries
+            .map(|own| OwnKeys {
+                keys: own.keys.map(|chord| layout.place(chord)),
+                ..own
+            })
+            .collect()
+    }
+
+    /// Adds an own set made of the ready one in effect, its entries written out, and chooses it.
+    fn add_copy(&self, stored: &mut Stored) {
+        let own = self.ready_entries(stored, self.shortcuts.layout());
+        let keys = own.iter().map(|own| entry(&own.row, own.keys)).collect();
+        stored.add(&self.first_name(), keys);
     }
 
     /// The stored pieces without effect in the log, at the start, a line for each set: they are kept,
@@ -296,7 +340,8 @@ impl Session {
             tracing::warn!(none, "stored key sets that are none: kept, not shown");
         }
         let chosen = &self.start.key_set;
-        if !chosen.is_null() && chosen != STANDARD && self.key_set().is_none() {
+        let ready = chosen.as_str().is_some_and(is_ready);
+        if !chosen.is_null() && !ready && self.key_set().is_none() {
             tracing::warn!(%chosen, "the chosen key set is not stored: Standard's keys");
         }
         for (at, set) in read_sets {
@@ -329,7 +374,7 @@ impl Session {
             .unwrap_or_default()
     }
 
-    /// The name of a set made from Standard, in the language now.
+    /// The name of a set made from a ready one, in the language now.
     fn first_name(&self) -> String {
         let name = self.declared_keys.own_name(&self.start.language);
         self.free_name(name, None)
@@ -339,7 +384,7 @@ impl Session {
         let mut stored = self.stored_keys();
         stored.chosen = match id {
             STANDARD => Value::Null,
-            id if self.key_sets().iter().any(|set| set.id == id) => Value::from(id),
+            id if is_ready(id) || self.key_sets().iter().any(|set| set.id == id) => Value::from(id),
             id => return Err(Error::new("keys.unknown").arg("what", id)),
         };
         self.store_keys(&stored);
@@ -353,7 +398,7 @@ impl Session {
                 let keys = entries(&stored.sets, at).to_vec();
                 stored.add(&self.free_name(&set.name, None), keys);
             }
-            _ => stored.add(&self.first_name(), Vec::new()),
+            _ => self.add_copy(&mut stored),
         }
         self.store_keys(&stored);
     }
@@ -387,7 +432,7 @@ impl Session {
     fn own_set(&self, id: Option<&str>) -> Result<(usize, KeySet), Error> {
         let chosen = self.key_set().map(|set| set.id);
         let id = id.or(chosen.as_deref()).unwrap_or(STANDARD);
-        if id == STANDARD {
+        if is_ready(id) {
             return Err(Error::new("keys.ready"));
         }
         (sets(&self.start.key_sets).into_iter())
@@ -500,7 +545,7 @@ impl Session {
         }
     }
 
-    /// Changes the chosen set, in Standard one made of it now: a changed entry goes to its end.
+    /// Changes the chosen set, of a ready one a copy made now: a changed entry goes to its end.
     fn change_keys(&mut self, changes: Vec<Change>) {
         if changes.is_empty() {
             return;
@@ -508,7 +553,7 @@ impl Session {
         let layout = self.shortcuts.layout().clone();
         let mut stored = self.stored_keys();
         if stored.at().is_none() {
-            stored.add(&self.first_name(), Vec::new());
+            self.add_copy(&mut stored);
         }
         let set = (stored.at()).and_then(|at| stored.sets.get_mut(at)?.as_object_mut());
         let keys = set.map(|set| set.entry("keys").or_insert_with(|| json!([])));
@@ -527,7 +572,8 @@ impl Session {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KeysSetSettings {
-    /// `standard`, or the id of an own set.
+    /// A ready set's id (`standard`, `prepress-viewer`, `prepress-editor`, `tool-letters`), or an
+    /// own one's.
     pub id: String,
 }
 

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ifpdf_view_commands::{
     Chord, Invocation, KEYS_BACK, KEYS_DELETE, KEYS_DUPLICATE, KEYS_EXPORT, KEYS_GIVE, KEYS_IMPORT,
     KEYS_RENAME, KEYS_SET, Key, KeySet, KeysNote, Language, MenuId, Mods, Platform, Refusal, RowId,
-    STANDARD, Session, Shortcuts, TextKey, Texts, menu_title,
+    Session, Shortcuts, TextKey, Texts, menu_title,
 };
 use masonry::accesskit::{Action, Live, Node, Role};
 use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
@@ -821,6 +821,8 @@ pub(crate) struct Page {
     /// The bar of the sets, with the strip that asks before one is deleted.
     sets: WidgetId,
     keys: Arc<Shortcuts>,
+    /// The set in effect is the person's own: a copy not changed yet has the map of its ready set.
+    own: bool,
     /// What the find field holds, and what the list was made for.
     query: String,
     listed: String,
@@ -852,7 +854,9 @@ pub(crate) struct Page {
 struct BarShown {
     language: Language,
     sets: Vec<KeySet>,
-    /// None: Standard.
+    /// The id of the set in effect.
+    id: String,
+    /// The own one in effect; none: a ready one.
     chosen: Option<KeySet>,
     naming: bool,
     /// The name of the set that is asked about.
@@ -945,6 +949,8 @@ fn entries(
     let keys = session.shortcuts();
     let platform = keys.platform();
     let shown = |chord| keys.chord_text(chord, platform);
+    // Nothing of a ready set is the person's own: no other color of its keys, nothing to bring back.
+    let own_set = session.key_set().is_some();
     let words = Words { texts, language };
     let part = query.trim().to_lowercase();
     let mut entries = Vec::new();
@@ -968,7 +974,7 @@ fn entries(
             id: row.id.clone(),
             name,
             keys: own,
-            back: (row.changed() && row.fixed.is_none()).then_some(back),
+            back: (own_set && row.changed() && row.fixed.is_none()).then_some(back),
             fixed: row.fixed.map(|why| {
                 let text = texts.get(language, &why.text(), &[]);
                 text.unwrap_or_default()
@@ -1002,10 +1008,9 @@ fn refresh_bar(
 ) -> bool {
     page.noted = false;
     let (sets, chosen) = (session.key_sets(), session.key_set());
+    let id = session.key_set_id();
     let old = page.bar.as_ref().map(|bar| &bar.shown);
-    if old.is_some_and(|old| {
-        old.chosen.as_ref().map(|set| &set.id) != chosen.as_ref().map(|set| &set.id)
-    }) {
+    if old.is_some_and(|old| old.id != id) {
         page.naming = false;
         if matches!(page.mode, Mode::Deletes(_)) {
             (page.mode, page.drawn, page.asked) = (Mode::Nobody, Mode::Nobody, None);
@@ -1021,6 +1026,7 @@ fn refresh_bar(
     let shown = BarShown {
         language: language.clone(),
         sets,
+        id,
         chosen,
         naming: page.naming,
         deletes: match &page.mode {
@@ -1057,7 +1063,7 @@ fn refresh_bar(
         let name = words.say("keys-sets-name", &[]);
         ZoomField::entry(&name, "", given, Vec::new()).filling()
     } else {
-        let (given, rows) = set_rows(&words, &shown);
+        let (given, rows) = set_rows(&words, &shown, session);
         ZoomField::pick(&words.say("keys-sets", &[]), given, rows)
             .setting()
             .filling()
@@ -1140,35 +1146,36 @@ fn refresh_bar(
 
 /// The words of the chosen set and the rows of the drop-down: the ready sets, then the person's own,
 /// each kind under its caption.
-fn set_rows(words: &Words<'_>, shown: &BarShown) -> (String, Vec<Row>) {
-    let standard = words.say("keys-standard", &[]);
-    let chosen = shown.chosen.as_ref();
-    let row = |title: &str, id: &str, checked: bool| Row::Run {
-        title: title.to_string(),
-        chord: String::new(),
-        checked: Some(checked),
-        run: Invocation {
-            id: KEYS_SET.as_str().to_string(),
-            settings: json!({ "id": id }),
-        },
-        swatch: None,
+fn set_rows(words: &Words<'_>, shown: &BarShown, session: &Session) -> (String, Vec<Row>) {
+    let mut given = String::new();
+    let mut row = |title: String, id: &str| {
+        let checked = id == shown.id;
+        if checked {
+            given.clone_from(&title);
+        }
+        Row::Run {
+            title,
+            chord: String::new(),
+            checked: Some(checked),
+            run: Invocation {
+                id: KEYS_SET.as_str().to_string(),
+                settings: json!({ "id": id }),
+            },
+            swatch: None,
+        }
     };
     let caption = |id: &str| Row::Gray {
         title: words.say(id, &[]),
         note: String::new(),
     };
-    let mut rows = vec![
-        caption("keys-sets-ready"),
-        row(&standard, STANDARD, chosen.is_none()),
-    ];
+    let mut rows = vec![caption("keys-sets-ready")];
+    let ready = session.ready_key_sets();
+    rows.extend(ready.map(|(id, name)| row(words.say(name, &[]), id)));
     if !shown.sets.is_empty() {
         rows.push(caption("keys-sets-own"));
     }
-    rows.extend(shown.sets.iter().map(|set| {
-        let checked = chosen.is_some_and(|chosen| chosen.id == set.id);
-        row(&set.name, &set.id, checked)
-    }));
-    (chosen.map_or(standard, |set| set.name.clone()), rows)
+    rows.extend((shown.sets.iter()).map(|set| row(set.name.clone(), &set.id)));
+    (given, rows)
 }
 
 /// What a button of the bar runs, or what it opens.
@@ -1345,6 +1352,7 @@ fn made(tree: &mut impl Tree, words: &Words<'_>, keys: &Arc<Shortcuts>) -> Page 
         find,
         sets,
         keys: Arc::clone(keys),
+        own: false,
         query: String::new(),
         listed: String::new(),
         finding: false,
@@ -1372,6 +1380,7 @@ fn refresh_list(
 ) {
     let language = session.language();
     let keys = session.shortcuts();
+    let own = session.key_set().is_some();
     let words = Words {
         texts,
         language: &language,
@@ -1387,7 +1396,7 @@ fn refresh_list(
                 let mut field = field.downcast::<TextInput>();
                 TextInput::set_placeholder(&mut field, words.say("keys-find", &[]));
             });
-        } else if Arc::ptr_eq(&page.keys, keys) && page.query == page.listed {
+        } else if Arc::ptr_eq(&page.keys, keys) && page.own == own && page.query == page.listed {
             return draw_mode(tree, page, &words, app);
         }
     }
@@ -1402,6 +1411,7 @@ fn refresh_list(
         rows(page).map(|(line, _)| line.id.clone()).collect()
     };
     page.keys = Arc::clone(keys);
+    page.own = own;
     page.language.clone_from(&language);
     page.listed.clone_from(&page.query);
     let now = entries(session, texts, &language, app, &page.query, &stay);

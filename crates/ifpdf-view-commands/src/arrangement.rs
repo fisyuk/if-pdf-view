@@ -76,7 +76,7 @@ impl HelpTextStep {
             Chord::new(Mods::PRIMARY, key)
         }
         match self {
-            // With Shift it is the + of a US keyboard.
+            // With Shift it is the + of a US keyboard; so the - too, for the two are a pair.
             HelpTextStep::Larger => {
                 const {
                     &[
@@ -85,7 +85,14 @@ impl HelpTextStep {
                     ]
                 }
             }
-            HelpTextStep::Smaller => const { &[primary(Key::Minus)] },
+            HelpTextStep::Smaller => {
+                const {
+                    &[
+                        primary(Key::Minus),
+                        Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::Minus),
+                    ]
+                }
+            }
             HelpTextStep::Usual => const { &[primary(Key::Digit0)] },
         }
     }
@@ -2019,6 +2026,7 @@ mod tests {
 
     use super::{Arrangement, HelpTextStep};
     use crate::jobs::Jobs;
+    use crate::keys::{Chord, Key, Mods};
     use crate::methods::{KeptMethod, MethodKind, Methods};
     use crate::{
         Around, Registrar, RestOrder, RunContext, Session, StoredCurve, Units, ViewExtension,
@@ -2045,6 +2053,11 @@ mod tests {
             [100, 130, 200].map(|p| HelpTextStep::Usual.from(p)),
             [100; 3]
         );
+        // The + of a US keyboard and the - beside it, both with Shift.
+        let with_shift = [Key::Equal, Key::Minus]
+            .map(|key| HelpTextStep::of(Chord::new(Mods::PRIMARY.with(Mods::SHIFT), key)));
+        let steps = [HelpTextStep::Larger, HelpTextStep::Smaller];
+        assert_eq!(with_shift, steps.map(Some));
     }
 
 

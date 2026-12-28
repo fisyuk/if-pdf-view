@@ -1928,6 +1928,9 @@ command-app-keys-import = Import Shortcut Set
     .description = Add a set of keyboard shortcuts from a file and choose it.
 keys-my-set = My Set
 keys-standard = Standard
+keys-prepress-viewer = Prepress Viewer
+keys-prepress-editor = Prepress Editor
+keys-tool-letters = Tool Letters
 # The name of a command's row with one more hot key of it: "Previous View, second keys".
 keys-more = { $name }, { $slot ->
         [second] second keys

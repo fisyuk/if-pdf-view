@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::arrangement::{TOOL_PICK, WINDOW_SIDE, WINDOW_TOOLBAR};
+use crate::builtin::{ARRANGE_SIDE, ARRANGE_STACKED, NEW_WINDOW};
 use crate::extension::{Invocation, Registrar};
 use crate::keys::{Chord, Key, Mods, Platform, chord_text};
 use crate::layout::Layout;
+use crate::ready_sets::{READY_SETS, further_rows};
 use crate::registry::{MenuId, Registry, Spec};
 use crate::session::quality::CHECK_PICK;
 use crate::session::settings::APP_SETTINGS;
@@ -154,7 +156,7 @@ fn is_first(slot: &u32) -> bool {
 
 /// What a row of the list runs, as the settings and the stored sets name it: a command with its
 /// settings, a tool taken in hand, a quality control tool. `slot` tells the rows of one command
-/// with the same settings apart, the first of them 1.
+/// with the same settings, or of one tool, apart, the first of them 1.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum RowId {
@@ -167,6 +169,8 @@ pub enum RowId {
     },
     Tool {
         tool: String,
+        #[serde(default = "first", skip_serializing_if = "is_first")]
+        slot: u32,
     },
     Check {
         check: String,
@@ -190,7 +194,10 @@ impl RowId {
     }
 
     pub fn tool(id: impl Into<String>) -> RowId {
-        RowId::Tool { tool: id.into() }
+        RowId::Tool {
+            tool: id.into(),
+            slot: 1,
+        }
     }
 
     pub fn check(id: impl Into<String>) -> RowId {
@@ -201,8 +208,27 @@ impl RowId {
     pub fn id(&self) -> &str {
         match self {
             RowId::Command { command, .. } => command,
-            RowId::Tool { tool } => tool,
+            RowId::Tool { tool, .. } => tool,
             RowId::Check { check } => check,
+        }
+    }
+
+    /// Whether `other` runs the same, by other keys.
+    fn runs_as(&self, other: &RowId) -> bool {
+        match (self, other) {
+            (
+                RowId::Command {
+                    command, settings, ..
+                },
+                RowId::Command {
+                    command: other,
+                    settings: with,
+                    ..
+                },
+            ) => command == other && settings == with,
+            (RowId::Tool { tool, .. }, RowId::Tool { tool: other, .. }) => tool == other,
+            (RowId::Check { check }, RowId::Check { check: other }) => check == other,
+            _ => false,
         }
     }
 
@@ -212,7 +238,7 @@ impl RowId {
             RowId::Command {
                 command, settings, ..
             } => (command.as_str(), Value::Object(settings.clone())),
-            RowId::Tool { tool } => (TOOL_PICK.as_str(), json!({ "id": tool })),
+            RowId::Tool { tool, .. } => (TOOL_PICK.as_str(), json!({ "id": tool })),
             RowId::Check { check } => (CHECK_PICK.as_str(), json!({ "id": check })),
         };
         Invocation {
@@ -232,23 +258,25 @@ impl RowId {
         let titled = |key: TextKey| {
             (texts.get(language, &key, &[])).unwrap_or_else(|| self.id().to_string())
         };
-        let (command, slot, settings) = match self {
-            RowId::Tool { tool } => return titled(TextKey::tool_title(tool)),
+        let (mut name, slot) = match self {
+            RowId::Tool { tool, slot } => (titled(TextKey::tool_title(tool)), *slot),
             RowId::Check { check } => return titled(TextKey::check_menu(check)),
             RowId::Command {
                 command,
                 slot,
                 settings,
-            } => (command, *slot, settings),
+            } => {
+                let mut name = item_title(texts, language, platform, app, command);
+                if !settings.is_empty() {
+                    let values = settings.values().map(|value| match value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    });
+                    name = format!("{name}: {}", values.collect::<Vec<_>>().join(", "));
+                }
+                (name, *slot)
+            }
         };
-        let mut name = item_title(texts, language, platform, app, command);
-        if !settings.is_empty() {
-            let values = settings.values().map(|value| match value {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
-            });
-            name = format!("{name}: {}", values.collect::<Vec<_>>().join(", "));
-        }
         if slot > 1 {
             let slot = match slot {
                 2 => "second".to_string(),
@@ -378,14 +406,16 @@ struct DeclaredRow {
     standard: Option<Chord>,
     /// Its keys never change, for this reason.
     fixed: Option<Refusal>,
+    /// A row the ready sets ask for: it is listed only while the set in effect has an entry for it.
+    further: bool,
 }
 
 /// The rows declared, in the list's order, for each system.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Declared {
     systems: Vec<(Platform, Vec<DeclaredRow>)>,
-    /// The name of a set made from Standard and Standard's own, by the language.
-    names: Vec<(&'static str, String, String)>,
+    /// The name of a set made from a ready one and the ready sets' own, by the language.
+    names: Vec<(&'static str, String, Vec<String>)>,
 }
 
 impl Declared {
@@ -399,10 +429,12 @@ impl Declared {
             texts.get(&language, &TextKey::message(id), &[])
         };
         let names = crate::arrangement::LANGUAGES.into_iter().filter_map(|tag| {
+            let ready = READY_SETS.iter().map(|set| set.name);
+            let ready = std::iter::once("keys-standard").chain(ready);
             Some((
                 tag,
                 named(tag, "keys-my-set")?,
-                named(tag, "keys-standard")?,
+                ready.filter_map(|name| named(tag, name)).collect(),
             ))
         });
         Declared {
@@ -422,7 +454,7 @@ impl Declared {
         (self.systems.iter()).any(|(_, rows)| rows.iter().any(|row| row.id == *id))
     }
 
-    /// The name of a set made from Standard, in `language`.
+    /// The name of a set made from a ready one, in `language`.
     pub(crate) fn own_name(&self, language: &str) -> &str {
         (self.names.iter().find(|(tag, ..)| *tag == language))
             .or(self.names.first())
@@ -431,7 +463,8 @@ impl Declared {
 
     /// The names of the ready sets, in every language.
     pub(crate) fn ready_names(&self) -> impl Iterator<Item = &str> {
-        self.names.iter().map(|(_, _, ready)| ready.as_str())
+        let ready = self.names.iter().flat_map(|(_, _, ready)| ready);
+        ready.map(String::as_str)
     }
 }
 
@@ -454,9 +487,17 @@ fn declared_rows(registrar: &Registrar, platform: Platform) -> Vec<DeclaredRow> 
             group: Some(MenuId::Tools),
             standard,
             fixed: None,
+            further: false,
         })
         .collect();
-    let (mut menus, other) = by_menu(registrar.registry(), |_| true, Some(platform));
+    let (mut menus, mut other) = by_menu(registrar.registry(), |_| true, Some(platform));
+    // The submenu Arrange is the Window's own, after New Window: its commands have no menu place.
+    let arranges: Vec<&Spec> = other.extract_if(.., |spec| arranges(spec)).collect();
+    if let Some((_, specs)) = menus.iter_mut().find(|(menu, _)| *menu == MenuId::Window) {
+        let after = specs.iter().position(|spec| spec.id == NEW_WINDOW);
+        let at = after.map_or(specs.len(), |at| at + 1);
+        specs.splice(at..at, arranges);
+    }
     menus.sort_by_key(|(menu, _)| *menu != MenuId::Tools);
     let groups = (menus.into_iter().map(|(menu, specs)| (Some(menu), specs)))
         .chain(std::iter::once((None, other)));
@@ -465,7 +506,28 @@ fn declared_rows(registrar: &Registrar, platform: Platform) -> Vec<DeclaredRow> 
             command_rows(spec, group, platform, &mut rows);
         }
     }
+    for id in further_rows() {
+        let last = rows.iter().rposition(|row| row.id.runs_as(&id));
+        let Some((at, group)) = last.and_then(|at| Some((at, rows.get(at)?.group))) else {
+            continue;
+        };
+        if !rows.iter().any(|row| row.id == id) {
+            let further = DeclaredRow {
+                id,
+                group,
+                standard: None,
+                fixed: None,
+                further: true,
+            };
+            rows.insert(at + 1, further);
+        }
+    }
     rows
+}
+
+/// Whether a command is one of Window › Arrange.
+fn arranges(spec: &Spec) -> bool {
+    [ARRANGE_SIDE, ARRANGE_STACKED].contains(&spec.id)
 }
 
 /// The rows of one command: bare, where a menu, the toolbar or a key runs it so, then one of each
@@ -477,7 +539,7 @@ fn command_rows(
     rows: &mut Vec<DeclaredRow>,
 ) {
     let mac = platform == Platform::MacOs;
-    if spec.menu.is_some() || spec.toolbar.is_some() || spec.chord.is_some() {
+    if spec.menu.is_some() || spec.toolbar.is_some() || spec.chord.is_some() || arranges(spec) {
         let fixed = match spec.id {
             id if id == DRAW_STOP => Some(Refusal::Stop),
             id if mac && id == MINIMIZE => Some(Refusal::Minimize),
@@ -488,6 +550,7 @@ fn command_rows(
             group,
             standard: spec.chord,
             fixed,
+            further: false,
         });
     }
     let mut more: Vec<(&Value, u32)> = Vec::new();
@@ -517,6 +580,7 @@ fn command_rows(
             group,
             standard: Some(*chord),
             fixed: None,
+            further: false,
         });
     }
 }
@@ -545,6 +609,8 @@ pub struct ShortcutRow {
     pub fixed: Option<Refusal>,
     /// The set's own entry for it, in effect or taken by a later one.
     own: Option<Option<Chord>>,
+    /// Listed for its entry alone: without keys it keeps one.
+    further: bool,
 }
 
 impl ShortcutRow {
@@ -598,8 +664,9 @@ impl Shortcuts {
         Shortcuts::made(&declared, |id| offer.lists(id), platform, &layout, &[])
     }
 
-    /// The map of the rows `offered`, `own`, as a set stores them, over Standard's: of two own alike the later wins, and
-    /// a row whose Standard's keys an own one holds is left without.
+    /// The map of the rows `offered`, `own`, as a set stores them, over Standard's: of two own alike
+    /// the later wins, and a row whose Standard's keys an own one holds is left without. A further
+    /// row is there by an entry alone, one that gives it no keys too.
     pub(crate) fn made(
         declared: &Arc<Declared>,
         offered: impl Fn(&str) -> bool,
@@ -608,8 +675,16 @@ impl Shortcuts {
         own: &[OwnKeys],
     ) -> Shortcuts {
         let all = declared.rows(platform);
+        let acting: Vec<&OwnKeys> = (own.iter())
+            .filter(|entry| {
+                let refused = (entry.keys)
+                    .and_then(|place| refused_stored(all, &entry.row, place, platform, layout));
+                refused.is_none()
+            })
+            .collect();
+        let asked = |row: &RowId| acting.iter().any(|entry| entry.row == *row);
         let mut rows: Vec<ShortcutRow> = (all.iter())
-            .filter(|row| offered(row.id.id()))
+            .filter(|row| offered(row.id.id()) && (!row.further || asked(&row.id)))
             .map(|row| ShortcutRow {
                 id: row.id.clone(),
                 group: row.group,
@@ -617,18 +692,14 @@ impl Shortcuts {
                 standard: row.standard,
                 fixed: row.fixed,
                 own: None,
+                further: row.further,
             })
             .collect();
         let mut by_chord = HashMap::new();
-        for entry in own.iter().rev() {
-            let refused = (entry.keys)
-                .and_then(|place| refused_stored(all, &entry.row, place, platform, layout));
+        for entry in acting.iter().rev() {
             let at = (rows.iter())
                 .position(|row| row.id == entry.row && row.fixed.is_none() && row.own.is_none());
-            let (Some(at), None) = (at, refused) else {
-                continue;
-            };
-            let Some(row) = rows.get_mut(at) else {
+            let Some((at, row)) = at.and_then(|at| Some((at, rows.get_mut(at)?))) else {
                 continue;
             };
             let keys = entry.keys.map(|place| layout.key(place));
@@ -710,26 +781,24 @@ impl Shortcuts {
 
     /// The keys shown for the command `id` run bare: of its first row that has any.
     pub fn of_command(&self, id: &str) -> Option<Chord> {
-        (self.rows.iter())
-            .filter(|row| {
-                matches!(&row.id, RowId::Command { command, settings, .. }
-                    if command == id && settings.is_empty())
-            })
-            .find_map(|row| row.keys)
+        self.keys_of(&RowId::command(id))
     }
 
-    /// The keys of the tool `id`.
+    /// The keys shown for the tool `id`: of its first row that has any.
     pub fn of_tool(&self, id: &str) -> Option<Chord> {
-        self.keys_of(|row| matches!(row, RowId::Tool { tool } if tool == id))
+        self.keys_of(&RowId::tool(id))
     }
 
     /// The keys of the quality control tool `id`.
     pub fn of_check(&self, id: &str) -> Option<Chord> {
-        self.keys_of(|row| matches!(row, RowId::Check { check } if check == id))
+        self.keys_of(&RowId::check(id))
     }
 
-    fn keys_of(&self, is: impl Fn(&RowId) -> bool) -> Option<Chord> {
-        self.rows.iter().find(|row| is(&row.id))?.keys
+    /// The keys shown for what `id` runs: of the first row of it that has any.
+    pub(crate) fn keys_of(&self, id: &RowId) -> Option<Chord> {
+        (self.rows.iter())
+            .filter(|row| row.id.runs_as(id))
+            .find_map(|row| row.keys)
     }
 
     /// Why `row` cannot be given `chord`; none: it can.
@@ -766,8 +835,8 @@ impl Shortcuts {
             return Err(refused_error(id, keys));
         }
         let mut changes = self.freed(id, keys, take)?;
-        // Keys equal to Standard's are no entry.
-        let own = (keys != row.standard).then_some(keys);
+        // Keys equal to Standard's are no entry, but of a row that is there by its entry alone.
+        let own = (row.further || keys != row.standard).then_some(keys);
         if own != row.own {
             changes.push((id.clone(), own));
         }

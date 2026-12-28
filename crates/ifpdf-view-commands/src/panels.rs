@@ -142,14 +142,14 @@ pub const SUBSTRATE_PICKER: &str = "substrate.picker";
 /// `id` and `settings` without the color; `Session::mark_pick` says what the picker shows by them.
 pub const MARK_PICKER: &str = "mark.picker";
 
-/// The keys of the row that shows the ink at `place` alone.
-fn alone_key(keys: &Shortcuts, place: usize) -> Option<String> {
+/// The keys that show the ink at `place` alone: of its first row that has any.
+pub(crate) fn alone_key(keys: &Shortcuts, place: usize) -> Option<String> {
     let row = RowId::Command {
         command: crate::INK_ALONE.as_str().to_string(),
         slot: 1,
         settings: Map::from_iter([("place".to_string(), json!(place))]),
     };
-    Some(keys.chord_text(keys.row(&row)?.keys?, keys.platform()))
+    Some(keys.chord_text(keys.keys_of(&row)?, keys.platform()))
 }
 
 /// The hint of the row All inks: its keys and those that show the inks one by one, each part left

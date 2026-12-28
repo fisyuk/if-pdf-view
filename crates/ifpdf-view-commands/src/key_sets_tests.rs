@@ -12,8 +12,9 @@ use crate::keys::{Chord, Platform};
 use crate::layout::Layout;
 use crate::layout::tests::{FRENCH, GERMAN, layout};
 use crate::{
-    Arrangement, HAND, METER, MINIMIZE, MIRROR, Registrar, RowId, RunContext, Session,
-    TURN_CLOCKWISE, ViewExtension, WindowId, WindowRequest,
+    Arrangement, HAND, Language, METER, MINIMIZE, MIRROR, MenuId, OVERLAP, Registrar, RowId,
+    RunContext, Session, TURN_CLOCKWISE, TextKey, ViewExtension, WIREFRAME, WindowId,
+    WindowRequest,
 };
 
 struct Bench {
@@ -189,6 +190,17 @@ impl tracing::Subscriber for Warnings {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// The bench `start` makes, and the lines it writes to the log.
+fn told(start: impl FnOnce() -> Bench) -> (Bench, usize) {
+    let lines = Arc::new(AtomicUsize::new(0));
+    let warnings = Warnings(Arc::clone(&lines), Mutex::new(0));
+    // While a process has one subscriber, a warning first given on another thread is kept as off
+    // for all of them; the tests beside this one give the same warnings.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let bench = tracing::subscriber::with_default(warnings, start);
+    (bench, lines.load(Ordering::Relaxed))
+}
+
 /// Test 4: a stored form with pieces this build does not know starts, with a line in the log for
 /// each set, and writes them back whole; Reset Layout keeps the sets.
 #[test]
@@ -203,15 +215,7 @@ fn a_foreign_piece_of_the_stored_keys() {
     let mut entries = foreign.to_vec();
     entries.push(json!({ "tool": METER, "keys": "F7" }));
     let set = json!({ "id": "4", "name": "Mine", "keys": entries, "made": "later" });
-    let start = |stored: Value| {
-        let lines = Arc::new(AtomicUsize::new(0));
-        let warnings = Warnings(Arc::clone(&lines), Mutex::new(0));
-        // While a process has one subscriber, a warning first given on another thread is kept as off
-        // for all of them; the tests beside this one give the same warnings.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let bench = tracing::subscriber::with_default(warnings, || Bench::new(stored));
-        (bench, lines.load(Ordering::Relaxed))
-    };
+    let start = |stored: Value| told(|| Bench::new(stored));
 
     let (mut bench, lines) = start(json!({ "key_set": "4", "key_sets": [set, 7] }));
     assert_eq!(
@@ -451,4 +455,121 @@ fn the_files_of_the_sets() {
     let mut fresh = Bench::new(json!({}));
     assert_eq!(fresh.carry("app.keys.import", &nameless), None);
     assert_eq!(fresh.names().1.as_deref(), Some("My Set"));
+}
+
+
+
+
+#[test]
+fn a_ready_set() {
+    let start = |stored| Bench::with(stored, Platform::Windows, layout(GERMAN));
+    let editor = json!({ "id": "prepress-editor" });
+    let mut bench = start(json!({}));
+    assert_eq!(bench.run("app.keys.set", editor.clone()), Ok(()));
+    let letters = |bench: &Bench| {
+        assert_eq!(bench.runs("Primary+Y"), Some(WIREFRAME.as_str()));
+        assert_eq!(
+            (bench.runs("H"), bench.runs("D")),
+            (Some(HAND), Some(METER))
+        );
+        assert_eq!(bench.session.key_set_id(), "prepress-editor");
+    };
+    letters(&bench);
+    for (id, settings) in [
+        ("app.keys.rename", json!({ "name": "Mine" })),
+        ("app.keys.delete", json!({})),
+        ("app.keys.export", json!({})),
+        ("app.keys.export", editor.clone()),
+    ] {
+        assert_eq!(bench.run(id, settings), Err("keys.ready"), "{id}");
+    }
+    let switch = json!(bench.session.owner(METER));
+    for (on, runs) in [(false, None), (true, Some(METER))] {
+        let switch = json!({ "id": switch, "on": on });
+        assert_eq!(bench.run("app.extension", switch), Ok(()));
+        assert_eq!(bench.runs("D"), runs);
+    }
+
+    let tape = RowId::tool("view.tape");
+    assert_eq!(bench.give(&tape, "D", true), Ok(()));
+    assert_eq!(bench.names().1.as_deref(), Some("My Set"));
+    let keys = bench.stored()["key_sets"][0]["keys"].clone();
+    let entries = keys.as_array().expect("the entries");
+    assert_eq!(entries.len(), 9);
+    for entry in [
+        json!({ "tool": "view.tape", "keys": "D" }),
+        json!({ "tool": METER, "keys": "" }),
+        json!({ "command": WIREFRAME.as_str(), "slot": 2, "keys": "Primary+Z" }),
+    ] {
+        assert!(entries.contains(&entry), "{entry} in {keys}");
+    }
+    assert_eq!(bench.runs("Primary+Y"), Some(WIREFRAME.as_str()));
+
+    assert_eq!(bench.run("app.keys.set", editor), Ok(()));
+    let (again, lines) = told(|| start(bench.stored()));
+    assert_eq!(lines, 0);
+    letters(&again);
+    assert_eq!(bench.run("app.keys.duplicate", json!({})), Ok(()));
+    assert_eq!(bench.names().1.as_deref(), Some("My Set 2"));
+}
+
+
+
+#[test]
+fn a_copy_in_a_file() {
+    let folder = Folder::new("key-set-copy");
+    let path = folder.0.join("copy.json");
+    let mut windows = Bench::with(json!({}), Platform::Windows, Layout::default());
+    let viewer = json!({ "id": "prepress-viewer" });
+    assert_eq!(windows.run("app.keys.set", viewer), Ok(()));
+    assert_eq!(windows.run("app.keys.duplicate", json!({})), Ok(()));
+    assert_eq!(windows.carry("app.keys.export", &path), None);
+
+    let mut mac = Bench::with(json!({}), Platform::MacOs, Layout::default());
+    let note = KeysNote::Idle {
+        idle: 3,
+        of: 25,
+        rows: vec![
+            RowId::command(MIRROR.as_str()),
+            RowId::command(MINIMIZE.as_str()),
+            RowId::check(OVERLAP),
+        ],
+    };
+    assert_eq!(mac.carry("app.keys.import", &path), Some(note));
+    let magnifier = Some("view.magnifier");
+    assert_eq!((mac.runs("F8"), mac.runs("Z")), (magnifier, magnifier));
+
+    // The ready set's name in the other language.
+    let ru = Language::new("ru".to_string());
+    let name = TextKey::message("keys-prepress-viewer");
+    let name = (mac.registrar.text_tables()).get(&ru, &name, &[]);
+    let name = name.expect("its Russian name");
+    let named = json!({ "format": "ifpdf-view-keys", "version": 1, "name": name, "keys": [] });
+    let named = folder.file("named.json", named.to_string().as_bytes());
+    assert_eq!(mac.carry("app.keys.import", &named), None);
+    assert_eq!(mac.names().1, Some(format!("{name} 2")));
+}
+
+
+
+#[test]
+fn the_commands_of_arrange_take_keys() {
+    let arrange = ["window.arrange.side", "window.arrange.stacked"].map(RowId::command);
+    for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+        let mut bench = Bench::with(json!({}), platform, Layout::default());
+        let linux = platform == Platform::Linux;
+        for row in &arrange {
+            let listed = bench.session.shortcuts().row(row);
+            let group = listed.map(|row| (row.group, row.keys));
+            let window = (!linux).then_some((Some(MenuId::Window), None));
+            assert_eq!(group, window, "{platform:?} {row:?}");
+        }
+        let given = bench.give(&arrange[1], "F9", false);
+        if linux {
+            assert_eq!(given, Err("keys.unknown"));
+        } else {
+            assert_eq!(given, Ok(()));
+            assert_eq!(bench.runs("F9"), Some("window.arrange.stacked"));
+        }
+    }
 }

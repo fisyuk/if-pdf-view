@@ -26,9 +26,11 @@ Settings › Controls › Export… of ifPDF View writes one set of keyboard sho
 An entry names one row of the list in Settings › Controls, and its keys:
 
 - `command`: a command's id. With it may stand `settings`, an object, for a row that runs the command with settings, and `slot`, a whole number, which tells the rows of one command with the same settings apart; left out, it is 1.
-- or `tool`: a tool's id;
+- or `tool`: a tool's id, with it `slot`, as a command's, where the row holds further keys of the tool;
 - or `check`: a quality control tool's id;
 - `keys`: a chord, or an empty text for a row without keys.
+
+Some rows hold further keys of a command or a tool that has none there in the set Standard: they are listed only while the set has an entry for them, one with an empty `keys` too.
 
 A chord is its modifiers (`Primary`, ⌘ on macOS and Ctrl elsewhere; `Control`, `Alt`, `Shift`) and one key, joined by `+`; the key is named by its place on the US layout, whatever it types on the keyboard in use, by the names of `Key` in `keys.rs`.
 

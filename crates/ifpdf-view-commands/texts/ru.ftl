@@ -1929,6 +1929,9 @@ command-app-keys-import = Импортировать набор клавиш
     .description = Добавить набор горячих клавиш из файла и перейти на него.
 keys-my-set = Мой набор
 keys-standard = Стандартный
+keys-prepress-viewer = Вьюер препресса
+keys-prepress-editor = Редактор препресса
+keys-tool-letters = Буквы инструментов
 # The name of a command's row with one more hot key of it: "Previous View, second keys".
 keys-more = { $name }, { $slot ->
         [second] вторые клавиши

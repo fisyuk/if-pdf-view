@@ -1030,7 +1030,7 @@ fn the_bar_of_the_sets() {
     assert_eq!(chosen(&bench), None);
     assert_eq!(asked(&mut bench), None);
     assert_eq!(in_bar(&mut bench), Some(0));
-    // Nothing of Standard is renamed, deleted or exported.
+    // Nothing of a ready set is renamed, deleted or exported.
     for part in 0..6 {
         let widget = bar(&mut bench)[part];
         let mut settings = bench.settings().expect("open");
@@ -1041,8 +1041,11 @@ fn the_bar_of_the_sets() {
     }
 
     let right = bench.session().key_sets()[0].id.clone();
-    assert_eq!(choose(&mut bench, &["Down", "Enter"]), set(&right));
-    assert_eq!(choose(&mut bench, &["Up", "Enter"]), set(STANDARD));
+    // Past the three other ready sets.
+    let down = ["Down", "Down", "Down", "Down", "Enter"];
+    assert_eq!(choose(&mut bench, &down), set(&right));
+    let up = ["Up", "Up", "Up", "Up", "Enter"];
+    assert_eq!(choose(&mut bench, &up), set(STANDARD));
     click_bar(&mut bench, 1);
     assert!(!bench.session().key_set().expect("a copy").filled);
     assert_eq!(click_bar(&mut bench, 3), bare(KEYS_DELETE.as_str()));
@@ -1072,6 +1075,106 @@ fn the_bar_of_the_sets() {
         extensions: &["json"],
     };
     assert_eq!(bench.asked(), [import]);
+
+    // The ready sets: in their order before the own ones, and not the person's own.
+    let mut ids = [
+        STANDARD,
+        "prepress-viewer",
+        "prepress-editor",
+        "tool-letters",
+    ]
+    .map(String::from)
+    .to_vec();
+    ids.extend(bench.session().key_sets().into_iter().map(|set| set.id));
+    let viewer = json!({ "id": "prepress-viewer" });
+    bench.run(KEYS_SET.as_str(), json!({ "id": STANDARD }));
+    bench.ran();
+    bench.run(KEYS_SET.as_str(), viewer.clone());
+    bench.ran();
+    let (shown, listed_ids, off) = the_choice(&mut bench);
+    assert_eq!(shown, "Prepress Viewer");
+    assert_eq!(listed_ids, ids);
+    assert_eq!(off, [2, 3, 5]);
+    assert_eq!(with_back(&mut bench), Vec::<String>::new());
+    let second = (
+        "Zoom In, second keys".to_string(),
+        Some((Some("F5".to_string()), false)),
+    );
+    assert!(listed(&mut bench).contains(&second));
+
+    // A copy has the same map: the list tells it from the ready set at once.
+    let map = Arc::clone(bench.session().shortcuts());
+    let entries: Vec<String> = (map.rows().iter())
+        .filter(|row| row.changed())
+        .map(|row| {
+            let texts = bench.shell.texts();
+            (row.id).name(texts, &Language::new("en"), map.platform(), "ifPDF View")
+        })
+        .collect();
+    assert!(entries.len() > 20, "{entries:?}");
+    click_bar(&mut bench, 1);
+    assert!(chosen(&bench).is_some());
+    assert!(Arc::ptr_eq(&map, bench.session().shortcuts()));
+    assert_eq!(with_back(&mut bench), entries);
+    bench.run(KEYS_SET.as_str(), viewer);
+    bench.ran();
+    assert_eq!(with_back(&mut bench), Vec::<String>::new());
+
+    // The first change makes another own set in the list's place.
+    let place = |bench: &mut Bench| {
+        let mut settings = bench.settings().expect("open");
+        let (harness, state) = settings.parts();
+        let page = state.page.as_ref().expect("the tab shows");
+        let widgets: Vec<_> = page.widgets().collect();
+        let offset = harness.edit_widget(settings_window::SCROLL, |s| s.widget.offset());
+        (offset, widgets)
+    };
+    let last = RowId::command(TURN_CLOCKWISE.as_str());
+    {
+        let mut settings = bench.settings().expect("open");
+        let (harness, state) = settings.parts();
+        let page = state.page.as_ref().expect("the tab shows");
+        let cell = shortcuts_page::cell(harness, page, &last).expect("its row");
+        harness.render_root().focus_on(Some(cell));
+        harness.edit_widget(settings_window::SCROLL, |_| {});
+        settings.settle_all();
+    }
+    let before = place(&mut bench);
+    assert!(before.0 > 0.0, "scrolled");
+    let own = bench.session().key_sets().len();
+    give(&mut bench, &RowId::tool(TAPE), "Primary+Shift+K");
+    assert_eq!(bench.session().key_sets().len(), own + 1);
+    assert_eq!(place(&mut bench), before);
+    assert_eq!(with_back(&mut bench).len(), entries.len() + 1);
+}
+
+/// What the drop-down shows, the ids of its rows, and the places in the bar of what is off.
+fn the_choice(bench: &mut Bench) -> (String, Vec<String>, Vec<usize>) {
+    let parts = bar(bench);
+    let mut settings = bench.settings().expect("open");
+    let (harness, _) = settings.parts();
+    harness.redraw();
+    let node = NodeId::from(parts[0]);
+    let node = (harness.access_tree().state()).node_by_tree_local_id(node, TreeId::ROOT);
+    let shown = node.and_then(|node| node.data().value().map(str::to_string));
+    let choice = harness.get_widget_with_id(parts[0]);
+    let choice = choice.downcast::<ZoomField>().expect("the drop-down");
+    let ids = (choice.inner().listed().into_iter())
+        .filter_map(|(_, run)| run.settings["id"].as_str().map(str::to_string))
+        .collect();
+    let off = (parts.iter().enumerate())
+        .filter(|(_, part)| harness.get_widget_with_id(**part).ctx().is_disabled())
+        .map(|(at, _)| at)
+        .collect();
+    (shown.expect("its words"), ids, off)
+}
+
+/// The names of the listed rows whose keys are shown as the person's own, with ↺.
+fn with_back(bench: &mut Bench) -> Vec<String> {
+    let rows = listed(bench).into_iter();
+    rows.filter(|(_, row)| matches!(row, Some((_, true))))
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// The words of the note on a set's file and its OK.
@@ -1416,6 +1519,12 @@ fn the_tab_pictured() {
         let mut settings = bench.settings().expect("open");
         let (harness, _) = settings.parts();
         let name = format!("settings_16_controls{tail}");
+        assert_render_snapshot!(harness, &name);
+        bench.run(KEYS_SET.as_str(), json!({ "id": "prepress-viewer" }));
+        bench.ran();
+        let mut settings = bench.settings().expect("open");
+        let (harness, _) = settings.parts();
+        let name = format!("settings_23_shortcuts_ready{tail}");
         assert_render_snapshot!(harness, &name);
         let [_, mouse] = halves(&mut bench);
         click(&mut bench, mouse);

@@ -1,4 +1,5 @@
 //! The map of the keys.
+//!
 
 use std::sync::Arc;
 
@@ -7,6 +8,8 @@ use serde_json::{Value, json};
 use super::{Change, Declared, OwnKeys, Refusal, RowId, Shortcuts};
 use crate::keys::{Chord, Key, Mods, Platform};
 use crate::layout::Layout;
+use crate::panels::alone_key;
+use crate::ready_sets::READY_SETS;
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
 use crate::session::RunContext;
 use crate::{Error, Extension, Registrar, ViewExtension};
@@ -340,4 +343,107 @@ fn what_cannot_be_given() {
             }
         );
     }
+}
+
+/// The row `id` with its slot, and the slot.
+fn of_slot(id: &RowId, to: u32) -> (RowId, u32) {
+    let mut id = id.clone();
+    let was = match &mut id {
+        RowId::Command { slot, .. } | RowId::Tool { slot, .. } => std::mem::replace(slot, to),
+        RowId::Check { .. } => 1,
+    };
+    (id, was)
+}
+
+
+
+
+#[test]
+fn the_ready_sets_on_the_systems() {
+    /// The ids of tools that a set names and this build does not have.
+    const ELSEWHERE: [&str; 0] = [];
+    let declared = declared(&ViewExtension);
+    for platform in SYSTEMS {
+        let layout = Layout::default();
+        let made = |own: &[OwnKeys]| Shortcuts::made(&declared, |_| true, platform, &layout, own);
+        let standard = made(&[]);
+        for set in &READY_SETS {
+            let own: Vec<OwnKeys> = set.entries(platform).collect();
+            let map = made(&own);
+            for entry in &own {
+                let at = format!("{platform:?} {} {:?}", set.id, entry.row);
+                if ELSEWHERE.contains(&entry.row.id()) {
+                    continue;
+                }
+                let here = map.rows().iter().position(|row| row.id == entry.row);
+                let here = here.unwrap_or_else(|| panic!("no row: {at}"));
+                assert_eq!(map.rows()[here].keys, entry.keys, "{at}");
+                let twice = own.iter().filter(|other| other.keys == entry.keys);
+                assert_eq!(twice.count(), 1, "{at}");
+                // A row Standard does not list stands right after the one of the slot before.
+                if standard.row(&entry.row).is_none() {
+                    let (_, slot) = of_slot(&entry.row, 1);
+                    let before = of_slot(&entry.row, slot - 1).0;
+                    assert_eq!(map.rows()[here - 1].id, before, "{at}");
+                }
+            }
+            for row in map.rows() {
+                let kept = row.standard.is_none() || row.keys.is_some();
+                assert!(kept, "{platform:?} {} takes {:?}'s", set.id, row.id);
+            }
+        }
+    }
+}
+
+
+
+
+#[test]
+fn the_further_rows() {
+    let declared = declared(&ViewExtension);
+    let layout = Layout::default();
+    let map = |own: &[OwnKeys]| Shortcuts::made(&declared, |_| true, Platform::Linux, &layout, own);
+    let listed =
+        |map: &Shortcuts| -> Vec<RowId> { map.rows().iter().map(|row| row.id.clone()).collect() };
+    let standard = map(&[]);
+    for row in standard.rows() {
+        let (_, slot) = of_slot(&row.id, 1);
+        assert!(slot == 1 || row.standard.is_some(), "{:?}", row.id);
+    }
+
+    let more = row("view.zoom.in+");
+    let mut own = vec![OwnKeys {
+        row: more.clone(),
+        keys: Some(chord("F5")),
+    }];
+    let mut with = listed(&standard);
+    let first = with.iter().position(|id| *id == row("view.zoom.in"));
+    with.insert(first.expect("its row") + 1, more.clone());
+    let given = map(&own);
+    assert_eq!(listed(&given), with);
+    // Backspace and ↺ alike.
+    let cleared = given.give(&more, None, false).expect("no keys");
+    assert_eq!(given.back(&more, false).expect("no keys"), cleared);
+    changed(&mut own, cleared);
+    let empty = map(&own);
+    assert_eq!(listed(&empty), with);
+    let left = empty.row(&more).expect("its row");
+    assert_eq!((left.keys, left.changed()), (None, false));
+
+    let entry = |id: Value, keys: &str| OwnKeys {
+        row: serde_json::from_value(id).expect("a row"),
+        keys: Chord::read(keys),
+    };
+    let ink = json!({ "place": 3 });
+    let seconds = map(&[
+        entry(json!({ "tool": "view.magnifier" }), ""),
+        entry(json!({ "tool": "view.magnifier", "slot": 2 }), "F8"),
+        entry(json!({ "command": "ink.alone", "settings": ink }), ""),
+        entry(
+            json!({ "command": "ink.alone", "settings": ink, "slot": 2 }),
+            "F3",
+        ),
+    ]);
+    assert_eq!(seconds.of_tool("view.magnifier"), Some(chord("F8")));
+    assert_eq!(alone_key(&seconds, 3).as_deref(), Some("F3"));
 }

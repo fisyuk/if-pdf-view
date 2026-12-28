@@ -61,6 +61,7 @@ mod navigator;
 mod panels;
 mod prepare;
 pub mod problem;
+mod ready_sets;
 pub mod recent;
 mod registry;
 mod remarks;

@@ -25,10 +25,10 @@ use ifpdf_view_commands::HelpTextStep;
 pub(crate) use ifpdf_view_commands::Platform;
 use ifpdf_view_commands::updates::UPDATE_CHECK;
 use ifpdf_view_commands::{
-    ABOUT, APP_EXTENSIONS, APP_SETTINGS, CHECK_PICK, Chord, Invocation, LINK, MenuEntry, MenuId,
-    QUIT, RECENT_CLEAR, SECTION_FOLD, SECTION_FULL, SECTION_MOVE, SMOOTHING_GROUP, SMOOTHING_SET,
-    SmoothingMode, TOOL_PICK, Text, TextKey, UNLINK, WINDOW_DRAWER, WINDOW_FRONT, WINDOW_SECTION,
-    WINDOW_SIDE, WINDOW_TOOLBAR, WindowId, visible_drawers,
+    ABOUT, APP_EXTENSIONS, APP_SETTINGS, CHECK_PICK, Chord, Invocation, Key, LINK, MenuEntry,
+    MenuId, Mods, QUIT, RECENT_CLEAR, SECTION_FOLD, SECTION_FULL, SECTION_MOVE, SMOOTHING_GROUP,
+    SMOOTHING_SET, SmoothingMode, TOOL_PICK, Text, TextKey, UNLINK, WINDOW_DRAWER, WINDOW_FRONT,
+    WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR, WindowId, visible_drawers,
 };
 use serde_json::json;
 
@@ -342,6 +342,11 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
 
 
     let mut settings = Vec::new();
+    // macOS gives a press of ⇧⌘- to the item of ⌘-, before the window sees it,
+    // unless an item has it. So the command with ⇧⌘- shows it, whichever of its rows
+    // has it, and the window runs the command's first keys.
+    let caught = Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::Minus);
+    let caught = keys.run_of(caught).filter(|_| mac).map(|run| (run, caught));
     for spec in registrar.registry().specs() {
         let Some(place) = spec.menu else { continue };
         if mac && spec.id == ifpdf_view_commands::MINIMIZE {
@@ -374,10 +379,12 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
             id if id == QUIT && platform == Platform::Windows => named("menu-exit"),
             _ => text(&TextKey::command_title(spec.id)),
         };
+        let run = Invocation::bare(spec.id.as_str());
+        let caught = caught.filter(|(of, _)| **of == run);
         let mut item = Item::Run {
             title,
-            run: Invocation::bare(spec.id.as_str()),
-            chord: keys.of_command(spec.id.as_str()),
+            chord: caught.map_or_else(|| keys.of_command(&run.id), |(_, chord)| Some(chord)),
+            run,
             checked,
             enabled: session.command_available(window, spec.id.as_str()),
         };
@@ -710,8 +717,8 @@ mod tests {
     use std::sync::Arc;
 
     use ifpdf_view_commands::{
-        APP_EXTENSION, Chord, Invocation, Key, Language, MINIMIZE, MenuId, Mods, Origin, Registrar,
-        TOOL_PICK, TextKey, ViewExtension, WindowId, WindowRequest,
+        APP_EXTENSION, Chord, Invocation, KEYS_SET, Key, Language, MINIMIZE, MenuId, Mods, Origin,
+        Registrar, TOOL_PICK, TextKey, ViewExtension, WindowId, WindowRequest,
     };
     use ifpdf_view_drawing::EngineRender;
     use ifpdf_view_extension as wire;
@@ -823,6 +830,34 @@ mod tests {
                 .for_each(|menu| put_back(&mut menu.items, id, *chord));
         }
         assert_eq!(help, whole, "all else as it was");
+    }
+
+    /// on macOS alone the item of a command with ⇧⌘- among its keys shows them, and
+    /// the item of ⌘- keeps its own. Defect: with no item of ⇧⌘- macOS gives the press to ⌘-, and a
+    /// prepress set zooms out in place of rotating.
+    #[test]
+    fn the_item_of_shift_command_minus() {
+        let (mut shell, window) = shell();
+        let id = json!({ "id": "prepress-editor" });
+        shell.run(window, super::run(KEYS_SET.as_str(), id));
+        let shown = |platform, of: &str| {
+            let menus = model(&shell, window, platform);
+            let mut items = menu(&menus, MenuId::View).items.iter();
+            items.find_map(|item| match item {
+                Item::Run { run, chord, .. } if run.id == of => *chord,
+                _ => None,
+            })
+        };
+        let [shift, minus, r] = [
+            (Mods::PRIMARY.with(Mods::SHIFT), Key::Minus),
+            (Mods::PRIMARY, Key::Minus),
+            (Mods::PRIMARY.with(Mods::SHIFT), Key::R),
+        ]
+        .map(|(mods, key)| Some(Chord::new(mods, key)));
+        let turn = "view.turn.counterclockwise";
+        assert_eq!(shown(Platform::MacOs, turn), shift);
+        assert_eq!(shown(Platform::MacOs, "view.zoom.out"), minus);
+        assert_eq!(shown(Platform::Windows, turn), r);
     }
 
     /// after `app.language` "ru" every menu's title, off macOS the Edit
