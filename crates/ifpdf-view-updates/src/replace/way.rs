@@ -4,14 +4,25 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
-use super::{Mark, Os, Own, Uninstall, hold, place};
+use super::{Mark, Os, Own, Uninstall, hold, place, quiet, run};
 use crate::signed::Description;
-use crate::{Build, System, fetch};
+use crate::{Build, Stop, System, fetch};
 
 /// In a Flatpak's own files: the address of the repository its updates come from, one line.
 ///
 pub const REPOSITORY: &str = "share/updates/repository";
+
+/// What code signed with a Developer ID satisfies: a chain that ends at Apple, the certificate of
+/// the Developer ID authority, and one of Developer ID Application under it
+/// (https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
+const DEVELOPER_ID: &str = "anchor apple generic \
+    and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+    and certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
+/// How long the system's check of the signature may take: it reads the whole bundle.
+const CHECK: Duration = Duration::from_secs(30);
 
 /// The way of this copy to its next version.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +43,7 @@ pub enum Reason {
     Moved,
     /// macOS: it runs from the disk image.
     Image,
-    /// macOS: it carries the label of a download.
+    /// macOS: it carries the label of a download, and is not signed with a Developer ID.
     Download,
     /// It lies on a network drive.
     Network,
@@ -65,7 +76,7 @@ pub fn way(own: &Own<'_>, of: &Description, os: &dyn Os) -> Way {
     if system == System::MacosUniversal && on_an_image(&place) {
         return Way::ByHand(Some(Reason::Image));
     }
-    if system == System::MacosUniversal && is_labeled(&place) {
+    if system == System::MacosUniversal && is_labeled(&place) && !os.has_developer_id(&place) {
         return Way::ByHand(Some(Reason::Download));
     }
     if os.is_remote(&place) {
@@ -161,6 +172,22 @@ fn is_labeled(place: &Path) -> bool {
         let _ = place;
         false
     }
+}
+
+/// Whether the bundle at `place` is signed with a Developer ID, by the system's own check; false
+/// too when that fails or takes too long.
+pub(super) fn has_developer_id(place: &Path) -> bool {
+    let mut verify = Command::new("/usr/bin/codesign");
+    verify
+        .arg("--verify")
+        .arg(format!("-R={DEVELOPER_ID}"))
+        .arg(place);
+    let ended = run(quiet(&mut verify), CHECK, &Stop::new());
+    let is = matches!(ended, Ok(Some(status)) if status.success());
+    if !is {
+        tracing::info!(?ended, "a labeled copy without a Developer ID signature");
+    }
+    is
 }
 
 /// Whether `place` lies on a share of the network: macOS, a volume without `MNT_LOCAL`; Linux, the

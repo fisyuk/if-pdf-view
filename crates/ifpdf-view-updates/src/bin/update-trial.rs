@@ -35,7 +35,7 @@ struct Settings {
     key: String,
     system: String,
     /// What the program does when a helper waits for it: `mark`, `end`, `old-mark`, `late`,
-    /// `late-end`, `twice`.
+    /// `late-end`, `twice`, `no-mark`.
     does: String,
     /// The helper is gone at the start of the new version.
     dies: bool,
@@ -161,6 +161,21 @@ impl Started for Late {
     }
 }
 
+/// Ends this process at once, with nothing written. By a kill and not by an abort: macOS shows a
+/// person a crash report for each abort.
+fn die() -> ! {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Signal, getpid, kill_process};
+        if kill_process(getpid(), Signal::KILL).is_ok() {
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+    std::process::abort()
+}
+
 /// The start of the program, or its death in between.
 struct Starts {
     dies: bool,
@@ -169,7 +184,7 @@ struct Starts {
 impl Os for Starts {
     fn start(&self, place: &Path, program: &Path) -> io::Result<Box<dyn Started>> {
         if self.dies {
-            std::process::abort();
+            die();
         }
         if cfg!(target_os = "macos") {
             return Ok(Box::new(Late {
@@ -309,6 +324,13 @@ fn start(root: &Path, settings: &Settings, own: &Own<'_>) {
                 std::thread::sleep(Duration::from_secs(60));
                 return;
             }
+            // It is slow with its mark, and has begun to wait for the helper's end already.
+            "no-mark" => {
+                if let Some(rest) = rest {
+                    rest.clear(&Limits::default());
+                }
+                return;
+            }
             "late" => wait_for(&root.join("release"), false),
             "late-end" => return wait_for(&root.join("release"), false),
             "twice" => {
@@ -322,7 +344,7 @@ fn start(root: &Path, settings: &Settings, own: &Own<'_>) {
         wanted.answer(own.state);
     }
     if let Some(rest) = rest {
-        rest.clear();
+        rest.clear(&Limits::default());
     }
 }
 

@@ -107,6 +107,12 @@ pub trait Os: Send + Sync {
         }
     }
 
+    /// macOS: whether the bundle at `place` is signed with a Developer ID. Asked only of a copy
+    /// that carries the label of a download, on the thread that asks for the way.
+    fn has_developer_id(&self, place: &Path) -> bool {
+        way::has_developer_id(place)
+    }
+
     /// Windows: the person's uninstall keys whose `InstallLocation` is `folder`.
     fn uninstall(&self, _folder: &Path) -> Vec<Uninstall> {
         Vec::new()
@@ -178,6 +184,8 @@ pub struct Limits {
     pub setup: Duration,
     /// The mark of the new version.
     pub mark: Duration,
+    /// The end of the helper after that mark, waited for by the new version.
+    pub helper: Duration,
 }
 
 impl Default for Limits {
@@ -192,6 +200,9 @@ impl Default for Limits {
             free: seconds(5),
             setup: seconds(120),
             mark: seconds(60),
+            // It deletes the old version and the package meanwhile, seconds on a disk at rest; a
+            // second copy of the new version waits through the time of the mark too.
+            helper: seconds(300),
         }
     }
 }
@@ -624,8 +635,8 @@ fn delete(path: &Path) -> bool {
 
 /// Empties the exchange folder `folder`, whose lock the caller holds: first what is attached and
 /// what stands beside the program by the plan `left`, the plan last. What cannot be deleted stays
-/// with the plan for the next start.
-fn clear(folder: &Path, system: System, left: Option<&Left>) {
+/// with the plan for the next start. Whether nothing stayed.
+fn clear(folder: &Path, system: System, left: Option<&Left>) -> bool {
     if let Ok(lines) = std::fs::read_to_string(folder.join(LOG)) {
         for line in lines.lines() {
             tracing::info!(line, "the helper of the update");
@@ -651,9 +662,7 @@ fn clear(folder: &Path, system: System, left: Option<&Left>) {
     if let Some(left) = left {
         gone &= Beside::of(system, &left.place, &left.mark.attempt).delete();
     }
-    if gone {
-        delete(&folder.join(PLAN));
-    }
+    gone && delete(&folder.join(PLAN))
 }
 
 /// `command` without input and output.

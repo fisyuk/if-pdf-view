@@ -536,9 +536,9 @@ impl App {
         })
     }
 
-    /// The helper of an update (`ifpdf_view_updates::replace`): a copy of the program's file that
-    /// exchanges the installed program once that has ended. What fails is in its log and, for the
-    /// next start, in the state folder.
+    /// The helper of an update (`ifpdf_view_updates::replace`): a copy of the program's file, on
+    /// macOS of its whole bundle, that exchanges the installed program once that has ended. What
+    /// fails is in its log and, for the next start, in the state folder.
     fn finish_update(&self, plan: Option<PathBuf>) {
         let platform = menu::Platform::current();
         let name = |name: &str| std::env::var_os(name);
@@ -556,7 +556,9 @@ impl App {
         ) else {
             return;
         };
-        // The helper lies outside its package; the only one on each system that it exchanges.
+        // The helper runs from the exchange folder: on Windows and for the Linux archive its file
+        // lies outside its package, on macOS in a bundle of its own. The system named here is the
+        // only one on each that it exchanges.
         let system = match std::env::consts::OS {
             "macos" => System::MacosUniversal,
             "windows" => System::WindowsX64,

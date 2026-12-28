@@ -254,15 +254,8 @@ impl Stand {
 
     /// Nothing is left of an installation, but what a start after it finds and passes over.
     fn assert_clean(&self, case: &str) {
-        let names = |folder: PathBuf| {
-            let list = std::fs::read_dir(folder).unwrap();
-            let names = list.map(|item| item.unwrap().file_name().into_string().unwrap());
-            let mut names: Vec<String> = names.collect();
-            names.sort();
-            names
-        };
-        assert_eq!(names(self.root.join("app")), [PLACE], "{case}");
-        assert_eq!(names(self.exchange()), ["helper.lock"], "{case}");
+        assert_eq!(names(&self.root.join("app")), [PLACE], "{case}");
+        assert_eq!(names(&self.exchange()), ["helper.lock"], "{case}");
         for name in [WANTED, STARTED] {
             assert!(!self.state().join(name).exists(), "{case}: {name}");
         }
@@ -279,6 +272,15 @@ const ASKED: Asked<'static> = Asked {
     number: 1,
     language: "en",
 };
+
+/// What stands in `folder`, in order.
+fn names(folder: &Path) -> Vec<String> {
+    let list = std::fs::read_dir(folder).unwrap();
+    let names = list.map(|item| item.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<String> = names.collect();
+    names.sort();
+    names
+}
 
 fn sum(file: &Path) -> String {
     hex(&Sha256::digest(std::fs::read(file).unwrap()))
@@ -411,6 +413,8 @@ fn failed(case: &str, stand: &Stand, new_starts: bool, code: &str) {
 fn all_well() {
     let stand = Stand::new("mark", json!({}));
     stand.press(|| {});
+    // The new version's own work, before any other start: the helper is deleted too.
+    assert_eq!(names(&stand.exchange()), ["helper.lock"]);
     check("well", &stand, NEW_RUNS, &[(NEW_RUNS, true, None)]);
     let package = stand.root.join("cache/updates");
     assert_eq!(
@@ -433,6 +437,61 @@ fn no_mark() {
     let stand = Stand::new("old-mark", json!({ "mark": 4000 }));
     stand.press(|| {});
     failed("no mark", &stand, true, "update.start");
+}
+
+/// The new version waits for the helper's end already and gives no mark: the helper has all it
+/// needs for the way back.
+#[test]
+fn the_way_back_under_a_new_version_that_waits() {
+    let stand = Stand::new("no-mark", json!({ "mark": 4000 }));
+    stand.press(|| {});
+    failed("waits", &stand, true, "update.start");
+}
+
+/// The new version leaves the folder alone while a helper is at work, up to its limit, and leaves
+/// what another press has staged there even when the lock is free. What a helper that died after
+/// the mark leaves is its own to clear.
+#[test]
+fn what_is_not_its_own_stays() {
+    let stand = Stand::new("mark", json!({}));
+    let pressed = stand.prepare().unwrap();
+    let new = Own {
+        asked: Asked {
+            version: NEW_RUNS,
+            number: 2,
+            ..ASKED
+        },
+        keys: &[public(KEY)],
+        file: &program(&stand.place()),
+        state: &stand.state(),
+        cache: &stand.root.join("cache"),
+    };
+    let look = || replace::look(&new, &Running::begin(&stand.state())).unwrap();
+    let there = || [stand.exchange(), stand.root.join("app")].map(|folder| names(&folder));
+    let all = there();
+    assert!(all[0].len() > 2, "{all:?}");
+    let limits = Limits {
+        helper: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let asked = Instant::now();
+    look().clear(&limits);
+    assert!(asked.elapsed() < Duration::from_secs(60), "it waited on");
+    assert_eq!(there(), all, "at work");
+
+    let [rest, answered] = [look(), look()];
+    kill(pressed.helper().unwrap());
+    stand.settle();
+    rest.clear(&Limits::default());
+    assert_eq!(there(), all, "another press");
+
+    // The plan holds the mark's fields among its own.
+    let started = stand.state().join(STARTED);
+    std::fs::copy(stand.exchange().join(replace::PLAN), &started).unwrap();
+    std::fs::write(stand.exchange().join(REOPEN), LIST).unwrap();
+    answered.clear(&Limits::default());
+    assert_eq!(there(), [["helper.lock"], [PLACE]], "answered");
+    assert!(!started.exists(), "the mark");
 }
 
 #[test]
@@ -542,6 +601,36 @@ fn the_helper_runs_from_a_whole_bundle() {
     let left = std::fs::read_dir(stand.exchange()).unwrap();
     let left: Vec<_> = left.map(|item| item.unwrap().file_name()).collect();
     assert_eq!(left, ["helper.lock"]);
+}
+
+/// The program lies on a volume of its own, which is full: the exchange folder's has room.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_disk_beside_the_program_is_full() {
+    use std::io::Write as _;
+    let stand = Stand::new("mark", json!({}));
+    let (app, image) = (stand.root.join("app"), stand.root.join("small.dmg"));
+    let aside = stand.root.join("aside");
+    std::fs::rename(stand.place(), &aside).unwrap();
+    let mut create = Command::new("hdiutil");
+    tool(
+        create
+            .args(["create", "-size", "40m", "-fs", "HFS+"])
+            .arg(&image),
+    );
+    let mut attach = Command::new("hdiutil");
+    attach.args(["attach", "-nobrowse", "-mountpoint"]);
+    tool(attach.arg(&app).arg(&image));
+    copy(&aside, &stand.place());
+    let mut filler = File::create(app.join("filler")).unwrap();
+    while filler.write_all(&[1; 1 << 16]).is_ok() {}
+    let length = filler.metadata().unwrap().len();
+    filler.set_len(length - (1 << 20)).unwrap();
+    drop(filler);
+    let refused = stand.prepare().err();
+    let mut detach = Command::new("hdiutil");
+    tool(detach.args(["detach", "-force"]).arg(&app));
+    assert!(matches!(refused, Some(Error::Space(_))), "{refused:?}");
 }
 
 /// A press that was canceled holds the folder while it clears it: the next one waits longer than
@@ -823,6 +912,7 @@ fn unpacking() {
 /// What a system says of a place, as the test has it.
 struct Told {
     remote: bool,
+    developer: bool,
     keys: usize,
 }
 
@@ -833,6 +923,11 @@ impl replace::Os for Told {
 
     fn is_remote(&self, place: &Path) -> bool {
         self.remote || replace::Direct.is_remote(place)
+    }
+
+    /// No test signs with a Developer ID: the real answer is always no.
+    fn has_developer_id(&self, place: &Path) -> bool {
+        self.developer || replace::Direct.has_developer_id(place)
     }
 
     fn uninstall(&self, folder: &Path) -> Vec<replace::Uninstall> {
@@ -871,6 +966,7 @@ fn the_ways() {
     let file = program(&stand.place());
     let told = Told {
         remote: false,
+        developer: false,
         keys: 1,
     };
     let hand = |reason: Reason| Way::ByHand(Some(reason));
@@ -906,23 +1002,14 @@ fn the_ways() {
             &file,
             &Told {
                 remote: true,
-                keys: 1
+                ..told
             }
         ),
         hand(Reason::Network)
     );
     if cfg!(windows) {
         for keys in [0, 2] {
-            assert_eq!(
-                of(
-                    &file,
-                    &Told {
-                        remote: false,
-                        keys
-                    }
-                ),
-                hand(Reason::Installer)
-            );
+            assert_eq!(of(&file, &Told { keys, ..told }), hand(Reason::Installer));
         }
     }
     #[cfg(unix)]
@@ -944,6 +1031,11 @@ fn the_ways() {
         labels.args(["-w", "com.apple.quarantine", label]);
         tool(labels.arg(stand.place()));
         assert_eq!(of(&file, &told), hand(Reason::Download));
+        let signed = Told {
+            developer: true,
+            ..told
+        };
+        assert_eq!(of(&file, &signed), itself);
 
         let mount = stand.root.join("mount");
         std::fs::create_dir(&mount).unwrap();

@@ -134,19 +134,25 @@ impl Pressed {
                 log: &log,
                 stop,
             };
-            let copied = bundle.map_or(Ok(()), |to| stage.ditto(&self.left.place, &to));
-            let staged = copied.and_then(|()| stage.stage(self.system, &package));
-            staged.map_err(|error| {
-                // A tool of the system says no more than that it failed, and `ditto` deletes the
-                // file it had no room for: the disk is full while two programs do not fit.
+            // A tool of the system says no more than that it failed, and `ditto` deletes the file
+            // it had no room for: the disk `to` lies on is full while two programs do not fit.
+            let failed = |error: Error, to: &Path| {
                 let least = of.program.size.saturating_mul(2);
-                let full = rustix::fs::statvfs(&self.folder)
+                let full = rustix::fs::statvfs(to)
                     .is_ok_and(|disk| disk.f_bavail.saturating_mul(disk.f_frsize) < least);
                 match error {
                     Error::Exchange(_) if full => Error::Space(of.file.size),
                     error => error,
                 }
-            })?;
+            };
+            if let Some(to) = bundle {
+                let copied = stage.ditto(&self.left.place, &to);
+                copied.map_err(|error| failed(error, &self.folder))?;
+            }
+            // The new version is written beside the program, which may be another volume.
+            let beside_it = self.left.place.parent().unwrap_or(&self.left.place);
+            let staged = stage.stage(self.system, &package);
+            staged.map_err(|error| failed(error, beside_it))?;
             let program = program_in(self.system, &beside.staged, name);
             is_signed(&program, of, stop)?;
             let mut ask = Command::new(&program);
@@ -249,7 +255,9 @@ impl Drop for Pressed {
             helper.end();
         }
         match hold_soon(&self.folder, LEAVES, &Stop::new()) {
-            Ok(_lock) => clear(&self.folder, self.system, Some(&self.left)),
+            Ok(_lock) => {
+                clear(&self.folder, self.system, Some(&self.left));
+            }
             Err(error) => tracing::warn!(%error, "the staged update is left for the next start"),
         }
     }

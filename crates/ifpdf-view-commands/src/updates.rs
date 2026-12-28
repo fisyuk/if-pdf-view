@@ -1128,7 +1128,8 @@ impl Updates {
     }
 
     /// The marks of this start, once its window is drawn and its files are being opened; then,
-    /// what an installation left is deleted.
+    /// what an installation left is deleted, after the end of a helper that is still at work. The
+    /// thread is nobody's to wait for: a program that ends meanwhile leaves it to its next start.
     fn started(&mut self) {
         let start = &mut self.at_start;
         if !(start.drawn && start.asked) {
@@ -1142,7 +1143,7 @@ impl Updates {
                     wanted.answer(&state);
                 }
                 if let Some(rest) = rest {
-                    rest.clear();
+                    rest.clear(&replace::Limits::default());
                 }
             });
         }
