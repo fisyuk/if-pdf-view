@@ -615,4 +615,17 @@ fn a_frame_that_finds_nothing_names_the_layers_off() {
         _ => None,
     });
     assert_eq!(list.and_then(layers_off), Some("4"));
+
+    // The status line says both, and the list of the command counts the layers.
+    let status = |bench: &Bench| {
+        let said = bench.session.codes_status(w).expect("the frame's words");
+        ["status-frame-none", "codes-layers-off", "\"4\""]
+            .map(|part| format!("{said:?}").contains(part))
+    };
+    assert_eq!(status(&bench), [true; 3]);
+    assert_eq!(bench.list()["layers_off"], 4);
+    bench.run("layer.all", json!({}));
+    bench.settle();
+    assert_eq!(status(&bench), [true, false, false]);
+    assert_eq!(bench.list()["layers_off"], 0);
 }

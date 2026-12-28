@@ -220,6 +220,17 @@ pub struct Further {
     pub after: Vec<Content>,
 }
 
+/// The line of a code beside which something stands in its quiet zone ([`Code::tight`]): no fault,
+/// for the code is read. None says nothing of the zone. A guest with a line of its own of the
+/// quiet zones does not add it.
+pub fn quiet_line(code: &Code) -> Option<Content> {
+    code.tight.then(|| Content::Detail {
+        name: key("code-quiet"),
+        value: key("code-quiet-taken"),
+        wrong: false,
+    })
+}
+
 /// What an open row says of its code, each line only where it has something to say.
 pub fn details(found: &FoundCode, further: Further) -> Vec<Content> {
     let code = &found.code;

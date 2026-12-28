@@ -10,8 +10,8 @@ use crate::pharmacode::{self, Paint};
 use crate::upright::{self, Upright};
 use crate::zones::{Asked, Zones};
 use crate::{
-    Answer, Code, Cut, Place, Turned, Type, Verdict, around, components, look, slant, square,
-    within, zones,
+    Answer, Code, Cut, Place, Turned, Type, Verdict, around, components, look, square, within,
+    zones,
 };
 
 /// Millimeters between two lines.
@@ -163,7 +163,7 @@ fn ask(
         }
         // As `read_turned` skips it.
         let middle = middle(around(&zone.corners));
-        let held = |code: &Code| slant(&code.corners) <= zones::STRAIGHT && code.holds(middle);
+        let held = |code: &Code| !code.slants() && code.holds(middle);
         if answer.codes.iter().any(held) {
             continue;
         }
@@ -200,6 +200,9 @@ const MOST_MATRIX: f64 = 100.0;
 /// nothing there: with the side's own angle, five reads at most.
 ///
 const NEAR: [f64; 4] = [0.25, -0.25, 0.5, -0.5];
+/// The parts of a pixel by which a damaged turned code is drawn again at the first look: it reads or
+/// not by where its bars fall on the pixels.
+const PHASES: [f64; 3] = [0.5, 0.25, 0.75];
 
 
 
@@ -241,9 +244,7 @@ pub fn read_turned(
         rows = found.rows;
     }
     // A straight reading at a slant holds no candidate: its zone gives it its corners.
-    let holders: Vec<&Code> = (known.iter())
-        .filter(|code| slant(&code.corners) <= zones::STRAIGHT)
-        .collect();
+    let holders: Vec<&Code> = (known.iter()).filter(|code| !code.slants()).collect();
     let mut codes: Vec<Code> = Vec::new();
     let mut places: Vec<Place> = Vec::new();
     let mut held_back: Vec<Code> = Vec::new();
@@ -275,7 +276,7 @@ pub fn read_turned(
                     answer.cut.clear();
                 }
                 for code in answer.codes {
-                    if !codes.iter().any(|other| other.same(&code)) {
+                    if !codes.iter_mut().any(|other| other.join(&code)) {
                         codes.push(code);
                     }
                 }
@@ -292,7 +293,14 @@ pub fn read_turned(
     // What a code read holds is no place and no piece: a neighbor at an upright side.
     let frames: Vec<[[f64; 2]; 4]> = known.iter().chain(&codes).map(add_on_corners).collect();
     let held = |rect: [f64; 4]| (frames.iter()).any(|frame| within(frame, 0.0, middle(rect)));
-    places.retain(|place| !held(place.rect));
+    // Where slivers alone hold it ([`Code::slants`]), a reading in doubt of the same code stays: its
+    // second look gives the code its corners and its turn.
+    let sliver = |place: &Place| {
+        let mut over = (known.iter().chain(&codes))
+            .filter(|code| within(&add_on_corners(code), 0.0, middle(place.rect)));
+        (place.read.as_ref()).is_some_and(|read| over.all(|code| code.slants() && code.reads(read)))
+    };
+    places.retain(|place| !held(place.rect) || sliver(place));
     cut.retain(|one| !held(one.rect));
     let mut left: Vec<Place> = Vec::new();
     for place in places {
@@ -388,37 +396,46 @@ fn read_one(
     else {
         return Some(Ok(Answer::default()));
     };
-    // A Data Matrix that reads nothing and names nothing at its solid side's angle is read at
-    // `NEAR` about it, the first that reads or gives a place taken.
-    //
+    // A candidate drawn and read once more, `around` pixels about it. The outer `None`: stopped.
+    let again = |turned: &Turned, around: f64| -> Option<Option<(upright::Upright, Answer)>> {
+        if stop() {
+            return None;
+        }
+        let Ok(drawn) = upright::draw(field, turned, around, band) else {
+            return Some(None);
+        };
+        let kinds = [matrix, zoned];
+        let read = read_upright(&drawn, field.mm, kinds, ppi, grow, page.high(), stop)?;
+        Some(read.map(|read| (drawn, read)))
+    };
     let nothing = |answer: &Answer| {
         answer.codes.is_empty()
             && answer.places.is_empty()
             && !answer.cut.iter().any(|one| one.told)
     };
+    // A Data Matrix that reads nothing and names nothing at its solid side's angle is read at
+    // `NEAR` about it, the first that reads or gives a place taken.
+    //
     if solid.is_some() && nothing(&answer) {
         for offset in NEAR {
             let tried = Turned {
                 turn: candidate.turn + offset,
                 ..candidate.clone()
             };
-            let Ok(again) = upright::draw(field, &tried, grow, band) else {
-                continue;
-            };
-            let Some(read) = read_upright(
-                &again,
-                field.mm,
-                [matrix, zoned],
-                ppi,
-                grow,
-                page.high(),
-                stop,
-            )?
-            else {
-                continue;
-            };
-            if !read.codes.is_empty() || !read.places.is_empty() {
-                (candidate, upright, answer) = (tried, again, read);
+            if let Some((drawn, read)) = again(&tried, grow)?
+                && !(read.codes.is_empty() && read.places.is_empty())
+            {
+                (candidate, upright, answer) = (tried, drawn, read);
+                break;
+            }
+        }
+    }
+    if !matrix && zoned && answer.codes.is_empty() && !answer.places.is_empty() {
+        for part in PHASES {
+            if let Some((drawn, read)) = again(&candidate, grow + part)?
+                && !read.codes.is_empty()
+            {
+                (upright, answer) = (drawn, read);
                 break;
             }
         }
@@ -577,15 +594,14 @@ fn back(upright: &Upright, code: Code, matrix: bool) -> Code {
     } else {
         let [x0, y0, x1, y1] = around(&code.corners);
         let (y0, y1) = bar_ends(upright, [x0, y0, x1, y1]);
-        let rectangle = square([x0, y0, x1, y1]);
+        // The nearest in its own rectangle: of a low sliver both rows lie near one side of the grown
+        // one.
+        let own = square(around(&code.corners)).into_iter();
+        let corners: Vec<_> = own.zip(square([x0, y0, x1, y1])).collect();
         code.corners.map(|[x, y]| {
-            let near = |[u, v]: &&[f64; 2]| (u - x).hypot(v - y);
-            let nearest = (rectangle.iter()).min_by(|one, other| {
-                near(one)
-                    .partial_cmp(&near(other))
-                    .unwrap_or(Ordering::Equal)
-            });
-            nearest.copied().unwrap_or([x, y])
+            let near = |([u, v], _): &([f64; 2], [f64; 2])| (u - x).hypot(v - y);
+            let nearest = (corners.iter()).min_by(|one, other| near(one).total_cmp(&near(other)));
+            nearest.map_or([x, y], |(_, grown)| *grown)
         })
     };
     Code {
@@ -642,13 +658,15 @@ pub fn both(mut answer: Answer, turned: Answer) -> Answer {
 /// The codes of a straight and a turned reading of one area as one list: a turned code the same as
 /// a straight one is dropped, and a straight reading at a slant takes its corners; its content,
 /// verdict and rank stay its own. Of several such readings of
-/// one code, slivers that its lines read apart, one is left. A Pharmacode's takes the
-/// turned one's `text` too, and so its other reading: the straight one at 2° to 10° short of a
-/// quarter turn turns at that quarter turn, the turned one at its own angle, so where a half turn
-/// lies between them their first readings differ.
+/// one code, slivers that its lines read apart, one is left, with the word of the quiet zone of any
+/// of them. A Pharmacode's takes the turned one's `text` too, and so its other reading: the straight
+/// one at 2° to 10° short of a quarter turn turns at that quarter turn, the turned one at its own
+/// angle, so where a half turn lies between them their first readings differ.
 ///
 pub fn together(codes: &mut Vec<Code>, turned: Vec<Code>) {
-    for code in turned {
+    for mut code in turned {
+        // `join` gives the one left the word of `code` alone.
+        code.tight |= (codes.iter()).any(|known| known.tight && known.clone().join(&code));
         let mut one = false;
         codes.retain_mut(|known| !known.join(&code) || !std::mem::replace(&mut one, true));
         if !one {
@@ -686,6 +704,8 @@ struct Seen {
     to: i32,
     module: f64,
     gain: f64,
+    /// A light margin beside it is short ([`Reading::tight`]).
+    tight: bool,
     /// A Pharmacode's bars all alike near the width that tells thin from thick.
     doubt: bool,
     /// A Pharmacode that a cut end of the stretch cuts.
@@ -703,6 +723,7 @@ impl From<Reading> for Seen {
             to: reading.to,
             module: reading.module,
             gain: reading.gain,
+            tight: reading.tight,
             doubt: false,
             cut: false,
         }
@@ -720,6 +741,7 @@ impl Seen {
             to: reading.to,
             module: reading.module,
             gain: paint.gain,
+            tight: false,
             doubt: reading.doubt,
             cut: reading.cut,
         }
@@ -738,6 +760,8 @@ struct Group {
     /// The sums of the modules and the gains.
     module: f64,
     gain: f64,
+    /// The lines beside which a light margin is short.
+    tight: u32,
     /// A line in doubt.
     doubt: bool,
     add_ons: Vec<(String, u32)>,
@@ -749,6 +773,7 @@ impl Group {
         self.lines += 1;
         self.module += reading.module;
         self.gain += reading.gain;
+        self.tight += u32::from(reading.tight);
         self.doubt |= reading.doubt;
         self.note(reading.add_on);
     }
@@ -831,7 +856,7 @@ fn linear_codes(
                 }
             }
             let cut = [first.is_some(), last.is_some()];
-            read_stretch(&stretch, cut, paint, &mut readings);
+            read_stretch(&stretch, cut, paint, upright, &mut readings);
         }
         places.add(line, gap as u32, field.mm, alike);
         pieces.add(line, gap as u32, field.mm, cut);
@@ -922,11 +947,13 @@ fn linear_codes(
 
 /// The readings of a stretch, bars dark and bars light, both ways, a Pharmacode in the line's own
 /// direction alone; the ends are given along the line whatever the way. `(light, back)` goes with
-/// each. `cut`: whether its first and its last end are cut (`Field::cut_ends`).
+/// each. `cut`: whether its first and its last end are cut (`Field::cut_ends`); `upright`: on the
+/// upright drawing of a turned candidate.
 fn read_stretch(
     stretch: &Stretch,
     cut: [bool; 2],
     paint: Paint,
+    upright: bool,
     out: &mut Vec<((bool, bool), Seen)>,
 ) {
     let runs = stretch.edges.len().saturating_sub(1);
@@ -948,6 +975,12 @@ fn read_stretch(
             let runs = Runs {
                 edges: if back { &turned } else { &stretch.edges },
                 first_bar: usize::from(dark == light),
+                // The upright drawing has short margins of its own making: its edge cuts nothing.
+                cut: match (upright, back) {
+                    (true, _) => [false; 2],
+                    (false, true) => [cut[1], cut[0]],
+                    (false, false) => cut,
+                },
             };
             linear::read(&runs, &mut found);
             out.extend(found.drain(..).map(|mut reading| {
@@ -1000,6 +1033,7 @@ fn group(at: At, (light, back): (bool, bool), mut reading: Seen) -> Group {
         lines: 1,
         module: reading.module,
         gain: reading.gain,
+        tight: u32::from(reading.tight),
         doubt: reading.doubt,
         add_ons: Vec::new(),
         reading,
@@ -1059,6 +1093,7 @@ fn code(field: &Field<'_>, down: bool, group: &Group) -> Code {
         light: group.light,
         module: group.module / lines,
         gain: group.gain / lines,
+        tight: group.tight >= AGREE,
     }
 }
 
@@ -1105,11 +1140,16 @@ pub(crate) fn settle(field: &Field<'_>, found: Answer, zones: Vec<Place>) -> Ans
     } = found;
     let mut kept: Vec<Code> = Vec::new();
     for code in codes {
-        match kept.iter_mut().find(|other| rivals(field, other, &code)) {
-            Some(other) if rank(&code) > rank(other) => *other = code,
-            Some(_) => {}
-            None => kept.push(code),
+        let one = |other: &&mut Code| rivals(field, other, &code) || bands(field, other, &code);
+        let Some(other) = kept.iter_mut().find(one) else {
+            kept.push(code);
+            continue;
+        };
+        let tight = other.reads(&code) && (other.tight || code.tight);
+        if rank(&code) > rank(other) {
+            *other = code;
         }
+        other.tight |= tight;
     }
     let inside = |code: &Code| {
         kept.iter().any(|other| {
@@ -1241,6 +1281,39 @@ fn rivals(field: &Field<'_>, one: &Code, other: &Code) -> bool {
         && !(sound(one) && sound(other))
         && share(one.rect(), wider(other.rect(), 1.5 * STEP * field.mm)) > 0.0
         && (near(x0, u0) && near(x1, u1) || near(y0, v0) && near(y1, v1))
+}
+
+/// Whether both are bands of one code that damage across it parts: one content over the same ends,
+/// and the bars go on between them. Two codes have light between them.
+fn bands(field: &Field<'_>, one: &Code, other: &Code) -> bool {
+    if !(is_linear(one.kind)
+        && one.kind == other.kind
+        && one.light == other.light
+        && one.text == other.text)
+    {
+        return false;
+    }
+    let near = |a: f64, b: f64| (a - b).abs() <= 5.0 * one.module;
+    let ([x0, y0, x1, y1], [u0, v0, u1, v1]) = (one.rect(), other.rect());
+    let level = one.turn().is_multiple_of(180);
+    // The ends along the lines, and the gap from the last line of the one to the first of the other.
+    let ([from, to], [last, first]) = if level && near(x0, u0) && near(x1, u1) {
+        ([x0.max(u0), x1.min(u1)], [y1.min(v1) - 1.0, y0.max(v0)])
+    } else if !level && near(y0, v0) && near(y1, v1) {
+        ([y0.max(v0), y1.min(v1)], [x1.min(u1) - 1.0, x0.max(u0)])
+    } else {
+        return false;
+    };
+    let edges = |line: f64| -> usize {
+        let line = (field.bits).line(!level, line as u32, from as u32, to as u32);
+        (line.iter())
+            .map(|stretch| stretch.edges.len().saturating_sub(2))
+            .sum()
+    };
+    let least = edges(last).min(edges(first)).div_ceil(2).max(1);
+    let step = (STEP * field.mm / 2.0).max(1.0);
+    let count = ((first - last - 1.0) / step).ceil().max(0.0) as u32;
+    (0..count).all(|at| edges(last + 1.0 + f64::from(at) * step) >= least)
 }
 
 /// Of two rivals the sound one, then the larger.

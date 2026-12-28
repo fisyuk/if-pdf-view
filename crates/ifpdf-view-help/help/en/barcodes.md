@@ -1,7 +1,7 @@
 ---
 covers: check:view.barcodes, tool:view.barcode
 related: inks, quality-control
-words: barcode, bar code, EAN-13, EAN-8, UPC-A, UPC-E, ITF-14, Code 128, GS1-128, Code 39, Pharmacode, QR code, Data Matrix, GTIN, SSCC, check digit, scan, verify, find a code, zoom, double click
+words: barcode, bar code, EAN-13, EAN-8, UPC-A, UPC-E, ITF-14, Code 128, GS1-128, Code 39, Pharmacode, QR code, Data Matrix, GTIN, SSCC, check digit, quiet zone, scan, verify, find a code, zoom, double click
 ---
 # Barcodes
 
@@ -35,8 +35,9 @@ Reads the barcodes you frame on the page, each printing ink by itself, and tells
 - Not every code is found: a damaged one, or a turned one with a module of about 0.8 mm or more or 0.2 mm or less, can be missed with no message. Small turned codes are missed most in a large frame: drag a smaller one around them. Check that each code you expect is in the list.
 - A click on a row keeps the zoom. A code already whole in the window and large enough to see stays where it is; otherwise it is brought to the middle. The zoom changes only for a code too small to make out or larger than the window.
 - Equal codes share a row: each click goes to the next of them, and a double click brings nearer the one its first click showed.
-- A code is read, not measured: its size, bar height, quiet zones and contrast are not checked. This is not a barcode verification, and no grade is given.
+- A code is read, not measured: its size, bar height, quiet zone widths and contrast are not checked. This is not a barcode verification, and no grade is given.
+- An ITF-14 or a UPC-E whose check digit is right is read even with a rule or a dark ground within 5 modules of it, and the details in its row and pop-up say **Quiet zone**: **not free**. Where no such line stands, that says nothing about the zone: the standards ask for wider margins, and other types are not looked at so.
 - A control character in a content is shown by its name, as ‹GS› for the group separator; **Copy** puts the character itself on the clipboard.
-- The status line counts the codes read; with **Pop-ups** off it also tells the state of the frame held, such as **Barcode: none found**.
+- The status line counts the codes read; with **Pop-ups** off it also tells the state of the frame held, such as **Barcode: none found**, followed by **Layers off in this window** where layers are off.
 - With another tool picked, the section and its list stay, and the frame and outlines leave the page; **Frame**, or a click on a row, brings them back.
 - The codes read are those inside the frame.

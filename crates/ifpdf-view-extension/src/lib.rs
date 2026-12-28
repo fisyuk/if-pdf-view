@@ -4003,7 +4003,8 @@ pub struct Held {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HeldState {
-    /// For the memory: a frame of more than one call waits for the window's picture.
+    /// For the memory: a frame of more than one call waits for the window's picture. Or for the
+    /// census of the file, where its plates cannot be counted without it.
     Waiting,
     Reading,
     /// Read: its output has come by [`Request::Found`].

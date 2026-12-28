@@ -301,6 +301,7 @@ pub fn read_code(kind: Type, text: &str, corners: [[f64; 2]; 4]) -> Code {
         light: false,
         module: 1.0,
         gain: 0.0,
+        tight: false,
     }
 }
 

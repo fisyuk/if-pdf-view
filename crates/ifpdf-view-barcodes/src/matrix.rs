@@ -424,6 +424,7 @@ impl<'a> Ink<'a> {
             light: self.light,
             module,
             gain: 0.0,
+            tight: false,
         }
     }
 }

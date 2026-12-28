@@ -7,7 +7,8 @@ use super::read::{Due, FrameRead};
 
 /// The guest's questions ([`wire::Query::Native`]), each of a window.
 pub enum CodesAsk {
-    /// `Option<FrameAt>`: none where the frame held cannot be read as a page is.
+    /// `Option<FrameAt>`: none where the frame held cannot be read as a page is, or still waits for
+    /// the census of the file; the guest gives its region piece all the same.
     Frame(u64),
 }
 

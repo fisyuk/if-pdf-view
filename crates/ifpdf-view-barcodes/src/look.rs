@@ -122,7 +122,9 @@ fn alike(edges: &[i32], mm: f64) -> Alike {
         && (mean >= thin || even(edges, [narrow, other]))
         && narrow <= 3.0 * other + 1.0
         && other <= 3.0 * narrow + 1.0
-        && uneven(runs);
+        && uneven(runs)
+        // Below that a pixel makes a run wide or narrow.
+        && (mean < 2.0 * SURE || both(edges, [narrow, other]));
     match code {
         false => Alike::No,
         true if (wide + broad) / 2.0 > 4.5 * mean + 1.0 => Alike::TooWide,
@@ -163,6 +165,18 @@ fn even(edges: &[i32], narrow: [f64; 2]) -> bool {
     let whole = (0..runs).map(of);
     let whole = whole.filter(|run| NARROW.contains(run) || WIDE.contains(run));
     whole.count() as f64 >= EVEN * runs as f64
+}
+
+/// Whether a tenth of the runs of each color at least is wide: every code of bars has both widths in
+/// its bars and in its spaces (a Pharmacode in its bars alone, and it is read, not told), strokes of
+/// one width have not.
+fn both(edges: &[i32], narrow: [f64; 2]) -> bool {
+    narrow.iter().enumerate().all(|(first, narrow)| {
+        let runs = (first..edges.len().saturating_sub(1)).step_by(2);
+        let widths = runs.map(|run| width(edges, run));
+        let count = widths.clone().count();
+        10 * widths.filter(|width| *width >= 1.7 * narrow).count() >= count
+    })
 }
 
 /// Rule 3: the widest bar and the widest space together are at least three narrow runs.

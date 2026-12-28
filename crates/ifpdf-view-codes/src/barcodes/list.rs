@@ -41,7 +41,8 @@ pub struct ListedPart {
     pub check: ListedCheck,
 }
 
-/// What `barcodes.list` of View's own Barcodes gives: the codes the frames read of a page.
+/// What the `barcodes.list` of a guest that adds nothing to it gives: the codes the frames read of
+/// a page. View's own Barcodes gives a type of its own with these keys and more.
 #[derive(Serialize, JsonSchema)]
 pub struct FrameList {
     /// From 1.

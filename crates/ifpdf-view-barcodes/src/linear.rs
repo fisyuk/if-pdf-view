@@ -24,6 +24,8 @@ const WIDE: f64 = 1.65;
 pub struct Runs<'a> {
     pub edges: &'a [i32],
     pub first_bar: usize,
+    /// Whether the edge of what is read cuts its first and its last run.
+    pub cut: [bool; 2],
 }
 
 /// A code read on one line.
@@ -37,6 +39,8 @@ pub struct Reading {
     pub to: i32,
     pub module: f64,
     pub gain: f64,
+    /// A light margin beside it is under [`MARGIN`].
+    pub tight: bool,
     /// The run after its last bar.
     next: usize,
 }
@@ -101,6 +105,15 @@ impl Narrow {
     }
 }
 
+/// Beside a code.
+#[derive(Clone, Copy, PartialEq)]
+enum Beside {
+    /// A light margin of [`MARGIN`] or more.
+    Free,
+    /// Less of it, then a rule or a ground, no element of a longer code.
+    Rule,
+}
+
 impl Runs<'_> {
     /// The distance between two edges; not a number past the stretch, so every test fails there.
     fn span(&self, from: usize, to: usize) -> f64 {
@@ -121,6 +134,29 @@ impl Runs<'_> {
             Some(at) if at > 0 && at + 2 < self.edges.len() => self.run(at),
             _ => f64::INFINITY,
         }
+    }
+
+    /// What stands beside a code: the light run there, the dark one beyond it and the light one
+    /// beyond that; `cut`: whether the edge of what is read cuts the stretch on this side. `None`:
+    /// it may be more of a longer code, whose elements are all under 4 modules wide.
+    fn beside(
+        &self,
+        cut: bool,
+        [light, dark, beyond]: [Option<usize>; 3],
+        module: f64,
+    ) -> Option<Beside> {
+        if self.margin(light) >= MARGIN * module {
+            return Some(Beside::Free);
+        }
+        // Of a run that the edge of what is read cuts only the width seen counts, and past it
+        // nothing.
+        let wide = |at: Option<usize>, least: f64| match at {
+            Some(at) if at > 0 && at + 2 < self.edges.len() => self.run(at) >= least * module,
+            _ if !cut => true,
+            at => at.is_some_and(|at| self.run(at) >= 4.0 * module),
+        };
+        let rule = wide(beyond, 4.0) || wide(dark, 10.0);
+        rule.then_some(Beside::Rule)
     }
 
     fn code(&self, at: usize) -> Option<Reading> {
@@ -149,6 +185,7 @@ impl Runs<'_> {
             to: *self.edges.get(next)?,
             module: scale.module,
             gain: scale.gain,
+            tight: false,
             next,
         })
     }
@@ -277,14 +314,15 @@ impl Runs<'_> {
     fn upc_e(&self, at: usize) -> Option<Reading> {
         let guards = [0, 1, 2, 27, 28, 29, 30, 31, 32].map(|place| at + place);
         let scale = self.guards(at, 33, 51.0, &guards)?;
-        let margin = MARGIN * scale.module;
-        if self.margin(at.checked_sub(1)) < margin {
-            return None;
-        }
         let add_on = self.add_on(at + 33, scale);
-        if self.margin(Some(at + 33)) < margin && add_on.is_none() {
-            return None;
-        }
+        let before = [1, 2, 3].map(|back| at.checked_sub(back));
+        let left = self.beside(self.cut[0], before, scale.module)?;
+        let after = [33, 34, 35].map(|on| Some(at + on));
+        let right = match &add_on {
+            Some(_) => Beside::Free,
+            None => self.beside(self.cut[1], after, scale.module)?,
+        };
+        let tight = [left, right].contains(&Beside::Rule);
         let mut text = String::from("0");
         let sets = self.digits(at + 3, (6, 4), scale, false, &mut text)?;
         let found = UPC_E_CHECK.iter().position(|order| *order == sets)?;
@@ -301,8 +339,12 @@ impl Runs<'_> {
         let expected = check_of(&long);
         text.push_str(&found.to_string());
         let verdict = verdict(found as u32, expected);
+        if tight && verdict != Verdict::Right {
+            return None;
+        }
         let mut reading = self.reading((at, at + 33), scale, Type::UpcE, text, verdict)?;
         reading.add_on = add_on;
+        reading.tight = tight;
         Some(reading)
     }
 
@@ -452,24 +494,25 @@ impl Runs<'_> {
         if !(scale.module >= LEAST
             && scale.gain.abs() < 0.8 * scale.module
             && even(at)
-            && even(at + 1)
-            && self.margin(at.checked_sub(1)) >= MARGIN * scale.module)
+            && even(at + 1))
         {
             return None;
         }
+        let before = [1, 2, 3].map(|back| at.checked_sub(back));
+        let left = self.beside(self.cut[0], before, scale.module)?;
         let mut text = String::new();
         let mut here = at + 4;
-        loop {
+        let right = loop {
             let wide = |width: f64| (WIDE..4.0).contains(&width);
             let thin = |width: f64| width > 0.3 && width < WIDE;
             // Stop: a wide bar, a narrow space, a narrow bar, and the margin.
-            if wide(scale.bar(self.run(here)))
+            let stop = wide(scale.bar(self.run(here)))
                 && thin(scale.space(self.run(here + 1)))
-                && thin(scale.bar(self.run(here + 2)))
-                && self.margin(Some(here + 3)) >= MARGIN * scale.module
-            {
+                && thin(scale.bar(self.run(here + 2)));
+            let after = [3, 4, 5].map(|on| Some(here + on));
+            if stop && let Some(beside) = self.beside(self.cut[1], after, scale.module) {
                 here += 3;
-                break;
+                break beside;
             }
             let (mut bars, mut spaces) = (0u8, 0u8);
             for index in (0..10).step_by(2) {
@@ -493,13 +536,19 @@ impl Runs<'_> {
             }
             scale = narrow.scale();
             here += 10;
-        }
+        };
         let (kind, verdict) = match text.len() {
             14 => (Type::Itf14, check_digit(&text)),
             6.. => (Type::Itf, Verdict::None),
             _ => return None,
         };
-        self.reading((at, here), scale, kind, text, verdict)
+        let tight = [left, right].contains(&Beside::Rule);
+        if tight && !(kind == Type::Itf14 && verdict == Verdict::Right) {
+            return None;
+        }
+        let mut reading = self.reading((at, here), scale, kind, text, verdict)?;
+        reading.tight = tight;
+        Some(reading)
     }
 
     fn code_39(&self, at: usize) -> Option<Reading> {

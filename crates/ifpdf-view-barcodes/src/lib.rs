@@ -98,6 +98,9 @@ pub struct Code {
     /// Pixels; not shown yet.
     pub(crate) module: f64,
     pub(crate) gain: f64,
+    /// Something stands in its quiet zone, within 5 modules of an ITF-14 or a UPC-E. False says
+    /// nothing of the zone: no other type is looked at so, and the standards ask for wider margins.
+    pub tight: bool,
 }
 
 impl Code {
@@ -108,30 +111,44 @@ impl Code {
         self.reads(other) && (x - u).hypot(y - v) <= 5.0 * self.module.max(other.module)
     }
 
-    /// Whether `other` is this code as [`together`] has it: the same, or one a straight reading at a
-    /// slant, a sliver of the code, whose middle the other holds. Then of the two corners those that
-    /// do not slant are its own from here on, a Pharmacode's `text` with them; its content, verdict
-    /// and rank stay.
+    /// Whether `other` is this code as [`together`] has it: the same, or one of its type and content
+    /// where the middle of one lies in the other, a module around, for two codes never cover one
+    /// place. Then the corners of the better reading are its own from here on, a Pharmacode's `text`
+    /// with them: of the one that does not slant, else, where they stand apart, of the larger; its
+    /// content, verdict and rank stay. The word of a quiet zone not free comes from either.
     pub fn join(&mut self, other: &Code) -> bool {
-        let slants = |code: &Code| slant(&code.corners) > zones::STRAIGHT;
-        let (own, others) = (slants(self), slants(other));
-        let sliver = match (own, others) {
-            (true, false) => other.holds(center(self)),
-            (false, true) => self.holds(center(other)),
-            _ => false,
+        let has = |code: &Code, at: [f64; 2]| within(&code.corners, code.module, at);
+        let same = self.same(other);
+        let within = has(self, center(other)) || has(other, center(self));
+        if !(same || within && self.reads(other)) {
+            return false;
+        }
+        self.tight |= other.tight;
+        let room = |code: &Code| {
+            let [c0, c1, _, c3] = code.corners;
+            (c1[0] - c0[0]).hypot(c1[1] - c0[1]) * (c3[0] - c0[0]).hypot(c3[1] - c0[1])
         };
-        let one = self.same(other) || sliver && self.reads(other);
-        if one && own && !others {
+        let better = match (self.slants(), other.slants()) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => !same && room(other) > room(self),
+        };
+        if better {
             self.corners = other.corners;
             if self.kind == Type::Pharmacode {
                 self.text.clone_from(&other.text);
             }
         }
-        one
+        true
+    }
+
+    /// Whether it is a sliver of a turned code: a reading by straight lines, at a slant.
+    pub fn slants(&self) -> bool {
+        slant(&self.corners) > zones::STRAIGHT
     }
 
     /// Whether both have one type and content.
-    fn reads(&self, other: &Code) -> bool {
+    pub(crate) fn reads(&self, other: &Code) -> bool {
         self.kind == other.kind
             && (self.text == other.text || self.other_reading().as_deref() == Some(&other.text))
     }

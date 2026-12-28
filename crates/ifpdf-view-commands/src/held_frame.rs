@@ -247,7 +247,8 @@ impl Calls {
 /// How far the reading of a frame is.
 #[derive(Clone, Debug)]
 pub enum FrameState {
-    /// For the memory: a frame of more than one call waits for `Normal`.
+    /// For the memory: a frame of more than one call waits for `Normal`. Or for the census of the
+    /// file, where its plates cannot be counted without it.
     Waiting,
     Reading {
         since: Instant,

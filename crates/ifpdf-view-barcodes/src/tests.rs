@@ -5,8 +5,8 @@ use crate::find::{Field, settle};
 use crate::gs1::{Part, parts_in};
 use crate::matrix::bounds;
 use crate::testing::{
-    How, Modules, Plate, Sample, code, codes, corners, draw, light_edge, pharmacode, read_code,
-    smeared, ten,
+    How, Modules, Plate, Sample, block, code, codes, corners, draw, light_edge, pharmacode,
+    read_code, smeared, ten,
 };
 use crate::zones::{STRAIGHT, Sums, smooth, sums};
 use crate::{
@@ -552,6 +552,46 @@ fn letters(dice: &mut Dice, mut put: impl FnMut([f64; 4])) {
     }
 }
 
+/// 25 upright strokes of one width, their spacings `many` widths in a random order, turned by
+/// `angle`.
+fn strokes(seed: u64, many: u64, angle: f64) -> (Vec<Code>, Vec<[f64; 4]>) {
+    let mut dice = Dice(seed);
+    let mut pick = |from: f64, to: f64| from + (to - from) * (dice.roll() % 1000) as f64 / 1000.0;
+    let (wide, high) = (pick(0.3, 1.2), pick(5.0, 12.0));
+    let spaces: Vec<f64> = (0..many).map(|_| pick(0.5, 4.0)).collect();
+    let mut at = 0.0;
+    let mut strokes = vec![at];
+    for _ in 0..24 {
+        at += wide + spaces[pick(0.0, many as f64) as usize];
+        strokes.push(at);
+    }
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let on = |x: f64, y: f64| {
+        let left = 12.0 + high * sin;
+        [left + x * cos - y * sin, 12.0 + x * sin + y * cos]
+    };
+    let [right, _] = on(at + wide, 0.0);
+    let [_, low] = on(at + wide, high);
+    looks([right + 12.0, low + 12.0], |plate| {
+        for x in &strokes {
+            let far = x + wide;
+            let stroke = [on(*x, high), on(*x, 0.0), on(far, 0.0), on(far, high)];
+            plate.fill_turned(stroke, 255);
+        }
+    })
+}
+
+/// By spacings of two widths, and of three, a line of them has wide and narrow runs in plenty.
+/// Turned they go through the zones.
+#[test]
+fn strokes_of_one_width_are_no_code() {
+    for (many, angle) in [(2, 0.0), (3, 0.0), (2, 12.0), (3, 12.0)] {
+        // Its strokes read as no Pharmacode, which has no check.
+        let found = strokes(6, many, angle);
+        assert_eq!(wrong(&[], &found), None, "{many} spacings, {angle}°");
+    }
+}
+
 #[test]
 fn a_code_too_thin_for_300_ppi_is_a_place() {
     let sample = code("0123456789ABCDEFGHIJ");
@@ -1065,10 +1105,12 @@ fn looks_at(size: [f64; 2], ppi: f64, paint: impl Fn(&mut Plate)) -> (Vec<Code>,
         }
     };
     for code in &first.codes {
-        if !looked
-            .iter()
-            .any(|(place, ..)| at_one(place, &ground(code)))
-        {
+        // A sliver of a turned code stays where the look at its place reads no code.
+        let gone = |(place, _, answer): &([[f64; 2]; 4], bool, Answer)| {
+            let read = || answer.codes.iter().any(|code| at_one(place, &ground(code)));
+            at_one(place, &ground(code)) && (!code.slants() || read())
+        };
+        if !looked.iter().any(gone) {
             add(code);
         }
     }
@@ -1152,13 +1194,9 @@ fn thin(sample: &Sample, module: f64, step: u32, turns: u8) -> Option<String> {
 
 
 fn thin_codes() -> Vec<Sample> {
-    let sound = |text: &str| {
-        let right = |sample: &Sample| sample.text == text && sample.verdict == Verdict::Right;
-        codes().into_iter().find(right).unwrap()
-    };
     vec![
         ten(),
-        sound("LOT-12345"),
+        sound(Type::Code128),
         code("4006381333931"),
         code("02739175"),
         code("15400141288763"),
@@ -1233,6 +1271,84 @@ fn a_linear_code_beside_a_qr_code_is_read() {
         draw(plate, &ten(), &beside);
     });
     assert_eq!(wrong(&[&qr, &ten()], &found), None);
+}
+
+#[test]
+fn a_code_beside_a_rule_is_read_and_told() {
+    let (rule, ground) = ([0.3, 21.0], [10.0, 21.0]);
+    // Left, right and, by the drawing upright, at an angle; a ground is dark for 10 modules or
+    // more, and here a line parts it so near that the light beyond it says nothing.
+    let cells = [
+        (Type::Itf14, 0.0, 0, Some(rule)),
+        (Type::Itf14, 0.0, 2, Some(rule)),
+        (Type::Itf14, 30.0, 2, Some(rule)),
+        (Type::Itf14, 0.0, 2, Some(ground)),
+        (Type::Itf14, 0.0, 2, None),
+        (Type::UpcE, 0.0, 0, Some(rule)),
+        (Type::UpcE, 0.0, 2, Some(rule)),
+        (Type::UpcE, 30.0, 2, Some(rule)),
+        (Type::UpcE, 0.0, 2, None),
+    ];
+    let mut failed = Vec::new();
+    for (kind, angle, side, beside) in cells {
+        let sample = first_of(kind);
+        let how = How {
+            at: [22.0, 22.0],
+            module: 0.33,
+            height: 15.0,
+            angle,
+            ..How::default()
+        };
+        let found = looks(extent(&sample, &how).map(|side| side + 22.0), |plate| {
+            draw(plate, &sample, &how);
+            if let Some(size) = beside {
+                let apart = 2.0 * how.module;
+                let mut fill = |apart, size| {
+                    plate.fill_turned(block(&sample, &how, side, apart, size), 255);
+                };
+                fill(apart, size);
+                if size == ground {
+                    fill(2.0 * apart + ground[0], rule);
+                }
+            }
+        });
+        let word = found.0.iter().any(|code| code.tight) != beside.is_some();
+        let what = wrong(&[&sample], &found).or(word.then(|| "the wrong word".to_string()));
+        failed.extend(what.map(|what| format!("{kind:?}, {angle}°, {side}, {beside:?}: {what}")));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Its first 14 digits pass the check of an ITF-14, and the widths of a stop follow them.
+#[test]
+fn a_longer_itf_holds_no_itf_14() {
+    let text = "0538023427078956";
+    let widths = crate::linear::elements(Type::Itf, text, &[]).unwrap();
+    let sample = Sample {
+        kind: Type::Itf,
+        text: text.to_string(),
+        add_on: None,
+        verdict: Verdict::None,
+        modules: Modules::Bars(widths.iter().map(|one| one.modules(2.5)).collect()),
+    };
+    let how = How {
+        at: [15.0, 15.0],
+        module: 1.016,
+        height: 15.0,
+        ..How::default()
+    };
+    let mut plate = Plate::new(extent(&sample, &how).map(|side| side + 15.0), 300.0);
+    draw(&mut plate, &sample, &how);
+    let bits = plate.bits(|_, _| false);
+    let codes = all(&bits, 300.0).codes;
+    assert!(
+        matches!(codes.as_slice(), [code] if is(code, &sample)),
+        "whole: {codes:?}"
+    );
+    // The area's edge 5 modules beyond that stop.
+    let edge = (142.5 * 300.0 / MM) as u32;
+    let codes = read_area(&bits, [0, 0, edge, bits.height()], 300.0).codes;
+    assert!(codes.is_empty(), "cut: {codes:?}");
 }
 
 #[test]
@@ -1409,6 +1525,34 @@ fn a_zone_takes_in_the_line_place_it_holds_off() {
     let zone = place([200.0, 200.0, 500.0, 240.0], false);
     let settled = settle(&field, found, vec![zone]);
     assert_eq!(settled.places, [place([200.0, 195.0, 500.0, 250.0], true)]);
+}
+
+/// Two readings of one code, the smaller one's lines alone by a rule: the larger one is kept, with the
+/// word of the quiet zone, whichever came first.
+#[test]
+fn the_code_kept_has_the_word_of_its_rival() {
+    let bits = Plate::new([100.0, 100.0], 300.0).bits(|_, _| false);
+    let field = Field {
+        bits: &bits,
+        area: [0, 0, bits.width(), bits.height()],
+        mm: 300.0 / MM,
+    };
+    let of = |[x0, y0, x1, y1]: [f64; 4]| {
+        let corners = [[x0, y1], [x0, y0], [x1, y0], [x1, y1]];
+        read_code(Type::Itf14, "15400141288763", corners)
+    };
+    let large = of([200.0, 200.0, 500.0, 300.0]);
+    let mut small = of([200.0, 230.0, 500.0, 270.0]);
+    small.tight = true;
+    let mut kept = large.clone();
+    kept.tight = true;
+    for codes in [[&large, &small], [&small, &large]] {
+        let found = Answer {
+            codes: codes.map(Code::clone).to_vec(),
+            ..Answer::default()
+        };
+        assert_eq!(settle(&field, found, Vec::new()).codes, [kept.clone()]);
+    }
 }
 
 /// A ground of strokes finer than a code of the least module can be:
@@ -1849,6 +1993,155 @@ fn a_turned_code_is_listed_once_with_its_own_turn() {
     });
     assert_eq!(wrong(&[&sample], &found), None);
     assert_eq!(found.0[0].turn(), 6);
+
+    // Thin codes whose slivers or places stood beside the turned reading, or gave its corners.
+    let cells = [
+        (Type::Ean13, 0.25, 18.0, 297.9, [10.394, 10.701]),
+        (Type::Itf14, 0.25, 20.0, 117.0, [10.560, 10.890]),
+        (Type::UpcE, 0.25, 20.0, 241.4, [10.366, 10.973]),
+        (Type::Ean13, 0.264, 14.0, 314.8, [10.921, 10.874]),
+        (Type::Code128, 0.25, 17.0, 107.7, [10.566, 10.575]),
+    ];
+    let cells = cells.map(|(kind, module, height, angle, at)| {
+        let how = How {
+            at,
+            module,
+            height,
+            angle,
+            ..How::default()
+        };
+        turned_cell(&sound(kind), &how, None, angle)
+    });
+    let failed: Vec<String> = cells.into_iter().flatten().collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The sound code of a type that the cells of turned codes draw.
+fn sound(kind: Type) -> Sample {
+    let lot = |of: &Sample| of.text == "LOT-12345" && of.verdict == Verdict::Right;
+    match kind {
+        Type::Code128 => codes().into_iter().find(lot).unwrap(),
+        Type::Code39 => ten(),
+        _ => first_of(kind),
+    }
+}
+
+/// What is wrong with a turned code through both looks: not read, or not once, or something told
+/// beside it, or its turn not `turn`. `stripe`: its damage, of so many modules over the whole
+/// height from 40 % of the length, light or dark.
+fn turned_cell(
+    sample: &Sample,
+    how: &How,
+    stripe: Option<(f64, bool)>,
+    turn: f64,
+) -> Option<String> {
+    let shown = match stripe {
+        Some((modules, true)) => bleached(sample, modules),
+        Some((modules, false)) => smeared(sample, modules),
+        None => sample.clone(),
+    };
+    let found = looks(extent(&shown, how).map(|side| side + 12.0), |plate| {
+        draw(plate, &shown, how);
+    });
+    let turns: Vec<u16> = found.0.iter().map(Code::turn).collect();
+    let apart = |of: &u16| {
+        let apart = (f64::from(*of) - turn).rem_euclid(360.0);
+        apart.min(360.0 - apart)
+    };
+    // A turn within 2° of a quarter turn is that quarter turn.
+    let wrong = wrong(&[sample], &found)
+        .or_else(|| turns.iter().any(|turn| apart(turn) > 2.0).then(String::new));
+    wrong.map(|what| {
+        let (kind, module, angle) = (sample.kind, how.module, how.angle);
+        format!("{kind:?} {module} mm at {angle}°: turns {turns:?}, {what}")
+    })
+}
+
+/// [`smeared`] with a light stripe: the bars are gone there.
+fn bleached(sample: &Sample, modules: f64) -> Sample {
+    let Modules::Bars(widths) = &sample.modules else {
+        unreachable!("a linear code");
+    };
+    let from = 0.4 * widths.iter().sum::<f64>();
+    let to = from + modules;
+    let (mut bars, mut at) = (Vec::new(), 0.0);
+    for (index, wide) in widths.iter().enumerate() {
+        let end = at + wide;
+        if index % 2 == 0 {
+            let parts = [[at, end.min(from)], [at.max(to), end]];
+            bars.extend(parts.into_iter().filter(|[from, to]| to > from));
+        }
+        at = end;
+    }
+    let ends = bars.into_iter().flatten().collect::<Vec<f64>>();
+    Sample {
+        modules: Modules::Bars(ends.windows(2).map(|two| two[1] - two[0]).collect()),
+        ..sample.clone()
+    }
+}
+
+#[test]
+fn a_damaged_turned_code_is_read_once() {
+    // The first Code 128 is read by a sliver alone, which has no turn but the quarter turn near it.
+    let cells = [
+        (Type::Code39, 0.25, 15.0, 270.3, [10.545, 10.228], 2.0, true),
+        (Type::UpcE, 0.5, 11.0, 268.9, [10.813, 10.444], 2.0, false),
+        (
+            Type::Code128,
+            0.25,
+            20.0,
+            346.1,
+            [10.500, 10.754],
+            2.0,
+            true,
+        ),
+        (Type::Itf14, 0.5, 10.0, 53.5, [10.227, 10.730], 1.0, true),
+        (Type::UpcE, 0.3, 12.0, 16.3, [10.045, 10.974], 2.0, false),
+        (Type::Code128, 0.3, 10.0, 272.7, [10.990, 10.613], 2.0, true),
+    ];
+    let cells = cells.map(|(kind, module, height, angle, at, wide, light)| {
+        let how = How {
+            at,
+            module,
+            height,
+            angle,
+            ..How::default()
+        };
+        let turn = if angle == 346.1 { 0.0 } else { angle };
+        turned_cell(&sound(kind), &how, Some((wide, light)), turn)
+    });
+    let failed: Vec<String> = cells.into_iter().flatten().collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Equal codes, one above the other: neither is a band of the other, nor its double.
+#[test]
+fn two_equal_codes_stay_two() {
+    let sample = code("4006381333931");
+    for angle in [0.0f64, 30.0] {
+        let how = |at| How {
+            at,
+            module: 0.33,
+            height: 10.0,
+            angle,
+            ..How::default()
+        };
+        // 1.5 mm between them along their bars.
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let one = how([20.0, 12.0]);
+        let [a, b] = [corners(&sample, &one), corners(&sample, &how([20.0, 30.0]))];
+        let by = [0, 1].map(|axis| a[1][axis] - b[1][axis] + 11.5 * [-sin, cos][axis]);
+        let other = how([20.0 + by[0], 30.0 + by[1]]);
+        let [size, more] = [extent(&sample, &one), extent(&sample, &other)];
+        let size = [size[0].max(more[0]) + 12.0, size[1].max(more[1]) + 12.0];
+        let (codes, told) = looks(size, |plate| {
+            draw(plate, &sample, &one);
+            draw(plate, &sample, &other);
+        });
+        let right = codes.iter().filter(|code| is(code, &sample)).count();
+        let seen = (codes.len(), right, told.len());
+        assert_eq!(seen, (2, 2, 0), "{angle}°: {codes:?}, {told:?}");
+    }
 }
 
 /// The corners of a rectangle in millimeters turned by `angle` degrees clockwise about `about`.

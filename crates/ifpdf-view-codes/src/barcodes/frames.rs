@@ -554,12 +554,17 @@ impl<B: Beside> Frames<B> {
     }
 }
 
-/// A `code` of the command `id` that is not one of its `count`.
+/// A `code` of the command `id` that is not one of its `count`: with none, only a frame that has
+/// none is asked.
 fn code_past(id: &str, count: usize) -> Failure {
+    let reason = match count {
+        0 => "code names nothing: no code is read in a frame of this window".to_string(),
+        _ => format!("code is 1–{count}"),
+    };
     Failure::new("command.settings")
         .arg("id", id)
         .arg("key", "code")
-        .arg("reason", format!("code is 1–{count}"))
+        .arg("reason", reason)
 }
 
 /// The codes of the row `row`, from 1, of a list.

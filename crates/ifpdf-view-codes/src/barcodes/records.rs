@@ -9,7 +9,7 @@ use ifpdf_view_extension::apply;
 
 use super::read::{
     AreaRead, CodeInk, CodeRow, Corners, Found, FoundCode, Ground, MM, PPI, RowKey, UnreadPlace,
-    middle, not_read,
+    middle, not_read, put,
 };
 
 /// What a guest keeps beside a record of codes, by code, and tells of a code by it: `()`,
@@ -218,18 +218,9 @@ pub fn gather<'a, B: Beside + 'a>(
         };
         let read = read.scaled(scale).codes.into_iter().zip(inks).zip(known);
         for ((code, inks), of) in read {
-            match codes.iter_mut().find(|(known, ..)| known.same(&code)) {
-                Some((_, known, kept)) => {
-                    let new: Vec<CodeInk> = (inks.into_iter())
-                        .filter(|ink| !known.iter().any(|of| of.name == ink.name))
-                        .collect();
-                    known.extend(new);
-                    if B::better(&of, kept, by) {
-                        *kept = of;
-                    }
-                }
-                None => codes.push((code, inks, of)),
-            }
+            put(&mut codes, (code, inks, of), |of, kept| {
+                B::better(of, kept, by)
+            });
         }
         let scaled = |corners: Corners| corners.map(|corner| corner.map(|side| side * scale));
         unread.extend(places.into_iter().map(scaled));

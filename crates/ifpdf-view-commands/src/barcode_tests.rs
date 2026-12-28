@@ -721,6 +721,18 @@ fn a_row_goes_to_its_codes_and_gives_its_content() {
             assert!(named, "{error:?}");
         }
     }
+
+    // A frame with no code has none to open, and no range of them is named.
+    bench.frame([2.0, 2.0, 8.0, 6.0]);
+    bench.settle();
+    assert_eq!(bench.framed(), ("Read".to_string(), Vec::new()));
+    let mut cx = RunContext::new(&mut bench.session, Some(w), &bench.jobs);
+    let popup = json!({ "code": 1, "open": true });
+    let registry = bench.registrar.registry();
+    let error = registry.run_json(&mut cx, "barcodes.popup", popup);
+    let reason = "code names nothing: no code is read in a frame of this window";
+    let args = error.unwrap_err().args;
+    assert!(args.contains(&("reason", reason.to_string())), "{args:?}");
 }
 
 /// A frame waits for the census only where the census decides its resolution: the page's planes,
@@ -1218,6 +1230,97 @@ fn the_frame_alone_reads_a_code_and_its_check() {
     bench.settle();
     let said = of(&bench.session.codes_status(w));
     assert!(said.contains("status-frame-none"), "{said}");
+}
+
+
+fn page_with_a_rule() -> Stub {
+    let stub = Stub::default();
+    // The wrong code is told by its second look alone, at 1200 ppi.
+    for ppi in [300, 1200] {
+        let (width, height) = raster(PAGE, ppi);
+        let mut plates = [(); 2].map(|()| Painted {
+            width,
+            height,
+            ppi: f64::from(ppi),
+            samples: vec![0; width as usize * height as usize],
+        });
+        let how = |at| How {
+            at,
+            module: 0.33,
+            height: 15.0,
+            ..How::default()
+        };
+        let [_, y0, x1, y1] = draw(&mut plates[0], &code(BESIDE), &how(FIRST));
+        plates[0].fill([x1 + 0.66, y0, x1 + 0.96, y1], 255);
+        draw(&mut plates[0], &code(WRONG), &how([20.0, 40.0]));
+        (stub.painted.lock().unwrap()).insert(ppi, Arc::new(plates));
+    }
+    stub
+}
+
+/// The content of the ITF-14 of [`page_with_a_rule`].
+const BESIDE: &str = "15400141288763";
+
+/// A code beside a rule is told with the word of its quiet zone, and it alone: in the list, in its
+/// open row and in its pop-up, no fault of it anywhere.
+#[test]
+fn a_code_beside_a_rule_says_so() {
+    let mut bench = Bench::of_stub("quiet", &inks_pdf(), page_with_a_rule());
+    let w = bench.window;
+    bench.pick(true);
+    const FRAMED: [f64; 4] = [12.0, 5.0, 85.0, 60.0];
+    bench.frame(FRAMED);
+    bench.settle();
+    let list = bench.list();
+    let listed = |of: &str| {
+        let codes = list["codes"].as_array().unwrap();
+        let code = codes.iter().find(|code| code["text"] == *of);
+        code.unwrap_or_else(|| panic!("{of} in {list}")).clone()
+    };
+    let (beside, other) = (listed(BESIDE), listed(WRONG));
+    assert_eq!([&beside["row"], &other["row"]], [2, 1], "{list}");
+    assert_eq!(beside["quiet_zone_not_free"], true, "{beside}");
+    assert_eq!(other["quiet_zone_not_free"], false, "{other}");
+    let keys = |code: &Value| {
+        let code = code.as_object().expect("an object").keys();
+        code.cloned().collect::<Vec<_>>()
+    };
+    let mut every = vec![
+        "row",
+        "type",
+        "text",
+        "reversed",
+        "add_on",
+        "check",
+        "turn",
+        "corners",
+        "parts",
+        "rest",
+        "framed",
+        "quiet_zone_not_free",
+    ];
+    every.sort_unstable();
+    let mut told = keys(&beside);
+    told.sort_unstable();
+    assert_eq!(told, every);
+
+    // The value of the line of the quiet zone in what is open, and whether it is red.
+    let quiet = |items: &[Content]| detail_lines(items, "code-quiet");
+    let word = vec![(crate::session::quality::key("code-quiet-taken"), false)];
+    for (number, code, wanted) in [(2, 1, word), (1, 2, Vec::new())] {
+        bench.run("barcodes.show", json!({ "row": number }));
+        bench.settle();
+        let open = (bench.barcodes).settings(&PanelView::new(&bench.session, w));
+        assert_eq!(content_lines(&open).len(), 1, "row {number} is open");
+        assert_eq!(quiet(&open), wanted, "row {number}");
+        // The row has taken the frame's pop-ups away with the tool.
+        bench.frame(FRAMED);
+        bench.settle();
+        bench.run("barcodes.popup", json!({ "code": code, "open": true }));
+        let (_, tags) = (bench.session.frame_tags(w, Finder::BARCODES)).expect("its pop-ups");
+        let popups: Vec<Content> = tags.into_iter().map(|tag| tag.rows).collect();
+        assert_eq!(quiet(&popups), wanted, "the pop-up of code {code}");
+    }
 }
 
 /// The words of View's own guest, in both languages: what
@@ -1730,21 +1833,25 @@ fn copies(items: &[Content]) -> Vec<&Invocation> {
     out
 }
 
-/// The values of the list's Content lines, of the rows open.
-fn content_lines(items: &[Content]) -> Vec<Text> {
+/// The lines `name` of the codes open, the value of each and whether it is red.
+fn detail_lines(items: &[Content], of: &str) -> Vec<(Text, bool)> {
     let mut out = Vec::new();
     for item in items {
         match item {
-            Content::List(items) => out.extend(content_lines(items)),
-            Content::Detail { name, value, .. }
-                if *name == crate::session::quality::key("code-content") =>
-            {
-                out.push(value.clone());
+            Content::List(items) => out.extend(detail_lines(items, of)),
+            Content::Detail { name, value, wrong } if *name == crate::session::quality::key(of) => {
+                out.push((value.clone(), *wrong));
             }
             _ => {}
         }
     }
     out
+}
+
+/// The values of the list's Content lines, of the rows open.
+fn content_lines(items: &[Content]) -> Vec<Text> {
+    let lines = detail_lines(items, "code-content").into_iter();
+    lines.map(|(value, _)| value).collect()
 }
 
 /// a Pharmacode's content line, its first arrow the nearest of →, ↓, ←, ↑ to the

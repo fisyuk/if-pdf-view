@@ -14,12 +14,12 @@ use super::frames::{
     Frames, Next, Sight, ask_held, done, look, look_piece, native, out_of_place, output,
     region_piece, save, settings, work_of,
 };
-use super::list::{FrameList, frame_state, listed_codes};
-use super::read::{AreaRead, Found, Look};
+use super::list::{ListedCode, frame_state, listed_codes};
+use super::read::{AreaRead, Found, FoundCode, Look};
 use super::records::{Record, gather};
 use super::section::{
     Further, Rows, counted, counted_status, frame_layers_off, frame_marks, frame_said,
-    frame_status, frame_tags, heading, just_read, list_marks, rows, toggle, tool_line,
+    frame_status, frame_tags, heading, just_read, list_marks, quiet_line, rows, toggle, tool_line,
 };
 use crate::common::{NoOutput, command};
 use crate::{CodeRowsSettings, CodeShowSettings, CodesPageSettings, SwitchSettings};
@@ -131,6 +131,45 @@ struct FrameGuest {
 /// The pages with something to show, ascending, each with its list.
 type Pages = Vec<(usize, Arc<Found>)>;
 
+/// What `barcodes.list` gives: the codes the frames read of a page. [`FrameList`]'s keys, and what
+/// only View's own Barcodes says.
+///
+/// [`FrameList`]: super::list::FrameList
+#[derive(Serialize, JsonSchema)]
+struct OwnList {
+    /// From 1.
+    page: usize,
+    codes: Vec<OwnCode>,
+    /// The corners of each place that looks like a code and is not read, in millimeters.
+    unread: Vec<[[f64; 2]; 4]>,
+    /// The state of the frame held on the page, if any: `waiting`, `reading`, `read`, `stopped`
+    /// or `failed`.
+    frame: Option<&'static str>,
+    /// How many layers are off in this window: a code on one of them is not found. 0 before the
+    /// file's information is read.
+    layers_off: usize,
+}
+
+/// A code of `barcodes.list`.
+#[derive(Serialize, JsonSchema)]
+struct OwnCode {
+    #[serde(flatten)]
+    code: ListedCode,
+    /// true: something stands within 5 modules of an ITF-14 or a UPC-E; false says nothing of the
+    /// zone.
+    quiet_zone_not_free: bool,
+}
+
+/// What View's own Barcodes adds to a code's lines.
+fn further(found: Option<&FoundCode>) -> Further {
+    Further {
+        before_turn: (found.and_then(|found| quiet_line(&found.code)))
+            .into_iter()
+            .collect(),
+        ..Further::default()
+    }
+}
+
 /// How many layers are off in a window.
 fn layers_off(reach: &mut dyn Reach, window: u64) -> Result<usize, Failure> {
     match reach.ask(Query::Layers { window })? {
@@ -190,11 +229,19 @@ impl FrameGuest {
                 let held = ask_held(reach, window)?;
                 let found = self.list(&sight, page);
                 let codes = listed_codes(&found, &found).into_iter();
-                output(FrameList {
+                // The word goes by the code's place, for the rows have an order of their own.
+                let tight = |index: usize| found.codes.get(index).is_some_and(|of| of.code.tight);
+                output(OwnList {
                     page,
-                    codes: codes.map(|(_, code)| code).collect(),
+                    codes: codes
+                        .map(|(index, code)| OwnCode {
+                            code,
+                            quiet_zone_not_free: tight(index),
+                        })
+                        .collect(),
                     unread: found.unread.iter().map(|place| place.mm).collect(),
                     frame: frame_state(held.as_ref(), page),
+                    layers_off: layers_off(reach, window)?,
                 })
             }
             BARCODES_SHOW => {
@@ -231,10 +278,20 @@ impl FrameGuest {
             // The frame's state where the pop-ups are off.
             BARCODES_ASIDE => {
                 let held = ask_held(reach, window)?.filter(|_| !sight.kept.popups);
-                let said = held.and_then(|held| {
-                    frame_status(&held, &self.frames.frame(&sight, &held, &()).found)
-                });
-                Ok(Response::Text(Text::Join(said.into_iter().collect())))
+                let mut said = Vec::new();
+                if let Some(held) = held {
+                    let found = Arc::clone(&self.frames.frame(&sight, &held, &()).found);
+                    said.extend(frame_status(&held, &found));
+                    let none = found.codes.is_empty() && found.unread.is_empty();
+                    if none && held.state == wire::HeldState::Read {
+                        let off = frame_layers_off(&held, &found, layers_off(reach, window)?);
+                        said.extend(
+                            off.into_iter()
+                                .flat_map(|off| [Text::Plain(". ".to_string()), off]),
+                        );
+                    }
+                }
+                Ok(Response::Text(Text::Join(said)))
             }
             _ => Err(Failure::new("command.unknown").arg("id", id)),
         }
@@ -345,7 +402,10 @@ impl FrameGuest {
             just,
             all: (self.frames.windows.get(&sight.window)).is_some_and(|of| of.all),
             open: &|page, found| self.frames.open(sight.window, page, found),
-            further: &|_, _| Further::default(),
+            further: &|page, index| {
+                let list = pages.iter().find(|(of, _)| *of == page);
+                further(list.and_then(|(_, found)| found.codes.get(index)))
+            },
             notes: &|_| Vec::new(),
         });
         // What the frame's pop-up would say, where the pop-ups are off.
@@ -409,7 +469,7 @@ impl FrameGuest {
         let listed = self.list(&sight, shows.page);
         let open = self.frames.windows.get(&window).and_then(|of| of.popup);
         let lists = (&*told.found, &*listed);
-        let further = |_| Further::default();
+        let further = |index: usize| further(told.found.codes.get(index));
         let mut tags = frame_tags(shows, &held, lists, open, &further);
         // Under "No barcode found", the one line of the one pop-up.
         let off = frame_layers_off(&held, &told.found, off);
@@ -440,7 +500,7 @@ impl wire::Guest for FrameGuest {
                 command::<SwitchSettings, NoOutput>(BARCODES_POPUPS, false),
                 wire::CommandDecl {
                     title: Some("command-barcodes-list-frames".to_string()),
-                    ..command::<CodesPageSettings, FrameList>(BARCODES_LIST, true)
+                    ..command::<CodesPageSettings, OwnList>(BARCODES_LIST, true)
                 },
                 wire::CommandDecl {
                     refused_waiting: true,

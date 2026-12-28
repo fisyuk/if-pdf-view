@@ -278,54 +278,68 @@ impl AreaRead {
 
     /// The places due for a second look on the plates `asked`.
     pub fn dues(&self, asked: &[String]) -> Vec<Due> {
-        let mut out: Vec<Due> = Vec::new();
         if self.looked >= LOOKS {
-            return out;
+            return Vec::new();
         }
-        for plate in self.plates.iter().filter(|p| asked.contains(&p.name)) {
-            for place in &plate.both().places {
-                let counts = self
-                    .within
-                    .is_none_or(|within| holds(within, middle(place.rect)));
-                if !counts
-                    || self
-                        .look_on(&plate.name, &Ground::of(&place.corners))
-                        .is_some()
-                    || self.confirmed(place)
-                {
-                    continue;
-                }
-                Due::add(&mut out, &plate.name, place);
-            }
-        }
-        out
+        let plates = self.plates.iter().filter(|p| asked.contains(&p.name));
+        self.due(plates, |plate, place| {
+            let ground = Ground::of(&place.corners);
+            self.look_on(plate, &ground).is_none() && !self.confirmed(place)
+        })
     }
 
     /// The second looks of a frame just read, fixed for it: every place that counts, on every
     /// plate, whatever an earlier one of them reads.
     pub fn frame_dues(&self) -> Vec<Due> {
-        let counts = |rect: [f64; 4]| self.within.is_none_or(|within| holds(within, middle(rect)));
-        let mut out: Vec<Due> = Vec::new();
-        for plate in &self.plates {
+        self.due(self.plates.iter(), |_, _| true)
+    }
+
+    /// The looks at the places of `plates` that count and that `wanted` names by the plate. Last those
+    /// at a code read already, a sliver whose corners they mend: under [`LOOKS`] they push out no
+    /// place without a reading.
+    fn due<'a>(
+        &self,
+        plates: impl Iterator<Item = &'a PlateRead>,
+        wanted: impl Fn(&str, &Place) -> bool,
+    ) -> Vec<Due> {
+        let (mut out, mut last): (Vec<Due>, Vec<(&str, Place)>) = Default::default();
+        for plate in plates {
             let both = plate.both();
-            for place in both.places.iter().filter(|place| counts(place.rect)) {
-                Due::add(&mut out, &plate.name, place);
+            for place in &both.places {
+                if !self.counts(place.rect) || !wanted(&plate.name, place) {
+                    continue;
+                }
+                let ground = Ground::of(&place.corners);
+                let read = |code: &Code| Ground::of_code(code).is_at(&ground);
+                match both.codes.iter().any(read) {
+                    true => last.push((&plate.name, place.clone())),
+                    false => Due::add(&mut out, &plate.name, place),
+                }
             }
         }
+        for (plate, place) in &last {
+            Due::add(&mut out, plate, place);
+        }
         out
+    }
+
+    /// Whether the middle of a rectangle lies in the frame as dragged; all of a page
+    /// counts.
+    fn counts(&self, rect: [f64; 4]) -> bool {
+        self.within.is_none_or(|within| holds(within, middle(rect)))
     }
 
     /// The codes read on the plates `asked`, each with its inks, and the places not read.
     pub fn collect(&self, asked: &[String], ended: bool) -> Gathered {
         // A place looked at keeps the answer of that look, whatever later passes read there.
-        let mut codes: Vec<(Code, Vec<CodeInk>)> = Vec::new();
+        let mut codes: Vec<(Code, Vec<CodeInk>, ())> = Vec::new();
         let mut unread: Vec<Corners> = Vec::new();
         let told = ended || self.looked >= LOOKS;
         // A frame tells what its middle is in, and what is still cut there.
-        let counts = |rect: [f64; 4]| self.within.is_none_or(|within| holds(within, middle(rect)));
+        let counts = |rect: [f64; 4]| self.counts(rect);
         for of in self.plates.iter().filter(|p| asked.contains(&p.name)) {
             let (name, answer) = (&of.name, of.both());
-            let looked = |ground: Ground| self.look_on(name, &ground).is_some();
+            let looked = |ground: Ground| self.look_on(name, &ground);
             if self.within.is_some() {
                 let cut = answer.cut.iter().filter(|cut| cut.told);
                 unread.extend((cut.map(|cut| cut.rect).filter(|rect| counts(*rect))).map(upright));
@@ -338,37 +352,22 @@ impl AreaRead {
                     name: name.clone(),
                     gaps: code.light,
                 };
-                // The first that it joins takes in the others, slivers of one code, and their inks.
-                let mut one: Vec<usize> = Vec::new();
-                for (index, (known, _)) in codes.iter_mut().enumerate() {
-                    if known.join(code) {
-                        one.push(index);
-                    }
-                }
-                let Some((first, others)) = one.split_first() else {
-                    codes.push((code.clone(), vec![ink]));
-                    return;
-                };
-                let mut inks = vec![ink];
-                for index in others.iter().rev() {
-                    inks.extend(codes.remove(*index).1);
-                }
-                if let Some((_, own)) = codes.get_mut(*first) {
-                    for ink in inks {
-                        if !own.iter().any(|known| known.name == ink.name) {
-                            own.push(ink);
-                        }
-                    }
-                }
+                put(&mut codes, (code.clone(), vec![ink], ()), |(), ()| false);
             };
             for code in &answer.codes {
-                if !looked(Ground::of_code(code)) {
+                // A sliver of a turned code goes only for a code that the look at its place reads.
+                let gone = looked(Ground::of_code(code)).is_some_and(|look| {
+                    let ground = Ground::of(&look.corners);
+                    let here = |code: &Code| ground.is_at(&Ground::of_code(code));
+                    !code.slants() || look.answer.codes.iter().any(here)
+                });
+                if !gone {
                     add(code);
                 }
             }
             for place in &answer.places {
                 match &place.read {
-                    _ if looked(Ground::of(&place.corners)) => {}
+                    _ if looked(Ground::of(&place.corners)).is_some() => {}
                     Some(read) if self.confirmed(place) => add(read),
                     _ if told && place.told && counts(place.rect) => unread.push(place.corners),
                     _ => {}
@@ -395,10 +394,10 @@ impl AreaRead {
         // A stretch of a code that looks like a shorter one, read on another plate.
         let grounds: Vec<(Ground, usize)> = codes
             .iter()
-            .map(|(code, _)| (Ground::of_code(code), code.text.len()))
+            .map(|(code, ..)| (Ground::of_code(code), code.text.len()))
             .collect();
         let mut index = 0;
-        codes.retain(|(code, _)| {
+        codes.retain(|(code, ..)| {
             let own = index;
             index += 1;
             let at = middle(code.rect());
@@ -407,7 +406,44 @@ impl AreaRead {
             })
         });
         let read: Vec<Ground> = grounds.into_iter().map(|(ground, _)| ground).collect();
-        (codes, not_read(&read, unread))
+        let codes = codes.into_iter().map(|(code, inks, ())| (code, inks));
+        (codes.collect(), not_read(&read, unread))
+    }
+}
+
+/// Puts a code with its inks, and what is known `beside` it, into a list: the first code that it
+/// joins ([`Code::join`]) takes in the others that it joins, slivers of one code, with their inks and
+/// their words, and `beside` what is `better`.
+pub(super) fn put<T>(
+    codes: &mut Vec<(Code, Vec<CodeInk>, T)>,
+    (code, inks, beside): (Code, Vec<CodeInk>, T),
+    better: impl Fn(&T, &T) -> bool,
+) {
+    let mut one: Vec<usize> = Vec::new();
+    for (index, (known, ..)) in codes.iter_mut().enumerate() {
+        if known.join(&code) {
+            one.push(index);
+        }
+    }
+    let Some((first, others)) = one.split_first() else {
+        codes.push((code, inks, beside));
+        return;
+    };
+    let mut joined = vec![(code, inks, beside)];
+    joined.extend(others.iter().rev().map(|index| codes.remove(*index)));
+    let Some((known, own, kept)) = codes.get_mut(*first) else {
+        return;
+    };
+    for (code, inks, beside) in joined {
+        known.tight |= code.tight;
+        for ink in inks {
+            if !own.iter().any(|known| known.name == ink.name) {
+                own.push(ink);
+            }
+        }
+        if better(&beside, kept) {
+            *kept = beside;
+        }
     }
 }
 
